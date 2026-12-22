@@ -6,7 +6,6 @@
 
 #include <fcntl.h>
 #include <malloc.h>
-#include <sched.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -34,12 +33,6 @@ int disk_renameat2(int fromDirectory, const char *from, int toDirectory, const c
 
 long disk_copy_file_range(int source, int64_t *sourceOffset, int target, int64_t *targetOffset, size_t count) {
     return copy_file_range(source, (off_t *)sourceOffset, target, (off_t *)targetOffset, count, 0);
-}
-
-int disk_cpu_count(void) {
-    cpu_set_t set;
-    if (sched_getaffinity(0, sizeof set, &set) != 0) return 0;
-    return CPU_COUNT(&set);
 }
 
 uint64_t disk_makedev(unsigned int major, unsigned int minor) {

@@ -3,12 +3,13 @@
 # measurements behind COMPARISONS.md (and the README's tables). Run through `mise run compare` (Unwrap/mise.toml) or directly.
 #
 # usage: Scripts/compare-cli [--old UNWRAP|none] [--new UNWRAP] [--runs N] [--count-rounds N] [--filter RE] [--out DIR]
-#                            [--threshold PCT] [SET...]
+#                            [--threshold PCT] [--cold] [SET...]
 #        Scripts/compare-cli --list
 #        Scripts/compare-cli --summary DIR          (summary.md again from DIR/results.tsv)
 #
 # --filter RE runs only the sections whose title matches RE (bash regex), for re-running flagged rows:
 #   Scripts/compare-cli --filter 'tar\.bz2|sg2|howfar' --runs 20 sdk big rar4
+# --cold times archives that aren't in the page cache, as one just copied or opened after a restart.
 #
 # SETs (default: every set but xcode):
 #   sdk       the SDK tree (6,649 items, 91 MB) as zip (ditto and Info-ZIP), 7z, aar, cpgz, tar and every tar codec
@@ -16,13 +17,22 @@
 #   big       big.7z (4.8 GB out; extracted and verified), a solid RAR5 (VTK, 1.8 GB), a 7-volume RAR5 set (sg2, 2.66 GB)
 #   rar4      RAR 2.9 archives: howfar (29,210 items), MITgcm, S3 (PPMd), code4bench (6.86 GB out); 5 runs
 #   stuffit   StuffIt X, StuffIt 5 and classic StuffIt samples
+#   packages  Debian and RPM packages: golang, linux-headers, perl-modules, git-core
+#   cabinets  Microsoft cabinets: 89 MB as LZX and MSZIP, 10,000 small files, eight folders, a DirectX one (LZX)
+#   lha       LHA: 88 MB of Silesia as lh5 and lh7, 15 MB as lh1, 2,000 small files
+#   split     the SDK tree as a 7z and a ZIP cut into 5,000,000-byte parts, a ZIP split by Info-ZIP (.z01), and 7z archives
+#             by 7-Zip-zstd (Zstandard, Brotli, LZ4) of it; made once beside the runs
+#             (packages, cabinets, lha, split: formats new in 1.4.0, so no old rows, and a row of `unwrap extract` with one
+#             decoder and one writer, for the tools that use one thread)
 #   xcode     Xcode's newest release-candidate .xip and .aea in ~/Scratch (10 GB written each; local only); 3 runs
 #
 # Each section times its commands with hyperfine: one warm-up run (none for xcode), then N runs (10 unless the set
 # says otherwise, or --runs), each into a fresh folder made by hyperfine's untimed --prepare: `unwrap` expands an APFS
 # clone of the archive beside itself (the app's mode), the other tools extract into an empty folder. hyperfine runs
 # twice, half the runs each, the commands in opposite orders (it runs one command's runs together, so a drift in the
-# machine's state would otherwise land on the commands that run last), and the runs are pooled. Then Tools/compare-runs runs
+# machine's state would otherwise land on the commands that run last), and the runs are pooled. The archive is in the page
+# cache whenever a tool starts: `unwrap`'s clone is read once first (until 2026-12-22 it wasn't, so `unwrap` alone read from
+# the disk, up to 70 ms for 30 MB). --cold instead gives every tool a fresh clone that isn't (not sg2's volumes). Then Tools/compare-runs runs
 # every command --count-rounds times (default 3, xcode 1; 0 skips it), interleaved, for what time can't say:
 # instructions, cycles and peak memory (minimums; the commands end in `exec`, so the counts are the tool's own, except
 # a pipeline's: bash's, as for `zstd -dc | bsdtar`). Trees are deleted between sections.
@@ -36,8 +46,10 @@
 # section whose command fails is reported in log.txt and summary.md and the run goes on. Exit 1 if any section failed.
 #
 # Needs: hyperfine, jq, Tools/compare-runs, TestData's sdk-shaped, sdk-compressed, native7z-formats, rar-corpora,
-# rar-references and stuffit-samples sets (Tools/test-data), and the reference tools 7zz, unar, bsdtar, zstd, brotli,
-# xz, xar, ditto, unzip, aa, xip (Brewfile). An older unwrap that can't read a set's format fails that section.
+# rar-references and stuffit-samples sets (Tools/test-data), linux-packages-real, cabinet-samples, cabinet-large, lha-large
+# and native7z-zstd for the newer formats, and the reference tools 7zz, unar, bsdtar, zstd, brotli, xz, xar, ditto, unzip,
+# aa, xip, dpkg-deb, rpm2cpio, cabextract, lha, zip (Brewfile). An older unwrap that can't read a set's format fails that
+# section.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd -P)
@@ -47,7 +59,8 @@ T="$EXP/TestData"
 CR="$EXP/Tools/compare-runs"
 UNRAR="$T/rar-references/unrar"
 SEVENZ_RAR="$T/rar-references/7zz" # 7-Zip with its RAR codecs: Homebrew's 7zz refuses RAR 1.5-4.x methods
-ALL_SETS="sdk xar big rar4 stuffit"
+ALL_SETS="sdk xar big rar4 stuffit packages cabinets lha split"
+LIBARCHIVE=/opt/homebrew/opt/libarchive/bin # The current bsdtar: macOS's is older
 
 die() { echo "compare-cli: $*" >&2; exit 2; }
 usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
@@ -103,7 +116,7 @@ summary() {
 }
 
 # ---------------------------------------------------------------------------------------------------------- options
-old="" new="" runs="" count_rounds="" out="" threshold=5 sets=() old_given=0 summarize="" filter=""
+cold="" old="" new="" runs="" count_rounds="" out="" threshold=5 sets=() old_given=0 summarize="" filter=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help) usage 0 ;;
@@ -115,6 +128,7 @@ while [ $# -gt 0 ]; do
         --count-rounds) [ $# -ge 2 ] || die "--count-rounds takes a number"; count_rounds=$2; shift ;;
         --out) [ $# -ge 2 ] || die "--out takes a directory"; out=$2; shift ;;
         --threshold) [ $# -ge 2 ] || die "--threshold takes a percentage"; threshold=$2; shift ;;
+        --cold) cold=1 ;;
         --filter) [ $# -ge 2 ] || die "--filter takes a regular expression"; filter=$2; shift ;;
         -*) die "unknown option $1 (--help)" ;;
         *) sets+=("$1") ;;
@@ -187,6 +201,11 @@ first_line() { grep -m1 -v '^[[:space:]]*$' <<< "$("$@" 2>&1)" || true; }
     echo "zstd: $(first_line zstd --version | tr -d '*' | sed 's/^ *//; s/ *$//')"
     echo "brotli: $(first_line brotli --version)"
     echo "xar: $(first_line xar --version)"
+    echo "bsdtar (libarchive): $(first_line "$LIBARCHIVE/bsdtar" --version)"
+    echo "dpkg-deb: $(first_line dpkg-deb --version)"
+    echo "rpm: $(first_line rpm --version)"
+    echo "cabextract: $(first_line cabextract --version)"
+    echo "lha: $(first_line lha --version)"
 } > "$out/info.txt"
 tee -a "$log" < "$out/info.txt"
 
@@ -219,7 +238,21 @@ clones() {
     [ -n "$files" ] || return 0
     local IFS='|'
     for f in $files; do cmd="$cmd \"$f\""; done
-    echo " && cp -c$cmd \"$dir/\""
+    if [ -n "$cold" ]; then echo " && cp -c$cmd \"$dir/\""; else echo " && cp -c$cmd \"$dir/\" && cat \"$dir\"/* > /dev/null"; fi
+}
+# on_clones ARCHIVE FILES COMMAND…: with --cold, each other tool's command reading a fresh clone of ARCHIVE (FILES, |-separated:
+# all of a set's parts) in its own folder instead of the original; as they are otherwise. One a line.
+on_clones() {
+    local archive=$1 files=$2 spec name rest
+    shift 2
+    for spec in "$@"; do
+        if [ -n "$cold" ]; then
+            name=${spec%%$'\037'*} rest=${spec##*$'\037'}
+            printf '%s\037%s\037%s\n' "$name" "$files" "${rest//"$archive"/@D/$(basename "$archive")}"
+        else
+            printf '%s\n' "$spec"
+        fi
+    done
 }
 failures=0
 fail() {
@@ -289,10 +322,11 @@ section() {
 }
 # row RUNS WARMUP COUNT_ROUNDS TITLE ARCHIVE [COMMAND…]: old (unless --old none) and new on ARCHIVE, then the others
 row() {
-    local n=$1 w=$2 c=$3 title=$4 archive=$5 cmds=()
+    local n=$1 w=$2 c=$3 title=$4 archive=$5 cmds=() line
     shift 5
     [ "$old" = none ] || cmds+=("$(unwrap_cmd old "$old" "$archive")")
-    cmds+=("$(unwrap_cmd new "$new" "$archive")" "$@")
+    cmds+=("$(unwrap_cmd new "$new" "$archive")")
+    while IFS= read -r line; do [ -z "$line" ] || cmds+=("$line"); done < <(on_clones "$archive" "$archive" "$@")
     section "$title" "$n" "$w" "$c" "${cmds[@]}"
 }
 sdk_row() { row 10 1 3 "$@"; }
@@ -379,6 +413,74 @@ run_stuffit() {
         "$T/stuffit-samples/StuffItReader/OrgPlus1.0.sit" "$T/stuffit-samples/archive.org-Macintosh_Garden_Apps_Collection_Y/YellowView_2.1.2.sit"; do
         need "$r" || continue
         sdk_row "StuffIt $(basename "$r")" "$r" "$(tool unar "exec unar -q -f -o \"@D\" \"$r\"")"
+    done
+}
+# fresh_row TITLE ARCHIVE [COMMAND…]: a format 1.4.0 added: new, new on one thread, then the others. PARTS (a global, for a
+# split set): the files to clone, the first one opened.
+PARTS=()
+fresh_row() {
+    local title=$1 archive=$2 files=("$2") cmds=() line
+    shift 2
+    [ ${#PARTS[@]} -eq 0 ] || files=("${PARTS[@]}")
+    cmds=("$(unwrap_cmd new "$new" "${files[@]}")")
+    while IFS= read -r line; do cmds+=("$line"); done < <(on_clones "$archive" "$(IFS='|'; echo "${files[*]}")" \
+        "$(tool "new, one thread" "exec \"$new\" extract --existing replace --decoders 1 --writers 1 --file-system-width 1 -d \"@D/out\" \"$archive\"")" "$@")
+    section "$title" 10 1 3 "${cmds[@]}"
+}
+run_packages() {
+    local p="$T/linux-packages-real-downloads" a
+    for a in golang-1.22-src_1.22.2-2_all.deb linux-headers-6.8.0-31_6.8.0-31.31_all.deb perl-modules-5.36_5.36.0-10_all.deb; do
+        need "$p/$a" && fresh_row "deb ${a%%_*}" "$p/$a" "$(tool dpkg-deb "exec dpkg-deb -R \"$p/$a\" \"@D/out\"")"
+    done
+    a="$p/git-core-2.44.0-1.fc40.x86_64.rpm"
+    need "$a" && fresh_row "rpm git-core" "$a" "$(tool rpm2cpio+bsdcpio "cd \"@D\" && rpm2cpio \"$a\" | $LIBARCHIVE/bsdcpio -idm --quiet")" \
+        "$(tool bsdtar "exec $LIBARCHIVE/bsdtar -xf \"$a\" -C \"@D\"")"
+}
+run_cabinets() {
+    local d="$T/cabinet-large" a
+    for a in "$d/lzx.cab" "$d/mszip.cab" "$d/small-10000.cab" "$d/folders.cab" "$T/cabinet-samples/Aug2009_d3dcsx_42_x86.cab"; do
+        need "$a" && fresh_row "cab $(basename "$a" .cab)" "$a" "$(tool 7zz "exec 7zz x -y -o\"@D\" \"$a\"")" \
+            "$(tool cabextract "exec cabextract -q -d \"@D\" \"$a\"")" "$(tool unar "exec unar -q -f -o \"@D\" \"$a\"")" \
+            "$(tool bsdtar "exec $LIBARCHIVE/bsdtar -xf \"$a\" -C \"@D\"")"
+    done
+}
+run_lha() {
+    local d="$T/lha-large" a others
+    for a in "$d/silesia-lh5.lzh" "$d/silesia-lh7.lzh" "$d/silesia-lh1.lzh" "$d/small-lh5.lzh"; do
+        need "$a" || continue
+        others=("$(tool lha "exec lha xqfw=\"@D\" \"$a\"")" "$(tool unar "exec unar -q -f -o \"@D\" \"$a\"")")
+        # 7zz and bsdtar have no lh1.
+        [[ $a == *lh1* ]] || others+=("$(tool 7zz "exec 7zz x -y -o\"@D\" \"$a\"")" "$(tool bsdtar "exec $LIBARCHIVE/bsdtar -xf \"$a\" -C \"@D\"")")
+        fresh_row "lha $(basename "$a" .lzh)" "$a" "${others[@]}"
+    done
+}
+run_split() {
+    local d="$CACHE/split" zstd7z="$T/native7z-zstd/7zz-zstd" m a
+    need "$S/sdk.7z" "$S/sdk-zip-ry.zip" "$C/sdk.tar" "$zstd7z" || return
+    if [ ! -f "$d/made" ]; then
+        echo "making $d from the SDK archives" | tee -a "$log"
+        if ! { mkdir -p "$d/tree" && split -b 5000000 -d -a 3 "$S/sdk.7z" "$d/p7z." && split -b 5000000 -d -a 3 "$S/sdk-zip-ry.zip" "$d/pzip." &&
+            perl -e 'for my $k ("7z", "zip") { my @p = sort glob("$ARGV[0]/p$k.*"); my $n = 0; rename $_, sprintf("%s/sdk.%s.%03d", $ARGV[0], $k, ++$n) or die for @p }' "$d" &&
+            zip -q -s 5m "$S/sdk-zip-ry.zip" --out "$d/sdk-z.zip" && bsdtar -xf "$C/sdk.tar" -C "$d/tree" &&
+            for m in zstd brotli lz4; do (cd "$d/tree" && "$zstd7z" a -bd -bso0 -snl "-m0=$m" "$d/sdk-$m.7z" ./*) || exit 1; done && touch "$d/made"; }; then
+            echo "!! couldn't make the split sets in $d" | tee -a "$log"
+            return
+        fi
+        chmod -R u+w "$d/tree" && rm -rf "$d/tree"
+    fi
+    PARTS=("$d"/sdk.7z.[0-9]*)
+    fresh_row "SDK 7z in ${#PARTS[@]} parts (.001)" "${PARTS[0]}" "$(tool 7zz "exec 7zz x -y -snld20 -o\"@D\" \"${PARTS[0]}\"")" \
+        "$(tool unar "exec unar -q -f -o \"@D\" \"${PARTS[0]}\"")"
+    PARTS=("$d"/sdk.zip.[0-9]*)
+    fresh_row "SDK zip in ${#PARTS[@]} parts (.001)" "${PARTS[0]}" "$(tool 7zz "exec 7zz x -y -snld20 -o\"@D\" \"${PARTS[0]}\"")" \
+        "$(tool unar "exec unar -q -f -o \"@D\" \"${PARTS[0]}\"")"
+    PARTS=("$d/sdk-z.zip" "$d"/sdk-z.z[0-9]*)
+    fresh_row "SDK zip in ${#PARTS[@]} parts (.z01)" "${PARTS[0]}" "$(tool 7zz "exec 7zz x -y -snld20 -o\"@D\" \"${PARTS[0]}\"")"
+    PARTS=()
+    for m in zstd brotli lz4; do
+        a="$d/sdk-$m.7z"
+        need "$a" && fresh_row "SDK 7z ($m)" "$a" "$(tool 7zz-zstd "exec \"$zstd7z\" x -y -snld20 -o\"@D\" \"$a\"")" \
+            "$(tool "7zz-zstd, one thread" "exec \"$zstd7z\" x -y -mmt1 -snld20 -o\"@D\" \"$a\"")"
     done
 }
 run_xcode() {

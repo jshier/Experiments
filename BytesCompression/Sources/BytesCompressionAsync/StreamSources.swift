@@ -1,3 +1,4 @@
+public import BytesAsync
 public import BytesCompression
 
 // Choosing a compressed stream's source: in parallel where its units decode independently and fit the budget, in
@@ -62,15 +63,18 @@ extension ParallelStreamSource {
     ///   - heldBuffers: What the consumer's side holds beyond decoding (writers' references).
     ///   - consumerBuffers: What the consumer holds while it waits for its next block.
     ///   - carryCapacity: The room before each block for what the consumer carries into it.
+    ///   - system: The system `decoders` was chosen for (`SystemResources.decoders(decodingAt:into:)`), or `nil` for a
+    ///     count someone asked for: a chosen one also comes down for an LZ4 stream with content checksums, which only
+    ///     this knows, to as many as the checksums, taken in order, keep busy.
     ///   - budget: Bytes for the pool and the decoders' slots, read buffers, and state, or `nil` for 1 GiB: decoders
     ///     come down to fit (to the source decoding in order, below two).
     public static func make(
-        stage: Stage, format: DecompressionFormat, file: Range<Int>, blockSize: Int, decoders: Int, extraBuffers: Int, heldBuffers: Int = 0,
-        consumerBuffers: Int = 1, carryCapacity: Int = 0, budget: Int? = nil
+        stage: Stage, format: DecompressionFormat, file: Range<Int>, blockSize: Int, decoders: Int, chosenFor system: SystemResources? = nil,
+        extraBuffers: Int, heldBuffers: Int = 0, consumerBuffers: Int = 1, carryCapacity: Int = 0, budget: Int? = nil
     ) -> any StreamingBlockSource<Stage.Failure> {
         if let source = parallel(
-            stage: stage, format: format, file: file, blockSize: blockSize, decoders: decoders, extraBuffers: extraBuffers, heldBuffers: heldBuffers,
-            consumerBuffers: consumerBuffers, carryCapacity: carryCapacity, budget: budget
+            stage: stage, format: format, file: file, blockSize: blockSize, decoders: decoders, chosenFor: system, extraBuffers: extraBuffers,
+            heldBuffers: heldBuffers, consumerBuffers: consumerBuffers, carryCapacity: carryCapacity, budget: budget
         ) {
             return source
         }
@@ -80,13 +84,13 @@ extension ParallelStreamSource {
         )
     }
 
-    /// ``make(stage:format:file:blockSize:decoders:extraBuffers:heldBuffers:consumerBuffers:carryCapacity:budget:)``'s
+    /// ``make(stage:format:file:blockSize:decoders:chosenFor:extraBuffers:heldBuffers:consumerBuffers:carryCapacity:budget:)``'s
     /// parallel source, or `nil` where it chooses the one decoding in order; with `smallUnits`, also for streams it
     /// leaves in order only because they're small (`.bz2` files under 1 MiB, `.xz` blocks and lzip members under 64 KiB):
     /// for tests.
     package static func parallel(
-        stage: Stage, format: DecompressionFormat, file: Range<Int>, blockSize: Int, decoders: Int, extraBuffers: Int, heldBuffers: Int = 0,
-        consumerBuffers: Int = 1, carryCapacity: Int = 0, budget: Int? = nil, smallUnits: Bool = false
+        stage: Stage, format: DecompressionFormat, file: Range<Int>, blockSize: Int, decoders: Int, chosenFor system: SystemResources? = nil,
+        extraBuffers: Int, heldBuffers: Int = 0, consumerBuffers: Int = 1, carryCapacity: Int = 0, budget: Int? = nil, smallUnits: Bool = false
     ) -> ParallelStreamSource? {
         guard decoders >= 2, !file.isEmpty, let shape = shape(of: stage, format: format, file: file, decoders: decoders, smallUnits: smallUnits) else {
             return nil
@@ -97,7 +101,9 @@ extension ParallelStreamSource {
         )
         let room = (budget ?? defaultBudget) - sizing.byteCount - extraSlots * shape.slotCapacity
         let perDecoder = shape.slotCapacity + shape.readCapacity + shape.stateSize
-        let count = min(decoders, shape.units, max(0, room) / perDecoder)
+        // Two at least: one would decode in order, where the checksum waits for the decoding.
+        let useful = if let system, case .lz4(_, contentChecksums: true) = shape.plan { max(2, system.contentChecksumDecoders) } else { Int.max }
+        let count = min(decoders, useful, shape.units, max(0, room) / perDecoder)
         guard count >= 2 else { return nil }
         return ParallelStreamSource(
             stage: stage, file: file, plan: shape.plan, sizing: sizing, blockSize: blockSize, decoders: count, slotCount: count + extraSlots,

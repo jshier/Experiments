@@ -52,6 +52,54 @@ func registerCRCBenchmarks() {
         }
     }
 
+    // CRC-16/ARC (LHA's and StuffIt's, 2026-12-22): folded from 64 bytes, tables below and in portable builds. The reference
+    // is the definition, a bit at a time.
+    let crc16Reference = { (bytes: [UInt8]) in
+        bytes.reduce(UInt16(0)) { crc, byte in (0..<8).reduce(crc ^ UInt16(byte)) { crc, _ in crc & 1 == 1 ? crc >> 1 ^ 0xA001 : crc >> 1 } }
+    }
+    for (label, byteCount, count) in [("64 B", 64, repeats << 12), ("1 KB", 1 << 10, repeats << 8), ("256 KB", 256 << 10, repeats)] {
+        let input = Lazy { Array(large.value[..<byteCount]) }
+        register("CRC-16/ARC checksum(_:), \(label)", input, check: { $1 == crc16Reference($0) }) { input in
+            var value: UInt16 = 0
+            for _ in 0..<count {
+                value = CRC16ARC.checksum(input.span)
+                blackHole(value)
+            }
+            return value
+        }
+    }
+
+    // Adler-32 (2026-12-21, SE-0525's checked block views): 16 and 64 bytes, where a view's setup would show, 512 Ki
+    // checksums per iteration; 1 MB, 32 per iteration. BytesCompression's "Adler-32" rows compare it with zlib.
+    let megabyte = Lazy { randomBuffer(byteCount: 1 << 20) }
+    let adlerReference = { (bytes: [UInt8]) -> UInt32 in // The definition, a byte at a time.
+        var a: UInt32 = 1, b: UInt32 = 0
+        for byte in bytes {
+            a = (a &+ UInt32(byte)) % 65521
+            b = (b &+ a) % 65521
+        }
+        return b &<< 16 | a
+    }
+    for byteCount in [16, 64] {
+        let input = Lazy { Array(large.value[..<byteCount]) }
+        register("Adler-32 checksum(_:), \(byteCount) B", input, check: { $1 == adlerReference($0) }) { input in
+            var value: UInt32 = 0
+            for _ in 0..<(repeats << 12) {
+                value = Adler32.checksum(input.span.bytes)
+                blackHole(value)
+            }
+            return value
+        }
+    }
+    register("Adler-32 checksum(_:), 1 MB", megabyte, check: { $1 == adlerReference($0) }) { megabyte in
+        var value: UInt32 = 0
+        for _ in 0..<32 {
+            value = Adler32.checksum(megabyte.span.bytes)
+            blackHole(value)
+        }
+        return value
+    }
+
     // `forEach(T.self, order)` against `forEach(T.self)` converting in the body: the same loop? Byte3 and Byte6, whose
     // conversions aren't one instruction (Byte2, Byte4, and Byte8 compiled to the same loop both ways: retired
     // 2026-11-19).

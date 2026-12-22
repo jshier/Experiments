@@ -61,6 +61,8 @@
 #                         patches.
 #   rar-reference-sources unrar 7.30 beta 2's source (rarlab's unrarsrc-7.3.2.tar.gz) and 7-Zip 26.06's (ip7z/7zip at
 #                         d3296e3), kept packed: rar-references builds them.
+#   native7z-zstd-source  7-Zip-zstd 26.05-v1.5.7-R1's source (mcmilk/7-Zip-zstd, LGPL-2.1), kept packed: native7z-zstd
+#                         builds it. Run only as a tool: Native7z is written without it.
 #   rar-samples-downloads The RAR samples rar-samples is made of, as published (1,061 files from 13 projects' test suites
 #                         at pinned commits, and DEF CON 31's two small archives), and the sources it derives the rest
 #                         from; listed in Tools/test-data-generators/rar-samples/downloads.txt.
@@ -92,6 +94,9 @@
 #   nativezip-formats     Archives from Python's zipfile, Info-ZIP zip, and bsdtar for NativeZip's FormatTests
 #                         (NativeZipArchive/Tests/NativeZipTests/Fixtures/formats; needs python3 3.14 or later, whose
 #                         lzma and zstd modules load Homebrew's liblzma and libzstd).
+#   nativezip-split       Split archives from Info-ZIP zip (`-s`: .z01 … .zip, one with ZIP64 records, one with more than 99
+#                         disks) and 7-Zip (`-v`: .zip.001 …), stored, deflated, and encrypted, with the tree's manifest,
+#                         for NativeZip's SplitTests (NativeZipArchive/Tests/NativeZipTests/Fixtures/split).
 #   nativezip-lzma        LZMA payloads from liblzma for NativeZip's LZMADecoderTests
 #                         (NativeZipArchive/Tests/NativeZipTests/Fixtures/lzma; needs Homebrew's xz).
 #   nativeaea-synthetic   An Apple Archive laid out like Xcode's (sizes, fields, APFS compression), in a signed `aea`
@@ -123,12 +128,22 @@
 #                         `zip -y`, plus names that collide only by case; and manifests of what `aa extract` and
 #                         `ditto -x -k` make of each, for NativeAEA's and NativeZip's coverage tests and benchmarks
 #                         (Disk/Fixtures/archive-coverage; about 100 MB, 20 s; makes and detaches a small disk image).
+#   linux-packages        Debian packages (dpkg-deb, and hand-built members), RPM packages (rpmbuild: v4 and v6, every
+#                         payload compression), and BSD and GNU `ar` archives, each with the tree its reference tool
+#                         extracts, for NativeAEA's package tests (NativeAEA/Fixtures/linux-packages; needs dpkg, rpm,
+#                         libarchive, llvm).
+#   linux-packages-real   Real packages from Debian (snapshot.debian.org), Ubuntu (Launchpad), Fedora 40, and CentOS 4
+#                         (43 MB; linux-packages-real-downloads), each with the tree dpkg-deb or rpm2cpio extracts.
 #   mac-encodings         MacBinary I–III, BinHex 4.0, uuencode and begin-base64, AppleSingle and AppleDouble files
 #                         (Perl encoders written from the specifications, and the system's uuencode), with what Apple's
 #                         tools and unar make of each (reference/manifest.tsv), for NativeMacEncodings' fixture tests.
 #   native7z-formats      7z archives from 7-Zip (7zz) with every coder and filter Native7z reads (LZMA, LZMA2, PPMd,
 #                         BCJ/BCJ2/ARM64/…, Delta, Deflate, bzip2, AES with encrypted headers), solid and not, with
 #                         7zz's listing and extracted tree as manifests, for Native7z's tests.
+#   native7z-zstd         7z archives with 7-Zip-zstd's added coders (Zstandard, Brotli, LZ4): solid and not, encrypted,
+#                         filtered, at the highest levels, 100 MB of text in each, and py7zr's; and the 7-Zip-zstd that
+#                         wrote them, built from native7z-zstd-source, to compare with (Native7z/Tests/Native7zTests/
+#                         Fixtures/make-added-coders.sh; needs uv, which fetches py7zr).
 #   native7z-large        One 192 MiB file (the start of rar-corpora's VTK mesh) as a single LZMA folder from `7zz a
 #                         -mmt=1` (about 50 MB packed: one stream no worker splits), for Native7z's large-folder
 #                         benchmarks and cold reads (Native7z/Benchmarks/Fixtures; needs rar-corpora and
@@ -161,6 +176,27 @@
 #                         reference/unrar-files.tsv: rar-references' unrar's verdict on every sample, without and with
 #                         its passwords, and every entry it lists, with its test result (formats in the generator,
 #                         Tools/test-data-generators/rar-samples/make-samples.sh; about 50 s).
+#   code-pages            Microsoft's tables of code pages 932 and 1252, as Unicode publishes them (Unicode's terms): what
+#                         Bytes' CodePage932 table is generated from, and what its code page tests compare with.
+#   lha-samples           lhasa's repository at 75ed835 (ISC), unpacked: its 233 test archives (test/archives, 4 MB), written
+#                         by 22 LHA, LArc, and PMarc programs from CP/M to Windows, at every header level.
+#   lha-manifests         What lhasa's `lha` extracts from each lha-samples archive, one PATH.tsv each: NativeLha's corpus
+#                         tests without lha (needs lha-samples and Homebrew's lhasa;
+#                         Tools/test-data-generators/lha-samples/make-manifests.sh; about 20 s).
+#   lha-unix-source       LHa for UNIX's source (jca02266/lha at a1df017), unpacked, only to build the writer lha-large uses.
+#   lha-large             Silesia files as lh1, lh5, lh6, and lh7, 2,000 small files, and Japanese names, written by LHa for
+#                         UNIX (needs lha-unix-source, Tools/corpus fetch, and Homebrew's autoconf and automake;
+#                         Tools/test-data-generators/lha-samples/make-large.sh; about 100 MB, 1 min).
+#   cabinet-packages      Microsoft's DirectX redistributable of June 2010 (100 MB; fetched only by name): an IExpress program, a
+#                         cabinet in its resources. NativeCab's self-extractor test.
+#   cabinet-samples       The 154 cabinets inside it (LZX and MSZIP) and what cabextract extracts from each (names, modes,
+#                         times, sizes, SHA-256), checked against 7-Zip: NativeCab's bulk tests and benchmarks (98 MB; fetched
+#                         only by name; needs cabinet-packages and Homebrew's cabextract and sevenzip;
+#                         Tools/test-data-generators/cabinet-samples/make-samples.sh; about 10 s).
+#   cabinet-large         Large cabinets for comparing whole programs: 89 MB of Silesia as LZX, MSZIP, and Quantum, 10,000 small files,
+#                         and eight folders (98 MB; fetched only by name; needs Tools/corpus fetch and Homebrew's cabextract and
+#                         sevenzip; written by NativeCab's cabinet-pack; Tools/test-data-generators/cabinet-samples/make-large.sh;
+#                         some minutes, mostly building it).
 #   stuffit-manifests     `lsar -j` under TZ=UTC for every stuffit-samples file lsar reads as StuffIt (classic, 5, X),
 #                         one PATH.json each: NativeStuffIt's listing tests without lsar (needs stuffit-samples and
 #                         Homebrew's unar; Tools/test-data-generators/stuffit-samples/make-manifests.sh; about 10 s).
@@ -201,6 +237,15 @@ ROOT="$TESTDATA_ROOT"
 SBP="https://raw.githubusercontent.com/apple/swift-binary-parsing/8f0f56a795e36eff6d532b01e8e94f640e3443dd/Sources/TestData/Data"
 WP="https://raw.githubusercontent.com/C2SP/wycheproof/65ca494727a52944c204441c860b039e6786b99b/testvectors_v1"
 DOWNLOADS="
+linux-packages-real-downloads https://snapshot.debian.org/archive/debian/20240101T000000Z/pool/main/h/hello/hello_2.10-3_amd64.deb 2e6e2f1a0007dc43bc91c273fd36e91e40a4f1c2765a03eca68b70a42103878a hello_2.10-3_amd64.deb
+linux-packages-real-downloads https://snapshot.debian.org/archive/debian/20240101T000000Z/pool/main/p/perl/perl-modules-5.36_5.36.0-10_all.deb c84c24985bcbf2f50daf8444fe0fbcb707d51596e12f4143a9f32a147f36d1fe perl-modules-5.36_5.36.0-10_all.deb
+linux-packages-real-downloads https://snapshot.debian.org/archive/debian/20240101T000000Z/pool/main/b/busybox/busybox-udeb_1.36.1-6_amd64.udeb eb6a402d927f120784540c23acce932d7251ff417bdba6023982f068f4a1fd98 busybox-udeb_1.36.1-6_amd64.udeb
+linux-packages-real-downloads https://launchpad.net/ubuntu/+archive/primary/+files/golang-1.22-src_1.22.2-2_all.deb 1392a1a7701231c9cc1387cf1691b4f0c4cd86899a6e9cab2c5011a17c432102 golang-1.22-src_1.22.2-2_all.deb
+linux-packages-real-downloads https://launchpad.net/ubuntu/+archive/primary/+files/linux-headers-6.8.0-31_6.8.0-31.31_all.deb b332a7edf4ea4b5124c52496b5a18d0c1858dd85b1d91fd4dba6f1e2978b3548 linux-headers-6.8.0-31_6.8.0-31.31_all.deb
+linux-packages-real-downloads https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/40/Everything/x86_64/os/Packages/s/setup-2.14.5-2.fc40.noarch.rpm 89862f646cd64e81497f01a8b69ab30ac8968c47afef92a2c333608fdb90ccc1 setup-2.14.5-2.fc40.noarch.rpm
+linux-packages-real-downloads https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/40/Everything/x86_64/os/Packages/g/git-core-2.44.0-1.fc40.x86_64.rpm 2333309c07bc454cde8ef00c10bd9ebd554c23f875a9f83a06291216def2872f git-core-2.44.0-1.fc40.x86_64.rpm
+linux-packages-real-downloads https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/40/Everything/source/tree/Packages/h/hello-2.12.1-4.fc40.src.rpm 7ae28aceed6e40af0d8880f2b00620a6b46f2493af911c000d542f17e0f1d700 hello-2.12.1-4.fc40.src.rpm
+linux-packages-real-downloads https://vault.centos.org/4.9/os/x86_64/CentOS/RPMS/which-2.16-4.x86_64.rpm e223bc183bfcd0f038904f041fea1124660d3e443d96cea1530930af2af73fd7 which-2.16-4.x86_64.rpm
 swift-binary-parsing $SBP/PNG/antelope.png 189540d878025975181edfb01f64aa987a644eb3293f8a5b592aa062e86bb52f antelope.png
 swift-binary-parsing $SBP/PNG/tiny.png ee7cccd33c6ba29287f5c5adb34b823f80b757ad0a0680764913eb094c79fda3 tiny.png
 swift-binary-parsing $SBP/PNG/tiny-bad-truncated.png 2b010f3670dac606a0c93d354a41e3953e834c087f3074ab696fb03c0ccb562a tiny-bad-truncated.png
@@ -282,10 +327,12 @@ httparse https://raw.githubusercontent.com/seanmonstar/httparse/a0fa552e4e0fa9a5
 httparse https://raw.githubusercontent.com/seanmonstar/httparse/a0fa552e4e0fa9a5914a736ef3a556748fef709b/tests/uri.rs 62664aa2db82b2b24174ef74b7b00b675806608bfcb64763f97b639b62dd3701 uri.rs
 http-parser https://raw.githubusercontent.com/nodejs/http-parser/ec8b5ee63f0e51191ea43bb0c6eac7bfbff3141d/test.c 5fb25742a1bafc286ebf0af35c36b854fdc8152537719d5bd38b81a15e9256f7 test.c
 swift-crypto https://github.com/apple/swift-crypto/archive/b0b1963823fe828065ef49c09c8c9489f43cf7be.tar.gz b1dc2f90e77987046ff1b58c2da185cd7adb136ad30ecec9d99b0bc8e2ea2f19 swift-crypto-5.2.0.unpack.tar.gz
+native7z-zstd-source https://github.com/mcmilk/7-Zip-zstd/archive/refs/tags/v26.05-v1.5.7-R1.tar.gz 610b2948db0bdb398e318dfea1c27c438ac0fc05ca8171248f38506abb14a520 7-Zip-zstd-26.05-v1.5.7-R1.tar.gz
 h2o https://github.com/h2o/h2o/archive/d3e43fcf00c3e6b17826b95d2d362d646185918a.tar.gz 23706494c2ad840ff4786c4d18fd8438e369399afc98e5f6038c42cca71cf838 h2o-d3e43fc.tar.gz
 rar-reference-sources https://www.rarlab.com/rar/unrarsrc-7.3.2.tar.gz f61a1160d6e2ebbda2ad353c8e82f62ab4312f97fde23c6c2c982d25e0014f99 unrarsrc-7.3.2.tar.gz
 rar-reference-sources https://github.com/ip7z/7zip/archive/d3296e39e1f1f92c7b41c0c3848e65640428d42d.tar.gz adef737a73a2668d26c0733e496e1600662af2a8779e084e6475a0162e012576 7zip-26.06.tar.gz
 stuffit-reference-sources https://github.com/MacPaw/XADMaster/archive/refs/tags/v1.10.8.tar.gz 652953d7988b3c33f4f52b61c357afd1a7c2fc170e5e6e2219f4432b0c4cd39f XADMaster-1.10.8.tar.gz
+cabinet-packages https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe 053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b directx_Jun2010_redist.exe
 rar-corpora https://media.defcon.org/DEF%20CON%2033/DEF%20CON%2033%20OST%20-%20flac.rar d0b864d8759b998daa1aaf3c7c73bb1dd2d1a54ac9cb0d12fe82691d941c39bd defcon33/DEF CON 33 OST - flac.rar
 rar-corpora https://media.defcon.org/DEF%20CON%2033/DEF%20CON%2033%20OST%20-%20opus%20320k.rar ee08c0264c82397a2c7c2dd91d7a28a6ccb991f56099782ff7448f4970841afa defcon33/DEF CON 33 OST - opus 320k.rar
 rar-corpora https://zenodo.org/records/8298366/files/MITgcm_c67k.rar 077db3f7d29357abd0b7ac891884eac04a1f69b206658ecc19686aa743221b67 zenodo-rar4/MITgcm_c67k.rar
@@ -312,6 +359,10 @@ rar-corpora https://www.rarlab.com/rar/wrar393.exe 31c84f5d740eb7b497fcfd5e96312
 rar-corpora https://www.rarlab.com/rar/wrar420.exe 16d72d3628ed27331066627a6e8520c127e7d7e876c604a5e8c2773715038890 rarlab-sfx/wrar420.exe
 rar-corpora https://www.rarlab.com/rar/wrar290.exe 7c2e3ec5c5eccc01d38374f6ef317ae1e22ac84eac159a7ce37a4f9e1d9579f6 rarlab-sfx/wrar290.exe
 rar-corpora https://www.rarlab.com/rar/rar250.exe 3862e775d7b503463608962a96fe7b21b78b643c94f6b98341a2cbc5abad24d3 rarlab-sfx/rar250.exe
+code-pages https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/WINDOWS/CP932.TXT c9bc0b0cd42e0fbcb82a09635bb5abed86afbdd4abc9e76fa5716638217cb59f CP932.TXT
+code-pages https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/WINDOWS/CP1252.TXT f607ae328b4dff5e9bfef725f5fff0ae23f38797f8a5b95998a0d2735c0e8fad CP1252.TXT
+lha-samples https://github.com/fragglet/lhasa/archive/75ed83559f23e9538e0045c62f53f77ab03d03d6.tar.gz 0a960feecfe5a3ebdcf48636bc36fd564ea3455139f4b795925cbb0864ca0bba lhasa-75ed835.unpack.tar.gz
+lha-unix-source https://github.com/jca02266/lha/archive/a1df017f297c4092dfab1deaf76340d014b765c7.tar.gz 367f6c44bedf19e62d3a09788cc1750cffe7d5962783b5333fc12c8375123e92 lha-a1df017.unpack.tar.gz
 "
 # Files of DOWNLOADS lines (relative to the repository; blank lines and `#` lines skipped), appended to DOWNLOADS: for
 # sets of many files.
@@ -324,10 +375,11 @@ for list in $DOWNLOAD_LISTS; do
     DOWNLOADS="$DOWNLOADS$(perl -ne 'print unless /^\s*(#|$)/' "$EXPERIMENTS_DIR/$list")"$'\n'
 done
 # Sets a `fetch` naming no set leaves out (space-separated): large downloads, fetched only by name.
-ON_REQUEST="rar-corpora native7z-large"
+ON_REQUEST="rar-corpora native7z-large lha-unix-source lha-large cabinet-packages cabinet-samples cabinet-large"
 GENERATED="
 swift-help-lz4 BinaryParsingComparison/TestDataGenerators/make-swift-help-lz4.sh - lz4
 nativezip-formats NativeZipArchive/Tests/NativeZipTests/Fixtures/formats/make-fixtures.sh - python3,xz,zstd,macos
+nativezip-split NativeZipArchive/Tests/NativeZipTests/Fixtures/split/make-fixtures.sh - 7zz,macos
 nativezip-lzma NativeZipArchive/Tests/NativeZipTests/Fixtures/lzma/make-lzma-vectors.sh - python3,xz
 nativeaea-synthetic NativeAEA/Benchmarks/Fixtures/make-archive.sh - python3,openssl,macos
 http-corpus HTTPBytes/Fixtures/corpus/make-corpus.sh qifs -
@@ -339,8 +391,11 @@ picohttpparser-cases HTTPBytes/Fixtures/picohttpparser/make-cases.sh picohttppar
 h2o-http1-corpus HTTPBytes/Fixtures/h2o/make-corpus.sh h2o,llhttp clang
 http-top1k HTTPBytes/Fixtures/top1k/make-top1k.sh cursed-http -
 archive-coverage Disk/Fixtures/archive-coverage/make-archives.sh - python3,openssl,macos
+linux-packages NativeAEA/Fixtures/linux-packages/make-packages.sh - dpkg-deb,rpmbuild,macos
+linux-packages-real NativeAEA/Fixtures/linux-packages/make-real.sh linux-packages-real-downloads dpkg-deb,rpm2cpio,macos
 mac-encodings NativeMacEncodings/Tests/NativeMacEncodingsTests/Fixtures/make-fixtures.sh - unar,perl,macos
 native7z-formats Native7z/Tests/Native7zTests/Fixtures/make-fixtures.sh - 7zz,macos
+native7z-zstd Native7z/Tests/Native7zTests/Fixtures/make-added-coders.sh native7z-zstd-source clang,uv,macos
 native7z-large Native7z/Benchmarks/Fixtures/make-large.sh rar-corpora,rar-references 7zz
 sdk-shaped NativeArchives/Fixtures/sdk-shaped/make-sdk-shaped.sh,Disk/Fixtures/archive-coverage/manifest.py - python3,7zz,macos,sdk
 sdk-compressed NativeArchives/Fixtures/sdk-compressed/make-sdk-compressed.sh sdk-shaped xz,zstd,lz4,brotli,macos
@@ -348,6 +403,10 @@ swift-crypto-boring CryptoComparison/TestDataGenerators/make-swift-crypto-boring
 rar-references Tools/test-data-generators/rar-references/make-references.sh rar-reference-sources clang,sdk,macos
 rar-samples Tools/test-data-generators/rar-samples/make-samples.sh rar-samples-downloads,rar-references perl,macos
 stuffit-manifests Tools/test-data-generators/stuffit-samples/make-manifests.sh stuffit-samples unar
+lha-manifests Tools/test-data-generators/lha-samples/make-manifests.sh lha-samples -
+lha-large Tools/test-data-generators/lha-samples/make-large.sh lha-unix-source -
+cabinet-samples Tools/test-data-generators/cabinet-samples/make-samples.sh cabinet-packages cabextract,7zz
+cabinet-large Tools/test-data-generators/cabinet-samples/make-large.sh,NativeCab/Fixtures/CabinetPack/CabinetPack.swift,BytesCompression/Tests/CabinetTestArchives/BitWriters.swift,BytesCompression/Tests/CabinetTestArchives/LZXTestStream.swift,BytesCompression/Tests/CabinetTestArchives/QuantumTestStream.swift,BytesCompression/Tests/CabinetTestArchives/TestCabinet.swift,BytesCompression/Tests/CabinetTestArchives/LargeCabinets.swift - swift,cabextract,7zz
 "
 STAMP=".generator"
 MARKER=".unpacked"
@@ -676,6 +735,7 @@ hidden_directory() {
 # - identity(PATH): "DEVICE:FILEID" by getattrlist(2) (SYS_getattrlist, 220; ATTR_CMN_DEVID and ATTR_CMN_FILEID), not
 #   following a link: the same for every spelling of one directory (/System/Volumes/Data/…, another letter case).
 # - directory_links(PATH): a directory's hard links (ATTR_DIR_LINKCOUNT; st_nlink counts its entries on HFS+).
+# The system's Perl for these, whatever is first on PATH: Homebrew's 5.44 has no `syscall` on macOS.
 STATFS_PERL='
     sub statfs_buffer { my $buffer = "\0" x 2168; syscall(345, $_[0], $buffer) == 0 ? $buffer : undef }
     sub fsid { my $buffer = statfs_buffer($_[0]); defined $buffer ? join(":", unpack("x48 l l", $buffer)) : undef }
@@ -695,7 +755,7 @@ STATFS_PERL='
 # Succeeds when PATH is a volume's mount point: not a link, and on another file system than its parent (by statfs, so
 # hidden or not).
 mount_point() {
-    perl -e "$STATFS_PERL"'
+    /usr/bin/perl -e "$STATFS_PERL"'
         my $path = $ARGV[0] =~ s{/+$}{}r;
         exit 1 if defined(readlink $path) || !$!{EINVAL};
         my $parent = $path =~ s{/[^/]*$}{}r;
@@ -707,7 +767,7 @@ mount_point() {
 # directory in it, DIR included, has more than one link or can't be checked: one it can't list, or one hidden by its ACL
 # (a hidden file or link is fine: rm doesn't follow either). Volumes mounted inside are left out: nothing enters them.
 unshared_tree() {
-    perl -e "$STATFS_PERL"'
+    /usr/bin/perl -e "$STATFS_PERL"'
         my $root = shift;
         exit 0 unless (fstype($root) // "") eq "hfs";
         my $device = (lstat $root)[0];
@@ -751,7 +811,7 @@ detach_mounts_under() {
                     note "detached $target"
                 fi ;;
         esac
-    done < <(perl -e "$STATFS_PERL"'
+    done < <(/usr/bin/perl -e "$STATFS_PERL"'
         my $dir = identity(shift);
         exit 0 unless defined $dir;
         my @mounts;
@@ -832,7 +892,7 @@ remove_tree() {
     # The walk stays on DIR's volume: it enters only directories on DIR's device, and unhides an entry lstat can't read
     # only on DIR's file system (statfs reads it: a mount point hidden by its ACL is another volume's root). With access
     # tests, `-x` reads the ACL too.
-    perl -e "$STATFS_PERL"'
+    /usr/bin/perl -e "$STATFS_PERL"'
         use filetest "access";
         my $root = shift;
         my $device = (lstat $root)[0];

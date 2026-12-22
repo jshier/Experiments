@@ -10,6 +10,7 @@ public enum TestData {
         .deletingLastPathComponent() // Bytes
         .deletingLastPathComponent() // the repository
         .appending(path: "TestData")
+        .resolvingSymlinksInPath() // a working copy's `TestData` may be a link; enumerators give resolved paths
 
     /// A test file that hasn't been fetched or generated.
     public struct Missing: Error, CustomStringConvertible {

@@ -134,13 +134,13 @@ public struct DeflateDecoder: ~Copyable {
     ///
     /// - Parameters:
     ///   - input: The whole compressed stream. For raw and zlib streams, bytes after its end are ignored; for
-    ///     gzip, every member is decoded, and the input must end after the last.
+    ///     gzip, every member is decoded, and the input must end after the last, or after zeros that follow it.
     ///   - output: Where to append the decompressed bytes; it needs room for all of them.
     /// - Returns: The number of input bytes the stream took, including its container's header and trailer (gzip:
     ///   all of them).
     /// - Throws: ``BytesError/insufficientData`` for a truncated stream; ``BytesError/insufficientCapacity``
     ///   if the output doesn't fit; ``BytesError/invalidValue`` for corrupt data (in gzip, bytes after a member
-    ///   that don't start another); ``BytesError/checksumMismatch`` for a wrong checksum (or gzip header CRC);
+    ///   that are neither another nor zero padding); ``BytesError/checksumMismatch`` for a wrong checksum (or gzip header CRC);
     ///   ``BytesError/mismatch`` for a wrong gzip length; ``BytesError/unsupported`` for a zlib preset dictionary
     ///   or reserved gzip flags.
     public mutating func decompressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> Int {
@@ -218,11 +218,10 @@ public struct DeflateDecoder: ~Copyable {
         var stop: InflateStream.Stop
         while true {
             if stream.isDone {
-                guard position &>> 3 < input.byteCount else {
+                guard position &>> 3 < input.byteCount, try stream.startNextMember(input, at: &position) else {
                     stop = .finished
                     break
                 }
-                stream.startMember()
                 memberProduced = 0
             }
             let history = min(end, memberProduced)
@@ -256,7 +255,7 @@ public struct DeflateDecoder: ~Copyable {
     ///   stream is finished: for gzip, a member ended with all of `input` used and all output delivered (call
     ///   again with more input if there is more: another member).
     /// - Throws: ``BytesError/invalidValue`` for corrupt data (in gzip, bytes after a member that can't start
-    ///   another); ``BytesError/checksumMismatch`` for a wrong checksum (or gzip header CRC);
+    ///   another and aren't zero padding); ``BytesError/checksumMismatch`` for a wrong checksum (or gzip header CRC);
     ///   ``BytesError/mismatch`` for a wrong gzip length; ``BytesError/unsupported`` for a zlib preset dictionary
     ///   or reserved gzip flags. A stream that never ends just keeps asking for input.
     public mutating func decompress(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
@@ -272,11 +271,11 @@ public struct DeflateDecoder: ~Copyable {
             }
             if stream.isDone {
                 // gzip: input after a member starts the next, with a window of its own (everything is delivered).
-                guard stream.format == .gzip && position &>> 3 < input.byteCount else {
+                guard stream.format == .gzip && position &>> 3 < input.byteCount,
+                      try stream.startNextMember(input, at: &position) else {
                     status = .finished
                     break
                 }
-                stream.startMember()
                 windowEnd = 0
                 windowDelivered = 0
                 windowFull = false
@@ -384,6 +383,8 @@ struct InflateStream: ~Copyable {
 
     private var stage: Stage
     private var isFinalBlock = false
+    /// Whether a gzip stream's members have ended in zero padding.
+    private var isPadded = false
     /// Bits of the next call's first input byte already consumed.
     var bitOffset = 0
     /// gzip's header flags.
@@ -459,6 +460,7 @@ struct InflateStream: ~Copyable {
     mutating func reset() {
         startMember()
         gzipHeader = nil
+        isPadded = false
     }
 
     /// Prepares to decode the next gzip member after one that ended (or, as part of ``reset()``, a new stream):
@@ -503,15 +505,40 @@ struct InflateStream: ~Copyable {
         _ input: RawSpan, from position: inout Int, into output: inout MutableRawSpan, at end: Int
     ) throws(BytesError) -> Int {
         var end = end
-        repeat {
-            startMember()
+        while position &>> 3 < input.byteCount, try startNextMember(input, at: &position) {
             var member = output._mutatingExtracting(end...)
             let result = try run(input, from: position, into: &member, at: 0)
             try Self.checkWhole(result.stop)
             position = result.position
             end &+= result.end
-        } while position &>> 3 < input.byteCount
+        }
         return end
+    }
+
+    /// Checks gzip's zero padding: what follows a member from a zero byte on.
+    ///
+    /// - Throws: ``BytesError/invalidValue`` for a byte that isn't zero.
+    static func checkPadding(_ rest: RawSpan) throws(BytesError) {
+        guard !rest.containsByte(where: { ByteMatches(highBits: ~$0.matching(0).highBits) }) else { throw .invalidValue }
+    }
+
+    /// After a gzip member, with input left at byte `position / 8`: a zero byte, which no member starts with, begins
+    /// padding (`tar` writing to a pipe or its standard output rounds a `.tar.gz` up to its record size with zeros),
+    /// and everything from there must be zeros; anything else starts the next member.
+    ///
+    /// - Returns: Whether a member was started; `false` with `position` at the input's end, past the padding.
+    /// - Throws: ``BytesError/invalidValue`` for a byte that isn't zero in or after the padding.
+    @inline(never)
+    mutating func startNextMember(_ input: RawSpan, at position: inout Int) throws(BytesError) -> Bool {
+        let rest = input.extracting((position &>> 3)...)
+        guard isPadded || rest.load(fromByteOffset: 0, as: UInt8.self) == 0 else {
+            startMember()
+            return true
+        }
+        try Self.checkPadding(rest)
+        isPadded = true
+        position = input.byteCount &<< 3
+        return false
     }
 
     /// Starts a new stream and reads just its container's header (nothing for raw DEFLATE), for a parallel

@@ -15,6 +15,9 @@ internal import Synchronization
 /// The file is mapped (Disk's `MappedFile`) and read in place. Copies share the mapping, which goes with the last of
 /// them; ``close()`` ends this copy's use of the decoders' memory.
 ///
+/// A set of volumes (`NAME.7z.001`, `NAME.7z.002`, …: `7zz a -v100m`) opens from any of its files, as the one archive the
+/// volumes make end to end: each is mapped and read in place too.
+///
 /// Encryption: an archive whose header is encrypted (`7zz a -mhe=on -p…`) needs the password to open at all
 /// (``SevenZipError/passwordRequired(_:)`` without one, ``SevenZipError/incorrectPassword(_:)`` with a wrong one: the
 /// header fails to decode or its CRC). One whose data alone is encrypted opens and lists without it: ``needsPassword``
@@ -23,6 +26,11 @@ internal import Synchronization
 public struct SevenZipArchive: Sendable {
     /// The archive's path, as given.
     public let path: FilePath
+    /// The files it's read from: ``path``, or every volume of its set, in order.
+    public var volumes: [FilePath] { volumeSet?.paths ?? [path] }
+    /// The set of volumes it's read from; `nil` for one file. Files numbered after them that lie past the archive's end
+    /// aren't among them: another set's, left behind.
+    private let volumeSet: SplitParts?
     let storage: ArchiveStorage
 
     /// Whether `bytes` start with 7z's signature (`7z` 0xBC 0xAF 0x27 0x1C): `false` for fewer than 6 bytes.
@@ -41,18 +49,83 @@ public struct SevenZipArchive: Sendable {
 
     /// Opens the archive at `path`: maps it and reads its header (decrypting it with `password` if it's encrypted).
     ///
+    /// A file named `….001` (`.002`, …) whose archive isn't all in it is opened with the set's other volumes; one that is
+    /// a whole archive is just that, whatever its name and neighbours.
+    ///
     /// - Parameters:
-    ///   - path: The archive.
+    ///   - path: The archive, or any volume of it.
     ///   - password: For encrypted headers and data; `nil` if there's none.
     /// - Throws: ``SevenZipError/disk(_:)`` if the file can't be opened; ``SevenZipError/notA7zArchive``;
-    ///   ``SevenZipError/truncated(_:)`` or ``SevenZipError/multiVolumeUnsupported`` if the header is past the file's end;
+    ///   ``SevenZipError/truncated(_:)`` if the header is past the file's end, ``SevenZipError/missingVolume(_:)`` if it's
+    ///   past the end of the volumes there are, or the first isn't there;
     ///   ``SevenZipError/invalidHeader(_:)`` for a damaged header; ``SevenZipError/passwordRequired(_:)`` and
     ///   ``SevenZipError/incorrectPassword(_:)`` (`"header"`) for an encrypted header; ``SevenZipError/unsupportedMethod(_:_:)``
     ///   and ``SevenZipError/unsupportedFeature(_:)`` for a header this reader can't decode.
     public init(path: FilePath, password: String? = nil) throws(SevenZipError) {
         let file = try rethrowing(as: { SevenZipError($0) }) { () throws(DiskError) in try MappedFile(path: path) }
         self.path = path
-        storage = try ArchiveStorage.open(file, path: path, password: password.map(AESProperties.passwordBytes))
+        let password = password.map(AESProperties.passwordBytes)
+        do throws(SevenZipError) {
+            storage = try ArchiveStorage.open(MappedParts(file), password: password)
+            volumeSet = nil
+        } catch {
+            // Not all of an archive: a volume of a set, if it's named as one.
+            guard error == .notA7zArchive || error == .truncated("the header") || error == .truncated("the signature header"),
+                  let set = try Self.volumes(of: path, isStart: error != .notA7zArchive) else { throw error }
+            (storage, volumeSet) = try Self.open(set, password: password)
+        }
+    }
+
+    /// Opens the set of volumes the caller found (`NumberedParts.parts(beside:)`), as ``init(path:password:)`` does what it
+    /// finds: nothing more is looked for.
+    ///
+    /// - Parameters:
+    ///   - path: The volume the user chose.
+    ///   - volumes: Every volume, in order.
+    ///   - password: For encrypted headers and data; `nil` if there's none.
+    /// - Throws: As ``init(path:password:)``.
+    public init(path: FilePath, volumes: SplitParts, password: String? = nil) throws(SevenZipError) {
+        self.path = path
+        (storage, volumeSet) = try Self.open(volumes, password: password.map(AESProperties.passwordBytes))
+    }
+
+    /// Opens the archive `parts` make, for tests: the same bytes cut anywhere, without a file for each part.
+    package init(parts: MappedParts, path: FilePath, password: String? = nil) throws(SevenZipError) {
+        self.path = path
+        volumeSet = nil
+        storage = try ArchiveStorage.open(parts, password: password.map(AESProperties.passwordBytes))
+    }
+
+    /// The volumes of the set `path` is named as one of; `nil` when it isn't, or when it starts an archive (`isStart`)
+    /// without being the first.
+    private static func volumes(of path: FilePath, isStart: Bool) throws(SevenZipError) -> SplitParts? {
+        guard let name = path.lastComponent, let part = NumberedParts(fileName: name.string), !isStart || part.number == 1 else { return nil }
+        do throws(DiskError) {
+            return try part.parts(beside: path)
+        } catch {
+            if case let .system("open", path: first, .noSuchFileOrDirectory) = error { throw .missingVolume(first) }
+            throw SevenZipError(error)
+        }
+    }
+
+    /// Opens a set of volumes as one archive, with the volumes it's in.
+    private static func open(_ set: SplitParts, password: [UInt8]?) throws(SevenZipError) -> (ArchiveStorage, SplitParts) {
+        let parts = try rethrowing(as: { SevenZipError($0) }) { () throws(DiskError) in try MappedParts(paths: set.paths) }
+        do throws(SevenZipError) {
+            let storage = try ArchiveStorage.open(parts, password: password)
+            // The header is the archive's end: what starts past it isn't its.
+            var count = set.paths.count
+            while count > 1, parts.start(ofPart: count - 1) >= storage.end { count -= 1 }
+            return (storage, count == set.paths.count ? set : set.prefix(count))
+        } catch {
+            switch error {
+            case .truncated:
+                // Its header says it's longer: a volume was cut short, or the next one, which there must be, isn't here.
+                throw set.cutPart.map { .shortVolume($0.string) } ?? .missingVolume(NumberedParts.path(after: set).string)
+            case let .invalidHeader(what): throw .invalidHeader(set.explaining(what))
+            default: throw error
+            }
+        }
     }
 
     /// Every entry, in the archive's order.
@@ -158,6 +231,14 @@ public struct SevenZipArchive: Sendable {
     /// password than the archive's start unverified.
     public var isPasswordVerified: Bool { storage.isPasswordVerified }
 
+    /// How many runs each folder can be decoded in at once (1: only from its start), for tests.
+    package func independentRunCounts() -> [Int] {
+        storage.database.folders.map { folder in
+            guard !folder.coders.isEmpty else { return 1 }
+            return ExtractionLayout.independentRuns(folder, in: storage, size: folder.unpackSize(in: storage.database), minimumSegment: 1)?.runs.count ?? 1
+        }
+    }
+
     /// How many 7zAES keys this archive and its copies derived (for tests): one per salt and password.
     package var keyDerivations: Int { storage.keys.derivations }
 
@@ -221,7 +302,10 @@ public struct SevenZipArchive: Sendable {
 
 /// What every copy of an archive shares: the mapping, the parsed header, the password, and the keys derived from it.
 final class ArchiveStorage: Sendable {
-    let file: MappedFile
+    /// The archive's bytes: one file's, or a set of volumes' end to end. Every offset is in the whole.
+    let parts: MappedParts
+    /// Where the archive ends: its header does.
+    let end: Int
     let database: Database
     let entries: [SevenZipEntry]
     /// The password as 7zAES hashes it (UTF-16LE).
@@ -232,10 +316,11 @@ final class ArchiveStorage: Sendable {
     private let passwordVerified: Atomic<Bool>
 
     init(
-        file: MappedFile, database: Database, entries: [SevenZipEntry], password: [UInt8]?, keys: KeyCache, headerEncrypted: Bool,
+        parts: MappedParts, end: Int, database: Database, entries: [SevenZipEntry], password: [UInt8]?, keys: KeyCache, headerEncrypted: Bool,
         passwordVerified: Bool = false
     ) {
-        self.file = file
+        self.parts = parts
+        self.end = end
         self.database = database
         self.entries = entries
         self.password = password
@@ -277,44 +362,49 @@ final class ArchiveStorage: Sendable {
     static let maximumHeaderSize = 1 << 30
 
     /// Reads the archive's header.
-    static func open(_ file: MappedFile, path: FilePath, password: [UInt8]?) throws(SevenZipError) -> ArchiveStorage {
-        let bytes = file.bytes
-        let signature = try SignatureHeader.parse(bytes)
+    static func open(_ parts: MappedParts, password: [UInt8]?) throws(SevenZipError) -> ArchiveStorage {
+        var scratch: RawStorage?
+        let signature = try parts.withBytes(0..<min(SignatureHeader.size, parts.count), scratch: &scratch) { bytes throws(SevenZipError) in
+            try SignatureHeader.parse(bytes)
+        }
         let keys = KeyCache()
         if signature.nextHeaderSize == 0 {
             guard signature.nextHeaderOffset == 0, signature.nextHeaderCRC == 0 else { throw .invalidHeader("start header") }
-            return ArchiveStorage(file: file, database: Database(), entries: [], password: password, keys: keys, headerEncrypted: false)
+            return ArchiveStorage(
+                parts: parts, end: SignatureHeader.size, database: Database(), entries: [], password: password, keys: keys, headerEncrypted: false
+            )
         }
         guard signature.nextHeaderOffset < 1 << 62, signature.nextHeaderSize <= 1 << 48 else { throw .invalidHeader("start header") }
         let start = SignatureHeader.size + Int(signature.nextHeaderOffset)
         let (end, overflow) = start.addingReportingOverflow(Int(signature.nextHeaderSize))
-        guard !overflow, end <= file.count else {
-            if let last = path.extension, !last.isEmpty, last.allSatisfy(\.isNumber) { throw .multiVolumeUnsupported }
-            throw .truncated("the header")
-        }
-        let header = bytes.extracting(start..<end)
+        guard !overflow, end <= parts.count else { throw .truncated("the header") }
+        // In place, or a copy when volumes cut it (as large as the header, which they hold).
+        let (file, offset) = try rethrowing(as: { SevenZipError($0) }) { () throws(DiskError) in try parts.mapped(start..<end) }
+        let header = file.bytes.extracting(offset..<(offset + end - start))
         guard CRC32.checksum(header) == signature.nextHeaderCRC else { throw .invalidHeader("header (its CRC doesn't match)") }
 
-        var parser = HeaderParser(header, in: bytes, isDecoded: false, dataStart: SignatureHeader.size, dataEnd: start)
+        var parser = HeaderParser(
+            header, in: file.bytes, rootOffset: start - offset, isDecoded: false, dataStart: SignatureHeader.size, dataEnd: start
+        )
         let type = try parser.number()
         if type == PropertyID.header {
             let (database, entries) = try parser.header()
-            return ArchiveStorage(file: file, database: database, entries: entries, password: password, keys: keys, headerEncrypted: false)
+            return ArchiveStorage(parts: parts, end: end, database: database, entries: entries, password: password, keys: keys, headerEncrypted: false)
         }
         guard type == PropertyID.encodedHeader else { throw parser.malformed }
         var encoded = Database()
         let ranges = try parser.streamsInfo(into: &encoded)
         guard ranges.folders.count <= 1 else { throw parser.malformed }
         guard let folder = encoded.folders.first else {
-            return ArchiveStorage(file: file, database: Database(), entries: [], password: password, keys: keys, headerEncrypted: false)
+            return ArchiveStorage(parts: parts, end: end, database: Database(), entries: [], password: password, keys: keys, headerEncrypted: false)
         }
-        let decoded = try decodeHeader(folder, encoded: encoded, file: file, password: password, keys: keys)
+        let decoded = try decodeHeader(folder, encoded: encoded, parts: parts, password: password, keys: keys)
         var inner = HeaderParser(decoded.span.bytes, in: decoded.span.bytes, isDecoded: true, dataStart: SignatureHeader.size, dataEnd: start)
         guard try inner.number() == PropertyID.header else { throw inner.malformed }
         let (database, entries) = try inner.header()
         // An encrypted header that decoded and matched its CRC proves the password (7-Zip uses one for everything).
         return ArchiveStorage(
-            file: file, database: database, entries: entries, password: password, keys: keys, headerEncrypted: folder.isEncrypted,
+            parts: parts, end: end, database: database, entries: entries, password: password, keys: keys, headerEncrypted: folder.isEncrypted,
             passwordVerified: folder.isEncrypted
         )
     }
@@ -322,7 +412,7 @@ final class ArchiveStorage: Sendable {
     /// Decodes an encoded header's folder: whole, checked against its CRC. A failure in an encrypted header is a
     /// wrong password (or damage: 7-Zip can't tell them apart).
     private static func decodeHeader(
-        _ folder: Folder, encoded: Database, file: MappedFile, password: [UInt8]?, keys: KeyCache
+        _ folder: Folder, encoded: Database, parts: MappedParts, password: [UInt8]?, keys: KeyCache
     ) throws(SevenZipError) -> [UInt8] {
         if folder.isEncrypted, password == nil { throw .passwordRequired("header") }
         let size = folder.unpackSize(in: encoded)
@@ -333,7 +423,7 @@ final class ArchiveStorage: Sendable {
         guard size <= maximumHeaderSize, size <= max(1 << 20, packed.multipliedReportingOverflow(by: 8192).partialValue) else {
             throw .invalidHeader("encoded header (its size)")
         }
-        let storage = ArchiveStorage(file: file, database: encoded, entries: [], password: password, keys: keys, headerEncrypted: false)
+        let storage = ArchiveStorage(parts: parts, end: parts.count, database: encoded, entries: [], password: password, keys: keys, headerEncrypted: false)
         let decoder = FolderDecoder(archive: storage)
         var bytes: [UInt8] = []
         bytes.reserveCapacity(min(size, 4 << 20))

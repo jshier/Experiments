@@ -15,6 +15,11 @@ package protocol ArchiveReading: Sendable {
     /// single compressed or encoded file), else `nil` (the Apple formats and streams list theirs only as they're read).
     var knownEntryCount: Int? { get }
 
+    /// What's wrong with the archive itself, known once it's open, whatever becomes of its entries: a set's missing or damaged
+    /// volumes, a header that can't be read and hides what follows. Extracting and verifying report these too; listing has
+    /// only this. Each is named for the file it's about (empty: the archive).
+    var problems: [ArchiveFailure] { get }
+
     /// Closes what the reader keeps open (the Apple formats' descriptor). Safe to call more than once.
     func close()
 
@@ -35,6 +40,7 @@ package protocol ArchiveReading: Sendable {
 
 extension ArchiveReading {
     var knownEntryCount: Int? { nil }
+    var problems: [ArchiveFailure] { [] }
 
     // The formats whose contents API isn't written yet (the plan's phases 1 and 2 replace each).
 

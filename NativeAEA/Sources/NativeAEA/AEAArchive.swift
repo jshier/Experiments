@@ -44,7 +44,12 @@ public final class AEAArchive: Sendable {
     public static func profile(at path: FilePath) throws(AEAError) -> AEAProfile {
         let file = try open(path)
         defer { file.close() }
-        return try readHead(file).profile
+        return try profile(of: file)
+    }
+
+    /// ``profile(at:)`` for an archive the caller opened: a split one's parts.
+    public static func profile(of file: InputFile) throws(AEAError) -> AEAProfile {
+        try readHead(file).profile
     }
 
     /// Opens and verifies an archive.
@@ -55,9 +60,14 @@ public final class AEAArchive: Sendable {
     ///     evaluated as trusted.
     ///   - decryptionKey: The key or password for an encrypted profile (``AEAProfile``); `nil` for a signed one.
     /// - Throws: ``AEAError``: not an archive, an unsupported profile, a bad signature or MAC, a truncated file.
-    public init(path: FilePath, signingKey: AEASigningKey = .certificateChain, decryptionKey: AEADecryptionKey? = nil) throws(AEAError) {
+    public convenience init(path: FilePath, signingKey: AEASigningKey = .certificateChain, decryptionKey: AEADecryptionKey? = nil) throws(AEAError) {
+        try self.init(file: Self.open(path), path: path, signingKey: signingKey, decryptionKey: decryptionKey)
+    }
+
+    /// ``init(path:signingKey:decryptionKey:)`` for an archive the caller opened (a split one's parts, `InputFile(parts:)`),
+    /// named `path`. The archive's to close from here on, also when this throws.
+    public init(file: InputFile, path: FilePath, signingKey: AEASigningKey = .certificateChain, decryptionKey: AEADecryptionKey? = nil) throws(AEAError) {
         // Closed by `close()`, or here if `init` throws.
-        let file = try Self.open(path)
         self.file = file
         self.path = path
         do throws(AEAError) {

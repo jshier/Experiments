@@ -1,0 +1,119 @@
+#!/bin/bash
+# machine — what this Mac is and the state it's in, read from the system each time: for the heading of a record, and
+# before saying anything about the machine work runs on. Older records name other Macs: never copy one's heading.
+#
+# usage: Tools/machine            every fact, a line each
+#        Tools/machine --line     the heading of a RESULTS.md section: chip, cores by level, memory, macOS, Swift, load
+#        Tools/machine --json     every fact, as JSON: {"area": {"item": "value"}}
+#
+# Output, tab-separated: area, item, value. Areas:
+#   machine    chip, model, whether it's a virtual machine or this shell runs translated (Rosetta)
+#   cores      each level's count, name, cores sharing an L2, and caches; the GPU's cores
+#   features   the instruction set extensions the CPU has, and the usual ones it lacks (sysctl hw.optional)
+#   memory     installed, the page and cache line sizes, free now (memory_pressure), swap in use
+#   storage    the Data volume's file system, bus, encryption, and space (Tools/disk-space)
+#   software   macOS and its build, Xcode, Swift (TOOLCHAINS' if set), SDK, clang
+#   security   SIP and Developer Mode (whether attaching prompts)
+#   state      load, uptime, power source, Low Power Mode, thermal warnings, the busiest processes: is it quiet?
+# It never prints what identifies this Mac or its user (serial number, host name, UUIDs, account).
+#
+# What a core can do (clock, latencies, widths, bandwidth) is measured, not reported: Tools/cpu-probe, Tools/probe.
+# What's installed for performance work, and what's missing: Tools/doctor.
+# Exit status: 0; 2 for bad usage. A fact the system doesn't give is "unknown", never a guess.
+source "$(dirname "$0")/lib/common.sh" || exit 2
+
+format=table
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --line) format=line ;;
+        --json) format=json; have jq || die "--json needs jq (brew install jq)" ;;
+        -h|--help) usage ;;
+        *) die "unknown argument $1" ;;
+    esac
+    shift
+done
+
+# A sysctl's value, or "unknown" (or $2).
+fact() { sysctl -n "$1" 2>/dev/null || echo "${2:-unknown}"; }
+size() { # BYTES: GiB, MiB or KiB, whole
+    [[ "$1" =~ ^[0-9]+$ ]] || { echo unknown; return; }
+    if (( $1 >= 1 << 30 )); then echo "$(( $1 >> 30 )) GB"; elif (( $1 >= 1 << 20 )); then echo "$(( $1 >> 20 )) MB"; else echo "$(( $1 >> 10 )) KB"; fi
+}
+row() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:-unknown}"; }
+
+chip="$(fact machdep.cpu.brand_string)"
+levels="$(fact hw.nperflevels 0)"
+cores=''
+for (( level = 0; level < levels; level++ )); do
+    name="$(fact "hw.perflevel$level.name" '?')"
+    cores+="${cores:+ + }$(fact "hw.perflevel$level.physicalcpu")${name:0:1}"
+done
+[[ -n "$cores" ]] || cores="$(fact hw.physicalcpu) cores"
+memory="$(size "$(fact hw.memsize)")"
+macos="$(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+swift="$( (xcrun swiftc --version 2>/dev/null || true) | perl -ne 'if (/Swift version (\S+)/) { print $1; exit }')"
+load="$(fact vm.loadavg | tr -d '{}' | xargs)"
+
+if [[ "$format" == line ]]; then
+    echo "$chip (${cores// /}, $memory), macOS $macos, Swift ${swift:-unknown}, load ${load%% *}"
+    exit 0
+fi
+
+facts() {
+    row machine chip "$chip"
+    row machine model "$(fact hw.model)"
+    row machine 'virtual machine' "$([[ "$(fact kern.hv_vmm_present 0)" == 1 ]] && echo yes || echo no)"
+    row machine 'translated shell' "$([[ "$(fact sysctl.proc_translated 0)" == 1 ]] && echo 'yes (Rosetta)' || echo no)"
+
+    row cores all "$cores"
+    local level key
+    for (( level = 0; level < levels; level++ )); do
+        key="hw.perflevel$level"
+        row cores "level $level" "$(fact "$key.physicalcpu") $(fact "$key.name"), $(fact "$key.cpusperl2") sharing $(size "$(fact "$key.l2cachesize")") of L2, L1 $(size "$(fact "$key.l1dcachesize")") data and $(size "$(fact "$key.l1icachesize")") instructions each"
+    done
+    row cores gpu "$( (ioreg -rc IOAccelerator -d 1 2>/dev/null || true) | perl -ne 'if (/"gpu-core-count" = (\d+)/) { print $1; exit }')"
+
+    (sysctl hw.optional 2>/dev/null || true) | perl -ne '
+        next unless /^hw\.optional\.(?:arm\.)?(?:FEAT_)?(\S+): (\d+)$/; my ($name, $has) = ($1, $2);
+        next if $name =~ /^(?:arm64|floatingpoint|sme_max_svl_b|AdvSIMD.*|neon.*|armv8.*|.*_level.*)$/i;
+        $has{uc $name} ||= $has; $name{uc $name} //= $name;
+        END {
+            print "features\thas\t", join(" ", map { $name{$_} } grep { $has{$_} } sort keys %has), "\n";
+            print "features\tlacks\t", join(" ", map { $name{$_} } grep { !$has{$_} } sort keys %has), "\n";
+        }'
+
+    row memory installed "$memory"
+    row memory page "$(size "$(fact hw.pagesize)")"
+    row memory 'cache line' "$(fact hw.cachelinesize) bytes"
+    row memory 'free now' "$( (memory_pressure -Q 2>/dev/null || true) | perl -ne 'print $1 if /free percentage: (\S+)/')"
+    row memory 'swap used' "$(fact vm.swapusage | perl -ne 'print $1 if /used = (\S+)/')"
+
+    (diskutil info /System/Volumes/Data 2>/dev/null || true) | perl -ne '
+        $v{$1} = $2 if /^\s*(File System Personality|Protocol|Solid State|FileVault):\s+(.*?)\s*$/;
+        END { print "storage\tvolume\t", join(", ", $v{"File System Personality"} || "unknown", $v{Protocol} || "bus unknown",
+            ($v{"Solid State"} || "") eq "Yes" ? "SSD" : "not an SSD, or unknown", "FileVault " . lc($v{FileVault} || "unknown")), "\n" }'
+    row storage space "$( ("$TOOLS_DIR/disk-space" 2>/dev/null || true) | cut -f2-5 | tr '\t' ',' | sed 's/,/, /g')"
+
+    row software macOS "$macos"
+    row software Xcode "$( (xcodebuild -version 2>/dev/null || true) | perl -0ne 'print "$1 ($2)" if /Xcode (\S+)\s+Build version (\S+)/')"
+    row software Swift "$( (xcrun swiftc --version 2>/dev/null || true) | perl -ne 'if (/Swift version (.*)/) { print $1; exit }')${TOOLCHAINS:+, TOOLCHAINS=$TOOLCHAINS}"
+    row software SDK "macOS $(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo unknown)"
+    row software clang "$( (xcrun clang --version 2>/dev/null || true) | head -1)"
+
+    row security SIP "$( (csrutil status 2>/dev/null || true) | perl -ne 'print $1 if /status: (.*?)\.?$/')"
+    row security 'Developer Mode' "$( (DevToolsSecurity -status 2>/dev/null || true) | perl -ne 'print /enabled/ ? "on" : "off: the first attach prompts"')"
+
+    row state load "$load"
+    row state uptime "$( (uptime || true) | perl -ne 'print $1 if /up\s+(.*?),\s+\d+ users?/' | tr -s ' ')"
+    row state power "$( (pmset -g ps 2>/dev/null || true) | perl -ne "print \$1 if /drawing from '(.*?)'/")"
+    row state 'Low Power Mode' "$( (pmset -g 2>/dev/null || true) | perl -ne '$on = $1 if /lowpowermode\s+(\d)/; END { print defined $on ? ($on ? "on" : "off") : "unknown" }')"
+    row state thermal "$( (pmset -g therm 2>/dev/null || true) | perl -ne 'push @w, $_ unless /^Note: No |^\s*$/; END { chomp @w; print @w ? join("; ", @w) : "no warnings" }')"
+    # Names only: a command's arguments and path can hold private things.
+    row state busiest "$( (ps -Aceo pcpu=,comm= -r 2>/dev/null || true) | perl -ne 'if (/^\s*(\S+)\s+(.*?)\s*$/ && $1 >= 20 && @p < 5) { push @p, "$2 $1%" } END { print @p ? join(", ", @p) : "nothing over 20% of a core" }')"
+}
+
+if [[ "$format" == json ]]; then
+    facts | jq -Rn 'reduce (inputs | split("\t")) as [$area, $item, $value] ({}; .[$area][$item] = $value)'
+else
+    facts
+fi

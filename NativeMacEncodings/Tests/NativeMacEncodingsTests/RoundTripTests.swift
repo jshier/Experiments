@@ -62,10 +62,10 @@ enum RoundTrip {
         let extracted = try await extract(opened, in: directory)
         let item = try #require(extracted.items["Round trip"], "\(format): \(extracted.items.keys)")
         #expect(item.contents == file.data, "\(format), \(data.count) bytes: data")
-        #expect((item.attributes?["com.apple.ResourceFork"] ?? []) == file.resource, "\(format): resource fork")
+        #expect((item.attributes?["com.apple.ResourceFork"] ?? []) == (TestDisk.current.kept(file.resource, .extendedAttributes) ?? []), "\(format): resource fork")
         if hasFork {
             let finderInfo = item.attributes?["com.apple.FinderInfo"].map { Array($0.prefix(10)) }
-            #expect(finderInfo == Array("TEXTttxt".utf8) + [0x04, 0x00], "\(format): \(hex(finderInfo ?? []))")
+            #expect(finderInfo == TestDisk.current.kept(Array("TEXTttxt".utf8) + [0x04, 0x00], .extendedAttributes), "\(format): \(hex(finderInfo ?? []))")
         }
         #expect(extracted.summary.dataForkBytes == file.data.count)
         let verified = try await opened.verify()

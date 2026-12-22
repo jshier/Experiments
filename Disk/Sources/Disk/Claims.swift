@@ -140,11 +140,16 @@ package enum NameFold {
         return hashLowered(result.span.bytes.extracting(0..<count))
     }
 
+    /// Whether names are folded in place (``hashInPlace(_:scratch:)``).
+    package static var foldsInPlace: Bool { false }
+
     /// Linux has no in-place fold: the copying one always.
     static func hashInPlace(_ bytes: RawSpan, scratch: Scratch) -> UInt64? {
         nil
     }
     #else
+    package static var foldsInPlace: Bool { true }
+
     /// The name's own string made from its bytes, then copied into the scratch's mutable string and folded there: one
     /// allocation per name. For names past ``externalNameLimit``.
     static func hashCopying(_ bytes: RawSpan, scratch: Scratch) -> UInt64 {

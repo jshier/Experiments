@@ -314,7 +314,10 @@ cpu_flags() {
 }
 mount_args() { # each directory once, at its own path; the Experiments directory always
     local dir seen=$'\n'
-    for dir in "$EXPERIMENTS_DIR" "$@" ${MOUNTS[@]+"${MOUNTS[@]}"}; do
+    # The argument-parser fork, which NativeArchives' mirror names (its ARCHITECTURE.md).
+    local fork="${EXPERIMENTS_DIR%/*}/swift-argument-parser"
+    [[ -d "$fork" ]] || fork=''
+    for dir in "$EXPERIMENTS_DIR" "$fork" "$@" ${MOUNTS[@]+"${MOUNTS[@]}"}; do
         [[ -n "$dir" && "$seen" != *$'\n'"$dir"$'\n'* ]] || continue
         # (A directory inside one mounted already is reachable through it.)
         [[ "$dir" == "$EXPERIMENTS_DIR"/* ]] && continue
@@ -324,16 +327,30 @@ mount_args() { # each directory once, at its own path; the Experiments directory
 }
 # SwiftPM's cache volume: swift-linux-cache, or swift-linux-cache-N while running containers hold it (a volume is a
 # disk image one VM attaches at a time: a second run with the same one fails "The storage device attachment is
-# invalid"), created when missing.
+# invalid"), created when missing: in $volume, claimed until this run ends. A container is listed as holding a volume
+# only once it's started, so runs starting together would choose the same one: each also locks the volume's file, on
+# descriptor 9, which `container run` inherits from the `exec` below (so call this in the script's own shell, never in
+# `$(…)`, whose end would release it). The kernel releases the lock with the last process holding it, killed or not. The
+# list still counts: a killed run's container can outlive it.
+volume=''
 cache_volume() {
-    local used name=swift-linux-cache n=1
-    used="$(container list --format json 2> /dev/null | jq -r '.[].configuration.mounts[]?.type.volume.name // empty' 2> /dev/null)" || used=''
-    while grep -qxF "$name" <<< "$used"; do n=$((n + 1)) name="swift-linux-cache-$n"; done
+    local used name=swift-linux-cache n=1 locks="$TOOLS_CACHE/linux-volumes"
+    mkdir -p "$locks" || die "can't make $locks"
+    while :; do
+        exec 9> "$locks/$name.lock" || die "can't write $locks/$name.lock"
+        # Locked first, then listed: a run that held the lock until now has its container listed, or gone.
+        if perl -MFcntl=:flock -e 'open my $lock, ">&=", 9 or exit 2; exit !flock($lock, LOCK_EX | LOCK_NB)'; then
+            used="$(container list --format json 2> /dev/null | jq -r '.[].configuration.mounts[]?.type.volume.name // empty' 2> /dev/null)" || used=''
+            grep -qxF "$name" <<< "$used" || break
+        fi
+        n=$((n + 1)) name="swift-linux-cache-$n"
+        (( n <= 64 )) || die "64 cache volumes are in use (locks in $locks)"
+    done
     if ! container volume list --format json 2> /dev/null | jq -e --arg n "$name" 'any(.[]; .configuration.name == $n)' > /dev/null 2>&1; then
         container volume create "$name" > /dev/null 2>&1 || true
     fi
     [[ "$name" == swift-linux-cache ]] || note "note: swift-linux-cache is in use by another run: using $name"
-    echo "$name"
+    volume="$name"
 }
 run_container() { # run_container IMAGE WORKDIR [container-run options...] -- COMMAND...
     local image="$1" workdir="$2" options=() args=()
@@ -535,7 +552,7 @@ swift)
     while IFS= read -r line; do flags+=("$line"); done < <(cpu_flags)
     mounts=(); while IFS= read -r line; do mounts+=("$line"); done < <(mount_args "$PACKAGE")
     tty=(); [[ -t 0 && -t 1 ]] && tty=(--interactive --tty)
-    volume="$(cache_volume)"
+    cache_volume
     run_container "$image" "$PACKAGE" ${mounts[@]+"${mounts[@]}"} --volume "$volume:/root/.cache" \
         ${tty[@]+"${tty[@]}"} -- swift "$subcommand" "${flags[@]}" "$@"
     ;;
@@ -548,7 +565,7 @@ shell)
     fi
     directory="${PACKAGE:-$PWD}"
     mounts=(); while IFS= read -r line; do mounts+=("$line"); done < <(mount_args "$directory")
-    volume="$(cache_volume)"
+    cache_volume
     run_container "$image" "$directory" ${mounts[@]+"${mounts[@]}"} --volume "$volume:/root/.cache" \
         --interactive --tty -- bash
     ;;

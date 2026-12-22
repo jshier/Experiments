@@ -16,9 +16,10 @@ output are what this record stands on; the times are to be taken again on an idl
 | Coders | `CodecStreams.swift`, `PPMd.swift`, `Filters.swift`, `BCJ2.swift`, `AES.swift`, `Streams.swift`, `FolderDecoder.swift` | Copy, LZMA, LZMA2, Deflate, Deflate64, BZip2 (BytesCompression's decoders), PPMd (variant H with 7-Zip's range coder, ported from `Ppmd7.c`/`Ppmd7Dec.c`), BCJ (x86), BCJ2, ARM, ARMT, ARM64, PPC, SPARC, IA64, RISCV, Delta, Swap2, Swap4, 7zAES (SHA-256 key derivation, AES-256-CBC by BytesCrypto's `AES.CBCDecryptor`) |
 | Extraction | `Extraction.swift`, `ContentSource.swift`, `Segments.swift`, `Verification.swift` | Disk's `Extraction.run`: small single-file folders decoded by the writers; solid folders and large files' folders by folder workers, each folder (and each LZMA2 block) in parallel, into chunks the writers write as they arrive; stored (Copy) folders written from the mapping |
 
-Refused, each with an error naming it: multi-volume archives (`.7z.001`: `multiVolumeUnsupported`), coders 7-Zip itself
-doesn't have or marks experimental (Zstandard, Brotli, LZ4 from the forks; AES256CBC; Rar's: `unsupportedMethod(id,
-entry)` with 7-Zip's name for the ID), coders with several outputs, header data kept in additional streams
+Volumes (`.7z.001`, …) and the forks' Zstandard, Brotli, and LZ4 are read since 2026-12-22 (below).
+
+Refused, each with an error naming it: coders 7-Zip itself doesn't have or marks experimental (LZ5 and Lizard from the
+forks; AES256CBC; Rar's: `unsupportedMethod(id, entry)` with 7-Zip's name for the ID), coders with several outputs, header data kept in additional streams
 (`External`), a folder over 4 TiB. Anti items are listed (`isAnti`) and skipped.
 
 Names: 7-Zip on macOS separates components with `/` only; a `\` is part of a name (measured: `7zz x` of an archive
@@ -44,7 +45,7 @@ and filter, solid, non-solid, and `-ms=e`, headers plain, compressed, and encryp
 
 | Suite | What |
 |---|---|
-| `ArchiveTests` | Listings as 7-Zip's (paths, sizes, CRCs, kinds); entries read alone; link targets; encrypted headers (no password, wrong password: `incorrectPassword("header")`); encrypted data (lists without a password, `needsPassword`, `checkPassword()`), multi-volume refused, anti items, an empty archive |
+| `ArchiveTests` | Listings as 7-Zip's (paths, sizes, CRCs, kinds); entries read alone; link targets; encrypted headers (no password, wrong password: `incorrectPassword("header")`); encrypted data (lists without a password, `needsPassword`, `checkPassword()`), anti items, an empty archive |
 | `ExtractionTests` | Every fixture against 7-Zip's tree; few writers and decoders with a pool of two chunks; segments reserving in order (64 KiB chunks, a segment per LZMA2 block, pools of 2–8 chunks); no password and a wrong one (every entry a password failure); a damaged stored file (its CRC fails, it's removed, the rest extracted; stopping at it throws); cancellation at 0, 2, and 10 ms; anti items skipped; every fixture verified |
 | `HostileTests` | Headers made by hand: a valid one; coder loops (left unreachable: refused); bindings to inputs and coders that don't exist; 2^30 folders and files, a 1 TiB pack stream, a 2^62 Copy folder, a 2^50 LZMA folder, 65 coders, a million inputs, an unknown method (named) |
 | `DamageTests` | Every 300th cut of five small archives fails to open; every byte of them flipped: it fails to open, or verifying finds the damage, or every entry reads the same (padding) |
@@ -371,6 +372,65 @@ and 5,331 in `sweep-after`; sdk-shaped 34 K both. sdk-shaped's +2.1% instruction
 runs (file-system work); judge it in the quiet-machine timing. The verify rows' fewer workers need a quiet timing too
 (Verify-copy and lzma2-nonsolid: 22 workers → 1 + their MiB, about 6, for 5 MB).
 
+## 2026-12-22: volumes, and the forks' Zstandard, Brotli, and LZ4 (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, under load: counts are the firm numbers)
+
+**Volumes** (`NAME.7z.001`, …) open from any of their files. The archive's bytes are Disk's `MappedParts`; pack streams are
+read in place, and around each volume's end `StreamInput.fill()` gathers 128 KiB, twice the largest unit a decoder needs
+whole. The LZMA2 block scan reads a chunk header a cut goes through on its own. A missing volume is named (the first, or the
+one after the last found, since the signature header says how long the archive is). A file that's a whole archive is opened
+as itself, whatever its number. The search for volumes starts only when the opened file isn't one, so other archives cost
+nothing more.
+
+**The added coders** (`04F71101`, `04F71102`, `04F71104`), as 7-Zip-zstd 26.05-v1.5.7-R1 writes them (built from source and
+run as a tool; its LGPL source wasn't read), measured:
+
+| Coder | Properties | Pack stream |
+|---|---|---|
+| Zstandard | `01 05 LEVEL 00 00` | One plain frame, at 1 and 4 threads, no content size |
+| Brotli | `01 00 LEVEL` | Chunks: `50 2A 4D 18`, 8 (u32), packed size (u32), `BR`, output in 64 KiB units rounded up (u16), then a Brotli stream of its own; 3 MiB of output each at the default level, 9 and 11 MiB at levels 9 and 11 |
+| LZ4 | `01 0A LEVEL 00 00` | Frames of 4 MiB with their size and checksum; with several threads each after `50 2A 4D 18`, 4 (u32), packed size (u32) |
+
+py7zr 1.0.0 writes Brotli as one bare stream, which 7-Zip-zstd fails on; both are read. `7zz` 26.06 and `unar` 1.10.7 read
+none of the three. Brotli's "large windows" (`-m0=brotli:long=…`) are refused by name; 7-Zip-zstd writes them and fails to
+read them back. LZ5 and Lizard stay `unsupportedMethod`.
+
+Brotli's and LZ4's chunks decode in parallel, a run each from 3 MiB up; Brotli's only when all but the last state the same
+size and the last rounds to what's left, since the statements are rounded. Zstandard is one frame, so one decoder. Its
+window is charged by class (8 MiB, 128 MiB, 2 GiB: the least its first frame fits, read through 7zAES's first block too,
+the largest behind a filter), never more than the output, and that's the decoder's limit.
+
+100 MB of text in one folder (`native7z-zstd`'s `large-*`), tested; ours in one process, the least of 5, theirs a process:
+
+| | Threads | Ours: instructions, cycles | 7-Zip-zstd: instructions, cycles |
+|---|--:|--:|--:|
+| Zstandard | 1 | 1,398 M, **264 M** | 1,468 M, 336 M |
+| Brotli | 1 | 3,158 M, **802 M** | 2,417 M, 838 M |
+| Brotli | 32 | 3,180 M, **867 M** | 2,530 M, 989 M |
+| LZ4 | 1 | 589 M, **135 M** | 602 M, 256 M |
+| LZ4 | 32 | 590 M, **139 M** | 666 M, 303 M |
+
+Brotli takes 31% more instructions than 7-Zip-zstd's decoder and 4% fewer cycles: the narrowest win. Decoding its chunks
+straight into a 3 MiB buffer when verifying, without the window, saved 0.6% and isn't done.
+
+Volumes, 100 MB each (nine parts, no part a multiple of the page), extracted by one worker:
+
+| | Whole: instructions, cycles | Nine parts | `7zz` 26.06 `-mmt=1` on the parts | `unar` |
+|---|--:|--:|--:|--:|
+| LZMA2 | 586 M, 197 M | 585 M, 196 M | 786 M, 302 M | 1,200 M, 406 M |
+| Stored | 82.9 M, 42.1 M | 84.0 M, 42.6 M | 198 M, 114 M | 513 M, 161 M |
+
+One file, before and after (instructions, one worker): opening 1,000 and 4,000 entries +0.05% and +0.01%; verifying
+`copy` −0.3%, `lzma2-blocks` 0.0%, `filter-bcj2` 0.0%, `aes-copy` −0.1%, 1,000 folders +0.06%; extracting 1,000 files −0.2%
+to −0.3%.
+
+Mallocs: every threshold as it was. New rows: `Extract-{zstd,brotli,lz4}-1000files` 326, 331, 330 (LZMA2 on the same files: 332; how many writers start moves them by ten; `-8P2E` 186, 190, 189);
+`Extract-split-solid-{off,on}-1000files` 497, 332 against 487, 332 for one file. Verifying a folder in runs no longer makes an
+array a run: `Verify-large-brotli-1-decoder` 76 → 40, `-lz4-` 63 → 35.
+
+Tests: every cut of the small archives in two (bulk; every fifth to forty-first in the fast set), every fixture in parts of
+4,096, 70,001, and 200,000 bytes (bulk), parts of 1 to 100 bytes, 1,171 volumes of a byte, volumes missing, swapped, and
+short; the new coders against 7-Zip-zstd's trees, chunk headers that lie, wrong passwords, small pools, subsets.
+
 ## Open
 
 - Times on an idle machine, and Archive Utility on the same archives.
@@ -523,3 +583,52 @@ per block, two blocks a run, and the whole folder; one worker and three), and `v
 block on `lzma2-blocks`, `solid-blocks` and `lzma2`. The test failed with the combined length off by one byte. Review
 found the empty first entry unchecked in split folders (no run holds it); fixed: the merge covers every entry of the
 folder.
+
+## 2026-12-22: cold archives (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2–3)
+
+Whole `unwrap expand` runs from a fresh APFS clone (its own page cache: cold; read once first: warm), before and after interleaved, medians in ms (145.7 MB of Silesia files as one entry; Disk's shared read-ahead, `Disk/RESULTS.md`, same date):
+
+| Archive | Command | Cold | Warm |
+|---|---|---:|---:|
+| Stored | expand | 261 → 43 (−83%) | 32 → 32 |
+| | test | 172 → 30 (−83%) | 22 → 23 |
+| Stored, 7 volumes | expand | 271 → 44 (−84%) | 37 → 37 |
+| Deflate | expand | 250 → 150 (−40%) | 148 → 143 |
+| Zstandard | expand | 197 → 96 (−51%) | 94 → 94 |
+| | test | 141 → 102 (−27%) | 93 → 93 |
+| LZ4, decoded in parallel | expand | 47 → 36 (−24%) | 30 → 31 |
+| | test | 30 → 22 (−26%) | 12 → 12 |
+| LZMA2 | expand | 908 → 867 (−4%) | 839 → 819 |
+| The SDK (5,933 files, one stream) | expand | 264 → 256 (−3%) | 250 → 247 |
+
+- `StreamInput.consume` compares one integer (where there's more to ask for) before each piece; the asking is out of line. The
+  2026-12-11 attempt asked `ReadAhead` itself there (+0.8% to +3.6% instructions).
+- The walk over an LZMA2 stream's chunk headers, before anything is decoded, reads ahead too, its first 256 MiB: cold, it
+  stopped at a fault every chunk, one after another.
+- LZMA gains little, as measured then (it decodes slower than the pages come).
+
+## 2026-12-22: one closure for every worker (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; p90 mallocs)
+
+Limits lowered to what the shared worker closure leaves (`Disk/RESULTS.md`, same date).
+
+Extract-sdk-shaped 776 → 685; solid-off 518, 523 → 487, 493; solid-on 363, 368 → 332, 340; the `-8P2E` rows −11 or −12.
+
+## 2026-12-21, night: below 2026-11-29's counts at the same cores (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; p90 mallocs)
+
+As NativeAEA's rows of the same date: `-8P2E` sizes the workers for 8 performance and 2 efficiency cores.
+
+| Row | 2026-11-29 | `-8P2E` | This Mac's 24P+8E: this morning, now |
+|---|--:|--:|--:|
+| Extract-solid-off (1,000 and 4,000 files) | 290, 291 | **232, 235** | 542, 546, **518, 523** |
+| Extract-solid-on (1,000 and 4,000 files) | 258, 264 | **204, 209** | 386, 392, **363, 368** |
+| Extract-sdk-shaped | 872 | – | 859, **776** |
+
+## 2026-12-21: writers started as files need them (Apple M3 Ultra 24P+8E, macOS 27.3.1, Swift 6.4.4; mallocs per extraction)
+
+Disk's change (`Disk/RESULTS.md`, 2026-12-21). Thresholds lowered:
+
+| Row | Before | After |
+|---|--:|--:|
+| Extract-solid-off (1,000 and 4,000 files) | 781, 784 | **542, 546** |
+| Extract-solid-on (1,000 and 4,000 files) | 601, 609 | **386, 392** |
+| Extract-sdk-shaped | 1,102 | **859** |

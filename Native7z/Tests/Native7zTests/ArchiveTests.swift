@@ -119,13 +119,6 @@ struct ArchiveTests {
     }
 
     @Test
-    func refusesMultiVolume() {
-        #expect(throws: SevenZipError.multiVolumeUnsupported) {
-            _ = try SevenZipArchive(path: Fixtures.path("multi.7z.001"))
-        }
-    }
-
-    @Test
     func readsAntiItems() throws {
         let archive = try Fixtures.archive("anti")
         let anti = try #require(archive.entries.first { $0.path == "two.txt" })

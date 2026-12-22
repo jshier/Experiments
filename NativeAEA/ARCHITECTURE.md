@@ -25,6 +25,7 @@ All paths below are under `NativeAEA/Sources/`. Numbers are from Xcode on an M3 
 9. [Concurrency: every task, queue, and lock](#9-concurrency-every-task-queue-and-lock)
 10. [Listing and decrypting](#10-listing-and-decrypting)
 11. [Failure and cancellation](#11-failure-and-cancellation)
+ 12. [Packages and `ar`](#12-packages-and-ar)
 
 ## 1. The command
 
@@ -219,7 +220,8 @@ flowchart TB
 AEA segments are all described up front, in `archive.segments` (the stage's `block(_:)`), so the decoders need no
 producer:
 
-- **`run()`** adds `decoders` (default `activeProcessorCount`: 32) child tasks to a `DiscardingTaskGroup`, each
+- **`run()`** adds `decoders` (default: `AEAReadOptions.decoders(for:into:checked:)`, which asks the options'
+  `SystemResources`; 32 reading and 20 extracting LZFSE on an M3 Ultra) child tasks to a `DiscardingTaskGroup`, each
   running `decodeTask()`, and returns when they've all ended.
 - **`decodeTask()`** makes its own `BlockContext` (a `Decompressor` for `DecompressionFormat(aeaSegment:)`, allocated
   once per task, and the read buffer), then loops: `await pool.acquire()` (suspending only when no buffer is free;
@@ -352,14 +354,15 @@ the pool's default is none, since 2026-11-24, fix plan D8): decryption to a file
   that's 32 + 8 + 24 + 1 = **65 buffers of 16 MiB**, about 1.1 GB, most of the peak memory footprint: 1.21 GB
   extracting the xip, 1.37 GB the `.aea` (whose decoders' read buffers can hold 32 large stored segments at once, §4).
 - **`extraBuffers` by reader:** unless the options set it, 8 when writers hold buffers and three times the decoders
-  when nothing does (`AEAReadOptions.resolvedExtraBuffers(held:)`; four until 2026-12-19, when three matched it on
+  when nothing does (`AEAReadOptions.resolvedExtraBuffers(held:decoders:)`; four until 2026-12-19, when three matched it on
   Xcode's `.aea` and `.xip` for 0.5 GiB less; `cat` asks for twice). Segments are consumed in order and vary about 4x in
   decoding time, so a slow one keeps every buffer decoded after it; listing or verifying, where nothing else limits
   decoding, a window of 8 left 11 of 32 cores idle. With 64: verifying took 2.04 s instead of 2.60 (`.aea`), 1.64
   instead of 2.03 (`.xip`), at 1.93 and 1.67 GB (from 1.06 and 0.82). Extracting, the file system is the limit, and
   the deeper window changed nothing (RESULTS.md, 2026-12-05).
 - **Budget:** all of that (and the decoders' read buffers, and a `pbz` stream's staging inside segments, which gets
-  what the segments leave) within `AEAReadOptions.bufferBudget`, 64 MiB per core and at least 1 GiB by default. Over it (blocks of 64 MiB and up:
+  what the segments leave) within `AEAReadOptions.bufferBudget`, by default 64 MiB per core, at least 1 GiB, and at most
+  an eighth of the memory (512 MiB where that's less). Over it (blocks of 64 MiB and up:
   `pbz` and AEA allow 256 MiB), the writers come down first to as many as fit beside one decoder (and the extraction
   runs no more than the pool's `heldBuffers`), then the extra buffers, then the decoders; never below one decoder, one
   writer, and the walk's. A 256 MiB-block `.aar` listed in 5.1 GB before this; in about 0.8 GB now (one decoder, two
@@ -715,8 +718,8 @@ rest of the process's ~2,800 are argument parsing, the runtime's metadata caches
 ## 10. Listing and decrypting
 
 Readers that hold no buffers (everything in this section) decode with a deeper window than an extraction:
-`4 × decodeThreads` extra buffers within a budget of `min(memory / 8, 100 MiB a core)`
-(`AEAReadOptions.resolvedExtraBuffers(held:)`, `readerBufferBudget`), about 3 GB at the peak here. The last
+three extra buffers a decoder within a budget of `min(memory / 8, 100 MiB a core)`
+(`AEAReadOptions.resolvedExtraBuffers(held:decoders:)`, `readerBufferBudget`), about 3 GB at the peak here. The last
 `decoders + extraBuffers` blocks of any stream are claimed largest-stored-first (`ParallelBlockDecoder`'s tail order),
 so the run doesn't end on one long block with the other cores idle.
 
@@ -766,3 +769,22 @@ so the run doesn't end on one long block with the other cores idle.
   cancelled extraction or listing throws `.cancelled` promptly.
 - **A pending file and an open large file** are released by the sink's `finish(walked:)` and Disk's planner (which
   closes and removes a large file left half-planned).
+
+## 12. Packages and `ar`
+
+`StreamArchive` reads a range of an open file: a whole file (tar, cpio, `ar`, their compressed forms), an RPM's payload,
+or a `.deb`'s member (`DebianPackage` holds two). The decode sources already took a range.
+
+- **`ArWalker`** and **`RPMStrippedWalker`** gather headers into one reused buffer of their own (the sinks only read
+  names from the header span) and give data as spans of the blocks, like the other walkers. Stripped hard links are held
+  as file indices (a chain per set): copying names would let a shared directory name multiply into gigabytes.
+- **`PackageSink`** wraps any sink: it puts `DEBIAN/` before the control archive's names, refuses `DEBIAN` in the data,
+  marks one part's header offsets with bit 56, and turns AppleDouble merging off.
+- **One extraction for a `.deb`**: the control tar is walked first into the same planner, its buffers in a pool of its
+  own that `SegmentContents` names below -1 (`prologueBase`), as a filtered extraction's second walk's pool is. Totals,
+  progress, root metadata, and failures are then one extraction's. A read that stops in the control files never starts
+  the data's decoding.
+- **Reads by location** add the range's start; `ar` (its name table) and RPM (the hard-link countdown) walk again.
+- An RPM's verification checks the header digest, and the payload digest beside the walk (`RangeDigestCheck`, which the
+  `.xip`'s content check now is): a second read of the payload from the cache, chosen over hashing decoded blocks, which
+  would serialize the walk on SHA-256.

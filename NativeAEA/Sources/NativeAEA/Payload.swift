@@ -72,7 +72,7 @@ public final class AEAPayload: OrderedBlockSource {
     public var counters: BlockDecodingCounters { current.counters }
 
     public nonisolated(nonsending) func run() async {
-        await withDiscardingTaskGroup { group in
+        try? await withThrowingDiscardingTaskGroup { group in
             group.addTask { await self.segments.run() }
             // Suspends until ``prepare()`` decides (or the source is stopped first: `nil`).
             if let blocks = await decision.value { await blocks.run() }
@@ -110,13 +110,15 @@ public final class AEAPayload: OrderedBlockSource {
         guard let (compression, blockSize) = header else { return nil }
         // The segments' pool stays as it started: writers hold the block stream's buffers (its pool is sized for them,
         // within what the segments' buffers leave of the budget). The walker reads the blocks: they carry its headers.
-        // A reader's deep window of segments (``AEAReadOptions/resolvedExtraBuffers(held:)``) can take nearly the whole
+        // A reader's deep window of segments (``AEAReadOptions/resolvedExtraBuffers(held:decoders:)``) can take nearly the whole
         // budget (16 MiB segments on 10 cores left the blocks 50 MiB: one decoder), and the blocks are where the
         // decoding is. So when the budget is the reader's own choice, the blocks get at least half an extraction's
         // budget; one the caller set is kept to.
+        let decoders = options.decoders(for: DecompressionFormat(pbzBlock: compression), into: held > 0 ? .files : .memory)
         return PBZInSegments(
-            pbz: compression, blockSize: blockSize, upstream: segments, decoders: options.decodeThreads, extraBuffers: options.resolvedExtraBuffers(held: held),
-            heldBuffers: held, consumerBuffers: ExtractionSink.walkBuffers(held: held, blockCapacity: blockSize),
+            pbz: compression, blockSize: blockSize, upstream: segments, decoders: decoders,
+            extraBuffers: options.resolvedExtraBuffers(held: held, decoders: decoders), heldBuffers: held,
+            consumerBuffers: ExtractionSink.walkBuffers(held: held, blockCapacity: blockSize),
             carryCapacity: AppleArchive.headerCarryCapacity, budget: options.blockBudget(held: held, beside: segments.bufferByteCount)
         )
     }
@@ -146,11 +148,17 @@ public final class AppleArchiveFile: Sendable {
     public let blockSize: Int
     /// The archive file, open for reading (Disk's `InputFile`).
     let file: InputFile
-    let size: Int
+    /// The archive's size: all of its parts', for a split one.
+    public let size: Int
 
-    public init(path: FilePath) throws(AEAError) {
+    public convenience init(path: FilePath) throws(AEAError) {
+        try self.init(file: AEAArchive.open(path), path: path)
+    }
+
+    /// ``init(path:)`` for an archive the caller opened (a split one's parts, `InputFile(parts:)`), named `path`. The
+    /// archive's to close from here on, also when this throws.
+    public init(file: InputFile, path: FilePath) throws(AEAError) {
         // Closed by `close()`, or here if `init` throws.
-        let file = try AEAArchive.open(path)
         self.file = file
         self.path = path
         do throws(AEAError) {
@@ -187,13 +195,14 @@ public final class AppleArchiveFile: Sendable {
         let carry = AppleArchive.headerCarryCapacity
         guard let compression else {
             return FileBlocks(
-                stage: stage, slices: blockSize, file: 0..<size, extraBuffers: options.resolvedExtraBuffers(held: held),
+                stage: stage, slices: blockSize, file: 0..<size, extraBuffers: options.resolvedExtraBuffers(held: held, decoders: 1),
                 heldBuffers: held, consumerBuffers: walk, carryCapacity: carry, budget: options.resolvedBufferBudget(held: held)
             )
         }
+        let decoders = options.decoders(for: DecompressionFormat(pbzBlock: compression), into: held > 0 ? .files : .memory)
         return FileBlocks(
-            stage: stage, pbz: compression, blockSize: blockSize, file: 0..<size, decoders: options.decodeThreads,
-            extraBuffers: options.resolvedExtraBuffers(held: held), heldBuffers: held, consumerBuffers: walk, carryCapacity: carry, budget: options.resolvedBufferBudget(held: held)
+            stage: stage, pbz: compression, blockSize: blockSize, file: 0..<size, decoders: decoders,
+            extraBuffers: options.resolvedExtraBuffers(held: held, decoders: decoders), heldBuffers: held, consumerBuffers: walk, carryCapacity: carry, budget: options.resolvedBufferBudget(held: held)
         )
     }
 

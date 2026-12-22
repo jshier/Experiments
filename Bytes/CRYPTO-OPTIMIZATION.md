@@ -300,7 +300,7 @@ where those exist.
 | SHA-384, SHA-512 | `sha512h`/`h2`/`su0`/`su1`: two rounds an instruction, where `BYTES_HAS_SHA512_INSTRUCTIONS` is 1 (every Apple silicon Mac; iOS-family builds target `apple-a12` and take the Swift path) | Sixteen rounds at a time, written out (`SHA512Core.compressPortably`) | SHA-512 1 MB: 717 µs → 1,890 µs |
 | ChaCha20, Poly1305 | Swift: `SIMD8<UInt32>` lanes, 64-bit limbs | the same Swift | seal 1 MB: 540 µs → 555 µs |
 | P-256 field product | Swift, carries as LLVM's overflow intrinsics through `Builtin` (`P256Field.*`; C with clang's carry builtins until 2026-12-12) | the same Swift | none (until 2026-12-12, P-256 ECDH 49 µs → 55 µs against the C) |
-| P-384, scalars mod n | Swift (`Residue`) | the same Swift | P-384 ECDH: 245 µs → 247 µs |
+| P-384, scalars mod n | Swift (`Residue`; P-256's order `P256Scalar` since 2026-12-21) | the same Swift | P-384 ECDH: 245 µs → 247 µs |
 | RSA verification | Swift (`RSAModulus`) | the same Swift | RSA-2048 verify: 16 µs → 16 µs |
 | Data Independent Timing | PSTATE.DIT set around private-key and nonce operations through Apple's `timingsafe_enable_if_supported()` and `timingsafe_restore_if_supported(_:)` (`bytes_timingsafe_enable`/`restore`, Darwin only) | a plain call | none |
 <!-- /viz -->
@@ -1579,7 +1579,7 @@ mixes the two.
 | [3.8](#38-p-256-a-field-in-c-a-comb-masked-selection-signed-windows) | A field type for p's shape (its product in C in the hardware build), the generator's comb, masked table selection, signed windows | P-256 started furthest behind BoringSSL: a generic field and no generator tables |
 | [3.9](#39-p-384-in-swift) | *A result*: the generic field at six limbs | |
 | [3.10](#310-ecdsa-verification-and-signing) | Variable-time verification, constant-time signing | Public work need not pay for constant time; secret work must |
-| [3.11](#311-rsa-verification) | Product scanning, and entering Montgomery form by long division | The work is the product loop; parsing computed R² mod n |
+| [3.11](#311-rsa-verification) | CIOS in blocks of four limbs (product scanning until 2026-12-21), and entering Montgomery form by long division | The work is the product loop; parsing computed R² mod n |
 | [3.12](#312-the-portable-builds-bitsliced-aes-ghash-by-integer-products-renamed-rounds) | Bitsliced AES, GHASH by integer products, renamed SHA rounds | No AES, `pmull`, or SHA instructions, and no tables allowed |
 | [3.13](#313-parsing-without-allocating-asn1-der-pem-x509) | *A result*: parsing as views of the input | |
 
@@ -1694,7 +1694,7 @@ block 0's ten rounds, then block 1's, reusing `v8`. The instruction order does n
 gives each block's `v8` its own physical register, and the out-of-order core issues each `aese` as soon as its input is
 ready, so the twelve chains run side by side
 ([FOUNDATIONS §1.1, "Out of order, and the window"](FOUNDATIONS.md#out-of-order-and-the-window)).
-`CryptoComparison/codegen.txt` holds the loops to this: `aese`, `aesmc`, and `eor3` required, calls forbidden.<!-- src: CryptoComparison/codegen.txt, line "loops 'AES\.counterModeBatches12' --require aese,aesmc,eor3 --forbid bl,blr" -->
+`Bytes/codegen-gates.tsv` holds the loops to this: `aese`, `aesmc`, and `eor3` required, calls forbidden.<!-- src: Bytes/codegen-gates.tsv, row "AES\.counterModeBatches12\(	vector128,aese,aesmc,eor3	bl,blr" (CryptoComparison/codegen.txt's until 2026-12-21) -->
 
 <!-- viz: co-twelve-chains -->
 Blocks in flight against the four vector issue slots, after the record's model (one batch in flight, rounds of 3
@@ -2253,7 +2253,9 @@ In `CryptoComparison` (M1 Max, p50; time a message):
 BoringSSL from 0 to 1,373 bytes. Seal and open share the keystream pass and the aggregated GHASH, so the gap is seal's
 own fixed cost, and its cause has not been found.<!-- src: CryptoComparison/RESULTS.md "2026-11-29: round 2", "What's left, with the cause known", first bullet ("AES-GCM seal at 0–1,373 B (1.27–1.46×). Open is level or near it at the same sizes, so the gap is seal's own fixed cost; not yet found") -->
 One lead is in the listing: the cases for 7 to 9 blocks of `absorbAggregated` (tails of 81 to 127 bytes with their
-lengths block) still copy the 9-entry tables to the stack (`stp q…, [x10 … x13, …]`); the smaller cases do not. For the
+lengths block) still copy the 9-entry tables to the stack (`stp q…, [x10 … x13, …]`); the smaller cases do not. (Fixed
+2026-12-21: `aggregate`'s steps are written out, so no block count depends on LLVM unrolling a loop; a 1,350-byte seal
+is 0.87 times BoringSSL's time.<!-- src: Bytes/Benchmarks/RESULTS.md "AES-GCM's tail: nine steps written out, not a loop" -->) For the
 empty message's one block, the powers come straight from `self` at constant offsets:
 
 ```asm
@@ -2319,8 +2321,8 @@ The rotations compile to `shl` and `usra` (shift left, then shift right and accu
 `rev32.8h`. At the end, lane b of word w is word w of block b, so `xorTransposed` transposes each group of four words
 with constant lane picks (`zip`/`trn`) and XORs each block's 16 bytes at its own offset. After the last whole 512
 bytes, a remainder of 256 bytes or more takes one pass of the same code on `SIMD4<UInt32>`, four blocks, and what is
-left, under 256 bytes, one more four-block pass (`blocks4`). `CryptoComparison/codegen.txt` requires `add.4s`,
-`eor.16b`, `usra.4s`, and `rev32.8h` in `ChaCha20.xor`'s loops and forbids calls.<!-- src: CryptoComparison/codegen.txt, line "loops 'static ChaCha20\.xor' --require add.4s,eor.16b,usra.4s,rev32.8h --forbid bl,blr" -->
+left, under 256 bytes, one more four-block pass (`blocks4`). `Bytes/codegen-gates.tsv` requires `add`, `eor`, `usra`,
+and `rev32` in `ChaCha20.xor`'s vector loops and forbids calls.<!-- src: Bytes/codegen-gates.tsv, row "ChaCha20\.xor\(	vector128,add,eor,usra,rev32	bl,blr" (CryptoComparison/codegen.txt's until 2026-12-21) -->
 
 The four-block pass in the machine code, one quarter round on four blocks interleaved with the start of the next:
 
@@ -3348,8 +3350,8 @@ indices that would otherwise fold.
 <!-- src: CryptoComparison/RESULTS.md "2026-11-28: phase 0, the curves' 2.4× regression"; LESSONS.md "A function past the inliner's budget keeps `InlineArray`'s index checks as calls" -->
 
 The fix made `JacobianPoint.doubled` and `addingReportingDoubling` (`addingDistinct` calls it) `@inline(never)`: each
-is small enough for its field arithmetic to fold its checks. `CryptoComparison/codegen.txt` now forbids `_checkIndex`
-calls in the curve code (`none 'JacobianPoint|P256Field|Residue|…' '_checkIndex'`).
+is small enough for its field arithmetic to fold its checks. `Bytes/codegen-gates.tsv` (`CryptoComparison/codegen.txt`
+until 2026-12-21) forbids `_checkIndex` calls in the curve code (a `none` row on `JacobianPoint|P256Field|Residue|…`).
 
 | `CryptoTiming`, instructions per operation (idle M1 Max) | Regressed | Fixed |
 |---|---:|---:|
@@ -3366,11 +3368,37 @@ gap on missing tables (LESSONS.md, **"Ask the old baselines first"**). The gener
 [OPTIMIZATION.md Part II §5](OPTIMIZATION.md#forcing-has-a-ceiling-the-inliners-caller-limit) and
 [§2](OPTIMIZATION.md#2-remove-the-checks-the-compiler-cannot-prove-away).
 
+#### The order's own type, a dedicated square, and carries ORed (2026-12-21)
+
+Signing's ~312 products mod n ran in the generic `Residue<4, P256OrderModulus>`, about 195 instructions each.
+`P256Scalar` (`P256Curve.Scalar`) is the order's `P256Field`: four limbs as properties, CIOS rows whose m·n₂ + m·n₃·2⁶⁴
+is one borrow chain (n₂ is all ones and n₃ is 2⁶⁴ − 2³², so it is (m·2⁶⁴ + m·2¹²⁸) − (m + m·2⁹⁶): only m·n₀ and m·n₁
+multiply), and k⁻¹ by an addition chain for n − 2 (x₂…x₃₂ for its top 128 bits, 4-bit windows over self¹…self¹⁵ for
+the rest: 53 products and 253 squarings against the window power's 69 and 252). `P256Field.squared` became BoringSSL's
+dedicated square, written with `Builtin` carries: the six cross products in three chains, doubled as x + x by
+`adds`/`adcs` (not by shifts, the serial chain that lost in C), the diagonal in one chain, then the same reduction:
+102 instructions a squaring against 109. `Residue`'s generic row lost its saved flags too: two `Builtin` chains per
+half, with the first half's top carry ORed into the second's last (the two can't both be set) instead of added, which
+LLVM had turned into a `cinc` on flags saved through general registers (`mrs`/`msr`). P-256 signing went 195.4 K →
+176.2 K instructions and 53.1 K → 49.0 K cycles (CryptoTiming, M3 Ultra); P-384, which runs on `Residue`, −14% in both.
+
+The inversion's window steps first took their 512-byte table by value, and LLVM copied it with `memcpy` at every step:
+32 copies an inversion, whose cost followed the stack's alignment, so the same secret counted 180,104 or 180,296
+instructions a signature by the environment's size. A per-process mode that size sits in `Tools/ct-check`'s noise and
+can hide a real leak of about three times as much. The steps now read the table through a `Span`, the gate in
+`codegen-gates.tsv` forbids `bl` in every loop of `P256Scalar.inverted`, and ct-check's noise went from 189 to 0–30
+instructions an operation. Numbers and checks: CryptoComparison/RESULTS.md, "2026-12-21: P-256 order and field
+products".
+<!-- src: Bytes/Sources/BytesCrypto/P256Scalar.swift, P256Field.swift (`square`, `reduce`), ECField.swift (`Residue.montgomeryRow`); CryptoComparison/RESULTS.md "2026-12-21: P-256 order and field products" (CryptoTiming, M3 Ultra, interleaved minimums); LESSONS.md 2026-12-21 -->
+
 #### Measured and rejected
 
 | Experiment | Result | Source |
 |---|---|---|
-| A dedicated square in Swift (ten products instead of sixteen) | 787 K instructions an ECDH against 776 K, 239 K cycles against 223 K | `P256Field.squared` comment |
+| A dedicated square in Swift (ten products instead of sixteen) | 787 K instructions an ECDH against 776 K, 239 K cycles against 223 K, with `UInt128` carries; with `Builtin` carries and x + x doubling, kept on 2026-12-21 (above) | `P256Field.squared` comment |
+| A rolling-window reduction with m·p₃ by a borrow chain (2026-12-21) | ECDH 505.1 K → 510.0 K instructions, cycles unchanged | `P256Field.reduce` comment (on its reduction rounds) |
+| `P256Scalar` as the 512-bit product, then four reduction rounds (2026-12-21) | 0.8% fewer instructions a signature, 1.8% more cycles: each round's m is a multiplication (−n⁻¹ ≠ 1), and the rounds wait on each other | CryptoComparison/RESULTS.md, 2026-12-21 |
+| P-384's 6-limb square with two-chain rows (2026-12-21) | ECDH +31% instructions, +15% cycles | `Residue.montgomerySquare` comment |
 | A dedicated square in C | 520 K instructions an ECDH against 537 K, but 170 K cycles against 164 K: the doubling's shifts are one serial chain | `P256Field.squared` comment |
 | The reduction's carries folded into one chain | −10% instructions (the flags' saves gone), +3.5% cycles: the rounds then wait on each other | `P256Field.*` comment; LESSONS.md **"Interleaved carry chains make LLVM save the flags"** |
 | m·p₃ by shifts (m·2⁶⁴ − m·2³² + m) | 203 K cycles an ECDH against 186 K: its borrow chain brought the flags' saves back | `P256Field.reductionRound` comment |
@@ -3595,7 +3623,41 @@ Everything is public, so everything may be variable time. At 2048 bits a verific
 (60,000 `mul` and `umulh`) in 42,600 cycles, so the work is the product loop.
 <!-- src: Bytes/Benchmarks/RESULTS-rsa.md "Optimization log", "v6 → v8" bullet ("about 30,000 products (60,000 `mul` and `umulh`) in 42,600 cycles"), Apple M3 Ultra -->
 
-#### Montgomery by product scanning
+#### Montgomery products in blocks of four limbs (2026-12-21)
+
+<!-- src: CryptoComparison/RESULTS.md "2026-12-21: RSA Montgomery products" (M3 Ultra, Xcode 27.3, Swift 6.4.4) -->
+
+**The technique.** Back to operand scanning, in a form the first CIOS lacked. One block, `RSAModulus.row`, adds four
+products x[k…k+3]·y plus the row's own carry limb into a window of four limbs held in registers: the row's five limbs
+x·y + carry in one `adds`/`adcs` chain, then their sum into the window in a second, the top limb carried to the same
+row's next window (it can't overflow). A row a limb higher reads x a limb lower, so four rows land in one window: 16
+products, 84–85 instructions, 5.3 a product, no stack operands, all through `Builtin` carries.
+
+- **`multiply`**: CIOS two limbs of b a pass (rows a·bᵢ, a·bᵢ₊₁, n·m₀, n·m₁), the multipliers chosen in a peeled first
+  window, t shifted down two limbs as it's written back, the window loop walking pointers.
+- **`square`**: the cross products aᵢaⱼ (i < j) four rows to a window, doubled with the diagonal added in one chain,
+  then `reduceWide` (four rows of n a pass, m₀…m₃ from a peeled first window). `reduce` is `reduceWide` alone.
+- Every product may write over its operand, so the exponentiation runs in place, and every limb count (16, 24, 32, 48,
+  64) is a multiple of 4: no remainder loops.
+
+Each product now takes 1.05–1.13 cycles, the bound of the two multipliers (a product is a `mul` and a `umulh`, two of
+each a cycle): the product scanning below ran about 1.3. So cycles fell less than instructions:
+
+| Function (2048 bits) | Instructions before → after | Cycles before → after |
+|---|---:|---:|
+| `multiply` | 17,702 → 11,687 | 2,694 → 2,160 |
+| `square` | 14,788 → 9,073 | 2,140 → 1,747 |
+| `reduce` | 9,327 → 5,859 | 1,454 → 1,173 |
+| `toMontgomery` (four limbs a step) | 17,859 → 10,801 | 3,693 → 2,914 |
+
+A verification: 2048 bits 293.4 K → 185.2 K instructions, 45.4 K → 37.4 K cycles; 4096 bits 1,019 K → 683 K and
+156.1 K → 136.4 K. Beyond the multipliers' bound takes fewer multiplications (Karatsuba, or NEON `umull` for part of a
+row), not explored.
+
+#### Before 2026-12-21: Montgomery by product scanning
+
+The code and listing in this subsection are of the product scanning the blocks above replaced; its measurements are
+the history the blocks started from.
 
 **The problem.** The first version used CIOS (operand scanning): a row a·bᵢ and its reduction in one pass. Its inner
 loop was 20 instructions for two products, two carry chains each with `mul`, `umulh`, `adds`, `cset`/`cinc`, `adds`,
@@ -3671,6 +3733,7 @@ The figure `cf-carry-chain` in
 | v6: unrolled ×4 | 275 K | 44.2 K | 969 K |
 | v8: two accumulators per column | 283 K | 41.9 K | 984 K |
 | v9 (the record's final) | 292 K | 42.6 K | 1,014 K |
+| 2026-12-21: CIOS in blocks of four limbs (above), `toMontgomery` by division | 185 K | 37.4 K | 683 K |
 <!-- src: Bytes/Benchmarks/RESULTS-rsa.md "Optimization log" table (2048 instr., 2048 cycles, 4096 instr.), Apple M3 Ultra; v9's change (R² precomputed) is superseded by the division below, so its row is the record's last measurement, not today's design -->
 
 #### Entering Montgomery form by long division
@@ -3907,10 +3970,10 @@ claims go only as far as the listings and records named.
 | Conditional subtraction by a mask | `P256Field.reduceOnce`, `Residue.subtractModulusIfAbove`, the end of `P256Field`'s product |
 | Exponents public | `power` and `inverted` branch only on the exponent's bits (p − 2, n − 2, (p + 1)/4) |
 | Tags compared without an early exit | `constantTimeEquals`: `AESGCM.open`, `ChaCha20Poly1305.open` (since 2026-11-28), the `lanes:` forms |
-| No lazy global or bounds-check call in a hot function | `CryptoComparison/codegen.txt`: no `swift_once`, `swift_allocObject`, or `_checkIndex` calls |
+| No lazy global or bounds-check call in a hot function | `Bytes/codegen-gates.tsv`'s `none` rows: no `swift_once`, `swift_allocObject`, or `_checkIndex` calls |
 | Secrets wiped | `secureZero` (§4.6) |
 | DIT around private-key and nonce work | `withDataIndependentTiming` (§4.3) |
-<!-- src: the code named in each row; Bytes/Benchmarks/RESULTS.md "2026-11-28, later" ("ChaCha20-Poly1305 compares tags with `constantTimeEquals`"); CryptoComparison/codegen.txt -->
+<!-- src: the code named in each row; Bytes/Benchmarks/RESULTS.md "2026-11-28, later" ("ChaCha20-Poly1305 compares tags with `constantTimeEquals`"); Bytes/codegen-gates.tsv -->
 
 `constantTimeEquals` is written without an early exit:
 
@@ -4011,7 +4074,7 @@ kept, and LLVM turns that form into a limb-by-limb comparison with an early `b.l
 here is a secret (RFC 6979's nonce candidates, imported private keys). The comparison uses `borrowOut`, the borrow
 through bit 64 of a `UInt128` (`(a − b − borrow) >> 64 & 1`). Bit 127, the same value, still leaves a branch on P-384's
 order, whose top three limbs are all ones; bit 64 leaves one test of the final borrow and no `b.lo` or `b.hs`.
-`CryptoComparison/codegen-check`'s `nobranch` holds it (§4.5).
+A `nobranch` row of `Bytes/codegen-gates.tsv` holds it (§4.5).
 <!-- src: Bytes/Sources/BytesCrypto/ECField.swift `borrowOut` doc comment, `Residue.init(canonicalWords:)`; LESSONS.md "A benchmark pass on the M3 Ultra" ("**Constant time**: `subtractWithBorrow` rewritten with two `subtractingReportingOverflow`s … A borrow through a UInt128's bit 127 still left one on P-384's order (top three limbs all ones); bit 64 (`>> 64 & 1`) left none"); CryptoComparison/RESULTS.md "2026-12-05" ("A review found the borrow rewrite had put a secret-dependent `b.lo` into the scalar range check") -->
 
 One trap when tracing by hand: disassembler operands are not positional by kind. In `tbz w0, #0x3, 0x38` the branch target is the last operand (LESSONS.md,
@@ -4150,10 +4213,13 @@ same instructions. Counts catch a secret-dependent loop or a path of different l
 
 ### 4.5 `calls --branches`, `loops --require/--forbid`, and the codegen list
 
-The third check is that the hot loops still compile to what they were designed to be. `CryptoComparison/codegen.txt`
-lists them, and `CryptoComparison/codegen-check` runs `Tools/loops` (every matching function needs an innermost loop
-that has every required instruction and none of the forbidden ones) and `Tools/calls` (no call to a forbidden callee)
-over the optimized build after each phase.
+The third check is that the hot loops still compile to what they were designed to be. `Bytes/codegen-gates.tsv` lists
+them (`CryptoComparison/codegen.txt` and its `codegen-check` until 2026-12-21, when its rows moved there), and
+`Tools/codegen-gates Bytes` runs `Tools/loops` (every matching function needs an innermost loop that has every required
+instruction and none of the forbidden ones) and, for its `none` and `nobranch` rows, `Tools/calls` (no call to a
+forbidden callee, no conditional branch of the listed kinds) over the optimized build. The table is the list as it
+stood after the phases; the file has more since (Poly1305's absorb and final reduction, scrypt, BLAKE2s, the portable
+AES and SHA, `constantTimeEquals`, the P-256 selects), and `Bytes/ct-gates.tsv` is the count check's list (§4.4).
 
 | Pattern | Requires | Forbids |
 |---|---|---|
@@ -4166,12 +4232,13 @@ over the optimized build after each phase.
 | `SHA1.compressWithInstructions` | `sha1c`, `sha1p`, `sha1m`, `sha1su0`, `sha1su1` | `bl`, `blr` |
 | `SHA256.compressWithInstructions` | `sha256h`, `sha256h2`, `sha256su0`, `sha256su1` | `bl`, `blr` |
 | `SHA512Core.compressWithInstructions` | `sha512h`, `sha512h2`, `sha512su0`, `sha512su1` | `bl`, `blr` |
-| `RSAModulus.multiply`, `square` | `mul`, `umulh`, `adds`, `adcs` | `bl`, `blr` |
+| `RSAModulus.multiply`, `square`, `reduce` | `umulh`, `adcs`, `cinc` (the four-limb window; `cinc` keeps `square`'s doubling loop from meeting it) | `bl`, `brk`, stack operands in the window loop |
+| `RSAModulus.toMontgomery` | `umulh`, `adcs`, `sbcs` | `bl`, `brk`, stack operands |
 | `JacobianPoint.combSelect` | `cmeq.2d`, `and.16b`, `orr.16b` | `bl`, `blr` |
 | the curve, field, AEAD, hash, HMAC, PBKDF2, scrypt, and RSA functions | | calls to `_checkIndex` |
 | the curve and field functions, `AESGCM` seal and open, ChaCha20, the SHA compressions, and RSA | | calls to `swift_allocObject`, `swift_once` |
 | `Residue.init(canonicalWords:)` | | a conditional branch of the kinds `b.lo`, `b.hs`, `b.hi`, `b.ls`, `b.lt`, `b.ge`, `b.gt`, `b.le` (`nobranch`) |
-<!-- src: CryptoComparison/codegen.txt -->
+<!-- src: CryptoComparison/codegen.txt as of 2026-12-20 (retired 2026-12-21; its rows are in Bytes/codegen-gates.tsv) -->
 
 The last row is a different kind of line: `nobranch PATTERN KINDS` runs `Tools/calls --branches` and fails if a matching
 function has a conditional branch of those kinds. It holds the range check of §4.2's borrow: one test of the final
@@ -4902,7 +4969,7 @@ difference: BoringSSL seals 1 MB of AES-128-GCM in 8,024 µs as portable C (`cmp
 assembly (`cmp-before-optimized`).
 <!-- src: CryptoComparison/bench (usage comment); CryptoComparison/MATRIX.md (last paragraph); `Tools/bench-table CryptoComparison --pivot Bytes --metric 'wall clock' cmp-portable-noasm` (AES-128-GCM seal 1 MB: BoringSSL 8024) and `… cmp-before-optimized` (BoringSSL 149), M1 Max -->
 
-**The tools around it.** `CryptoComparison/codegen.txt`, run by `codegen-check`, requires each hot loop's instructions and
+**The tools around it.** `Bytes/codegen-gates.tsv`, run by `Tools/codegen-gates`, requires each hot loop's instructions and
 forbids calls, `_checkIndex`, `swift_allocObject`, and `swift_once` in the hot functions
 ([CO §4.5](#45-calls---branches-loops---require--forbid-and-the-codegen-list)). `CryptoTiming` counts instructions and
 cycles per operation for the constant-time checks ([CO §4.4](#44-toolsct-check-constant-time-by-counts)) and for
@@ -5385,6 +5452,8 @@ chains made LLVM save and restore the flags (`mrs`/`msr NZCV`) between them. Cla
 P-256's product was C in the hardware build until 2026-12-12, and is now Swift with the same carries through
 `Builtin`'s overflow intrinsics ([CO §3.8](#38-p-256-a-field-in-c-a-comb-masked-selection-signed-windows)).
 For RSA the opposite held: a plain C CIOS Montgomery product (clang -O3) was twice as slow as Swift's product scanning.
+That was the C's form, not CIOS: in 2026-12-21's Swift, CIOS rows carrying their own top limb into a shared four-limb
+window run at the multipliers' bound, 5.3 instructions a product against product scanning's 7.9–9.5 ([§3.11](#311-rsa-verification)).
 <!-- src: LESSONS.md "Borrows through UInt128's bit 127 compile badly", "Interleaved carry chains make LLVM save the flags" (−12% cycles an ECDH; the C CIOS "twice as slow as the Swift product scanning"); CryptoComparison/RESULTS.md "2026-11-28: phase 3, the curves" and "phase 4, RSA" (M1 Max) -->
 
 Where it ran, the C product was inlined and fully unrolled (what follows is that C, until 2026-12-12). The header declared `bytes_p256_multiply` `static
@@ -5579,9 +5648,10 @@ GHASH, the comb, product scanning), it says what BytesCrypto does with it.
 - **`_checkIndex` regression**: P-256's ECDH at 1.94 M instructions after an access-level change pushed the ladder past
   the inliner's budget, leaving `InlineArray._checkIndex` a call at 5,383 sites; point doubling and addition
   `@inline(never)` took it back to 0.816 M ([§3.8](#38-p-256-a-field-in-c-a-comb-masked-selection-signed-windows)).
-- **`codegen-check`, `codegen.txt`**: `CryptoComparison/codegen.txt` lists each hot loop's required instructions and
+- **`codegen-check`, `codegen.txt`**: `CryptoComparison/codegen.txt` listed each hot loop's required instructions and
   forbidden calls, and the hot functions that may not call `_checkIndex`, `swift_allocObject`, or `swift_once`;
-  `codegen-check` runs `Tools/loops` and `Tools/calls` over the optimized build to check it after each phase.
+  `codegen-check` ran `Tools/loops` and `Tools/calls` over the optimized build after each phase. Retired 2026-12-21:
+  its rows are in `Bytes/codegen-gates.tsv`, run by `Tools/codegen-gates Bytes` (`none` and `nobranch` rows).
 - **`Column` (`RSAModulus.Column`)**: RSA's column accumulator: two two-limb sums, `t` and `u`, that the products
   alternate between so each `adds`/`adcs` need not wait on the previous product's flags, and a shared top limb, `top`,
   merged once a column ([§3.11](#311-rsa-verification)).

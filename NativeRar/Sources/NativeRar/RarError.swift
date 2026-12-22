@@ -70,6 +70,9 @@ public enum RarError: DiskFailing, Sendable, CustomStringConvertible {
     case unsupportedVersion(RarFormatVersion)
     /// The archive (or the named volume) ends before the named structure does.
     case truncated(String)
+    /// The volume at this path, RAR5, ends without its end-of-archive block: it may be cut short between entries
+    /// (``RarArchive/problems``).
+    case missingEndBlock(String)
     /// The named header structure is damaged: a CRC that doesn't match, or a field that can't be right (a size past
     /// what the header holds, a volume number out of order).
     case invalidHeader(String)
@@ -122,6 +125,7 @@ public enum RarError: DiskFailing, Sendable, CustomStringConvertible {
         case .notARarArchive: "Not a RAR archive (no RAR signature)."
         case let .unsupportedVersion(version): "Unsupported archive format: \(version)."
         case let .truncated(what): "Archive is truncated while reading \(what)."
+        case let .missingEndBlock(path): "'\(path)' has no end-of-archive block: it may be cut short."
         case let .invalidHeader(what): "Invalid \(what): the archive is damaged."
         case let .missingVolume(path): "Volume '\(path)' is missing."
         case let .wrongVolume(path): "'\(path)' isn't the next volume of this archive."

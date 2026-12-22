@@ -67,6 +67,10 @@ struct BinHexStream: ~Copyable {
     private let text: UnsafeRawBufferPointer
     /// The next character to gather.
     private(set) var position = 0
+    /// Keeps the text asked for ahead of `position`, for a decoder that reads to its end (``BinHexDecoder/readAhead(of:from:)``),
+    /// and where the text starts in its file.
+    private var readAhead: MappedFile.ReadAhead?
+    private var textStart = 0
     /// The closing colon was reached (or the input's end: then the text is cut short).
     private var gatheredAll = false
     private var sawClosingColon = false
@@ -118,6 +122,12 @@ struct BinHexStream: ~Copyable {
         return characters &* 64 &+ decodedBytes &* 85 &+ pendingRepeats
     }
 
+    /// Asks for the text, which starts at `start` in `file`, from here on ahead of each read.
+    mutating func readAhead(of file: MappedFile, from start: Int) {
+        textStart = start
+        readAhead = MappedFile.ReadAhead(file, (start &+ position)..<file.count, readsWhole: true)
+    }
+
     /// Whether the text ended at its closing colon (rather than at the end of the input).
     var endedAtColon: Bool { sawClosingColon }
 
@@ -127,6 +137,7 @@ struct BinHexStream: ~Copyable {
     /// - Throws: ``MacEncodingError/invalid(_:)`` for a character outside the alphabet or a run with no byte before it.
     mutating func read(into output: inout OutputRawSpan, count: Int) throws(MacEncodingError) -> Int {
         precondition(output.freeCapacity >= count, "no room for the bytes asked for")
+        if readAhead != nil { readAhead!.advance(to: textStart &+ position) }
         var produced = 0
         while produced < count {
             if pendingRepeats > 0 {
@@ -268,6 +279,11 @@ struct BinHexDecoder: ~Copyable {
     /// Resource fork bytes not yet read through ``readResource(into:count:)``.
     private(set) var resourceRemaining: Int
     private var resourceCRC = CRC16()
+
+    /// For a decoder about to read its forks: the text, which starts at `start` in `file`, is asked for ahead of it.
+    mutating func readAhead(of file: MappedFile, from start: Int) {
+        stream.readAhead(of: file, from: start)
+    }
 
     /// Reads and checks the header.
     ///

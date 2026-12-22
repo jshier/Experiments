@@ -15,7 +15,8 @@ import Testing
     /// A large file's piece fails (`ENOSPC` from its `pwrite`, or from its fork's `fsetxattr`) while later pieces wait
     /// for their turn: the extraction reports the volume's error, once. A waiting piece woken by the failure said "an
     /// earlier piece of the file failed", and that became the extraction's error (in most compressed runs).
-    @Test(.timeLimit(.minutes(2)), arguments: [(false, true), (true, true), (false, false), (true, false)])
+    /// Compressed only where the disk stores forks.
+    @Test(.timeLimit(.minutes(2)), arguments: [(false, true), (true, true), (false, false), (true, false)].filter { !$0.0 || TestDisk.current.has(.fileCompression) })
     func aPieceFailureIsReportedAsItself(_ compressed: Bool, _ stops: Bool) async throws {
         var outcomes: [String: Int] = [:]
         for round in 0..<25 {

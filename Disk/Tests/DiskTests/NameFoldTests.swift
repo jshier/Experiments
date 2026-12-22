@@ -27,7 +27,7 @@ import Testing
     @Test func inPlaceAndCopyingAgree() {
         for name in Self.names {
             let (inPlace, copying) = NameFold.hashesForTesting(name.span.bytes)
-            if name.count <= 1024 {
+            if NameFold.foldsInPlace, name.count <= 1024 {
                 #expect(inPlace == copying, "\(name.prefix(16)) (\(name.count) bytes)")
             } else {
                 #expect(inPlace == nil)
@@ -36,7 +36,7 @@ import Testing
         // Names the fold makes one are still one.
         for (a, b) in [("Straße", "STRASSE"), ("e\u{0301}", "é"), ("x\u{200D}y", "xy"), ("ｆｕｌｌｗｉｄｔｈ", "FULLWIDTH")] {
             let first = NameFold.hashesForTesting(Array(a.utf8).span.bytes), second = NameFold.hashesForTesting(Array(b.utf8).span.bytes)
-            #expect(first.inPlace == second.inPlace, "\(a) and \(b)")
+            #expect(first.copying == second.copying && first.inPlace == second.inPlace, "\(a) and \(b)")
         }
     }
 

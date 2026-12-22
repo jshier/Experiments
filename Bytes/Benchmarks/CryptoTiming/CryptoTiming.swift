@@ -34,7 +34,7 @@ struct CryptoTiming: ParsableCommand {
         /// Making an RSA-2048 key from its modulus and exponent.
         case rsa2048Key = "rsa2048-key"
         /// Hashing 1 MB (public data: for counting, not a constant-time check).
-        case sha1Megabyte = "sha1-1mb", sha256Megabyte = "sha256-1mb", sha512Megabyte = "sha512-1mb"
+        case sha1Megabyte = "sha1-1mb", sha256Megabyte = "sha256-1mb", sha512Megabyte = "sha512-1mb", md5Megabyte = "md5-1mb"
         /// AES-128-GCM and ChaCha20-Poly1305 sealing a 0- or 64-byte message with 13 bytes of AAD (TLS's record), the key
         /// and nonce fixed: for counting only. The secret is just the message's fill byte (none for the empty one), so
         /// `Tools/ct-check` over these checks nothing about the key.
@@ -44,6 +44,25 @@ struct CryptoTiming: ParsableCommand {
         /// AES-128-GCM opening a 64-byte message: the ciphertext restored before each open (64 bytes copied, the same
         /// in every comparison).
         case gcmOpen64 = "gcm-open-64"
+        /// AES-GCM sealing or opening 16 KiB or 1 MiB with 13 bytes of AAD, the key (AES-128, -192, or -256) and nonce
+        /// fixed: for counting the batch loops. Opening copies the ciphertext back before each open (a `memcpy`, the
+        /// same in every comparison); the secret is the message's fill byte.
+        case gcmSeal16K = "gcm-seal-16kb", gcmSeal1M = "gcm-seal-1mb", gcmOpen16K = "gcm-open-16kb", gcmOpen1M = "gcm-open-1mb"
+        case gcm192Seal1M = "gcm192-seal-1mb", gcm192Open1M = "gcm192-open-1mb"
+        case gcm256Seal1M = "gcm256-seal-1mb", gcm256Open1M = "gcm256-open-1mb"
+        /// AES-128-GCM opening 1,350 bytes (ten groups and a tail) the same way: `gcm-seal-1350`'s twin without the key
+        /// schedule `gcm-open-key` carries.
+        case gcmOpen1350 = "gcm-open-1350"
+        /// AES-128-GCM and ChaCha20-Poly1305 with the secret as the key and nonce: AES-128's 16-byte key then the
+        /// 12-byte nonce (28 bytes), ChaCha20's 32-byte key then the nonce (44). Each iteration makes the cipher from
+        /// the key (the key schedule, GCM's powers of H) and seals or opens 1,350 bytes with 13 bytes of AAD, from the
+        /// same plaintext or ciphertext (1,350 bytes copied in first, the same for every secret). Opening checks a tag
+        /// sealed under the secret before the loop.
+        case gcmSealKey = "gcm-seal-key", gcmOpenKey = "gcm-open-key", chachaSealKey = "chacha-seal-key", chachaOpenKey = "chacha-open-key"
+        /// The same with AES-192 (24 + 12 bytes of secret) and AES-256 (32 + 12): the shared 192/256-bit seal and open
+        /// bodies.
+        case gcm192SealKey = "gcm192-seal-key", gcm192OpenKey = "gcm192-open-key"
+        case gcm256SealKey = "gcm256-seal-key", gcm256OpenKey = "gcm256-open-key"
         /// AES-128-CTR over 1 KiB (GCM's 32-bit big-endian counter layout).
         case ctr1K = "ctr-1kb"
         /// AES-256-CBC decrypting 16 KiB of fixed ciphertext with the secret as the key (`cbc-decrypt-key`), or with a
@@ -51,14 +70,33 @@ struct CryptoTiming: ParsableCommand {
         case cbcDecryptKey = "cbc-decrypt-key", cbcDecryptData = "cbc-decrypt-data"
         /// A CBC decryptor made from the secret as an AES-256 key: the key schedule and the inverse cipher's keys.
         case cbcDecryptorKey = "cbc-decryptor-key"
-        /// A PBKDF2-HMAC-SHA256 chain from the secret as the password (32 bytes), 1,000 iterations, then read.
-        case pbkdf2Chain = "pbkdf2-chain"
+        /// A PBKDF2-HMAC-SHA256 (or -SHA1) chain from the secret as the password (32 bytes), 1,000 iterations, then read.
+        case pbkdf2Chain = "pbkdf2-chain", pbkdf2ChainSHA1 = "pbkdf2-chain-sha1"
+        /// Poly1305 keyed with the secret (32 bytes: r, then s) over 1,350 bytes with 13 of AAD, then the tag.
+        case poly1305Key = "poly1305-key"
+        /// HMAC-SHA256 keyed with the secret (32 bytes) over 64 bytes; HKDF-SHA256's extract from the secret as the input
+        /// keying material, then 42 bytes expanded.
+        case hmacKey = "hmac-key", hkdfKey = "hkdf-key"
+        /// scrypt (N = 64, r = 2, p = 1, 32 bytes) of the secret as the password (32 bytes), into scratch memory
+        /// allocated once.
+        case scryptKey = "scrypt-key"
+        /// Keyed BLAKE2s and BLAKE2sp (the secret, 32 bytes, as the key) over 1,350 bytes.
+        case blake2sKey = "blake2s-key", blake2spKey = "blake2sp-key"
+        /// AES-256's key schedule from the secret (32 bytes); AES-256-CTR keyed with it over 1 KiB.
+        case aesKey = "aes-key", ctrKey = "ctr-key"
+        /// TLS 1.3's key schedule from the secret as the (EC)DHE shared secret (32 bytes) to both directions'
+        /// application keys (ChaCha20-Poly1305 with SHA-256, and AES-256-GCM with SHA-384).
+        case tlsKeySchedule = "tls-key-schedule", tlsKeySchedule384 = "tls-key-schedule-384"
+        /// `constantTimeEquals` of the secret (16 bytes, a tag) against 16 zero bytes: the secret 0…0 is equal, `1` differs
+        /// in the last byte, `top` in the first.
+        case tagCompare = "tag-compare"
 
         /// The operations that only count (hashing, ciphers): their secret is a seed for data, not a key.
         var isCounting: Bool {
             switch self {
-            case .sha1Megabyte, .sha256Megabyte, .sha512Megabyte, .gcmSeal0, .gcmSeal64, .chachaSeal0, .chachaSeal64,
-                 .gcmSeal1350, .chachaSeal1350, .gcmOpen64, .ctr1K: true
+            case .sha1Megabyte, .sha256Megabyte, .sha512Megabyte, .md5Megabyte, .gcmSeal0, .gcmSeal64, .chachaSeal0, .chachaSeal64,
+                 .gcmSeal1350, .chachaSeal1350, .gcmOpen64, .ctr1K, .gcmSeal16K, .gcmSeal1M, .gcmOpen16K, .gcmOpen1M,
+                 .gcm192Seal1M, .gcm192Open1M, .gcm256Seal1M, .gcm256Open1M, .gcmOpen1350: true
             default: false
             }
         }
@@ -67,7 +105,9 @@ struct CryptoTiming: ParsableCommand {
         var messageByteCount: Int {
             switch self {
             case .gcmSeal64, .chachaSeal64, .gcmOpen64: 64
-            case .gcmSeal1350, .chachaSeal1350: 1350
+            case .gcmSeal1350, .chachaSeal1350, .gcmOpen1350: 1350
+            case .gcmSeal16K, .gcmOpen16K: 16384
+            case .gcmSeal1M, .gcmOpen1M, .gcm192Seal1M, .gcm192Open1M, .gcm256Seal1M, .gcm256Open1M: 1 << 20
             default: 0
             }
         }
@@ -75,6 +115,36 @@ struct CryptoTiming: ParsableCommand {
         var is384: Bool { rawValue.hasPrefix("p384") }
         /// The RSA modulus' size in bytes, 0 for the curves.
         var rsaBytes: Int { rawValue.hasPrefix("rsa2048") ? 256 : rawValue.hasPrefix("rsa4096") ? 512 : 0 }
+
+        /// The AEAD rows whose secret is the key and nonce, and the other symmetric rows whose secret is a key: not a
+        /// curve's scalar, so not below an order.
+        var isAEADKey: Bool {
+            switch self {
+            case .gcmSealKey, .gcmOpenKey, .gcm192SealKey, .gcm192OpenKey, .gcm256SealKey, .gcm256OpenKey, .chachaSealKey,
+                 .chachaOpenKey, .poly1305Key, .hmacKey, .hkdfKey, .scryptKey, .blake2sKey, .blake2spKey, .aesKey, .ctrKey,
+                 .tlsKeySchedule, .tlsKeySchedule384, .tagCompare: true
+            default: false
+            }
+        }
+
+        /// The keyed AEAD rows' key length: AES-128, -192, or -256, or ChaCha20's.
+        var aeadKeyByteCount: Int {
+            switch self {
+            case .gcmSealKey, .gcmOpenKey: 16
+            case .gcm192SealKey, .gcm192OpenKey: 24
+            default: 32
+            }
+        }
+
+        /// The secret's size in bytes.
+        var secretByteCount: Int {
+            switch self {
+            case .gcmSealKey, .gcmOpenKey, .gcm192SealKey, .gcm192OpenKey, .gcm256SealKey, .gcm256OpenKey, .chachaSealKey,
+                 .chachaOpenKey: aeadKeyByteCount + 12
+            case .tagCompare: 16
+            default: rsaBytes > 0 ? rsaBytes : is384 ? 48 : 32
+            }
+        }
     }
 
     @Argument(help: "The operation: \(Operation.allCases.map(\.rawValue).joined(separator: ", ")).")
@@ -94,11 +164,11 @@ struct CryptoTiming: ParsableCommand {
     static let p384Order = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973"
 
     func run() throws {
-        let count = operation.rsaBytes > 0 ? operation.rsaBytes : operation.is384 ? 48 : 32
-        if operation.rsaBytes > 0 || operation.isCounting, secret == "n-1" || secret == "n-2" {
+        let count = operation.secretByteCount
+        if operation.rsaBytes > 0 || operation.isCounting || operation.isAEADKey, secret == "n-1" || secret == "n-2" {
             throw ValidationError("n-1 and n-2 are the curves' secrets; the RSA, hash, and AEAD operations take 1, 2, low-ones, top, random:SEED, or hex")
         }
-        let value = operation.rsaBytes > 0
+        let value = operation.rsaBytes > 0 || operation.isAEADKey
             ? try Self.secretBytes(secret, count: count, order: "")
             : try Self.secretBytes(secret, count: count, order: operation.is384 ? Self.p384Order : Self.p256Order)
         // A fixed key (RFC 6979's examples' d), digest, and peer for the parts that aren't the secret.
@@ -193,7 +263,7 @@ struct CryptoTiming: ParsableCommand {
             let isGCM = operation == .gcmSeal0 || operation == .gcmSeal64 || operation == .gcmSeal1350
             let key = [UInt8](repeating: 0x42, count: isGCM ? 16 : 32)
             let nonce = [UInt8](repeating: 7, count: 12), aad = [UInt8](repeating: 3, count: 13)
-            var message = [UInt8](repeating: value[0], count: operation.messageByteCount)
+            var message = [UInt8](repeating: fillByte(value), count: operation.messageByteCount)
             if isGCM {
                 let gcm = AESGCM(key: key.span.bytes)
                 for _ in 0..<iterations {
@@ -212,7 +282,7 @@ struct CryptoTiming: ParsableCommand {
         case .gcmOpen64:
             let gcm = AESGCM(key: [UInt8](repeating: 0x42, count: 16).span.bytes)
             let nonce = [UInt8](repeating: 7, count: 12), aad = [UInt8](repeating: 3, count: 13)
-            var ciphertext = [UInt8](repeating: value[0], count: 64)
+            var ciphertext = [UInt8](repeating: fillByte(value), count: 64)
             let tag: InlineArray<16, UInt8>
             do {
                 var span = ciphertext.mutableSpan
@@ -228,6 +298,73 @@ struct CryptoTiming: ParsableCommand {
                 var raw = MutableRawSpan(mutating: &span)
                 try gcm.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
                 sink ^= message[0]
+            }
+        case .gcmSeal16K, .gcmSeal1M, .gcmOpen16K, .gcmOpen1M, .gcm192Seal1M, .gcm192Open1M, .gcm256Seal1M, .gcm256Open1M,
+             .gcmOpen1350:
+            let keyCount = operation.rawValue.hasPrefix("gcm256") ? 32 : operation.rawValue.hasPrefix("gcm192") ? 24 : 16
+            let gcm = AESGCM(key: [UInt8](repeating: 0x42, count: keyCount).span.bytes)
+            let nonce = [UInt8](repeating: 7, count: 12), aad = [UInt8](repeating: 3, count: 13)
+            var message = [UInt8](repeating: fillByte(value), count: operation.messageByteCount)
+            if operation.rawValue.contains("seal") {
+                for _ in 0..<iterations {
+                    var span = message.mutableSpan
+                    var raw = MutableRawSpan(mutating: &span)
+                    sink ^= gcm.seal(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes)[0]
+                }
+            } else {
+                var ciphertext = message
+                let tag: InlineArray<16, UInt8>
+                do {
+                    var span = ciphertext.mutableSpan
+                    var raw = MutableRawSpan(mutating: &span)
+                    tag = gcm.seal(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes)
+                }
+                for _ in 0..<iterations {
+                    var span = message.mutableSpan
+                    var raw = MutableRawSpan(mutating: &span)
+                    raw.copyBytes(from: ciphertext.span.bytes, toByteOffset: 0)
+                    try gcm.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
+                    sink ^= message[0]
+                }
+            }
+        case .gcmSealKey, .gcmOpenKey, .gcm192SealKey, .gcm192OpenKey, .gcm256SealKey, .gcm256OpenKey, .chachaSealKey, .chachaOpenKey:
+            let isGCM = operation != .chachaSealKey && operation != .chachaOpenKey
+            let keyCount = operation.aeadKeyByteCount
+            let key = value.span.bytes.extracting(0..<keyCount), nonce = value.span.bytes.extracting(keyCount..<(keyCount + 12))
+            let aad = [UInt8](repeating: 3, count: 13)
+            let plaintext = (0..<1350).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 1) }
+            var message = plaintext
+            if operation.rawValue.hasSuffix("seal-key") {
+                for _ in 0..<iterations {
+                    var span = message.mutableSpan
+                    var raw = MutableRawSpan(mutating: &span)
+                    raw.copyBytes(from: plaintext.span.bytes, toByteOffset: 0)
+                    sink ^= isGCM
+                        ? AESGCM(key: key).seal(&raw, nonce: nonce, authenticating: aad.span.bytes)[0]
+                        : ChaCha20Poly1305(key: key).seal(&raw, nonce: nonce, authenticating: aad.span.bytes)[0]
+                }
+            } else {
+                // The ciphertext and tag under the secret's key and nonce, made once.
+                var ciphertext = plaintext
+                let tag: InlineArray<16, UInt8>
+                do {
+                    var span = ciphertext.mutableSpan
+                    var raw = MutableRawSpan(mutating: &span)
+                    tag = isGCM
+                        ? AESGCM(key: key).seal(&raw, nonce: nonce, authenticating: aad.span.bytes)
+                        : ChaCha20Poly1305(key: key).seal(&raw, nonce: nonce, authenticating: aad.span.bytes)
+                }
+                for _ in 0..<iterations {
+                    var span = message.mutableSpan
+                    var raw = MutableRawSpan(mutating: &span)
+                    raw.copyBytes(from: ciphertext.span.bytes, toByteOffset: 0)
+                    if isGCM {
+                        try AESGCM(key: key).open(&raw, nonce: nonce, authenticating: aad.span.bytes, tag: tag.span.bytes)
+                    } else {
+                        try ChaCha20Poly1305(key: key).open(&raw, nonce: nonce, authenticating: aad.span.bytes, tag: tag.span.bytes)
+                    }
+                    sink ^= message[0]
+                }
             }
         case .cbcDecryptKey, .cbcDecryptData:
             let key = operation == .cbcDecryptKey ? value : [UInt8](repeating: 0x42, count: 32)
@@ -260,10 +397,101 @@ struct CryptoTiming: ParsableCommand {
                 chain.value(into: &raw)
                 sink ^= key[0]
             }
+        case .pbkdf2ChainSHA1:
+            let salt = [UInt8](repeating: 0x53, count: 16)
+            var key = InlineArray<20, UInt8>(repeating: 0)
+            for _ in 0..<iterations {
+                var chain = PBKDF2.Chain<SHA1>(password: value.span.bytes, salt: salt.span.bytes)
+                chain.iterate(999)
+                var span = key.mutableSpan
+                var raw = MutableRawSpan(mutating: &span)
+                chain.value(into: &raw)
+                sink ^= key[0]
+            }
+        case .poly1305Key:
+            // r and s as little-endian words.
+            let words = (0..<4).map { word in (0..<8).reduce(UInt64(0)) { $0 | UInt64(value[word &* 8 &+ $1]) << (8 &* $1) } }
+            let message = (0..<1350).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 1) }, aad = [UInt8](repeating: 3, count: 13)
+            for _ in 0..<iterations {
+                var mac = Poly1305(words[0], words[1], words[2], words[3])
+                mac.authenticate(aad: aad.span.bytes, ciphertext: message.span.bytes)
+                sink ^= mac.tag()[0]
+            }
+        case .hmacKey:
+            let message = [UInt8](repeating: 0x6D, count: 64)
+            var mac = InlineArray<32, UInt8>(repeating: 0)
+            for _ in 0..<iterations {
+                var span = mac.mutableSpan
+                var raw = MutableRawSpan(mutating: &span)
+                HMAC<SHA256>.authenticationCode(for: message.span.bytes, key: value.span.bytes, into: &raw)
+                sink ^= mac[0]
+            }
+        case .hkdfKey:
+            let salt = [UInt8](repeating: 0x53, count: 32), info = [UInt8](repeating: 0x69, count: 10)
+            var key = InlineArray<42, UInt8>(repeating: 0)
+            for _ in 0..<iterations {
+                var span = key.mutableSpan
+                var raw = MutableRawSpan(mutating: &span)
+                HKDF<SHA256>.Expander(salt: salt.span.bytes, inputKeyMaterial: value.span.bytes).expand(info: info.span.bytes, into: &raw)
+                sink ^= key[0]
+            }
+        case .scryptKey:
+            let salt = [UInt8](repeating: 0x53, count: 16)
+            var scratch = try [UInt8](repeating: 0, count: Scrypt.scratchByteCount(cost: 64, blockSize: 2, parallelism: 1))
+            var key = InlineArray<32, UInt8>(repeating: 0)
+            for _ in 0..<iterations {
+                var scratchSpan = scratch.mutableSpan
+                var scratchRaw = MutableRawSpan(mutating: &scratchSpan)
+                var span = key.mutableSpan
+                var raw = MutableRawSpan(mutating: &span)
+                try Scrypt.deriveKey(password: value.span.bytes, salt: salt.span.bytes, cost: 64, blockSize: 2, parallelism: 1,
+                                     scratch: &scratchRaw, into: &raw)
+                sink ^= key[0]
+            }
+        case .blake2sKey, .blake2spKey:
+            let message = (0..<1350).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 1) }
+            for _ in 0..<iterations {
+                if operation == .blake2sKey {
+                    var hash = BLAKE2s(key: value.span.bytes)
+                    hash.update(message.span.bytes)
+                    sink ^= hash.finalize()[0]
+                } else {
+                    var hash = BLAKE2sp(key: value.span.bytes)
+                    hash.update(message.span.bytes)
+                    sink ^= hash.finalize()[0]
+                }
+            }
+        case .aesKey:
+            for _ in 0..<iterations {
+                sink ^= AES(key: value.span.bytes).encrypt(SIMD16(repeating: 0))[0]
+            }
+        case .ctrKey:
+            let iv = [UInt8](repeating: 7, count: 12) + [0, 0, 0, 1]
+            let plaintext = (0..<1024).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 1) }
+            var message = plaintext
+            for _ in 0..<iterations {
+                var counter = AES.Counter(bigEndian32BitCounterIn: iv.span.bytes)
+                var span = message.mutableSpan
+                var raw = MutableRawSpan(mutating: &span)
+                raw.copyBytes(from: plaintext.span.bytes, toByteOffset: 0)
+                AES(key: value.span.bytes).counterMode(&raw, counter: &counter)
+                sink ^= message[0]
+            }
+        case .tlsKeySchedule, .tlsKeySchedule384:
+            let suite: TLSCipherSuite = operation == .tlsKeySchedule ? .chaCha20Poly1305SHA256 : .aes256GCMSHA384
+            for _ in 0..<iterations {
+                let keys = TLSKeySchedule.applicationKeys(sharedSecret: value.span.bytes, suite: suite)
+                sink ^= keys.client.key[0] ^ keys.server.iv[0]
+            }
+        case .tagCompare:
+            let expected = [UInt8](repeating: 0, count: 16)
+            for _ in 0..<iterations {
+                sink ^= Self.compareTag(value.span.bytes, expected.span.bytes)
+            }
         case .ctr1K:
             let aes = AES(key: [UInt8](repeating: 0x42, count: 16).span.bytes)
             let iv = [UInt8](repeating: 7, count: 12) + [0, 0, 0, 1]
-            var message = [UInt8](repeating: value[0], count: 1024)
+            var message = [UInt8](repeating: fillByte(value), count: 1024)
             for _ in 0..<iterations {
                 var counter = AES.Counter(bigEndian32BitCounterIn: iv.span.bytes)
                 var span = message.mutableSpan
@@ -271,12 +499,13 @@ struct CryptoTiming: ParsableCommand {
                 aes.counterMode(&raw, counter: &counter)
                 sink ^= message[0]
             }
-        case .sha1Megabyte, .sha256Megabyte, .sha512Megabyte:
-            let message = [UInt8](repeating: value[0], count: 1 << 20)
+        case .sha1Megabyte, .sha256Megabyte, .sha512Megabyte, .md5Megabyte:
+            let message = [UInt8](repeating: fillByte(value), count: 1 << 20)
             for _ in 0..<iterations {
                 switch operation {
                 case .sha1Megabyte: sink ^= SHA1.hash(message.span.bytes)[0]
                 case .sha256Megabyte: sink ^= SHA256.hash(message.span.bytes)[0]
+                case .md5Megabyte: sink ^= MD5.hash(message.span.bytes)[0]
                 default:
                     var hash = SHA512()
                     hash.update(message.span.bytes)
@@ -288,6 +517,23 @@ struct CryptoTiming: ParsableCommand {
                 }
             }
         }
+    }
+
+    /// The counting rows' fill byte: the secret's first byte XORed with 0xA5, never zero for the named secrets (their
+    /// first bytes are below 0x80, or 0x80). The rows' setup is counted with their loop, and libSystem's memset fills
+    /// zeros by `dc zva`, 64 bytes an instruction against 32 for any other byte: with the secret's byte itself, `1` and
+    /// `2` (a zero fill) counted ~16 K fewer instructions a run at 1 MiB than `top` or `random:N`, which ct-check read
+    /// as the secret's (2026-12-21).
+    static func fillByte(_ value: [UInt8]) -> UInt8 {
+        value[0] ^ 0xA5
+    }
+
+    /// `constantTimeEquals` (inlinable) compiled here once, out of line, so the loop can't hoist a comparison of the
+    /// same bytes out of it; its result as a byte (`cset`), because the loop's `sink ^= equal ? 1 : 0` on a `Bool` became
+    /// a branch on the result (`tbnz`: one instruction more for the equal secret).
+    @inline(never)
+    static func compareTag(_ a: RawSpan, _ b: RawSpan) -> UInt8 {
+        constantTimeEquals(a, b) ? 1 : 0
     }
 
     /// A fixed odd modulus of `byteCount` bytes, its top bit set (SplitMix64 from a fixed seed: the public operation

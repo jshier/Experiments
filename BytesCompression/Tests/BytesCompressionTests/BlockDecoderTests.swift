@@ -446,8 +446,9 @@ func drain<Source: OrderedBlockSource>(_ source: Source) async throws(Source.Fai
     }
 
     /// A `pbz` file, and the same `pbz` stream inside an indexed stream's blocks (as inside AEA segments): the upstream
-    /// reader and staging.
-    @Test(arguments: [1, 4])
+    /// reader and staging. Decoders: as many as blocks at most (10), started up front for the file (described as an
+    /// indexed stream), one per block queued over the upstream source.
+    @Test(arguments: [1, 4, 32])
     func decodesPBZFromAFileAndFromUpstream(decoders: Int) async throws {
         let stream = try pbzStream(Self.text, blockSize: 32_768)
         let file = ParallelBlockDecoder(
@@ -456,6 +457,7 @@ func drain<Source: OrderedBlockSource>(_ source: Source) async throws(Source.Fai
         )
         #expect(try await drain(file) == Self.text)
         #expect(file.pools.allSatisfy { $0.buffersInUse == 0 })
+        #expect(file.decodersStarted.load(ordering: .relaxed) == min(decoders, 10))
 
         // The stream cut into stored "segments" of 10,000 bytes, which blocks cross.
         let segments = Self.segments(of: stream, size: 10_000, decoders: decoders, extraBuffers: 2)
@@ -472,6 +474,7 @@ func drain<Source: OrderedBlockSource>(_ source: Source) async throws(Source.Fai
         }
         #expect(try decoded.get() == Self.text)
         #expect(blocks.pools.allSatisfy { $0.buffersInUse == 0 })
+        #expect(blocks.decodersStarted.load(ordering: .relaxed) == min(decoders, 10))
     }
 
     /// Plain slices of a file, stored.

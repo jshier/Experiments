@@ -94,7 +94,7 @@ import Testing
         var names: [String] = []
         try ExtendedAttributeBlob.forEach(in: full.attributes.span.bytes) { name, _ throws(BytesError) in names.append(String(decoding: name, as: UTF8.self)) }
         #expect(names == ["com.apple.FinderInfo", "com.example.note", "com.example.empty", "x", "com.apple.ResourceFork"])
-        #expect(!full.accessControlList.isEmpty)
+        #expect(!full.accessControlList.isEmpty == TestDisk.current.has(.accessControlLists))
         let doubleFile = Self.samples[0].1, singleFile = try #require(Self.samples.first { $0.0 == "AppleSingle" }).1
         let double = AppleDouble.hasMagic(doubleFile.span.bytes)
         let single = AppleDouble.hasMagic(singleFile.span.bytes)
@@ -234,12 +234,12 @@ import Testing
             #expect(succeeded == ends.contains(cut), "cut at \(cut)")
             guard succeeded else { continue }
             let attributes = extendedAttributes(of: directory.path("x\(cut)/f"))
-            #expect(attributes["com.example.a"] == [1, 2])
-            #expect(attributes["com.example.b"] == (cut == bytes.count ? [] : nil))
+            #expect(attributes["com.example.a"] == kept([1, 2], .extendedAttributes))
+            #expect(attributes["com.example.b"] == (cut == bytes.count ? kept([], .extendedAttributes) : nil))
         }
     }
 
-    @Test func accessControlListsCutOrUnknown() async throws {
+    @Test(.needs(.accessControlLists)) func accessControlListsCutOrUnknown() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let text = Array("!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny:delete\n".utf8)

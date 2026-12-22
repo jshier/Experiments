@@ -73,7 +73,8 @@ Where to look:
   checking a stop before taking work, copying out in parallel), "Against xaea…" (an ordered consumer's decode window).
   Tests of concurrent code that fail only in a full run (the pool's backlog, `.timeLimit`, `Task.sleep`, wall-clock
   watchdogs): "Async tests behind a full run's backlog". Parallel cycles per instruction far above one thread's
-  (shared references retained by every worker, many tiny claims): "Parallel RAR verify: cycles, not instructions".
+  (shared references retained by every worker, many tiny claims): "Parallel RAR verify: cycles, not instructions", "A shared
+  verification loop…".
 - File systems, extraction, Apple's archive tools, Archive Utility: "Apple Encrypted Archives…", "Xcode's `.xip`…",
   "The Disk package and the Nunarchiver app", "Matching Archive Utility", "The survey's bugs", "The archive-coverage
   set", "exFAT, FAT, and what a volume refuses" (hard links, flags, compression, exclusive renames, AppleDouble),
@@ -82,7 +83,8 @@ Where to look:
   link chains, exact bounds), "Against xaea…" (another extractor's syscalls, file-system width re-measured), "Claim
   order in file system passes…" (neighbouring claims share files and folders, a width per phase, `linkat` scaling).
   Several extractions at once, admission by kind and stage, signals the process can't see: "Many expansions at once…".
-  Page faults through a mapping, `willNeed` or not: "A mapping faults every page…".
+  Page faults through a mapping, `willNeed` or not: "A mapping faults every page…". Cold archives, `F_RDADVISE`
+  against `madvise`: "Cold archives: the advice that waits…".
   Readiness checks of many waiters (archives extracted together): "Coordinators that re-check every waiter…".
 - HTTP parsing: "HTTP/1 heads against cursed-http", "HTTPBytes as a whole", "HTTPBytes round 2".
 - Linux (swift.org's images in Apple's `container`, the static SDK's exact toolchain, DNS through a loopback proxy,
@@ -130,7 +132,11 @@ Where to look:
 - Crypto performance against assembly (carry chains, flags spills, register assignment of destructive instructions,
   latency against throughput at short sizes, bitsliced AES, combining parallel MACs): "Beating BoringSSL: what Swift
   can and can't reach". Stored `InlineArray`s indexed by a variable, header C under `optsize`, Apple's DIT API,
-  documenting as a way to find work: "Variable indices into stored arrays, and what writing the docs found".
+  documenting as a way to find work: "Variable indices into stored arrays, and what writing the docs found". A carry
+  saved through general registers as `cinc`, `InlineArray` temporaries in a product, `stride` left out of line, a
+  table copy whose cost follows the stack and hides in ct-check's noise: "Montgomery rows without saved flags…".
+  Count floors that drift with the machine's state, ct-check's round-robin runs and floor: "Kernel billing drifts in
+  time…".
 - Swift on WebAssembly (toolchain and SDK, JavaScriptKit, PackageToJS under Node): "Swift on WebAssembly…".
 - A macOS app launched to open files without taking focus (`LSBackgroundOnly`, cooperative activation, windows in
   front of the active app): "An app that doesn't take focus…". Priorities and QoS (a child task can't be raised above
@@ -1906,7 +1912,9 @@ CryptoComparison/RESULTS.md, phases 3–9 (what changed and the numbers).
 - **Interleaved carry chains make LLVM save the flags** (`mrs`/`msr NZCV`): folding a chain into its neighbor removed
   the saves (−10% instructions) and cost 3.5% of the cycles (the rounds then waited on each other). Judge carry-chain
   changes by cycles; clang's `__builtin_addcll` in an `always_inline` C function did better than any Swift form (−12%
-  cycles an ECDH), while a plain C CIOS Montgomery product for RSA was twice as slow as the Swift product scanning.
+  cycles an ECDH), while a plain C CIOS Montgomery product for RSA was twice as slow as the Swift product scanning
+  (that was the C's form, not CIOS: Swift CIOS in four-limb windows replaced the product scanning on 2026-12-21, "RSA's
+  products at the multipliers' bound").
 - **C in a module header is compiled by Swift's LLVM, with its limits**: a helper with loops over computed bounds
   (`count` parameters) stayed rolled with the limbs in stack arrays, and a helper taking `uint64_t z[9]` by pointer cost
   8% more cycles than the same code in one function. Constant bounds, one function.
@@ -2144,7 +2152,8 @@ deferred, with the reasons: the first two's 2026-12-05 sections.
 where the differences are used, but in a loop keeping only the borrow (`Residue.init(canonicalWords:)`, which sees RFC
 6979's nonce candidates and imported keys) LLVM made it a limb-by-limb comparison with an early `b.lo`. A borrow through
 a UInt128's bit 127 still left one on P-384's order (top three limbs all ones); bit 64 (`>> 64 & 1`) left none.
-`CryptoComparison/codegen-check` now has `nobranch PATTERN KINDS` to hold it. Guard pages (`mmap`, `PROT_NONE` either
+`CryptoComparison/codegen-check` now has `nobranch PATTERN KINDS` to hold it (since 2026-12-21 a `nobranch` row of
+`Bytes/codegen-gates.tsv`, `Tools/codegen-gates`). Guard pages (`mmap`, `PROT_NONE` either
 side) catch over-reads a guard band in an array can't: a padded load reading past the message and masking the extra
 gave correct results and died only there (`GuardPageTests`).
 
@@ -4036,3 +4045,267 @@ Numbers in `BytesCompression/Benchmarks/RESULTS-bzip2.md`, "2026-12-20: move-to-
   14.3 to 17.4 cycles a byte, in two interleaved runs; writing them out in the caller restored 14.3. The cause wasn't
   analyzed (same work, so likely the hot loop's block layout or scheduling around the front register's dependency
   chain, not extra instructions). After moving hot code into helpers, compare cycles, not only instruction counts.
+
+## Montgomery rows without saved flags, and a table copy that hid in the noise (2026-12-21)
+
+Numbers in `CryptoComparison/RESULTS.md`, "2026-12-21: P-256 order and field products"; the code in
+`Bytes/Sources/BytesCrypto/P256Scalar.swift`, `P256Field.swift`, and `ECField.swift` (`Residue.montgomeryRow`).
+
+- **A carry added to another carry can save the flags**: with a CIOS row as two `Builtin` carry chains per half, one
+  `mrs`/`msr` pair a row remained. The first half's top carry, added (`&+`) to the second half's last, became a `cinc`
+  on flags LLVM saved through a general register across the reduction. Where the two carries can't both be set (here
+  t + top·R < 2m < 2R), OR them: the carry stays a register, and P-256 order's `power` went from 24 `mrs`/`msr` to 0
+  (P-384 −14% instructions and cycles). Look for `cinc` beside `mrs`/`msr` in `Tools/loops`' counts.
+- **`InlineArray` temporaries in a product cost 4.6×**: the row's halves held in `InlineArray`s left 3,643
+  `_checkIndex` calls in P-384's `power`; signing took 4.6× the instructions. Scalar locals per column (a counted loop
+  over the stored limbs) compiled to the chains.
+- **`stride(from:through:by:)` stays out of line in a hot loop**: the inversion's window loop called the iterator
+  (1.3% of a signature's instructions); a counted `0..<16` loop with the shift computed from the index didn't.
+- **A by-value table copy whose cost follows the stack masks ct-check**: a 512-byte `InlineArray` passed by value to an
+  `@inline(__always)` step was copied with `memcpy` at every step (32 an inversion). The copy's cost depends on the
+  stack's alignment, so the same secret ran at two counts 192 instructions apart by the size of the environment
+  (`PADX=` of 0–88 bytes): a per-process mode, not a secret's, but large enough to set ct-check's noise at 189 and hide
+  a real leak of about three times that. Pass a `Span` (`table.span` once, taken by the steps): no copy, noise 0–30.
+  To tell a process mode from a secret, rerun one secret under different environment sizes; gate the loops with
+  `bl` forbidden (`codegen-gates.tsv`, forbid-only rows check outer loops too) so a copy can't come back. And
+  `InlineArray(repeating:)` of a non-trivial value calls its closure out of line: write the literal.
+
+## RSA's products at the multipliers' bound (2026-12-21)
+
+Numbers in `CryptoComparison/RESULTS.md`, "2026-12-21: RSA Montgomery products"; the code in
+`Bytes/Sources/BytesCrypto/RSA.swift` (`RSAModulus.row`, `multiply`, `square`, `reduceWide`).
+
+- **CIOS rows that carry their own top limb, in a shared window, reach the multipliers' bound**: a row adds
+  x[k…k+3]·y plus its own carry limb into a four-limb window held in registers (the row's five limbs in one
+  `adds`/`adcs` chain, their sum into the window in a second), and a row a limb higher reads x a limb lower, so four
+  rows share one window: 16 products in 84–85 instructions (5.3 a product, no spills) at 1.05–1.13 cycles a product,
+  the bound of the two multipliers (a product is a `mul` and a `umulh`). Product scanning took 7.9–9.5 and about 1.3
+  cycles. The earlier "CIOS is slower" (2026-11-28) was that code's form, a row's carries through memory and one
+  chain, not the method. At the bound, cycles fall less than instructions (−37% instructions, −18% cycles a 2048-bit
+  verify): beyond it takes fewer multiplications.
+- **A gate's `require` is met by any innermost loop**: `umulh,adcs` on `square` was met by its doubling loop, so the
+  windows could have lost their form unnoticed. Require an instruction only the loop you mean has (`cinc`, the rows'
+  top limbs), and confirm by breaking the loop once (an `@inline(never)` row passed the old gate and failed the new).
+- **Rare branches need constructed operands per modulus shape**: random moduli and signatures never reach the long
+  division's `top == d` digit or (rarely) its add-back; signatures q·(d·2⁶⁴ + d₂)·2^(64(m−3)) with q near 2⁶⁴ − 1 over
+  structured moduli (lower limbs all ones or tiny, d₂ all ones, a single-bit top) do, and a broken `top == d` or
+  add-back fails them (`RSAHostileModulusTests`).
+
+## Kernel billing drifts in time, not per process (2026-12-21)
+
+- **A count's floor can move with the machine's state, not the secret or the process**: P-384 signing's minimum read
+  2,113,828 instructions an operation for six secrets and 2,113,861 for the one run last; minutes later every secret
+  sat at 2,113,860–2,113,861 over about 70 processes, and P-384 ECDH's same secrets moved 32 an operation between whole
+  reruns. Not the code: no library call per iteration (`Tools/runtime-count`: `memcpy`, `memset`, `bzero`, `memset_s`,
+  `__chkstk_darwin` fixed between 2 and 6 iterations), environment padding of 0–96 bytes doesn't move it, and the
+  levels cluster in time (35 processes of a rerun all high) where a stack or ASLR mode would mix within a rerun. Two
+  signs it's kernel work: floors at two iteration counts don't fit a straight line, and short runs' minimums step by 25.
+  So compare variants measured in the same minutes (`Tools/ct-check` runs them round-robin), and accept a whole run's
+  few hundred (`--floor`): noise 0 doesn't mean nothing is billed.
+
+## Decoder counts from what takes the output (2026-12-21)
+
+`Writeups/Decoder-Widths-Plan-2026-12-21.md`; `NativeArchives/RESULTS.md`, same date.
+
+- **The useful decoders are the rate of whatever takes the output in order over one core's decoding rate**, not a property
+  of the format: LZ4 with a content checksum is flat from 4–6 decoders, Zstandard into one file from 6–8, and both use all
+  32 when nothing is in order. A ratio of two core-bound rates carries to other chips; a disk's rate has to be seen.
+- **More workers than a memory budget runs at once is slower, not idle**: their turns fall to efficiency cores too, which
+  hold their share of the budget longest (7z with 64 MiB dictionaries in 1 GiB: 1,026 ms with 24 workers, 1,109 with
+  32). Doubling the budget didn't win it back.
+- **Timing a disk from an extraction's own writes needs all of them, over the time any is in flight.** Summed per call,
+  five at once read as a fifth of the rate; with some large writes left out, a third. Err high: too few decoders cost time
+  in proportion, too many a little processor time and memory.
+- **A count read from `hw.perflevel0` isn't the performance cores** on an M5 Pro or Max (its "Super" cores: 5–6 of 15–18).
+- **glibc hides `sched_getaffinity` without `_GNU_SOURCE`**: declare it with `@_extern(c)`. A macOS build says nothing about
+  the `#else` branch: run `Tools/linux swift PKG test` after touching one.
+- **One run of a file-system row proves nothing**: Xcode "20% slower at 32 decoders" and RAR's 12% were both noise over
+  several rounds.
+
+## One slab for a task's async frames (2026-12-21)
+
+`Disk/RESULTS.md`, same date; `Bytes/Sources/BytesAsync/TaskStack.swift`.
+
+- **An async function with a large frame costs a malloc each time a task first gets that deep**: frames come from the task
+  allocator's slabs (1 KiB, or the frame's size), and growing a struct held across an `await` can add one per task with
+  nothing in the source to show it (`FileOutput` with resource forks: +43 an extraction). `Tools/allocations --history
+  --keep` shows them as `swift::StackAllocator` under the caller.
+- **The allocator reuses a slab that empties, so take one large slab first**: `await reserveTaskStack()` as a child task's
+  first call, with everything large in a function called after it (a closure's own frame is allocated before it runs). Only
+  where a task takes several slabs: elsewhere it's a malloc more. `swift_task_alloc` can't be called by name (the compiler
+  reserves it, and says it will be an error).
+- **An optional large struct held across an `await` costs its full size, `nil` or not**: the frame reserves it, so a rarely
+  used writer or decoder state belongs behind a reference or in the function that needs it.
+- **A threshold left failing hides the next regression**: these rows had been over since 2026-12-13, explained in passing
+  as "slabs", and never fixed or re-taken.
+- **A name with spaces has no threshold**: package-benchmark writes none for it (#373), so ZIP's rows were never gated.
+  Gated rows get names of their own (`Allocations-…`).
+- **`isEmpty` and `indices` on an array of a type of your own are unspecialized calls** (Swift 6.4.4): `links.isEmpty`
+  called `Collection.isEmpty` through the array's conformance, looked up at run time: 6–9 mallocs a type, once a process,
+  even in a pass that returned at once. `count == 0` and `0..<count` are a load. `Tools/calls BINARY . --callee
+  '^(Collection\.isEmpty|RandomAccessCollection<>\.indices)'` lists them. Fixing one line moves the lookup to the next.
+- **Start tasks from `withThrowingDiscardingTaskGroup`, `try?`, even where nothing throws**: the non-throwing discarding
+  group boxes each child's closure once more (32 bytes a task; 23 of an extraction's 364 mallocs with 24 writers).
+- **Levels, batches, and other small loops in turn each start their own workers**: `min(width, count)` started six tasks for
+  a level of six directories, 22 times. Give a worker several items, and run one worker's worth without a task.
+- **Counts that follow the cores need rows with fixed cores**: re-taking thresholds on a Mac with more cores hid a real rise
+  (+8 on `SDK-aar`) among ten that were only the extra workers. Rows sized by a described `SystemResources` compare across
+  Macs. It describes worker counts, never the hardware: name them so (`-8P2E`), and ask `Tools/machine` what this Mac is.
+- **Reserving a task's stack isn't free where the frames already fit**: `reserveTaskStack()` in the block decoders' tasks
+  added a malloc each (their first frame, 100 KB, is a slab of its own). Read the stacks before applying a fix by analogy.
+- **A tolerance isn't a threshold**: `thresholds:` in a benchmark's configuration only says how far from the recorded value
+  is allowed. With no file in `Thresholds/`, nothing is compared: HTTPBytes' 26 zero-malloc gates never ran. After adding
+  a gate, record it and see `thresholds check` say EQUAL.
+- **Context switches in a zero-threshold row are macOS preempting it**: they move between rows from run to run, with no
+  mallocs or system calls. Repeat the row; don't raise the threshold.
+- **Choosing a free resource by listing who holds it is a race**: two `Tools/linux` runs started together both saw
+  `swift-linux-cache` free, and one VM failed to start ("The storage device attachment is invalid"). A run now claims its
+  volume with `flock` on a descriptor the `exec`ed `container` inherits: released by the kernel, however the run ends.
+- **Tests that state what a Mac's disk does fail everywhere else, and hide what they were for**: Disk's suite had 47
+  failing tests on Linux (1,479 issues) and one that hung, none of them Disk's bug. Say what's expected in terms of a disk
+  measured apart from the code under test (DiskTestSupport's `TestDisk`): `spelling(_:of:)` for a name that collides
+  here, `kept(_:_:)` for metadata, `.needs(…)` only where nothing is left to check. Converted that way, most run rather
+  than skip.
+- **A finish order isn't a scheduling rule**: "the younger extraction ends last" held only while the older one's queue
+  never ran dry, which Linux's faster disk calls ended. Count the event the rule forbids (`VolumeSlots.handOvers`), and
+  break the rule once to see the count move.
+- **A reference must read the same data**: swift-foundation on Linux carries its own zone database (another version, with
+  names the system doesn't install), so it can't check a reader of `/usr/share/zoneinfo`; `localtime_r` can. Darwin's
+  `localtime_r` in turn is an hour off after 2037 in Greenland.
+- **An exit test's reasons**: what the child writes to stderr isn't shown, so a failed `precondition` says only `SIGTRAP`.
+  Print the findings, exit with success, and check `observing: [\.standardOutputContent]`.
+- **A closure literal in `addTask` is a malloc for every task, even one capturing a single object**: its context holds the
+  `@isolated(any)` isolation too. Make one `ChildTaskBody` (BytesAsync) before the loop, pass it to every `addTask`, and let
+  each task take what differs (its index) from a counter: 5–111 fewer mallocs in 32 gated rows.
+- **A count that varies within one run is a choice made at run time**: print each iteration's allocation sizes
+  (`malloc_logger`) and subtract the usual run's; the difference names the thing (a writer more: 304 + 1,016 + 8,336).
+- **Reference tools fail quietly, and some write where they shouldn't**: Apple's `ar x` extracts nothing from a GNU
+  long-name archive and exits 0, and wrote `../../e` outside its directory; 7zz stops at a `.deb`'s `data.tar`, and joins a
+  split file with a middle part missing, "Everything is Ok"; bsdtar 3.8 can't open RPM 6's payload; `dpkg-deb -R` loses
+  some folders' times; cabextract stops early at Quantum windows 10, 13, 14. Choose the reference per form, count its
+  files, and run none of them on hostile names.
+- **A verdict needs its "couldn't check"**: `test` passed a tampered RPM whose header digest was unreadable, because a digest
+  that didn't parse became "no digest" and nobody read the result. Present but malformed is a failure; absent is said.
+- **A range of a file is already a stream**: `ParallelStreamSource` and `StreamBlockSource` take one, so a container holding a
+  compressed tar or cpio needs a header reader and no decoder (`.deb`, `.rpm`; `.pkg` next).
+- **Two extractions into one destination aren't one**: totals restart, the first run's folder times are spoiled by the second,
+  a stateful filter is spent, and failures lose their prefix. Walk both sources into one plan.
+- **Installing a formula can change the tools under the Tools**: Homebrew's `dpkg` brings a Perl without `syscall`. Name
+  `/usr/bin/perl` where it matters; a `perl()` shell function isn't a substitute (a process between, so Ctrl-C breaks).
+- **Damage that shortens an archive looks like its end**: in all three containers written on 2026-12-22 a reviewer found damage
+  that passed `test` silently (an LHA header after the first, a cabinet set's middle member, an RPM's digest), and their
+  suites didn't. Test every byte of every header, one at a time, and require each change to be reported or harmless; say
+  `Archive.damage` for what isn't an entry's own.
+- **A checksum can cost more than the decoder it checks**: CRC-16 a byte at a time took 0.21 s for what LHA's decoder does in
+  0.11; folded with PMULL it's 42 GB/s (`CRCFold`).
+- **A type's constants belong in a rules protocol's static properties**: `PairedCodeTable<RARCodeRules>` compiled to the machine
+  code the hard-coded table had; a stored `maximumLength` is loaded wherever a function isn't inlined.
+- **Being valid Shift-JIS proves nothing**: `référence` in code page 437 or Latin-1 is valid double-byte text. Weigh characters
+  that can't be an accented letter and a plain one against those that can, over the whole archive (`CodePage932.Evidence`).
+  Split names at 0xFF before decoding, and at `\` and `|` after (both are trail bytes).
+- **Bits that aren't a code near the input's end may be a code still arriving**: ask for input before calling them invalid.
+- **Swift 6.4.4 crashes in IRGen** on `Task { () async throws(SomeError) in … }` in a debug test build: leave that closure's
+  throws untyped (not reduced or reported).
+- **A specification can be wrong where it's most precise**: the Cabinet SDK's LZX document has the sign of the code-length
+  differences reversed, the aligned code in the wrong place, two slot counts wrong, and 6 for 10 in E8's exempt bytes. An
+  encoder written from the text and decoded by two other tools finds each in minutes; the same misreading in our encoder and
+  decoder would have agreed with itself.
+- **A division whose divisor is known before its dividend**: take the reciprocal early (`2^40 / d + 1`, then a multiply and a
+  shift), out of the dependency chain (Quantum: −6% cycles).
+- **`array.first { }.map { }` in unspecialized generic code** (a generic class in another module) allocated twice a call; a
+  loop allocates nothing.
+- **A parameter only some archives need costs all of them**: disk numbers in ZIP's entry parser took 19 instructions an entry
+  through register allocation alone. A second pass, for sets only, costs the others none.
+- **Spans inside `#expect` crashed Swift 6.4.4** ("Broken module found"): copy to an array first.
+- **A set's own damage hides behind an archive stored in it**: a ZIP set of `.docx` files without its last part ends inside a
+  stored archive, whose end record opens as the whole, one file listed, exit 0. The "bytes before the archive" that explain a
+  self-extractor explain this away too: a set that starts with a local header has none. A `try?` on the set's error hid it.
+- **A decoder's "finished" may be a frame's end**: LZ4's and Zstandard's report it when their input stops between frames, so a
+  volume (or a staging buffer) ending there read as a damaged stream. Ask for more input before believing it.
+- **Say what shows a format's end before reading it from parts**: a size in its header (ZIP, 7z, StuffIt, XAR, cabinets with
+  their signature), an end mark (RAR5's header, tar's zeros with only zeros after them, LHA's 0 byte, cpio's trailer), or
+  nothing (Apple Archive, `ar`, `.Z`, a joined file). A tar missing part of an entry can still end well, in the zeros after a
+  file's data; only the part's size shows that. `7zz x` joins numbered parts over a gap and says "Everything is Ok".
+- **StuffIt 5's headers do carry CRCs** (CRC-16/ARC with its own bytes as zeros; every archive StuffIt wrote matches, and some
+  tools' never do), and all 154 signed cabinets among the samples place their signature exactly after their stated size.
+- **A table over formats, damage, and uses found what a review didn't**: 15 kinds of set, about 40 kinds of damage, and `list`,
+  `test`, `extract`, `info`, each required to be reported or right. Silent until then: a tar with a part cut to a byte or two
+  parts swapped, a `.z02` cut short, a RAR 4 file header with a wrong CRC, a StuffIt or cabinet set with another's first part.
+  Undo each fix once to see a test fail: two of twelve weren't covered.
+- **`7zz-zstd` can't read its own `brotli:long` archives**, and malloc rows that follow the number of workers move by 5 to 10
+  under load: compare with the base, interleaved, before blaming a change.
+- **Agents of one session share its scratchpad**: an agent wrote its own `e.pl` over the coordinator's edit script of the same
+  name, and the next "edit" ran the agent's unfinished changes on the repository, silently. Give each worker a directory
+  of its own for scripts, make a script print what it did, and read that line (a copy of the tree taken just before
+  showed the fifteen files and put them back).
+
+## A shared verification loop, and what a generic one costs its workers (2026-12-22)
+
+`checkEach` (BytesAsync) replaced ZIP's and LHA's verification loops and made StuffIt's and XAR's parallel. The first form
+had the same instructions as ZIP's own loop and 190 mallocs for 150, and 17% more CPU time.
+
+- **Equal instructions, more cycles: again a count that every worker writes.** `entries[item]` inside a conformance's
+  `check` (its `self` a large struct, passed indirectly) was copied before it was used, and the copy retains the archive's
+  mapping: 2,000 small files on 17 workers, +17% CPU. In the closure it replaced, the array was a captured value and the
+  entry was borrowed in place. Neither a local `let` of the array nor `entries.span[item]` changed that; an
+  `@inline(never)` method taking the array and the index did. Look for it with `Tools/calls … --callee 'copy|retain'` on
+  the item's function, and compare CPU time, not instructions.
+- **A noncopyable state made inside an async closure costs its frame.** `if worker.state == nil { worker.state = make() }`
+  put four copies of a 3.4 KB decoder in the closure's async frame: two more slabs a worker (`Tools/allocations --history`
+  names the partial apply). Made by a synchronous closure (`forEachClaimed`'s `state:`) it costs none.
+- **Two escaping closures that capture a struct are two boxes; capturing one object, none.** Putting what both need in a
+  final class made one allocation of three.
+- **A protocol for what a closure would do**, where the caller's budget is a decoder's mallocs and nothing else: a
+  conforming struct is passed without a box (StuffIt verifies on one worker with 2).
+- **`associatedtype State: ~Copyable` works in Swift 6.4** without a feature flag, constraints on its users, or a class.
+- **A debug build doesn't rebuild the clients of an `@export(implementation)` function whose body changed** (Swift Build,
+  6.4.4): the tests passed with the function broken until a file of theirs was touched. Touch the client before
+  believing a mutation test, or a pass.
+- A function made `@concurrent` that wasn't took 30–40 µs more a call, whatever its size: probably the hop (not isolated).
+
+## Cold archives: the advice that waits, and a window its readers share (2026-12-22)
+
+Every mapped reader got about 500 MB/s from an archive that wasn't cached, and no benchmark said so: each rereads one file.
+Numbers: `Disk/RESULTS.md`, "cold archives", and each format's.
+
+- **Measure cold as well as warm.** A fresh APFS clone (`cp -c`) is cold, and read once (`cat`) it's warm: `hyperfine -N
+  --prepare` with a new clone for each run, before and after interleaved. A stored ZIP was 258 ms cold and 32 warm.
+- **`madvise(MADV_WILLNEED)` waits on macOS; `fcntl(F_RDADVISE)` doesn't.** The first took 54 ms for 146 MB (the reading itself,
+  on the caller's thread), the second 5, for the same reads; cached already, 54 and 12 µs for 16 MiB. Time the advice
+  call apart from the work: the windows of `WILLNEED` RAR had since 2026-12-10 looked like a gain because a fault a page is worse still.
+  `F_RDADVISE` takes a descriptor: keep the one the file was mapped with. (Linux's `madvise` starts the reads and returns.)
+- **Try the ways before believing one is slow.** `pwrite` from a cold mapping looked like the slow part; with its pages on
+  their way it beat `fcopyfile`, a read buffer, and eight threads reading.
+- **Cut the read-ahead by the file's positions, not by each reader's.** Stretches of 16 MiB, remembered in the mapping, one to four
+  ahead of a reader: many writers of small entries, runs decoded in parallel, and one long stream ask once between them, one call
+  for 64 MiB. A
+  window per reader asked for nothing under 1 MiB, so archives of small files had none.
+- A window of 16 MiB refilled at half fell behind the disk (60 ms against 37 at 32 MiB): size it by what's read while one
+  request is on its way, then stop (128 MiB did no better).
+- **A walk over headers is a chain of faults** (LZMA2's chunks, RAR's volumes): each place comes from the header before, so
+  nothing overlaps. If what's between them is read next anyway, ask for it as the walk goes.
+- An end estimated anew at every step moves: a request "to the end" then asks for a few bytes more each time. Ask again only
+  from the end last asked for.
+- Debug suites can run three times slower on every core than on 8 (`--experimental-maximum-parallelization-width 8`: Disk's 76 s →
+  21 s, 1,980 → 217 s of CPU): unoptimized code's reference counts, contended. Two suite times compare only at the same width.
+- **A benchmark that rereads one file never sees the disk**: every mapped reader here stalled on page faults for an archive not
+  in the page cache (146 MB stored: 260 ms against 37), and every row was warm, so none showed it. A comparison script did, by
+  accident: it gave `unwrap` a fresh clone (cold) and the other tools the original (warm). Time both, and start every tool
+  alike (`compare-cli`, `--cold`). `F_RDADVISE` on a descriptor returns at once; `madvise(MADV_WILLNEED)` waits on macOS.
+- **A limit that isn't recorded isn't checked, again**: NativeArchives' records said "thresholds of 0 mallocs on every `Match`
+  row", and it had no `Thresholds/` folder. After writing such a sentence, run the check and see it name the rows.
+
+## A second location for a package, and checking verdicts against other tools (2026-12-22)
+
+- **SwiftPM warns of two locations for one package identity, even when the root's is a path** ("Conflicting identity … will be
+  escalated to an error"): package-benchmark asks for apple/swift-argument-parser, NativeArchives wanted the fork. A mirror
+  (`swift package config set-mirror`, both spellings of the URL, with and without `.git`) sends every request to the fork, takes
+  `branch:`, pins the commit in `Package.resolved`, and shows none of the dependency's own warnings. Xcode reads the same file from
+  `PROJECT.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/configuration/mirrors.json`.
+- **A launch's instructions include the runtime's first uses**: argument-parser's first parse costs 6–8 M and the next 1.9 M. An inserted
+  dylib that interposes `swift_dynamicCast`, `swift_getGenericMetadata`, and the like, reading `proc_pid_rusage` around each, says which.
+- **Sweep real archives with every tool before trusting "damaged"**: `unwrap test` over all of `TestData`, then `7zz`, `unar`, and `unrar` on
+  what it refused, found two wrong verdicts the suites had missed. `lsar -t` passes nearly anything, so `unar` alone means little; and check
+  that each tool ran (`unrar` wasn't on PATH, which looked like "passes none").
+- **macOS's `tar` writes pax sparse entries** (`GNU.sparse.major=1`) for any file with holes, without being asked.
+- **A disk image can start like a compressed file** (ULFO: `bvx2`, ULMO: xz, UDBZ: bzip2): only `koly`, 512 bytes from the end, says what it is.

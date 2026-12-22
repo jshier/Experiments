@@ -16,7 +16,7 @@
 #   mise run bench [--app APP] [--rounds N] [--xcode] [--keep] [ARCHIVE...]   the app's baseline (RESULTS.md)
 #   mise run compare [--old UNWRAP|none] [--new UNWRAP] [--rounds N] [--out DIR] [SET...]   `unwrap` against an older
 #                                                    one and each format's usual tool (Scripts/compare-cli; --help)
-#   mise run icons                                   AppIcon and AppIcon-Debug, drawn by Icon/make-icon.swift
+#   mise run icons                                   AppIcon and AppIcon-Debug (Icon Composer documents), by Icon/make-icon.swift
 #
 # The two builds are separate apps: their own names, bundle identifiers (com.jonshier.Unwrap,
 # com.jonshier.Unwrap.debug), icons, log subsystems, and Application Support folders, and the Debug build's document
@@ -1174,18 +1174,19 @@ done
 {% endraw %}
 '''
 
-# Icon/make-icon.swift draws both icons (CoreGraphics and CoreText, no assets); each appiconset's Contents.json is
-# checked in. Skipped while both PNGs are newer than the program: `mise run --force icons` draws them anyway.
+# Icon/make-icon.swift writes both icons as Icon Composer documents (SVG layers from CoreGraphics paths, glass
+# settings in icon.json), which Xcode compiles; both are checked in. Skipped while both are newer than the program:
+# `mise run --force icons` writes them anyway. Look without Icon Composer: `"$(xcode-select -p)/../Applications/Icon
+# Composer.app/Contents/Executables/ictool" Unwrap/AppIcon.icon --export-image --output-file OUT.png --platform macOS
+# --rendition Default --width 512 --height 512 --scale 2` (renditions Default, Dark, TintedLight, TintedDark,
+# ClearLight, ClearDark; the tinted ones take --tint-color HUE --tint-strength S).
 [tasks.icons]
-description = "Draw the app icons: AppIcon (Release) and AppIcon-Debug (the DEBUG sash)"
+description = "Write the app icons: AppIcon (Release) and AppIcon-Debug (the DEBUG sash), as Icon Composer documents"
 sources = ["Icon/make-icon.swift"]
-outputs = [
-  "Unwrap/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
-  "Unwrap/Assets.xcassets/AppIcon-Debug.appiconset/AppIcon.png",
-]
+outputs = ["Unwrap/AppIcon.icon/icon.json", "Unwrap/AppIcon-Debug.icon/icon.json"]
 run = [
-  "swift Icon/make-icon.swift Unwrap/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
-  "swift Icon/make-icon.swift --debug Unwrap/Assets.xcassets/AppIcon-Debug.appiconset/AppIcon.png",
+  "swift Icon/make-icon.swift Unwrap/AppIcon.icon",
+  "swift Icon/make-icon.swift --debug Unwrap/AppIcon-Debug.icon",
 ]
 
 [tasks.compare]

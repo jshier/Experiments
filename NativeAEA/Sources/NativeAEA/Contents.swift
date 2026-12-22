@@ -297,7 +297,7 @@ enum ContentWalk {
     /// - Returns: `true` if a body or `decide` stopped the walk.
     nonisolated(nonsending) static func read<Source: ChunkSource>(
         _ source: Source, format: StreamFormat, assurance: ContentAssurance, counter: ContentReadCounter?,
-        decide: Decide, range: Range<Int>?, verifies: Bool, begin: Begin, piece: Piece, end: End
+        decide: Decide, range: Range<Int>?, verifies: Bool, begin: Begin, piece: Piece, end: End, package: PackageWalk? = nil
     ) async throws(AEAError) -> Bool {
         // The bodies are the caller's, used only during this call: the sink holds them for the walk. They're made
         // escaping one at a time by local functions (which may capture the others, being passed on only as
@@ -312,10 +312,25 @@ enum ContentWalk {
                             decide: decide, begin: begin, piece: piece, end: end, range: range, verifies: verifies, assurance: assurance,
                             ledger: ledger
                         )
+                        // A `.deb`'s control archive first, before the data's decoding starts: a read that stops in
+                        // it decodes none of the data.
+                        func observe(_ control: some ChunkSource) -> any ChunkSource {
+                            ObservedSource(control, counter: counter, ledger: ledger)
+                        }
+                        do throws(AEAError) {
+                            try await package?.walkControl(into: &sink, offsetBit: 0, observing: { observe($0) })
+                        } catch {
+                            if sink.stopped { return true }
+                            throw error
+                        }
                         let failure: AEAError? = await observed.withDecoding { _ in
                             do throws(AEAError) {
                                 try await observed.prepare()
-                                try await format.walk(observed, into: &sink)
+                                if let package {
+                                    try await package.walkData(observed, format: format, into: &sink, offsetBit: package.listingBit)
+                                } else {
+                                    try await format.walk(observed, into: &sink)
+                                }
                                 return nil
                             } catch {
                                 return error
@@ -463,7 +478,7 @@ public extension StreamArchive {
     ) async throws(AEAError) -> Bool {
         try await ContentWalk.read(
             source(options, heldBeyondDecoding: 0), format: streamFormat, assurance: .none, counter: counter,
-            decide: decide, range: range, verifies: verifies, begin: begin, piece: piece, end: end
+            decide: decide, range: range, verifies: verifies, begin: begin, piece: piece, end: end, package: package
         )
     }
 }

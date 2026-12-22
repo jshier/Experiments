@@ -57,8 +57,9 @@ let benchmarks: @Sendable () -> Void = {
     // MARK: Verifying
 
     // Every fork decoded and its CRC checked, nothing written: one reader (a decoder and a 1 MiB buffer) for the run.
-    // Thresholds (`Thresholds/…Verify-*`): the reader's mallocs, not one per fork.
-    for (row, name) in rows {
+    // Thresholds (`Thresholds/…Verify-*`): the reader's mallocs, not one per fork. One worker, so that counts don't depend on who
+    // claims what; the parallel row's threshold allows for that (a worker is its task and a reader).
+    for (row, name, workers) in rows.map({ ($0, $1, 1) }) + [("parallel", Samples.application, 8)] {
         Benchmark(
             "Verify-\(row)",
             configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident, .throughput])
@@ -68,7 +69,7 @@ let benchmarks: @Sendable () -> Void = {
             var failures: [StuffItFailure] = []
             benchmark.startMeasurement()
             for _ in benchmark.scaledIterations {
-                failures = try await archive.verify()
+                failures = try await archive.verify(workers: workers)
             }
             benchmark.stopMeasurement()
             precondition(failures.isEmpty, "\(name): \(failures)")

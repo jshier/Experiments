@@ -91,7 +91,7 @@ extension ArchiveReading {
     /// ``ArchiveOptions/selection`` decided on this archive's catalog, or `nil` without a selection.
     func chosenEntries(_ options: ArchiveOptions) async throws(ArchiveError) -> ChosenEntries? {
         guard let selection = options.selection else { return nil }
-        let catalog = try await catalog(options: ContentOptions())
+        let catalog = try await catalog(options: options.contentOptions)
         let choice = catalog.extractionChoice(selection)
         let selected = choice.selected.map { catalog.locations[$0].primary }
         return ChosenEntries(

@@ -90,7 +90,7 @@ struct SevenZipContentSource: ContentSource {
         let size = Int(entry.size)
         // A model too large to keep (PPMd's is allocated whole, whatever the file's size): its share of the writers'
         // budget first, its memory given back with it after the file.
-        let memory = FolderDecoder.memory(of: state.archive.database.folders[entry.folder], in: state.archive.database)
+        let memory = FolderDecoder.memory(of: state.archive.database.folders[entry.folder], in: state.archive)
         let budgeted = memory.model > state.keptMemory ? memory.total : 0
         if budgeted > 0 {
             guard await state.writersBudget.acquire(bytes: budgeted) else { throw .source(.cancelled) }
@@ -120,20 +120,24 @@ struct SevenZipContentSource: ContentSource {
         try Self.check(entry, crc: crc)
     }
 
-    /// A stored file: straight from the mapping.
+    /// A stored file: straight from the mapping (each volume's part of it, in a set).
     private nonisolated(nonsending) func writeStored(_ entry: SevenZipEntry, offset: Int, to output: inout FileOutput) async throws(EntryError<SevenZipError>) {
         let size = Int(entry.size)
-        let file = state.archive.file
-        // Unsafe: the mapping's bytes for the entry (pack streams are checked against the file's size when the header is
-        // read). Safe: `state.archive` keeps the mapping alive past this write.
-        let bytes = unsafe RawSpan(_unsafeBytes: file.buffer(offset..<(offset + size)))
+        let parts = state.archive.parts
         var crc: UInt32 = 0
-        var position = 0
-        while position < size {
-            let piece = bytes.extracting(position..<min(position + Self.storedPieceSize, size))
+        var position = offset
+        let end = offset + size
+        var readAhead = MappedFile.ReadAhead(readsWhole: state.readsWhole)
+        while position < end {
+            // What's read ahead: this file's bytes to its end (a large one's), or the archive's.
+            readAhead.advance(parts, from: position, to: end)
+            let run = parts.run(at: position..<min(position + Self.storedPieceSize, end))
+            // Unsafe: the mapping's bytes for the piece (pack streams are checked against the archive's size when the
+            // header is read). Safe: `run` keeps the mapping alive past this write.
+            let piece = unsafe RawSpan(_unsafeBytes: run.file.buffer(run.range))
             crc = CRC32.checksum(piece, continuing: crc)
             try await Self.write(piece, to: &output)
-            position += piece.byteCount
+            position += run.range.count
         }
         try Self.check(entry, crc: crc)
     }
@@ -188,8 +192,8 @@ struct WriterKit {
     let decoder: FolderDecoder
     private var storage: RawStorage?
 
-    init(archive: ArchiveStorage) {
-        decoder = FolderDecoder(archive: archive)
+    init(archive: ArchiveStorage, readsWhole: Bool) {
+        decoder = FolderDecoder(archive: archive, readsWhole: readsWhole)
     }
 
     /// The writer's buffer, made (at its full size, touched only as far as files reach) on first use.
@@ -205,6 +209,8 @@ struct WriterKit {
 /// that are one item are Disk's to order: a later one waits for or supersedes the earlier.)
 final class SourceState: Sendable {
     let archive: ArchiveStorage
+    /// ``SevenZipExtractionOptions/readsWhole``.
+    let readsWhole: Bool
     /// A kit per writer, made on its first decoded file.
     let kits: WriterLocal<WriterKit>
     /// The writers' decoder memory for models over ``FolderDecoder/keptMemory`` (``SevenZipExtractionOptions/decoderMemory``;
@@ -217,7 +223,9 @@ final class SourceState: Sendable {
 
     init(archive: ArchiveStorage, writers: Int, options: SevenZipExtractionOptions) {
         self.archive = archive
-        kits = WriterLocal(writers: writers) { WriterKit(archive: archive) }
+        let readsWhole = options.readsWhole
+        self.readsWhole = readsWhole
+        kits = WriterLocal(writers: writers) { WriterKit(archive: archive, readsWhole: readsWhole) }
         writersBudget = AsyncByteBudget(capacity: options.decoderMemory)
         keptMemory = options.keptMemory
         beforeWrite = options.beforeWrite

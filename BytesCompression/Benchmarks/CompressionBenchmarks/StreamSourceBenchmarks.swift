@@ -159,11 +159,12 @@ enum StreamSourceFixtures {
 /// One compressed stream into NativeAEA's 1 MiB blocks: multi-block `.xz` (`-3`, 512 KiB blocks: `xz -T0`'s shape at
 /// a smaller size), Zstandard in 512 KiB frames (pzstd's shape), `bzip2 -9` (one stream, its blocks found by scanning),
 /// and `lz4 -B5` (one frame of 256 KiB blocks), each decoded in parallel (`ParallelStreamSource`, every core) and in
-/// order (`StreamBlockSource`), at 8 and 32 MiB; and, at 32 MiB, `.lz4` of 4 KiB blocks in a frame of 4 MiB ones.
-/// Setup checks every block against the input.
+/// order (`StreamBlockSource`), at 8 and 32 MiB, and at the smallest size each decodes in parallel through `make`
+/// (``StreamSourceFixtures/smallMegabytes(_:)``: a few units, where decoders a stream doesn't need showed); and, at
+/// 32 MiB, `.lz4` of 4 KiB blocks in a frame of 4 MiB ones. Setup checks every block against the input.
 func registerStreamSourceBenchmarks() {
     let small = ExternalTool.locate("lz4") != nil ? [("lz4 4 KiB blocks", [32])] : []
-    for (format, sizes) in StreamSourceFixtures.formats.map({ ($0, [8, 32]) }) + small {
+    for (format, sizes) in StreamSourceFixtures.formats.map({ ($0, [StreamSourceFixtures.smallMegabytes($0), 8, 32]) }) + small {
         for megabytes in sizes {
             let fixture = Lazy { StreamSourceFixtures.fixture(format, megabytes: megabytes) }
             for parallel in [true, false] {
@@ -175,6 +176,9 @@ func registerStreamSourceBenchmarks() {
                     }
                 } setup: {
                     let fixture = fixture.value
+                    if parallel {
+                        precondition(fixture.source(parallel: true) is ParallelStreamSource<MemoryFileStage>, "\(name): not decoded in parallel")
+                    }
                     let (count, matches) = await fixture.decode(parallel: parallel, checked: true)
                     precondition(count == fixture.original.count && matches, "\(name): wrong result")
                 }
@@ -207,28 +211,56 @@ func registerStreamSourceAllocationBenchmarks() {
             }
         }
     }
+    // Streams of a few units (2–5) with every core asked for, as NativeAEA asks: a decoder starts per unit queued, so
+    // the count follows the units on any Mac of 5 cores or more (before, each decoder not needed was ~6 mallocs:
+    // Writeups/R3-Second-Pass-Plan-2026-12-21.md).
+    for format in StreamSourceFixtures.formats where format != "xz" {
+        let megabytes = StreamSourceFixtures.smallMegabytes(format)
+        let fixture = Lazy { StreamSourceFixtures.fixture(format, megabytes: megabytes) }
+        let name = "Allocations:Stream_\(format)_parallel_\(megabytes)MiB"
+        Benchmark(name, configuration: StreamSourceFixtures.allocations) { (benchmark: Benchmark) async in
+            let fixture = fixture.value
+            for _ in benchmark.scaledIterations {
+                await blackHole(fixture.decode(parallel: true))
+            }
+        } setup: {
+            let fixture = fixture.value
+            // In parallel, not `make`'s fallback for a stream it won't split (a smaller fixture would measure that).
+            precondition(fixture.source(parallel: true) is ParallelStreamSource<MemoryFileStage>, "\(name): not decoded in parallel")
+            let (count, matches) = await fixture.decode(parallel: true, checked: true)
+            precondition(count == fixture.original.count && matches, "\(name): wrong result")
+        }
+    }
 }
 
 extension StreamSourceFixtures {
     /// 8 MiB rows take 5–150 ms, 32 MiB ones 20–600 ms: as many samples as fit in a second, at most 20. System calls and
     /// context switches: every thread's, the reads and the hand-offs between units.
+    /// The small rows (``smallMegabytes(_:)``) take 0.2–4 ms in parallel and up to about 11 ms in order (bzip2's 4 MiB):
+    /// up to 100 samples.
     static func timing(megabytes: Int) -> Benchmark.Configuration {
         .init(
             metrics: [.wallClock, .instructions, .throughput, .cpuTotal, .syscalls, .contextSwitches],
             warmupIterations: 0,
             scalingFactor: .one,
             maxDuration: .seconds(1),
-            maxIterations: megabytes > 8 ? 5 : 20
+            maxIterations: megabytes > 8 ? 5 : megabytes > 4 ? 20 : 100
         )
     }
 
-    /// Mallocs per decode (counted in every thread): the thresholds come from `benchmark thresholds update`. Within 16:
-    /// decoders make their read buffers and state on their first unit, so the count depends on how many of the 10 took
-    /// one (151–163 on one 8 MiB row across runs); something per unit would grow 4x from 8 to 32 MiB.
+    /// The smallest stream of the format that `make` decodes in parallel, in MiB of content: 1 (2 units: `.xz` blocks,
+    /// Zstandard frames, `.lz4` runs), or 4 for bzip2 (`make` scans only files of 1 MiB or more: 4 MiB is 1.3 MB, 5 blocks).
+    static func smallMegabytes(_ format: String) -> Int {
+        format == "bzip2" ? 4 : 1
+    }
+
+    /// Mallocs per decode (counted in every thread): the thresholds come from `benchmark thresholds update`. Within 6:
+    /// decoders make their state on their first unit, so the count depends on how many of the 10 took one. (It was 16,
+    /// which would have passed the regressions found on 2026-12-21.)
     static var allocations: Benchmark.Configuration {
         .init(
             metrics: [.mallocCountTotal], warmupIterations: 1, maxIterations: 5,
-            thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 16])]
+            thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 6])]
         )
     }
 }

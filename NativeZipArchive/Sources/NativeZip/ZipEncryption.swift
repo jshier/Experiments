@@ -121,27 +121,35 @@ enum WinZipAES {
     /// a corrupt or altered entry fails here, never reaching the decompressor. That reads the ciphertext twice (it's
     /// mapped, and HMAC-SHA1 with SHA instructions runs at about 3 GB/s) instead of decrypting it all into memory.
     ///
+    /// - Parameters:
+    ///   - payloadSize: The payload's size.
+    ///   - head: Its first bytes: the salt and the verifier, at least, unless it's shorter.
+    ///   - tail: Its last ``macSize`` bytes, unless it's shorter: the authentication code.
+    ///   - authenticate: Runs the authentication over the payload's bytes in a range (wherever they are).
     /// - Throws: ``Failure/badPassword`` if the verifier doesn't match; ``Failure/authenticationFailed`` if the HMAC
     ///   doesn't; ``Failure/truncated`` if the payload is too short for its header and code.
-    static func open(_ payload: RawSpan, bits: Int, password: RawSpan) throws(Failure) -> (cipher: AES, counter: AES.Counter, ciphertext: Range<Int>) {
+    @inline(__always)
+    static func open(
+        payloadSize: Int, head: RawSpan, tail: RawSpan, bits: Int, password: RawSpan, authenticate: (Range<Int>, inout HMAC<SHA1>) -> Void
+    ) throws(Failure) -> (cipher: AES, counter: AES.Counter, ciphertext: Range<Int>) {
         let saltSize = saltSize(bits: bits)
         let keyBytes = bits / 8
-        guard payload.byteCount >= saltSize + verifierSize + macSize else { throw .truncated }
+        guard payloadSize >= saltSize + verifierSize + macSize else { throw .truncated }
         let start = saltSize + verifierSize
-        let ciphertext = start..<(payload.byteCount - macSize)
+        let ciphertext = start..<(payloadSize - macSize)
 
-        let derived = deriveKeys(salt: payload.extracting(0..<saltSize), bits: bits, password: password)
+        let derived = deriveKeys(salt: head.extracting(0..<saltSize), bits: bits, password: password)
         let keys = derived.span.bytes
-        guard constantTimeEquals(keys.extracting((2 * keyBytes)..<(2 * keyBytes + verifierSize)), payload.extracting(saltSize..<start)) else {
+        guard constantTimeEquals(keys.extracting((2 * keyBytes)..<(2 * keyBytes + verifierSize)), head.extracting(saltSize..<start)) else {
             throw .badPassword
         }
         var mac = HMAC<SHA1>(key: keys.extracting(keyBytes..<(2 * keyBytes)))
-        mac.update(payload.extracting(ciphertext))
+        authenticate(ciphertext, &mac)
         var digest = InlineArray<20, UInt8>(repeating: 0)
         var span = digest.mutableSpan
         var bytes = MutableRawSpan(mutating: &span)
         mac.finalize(into: &bytes)
-        guard constantTimeEquals(digest.span.bytes.extracting(0..<macSize), payload.extracting(ciphertext.upperBound...)) else {
+        guard constantTimeEquals(digest.span.bytes.extracting(0..<macSize), tail) else {
             throw .authenticationFailed
         }
         return (AES(key: keys.extracting(0..<keyBytes)), AES.Counter(littleEndianFrom: 1), ciphertext)
@@ -169,7 +177,21 @@ struct PayloadDecryptor {
     /// - Returns: The number of bytes decrypted.
     mutating func decryptNext(from payload: RawSpan, into output: inout MutableRawSpan) -> Int {
         let count = min(output.byteCount, ciphertext.upperBound - position)
-        let piece = payload.extracting(position..<(position + count))
+        decrypt(payload.extracting(position..<(position + count)), into: &output)
+        return count
+    }
+
+    /// ``decryptNext(from:into:)`` from a payload that parts of a split archive cut: a piece the cut goes through is joined
+    /// in `scratch`.
+    mutating func decryptNext(from payload: CutPayload, into output: inout MutableRawSpan, scratch: inout RawStorage?) -> Int {
+        let count = min(output.byteCount, ciphertext.upperBound - position)
+        payload.withBytes(position..<(position + count), scratch: &scratch) { decrypt($0, into: &output) }
+        return count
+    }
+
+    /// Decrypts `piece`, the ciphertext's next bytes, into the start of `output`.
+    @inline(__always)
+    private mutating func decrypt(_ piece: RawSpan, into output: inout MutableRawSpan) {
         switch cipher {
         case var .traditional(traditional):
             traditional.decrypt(piece, into: &output)
@@ -178,7 +200,6 @@ struct PayloadDecryptor {
             aes.counterMode(piece, into: &output, counter: &counter)
             cipher = .aes(aes, counter)
         }
-        position += count
-        return count
+        position += piece.byteCount
     }
 }

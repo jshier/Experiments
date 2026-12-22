@@ -18,7 +18,7 @@ public enum TLSCipherSuite: UInt16, Sendable, CaseIterable {
     case chaCha20Poly1305SHA256 = 0x1303
 
     /// The AEAD's key length in bytes.
-    public var keyByteCount: Int {
+    package var keyByteCount: Int {
         switch self {
         case .aes128GCMSHA256: 16
         case .aes256GCMSHA384, .chaCha20Poly1305SHA256: 32
@@ -26,7 +26,7 @@ public enum TLSCipherSuite: UInt16, Sendable, CaseIterable {
     }
 
     /// The hash's output length in bytes: the length of every secret.
-    public var hashByteCount: Int {
+    package var hashByteCount: Int {
         switch self {
         case .aes128GCMSHA256, .chaCha20Poly1305SHA256: 32
         case .aes256GCMSHA384: 48
@@ -36,7 +36,7 @@ public enum TLSCipherSuite: UInt16, Sendable, CaseIterable {
     /// The most records one traffic key may protect before it must be updated (RFC 8446, 5.5): 2^24.5 full-size
     /// records for AES-GCM, to keep the AEAD's safety margin; for ChaCha20-Poly1305 the 64-bit sequence number
     /// runs out first.
-    public var recordLimit: UInt64 {
+    package var recordLimit: UInt64 {
         switch self {
         case .aes128GCMSHA256, .aes256GCMSHA384: 23_726_566 // ⌊2^24.5⌋
         case .chaCha20Poly1305SHA256: UInt64.max
@@ -45,7 +45,7 @@ public enum TLSCipherSuite: UInt16, Sendable, CaseIterable {
 }
 
 /// A record's content type (RFC 8446, 5.1).
-public enum TLSContentType: UInt8, Sendable {
+package enum TLSContentType: UInt8, Sendable {
     /// Sent unprotected for middlebox compatibility; ignored.
     case changeCipherSpec = 20
     /// An alert: a closure or an error.
@@ -57,7 +57,7 @@ public enum TLSContentType: UInt8, Sendable {
 }
 
 /// A TLS alert (RFC 8446, 6): the reason a connection ends, as an error. The raw value is its wire description.
-public enum TLSAlert: UInt8, Error, Sendable {
+package enum TLSAlert: UInt8, Error, Sendable {
     case closeNotify = 0
     case unexpectedMessage = 10
     case badRecordMAC = 20
@@ -88,19 +88,19 @@ public enum TLSAlert: UInt8, Error, Sendable {
 
     /// Whether the alert ends the connection as an error. All do but `closeNotify` and `userCanceled`, which
     /// TLS 1.3 sends at warning level.
-    public var isFatal: Bool { self != .closeNotify && self != .userCanceled }
+    package var isFatal: Bool { self != .closeNotify && self != .userCanceled }
 }
 
 // MARK: - Secrets
 
 /// A secret of the key schedule: as long as the suite's hash (32 or 48 bytes), and the suite it belongs to.
-public struct TLSSecret: Sendable {
+package struct TLSSecret: Sendable {
     /// The cipher suite whose hash made it.
-    public let suite: TLSCipherSuite
-    @export(implementation) var storage: InlineArray<48, UInt8>
+    package let suite: TLSCipherSuite
+    var storage: InlineArray<48, UInt8>
 
     /// The secret's bytes.
-    public var bytes: RawSpan {
+    package var bytes: RawSpan {
         @_lifetime(borrow self) get { storage.span.bytes.extracting(first: suite.hashByteCount) }
     }
 
@@ -110,7 +110,7 @@ public struct TLSSecret: Sendable {
     ///   - bytes: The secret: `suite.hashByteCount` bytes.
     ///   - suite: The cipher suite.
     /// - Precondition: `bytes` is `suite.hashByteCount` bytes.
-    public init(_ bytes: RawSpan, suite: TLSCipherSuite) {
+    package init(_ bytes: RawSpan, suite: TLSCipherSuite) {
         precondition(bytes.byteCount == suite.hashByteCount, "A \(suite) secret is \(suite.hashByteCount) bytes")
         self.suite = suite
         storage = InlineArray(repeating: 0)
@@ -135,7 +135,7 @@ public struct TLSSecret: Sendable {
     ///   - context: The context: a transcript hash, or empty (at most 255 bytes).
     ///   - output: Where the output goes.
     /// - Precondition: `label` is at most 249 bytes, `context` at most 255, and `output` at most 65,535.
-    public func expandLabel(_ label: StaticString, context: RawSpan, into output: inout MutableRawSpan) {
+    package func expandLabel(_ label: StaticString, context: RawSpan, into output: inout MutableRawSpan) {
         switch suite {
         case .aes128GCMSHA256, .chaCha20Poly1305SHA256:
             Self.expandLabel(label, context: context, into: &output, with: HKDF<SHA256>.Expander(pseudorandomKey: bytes))
@@ -179,18 +179,18 @@ public struct TLSSecret: Sendable {
     ///   - label: The label, without the `"tls13 "` prefix.
     ///   - transcriptHash: The hash of the handshake messages so far (``TLSTranscript``).
     /// - Returns: The derived secret.
-    public func derive(_ label: StaticString, transcriptHash: RawSpan) -> TLSSecret {
+    package func derive(_ label: StaticString, transcriptHash: RawSpan) -> TLSSecret {
         TLSSecret(suite: suite) { output in expandLabel(label, context: transcriptHash, into: &output) }
     }
 
     /// The next traffic secret, for a KeyUpdate (RFC 8446, 7.2): `HKDF-Expand-Label(secret, "traffic upd", "",
     /// Hash.length)`.
-    public var updated: TLSSecret {
+    package var updated: TLSSecret {
         TLSSecret(suite: suite) { output in expandLabel("traffic upd", context: RawSpan(), into: &output) }
     }
 
     /// The `finished_key` for a Finished message (RFC 8446, 4.4.4), from the handshake traffic secret that sends it.
-    public var finishedKey: TLSSecret {
+    package var finishedKey: TLSSecret {
         TLSSecret(suite: suite) { output in expandLabel("finished", context: RawSpan(), into: &output) }
     }
 
@@ -199,7 +199,7 @@ public struct TLSSecret: Sendable {
     ///
     /// - Parameter transcriptHash: The transcript hash up to the Finished message.
     /// - Returns: The verify data, `Hash.length` bytes.
-    public func verifyData(transcriptHash: RawSpan) -> TLSSecret {
+    package func verifyData(transcriptHash: RawSpan) -> TLSSecret {
         TLSSecret(suite: suite) { output in
             switch suite {
             case .aes128GCMSHA256, .chaCha20Poly1305SHA256:
@@ -225,21 +225,21 @@ public struct TLSSecret: Sendable {
 /// suite they're for.
 public struct TLSTrafficKeys: Sendable {
     /// The cipher suite.
-    public let suite: TLSCipherSuite
+    package let suite: TLSCipherSuite
     /// The AEAD key: `keyByteCount` bytes of 32.
-    public var key: InlineArray<32, UInt8>
+    package var key: InlineArray<32, UInt8>
     /// The IV.
-    public var iv: InlineArray<12, UInt8>
+    package var iv: InlineArray<12, UInt8>
 
     /// The key's bytes.
-    public var keyBytes: RawSpan {
+    package var keyBytes: RawSpan {
         @_lifetime(borrow self) get { key.span.bytes.extracting(first: suite.keyByteCount) }
     }
 
     /// The keys for a traffic secret: `HKDF-Expand-Label(Secret, "key", "", key_length)` and `(Secret, "iv", "", 12)`.
     ///
     /// - Parameter secret: A traffic secret: handshake, application, or updated.
-    public init(secret: TLSSecret) {
+    package init(secret: TLSSecret) {
         suite = secret.suite
         key = InlineArray(repeating: 0)
         iv = InlineArray(repeating: 0)
@@ -274,20 +274,14 @@ public struct TLSTrafficKeys: Sendable {
 /// TLS 1.3's key schedule (RFC 8446, 7.1): from a pre-shared key (or none), an (EC)DHE shared secret, and the
 /// transcript hashes the handshake supplies at each point, every secret a connection uses.
 ///
-/// ```swift
-/// var schedule = TLSKeySchedule(suite: .aes128GCMSHA256)               // no PSK
-/// schedule.addSharedSecret(ecdheSharedSecret)                          // after ServerHello
-/// let clientHandshake = schedule.secret("c hs traffic", transcriptHash: helloHash)
-/// let serverHandshake = schedule.secret("s hs traffic", transcriptHash: helloHash)
-/// schedule.finishHandshakeSecrets()                                    // to the master secret
-/// let clientApplication = schedule.secret("c ap traffic", transcriptHash: serverFinishedHash)
-/// ```
+/// Its public use is ``applicationKeys(sharedSecret:suite:)``: both directions' application keys from a shared
+/// secret, without a handshake.
 public struct TLSKeySchedule: Sendable {
     /// The current stage's secret: early, then handshake, then master.
-    public private(set) var current: TLSSecret
+    package private(set) var current: TLSSecret
 
     /// The suite.
-    public var suite: TLSCipherSuite { current.suite }
+    package var suite: TLSCipherSuite { current.suite }
 
     /// The hash of no messages, for `Derive-Secret(…, "derived", "")`.
     var emptyHash: TLSSecret {
@@ -305,10 +299,19 @@ public struct TLSKeySchedule: Sendable {
 
     /// Starts the schedule: the early secret, `HKDF-Extract(0, PSK)`, or of zeros without a PSK.
     ///
+    /// ```swift
+    /// var schedule = TLSKeySchedule(suite: .aes128GCMSHA256)               // no PSK
+    /// schedule.addSharedSecret(ecdheSharedSecret)                          // after ServerHello
+    /// let clientHandshake = schedule.secret("c hs traffic", transcriptHash: helloHash)
+    /// let serverHandshake = schedule.secret("s hs traffic", transcriptHash: helloHash)
+    /// schedule.finishHandshakeSecrets()                                    // to the master secret
+    /// let clientApplication = schedule.secret("c ap traffic", transcriptHash: serverFinishedHash)
+    /// ```
+    ///
     /// - Parameters:
     ///   - suite: The negotiated cipher suite.
     ///   - preSharedKey: A resumption or external PSK, `Hash.length` bytes; `nil` for a full handshake.
-    public init(suite: TLSCipherSuite, preSharedKey: RawSpan? = nil) {
+    package init(suite: TLSCipherSuite, preSharedKey: RawSpan? = nil) {
         let zeros = InlineArray<48, UInt8>(repeating: 0)
         let salt = TLSSecret(zeros.span.bytes.extracting(first: suite.hashByteCount), suite: suite)
         if let preSharedKey {
@@ -328,20 +331,20 @@ public struct TLSKeySchedule: Sendable {
     ///   - label: The label.
     ///   - transcriptHash: The transcript hash the label's messages call for.
     /// - Returns: The secret.
-    public func secret(_ label: StaticString, transcriptHash: RawSpan) -> TLSSecret {
+    package func secret(_ label: StaticString, transcriptHash: RawSpan) -> TLSSecret {
         current.derive(label, transcriptHash: transcriptHash)
     }
 
     /// Moves to the handshake secret: `HKDF-Extract(Derive-Secret(early, "derived", ""), (EC)DHE)`.
     ///
     /// - Parameter sharedSecret: The (EC)DHE shared secret (32 bytes for X25519).
-    public mutating func addSharedSecret(_ sharedSecret: RawSpan) {
+    package mutating func addSharedSecret(_ sharedSecret: RawSpan) {
         let empty = emptyHash
         current = current.derive("derived", transcriptHash: empty.bytes).extract(sharedSecret)
     }
 
     /// Moves to the master secret: `HKDF-Extract(Derive-Secret(handshake, "derived", ""), 0)`.
-    public mutating func finishHandshakeSecrets() {
+    package mutating func finishHandshakeSecrets() {
         let empty = emptyHash
         let zeros = InlineArray<48, UInt8>(repeating: 0)
         current = current.derive("derived", transcriptHash: empty.bytes).extract(zeros.span.bytes.extracting(first: suite.hashByteCount))
@@ -369,7 +372,7 @@ public struct TLSKeySchedule: Sendable {
 
 /// The transcript hash (RFC 8446, 4.4.1): the running hash of the handshake messages, read at any point without
 /// ending it.
-public struct TLSTranscript: Sendable {
+package struct TLSTranscript: Sendable {
     enum State: Sendable {
         case sha256(SHA256)
         case sha384(SHA384)
@@ -378,12 +381,12 @@ public struct TLSTranscript: Sendable {
     var state: State
 
     /// The suite whose hash it uses.
-    public let suite: TLSCipherSuite
+    package let suite: TLSCipherSuite
 
     /// An empty transcript for `suite`.
     ///
     /// - Parameter suite: The negotiated cipher suite.
-    public init(suite: TLSCipherSuite) {
+    package init(suite: TLSCipherSuite) {
         self.suite = suite
         state = suite == .aes256GCMSHA384 ? .sha384(SHA384()) : .sha256(SHA256())
     }
@@ -391,7 +394,7 @@ public struct TLSTranscript: Sendable {
     /// Adds a handshake message, header included.
     ///
     /// - Parameter message: The message's bytes as sent.
-    public mutating func add(_ message: RawSpan) {
+    package mutating func add(_ message: RawSpan) {
         switch state {
         case var .sha256(hash): hash.update(message); state = .sha256(hash)
         case var .sha384(hash): hash.update(message); state = .sha384(hash)
@@ -399,7 +402,7 @@ public struct TLSTranscript: Sendable {
     }
 
     /// The hash of the messages so far, as a secret-sized value.
-    public var hash: TLSSecret {
+    package var hash: TLSSecret {
         TLSSecret(suite: suite) { output in
             switch state {
             case var .sha256(copy): copy.finalize(into: &output)

@@ -1,3 +1,4 @@
+import Bytes
 import BytesAsync
 import Dispatch
 import Synchronization
@@ -64,6 +65,10 @@ final class FileSystemLanes: @unchecked Sendable {
         var last: LaneJob?
         /// Nodes not in use (linked through ``LaneJob/next``).
         var free: LaneJob?
+        /// The nodes' value storage, ``LaneJob/byteCount`` bytes for each of the first `submitters`, made with the first.
+        var values: RawStorage?
+        /// Nodes made.
+        var nodes = 0
         /// Lanes running.
         var running = 0
         /// The cores of lanes that ended, for the next ones (linked through `nextIdle`).
@@ -108,16 +113,20 @@ final class FileSystemLanes: @unchecked Sendable {
     private let destination: Destination
     /// The most lanes running at once.
     let count: Int
+    /// The tasks expected to wait on a lane at once: a node's storage for each comes in one allocation.
+    private let submitters: Int
     /// The container's slots, one per lane running, shared with every extraction there.
     let slots: VolumeSlots
     /// When these lanes were made among the container's extractions: an older extraction is offered slots first.
     package let seniority = VolumeSlots.nextSeniority()
 
     /// Lanes for files in `destination`, at most `count` running at once, each holding one of `slots`.
-    init(count: Int, destination: Destination, slots: VolumeSlots) {
+    /// `submitters` tasks wait on them at once (more may: their nodes' storage is allocated apart).
+    init(count: Int, submitters: Int, destination: Destination, slots: VolumeSlots) {
         // No wider than the pool: lanes past it would queue the extraction behind itself, handing its slots over to
         // itself every ``handOverJobs`` jobs.
         self.count = max(1, min(count, slots.width))
+        self.submitters = max(1, submitters)
         self.destination = destination
         self.slots = slots
         state = Mutex(State())
@@ -145,7 +154,7 @@ final class FileSystemLanes: @unchecked Sendable {
                 return job
             }
             return nil
-        } ?? LaneJob.make()
+        } ?? makeJob()
         // Unsafe: initializes the node's value storage with the call. Safe: the node is this task's alone until it's
         // queued below (taken from the free list, or new); its storage is uninitialized (a lane moved the last call out),
         // and holds the call (`check`).
@@ -171,6 +180,21 @@ final class FileSystemLanes: @unchecked Sendable {
             state.free = job
         }
         return try result.get()
+    }
+
+    /// A new node, when none is free: out of line, the rare path (once per task waiting on a lane at once).
+    @inline(never)
+    private func makeJob() -> LaneJob {
+        let (storage, index) = state.withLock { state -> (RawStorage, Int) in
+            let index = state.nodes
+            state.nodes += 1
+            guard index < submitters else { return (RawStorage(byteCount: LaneJob.byteCount, alignment: 16), 0) }
+            if let values = state.values { return (values, index) }
+            let values = RawStorage(byteCount: submitters * LaneJob.byteCount, alignment: 16)
+            state.values = values
+            return (values, index)
+        }
+        return LaneJob(storage, at: index * LaneJob.byteCount)
     }
 
     /// Queues `job` (its call, continuation, and task-locals set), starting a lane if fewer than `count` run and the
@@ -265,9 +289,12 @@ final class FileSystemLanes: @unchecked Sendable {
                 // Handing over with jobs left: queued again for a slot, behind the waiters. The release below offers
                 // this lane's slot to the oldest of them (these lanes again, if the others were served meanwhile), so
                 // the queue never holds a waiter while a slot is free.
-                if state.first != nil, !state.isQueuedForSlot {
-                    slots.enqueue(self)
-                    state.isQueuedForSlot = true
+                if state.first != nil {
+                    slots.noteHandOver()
+                    if !state.isQueuedForSlot {
+                        slots.enqueue(self)
+                        state.isQueuedForSlot = true
+                    }
                 }
                 return nil
             }) else {
@@ -372,7 +399,12 @@ final class LaneJob: @unchecked Sendable {
     /// Bytes for a call's result (`Result<R, DiskError>`).
     static var resultCapacity: Int { 64 }
 
-    /// The call's storage, then the result's: one allocation, aligned to 16 bytes.
+    /// Bytes of storage a node needs: a multiple of 16.
+    static var byteCount: Int { valueCapacity + resultCapacity }
+
+    /// Holds `values`: shared by the lanes' nodes, each its own part.
+    private let storage: RawStorage
+    /// The call's storage, then the result's, aligned to 16 bytes.
     let values: UnsafeMutableRawPointer
     /// The call's type (which moves it out and runs it), while it's queued.
     var call: any LaneCallable.Type?
@@ -384,22 +416,14 @@ final class LaneJob: @unchecked Sendable {
     var scope: DescriptorAudit.Scope?
     #endif
 
-    /// A new node, when none is free: out of line, the rare path (once per task waiting on a lane at once).
-    @inline(never)
-    static func make() -> LaneJob {
-        LaneJob()
-    }
-
-    private init() {
-        // Unsafe: a raw allocation. Safe: owned by the node, freed in `deinit`; typed memory only while a call or a
-        // result is in it.
-        unsafe values = .allocate(byteCount: Self.valueCapacity + Self.resultCapacity, alignment: 16)
-    }
-
-    deinit {
-        // Unsafe: frees the storage. Safe: `init`'s allocation; nothing is in it (every call is moved out by its lane,
-        // every result by its submitter, before the node is freed).
-        unsafe values.deallocate()
+    /// A node whose call and result go in the ``byteCount`` bytes at `offset` in `storage`, a multiple of 16, which are
+    /// this node's alone.
+    init(_ storage: RawStorage, at offset: Int) {
+        self.storage = storage
+        // Unsafe: a pointer into the storage, kept. Safe: within it (the caller's contract), and the node keeps it
+        // allocated; typed memory only while a call or a result is in it (every call is moved out by its lane, every
+        // result by its submitter, before the node is freed).
+        unsafe values = storage.base + offset
     }
 
     /// Where the result goes.

@@ -100,7 +100,7 @@ import Testing
 
     static let escapedName = "R&D <caf\u{E9}> \u{6F22}.txt"
 
-    @Test(arguments: Writer.allCases) func extractsAsTheToolDoes(_ writer: Writer) async throws {
+    @Test(.systemTools("xattr"), arguments: Writer.allCases) func extractsAsTheToolDoes(_ writer: Writer) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let source = directory.path("source")
@@ -143,7 +143,7 @@ import Testing
     /// A name with a control character other than tab and newline: both tools write it as is, which XML 1.0 can't hold,
     /// and then can't read their own archive ("PCDATA invalid Char value 1"). This reads it: the bytes are unambiguous
     /// (the plan's review, 2026-12-12).
-    @Test(arguments: [Writer.xarGzip, .bsdtarGzip]) func rawControlCharacters(_ writer: Writer) async throws {
+    @Test(.systemTools("xar"), arguments: [Writer.xarGzip, .bsdtarGzip]) func rawControlCharacters(_ writer: Writer) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let source = directory.path("source")
@@ -169,7 +169,7 @@ import Testing
 
     /// A changed byte in a member's data fails it (its archived checksum), and the others extract; in the TOC, the
     /// archive doesn't open; cut short, members past the end fail.
-    @Test func damage() async throws {
+    @Test(.systemTools("xattr")) func damage() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let source = directory.path("source")
@@ -285,7 +285,7 @@ struct XARForgeryTests {
         let summary = try await archive.extract(to: FilePath(target.path))
         #expect(summary.failures.isEmpty)
         let tree = try readTree(target, including: [.contents, .attributes])
-        #expect(tree["hello"]?.attributes?["com.example.x"] == Array("hi".utf8))
+        #expect(tree["hello"]?.attributes?["com.example.x"] == TestDisk.current.kept(Array("hi".utf8), .extendedAttributes))
     }
 
     @Test func hardLinks() async throws {
@@ -324,7 +324,7 @@ struct XARForgeryTests {
         #expect(tree["emptyLink"]?.hardLinks == ["emptyLink", "emptyOriginal"])
     }
 
-    /// Members beneath one that fails aren't checked or listed, as extraction doesn't make them; and the failures'
+    /// Members beneath one that fails aren't listed, as extraction doesn't make them; and the failures'
     /// paths are held to the TOC's limit (review 2026-12-12: a 26 KB TOC listed 180 MB of paths).
     @Test func failuresAreBounded() async throws {
         let directory = try TemporaryDirectory()
@@ -492,6 +492,41 @@ struct XARForgeryTests {
         #expect(try await archive.extract(to: FilePath(target.path), options: options).failures.map(\.error) == expected)
         let tree = try readTree(target, including: [.contents])
         #expect(tree["fine"]?.contents == Array("data".utf8) && tree["zlibFine"]?.contents == Array("data".utf8))
+    }
+
+    /// Members checked at once, largest first: the failures in the TOC's order, as one at a time gives them, and only a
+    /// folder's where what's beneath it fails too.
+    @Test func parallelVerification() async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let mebibyte = 1 << 20
+        // (A size other than the stored bytes' is one that doesn't match.)
+        func attribute(size: Int) -> String {
+            "<ea id=\"0\"><name>a</name><offset>20</offset><size>\(size)</size><length>2</length><encoding style=\"application/octet-stream\"/></ea>"
+        }
+        func file(_ index: Int, id: Int) -> String {
+            let size = mebibyte + 1_000 * (index * 7 % 10)
+            return Self.file("f\(index)", id: id, size: size, length: index % 3 == 0 ? size - 1 : size)
+        }
+        let members = (0..<10).map { file($0, id: $0 + 1) }.joined()
+        let folders = "<file id=\"20\"><name>bad</name><type>directory</type>\(attribute(size: 3))\(file(0, id: 21))\(file(1, id: 22))</file>"
+            + "<file id=\"30\"><name>good</name><type>directory</type>\(attribute(size: 2))\(file(3, id: 31))\(file(4, id: 32))</file>"
+        let archive = try Self.open(Self.archive(folders + members, heap: [UInt8](repeating: 7, count: 2 * mebibyte)), in: directory)
+        defer { archive.close() }
+        let paths = ["bad", "good/f3", "f0", "f3", "f6", "f9"]
+        for workers in [1, 2, 8] {
+            let failures = try await archive.verify(workers: workers)
+            #expect(failures.map(\.path) == paths, "\(workers) workers")
+            #expect(failures.map(\.error) == paths.map(XARError.sizeMismatch), "\(workers) workers")
+            #expect(failures.map(\.index) == [0, 4, 6, 9, 12, 15], "\(workers) workers")
+            await #expect(throws: XARError.cancelled) {
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    group.cancelAll()
+                    group.addTask { _ = try await archive.verify(workers: workers) }
+                    try await group.waitForAll()
+                }
+            }
+        }
     }
 
     /// Cancelled before it starts, verification and extraction throw `.cancelled` (never partial results that look clean).

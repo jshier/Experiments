@@ -9,8 +9,8 @@
 /// let checksum = CRC16ARC.checksum(data.span.bytes)
 /// ```
 ///
-/// A byte at a time from one table: the formats that use it checksum old archives' forks, small next to their
-/// decoders' cost.
+/// Folded with carry-less multiplies from 64 bytes on ARM64 (with the `HardwareCRC` trait, as CRC-32), and sixteen bytes at a
+/// time from tables otherwise: a byte at a time, about 400 MB/s, took longer than decoding the LHA files it checks.
 public struct CRC16ARC: Hashable, Sendable {
     /// The checksum of everything added so far.
     public var value: UInt16 {
@@ -75,52 +75,85 @@ public struct CRC16ARC: Hashable, Sendable {
     /// - Returns: The updated register.
     @usableFromInline
     static func _update(_ state: UInt16, _ bytes: RawSpan) -> UInt16 {
-        table.withUnsafeBufferPointer { table in
-            var state = state
-            for offset in 0..<bytes.byteCount {
-                // Unsafe: an unchecked load and table lookup. Safe: `offset` is below the byte count, and the index
-                // is a byte, below the table's 256 entries.
-                let byte = unsafe Load.native(UInt8.self, from: bytes, at: offset)
-                state = unsafe state >> 8 ^ table[Int(UInt8(truncatingIfNeeded: state) ^ byte)]
+        guard bytes.byteCount > 0 else { return state }
+        let tables = Self.tables
+        let table = tables.span
+        precondition(table.count == 2048) // Folds every lookup's check.
+        #if HardwareCRC && arch(arm64) && !Portable
+        if bytes.byteCount >= 64 {
+            let folded = bytes.withUnsafeBytes { buffer in
+                // Unsafe: the base address of a nonempty buffer. Safe: `fold` reads its `count` bytes, at least 64.
+                unsafe fold(state, buffer.baseAddress!, buffer.count)
             }
-            return state
+            let words = bitCast(folded.state, to: SIMD2<UInt64>.self)
+            let state = slice(slice(0, UInt64(littleEndian: words[0]), table), UInt64(littleEndian: words[1]), table)
+            return update(state, bytes.extracting(droppingFirst: folded.count), table)
         }
+        #endif
+        return update(state, bytes, table)
     }
 
-    /// The byte-at-a-time table: entry `b` is the register after `b` from 0. A literal, so statically initialized
-    /// (no `swift_once` check per update). Generated (Perl); `CRC16ARCTests` recomputes every entry.
-    package static let table: [UInt16] = [
-        0x0000, 0xC0C1, 0xC181, 0x0140, 0xC301, 0x03C0, 0x0280, 0xC241,
-        0xC601, 0x06C0, 0x0780, 0xC741, 0x0500, 0xC5C1, 0xC481, 0x0440,
-        0xCC01, 0x0CC0, 0x0D80, 0xCD41, 0x0F00, 0xCFC1, 0xCE81, 0x0E40,
-        0x0A00, 0xCAC1, 0xCB81, 0x0B40, 0xC901, 0x09C0, 0x0880, 0xC841,
-        0xD801, 0x18C0, 0x1980, 0xD941, 0x1B00, 0xDBC1, 0xDA81, 0x1A40,
-        0x1E00, 0xDEC1, 0xDF81, 0x1F40, 0xDD01, 0x1DC0, 0x1C80, 0xDC41,
-        0x1400, 0xD4C1, 0xD581, 0x1540, 0xD701, 0x17C0, 0x1680, 0xD641,
-        0xD201, 0x12C0, 0x1380, 0xD341, 0x1100, 0xD1C1, 0xD081, 0x1040,
-        0xF001, 0x30C0, 0x3180, 0xF141, 0x3300, 0xF3C1, 0xF281, 0x3240,
-        0x3600, 0xF6C1, 0xF781, 0x3740, 0xF501, 0x35C0, 0x3480, 0xF441,
-        0x3C00, 0xFCC1, 0xFD81, 0x3D40, 0xFF01, 0x3FC0, 0x3E80, 0xFE41,
-        0xFA01, 0x3AC0, 0x3B80, 0xFB41, 0x3900, 0xF9C1, 0xF881, 0x3840,
-        0x2800, 0xE8C1, 0xE981, 0x2940, 0xEB01, 0x2BC0, 0x2A80, 0xEA41,
-        0xEE01, 0x2EC0, 0x2F80, 0xEF41, 0x2D00, 0xEDC1, 0xEC81, 0x2C40,
-        0xE401, 0x24C0, 0x2580, 0xE541, 0x2700, 0xE7C1, 0xE681, 0x2640,
-        0x2200, 0xE2C1, 0xE381, 0x2340, 0xE101, 0x21C0, 0x2080, 0xE041,
-        0xA001, 0x60C0, 0x6180, 0xA141, 0x6300, 0xA3C1, 0xA281, 0x6240,
-        0x6600, 0xA6C1, 0xA781, 0x6740, 0xA501, 0x65C0, 0x6480, 0xA441,
-        0x6C00, 0xACC1, 0xAD81, 0x6D40, 0xAF01, 0x6FC0, 0x6E80, 0xAE41,
-        0xAA01, 0x6AC0, 0x6B80, 0xAB41, 0x6900, 0xA9C1, 0xA881, 0x6840,
-        0x7800, 0xB8C1, 0xB981, 0x7940, 0xBB01, 0x7BC0, 0x7A80, 0xBA41,
-        0xBE01, 0x7EC0, 0x7F80, 0xBF41, 0x7D00, 0xBDC1, 0xBC81, 0x7C40,
-        0xB401, 0x74C0, 0x7580, 0xB541, 0x7700, 0xB7C1, 0xB681, 0x7640,
-        0x7200, 0xB2C1, 0xB381, 0x7340, 0xB101, 0x71C0, 0x7080, 0xB041,
-        0x5000, 0x90C1, 0x9181, 0x5140, 0x9301, 0x53C0, 0x5280, 0x9241,
-        0x9601, 0x56C0, 0x5780, 0x9741, 0x5500, 0x95C1, 0x9481, 0x5440,
-        0x9C01, 0x5CC0, 0x5D80, 0x9D41, 0x5F00, 0x9FC1, 0x9E81, 0x5E40,
-        0x5A00, 0x9AC1, 0x9B81, 0x5B40, 0x9901, 0x59C0, 0x5880, 0x9841,
-        0x8801, 0x48C0, 0x4980, 0x8941, 0x4B00, 0x8BC1, 0x8A81, 0x4A40,
-        0x4E00, 0x8EC1, 0x8F81, 0x4F40, 0x8D01, 0x4DC0, 0x4C80, 0x8C41,
-        0x4400, 0x84C1, 0x8581, 0x4540, 0x8701, 0x47C0, 0x4680, 0x8641,
-        0x8201, 0x42C0, 0x4380, 0x8341, 0x4100, 0x81C1, 0x8081, 0x4040,
-    ]
+    /// The register after `bytes`, eight at a time with the tables (slicing by 8), or sixteen in the builds that have only
+    /// this.
+    private static func update(_ state: UInt16, _ bytes: RawSpan, _ table: Span<UInt16>) -> UInt16 {
+        // As CRC-64's: no checks once the table's size is known, as every index is a byte plus a multiple of 256.
+        precondition(table.count == 2048)
+        var state = state
+        #if !HardwareCRC || !arch(arm64) || Portable
+        // Sixteen at a time first: only two of the lookups wait for the last step's, so twice the bytes take little longer.
+        let upperTables = Self.upperTables
+        let upper = upperTables.span
+        precondition(upper.count == 2048)
+        let pairs = bytes.chunks(of: InlineArray<16, UInt8>.self)
+        for index in pairs.indices {
+            let words = bitCast(pairs[index], to: SIMD2<UInt64>.self)
+            state = slice(0, UInt64(littleEndian: words[1]), table) ^ slice(state, UInt64(littleEndian: words[0]), upper)
+        }
+        let bytes = bytes.extracting(droppingFirst: bytes.byteCount & ~15)
+        #endif
+        let words = bytes.chunks(of: InlineArray<8, UInt8>.self)
+        for index in words.indices {
+            state = slice(state, UInt64(littleEndianBytes: words[index]), table)
+        }
+        let tail = Span<UInt8>(viewing: bytes.extracting(droppingFirst: bytes.byteCount & ~7))
+        for index in tail.indices {
+            state = table[Int((state ^ UInt16(tail[index])) & 0xFF)] ^ state &>> 8
+        }
+        return state
+    }
+
+    /// The register after the 8 bytes `word` (little-endian): only the first two mix with the register.
+    @inline(__always)
+    private static func slice(_ state: UInt16, _ word: UInt64, _ table: Span<UInt16>) -> UInt16 {
+        let word = word ^ UInt64(state)
+        return table[7 &* 256 &+ Int(word & 0xFF)] ^ table[6 &* 256 &+ Int(word &>> 8 & 0xFF)]
+            ^ table[5 &* 256 &+ Int(word &>> 16 & 0xFF)] ^ table[4 &* 256 &+ Int(word &>> 24 & 0xFF)]
+            ^ table[3 &* 256 &+ Int(word &>> 32 & 0xFF)] ^ table[2 &* 256 &+ Int(word &>> 40 & 0xFF)]
+            ^ table[256 &+ Int(word &>> 48 & 0xFF)] ^ table[Int(word &>> 56)]
+    }
 }
+
+// MARK: - Apple silicon
+
+#if HardwareCRC && arch(arm64) && !Portable
+extension CRC16ARC {
+    // Folding constants, as CRC-64's: x^(d + 63) and x^(d - 1) mod P, bit-reflected, here 16 bits at the top of each
+    // 64-bit lane. The tests check the folded CRC against the definition at every length to 600 bytes.
+    private static var fold512: SIMD16<UInt8> {
+        bitCast(SIMD2<UInt64>(0xC450_0000_0000_0000, 0x8101_0000_0000_0000), to: SIMD16<UInt8>.self)
+    }
+
+    private static var fold128: SIMD16<UInt8> {
+        bitCast(SIMD2<UInt64>(0xCCD0_0000_0000_0000, 0xC100_0000_0000_0000), to: SIMD16<UInt8>.self)
+    }
+
+    /// ``CRCFold/fold(_:_:_:reversed:fold512:fold128:)`` for this CRC: the register XORed into the first two bytes.
+    @inline(never)
+    private static func fold(_ state: UInt16, _ input: UnsafeRawPointer, _ count: Int) -> (state: SIMD16<UInt8>, count: Int) {
+        // Unsafe and safe as `CRCFold.fold`: `count` bytes at `input`, at least 64 (the caller checks).
+        unsafe CRCFold.fold(
+            bitCast(SIMD2<UInt64>(UInt64(state), 0), to: SIMD16<UInt8>.self), input, count, reversed: false, fold512: fold512, fold128: fold128
+        )
+    }
+}
+#endif

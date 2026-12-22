@@ -1,4 +1,5 @@
 import Bytes
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
@@ -139,7 +140,7 @@ import Testing
         return (recorder, stopped)
     }
 
-    @Test func compressedFileChecksPerFormat() async throws {
+    @Test(.systemTools("compression_tool")) func compressedFileChecksPerFormat() async throws {
         let directory = try TemporaryDirectory()
         let data = testBytes(3 << 20 | 77, seed: 5, compressible: true)
         var cases: [(String, URL, String)] = try [
@@ -227,7 +228,7 @@ import Testing
         #expect(checked > 5, "\(what)")
     }
 
-    @Test func locationsPointAtHeadersAndData() async throws {
+    @Test(.systemTools("aa")) func locationsPointAtHeadersAndData() async throws {
         let directory = try TemporaryDirectory()
         let root = directory.path("tree")
         try FileManager.default.createDirectory(at: root.appendingPathComponent("T"), withIntermediateDirectories: true)
@@ -239,8 +240,8 @@ import Testing
             ("t.tgz", ["-c", "--format", "ustar", "-z", "-f"], "t2.tar"),
         ] {
             let file = directory.path(name)
-            _ = try ExternalTool.run("/usr/bin/tar", arguments + [file.path, "T"], in: root)
-            if name == "t.tgz" { _ = try ExternalTool.run("/usr/bin/tar", ["-c", "--format", "ustar", "-f", directory.path(plain).path, "T"], in: root) }
+            _ = try ExternalTool.run(bsdtar, arguments + [file.path, "T"], in: root)
+            if name == "t.tgz" { _ = try ExternalTool.run(bsdtar, ["-c", "--format", "ustar", "-f", directory.path(plain).path, "T"], in: root) }
             let stream = try Array(Data(contentsOf: directory.path(plain)))
             let archive = try StreamArchive(path: FilePath(file.path))
             defer { archive.close() }
@@ -262,7 +263,7 @@ import Testing
         Self.checkLocations(recorder, stream: stream, headerCheck: { Array(stream[$0..<($0 + 4)]) == Array("AA01".utf8) }, "pbz aar")
     }
 
-    @Test func appleDoubleEntriesAreEntries() async throws {
+    @Test(.systemTools("xattr")) func appleDoubleEntriesAreEntries() async throws {
         let directory = try TemporaryDirectory()
         let root = directory.path("tree")
         try FileManager.default.createDirectory(at: root.appendingPathComponent("T"), withIntermediateDirectories: true)
@@ -270,7 +271,7 @@ import Testing
         try Data("contents".utf8).write(to: file)
         _ = try ExternalTool.run("/usr/bin/xattr", ["-w", "com.example.test", "value", file.path])
         let tar = directory.path("t.tar")
-        _ = try ExternalTool.run("/usr/bin/tar", ["-c", "--format", "pax", "-f", tar.path, "T"], in: root)
+        _ = try ExternalTool.run(bsdtar, ["-c", "--format", "pax", "-f", tar.path, "T"], in: root)
         let archive = try StreamArchive(path: FilePath(tar.path))
         defer { archive.close() }
         let recorder = ContentRecorder()
@@ -288,7 +289,7 @@ import Testing
         try Data("linked\n".utf8).write(to: root.appendingPathComponent("T/o"))
         try FileManager.default.linkItem(at: root.appendingPathComponent("T/o"), to: root.appendingPathComponent("T/h2"))
         let cpio = directory.path("t.cpio")
-        _ = try ExternalTool.run("/usr/bin/tar", ["-c", "--format", "newc", "-f", cpio.path, "T"], in: root)
+        _ = try ExternalTool.run(bsdtar, ["-c", "--format", "newc", "-f", cpio.path, "T"], in: root)
         let archive = try StreamArchive(path: FilePath(cpio.path))
         defer { archive.close() }
         let recorder = ContentRecorder()
@@ -304,7 +305,7 @@ import Testing
 
     // MARK: XAR stored members
 
-    @Test func xarStoredMemberRangesStopAndSkip() throws {
+    @Test(.systemTools("xar")) func xarStoredMemberRangesStopAndSkip() throws {
         let directory = try TemporaryDirectory()
         let root = directory.path("tree")
         try FileManager.default.createDirectory(at: root.appendingPathComponent("T"), withIntermediateDirectories: true)

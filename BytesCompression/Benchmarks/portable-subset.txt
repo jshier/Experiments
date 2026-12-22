@@ -1,5 +1,5 @@
 # The rows `./bench portable` and `./bench portable-no-c` run when given no --filter: what the C modules' fallbacks and
-# the Swift-only paths change (checksums, the codecs' Bytes rows, AES, ChaCha20, SHA), not the reference libraries or
+# the Swift-only paths change (checksums, the codecs' Bytes rows, the pipelines), not the reference libraries or
 # the machine's memory. One regex per line, each matching whole benchmark names, passed as --filter; lines starting
 # with # and blank lines are skipped. Pass a --filter of your own (`--filter '.*'` for every row) to run something
 # else. (Was the CompressionBenchmarks part of Bytes' Benchmarks/portable-subset.txt until the package moved out.)
@@ -13,9 +13,5 @@ Deflate [16] (dickens \(9\.7 MB\)|Main\.js \(3\.8 MB\)): Bytes(, streaming 64 KB
 Inflate (gzip )?(dickens \(9\.7 MB\)|Main\.js \(3\.8 MB\)|JSON \(1\.6 KB\)): Bytes(, streaming 64 KB)?
 Parallel (deflate 1|inflate) dickens \(256\.0 KB\): Bytes, \d+ lanes, (sync|async task group)
 Pipeline (deflate 1|brotli 5|TLS \+ inflate|TLS \+ brotli) .*(JSON \(1\.6 KB\)|Main\.js \(3\.8 MB\)): Bytes
-AES-(128|256)-CTR 1 MB: Bytes
-AES-(128|256)-CBC decrypt .*: Bytes
-AES-(128|256)-GCM (seal|open) .*: Bytes
-ChaCha20-Poly1305 (seal|open) .*: Bytes
-SHA-(1|256|512) .*: Bytes
-TLS (seal|open) 4 MB .*\(1 lanes?\): Bytes
+# (The cipher and hash rows moved with CryptoBenchmarks to Bytes on 2026-12-21: ../Bytes/Benchmarks/portable-subset.txt.)
+LHA lh[157] decode .*

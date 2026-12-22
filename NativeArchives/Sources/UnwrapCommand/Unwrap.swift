@@ -2,7 +2,7 @@ import ArchiveCommandLine
 import ArgumentParser
 import Foundation
 
-/// One unarchiver for every format `NativeArchives` reads: ZIP, 7z, RAR, StuffIt, Apple Archive (`.aar`), Apple
+/// One unarchiver for every format `NativeArchives` reads: ZIP, 7z, RAR, StuffIt, LHA, cabinets, Apple Archive (`.aar`), Apple
 /// Encrypted Archive (`.aea`), `.xip`, XAR, tar, cpio, compressed files, and the classic Mac encodings. A subcommand
 /// for each thing to do (`expand`, the default, as Archive Utility and the Unwrap app expand; `extract`, `list`, `cat`,
 /// `test`, `info`, `decrypt`), selectors after `--` (`NativeArchives/ARCHITECTURE.md`, section 3).
@@ -12,7 +12,7 @@ import Foundation
 public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit only for internal types; `run` captures it
     public static let configuration = CommandConfiguration(
         commandName: "unwrap",
-        abstract: "Expand, extract, list, read, and verify archives: ZIP, 7z, RAR, StuffIt (.sit, .sea, .sitx), Apple Archive (.aar), Apple Encrypted Archive (.aea), xip (.xip), XAR (.xar), tar, cpio, compressed files (.gz, .bz2, .xz, .zst, .lzma, .lz, .br), and MacBinary, BinHex, uuencode, and AppleSingle.",
+        abstract: "Expand, extract, list, read, and verify archives: ZIP, 7z, RAR, StuffIt (.sit, .sea, .sitx), LHA (.lzh, .lha), cabinets (.cab), Apple Archive (.aar), Apple Encrypted Archive (.aea), xip (.xip), XAR (.xar), Debian and RPM packages (.deb, .rpm), ar (.a), tar, cpio, compressed files (.gz, .bz2, .xz, .zst, .lzma, .lz, .br), and MacBinary, BinHex, uuencode, and AppleSingle.",
         discussion: """
         `unwrap ARCHIVE…` expands each archive beside itself, as Archive Utility does. Options go after the \
         subcommand's name (`unwrap list -l X.zip`); to expand a file named like a subcommand, `unwrap expand list`. \
@@ -67,12 +67,49 @@ public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit onl
     ///
     /// - Throws: ArgumentParser's error for arguments the command line refuses.
     public static func parseAsRoot(_ arguments: [String]?) throws -> any ParsableCommand {
-        let root: any ParsableCommand.Type = Unwrap.self
         if let bound = CommandLineContext.bound, arguments == bound.arguments {
-            return try root.parseAsRoot(arguments)
+            return try parseCommand(bound.arguments)
         }
         return try CommandLineContext.withSplit(arguments ?? Array(CommandLine.arguments.dropFirst())) { parsed in
-            try root.parseAsRoot(parsed)
+            try parseCommand(parsed)
+        }
+    }
+
+    /// Parses `arguments` as the one command they name (``Expand`` when they name none), which costs a fraction of
+    /// argument-parser's parse from the root: that reflects over every subcommand's options first. Whatever this parse
+    /// refuses goes to the root's, whose answer is the one shown: help, the version, completions, errors, and their
+    /// usage lines are argument-parser's for the whole command line.
+    private static func parseCommand(_ arguments: [String]) throws -> any ParsableCommand {
+        let named = arguments.first.flatMap(subcommand(named:))
+        if let command = try? (named ?? Expand.self).parseAsRoot(named == nil ? arguments : Array(arguments.dropFirst())),
+           // argument-parser gives its own commands too, for `help` and the like: those are the root's to answer.
+           type(of: command) == (named ?? Expand.self)
+        { return command }
+        return try parseFromRoot(arguments)
+    }
+
+    /// ``parsed(_:)`` by argument-parser's parse from the root alone (for tests: the answer the other must give).
+    package static func parsedFromRoot(_ split: CommandLineSplit) throws -> any ParsableCommand {
+        try CommandLineContext.$bound.withValue(split) { try parseFromRoot(split.arguments) }
+    }
+
+    /// argument-parser's parse of `arguments` from the root command.
+    private static func parseFromRoot(_ arguments: [String]) throws -> any ParsableCommand {
+        let root: any ParsableCommand.Type = Unwrap.self
+        return try root.parseAsRoot(arguments)
+    }
+
+    /// The subcommand called `name`, if there is one (`help` is argument-parser's).
+    private static func subcommand(named name: String) -> any ParsableCommand.Type? {
+        switch name {
+        case "expand": Expand.self
+        case "extract": Extract.self
+        case "list": List.self
+        case "cat": Cat.self
+        case "test": Test.self
+        case "info": Info.self
+        case "decrypt": Decrypt.self
+        default: nil
         }
     }
 

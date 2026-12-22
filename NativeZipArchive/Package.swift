@@ -58,6 +58,8 @@ let package = Package(
                 .product(name: "DiskTestSupport", package: "Disk"),
                 // `.diskLifetimes`.
                 .product(name: "DiskTesting", package: "Disk"),
+                // SHA-256, for what the split sets' manifest records.
+                .product(name: "BytesCrypto", package: "Bytes"),
                 // Building archives (`append(_:as:_:)`).
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),

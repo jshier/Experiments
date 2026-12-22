@@ -31,12 +31,13 @@ enum StuffIt5 {
         @Field(Byte.self) var version: UInt8
         /// 0x80: encrypted (``passwordHash(_:base:)``); 0x10 and 0x20: optional parts after the header.
         @Field(Byte.self) var flags: UInt8
-        var totalSize: Padding<4>
+        @Field(Byte4.self) var totalSize: UInt32
         var unknown88: Padding<4>
         @Field(Byte2.self) var rootCount: Int
         /// From the archive's start.
         @Field(Byte4.self) var firstEntry: Int
-        var crc: Padding<2>
+        /// CRC-16/ARC of the header, its optional parts included: up to the first entry.
+        @Field(Byte2.self) var crc: UInt16
     }
 
     /// An entry header's fixed part, and the two bytes after it that differ between files and folders.
@@ -56,7 +57,8 @@ enum StuffIt5 {
         /// The folder's header, from the archive's start.
         @Field(Byte4.self) var folder: Int
         @Field(Byte2.self) var nameLength: Int
-        var headerCRC: Padding<2>
+        /// CRC-16/ARC of the header's ``headerSize`` bytes (not its second block).
+        @Field(Byte2.self) var headerCRC: UInt16
         @Field(Byte4.self) var dataSize: UInt32
         @Field(Byte4.self) var dataPacked: UInt32
         @Field(Byte2.self) var dataCRC: UInt16
@@ -123,11 +125,15 @@ enum StuffIt5 {
     ///
     /// - Throws: ``StuffItError/truncated(_:)`` for a header past the file's end; ``StuffItError/invalidHeader(_:)`` for
     ///   an entry without its magic or an archive version other than 5.
-    static func catalog(_ bytes: RawSpan, base: Int = 0) throws(StuffItError) -> [Record] {
+    ///
+    /// - Parameter mismatched: Counts the headers whose CRCs don't match. They're read all the same, as unar reads them: some
+    ///   tools don't write them.
+    static func catalog(_ bytes: RawSpan, base: Int = 0, mismatched: inout Int) throws(StuffItError) -> [Record] {
         let archive = try rethrowing(as: { _ in StuffItError.truncated("the archive header") }) { () throws(BytesError) in
             try bytes.read(ArchiveHeader.self, at: base)
         }
         guard archive.version == 5 else { throw .invalidHeader("archive version \(archive.version)") }
+        if !matches(archive.crc, bytes, base, size: archive.firstEntry, crcAt: 98) { mismatched += 1 }
         var remaining = archive.rootCount
         var offset = base + archive.firstEntry
         var records: [Record] = []
@@ -145,6 +151,7 @@ enum StuffIt5 {
                 try bytes.read(EntryHeader.self, at: entry)
             }
             let headerEnd = entry + header.headerSize
+            if !matches(header.headerCRC, bytes, entry, size: header.headerSize, crcAt: 32) { mismatched += 1 }
             let nameCount = header.nameLength
             let dataSize = header.dataSize
             let isDirectory = header.flags & directoryFlag != 0
@@ -225,7 +232,21 @@ enum StuffIt5 {
             }
             records.append(record)
         }
+        // Each header says where the next is, so what no CRC covers (an entry's second block) shows in where the last ends.
+        // (Folder headers of no use may follow it.)
+        while let header = try? bytes.read(EntryHeader.self, at: offset), header.flags & directoryFlag != 0, header.dataSize == 0xFFFF_FFFF {
+            offset += EntryHeader.byteCount
+        }
+        if offset - base != Int(archive.totalSize) { mismatched += 1 }
         return records
+    }
+
+    /// Whether the header of `size` bytes at `start` has the CRC-16/ARC `crc`, its own two bytes (at `offset`) as zeros.
+    private static func matches(_ crc: UInt16, _ bytes: RawSpan, _ start: Int, size: Int, crcAt offset: Int) -> Bool {
+        guard size >= offset + 2, start + size <= bytes.byteCount else { return false }
+        let header = bytes.extracting(start..<(start + size)), zeros: [2 of UInt8] = [0, 0]
+        let before = CRC16ARC.checksum(zeros.span.bytes, continuing: CRC16ARC.checksum(header.extracting(..<offset)))
+        return CRC16ARC.checksum(header.extracting((offset + 2)...), continuing: before) == crc
     }
 
     /// The archive's password check (encrypted archives: flag 0x80): 5 bytes after the header (and its optional

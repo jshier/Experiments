@@ -25,6 +25,8 @@ final class InspectorModel {
     private(set) var totals = Totals()
     /// How many nodes match the search (`nil`: no search).
     private(set) var matchCount: Int?
+    /// What's wrong with the archive itself (``Archive/problems``' first): what isn't shown may be in it.
+    var problem: String?
 
     nonisolated init() {}
 

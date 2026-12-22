@@ -1,15 +1,14 @@
 public import Bytes
 
 /// An X.509 v1–v3 certificate (RFC 5280), parsed in place: every field is a view of the DER it came from, found in
-/// one pass that allocates nothing. No signature is checked: ``tbsCertificate``, ``signatureAlgorithm``, and
-/// ``signature`` are what a verifier needs, and the issuer's ``publicKey``.
+/// one pass that allocates nothing. Parsing checks no signature: ``isSigned(by:)`` verifies one against its issuer's
+/// certificate.
 ///
 /// ```swift
 /// for der in try X509Certificate.decodePEM(pemText) {
 ///     let certificate = try X509Certificate(derEncoded: der.span.bytes)
 ///     print(certificate.subject.commonName ?? "?", certificate.notAfter)
-///     if certificate.signatureAlgorithm == .ecdsaWithSHA384 { … verify certificate.signature over
-///         certificate.tbsCertificate with the issuer's key … }
+///     if certificate.isSigned(by: issuer) { … }
 /// }
 /// ```
 ///
@@ -54,6 +53,10 @@ public struct X509Certificate: ~Escapable {
     ///     print("\(error.error) at byte \(error.byteOffset)")
     /// }
     /// ```
+    ///
+    /// - Parameter der: The certificate's bytes, and nothing after them.
+    /// - Throws: `LocatedBytesError`: what ``init(derEncoded:)`` throws, as its `error`, with the offset of the
+    ///   part that failed as its `byteOffset`.
     @_lifetime(copy der)
     public init(locating der: RawSpan) throws(LocatedBytesError) {
         self.der = der
@@ -64,27 +67,27 @@ public struct X509Certificate: ~Escapable {
     public var version: Int { layout.version }
 
     /// The `TBSCertificate` element, tag and length included: the bytes the issuer signed.
-    public var tbsCertificate: RawSpan {
+    package var tbsCertificate: RawSpan {
         @_lifetime(copy self) get { layout.tbsCertificate }
     }
 
     /// The serial number's contents: a big-endian two's-complement integer in its shortest form.
-    public var serialNumber: RawSpan {
+    package var serialNumber: RawSpan {
         @_lifetime(copy self) get { layout.serialNumber }
     }
 
-    /// The signature algorithm, such as ``ASN1ObjectIdentifier/ecdsaWithSHA256``.
+    /// The signature algorithm, such as `ASN1ObjectIdentifier.ecdsaWithSHA256`.
     public var signatureAlgorithm: ASN1ObjectIdentifier { ASN1ObjectIdentifier(validated: layout.signatureAlgorithm.identifier) }
 
     /// The signature algorithm's parameters element (tag and length included), or nil when absent, as for ECDSA.
     /// RSA's PKCS #1 algorithms have a `NULL` here.
-    public var signatureAlgorithmParameters: RawSpan? {
+    package var signatureAlgorithmParameters: RawSpan? {
         @_lifetime(copy self) get { layout.signatureAlgorithm.parameters }
     }
 
     /// The signature: the `signatureValue` bit string's bytes. For ECDSA, a DER `Ecdsa-Sig-Value` (a sequence of the
     /// integers r and s).
-    public var signature: RawSpan {
+    package var signature: RawSpan {
         @_lifetime(copy self) get { layout.signature }
     }
 
@@ -114,7 +117,7 @@ public struct X509Certificate: ~Escapable {
     public var publicKeyAlgorithm: ASN1ObjectIdentifier { ASN1ObjectIdentifier(validated: layout.publicKeyAlgorithm.identifier) }
 
     /// The public key algorithm's parameters element (tag and length included), or nil when absent.
-    public var publicKeyParameters: RawSpan? {
+    package var publicKeyParameters: RawSpan? {
         @_lifetime(copy self) get { layout.publicKeyAlgorithm.parameters }
     }
 
@@ -160,7 +163,7 @@ public struct X509Certificate: ~Escapable {
 
     /// The extension with identifier `identifier`, or nil.
     ///
-    /// - Parameter identifier: The extension's identifier, such as ``ASN1ObjectIdentifier/subjectKeyIdentifier``.
+    /// - Parameter identifier: The extension's identifier, such as ``ASN1ObjectIdentifier/basicConstraints``.
     /// - Returns: The extension.
     @_lifetime(copy self)
     public func `extension`(_ identifier: ASN1ObjectIdentifier) -> X509Extension? {
@@ -172,7 +175,7 @@ public struct X509Certificate: ~Escapable {
     }
 
     /// Whether the issuer and subject names are the same bytes (a root, or a self-issued intermediate).
-    public var isSelfIssued: Bool { layout.issuer.byteCount == layout.subject.byteCount && issuer.der.bytesEqual(subject.der) }
+    package var isSelfIssued: Bool { layout.issuer.byteCount == layout.subject.byteCount && issuer.der.bytesEqual(subject.der) }
 }
 
 /// The basic constraints extension (RFC 5280, 4.2.1.9).
@@ -187,7 +190,7 @@ public struct X509BasicConstraints: Hashable, Sendable {
     /// - Parameters:
     ///   - isCertificateAuthority: Whether the subject is a CA.
     ///   - pathLengthConstraint: The path length limit, or nil.
-    public init(isCertificateAuthority: Bool, pathLengthConstraint: Int?) {
+    package init(isCertificateAuthority: Bool, pathLengthConstraint: Int?) {
         self.isCertificateAuthority = isCertificateAuthority
         self.pathLengthConstraint = pathLengthConstraint
     }
@@ -206,28 +209,28 @@ public struct X509KeyUsage: OptionSet, Hashable, Sendable {
     /// Verifying signatures other than on certificates and CRLs: what a signing leaf needs.
     public static var digitalSignature: Self { Self(rawValue: 1 << 0) }
     /// Verifying signatures that commit to content (also called contentCommitment).
-    public static var nonRepudiation: Self { Self(rawValue: 1 << 1) }
+    package static var nonRepudiation: Self { Self(rawValue: 1 << 1) }
     /// Encrypting keys (RSA key transport).
-    public static var keyEncipherment: Self { Self(rawValue: 1 << 2) }
+    package static var keyEncipherment: Self { Self(rawValue: 1 << 2) }
     /// Encrypting data directly with the public key.
-    public static var dataEncipherment: Self { Self(rawValue: 1 << 3) }
+    package static var dataEncipherment: Self { Self(rawValue: 1 << 3) }
     /// Key agreement (ECDH).
-    public static var keyAgreement: Self { Self(rawValue: 1 << 4) }
+    package static var keyAgreement: Self { Self(rawValue: 1 << 4) }
     /// Verifying signatures on certificates: what an issuer needs.
     public static var keyCertSign: Self { Self(rawValue: 1 << 5) }
     /// Verifying signatures on certificate revocation lists.
-    public static var cRLSign: Self { Self(rawValue: 1 << 6) }
-    /// With ``keyAgreement``: only to encrypt during key agreement.
-    public static var encipherOnly: Self { Self(rawValue: 1 << 7) }
-    /// With ``keyAgreement``: only to decrypt during key agreement.
-    public static var decipherOnly: Self { Self(rawValue: 1 << 8) }
+    package static var cRLSign: Self { Self(rawValue: 1 << 6) }
+    /// With `keyAgreement`: only to encrypt during key agreement.
+    package static var encipherOnly: Self { Self(rawValue: 1 << 7) }
+    /// With `keyAgreement`: only to decrypt during key agreement.
+    package static var decipherOnly: Self { Self(rawValue: 1 << 8) }
 }
 
 /// One certificate extension: its identifier, whether it's critical, and its value (the `extnValue` octet string's
 /// contents, the extension's own DER).
 public struct X509Extension: ~Escapable {
     /// The identifier's DER contents.
-    public let identifierContents: RawSpan
+    package let identifierContents: RawSpan
     /// Whether a verifier that doesn't recognize the extension must reject the certificate.
     public let isCritical: Bool
     /// The value: the octet string's contents.
@@ -277,7 +280,7 @@ public struct X509ObjectIdentifiers: ~Escapable {
 
     /// Whether `identifier` is one of them.
     ///
-    /// - Parameter identifier: An identifier, such as ``ASN1ObjectIdentifier/codeSigning``.
+    /// - Parameter identifier: An identifier, such as `ASN1ObjectIdentifier.codeSigning`.
     /// - Returns: Whether it's in the sequence.
     public func contains(_ identifier: ASN1ObjectIdentifier) -> Bool {
         var copy = elements
@@ -321,7 +324,7 @@ public struct X509Name: ~Escapable {
 
     /// The first attribute of type `type`, or nil.
     ///
-    /// - Parameter type: An attribute type, such as ``ASN1ObjectIdentifier/organizationName``.
+    /// - Parameter type: An attribute type, such as ``ASN1ObjectIdentifier/commonName``.
     /// - Returns: The attribute.
     @_lifetime(copy self)
     public func first(_ type: ASN1ObjectIdentifier) -> X509NameAttribute? {
@@ -339,9 +342,9 @@ public struct X509Name: ~Escapable {
 /// One attribute of a distinguished name.
 public struct X509NameAttribute: ~Escapable {
     /// The attribute type's DER contents.
-    public let typeContents: RawSpan
-    /// The value's tag: usually a string type (``ASN1Tag/utf8String``, ``ASN1Tag/printableString``, …).
-    public let valueTag: ASN1Tag
+    package let typeContents: RawSpan
+    /// The value's tag: usually a string type (`ASN1Tag.utf8String`, `ASN1Tag.printableString`, …).
+    package let valueTag: ASN1Tag
     /// The value's contents.
     public let value: RawSpan
 

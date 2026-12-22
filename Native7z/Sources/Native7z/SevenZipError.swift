@@ -13,8 +13,12 @@ public enum SevenZipError: DiskFailing, Sendable, CustomStringConvertible {
     case unsupportedVersion(major: UInt8, minor: UInt8)
     /// The archive ends before the named structure does.
     case truncated(String)
-    /// The archive is one volume of several (`NAME.7z.001`, …): its header is in the last volume. Not supported.
-    case multiVolumeUnsupported
+    /// A volume of a set (`NAME.7z.001`, …) isn't there: its path. The set's first, or the one after the last found when
+    /// the archive goes on past it.
+    case missingVolume(String)
+    /// The archive goes on past its volumes' end, and this one, shorter than others, seems cut short: its path (Disk's
+    /// `SplitParts.cutPart`).
+    case shortVolume(String)
     /// The named header structure is damaged: a CRC that doesn't match, or a field that can't be right (a count or
     /// size past what the archive holds, a coder graph that loops or names streams that don't exist).
     case invalidHeader(String)
@@ -53,7 +57,8 @@ public enum SevenZipError: DiskFailing, Sendable, CustomStringConvertible {
         case .notA7zArchive: "Not a 7z archive (no 7z signature)."
         case let .unsupportedVersion(major, minor): "Unsupported 7z format version \(major).\(minor)."
         case let .truncated(what): "Archive is truncated while reading \(what)."
-        case .multiVolumeUnsupported: "Multi-volume 7z archives are not supported."
+        case let .missingVolume(path): "Volume '\(path)' is missing."
+        case let .shortVolume(path): SplitParts.cutPartMessage(path)
         case let .invalidHeader(what): "Invalid \(what): the archive is damaged."
         case let .unsupportedMethod(method, name):
             "'\(name)' uses unsupported 7z method \(String(method, radix: 16, uppercase: true))\(Coder.name(of: method).map { " (\($0))" } ?? "")."

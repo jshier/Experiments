@@ -1,7 +1,7 @@
 #!/bin/bash
 # loops — find the loops in compiled functions and say whether they're vectorized.
 #
-# usage: Tools/loops FILE PATTERN [--tsv] [--body] [--require OPS] [--forbid OPS]
+# usage: Tools/loops FILE PATTERN [--tsv] [--body] [--require OPS] [--forbid OPS] [--forbid-operand REGEX]
 #        Tools/loops --target PACKAGE_DIR TARGET PATTERN [options]
 #
 #   FILE      a Mach-O object (.o) or binary (executable, dylib)
@@ -51,7 +51,11 @@
 #                 a mnemonic without its suffix matches every form (`zip` matches `zip1.16b`, `tbl` `tbl.16b`);
 #                 a verdict is an op too: `vector128` (a q-register `ldr` prints as `ldr`), `vector64`, `scalar`
 #   --forbid OPS  mnemonics that must not (`mov.b,ins,umov,bl`: `bl` doesn't match `tbl` or `blr`)
-#   With --require/--forbid, exits 1 unless every matching function has an innermost loop that passes.
+#   --forbid-operand REGEX
+#                 a Perl regex no instruction of the passing innermost loop may have in its operands, as objdump
+#                 prints them (`'\[sp'`: a spill or reload through the stack); the text output lists a loop's
+#                 matching instructions (the first four), and --tsv adds a 13th column, each loop's count of them
+#   With --require/--forbid/--forbid-operand, exits 1 unless every matching function has an innermost loop that passes.
 #
 # A name defined several times in a merged object (compiler-made helpers) is analyzed per copy, each labeled with
 # its address. The file is disassembled once for every match (the listed symbols while their names take at most
@@ -81,13 +85,15 @@ read_input_stoppable "$@"; shift "$INPUT_ARGS"
 [[ $# -ge 1 ]] || usage 2
 file="$INPUT" pattern="$1"; shift
 [[ -f "$file" ]] || die "no file $file"
-export FORMAT=text BODY='' REQUIRE='' FORBID=''
+export FORMAT=text BODY='' REQUIRE='' FORBID='' FORBID_OPERAND=''
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --tsv) FORMAT=tsv ;;
         --body) BODY=1 ;;
         --require) need_value "$@"; REQUIRE="$2"; shift ;;
         --forbid) need_value "$@"; FORBID="$2"; shift ;;
+        --forbid-operand) need_value "$@"; FORBID_OPERAND="$2"; shift
+            perl -e 'eval { qr/$ARGV[0]/ } or exit 1' "$FORBID_OPERAND" || die "--forbid-operand isn't a Perl regex: $FORBID_OPERAND" ;;
         -h|--help) usage ;;
         *) die "unknown option $1" ;;
     esac

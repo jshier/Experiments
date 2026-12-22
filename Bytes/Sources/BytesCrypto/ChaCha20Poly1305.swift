@@ -26,10 +26,13 @@ public import Bytes
 public struct ChaCha20Poly1305: Sendable {
     /// The longest message: 2³² − 1 blocks of 64 bytes (block 0 makes the Poly1305 key), or `Int.max` where that's less
     /// (32-bit platforms, where the product would overflow).
-    public static var maximumMessageByteCount: Int { Int(clamping: UInt64(UInt32.max) &* 64) }
+    package static var maximumMessageByteCount: Int { Int(clamping: UInt64(UInt32.max) &* 64) }
 
     /// The key, as eight little-endian words.
     let key: InlineArray<8, UInt32>
+
+    // `init`, `seal`, and `open` are not inlinable: measured, per-key or per-message work. (Inlined with all they
+    // call, a seal took 10 instructions more at 0, 64, and 1,350 bytes: CryptoComparison/RESULTS.md, 2026-12-21.)
 
     /// Creates an AEAD with a 32-byte key.
     ///
@@ -62,7 +65,7 @@ public struct ChaCha20Poly1305: Sendable {
     ///   - nonce: 12 bytes, never reused with this key.
     ///   - aad: Additional data authenticated but not encrypted (a record header).
     /// - Returns: The 16-byte tag.
-    /// - Precondition: `message` is at most ``maximumMessageByteCount`` bytes, and `nonce` is 12.
+    /// - Precondition: `message` is at most 2³² − 1 blocks of 64 bytes, and `nonce` is 12 bytes.
     public func seal(_ message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan) -> InlineArray<16, UInt8> {
         precondition(message.byteCount <= Self.maximumMessageByteCount, "ChaCha20-Poly1305 messages are at most 2^32 - 1 blocks")
         let (n0, n1, n2) = Self.nonceWords(nonce)
@@ -100,7 +103,7 @@ public struct ChaCha20Poly1305: Sendable {
     ///   - aad: The additional data it was sealed with.
     ///   - tag: The 16-byte tag.
     /// - Throws: ``BytesError/mismatch`` if the tag doesn't match; ``BytesError/invalidValue`` if `tag` isn't 16
-    ///   bytes or the message is longer than ``maximumMessageByteCount``. `message` is then unchanged.
+    ///   bytes or the message is longer than 2³² − 1 blocks of 64 bytes. `message` is then unchanged.
     /// - Precondition: `nonce` is 12 bytes.
     public func open(
         _ message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan, tag: RawSpan
@@ -561,9 +564,11 @@ package struct Poly1305 {
                   UInt64(littleEndian: sWords[1]))
     }
 
-    /// From r's and s's words (native order).
+    /// From r's and s's words (native order). `package`, as are ``authenticate(aad:ciphertext:)`` and ``tag()``, for
+    /// CryptoTiming's `poly1305-key`; that also compiles `tag()` out of line once, the body `codegen-gates.tsv`'s
+    /// `nobranch` row checks.
     @inline(__always)
-    init(_ rLow: UInt64, _ rHigh: UInt64, _ sLow: UInt64, _ sHigh: UInt64) {
+    package init(_ rLow: UInt64, _ rHigh: UInt64, _ sLow: UInt64, _ sHigh: UInt64) {
         r0 = rLow & 0x0FFF_FFFC_0FFF_FFFF
         r1 = rHigh & 0x0FFF_FFFC_0FFF_FFFC
         s1 = r1 &+ (r1 &>> 2)
@@ -632,7 +637,7 @@ package struct Poly1305 {
 
     /// The AEAD construction's MAC input: the additional data, the ciphertext, each zero-padded to 16 bytes,
     /// then both lengths.
-    mutating func authenticate(aad: RawSpan, ciphertext: RawSpan) {
+    package mutating func authenticate(aad: RawSpan, ciphertext: RawSpan) {
         blocks(aad)
         blocks(ciphertext)
         lengths(aad: aad.byteCount, ciphertext: ciphertext.byteCount)
@@ -646,7 +651,7 @@ package struct Poly1305 {
 
     /// The tag: h reduced modulo 2^130 - 5, plus the pad, modulo 2^128.
     @inline(__always)
-    func tag() -> InlineArray<16, UInt8> {
+    package func tag() -> InlineArray<16, UInt8> {
         // h is below 2^130 + a little (h2 ≤ 4); h - p = h + 5 - 2^130: if that reaches 2^130, take it.
         // Carries as 128-bit sums' top words, as in `absorb` (no Bool for LLVM to branch on).
         let g0 = UInt128(h0) &+ 5

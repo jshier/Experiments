@@ -16,8 +16,11 @@ public enum ZipError: DiskFailing, Sendable, CustomStringConvertible {
     case badSignature(String)
     /// A field of the named record couldn't be read: the parser's error (`BytesError`).
     case invalidRecord(BytesError, String)
-    /// The archive is split across several disks, which isn't supported.
-    case multiDiskUnsupported
+    /// A volume of a split archive (`NAME.z01`, …, `NAME.zip`; `NAME.zip.001`, …) isn't there: its path.
+    case missingVolume(String)
+    /// A split archive isn't whole in its files, and this one, shorter than others, seems cut short: its path (Disk's
+    /// `SplitParts.cutPart`).
+    case shortVolume(String)
     /// The named entry is encrypted and no password was given.
     case passwordRequired(String)
     /// The password doesn't decrypt the named entry.
@@ -54,7 +57,8 @@ public enum ZipError: DiskFailing, Sendable, CustomStringConvertible {
         case let .truncated(what): "Archive is truncated while reading \(what)."
         case let .badSignature(what): "Bad signature for \(what)."
         case let .invalidRecord(error, what): "Invalid \(what) (\(error))."
-        case .multiDiskUnsupported: "Multi-disk (spanned) archives are not supported."
+        case let .missingVolume(path): "Volume '\(path)' is missing."
+        case let .shortVolume(path): SplitParts.cutPartMessage(path)
         case let .passwordRequired(name): "'\(name)' is encrypted; a password is required."
         case let .incorrectPassword(name): "Incorrect password for '\(name)'."
         case let .authenticationFailed(name): "Authentication failed for '\(name)': the data is corrupt or was altered."

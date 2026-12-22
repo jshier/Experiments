@@ -1,15 +1,46 @@
 import Benchmark
+import BytesAsync
 import BytesTestSupport
 import Disk
 import Foundation
 import Native7z
 
 /// The fixtures (`TestData/native7z-formats`, `Tools/test-data fetch native7z-formats`) and where extractions go.
+/// The cores the malloc-counted rows size their workers for: this Mac's, or a fixed 8 performance and 2 efficiency ones.
+/// Mallocs follow the workers, which follow the cores, so the fixed rows' thresholds hold on every Mac, and compare with
+/// those taken on 2026-11-29 on a Mac with these cores. Only the worker counts are described: the hardware, the system,
+/// and so the times are this Mac's.
+enum CountedCores: CaseIterable {
+    case current, eightAndTwo
+
+    var suffix: String { self == .current ? "" : "-8P2E" }
+    var resources: SystemResources {
+        self == .current ? .current : SystemResources(
+            coreLevels: [.init(.performance, count: 8, clusterCores: 4), .init(.efficiency, count: 2)], memory: 64 << 30
+        )
+    }
+
+    /// The fixed rows are for their counts, not their times.
+    func iterations(_ current: Int) -> Int { self == .current ? current : 3 }
+}
+
 enum Fixtures {
     static let output = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "Native7zBenchmarks.noindex")
 
     static func path(_ name: String) throws -> FilePath {
         try FilePath(TestData.file(set: "native7z-formats", name: name).path(percentEncoded: false))
+    }
+
+    /// An archive of 7-Zip's added coders (`Tools/test-data fetch native7z-zstd`).
+    static func addedPath(_ name: String) throws -> FilePath {
+        try FilePath(TestData.file(set: "native7z-zstd", name: name).path(percentEncoded: false))
+    }
+
+    /// The archive `name` as a set of volumes no page or chunk has the size of (`-v70001b`), without a file for each.
+    static func split(_ name: String) throws -> SevenZipArchive {
+        let path = try path(name), file = try MappedFile(path: path), size = 70_001
+        let parts = stride(from: 0, to: file.count, by: size).map { MappedParts.Part(file: file, range: $0..<min($0 + size, file.count)) }
+        return try SevenZipArchive(parts: MappedParts(parts), path: path)
     }
 
     /// A directory per iteration in `iterations`, under ``output`` (made before `startMeasurement()`: the names'
@@ -58,27 +89,60 @@ let benchmarks: @Sendable () -> Void = {
     // the two counts. Each iteration extracts into its own directory, removed in the teardown. Thresholds:
     // `Thresholds/Native7zBenchmarks.Extract-*`.
     for solid in ["on", "off"] {
-        for count in [1000, 4000] {
+        for (count, cores) in [1000, 4000].flatMap({ count in CountedCores.allCases.map { (count, $0) } }) {
             Benchmark(
                 // No spaces: these rows have malloc thresholds (package-benchmark#373).
-                "Extract-solid-\(solid)-\(count)files",
+                "Extract-solid-\(solid)-\(count)files\(cores.suffix)",
                 configuration: .init(
                     metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
                     warmupIterations: 1,
                     maxDuration: .seconds(3),
-                    maxIterations: 10,
-                    // Counts follow the workers and writers that start: one run's samples span about 40 with an M3
-                    // Ultra's 24 writers (2026-12-11 sweep). A malloc per entry is 1,000 or 4,000 past this.
-                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 32])],
+                    maxIterations: cores.iterations(10),
+                    // Counts follow the workers and writers that start: one run's samples span 2–4 with an M3 Ultra's 24
+                    // writers (2026-12-21; 40 on 2026-12-11).
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 8])],
                     setup: { Fixtures.removeOutput() },
                     teardown: { Fixtures.removeOutput() }
                 )
             ) { benchmark in
                 let archive = try SevenZipArchive(path: Fixtures.path("bench-\(count)-solid-\(solid).7z"))
-                var options = SevenZipExtractionOptions()
+                var options = SevenZipExtractionOptions(resources: cores.resources)
                 options.existingItems = .replace
                 // Each iteration's own directory, named before the measurement.
                 let targets = Fixtures.targets("extract-\(solid)-\(count)", benchmark.scaledIterations)
+                benchmark.startMeasurement()
+                for iteration in benchmark.scaledIterations {
+                    try await blackHole(archive.extract(to: targets[iteration - benchmark.scaledIterations.lowerBound], options: options))
+                }
+            }
+        }
+    }
+
+    // The same thousand files with 7-Zip-zstd's coders, solid; and the LZMA archives as sets of volumes: mallocs as many as
+    // for one file, and a few for the volumes. Thresholds: as above.
+    let others: [(row: String, open: @Sendable () throws -> SevenZipArchive)] = ["zstd", "brotli", "lz4"].map { coder in
+        ("\(coder)-1000files", { try SevenZipArchive(path: Fixtures.addedPath("bench-1000-\(coder).7z")) })
+    } + ["on", "off"].map { solid in
+        ("split-solid-\(solid)-1000files", { try Fixtures.split("bench-1000-solid-\(solid).7z") })
+    }
+    for (row, open) in others {
+        for cores in CountedCores.allCases {
+            Benchmark(
+                "Extract-\(row)\(cores.suffix)",
+                configuration: .init(
+                    metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
+                    warmupIterations: 1,
+                    maxDuration: .seconds(3),
+                    maxIterations: cores.iterations(10),
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 8])],
+                    setup: { Fixtures.removeOutput() },
+                    teardown: { Fixtures.removeOutput() }
+                )
+            ) { benchmark in
+                let archive = try open()
+                var options = SevenZipExtractionOptions(resources: cores.resources)
+                options.existingItems = .replace
+                let targets = Fixtures.targets("extract-\(row)", benchmark.scaledIterations)
                 benchmark.startMeasurement()
                 for iteration in benchmark.scaledIterations {
                     try await blackHole(archive.extract(to: targets[iteration - benchmark.scaledIterations.lowerBound], options: options))
@@ -97,9 +161,8 @@ let benchmarks: @Sendable () -> Void = {
             warmupIterations: 1,
             maxDuration: .seconds(5),
             maxIterations: 3,
-            // The p90 read 2,890–2,955 in four runs on an M3 Ultra (2026-12-11 sweep); a malloc per item is 6,649 past
-            // this.
-            thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 64])],
+            // One run's samples span 5 on an M3 Ultra (2026-12-21; the p90 read 2,890–2,955 across runs on 2026-12-11).
+            thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 16])],
             setup: { Fixtures.removeOutput() },
             teardown: { Fixtures.removeOutput() }
         )
@@ -165,6 +228,25 @@ let benchmarks: @Sendable () -> Void = {
             benchmark.startMeasurement()
             for _ in benchmark.scaledIterations {
                 try await blackHole(archive.verify())
+            }
+        }
+    }
+
+    // 100 MB of text in one folder of each added coder, verified on one decoder and on every core (Zstandard is one frame:
+    // one decoder either way): throughput of the decoded bytes, and no malloc per chunk.
+    for coder in ["zstd", "brotli", "lz4"] {
+        for decoders in [1, nil] {
+            Benchmark(
+                "Verify-large-\(coder)\(decoders == nil ? "" : "-1-decoder")",
+                configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .throughput], maxIterations: 5)
+            ) { benchmark in
+                let archive = try SevenZipArchive(path: Fixtures.addedPath("large-\(coder).7z"))
+                var options = SevenZipExtractionOptions()
+                options.maxDecoders = decoders
+                benchmark.startMeasurement()
+                for _ in benchmark.scaledIterations {
+                    try await blackHole(archive.verify(options: options))
+                }
             }
         }
     }

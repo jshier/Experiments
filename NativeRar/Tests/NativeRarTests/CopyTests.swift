@@ -288,7 +288,13 @@ struct CopyTests {
 struct OwnerLookupTests {
     @Test func namesResolve() {
         #expect(OwnerLookup.id(of: Array("root".utf8), isGroup: false) == 0)
-        #expect(OwnerLookup.id(of: Array("wheel".utf8), isGroup: true) == 0)
+        // Group 0: `wheel` on a Mac, `root` on Linux.
+        #if canImport(Darwin)
+        let rootGroup = "wheel"
+        #else
+        let rootGroup = "root"
+        #endif
+        #expect(OwnerLookup.id(of: Array(rootGroup.utf8), isGroup: true) == 0)
         #expect(OwnerLookup.id(of: Array("no-such-user-\(UInt32.random(in: 0...UInt32.max))".utf8), isGroup: false) == nil)
         #expect(OwnerLookup.id(of: Array("no-such-group-\(UInt32.random(in: 0...UInt32.max))".utf8), isGroup: true) == nil)
         // A name with a NUL in it names nothing (it would name its prefix as a C string).
@@ -329,6 +335,15 @@ struct OwnerRecordTests {
 
     static let unrar = TestData.directory(set: "rar-references").appending(path: "unrar").path(percentEncoded: false)
 
+    /// TestData's unrar is a macOS build: run only on a Mac that has it.
+    static var unrarRuns: Bool {
+        #if os(macOS)
+        FileManager.default.isExecutableFile(atPath: unrar)
+        #else
+        false
+        #endif
+    }
+
     /// A name 300 bytes long: unrar reads its first 255, then the group name's length (3), the group name, and the IDs
     /// from inside it; the stated group name after it is never read.
     static let longName: [UInt8] = .init(repeating: 0x75, count: 255) + [3] + Array("grp".utf8) + [7, 9]
@@ -360,7 +375,7 @@ struct OwnerRecordTests {
         #expect(owner.userID == test.userID)
         #expect(owner.groupID == test.groupID)
         #expect(owner.userName == test.user.map { String(decoding: $0[..<$0.span.bytes.utf8ValidPrefixByteCount], as: UTF8.self) })
-        guard FileManager.default.isExecutableFile(atPath: Self.unrar) else { return }
+        guard Self.unrarRuns else { return }
         // unrar's listing: `name:group`, a missing name as `#ID`.
         let listing = try ExternalTool.run(Self.unrar, ["lt", url.path(percentEncoded: false)])
         let line = listing.split(separator: "\n").first { $0.contains("Unix owner:") }

@@ -97,6 +97,10 @@ public struct Adler32: Hashable, Sendable {
         // 32-byte block left, and the bytes loop the rest.
         if count >= 64 { _updateDotProduct(bytes, offset: &offset, a: &a, b: &b) }
         #endif
+        // Unchecked loads here and in `_updateDotProduct`: SE-0525's checked `chunks(of:)` views (a 32-byte one here, a
+        // 128-byte and a 64-byte one there, read by `bitCast`) kept the inner loops' code (16 and 26 instructions) but
+        // measured +16% instructions at 16 bytes and +36% (+30% time) at 64, the views' setup; the same at 1 MB
+        // (Benchmarks/RESULTS.md, 2026-12-21).
         while count &- offset >= 32 {
             let blocks = min((count &- offset) &>> 5, blocksPerChunk)
             // Column totals. Each block is loaded as 16-bit lanes and split into its even bytes (`& 0xFF`)

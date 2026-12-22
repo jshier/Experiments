@@ -201,6 +201,25 @@ BYTES_CRYPTO_INLINE bytes_crypto_u64x2 bytes_pmull_high(bytes_crypto_u64x2 a, by
                                                                       vreinterpretq_p64_u64((uint64x2_t)b)));
 }
 
+// `eor3` (the SHA-3 extension, every Apple silicon Mac), decided when the module is compiled as CBytesCRC's is:
+// `BYTES_CRYPTO_HAS_EOR3` folds in Swift, which XORs twice without it. A copy of CBytesCRC's `eor3` wrapper, as
+// `bytes_pmull_low` is of its `pmull` one: the HardwareCRC and HardwareCrypto traits are independent, so neither module
+// can include the other's header. A third user should move these wrappers into a shared C module.
+#if defined(__ARM_FEATURE_SHA3)
+#define BYTES_CRYPTO_HAS_EOR3 1
+#define BYTES_CRYPTO_EOR3_INLINE BYTES_CRYPTO_INLINE
+#else
+#define BYTES_CRYPTO_HAS_EOR3 0
+#define BYTES_CRYPTO_EOR3_INLINE static inline __attribute__((target("sha3")))
+#endif
+
+/// `eor3`: a ⊕ b ⊕ c in one instruction. GHASH's batch loops sum their products with it: `pmull` takes its operands
+/// as 64-bit scalars in LLVM, which then splits a plain XOR tree feeding one lane into general-register XORs (`fmov`
+/// out and back); LLVM doesn't look through `eor3`, so the sums stay vectors.
+BYTES_CRYPTO_EOR3_INLINE bytes_crypto_u64x2 bytes_eor3(bytes_crypto_u64x2 a, bytes_crypto_u64x2 b, bytes_crypto_u64x2 c) {
+    return (bytes_crypto_u64x2)veor3q_u64((uint64x2_t)a, (uint64x2_t)b, (uint64x2_t)c);
+}
+
 // MARK: Data-independent timing
 
 // PSTATE.DIT (ARMv8.4's FEAT_DIT): while set, the instructions Arm's DIT list names (and, per Apple, others on its
@@ -243,18 +262,12 @@ BYTES_CRYPTO_INLINE void bytes_timingsafe_restore(uint64_t token) {
 /// on, so a secret cannot be inferred from how long they ran. Branches and the addresses of loads and stores are not
 /// covered. PSTATE.DIT is bit 24 of the value this reads.
 ///
-/// How the statement reads. `__asm__ volatile(TEMPLATE : OUTPUTS : INPUTS : CLOBBERS)` is GCC-style inline assembly,
-/// which clang accepts. The template `"mrs %0, S3_3_C4_C2_5"` is the instruction; `%0` stands for the first operand
-/// in the lists. After the first colon come the outputs: `"=r"(value)` says the C variable `value` is written (`=`)
-/// into a general-purpose register (`r`), which the compiler chooses and substitutes for `%0`. There are no inputs
-/// and no clobbers, so those parts are left out. `volatile` tells the compiler the statement has an effect beyond its
-/// output: without it, a read whose result is unused, or one repeated with the same operands, could be removed or
-/// merged, and the register can change between two reads (a `bytes_dit_write` between them), so each read must
-/// really run where it is written.
+/// `__builtin_arm_rsr64` is clang's one-instruction builtin for `mrs` (ACLE's `__arm_rsr64`), not inline assembly:
+/// the compiler emits the instruction itself, choosing its register. Clang lowers it to LLVM's
+/// `llvm.read_volatile_register`, which has side effects: each read runs where it is written, never removed when its
+/// result goes unused nor merged with another read, since the register can change between two (a `bytes_dit_write`).
 BYTES_CRYPTO_INLINE uint64_t bytes_dit_read(void) {
-    uint64_t value;
-    __asm__ volatile("mrs %0, S3_3_C4_C2_5" : "=r"(value));
-    return value;
+    return __builtin_arm_rsr64("S3_3_C4_C2_5");
 }
 
 /// `msr`: writes the DIT register (bit 24 sets PSTATE.DIT).
@@ -265,16 +278,14 @@ BYTES_CRYPTO_INLINE uint64_t bytes_dit_read(void) {
 /// it off. On a CPU without FEAT_DIT the instruction traps (the process takes an illegal-instruction fault), which is
 /// why callers check `hw.optional.arm.FEAT_DIT` first.
 ///
-/// How the statement reads. The template `"msr S3_3_C4_C2_5, %0"` is the instruction. The first colon's section
-/// (outputs) is empty, hence the two colons in a row. The inputs are `"r"(value)`: `value` is read from a general
-/// register the compiler picks and substitutes for `%0`. After the third colon, `"memory"` is a clobber: it tells the
-/// compiler the statement may read or write any memory, as far as it can tell, so it must not move loads or stores
-/// across it, nor keep memory values in registers across it. The write needs that because what follows it is
-/// timing-sensitive code that reads secrets from memory: if the compiler hoisted such a load above the `msr`, the
-/// load would run before DIT was on. `volatile` keeps the statement from being deleted (it has no outputs, so
-/// without it the compiler would see no effect at all) or reordered relative to other volatile statements.
+/// `__builtin_arm_wsr64` is clang's one-instruction builtin for `msr` (ACLE's `__arm_wsr64`). Clang lowers it to
+/// LLVM's `llvm.write_register`, which LLVM treats as reading and writing any memory, as the `"memory"` clobber of
+/// the inline assembly this replaced did: the compiler must not move loads or stores across it, nor keep memory
+/// values in registers across it. The write needs that because what follows it is timing-sensitive code that reads
+/// secrets from memory: if the compiler hoisted such a load above the `msr`, the load would run before DIT was on.
+/// The same side effects keep the write from being deleted or reordered against other register accesses.
 BYTES_CRYPTO_INLINE void bytes_dit_write(uint64_t value) {
-    __asm__ volatile("msr S3_3_C4_C2_5, %0" : : "r"(value) : "memory");
+    __builtin_arm_wsr64("S3_3_C4_C2_5", value);
 }
 
 #endif

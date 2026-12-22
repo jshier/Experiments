@@ -1,4 +1,5 @@
 import Bytes
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
@@ -125,7 +126,7 @@ final class RecordingFilter: EntryFilter, @unchecked Sendable {
 
     /// tar and cpio from the system's archivers (StreamArchiveTests' makers and tree: a hard link to an earlier file;
     /// ditto's `._NAME` attributes after their files).
-    @Test(arguments: StreamArchiveTests.makers)
+    @Test(.systemTools("ditto"), arguments: StreamArchiveTests.makers)
     func streamArchives(_ maker: StreamArchiveTests.Maker) async throws {
         let directory = try TemporaryDirectory(prefix: "StreamFilterTests", resolvingSymbolicLinks: true)
         defer { directory.remove() }
@@ -180,7 +181,7 @@ final class RecordingFilter: EntryFilter, @unchecked Sendable {
         try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: true)
         try build(tree)
         let archive = directory.path(name)
-        _ = try ExternalTool.run("/usr/bin/tar", [flags, archive.path, "Tree"], in: source)
+        _ = try ExternalTool.run(bsdtar, [flags, archive.path, "Tree"], in: source)
         return try StreamArchive(path: FilePath(archive.path(percentEncoded: false)))
     }
 
@@ -207,17 +208,17 @@ final class RecordingFilter: EntryFilter, @unchecked Sendable {
         let directory = try TemporaryDirectory(prefix: "StreamFilterLinkTests", resolvingSymbolicLinks: true)
         defer { directory.remove() }
         let archive = try Self.tar(directory) { tree in
-            FileManager.default.createFile(atPath: tree.appending(path: "empty").path, contents: Data())
+            _ = FileManager.default.createFile(atPath: tree.appending(path: "empty").path, contents: Data())
             #expect(link(tree.appending(path: "empty").path, tree.appending(path: "emptyLink").path) == 0)
-            FileManager.default.createFile(atPath: tree.appending(path: "attr").path, contents: Data("hello".utf8))
-            try ExtendedAttributes.set("user.note", to: Array("value".utf8), onItemAt: tree.appending(path: "attr").path)
+            _ = FileManager.default.createFile(atPath: tree.appending(path: "attr").path, contents: Data("hello".utf8))
+            if TestDisk.current.has(.extendedAttributes) { try ExtendedAttributes.set("user.note", to: Array("value".utf8), onItemAt: tree.appending(path: "attr").path) }
             #expect(link(tree.appending(path: "attr").path, tree.appending(path: "attrLink").path) == 0)
         }
         defer { archive.close() }
         let full = directory.path("full")
         _ = try await Self.extract(archive, into: full, filter: nil)
         let fullTree = try readTree(full.appending(path: "Tree"), including: Self.parts)
-        #expect(fullTree["attrLink"]?.attributes?["user.note"] == Array("value".utf8))
+        #expect(fullTree["attrLink"]?.attributes?["user.note"] == TestDisk.current.kept(Array("value".utf8), .extendedAttributes))
         let filter = RecordingFilter { name, _, _ in !name.hasSuffix("Tree/empty") && !name.hasSuffix("Tree/attr") }
         let part = directory.path("part")
         let statistics = try await Self.extract(archive, into: part, filter: filter)
@@ -277,7 +278,7 @@ final class RecordingFilter: EntryFilter, @unchecked Sendable {
         defer { directory.remove() }
         let archive = try Self.tar(directory, flags: "-czf", name: "a.tar.gz") { tree in
             let path = tree.appending(path: "big").path
-            FileManager.default.createFile(atPath: path, contents: nil)
+            _ = FileManager.default.createFile(atPath: path, contents: nil)
             let handle = try FileHandle(forWritingTo: URL(filePath: path))
             let chunk = Data(count: 8 << 20)
             for _ in 0..<(size / chunk.count) { handle.write(chunk) }
@@ -287,7 +288,11 @@ final class RecordingFilter: EntryFilter, @unchecked Sendable {
         defer { archive.close() }
         func peak() -> Int {
             var usage = rusage()
+            #if canImport(Glibc)
+            getrusage(__rusage_who_t(RUSAGE_SELF.rawValue), &usage)
+            #else
             getrusage(RUSAGE_SELF, &usage)
+            #endif
             return Int(usage.ru_maxrss)
         }
         let before = peak()
@@ -338,8 +343,8 @@ final class RecordingFilter: EntryFilter, @unchecked Sendable {
         // (The forged members have no times: each extraction's own.)
         let parts: TreeParts = [.contents, .attributes, .hardLinks]
         let fullTree = try readTree(full, including: parts)
-        #expect(fullTree["link"]?.attributes?["user.note"] == Array("da".utf8))
-        #expect(fullTree["link"]?.attributes?["com.apple.ResourceFork"] == Array("ta".utf8))
+        #expect(fullTree["link"]?.attributes?["user.note"] == TestDisk.current.kept(Array("da".utf8), .extendedAttributes))
+        #expect(fullTree["link"]?.attributes?["com.apple.ResourceFork"] == TestDisk.current.kept(Array("ta".utf8), .extendedAttributes))
         // (selected, sources): the inner file alone; the link with its original as a source; everything but "bad"; none.
         let cases: [([Int], [Int])] = [([1], []), ([4], [2]), ([0, 1, 2, 4, 5], []), ([], [])]
         for (run, (selected, sources)) in cases.enumerated() {

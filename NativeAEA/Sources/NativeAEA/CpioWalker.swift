@@ -369,7 +369,7 @@ enum CpioWalker {
             }
         }
         // After the trailer only padding may follow (archivers pad to a block); before it, nothing may end.
-        guard ended, position <= streamEnd else { throw .invalidArchive("the cpio stream ends without its trailer") }
+        guard ended, position <= streamEnd else { throw .invalidArchive(AEAError.cpioHasNoTrailer) }
     }
 
     /// Gives the sink a file's held names: each a later name of the file (its data planned with the first given).

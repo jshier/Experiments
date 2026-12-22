@@ -568,20 +568,20 @@ enum PayloadKind {
 /// its header, kind, ranges, and checks are a walk's.
 enum PlainLocations {
     nonisolated(nonsending) static func read(
-        _ locations: some Collection<StreamEntryLocation>, file: InputFile, size: Int, format: StreamFormat, options: AEAReadOptions,
+        _ locations: some Collection<StreamEntryLocation>, file: InputFile, stream: Range<Int>, format: StreamFormat, options: AEAReadOptions,
         counter: ContentReadCounter?, range: Range<Int>?, verifies: Bool,
         begin: LocatedFeed.Begin, piece: LocatedFeed.Piece, end: LocatedFeed.End
     ) async throws(AEAError) -> Bool {
         let ordered = LocatedReads.ordered(locations)
         for location in ordered {
-            try LocatedReads.validate(location, streamSize: size)
+            try LocatedReads.validate(location, streamSize: stream.count)
         }
         for location in ordered {
             if Task.isCancelled { throw AEAError.cancelled }
             // Slices from the header on, as large as the entry needs (up to 1 MiB): the walk stops at the next header.
             let slice = min(1 << 20, max(64 << 10, location.dataOffset + location.dataSize - location.headerOffset + 1_024))
             let source = FileBlocks(
-                stage: ArchiveFileStage(file: file), slices: slice, file: location.headerOffset..<size, extraBuffers: 1, consumerBuffers: 1,
+                stage: ArchiveFileStage(file: file), slices: slice, file: (stream.lowerBound + location.headerOffset)..<stream.upperBound, extraBuffers: 1, consumerBuffers: 1,
                 carryCapacity: AppleArchive.headerCarryCapacity, budget: options.resolvedBufferBudget(held: 0)
             )
             let walked = try WalkedLocations(CollectionOfOne(location), base: location.headerOffset)
@@ -627,7 +627,7 @@ public extension AppleArchiveFile {
         let locations = Array(locations)
         guard let compression else {
             return try await PlainLocations.read(
-                locations, file: file, size: size, format: .appleArchive, options: options, counter: counter, range: range, verifies: verifies,
+                locations, file: file, stream: 0..<size, format: .appleArchive, options: options, counter: counter, range: range, verifies: verifies,
                 begin: begin, piece: piece, end: end
             )
         }
@@ -656,9 +656,10 @@ enum PBZLocations {
         }
         let chosen = LocatedReads.units(of: reads, count: blocks.count, start: { blocks[$0].rawOffset }, size: { blocks[$0].rawSize })
         var feed = LocatedFeed(reads, format: format, assurance: assurance, verifies: verifies)
+        let decoders = options.decoders(for: DecompressionFormat(pbzBlock: compression), into: .memory)
         let source = FileBlocks(
-            stage: stage, pbz: compression, blockSize: blockSize, blocks: blocks, chosen: chosen, decoders: options.decodeThreads,
-            extraBuffers: options.resolvedExtraBuffers(held: 0), budget: options.resolvedBufferBudget(held: 0)
+            stage: stage, pbz: compression, blockSize: blockSize, blocks: blocks, chosen: chosen, decoders: decoders,
+            extraBuffers: options.resolvedExtraBuffers(held: 0, decoders: decoders), budget: options.resolvedBufferBudget(held: 0)
         )
         return try await LocatedReads.decode(
             source, into: &feed, assured: assurance == .blocks ? nil : false, counter: counter, begin: begin, piece: piece, end: end
@@ -698,9 +699,11 @@ public extension StreamArchive {
         // One copy of the caller's collection (an array's is its buffer): its elements are then read without the generic
         // witnesses, which allocate per element when this isn't specialized for the caller's collection.
         let locations = Array(locations)
-        if compression == nil {
+        // An `ar` member's long name is in a table its walk must pass, and a stripped RPM payload's hard links count
+        // down from its start: those are walked again from the beginning.
+        if compression == nil, kind != .ar, rpm == nil {
             return try await PlainLocations.read(
-                locations, file: file, size: size, format: streamFormat, options: options, counter: counter, range: range, verifies: verifies,
+                locations, file: file, stream: self.range, format: streamFormat, options: options, counter: counter, range: range, verifies: verifies,
                 begin: begin, piece: piece, end: end
             )
         }

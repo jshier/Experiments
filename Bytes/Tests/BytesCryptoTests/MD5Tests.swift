@@ -39,6 +39,24 @@ import Testing
         }
     }
 
+    /// Messages starting at odd offsets in their buffer (the blocks' words read unaligned), at every length through two
+    /// blocks and a bit, in one update and in two.
+    @Test func matchesCryptoKitAtOddOffsets() {
+        var rng = SplitMix64(seed: 7)
+        let bytes = rng.bytes(208)
+        for offset in [1, 3, 5, 7] {
+            for length in 0...200 {
+                let span = bytes.span.bytes.extracting(offset..<(offset + length))
+                let expected = cryptoKit(Array(bytes[offset..<(offset + length)]))
+                #expect(BytesCrypto.MD5.hash(span).array == expected, "offset \(offset), \(length) bytes")
+                var hash = BytesCrypto.MD5()
+                hash.update(span.extracting(first: length / 3))
+                hash.update(span.extracting(droppingFirst: length / 3))
+                #expect(hash.finalize().array == expected, "offset \(offset), \(length) bytes in two")
+            }
+        }
+    }
+
     @Test func matchesCryptoKitOnALargeMessageInPieces() {
         var rng = SplitMix64(seed: 6)
         let bytes = rng.bytes((1 << 20) + 77)

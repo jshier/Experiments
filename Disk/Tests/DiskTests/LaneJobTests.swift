@@ -136,10 +136,14 @@ import Testing
             var settings = ExtractionSettings()
             settings.writers = 3
             settings.fileSystemWidth = 2
+            // The files handed to the planner: a cancellation may come while they're still being planned (a fast volume's
+            // lanes keep up with it), and the rest are then never the extraction's.
+            let planned = Watched(0)
             let task = Task { () async throws in
                 try await faults.run { () async throws in
                     _ = try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<ArraySource>) throws(DiskError) in
                         for index in files.indices {
+                            planned.update { $0 += 1 }
                             _ = try await planFile(&planner, "d\(index % 4)/f\(index)", index: index, size: files[index].count, storage: index % 3 == 0 ? .compressed(.appleArchive) : .plain)
                         }
                     }
@@ -147,7 +151,7 @@ import Testing
             }
             faults.onCancel { task.cancel() }
             _ = try? await task.value
-            #expect(source.releaseCount == files.count, "call \(call)")
+            #expect(source.releaseCount == planned.value, "call \(call)")
             #expect(faults.doubleCloses.isEmpty && faults.leftOpen.isEmpty, "call \(call): \(faults.doubleCloses) \(faults.leftOpen)")
         }
     }

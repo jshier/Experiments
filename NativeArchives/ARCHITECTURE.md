@@ -11,10 +11,27 @@ the decisions behind it (made 2026-11-27 to 2026-12-19) and the inspection featu
 - **Inside, a closed enum of readers** (`Archive.Reader`), not a public protocol: a fixed set, `Sendable`, no
   existential at the API. Behaviour sits behind it in a `package` protocol, **`ArchiveReading`**, with one adapter
   file per format (`ZipReading`, `RarReading`, `SevenZipReading`, `StuffItReading`, `XARReading`,
-  `MacEncodedReading`, `AppleReading`); `Archive.reading` is the only switch over the enum, and opening stays a switch
+  `MacEncodedReading`, `AppleReading`, `SplitFileReading`); `Archive.reading` is the only switch over the enum, and opening stays a switch
   on `ArchiveFormat` (it takes credentials and makes the reader). A new format adds its `Reader` case, its arm in
   `reading`, its adapter, its `open` arm, its `ArchiveFormat`, and its `ArchiveError` case; the CLIs and the app then
   need nothing of their own. The existential call is once per archive operation (not measured).
+- **What's opened is an `ArchiveSource`**: the file, or the numbered parts it's one of (`NAME.EXT.001`, …), and the format,
+  detected from the parts' bytes together and the name without its number. The formats that find their own volumes (RAR;
+  ZIP's `.z01`; ZIP's and 7z's numbered parts) are opened by path; Apple's formats, tar, cpio, and compressed files read the
+  parts through Disk's `InputFile(parts:)`; StuffIt, XAR, RAR, and the Mac encodings get them joined in a temporary file;
+  anything else is `splitFile`, the file the parts make. A later part that's a whole archive beside another
+  (`backup.tar.gz.002`) is opened as itself, as `7zz` opens it: a format whose entries start as its archives do (tar, cpio,
+  ZIP) only when the first ends as a whole one does.
+- **A set is one archive**: `ArchiveVolumeSet` groups files by name (`isSame`, `unique`: the app's list, the CLI's
+  arguments), `Archive.volumePaths` lists its files, and the strictest quarantine among them is the expansion's. A `.zip` by
+  itself is no set until its end record, or a `.z01` given with it, says so: opening one asks nothing more of the disk.
+- **A set that isn't whole says so in every use**, naming the file, through `SetReading` (around a set's adapter) and
+  `Archive.problems`. What shows it, by format (`Archive.setProblems`): ZIP and 7z state their length and don't open; an
+  archive found *inside* a part (a stored `.docx`) never stands for the set, since it would have bytes before it; RAR5's end
+  header, StuffIt's and XAR's stated sizes; a tar's end blocks, with only zeros after them, cpio's trailer, and
+  compression's checksums, by reading to the end (so `info` reads such a set, and only a set). For the rest, a part before
+  the last shorter than another. Where nothing would show it (a joined file, an Apple Archive, `.Z`, RAR 2.x), `test` says
+  that. `DamagedSetTests` is the table: each part missing, extra, swapped, short, foreign, and header bytes changed.
 - **`ArchiveOptions.disk` wins** over a format's own Disk settings; summaries come from
   `ArchiveSummary.init(report:failures:)`, phase timings with them.
 - **`ArchiveExpansion`** is Archive Utility's flow, shared by the app and `unwrap expand`: detect, open, stage beside
@@ -38,20 +55,28 @@ adversarial review; AGENTS.md's "Extractors share one shape" and "Shared primiti
 |---|---|---|
 | `AsyncSegmentBufferPool` (chunk buffers handed between decoders and writers) | BytesAsync | NativeRar's and Native7z's identical chunk pools |
 | `forEachClaimed` (workers claiming items) | BytesAsync | RAR's, 7z's, and Zip's claim loops |
+| `checkEach` (verifying items that stand alone, each an `ItemChecker`'s: workers by the work, largest first, failures in order) | BytesAsync | Zip's and LHA's loops; StuffIt's and XAR's one at a time |
 | `withBackgroundWork` (planning beside decoders, with a stop) | BytesAsync | per-format task-group code |
 | `AsyncOrderedByteBudget`, `AsyncByteBudget` (decoder memory) | BytesAsync | `DecoderBudget` (its two modes made two types) |
+| `SystemResources` (cores by level, memory, the disk's rate) with `decoders(decodingAt:into:)` and the memory budgets | BytesAsync | each format's reading of the core count and fixed budgets |
 | `WriterLocal<Value: ~Copyable>` (per-writer state, a slot per writer index) | Disk | per-writer kits |
 | `Extraction.run(…mappingDisk:)`, `EntryError.flattened(_:)`, `ExpectedWork` (the driver's tail) | Disk | each driver's own tail |
-| `MappedFile.ReadAhead` (its rule a `package` step tested alone) | Disk | — (adopted only where it wins cold) |
+| `MappedFile.readAhead(at:within:)`, `ReadAhead` (one read-ahead for all of a mapping's readers; its rule a `package` step tested alone) | Disk | RAR's window of its own; every mapped reader has it |
 | `Timestamp(windowsFileTime:)` | Disk | RAR's and 7z's conversions (Zip's differ) |
 | `rethrowing(as:)`, `RawSpan.utf8ValidPrefixByteCount`, `.leb128(truncatingOverflow:)`, `[UInt8].append(_:as:)` | Bytes | per-format error mapping, UTF-8 scans, RAR's `FieldReader`, test builders' byte pushing |
 | `.diskLifetimes` | Disk's `DiskTesting` product | six copies in the formats' tests |
 
 Decisions that aren't visible in the names:
 
+- **The caller describes the machine, the format decides** (2026-12-21): `ArchiveOptions(resources:)` and
+  `ContentOptions(resources:)` carry a `SystemResources` to each format, whose own options turn it into decoders and
+  budgets when the work and the compression are known. Useful decoders = the rate of whatever takes the output in order
+  over one core's decoding rate; with nothing in order (verifying), every core. A count set by hand (`decoders`,
+  `read.decodeThreads`, `disk`'s widths) wins. `Archive.extract` fills in the volume's rate when the process has seen
+  one. `Fixtures/DecoderWidths` checks the choices on another Mac.
 - **`forEachClaimed` keeps claiming after cancellation**: each later stream or folder then fails its table, which is
   what wakes writers waiting in uncancellable waits. Its `body` is `@concurrent`; the single-worker path installs the
-  cancel handler too; items are claimed in the order given (Zip's single worker keeps archive order; RAR and 7z sort
+  cancel handler too; items are claimed in the order given (`checkEach` hands them over largest first, its single worker in the archive's order; RAR and 7z sort
   largest first themselves).
 - **Pools and budgets**: a `reserve`/`acquire` with a ticket below the next one is a precondition failure (it would
   hang forever); waits can't be cancelled (`close()` wakes them); every early return passes its ticket. 7z budgets per
@@ -108,6 +133,34 @@ offer them until the native declaration can be used.
 **The default subcommand's trap**: an option before the subcommand's name sends everything to `expand`
 (`unwrap -v list X.aea` would expand `list`), so a first archive named like a subcommand, given before `--` without an
 explicit `expand`, is refused with both hints, whether or not the file exists.
+
+### The argument-parser branch
+
+`unwrap` and `nunzip` build on the local `unwrap` branch of the fork, `~/Code/swift-argument-parser` (never pushed): upstream's
+`main` with every improvement not merged there yet, a merge commit each.
+
+| Branch | Upstream | What |
+|---|---|---|
+| `build-argument-set-once` | #1023 | One argument set per parse, not two |
+| `skip-completion-check` | #1024 | The completion script's parsers only when its flag is given |
+| `ascii-snake-case` | #1025 | Option names from property names by bytes |
+| `post-terminator-positional-validation` | no PR yet | A `.postTerminator` array beside another positional array |
+
+(`parse-performance` is the first three's older, combined form: not merged.)
+
+- **A SwiftPM mirror sends every request for apple/swift-argument-parser to the fork**, package-benchmark's included. Two
+  locations for one package are a warning SwiftPM says will be an error, by path or by URL; a mirror leaves one. `Package.swift`
+  asks for the branch `unwrap`, so without the mirror nothing resolves (upstream has no such branch). On a new clone, here:
+  `swift package config set-mirror --original URL --mirror ~/Code/swift-argument-parser`, once for
+  `https://github.com/apple/swift-argument-parser` and once for the same with `.git` (`.swiftpm/` isn't checked in). The app's is
+  `Unwrap.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/configuration/mirrors.json`.
+- **`Package.resolved` pins the commit**, here and in the app's project, whatever the fork has checked out: a release's
+  parser is the one it names. Uncommitted changes in the fork aren't built.
+- **To update it**: in the fork, `git switch unwrap`, `git merge` the changed branch (or `main`, once upstream's is in the
+  fork), keep both sides of `CHANGELOG.md`, `swift test`; then `swift package update swift-argument-parser` here, and the same
+  revision in the app's `Package.resolved`; then the suites here and Unwrap's.
+- When upstream ships all of it, go back to `from:` and unset the mirrors.
+- **What it saves** (Unwrap/RESULTS.md, 2026-12-22): 1.7–2.0 M of a launch's 62 M instructions, 5.6 M for a refused command line.
 
 ## 4. Reading contents
 
@@ -221,14 +274,13 @@ decoded everything):
   `diskError`, and `description` from one switch instead of three): not built; worth it only if its value grows. An
   `init(DiskError)` extension must not be added (it would shadow AEAError's internal mapping); `diskError` would be a
   requirement. Not performance-related.
-- **Zip (`.z01` … `.zip`) and 7z (`.001` …) volume sets**: only RAR's naming exists (`RarArchive.volumeSet(ofFileNamed:)`,
-  `ArchiveExpansion.volumeSet(of:)`). The plug-in points: a per-format name rule; detection (`.z01` starts with
-  `PK\x07\x08`; a 7z's later pieces have no signature, so by extension and only when `.001` exists); 7z needs a
-  concatenated view over `MappedFile`s (a header can span pieces; today `multiVolumeUnsupported`), Zip disk-numbered
-  offsets; `RarVolumeSetName` moves to a shared `ArchiveVolumeSet` once a second format has one.
-- **The argument-parser fix** (skip `.postTerminator` arrays in the validator's two lookups, refuse two of them; about
-  20 lines with tests, passing the fork's 269 tests in a copy in `~/Scratch/sap-terminator.noindex`): opening the
-  upstream PR is the user's call; once it ships, `unwrap` moves to the native declaration (help, usage, completions).
+- **Linux**: the library builds; `unwrap`'s command library doesn't (`posix_spawn` with Darwin's types and flags in
+  `EntryCommand.swift`), and the tests depend on it.
+- **Split sets, what's left**: WinZip's own `.zipx` sets are read by the specification and Info-ZIP's files, not against
+  WinZip; a set of parts whose tail is missing is found only by formats that say how long they are (a joined file can't
+  know); a RAR volume set cut again into numbered parts is refused.
+- **Selectors declared natively**: the argument-parser branch (below) accepts `@Argument(parsing: .postTerminator)` beside
+  another positional array, so `CommandLineSplit` could go, and help, usage, and completions would show the selectors.
 - **A cached catalog** (not built): a walk's catalog saved under the user's cache directory, keyed by device, inode,
   size, mtime and the archive's own identity, each location re-checked against the entry's header before use; a
   second `cat` on Xcode's `.aea` would decode one segment (~0.1 s) instead of walking. Off unless chosen (it writes

@@ -86,8 +86,9 @@ struct RarExtractor: ~Copyable {
                 try await withBackgroundWork {
                     guard let pool, let budget else { return }
                     await StreamWorkers.run(
-                        archive, tables: tables, pool: pool, budget: budget, count: options.maxDecoders ?? DiskDefaults.writers,
-                        maximumDictionarySize: options.maximumDictionarySize, probe: options.probe, packedChecks: packedChecks
+                        archive, tables: tables, pool: pool, budget: budget, count: layout.decoders,
+                        maximumDictionarySize: options.maximumDictionarySize, probe: options.probe, packedChecks: packedChecks,
+                        readsWhole: options.readsWhole
                     )
                 } stoppingWith: {
                     // Planning failed: nothing more will be written, so the workers stop.
@@ -138,7 +139,7 @@ struct RarExtractor: ~Copyable {
                 }
                 try await plan(index)
             } catch {
-                if error.isCancellation || error == .disk(.stopped) || options.disk.stopsOnFirstFailure { throw error }
+                if options.disk.stops(for: error) { throw error }
                 releaseChunks(index)
                 // A hidden source's failure is the selected entries' that need it (they throw it when planned).
                 if let subset = options.subset, subset.membership(of: index) == .source {
@@ -204,12 +205,13 @@ struct RarExtractor: ~Copyable {
             }
             retryTables.append(retry)
         }
-        let archive = archive, options = options
+        let archive = archive, options = options, decoders = layout.decoders
         do throws(RarError) {
             try await withBackgroundWork {
                 await StreamWorkers.run(
-                    archive, tables: retryTables, pool: pool, budget: budget, count: options.maxDecoders ?? DiskDefaults.writers,
-                    maximumDictionarySize: options.maximumDictionarySize, probe: options.probe, packedChecks: packedChecks
+                    archive, tables: retryTables, pool: pool, budget: budget, count: decoders,
+                    maximumDictionarySize: options.maximumDictionarySize, probe: options.probe, packedChecks: packedChecks,
+                    readsWhole: options.readsWhole
                 )
             } stoppingWith: {
                 // Stopped before every file was queued again: the workers stop.
@@ -582,7 +584,8 @@ final class PlanRecord {
 
 /// Decodes every file and checks its checksum, writing nothing (`unrar t`): streams in parallel, each by one task with
 /// its own reader and a 256 KiB buffer, each stream's decoder memory taken from an `AsyncOrderedByteBudget` first (in
-/// stream order, as extraction's workers take theirs).
+/// stream order, as extraction's workers take theirs); or in order on
+/// the calling task when one worker would do it all.
 enum RarVerifier {
     /// A worker's state: its reader, its buffer, the failures it found, whether it saw cancellation (then it checks
     /// nothing more: every stream it claims after passes its ticket), and the decoder memory it holds from the budget.
@@ -615,18 +618,108 @@ enum RarVerifier {
         _ archive: ArchiveStorage, options: RarExtractionOptions, packedChecks: PackedChecksumLog
     ) async throws(RarError) -> [RarExtractionFailure] {
         if Task.isCancelled { throw .cancelled }
-        // Each stream's files (a stored file is a stream of its own), in order.
-        let all = StreamGroups(archive)
         // No more than the streams, at least 1 (a hostile or mistaken count, `Int.max` or negative, means as many as
         // there is work for).
-        let workers = max(1, min(options.maxDecoders ?? DiskDefaults.writers, all.count))
+        let workers = max(1, min(options.decoders(into: .memory), StreamFiles.count(archive)))
+        var failures = workers == 1
+            ? try verifyInOrder(archive, options: options, packedChecks: packedChecks)
+            : try await verifyInParallel(archive, workers: workers, options: options, packedChecks: packedChecks)
+        // RAR 4.x Unix links whose target (their data) doesn't match their CRC-32: unrar reports a checksum error.
+        for index in 0..<archive.catalog.count where archive.catalog.records[index].flags.contains(.linkChecksumMismatch) {
+            let entry = archive.catalog.entry(index)
+            failures.append(RarExtractionFailure(
+                entry: entry, path: FilePath(entry.path), error: .crcMismatch(
+                    entry.path, expected: archive.catalog.records[index].crc, actual: CRC32.checksum(Array((entry.linkTarget ?? "").utf8).span.bytes)
+                )
+            ))
+        }
+        if Task.isCancelled { throw .cancelled }
+        if failures.count > 1 { failures.sort { $0.entry.index < $1.entry.index } }
+        return failures
+    }
+
+    /// Verifies on the calling task, one stream after another: a single stream, or a caller's one decoder. Nothing the
+    /// parallel form shares between workers is made (the streams' and batches' arrays, the budget, the claims, the
+    /// workers' results), which was most of a verification's allocations and of the runtime's type records behind the
+    /// process's first. The memory's rules are the budget's, for one holder: a stream's share is taken after the last
+    /// one's is given back, unless that covers it.
+    private static func verifyInOrder(
+        _ archive: ArchiveStorage, options: RarExtractionOptions, packedChecks: PackedChecksumLog
+    ) throws(RarError) -> [RarExtractionFailure] {
+        var failures: [RarExtractionFailure] = []
+        var reader = DataReader(
+            archive: archive, maximumDictionarySize: options.maximumDictionarySize, probe: options.probe, packedChecks: packedChecks,
+            readsWhole: true
+        )
+        let buffer = RawStorage(byteCount: 1 << 18)
+        // The share held for the decoder memory the last stream made, the PPMd model in it, and which decoder's it is
+        // (as `Worker`'s); and the largest.
+        var held = 0, heldModel = 0, heldRAR4 = false
+        var largestHeld = 0
+        defer { if let probe = options.probe { probe.held(largestHeld) } }
+        for start in 0..<archive.catalog.count {
+            guard let files = StreamFiles(archive, startingAt: start) else { continue }
+            var limited = false
+            if archive.isInStream(start) {
+                let window = ExtractionLayout.window(archive, files: files), peeked = archive.ppmdModel(start)
+                let model = options.budgetsPeekedModel ? peeked : 0
+                let rar4 = archive.catalog.data(start).rar4Version != nil
+                // The model kept may be larger than this stream's: it counts at its size, and limits the stream.
+                if held > 0, rar4 == heldRAR4, window - peeked + max(peeked, heldModel) <= held {
+                    heldModel = max(model, heldModel)
+                } else {
+                    giveBack(&held, &reader)
+                    held = window
+                    heldModel = model
+                    heldRAR4 = rar4
+                    largestHeld = max(largestHeld, held)
+                }
+                if rar4 {
+                    reader.limitPPMd(to: heldModel)
+                    limited = reader.ppmdLimit < DataReader.maximumPPMdModel
+                }
+            }
+            guard var found = verify(files, archive: archive, reader: &reader, buffer: buffer, options: options) else { throw .cancelled }
+            if limited, found.contains(where: \.error.isLimitExceeded) {
+                // A model larger than the share paid for (a later block's): the stream again, with a share for the
+                // decoder's whole limit.
+                giveBack(&held, &reader)
+                let share = ExtractionLayout.window(archive, files: files) - archive.ppmdModel(start) + DataReader.maximumPPMdModel
+                largestHeld = max(largestHeld, share)
+                reader.releaseMemory()
+                reader.limitPPMd(to: DataReader.maximumPPMdModel)
+                guard let again = verify(files, archive: archive, reader: &reader, buffer: buffer, options: options) else { throw .cancelled }
+                found = again
+                reader.releaseMemory()
+            }
+            // Nothing appended, no type records made for the array, while files are intact.
+            if !found.isEmpty { failures += found }
+            // Only memory that would be freed is worth holding (as below).
+            if held - ExtractionLayout.decoderOverhead <= StreamWorkers.keptWindow { giveBack(&held, &reader) }
+        }
+        return failures
+    }
+
+    /// Gives back a share, with the decoder memory it paid for when it's large (``Worker/giveBack(to:)``).
+    private static func giveBack(_ held: inout Int, _ reader: inout DataReader) {
+        if held - ExtractionLayout.decoderOverhead > StreamWorkers.keptWindow { reader.releaseMemory() }
+        held = 0
+    }
+
+    /// Verifies on `workers` tasks, each claiming the next batch of streams.
+    private static func verifyInParallel(
+        _ archive: ArchiveStorage, workers: Int, options: RarExtractionOptions, packedChecks: PackedChecksumLog
+    ) async throws(RarError) -> [RarExtractionFailure] {
+        // Each stream's files (a stored file is a stream of its own), in order.
+        let all = StreamGroups(archive)
         let batches = options.batchesStreams ? Self.batches(all, archive: archive, workers: workers) : Array(0...all.count)
         let budget = AsyncOrderedByteBudget(capacity: options.decoderMemory)
         defer { options.probe?.held(budget.largestHeld) }
         // A claim and a ticket per batch of consecutive streams (one stream, unless they're small).
         let results = await forEachClaimed(batches.count - 1, workers: workers) {
             Worker(reader: DataReader(
-                archive: archive, maximumDictionarySize: options.maximumDictionarySize, probe: options.probe, packedChecks: packedChecks
+                archive: archive, maximumDictionarySize: options.maximumDictionarySize, probe: options.probe, packedChecks: packedChecks,
+                readsWhole: true
             ))
         } onCancel: {
             budget.close()
@@ -665,7 +758,7 @@ enum RarVerifier {
                 worker.heldRAR4 = rar4
             }
             for stream in streams {
-                guard let found = verify(all.files(stream), archive: archive, reader: &worker.reader, buffer: worker.buffer, options: options) else {
+                guard let found = verify(StreamFiles(archive, of: all.files(stream)), archive: archive, reader: &worker.reader, buffer: worker.buffer, options: options) else {
                     worker.cancelled = true
                     break
                 }
@@ -702,23 +795,12 @@ enum RarVerifier {
                 let share = ExtractionLayout.window(archive, files: files) - archive.ppmdModel(files.first!) + DataReader.maximumPPMdModel
                 guard await budget.acquire(batches.count - 1 + offset, bytes: share) else { throw .cancelled }
                 defer { budget.release(share) }
-                guard let found = verify(files, archive: archive, reader: &reader, buffer: buffer, options: options) else { throw .cancelled }
+                guard let found = verify(StreamFiles(archive, of: files), archive: archive, reader: &reader, buffer: buffer, options: options) else { throw .cancelled }
                 collected += found
                 reader.releaseMemory()
             }
         }
-        // RAR 4.x Unix links whose target (their data) doesn't match their CRC-32: unrar reports a checksum error.
-        let catalog = archive.catalog
-        for index in 0..<catalog.count where catalog.records[index].flags.contains(.linkChecksumMismatch) {
-            let entry = archive.catalog.entry(index)
-            collected.append(RarExtractionFailure(
-                entry: entry, path: FilePath(entry.path), error: .crcMismatch(
-                    entry.path, expected: catalog.records[index].crc, actual: CRC32.checksum(Array((entry.linkTarget ?? "").utf8).span.bytes)
-                )
-            ))
-        }
-        if Task.isCancelled { throw .cancelled }
-        return collected.sorted { $0.entry.index < $1.entry.index }
+        return collected
     }
 
     /// Where each batch of consecutive streams starts (and, last, the end): a stream per batch, except that small
@@ -762,7 +844,7 @@ enum RarVerifier {
 
     /// One stream: its files' failures, or `nil` if the task was cancelled (checked once per buffer).
     private static func verify(
-        _ files: ArraySlice<Int>, archive: ArchiveStorage, reader: inout DataReader, buffer: RawStorage, options: RarExtractionOptions
+        _ files: StreamFiles, archive: ArchiveStorage, reader: inout DataReader, buffer: RawStorage, options: RarExtractionOptions
     ) -> [RarExtractionFailure]? {
         // The catalog read in place (a local copy retains the arrays every worker shares: `DataReader.start`).
         var failures: [RarExtractionFailure] = []
@@ -770,10 +852,11 @@ enum RarVerifier {
             let entry = archive.catalog.entry(index)
             failures.append(RarExtractionFailure(entry: entry, path: FilePath(entry.path), error: archive.blamingPassword(error.named(entry.path), index: index)))
         }
-        for (offset, index) in files.enumerated() {
+        let alone = files.isOneFile
+        for index in files {
             do throws(RarError) {
-                if let error = ExtractionLayout.failure(archive, index, options: options, alone: files.count == 1) { throw error }
-                try reader.start(index, continuing: offset > 0)
+                if let error = ExtractionLayout.failure(archive, index, options: options, alone: alone) { throw error }
+                try reader.start(index, continuing: index != files.first)
                 var checksum = archive.checksum(index)
                 var more = true
                 while more {
@@ -800,7 +883,7 @@ enum RarVerifier {
                 }
                 if !archive.catalog.data(index).isStored {
                     let following = archive.failure(after: index, error)
-                    for later in files.dropFirst(offset + 1) {
+                    for later in files where later > index {
                         fail(later, following)
                     }
                     return failures

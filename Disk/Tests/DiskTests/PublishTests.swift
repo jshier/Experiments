@@ -36,7 +36,7 @@ import Testing
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).sorted() == ["hello 2.txt", "hello 3.txt", "hello.txt"])
         #expect(try readItem(at: directory.path("hello 3.txt")).contents == [2])
         #expect(try readItem(at: directory.path("hello 3.txt")).mode == 0o640 & ~UInt16(Umask.current))
-        #expect(extendedAttribute("com.apple.quarantine", of: directory.path("hello.txt")) == Self.quarantine.value)
+        #expect(extendedAttribute("com.apple.quarantine", of: directory.path("hello.txt")) == kept(Self.quarantine.value, .extendedAttributes))
     }
 
     /// A read-only directory can't be renamed into another parent (its `..` changes): it's lent the owner's write bit
@@ -123,7 +123,7 @@ import Testing
             let published = try staging.publishUnwrapped(as: directory.filePath("Archive"))
             #expect(published == directory.filePath(expected))
             #expect(stat(directory.path(expected)).map { $0.st_mode & 0o7777 } == 0o700)
-            #expect(extendedAttribute("com.apple.quarantine", of: directory.path(expected)) == Self.quarantine.value)
+            #expect(extendedAttribute("com.apple.quarantine", of: directory.path(expected)) == kept(Self.quarantine.value, .extendedAttributes))
             #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path(expected).path).sorted() == ["a.txt", "b.txt"])
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path).sorted() == ["Archive", "Archive 2"])
@@ -155,8 +155,8 @@ import Testing
         #expect(published == directory.filePath("Archive"))
         let item = try readItem(at: directory.path("Archive/a.txt"))
         #expect(item.contents == [1] && item.mode == 0o604)
-        #expect(extendedAttribute("com.apple.quarantine", of: directory.path("Archive/b.txt")) == Self.quarantine.value)
-        #expect(extendedAttribute("com.apple.quarantine", of: directory.path("Archive")) == Self.quarantine.value)
+        #expect(extendedAttribute("com.apple.quarantine", of: directory.path("Archive/b.txt")) == kept(Self.quarantine.value, .extendedAttributes))
+        #expect(extendedAttribute("com.apple.quarantine", of: directory.path("Archive")) == kept(Self.quarantine.value, .extendedAttributes))
     }
 
     /// An archive with nothing in it still makes its (empty) folder, and a plain destination can't be published.
@@ -193,7 +193,7 @@ import Testing
     }
 
     /// AppleDouble's `com.apple.acl.text` becomes the blob the planner takes, and the file gets the ACL.
-    @Test func setsAnACLFromItsText() async throws {
+    @Test(.needs(.accessControlLists)) func setsAnACLFromItsText() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let text = "!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny:delete\nuser:FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000:root:0:allow,file_inherit:read,write\n"

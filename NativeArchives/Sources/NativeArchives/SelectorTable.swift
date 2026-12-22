@@ -1,5 +1,9 @@
 import Bytes
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Exact selectors' names in one byte arena, found through an open-addressing table built once: a name costs one CRC-32
 /// (the CRC32 instructions, 8 bytes each) and, where the hash matches, a length check and a `memcmp`, however many

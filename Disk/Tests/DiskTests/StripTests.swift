@@ -108,7 +108,7 @@ import Testing
         let result = try await expand(steps, files: [Array("f".utf8)], strip: 2, in: directory)
         #expect(result.published == "file")
         #expect(Set(result.tree.keys) == ["file"])
-        #expect(result.tree["file"]?.attributes?["com.example.t"] == Array("v".utf8))
+        #expect(result.tree["file"]?.attributes?["com.example.t"] == kept(Array("v".utf8), .extendedAttributes))
     }
 
     /// A symbolic link's target is left as stored: a relative one stays relative.

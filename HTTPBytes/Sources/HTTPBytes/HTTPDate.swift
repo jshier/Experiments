@@ -189,13 +189,20 @@ extension HTTPDate {
     /// 23:59 (UTC's leap seconds end a day), and not on 9999-12-31 (the next second has no four-digit year).
     @usableFromInline
     static func seconds(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int) -> Int64? {
+        guard let days = days(year: year, month: month, day: day, hour: hour, minute: minute, second: second) else { return nil }
+        return days &* 86_400 &+ Int64(hour &* 3600 &+ minute &* 60 &+ second)
+    }
+
+    /// Days since 1970 of a date and time, checked as ``seconds(year:month:day:hour:minute:second:)`` does (a leap second
+    /// belongs to the day it ends).
+    @inline(__always)
+    static func days(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int) -> Int64? {
         guard UInt(bitPattern: year) <= 9999, UInt(bitPattern: month &- 1) < 12, day >= 1, day <= daysInMonth(month, year),
               UInt(bitPattern: hour) < 24, UInt(bitPattern: minute) < 60, UInt(bitPattern: second) <= 60 else { return nil }
         if second == 60 {
             guard hour == 23, minute == 59, year != 9999 || month != 12 || day != 31 else { return nil }
         }
-        let days = UTCDateTime.daysSince1970(year: Int64(year), month: month, day: day)
-        return days &* 86_400 &+ Int64(hour &* 3600 &+ minute &* 60 &+ second)
+        return UTCDateTime.daysSince1970(year: Int64(year), month: month, day: day)
     }
 }
 
@@ -273,16 +280,15 @@ extension HTTPDate {
             | nonDigits(third, 0xFF00_FFFF_00FF_FF00) | nonDigits(fourth, 0x0000_0000_FF00_0000)
         guard fixed | digits == 0 else { return nil }
         let month = Self.month(UInt32(truncatingIfNeeded: second) & 0xFF_FFFF)
-        guard let seconds = Self.seconds(
+        let hour = digit(third, 1) &* 10 &+ digit(third, 2), minute = digit(third, 4) &* 10 &+ digit(third, 5)
+        let secondOfMinute = digit(third, 7) &* 10 &+ digit(fourth, 3)
+        guard let days = Self.days(
             year: digit(second, 4) &* 1000 &+ digit(second, 5) &* 100 &+ digit(second, 6) &* 10 &+ digit(second, 7),
-            month: month, day: digit(first, 5) &* 10 &+ digit(first, 6),
-            hour: digit(third, 1) &* 10 &+ digit(third, 2), minute: digit(third, 4) &* 10 &+ digit(third, 5),
-            second: digit(third, 7) &* 10 &+ digit(fourth, 3)
+            month: month, day: digit(first, 5) &* 10 &+ digit(first, 6), hour: hour, minute: minute, second: secondOfMinute
         ) else { return nil }
-        // The day name must be the date's.
-        let weekday = Self.weekday(seconds: seconds &- (digit(third, 7) &* 10 &+ digit(fourth, 3) == 60 ? 1 : 0))
-        guard UInt32(truncatingIfNeeded: first) & 0xFF_FFFF == dayNames[weekday] else { return nil }
-        return seconds
+        // The day name must be the date's: from the days, not divided back out of the seconds.
+        guard UInt32(truncatingIfNeeded: first) & 0xFF_FFFF == dayNames[UTCDateTime.weekday(daysSince1970: days)] else { return nil }
+        return days &* 86_400 &+ Int64(hour &* 3600 &+ minute &* 60 &+ secondOfMinute)
     }
 
     /// An RFC 850 date (`Sunday, 06-Nov-94 08:49:37 GMT`) or an asctime date (`Sun Nov  6 08:49:37 1994`), or `nil`.

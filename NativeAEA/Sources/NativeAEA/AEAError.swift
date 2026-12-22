@@ -43,6 +43,10 @@ public enum AEAError: Error, Sendable, Equatable, CustomStringConvertible {
     case streamDecompressionFailed(block: Int, BytesError)
     /// The segment compression isn't one this reader decodes.
     case unsupportedCompression(UInt8)
+    /// A form of the format this reader doesn't read: a thin `ar` archive, a newer package format.
+    case unsupportedArchive(String)
+    /// A `.deb`'s data holds an entry in `DEBIAN`, the control files' folder, which `dpkg-deb` refuses too.
+    case reservedPath(String)
     /// The Apple Archive stream inside is malformed.
     case invalidArchive(String)
     /// An entry's path is absolute, has `..` or empty components, or contains NUL.
@@ -52,6 +56,25 @@ public enum AEAError: Error, Sendable, Equatable, CustomStringConvertible {
     case disk(DiskError)
     /// The task was cancelled: the operation stopped early.
     case cancelled
+
+    /// Whether the archive's bytes end before what's in them does: cut short, or a set's without its last volumes.
+    public var isTruncation: Bool {
+        switch self {
+        case .truncated, .decompressionFailed(_, .insufficientData), .blockDecompressionFailed(_, .insufficientData),
+             .streamDecompressionFailed(_, .insufficientData): true
+        case let .invalidArchive(what): what == Self.endsInAnEntry || what == Self.tarEndsInAnEntry || what == Self.tarHasNoEnd || what == Self.cpioHasNoTrailer || what == Self.arEndsInAMember
+            || what == Self.rpmHasNoTrailer
+        default: false
+        }
+    }
+
+    static let endsInAnEntry = "the stream ends inside an entry"
+    static let tarEndsInAnEntry = "the tar stream ends inside an entry"
+    static let tarHasNoEnd = "the tar stream ends without its end blocks"
+    static let tarGoesOn = "the tar stream goes on after its end blocks"
+    static let arEndsInAMember = "the ar stream ends inside a member"
+    static let rpmHasNoTrailer = "the RPM payload ends without its trailer"
+    static let cpioHasNoTrailer = "the cpio stream ends without its trailer"
 
     public var description: String {
         switch self {
@@ -78,6 +101,8 @@ public enum AEAError: Error, Sendable, Equatable, CustomStringConvertible {
         case .streamDecompressionFailed(_, .limitExceeded): "the compressed stream needs more memory to decompress than allowed"
         case let .streamDecompressionFailed(_, why): "the compressed stream failed to decompress: \(why)"
         case let .unsupportedCompression(byte): "unsupported segment compression '\(Unicode.Scalar(byte))'"
+        case let .unsupportedArchive(what): "unsupported: \(what)"
+        case let .reservedPath(path): "the package's data holds \(path), in DEBIAN, the control files' folder"
         // (The reason names the format: an Apple Archive's, a tar's, or a cpio's.)
         case let .invalidArchive(why): "invalid archive: \(why)"
         case let .unsafePath(path): "unsafe path: \(path)"

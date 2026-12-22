@@ -356,7 +356,7 @@ import Testing
         var archives: [(String, URL)] = []
         for format in ["ustar", "pax", "gnutar"] {
             let file = directory.url.appending(path: "\(format).tar")
-            _ = try ExternalTool.run("/usr/bin/tar", ["-c", "--format", format, "--no-mac-metadata", "-f", file.path, "T"], in: source)
+            _ = try ExternalTool.run(bsdtar, ["-c", "--format", format, "--no-mac-metadata", "-f", file.path, "T"], in: source)
             archives.append((format, file))
         }
         for format in ["odc", "newc"] {

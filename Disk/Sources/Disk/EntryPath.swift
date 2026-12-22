@@ -9,7 +9,7 @@ import Glibc
 /// caller's bytes without copying them (a view: `~Escapable`), so naming an entry allocates nothing.
 ///
 /// A valid path is empty (the destination itself) or `component(/component)*`, where no component is empty, `.`, or
-/// `..`, and no byte is NUL; it's under `PATH_MAX` (1,024) bytes. So it can't start at `/`, climb out with `..`, or
+/// `..`, and no byte is NUL; it's under `PATH_MAX` bytes (1,024 on Darwin, 4,096 on Linux). So it can't start at `/`, climb out with `..`, or
 /// name one item two ways. That's checked once, here; the kernel checks again as every call resolves it
 /// (`O_NOFOLLOW_ANY` and `O_RESOLVE_BENEATH`, see ``Destination``).
 ///

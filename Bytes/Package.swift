@@ -128,6 +128,8 @@ let package = Package(
         .target(name: "CBytesNEON", cSettings: portableCSettings),
         // Carry-less multiply and CRC32 instruction wrappers for `CRC32`; empty on CPUs without them.
         .target(name: "CBytesCRC", cSettings: portableCSettings),
+        // ARM's AES, SHA-1/256/512, and PMULL instruction wrappers, and PSTATE.DIT's register, for BytesCrypto; empty on
+        // CPUs without them and under `Portable`.
         .target(name: "CBytesCrypto", cSettings: portableCSettings),
         .target(
             name: "Bytes",
@@ -148,7 +150,8 @@ let package = Package(
         .target(
             name: "BytesAsync",
             dependencies: ["Bytes"],
-            swiftSettings: strictSettings + portableSwiftSettings
+            // Extern: `sched_getaffinity`, which glibc's module doesn't show (`SystemResources`).
+            swiftSettings: strictSettings + portableSwiftSettings + [.enableExperimentalFeature("Extern")]
         ),
         .testTarget(
             name: "BytesAsyncTests",
@@ -178,7 +181,11 @@ let package = Package(
             dependencies: ["Bytes", "BytesBase64", "BytesTestSupport"],
             swiftSettings: strictSettings + portableSwiftSettings
         ),
-        // Authenticated encryption on spans: ChaCha20-Poly1305, and TLS 1.3 record protection.
+        // Cryptography on spans, every primitive in Swift: AEADs (AES-GCM, ChaCha20-Poly1305), AES-CTR and CBC
+        // decryption, hashes (SHA-1/2, BLAKE2, MD5), HMAC, KDFs (PBKDF2, HKDF, scrypt), TLS 1.3's key schedule and
+        // record layer, P-256/P-384 ECDSA and ECDH, HPKE, RSA verification, DER/PEM/X.509. With `HardwareCrypto`, ARM's
+        // AES, SHA, and PMULL instructions through CBytesCrypto's one-instruction wrappers; without it (and under
+        // `Portable`), constant-time portable Swift (bitsliced AES, GHASH by integer products).
         .target(
             name: "BytesCrypto",
             dependencies: [
@@ -187,7 +194,8 @@ let package = Package(
                 "BytesBase64",
                 .target(name: "CBytesCrypto", condition: .when(traits: ["HardwareCrypto"])),
             ],
-            // `import Builtin`, for carry chains written as LLVM's own overflow intrinsics (P256Field).
+            // `import Builtin`, for carry chains written as LLVM's own overflow intrinsics (ECField's `addWithCarry` and
+            // `subtractWithBorrow`, which P256Field, Residue, and RSA's limb loops use).
             swiftSettings: strictSettings + portableSwiftSettings + [.enableExperimentalFeature("BuiltinModule")]
         ),
         .testTarget(
@@ -202,19 +210,32 @@ let package = Package(
             // Not strict memory safety: CryptoKit, the reference, takes `Data`.
             swiftSettings: commonSettings + portableSwiftSettings
         ),
-        // (The codecs' tests and benchmarks, `CompressionBenchmarks` with BytesCrypto's rows among them, and the
-        // reference libraries they compare with moved with BytesCompression to ../BytesCompression.)
+        // (The codecs' tests and benchmarks, and the reference libraries they compare with, moved with BytesCompression
+        // to ../BytesCompression.)
         .executableTarget(
             name: "BytesBenchmarks",
             dependencies: [
                 "Bytes",
                 "BytesAsync",
-                // Its `package` signing and RSA-PSS rows (Crypto.swift); the rest of its rows are in BytesCompression.
-                "BytesCrypto",
                 "BytesTestSupport",
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "Benchmarks/BytesBenchmarks",
+            swiftSettings: commonSettings + portableSwiftSettings,
+            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
+        ),
+        // BytesCrypto's benchmarks and its zero-malloc and zero-syscall gates (Thresholds/CryptoBenchmarks.*), against
+        // CryptoKit, CommonCrypto, and Security: BytesCompression's CompressionBenchmarks' crypto rows and
+        // BytesBenchmarks' until 2026-12-21. Here, it reaches BytesCrypto's `package` API (signing, SHA-224's helpers).
+        .executableTarget(
+            name: "CryptoBenchmarks",
+            dependencies: [
+                "Bytes",
+                "BytesCrypto",
+                "BytesTestSupport",
+                .product(name: "Benchmark", package: "benchmark"),
+            ],
+            path: "Benchmarks/CryptoBenchmarks",
             swiftSettings: commonSettings + portableSwiftSettings,
             plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),

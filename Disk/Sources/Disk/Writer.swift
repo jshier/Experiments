@@ -476,16 +476,16 @@ public struct FileOutput: ~Copyable {
         // does only after the job (this task waits for it).
         let lent = unsafe Lent(data)
         // Unsafe (the next three): the lent pointer in the job's values. Safe: as above.
-        let values = unsafe (scratch, directory, leaf, finalMode, identities, identity, lent, form, count)
+        let values = unsafe (scratch, directory, leaf, finalMode, identities, identity, lent, form, count, lanes.slots)
         let opened = try await unsafe onLane(values) { values, _ throws(DiskError) -> (descriptor: Int32, compressed: Bool)? in
-            let (scratch, directory, leaf, finalMode, identities, identity, lent, form, count) = unsafe values
+            let (scratch, directory, leaf, finalMode, identities, identity, lent, form, count, slots) = unsafe values
             let descriptor = try scratch.core.create(directory: directory, leaf: leaf, mode: finalMode)
             guard descriptor >= 0 else { return nil }
             Self.recordIdentity(descriptor, identities, identity)
             do throws(DiskError) {
                 // Unsafe: `data` to `write`. Safe: the caller's `count` bytes (or `nil`), lent above; `form` is what
                 // `prepare` made from them, its bytes still in the core's output (nothing has used it since).
-                return try unsafe (descriptor, scratch.core.write(descriptor, form: form, data: lent.value, count: count))
+                return try unsafe (descriptor, scratch.core.write(descriptor, form: form, data: lent.value, count: count, slots: slots))
             } catch {
                 scratch.core.abandon(descriptor, directory: directory, leaf: leaf)
                 throw error
@@ -590,10 +590,10 @@ public struct FileOutput: ~Copyable {
             // it does only after the job.
             let lent = unsafe Lent(data)
             // Unsafe (both): the lent pointer in the job's values. Safe: as above.
-            try await unsafe onLane((scratch, descriptor, bytesWritten, lent, count)) { values, _ throws(DiskError) in
-                let (scratch, descriptor, offset, lent, count) = unsafe values
-                // Unsafe: `data` to `writeFully`. Safe: lent above; read during the call.
-                try unsafe FileIO.writeFully(descriptor, lent.value, count: count, at: offset, path: scratch.core.pathRef)
+            try await unsafe onLane((scratch, descriptor, bytesWritten, lent, count, lanes.slots)) { values, _ throws(DiskError) in
+                let (scratch, descriptor, offset, lent, count, slots) = unsafe values
+                // Unsafe: `data` to `writeMeasured`. Safe: lent above; read during the call.
+                try unsafe FileIO.writeMeasured(descriptor, lent.value, count: count, at: offset, path: scratch.core.pathRef, slots: slots)
             }
             return
         }
@@ -794,7 +794,10 @@ struct Writer<Source: ContentSource>: ~Copyable {
     /// (``PreparedFiles``): when the writer has prepared as many as it keeps, when the queue has no job ready, and before
     /// any other job (whose waits mustn't depend on files it holds). While a prepared file's source writes, the files
     /// held are offered to whatever waits for one of them (``PreparedOffers``).
-    nonisolated(nonsending) mutating func run() async {
+    ///
+    /// - Parameter start: Starts another writer: called when a job is taken and no writer waits for the next (for each of
+    ///   ``JobQueue/Taken/starts``), before the job's work, which may wait for a later job's writer.
+    nonisolated(nonsending) mutating func run(starting start: () -> Void) async {
         let source = context.source
         while true {
             // Unsafe (both): the path buffer's pointer to `tryPop` and `pop`, which write a job's path and a NUL there.
@@ -805,7 +808,14 @@ struct Writer<Source: ContentSource>: ~Copyable {
                 await makePrepared()
                 next = unsafe await context.queue.pop(pathInto: pathBuffer)
             }
-            guard let (job, pathCount) = next else { break }
+            guard let taken = next else { break }
+            // After a stop, the writers running skip what's queued.
+            if !context.isStopped {
+                for _ in taken.starts {
+                    start()
+                }
+            }
+            let job = taken.job, pathCount = taken.pathCount
             var made = false
             if !context.isStopped {
                 switch job.kind {
@@ -954,6 +964,8 @@ struct Writer<Source: ContentSource>: ~Copyable {
         _ = try? await context.lanes.run((context as any PreparedMaking, batch)) { values, core throws(DiskError) in
             values.0.make(values.1, core: &core)
         }
+        // The arena, emptied, back to the core: the batch's own is then never made.
+        swap(&scratch.core.prepared, &batch.files)
         timings?.add(.wait, since: started)
     }
 
@@ -1084,8 +1096,8 @@ struct Writer<Source: ContentSource>: ~Copyable {
             // releases them, after this returns, which it does only after the job.
             let lent = unsafe Lent(UnsafeRawPointer(data))
             // Unsafe (both): the lent bytes in the job's values. Safe: as above.
-            try await unsafe context.lanes.run((state, lent, job.count, pieceStart)) { values, _ throws(DiskError) in
-                let (state, lent, count, pieceStart) = unsafe values
+            try await unsafe context.lanes.run((state, lent, job.count, pieceStart, context.lanes.slots)) { values, _ throws(DiskError) in
+                let (state, lent, count, pieceStart, slots) = unsafe values
                 // The turn passes on as soon as the write is done; a failure fails the file first, so the next piece sees
                 // that rather than its turn.
                 var written = false
@@ -1093,8 +1105,8 @@ struct Writer<Source: ContentSource>: ~Copyable {
                     if !written { state.failTurns() }
                     state.passTurn(forkOffset: nil)
                 }
-                // Unsafe: the piece's bytes to `writeFully`. Safe: lent above; read during the call.
-                try unsafe FileIO.writeFully(state.descriptor, lent.value, count: count, at: pieceStart, path: state.pathRef)
+                // Unsafe: the piece's bytes to `writeMeasured`. Safe: lent above; read during the call.
+                try unsafe FileIO.writeMeasured(state.descriptor, lent.value, count: count, at: pieceStart, path: state.pathRef, slots: slots)
                 written = true
             }
             return

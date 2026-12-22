@@ -6,6 +6,13 @@ M1 Max (8 performance and 2 efficiency cores), macOS 27.2, Swift 6.4 (Xcode 27.3
 HTTP/3 traffic as HTTP/1 heads: 401 requests, 580 B average; 383 responses, 953 B average). References: picohttpparser
 (dd573d8) and llhttp (release 9.4.4), built -O3 with NDEBUG from `Tools/test-data fetch picohttpparser llhttp`.
 
+## 2026-12-21: the zero-allocation gates have thresholds (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+The `Allocations:` rows declared zero as their tolerance, but no threshold file was ever recorded, so nothing was checked
+(`benchmark thresholds check` said "Could not find any matching absolute thresholds"). All 26 measure 0 mallocs at every
+percentile, now recorded in `Benchmarks/Thresholds/`. Check them from `HTTPBytes/Benchmarks` (the benchmarks are their own
+package): `swift package --disable-sandbox benchmark thresholds check --filter 'Allocations:.*'`.
+
 ## 2026-12-11 sweep: everything since 26c0059 (baselines `sweep-before` → `sweep-after`, M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load)
 
 A before/after sweep of the change set after 26c0059 (Bytes' cursors and shared primitives, BytesCompression's
@@ -952,3 +959,9 @@ Instructions; the field-value rows (`Writeups/Bytes-API-Review-2026-12-15.md`, "
   precondition; `Tools/codegen-gates HTTPBytes` passes.
 - Date's +2.4% is B's native date code (Foundation-free `HTTPDate`); left.
 - HPACK, QPACK, HTTP/1 heads, structured fields: unchanged.
+
+## 2026-12-21: dates (M3 Ultra, Swift 6.4.4; instructions)
+
+`imfFixdate` turned a date into seconds, then divided them by 86,400 to find the day whose name it checks. It now checks
+the day it already had: Date, Last-Modified 800 → **750 K** (781 K before the native date code of 2026-12-16, whose
++2.4% this repays).

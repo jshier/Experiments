@@ -59,7 +59,7 @@ func subtractWithBorrow(_ a: UInt64, _ b: UInt64, _ borrow: UInt64) -> (differen
 /// that form's chain into a limb-by-limb comparison with an early `b.lo` (`Residue.init(canonicalWords:)` on P-256's
 /// and P-384's order, which sees RFC 6979's nonce candidates and imported private keys: a branch on a secret; review
 /// 2026-12-05). Bit 127, the same value, still left one on P-384's order, whose top three limbs are all ones. This
-/// form keeps one test of the final borrow; `CryptoComparison/codegen-check` asserts it (`nobranch`).
+/// form keeps one test of the final borrow; a `nobranch` row of `Bytes/codegen-gates.tsv` asserts it.
 @inline(__always)
 func borrowOut(_ a: UInt64, _ b: UInt64, _ borrow: UInt64) -> UInt64 {
     UInt64(truncatingIfNeeded: (UInt128(a) &- UInt128(b) &- UInt128(borrow)) &>> 64) & 1
@@ -256,22 +256,51 @@ package struct Residue<let limbs: Int, M: MontgomeryModulus>: ModularArithmetic 
     }
 
     /// One CIOS row: t += a·multiplier, then t = (t + m·modulus) / 2⁶⁴ with m chosen to clear the low limb.
+    ///
+    /// Requires a < modulus (a reduced left operand): t, with `top`, then stays below 2·modulus, which is what keeps
+    /// `top` one bit and the ORed carries below exclusive (`P256Scalar.row` states the bound).
+    ///
+    /// Each half is two `adcs` chains, as `P256Field.row` writes them: the products' halves summed into a
+    /// (limbs + 1)-word multiple in one, that multiple added to t in the other (LLVM separates the chains). Through
+    /// `multiplyAdd`'s UInt128 carries, LLVM saved and restored the flags between interleaved additions: 2 `mrs` and
+    /// 2 `msr` a P-256 order product. Here only the first half's top carry outlives the second half: added to the
+    /// last carry it became a `cinc` on flags saved through the reduction (`mrs`/`msr` again); ORed (the two can't
+    /// both be set: t + top·R stays below 2m < 2R) it's a register. (2026-12-21, CryptoTiming: P-256 signing, then on
+    /// this order product, −3.1% instructions and −4.8% cycles; P-384 ECDH −14.7% and −14.1%, signing −14.1% and
+    /// −13.4%.)
     @inline(__always)
     static func montgomeryRow(_ a: InlineArray<limbs, UInt64>, _ multiplier: UInt64, _ t: inout InlineArray<limbs, UInt64>, _ top: inout UInt64) {
-        var carry: UInt64 = 0
+        // t + top·R += a·multiplier: r = a·multiplier (limbs + 1 words, rᵢ = lowᵢ + highᵢ₋₁) in one chain, whose top
+        // word can't carry out, and t += r in the other.
+        var previousHigh: UInt64 = 0
+        var rc: UInt64 = 0, cc: UInt64 = 0
         for column in 0..<limbs {
-            (carry, t[column]) = multiplyAdd(a[column], multiplier, t[column], carry)
+            let (high, low) = a[column].multipliedFullWidth(by: multiplier)
+            let r: UInt64
+            (r, rc) = addWithCarry(low, previousHigh, rc)
+            (t[column], cc) = addWithCarry(t[column], r, cc)
+            previousHigh = high
         }
-        let (sum, overflow) = addWithCarry(top, carry, 0)
+        // The top word's carry (t + top·R + r can pass 2^(64·(limbs + 1))) kept apart.
+        let (sum, overflow) = addWithCarry(top, previousHigh &+ rc, cc)
+        // (t + m·modulus) / 2⁶⁴, m clearing t₀: u = m·modulus the same way, then t + u shifted down a limb. t₀ + u₀ is
+        // 0 mod 2⁶⁴ by m's choice: only its carry is kept.
         let m = t[0] &* M.negativeInverse
-        var (reduction, _) = multiplyAdd(m, M.modulus[0], t[0], 0)
+        let (high0, low0) = m.multipliedFullWidth(by: M.modulus[0])
+        (_, cc) = addWithCarry(t[0], low0, 0)
+        previousHigh = high0
+        rc = 0
         for column in 1..<limbs {
-            (reduction, t[column &- 1]) = multiplyAdd(m, M.modulus[column], t[column], reduction)
+            let (high, low) = m.multipliedFullWidth(by: M.modulus[column])
+            let u: UInt64
+            (u, rc) = addWithCarry(low, previousHigh, rc)
+            (t[column &- 1], cc) = addWithCarry(t[column], u, cc)
+            previousHigh = high
         }
         let last: UInt64
-        (last, carry) = addWithCarry(sum, reduction, 0)
+        (last, cc) = addWithCarry(sum, previousHigh &+ rc, cc)
         t[limbs &- 1] = last
-        top = overflow &+ carry
+        top = overflow | cc
     }
 
     @inline(__always)
@@ -286,7 +315,9 @@ package struct Residue<let limbs: Int, M: MontgomeryModulus>: ModularArithmetic 
         // 2 × limbs, at most 12. A literal: `InlineArray(repeating:)` here was a call to its specialized closure on
         // every square (P-384 ECDH −15% instructions without it).
         var t: InlineArray<12, UInt64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        // Cross products aᵢaⱼ, i < j.
+        // Cross products aᵢaⱼ, i < j. (`montgomeryRow`'s two-chain form here and in `reductionStep` cost P-384 31% more
+        // instructions an ECDH and 15% more cycles, 2026-12-21: P-384's order `power` grew from 2,098 instructions to
+        // 2,654. This square's UInt128 carries still save the flags: 56 `mrs`/`msr` in that `power`.)
         for i in 0..<(limbs &- 1) {
             var carry: UInt64 = 0
             for j in (i &+ 1)..<limbs {

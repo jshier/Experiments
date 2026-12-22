@@ -362,6 +362,10 @@ public struct AES: Sendable {
         }
     }
 
+    // The two `counterMode` entry points are not inlinable: measured, per-key or per-message work. (Inlinable over
+    // an `@usableFromInline` body, a 1 KiB call changed by −2.5 instructions of 1,853: CryptoComparison/RESULTS.md,
+    // 2026-12-21.)
+
     /// XORs `input` with the keystream from `counter` into `output`: counter-mode encryption and decryption
     /// (the same operation). The counter advances past the blocks used; a call that ends mid-block keeps the
     /// rest of that block's keystream for the next call, so a stream can be processed in pieces of any size.
@@ -399,6 +403,12 @@ public struct AES: Sendable {
     }
 
     /// Counter mode over `count` bytes of raw memory; `source` and `target` may be the same.
+    ///
+    /// Safety: the caller guarantees `count` readable bytes at `source` and `count` writable bytes at `target` for the
+    /// call (a nil pointer does nothing), and that the two either coincide exactly or don't overlap (each
+    /// block is loaded before it's stored, so in place is safe; a partial overlap would read bytes already written).
+    /// Everything this calls is held to offsets under `count`: whole blocks while 16 bytes remain, then one partial
+    /// block of the bytes left.
     @unsafe
     func counterMode(_ source: UnsafeRawPointer?, _ target: UnsafeMutableRawPointer?, count: Int, counter: inout Counter) {
         guard count > 0, let source = unsafe source, let target = unsafe target else { return }
@@ -457,6 +467,10 @@ public struct AES: Sendable {
 
     /// XORs the first bytes of `count` (at least 1) with the keystream `counter` has pending, as many as both have:
     /// its unused bytes (the last `pendingCount`) shifted down to the start, then one partial block. Returns how many.
+    ///
+    /// Safety: `count` (at least 1) bytes readable at `source` and writable at `target`, as for
+    /// ``counterMode(_:_:count:counter:)``; `counter.pendingCount` is 1…15, so at most `min(pendingCount, count)`
+    /// bytes are touched.
     @unsafe @inline(never)
     static func finishPending(_ source: UnsafeRawPointer, _ target: UnsafeMutableRawPointer, count: Int, counter: inout Counter) -> Int {
         let take = min(counter.pendingCount, count)
@@ -474,6 +488,10 @@ public struct AES: Sendable {
     /// or 8 blocks, the smallest that holds it, its blocks independent chains. The counter advances once per block
     /// used; a partial last block keeps its unused keystream as `pending`. (One block at a time, the 64 bytes a
     /// kilobyte leaves after the 12-block batches cost four passes, each a block's full latency.)
+    ///
+    /// Safety: `count` bytes at `source` and `target` as for ``counterMode(_:_:count:counter:)``, and `start` at most
+    /// `count`. The pass touches only the `count - start` (under 128, checked) bytes from `start`; the partial block
+    /// only the last `used` of them.
     @unsafe
     func counterModeTail(_ source: UnsafeRawPointer, _ target: UnsafeMutableRawPointer, count: Int, counter: inout Counter, from start: Int) {
         let offset = start
@@ -510,6 +528,10 @@ public struct AES: Sendable {
     /// The whole blocks of `length` bytes (1…16·`blocks`) from `offset` through one pass of `blocks` blocks (`pass` is
     /// scratch, its size the pass's); returns the keystream block after them, for a partial last block (zero if
     /// there's none). Slots past what `length` needs encrypt zero and are dropped, without advancing the counter.
+    ///
+    /// Safety: `offset + length` bytes readable at `source` and writable at `target` (coinciding or apart), and
+    /// `length` at most 16 · `blocks`. Only whole blocks inside `length` are loaded and stored (`index < length / 16`);
+    /// the partial block's keystream is returned, not applied.
     @unsafe
     @inline(__always)
     func counterModePass<let blocks: Int>(
@@ -546,6 +568,9 @@ public struct AES: Sendable {
     /// size and counter layout gets its own straight-line loop (the body inlined with constants): the last two keys
     /// are then the real registers (selecting them cost two register copies, and 12 states and 15 keys leave few), and
     /// the counter stays in registers across batches.
+    ///
+    /// Safety: `count` bytes readable at `input` and writable at `output` (coinciding or apart), and `start` at most
+    /// `count`. Each batch's 192 bytes are touched only while `count - offset >= 192`, so nothing past `count` is.
     @unsafe @inline(never)
     func counterModeBatches12(
         _ input: UnsafeRawPointer, _ output: UnsafeMutableRawPointer, count: Int, counter: inout Counter, from start: Int
@@ -568,6 +593,9 @@ public struct AES: Sendable {
     /// ``counterModeBatches12(_:_:count:counter:from:)``'s loop for one key size and counter layout (both constants
     /// where it's inlined). A `littleEndian128` counter whose low word would carry within a batch stops the loop (the
     /// 8-block kernel and single blocks carry).
+    ///
+    /// Safety: as ``counterModeBatches12(_:_:count:counter:from:)``'s, which it inherits: `count` bytes at `input` and
+    /// `output`, `start` at most `count`, and loads and stores only while 192 bytes remain past `offset`.
     @unsafe @inline(__always)
     func batches12(
         _ input: UnsafeRawPointer, _ output: UnsafeMutableRawPointer, _ count: Int, _ counter: inout Counter, _ start: Int,
@@ -702,6 +730,9 @@ public struct AES: Sendable {
     /// into locals and the rounds written out, so keys and states stay in vector registers (8 states and 15 keys
     /// of 32), and each counter block is one vector add from the batch's first: in a loop over `rounds` with
     /// keys read from the schedule, the states went to the stack every round, 7.5x slower than CommonCrypto.
+    ///
+    /// Safety: `count` bytes readable at `input` and writable at `output` (coinciding or apart), and `start` at most
+    /// `count`. Each batch's 128 bytes are touched only while `count - offset >= 128`, so nothing past `count` is.
     @unsafe @inline(never)
     func counterModeBatches(
         _ input: UnsafeRawPointer, _ output: UnsafeMutableRawPointer, count: Int, counter: inout Counter, from start: Int
@@ -810,6 +841,9 @@ public struct AES: Sendable {
     }
 
     /// The last round on one block, XORed with the 16 bytes at `input` into `output`.
+    ///
+    /// Safety: 16 bytes readable at `input` and 16 writable at `output`, no alignment needed; they may be the same
+    /// 16 bytes (the load comes first), but not partly overlap.
     @unsafe @inline(__always)
     static func finish(
         _ state: SIMD16<UInt8>, _ lastKey: SIMD16<UInt8>, _ finalKey: SIMD16<UInt8>,

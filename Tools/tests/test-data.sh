@@ -755,7 +755,7 @@ echo "99998 Mon Jan  1 00:00:00 2024" > "$data/.mounted.generate.AbC123.owner"
 # The tool's statfs: f_fsid's first word is st_dev on APFS volumes and disk images (its offset read right).
 statfs_perl="$(perl -0777 -ne "print \$1 if /^STATFS_PERL='(.*?)'\$/ms" "$repo/Tools/test-data")"
 check "fsid's first word is st_dev (the Data volume, an image)" \
-    "$(perl -e "$statfs_perl"'print join(" ", map { (split /:/, fsid($_) // "")[0] eq (lstat $_)[0] ? "same" : "differs" } @ARGV)' "$work" "$data/.mounted.generate.AbC123/.work/volume")" \
+    "$(/usr/bin/perl -e "$statfs_perl"'print join(" ", map { (split /:/, fsid($_) // "")[0] eq (lstat $_)[0] ? "same" : "differs" } @ARGV)' "$work" "$data/.mounted.generate.AbC123/.work/volume")" \
     "same same"
 # Run through another spelling of the repository's path (the Data volume's own, /System/Volumes/Data/…: `pwd -P` keeps
 # it, mount lists the kernel's).

@@ -1,5 +1,6 @@
 import BytesAsync
 import BytesCompressionAsync
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
@@ -103,7 +104,7 @@ import Testing
         }
     }
 
-    @Test(.timeLimit(.minutes(1)), arguments: Layout.allCases, [1, 3, 8])
+    @Test(.systemTools("aa"), .timeLimit(.minutes(1)), arguments: Layout.allCases, [1, 3, 8])
     func cancellingAnExtractionStopsEverything(_ layout: Layout, _ cancelAt: Int) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -126,7 +127,7 @@ import Testing
         #expect(cancelling.taken == cancelAt)
     }
 
-    @Test(.timeLimit(.minutes(1)), arguments: Layout.allCases)
+    @Test(.systemTools("aa"), .timeLimit(.minutes(1)), arguments: Layout.allCases)
     func cancellingAListingStopsIt(_ layout: Layout) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -148,7 +149,7 @@ import Testing
     }
 
     /// Through the public API, from a task cancelled before it starts: nothing is walked.
-    @Test(.timeLimit(.minutes(1)))
+    @Test(.systemTools("aa"), .timeLimit(.minutes(1)))
     func aCancelledTaskThrowsAtOnce() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -187,7 +188,7 @@ import Testing
 
     /// A segment that fails its MAC: the decoder's failure ends the walk with that error, and the extraction's tasks
     /// end with every buffer back.
-    @Test(.timeLimit(.minutes(1)), arguments: [Layout.segments, .pbzInAEA])
+    @Test(.systemTools("aa"), .timeLimit(.minutes(1)), arguments: [Layout.segments, .pbzInAEA])
     func aDecoderFailureReleasesEverything(_ layout: Layout) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -249,7 +250,7 @@ import Testing
     /// A walk that fails while the block stream's producer is in the middle of a block spanning more segments than are
     /// decoded at once: listing and extracting end with the walk's error, every buffer back. (The stop after the walk
     /// passed no failure to the segments, so the producer waited forever for a segment no decoder would decode.)
-    @Test(.timeLimit(.minutes(1)), arguments: [1, 2, 8])
+    @Test(.systemTools("aa"), .timeLimit(.minutes(1)), arguments: [1, 2, 8])
     func aWalkFailingInsideALargeBlockEnds(_ decoders: Int) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -286,7 +287,7 @@ import Testing
     /// An AEA archive's payload decides from its first decoded segment whether it holds a `pbz` stream: the segments'
     /// decoders run meanwhile, and the first segment, looked at without taking it, is then read through the stream
     /// chosen.
-    @Test(arguments: [Layout.segments, .pbzInAEA])
+    @Test(.systemTools("aa"), arguments: [Layout.segments, .pbzInAEA])
     func findsAPBZStreamInTheFirstSegment(_ layout: Layout) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }

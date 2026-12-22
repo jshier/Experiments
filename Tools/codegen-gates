@@ -17,14 +17,25 @@
 #            a bare mnemonic for every form: `tbl`), or `-`
 #   forbid   mnemonics no passing innermost loop may have (`bl` doesn't match `tbl` or `blr`), or `-`
 #   reason   why the gate exists (shown with a failure)
-# A row needs a require or a forbid. With a require, Tools/loops' rule: every function the pattern matches needs an
-# innermost loop with every required op and no forbidden one (ops are mnemonics, or a verdict: `vector128`, `vector64`,
-# `scalar`). With only a forbid, no loop of any matching function, outer loops included, has a forbidden op (`blr` in a
-# decoder's symbol loop). A pattern that matches nothing fails (a stale gate).
+#   forbid-operand  optional sixth field: a Perl regex no instruction's operands may match (Tools/loops'
+#            --forbid-operand: `\[sp` for spills and reloads), or `-`; rows of five fields have none
+# A row needs a require, a forbid, or a forbid-operand. With a require, Tools/loops' rule: every function the pattern
+# matches needs an innermost loop with every required op, no forbidden one, and no forbidden operand (ops are
+# mnemonics, or a verdict: `vector128`, `vector64`, `scalar`). Without a require, no loop of any matching function,
+# outer loops included, has a forbidden op (`blr` in a decoder's symbol loop) or a forbidden operand. A pattern that
+# matches nothing fails (a stale gate).
 #
-# Output, tab-separated, one line per gate in file order: ok|FAIL, target, pattern, reason. On a failure, Tools/loops'
-# own lines for it go to stderr. Exit status: 0 every gate passed, 1 any failed, 2 bad usage, a malformed row, or a
-# build that failed.
+# Two kinds check whole functions by Tools/calls instead of loops: a require of `none` or `nobranch`, the forbid then a
+# Perl regex (commas allowed) and no forbid-operand:
+#   none      no call from any matching function to a callee whose demangled name matches the forbid
+#             (`_checkIndex`, `swift_allocObject|swift_once`): bounds checks, allocations, lazy globals
+#   nobranch  no conditional branch in any matching function whose mnemonic matches the forbid, anchored
+#             (`b\.(lo|hs)`, `cbn?z`): a branch on a secret's borrow or carry, where every branch must test a public value
+# A pattern that matches no function fails here too; a function with no calls or no branches at all passes.
+#
+# Output, tab-separated, one line per gate in file order: ok|FAIL, target, pattern, reason. On a failure, the tool's
+# own lines for it go to stderr (Tools/loops', or the offending calls or branches). Exit status: 0 every gate passed, 1
+# any failed, 2 bad usage, a malformed row, or a build that failed.
 #
 # examples:
 #   Tools/codegen-gates BytesCompression
@@ -53,11 +64,19 @@ if [[ -n "$filter" ]]; then
     perl -e 'eval { qr/$ARGV[0]/ } or exit 1' "$filter" || die "--filter isn't a Perl regex: $filter"
 fi
 
-# The rows, checked before anything is built: five fields, a require or a forbid.
+# The rows, checked before anything is built: five or six fields (a sixth, the forbid-operand regex, `-` when
+# absent), a require, a forbid, or a forbid-operand.
 rows="$(perl -F'\t' -lane '
     next if /^\s*(#|$)/;
-    die "row $.: want 5 tab-separated fields (target, pattern, require, forbid, reason), got " . scalar(@F) . "\n" if @F != 5;
-    die "row $.: neither a require nor a forbid\n" if ($F[2] eq "-" || $F[2] eq "") && ($F[3] eq "-" || $F[3] eq "");
+    die "row $.: want 5 or 6 tab-separated fields (target, pattern, require, forbid, reason[, forbid-operand]), got " . scalar(@F) . "\n" if @F != 5 && @F != 6;
+    $F[5] = "-" if @F == 5 || $F[5] eq "";
+    if ($F[2] eq "none" || $F[2] eq "nobranch") {
+        die "row $.: a $F[2] row needs a forbid regex\n" if $F[3] eq "-" || $F[3] eq "";
+        die "row $.: the forbid is not a Perl regex: $F[3]\n" unless eval { qr/$F[3]/ };
+        die "row $.: a $F[2] row has no forbid-operand\n" if $F[5] ne "-";
+    }
+    die "row $.: neither a require, a forbid, nor a forbid-operand\n" if ($F[2] eq "-" || $F[2] eq "") && ($F[3] eq "-" || $F[3] eq "") && $F[5] eq "-";
+    die "row $.: the forbid-operand is not a Perl regex: $F[5]\n" if $F[5] ne "-" && !eval { qr/$F[5]/ };
     print join("\t", $., @F);
 ' "$gates" 2>&1)" || die "$gates: $rows"
 if [[ -n "$filter" ]]; then
@@ -75,7 +94,7 @@ object_for() {
 }
 built_targets=() built_files=()
 failures=0
-while IFS=$'\t' read -r line target pattern require forbid reason; do
+while IFS=$'\t' read -r line target pattern require forbid reason operand; do
     object=""
     for index in ${built_targets[@]+"${!built_targets[@]}"}; do
         [[ "${built_targets[$index]}" == "$target" ]] && object="${built_files[$index]}"
@@ -87,21 +106,54 @@ while IFS=$'\t' read -r line target pattern require forbid reason; do
     args=("$object" "$pattern")
     [[ "$require" != "-" && -n "$require" ]] && args+=(--require "$require")
     [[ "$forbid" != "-" && -n "$forbid" ]] && args+=(--forbid "$forbid")
+    [[ "$operand" != "-" && -n "$operand" ]] && args+=(--forbid-operand "$operand")
     # (stdin from /dev/null: the rows come in on this loop's.)
     rc=0
-    if [[ "$require" == "-" || -z "$require" ]]; then
-        # Forbid only: no loop of any matching function (outer loops too, where a decoder's calls are) has the ops.
-        output="$("$TOOLS_DIR/loops" "$object" "$pattern" --tsv 2>&1 < /dev/null)" || rc=$?
-        if [[ $rc -eq 0 ]]; then
+    if [[ "$require" == "none" ]]; then
+        # Tools/calls exits 0 when a call matches (the failure), 1 when none does or no function matches (told apart by
+        # its message), 2 on errors.
+        output="$("$TOOLS_DIR/calls" "$object" "$pattern" --callee "$forbid" 2>&1 < /dev/null)" || rc=$?
+        if [[ $rc -eq 1 ]] && ! grep -q 'no function matching' <<< "$output"; then
+            rc=0
+        elif [[ $rc -eq 0 ]]; then
+            rc=1
+        fi
+    elif [[ "$require" == "nobranch" ]]; then
+        # Tools/calls --branches lists caller, `branch`, count, then the mnemonic and its direction: a forbidden mnemonic
+        # fails; exit 1 with no list is a function without conditional branches, unless no function matched.
+        output="$("$TOOLS_DIR/calls" "$object" "$pattern" --branches 2>&1 < /dev/null)" || rc=$?
+        if [[ $rc -eq 1 ]] && ! grep -q 'no function matching' <<< "$output"; then
+            rc=0
+        elif [[ $rc -eq 0 ]]; then
             output="$(printf '%s\n' "$output" | perl -F'\t' -lane '
-                BEGIN { @ops = split /,/, shift @ARGV; $bad = 0; $n = 0 }
+                BEGIN { $re = shift @ARGV; $bad = 0 }
+                next unless @F >= 4 && $F[1] eq "branch";
+                my ($mnemonic) = split / /, $F[3];
+                if ($mnemonic =~ /^(?:$re)$/) { print; $bad = 1 }
+                END { exit $bad }
+            ' "$forbid")" || rc=$?
+        fi
+    elif [[ "$require" == "-" || -z "$require" ]]; then
+        # Forbid only: no loop of any matching function (outer loops too, where a decoder's calls are) has the ops, or
+        # an instruction whose operands match the forbid-operand (Tools/loops' 13th --tsv column counts them).
+        tsv_args=(--tsv)
+        [[ "$operand" != "-" && -n "$operand" ]] && tsv_args+=(--forbid-operand "$operand")
+        output="$("$TOOLS_DIR/loops" "$object" "$pattern" "${tsv_args[@]}" 2>&1 < /dev/null)" || rc=$?
+        # With a forbid-operand, Tools/loops also checks its innermost rule and exits 1 when it fails: the lines
+        # below decide, with every loop's count in hand.
+        if [[ $rc -eq 0 || ( $rc -eq 1 && ${#tsv_args[@]} -gt 1 ) ]]; then
+            rc=0
+            [[ "$forbid" != "-" ]] || forbid=""
+            output="$(printf '%s\n' "$output" | perl -F'\t' -lane '
+                BEGIN { @ops = split /,/, shift @ARGV; $operand = shift @ARGV; $bad = 0; $n = 0 }
                 next unless @F >= 9; $n++;
                 for $item (split /, /, $F[8]) {
                     my ($count, $m) = split / /, $item, 2;
                     for $op (@ops) { if ($m =~ /^\Q$op\E(?:$|[.\d])/) { print "$F[0] $F[1]: $count $m"; $bad = 1 } }
                 }
+                if ($operand ne "-" && ($F[12] // 0) > 0) { print "$F[0] $F[1]: $F[12] with operands matching /$operand/"; $bad = 1 }
                 END { print "no loops in functions matching the pattern" unless $n; exit($bad || !$n ? 1 : 0) }
-            ' "$forbid")" || rc=$?
+            ' "$forbid" "${operand:--}")" || rc=$?
         fi
     else
         output="$("$TOOLS_DIR/loops" "${args[@]}" 2>&1 < /dev/null)" || rc=$?
@@ -111,7 +163,10 @@ while IFS=$'\t' read -r line target pattern require forbid reason; do
     else
         failures=$((failures + 1))
         printf 'FAIL\t%s\t%s\t%s\n' "$target" "$pattern" "$reason"
-        note "== row $line ($target $pattern): Tools/loops exit $rc"
+        case "$require" in
+            none|nobranch) note "== row $line ($target $pattern): the $require check failed (Tools/calls)" ;;
+            *) note "== row $line ($target $pattern): Tools/loops exit $rc" ;;
+        esac
         note "$output"
     fi
 done <<< "$rows"

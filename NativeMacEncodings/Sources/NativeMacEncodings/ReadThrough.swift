@@ -98,6 +98,7 @@ public extension MacEncodedFile {
         defer { unsafe piece.deallocate() }
         // Unsafe: the decoder over the mapping and the staging. Safe: both outlive it (it ends with this call).
         var decoder = try unsafe BinHexDecoder(text: mapped.buffer(textStart..<mapped.count), staging: staging)
+        decoder.readAhead(of: mapped, from: textStart)
         var total = 0
         while decoder.dataRemaining > 0 {
             try checkCancellation()

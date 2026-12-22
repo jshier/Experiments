@@ -19,3 +19,12 @@ func packAppleDouble(_ source: URL, into packed: URL) throws {
     throw TestFailure(description: "copyfile pack: only Darwin has copyfile")
     #endif
 }
+
+/// bsdtar (libarchive's `tar`), whose formats and options these tests use: a Mac's `tar`.
+let bsdtar: String = {
+    #if canImport(Darwin)
+    "/usr/bin/tar"
+    #else
+    "/usr/bin/bsdtar"
+    #endif
+}()

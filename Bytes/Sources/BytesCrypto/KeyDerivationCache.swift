@@ -66,7 +66,7 @@ public final class KeyDerivationCache<ID: Equatable & Sendable, Keys: Sendable>:
 
     deinit {
         state.withLock { state in
-            for index in state.slots.indices where state.slots[index].ready != nil {
+            for index in 0..<state.slots.count where state.slots[index].ready != nil {
                 // In place: the slot's own bytes, or the array's storage it holds.
                 wipe(&state.slots[index].ready!)
             }
@@ -126,7 +126,7 @@ public final class KeyDerivationCache<ID: Equatable & Sendable, Keys: Sendable>:
     /// The index of the ready slot added first, if any is ready.
     private static func oldestReady(_ slots: [Slot]) -> Int? {
         var oldest: Int?
-        for index in slots.indices where slots[index].ready != nil {
+        for index in 0..<slots.count where slots[index].ready != nil {
             if oldest.map({ slots[index].order < slots[$0].order }) ?? true { oldest = index }
         }
         return oldest

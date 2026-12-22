@@ -19,6 +19,17 @@ extension TemporaryDirectory {
     func filePath(_ name: String) -> FilePath { FilePath(path(name).path(percentEncoded: false)) }
 }
 
+/// Another spelling of `name` that is the same item on the tests' disk: `variant` where names ignore case, `name` itself
+/// where they don't (``TestDisk/spelling(_:of:)``).
+func spelled(_ variant: String, as name: String) -> String {
+    TestDisk.current.spelling(variant, of: name)
+}
+
+/// `value` where the tests' disk keeps `capability`, else `nil` (``TestDisk/kept(_:_:)``).
+func kept<Value>(_ value: Value, _ capability: TestCapability) -> Value? {
+    TestDisk.current.kept(value, capability)
+}
+
 /// An `EntryPath` from a string literal (tests only: traps on an invalid one). The string is copied into a buffer the
 /// path borrows for `body`.
 func withEntryPath<R>(_ string: String, _ body: (EntryPath) throws -> R) throws -> R {

@@ -47,6 +47,11 @@ struct ArchiveRun: Sendable {
         try await run(archives, together: together, inTurnsWhereTheyMeet: false) { archive, _ async throws(ArchiveError) in try await body(archive) }
     }
 
+    /// The archives `paths` name: a set of volumes is one, whichever of its files are given (`backup.7z.*`).
+    static func distinct(_ paths: [String]) -> [String] {
+        ArchiveVolumeSet.unique(paths.map { FilePath($0) }).map(\.string)
+    }
+
     /// ``run(_:together:_:)`` for archives extracted together into one directory: `body` gets each archive's turn
     /// (``ExtractionTurns``; `nil` for one archive), which it waits for before writing, so archives that may make one
     /// path run in the command line's order.
@@ -66,6 +71,7 @@ struct ArchiveRun: Sendable {
         } else {
             Console.onOutputFailure {}
         }
+        let archives = Self.distinct(archives).map { FilePath($0) }
         let run = self
         let status = await Interrupts.run { @concurrent () async -> Int32 in
             if together, archives.count > 1 {
@@ -76,7 +82,7 @@ struct ArchiveRun: Sendable {
                         group.addTask {
                             // However it ends (it never opened, too): those after it that wait on it go on.
                             defer { turns?.end(index) }
-                            return await run.process(FilePath(path), secrets: secrets) { archive async throws(ArchiveError) in try await body(archive, turn) }
+                            return await run.process(path, secrets: secrets) { archive async throws(ArchiveError) in try await body(archive, turn) }
                         }
                     }
                     var status: Int32 = 0
@@ -89,7 +95,7 @@ struct ArchiveRun: Sendable {
             var status: Int32 = 0
             for path in archives {
                 if Task.isCancelled { break }
-                if await !run.process(FilePath(path), secrets: secrets, { archive async throws(ArchiveError) in try await body(archive, nil) }) { status = 1 }
+                if await !run.process(path, secrets: secrets, { archive async throws(ArchiveError) in try await body(archive, nil) }) { status = 1 }
             }
             return status
         } then: {
@@ -176,7 +182,7 @@ struct ArchiveRun: Sendable {
     /// from a file, an unevaluated chain, a `.xip` without its signature checked), with the format's
     /// reader directly.
     private func open(_ path: FilePath, credentials: ArchiveCredentials, secrets: Secrets) async throws(ArchiveError) -> Archive {
-        let format = try ArchiveFormat(detecting: path)
+        let source = try ArchiveSource(path), format = source.format
         if format == .appleEncryptedArchive, self.credentials.needsDirectAEA {
             do {
                 let signingKey: AEASigningKey = if let bytes = secrets.signerKey {
@@ -185,8 +191,10 @@ struct ArchiveRun: Sendable {
                 } else {
                     self.credentials.noTrustEvaluation ? .untrustedCertificateChain : .certificateChain
                 }
-                let key = try await decryptionKey(for: path, credentials: credentials, secrets: secrets)
-                return try Archive(path: path, reader: .appleEncryptedArchive(AEAArchive(path: path, signingKey: signingKey, decryptionKey: key)))
+                let key = try await decryptionKey(for: source, credentials: credentials, secrets: secrets)
+                return try Archive(path: path, parts: source.parts, reader: .appleEncryptedArchive(AEAArchive(
+                    file: source.openFile(), path: source.wholePath, signingKey: signingKey, decryptionKey: key
+                )))
             } catch let error as AEAError {
                 throw .appleArchive(error)
             } catch let error as DiskError {
@@ -200,11 +208,12 @@ struct ArchiveRun: Sendable {
         if format == .xip, !verify || self.credentials.noTrustEvaluation {
             // `--no-verify` skips what `xip --expand` skips: the signature and the content's SHA-1.
             let check: XIPSignatureCheck = !verify ? .none : .untrustedCertificateChain
+            let file = try source.openFile()
             return try rethrowing(as: { ArchiveError.appleArchive($0) }) { () throws(AEAError) in
-                try Archive(path: path, reader: .xip(XIPArchive(path: path, signature: check)))
+                try Archive(path: path, parts: source.parts, reader: .xip(XIPArchive(file: file, path: source.wholePath, signature: check)))
             }
         }
-        return try Archive.open(path, credentials: credentials)
+        return try Archive.open(source, credentials: credentials)
     }
 
     /// The secrets the options name, read once a run, before the first archive: standard input (`-`) can be read only
@@ -291,12 +300,14 @@ struct ArchiveRun: Sendable {
 
     /// The key an encrypted archive opened directly needs, from the credentials (the options' and the prompts') or the
     /// options only this path takes.
-    private func decryptionKey(for path: FilePath, credentials: ArchiveCredentials, secrets: Secrets) async throws -> AEADecryptionKey? {
+    private func decryptionKey(for source: ArchiveSource, credentials: ArchiveCredentials, secrets: Secrets) async throws -> AEADecryptionKey? {
         if let key = credentials[.key] { return try AEADecryptionKey.symmetric(text: key) }
         if let key = credentials[.recipientPrivateKey] { return try AEADecryptionKey.recipientPrivateKey(text: key) }
         if let password = credentials[.password] { return .password(Array(password.utf8)) }
         if self.credentials.wkmsKeyFile != nil || self.credentials.fetchWkmsKey {
-            guard let request = try WKMS.request(in: AEAArchive.prologue(at: path)) else {
+            let file = try source.openFile()
+            defer { file.close() }
+            guard let request = try WKMS.request(in: AEAArchive.prologue(of: file)) else {
                 throw ValidationError("The archive has no WKMS request in its auth data.")
             }
             let pem: String
@@ -374,14 +385,26 @@ struct ArchiveRun: Sendable {
         if !phases.isEmpty { Console.out("phases: \(phases.joined(separator: ", "))") }
     }
 
+    /// Says what's wrong with the archive itself (``Archive/problems``), on standard error.
+    ///
+    /// - Returns: Whether nothing is.
+    static func reportProblems(of archive: Archive) -> Bool {
+        let problems = archive.problems, name = archive.path.lastComponent?.string ?? archive.path.string
+        for problem in problems {
+            Console.error("unwrap: \(name): \(problem.error.message)")
+        }
+        return problems.isEmpty
+    }
+
     /// The archive's header (`info`, and `-v` elsewhere), on standard error where standard output is the product (`list -j`).
     static func printInfo(_ archive: Archive, onStandardError: Bool = false) {
         func emit(_ line: String) {
             if onStandardError { Console.error(line) } else { Console.out(line) }
         }
+        let volumes = archive.volumePaths.count > 1 ? " in \(archive.volumePaths.count) volumes" : ""
         switch archive.reader {
         case let .zip(zip, _):
-            emit("ZIP, \(zip.entries.count) entries\(zip.comment.isEmpty ? "" : ", comment: \(zip.comment)")")
+            emit("ZIP, \(zip.entries.count) entries\(volumes)\(zip.comment.isEmpty ? "" : ", comment: \(zip.comment)")")
         case let .appleEncryptedArchive(aea):
             let root = aea.rootHeader
             let signer = aea.signer.map { "\($0.subject ?? "given key")\($0.isTrusted ? " (trusted)" : " (not evaluated)")" } ?? "none"
@@ -406,18 +429,29 @@ struct ArchiveRun: Sendable {
         case let .compressedFile(file):
             emit("compressed file: \(file.format), \(file.size) bytes, decoding to \(Archive.decompressedName(for: archive.path))")
         case let .stream(stream):
-            emit("\(stream.kind == .tar ? "tar" : "cpio") archive, \(stream.compression.map { "compressed: \($0)" } ?? "uncompressed"), \(stream.size) bytes")
+            let kind = stream.isRPM ? "RPM package" : stream.kind == .tar ? "tar archive" : stream.kind == .ar ? "ar archive" : "cpio archive"
+            emit("\(kind), \(stream.compression.map { "compressed: \($0)" } ?? "uncompressed"), \(stream.size) bytes")
+        case let .debian(package):
+            emit("Debian package, \(package.size) bytes")
         case let .macEncoded(file):
             emit("\(file.format): \(file.files.map { "\($0.name) (data \($0.dataForkSize.map(String.init) ?? "?"), resource \($0.resourceForkSize))" }.joined(separator: ", "))")
         case let .sevenZip(sevenZip, _):
-            emit("7z, \(sevenZip.entries.count) entries in \(sevenZip.folderCount) folders\(sevenZip.hasEncryptedHeader ? ", header encrypted" : "")\(sevenZip.hasEncryptedData ? ", data encrypted" : "")")
+            emit("7z, \(sevenZip.entries.count) entries in \(sevenZip.folderCount) folders\(volumes)\(sevenZip.hasEncryptedHeader ? ", header encrypted" : "")\(sevenZip.hasEncryptedData ? ", data encrypted" : "")")
         case let .rar(rar):
-            let volumes = rar.volumePaths.count
-            emit("RAR5, \(rar.entries.count) entries\(volumes > 1 ? " in \(volumes) volumes" : "")\(rar.isSolid ? ", solid" : "")\(rar.isLocked ? ", locked" : "")")
+            emit("RAR5, \(rar.entries.count) entries\(volumes)\(rar.isSolid ? ", solid" : "")\(rar.isLocked ? ", locked" : "")")
         case let .stuffIt(archive, _):
             let entries = archive.entries
             let forks = entries.reduce(0) { $0 + ($1.resourceFork == nil ? 0 : 1) }
             emit("\(archive.format), \(entries.count) entries, \(forks) with resource forks\(archive.hasEncryptedForks ? ", encrypted" : "")")
+        case let .lha(archive):
+            let entries = archive.entries
+            // Sizes as stated, as large as a damaged header likes.
+            emit("LHA, \(entries.count) entries, \(entries.reduce(0) { $0.addingSaturating($1.size).addingSaturating($1.resourceForkSize) }) bytes")
+        case let .cabinet(archive):
+            let cabinets = archive.cabinetCount
+            emit("cabinet, \(archive.entries.count) entries in \(archive.folderCount) folders\(cabinets > 1 ? ", \(cabinets) cabinets" : "")")
+        case let .splitFile(file):
+            emit("split file, \(file.parts.count) bytes in \(file.parts.partCount) parts, making \(file.name)")
         case let .xar(archive):
             let entries = archive.entries
             emit("XAR, \(entries.count) entries, \(entries.reduce(0) { $0 + $1.size }) bytes")

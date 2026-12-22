@@ -19,11 +19,15 @@ import Glibc
 ///
 /// Reads keep no file position (`pread`), so several tasks can read one file at once. The path is the caller's own:
 /// links in it are followed, as `open` follows them. (Entries of an archive go through a ``Destination``.)
+///
+/// A split file's parts (``init(parts:)``) are read as the one file they make.
 public final class InputFile: Sendable {
     private let slot: DescriptorSlot
+    /// A split file's parts, opened as they're read (``slot`` is then empty); `nil` for one file.
+    private let parts: PartFiles?
     /// The descriptor (-1 after ``close()``: reads then fail with `EBADF`).
     private var descriptor: Int32 { slot.descriptor }
-    /// Where the file is.
+    /// Where the file is: a split one's first part.
     public let path: FilePath
     /// The file's size in bytes when it was opened (`fstat`): what reads are checked against.
     public let count: Int
@@ -46,13 +50,41 @@ public final class InputFile: Sendable {
             throw .system("fstat", path: path.string, Errno(rawValue: code))
         }
         slot = DescriptorSlot(OwnedDescriptor(adopting: descriptor, kind: .inputFile))
+        parts = nil
         self.path = path
         count = Int(info.st_size)
     }
 
+    /// A split file: its `parts` read end to end as one. None is opened here: each is when it's first read, and a few
+    /// stay open for the next reads, so a set of thousands needs no more descriptors than one of twenty.
+    ///
+    /// One part is opened as ``init(_:)`` opens it.
+    ///
+    /// - Throws: As ``init(_:)``, for one part.
+    /// - Precondition: There's at least one.
+    public convenience init(parts: SplitParts) throws(DiskError) {
+        precondition(!parts.paths.isEmpty, "no parts")
+        if parts.paths.count == 1 {
+            try self.init(parts.paths[0])
+        } else {
+            self.init(files: PartFiles(parts), path: parts.paths[0])
+        }
+    }
+
+    private init(files: PartFiles, path: FilePath) {
+        slot = DescriptorSlot(empty: .inputFile)
+        parts = files
+        self.path = path
+        count = files.count
+    }
+
+    /// Whether it's several parts (``init(parts:)``), which are read, never mapped as one (``map(access:)``).
+    public var isSplit: Bool { parts != nil }
+
     /// Closes the file: the end of its use (reads after it fail). Safe to call more than once, from any thread.
     public func close() {
         slot.close()
+        parts?.close()
     }
 
     /// Fills `bytes` from `offset`, with as many positioned reads as it takes (one, unless the kernel returns less).
@@ -98,7 +130,7 @@ public final class InputFile: Sendable {
 
     /// Maps the file's ``count`` bytes read-only. The mapping stays valid after this object closes the file.
     ///
-    /// - Throws: ``DiskError/system(_:path:_:)`` with `mmap`'s error.
+    /// - Throws: ``DiskError/system(_:path:_:)`` with `mmap`'s error, `ENOTSUP` for a split file (``isSplit``).
     public func map(access: MappedFile.Access = .random) throws(DiskError) -> MappedFile {
         try map(range: 0..<count, access: access)
     }
@@ -107,12 +139,13 @@ public final class InputFile: Sendable {
     /// ``MappedFile/bytes`` start at `range.lowerBound`. It stays valid after this object closes the file.
     ///
     /// - Throws: ``DiskError/endOfFile(_:)`` if `range` isn't within ``count``, or ``DiskError/system(_:path:_:)`` with
-    ///   `mmap`'s error.
+    ///   `mmap`'s error, `ENOTSUP` for a split file (``isSplit``).
     /// - Precondition: `range` doesn't start below 0.
     public func map(range: Range<Int>, access: MappedFile.Access = .random) throws(DiskError) -> MappedFile {
         precondition(range.lowerBound >= 0, "a negative file offset")
         // Pages past the file's end would fault (`SIGBUS`) when read: refuse them here.
         guard range.upperBound <= count else { throw .endOfFile(path.string) }
+        guard parts == nil else { throw .system("mmap", path: path.string, .notSupported) }
         do throws(Errno) {
             return try MappedFile(FileDescriptor(rawValue: descriptor), range: range, access: access)
         } catch {
@@ -123,6 +156,9 @@ public final class InputFile: Sendable {
     /// The descriptor, for ``MappedFile/init(path:access:)``, which maps the file before this object closes it.
     var descriptorForMapping: Int32 { descriptor }
 
+    /// Hands the descriptor over to a mapping that keeps it (this object is then closed); -1 if it was closed already.
+    func releaseDescriptor() -> Int32 { slot.release() }
+
     /// Whether a mapping of this file (``map(access:)``) can fault (`SIGBUS`, ending the process) while it's read, where
     /// positioned reads would fail with an error instead: true unless the file is on an internal, local APFS or HFS+
     /// volume (and when the volume can't be asked). Other file systems fault when someone else truncates the file (FAT,
@@ -132,7 +168,9 @@ public final class InputFile: Sendable {
     ///
     /// ``MappedFile/Source/automatic`` asks less (truncation only, ``MappedFile/init(path:access:source:)``): its
     /// alternative is a private copy of the whole file, too much to make of every archive on an external disk.
-    public var mappingCanFault: Bool { MappedFile.mappingCanFault(descriptor) }
+    ///
+    /// True for a split file (``isSplit``), which is read.
+    public var mappingCanFault: Bool { parts != nil || MappedFile.mappingCanFault(descriptor) }
 
     /// Fills `buffer` from `offset`, with as many positioned reads as it takes: memory a caller manages itself (a pool's
     /// buffers), read into without making a span of it first.
@@ -187,11 +225,23 @@ public final class InputFile: Sendable {
     /// Fills `buffer` from `offset` with positioned reads.
     private func readFully(_ buffer: UnsafeMutableRawBufferPointer, at offset: Int) throws(DiskError) {
         guard let base = buffer.baseAddress else { return }
+        if let parts {
+            // Unsafe: the caller's buffer, passed on. Safe: as this call's.
+            try unsafe parts.readFully(buffer, at: offset)
+            return
+        }
+        // Unsafe: the caller's buffer, to `pread`. Safe: `buffer.count` writable bytes at `base`.
+        try unsafe Self.readFully(descriptor, base, count: buffer.count, at: offset, path: path)
+    }
+
+    /// Fills the `count` bytes at `base` from `offset` of an open file, with as many positioned reads as it takes.
+    @inline(__always)
+    static func readFully(_ descriptor: Int32, _ base: UnsafeMutableRawPointer, count: Int, at offset: Int, path: FilePath) throws(DiskError) {
         var done = 0
-        while done < buffer.count {
-            // Unsafe: `base + done` to `pread`. Safe: `done < buffer.count`, so the `buffer.count - done` bytes from
-            // there are the rest of the caller's writable buffer.
-            let got = unsafe Sys.pread(descriptor, base + done, buffer.count - done, offset + done)
+        while done < count {
+            // Unsafe: `base + done` to `pread`. Safe: `done < count`, so the `count - done` bytes from there are the
+            // rest of the caller's writable buffer.
+            let got = unsafe Sys.pread(descriptor, base + done, count - done, offset + done)
             if got < 0 {
                 if errno == EINTR { continue }
                 throw .system("read", path: path.string, Errno(rawValue: errno))

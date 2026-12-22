@@ -278,7 +278,6 @@ enum HeaderParser15 {
                     if pending?.isService == false, let owner = file.rar4?.serviceData.flatMap({ Self.unixOwner(bytes.extracting($0)) }) {
                         pending?.owner = owner
                     }
-                    headers.skippedOwners += 1
                 } else {
                     try flush(&visitor, &headers)
                     pending = file

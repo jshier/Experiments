@@ -320,3 +320,32 @@ the signature and chain (Bytes' RSA and X.509, pinned to Apple Root CA, at the a
 pbzx blocks in parallel with Bytes' xz decoder, hashes `Content` with SHA-1 on a thread of its own while it's decoded,
 and walks the cpio stream into the same extractor as Apple Archives (`CpioWalker`), so files are written with the
 rules above.
+
+## 5. `ar`, Debian packages, RPM packages
+
+What was established by probe (dpkg-deb 1.23.12, rpm 6.1.1, Apple `ar`, llvm-ar), from deb(5) and rpm's format pages;
+no GPL source was read.
+
+- **`ar`**: `!<arch>\n`, then per member a 60-byte header (name 16, mtime 12, uid 6, gid 6, mode 8 octal, size 10,
+  "`\n"), data, and a `\n` pad after an odd size (the last member may lack it). BSD long names are `#1/LEN`, the name
+  first in the data and counted in the size, NUL-padded. GNU long names are `/OFFSET` into a `//` member of names ending
+  `/\n`; GNU short names end with `/`; llvm-ar leaves the `//` header's numbers blank. `/`, `/SYM64/`, `__.SYMDEF*` are
+  symbol tables (not extracted: a difference from `ar x`, which writes `__.SYMDEF`). `!<thin>` is unsupported.
+  Repeated member names (common in static libraries) follow the rule of every archive here: `unwrap extract` refuses
+  them unless told, and `--duplicates last` (or `--existing replace`) gives `ar x`'s result, the last one. So do names
+  differing only in case on a volume that folds it (`linux-headers`).
+  `/<ECSYMBOLS>/` and `/<HYBRIDMAP>/` (ARM64EC import libraries) are tables too.
+  Apple's `ar x` writes outside its directory for a member named `../x`: never a reference for hostile names.
+- **`.deb`**: `debian-binary` (`2.x`), members starting `_` ignored, `control.tar[.gz|.xz|.zst]`,
+  `data.tar[.gz|.xz|.zst|.bz2|.lzma]`. `dpkg-deb -R` extracts the data tree and then makes `DEBIAN/`; data holding
+  `DEBIAN` makes it fail, and us (`AEAError.reservedPath`). Without a `./` in the control archive, `DEBIAN` has the time
+  it was made. GNU tar under `dpkg-deb` leaves some folders with the extraction's time (those of delayed links); we give
+  every folder the archive's.
+- **RPM**: 96-byte lead (magic `ED AB EE DB`, major 3 or 4), signature header padded to 8, main header, payload. A header
+  is `8E AD E8 01`, 4 reserved, entry and data counts, 16-byte entries (tag, type, offset, count), data. v4 payloads are
+  newc cpio with `./` names, a hard-linked file's data with its last name. v6's (and v4's for files over 4 GiB, told by
+  `LONGFILESIZES`) are `07070X` + 8 hex digits of the file's index, padded to 4 (16 bytes), data padded to 4, a newc
+  `TRAILER!!!`; ghosts aren't in it, symbolic links' targets are their data, directories have none. bsdtar 3.8 can't
+  open v6; `rpm2cpio` rewrites it as newc. `PAYLOADSHA256` (tag 5092) covers the payload as stored.
+- Differences from `rpm2cpio | cpio -id`: setuid and setgid bits are kept (`bsdcpio` without root drops them);
+  capabilities and owners aren't applied (nor are they by it).

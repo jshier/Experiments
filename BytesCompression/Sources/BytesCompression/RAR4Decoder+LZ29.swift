@@ -26,12 +26,12 @@ extension RAR4Decoder {
     }
 
     /// A main symbol's entry.
-    static func mainEntry(_ symbol: Int) -> RAREntry {
+    static func mainEntry(_ symbol: Int) -> CodeEntry {
         switch symbol {
-        case ..<256: return RAREntry(kind: .symbol, length: 0, payload: symbol)
-        case 256, 257: return RAREntry(kind: .filter, length: 0, payload: symbol &- 256)
-        case 258: return RAREntry(kind: .repeatLast, length: 0, payload: 0)
-        case ..<263: return RAREntry(kind: .repeatDistance, length: 0, payload: symbol &- 259)
+        case ..<256: return CodeEntry(kind: .symbol, length: 0, payload: symbol)
+        case 256, 257: return CodeEntry(kind: .filter, length: 0, payload: symbol &- 256)
+        case 258: return CodeEntry(kind: .repeatLast, length: 0, payload: 0)
+        case ..<263: return CodeEntry(kind: .repeatDistance, length: 0, payload: symbol &- 259)
         case ..<271:
             // A short distance (unrar's `SDDecode`, `SDBits`): 4 past the payload's base, so payloads 0–3 stay the
             // previous distances'.
@@ -46,31 +46,31 @@ extension RAR4Decoder {
             case 6: (128, 6)
             default: (192, 6)
             }
-            return RAREntry(kind: .repeatDistance, length: 0, extra: extra, payload: 4 &+ base &+ 1)
+            return CodeEntry(kind: .repeatDistance, length: 0, extra: extra, payload: 4 &+ base &+ 1)
         default:
             let (base, extra) = lengthSlot(symbol &- 271)
-            return RAREntry(kind: .length, length: 0, extra: extra, payload: base &+ 3)
+            return CodeEntry(kind: .length, length: 0, extra: extra, payload: base &+ 3)
         }
     }
 
     /// A distance slot's entry: the slot, its extra bits (unrar's `DBits`).
-    static func distanceEntry(_ slot: Int) -> RAREntry {
+    static func distanceEntry(_ slot: Int) -> CodeEntry {
         let extra = switch slot {
         case ..<4: 0
         case ..<34: slot / 2 &- 1
         case ..<48: 16
         default: 18
         }
-        return RAREntry(kind: .symbol, length: 0, extra: extra, payload: slot)
+        return CodeEntry(kind: .symbol, length: 0, extra: extra, payload: slot)
     }
 
     /// A repeat-length slot's entry.
-    static func repeatEntry(_ slot: Int) -> RAREntry {
+    static func repeatEntry(_ slot: Int) -> CodeEntry {
         let (base, extra) = lengthSlot(slot)
-        return RAREntry(kind: .length, length: 0, extra: extra, payload: base &+ 2)
+        return CodeEntry(kind: .length, length: 0, extra: extra, payload: base &+ 2)
     }
 
-    static func plainEntry(_ symbol: Int) -> RAREntry { RAREntry(kind: .symbol, length: 0, payload: symbol) }
+    static func plainEntry(_ symbol: Int) -> CodeEntry { CodeEntry(kind: .symbol, length: 0, payload: symbol) }
 
     // MARK: Tables
 
@@ -135,8 +135,8 @@ extension RAR4Decoder {
         while index < total {
             if bits.bitCount < 32 { unsafe bits.refill(from: staging) }
             guard bits.bitPosition &>> 3 <= stagingData else { return false }
-            var entry = unsafe RAREntry(raw: level.primary[Int(bits.peek(bitCount: level.bits))])
-            if entry.kindBits == RAREntry.Kind.long.rawValue {
+            var entry = unsafe CodeEntry(raw: level.primary[Int(bits.peek(bitCount: level.bits))])
+            if entry.kindBits == CodeEntry.Kind.long.rawValue {
                 entry = level.decodeLong(bits.bits)
             }
             bits.consume(bitCount: entry.bitCount)
@@ -231,7 +231,7 @@ extension RAR4Decoder {
         // before the read border (`stagingData - symbolInput`), so the 8 bytes are staged data.
         unsafe bits.refill(from: staging)
         // Unsafe: a lookup entry. Safe: an 11-bit index into the main lookup's 2,048 entries.
-        var entry = unsafe RAREntry(raw: mainLookup[Int(bits.peek(bitCount: Self.mainBits))])
+        var entry = unsafe CodeEntry(raw: mainLookup[Int(bits.peek(bitCount: Self.mainBits))])
         symbols: while position < limit && bits.nextByte < border {
             if entry.raw & 0xE0 == 0 {
                 bits.consume(bitCount: entry.bitCount)
@@ -239,17 +239,17 @@ extension RAR4Decoder {
                 unsafe window.storeBytes(of: UInt8(truncatingIfNeeded: entry.payload), toByteOffset: position, as: UInt8.self)
                 position &+= 1
                 // Unsafe: a lookup entry. Safe: an index of the lookup's width.
-                entry = unsafe RAREntry(raw: mainLookup[Int(bits.peek(bitCount: Self.mainBits))])
+                entry = unsafe CodeEntry(raw: mainLookup[Int(bits.peek(bitCount: Self.mainBits))])
                 // Unsafe: 8 bytes of staged input. Safe: the reader is at most 8 bytes past where the loop's check found
                 // it before the read border.
                 unsafe bits.refill(from: staging)
                 continue
             }
-            pair: if entry.kindBits == RAREntry.Kind.pair.rawValue {
+            pair: if entry.kindBits == CodeEntry.Kind.pair.rawValue {
                 guard position &+ 1 != limit else {
                     // A pair whose second literal is where the loop stops: the first alone (unrar's border check falls
                     // between them).
-                    entry = RAREntry(kind: .symbol, length: entry.extra, payload: entry.payload & 0xFF)
+                    entry = CodeEntry(kind: .symbol, length: entry.extra, payload: entry.payload & 0xFF)
                     break pair
                 }
                 bits.consume(bitCount: entry.bitCount)
@@ -259,7 +259,7 @@ extension RAR4Decoder {
                 )
                 position &+= 2
                 // Unsafe: a lookup entry. Safe: an index of the lookup's width.
-                entry = unsafe RAREntry(raw: mainLookup[Int(bits.peek(bitCount: Self.mainBits))])
+                entry = unsafe CodeEntry(raw: mainLookup[Int(bits.peek(bitCount: Self.mainBits))])
                 // Unsafe: 8 bytes of staged input. Safe: the reader is at most 8 bytes past where the loop's check found
                 // it before the read border.
                 unsafe bits.refill(from: staging)
@@ -267,26 +267,26 @@ extension RAR4Decoder {
             }
             // Every other symbol ends at the bottom: refilled, then the next entry (a filter leaves the loop first).
             symbol: do {
-                if entry.kindBits == RAREntry.Kind.long.rawValue {
+                if entry.kindBits == CodeEntry.Kind.long.rawValue {
                     entry = main.decodeLong(bits.bits)
                 }
                 bits.consume(bitCount: entry.bitCount)
                 let matchLength: Int
                 let matchDistance: Int
                 switch entry.kindBits {
-                case RAREntry.Kind.symbol.rawValue:
+                case CodeEntry.Kind.symbol.rawValue:
                     // A literal with a long code. Unsafe: a byte into the window. Safe: `position` < `limit`.
                     unsafe window.storeBytes(of: UInt8(truncatingIfNeeded: entry.payload), toByteOffset: position, as: UInt8.self)
                     position &+= 1
                     break symbol
-                case RAREntry.Kind.pair.rawValue:
+                case CodeEntry.Kind.pair.rawValue:
                     // Unsafe: two bytes into the window. Safe: `position` < `limit`, a match's length from its end.
                     unsafe window.storeBytes(
                         of: UInt16(truncatingIfNeeded: entry.payload).littleEndian, toByteOffset: position, as: UInt16.self
                     )
                     position &+= 2
                     break symbol
-                case RAREntry.Kind.length.rawValue:
+                case CodeEntry.Kind.length.rawValue:
                     let (length, value) = unsafe Self.lengthAndDistance(
                         entry, &bits, staging: staging, bases: bases, distance: distance, distanceLookup: distanceLookup,
                         low: low, lowLookup: lowLookup, lowRepeats: &lowRepeats, previousLow: &previousLow
@@ -294,7 +294,7 @@ extension RAR4Decoder {
                     (d3, d2, d1, d0) = (d2, d1, d0, value)
                     matchLength = length
                     matchDistance = value
-                case RAREntry.Kind.repeatDistance.rawValue:
+                case CodeEntry.Kind.repeatDistance.rawValue:
                     if entry.payload >= 4 {
                         // A short distance, length 2.
                         matchDistance = entry.payload &- 4 &+ Int(bits.read(bitCount: entry.extra))
@@ -308,14 +308,14 @@ extension RAR4Decoder {
                         default: matchDistance = d3; d3 = d2; d2 = d1; d1 = d0
                         }
                         d0 = matchDistance
-                        var lengthEntry = unsafe RAREntry(raw: repeatLookup[Int(bits.peek(bitCount: Self.repeatBits))])
-                        if lengthEntry.kindBits == RAREntry.Kind.long.rawValue {
+                        var lengthEntry = unsafe CodeEntry(raw: repeatLookup[Int(bits.peek(bitCount: Self.repeatBits))])
+                        if lengthEntry.kindBits == CodeEntry.Kind.long.rawValue {
                             lengthEntry = repeats.decodeLong(bits.bits)
                         }
                         bits.consume(bitCount: lengthEntry.bitCount)
                         matchLength = lengthEntry.payload &+ Int(bits.read(bitCount: lengthEntry.extra))
                     }
-                case RAREntry.Kind.repeatLast.rawValue:
+                case CodeEntry.Kind.repeatLast.rawValue:
                     guard lastLength != 0 else { break symbol }
                     matchLength = lastLength
                     matchDistance = d0
@@ -327,7 +327,7 @@ extension RAR4Decoder {
                     )
                     if position < start { windowDone = true }
                     break symbol
-                case RAREntry.Kind.filter.rawValue:
+                case CodeEntry.Kind.filter.rawValue:
                     bits = special(entry.payload, bits)
                     break symbols
                 default:
@@ -355,7 +355,7 @@ extension RAR4Decoder {
             // its extra bits below 4), so at least 26 are the stream's even where `bitCount` says fewer. Unsafe: a lookup
             // entry and 8 bytes of staged input. Safe: an index of the lookup's width; the reader is at most a symbol's
             // input past the read border (`symbolInput` before the data's end).
-            entry = unsafe RAREntry(raw: mainLookup[Int(bits.bits &>> UInt64(64 &- Self.mainBits))])
+            entry = unsafe CodeEntry(raw: mainLookup[Int(bits.bits &>> UInt64(64 &- Self.mainBits))])
             // Unsafe: a fresh read of staged bytes, debug only. Safe: as `RAR5Decoder.streamBits` says.
             assert(
                 unsafe RAR5Decoder.streamBits(staging, at: bits.bitPosition, count: Self.mainBits)
@@ -381,14 +381,14 @@ extension RAR4Decoder {
     /// least 36 bits left in `bits`).
     @unsafe @inline(__always)
     static func lengthAndDistance(
-        _ entry: RAREntry, _ bits: inout BitRegister<MostSignificantFirst>, staging: UnsafeMutableRawPointer,
+        _ entry: CodeEntry, _ bits: inout BitRegister<MostSignificantFirst>, staging: UnsafeMutableRawPointer,
         bases: UnsafeMutablePointer<UInt32>, distance: RARCodeTable, distanceLookup: UnsafeMutablePointer<UInt32>,
         low: RARCodeTable, lowLookup: UnsafeMutablePointer<UInt32>, lowRepeats: inout Int, previousLow: inout Int
     ) -> (Int, Int) {
         var length = entry.payload &+ Int(bits.read(bitCount: entry.extra))
         // Unsafe: lookups in the distance tables and the bases. Safe: indices of the tables' widths; slots < 60.
-        var slotEntry = unsafe RAREntry(raw: distanceLookup[Int(bits.peek(bitCount: distanceBits))])
-        if slotEntry.kindBits == RAREntry.Kind.long.rawValue {
+        var slotEntry = unsafe CodeEntry(raw: distanceLookup[Int(bits.peek(bitCount: distanceBits))])
+        if slotEntry.kindBits == CodeEntry.Kind.long.rawValue {
             slotEntry = distance.decodeLong(bits.bits)
         }
         bits.consume(bitCount: slotEntry.bitCount)
@@ -403,8 +403,8 @@ extension RAR4Decoder {
                 lowRepeats &-= 1
                 value &+= previousLow
             } else {
-                var lowEntry = unsafe RAREntry(raw: lowLookup[Int(bits.peek(bitCount: lowDistanceBits))])
-                if lowEntry.kindBits == RAREntry.Kind.long.rawValue {
+                var lowEntry = unsafe CodeEntry(raw: lowLookup[Int(bits.peek(bitCount: lowDistanceBits))])
+                if lowEntry.kindBits == CodeEntry.Kind.long.rawValue {
                     lowEntry = low.decodeLong(bits.bits)
                 }
                 bits.consume(bitCount: lowEntry.bitCount)
@@ -474,22 +474,22 @@ extension RAR4Decoder {
         let lowLookup = unsafe low.primary, repeatLookup = unsafe repeats.primary
         let windowSize = windowSize, safeWindow = windowSize &- Self.windowMargin
         unsafe bits.refill(from: staging)
-        var entry = unsafe RAREntry(raw: mainLookup[Int(bits.peek(bitCount: Self.mainBits))])
-        if entry.kindBits == RAREntry.Kind.long.rawValue {
+        var entry = unsafe CodeEntry(raw: mainLookup[Int(bits.peek(bitCount: Self.mainBits))])
+        if entry.kindBits == CodeEntry.Kind.long.rawValue {
             entry = main.decodeLong(bits.bits)
-        } else if entry.kindBits == RAREntry.Kind.pair.rawValue {
-            entry = RAREntry(kind: .symbol, length: entry.extra, payload: entry.payload & 0xFF)
+        } else if entry.kindBits == CodeEntry.Kind.pair.rawValue {
+            entry = CodeEntry(kind: .symbol, length: entry.extra, payload: entry.payload & 0xFF)
         }
         bits.consume(bitCount: entry.bitCount)
         var matchLength = 0
         var matchDistance = 0
         switch entry.kindBits {
-        case RAREntry.Kind.symbol.rawValue:
+        case CodeEntry.Kind.symbol.rawValue:
             // Unsafe: a byte into the window. Safe: `position` < `windowSize` (`decode` wrapped it).
             unsafe window.storeBytes(of: UInt8(truncatingIfNeeded: entry.payload), toByteOffset: position, as: UInt8.self)
             position &+= 1
             return
-        case RAREntry.Kind.length.rawValue:
+        case CodeEntry.Kind.length.rawValue:
             let (length, value) = unsafe Self.lengthAndDistance(
                 entry, &bits, staging: staging, bases: bases, distance: distance, distanceLookup: distanceLookup,
                 low: low, lowLookup: lowLookup, lowRepeats: &lowDistanceRepeats, previousLow: &previousLowDistance
@@ -498,7 +498,7 @@ extension RAR4Decoder {
             matchLength = length
             matchDistance = value
             lastLength = length
-        case RAREntry.Kind.repeatDistance.rawValue:
+        case CodeEntry.Kind.repeatDistance.rawValue:
             if entry.payload >= 4 {
                 matchDistance = entry.payload &- 4 &+ Int(bits.read(bitCount: entry.extra))
                 distances = (matchDistance, distances.0, distances.1, distances.2)
@@ -513,19 +513,19 @@ extension RAR4Decoder {
                 }
                 d0 = matchDistance
                 distances = (d0, d1, d2, d3)
-                var lengthEntry = unsafe RAREntry(raw: repeatLookup[Int(bits.peek(bitCount: Self.repeatBits))])
-                if lengthEntry.kindBits == RAREntry.Kind.long.rawValue {
+                var lengthEntry = unsafe CodeEntry(raw: repeatLookup[Int(bits.peek(bitCount: Self.repeatBits))])
+                if lengthEntry.kindBits == CodeEntry.Kind.long.rawValue {
                     lengthEntry = repeats.decodeLong(bits.bits)
                 }
                 bits.consume(bitCount: lengthEntry.bitCount)
                 matchLength = lengthEntry.payload &+ Int(bits.read(bitCount: lengthEntry.extra))
             }
             lastLength = matchLength
-        case RAREntry.Kind.repeatLast.rawValue:
+        case CodeEntry.Kind.repeatLast.rawValue:
             guard lastLength != 0 else { return }
             matchLength = lastLength
             matchDistance = distances.0
-        case RAREntry.Kind.filter.rawValue:
+        case CodeEntry.Kind.filter.rawValue:
             bits = special(entry.payload, bits)
             return
         default:

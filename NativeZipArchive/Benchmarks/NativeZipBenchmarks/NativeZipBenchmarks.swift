@@ -369,6 +369,62 @@ let benchmarks: @Sendable () -> Void = {
         }
     }
 
+    // MARK: Gates
+
+    // Mallocs in every thread, held to thresholds (`thresholds check`): no spaces in these names
+    // (package-benchmark#373). Counts follow the writers and workers that start, by a few from run to run.
+    func gate(_ name: String, within tolerance: Int, setup: (@Sendable () throws -> Void)? = nil, _ body: @escaping @Sendable (Benchmark) async throws -> Void) {
+        let configuration = Benchmark.Configuration(
+            metrics: [.mallocCountTotal], warmupIterations: 1, maxDuration: .seconds(2), maxIterations: 5,
+            thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: tolerance])]
+        )
+        Benchmark("Allocations-\(name)", configuration: configuration, closure: body, setup: setup, teardown: { Fixtures.removeOutput() })
+    }
+    gate("Open-2000", within: 0) { benchmark in
+        let path = FilePath(Fixtures.smallFiles.path(percentEncoded: false))
+        benchmark.startMeasurement()
+        try blackHole(ZipArchive(path: path))
+    }
+    // The same archives as sets of parts no page has the size of (`7zz -v`), without a file for each: as many as for one
+    // file, and a few for the parts.
+    gate("Open-split-2000", within: 0) { benchmark in
+        let (parts, path) = try Fixtures.parts(of: Fixtures.smallFiles)
+        benchmark.startMeasurement()
+        try blackHole(ZipArchive(parts: parts, path: path))
+    }
+    for (name, url) in [("2000-files", Fixtures.smallFiles), ("one-file", Fixtures.largeText)] {
+        gate("Extract-split-\(name)", within: 8) { benchmark in
+            let (parts, path) = try Fixtures.parts(of: url)
+            let archive = try ZipArchive(parts: parts, path: path)
+            let destination = Fixtures.outputDirectory()
+            benchmark.startMeasurement()
+            try await archive.extract(to: FilePath(destination.path), options: .init())
+            benchmark.stopMeasurement()
+            Fixtures.remove(destination)
+        }
+    }
+    gate("Verify-2000", within: 8) { benchmark in
+        let archive = try ZipArchive(url: Fixtures.smallFiles)
+        benchmark.startMeasurement()
+        let failures = try await archive.verify()
+        precondition(failures.isEmpty)
+    }
+    let extracted: [(String, URL, Int, (@Sendable () throws -> Void)?)] = [
+        ("one-file", Fixtures.largeText, 8, nil),
+        ("2000-files", Fixtures.smallFiles, 8, nil),
+        ("sdk-ditto", TestData.directory(set: "sdk-shaped").appending(path: "sdk-ditto.zip"), 16, { _ = try TestData.file(set: "sdk-shaped", name: "sdk-ditto.zip") }),
+    ]
+    for (name, url, tolerance, setup) in extracted {
+        gate("Extract-\(name)", within: tolerance, setup: setup) { benchmark in
+            let archive = try ZipArchive(url: url)
+            let destination = Fixtures.outputDirectory()
+            benchmark.startMeasurement()
+            try await archive.extract(to: FilePath(destination.path), options: .init())
+            benchmark.stopMeasurement()
+            Fixtures.remove(destination)
+        }
+    }
+
     // The kernel cost of creating the same files with no decoding at all: a floor for extraction.
     Benchmark("Floor: create + write 2,000 files (no decoding)", configuration: files) { benchmark in
         let archive = try ZipArchive(url: Fixtures.smallFiles)

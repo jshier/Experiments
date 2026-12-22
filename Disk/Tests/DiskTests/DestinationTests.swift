@@ -140,7 +140,7 @@ import Testing
             let info = stat(url)!
             #expect(info.modificationTimespec.tv_sec == 1_234_567_890, "\(name)")
             #expect(info.fileFlags & FileFlags.compressed.rawValue != 0, "\(name)")
-            #expect(extendedAttribute("com.example.tag", of: url) == [7])
+            #expect(extendedAttribute("com.example.tag", of: url) == kept([7], .extendedAttributes))
             #expect(try readItem(at: url).contents == source.files[index])
         }
     }
@@ -165,8 +165,8 @@ import Testing
         }
         let url = directory.path("out/ro")
         #expect(try readItem(at: url).mode == 0o444)
-        #expect(extendedAttribute("com.example.tag", of: url) == [7, 8, 9])
-        #expect(extendedAttribute("com.example.empty", of: url) == [])
+        #expect(extendedAttribute("com.example.tag", of: url) == kept([7, 8, 9], .extendedAttributes))
+        #expect(extendedAttribute("com.example.empty", of: url) == kept([], .extendedAttributes))
     }
 
     /// Attachments by path come after the file's writer gave it its own mode: one that denies its owner read (0o200)
@@ -191,7 +191,7 @@ import Testing
         let path = directory.path("out/f").path(percentEncoded: false)
         #expect(stat(directory.path("out/f")).map { $0.st_mode & 0o7777 } == mode)
         _ = chmod(path, 0o600)
-        #expect(extendedAttribute("com.example.tag", of: path) == [7])
+        #expect(extendedAttribute("com.example.tag", of: path) == kept([7], .extendedAttributes))
     }
 
     /// A directory the user already had, read-only (0o555), is lent its owner's permissions for an archive's files to
@@ -242,7 +242,7 @@ import Testing
         try withPath("dir/second") { second in try withPath("dir/file") { try destination.makeHardLink(second, to: $0) } }
         try withPath("pipe") { try destination.makeSpecialFile($0, .fifo, metadata: EntryMetadata(mode: 0o640)) }
         let link = try readItem(at: directory.path("out/dir/link"), including: .modification)
-        #expect(link.kind == .symbolicLink && link.linkTarget == "file" && link.mode == 0o644 && link.modification?.seconds == 1_111_111_111)
+        #expect(link.kind == .symbolicLink && link.linkTarget == "file" && link.mode == (kept(0o644, .symbolicLinkModes) ?? 0o777) && link.modification?.seconds == 1_111_111_111)
         #expect(stat(directory.path("out/dir/second"))!.st_ino == stat(directory.path("out/dir/file"))!.st_ino)
         let pipe = try readItem(at: directory.path("out/pipe"))
         #expect(pipe.kind == .fifo && pipe.mode == 0o640)
@@ -268,7 +268,7 @@ import Testing
         try withPath("d") { try destination.finishDirectory($0, metadata: EntryMetadata()) }
         try withPath("d/l") { try destination.makeSymbolicLink($0, to: Array("f".utf8).span.bytes) }
         for path in ["out", "out/d", "out/d/f", "out/d/l"] {
-            #expect(extendedAttribute("com.apple.quarantine", of: directory.path(path)) == value, "\(path)")
+            #expect(extendedAttribute("com.apple.quarantine", of: directory.path(path)) == kept(value, .extendedAttributes), "\(path)")
         }
     }
 
@@ -465,7 +465,7 @@ import Testing
             _ = mkdir(out.string + "/listed", 0o755)
         }
         for path in ["moved/sub", "moved/listed", "moved/sub/f", "moved/listed/g"] {
-            #expect(extendedAttribute("com.apple.quarantine", of: directory.path(path)) == value, "\(path)")
+            #expect(extendedAttribute("com.apple.quarantine", of: directory.path(path)) == kept(value, .extendedAttributes), "\(path)")
         }
         for path in ["out/sub", "out/listed"] {
             #expect(extendedAttribute("com.apple.quarantine", of: directory.path(path)) == nil, "\(path)")
@@ -495,7 +495,7 @@ import Testing
             try withPath("listed") { path throws(DiskError) in _ = try planner.directory(path) }
         }
         for path in ["moved/later", "moved/later/deeper", "moved/later/deeper/f", "moved/listed"] {
-            #expect(extendedAttribute("com.apple.quarantine", of: directory.path(path)) == value, "\(path)")
+            #expect(extendedAttribute("com.apple.quarantine", of: directory.path(path)) == kept(value, .extendedAttributes), "\(path)")
         }
         for path in ["out/later", "out/later/deeper", "out/listed"] {
             #expect(extendedAttribute("com.apple.quarantine", of: directory.path(path)) == nil, "\(path)")
@@ -506,7 +506,7 @@ import Testing
     /// The planner's quarantine of the directories it makes fails partway (its third `setxattr` refused): the ones before
     /// keep theirs, and that one and every later one get it at the end, as they did before the planner set any; it
     /// tries no more after the failure, and the extraction doesn't fail.
-    @Test func directoriesAreQuarantinedAtTheEndAfterAnEarlyFailure() async throws {
+    @Test(.needs(.extendedAttributes)) func directoriesAreQuarantinedAtTheEndAfterAnEarlyFailure() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let value = Array("0083;673e3000;Safari;".utf8)
@@ -527,7 +527,7 @@ import Testing
         #expect(faults.injected == 1)
         #expect(report.failures.isEmpty)
         for path in ["a", "a/b", "a/b/c", "a/b/c/one", "d", "d/e", "d/e/two", "listed", "f", "f/three"] {
-            #expect(extendedAttribute("com.apple.quarantine", of: directory.path("out/" + path)) == value, "\(path)")
+            #expect(extendedAttribute("com.apple.quarantine", of: directory.path("out/" + path)) == kept(value, .extendedAttributes), "\(path)")
         }
     }
     #endif
@@ -556,7 +556,7 @@ import Testing
         }
         #expect(report.files == 3 && report.directories == 2)
         for path in ["out/a", "out/a/b", "out/a/b/c", "out/a/b/c/one", "out/a/two", "out/listed", "out/top", "out/x", "out/x/y", "out/x/y/link"] {
-            #expect(extendedAttribute("com.apple.quarantine", of: directory.path(path)) == value, "\(path)")
+            #expect(extendedAttribute("com.apple.quarantine", of: directory.path(path)) == kept(value, .extendedAttributes), "\(path)")
         }
         #expect(extendedAttribute("com.apple.quarantine", of: directory.path("out")) == nil)
         #expect(stat(directory.path("out/a/b")).map { $0.st_mode & 0o777 } == 0o750)

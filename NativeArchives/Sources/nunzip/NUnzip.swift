@@ -1,9 +1,16 @@
 import ArchiveCommandLine
 import ArgumentParser
 import Bytes
+import BytesAsync
 import Disk
 import Foundation
 import NativeZip
+#if canImport(Glibc)
+import Glibc
+
+/// A time left as it is, for `utimensat`: Glibc's macro, which Swift doesn't import (`(1 << 30) - 2`).
+private let UTIME_OMIT = (1 << 30) - 2
+#endif
 
 @main
 struct NUnzip: AsyncParsableCommand {
@@ -146,7 +153,7 @@ struct NUnzip: AsyncParsableCommand {
 
     @Option(
         name: .customLong("jobs"),
-        help: "The most files to process at once (default: extracting, one per performance core; testing, the number of active cores)."
+        help: "The most files to process at once (default: extracting, one per performance core; testing, one per core)."
     )
     var jobs: Int?
 
@@ -325,7 +332,7 @@ struct NUnzip: AsyncParsableCommand {
         // Opened here (made if needed), so what its volume couldn't hold can be read afterwards.
         let target: Destination
         do throws(DiskError) {
-            target = try Destination((destination.isAbsolute ? destination : FilePath(FileManager.default.currentDirectoryPath).pushing(destination)).lexicallyNormalized())
+            target = try Destination(destination.absolute)
         } catch {
             Console.error("nunzip: \(error)")
             status.archive(failed: 2)
@@ -570,7 +577,7 @@ struct NUnzip: AsyncParsableCommand {
         // Entries are verified in parallel; results are reported afterwards, in archive order.
         let failed: [ZipExtractionFailure]
         do throws(ZipError) {
-            failed = try await zip.verify(entries, maxConcurrency: jobs ?? ProcessInfo.processInfo.activeProcessorCount, password: password(for: zip, entries: entries, at: path))
+            failed = try await zip.verify(entries, maxConcurrency: jobs ?? SystemResources.current.cores, password: password(for: zip, entries: entries, at: path))
         } catch {
             // Cancelled (Ctrl-C) before every entry was checked: no report, whose unchecked entries would read as intact.
             if error.isCancellation { throw ExitCode(130) }
@@ -648,8 +655,13 @@ struct NUnzip: AsyncParsableCommand {
     private func timestamp(_ zip: ZipArchive, at path: String) throws(ExitCode) {
         guard let newest = zip.entries.map(\.modificationTime).max() else { return }
         // The access time left as it is (`UTIME_OMIT`), as setting only the modification date did.
+        #if canImport(Darwin)
+        let omitted = Int(UTIME_OMIT)
+        #else
+        let omitted = (1 << 30) - 2 // Linux's `UTIME_OMIT`, a cast macro Swift doesn't import.
+        #endif
         let times = [
-            timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT)),
+            timespec(tv_sec: 0, tv_nsec: omitted),
             timespec(tv_sec: Int(newest.seconds), tv_nsec: Int(newest.nanoseconds)),
         ]
         // Unsafe: the two `timespec`s' storage and the path's C string to `utimensat`. Safe: both live for the call, which

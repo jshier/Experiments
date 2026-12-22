@@ -65,26 +65,8 @@ package enum RARFilters {
     @unsafe
     static func e8Unchecked(_ data: UnsafeMutableRawPointer, count: Int, fileOffset: UInt32, e9: Bool, offsetMask: UInt32) {
         let fileSize: UInt32 = 0x100_0000
-        var position = 0
         // A byte at `position` is examined while `position + 4 < count` (unrar's `CurPos + 4 < DataSize`).
-        while position &+ 4 < count {
-            if position &+ 20 <= count {
-                // Unsafe: a 16-byte load. Safe: `position + 16 <= count`.
-                let lanes = ByteLanes(unsafe data.loadUnaligned(fromByteOffset: position, as: SIMD16<UInt8>.self))
-                let matches = e9 ? lanes.matching(0xE8) | lanes.matching(0xE9) : lanes.matching(0xE8)
-                guard matches.any else {
-                    position &+= 16
-                    continue
-                }
-                position &+= matches.bitmask.trailingZeroBitCount
-            } else {
-                // Unsafe: a byte load. Safe: `position < count`.
-                let byte = unsafe data.load(fromByteOffset: position, as: UInt8.self)
-                guard byte == 0xE8 || e9 && byte == 0xE9 else {
-                    position &+= 1
-                    continue
-                }
-            }
+        unsafe X86Calls.forEach(in: data, limit: count &- 4, jumps: e9) { position in
             let offset = (UInt32(truncatingIfNeeded: position &+ 1) &+ fileOffset) & offsetMask
             // Unsafe: the 4 address bytes. Safe: `position + 4 < count`.
             let address = UInt32(littleEndian: unsafe data.loadUnaligned(fromByteOffset: position &+ 1, as: UInt32.self))
@@ -95,7 +77,6 @@ package enum RARFilters {
             } else if (address &- fileSize) & 0x8000_0000 != 0 {
                 unsafe data.storeBytes(of: (address &- offset).littleEndian, toByteOffset: position &+ 1, as: UInt32.self)
             }
-            position &+= 5
         }
     }
 

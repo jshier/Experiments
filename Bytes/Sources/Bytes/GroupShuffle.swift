@@ -202,6 +202,8 @@ enum GroupShuffle {
         _: T.Type, bigEndian: Bool, vector index: Int, from span: RawSpan, at start: Int
     ) -> SIMD16<UInt8> {
         let offset = start &+ index &* packedBytes(T.byteCount)
+        // Unchecked, not SE-0525's `chunks(of:)` view (2026-12-21): vectors overlap (each reads 16 bytes, `packedBytes`
+        // apart: 10 to 14), and a view's chunks don't.
         let packed = unsafe span.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: SIMD16<UInt8>.self)
         return unpack(packed, byteCount: T.byteCount, bigEndian: bigEndian)
     }

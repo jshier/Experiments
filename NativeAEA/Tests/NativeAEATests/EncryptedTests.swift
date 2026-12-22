@@ -1,5 +1,6 @@
 import Bytes
 import BytesCrypto
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
@@ -62,7 +63,7 @@ import Testing
         return output
     }
 
-    @Test(arguments: [1, 2, 3, 4, 5])
+    @Test(.systemTools("aea"), arguments: [1, 2, 3, 4, 5])
     func decryptsEveryProfile(_ profile: Int) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -112,7 +113,7 @@ import Testing
     /// Segments stored as is (`-a copy`) are read straight into their output buffers, then MACed, decrypted in place,
     /// and checked there: signed (profile 0) and encrypted (1), from positioned reads and from a mapping. Damage in a
     /// stored segment is caught by its MAC, or without MACs by its checksum.
-    @Test(arguments: [0, 1])
+    @Test(.systemTools("aea"), arguments: [0, 1])
     func decodesStoredSegments(_ profile: Int) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -176,7 +177,7 @@ import Testing
     /// as `segment N`, wherever it is in its claim and in its last chunk; with two, always the lower one (as a check in
     /// order would report), though the higher one, stored in far fewer bytes, is usually found first. A cancelled task
     /// throws the cancellation.
-    @Test(arguments: [0, 2])
+    @Test(.systemTools("aea"), arguments: [0, 2])
     func authenticatesWithoutDecoding(_ profile: Int) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -246,7 +247,7 @@ import Testing
     /// Few segments (three whole chunks of 1 MiB, stored, and a short one), with fewer, as many, and more threads than
     /// segments (alone on a task each, or in pairs): each segment tampered in its first chunk's bytes, its last byte,
     /// and two equal ones swapped or one copied over the next (each MAC has its own key: the first of them fails).
-    @Test func authenticatesFewSegments() async throws {
+    @Test(.systemTools("aea")) func authenticatesFewSegments() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let keys = try Keys(in: directory)
@@ -297,7 +298,7 @@ import Testing
 
     /// Reads that fail (the file cut short after the archive opened) fail the check, whichever of a claim's two segments
     /// the cut is in; a tampered segment below the cut is the one reported, and one above it never is.
-    @Test func authenticationReportsReadFailures() async throws {
+    @Test(.systemTools("aea")) func authenticationReportsReadFailures() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let keys = try Keys(in: directory)
@@ -369,7 +370,7 @@ import Testing
     /// with their line breaks, as spaces, or gone, and the scalar in hex, `hex:`, and `base64:`, each opening profiles 3
     /// and 4. Malformed text is `missingKey` at parsing; a valid key that isn't the recipient's is `incorrectKey` at
     /// opening, what an app asks again on.
-    @Test func recipientPrivateKeyText() async throws {
+    @Test(.systemTools("aea")) func recipientPrivateKeyText() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let keys = try Keys(in: directory)
@@ -414,7 +415,7 @@ import Testing
         }
     }
 
-    @Test(arguments: [1, 3, 5])
+    @Test(.systemTools("aea"), arguments: [1, 3, 5])
     func rejectsWrongKeys(_ profile: Int) throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -437,7 +438,7 @@ import Testing
         }
     }
 
-    @Test func extractsAnEncryptedAppleArchive() async throws {
+    @Test(.systemTools("aea")) func extractsAnEncryptedAppleArchive() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let keys = try Keys(in: directory)

@@ -1,6 +1,7 @@
 import Bytes
 import BytesReferenceCodecs
 import BytesTestSupport
+import Disk
 import Foundation
 import NativeZip
 
@@ -108,6 +109,13 @@ enum Fixtures {
 
     /// Where extraction benchmarks write: `.noindex`, so Spotlight doesn't index what they extract.
     static var output: URL { root.appending(path: "output.noindex") }
+
+    /// The archive at `url` in parts of 1,000,003 bytes: one mapping's ranges, read as a split archive's files are.
+    static func parts(of url: URL) throws -> (MappedParts, FilePath) {
+        let path = FilePath(url.path(percentEncoded: false)), file = try MappedFile(path: path), size = 1_000_003
+        let parts = stride(from: 0, to: file.count, by: size).map { MappedParts.Part(file: file, range: $0..<min($0 + size, file.count)) }
+        return (MappedParts(parts), path)
+    }
 
     /// A new directory (not yet created) for one sample's extraction output, inside `output`.
     static func outputDirectory() -> URL {

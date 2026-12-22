@@ -5,7 +5,7 @@ internal import BytesBase64
 // checks (`ASN1DER.swift`, `X509Layout`): one strict reading of DER for everything. And PEM (RFC 7468), the Base64
 // text around DER, for keys and certificates alike.
 
-public extension GenericBytesReader where Mode == ByteAligned {
+package extension GenericBytesReader where Mode == ByteAligned {
     /// Reads one DER element, which must have tag `tag`, and returns its contents: a primitive element's value.
     ///
     /// ```swift
@@ -17,7 +17,6 @@ public extension GenericBytesReader where Mode == ByteAligned {
     /// - Parameter tag: The expected tag.
     /// - Returns: The element's contents, borrowing the reader's memory.
     /// - Throws: What ``readASN1Element(_:)`` throws.
-    @inlinable
     @_lifetime(copy self)
     mutating func readASN1Contents(_ tag: ASN1Tag) throws(BytesError) -> RawSpan {
         let element = try readASN1Element(tag)

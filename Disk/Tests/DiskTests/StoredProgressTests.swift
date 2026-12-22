@@ -67,7 +67,7 @@ import Testing
         #expect(reading.finishedBytes == finished && reading.storedBytes == stored && reading.codecs == progress.codecs, sourceLocation: sourceLocation)
     }
 
-    @Test(arguments: [StoragePolicy.appleArchive, .appleArchiveLZFSE, .lzvnForks, .compressing(.zlib)], Path.allCases)
+    @Test(.needs(.fileCompression), arguments: [StoragePolicy.appleArchive, .appleArchiveLZFSE, .lzvnForks, .compressing(.zlib)], Path.allCases)
     func everyWholeFilePath(_ policy: StoragePolicy, _ path: Path) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -125,13 +125,13 @@ import Testing
                 offset += pieces[index].count
             }
         }
-        #expect(report.forkFiles == (compressible ? 1 : 0))
+        #expect(report.forkFiles == (compressible ? kept(1, .fileCompression) ?? 0 : 0))
         #expect(progress.bytes == size)
         Self.expectStored(progress, directory.path("out"), [("big", size)], codecs: [codec])
     }
 
     /// Files under two policies in one extraction: both codecs.
-    @Test func codecsOfEveryPolicy() async throws {
+    @Test(.needs(.fileCompression)) func codecsOfEveryPolicy() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let files: [(path: String, bytes: [UInt8], storage: Storage)] = [
@@ -157,7 +157,7 @@ import Testing
 
     /// A compressed file the deferred pass gives a resource fork is decompressed by the kernel: stored at its size
     /// afterwards (inline and in a fork, attachments planned or given by path). Its codec stays among the codecs used.
-    @Test(arguments: [false, true])
+    @Test(.needs(.fileCompression), arguments: [false, true])
     func filesTheKernelDecompressesAreStoredPlain(_ byPath: Bool) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }

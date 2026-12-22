@@ -5,12 +5,13 @@
 #   (CLibDeflate); libxxhash, for XXH64, which Ubuntu's libzstd doesn't export (BytesReferenceCodecs). zlib, zstd, xz,
 #   and brotli's are in the base image already.
 # - Reference tools tests compare with or make fixtures with where they exist on Linux (`ExternalTool`): Info-ZIP's
-#   zip and unzip, libarchive's bsdtar, cpio, xz, bzip2, zstd, brotli, openssl. Apple's own tools (aa, ditto, xar,
+#   zip and unzip, libarchive's bsdtar, cpio, xz, bzip2, zstd, brotli, lz4,
+#   ncompress's compress, openssl. Apple's own tools (aa, ditto, xar,
 #   xip, hdiutil) have no Linux build: their tests skip.
 ARG BASE
 FROM ${BASE}
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         libbz2-dev libdeflate-dev libxxhash-dev pkg-config \
-        zip unzip libarchive-tools cpio xz-utils bzip2 zstd brotli openssl procps \
+        zip unzip libarchive-tools cpio xz-utils bzip2 zstd brotli lz4 ncompress openssl procps \
     && rm -rf /var/lib/apt/lists/*

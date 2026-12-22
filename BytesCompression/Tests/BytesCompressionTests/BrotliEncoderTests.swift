@@ -4,8 +4,10 @@ import BytesTestSupport
 import CBrotli
 import Testing
 
-func brotliEncodeAll(_ data: [UInt8], quality: Int, windowBits: Int = 22) -> [UInt8] {
+/// `data` through a new encoder's `compressAll`; `fragments: false` keeps quality 1 on the engine (`allowsFragments`).
+func brotliEncodeAll(_ data: [UInt8], quality: Int, windowBits: Int = 22, fragments: Bool = true) -> [UInt8] {
     var encoder = BrotliEncoder(quality: quality, windowBits: windowBits)
+    encoder.allowsFragments = fragments
     var output = [UInt8](repeating: 0, count: BrotliEncoder.maximumCompressedSize(forByteCount: data.count))
     let produced: Int? = output.withUnsafeMutableBytes { buffer in
         var span = OutputRawSpan(buffer: buffer, initializedCount: 0)
@@ -120,14 +122,16 @@ func brotliEncodeStreaming(
     /// A stream whose table positions pass 2^32 (started 100,000 bytes below it, which a stream reaches after 4 GiB):
     /// every distance is a wrapping difference, so it decodes, and compresses as a fresh encoder's does (within 1%:
     /// empty slots read as near positions for a window's worth after the wrap, and are compared like any candidate).
+    /// Quality 1's one call runs on the engine (`allowsFragments` off): the fragment encoder keeps no positions.
     @Test(arguments: [1, 5, 9])
     func positionsWrapWithinAStream(quality: Int) throws {
         let text = samples()[2].bytes
         let base = UInt32.max - 100_000
         #expect(Int(base) + text.count > Int(UInt32.max), "the stream wraps")
-        let fresh = brotliEncodeAll(text, quality: quality)
+        let fresh = brotliEncodeAll(text, quality: quality, fragments: false)
 
         var encoder = BrotliEncoder(quality: quality)
+        encoder.allowsFragments = false
         encoder.setStreamBase(base)
         var output = [UInt8](repeating: 0, count: BrotliEncoder.maximumCompressedSize(forByteCount: text.count))
         let count = try output.withOutputRawSpan { span throws(BytesError) in

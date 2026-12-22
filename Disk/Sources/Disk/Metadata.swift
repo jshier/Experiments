@@ -263,7 +263,7 @@ struct AttributeList {
 ///
 /// ```swift
 /// var attributes = ExtendedAttributeBlob()
-/// attributes.append(name: "com.apple.FinderInfo", value: finderInfo.span.bytes)
+/// attributes.append(FinderInfo(type: type, creator: creator, flags: 0))
 /// try planner.addExtendedAttributes(attributes.bytes.span.bytes, to: token)
 ///
 /// try ExtendedAttributeBlob.forEach(in: blob) { (name, value) throws(BytesError) in … }
@@ -293,6 +293,15 @@ public struct ExtendedAttributeBlob: Sendable {
         bytes.append(0)
         bytes.append(copying: value)
     }
+
+    /// Appends `com.apple.FinderInfo`: Finder information as its 32 bytes. (All zeros is no information:
+    /// ``FinderInfo/isZero``.)
+    public mutating func append(_ finderInfo: FinderInfo) {
+        let bytes = finderInfo.bytes
+        append(name: Self.finderInfoName.bytes, value: bytes.span.bytes)
+    }
+
+    private static let finderInfoName: StaticString = "com.apple.FinderInfo"
 
     /// Room for `size` more bytes, grown at most once per attribute (geometrically: an exact reservation per append would
     /// copy the whole blob each time).
@@ -695,6 +704,31 @@ public struct Quarantine: Sendable, Hashable {
             EntryAttributes.quarantine, ofItemAt: path, followingSymbolicLink: true, maximumCount: 1024
         ), !value.isEmpty else { return nil }
         self.value = value
+    }
+
+    /// The strictest quarantine of the files at `paths` (an archive's parts), or `nil` when none has one: what they make
+    /// is no better known than the least known of them. One the user hasn't approved goes before one they have, then the
+    /// first. One call a file.
+    public init?(strictestOf paths: [FilePath]) {
+        var strictest: Quarantine?
+        for path in paths {
+            guard let quarantine = Quarantine(copyingFrom: path) else { continue }
+            guard let current = strictest else {
+                strictest = quarantine
+                continue
+            }
+            if current.isApproved, !quarantine.isApproved { strictest = quarantine }
+        }
+        guard let strictest else { return nil }
+        self = strictest
+    }
+
+    /// Whether the user has already agreed to open the item: `QTN_FLAG_USER_APPROVED` (0x40) in the value's flags, its
+    /// first field (`0083;…`), in hex. A value without them isn't approved.
+    var isApproved: Bool {
+        let flags = value.prefix { $0 != UInt8(ascii: ";") }
+        guard let bits = UInt32(String(decoding: flags, as: UTF8.self), radix: 16) else { return false }
+        return bits & 0x40 != 0
     }
 
     /// Sets it on an open item.

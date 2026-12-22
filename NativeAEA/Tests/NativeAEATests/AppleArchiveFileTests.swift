@@ -1,3 +1,4 @@
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
@@ -26,7 +27,7 @@ import Testing
         return source
     }
 
-    @Test(arguments: ["raw", "lzfse", "lzma", "zlib", "lz4", "lzbitmap", "lzraven"])
+    @Test(.systemTools("aa"), arguments: ["raw", "lzfse", "lzma", "zlib", "lz4", "lzbitmap", "lzraven"])
     func extractsAaArchives(_ compression: String) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -54,7 +55,7 @@ import Testing
         }
     }
 
-    @Test(arguments: ["lzfse", "lz4", "raw"])
+    @Test(.systemTools("aa"), arguments: ["lzfse", "lz4", "raw"])
     func extractsCompressedArchivesInsideAEA(_ compression: String) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -82,7 +83,7 @@ import Testing
 
     /// A block that doesn't decode, mid-stream: the extraction throws that block's error, named as a `pbz` block (and
     /// doesn't hang with threads waiting on buffers or staging), on its own and inside an AEA container.
-    @Test func corruptBlocksFailCleanly() async throws {
+    @Test(.systemTools("aa")) func corruptBlocksFailCleanly() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let keys = try SharedFixtures.keys.get()
@@ -133,7 +134,7 @@ import Testing
         }
     }
 
-    @Test func rejectsWhatIsntAnArchive() async throws {
+    @Test(.systemTools("aa")) func rejectsWhatIsntAnArchive() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let junk = directory.path("junk.aar")
@@ -155,7 +156,7 @@ import Testing
     /// bytes is a header cut short, a block size of 0 a bad header (`PBZError`'s descriptions), and bytes that don't
     /// start one (3 bytes of magic, an unknown letter) aren't an Apple Archive. A `pbz` file and a plain one both read
     /// their blocks with the walker's carry region before each (D8: NativeAEA's to size, 64 KiB).
-    @Test func readsThePBZHeader() throws {
+    @Test(.systemTools("aa")) func readsThePBZHeader() throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let source = try Self.source.get()

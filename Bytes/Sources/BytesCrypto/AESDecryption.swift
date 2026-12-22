@@ -29,7 +29,8 @@ extension AES {
         #else
         var blocks = InlineArray<4, SIMD16<UInt8>>(repeating: .zero)
         blocks[0] = block
-        // Unsafe: the bitsliced keys' storage, read inside the closure only (words 0 to 8·rounds + 7 of the 120).
+        // Unsafe: the bitsliced keys' storage, read inside the closure only (words 0 to 8·rounds + 7 of the 120). (Not a
+        // value read: `AESBitsliced` takes the keys as a pointer, as do this file's other two bitsliced calls.)
         bitslicedKeys.span.withUnsafeBufferPointer { keys in
             unsafe AESBitsliced.decrypt(&blocks, keys: keys.baseAddress!, rounds: rounds)
         }
@@ -215,7 +216,9 @@ extension AES {
             precondition(ciphertext.byteCount & 15 == 0, "CBC decrypts whole 16-byte blocks")
             precondition(plaintext.byteCount >= ciphertext.byteCount, "The output is shorter than the input")
             // Unsafe: raw pointers for the loads and stores. Safe: every access is a whole block within
-            // `ciphertext.byteCount` bytes of both (checked above), and the pointers don't outlive the closures.
+            // `ciphertext.byteCount` bytes of both (checked above), and the pointers don't outlive the closures. (Kept
+            // raw, not SE-0525's span loads: one path serves in-place and separate buffers, whose batches load every
+            // block before the first store.)
             ciphertext.withUnsafeBytes { source in
                 plaintext.withUnsafeMutableBytes { target in
                     unsafe decrypt(source.baseAddress, target.baseAddress, count: source.count)

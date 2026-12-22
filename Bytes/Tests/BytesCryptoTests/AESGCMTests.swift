@@ -96,6 +96,49 @@ import Testing
         }
     }
 
+    /// The stitched batch loops (`sealBatches`, `openBatches`: groups of 128 bytes, sealing's first group encrypted
+    /// alone and its last hashed after the loop) at 1, 2, 3, 8, and 33 groups, each length 128n − 16, − 1, + 0, + 1,
+    /// and + 16, with AAD before them of several lengths (its own groups and tail folded in first): CryptoKit's
+    /// ciphertext and tag, opened back, and a flipped bit in the first group, the last group, and the tag rejected
+    /// with the ciphertext left as it was.
+    @Test(arguments: [16, 24, 32])
+    func batchBoundariesMatchCryptoKit(keyLength: Int) throws {
+        var rng = SplitMix64(seed: 0xBA7C &+ UInt64(keyLength))
+        let key = rng.bytes(keyLength)
+        let aead = AESGCM(key: key.span.bytes)
+        for groups in [1, 2, 3, 8, 33] {
+            for delta in [-16, -1, 0, 1, 16] {
+                let length = 128 &* groups &+ delta
+                for aadLength in [0, 13, 127, 128, 129, 300] {
+                    let nonce = rng.bytes(12), aad = rng.bytes(aadLength), plaintext = rng.bytes(length)
+                    let label = "\(length) bytes, \(aadLength) of AAD"
+                    let ours = seal(key, nonce, plaintext, aad)
+                    let theirs = try Crypto.AES.GCM.seal(
+                        plaintext, using: SymmetricKey(data: key), nonce: Crypto.AES.GCM.Nonce(data: nonce), authenticating: aad
+                    )
+                    #expect(ours.ciphertext == Array(theirs.ciphertext), "\(label)")
+                    #expect(ours.tag == Array(theirs.tag), "\(label)")
+                    for flip in [0, length &- 1, -1] {
+                        var ciphertext = ours.ciphertext, tag = ours.tag
+                        if flip < 0 { tag[7] ^= 0x10 } else { ciphertext[flip] ^= 0x01 }
+                        let altered = ciphertext
+                        var span = ciphertext.mutableSpan
+                        var raw = MutableRawSpan(mutating: &span)
+                        #expect(throws: BytesError.mismatch, "\(label), flipped at \(flip)") {
+                            try aead.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
+                        }
+                        #expect(ciphertext == altered, "\(label), flipped at \(flip): left as it was")
+                    }
+                    var message = ours.ciphertext
+                    var span = message.mutableSpan
+                    var raw = MutableRawSpan(mutating: &span)
+                    try aead.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: ours.tag.span.bytes)
+                    #expect(message == plaintext, "\(label): opened")
+                }
+            }
+        }
+    }
+
     /// Long additional data (eight-block groups, then the rest aggregated) with messages around the tail's sizes.
     @Test(arguments: [16, 24, 32])
     func longAdditionalDataMatchesCryptoKit(keyLength: Int) throws {

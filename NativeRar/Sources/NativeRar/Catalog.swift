@@ -460,13 +460,14 @@ struct Catalog: Sendable {
     // MARK: Adding entries
 
     /// Adds one entry made of `parts` (one header, or a split file's headers in volume order), its bytes in `volumes`.
-    fileprivate mutating func add(_ parts: [FileHeader], volumes: [OpenedVolume], keys: HeaderKeys?) throws(RarError) {
+    fileprivate mutating func add(_ parts: Span<FileHeader>, volumes: [OpenedVolume], keys: HeaderKeys?) throws(RarError) {
         let first = parts[0], last = parts[parts.count - 1]
         // What a skipped service header added is taken back.
         let marks = (names: names.count, pieces: pieces.count, checks: checks.count, hashes: hashes.count, rare: rare.count)
         let pieceStart = pieces.count
         var packedSize = 0
-        for (index, part) in parts.enumerated() where parts.count > 1 || !part.data.isEmpty {
+        for index in parts.indices where parts.count > 1 || !first.data.isEmpty {
+            let part = parts[index]
             // Every part but the last records its own packed data's checksum in its header.
             var check: Int32 = -1
             if index < parts.count - 1 {
@@ -499,7 +500,7 @@ struct Catalog: Sendable {
             // Never 0 (the header reader drops a record of type 0).
             redirectionType = UInt8(clamping: redirection.type)
             if first.isRAR4 {
-                linkMismatch = Self.appendRAR4Target(first, parts: parts, volumes: volumes, keys: keys, into: &names)
+                linkMismatch = Self.appendRAR4Target(first, isSplit: parts.count > 1, volumes: volumes, keys: keys, into: &names)
             } else {
                 Self.appendTarget(firstFile.bytes.extracting(redirection.target), kind: redirection.kind, into: &names)
             }
@@ -547,7 +548,7 @@ struct Catalog: Sendable {
         if let fields = first.rar4 {
             flags.insert(.rar4)
             if fields.rar14Checksum { flags.insert(.rar14Checksum) }
-            if parts.contains(where: { $0.rar4?.headerDamaged == true }) { flags.insert(.headerDamaged) }
+            if parts.indices.contains(where: { parts[$0].rar4?.headerDamaged == true }) { flags.insert(.headerDamaged) }
             if linkMismatch { flags.insert(.linkChecksumMismatch) }
         }
         let record = EntryRecord(
@@ -612,9 +613,9 @@ struct Catalog: Sendable {
     /// or split, or oversized, it's left empty (unrar can't make the link either; extraction skips an empty target as
     /// unsafe).
     static func appendRAR4Target(
-        _ header: FileHeader, parts: [FileHeader], volumes: [OpenedVolume], keys: HeaderKeys?, into names: inout [UInt8]
+        _ header: FileHeader, isSplit: Bool, volumes: [OpenedVolume], keys: HeaderKeys?, into names: inout [UInt8]
     ) -> Bool {
-        guard parts.count == 1, header.data.count <= HeaderParser.maximumNameSize else { return false }
+        guard !isSplit, header.data.count <= HeaderParser.maximumNameSize else { return false }
         let file = volumes[header.volume].file
         let data = file.bytes.extracting(header.data)
         guard let parameters = header.encryption else { return appendTarget(data, crc: header.crc, into: &names) }
@@ -656,8 +657,6 @@ private struct CatalogBuilder: HeaderVisitor {
     let volumes: [OpenedVolume]
     /// A split file's parts so far.
     private var open: [FileHeader] = []
-    /// One header, as `add` takes it.
-    private var single: [FileHeader] = []
 
     let keys: HeaderKeys?
 
@@ -691,15 +690,15 @@ private struct CatalogBuilder: HeaderVisitor {
             open.append(header)
         }
         if !header.splitAfter {
-            try catalog.add(open, volumes: volumes, keys: keys)
+            try catalog.add(open.span, volumes: volumes, keys: keys)
             open.removeAll(keepingCapacity: true)
         }
     }
 
     private mutating func add(_ header: FileHeader) throws(RarError) {
-        single.removeAll(keepingCapacity: true)
-        single.append(header)
-        try catalog.add(single, volumes: volumes, keys: keys)
+        // One header, as `add` takes parts: in place, no array.
+        let single: InlineArray<1, FileHeader> = [header]
+        try catalog.add(single.span, volumes: volumes, keys: keys)
     }
 
     /// A file split after the last volume: its next part isn't there.

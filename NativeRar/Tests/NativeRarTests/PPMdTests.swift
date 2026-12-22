@@ -76,13 +76,13 @@ struct PPMdTests {
     /// every PPMd stream, its peeked model not budgeted) fails `limitExceeded` in its decoder rather than exceed
     /// `decoderMemory`, and is verified again after the others with the decoder's whole limit (257 MiB) as its share:
     /// nothing fails, and the budget held never more than one share of its streams beyond the budget at once.
-    @Test(arguments: [1 << 20, 1 << 30])
-    func modelPastItsShareIsVerifiedAgain(_ budget: Int) async throws {
+    @Test(arguments: [1 << 20, 1 << 30], [1, 8])
+    func modelPastItsShareIsVerifiedAgain(_ budget: Int, _ decoders: Int) async throws {
         let archive = try RarArchive(path: Samples.path("sevenzipjbinding/multiple-files/rar/archive1.zip.5.rar"))
         defer { archive.close() }
         var options = RarExtractionOptions()
         options.decoderMemory = budget
-        options.maxDecoders = 8
+        options.maxDecoders = decoders
         options.budgetsPeekedModel = false
         options.probe = ExtractionProbe()
         #expect(try await archive.verify(options: options).isEmpty)
@@ -121,12 +121,15 @@ struct PPMdTests {
             // workers at 1 MiB), the second pass's share: the largest model (257 MiB).
             let model = byWriters || budget > 1 << 20 ? 25 : 257
             #expect(largest >= 25 << 20 && largest <= max(budget, (model + 9 + 4) << 20), "\(name): \(largest)")
-            let reference = directory.path("unrar")
-            try FileManager.default.createDirectory(at: reference, withIntermediateDirectories: true)
-            _ = try ExternalTool.run(OwnerRecordTests.unrar, ["x", "-idq", Samples.path(name).string, reference.path(percentEncoded: false) + "/"])
             let ours = try TreeItem.items(of: directory.path("out"))
             #expect(!ours.isEmpty)
-            #expect(try ComparisonTests.contentDifferences(ours, TreeItem.items(of: reference)) == [])
+            // Against unrar where it runs; everywhere, no failures above means every file's CRC matched.
+            if OwnerRecordTests.unrarRuns {
+                let reference = directory.path("unrar")
+                try FileManager.default.createDirectory(at: reference, withIntermediateDirectories: true)
+                _ = try ExternalTool.run(OwnerRecordTests.unrar, ["x", "-idq", Samples.path(name).string, reference.path(percentEncoded: false) + "/"])
+                #expect(try ComparisonTests.contentDifferences(ours, TreeItem.items(of: reference)) == [])
+            }
         }
     }
 }

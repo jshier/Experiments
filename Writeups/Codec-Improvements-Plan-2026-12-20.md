@@ -28,16 +28,25 @@ At most three build-heavy agents at once. Bytes changes rebuild every package, s
 | Status | Wave | Agent | Items | Files |
 |---|---|---|---|---|
 | [x] | 0 | Bytes (alone) | #3, C5, SE-0524 cleanup | `CRC32.swift` (`_hardwareUpdate` only), `BytesWriter.swift`, `GroupShuffle.swift`, `BytesReader.swift` |
-| [x] built, not the default (the user's call) | 1 | Brotli encoder | #1 | `BrotliEncoder.swift`, new `BrotliFragmentEncoder.swift`, `HuffmanCodeBuilder.swift` |
+| [x] adopted for one-shot q1 (2026-12-21) | 1 | Brotli encoder | #1 | `BrotliEncoder.swift`, new `BrotliFragmentEncoder.swift`, `HuffmanCodeBuilder.swift` |
 | [x] | 1 | Brotli decoder | #9, C4, R10b | `BrotliStream.swift`, `BrotliDecoder.swift`, `Brotli.swift` (its only owner), the shared MTF |
 | [x] two-symbol entries not probed | 2 | bzip2 | #8 | `BZip2Decoder.swift` (and StuffIt's MTF callers' benchmarks) |
 | [x] not adopted; encoder probe not attempted | 2 | LZBITMAP | #10, encoder probe | `LZBitmapDecoder.swift`, `LZBitmapEncoder.swift` |
 | [x] #4 designed, not built | 2 | Stream source | R10a, lock contention, #2, #4 | `ParallelStreamSource.swift`, `StreamSources.swift`, `LZ4FrameDecoder.swift`, new `LZ4Frames.swift` |
 | [x] copy declined; C6 needs its own plan | 3 | Scheduler | signal after unlock, concurrent encoder copy, #5 candidates, C6 decision | `ParallelScheduler.swift`, `ParallelDeflate.swift`, `ParallelBrotli.swift` |
-| [x] #5 chosen (v1: park); [ ] the other items' quiet wall times | 4 | — (quiet pass) | #5's policy chosen; every item's wall time in one interleaved run | — |
+| [x] #5 chosen (v1: park); [x] the other items' quiet wall times (2026-12-21, `BytesCompression/RESULTS.md`; bzip2 and the Brotli decoder against loaded baselines, not interleaved) | 4 | — (quiet pass) | #5's policy chosen; every item's wall time in one interleaved run | — |
 
 Outcomes, item by item, are in `Open-Work-2026-12-20.md` ("Status of the 2026-12-20 round") and in
 `BytesCompression/RESULTS.md` and `Bytes/Benchmarks/RESULTS.md` under 2026-12-20.
+
+Checked on 2026-12-21 (`Open-Work-2026-12-20.md`, "Findings from checking the plans"):
+- **#1** was adopted past decision 3: no size meets its ≤ 1% bar, and the user chose option (A). On JSON of 512 B – 8 KB
+  the output is 20–28% larger than the engine's, not "up to 19%".
+- **#1's engine** stores every meta-block of 300 bytes or less, which still affects streams and qualities 2–9: a new
+  item (finding 3).
+- **#2** reaches 1.96× at 32 MiB on a quiet machine, just under its 2× target.
+- **#5**'s chosen policy is about 5% slower than v2 and v3 on one row (deflate 1, Main.js, 32 lanes, sync).
+- **#10** was declined on instruction counts; its cycles weren't measured.
 
 Shared files (`codegen-gates.tsv`, `RESULTS.md`, `Thresholds/`): read immediately before each edit. Wave 0 lands
 alone (Bytes stays read-only afterwards, per AGENTS.md); every BytesCompression "before" baseline is taken after it,

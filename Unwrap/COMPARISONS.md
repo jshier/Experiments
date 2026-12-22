@@ -7,7 +7,7 @@ in `RESULTS.md`; comparisons before 2026-12-17 are in its dated sections (2026-1
 ## How it's run
 
 **`mise run compare [SET…]`** (`Scripts/compare-cli`; `--list` names the sets: `sdk`, `xar`, `big`, `rar4`,
-`stuffit` by default, `xcode` opt-in). Each section times old `unwrap` (default `/Applications/Unwrap.app`'s helper),
+`stuffit`, `packages`, `cabinets`, `lha`, `split` by default, `xcode` opt-in). Each section times old `unwrap` (default `/Applications/Unwrap.app`'s helper),
 new (the `mise run build --release` product), and each format's usual tool with hyperfine: every run on a fresh folder
 made by an untimed `--prepare` (`unwrap` expands an APFS clone beside itself, the others extract into an empty folder),
 in two passes with the commands in opposite orders, half the runs each, pooled. Then `Tools/compare-runs` runs each
@@ -16,9 +16,133 @@ command interleaved for instructions, cycles and peak memory. Output goes to `~/
 `log.txt`, and `summary.md`, which flags a row where new is more than 5% slower and by more than old's σ, or runs more
 than 3% more instructions. Re-run flagged rows with more runs: `mise run compare --filter 'REGEX' --runs 20 SET…`.
 
-To update this file: run every set (`mise run compare sdk xar big rar4 stuffit xcode`), re-run the flagged rows, and
+To update this file: run every set (`mise run compare` and `mise run compare xcode`), re-run the flagged rows, and
 add a dated section on top with `summary.md`'s two tables (old against new; new against the others, in the README's
 form). Times are means; at the loads these run under, compare rows within one run, not across runs.
+
+## 2026-12-22: 1.4.0, against 1.3.2 and every other tool
+
+Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4. Old: the released 1.3.2 (10). New: `mise run build --release` of
+today's tree, 1.4.0 (11): cabinets, LHA, Debian and RPM packages, `ar`, split sets, 7z's Zstandard, Brotli and LZ4
+(`Writeups/New-Formats-Plan-2026-12-22.md`), and read-ahead for archives not in the page cache. All sets, 10 runs (`rar4` 5,
+`xcode` 3), two passes, on a quiet machine: `~/Scratch/unwrap-compare.noindex/2026-12-22-all/`, `-xcode/`. **No row was flagged**, so none was
+re-run.
+
+**Every tool now starts alike.** Until today `unwrap` expanded a fresh clone, which isn't in the page cache, while the others read the
+original, which is: rows of single large archives were up to 70 ms too slow for both `unwrap`s. The clone is now read once first. `--cold` gives
+every tool a fresh clone instead (below).
+
+**`unwrap`, 1.3.2 against 1.4.0.** Mean ± σ seconds; instructions the minimum of 3 rounds; peak memory in MiB.
+
+| Archive | 1.3.2 s | 1.4.0 s | Time | 1.3.2 instructions | 1.4.0 | Instructions | Peak memory |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SDK zip (ditto -c -k) | 0.191 ± 0.021 | 0.192 ± 0.020 | 0 | 6.96 G | 6.88 G | −1.1% | 54 → 45 |
+| SDK zip (zip -ry) | 0.181 ± 0.015 | 0.176 ± 0.008 | −3% | 7 G | 7.04 G | +0.6% | 54 → 44 |
+| SDK 7z | 0.253 ± 0.005 | 0.251 ± 0.007 | −1% | 8.71 G | 8.7 G | −0.1% | 85 → 76 |
+| SDK aar | 0.175 ± 0.006 | 0.167 ± 0.006 | −5% | 7.01 G | 6.92 G | −1.3% | 139 → 124 |
+| SDK cpgz | 0.162 ± 0.006 | 0.163 ± 0.006 | +1% | 6.72 G | 6.74 G | +0.3% | 73 → 65 |
+| SDK tar | 0.166 ± 0.006 | 0.163 ± 0.007 | −2% | 6.5 G | 6.51 G | +0.2% | 74 → 64 |
+| SDK tar.gz | 0.178 ± 0.005 | 0.174 ± 0.005 | −2% | 6.97 G | 6.87 G | −1.4% | 76 → 66 |
+| SDK tar.bz2 | 0.177 ± 0.008 | 0.176 ± 0.006 | −1% | 10.2 G | 10.3 G | +1.0% | 292 → 284 |
+| SDK tar.xz | 0.228 ± 0.004 | 0.224 ± 0.008 | −1% | 8.98 G | 8.98 G | 0 | 179 → 169 |
+| SDK tar.lzma | 0.255 ± 0.006 | 0.261 ± 0.006 | +2% | 8.96 G | 8.93 G | −0.3% | 51 → 46 |
+| SDK tar.lz4 | 0.176 ± 0.008 | 0.172 ± 0.009 | −2% | 7.01 G | 6.94 G | −1.0% | 91 → 106 |
+| SDK tar.lzfse | 0.175 ± 0.011 | 0.167 ± 0.009 | −4% | 6.96 G | 6.95 G | −0.1% | 76 → 67 |
+| SDK tar.Z | 0.222 ± 0.012 | 0.213 ± 0.007 | −4% | 7.93 G | 7.99 G | +0.8% | 46 → 42 |
+| SDK tar.zst | 0.179 ± 0.012 | 0.164 ± 0.008 | −8% | 7.03 G | 6.99 G | −0.6% | 83 → 75 |
+| SDK tar.br | 0.183 ± 0.010 | 0.170 ± 0.007 | −7% | 7.47 G | 7.42 G | −0.7% | 118 → 110 |
+| SDK tar.lz (one member) | 0.263 ± 0.004 | 0.261 ± 0.006 | −1% | 8.96 G | 9.11 G | +1.7% | 50 → 47 |
+| SDK tar.lz (16 MiB members) | 0.223 ± 0.010 | 0.214 ± 0.010 | −4% | 9.06 G | 9.26 G | +2.2% | 180 → 170 |
+| SDK XAR (gzip) | 0.190 ± 0.009 | 0.193 ± 0.010 | +1% | 7.53 G | 7.58 G | +0.7% | 63 → 52 |
+| big.7z | 0.910 ± 0.213 | 0.950 ± 0.131 | +4% | 112 G | 112 G | 0 | 805 → 814 |
+| big.7z, verify | 0.376 ± 0.003 | 0.332 ± 0.006 | −12% | 108 G | 108 G | 0 | 54 → 71 |
+| VTK RAR5 solid | 0.994 ± 0.046 | 1.000 ± 0.053 | +1% | 10.2 G | 10.3 G | +1.0% | 68 → 60 |
+| sg2 RAR5, 7 volumes | 0.448 ± 0.106 | 0.455 ± 0.125 | +2% | 46.7 G | 46.8 G | +0.2% | 84 → 65 |
+| RAR 2.9 howfar.rar | 0.976 ± 0.089 | 0.994 ± 0.142 | +2% | 45.5 G | 45.4 G | −0.2% | 208 → 197 |
+| RAR 2.9 MITgcm_c67k.rar | 0.137 ± 0.020 | 0.130 ± 0.006 | −5% | 9.5 G | 9.51 G | +0.1% | 360 → 322 |
+| RAR 2.9 S3.rar | 0.114 ± 0.009 | 0.109 ± 0.004 | −5% | 16 G | 16 G | 0 | 129 → 112 |
+| RAR 2.9 code4bench.rar | 2.755 ± 0.050 | 2.725 ± 0.019 | −1% | 43 G | 43.6 G | +1.4% | 120 → 116 |
+| StuffIt BirdFluWAVE.sitx | 0.320 ± 0.015 | 0.312 ± 0.011 | −2% | 4.67 G | 4.67 G | 0 | 41 → 41 |
+| StuffIt iGlasses.sitx | 0.086 ± 0.005 | 0.089 ± 0.003 | +4% | 792 M | 789 M | −0.4% | 14 → 14 |
+| StuffIt OrgPlus1.0.sit | 0.013 ± 0.000 | 0.010 ± 0.000 | −19% | 160 M | 145 M | −9.4% | 12 → 11 |
+| StuffIt YellowView_2.1.2.sit | 0.016 ± 0.000 | 0.015 ± 0.000 | −7% | 337 M | 324 M | −3.9% | 11 → 11 |
+| Xcode_27.3_Release_Candidate.xip | 11.353 ± 0.781 | 10.990 ± 1.008 | −3% | 1,420 G | 1,420 G | 0 | 1354 → 1342 |
+| Xcode_27.3_Release_Candidate.aea | 8.316 ± 0.313 | 8.546 ± 0.772 | +3% | 1,030 G | 1,030 G | 0 | 1256 → 1237 |
+
+- **Testing `big.7z` is 12% faster**: its LZMA2 blocks take every core (24 before; `Writeups/Decoder-Widths-Plan-2026-12-21.md`), for 17 MiB more.
+- Peak memory is down in nearly every row, by about the same 8–10 MiB (not looked into); MITgcm's by 38. `tar.lz4` takes 15 MiB more.
+
+**Not in the page cache** (`--cold`, `2026-12-22-cold/`): as an archive just copied, or opened after a restart.
+
+| Archive | 1.3.2 s | 1.4.0 s | Time | 1.3.2 instructions | 1.4.0 | Instructions | Peak memory |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| SDK zip (ditto -c -k) | 0.181 ± 0.009 | 0.169 ± 0.006 | −7% | 6.89 G | 6.82 G | −1.0% | 54 → 45 |
+| SDK zip (zip -ry) | 0.177 ± 0.010 | 0.167 ± 0.008 | −6% | 6.89 G | 6.82 G | −1.0% | 55 → 46 |
+| SDK 7z | 0.251 ± 0.008 | 0.244 ± 0.010 | −3% | 8.56 G | 8.53 G | −0.4% | 84 → 76 |
+| SDK XAR (gzip) | 0.191 ± 0.007 | 0.179 ± 0.004 | −6% | 7.39 G | 7.35 G | −0.5% | 61 → 52 |
+| big.7z | 0.981 ± 0.252 | 0.964 ± 0.177 | −2% | 112 G | 112 G | 0 | 805 → 814 |
+| big.7z, verify | 0.368 ± 0.007 | 0.325 ± 0.003 | −12% | 108 G | 108 G | 0 | 54 → 72 |
+| VTK RAR5 solid | 1.120 ± 0.096 | 1.014 ± 0.098 | −10% | 10.3 G | 10.3 G | 0 | 69 → 60 |
+| sg2 RAR5, 7 volumes | 1.234 ± 0.033 | 0.763 ± 0.014 | −38% | 48.2 G | 47.8 G | −0.8% | 83 → 65 |
+| StuffIt OrgPlus1.0.sit | 0.013 ± 0.001 | 0.011 ± 0.000 | −17% | 157 M | 142 M | −9.6% | 12 → 12 |
+
+One 146 MB entry, 8 runs: stored ZIP 0.263 → 0.040, stored 7z 0.261 → 0.041, deflated ZIP 0.249 → 0.144. Mapped readers took a page fault at a
+time; they now ask for what's ahead (`Disk/RESULTS.md`, `~/Scratch/new-formats-plans-2026-12-22.noindex/COLD-report.md`).
+
+**1.4.0 against every other tool.** Mean seconds, and how many times 1.4.0's. "One thread" is `unwrap extract` with one decoder and one writer, for
+the tools that use one.
+
+| Archive | `unwrap` | One thread | Others |
+|---|---:|---:|---|
+| SDK zip (zip -ry) | 0.176 | – | `ditto` 1.639 (9.3×), `unzip` 1.072 (6.1×) |
+| SDK 7z | 0.251 | – | `7zz` 0.775 (3.1×) |
+| SDK aar | 0.167 | – | `aa` 1.032 (6.2×) |
+| SDK tar | 0.163 | – | `bsdtar` 1.603 (9.8×) |
+| SDK tar.gz | 0.174 | – | `bsdtar` 1.641 (9.4×) |
+| SDK tar.bz2 | 0.176 | – | `bsdtar` 2.660 (15.1×) |
+| SDK tar.xz | 0.224 | – | `bsdtar` 1.962 (8.8×) |
+| SDK tar.zst | 0.164 | – | `zstd+bsdtar` 1.638 (10.0×) |
+| SDK tar.br | 0.170 | – | `brotli+bsdtar` 1.663 (9.8×) |
+| SDK tar.lz (one member) | 0.261 | – | `xz+bsdtar` 1.631 (6.3×) |
+| SDK tar.lz (16 MiB members) | 0.214 | – | `xz+bsdtar` 1.628 (7.6×) |
+| SDK XAR (gzip) | 0.193 | – | `xar` 1.437 (7.4×) |
+| big.7z | 0.950 | – | `7zz` 1.274 (1.3×) |
+| big.7z, verify | 0.332 | – | `7zz` 0.558 (1.7×) |
+| VTK RAR5 solid | 1.000 | – | `unrar` 1.288 (1.3×), `unar` 4.006 (4.0×) |
+| sg2 RAR5, 7 volumes | 0.455 | – | `unrar` 7.559 (16.6×), `unar` 12.120 (26.6×) |
+| RAR 2.9 howfar.rar | 0.994 | – | `unrar` 6.079 (6.1×), `7zz` 5.471 (5.5×), `unar` 9.158 (9.2×) |
+| RAR 2.9 MITgcm_c67k.rar | 0.130 | – | `unrar` 1.446 (11.2×), `7zz` 1.214 (9.4×), `unar` 2.089 (16.1×) |
+| RAR 2.9 S3.rar | 0.109 | – | `unrar` 2.292 (21.1×), `7zz` 1.841 (17.0×), `unar` 2.670 (24.6×) |
+| RAR 2.9 code4bench.rar | 2.725 | – | `unrar` 7.952 (2.9×), `7zz` 8.075 (3.0×), `unar` 12.796 (4.7×) |
+| StuffIt BirdFluWAVE.sitx | 0.312 | – | `unar` 1.047 (3.4×) |
+| StuffIt iGlasses.sitx | 0.089 | – | `unar` 0.137 (1.5×) |
+| StuffIt OrgPlus1.0.sit | 0.010 | – | `unar` 0.020 (1.9×) |
+| StuffIt YellowView_2.1.2.sit | 0.015 | – | `unar` 0.056 (3.7×) |
+| deb golang-1.22-src | 0.303 | 0.814 | `dpkg-deb` 1.004 (3.3×) |
+| deb linux-headers-6.8.0-31 | 0.429 | 1.050 | `dpkg-deb` 1.438 (3.4×) |
+| deb perl-modules-5.36 | 0.096 | 0.115 | `dpkg-deb` 0.162 (1.7×) |
+| rpm git-core | 0.025 | 0.025 | `rpm2cpio+bsdcpio` 0.151 (6.0×), `bsdtar` 0.038 (1.5×) |
+| cab lzx | 0.134 | 0.132 | `7zz` 0.206 (1.5×), `cabextract` 0.307 (2.3×), `unar` 0.448 (3.4×), `bsdtar` 0.406 (3.0×) |
+| cab mszip | 0.096 | 0.096 | `7zz` 0.261 (2.7×), `cabextract` 0.258 (2.7×), `unar` 0.129 (1.3×), `bsdtar` 0.132 (1.4×) |
+| cab small-10000 | 0.203 | 0.574 | `7zz` 0.699 (3.4×), `cabextract` 0.875 (4.3×), `unar` 0.844 (4.2×), `bsdtar` 0.744 (3.7×) |
+| cab folders | 0.014 | 0.032 | `7zz` 0.065 (4.7×), `cabextract` 0.086 (6.2×), `unar` 0.083 (6.0×), `bsdtar` 0.083 (6.0×) |
+| cab Aug2009_d3dcsx_42_x86 | 0.018 | 0.018 | `7zz` 0.027 (1.5×), `cabextract` 0.023 (1.3×), `unar` 0.018 (1.0×), `bsdtar` 0.014 (0.8×) |
+| lha silesia-lh5 | 0.079 | 0.112 | `lha` 1.164 (14.8×), `unar` 0.684 (8.7×), `7zz` 0.462 (5.9×), `bsdtar` 0.398 (5.1×) |
+| lha silesia-lh7 | 0.073 | 0.099 | `lha` 1.054 (14.5×), `unar` 0.671 (9.2×), `7zz` 0.450 (6.2×), `bsdtar` 0.352 (4.9×) |
+| lha silesia-lh1 | 0.064 | 0.077 | `lha` 0.250 (3.9×), `unar` 0.266 (4.2×) |
+| lha small-lh5 | 0.051 | 0.149 | `lha` 0.332 (6.5×), `unar` 0.291 (5.7×), `7zz` 0.206 (4.0×), `bsdtar` 0.217 (4.2×) |
+| SDK 7z in 2 parts (.001) | 0.241 | 0.425 | `7zz` 0.755 (3.1×), `unar` 1.110 (4.6×) |
+| SDK zip in 4 parts (.001) | 0.160 | 0.470 | `7zz` 0.725 (4.5×), `unar` 1.009 (6.3×) |
+| SDK zip in 4 parts (.z01) | 0.163 | 0.449 | `7zz` 0.751 (4.6×) |
+| SDK 7z (zstd) | 0.171 | 0.419 | `7zz-zstd` 0.572 (3.3×), `7zz-zstd, one thread` 0.595 (3.5×) |
+| SDK 7z (brotli) | 0.165 | 0.421 | `7zz-zstd` 0.563 (3.4×), `7zz-zstd, one thread` 0.650 (3.9×) |
+| SDK 7z (lz4) | 0.167 | 0.418 | `7zz-zstd` 0.558 (3.4×), `7zz-zstd, one thread` 0.581 (3.5×) |
+| Xcode_27.3_Release_Candidate.xip | 10.990 | – | `xip` 49.638 (4.5×) |
+
+- **`unwrap` is first in every row but one**: a 3 MB cabinet, where `bsdtar` takes 14 ms to its 18 (and `unar` ties). It's start-up: `unwrap` spends
+  about 21 M cycles before it opens anything, most of it Foundation and argument-parser
+  (`Writeups/New-Formats-Plan-2026-12-22.md`, "The user's decision").
+- On one thread it's first against every tool on one thread, but for that row.
 
 ## 2026-12-19: archive inspection, the selection followups, and the `.aea`'s mapping, against 1.2.1 and every other tool
 

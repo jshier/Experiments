@@ -1,5 +1,5 @@
 import Bytes
-import BytesAsync
+public import BytesAsync
 import Synchronization
 #if canImport(Darwin)
 import Darwin
@@ -9,11 +9,16 @@ import Glibc
 
 /// Settings for ``Extraction/run(into:source:settings:_:)``.
 public struct ExtractionSettings: Sendable {
-    public init() {}
+    /// Settings with the widths for `resources` (``DiskDefaults``), by default this machine's.
+    public init(resources: SystemResources = .current) {
+        writers = DiskDefaults.writers(on: resources)
+        fileSystemWidth = DiskDefaults.fileSystemWidth(on: resources)
+        passWidth = DiskDefaults.passWidth(on: resources)
+    }
 
     /// Writer tasks: each takes jobs, compresses (and decodes, in its source's ``ContentSource/write(_:to:)``), then
     /// writes. Default: one per performance core.
-    public var writers = DiskDefaults.writers
+    public var writers: Int
     /// What the source holds, when its headers say before the run: ``Extraction/run(into:source:settings:_:)`` starts
     /// no more ``writers`` than it can use (one per entry and per MiB of file bytes), so a small archive doesn't pay
     /// for a writer per core. `nil`: unknown, all of them. A count too low costs only parallelism.
@@ -21,11 +26,11 @@ public struct ExtractionSettings: Sendable {
     /// File system calls at once: the extraction's file system lanes, which the writers hand their calls to (each
     /// blocks a dispatch thread in the call). APFS contends beyond a few, so CPU work stays on the writers and the calls
     /// go to the lanes.
-    public var fileSystemWidth = DiskDefaults.fileSystemWidth
+    public var fileSystemWidth: Int
     /// Workers in the passes after the writers (file copies, hard links, deferred metadata, refused links' copies,
     /// directories): file system calls with nothing else running, so wider than ``fileSystemWidth``. Independent of
     /// ``fileSystemWidth`` and ``writers``: set it to 1 too for passes that run one item at a time, in order.
-    public var passWidth = DiskDefaults.passWidth
+    public var passWidth: Int
     /// The container's file system slots the lanes take (``VolumeSlots``): `nil`, the process's pool for the destination's
     /// container, shared with every extraction there.
     package var volumeSlots: VolumeSlots?
@@ -37,7 +42,8 @@ public struct ExtractionSettings: Sendable {
     /// (``PreparedFiles``).
     package var preparedFiles = 16
     /// Bytes of prepared files (their stored forms and paths) from which a writer makes them at once. Each writer has
-    /// two arenas of this and the largest prepared file (1 MiB): with 512 KiB, 3 MiB a writer at most.
+    /// an arena of this and the largest prepared file (1 MiB): with 512 KiB, 1.5 MiB a writer (another when a wait took
+    /// the first with its files, ``PreparedOffers``).
     package var preparedBytes = 512 << 10
     /// The largest file a writer gathers from several writes before writing it (bigger ones stream): its staging
     /// buffer's size. Pages past 2 MiB are given back after each use.
@@ -87,6 +93,14 @@ public struct ExtractionSettings: Sendable {
         settings.writers = Extraction.usefulWriters(settings)
         settings.fileSystemWidth = max(1, min(settings.fileSystemWidth, settings.writers))
         return settings
+    }
+
+    /// Whether an entry's `error` ends the extraction, to be thrown rather than recorded with the extraction going on: with
+    /// ``stopsOnFirstFailure`` any does; without, a cancellation, or Disk having stopped (`DiskError.stopped`: a failure
+    /// elsewhere already ended it).
+    @export(implementation)
+    public func stops(for error: some DiskFailing) -> Bool {
+        stopsOnFirstFailure || error.isCancellation || error == .disk(.stopped)
     }
 }
 
@@ -241,6 +255,9 @@ public struct ExtractionReport<SourceFailure: Error> {
     public var plannerWaitSeconds = 0.0
     /// Times the planner waited for room in the queue (each one a suspension and a wake-up).
     package var plannerWaits = 0
+    /// Writers started (or, after a stop, that would have been): enough for the files queued at once and one to wait for
+    /// the next, up to ``ExtractionSettings/writers``. A few more or fewer from run to run.
+    package var writersStarted = 0
 }
 
 /// A part of an extraction, timed in ``ExtractionReport/phaseSeconds``.
@@ -324,13 +341,31 @@ public struct LargeFileToken: Sendable {
 /// Extracting a tree: a planner on the calling task makes directories and queues files, writers write them, and the
 /// passes after them make links and finish metadata. See ``run(into:source:settings:_:)``.
 public enum Extraction {
+    /// A writer's task, and the writers it starts as jobs come faster than writers wait for them, its child tasks (each
+    /// of which may start more). It ends when they have.
+    private nonisolated(nonsending) static func writerTask<Source: ContentSource>(_ context: ExtractionContext<Source>) async {
+        // `run` goes six calls deep in frames of up to 1 KiB, through the source's own. The writer is in a function of
+        // its own, called after this: in the task's closure, its frame outgrew the task's first slab.
+        await reserveTaskStack()
+        await runWriter(context)
+    }
+
+    @inline(never)
+    private nonisolated(nonsending) static func runWriter<Source: ContentSource>(_ context: ExtractionContext<Source>) async {
+        // The throwing group, though nothing throws: the other boxes each child's closure once more, to make it throwing.
+        try? await withThrowingDiscardingTaskGroup { group in
+            var writer = Writer(context, index: context.takeWriterIndex())
+            await writer.run { group.addTask(operation: context.writerBody!) }
+        }
+    }
+
     /// Extracts the tree `plan` describes into `destination`.
     ///
     /// Runs off the caller's actor, every part a child task of the calling task:
     /// - `plan` runs on the calling task: it calls the ``Planner`` for each entry, in archive order. Directories are made
     ///   at once (so a file's parent exists before it's queued); files are queued for the writers (the planner suspends
     ///   while the queue is full); links, special files, and metadata are recorded.
-    /// - ``ExtractionSettings/writers`` writers take files, get their bytes from `source`, compress them, and write them,
+    /// - Up to ``ExtractionSettings/writers`` writers, started as files are queued and no writer waits for one, take files, get their bytes from `source`, compress them, and write them,
     ///   their file system calls made by up to ``ExtractionSettings/fileSystemWidth`` file system lanes (on dispatch
     ///   threads).
     /// - After the writers: hard links, special files, symbolic links (last, so nothing is written through one),
@@ -359,17 +394,12 @@ public enum Extraction {
         settings.progress?.setStage(.extracting)
         var planner = Planner(context)
         var planFailure: PlanFailure?
-        let writers = max(1, settings.writers)
-        let writersDone = AsyncLatch(count: writers)
+        let writerBody: ChildTaskBody = { await writerTask(context) }
+        context.writerBody = writerBody
         await withTaskCancellationHandler {
-            await withDiscardingTaskGroup { group in
-                for index in 0..<writers {
-                    group.addTask {
-                        var writer = Writer(context, index: index)
-                        await writer.run()
-                        writersDone.arrive()
-                    }
-                }
+            try? await withThrowingDiscardingTaskGroup { group in
+                // The first writer, which starts the others.
+                group.addTask(operation: writerBody)
                 let planStarted = MonotonicClock.now
                 do throws(PlanFailure) {
                     try await plan(&planner)
@@ -384,13 +414,14 @@ public enum Extraction {
                 await planner.abandonOpenFile(planReturned: planFailure == nil)
                 context.queue.close()
                 planner.phases[.planning] = MonotonicClock.seconds(since: planStarted)
-                await writersDone.wait()
-                // Files deferred and never queued again (the plan didn't, or stopped first): failed, not lost.
-                for job in context.parked.withLock({ jobs in defer { jobs = [] }; return jobs }) where !context.isStopped {
-                    context.fail(.disk(.deferred), path: String(decoding: job.path, as: UTF8.self), tag: job.tag)
-                }
-                context.lanes.close()
             }
+            // Every writer is done: the closure, which holds the context, let go. Files deferred and never queued again (the plan didn't, or stopped first): failed,
+            // not lost.
+            context.writerBody = nil
+            for job in context.parked.withLock({ jobs in defer { jobs = [] }; return jobs }) where !context.isStopped {
+                context.fail(.disk(.deferred), path: String(decoding: job.path, as: UTF8.self), tag: job.tag)
+            }
+            context.lanes.close()
         } onCancel: {
             context.fail(.disk(.cancelled), path: "", tag: -1, stopping: true)
         }
@@ -423,6 +454,7 @@ public enum Extraction {
         report.writerSeconds = context.timings?.seconds ?? [:]
         report.plannerWaitSeconds = Double(context.queue.pushWaitNanoseconds.load(ordering: .relaxed)) / 1e9
         report.plannerWaits = context.queue.pushWaits.load(ordering: .relaxed)
+        report.writersStarted = context.queue.consumersStarted
         return report
     }
 
@@ -616,6 +648,15 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
     private var largeFileTables: (slots: LargeFileTable, free: AsyncIndexPool)?
     /// Every writer's path buffer, one allocation (``WriterCore/pathCapacity`` bytes a writer).
     let writerPaths: RawStorage
+    /// Every writer's work, one closure for them all (`ChildTaskBody`), while the writers run: it holds the context, so
+    /// `Extraction.run` sets it before the first and clears it after the last.
+    var writerBody: ChildTaskBody?
+    private let writersRunning = Atomic<Int>(0)
+
+    /// The index of a writer now running: 0 for the first, below ``ExtractionSettings/writers`` (the queue starts no
+    /// more).
+    func takeWriterIndex() -> Int { writersRunning.add(1, ordering: .relaxed).oldValue }
+
     /// The jobs' states, under ``DuplicatePolicy/keepLast`` (`nil` otherwise).
     let jobStates: JobStates?
     /// The private directory where names are probed and replaced or hidden items kept, made on the first need.
@@ -639,13 +680,13 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
         self.source = source
         self.options = options
         let writers = max(1, options.writers)
-        queue = JobQueue(capacity: max(1, options.queueCapacity), pathBytes: options.queuePathBytes, waiters: writers)
+        queue = JobQueue(capacity: max(1, options.queueCapacity), pathBytes: options.queuePathBytes, consumers: writers)
         timings = options.collectsTimings ? WorkTimings() : nil
         writerPaths = RawStorage(byteCount: writers * WriterCore.pathCapacity, alignment: RawStorage.small)
         jobStates = options.duplicates == .keepLast ? JobStates(waiters: writers + 1, onWait: options.onJobWait) : nil
         offers = jobStates != nil ? PreparedOffers(writers: writers) : nil
         lanes = FileSystemLanes(
-            count: max(1, options.fileSystemWidth), destination: destination,
+            count: max(1, options.fileSystemWidth), submitters: writers, destination: destination,
             slots: options.volumeSlots ?? VolumeSlots.shared(for: destination.root)
         )
     }

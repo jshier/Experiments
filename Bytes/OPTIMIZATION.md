@@ -7322,7 +7322,7 @@ What the work taught:<!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Optimization log
   part of it). But in a loop that keeps only the borrow, `Residue.init(canonicalWords:)`, which sees RFC 6979's nonce
   candidates and imported keys, LLVM turned the borrow into a limb-by-limb comparison with an early exit on `b.lo`. A
   borrow taken through a `UInt128`'s bit 127 still left one on P-384's order (its top three limbs are all ones); bit 64
-  (`>> 64 & 1`) left none. `CryptoComparison/codegen-check`'s `nobranch PATTERN KINDS` asserts it. Over-reads are the
+  (`>> 64 & 1`) left none. A `nobranch` row of `Bytes/codegen-gates.tsv` asserts it (`CryptoComparison/codegen-check`'s until 2026-12-21). Over-reads are the
   other thing a test can miss: a padded load that read past the message and masked the extra gave correct results and
   died only in a test that puts the buffer against a `PROT_NONE` guard page on either side (`GuardPageTests`), which a
   guard band inside an array can't do. P-384 is the fastest implementation measured, 0.64–0.75 of the best other

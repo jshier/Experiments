@@ -313,7 +313,7 @@ public enum HPKE {
         ///   - output: Where the secret goes; its length is the secret's.
         /// - Throws: ``BytesError/invalidValue`` if `output` is longer than 255 × 32 bytes (RFC 9180's limit for
         ///   HKDF-SHA256).
-        public func exportSecret(context exporterContext: RawSpan, into output: inout MutableRawSpan) throws(BytesError) {
+        package func exportSecret(context exporterContext: RawSpan, into output: inout MutableRawSpan) throws(BytesError) {
             try context.exportSecret(context: exporterContext, into: &output, aead: aead)
         }
     }
@@ -389,7 +389,7 @@ public enum HPKE {
         ///   - output: Where the secret goes; its length is the secret's.
         /// - Throws: ``BytesError/invalidValue`` if `output` is longer than 255 × 32 bytes (RFC 9180's limit for
         ///   HKDF-SHA256).
-        public func exportSecret(context exporterContext: RawSpan, into output: inout MutableRawSpan) throws(BytesError) {
+        package func exportSecret(context exporterContext: RawSpan, into output: inout MutableRawSpan) throws(BytesError) {
             try context.exportSecret(context: exporterContext, into: &output, aead: aead)
         }
     }

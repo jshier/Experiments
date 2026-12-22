@@ -2,6 +2,8 @@
 // B8): buffers within a byte budget, AEA segments at most 256 MiB, an entry's metadata blobs refused at the header past a
 // limit, XAR TOCs scanned in linear time however deep, and times whose nanoseconds aren't below a second refused.
 import Bytes
+import BytesAsync
+import BytesCompression
 import BytesTesting
 import BytesTestSupport
 import Disk
@@ -60,7 +62,7 @@ import FoundationXML
     /// 6 writers): at the least that runs (budget 0: one decoder, one writer, the one more), and with a few buffers.
     /// Writers come down with the held buffers; nothing waits forever, every buffer comes back, and the pool's peak shows
     /// the budget applied (it was 23 buffers).
-    @Test(.timeLimit(.minutes(1)), arguments: [0, 6 << 20])
+    @Test(.systemTools("aa"), .timeLimit(.minutes(1)), arguments: [0, 6 << 20])
     func extractsWithinTheBudget(_ budget: Int) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -96,7 +98,7 @@ import FoundationXML
     /// spans up to five pieces, and the planner keeps the first four until the fifth arrives, so the pool counts them as
     /// the walk's (`consumerBuffers`). With three buffers (one decoder, one writer, no extra buffers: by the counts asked
     /// for, or by a budget), the decoder waited forever for a buffer while the walk waited for its segment.
-    @Test(.timeLimit(.minutes(1)), arguments: [(1, 1, 0, Int.max), (4, 4, 8, 0)])
+    @Test(.systemTools("aea"), .timeLimit(.minutes(1)), arguments: [(1, 1, 0, Int.max), (4, 4, 8, 0)])
     func smallSegmentsExtractAtTheLeast(_ decoders: Int, _ writers: Int, _ extra: Int, _ budget: Int) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -128,21 +130,50 @@ import FoundationXML
     @Test func extraBuffersByReader() {
         var options = AEAReadOptions()
         options.decodeThreads = 6
-        #expect(options.resolvedExtraBuffers(held: 4) == 8)
-        #expect(options.resolvedExtraBuffers(held: 0) == 18)
+        func extra(held: Int) -> Int {
+            options.resolvedExtraBuffers(held: held, decoders: options.decoders(for: .lzfse, into: held > 0 ? .files : .memory))
+        }
+        #expect(extra(held: 4) == 8)
+        #expect(extra(held: 0) == 18)
         options.extraBuffers = 3
-        #expect(options.resolvedExtraBuffers(held: 4) == 3)
-        #expect(options.resolvedExtraBuffers(held: 0) == 3)
+        #expect(extra(held: 4) == 3)
+        #expect(extra(held: 0) == 3)
         options.extraBuffers = 0
-        #expect(options.resolvedExtraBuffers(held: 0) == 0)
+        #expect(extra(held: 0) == 0)
         options.extraBuffers = nil
         options.decodeThreads = 0
-        #expect(options.resolvedExtraBuffers(held: 0) == 3)
+        #expect(extra(held: 0) == 3)
         // A caller's extreme count is clamped, not multiplied into a trap.
         options.decodeThreads = .max
-        #expect(options.resolvedExtraBuffers(held: 0) == 3 << 12)
+        #expect(extra(held: 0) == 3 << 12)
         options.decodeThreads = .min
-        #expect(options.resolvedExtraBuffers(held: 0) == 3)
+        #expect(extra(held: 0) == 3)
+        // Chosen: three times what the machine's choice comes to.
+        options = AEAReadOptions(resources: Self.m3Ultra)
+        #expect(extra(held: 0) == 96)
+        options.extraBuffersPerDecoder = 2
+        #expect(extra(held: 0) == 64)
+    }
+
+    static let m3Ultra = SystemResources(coreLevels: [.init(.performance, count: 24, clusterCores: 6), .init(.efficiency, count: 8)], memory: 256 << 30)
+    static let m1 = SystemResources(coreLevels: [.init(.performance, count: 4, clusterCores: 4), .init(.efficiency, count: 4)], memory: 8 << 30)
+
+    /// Decoders when none are asked for: by the format, its checks, and where its bytes go; what was asked for, for all.
+    @Test func decodersByFormatAndOutput() {
+        var options = AEAReadOptions(resources: Self.m3Ultra)
+        #expect(options.decoders(for: .xz(), into: .files) == 32)
+        #expect(options.decoders(for: .lzfse, into: .files) == 11)
+        // An AEA segment's checks take about as long as LZFSE's decoding.
+        #expect(options.decoders(for: .lzfse, into: .files, checked: true) == 20)
+        #expect(options.decoders(for: nil, into: .files, checked: true) == 9)
+        #expect(options.decoders(for: .zstd(), into: .oneFile) == 8)
+        #expect(options.decoders(for: .zstd(), into: .memory) == 32)
+        #expect(options.chosenResources == Self.m3Ultra)
+        options.decodeThreads = 5
+        for output in DecodedOutput.allCases {
+            #expect(options.decoders(for: .xz(), into: output) == 5)
+        }
+        #expect(options.chosenResources == nil)
     }
 
     /// Segments' input when none is asked for: mapped for an archive that isn't encrypted on a volume whose mappings
@@ -179,13 +210,15 @@ import FoundationXML
     /// writes nothing gets room for its window, 100 MiB a core, within an eighth of the memory and never below the
     /// extraction's; a budget given is the budget for both.
     @Test func bufferBudgetByReader() {
-        var options = AEAReadOptions()
-        let process = ProcessInfo.processInfo
-        let extraction = max(1 << 30, process.activeProcessorCount * (64 << 20))
-        #expect(options.resolvedBufferBudget(held: 4) == extraction)
-        let reader = options.resolvedBufferBudget(held: 0)
-        #expect(reader == max(extraction, min(Int(process.physicalMemory) / 8, process.activeProcessorCount * (100 << 20))))
-        #expect(reader >= extraction && (reader == extraction || reader <= Int(process.physicalMemory) / 8))
+        var options = AEAReadOptions(resources: Self.m3Ultra)
+        #expect(options.resolvedBufferBudget(held: 4) == 2 << 30)
+        #expect(options.resolvedBufferBudget(held: 0) == 3_200 << 20)
+        options.resources = Self.m1
+        #expect(options.resolvedBufferBudget(held: 4) == 1 << 30)
+        #expect(options.resolvedBufferBudget(held: 0) == 1 << 30)
+        options.resources.memory = 2 << 30
+        #expect(options.resolvedBufferBudget(held: 4) == 512 << 20)
+        #expect(options.resolvedBufferBudget(held: 0) == 512 << 20)
         options.bufferBudget = 6 << 20
         #expect(options.resolvedBufferBudget(held: 4) == 6 << 20)
         #expect(options.resolvedBufferBudget(held: 0) == 6 << 20)
@@ -196,11 +229,12 @@ import FoundationXML
     /// left 50 MiB: one decoder); a budget given is kept to.
     @Test func blocksInsideSegmentsKeepABudget() {
         var options = AEAReadOptions()
-        let reader = options.resolvedBufferBudget(held: 0), floor = AEAReadOptions.defaultBufferBudget / 2
+        let extraction = options.defaultBufferBudget
+        let reader = options.resolvedBufferBudget(held: 0), floor = extraction / 2
         #expect(options.blockBudget(held: 0, beside: 1 << 20) == reader - (1 << 20))
         #expect(options.blockBudget(held: 0, beside: reader - 1) == floor)
         #expect(options.blockBudget(held: 0, beside: reader + (1 << 30)) == floor)
-        #expect(options.blockBudget(held: 4, beside: AEAReadOptions.defaultBufferBudget) == floor)
+        #expect(options.blockBudget(held: 4, beside: extraction) == floor)
         options.bufferBudget = 6 << 20
         #expect(options.blockBudget(held: 0, beside: 4 << 20) == 2 << 20)
         #expect(options.blockBudget(held: 0, beside: 8 << 20) == -(2 << 20))
@@ -264,7 +298,7 @@ import FoundationXML
         let small = try AppleArchiveFile(path: FilePath(attributed.path))
         defer { small.close() }
         try await small.extract(to: FilePath(directory.path("with").path))
-        #expect(extendedAttributes(of: directory.path("with/x"))["user.test"] == value)
+        #expect(extendedAttributes(of: directory.path("with/x"))["user.test"] == TestDisk.current.kept(value, .extendedAttributes))
         var options = AEAExtractionOptions()
         options.maximumMetadataByteCount = blob.count - 1
         await #expect(throws: AEAError.invalidArchive("extended attributes and ACL of 19 bytes, over the limit of 18")) {

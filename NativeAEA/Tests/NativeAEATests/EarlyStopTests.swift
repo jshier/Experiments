@@ -228,6 +228,6 @@ final class ExactFilter: EntryFilter, @unchecked Sendable {
         let tree = try readTree(out, including: [.contents, .attributes])
         #expect(Set(tree.keys) == ["l"])
         #expect(tree["l"]?.contents == Array("data".utf8))
-        #expect(tree["l"]?.attributes == ["user.first": [0x31]])
+        #expect(tree["l"]?.attributes == TestDisk.current.kept(["user.first": [0x31]], .extendedAttributes) ?? [:])
     }
 }

@@ -120,6 +120,8 @@ public final class MacEncodedFile: Sendable {
     public let files: [MacEncodedItem]
     /// The encoded file's size.
     public let size: Int
+    /// The files it's read from: ``path``, or every part of a StuffIt split file, in order.
+    public let partPaths: [FilePath]
 
     /// Where each format's parts are.
     enum Layout: Sendable {
@@ -139,10 +141,12 @@ public final class MacEncodedFile: Sendable {
     /// - Throws: ``MacEncodingError/notRecognized`` for a file that isn't one of the formats; the format's errors for a
     ///   header that's cut short, malformed, or fails its CRC; ``MacEncodingError/disk(_:)`` if it can't be opened or
     ///   mapped.
-    public init(path: FilePath) throws(MacEncodingError) {
-        let mapped = try rethrowing(as: { MacEncodingError($0) }) { () throws(DiskError) in
-            try MappedFile(path: path, access: .sequential)
-        }
+    public convenience init(path: FilePath) throws(MacEncodingError) {
+        try self.init(file: rethrowing(as: { MacEncodingError($0) }) { () throws(DiskError) in try MappedFile(path: path, access: .sequential) }, path: path)
+    }
+
+    /// ``init(path:)`` for a file the caller mapped (a split one's parts, joined), named `path`.
+    public init(file mapped: MappedFile, path: FilePath) throws(MacEncodingError) {
         let fallback = MacNames.fallback(archiveName: path.lastComponent?.string ?? "")
         let bytes = mapped.bytes
         let head = bytes.extracting(first: min(bytes.byteCount, MacEncodingFormat.detectionByteCount))
@@ -155,6 +159,7 @@ public final class MacEncodedFile: Sendable {
         // A split file's parts, joined: read as MacBinary's layout is.
         var joined: MappedFile?
         var size = bytes.byteCount
+        var partPaths = [path]
         switch detected {
         case .stuffItSplit:
             guard let fields = StuffItSplit.fields(head) else { throw .notRecognized }
@@ -163,6 +168,7 @@ public final class MacEncodedFile: Sendable {
             guard parts.contains(path) else { throw .truncated("StuffIt split file (part \(fields.part) of a set missing an earlier part)") }
             let (file, header) = try StuffItSplit.join(parts, fields: fields)
             joined = file
+            partPaths = parts
             size = parts.count * StuffItSplit.headerSize + file.count
             layout = .macBinary(header)
             files.append(MacEncodedItem(
@@ -196,6 +202,8 @@ public final class MacEncodedFile: Sendable {
                 resourceForkSize: header.resourceLength, finderInfo: header.finderInfo, creationDate: nil, modificationDate: nil, mode: nil
             ))
         case .uuencode, .base64:
+            // The search for the files' ends goes over all of the text, faster than a cold file's pages come one fault at a time.
+            if mapped.count >= 1 << 20 { mapped.willNeed(0..<min(mapped.count, 256 << 20)) }
             let sections = UUEncode.sections(in: bytes)
             guard let first = sections.first else { throw .notRecognized }
             format = first.isBase64 ? .base64 : .uuencode
@@ -232,6 +240,7 @@ public final class MacEncodedFile: Sendable {
         self.files = files
         self.layout = layout
         self.size = size
+        self.partPaths = partPaths
         mapping = Mutex(joined ?? mapped)
     }
 

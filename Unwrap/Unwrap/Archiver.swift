@@ -15,7 +15,8 @@ import System
 ///   sample for the row's throughput (``Throughput``: bytes written to disk per second, over the last 2 s of ticks).
 /// - An archive that needs a password or key shows the window at once: its row is the prompt.
 /// - A finished expansion is revealed in the Finder if the setting is on; a failed one queues an alert naming it, and
-///   so does one that finished with a warning (its volume couldn't quarantine or make some items).
+///   so does one that finished with a warning (its volume couldn't quarantine or make some items, or the archive is
+///   damaged beside what it lists).
 @Feature public struct Archiver {
     public struct State {
         public var alerts: [FailureAlert] = []
@@ -186,14 +187,13 @@ import System
         }
     }
 
-    /// Expands or inspects each archive. Any volume of a RAR set stands for the whole set: another volume of one
+    /// Expands or inspects each archive. Any volume of a set stands for the whole set: another volume of one
     /// already expanding (or opened with it) is the same archive, and so is one already inspected (its window comes
     /// forward instead, by the app delegate's observation of the inspectors).
     private func open(_ archives: [URL], as action: OpenAction, in state: inout State) {
         for archive in archives {
-            let set = Self.volumeSet(of: archive)
             func isSame(_ other: URL) -> Bool {
-                other == archive || (set != nil && Self.volumeSet(of: other) == set)
+                other == archive || ArchiveVolumeSet.isSame(FilePath(other.path(percentEncoded: false)), FilePath(archive.path(percentEncoded: false)))
             }
             switch action {
             case .expand:
@@ -228,12 +228,6 @@ import System
         for await _ in clock.timer(interval: Self.pollInterval) {
             try pollProgress()
         }
-    }
-
-    /// The volume set `archive` belongs to, by its name (a RAR set's `name.partN.rar`, or `name.rar` and `name.r00` …):
-    /// a key equal for all of its volumes, or `nil` if it isn't named as a volume.
-    static func volumeSet(of archive: URL) -> String? {
-        ArchiveExpansion.volumeSet(of: FilePath(archive.path(percentEncoded: false)))
     }
 
     /// Reads every running expansion's counters: its progress, and one more sample of its bytes for the throughput (a

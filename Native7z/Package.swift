@@ -74,6 +74,7 @@ let package = Package(
             dependencies: [
                 "Native7z",
                 .product(name: "Disk", package: "Disk"),
+                .product(name: "BytesAsync", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],

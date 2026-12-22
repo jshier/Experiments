@@ -1,0 +1,70 @@
+# BytesCrypto's constant-time gates: every CryptoTiming operation whose secret is a key, a scalar, a password, or the
+# data a cipher or hash takes, checked by instruction counts (Tools/ct-check --gates, which this file's format is
+# documented in): operation, variants (the secrets, comma-separated), per (iterations a run: about 0.1 G cycles), and an
+# optional tolerance in instructions an operation. Run on a release build of each of Bytes' builds:
+#
+#   swift build -c release --product CryptoTiming [--traits Portable --scratch-path .build-portable]
+#   Tools/ct-check --gates Bytes/ct-gates.tsv -- Bytes/.build/release/CryptoTiming '{op}' --secret '{}' --iterations '{per}'
+#
+# (Quoted: in zsh, `{per}` before a redirection is a file descriptor's name, and the argument disappears.) The Portable
+# build's counts are noisier: run it with `--repeats 9` (at the default 5, rows of a few thousand instructions read
+# "differs" by 0.5–1.1 an operation with the variants' order changing from run to run, 2026-12-21).
+#
+# Not listed: `p256-verify-control` (variable-time by design: ct-check must say it differs), RSA's public operation
+# and the hashes of public data other than MD5 (counting rows).
+#
+# The curves: the nonce (sign), the private key (sign-key, ecdh, public-key).
+p256-sign	1,2,n-1,n-2,low-ones,top,random:1	2000
+p256-sign-key	1,2,n-1,n-2,low-ones,top,random:1	2000
+p256-ecdh	1,2,n-1,n-2,low-ones,top,random:1	700
+p256-public-key	1,2,n-1,n-2,low-ones,top,random:1	3000
+p384-sign	1,2,n-1,n-2,low-ones,top,random:1	200
+p384-sign-key	1,2,n-1,n-2,low-ones,top,random:1	200
+p384-ecdh	1,2,n-1,n-2,low-ones,top,random:1	200
+p384-public-key	1,2,n-1,n-2,low-ones,top,random:1	200
+# The AEADs keyed with the secret (key and nonce). GCM's tolerance: the Portable build's open has a per-process mode
+# 11.7 instructions apart in 119.8 K (CryptoComparison/RESULTS.md, 2026-12-21, wave 0).
+gcm-seal-key	1,2,low-ones,top,random:1,random:2,random:3	30000	20
+gcm-open-key	1,2,low-ones,top,random:1,random:2,random:3	30000	20
+gcm192-seal-key	1,2,low-ones,top,random:1,random:2,random:3	30000	20
+gcm192-open-key	1,2,low-ones,top,random:1,random:2,random:3	30000	20
+gcm256-seal-key	1,2,low-ones,top,random:1,random:2,random:3	30000	20
+gcm256-open-key	1,2,low-ones,top,random:1,random:2,random:3	30000	20
+# GCM's batch loops on secret data (the message's fill byte, CryptoTiming's `fillByte`, never zero: a zero fill's memset
+# counted 16 K fewer instructions a run; the key fixed), each key size. The tolerance: the Portable build's 75–104 M
+# instructions an operation spread by up to 2,700 at 5 repeats, whatever the secret; a data-dependent step once a block
+# would show 65,536 times.
+gcm-seal-1mb	1,2,low-ones,top,random:1,random:2,random:3	10	5000
+gcm-open-1mb	1,2,low-ones,top,random:1,random:2,random:3	10	5000
+gcm192-seal-1mb	1,2,low-ones,top,random:1,random:2,random:3	10	5000
+gcm192-open-1mb	1,2,low-ones,top,random:1,random:2,random:3	10	5000
+gcm256-seal-1mb	1,2,low-ones,top,random:1,random:2,random:3	10	5000
+gcm256-open-1mb	1,2,low-ones,top,random:1,random:2,random:3	10	5000
+chacha-seal-key	1,2,low-ones,top,random:1,random:2,random:3	20000
+chacha-open-key	1,2,low-ones,top,random:1,random:2,random:3	20000
+poly1305-key	1,2,low-ones,top,random:1,random:2,random:3	100000
+# AES: the key schedule, CTR and CBC keyed with the secret, CBC decrypting secret data.
+aes-key	1,2,low-ones,top,random:1,random:2,random:3	200000
+ctr-key	1,2,low-ones,top,random:1,random:2,random:3	100000
+cbc-decrypt-key	1,2,low-ones,top,random:1,random:2,random:3	6000
+cbc-decrypt-data	1,2,low-ones,top,random:1,random:2,random:3	6000
+cbc-decryptor-key	1,2,low-ones,top,random:1,random:2,random:3	50000
+# MACs, key derivation, and keyed hashes.
+hmac-key	1,2,low-ones,top,random:1,random:2,random:3	200000
+hkdf-key	1,2,low-ones,top,random:1,random:2,random:3	100000
+tls-key-schedule	1,2,low-ones,top,random:1,random:2,random:3	20000
+tls-key-schedule-384	1,2,low-ones,top,random:1,random:2,random:3	10000
+# An operation is a chain of 1,000 iterations, so a leak in the word loop shows as 1,000 instructions or more. The
+# tolerance (0.2 an iteration) covers the Portable builds' noise: 1.87 M (SHA-1) and 3.6 M (SHA-256) instructions a chain,
+# spreads of 115 and 177 at 5 repeats whatever the secret, 25 at 7 (CryptoComparison/RESULTS.md, 2026-12-21, "PBKDF2 word
+# loop and MD5": the unrolled SHA-1's per-process noise, and "gates (G1, G2)").
+pbkdf2-chain	1,2,low-ones,top,random:1,random:2,random:3	500	200
+pbkdf2-chain-sha1	1,2,low-ones,top,random:1,random:2,random:3	500	200
+scrypt-key	1,2,low-ones,top,random:1,random:2,random:3	1500
+blake2s-key	1,2,low-ones,top,random:1,random:2,random:3	10000
+blake2sp-key	1,2,low-ones,top,random:1,random:2,random:3	10000
+# MD5 of a megabyte whose fill byte is the secret's: 10.1 M instructions, noise of 300–800; a data-dependent round would
+# show once a block, 16,384 times.
+md5-1mb	1,2,low-ones,top,random:1,random:2,random:3	20	2000
+# The tag compare: equal (all zeros), different in the last byte (1, 2), the first (top), or everywhere.
+tag-compare	00000000000000000000000000000000,1,2,low-ones,top,random:1,random:2	2000000

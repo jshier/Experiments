@@ -250,21 +250,33 @@ extension RAR4Decoder {
         let limit = min(windowSize, position &+ room &- 270)
         let main = main20Table, distances = distance20Table, repeats = repeat20Table
         var tables = false
+        // One refill a symbol: a match takes at most 51 bits (codes of 15 and 15, 5 and 16 extra), of the 56 it leaves. The
+        // next symbol's entry is looked up after them, 11 more of the 64 that are the stream's, before the next refill (as
+        // `decodeFast` does). Unsafe: the staging area; the main lookup, at an index of its width. Safe: as `symbol` says.
+        let mainLookup = unsafe main.primary
+        @inline(__always) func nextEntry() -> CodeEntry { CodeEntry(raw: unsafe mainLookup[Int(bits.peek(bitCount: Self.mainBits))]) }
+        unsafe bits.refill(from: staging)
+        var next = nextEntry()
         repeat {
-            let number = unsafe Self.symbol(main, &bits, staging)
+            unsafe bits.refill(from: staging)
+            var entry = next
+            if entry.kindBits == CodeEntry.Kind.long.rawValue { entry = main.decodeLong(bits.bits) }
+            bits.consume(bitCount: entry.bitCount)
+            let number = entry.payload
             if number < 256 {
                 // Unsafe: a byte into the window. Safe: `position` < `windowSize` (the caller's check, then `limit`).
                 unsafe window.storeBytes(of: UInt8(truncatingIfNeeded: number), toByteOffset: position, as: UInt8.self)
                 position &+= 1
                 left &-= 1
+                next = nextEntry()
                 continue
             }
             var length: Int, distance: Int
             if number > 269 {
                 let (base, extra) = Self.lengthSlot(number &- 270)
-                length = unsafe base &+ 3 &+ Self.extra(extra, &bits, staging)
-                let slot = unsafe Self.symbol(distances, &bits, staging)
-                distance = unsafe Self.distanceBase20(slot) &+ 1 &+ Self.extra(Self.distanceBits20(slot), &bits, staging)
+                length = base &+ 3 &+ Int(bits.read(bitCount: extra))
+                let slot = unsafe Self.bufferedSymbol(distances, &bits)
+                distance = Self.distanceBase20(slot) &+ 1 &+ Int(bits.read(bitCount: Self.distanceBits20(slot)))
                 if distance >= 0x2000 {
                     length &+= 1
                     if distance >= 0x40000 { length &+= 1 }
@@ -277,8 +289,8 @@ extension RAR4Decoder {
             } else if number < 261 {
                 // unrar's `uint`: -1 (none yet) is 0xFFFFFFFF, which the length adjustments count as far.
                 distance = Int(UInt32(truncatingIfNeeded: oldDistances[(oldPointer &- (number &- 256)) & 3]))
-                let (base, extra) = Self.lengthSlot(unsafe Self.symbol(repeats, &bits, staging))
-                length = unsafe base &+ 2 &+ Self.extra(extra, &bits, staging)
+                let (base, extra) = Self.lengthSlot(unsafe Self.bufferedSymbol(repeats, &bits))
+                length = base &+ 2 &+ Int(bits.read(bitCount: extra))
                 if distance >= 0x101 {
                     length &+= 1
                     if distance >= 0x2000 {
@@ -288,9 +300,10 @@ extension RAR4Decoder {
                 }
             } else {
                 let (base, extra) = Self.shortDistance(number &- 261)
-                distance = unsafe base &+ 1 &+ Self.extra(extra, &bits, staging)
+                distance = base &+ 1 &+ Int(bits.read(bitCount: extra))
                 length = 2
             }
+            next = nextEntry()
             // unrar's `CopyString20`: distances kept as `uint` (-1, none yet, is past any window), then the copy.
             distance = Int(UInt32(truncatingIfNeeded: distance))
             lastDistance = distance
@@ -326,8 +339,15 @@ extension RAR4Decoder {
     static func symbol(_ table: RARCodeTable, _ bits: inout BitRegister<MostSignificantFirst>, _ staging: UnsafeRawPointer) -> Int {
         // Unsafe: the staging area; the table's lookup. Safe: the run stays before the read border plus the slack.
         unsafe bits.refill(from: staging)
-        var entry = unsafe RAREntry(raw: table.primary[Int(bits.peek(bitCount: table.bits))])
-        if entry.kindBits == RAREntry.Kind.long.rawValue {
+        return unsafe bufferedSymbol(table, &bits)
+    }
+
+    /// A symbol from `table` whose 15 bits at most are in the register already.
+    @unsafe @inline(__always)
+    static func bufferedSymbol(_ table: RARCodeTable, _ bits: inout BitRegister<MostSignificantFirst>) -> Int {
+        // Unsafe: the table's lookup. Safe: an index of its width.
+        var entry = unsafe CodeEntry(raw: table.primary[Int(bits.peek(bitCount: table.bits))])
+        if entry.kindBits == CodeEntry.Kind.long.rawValue {
             entry = table.decodeLong(bits.bits)
         }
         bits.consume(bitCount: entry.bitCount)
@@ -482,7 +502,7 @@ extension RAR4Decoder {
 extension RAR4Decoder {
     /// Makes `table` decode as unrar's zeroed one: symbol 0, 15 bits, whatever the bits.
     static func empty(_ table: RARCodeTable) {
-        let entry = RAREntry(kind: .symbol, length: 15, payload: 0).raw
+        let entry = CodeEntry(kind: .symbol, length: 15, payload: 0).raw
         // Unsafe: the table's primary lookup. Safe: it has `1 << bits` entries.
         unsafe table.primary.initialize(repeating: entry, count: 1 &<< table.bits)
     }

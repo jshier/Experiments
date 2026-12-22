@@ -204,8 +204,8 @@ let benchmarks: @Sendable () -> Void = {
         }
     }
     // Every file with a 512-byte resource fork its source writes, gathered in the writer's fork buffer and set when
-    // the file is finished: no allocation per file (threshold: at most 400 an extraction of 2,000 files; 56 to 250
-    // measured, as many as 'Single writer: 2,000 small files').
+    // the file is finished: no allocation per file (threshold: at most 240 an extraction of 2,000 files; 50 to 54
+    // measured, 231 for a process's first, which makes the types' records).
     var forkedSingle = ExtractionSettings()
     forkedSingle.writers = 1
     forkedSingle.fileSystemWidth = 1

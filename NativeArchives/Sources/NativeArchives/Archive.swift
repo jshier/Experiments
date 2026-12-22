@@ -1,8 +1,11 @@
 import Bytes
+public import BytesAsync
 public import Disk
 import Foundation
 public import Native7z
 public import NativeAEA
+public import NativeCab
+public import NativeLha
 import NativeMacEncodings
 public import NativeRar
 public import NativeStuffIt
@@ -11,8 +14,18 @@ public import NativeZip
 /// How an archive is extracted: the same choices for every format, with ZIP's own in ``zip`` and the Apple formats'
 /// reading in ``read``.
 public struct ArchiveOptions: Sendable {
-    public init() {}
+    /// Options for a machine with `resources`, by default this one: ``disk``'s widths come from it here, and each format
+    /// asks it for the decoders and memory it can use when it runs. A setting given (``decoders``, ``read``'s, ``disk``'s)
+    /// wins over it.
+    public init(resources: SystemResources = .current) {
+        self.resources = resources
+        disk = Self.defaultDisk(resources)
+        read = AEAReadOptions(resources: resources)
+    }
 
+    /// The machine the options were made for. Its `storage`, when `nil`, is filled in as an extraction starts with what
+    /// the process's earlier ones found of the destination's volume (Disk's `VolumeSlots.storage`).
+    public internal(set) var resources: SystemResources
     /// Disk's, for every format (each format's own Disk settings, ``zip``'s included, are replaced by these): writers,
     /// file system width (each format uses at most `writers`), progress, timings, stopping at the first failure, and
     /// what happens to an entry whose name the archive already used.
@@ -23,7 +36,7 @@ public struct ArchiveOptions: Sendable {
     ///   to ask again for: ZIP and 7z ask again only for a thrown failure.)
     /// - `duplicates`: `.fail` by default, as ``existingItems`` (Archive Utility's expansion keeps the first, `-d
     ///   --overwrite` the last).
-    public var disk = Self.defaultDisk
+    public var disk: ExtractionSettings
     /// Only these entries, with what they need (`extract -- SELECTORS`): matched as `list` shows names (a folder brings
     /// what's beneath it), never through links; a hard link's data entry is written under a hidden name and linked
     /// from there; folders above a selected entry are made with default metadata. Selectors that matched nothing are in
@@ -45,6 +58,9 @@ public struct ArchiveOptions: Sendable {
     /// (ZIP has no failing policy of its own: under `.fail` the entry is skipped, the rest extracted, and then the first
     /// such item is thrown, or each is a failure with `disk.stopsOnFirstFailure` off.)
     public var existingItems = ExistingItemPolicy.fail
+    /// The archive's own problems (``Archive/problems``) are the caller's to report: an extraction neither throws them nor
+    /// records them among its failures, so a thrown error is an entry's (or the archive's reading's). The expansion's.
+    package var leavesProblems = false
     /// How files are stored: as the archive asks (APFS compression for the Apple formats), or not.
     public var diskCompression = DiskCompressionMode.archived
     /// Restore owners and groups (as root).
@@ -57,22 +73,43 @@ public struct ArchiveOptions: Sendable {
     /// written decomposed (Info-ZIP and `aa extract` do none of these).
     public var archiveUtility = false
     /// How the Apple formats' segments and blocks are read and checked.
-    public var read = AEAReadOptions()
+    public var read: AEAReadOptions
     /// The most streams, folders, or entries decoded at once by the formats that decode several in parallel, verifying
-    /// and extracting: RAR's streams and 7z's folders (their `maxDecoders`), ZIP's entries (verifying). `nil`, the
-    /// default, keeps each format's own (RAR and 7z: a decoder per writer; ZIP: one per active core). The Apple
-    /// formats' segments take ``read``'s `decodeThreads` instead.
+    /// and extracting: RAR's streams and 7z's folders (their `maxDecoders`), and verifying, ZIP's, LHA's and XAR's files and
+    /// StuffIt's forks (``verificationWorkers``). `nil`, the default, has each format choose from ``resources`` (every core;
+    /// RAR and 7z fewer writing to a slow disk). The
+    /// Apple formats' segments, and compressed streams, take ``read``'s `decodeThreads` instead.
     public var decoders: Int?
     /// ZIP's own choices (junking paths, lowercasing, freshen and update, timestamps). Its password, Disk settings
     /// (``disk``), overwrite policy, ownership and special bits, and (with ``archiveUtility``) link times and decomposed
     /// names come from the archive and the options above.
     public var zip = ZipExtractionOptions()
 
+    /// The files the formats that check them one by one (`checkEach`: ZIP, LHA, StuffIt, XAR) decode at once: ``decoders``
+    /// when set, else every core.
+    package var verificationWorkers: Int { decoders ?? resources.cores }
+
+    /// Reading the archive's catalog as these read it.
+    var contentOptions: ContentOptions {
+        var content = ContentOptions(resources: resources)
+        content.decoders = decoders
+        return content
+    }
+
     /// Disk's defaults, with an archive's own duplicates failing as items already there do.
-    private static var defaultDisk: ExtractionSettings {
-        var settings = ExtractionSettings()
+    private static func defaultDisk(_ resources: SystemResources) -> ExtractionSettings {
+        var settings = ExtractionSettings(resources: resources)
         settings.duplicates = .fail
         return settings
+    }
+
+    /// These, knowing the speed of the volume written to, if the caller didn't say and the process does (`storage`).
+    package func writing(at storage: SystemResources.Storage?) -> ArchiveOptions {
+        guard resources.storage == nil, let storage else { return self }
+        var options = self
+        options.resources.storage = storage
+        if options.read.resources.storage == nil { options.read.resources.storage = storage }
+        return options
     }
 }
 
@@ -94,6 +131,9 @@ public struct ArchiveSummary: Sendable {
     /// Entries that failed without stopping the extraction, in order: only with ``ArchiveOptions/disk``'s
     /// `stopsOnFirstFailure` off (on, the default, the first failure is thrown instead), for every format.
     public var failures: [ArchiveFailure] = []
+    /// What's wrong with the archive itself (``Archive/problems``) though every entry it lists came out: only an expansion
+    /// (``ArchiveExpansion``) says this, and publishes what it made. Extracting throws these or lists them in ``failures``.
+    public var problems: [ArchiveFailure] = []
     /// Entries dropped because an earlier one had their name (`duplicates` `.keepFirst`: Archive Utility's rule).
     public var duplicatesDropped = 0
     /// The archive's top-level names, as Archive Utility counts them to choose one item or a folder; `nil` where the
@@ -132,7 +172,7 @@ public struct ArchiveFailure: Sendable, CustomStringConvertible {
     public var path: String
     public var error: ArchiveError
 
-    public var description: String { "\(path): \(error)" }
+    public var description: String { path.isEmpty ? "\(error)" : "\(path): \(error)" }
 }
 
 /// An archive opened and ready to extract, list, or verify, whatever its format: its directory or prologue read, its
@@ -164,53 +204,99 @@ public struct Archive: Sendable {
         case rar(RarArchive)
         /// StuffIt: the classic, StuffIt 5, and StuffIt X containers, and Windows self-extractors.
         case stuffIt(StuffItArchive, password: String?)
+        /// LHA: `.lzh`, `.lha`, `.lzs`, and self-extractors.
+        case lha(LhaArchive)
+        /// A Microsoft cabinet, any of a set opened as the set, or the one in a Windows program.
+        case cabinet(CabinetArchive)
         /// A plain XAR archive (not a `.xip`, a `.pkg`, or a `.mpkg`).
         case xar(XARArchive)
+        /// A Debian package. (RPM packages and `ar` archives are ``stream(_:)``s.)
+        case debian(DebianPackage)
+        /// A split file (`NAME.EXT.001`, …) holding none of the above: the file its parts make.
+        case splitFile(SplitFile)
     }
 
+    /// The file opened: of a set of volumes, the one given.
     public let path: FilePath
     package let reader: Reader
+    /// The numbered parts the reader was given as one file; `nil` for one file, and for the formats that find their own.
+    let parts: SplitParts?
+    /// What's wrong with its files as a set.
+    private let setProblems: [ArchiveFailure]
+    /// The files a StuffIt split file was read from; `nil` for anything else.
+    private let macParts: [FilePath]?
 
     /// An archive from a reader the caller opened (a tool with keys `open(_:credentials:)` doesn't take: a
     /// key from a server, a signer's key from a file).
-    package init(path: FilePath, reader: Reader) {
+    package init(path: FilePath, parts: SplitParts? = nil, macParts: [FilePath]? = nil, reader: Reader) {
         self.path = path
+        self.parts = parts
+        self.macParts = macParts
         self.reader = reader
+        setProblems = Self.setProblems(reader, parts: parts)
         id = archiveIDs.add(1, ordering: .relaxed).newValue
+    }
+
+    /// The files it's read from: ``path``, or every volume of its set, in order.
+    package var volumePaths: [FilePath] {
+        switch reader {
+        // (Of the parts given them, those the archive is in.)
+        case let .zip(zip, _): zip.volumePaths
+        case let .sevenZip(archive, _): archive.volumes
+        case let .rar(archive): parts?.paths ?? archive.volumePaths
+        default: parts?.paths ?? macParts ?? [path]
+        }
     }
 
     /// Names this opening of the archive, so a catalog it made can be told from another archive's (and copies of the
     /// archive share it).
     package let id: UInt64
 
-    /// The reader behind the format-independent operations: the one switch over ``Reader``.
+    /// The reader behind the format-independent operations: the one switch over ``Reader``, with what's wrong with a set
+    /// of files reported by them all.
     package var reading: any ArchiveReading {
+        parts == nil && setProblems.isEmpty ? formatReading : SetReading(base: formatReading, parts: parts, setProblems: setProblems)
+    }
+
+    private var formatReading: any ArchiveReading {
         switch reader {
         case let .zip(zip, password): ZipReading(zip: zip, password: password)
         case let .appleEncryptedArchive(archive): AppleReading(archive: archive, format: .appleEncryptedArchive)
         case let .appleArchive(archive): AppleReading(archive: archive, format: .appleArchive)
         case let .xip(archive): AppleReading(archive: archive, format: .xip)
         case let .compressedFile(file): CompressedFileReading(file: file, name: Self.decompressedName(for: path))
-        case let .stream(archive): AppleReading(archive: archive, format: archive.kind == .tar ? .tar : .cpio)
+        case let .stream(archive): AppleReading(archive: archive, format: ArchiveFormat(of: archive))
+        case let .debian(package): AppleReading(archive: package, format: .debianPackage)
         case let .macEncoded(file): MacEncodedReading(file: file)
         case let .sevenZip(archive, password): SevenZipReading(archive: archive, password: password)
         case let .rar(archive): RarReading(archive: archive)
         case let .stuffIt(archive, password): StuffItReading(archive: archive, password: password)
+        case let .lha(archive): LhaReading(archive: archive)
+        case let .cabinet(archive): CabReading(archive: archive)
         case let .xar(archive): XARReading(archive: archive)
+        case let .splitFile(file): SplitFileReading(file: file)
         }
     }
 
     public var format: ArchiveFormat { reading.format }
 
-    /// How many entries the archive holds, where opening it read them (ZIP, 7z, RAR, a single compressed or encoded
-    /// file), else `nil` (the Apple formats, tar, cpio, StuffIt: known only once read).
+    /// What's wrong with the archive itself, known once it's open: a set's missing or damaged files, an LHA header
+    /// that can't be read and hides what follows it. Extracting and verifying report these too, after doing what they can;
+    /// a client that lists or reads the archive says them, since what it can't show may be in them.
+    public var problems: [ArchiveFailure] { reading.problems }
+
+    /// How many entries the archive holds, where opening it read them (ZIP, 7z, RAR, LHA, cabinets, a single compressed
+    /// or encoded file), else `nil` (the Apple formats, tar, cpio, StuffIt: known only once read).
     public var knownEntryCount: Int? { reading.knownEntryCount }
 
     /// What a single compressed file decodes to, as `gunzip` and Archive Utility name it: its name less its
     /// compression's extension (`notes.txt.gz` → `notes.txt`), a compressed tar's short forms becoming `.tar`
     /// (`site.tgz` → `site.tar`), and a name without a known extension given `.out` (`data` → `data.out`).
     package static func decompressedName(for path: FilePath) -> String {
-        guard let name = path.lastComponent else { return "Decompressed" }
+        guard var name = path.lastComponent else { return "Decompressed" }
+        // A split one's part (`notes.txt.gz.001`): named without its number, when what's left says what it is.
+        if let part = NumberedParts(fileName: name.string), let whole = FilePath.Component(part.wholeName),
+           let ext = whole.extension?.lowercased(), ArchiveFormat.compressedExtensions.contains(ext) { name = whole }
         guard let ext = name.extension?.lowercased(), ArchiveFormat.compressedExtensions.contains(ext), !name.stem.isEmpty else {
             return name.string + ".out"
         }
@@ -234,42 +320,107 @@ public struct Archive: Sendable {
     ///   password. A wrong key, or text that isn't one, is asked for again; on profiles 2 and 4 a wrong signer's key
     ///   reads as a wrong key (the main key derives from both).
     /// - `.xip`: its signature checked against its certificate chain.
+    ///
+    /// Any volume of a set opens the set, and numbered parts (`NAME.EXT.001`, …) the file they make, whatever it is.
     public static func open(_ path: FilePath, credentials: ArchiveCredentials = .init()) throws(ArchiveError) -> Archive {
-        guard let format = try ArchiveFormat(detecting: path) else {
+        try open(ArchiveSource(path), credentials: credentials)
+    }
+
+    /// ``open(_:credentials:)`` for a source already looked at.
+    package static func open(_ source: ArchiveSource, credentials: ArchiveCredentials) throws(ArchiveError) -> Archive {
+        guard let parts = source.parts else { return try openReader(source, credentials: credentials) }
+        do throws(ArchiveError) { return try openReader(source, credentials: credentials) } catch { throw parts.explanation(of: error) ?? error }
+    }
+
+    private static func openReader(_ source: ArchiveSource, credentials: ArchiveCredentials) throws(ArchiveError) -> Archive {
+        // What Apple's formats, tar, cpio, and compressed files are read from, and the name their extension is in.
+        let path = source.path, whole = source.wholePath
+        guard let format = source.format else {
             throw .unrecognizedFormat(path.lastComponent?.string ?? path.string)
         }
         let reader: Reader
         switch format {
-        case .zip: reader = try ZipReading.open(path, credentials: credentials)
-        case .appleEncryptedArchive: reader = try .appleEncryptedArchive(openEncryptedArchive(path, credentials: credentials))
+        case .zip: reader = try ZipReading.open(path, volumes: source.parts, credentials: credentials)
+        case .appleEncryptedArchive: reader = try .appleEncryptedArchive(openEncryptedArchive(source, credentials: credentials))
         case .appleArchive:
+            let file = try source.openFile()
             reader = try rethrowing(as: { ArchiveError.appleArchive($0) }) { () throws(AEAError) in
-                try Reader.appleArchive(AppleArchiveFile(path: path))
+                try Reader.appleArchive(AppleArchiveFile(file: file, path: whole))
             }
         case .xip:
-            reader = try rethrowing(as: { ArchiveError.appleArchive($0) }) { () throws(AEAError) in try Reader.xip(XIPArchive(path: path)) }
+            let file = try source.openFile()
+            reader = try rethrowing(as: { ArchiveError.appleArchive($0) }) { () throws(AEAError) in try Reader.xip(XIPArchive(file: file, path: whole)) }
         case .compressedFile:
+            if try isDiskImage(source) { throw .unsupported("“\(whole.lastComponent?.string ?? whole.string)”, a disk image,") }
             // A compressed tar or cpio (by its first decoded bytes) is extracted as the archive it holds.
-            if let archive = try? StreamArchive(path: path) { return Archive(path: path, reader: .stream(archive)) }
+            if let archive = try? StreamArchive(file: source.openFile(), path: whole) {
+                return Archive(path: path, parts: source.parts, reader: .stream(archive))
+            }
+            let file = try source.openFile()
             reader = try rethrowing(as: { ArchiveError.appleArchive($0) }) { () throws(AEAError) in
-                try Reader.compressedFile(CompressedFile(path: path))
+                try Reader.compressedFile(CompressedFile(file: file, path: whole))
             }
         case .tar, .cpio:
+            let file = try source.openFile()
             reader = try rethrowing(as: { ArchiveError.appleArchive($0) }) { () throws(AEAError) in
-                try Reader.stream(StreamArchive(path: path))
+                try Reader.stream(StreamArchive(file: file, path: whole))
             }
+        case .splitFile:
+            guard let parts = source.parts else { throw .unrecognizedFormat(path.lastComponent?.string ?? path.string) }
+            reader = try .splitFile(SplitFile(parts))
+        // The formats read from one mapping: a split one's parts are joined for them.
+        case .rar where source.parts != nil, .stuffIt where source.parts != nil, .xar where source.parts != nil, .macEncoded where source.parts != nil,
+             .lha where source.parts != nil, .cabinet where source.parts != nil:
+            reader = try openJoined(source, format: format, credentials: credentials)
         case .macEncoded:
             let file = try rethrowing(as: { ArchiveError.macEncoding($0) }) { () throws(MacEncodingError) in
                 try MacEncodedFile(path: path)
             }
             // A StuffIt archive inside is read through; anything else (or one this can't read) is the wrapped file.
-            reader = try StuffItReading.openWrapped(in: file, path: path, credentials: credentials) ?? .macEncoded(file)
-        case .sevenZip: reader = try SevenZipReading.open(path, credentials: credentials)
+            let wrapped = try StuffItReading.openWrapped(in: file, path: path, credentials: credentials) ?? .macEncoded(file)
+            return Archive(path: path, macParts: file.partPaths, reader: wrapped)
+        case .sevenZip: reader = try SevenZipReading.open(path, volumes: source.parts, credentials: credentials)
         case .rar: reader = try RarReading.open(path, credentials: credentials)
         case .stuffIt: reader = try StuffItReading.open(path, credentials: credentials)
+        case .lha: reader = try LhaReading.open(path)
+        case .cabinet: reader = try CabReading.open(path)
         case .xar: reader = try XARReading.open(path)
+        case .debianPackage:
+            let file = try source.openFile()
+            reader = try rethrowing(as: { ArchiveError(opening: $0) }) { () throws(AEAError) in try Reader.debian(DebianPackage(file: file, path: whole)) }
+        case .rpm, .ar:
+            let file = try source.openFile()
+            reader = try rethrowing(as: { ArchiveError(opening: $0) }) { () throws(AEAError) in try Reader.stream(StreamArchive(file: file, path: whole)) }
         }
-        return Archive(path: path, reader: reader)
+        return Archive(path: path, parts: source.parts, reader: reader)
+    }
+
+    /// Whether what starts like a compressed file is a disk image: its first block is one (LZFSE, xz, bzip2), and only the
+    /// trailer, `koly` 512 bytes from its end, says so. Looked for only where the name isn't a compressed file's.
+    private static func isDiskImage(_ source: ArchiveSource) throws(ArchiveError) -> Bool {
+        if let ext = source.wholePath.extension?.lowercased(), ArchiveFormat.compressedExtensions.contains(ext) { return false }
+        let file = try source.openFile()
+        defer { file.close() }
+        return try rethrowing(as: { ArchiveError(opening: source.path, $0) }) { () throws(DiskError) in
+            guard file.count >= 512 else { return false }
+            return try file.read(at: file.count - 512, count: 4).elementsEqual("koly".utf8)
+        }
+    }
+
+    /// Opens a split archive of a format read from one mapping, its parts joined in a temporary file.
+    private static func openJoined(_ source: ArchiveSource, format: ArchiveFormat, credentials: ArchiveCredentials) throws(ArchiveError) -> Reader {
+        let file = try source.joined(source.parts!), path = source.wholePath
+        switch format {
+        case .rar: return try RarReading.open(path, file: file, credentials: credentials)
+        case .stuffIt: return try StuffItReading.open(path, file: file, credentials: credentials)
+        case .xar: return try XARReading.open(path, file: file)
+        case .lha: return try LhaReading.open(path, file: file)
+        // (Any other cabinets of its set are found beside it, by the name its parts make.)
+        case .cabinet: return try CabReading.open(path, file: file)
+        default:
+            let encoded = try rethrowing(as: { ArchiveError.macEncoding($0) }) { () throws(MacEncodingError) in try MacEncodedFile(file: file, path: path) }
+            return try StuffItReading.openWrapped(in: encoded, path: path, credentials: credentials) ?? .macEncoded(encoded)
+        }
     }
 
     /// Closes the archive's file once it's read: the Apple formats keep a descriptor open from opening to here (a ZIP
@@ -285,13 +436,14 @@ public struct Archive: Sendable {
     /// quarantine.
     @concurrent
     package func extract(into destination: Destination, options: ArchiveOptions = .init()) async throws(ArchiveError) -> ArchiveSummary {
+        let options = options.writing(at: destination.storage)
         guard let selection = options.selection else { return try await reading.extract(into: destination, options: options) }
         switch format {
-        case .zip, .sevenZip, .rar, .stuffIt, .xar, .appleEncryptedArchive, .appleArchive, .xip, .tar, .cpio:
+        case .zip, .sevenZip, .rar, .stuffIt, .xar, .appleEncryptedArchive, .appleArchive, .xip, .tar, .cpio, .debianPackage, .rpm, .ar, .lha, .cabinet:
             return try await reading.extract(into: destination, options: options)
-        case .compressedFile, .macEncoded:
+        case .compressedFile, .macEncoded, .splitFile:
             // One item (a Mac encoding's resource fork goes with its file): all of it, or nothing.
-            let choice = try await reading.catalog(options: ContentOptions()).extractionChoice(selection)
+            let choice = try await reading.catalog(options: options.contentOptions).extractionChoice(selection)
             var everything = options
             everything.selection = nil
             var summary = choice.selected.isEmpty ? ArchiveSummary() : try await reading.extract(into: destination, options: everything)
@@ -340,8 +492,8 @@ public struct Archive: Sendable {
 
     /// Reads everything and checks it (CRCs, MACs, checksums), writing nothing.
     ///
-    /// - Returns: The entries that failed: ZIP, 7z, and RAR check every entry and report each failure; the Apple
-    ///   formats and the Mac encodings stop at the first, thrown.
+    /// - Returns: The entries that failed: ZIP, 7z, RAR, StuffIt, LHA, cabinets, and XAR check every entry and report each
+    ///   failure (and ``problems``); the Apple formats and the Mac encodings stop at the first, thrown.
     /// - Throws: A cancellation (``ArchiveError/isCancellation``) if the task is cancelled before everything was
     ///   checked, whatever the format: the entries left unchecked are never reported as intact.
     @concurrent

@@ -1,9 +1,9 @@
 import Bytes
+import BytesAsync
 import Synchronization
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
-import CDiskLinux
 import Glibc
 #endif
 
@@ -382,28 +382,10 @@ public final class ExtractionProgress: @unchecked Sendable {
     }
 }
 
-/// Defaults derived from the machine.
+/// Defaults derived from a description of the machine (BytesAsync's `SystemResources`).
 public enum DiskDefaults {
-    /// Performance cores (`hw.perflevel0.physicalcpu`; all cores where there are no levels).
-    static let performanceCores: Int = {
-        #if !canImport(Darwin)
-        // Linux: the CPUs this process may run on (`sched_getaffinity`: a container's or `taskset`'s share).
-        let count = disk_cpu_count()
-        return count > 0 ? Int(count) : 4
-        #else
-        var count: Int32 = 0
-        var size = MemoryLayout<Int32>.size
-        // Unsafe: `sysctlbyname` writes through pointers to `count` and `size`. Safe: locals that outlive the call;
-        // `size` is `count`'s size, so at most an `Int32` is written (both of these integer values are `Int32`s).
-        if unsafe sysctlbyname("hw.perflevel0.physicalcpu", &count, &size, nil, 0) == 0, count > 0 { return Int(count) }
-        // Unsafe: `sysctlbyname` again, the same pointers. Safe: as above (`size` is still at most 4).
-        if unsafe sysctlbyname("hw.physicalcpu", &count, &size, nil, 0) == 0, count > 0 { return Int(count) }
-        return 4
-        #endif
-    }()
-
-    /// Writers: one per performance core (compression is CPU work; queue-fed workers gain from more).
-    public static var writers: Int { performanceCores }
+    /// Writers: one per performance core, whatever its level (compression is CPU work; queue-fed workers gain from more).
+    static func writers(on system: SystemResources) -> Int { system.performanceCores }
 
     /// File system lanes (threads in file system calls at once): a quarter of the performance cores, from 2 to 5. Measured
     /// on the M3 Ultra (24 performance cores) extracting Xcode with the lanes (2026-12-05, Disk/RESULTS.md): system time
@@ -411,28 +393,21 @@ public enum DiskDefaults {
     /// compressed, and quarantined (compressed: 4: 7.62 s, 5: 7.36 s, 6: 7.51 s, 8: 7.97 s). Before the lanes, with a
     /// permit for each call, 6 was (4: 11.2 s, 6: 9.9 s, 8: 10.5 s). Other machines aren't measured: set
     /// ``ExtractionSettings/fileSystemWidth`` to tune.
-    public static var fileSystemWidth: Int { min(5, max(2, performanceCores / 4)) }
+    static func fileSystemWidth(on system: SystemResources) -> Int { min(5, max(2, system.performanceCores / 4)) }
 
     /// Workers in the passes after the writers (``ExtractionSettings/passWidth``): the performance cores of one cluster
-    /// (`hw.perflevel0.cpusperl2`), at least 2; ``fileSystemWidth`` where the system doesn't say. Measured on the M3
+    /// (`SystemResources.clusterCores`), at least 2; ``fileSystemWidth`` where the system doesn't say. Measured on the M3
     /// Ultra (6 cores to a cluster, 2026-12-18, Disk/RESULTS.md): `linkat`, file creation, and `mkdirat` from threads
     /// of their own peak at 6 threads and fall at 7 (links 12.8 K/s at 6, 8.7 K/s at 7), and the Xcode RC's hard links
     /// took 2.8 s at 6 against 3.1 s at 5 and 3.5 s at 7–8. The writers' lanes stay at ``fileSystemWidth``: with
     /// decoders running, 6 lanes were slower there (an SDK tarball 163–181 → 179–206 ms). That a cluster is the limit
     /// is inferred from one machine; set ``ExtractionSettings/passWidth`` to tune.
-    public static var passWidth: Int { performanceClusterCores.map { max(2, $0) } ?? fileSystemWidth }
+    static func passWidth(on system: SystemResources) -> Int { system.clusterCores.map { max(2, $0) } ?? fileSystemWidth(on: system) }
 
-    /// Performance cores sharing an L2 cache (`hw.perflevel0.cpusperl2`), or `nil` where the system doesn't say.
-    static let performanceClusterCores: Int? = {
-        #if canImport(Darwin)
-        var count: Int32 = 0
-        var size = MemoryLayout<Int32>.size
-        // Unsafe: `sysctlbyname` writes through pointers to `count` and `size`. Safe: locals that outlive the call;
-        // `size` is `count`'s size, so at most an `Int32` is written.
-        if unsafe sysctlbyname("hw.perflevel0.cpusperl2", &count, &size, nil, 0) == 0, count > 0 { return Int(count) }
-        #endif
-        return nil
-    }()
+    /// These for this machine.
+    public static var writers: Int { writers(on: .current) }
+    public static var fileSystemWidth: Int { fileSystemWidth(on: .current) }
+    public static var passWidth: Int { passWidth(on: .current) }
 
     /// Raises the process's soft descriptor limit as far as the system allows (directory descriptors).
     static func raiseDescriptorLimit() {

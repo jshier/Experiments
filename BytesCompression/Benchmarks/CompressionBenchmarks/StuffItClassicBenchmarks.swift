@@ -12,7 +12,7 @@ import StuffItTestArchives
 // - Method 2 (Compress: `LZWDecoder`, headerless 14-bit): 2.07 MB in 3 data forks (KiwiEnvelopes 3.1.9, Fortune II,
 //   Inside Mac DA).
 // - Method 3 (Huffman: `StuffItHuffmanDecoder`): SimpleText's resource fork, 58.8 KB.
-// - Method 5 (LZAH: `StuffItLZAHDecoder`): StuffIt Deluxe 2.0.1's updater's data fork and SimpleText's resource fork,
+// - Method 5 (LZAH: `LZHUFDecoder`): StuffIt Deluxe 2.0.1's updater's data fork and SimpleText's resource fork,
 //   482 KB.
 // - Method 6 (Fixed Huffman: `StuffItFixedHuffmanDecoder`): StuffIt-Go's three forks (About System 7.5's two and
 //   SimpleText's resource fork, whose first block is stored), 80.8 KB.
@@ -112,8 +112,8 @@ enum StuffItClassicInputs {
         StuffItClassicFixture(huffman, method: 3, decoder: StuffItHuffmanDecoder()) { $0.reset(decodedSize: $1) }
     }
 
-    static func lzahFixture() -> StuffItClassicFixture<StuffItLZAHDecoder>? {
-        StuffItClassicFixture(lzah, method: 5, decoder: StuffItLZAHDecoder()) { $0.reset(decodedSize: $1) }
+    static func lzahFixture() -> StuffItClassicFixture<LZHUFDecoder>? {
+        StuffItClassicFixture(lzah, method: 5, decoder: LZHUFDecoder()) { $0.reset(decodedSize: $1) }
     }
 
     static func mwFixture() -> StuffItClassicFixture<StuffItMWDecoder>? {
@@ -148,7 +148,7 @@ func registerStuffItClassicBenchmarks() {
     register("StuffIt 3 Huffman decode (1 fork, 58.8 KB)", configuration: configuration(1000), huffman, check: { $1 == $0.decodedSize }) { f in
         f.decode()
     }
-    let lzah = Lazy { () -> StuffItClassicFixture<StuffItLZAHDecoder> in
+    let lzah = Lazy { () -> StuffItClassicFixture<LZHUFDecoder> in
         let fixture = StuffItClassicInputs.lzahFixture()!
         precondition(fixture.decodesCorrectly(), "StuffIt 5: wrong output")
         return fixture

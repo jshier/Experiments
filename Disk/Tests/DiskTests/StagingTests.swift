@@ -301,7 +301,11 @@ enum CancellationSweep {
         let cancellation = Cancellation()
         faults.onCancel { cancellation.cancel() }
         let staging = try faults.run { try Destination.staging(for: directory.filePath("Archive")) }
+        // The task waits until `cancellation` knows it: a cancel at one of its first calls would otherwise find no task,
+        // and on a busy machine the extraction could be over before `set` passed it on.
+        let (registered, registration) = AsyncStream<Never>.makeStream()
         let task = Task { () async throws in
+            for await _ in registered {}
             try await faults.run { () async throws in
                 _ = try await Extraction.run(into: staging, source: ArraySource(files)) { (planner: inout Planner<ArraySource>) throws(DiskError) in
                     try withPath("d") { path throws(DiskError) in try planner.directory(path, metadata: EntryMetadata(mode: 0o500)) }
@@ -313,6 +317,7 @@ enum CancellationSweep {
             }
         }
         cancellation.set(task)
+        registration.finish()
         let cancelled: Bool
         do {
             try await task.value

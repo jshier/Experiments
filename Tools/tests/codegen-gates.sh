@@ -107,3 +107,139 @@ check "forbid only: bl doesn't match blr" "$?" 0
 printf 'T\t^_nested$\tldr\tblr\tinnermost rule\n' > "$work/pkg/codegen-gates.tsv"
 "$gates" "$work/pkg" --object "T=$work/nested.o" > /dev/null 2>&1
 check "with a require: the innermost loop's rule" "$?" 0
+
+# The sixth field, forbid-operand: _spilling's inner loop reloads from the stack; _outer_reload's inner loop doesn't, its
+# outer loop does.
+cat > "$work/spill.s" <<'EOF3'
+    .text
+    .p2align 2
+    .globl _spilling
+_spilling:
+Ls_head:
+    ldr q0, [sp, #0x40]
+    ldr q1, [x0], #16
+    eor.16b v0, v0, v1
+    subs x3, x3, #1
+    b.ne Ls_head
+    ret
+
+    .globl _outer_reload
+_outer_reload:
+Lo_outer:
+    ldr x4, [sp, #0x10]
+Lo_inner:
+    ldr x2, [x0], #8
+    subs x4, x4, #1
+    b.ne Lo_inner
+    subs x3, x3, #1
+    b.ne Lo_outer
+    ret
+EOF3
+xcrun clang -c -arch arm64 -o "$work/spill.o" "$work/spill.s" || { echo "FAIL: couldn't assemble spill.s"; exit 1; }
+printf 'T\t^_spilling$\teor\t-\tno spills\t\\[sp\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/spill.o" > /dev/null 2> "$work/err"
+check "forbid-operand with a require: a reload fails" "$?" 1
+grep -q 'forbid-operand' "$work/err"
+check "forbid-operand with a require: loops' line on stderr" "$?" 0
+printf 'T\t^_spilling$\teor\t-\tno spills\t-\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/spill.o" > /dev/null 2>&1
+check "a sixth field of -: none" "$?" 0
+printf 'T\t^_outer_reload$\tldr\t-\tinnermost rule\t\\[sp\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/spill.o" > /dev/null 2>&1
+check "forbid-operand with a require: the innermost loop's rule" "$?" 0
+printf 'T\t^_outer_reload$\t-\t-\tevery loop\t\\[sp\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/spill.o" > /dev/null 2> "$work/err"
+check "forbid-operand only: the outer loop's reload fails" "$?" 1
+grep -q '_outer_reload loop1: 1 with operands matching' "$work/err"
+check "forbid-operand only: the loop named on stderr" "$?" 0
+printf 'T\t^_outer_reload$\t-\t-\tevery loop\t\\[x9\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/spill.o" > /dev/null 2>&1
+check "forbid-operand only: nothing matching passes" "$?" 0
+printf 'T\t^_outer_reload$\t-\tbl\tevery loop\t\\[sp\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/spill.o" > /dev/null 2>&1
+check "forbid and forbid-operand: the operand still fails" "$?" 1
+printf 'T\t^_nowhere$\t-\t-\tstale\t\\[sp\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/spill.o" > /dev/null 2>&1
+check "forbid-operand only: a pattern matching nothing fails" "$?" 1
+printf 'T\t^_spilling$\t-\t-\tbad\t[sp\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/spill.o" > /dev/null 2>&1
+check "forbid-operand: not a regex" "$?" 2
+printf 'T\t^_spilling$\t-\t-\tseven\t-\textra\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/spill.o" > /dev/null 2>&1
+check "a row of seven fields" "$?" 2
+printf 'T\t^_spilling$\t-\t-\tnothing\t-\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/spill.o" > /dev/null 2>&1
+check "six fields, no check" "$?" 2
+
+# The function kinds, `none` (Tools/calls --callee) and `nobranch` (Tools/calls --branches): _checked calls a bounds
+# check and branches on a borrow (`b.lo`); _flat calls nothing and has one `cbz`; _straight has no branch or call.
+cat > "$work/functions.s" <<'EOF4'
+    .text
+    .p2align 2
+    .globl _checked
+_checked:
+    subs x2, x0, x1
+    b.lo Lc_low
+    bl _check_index
+Lc_low:
+    ret
+
+    .globl _flat
+_flat:
+    cbz x0, Lf_zero
+    add x0, x0, x1
+Lf_zero:
+    ret
+
+    .globl _straight
+_straight:
+    add x0, x0, x1
+    ret
+EOF4
+xcrun clang -c -arch arm64 -o "$work/functions.o" "$work/functions.s" || { echo "FAIL: couldn't assemble functions.s"; exit 1; }
+printf 'T\t^_checked$\tnone\t_check_index|swift_once\tno bounds checks\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/functions.o" > /dev/null 2> "$work/err"
+check "none: a matching call fails" "$?" 1
+grep -q '_check_index' "$work/err"
+check "none: the call on stderr" "$?" 0
+printf 'T\t^_(flat|straight)$\tnone\t_check_index\tno bounds checks\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/functions.o" > /dev/null 2>&1
+check "none: functions without the call pass" "$?" 0
+printf 'T\t^_checked$\tnone\tswift_allocObject\tno allocations\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/functions.o" > /dev/null 2>&1
+check "none: other calls pass" "$?" 0
+printf 'T\t^_nowhere$\tnone\t_check_index\tstale\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/functions.o" > /dev/null 2>&1
+check "none: a pattern matching no function fails" "$?" 1
+printf 'T\t^_checked$\tnobranch\tb\\.(lo|hs)\tno borrow tests\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/functions.o" > /dev/null 2> "$work/err"
+check "nobranch: a forbidden branch fails" "$?" 1
+grep -q 'b\.lo' "$work/err"
+check "nobranch: the branch on stderr" "$?" 0
+printf 'T\t^_flat$\tnobranch\tb\\.(lo|hs)\tno borrow tests\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/functions.o" > /dev/null 2>&1
+check "nobranch: other branches pass" "$?" 0
+printf 'T\t^_flat$\tnobranch\tcb\tanchored\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/functions.o" > /dev/null 2>&1
+check "nobranch: the regex is anchored (cb doesn't match cbz)" "$?" 0
+printf 'T\t^_flat$\tnobranch\tcbn?z\tno zero tests\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/functions.o" > /dev/null 2>&1
+check "nobranch: cbz forbidden fails" "$?" 1
+printf 'T\t^_straight$\tnobranch\tb\\..*\tno branches\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/functions.o" > /dev/null 2>&1
+check "nobranch: a function without branches passes" "$?" 0
+printf 'T\t^_nowhere$\tnobranch\tb\\.lo\tstale\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/functions.o" > /dev/null 2>&1
+check "nobranch: a pattern matching no function fails" "$?" 1
+printf 'T\t^_flat$\tnobranch\t-\tno regex\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/functions.o" > /dev/null 2>&1
+check "nobranch without a regex: malformed" "$?" 2
+printf 'T\t^_flat$\tnone\t(\tbad\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/functions.o" > /dev/null 2>&1
+check "none with a bad regex: malformed" "$?" 2
+printf 'T\t^_flat$\tnone\tx\tbad\t\\[sp\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/functions.o" > /dev/null 2>&1
+check "none with a forbid-operand: malformed" "$?" 2
+printf 'T\t^_checked$\tnone\t_check_index\tcall\nT\t^_flat$\tnobranch\tcbz\tbranch\nT\t^_vector_add$\tvector128\tbl\tloop\n' > "$work/pkg/codegen-gates.tsv"
+out="$("$gates" "$work/pkg" --object "T=$work/functions.o" 2> /dev/null)"
+check "mixed kinds: statuses in file order" "$(cut -f1 <<< "$out" | tr '\n' ' ')" "FAIL FAIL FAIL "

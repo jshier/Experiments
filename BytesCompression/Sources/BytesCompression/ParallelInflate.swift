@@ -268,6 +268,11 @@ public struct ParallelDeflateDecoder: ~Copyable {
         _ input: RawSpan, after consumed: Int, into output: inout OutputRawSpan
     ) throws(BytesError) -> Int {
         guard membersFollow(input, after: consumed) else { return consumed }
+        let rest = input.extracting(consumed...)
+        if rest.load(fromByteOffset: 0, as: UInt8.self) == 0 {
+            try InflateStream.checkPadding(rest)
+            return input.byteCount
+        }
         return try consumed &+ sequential.decompressAll(input.extracting(consumed...), into: &output)
     }
 

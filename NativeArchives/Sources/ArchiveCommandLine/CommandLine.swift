@@ -363,7 +363,7 @@ package enum ProgressBoard {
 
     /// Whether rows can be drawn: standard error is a terminal that takes escape sequences (not `TERM=dumb`).
     package static var isAvailable: Bool {
-        guard isatty(STDERR_FILENO) != 0 else { return false }
+        guard errorIsTerminal else { return false }
         // Unsafe: `getenv`'s C string. Safe: read at once, before anything could change the environment.
         guard let term = unsafe getenv("TERM").map({ unsafe String(cString: $0) }) else { return false }
         return !term.isEmpty && term != "dumb"

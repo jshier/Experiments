@@ -17,11 +17,17 @@ struct StuffItReading: ArchiveReading {
     /// Opens the archive at `path`. Formats this can't read (StuffIt X catalogs without their decoder, `StuffIt?`) are
     /// ``ArchiveError/unsupported(_:)``, not damage; an entry with a method without a decoder, or encrypted, fails when
     /// it's extracted (the others are extracted).
-    static func open(_ path: FilePath, credentials: ArchiveCredentials) throws(ArchiveError) -> Archive.Reader {
+    ///
+    /// - Parameter file: The archive's mapping, for one joined from parts (`path` then only names it).
+    static func open(_ path: FilePath, file: MappedFile? = nil, credentials: ArchiveCredentials) throws(ArchiveError) -> Archive.Reader {
         let name = path.lastComponent?.string ?? path.string
         let archive: StuffItArchive
         do throws(StuffItError) {
-            archive = try StuffItArchive(path: path)
+            if let file {
+                archive = try StuffItArchive(file: file, range: 0..<file.count, path: path)
+            } else {
+                archive = try StuffItArchive(path: path)
+            }
         } catch {
             if case let .unsupportedFormat(format) = error { throw .unsupported("“\(name)”, a \(format) archive,") }
             throw .stuffIt(error)
@@ -93,9 +99,9 @@ struct StuffItReading: ArchiveReading {
     }
 
     /// Every fork checked, each failure reported; a cancellation before the last is thrown.
-    @concurrent func verify(options _: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure] {
+    @concurrent func verify(options: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure] {
         do throws(StuffItError) {
-            return try await archive.verify(password: password).map { ArchiveFailure(path: $0.path, error: .stuffIt($0.error)) }
+            return try await archive.verify(workers: options.verificationWorkers, password: password).map { ArchiveFailure(path: $0.path, error: .stuffIt($0.error)) }
         } catch {
             throw .stuffIt(error)
         }

@@ -205,7 +205,7 @@ public enum PBKDF2 {
 
         /// The iterations so far, c: 1 once made.
         @export(implementation)
-        public var iterationCount: Int { count }
+        package var iterationCount: Int { count }
 
         /// The chain for block `blockIndex` of the key from `password` and `salt`, after its first iteration
         /// (U₁ = HMAC(password, salt ‖ INT(blockIndex))).
@@ -248,6 +248,25 @@ public enum PBKDF2 {
         @export(implementation)
         public mutating func iterate(_ count: Int) {
             precondition(count >= 0, "A chain can't go back")
+            // SHA-1 and SHA-256 iterate as words (`pbkdf2Iterate`): two compressions an iteration from the keyed
+            // states, no HMAC copied, buffered, padded, or byte-swapped. `keyed` is never updated after it's made, so
+            // its states are each one padded key's block, as those loops need. (The type checks fold away where `H`
+            // is concrete; the casts then always succeed.)
+            if H.self == SHA256.self, let inner = keyed.inner as? SHA256, let outer = keyed.outer as? SHA256 {
+                assert(inner.buffer.count == 0 && inner.buffer.length == 64 && outer.buffer.count == 0 && outer.buffer.length == 64,
+                       "The word loop starts from states that absorbed one padded key's block, nothing more")
+                SHA256.pbkdf2Iterate(inner: inner.state, outer: outer.state, u: &u, t: &t, count: count)
+                self.count &+= count
+                return
+            }
+            if H.self == SHA1.self, let inner = keyed.inner as? SHA1, let outer = keyed.outer as? SHA1 {
+                assert(inner.buffer.count == 0 && inner.buffer.length == 64 && outer.buffer.count == 0 && outer.buffer.length == 64,
+                       "The word loop starts from states that absorbed one padded key's block, nothing more")
+                SHA1.pbkdf2Iterate(inner: inner.state, outer: outer.state, u: &u, t: &t, count: count)
+                self.count &+= count
+                return
+            }
+            // Other hashes: an HMAC an iteration.
             let digestByteCount = H.digestByteCount
             // U and T in locals for the loop (stored, they'd be written back through `self` every iteration).
             var u = u, t = t
@@ -266,7 +285,7 @@ public enum PBKDF2 {
             self.count &+= count
         }
 
-        /// Writes the start of T at ``iterationCount`` iterations (the block's whole value is `H.digestByteCount`
+        /// Writes the start of T at `iterationCount` iterations (the block's whole value is `H.digestByteCount`
         /// bytes) to `output`, filling it.
         ///
         /// - Parameter output: Room for the value's first `output.byteCount` bytes, at most `H.digestByteCount`.

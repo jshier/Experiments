@@ -1,5 +1,6 @@
 internal import Bytes
-internal import BytesAsync
+public import BytesAsync
+internal import BytesCompression
 public import Disk
 import Foundation
 
@@ -30,8 +31,16 @@ public struct SevenZipExtractionObserver {
 
 /// Settings for ``SevenZipArchive/extract(into:options:observer:)`` and ``SevenZipArchive/verify(password:)``.
 public struct SevenZipExtractionOptions: Sendable {
-    /// Creates options with the defaults below.
-    public init() {}
+    /// Creates options with the defaults below, for a machine with `resources` (this one, unless said).
+    public init(resources: SystemResources = .current) {
+        self.resources = resources
+        disk = ExtractionSettings(resources: resources)
+        decodingMemory = resources.decodedChunkMemory
+        decoderMemory = resources.dictionaryMemory
+    }
+
+    /// The machine ``maxDecoders`` is chosen for when it's `nil`.
+    public var resources: SystemResources
 
     /// Disk's settings for the extraction, used as they are but for `fileSystemWidth`, which is at most `writers`:
     ///
@@ -46,7 +55,7 @@ public struct SevenZipExtractionOptions: Sendable {
     /// - `progress`: where entries and bytes are counted as they're written, for a client to poll. Its totals are set
     ///   from the header before anything is written.
     /// - `collectsTimings`: Disk's time per kind of work, in the summary's report.
-    public var disk = ExtractionSettings()
+    public var disk: ExtractionSettings
     /// What to do when an item already exists at an entry's path: Disk's policy (fail, replace, skip). Items an earlier
     /// entry made are `disk.duplicates`' to decide.
     public var existingItems = ExistingItemPolicy.fail
@@ -63,14 +72,23 @@ public struct SevenZipExtractionOptions: Sendable {
     /// entries aren't decoded, and a solid folder is decoded only up to its last selected entry. Folders above a
     /// selected entry are made with default metadata. 7z has no links by path: `sources` are passed over.
     public var subset: EntrySubset?
-    /// The most folders (and LZMA2 blocks) decoded at once by the folder workers, and by verification. `nil`: the
-    /// performance cores.
+    /// Whether every folder is decoded: its readers then ask for the archive ahead of them as one file.
+    var readsWhole: Bool { subset == nil }
+    /// The most folders (and LZMA2 blocks) decoded at once by the folder workers, and by verification. `nil`: every
+    /// core, fewer writing to a slow disk (`SystemResources.archiveDecoders(into:)`).
     public var maxDecoders: Int?
-    /// The most memory the folder workers' chunks take (decoded data waiting for its writers). Default 768 MiB.
-    public var decodingMemory = 768 << 20
+    /// ``maxDecoders``, or the machine's for work whose items take `memory` bytes of ``decoderMemory`` in all.
+    func decoders(into output: DecodedOutput, items: Int, memory: Int) -> Int {
+        max(1, maxDecoders ?? resources.archiveDecoders(into: output, each: memory / max(1, items), within: decoderMemory))
+    }
+
+    /// The most memory the folder workers' chunks take (decoded data waiting for its writers). Default: the machine's
+    /// `SystemResources.decodedChunkMemory` (768 MiB on an M3 Ultra, 256 MiB on an M1).
+    public var decodingMemory: Int
     /// The most memory the decoders' windows and models take at once (LZMA's and LZMA2's dictionaries, each capped at
     /// what its folder or block decodes to; PPMd's model, whole; bzip2's workspace), estimated from the header before a
-    /// folder is decoded. Default 1 GiB.
+    /// folder is decoded. Default: the machine's `SystemResources.dictionaryMemory` (1 GiB on an M3 Ultra, 512 MiB with
+    /// 8 GB of memory).
     ///
     /// The folder workers take their folders' and blocks' shares in archive order, so the earliest is never starved; a
     /// folder needing more than all of it decodes alone. The writers, which decode folders holding one small file, take
@@ -79,7 +97,7 @@ public struct SevenZipExtractionOptions: Sendable {
     /// counted while they decode but kept by their decoder afterwards (one per writer, two per folder worker), outside
     /// the budget, so archives at the defaults don't make them again. Lower it to decode fewer large-dictionary folders
     /// at once.
-    public var decoderMemory = 1 << 30
+    public var decoderMemory: Int
     /// The folder workers' chunks: the unit decoded data is handed to the writers in. (For tests: many chunks from
     /// small archives.)
     package var chunkSize = 4 << 20
@@ -156,9 +174,8 @@ public extension SevenZipArchive {
     func extract(
         to path: FilePath, options: SevenZipExtractionOptions = .init(), observer: SevenZipExtractionObserver = .init()
     ) async throws(SevenZipError) -> SevenZipSummary {
-        let root = (path.isAbsolute ? path : FilePath(FileManager.default.currentDirectoryPath).pushing(path)).lexicallyNormalized()
         let target = try rethrowing(as: { SevenZipError($0) }) { () throws(DiskError) in
-            try Destination(root, options: Self.destinationOptions(options, quarantine: nil))
+            try Destination(path.absolute, options: Self.destinationOptions(options, quarantine: nil))
         }
         return try await SevenZipExtractor.extract(
             storage(for: options), into: target, unnamed: Self.unnamedEntryName(for: self.path), options: options, observer: observer
@@ -201,7 +218,7 @@ public extension SevenZipArchive {
         let bytes = AESProperties.passwordBytes(password)
         if bytes == storage.password { return storage }
         return ArchiveStorage(
-            file: storage.file, database: storage.database, entries: storage.entries, password: bytes, keys: storage.keys,
+            parts: storage.parts, end: storage.end, database: storage.database, entries: storage.entries, password: bytes, keys: storage.keys,
             headerEncrypted: storage.headerEncrypted
         )
     }
@@ -239,9 +256,9 @@ struct Segment: Sendable {
     let index: Int
     /// Its chunks in the table.
     let chunks: Range<Int>
-    /// For an LZMA2 block run: its packed bytes in the file and the dictionary's size. `nil`: the folder's coder graph.
+    /// For an independent run: its packed bytes in the archive, and how they're decoded. `nil`: the folder's coder graph.
     let block: Range<Int>?
-    let dictionarySize: Int
+    let format: RunFormat?
     /// The decoder memory it takes (``FolderDecoder/memory(of:in:output:)``): its share of the budget.
     let memory: FolderDecoder.Memory
 }
@@ -251,6 +268,8 @@ struct ExtractionLayout {
     var folders: [FolderPlan] = []
     var segments: [Segment] = []
     var pool: AsyncSegmentBufferPool?
+    /// The folder workers.
+    var decoders = 1
     /// The folder workers' decoder memory (``SevenZipExtractionOptions/decoderMemory``), granted by segment.
     var budget: AsyncOrderedByteBudget?
 
@@ -287,7 +306,7 @@ struct ExtractionLayout {
             var chunkStarts: [Int]
             var chunkSegments: [Int32]
             var blocks: [(chunks: Range<Int>, block: Range<Int>?, memory: FolderDecoder.Memory)]
-            var dictionarySize: Int
+            var format: RunFormat?
         }
         var pending: [Pending] = []
         var segmentCount = 0
@@ -330,9 +349,9 @@ struct ExtractionLayout {
                 folders.append(.failed(.unsupportedFeature("a folder of \(size) bytes")))
                 continue
             }
-            // Segments: LZMA2 blocks merged to at least `minimumSegment`, or the whole folder.
-            let split = Self.lzma2Runs(folder, in: archive, size: size, minimumSegment: minimumSegment)
-            var plan = Pending(folder: index, chunkStarts: [], chunkSegments: [], blocks: [], dictionarySize: split?.dictionarySize ?? 0)
+            // Segments: independent runs (LZMA2 blocks merged to at least `minimumSegment`), or the whole folder.
+            let split = Self.independentRuns(folder, in: archive, size: size, minimumSegment: minimumSegment)
+            var plan = Pending(folder: index, chunkStarts: [], chunkSegments: [], blocks: [], format: split?.format)
             plan.chunkStarts.reserveCapacity(size / chunkSize + 2)
             var runs = split?.runs ?? [Run(output: 0..<min(size, selectedEnd), packed: nil)]
             // Runs past the last selected substream aren't decoded (the first is always kept).
@@ -347,7 +366,7 @@ struct ExtractionLayout {
                     offset += chunkSize
                 } while offset < run.output.upperBound
                 // A block run's dictionary is capped at what it decodes to; the whole folder's coders at theirs.
-                let memory = FolderDecoder.memory(of: folder, in: database, output: run.packed == nil ? nil : run.output.count)
+                let memory = FolderDecoder.memory(of: folder, in: archive, output: run.packed == nil ? nil : run.output.count)
                 plan.blocks.append((first..<plan.chunkStarts.count, run.packed, memory))
                 segmentCount += 1
             }
@@ -356,7 +375,8 @@ struct ExtractionLayout {
             folders.append(.decoded) // Replaced below, once the pool exists.
         }
         guard !pending.isEmpty else { return }
-        let decoders = max(1, options.maxDecoders ?? DiskDefaults.writers)
+        let memory = pending.reduce(0) { $1.blocks.reduce($0) { $0 + $1.memory.total } }
+        decoders = options.decoders(into: .files, items: segmentCount, memory: memory)
         let capacity = max(options.decodingMemory / chunkSize, 2)
         let pool = AsyncSegmentBufferPool(
             segments: segmentCount, bufferSize: chunkSize, capacity: capacity,
@@ -390,7 +410,7 @@ struct ExtractionLayout {
             }
             for block in plan.blocks {
                 segments.append(Segment(
-                    table: table, index: segmentIndex, chunks: block.chunks, block: block.block, dictionarySize: plan.dictionarySize,
+                    table: table, index: segmentIndex, chunks: block.chunks, block: block.block, format: plan.format,
                     memory: block.memory
                 ))
                 segmentIndex += 1
@@ -412,25 +432,96 @@ struct ExtractionLayout {
     struct Run {
         /// The folder's output it decodes.
         var output: Range<Int>
-        /// Its LZMA2 blocks in the archive file, for a raw LZMA2 decoder; `nil`: the whole folder, through its coders.
+        /// Its packed bytes in the archive, for a decoder of its own; `nil`: the whole folder, through its coders.
         var packed: Range<Int>?
     }
 
-    /// A folder of LZMA2 alone over one pack stream, cut at its dictionary resets into runs of at least
-    /// `minimumSegment` bytes of output (the last may be shorter), each decodable on its own: `nil` for any other
-    /// folder, or one that makes a single run. Extraction's segments and verification's items both.
-    static func lzma2Runs(_ folder: Folder, in archive: ArchiveStorage, size: Int, minimumSegment: Int) -> (dictionarySize: Int, runs: [Run])? {
+    /// A folder of one coder over one pack stream, cut where decoding can start afresh into runs, each decodable on its
+    /// own: LZMA2 at its dictionary resets, Brotli and LZ4 at their chunks. `nil` for any other folder, or one that makes a
+    /// single run. Extraction's segments and verification's items both.
+    ///
+    /// - Parameter minimumSegment: The least output of a run of LZMA2 blocks (the last may be shorter). The other formats'
+    ///   chunks are runs of their own from ``chunkRunSize`` up: 7-Zip-zstd decodes each on a thread.
+    static func independentRuns(
+        _ folder: Folder, in archive: ArchiveStorage, size: Int, minimumSegment: Int
+    ) -> (format: RunFormat, runs: [Run])? {
         let database = archive.database
         let coder = database.coders[folder.coders.lowerBound]
-        guard folder.coders.count == 1, coder.method == Coder.Method.lzma2, folder.packedInputs.count == 1,
-              let byte = database.properties[coder.properties].first else { return nil }
+        guard folder.coders.count == 1, folder.packedInputs.count == 1 else { return nil }
         let stream = folder.firstPackStream
         let packed = database.packOffsets[stream]..<database.packOffsets[stream + 1]
-        // Unsafe: the mapping's bytes of the pack stream (checked against the file's size with the header).
-        // Safe: `archive.file` keeps the mapping alive for the scan, and the span doesn't outlive it.
-        let span = unsafe RawSpan(_unsafeBytes: archive.file.buffer(packed))
-        guard let blocks = lzma2Blocks(span, size: size), blocks.count >= 2 else { return nil }
+        switch coder.method {
+        case Coder.Method.lzma2:
+            guard let byte = database.properties[coder.properties].first,
+                  let blocks = lzma2Blocks(archive.parts, packed, size: size),
+                  let runs = runs(blocks, packed: packed, size: size, minimumSegment: minimumSegment) else { return nil }
+            return (.lzma2(dictionarySize: FolderDecoder.lzma2DictionarySize(byte)), runs)
+        case Coder.Method.brotli, Coder.Method.lz4:
+            let isBrotli = coder.method == Coder.Method.brotli
+            guard let chunks = framedChunks(archive.parts, packed, size: size, isBrotli: isBrotli),
+                  let runs = runs(chunks, packed: packed, size: size, minimumSegment: min(minimumSegment, chunkRunSize)) else { return nil }
+            return (isBrotli ? .brotli : .lz4, runs)
+        default:
+            return nil
+        }
+    }
+
+    /// The least output of a run of Brotli or LZ4 chunks: less than the 3 MiB and 4 MiB 7-Zip-zstd cuts at its default
+    /// levels, so only smaller ones are put together.
+    static let chunkRunSize = 3 << 20
+
+    /// Where each chunk of 7-Zip-zstd's Brotli or LZ4 starts, packed and unpacked: `nil` when `range` isn't chunks from end
+    /// to end, or their sizes don't make `size`.
+    ///
+    /// LZ4's frames state their sizes. Brotli's chunks state theirs in 64 KiB units, rounded up: exact for full chunks, so
+    /// they're believed when every one but the last has the same, and the last's rounds to what it states.
+    static func framedChunks(_ archive: MappedParts, _ range: Range<Int>, size: Int, isBrotli: Bool) -> [(start: Int, unpacked: Int)]? {
+        var chunks: [(start: Int, unpacked: Int)] = []
+        var scratch: RawStorage?
+        var position = 0, unpacked = 0, unit = 0, last = 0
+        // The sums stop at `size` and the range's end: neither can overflow.
+        while position < range.count {
+            let head = (range.lowerBound + position)..<min(range.upperBound, range.lowerBound + position + 12 + FrameHeaders.maximumByteCount)
+            let chunk: (byteCount: Int, output: Int)? = archive.withBytes(head, scratch: &scratch) { bytes in
+                if isBrotli {
+                    return BrotliChunkHeader(bytes).map { (BrotliChunkHeader.byteCount + $0.packedSize, $0.roundedSize) }
+                }
+                // A skippable frame holding the packed size of the frame after it.
+                guard bytes.byteCount > 12, bytes.load(fromByteOffset: 0, as: UInt32.self).littleEndian == BrotliChunkHeader.magic,
+                      bytes.load(fromByteOffset: 4, as: UInt32.self).littleEndian == 4,
+                      let output = FrameHeaders.lz4ContentSize(bytes.extracting(droppingFirst: 12)) else { return nil }
+                return (12 + Int(bytes.load(fromByteOffset: 8, as: UInt32.self).littleEndian), output)
+            }
+            guard let chunk, chunk.output > 0, chunk.byteCount <= range.count - position else { return nil }
+            // As many as the first says there are, if they're alike; no more than a page of them on its word.
+            if chunks.isEmpty { chunks.reserveCapacity(min(size / chunk.output + 1, 1024)) }
+            chunks.append((position, unpacked))
+            position += chunk.byteCount
+            if isBrotli {
+                if chunks.count == 1 { unit = chunk.output }
+                // A shorter one before the last: its size isn't known.
+                guard chunks.count == 1 || last == unit else { return nil }
+                last = chunk.output
+                guard position < range.count else { break }
+            }
+            guard chunk.output <= size - unpacked else { return nil }
+            unpacked += chunk.output
+        }
+        if isBrotli {
+            let rest = size - unpacked
+            guard rest > 0, rest <= last, last - rest < 1 << 16 else { return nil }
+        } else if unpacked != size {
+            return nil
+        }
+        return chunks
+    }
+
+    /// `blocks` (each decodable on its own, over the bytes `packed`) put together into runs of at least `minimumSegment` bytes
+    /// of output (the last may be shorter); `nil` when that makes one.
+    private static func runs(_ blocks: [(start: Int, unpacked: Int)], packed: Range<Int>, size: Int, minimumSegment: Int) -> [Run]? {
+        guard blocks.count >= 2 else { return nil }
         var runs: [Run] = []
+        runs.reserveCapacity(min(blocks.count, size / max(minimumSegment, 1) + 1))
         var runStart = 0
         for next in 1...blocks.count {
             let end = next < blocks.count ? blocks[next].unpacked : size
@@ -441,19 +532,73 @@ struct ExtractionLayout {
                 runStart = next
             }
         }
-        return runs.count > 1 ? (FolderDecoder.lzma2DictionarySize(byte), runs) : nil
+        return runs.count > 1 ? runs : nil
     }
 
-    /// The dictionary resets of a raw LZMA2 stream of `size` bytes of output: where each block starts, packed and
-    /// unpacked. `nil` if the stream can't be split there (it doesn't start with a reset, or doesn't add up).
-    static func lzma2Blocks(_ packed: RawSpan, size: Int) -> [(start: Int, unpacked: Int)]? {
+    /// The dictionary resets of a raw LZMA2 stream, `range` of the archive, of `size` bytes of output: where each block
+    /// starts, packed and unpacked. `nil` if the stream can't be split there (it doesn't start with a reset, or doesn't
+    /// add up).
+    static func lzma2Blocks(_ archive: MappedParts, _ range: Range<Int>, size: Int) -> [(start: Int, unpacked: Int)]? {
         var blocks: [(start: Int, unpacked: Int)] = []
         var position = 0
         var unpacked = 0
+        var scratch: RawStorage?
+        // The bytes looked at: all of them, or a volume's, and the few around a volume's end that hold a chunk's header.
+        var run = archive.run(at: range)
+        while true {
+            let part = run
+            let isWhole = position + part.range.count == range.count
+            guard let scan = lzma2Chunks(part.bytes, in: part, isWhole: isWhole, at: position, unpacked: &unpacked, into: &blocks) else { return nil }
+            position += scan.scanned
+            if scan.ended || position >= range.count { break }
+            // The next chunk's header: in the next volume, or cut by this one's end.
+            let here = range.lowerBound + position
+            run = archive.run(at: here..<range.upperBound)
+            guard run.range.count < Self.lzma2HeaderSize, run.range.count < range.count - position else { continue }
+            let header = here..<min(here + Self.lzma2HeaderSize, range.upperBound)
+            let cut = archive.withBytes(header, scratch: &scratch) {
+                lzma2Chunks($0, in: nil, isWhole: header.upperBound == range.upperBound, at: position, unpacked: &unpacked, into: &blocks)
+            }
+            guard let cut else { return nil }
+            position += cut.scanned
+            if cut.ended || position >= range.count { break }
+            run = archive.run(at: (range.lowerBound + position)..<range.upperBound)
+        }
+        guard unpacked == size, blocks.first?.start == 0 else { return nil }
+        return blocks
+    }
+
+    /// How much of a stream the walk over its chunks reads ahead.
+    static let walkedAhead = 256 << 20
+
+    /// The most bytes an LZMA2 chunk's header takes.
+    static let lzma2HeaderSize = 6
+
+    /// Goes over the chunks whose headers are in `packed`, `start` bytes into the stream (its rest, when `isWhole`).
+    ///
+    /// `part` is where `packed` is mapped: asked for ahead of the walk, which a cold archive would stop at every chunk (a page
+    /// fault each, one after another), and which the decoders then find there; the first ``walkedAhead`` bytes of it, so a huge
+    /// stream isn't read whole before anything is decoded.
+    ///
+    /// - Returns: How far it got: the next chunk's header, which `packed` doesn't hold, or (`ended`) the stream's end
+    ///   marker. `nil` for what isn't a chunk.
+    private static func lzma2Chunks(
+        _ packed: RawSpan, in part: MappedParts.Part?, isWhole: Bool, at start: Int, unpacked total: inout Int, into blocks: inout [(start: Int, unpacked: Int)]
+    ) -> (scanned: Int, ended: Bool)? {
+        var position = 0
+        var unpacked = total
+        defer { total = unpacked }
         let count = packed.byteCount
+        let asked = part.map { $0.range.lowerBound..<($0.range.lowerBound + min(count, walkedAhead)) } ?? 0..<0
+        var next = asked.isEmpty ? count : 0
         while position < count {
+            if position >= next, let part {
+                let place = part.range.lowerBound + position
+                next = place < asked.upperBound ? part.file.readAhead(at: place, within: asked) - part.range.lowerBound : count
+            }
+            if !isWhole, count - position < Self.lzma2HeaderSize { break }
             let control = Int(packed.byte(at: position))
-            if control == 0 { break }
+            if control == 0 { return (position, true) }
             let header: Int, unpackedSize: Int, packedSize: Int, resets: Bool
             if control >= 0x80 {
                 header = control >= 0xC0 ? 6 : 5
@@ -468,22 +613,26 @@ struct ExtractionLayout {
                 packedSize = unpackedSize
                 resets = control == 1
             }
-            if resets { blocks.append((position, unpacked)) }
+            if resets { blocks.append((start + position, unpacked)) }
             position += header + packedSize
             unpacked += unpackedSize
         }
-        guard unpacked == size, blocks.first?.start == 0 else { return nil }
-        return blocks
+        return (position, false)
     }
 }
 
 /// The folder workers: each takes the next segment, reserves its buffers and its decoder memory, decodes it chunk by
 /// chunk into its table.
 enum FolderWorkers {
-    /// A worker's decoders, kept across its segments: a folder's coder graph, and a raw LZMA2 decoder for block runs.
+    /// A worker's decoders, kept across its segments: a folder's coder graph, and one for independent runs.
     struct Decoders {
         let folder: FolderDecoder
-        let block = DecoderStream()
+        let block: RunDecoder
+
+        init(_ archive: ArchiveStorage, readsWhole: Bool) {
+            folder = FolderDecoder(archive: archive, readsWhole: readsWhole)
+            block = RunDecoder(readsWhole: readsWhole)
+        }
 
         /// Frees the coders' memory (a large segment's: it went back with its share of the budget).
         func releaseMemory() {
@@ -496,9 +645,10 @@ enum FolderWorkers {
     /// claimed, after cancellation too: a worker fails a segment it won't decode, which wakes its writers.
     @concurrent
     static func run(
-        _ archive: ArchiveStorage, segments: [Segment], pool: AsyncSegmentBufferPool, budget: AsyncOrderedByteBudget, count: Int, keptMemory: Int
+        _ archive: ArchiveStorage, segments: [Segment], pool: AsyncSegmentBufferPool, budget: AsyncOrderedByteBudget, count: Int, keptMemory: Int,
+        readsWhole: Bool
     ) async {
-        await forEachClaimed(segments.count, workers: count, state: { Decoders(folder: FolderDecoder(archive: archive)) }, onCancel: {
+        await forEachClaimed(segments.count, workers: count, state: { Decoders(archive, readsWhole: readsWhole) }, onCancel: {
             pool.close()
             budget.close()
         }) { index, decoders in
@@ -533,11 +683,9 @@ enum FolderWorkers {
         }
         let stream: any ByteStream
         do throws(SevenZipError) {
-            if let packed = segment.block {
+            if let packed = segment.block, let format = segment.format {
                 let size = segmentEnd - table.chunkStarts[segment.chunks.lowerBound]
-                try decoders.block.reset(format: .lzma2(dictionarySize: segment.dictionarySize, sizeHint: size), size: size)
-                decoders.block.input.reset(file: archive.file, range: packed)
-                stream = decoders.block
+                stream = try decoders.block.start(format, archive.parts, packed: packed, size: size)
             } else {
                 stream = try decoders.folder.start(table.folder)
             }
@@ -643,8 +791,8 @@ struct SevenZipExtractor: ~Copyable {
                 try await withBackgroundWork {
                     if let pool = layout.pool, let budget = layout.budget {
                         await FolderWorkers.run(
-                            archive, segments: layout.segments, pool: pool, budget: budget, count: options.maxDecoders ?? DiskDefaults.writers,
-                            keptMemory: options.keptMemory
+                            archive, segments: layout.segments, pool: pool, budget: budget, count: layout.decoders,
+                            keptMemory: options.keptMemory, readsWhole: options.readsWhole
                         )
                     }
                 } stoppingWith: {
@@ -687,7 +835,7 @@ struct SevenZipExtractor: ~Copyable {
             do throws(SevenZipError) {
                 try await plan(entry)
             } catch {
-                if error.isCancellation || error == .disk(.stopped) || options.disk.stopsOnFirstFailure { throw error }
+                if options.disk.stops(for: error) { throw error }
                 record.failures.append(SevenZipExtractionFailure(entry: entry, path: FilePath(entry.path), error: error))
                 // Its chunks aren't needed.
                 if entry.folder >= 0 { releaseChunks(entry, entry.substream - archive.database.folders[entry.folder].substreams.lowerBound) }
@@ -798,10 +946,9 @@ struct SevenZipExtractor: ~Copyable {
         _ entry: SevenZipEntry, plan: FolderPlan?, archive: ArchiveStorage, decoder: inout FolderDecoder?
     ) throws(SevenZipError) -> [UInt8] {
         if case let .stored(offset) = plan {
-            // Unsafe: a copy of the mapping's bytes for the link. Safe: within the pack stream (checked with the
-            // header), copied at once while `archive` keeps the mapping.
-            let bytes = unsafe archive.file.buffer((offset + entry.folderOffset)..<(offset + entry.folderOffset + Int(entry.size)))
-            return unsafe Array(bytes)
+            let start = offset + entry.folderOffset
+            var scratch: RawStorage?
+            return archive.parts.withBytes(start..<(start + Int(entry.size)), scratch: &scratch) { [UInt8](copying: $0) }
         }
         if decoder == nil { decoder = FolderDecoder(archive: archive) }
         return try SevenZipArchive.read(entry, of: archive, decoder: decoder!)
@@ -871,7 +1018,7 @@ struct SevenZipExtractor: ~Copyable {
     /// A reserved link whose target couldn't be read: its failure, thrown or recorded (Disk's own for it, a reservation
     /// without a target, is left out of the summary).
     private func linkFailed(_ entry: SevenZipEntry, _ link: PlanRecord.Link, _ error: SevenZipError) throws(SevenZipError) {
-        if options.disk.stopsOnFirstFailure || error.isCancellation { throw error }
+        if options.disk.stops(for: error) { throw error }
         record.failures.append(SevenZipExtractionFailure(entry: entry, path: linkPath(entry), error: error))
         record.failedLinks.insert(link.entry)
     }

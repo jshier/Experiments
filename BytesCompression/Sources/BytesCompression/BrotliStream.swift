@@ -70,7 +70,7 @@ struct BrotliPrefixCodes: ~Copyable {
     /// below a count below it); slots past the counts aren't read, and a zeroed slot is offset 0, the meta-block's
     /// first table, which every meta-block builds. A code cut short by the input's end builds the one-symbol table.
     @unsafe @inline(__always)
-    static func decode(_ bits: inout BitBuffer, arena: UnsafePointer<UInt32>, limit: Int, tree: Int) -> Int {
+    static func decode(_ bits: inout BitRegister<LeastSignificantFirst>, arena: UnsafePointer<UInt32>, limit: Int, tree: Int) -> Int {
         assert(tree >= 0 && tree &+ (1 &<< rootBits) <= limit, "a tree outside the arena's tables")
         // Unsafe: unchecked loads. Safe: the invariant above.
         var entry = unsafe arena[tree &+ Int(truncatingIfNeeded: bits.bits & 0xFF)]
@@ -640,11 +640,41 @@ package struct BrotliStream: ~Copyable {
     /// The fast loop runs while this much input remains at a command's start, and this much output room.
     ///
     /// A command's lengths take at most 117 bits (a block switch, 15 + 15 + 24; the insert-and-copy code, 15;
-    /// its extra bits, 24 + 24), leaving 267 of these 384 for its literals, which stop with 128 left (a
-    /// literal block switch, 54, comes first): the distance takes at most 93 (a block switch, the code, 15,
-    /// and 24 extra bits). 128 bytes kept small streams in the careful loop: most of a 269-byte stream.
+    /// its extra bits, 24 + 24), leaving 267 of these 384 for its literals, which stop with ``literalMargin`` left (a
+    /// literal block switch, 54, comes first). 128 bytes kept small streams in the careful loop: most of a 269-byte stream.
     static var fastInput: Int { 48 }
     static var fastRoom: Int { 64 }
+
+    /// The input bits the fast loop's literals leave: enough for the rest of a command, and for its refills to load 8
+    /// bytes each without a check (``refill(_:_:)``).
+    ///
+    /// The proof, with N the input's bits. A refill leaves at most 63 bits in the register, and the next refill loads the
+    /// 8 bytes after them, however many of them were consumed in between: **a refill's load ends at most 63 + 64 = 127
+    /// bits past where the refill before it was made** (or past where it is itself, which is never nearer). The most each
+    /// step takes: a block switch 54 bits (two codes of 15, and 24 extra), any other code 15, an insert's, copy's, or
+    /// distance's extra bits 24. So, in the order the loop takes them, whichever of the three switches there are:
+    ///
+    /// | Step | Starts at most at | Its refills | load up to |
+    /// |---|---|---|---|
+    /// | A command: switch, code, insert's extra bits; copy's | C = N − 384 (the guard) | at C, C + 54, C + 93 | N − 203 |
+    /// | A literal block: switch, then a run | L = N − 128: C + 117, or a run's end | at L, L + 54 | N − 1 |
+    /// | Its run: `(N − P − 128) · 17 / 256` literals (under a 15th), or none and the loop stops | P < N − 128 | each before the run's end, N − 128 | N − 1 |
+    /// | A distance: switch; code and extra bits | D = N − 128: C + 117, or the last run's end | at D, D + 54 | N − 1 |
+    ///
+    /// Two refills after a block switch would break it: the second's load could end at N − 128 + 54 + 127, past the input.
+    /// So a code and its extra bits (15 + 24, of the 56 a refill leaves) share one. The next refill is a command's, after
+    /// its guard, and nothing else moves the register: a copy or a dictionary word reads no input.
+    /// `BrotliFastMarginTests` decodes such commands, cut at every byte, with the input's end at an unreadable page.
+    static var literalMargin: Int { 128 }
+
+    /// Refills the fast loop's register, unchecked.
+    @unsafe @inline(__always)
+    static func refill(_ bits: inout BitRegister<LeastSignificantFirst>, _ input: RawSpan) {
+        assert(bits.nextByte >= 0 && bits.nextByte &+ 8 <= input.byteCount, "a refill past the fast loop's margin")
+        // Unsafe: an unchecked 8-byte load. Safe: within the input by ``literalMargin``'s proof (checked in debug builds).
+        let word = unsafe input.unsafeLoadUnaligned(fromUncheckedByteOffset: bits.nextByte, as: UInt64.self)
+        bits.refill(with: UInt64(littleEndian: word))
+    }
 
     /// The padded tail's size: the last input bytes (fewer than ``fastInput``) and zeros after them, at least
     /// ``fastInput`` + 16 (so the fast loop's guard holds until it's 16 bytes past the input's end), plus a refill's
@@ -990,8 +1020,9 @@ package struct BrotliStream: ~Copyable {
         var differences = SIMD16<UInt8>()
         var offset = 0
         while offset < 64 {
-            // Unsafe: a load as a SIMD vector. Safe: any 16 bytes are a valid `SIMD16<UInt8>`; the load is checked.
-            differences |= unsafe bytes.unsafeLoadUnaligned(fromByteOffset: offset, as: SIMD16<UInt8>.self) ^ first
+            // SE-0525's checked load: the same instructions as the `unsafeLoadUnaligned` it replaced (an `ldp q` pair per
+            // 32 bytes, the range checked once before the loop).
+            differences |= bytes.load(fromByteOffset: offset, as: SIMD16<UInt8>.self) ^ first
             offset &+= 16
         }
         return differences.max() == 0
@@ -1337,7 +1368,7 @@ package struct BrotliStream: ~Copyable {
 
     /// Decodes whole commands while the input and output have room, with no checks for their ends: Google's
     /// fast path. At least ``fastInput`` bytes of input at each command's start cover its lengths; its
-    /// literals are decoded only as far as the input certainly reaches (15 bits each, keeping 128 bits for the
+    /// literals are decoded only as far as the input certainly reaches (15 bits each, keeping ``literalMargin`` for the
     /// distance); copies only with room for them and the copy's overrun. Otherwise it saves the command's
     /// state and returns, for the careful loop to finish.
     ///
@@ -1352,7 +1383,12 @@ package struct BrotliStream: ~Copyable {
     private mutating func decodeCommandsFast(
         _ input: RawSpan, from start: Int, into output: inout MutableRawSpan, at outputStart: Int
     ) throws(BytesError) -> (position: Int, end: Int, metablockDone: Bool) {
-        var bits = try BitBuffer(input, atBitPosition: start, bitOrder: .leastSignificantFirst)
+        precondition(start >= 0 && input.byteCount &- start &>> 3 >= Self.fastInput)
+        // Unsafe (every refill below): unchecked loads. Safe: ``literalMargin``'s proof, whose first step is this
+        // precondition and the guard at each command's start.
+        var bits = BitRegister<LeastSignificantFirst>(byteOffset: start &>> 3)
+        unsafe Self.refill(&bits, input)
+        bits.consume(bitCount: start & 7)
         let inputBits = input.byteCount &<< 3
         let origin = position &- outputStart
         let lookupTable = brotliContextLookup // A local to borrow from: a global's span can't outlive the access.
@@ -1388,26 +1424,24 @@ package struct BrotliStream: ~Copyable {
 
         commands: while left > 0 {
             guard inputBits &- bits.bitPosition >= Self.fastInput &* 8, output.byteCount &- end >= Self.fastRoom else { break }
-            bits.refill()
+            unsafe Self.refill(&bits, input)
             if blocks.lengths[1] == 0 {
                 let used = try blocks.switchBlock(bits.bits, category: 1, table: table)
                 bits.consume(bitCount: used)
-                bits.refill()
+                unsafe Self.refill(&bits, input)
             }
             assert(blocks.types[1] < blocks.typeCounts[1])
             // Unsafe: an unchecked decode. Safe: a command block type's tree (the invariant).
             let symbol = unsafe BrotliPrefixCodes.decode(
                 &bits, arena: arena, limit: limit, tree: Int(UInt32(bitPattern: commandTrees[blocks.types[1] & 0xFF]))
             )
+            // The code and the insert's extra bits take at most 39 of the 56 bits buffered.
             let entry = commands[symbol]
-            bits.refill()
             let insertBits = Int(truncatingIfNeeded: entry &>> 32 & 0xFF)
-            let insert = Int(truncatingIfNeeded: entry & 0xFFFF) &+ Int(truncatingIfNeeded: bits.peek(bitCount: insertBits))
-            bits.consume(bitCount: insertBits)
-            bits.refill()
+            let insert = Int(truncatingIfNeeded: entry & 0xFFFF) &+ Int(truncatingIfNeeded: bits.read(bitCount: insertBits))
+            unsafe Self.refill(&bits, input)
             let copyBits = Int(truncatingIfNeeded: entry &>> 40 & 0xFF)
-            let copy = Int(truncatingIfNeeded: entry &>> 16 & 0xFFFF) &+ Int(truncatingIfNeeded: bits.peek(bitCount: copyBits))
-            bits.consume(bitCount: copyBits)
+            let copy = Int(truncatingIfNeeded: entry &>> 16 & 0xFFFF) &+ Int(truncatingIfNeeded: bits.read(bitCount: copyBits))
             blocks.lengths[1] &-= 1
             let implicit = entry &>> 48 != 0
             guard insert <= left else { throw .invalidValue } // Literals past the meta-block's end.
@@ -1415,13 +1449,14 @@ package struct BrotliStream: ~Copyable {
             // Literals, a block's run at a time.
             var remaining = insert
             while remaining > 0 {
-                bits.refill()
+                unsafe Self.refill(&bits, input)
                 if blocks.lengths[0] == 0 {
                     let used = try blocks.switchBlock(bits.bits, category: 0, table: table)
                     bits.consume(bitCount: used)
-                    bits.refill()
+                    unsafe Self.refill(&bits, input)
                 }
-                let safe = (inputBits &- bits.bitPosition &- 128) / 15
+                // As many literals of 15 bits as end by the margin: 17/256 is just under a 15th, without a division.
+                let safe = ((inputBits &- bits.bitPosition &- Self.literalMargin) &* 17) &>> 8
                 let count = min(min(remaining, blocks.lengths[0]), min(output.byteCount &- end, safe))
                 guard count > 0 else {
                     // Near an end: the careful loop finishes the command.
@@ -1444,7 +1479,7 @@ package struct BrotliStream: ~Copyable {
                     // Unsafe (the four decodes below): unchecked. Safe: a literal block type's single tree, computed
                     // from its map entries, which are below the tree count (the invariant).
                     while index &+ 3 <= count {
-                        bits.refill()
+                        unsafe Self.refill(&bits, input)
                         let first = UInt8(truncatingIfNeeded: unsafe BrotliPrefixCodes.decode(&bits, arena: arena, limit: limit, tree: tree))
                         let second = UInt8(truncatingIfNeeded: unsafe BrotliPrefixCodes.decode(&bits, arena: arena, limit: limit, tree: tree))
                         let third = UInt8(truncatingIfNeeded: unsafe BrotliPrefixCodes.decode(&bits, arena: arena, limit: limit, tree: tree))
@@ -1456,7 +1491,7 @@ package struct BrotliStream: ~Copyable {
                         index &+= 3
                     }
                     while index < count {
-                        bits.refill()
+                        unsafe Self.refill(&bits, input)
                         let literal = UInt8(truncatingIfNeeded: unsafe BrotliPrefixCodes.decode(&bits, arena: arena, limit: limit, tree: tree))
                         output.storeBytes(of: literal, toByteOffset: end &+ index, as: UInt8.self)
                         index &+= 1
@@ -1473,7 +1508,7 @@ package struct BrotliStream: ~Copyable {
                     }
                     // Up to three literals per refill: 15 bits each of the 56 or more buffered.
                     while index < count {
-                        bits.refill()
+                        unsafe Self.refill(&bits, input)
                         let group = min(count &- index, 3)
                         var step = 0
                         repeat {
@@ -1505,11 +1540,11 @@ package struct BrotliStream: ~Copyable {
             if implicit {
                 distance = distances[(distanceIndex &- 1) & 3]
             } else {
-                bits.refill()
+                unsafe Self.refill(&bits, input)
                 if blocks.lengths[2] == 0 {
                     let used = try blocks.switchBlock(bits.bits, category: 2, table: table)
                     bits.consume(bitCount: used)
-                    bits.refill()
+                    unsafe Self.refill(&bits, input)
                 }
                 let context = min(copy, 5) &- 2
                 assert(blocks.types[2] < blocks.typeCounts[2]
@@ -1518,7 +1553,7 @@ package struct BrotliStream: ~Copyable {
                 // Unsafe: an unchecked decode. Safe: a distance tree a map entry below the tree count names, of a block
                 // type below the type count (the invariant).
                 let code = unsafe BrotliPrefixCodes.decode(&bits, arena: arena, limit: limit, tree: tree)
-                bits.refill()
+                // Its extra bits come from the same refill (39 bits at most): ``literalMargin`` allows no other here.
                 if code < 16 {
                     distance = Self.specialDistance(code, distances, distanceIndex)
                 } else if code < 16 &+ directCodes {

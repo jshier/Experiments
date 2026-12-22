@@ -11,8 +11,16 @@ import Testing
 @Suite struct LZWDecoderTests {
     static let sizes = [1, 2, 3, 255, 256, 257, 4_095, 4_096, 65_535, 65_536, 65_537, 300_001]
 
+    /// The widths the installed `compress` writes: ncompress (Linux) writes streams at 9 that neither it nor `gzip -d`
+    /// reads back (`referenceEncoderStreams` has 9 everywhere).
+    #if os(Linux)
+    static let compressWidths = 10...16
+    #else
+    static let compressWidths = 9...16
+    #endif
+
     /// `compress -b bits` of text, random, and mixed inputs, decoded every way, at every width.
-    @Test(arguments: 9...16)
+    @Test(arguments: compressWidths)
     func roundTripsAtEveryWidth(_ bits: Int) throws {
         for (name, data) in [
             ("text", SampleBytes.text(200_001, seed: 1)), ("random", SampleBytes.random(70_001, seed: 2)),

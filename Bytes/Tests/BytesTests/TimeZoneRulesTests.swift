@@ -19,6 +19,20 @@ import Testing
 
     static let zoneDirectory = "/usr/share/zoneinfo"
 
+    /// Where to stop comparing `name`: Foundation reads its own copy of the time zone database (ICU\x27s on Linux), so a
+    /// zone whose rules a newer system release changed can only be compared before the change.
+    static func comparisonEnd(_ name: String) -> Int64 {
+        #if os(Linux)
+        // Morocco stopped its Ramadan changes in 2026 (tzdata 2026f).
+        if name == "Africa/Casablanca",
+           let data = FileManager.default.contents(atPath: "\(zoneDirectory)/tzdata.zi"),
+           !data.starts(with: "# version \(TimeZone.timeZoneDataVersion)\n".utf8) {
+            return 1_767_225_600 // 2026-01-01
+        }
+        #endif
+        return 4_354_819_200 // 2108-01-01
+    }
+
     static func rules(_ name: String) throws -> TimeZoneRules {
         let bytes = try [UInt8](Data(contentsOf: URL(fileURLWithPath: "\(zoneDirectory)/\(name)")))
         return try TimeZoneRules(tzif: bytes.span.bytes)
@@ -79,7 +93,7 @@ import Testing
     @Test(arguments: zones)
     func matchesFoundation(name: String) throws {
         let zone = try #require(TimeZone(identifier: name))
-        let end = Int64(4_354_819_200) // 2108-01-01
+        let end = Self.comparisonEnd(name)
         var random = SplitMix64(seed: 0x7A1F)
         let instants = Array(stride(from: Int64(-2_208_988_800), to: end, by: 30 * 86_400))
             + (0..<500).map { _ in Int64(random.next() % UInt64(end + 2_208_988_800)) - 2_208_988_800 }

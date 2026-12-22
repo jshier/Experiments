@@ -29,13 +29,17 @@ let package = Package(
         .executable(name: "nunzip", targets: ["nunzip"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/apple/swift-argument-parser", from: "1.8.2"),
+        // The fork's local `unwrap` branch, through a mirror: upstream's main and every improvement not merged there yet
+        // (ARCHITECTURE.md, "The argument-parser branch").
+        .package(url: "https://github.com/apple/swift-argument-parser", branch: "unwrap"),
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
         .package(path: "../Disk"),
         .package(path: "../Native7z"),
         .package(path: "../NativeAEA"),
+        .package(path: "../NativeLha"),
+        .package(path: "../NativeCab"),
         .package(path: "../NativeMacEncodings"),
         .package(path: "../NativeRar"),
         .package(path: "../NativeStuffIt"),
@@ -50,6 +54,8 @@ let package = Package(
                 .product(name: "BytesCompression", package: "BytesCompression"),
                 .product(name: "Disk", package: "Disk"),
                 .product(name: "NativeAEA", package: "NativeAEA"),
+                .product(name: "NativeLha", package: "NativeLha"),
+                .product(name: "NativeCab", package: "NativeCab"),
                 .product(name: "NativeMacEncodings", package: "NativeMacEncodings"),
                 .product(name: "Native7z", package: "Native7z"),
                 .product(name: "NativeRar", package: "NativeRar"),
@@ -112,8 +118,11 @@ let package = Package(
                 .product(name: "Native7z", package: "Native7z"),
                 .product(name: "NativeRar", package: "NativeRar"),
                 .product(name: "Bytes", package: "Bytes"),
+                // Described machines (`SystemResources`).
+                .product(name: "BytesAsync", package: "Bytes"),
                 // Compressed files' fixtures.
                 .product(name: "BytesCompression", package: "BytesCompression"),
+                .product(name: "CabinetTestArchives", package: "BytesCompression"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesTesting", package: "Bytes"),
             ],
@@ -132,5 +141,24 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v6), .enableUpcomingFeature("NonisolatedNonsendingByDefault")],
             plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
+        // The decoders each format chooses against fixed counts, on this Mac: not a package-benchmark target, as it
+        // takes the archives and widths as arguments and gives each width its turn.
+        .executableTarget(
+            name: "decoder-widths",
+            dependencies: [
+                "NativeArchives",
+                .product(name: "BytesAsync", package: "Bytes"),
+                .product(name: "Disk", package: "Disk"),
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ],
+            path: "Fixtures/DecoderWidths",
+            // Extern: `proc_reset_footprint_interval` declared from Swift.
+            swiftSettings: strictSettings + [.enableExperimentalFeature("Extern")]
+        ),
     ]
 )
+
+#if os(Linux)
+// It reads macOS's per-process footprint.
+package.targets.removeAll { $0.name == "decoder-widths" }
+#endif

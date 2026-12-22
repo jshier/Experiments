@@ -198,7 +198,7 @@ import Testing
 
     /// An archive in a folder the user can't write in says so about the folder (not the staging directory's name),
     /// with nothing made.
-    @Test(.systemTools("zip")) func aFolderThatCantBeWrittenSaysSo() async throws {
+    @Test(.systemTools("zip"), .enabled(if: geteuid() != 0, "root writes in any folder")) func aFolderThatCantBeWrittenSaysSo() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests", resolvingSymbolicLinks: true)
         defer { directory.remove() }
         let folder = directory.url.appending(path: "Shared")
@@ -304,6 +304,27 @@ import Testing
         try FileManager.default.copyItem(atPath: path.string, toPath: package.string)
         let error = #expect(throws: ArchiveError.self) { _ = try Archive.open(package) }
         #expect(error?.message == "“Installer.pkg”, an installer package, can’t be read.")
+    }
+
+    /// A disk image whose first block starts like a compressed file is a disk image, neither that file (its first block
+    /// alone, passing for the whole) nor a damaged one. The name `.xz` says what it is without the look.
+    @Test func aDiskImageIsntACompressedFile() throws {
+        let directory = try TemporaryDirectory(prefix: "NativeArchivesTests", resolvingSymbolicLinks: true)
+        defer { directory.remove() }
+        let block: [UInt8] = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00] + [UInt8](repeating: 0, count: 2000)
+        let image = block + Array("koly".utf8) + [UInt8](repeating: 0, count: 508)
+        let cases = [("Image.dmg", image, true), ("Image", image, true), ("image.xz", image, false), ("Other.dmg", block, false)]
+        for (name, bytes, isImage) in cases {
+            let path = FilePath(directory.path(name).path(percentEncoded: false))
+            try Data(bytes).write(to: directory.path(name))
+            let message = "“\(name)”, a disk image, can’t be read."
+            do throws(ArchiveError) {
+                try Archive.open(path).close()
+                #expect(!isImage, "\(name)")
+            } catch {
+                #expect((error.message == message) == isImage, "\(name): \(error.message)")
+            }
+        }
     }
 
     /// A gzipped file that isn't a tar stays one file, even named `.tgz`.
@@ -532,13 +553,46 @@ import Testing
         let summary = try await archive.extract(to: FilePath(out.path(percentEncoded: false)))
         #expect(summary.failures.isEmpty && summary.files == 26)
         let alice = out.appending(path: "dilbert icons/alice").path(percentEncoded: false)
-        #expect(extendedAttribute("com.apple.ResourceFork", of: alice)?.isEmpty == false)
-        #expect(extendedAttribute("com.apple.FinderInfo", of: alice).map { Array($0.prefix(8)) } == Array("TEXTttxt".utf8))
+        #expect((extendedAttribute("com.apple.ResourceFork", of: alice)?.isEmpty == false) == TestDisk.current.has(.extendedAttributes))
+        #expect(extendedAttribute("com.apple.FinderInfo", of: alice).map { Array($0.prefix(8)) } == TestDisk.current.kept(Array("TEXTttxt".utf8), .extendedAttributes))
 
         let sitx = try Archive.open(FilePath(TestData.file(set: "stuffit-samples", name: "archive.org-misc/BirdFluWAVE.sitx").path(percentEncoded: false)))
         defer { sitx.close() }
         let entries = try await sitx.catalog().map(\.path.description)
         #expect(sitx.format == .stuffIt && entries.contains("BirdFluWAVE/Strain"), "\(entries)")
+    }
+
+    static let lhaSamples = TestData.directory(set: "lha-samples").appending(path: "test/archives")
+
+    /// LHA archives through the archive layer, whatever they're called: detected, listed, verified, and extracted; damage
+    /// after good entries, and a method without a decoder, are the entries' failures.
+    @Test(.enabled(if: FileManager.default.fileExists(atPath: lhaSamples.path(percentEncoded: false)), "run `Tools/test-data fetch lha-samples`"))
+    func lha() async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
+        defer { directory.remove() }
+        func open(_ name: String) throws -> Archive {
+            try Archive.open(FilePath(Self.lhaSamples.appending(path: name).path(percentEncoded: false)))
+        }
+        for (index, name) in ["lha_unix114i/h2_subdir.lzh", "lharc113/subdir.lzh", "larc333/subdir.lzs", "explzh_723/declha_sfx_unicode.exe", "pmarc124/pm0.pma"].enumerated() {
+            let archive = try open(name)
+            defer { archive.close() }
+            #expect(archive.format == .lha && archive.format.description == "LHA", "\(name)")
+            let listed = try await archive.catalog()
+            #expect(!listed.isEmpty && archive.knownEntryCount == listed.count, "\(name)")
+            #expect(try await archive.verify().isEmpty, "\(name)")
+            let out = directory.path("out-\(index)")
+            let summary = try await archive.extract(to: FilePath(out.path(percentEncoded: false)))
+            #expect(summary.failures.isEmpty && summary.files > 0, "\(name)")
+            let tree = try readTree(out)
+            for item in listed { #expect(tree[item.path.description] != nil, "\(name): \(item.path)") }
+        }
+        let pm2 = try open("pmarc2/pm2.pma")
+        defer { pm2.close() }
+        #expect(try await pm2.verify().map(\.error.description) == ["Unsupported compression method -pm2- for 'GPL-2.'."])
+        // Cut in its file.
+        let truncated = try open("regression/truncated.lzh")
+        defer { truncated.close() }
+        #expect(try await truncated.verify().count == 1)
     }
 
     /// Encrypted StuffIt archives ask for the password, a wrong one again, before anything is extracted: classic DES
@@ -811,11 +865,11 @@ import Testing
         #expect(ArchiveExpansion.folderName(for: "/a/.part1.rar") == ".part1.rar")
         #expect(ArchiveExpansion.folderName(for: "/a/backup.r07") == "backup")
         // Volumes of one set share a key; a plain `.rar` is old numbering's first.
-        #expect(ArchiveExpansion.volumeSet(of: "/a/Backup.part03.rar") == ArchiveExpansion.volumeSet(of: "/a/backup.PART1.RAR"))
-        #expect(ArchiveExpansion.volumeSet(of: "/a/backup.r07") == ArchiveExpansion.volumeSet(of: "/a/backup.rar"))
-        #expect(ArchiveExpansion.volumeSet(of: "/a/backup.r07") != ArchiveExpansion.volumeSet(of: "/a/backup.part1.rar"))
-        #expect(ArchiveExpansion.volumeSet(of: "/b/backup.r07") != ArchiveExpansion.volumeSet(of: "/a/backup.r07"))
-        #expect(ArchiveExpansion.volumeSet(of: "/a/backup.zip") == nil)
+        #expect(ArchiveVolumeSet(of: "/a/Backup.part03.rar")?.key == ArchiveVolumeSet(of: "/a/backup.PART1.RAR")?.key)
+        #expect(ArchiveVolumeSet(of: "/a/backup.r07")?.key == ArchiveVolumeSet(of: "/a/backup.rar")?.key)
+        #expect(ArchiveVolumeSet(of: "/a/backup.r07")?.key != ArchiveVolumeSet(of: "/a/backup.part1.rar")?.key)
+        #expect(ArchiveVolumeSet(of: "/b/backup.r07")?.key != ArchiveVolumeSet(of: "/a/backup.r07")?.key)
+        #expect(ArchiveVolumeSet(of: "/a/backup.zip")?.key == nil)
         // A stem that can't name an item: the whole name.
         #expect(ArchiveExpansion.folderName(for: "/a/..zip") == "..zip")
         #expect(ArchiveExpansion.folderName(for: "/a/...tar.gz") == "...tar.gz")

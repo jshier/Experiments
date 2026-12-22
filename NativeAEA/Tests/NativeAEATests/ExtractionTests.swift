@@ -40,7 +40,7 @@ import Testing
     /// Extractions starting together leave the process's umask as it was, and each makes the source's modes. (Reading
     /// the umask as `umask(0)` then restoring it let a second extraction read 0 in between and keep it: the process
     /// then made every later file without the umask's bits cleared, and tree comparisons across the run failed.)
-    @Test func concurrentExtractionsKeepTheUmask() async throws {
+    @Test(.systemTools("aa")) func concurrentExtractionsKeepTheUmask() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let keys = try SharedFixtures.keys.get()
@@ -69,7 +69,7 @@ import Testing
         }
     }
 
-    @Test(arguments: [("lzma", "64k"), ("lz4", "1k"), ("zlib", "4m"), ("copy", "64k")])
+    @Test(.systemTools("aa"), arguments: [("lzma", "64k"), ("lz4", "1k"), ("zlib", "4m"), ("copy", "64k")])
     func extractsATreeAaArchived(_ compression: String, _ blockSize: String) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -173,7 +173,7 @@ import Testing
         (.none, "1k"), (.none, "1m"), (.compressed(.lzvn), "64k"), (.compressed(.zlib, level: 1), "64k"), (.compressed(.zlib, level: 9), "64k"),
     ]
 
-    @Test(arguments: Self.xcodeStyleCases)
+    @Test(.systemTools("aea"), arguments: Self.xcodeStyleCases)
     func extractsXcodeStyleArchives(_ mode: DiskCompressionMode, _ blockSize: String) async throws {
         try await Self.checkXcodeStyleArchive(mode, blockSize)
     }
@@ -258,7 +258,7 @@ import Testing
             return (stream, reference, files)
         }
 
-    @Test(arguments: ["16k", "64k", "1m"])
+    @Test(.systemTools("aa"), arguments: ["16k", "64k", "1m"])
     func decidesStorageOnTheWholeFileAsAppleDoes(_ blockSize: String) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -283,7 +283,7 @@ import Testing
     /// small files at many sizes (where the room an encoder gets changes its output), and files whose last chunk is
     /// short. LZBITMAP (14) is stored byte for byte as `aa` stores it; LZFSE (12) decodes to the same bytes in the
     /// same form (its streams are the open lzfse reference's, not Compression's).
-    @Test func compressesFilesAsAppleDoes() async throws {
+    @Test(.systemTools("aea")) func compressesFilesAsAppleDoes() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let keys = try SharedFixtures.keys.get()
@@ -325,7 +325,7 @@ import Testing
 
     /// A link pointing outside the destination, and an entry whose path goes through it: the second must not be made
     /// (nor, overwriting, anything outside deleted), whichever is made first. With one lane they're made in order.
-    @Test(arguments: [false, true])
+    @Test(.systemTools("aea"), arguments: [false, true])
     func neverCreatesThroughAnArchivedLink(_ overwrite: Bool) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -355,7 +355,7 @@ import Testing
 
     /// Progress, as an app polls it: the totals start as the payload's size, become exact once the walk has read the
     /// stream (every file's bytes, every entry made), and the counters reach them.
-    @Test func reportsProgress() async throws {
+    @Test(.systemTools("aea")) func reportsProgress() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         // 16 KiB segments (`aea`'s smallest): most files are written in pieces.
@@ -380,7 +380,7 @@ import Testing
         }
     }
 
-    @Test func refusesToOverwriteUnlessAsked() async throws {
+    @Test(.systemTools("aea")) func refusesToOverwriteUnlessAsked() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let (url, keys, _) = try Self.xcodeStyleArchive()
@@ -402,7 +402,7 @@ import Testing
         #expect(statistics.unreleasedBuffers == 0)
     }
 
-    @Test(arguments: ["../escape", "/absolute", "a//b", "a/../../b", "a/.."])
+    @Test(.systemTools("aea"), arguments: ["../escape", "/absolute", "a//b", "a/../../b", "a/.."])
     func rejectsUnsafePaths(_ path: String) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -423,7 +423,7 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: directory.path("inside/escape").path))
     }
 
-    @Test func listsWhatItExtracts() async throws {
+    @Test(.systemTools("aea")) func listsWhatItExtracts() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let (url, keys, files) = try Self.xcodeStyleArchive()
@@ -453,7 +453,7 @@ import Testing
 @Suite(.bulk, .diskLifetimes) struct ExtractionBulkTests {
     /// The modes and segment sizes `ExtractionTests.extractsXcodeStyleArchives` leaves out: LZBITMAP forks in 1 KiB
     /// and 1 MiB segments.
-    @Test(arguments: ["1k", "1m"])
+    @Test(.systemTools("aea"), arguments: ["1k", "1m"])
     func extractsXcodeStyleArchives(_ blockSize: String) async throws {
         try await ExtractionTests.checkXcodeStyleArchive(.archived, blockSize)
     }

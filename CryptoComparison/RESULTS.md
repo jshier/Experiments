@@ -37,7 +37,9 @@ them (M1 Max):
 - **Flavors**: every Bytes build runs against BoringSSL's assembly; the portable builds also run against `NoAsm`, the
   bar they must beat (probed: `EVP_has_aes_hardware` 0, AES-128-GCM 1 MB 155 → 8,276 µs, P-256 sign 17 → 67 µs).
   CryptoKit, Security, and CommonCrypto keep the hardware's code in every build.
-- **Machine code checked**: `codegen.txt`, run by `codegen-check`: each hot loop's `Tools/loops --require`
+- **Machine code checked**: `Bytes/codegen-gates.tsv`, run by `Tools/codegen-gates Bytes` (here as `codegen.txt` and
+  `codegen-check` until 2026-12-21), with the constant-time counts in `Bytes/ct-gates.tsv` (`Tools/ct-check --gates`):
+  each hot loop's `Tools/loops --require`
   (`aese`/`aesmc` pairs, `pmull`, `sha256h`, `sha512h`, `sha1c`, vector arithmetic for ChaCha20 and Salsa20, `umulh`/`mul` with `adcs`)
   and `--forbid` (calls, retains, `swift_once`, unspecialized generics).
 - **Constant time stays the rule**: new tables on secrets are read by scanning; new paths pass `Tools/ct-check` with a
@@ -468,6 +470,713 @@ signing, and verification; X.509 G3 parse and check 0.58; scrypt 0.67–0.73. AE
 BoringSSL (1.00–1.05); seal of 16 B–1,373 B is still 1.18–1.34 of it; P-256 ECDH 1.30 and signing 1.23 (BoringSSL's
 P-256 is assembly).
 
+## 2026-12-21: standards (wave 0)
+
+Wave 0's standards and tooling items of `Writeups/BytesCrypto-Plan-2026-12-21.md` (M3 Ultra, Xcode 27.3, Swift 6.4.4).
+No speed claims: what changed is checked by codegen and counts.
+
+- **DIT without inline assembly** (S5): `bytes_dit_read`/`bytes_dit_write` are `__builtin_arm_rsr64`/`wsr64` on
+  `S3_3_C4_C2_5`. The same one `mrs x, DIT`/`msr DIT, x` (a C probe of both forms at -O2: identical code; in
+  CryptoTiming, `setRegister` is `mrs`, `mov`, `msr`, `ret` as before). Clang lowers the read to
+  `llvm.read_volatile_register` (two reads stay two, an unused one stays) and the write to `llvm.write_register`, which
+  LLVM treats as touching memory, as the old `"memory"` clobber did (a load after it isn't hoisted above it).
+  `--dit` and the DIT tests pass.
+- **`TLSRecordSealer` and `TLSRecordOpener` are `Sendable`**, checked (S3); `ByteBuffer` was already.
+- **Tests** (S8): the opener fed a byte more each call under `.timeLimit` (plaintext released only at record ends);
+  every cut of RSA (PKCS #1, SubjectPublicKeyInfo) and P-256/P-384 (SubjectPublicKeyInfo, SEC 1, PKCS #8) DER throws
+  `insufficientData`; every cut of eight PEM blocks (seven key forms, and `PEM.decode`) throws (`insufficientData`
+  before "-----BEGIN ", `invalidValue` after) until the end line is whole. BytesCryptoTests pass in the default,
+  `Portable`, and no-C builds.
+- **Spills as a gate**: `Tools/loops --forbid-operand REGEX` and `codegen-gates.tsv`'s optional sixth field. Stack
+  operands (`\[sp`) in the innermost loops today: AES-CTR's batch loops (all nine `counterModeBatches12` bodies and
+  `counterModeBatches`) and CBC decryption 0, now gated; `AESGCM.sealBatches` 13 in 450 instructions, `openBatches` 13
+  in 408, `absorbBatches` 5 in 171 (#17's "before", not gated).
+
+Constant time with the secret as the key and nonce (`CryptoTiming` `gcm-seal-key`, `gcm-open-key`, `chacha-seal-key`,
+`chacha-open-key`: the cipher made from the secret each iteration, then 1,350 bytes with 13 of AAD sealed or opened;
+`Tools/ct-check`, 5 repeats, 7 secrets: 1, 2, low-ones, top, random:1–3). Instructions per operation; #17's "before":
+
+| Operation | Default build | spread | Portable build | spread |
+|---|---:|---:|---:|---:|
+| AES-128-GCM seal | 6,971.8 | 0.0 same | 119,183.9 | 0.3 same |
+| AES-128-GCM open | 6,653.5 | 0.0 same | 119,820.5 | 0.5 same (tolerance 20) |
+| ChaCha20-Poly1305 seal | 13,139.8 | 0.0 same | 13,427.8 | 0.2 same |
+| ChaCha20-Poly1305 open | 13,131.7 | 0.1 same | 13,494.7 | 0.3 same |
+
+The Portable GCM open's first run said `differs`: one secret's minimum was 11.7 instructions lower. Not the secret's:
+the same secret run twelve times gives 119,808.7 once and 119,820.5 otherwise (a per-process mode, 0.01%), and a
+rerun put every secret at 119,820.3–119,820.8. Seal's counts show the same rare outliers (above the minimum). The no-C
+build runs the same portable BytesCrypto paths and wasn't run separately.
+
+## 2026-12-21: PBKDF2 word loop and MD5
+
+Wave 1's hashes items of `Writeups/BytesCrypto-Plan-2026-12-21.md` (#14, MD5, E3's sites in `Secrets.swift` and
+`AESDecryption.swift`; M3 Ultra, Xcode 27.3, Swift 6.4.4). Counts from `CryptoTiming` (release), before and after
+built side by side; wall times wait for the plan's quiet pass.
+
+- **PBKDF2** (#14): `Chain.iterate` dispatches on `H.self` to `package` `SHA1.pbkdf2Iterate` and
+  `SHA256.pbkdf2Iterate`: U and T as words, the HMAC's keyed inner and outer states as the two midstates, each block
+  U's words then the padding as constant words, the inner digest's words the outer block's message. No HMAC copied,
+  buffered, padded, or byte-swapped per iteration; T XORed as `SIMD4<UInt32>`. The byte paths and the word loops
+  share one `@inline(__always)` block function each (`rounds`, four vectors of words; `portableRounds` for the
+  portable builds). Other hashes keep the HMAC loop.
+- **MD5**: the 64 rounds written out with literal constants, shifts, and word indices, the words read by constant
+  index from the block's `bitCast` (no `InlineArray(repeating:)` closure call, no tables).
+- **E3**: none of the five sites in these files is a value read (a bulk copy, `memset_s`, raw-pointer CBC batches,
+  the bitsliced cipher's key pointer): each says so in its safety comment. No new `unsafe`.
+
+Per PBKDF2 iteration (1,000-iteration chains, `pbkdf2-chain` and the new `pbkdf2-chain-sha1`) and per MB of MD5
+(the new `md5-1mb`):
+
+| Operation | Instructions before | after | | Cycles before | after | |
+|---|---:|---:|---:|---:|---:|---:|
+| PBKDF2-HMAC-SHA256, an iteration | 767 | 187.7 | −75.5% | 250 | 197.7 | −21% |
+| PBKDF2-HMAC-SHA1, an iteration | 719 | 199.6 | −72% | 227 | 178.6 | −21% |
+| MD5, 1 MB | 42.26 M | 10.15 M | −76% | 9.35 M | 5.05 M | −46% |
+
+The plan expected 140–170 cycles for SHA-256: the loop is now at its block function's latency floor instead. The
+byte path's `sha256-1mb` is 98.3 cycles a block (two blocks 196.6, the loop 197.7) and `sha1-1mb` 89.1 (178.3 against
+178.6). That is about 6.2 cycles for each of an iteration's 32 SHA-256 quads, on the chain of dependent `sha256h`
+(and 4.5 for each of SHA-1's 40 `sha1c`/`sha1p`/`sha1m` groups): an iteration's two blocks depend on each other and
+each iteration on the last, so the instructions saved don't shorten the chain. Below it, one chain needs the `sha256h`
+register copy fixed (#15, "considered separately": inline assembly); otherwise only interleaved chains go further
+(several output blocks, or several passwords, in flight at once: the two-chain follow-on, not built). The SHA-256
+loop is 186 instructions with 2 reloads from the stack (16 round-constant vectors, both midstates, U, T: 34 live
+vectors), the SHA-1 loop 198 with none. MD5's block loop is 619 instructions (2,580 before); MD5 1 MB matches
+CryptoKit's `Insecure.MD5` (10 M instructions, 1.29 ms each in one run) and at 64 B retires 2,965 instructions to its
+5,471 (792 ns against 1,125, one run beside other agents' builds).
+
+Unchanged by the shared block functions: `Tools/loops` gives the byte paths' loops the same instruction counts
+(`SHA1.compressWithInstructions` 107, `SHA256.compressWithInstructions` 100 and the two-stream 201), and `sha1-1mb`
+and `sha256-1mb` retire the same instructions within 0.02%. The portable SHA-256 block function lost 9
+`swift_beginAccess` calls (its schedule passed `inout` rather than captured by the nested functions: 1,962 → 1,926
+instructions a block). In the portable builds the word loops cost two blocks or less (SHA-256 3,605 instructions an
+iteration against 2 × 1,926, the padding's constant words folded).
+
+Portable SHA-1 (review fix): its rounds were a loop over 16 groups of five, choosing the round function and indexing
+the circular schedule at run time. Written out (16 groups with constant round numbers, so the functions, constants, and
+schedule slots fold, as SHA-256's portable rounds do), Portable build:
+
+| Operation | Instructions before | after | | Cycles before | after | |
+|---|---:|---:|---:|---:|---:|---:|
+| PBKDF2-HMAC-SHA1 (portable), an iteration | 5,283 | 1,867 | −65% | 701 | 391 | −44% |
+| SHA-1 (portable), 1 MB | 43.3 M | 16.6 M | −62% | 5.81 M | 3.14 M | −46% |
+
+The byte path's block loop is 1,013 instructions (one loop, no inner round loop); PBKDF2's loop 1,863 for its two
+blocks. `SHA1.portableRounds` is `@inline(always)` (the SIL inliner declined `__always` with two calls in PBKDF2's
+loop). `--branches` on the portable `SHA1.pbkdf2Iterate` is now only the loop's count, `count == 0`, the negative-count
+check, and the stack guard; `--loads` only 4 constant-table loads (the 25 `indexed` schedule loads are gone).
+`ct-check` in the Portable build gives SHA-1's chain `same` with 5 repeats; some runs say `differs` with a spread of
+100–265 instructions in 20,000 iterations (0.013 an iteration) when the noise estimate is small, and the old binary
+does the same (spread 100, noise 25). The gap doesn't grow with the work: 57 instructions between the same two
+secrets at 80 chains. It's per-process noise, not the secret's.
+
+Constant time: `Tools/ct-check` (default build 5 repeats, 50 chains of 1,000 iterations a run; Portable 3 repeats, 20
+chains; secrets 1, 2, low-ones, top, random:1–3): `same` for both hashes in both builds (spreads 0.0–0.3 instructions
+an iteration). `Tools/calls --branches` on both `pbkdf2Iterate`s: the loop's count, the `count == 0` and negative-count
+checks, the stack guard; `--loads`: constant tables only, no `table indexed`. Gates (`codegen-gates.tsv`, all passing): `SHA1.pbkdf2Iterate` requires the SHA-1 instructions and forbids
+`bl` and stack operands; `SHA256.pbkdf2Iterate` (its specialization: the plain name is a thunk) requires the SHA-256
+instructions and forbids `bl`; `MD5.compress` requires `scalar,ldp,ror,orn` in its innermost loop, which the old rolled
+round loop fails. `MD5 1 MB`/`64 B` rows (Bytes and CryptoKit) are in `BytesBenchmarks`, with a zero-malloc gate
+(`Allocations:MD5_1MB_and_64B`, passing).
+
+Tests: the chain against an HMAC-per-iteration reference (the old loop, through the public HMAC API) at every count
+from 1 to 65 with `iterate(0)` at each, then to 1,000, for passwords of 0–200 bytes (past a block: hashed) and salts
+around the padding's boundaries, SHA-512 alongside; every salt length 0–200 at 1–3 iterations, block indices 1, 2 and
+2³² − 1; SHA-1 resumed at N, N + 16, N + 32; MD5 at offsets 1, 3, 5, 7 for every length 0–200, in one update and in
+two. RFC 6070, RFC 7914 and the CommonCrypto differentials already there pass. A wrong length word in the SHA-256 loop
+failed the CommonCrypto and HMAC-chain differentials. BytesCrypto's suites pass in the default, `Portable`, and no-C builds; NativeZipArchive's
+`FormatTests`/`ExtractionTests` (WinZip AES) and NativeRar's `EncryptionTests` pass against it.
+
+## 2026-12-21: P-256 order and field products
+
+Wave 1's elliptic-curve items of `Writeups/BytesCrypto-Plan-2026-12-21.md` (#16 in two steps, #13b; M3 Ultra, Xcode
+27.3, Swift 6.4.4). `CryptoTiming` (release), each operation's minimum of 5 runs alternated with the "before" binary
+(wave 0 merged), per operation; other agents were building, so cycles carry about ±1%.
+
+- **#16, step 1: `Residue`'s CIOS row** as two `Builtin` carry chains per half (the products' halves summed into a
+  (limbs + 1)-word multiple, then added to t), no `UInt128` carries. LLVM separates the chains. One `mrs`/`msr` pair a
+  row remained: the first half's top carry, added to the second half's, became a `cinc` on flags saved through the
+  reduction; ORed (they can't both be set) it's a register. P-256 order's `power` 24 → 0 `mrs`/`msr`; P-384's 72 → 56
+  (the rest are its 6-limb square's). A first form with the halves in `InlineArray` temporaries left 3,643
+  `_checkIndex` calls in P-384's `power` (signing 4.6× the instructions).
+- **Decision 10's rule** after step 1: signing fell 195.4 K → 189.4 K instructions, about 19 fewer for each of its
+  ~312 order products, so about 195 a product. (195 − 125) × 312 ≈ 21.8 K, 11.5% of signing: step 2 built.
+- **#16, step 2: `P256Scalar`** (`P256Curve.Scalar`), shaped like `P256Field`: four limbs as properties, CIOS rows
+  with m·n₂ + m·n₃·2⁶⁴ = (m·2⁶⁴ + m·2¹²⁸) − (m + m·2⁹⁶) by one borrow chain (only m·n₀, m·n₁ multiply), `reduceOnce`,
+  and k⁻¹ by an addition chain: n − 2's top 128 bits (32 ones, 32 zeros, 64 ones) from x₂…x₃₂, its low 128 bits by
+  4-bit windows over self¹…self¹⁵ (53 products and 253 squarings against the window power's 69 and 252). A squaring
+  in the inversion's loops is 153–156 instructions. The plan's 120–130 assumed the separated form (the 512-bit product,
+  then four reduction rounds over a rolling window), which took 0.8% fewer instructions a signature and 1.8% more
+  cycles: each round's m needs a multiplication here (−n⁻¹ ≠ 1), and four dependent rounds have nothing to overlap
+  with. The window loop as `stride(from:through:by:)` left an out-of-line iterator call (1.3% of signing's
+  instructions); it is a counted loop. For P-256's order the row's fifth word can't carry out (n(2⁶⁴ + 1) < 2³²⁰), so
+  there is no overflow word.
+- **#13b, variant B** (m·p₃ by a borrow chain, the low half reduced in a rolling window, the upper half added once):
+  ECDH 505.1 K → 510.0 K instructions, cycles unchanged (132.6 K both). Not kept; the reason is in `P256Field.reduce`.
+- **#13b, BoringSSL's dedicated square**: the six cross products in three chains, doubled as x + x by `adds`/`adcs`,
+  the diagonal added in one chain, then the existing reduction. Kept: 102 instructions a squaring in the inversion's
+  loop (109 before), ECDH −3.8% instructions and −2.0% cycles against the product as square (interleaved, 7 rounds).
+  (Earlier dedicated squares lost with `UInt128` carries, or doubled by shifts in C.)
+- **Tried for P-384, not kept**: `Residue`'s 6-limb square with the same two-chain rows (cross products and
+  reduction steps): ECDH +31% instructions, +15% cycles (`power` 2,098 → 2,654 instructions).
+
+| Operation | Instructions before | after | | Cycles before | after | |
+|---|---:|---:|---:|---:|---:|---:|
+| P-256 sign (nonce given) | 195.4 K | 176.2 K | −9.8% | 53.1 K | 49.0 K | −7.7% |
+| P-256 sign (RFC 6979) | 204.1 K | 184.9 K | −9.4% | 55.8 K | 51.7 K | −7.5% |
+| P-256 ECDH | 505.1 K | 485.8 K | −3.8% | 132.3 K | 130.1 K | −1.6% |
+| P-256 public key | 131.3 K | 128.1 K | −2.4% | 32.7 K | 32.2 K | −1.7% |
+| P-384 sign (nonce given) | 2.462 M | 2.114 M | −14.1% | 621.9 K | 538.5 K | −13.4% |
+| P-384 sign (RFC 6979) | 2.483 M | 2.135 M | −14.0% | 629.8 K | 546.5 K | −13.2% |
+| P-384 ECDH | 2.290 M | 1.953 M | −14.7% | 567.0 K | 487.2 K | −14.1% |
+| P-384 public key | 2.290 M | 1.953 M | −14.7% | 567.0 K | 487.3 K | −14.1% |
+
+P-256 signing by step: step 1 189.4 K instructions and 50.6 K cycles; `P256Scalar` 186.2 K and 50.1 K; the dedicated
+square 183.2 K and 49.3 K; the counted window loop 180.1–180.3 K; the window table read through a span 176.2 K and
+49.0 K (the review's fix, below). P-384 is step 1 alone.
+
+The review's per-process mode: the inversion passed its 16-entry table (512 bytes) to the window function by value,
+and LLVM copied it with `memcpy` at every window step, 32 copies an inversion, whose cost followed the stack's
+alignment: the same secret ran at 180,104 or 180,296 instructions a signature by the environment's size (`PADX=` of 0–88
+bytes), a ~192-instruction mode that sat in ct-check's noise (189), where it could have hidden a leak about three times
+as large. Read through `table.span`, no copy and no call is left (`Tools/calls`: only the stack guard), and the eight
+paddings give 176,212.3–176,212.5. The table is an array literal: `InlineArray(repeating: .one)` called its closure
+out of line (`P256Field.power`, which works on public data, the same).
+
+Constant time after the fix: `Tools/ct-check`, 3 repeats, secrets n−1, n−2, low-ones, top, random:1, per operation:
+`same` for all eight operations in the default and `Portable` builds, noise 0.1–32 instructions an operation (189
+before); three rows that said `differs` at 3 repeats (spreads 6–36 instructions of 128 K–2.2 M, in operations without
+`P256Scalar`) said `same` at 7.
+`Tools/calls --branches` on `P256Scalar.inverted`, `P256Field.inverted`, the out-of-line `squared` getters and
+`Residue.power`'s specializations: loop back-edges, the stack guard, and in `Residue.power` its exponent's nibbles
+(public); `reduceOnce` compiles to `csel`s. `--loads`: no `table indexed`; `Residue.power`'s 3 `indexed` loads are
+its table read by the public exponent's nibbles. No `swift_allocObject` in `P256Scalar` or `P256Field`.
+
+Gates (`Bytes/codegen-gates.tsv`, all 28 passing): `P256Scalar.inverted` and `P256Field.inverted` require `umulh,adcs`
+in a squaring loop and forbid `mrs`, `msr`, `bl` and stack operands; `P256Scalar.inverted` also forbids `mrs`, `msr`
+and `bl` in every loop, the window loops included (it fails on the binary with the copies: `bl` in both). The
+out-of-line `squared` getters have 0 `mrs`/`msr`.
+
+Tests (`ECMontgomeryTests`): the old `Residue` product (CIOS with `UInt128` carries) kept as the reference, against
+`P256Scalar`, `P256Field`, and `Residue` at P-256's field and order and P-384's field and order: every pair of about
+190 (4 limbs) or 300 (6 limbs) values below the modulus (0, 1, 2, 3; a single limb of 1, so rows see m = 0, as
+b = 2⁶⁴ does; each limb all ones; all ones below the top limb; the top bit; m − k for k from 1 to 2⁶⁴ − 1; each with
+bits flipped every 37; random), squares, a·a⁻¹ = 1; `P256Scalar`'s sum, difference, negation, inversion and canonical
+form against `Residue<4, P256OrderModulus>`. Against a plain big-integer model (shift-and-subtract reduction, no
+Montgomery code; the review's probe, smaller), products whose b forces every row's reduction factor to 0, 2⁶⁴ − 1, 1,
+2⁶³, or random values (`forcedRows`, 0.22 s in debug; 20,000 a modulus in `ECMontgomeryBulkTests`). Removing
+`Residue`'s overflow word failed P-384's field test; dropping `P256Scalar`'s top carry failed its tests, `forcedRows`
+included. CryptoKit's ECDSA and ECDH (`ECCCryptoKitTests`), RFC 6979
+(`ECDSASigningTests`), the comb and Wycheproof's ECDSA and ECDH sets pass; BytesCryptoTests pass in the default,
+`Portable`, and no-C builds, with no warnings.
+
+Left: P-384's 6-limb square still saves the flags (56 `mrs`/`msr` in its `power`), and the two-chain form didn't fix
+it; P-384 has no dedicated field or order type. The point routines' register allocation stays "considered
+separately" (inline assembly).
+
+**Against BoringSSL, quiet** (same day; `CryptoComparisonBenchmarks`, baseline `quiet-1221`, one run with the machine
+idle, load under 3; p50 wall, the ratio of the minimums in parentheses; BoringSSL with its assembly):
+
+| Row | Bytes | BoringSSL | Bytes ÷ BoringSSL | Instructions ÷ BoringSSL's | 2026-12-05 (loaded) |
+|---|---:|---:|---:|---:|---:|
+| P-256 ECDH | 32 µs | 26 µs | 1.23 (1.22) | 1.02 | 1.30 |
+| P-256 sign digest | 13 µs | 11 µs | 1.18 (1.17) | 1.17 | 1.23 |
+| P-256 sign message | 13 µs | 11 µs | 1.18 (1.17) | 1.17 | 1.23 |
+| P-384 sign digest | 135 µs | 267 µs | 0.51 (0.51); CryptoKit 232 µs: 0.58 | 0.37 | 0.72 (CryptoKit) |
+| P-384 sign message | 137 µs | 266 µs | 0.52 (0.51); CryptoKit 232 µs: 0.59 | 0.37 | 0.75 (CryptoKit) |
+
+P-256 is still 1.17–1.22× BoringSSL's assembly (ECDH at 1.02× its instructions: register allocation and scheduling,
+not work); P-384 stays the fastest of every library, now 0.58 of CryptoKit.
+
+## 2026-12-21: RSA Montgomery products
+
+Wave 1's #13a of `Writeups/BytesCrypto-Plan-2026-12-21.md` (with decisions 5, 6, 7, 18; M3 Ultra, Xcode 27.3, Swift
+6.4.4). `RSAModulus`' product scanning (a column of a·b + q·n at a time, 7.9–9.5 instructions a product) replaced by
+operand scanning in blocks of four limbs, every kernel at once (the square with the multiply, `reduce` too):
+
+- **The block**: `row` adds (x₀…x₃)·y plus its own carry limb into a four-limb window held in registers: the row's
+  five limbs x·y + carry in one `adds`/`adcs` chain, then their sum into the window in a second, the top limb carried
+  to the row's next window (it can't overflow). A row a limb higher reads x a limb lower, so every row of a block
+  lands in the same window: 16 products a window, 84–85 instructions, 5.3 a product, no stack operands. `Builtin`
+  carries (`addWithCarry`/`subtractWithBorrow`), no `UInt128`.
+- **`multiply`**: CIOS two limbs of b a pass (rows of a·bᵢ, a·bᵢ₊₁, n·m₀, n·m₁), the multipliers chosen in a peeled
+  first window, t shifted down two limbs as it's written back; the window loop walks pointers (the indexed form kept
+  two reloads from the stack). **`square`**: the cross products aᵢaⱼ (i < j) four rows to a window, doubled with the
+  diagonal added in one chain, then **`reduceWide`**, four rows of n a pass, m₀…m₃ from a peeled first window, its
+  carry out kept for the next pass. **`reduce`** is `reduceWide` over y and zeros. All three may write over their
+  operand (the exponentiation runs in place, no swap), and `finish` subtracts n once into the result.
+- **`toMontgomery`** (the one long division a verify does, sR mod n): x·2⁶⁴ − q·n′ four limbs at a time (one product
+  chain, one borrow chain) over m rounded up to a multiple of 4 (n′'s and x's limbs there are 0).
+- Limb counts are multiples of 4 (16, 24, 32, 48, 64 already were): a `precondition` per specialization in
+  `withWorkspace`, no remainder loops.
+- Tried and replaced: a two-row reduction (48-instruction window, 6.0 a product), two-row cross-product pairs (square
+  9,692 instructions at 2048 bits against 9,073 with four rows).
+
+Per verify (`CryptoTiming`, release, 1,000 public operations a run, e = 65537, minimum of 5 runs alternated with the
+"before" binary; other agents were building, load 14):
+
+| Operation | Instructions before | after | | Cycles before | after | |
+|---|---:|---:|---:|---:|---:|---:|
+| RSA-2048 public operation | 293.4 K | 185.2 K | −36.9% | 45.4 K | 37.4 K | −17.6% |
+| RSA-4096 public operation | 1,019.3 K | 682.7 K | −33.0% | 156.1 K | 136.4 K | −12.6% |
+
+Per function (a probe with the old and new kernels in one binary, each `@inline(never)`, minimum of 5 runs; L = 32
+is 2048 bits, 64 is 4096):
+
+| Function | L = 32 instructions | cycles | L = 64 instructions | cycles |
+|---|---:|---:|---:|---:|
+| `multiply` | 17,702 → 11,687 (−34%) | 2,694 → 2,160 (−20%) | 65,066 → 45,904 (−29%) | 9,961 → 8,580 (−14%) |
+| `square` | 14,788 → 9,073 (−39%) | 2,140 → 1,747 (−18%) | 51,840 → 34,510 (−33%) | 7,600 → 6,756 (−11%) |
+| `reduce` | 9,327 → 5,859 (−37%) | 1,454 → 1,173 (−19%) | 33,443 → 22,695 (−32%) | 5,142 → 4,527 (−12%) |
+| `toMontgomery` | 17,859 → 10,801 (−40%) | 3,693 → 2,914 (−21%) | 65,415 → 36,949 (−44%) | 13,031 → 9,404 (−28%) |
+
+`multiply` is 5.7 (L = 32) and 5.6 (L = 64) instructions a product, was 8.6 and 7.9; `square` at 2048 bits 5.85, was
+9.5. Cycles fell less than instructions because the products now run at 1.05–1.13 cycles each, the bound of the two
+multipliers (a product is a `mul` and a `umulh`, two a cycle each): the old code ran about 1.3. The plan's −20–25%
+cycles a verify isn't reached for that reason (−18%, −13%); more needs fewer multiplications (Karatsuba at 4096 bits,
+or NEON `umull` for part of each row), not explored. `toMontgomery` stays latency-bound (its quotient digits are
+serial): 9.4 K cycles at 4096 bits, 7% of a verify.
+
+Gates (`Bytes/codegen-gates.tsv`): `RSAModulus.multiply`, `square`, `reduce` require `umulh,adcs,cinc` (only the
+windows have `cinc`, 8 each: with `umulh,adcs` alone `square`'s doubling loop met the gate, and an `@inline(never)`
+`row` passed it; with `cinc` it fails), `toMontgomery` `umulh,adcs,sbcs` (only its four-limb step); all forbid `bl`
+and `brk` and stack operands in the loops that meet them (`\[sp`: 0 in every window loop of every specialization; the
+pass loops around them have 6–8, once a pass, `toMontgomery`'s digit loop 4). `Tools/calls`: no `_checkIndex`,
+`swift_allocObject`, `malloc`, or `swift_retain` in any `RSAModulus` function; `memmove`, `bzero` and `__udivti3` (the
+division's reciprocal) are called outside the window loops.
+
+Tests (`RSAMontgomeryTests`): `multiply`, `square`, `reduce` through `RSALimbs.montgomery` (package: the
+specializations verification runs, scratch filled with garbage, in place and not) against the old product scanning
+kept in the tests and against big numbers (r·R ≡ a·b mod n), at 1024, 1088, 1280, 1536, 2048, 2049, 2560, 3072, 3584,
+4096 bits (each limb count's own and padded into the next), moduli with a random, all-ones, or 1 top limb, operands 0,
+1, n − 1, all-ones limbs, random; the public operation at the same moduli ((n − 1)^e = n − 1, 1^e = 1, n rejected, s³
+against big numbers). The bulk suite (`RSAMontgomeryBulkTests`, 24 random operands, every product against big
+numbers) passes in release. Broken on purpose, each failed tests: the square's last-quad tail row, `multiply`'s top
+limb t[L] dropped (RSAMontgomery and RSATests), `toMontgomery`'s add-back of 0 (publicOperation,
+publicOperationMatchesSecurity, Wycheproof). RSATests, RSAPSS, X.509 and Wycheproof's RSA sets pass; BytesCryptoTests
+pass in the default, `Portable`, and no-C builds, with no warnings.
+
+After review (no blockers; an ASan big-integer differential with exact-size buffers at 32 modulus sizes found nothing):
+`RSAHostileModulusTests` adds the review's generator for `toMontgomery`'s rare paths, structured moduli (lower limbs
+all ones or tiny, d₂ all ones under a small d, an all-ones or single-bit top limb, random) with signatures q·(d·2⁶⁴ +
+d₂)·2^(64(m−3)) for q of 1, 2, random, and near 2⁶⁴ − 1, n − k, and random, against the old product scanning (fast:
+1024, 1100, 2049, 3073, 4096 bits, e = 3; bulk: 32 sizes, 9 moduli each, e = 3, 65537 and a 64-bit one, and every
+product at each modulus). A broken `top == d` digit (r̂ = next) and a dropped add-back carry each failed it. The raw-pointer
+kernels are all `@unsafe`, and the test shim checks a < n and b < n.
+
+**Against BoringSSL, quiet** (same day; baseline `quiet-1221`, one run, idle machine; p50 wall, the ratio of the
+minimums in parentheses):
+
+| Row | Bytes | BoringSSL | Bytes ÷ BoringSSL | Instructions ÷ BoringSSL's | 2026-12-05 (loaded) |
+|---|---:|---:|---:|---:|---:|
+| RSA-2048 verify PKCS #1 v1.5 SHA-256 | 8.888 µs | 9.175 µs | 0.97 (0.97) | 0.95 | 1.20 |
+| RSA-2048 verify PSS SHA-256 | 9.224 µs | 9.503 µs | 0.97 (0.97) | 0.97 | 1.18 |
+| RSA-4096 verify PKCS #1 v1.5 SHA-256 | 33 µs | 34 µs | 0.97 (0.98) | 0.98 | 1.13 |
+| RSA-4096 verify PSS SHA-256 | 35 µs | 34 µs | 1.03 (1.03) | 0.99 | 1.10 |
+
+RSA verification now ties BoringSSL's assembly (within 5% at both sizes; Security is 14–15× slower). A lead: at
+4096 bits PSS costs Bytes about 2 µs more than PKCS #1 v1.5 (35 against 33 µs; BoringSSL 34 and 34), for 15 K more
+instructions, against 0.34 µs at 2048 bits (BoringSSL's 0.32); a second run of the four 4096-bit rows repeated it.
+PSS's encoding check at 4096 bits (MGF1 over a 511-byte mask) is where to look; not profiled.
+
+## 2026-12-21: AES-GCM batch loops
+
+Wave 2's #17 of `Writeups/BytesCrypto-Plan-2026-12-21.md` (M3 Ultra, Xcode 27.3, Swift 6.4.4): `AESGCM.sealBatches`,
+`openBatches`, and `absorbBatches`. Judged by instructions (other agents were building); cycles are the minimum of 3
+runs, before and after binaries alternated, a few percent of noise.
+
+- **Cost 1, sealing's `hashing` test**: group 0 is encrypted alone (peeled), each later group's rounds hash the one
+  before it unconditionally, and the last group is hashed after the loop. AES-128's loop has no `cbz` (9 before), no
+  `csinc` or trapping increment.
+- **Cost 2, Karatsuba's middle factor**: blocks hashed in pairs, `zip1`/`zip2`/`eor` giving each lane one block's halves
+  XORed, multiplied by `pmull` and `pmull2` against the power sums packed two to a register (`powerSums` element k
+  now holds Hᵏ's sum in lane 1; lane 0 unchanged, which `aggregate` still reads). Plain Swift wasn't enough: LLVM's
+  `pmull` takes 64-bit scalars, so an XOR tree feeding one lane is split into general-register XORs; the zipped form
+  alone gave open's loop 29 `fmov` and 23 `mov.d`, more than before. The sums and the reduction's XORs go through a new
+  one-instruction wrapper, `bytes_eor3` (`CBytesCrypto.h`, gated on `__ARM_FEATURE_SHA3` as CBytesCRC's is), which LLVM
+  doesn't look through, and `reduceInVectors` moves lanes by `ext`. `fmov` a loop 25 (seal) and 35 (open) → 2: the
+  reduction constant moved over from a general register, and one carry, `(0, l₀ ≫ 63)` (shifting before the `ext`, and
+  the constant through `eor3`, made the loop 310 instructions: not kept). `mov.d` 13 and 12 → 7 (vector-to-vector
+  lane inserts, `zip1`'s other form). So the plan's `fmov`/`mov.d` forbid isn't a gate.
+- **The hash's chain**: blocks are added 2…7, then 0 and 1, so block 0, which carries the running hash, enters the sums
+  last. In order 0…7, with `eor3` (which LLVM can't reassociate), the whole chain of sums lay on the hash's path from
+  group to group, and sealing, whose hashing waits on the previous group's encryption, took 697.6 K cycles a MB (85 a
+  group) against 453.8 K before.
+- **Cost 3, a body per round count** (`sealGroups`, `openGroups`, `@inline(__always)`, `rounds` constant where it's
+  inlined). Weighed: sealing with AES-128's body plus one shared AES-192/256 body (rounds tested in the loop) against
+  three bodies: `sealBatches` 5,868 bytes against 8,412, AES-128 the same (451 K cycles a MB both), AES-256 482 K against
+  542 K, AES-192 445 K against 501 K: two kept. Opening: three bodies, AES-128 482 K against 493 K with the shared body
+  (AES-192 536 K against 517 K, AES-256 570 K against 556 K): three kept, since AES-128 is TLS's suite.
+- **`absorbBatches`** (AAD, and the hash of an open's message) uses the same `GroupSums`: 171 → 114 instructions, 5 → 0
+  stack operands.
+
+The loops (`Tools/loops`, stack operands by `--forbid-operand '\[sp'`; before, one loop held every key size's rounds,
+and AES-128 ran about 360 of its 450 instructions a group: 2.95 M a MB over 8,192 groups; after, 300):
+
+| Loop | Instructions before | after | Stack operands before | after |
+|---|---:|---:|---:|---:|
+| `sealBatches`, AES-128 | 450 (one loop) | 299 | 13 | 5 |
+| `sealBatches`, AES-192/256 | 450 (one loop) | 367 | 13 | 11 |
+| `openBatches`, AES-128 | 408 (one loop) | 300 | 13 | 12 |
+| `openBatches`, AES-192 | 408 (one loop) | 367 | 13 | 8 |
+| `openBatches`, AES-256 | 408 (one loop) | 371 | 13 | 19 |
+| `absorbBatches` | 171 | 114 | 5 | 0 |
+
+BytesCrypto's `__text`: 835,768 → 841,072 bytes (+5.3 KB; three sealing bodies were +7.8 KB): `sealBatches` 2,536 →
+5,868, `openBatches` 2,060 → 5,004, `absorbBatches` 932 → 648. The stack protector stays (`___stack_chk_fail`, 2 call
+sites): the spills keep a frame.
+
+`CryptoTiming` per operation (new counting rows `gcm-seal-16kb`, `gcm-seal-1mb`, `gcm-open-16kb`, `gcm-open-1mb`, and
+1 MB `gcm192-`/`gcm256-seal`/`open`; the open rows copy the ciphertext back each time, so their instructions carry a
+1 MB copy and more kernel noise):
+
+| Operation | Instructions before | after | | Cycles before | after | |
+|---|---:|---:|---:|---:|---:|---:|
+| AES-128-GCM seal 1,350 B | 4,581 | 4,097 | −10.6% | 824 | 808 | −1.9% |
+| AES-128-GCM seal 16 KB | 46,757 | 38,963 | −16.7% | 7,330 | 7,164 | −2.3% |
+| AES-128-GCM seal 1 MB | 2.953 M | 2.461 M | −16.7% | 457.2 K | 453.7 K | −0.8% |
+| AES-128-GCM open 16 KB | 46,958 | 42,328 | −9.9% | 7,366 | 7,097 | −3.7% |
+| AES-128-GCM open 1 MB | 3.274 M | 2.930 M | −10.5% | 518.2 K | 503.1 K | −2.9% |
+| AES-192-GCM seal 1 MB | 3.248 M | 2.740 M | −15.6% | 512.8 K | 448.1 K | −12.6% |
+| AES-192-GCM open 1 MB | 3.590 M | 3.506 M | −2.3% | 565.9 K | 560.9 K | −0.9% |
+| AES-256-GCM seal 1 MB | 3.494 M | 3.019 M | −13.6% | 551.9 K | 484.5 K | −12.2% |
+| AES-256-GCM open 1 MB | 3.877 M | 3.567 M | −8.0% | 602.2 K | 593.7 K | −1.4% |
+| `gcm-seal-key` (key schedule + 1,350 B) | 6,954.5 | 6,437.5 | −7.4% | 1,657 | 1,565 | −5.6% |
+| `gcm-open-key` | 6,629.9 | 6,468.6 | −2.4% | 1,452 | 1,491 | +2.6% (1,474 after the tail's `eor3` sums; not fixed: below) |
+
+AES-128 sealing barely moves in cycles: about 55 a group before and after, so the loop wasn't bound by its
+instructions; the plan's −3–6% at 16 KB–1 MB holds for opening and the longer keys, not for AES-128 sealing.
+
+**Quiet re-measure** (same day, the machine idle: load under 3, no other agent; `b3` (HEAD-equivalent) and `final3`
+(this change) from the agent's scratch, alternated per operation, 9 rounds, minimum per operation; 100,000 operations
+a run at 64 B, 20,000 at 1,350 B, 4,000 at 16 KB, 100 at 1 MB). A release build of the current tree read within 0.3%
+of `final3` on every row (cycles and instructions). The rows' setup (and the open rows' ciphertext copy) is counted
+with the loop, so instructions depend on the operations a run: they differ from the loaded table above, whose runs
+were shorter; the changes agree.
+
+| Operation | Instructions before | after | | Cycles before | after | |
+|---|---:|---:|---:|---:|---:|---:|
+| AES-128-GCM seal 64 B | 637 | 626 | −1.7% | 99.5 | 93.7 | −5.8% |
+| AES-128-GCM open 64 B | 1,818 | 1,807 | −0.6% | 407.2 | 384.6 | −5.5% |
+| AES-128-GCM seal 1,350 B | 4,574 | 4,059 | −11.3% | 826.2 | 802.5 | −2.9% |
+| AES-128-GCM open 1,350 B | 4,557 | 4,402 | −3.4% | 727.3 | 806.0 | **+10.8%** |
+| AES-128-GCM seal 16 KB | 46,656 | 38,868 | −16.7% | 7,478 | 7,117 | −4.8% |
+| AES-128-GCM open 16 KB | 46,714 | 42,102 | −9.9% | 7,307 | 7,029 | −3.8% |
+| AES-128-GCM seal 1 MB | 2.943 M | 2.451 M | −16.7% | 456.4 K | 447.4 K | −2.0% |
+| AES-128-GCM open 1 MB | 2.982 M | 2.683 M | −10.0% | 467.7 K | 453.5 K | −3.0% |
+| AES-192-GCM seal 1 MB | 3.238 M | 2.730 M | −15.7% | 510.7 K | 439.4 K | −14.0% |
+| AES-192-GCM open 1 MB | 3.272 M | 3.234 M | −1.2% | 503.9 K | 504.2 K | 0.0% |
+| AES-256-GCM seal 1 MB | 3.484 M | 3.008 M | −13.6% | 548.6 K | 471.4 K | −14.1% |
+| AES-256-GCM open 1 MB | 3.537 M | 3.270 M | −7.6% | 539.6 K | 537.9 K | −0.3% |
+
+The loaded run's picture holds, with two corrections: AES-128 sealing gained more at 16 KB (−4.8%, not −2.3%), and
+the longer keys' opening gained nothing in cycles (AES-192 0.0%, AES-256 −0.3%; loaded −0.9% and −1.4%). The
+1,350-byte open is the one regression, +10.8% quiet (+13% loaded: below). A first 5-round run (fewer operations a
+run) agreed within 1.5% on every row.
+
+**Against BoringSSL** (`CryptoComparisonBenchmarks`, baseline `quiet-1221`, one run on the idle machine; p50 wall,
+with the ratio of the minimums in parentheses; BoringSSL with its assembly):
+
+| Row | Bytes | BoringSSL | Bytes ÷ BoringSSL | Best other | 2026-12-05 (loaded) |
+|---|---:|---:|---:|---|---:|
+| AES-128-GCM seal 16 KB | 1.836 µs | 1.873 µs | 0.98 (0.96) | BoringSSL | 1.00 |
+| AES-128-GCM seal 1 MB | 111 µs | 119 µs | 0.93 (0.95) | CryptoKit 116 µs: 0.96 | 1.17 |
+| AES-128-GCM open 16 KB | 1.757 µs | 2.146 µs | 0.82 (0.82) | BoringSSL | 0.85 |
+| AES-128-GCM open 1 MB | 112 µs | 137 µs | 0.82 (0.82) | BoringSSL | 0.84 |
+| AES-256-GCM seal 16 KB | 1.937 µs | 2.040 µs | 0.95 (0.94) | BoringSSL | 1.14 |
+| AES-256-GCM seal 1 MB | 119 µs | 128 µs | 0.93 (0.94) | BoringSSL | 1.12 |
+| AES-256-GCM open 16 KB | 2.077 µs | 2.191 µs | 0.95 (0.95) | BoringSSL | 0.96 |
+| AES-256-GCM open 1 MB | 135 µs | 143 µs | 0.94 (0.95) | BoringSSL | 0.96 |
+
+Bytes is now fastest at every size and key here; AES-128 sealing at 16 KB is a tie (within 5%), the rest wins.
+Instructions are 0.84–0.90 of BoringSSL's on every row.
+
+BytesCompression's `CompressionBenchmarks` (baselines `bc-17-before`, `bc-17-after`; instructions per iteration, 1 MB
+in messages of each size; the wall times are from separate runs on a busy machine):
+
+| Benchmark | Instructions before | after | |
+|---|---:|---:|---:|
+| AES-128-GCM seal 64 B (x16384) | 12.00 M | 12.00 M | 0% |
+| AES-128-GCM seal 1 KB (x1024) | 3.762 M | 3.156 M | −16.1% |
+| AES-128-GCM seal 1,500 B (x699) | 3.779 M | 3.236 M | −14.4% |
+| AES-128-GCM seal 16 KB (x64) | 2.998 M | 2.499 M | −16.6% |
+| AES-128-GCM seal 1 MB (x1) | 2.947 M | 2.456 M | −16.7% |
+| AES-256-GCM seal 16 KB (x64) | 3.539 M | 3.060 M | −13.5% |
+| AES-128-GCM open 1 KB (x1024) | 3.770 M | 3.482 M | −7.6% |
+| AES-128-GCM open 16 KB (x64) | 3.006 M | 2.712 M | −9.8% |
+
+Constant time (the key is the secret): `Tools/ct-check` with `gcm-seal-key` and `gcm-open-key`, secrets 1, 2,
+low-ones, top, random:1–3: default build (5 repeats) `same`, spread 0.0 for both; Portable build (3 repeats,
+`--tolerance 20`) `same`, spreads 0.1 and 1.3 (119,172 and 119,806 instructions: this code isn't in that build).
+`Tools/calls --branches` on the three functions: the group loops' counters, the batch-count guard, the round-count
+dispatch and the shared AES-192/256 body's `rounds == 14` test (the key's size, public), the stack guard. `--loads`:
+constant tables only (18 in sealing, 29 in opening), no `table indexed`; no `swift_allocObject`.
+
+Gates (`codegen-gates.tsv`, passing; every new row fails on the old code): all three require `zip1` and `zip2` (the
+paired blocks) and `eor3`, and forbid `extr` (lane moves through general registers); `eor3` alone proved nothing, since
+LLVM fused the old XORs into it too. `sealBatches` also forbids `cbz` (the old loop's `hashing` test). Those rows check
+one loop per function, so a forbid-only row, `AESGCM\.(seal|open)Batches\(` against `bl,extr`, checks every body.
+`absorbBatches` forbids stack operands. The stitched loops' spills are recorded above, not gated (decision 7).
+
+**TLS-record-sized opening: narrowed, not fixed.** `gcm-open-key` (AES-128's key schedule, then opening 1,350 bytes)
+was 1,449 → 1,490 cycles (+2.8%), while opening 16 KB went 7,356 → 7,066 (−3.9%). A new counting row without the key
+schedule, `gcm-open-1350`, showed it bigger: 731 → 826 cycles (+13%). The batch loop isn't the cause. Opening other
+sizes (`gcm-open-16kb`'s driver at other lengths, old binary against new, interleaved) is faster at every length
+tried but those whose tail after the groups is 65–80 bytes (five blocks, and the lengths block: six to hash at once):
+
+| Bytes (tail) | 1,280 (0) | 1,296 (16) | 1,328 (48) | 1,344 (64) | 1,349 (69) | 1,350 (70) | 1,360 (80) | 1,376 (96) | 1,408 (0) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Cycles before | 694 | 705 | 701 | 707 | 725 | 723 | 711 | 863 | 743 |
+| after | 662 | 666 | 677 | 685 | 815 | 812 | 806 | 834 | 716 |
+
+So it's the tail's six-block `aggregate` (one specialization of it, inlined into `open`), or the five-block
+keystream beside it. Neither was changed here, but `reduceInVectors`, which `aggregate` ends with, now works in
+vectors. `aggregate`'s sums were plain XORs feeding `pmull`'s one lane, which LLVM keeps in general registers. Moving
+them to `eor3`, and the swap to `ext`, as `GroupSums` does (kept) brings these results:
+- `gcm-open-1350`: 826 → 810.
+- `gcm-open-key`: 1,491 → 1,474. That is +1.5% against the old 1,452.
+- `gcm-open-64`: 405 → 387. The old code took 410.
+- `gcm-seal-64`: 102.5 → 96.6. The old code took 101.5.
+- `gcm-seal-1350`: 807 → 802. The old code took 824.
+- The batch rows don't move: open 16 KB 7,068 and 1 MB 476.3 K, AES-192 526.8 K, AES-256 561.1 K (the old code: 7,347,
+  490.1 K, 530.5 K, 566.4 K). `Tools/ct-check --gates Bytes/ct-gates.tsv` on the six `gcm*-key` rows: all `same`.
+
+The six-block case is still about 80 cycles slower than before: the cause isn't found yet. Making `aggregate` take the
+hash last, as the loops do, made every tail slower (`gcm-seal-64` 212); `Tools/profile` puts the time in `aggregate`.
+Earlier attempts on the batch loop's prologue, measured against the old binary, before this isolation:
+- The powers passed through `eor3` once before the loop, to keep them vectors: 1,566 cycles, worse.
+- The powers stored as vectors at the key's setup, in case of a store-forwarding stall: 1,489, no change.
+- Two opening bodies, as sealing has: 1,500 cycles. AES-128 1 MB took 491 K cycles against 479 K, though AES-192 took
+  513 K against 530 K and AES-256 554 K against 565 K.
+- Hashing the group in the order 0…7: 830, no help.
+
+Three bodies were kept.
+
+Tests: `batchBoundariesMatchCryptoKit` (all three key sizes): 1, 2, 3, 8, and 33 groups, each 128n − 16, − 1, + 0, + 1,
++ 16 bytes, AAD of 0, 13, 127, 128, 129, and 300 bytes, against CryptoKit's ciphertext and tag, opened back, and a bit
+flipped in the first byte, the last byte, and the tag rejected with the ciphertext left as it was. Reading the pair's
+sums at the odd block's power instead of the even one's failed it and `longAdditionalDataMatchesCryptoKit`. The
+existing GCM sweeps (CryptoKit at every length 0–300 and beyond, tails in place, the vector reduction against the scalar
+one), `AESGCMOpenTests` and `ParallelCiphersTests` pass in the default, `Portable`, and no-C builds; BytesCryptoTests
+(224 tests) pass in the default build.
+
+Left: the 2 `fmov` and the spills (AES-128 opening's 12 is more than sealing's 5 for the same work: register
+allocation, not budget); the six-block tail's ~80 cycles (above: 1,349–1,360-byte opens,
+TLS's 1,350 among them, +10.8% on the quiet machine; read `open`'s inlined `aggregate(of: 6)` and the five-block
+keystream in the machine code); the stack protector; BoringSSL's twisted H (powers premultiplied by x, so the reduction
+skips the shift by one, about 6 instructions a group) changes `powers` for every user and wasn't tried. The BoringSSL
+ratio and the quiet cycles are above ("Quiet re-measure", "Against BoringSSL").
+
+## 2026-12-21: gates (G1, G2)
+
+G1 and G2 of `Writeups/BytesCrypto-Plan-2026-12-21.md` (M3 Ultra, Xcode 27.3, Swift 6.4.4): BytesCrypto's machine-code
+gates in one file, and its constant-time count checks as a list that fails.
+
+**G1: `Bytes/codegen-gates.tsv`.** `Tools/codegen-gates` takes two kinds of row that check whole functions through
+`Tools/calls`: a require of `none` (no call to a callee matching the forbid regex) and `nobranch` (no conditional branch
+whose mnemonic matches it). This file's `codegen.txt` and `codegen-check` are retired; their rows that weren't already
+gates came over (ChaCha20's open, `combSelect`, the `_checkIndex` and `swift_allocObject|swift_once` rows, widened to
+`P256Scalar`, `Poly1305`, and `BLAKE2`; `Residue.init(canonicalWords:)`'s `nobranch`), and so did their stricter
+requirements beside the existing rows (`eor3` in `counterModeBatches12`, `rev32` in `ChaCha20.xor`, `mul` and `adds` in
+RSA's products, `blr` forbidden in the GCM and SHA loops). New rows for kernels nobody gated:
+
+| Rows | Gate |
+|---|---|
+| Poly1305's absorb (in `ChaCha20.seal`/`open`) | `mul`, `umulh`, `adcs`; no calls, no stack operands |
+| `Poly1305.tag()` (final reduction) | `nobranch .*` (`package` now, for CryptoTiming, so it has an out-of-line body) |
+| `Scrypt.romix` (BlockMix and Salsa20/8 inlined) | `add`, `eor`; no calls, no stack operands |
+| `BLAKE2sNode.compress` | `none` of runtime calls, copies, `_checkIndex`; `nobranch` but the stack guard |
+| `AESBitsliced.encrypt`/`decrypt`, `SHA*.compressPortably` | the portable builds' bodies (compiled in every build): scalar, no calls |
+| `constantTimeEquals` | vector `eor`/`orr`, no calls; `nobranch cbnz\|tbn?z` |
+| `P256Field.select`, `P256Scalar.select` | `nobranch .*` |
+
+Each new row matches real symbols and was seen failing on a broken copy (probe objects of the same functions):
+an early-exit `constantTimeEquals` (`b.ne`, not vectorized) fails the loop row, a `tbnz` on the running difference both;
+a branchy `tag()` fails its row; `nobranch .*` on `Residue.select` fails; the allocation row on
+`Scrypt.deriveKey(…into:)` (which allocates) fails. The `_checkIndex` row matches 229 functions and today's object has
+no `_checkIndex` call anywhere. Not added: `absorbAggregated` (inlined, no symbol); Residue's selects (only the
+unspecialized generic is out of line, and its branches test the limb count; the specialized copies are inlined into
+the ladders, which the P-384 count rows cover); own `@inline(never)` names for BLAKE2s compress (already out of line)
+and Salsa (ROMix's innermost loop, gated there), so no source change and no cost. `Tools/codegen-gates Bytes`: every
+row ok.
+
+**G2: `Bytes/ct-gates.tsv` and `Tools/ct-check --gates`.** One row an operation: variants, operations a run, an
+optional tolerance; `{op}`/`{per}` in the arguments; exit 1 when any row differs. CryptoTiming gained drivers keyed by
+the secret for Poly1305, HMAC-SHA256, HKDF-SHA256, scrypt (N 64, r 2), keyed BLAKE2s and BLAKE2sp, AES-256's key
+schedule, AES-256-CTR, TLS 1.3's key schedule (SHA-256 and SHA-384 suites), the tag compare, and AES-192/256-GCM
+seal and open (24 + 12 and 32 + 12 bytes of secret). Per operation, default build: Poly1305 (1,350 B) 2,855, HMAC 1,397,
+HKDF 3,565, scrypt 203 K, BLAKE2s 30.9 K, BLAKE2sp 32.6 K, AES key schedule and a block 1,977, CTR 1 KiB 4,505, TLS
+17,460 and 39,090, tag compare 48, GCM-192/256 seal 7,005 and 7,788, open 7,322 and 7,819.
+
+Four artifacts of the harness, each first read as "differs", none the code's:
+
+- **zsh**: `{per} > file` is a redirection naming a file descriptor, so the argument vanished ("Missing value for
+  --iterations"). Quote the placeholders.
+- **Argument length**: TLS-384's schedule differed by 26–40 instructions with the secret's *name* (`low-ones` against
+  its hex form matched the baseline; padding the environment moved it too). Arguments sit at the top of the stack, so
+  the name's length moved the driver's buffers and changed what libSystem's `memset_s`/`bzero`/`memcpy` retired.
+  `ct-check` now sets `CT_CHECK_PAD` so every variant's arguments have one length: spread 0.8.
+- **`dc zva`**: the counting rows' setup is counted with their loop, and `memset` fills zeros 64 bytes an instruction
+  (`dc zva`) against 32 for any other byte; secrets `1` and `2` (first byte 0) filled 1 MiB with zeros and read ~16.5 K
+  instructions a run fewer than `top` or `random` (`md5-1mb`, `sha256-1mb`, `gcm*-1mb` alike). The fill is now the
+  secret's first byte XOR 0xA5 (`fillByte`). A `.map` fill instead added ~1 M an operation (counted setup).
+- **The tag compare's driver**: `sink ^= equal ? 1 : 0` compiled to a `tbnz` on the result, one instruction for the
+  equal secret; the out-of-line wrapper returns a `UInt8` (`cset`): 48.0 for every secret.
+
+Results (5 repeats; the Portable build at 9):
+
+| Build | Rows | Verdict |
+|---|---:|---|
+| default | 39 | all `same` (BLAKE2sp read 1.2 against 0.3 once at 5 repeats, `same` at 9) |
+| Portable | 39 | all `same` at 9 repeats; at 5, `poly1305-key` (0.5), `aes-key` (1.1), `gcm192-seal-1mb` (2,659 of 85 M) and once `pbkdf2-chain-sha1` (115) differed with the variants' order changing from run to run |
+
+Tolerances: GCM keyed rows 20 (the Portable open's per-process mode), PBKDF2 200 (a leak in the word loop would be ≥
+1,000 a chain), GCM 1 MiB rows 5,000 and MD5 2,000 (a step once a block shows 16–65 K times). The 1-instruction rows
+keep none: a tolerance would hide a single branch.
+
+**Portable object, statically** (`Tools/calls --loads --callee 'table indexed'` and `--branches` on
+`.build-portable`'s BytesCrypto.o): no table-indexed load in AES, GHASH, AES-GCM, Poly1305, ChaCha20, HMAC, HKDF, TLS,
+scrypt, BLAKE2, SHA, MD5, `constantTimeEquals`, or the curves; the only `indexed` loads are two each in
+`AESGCM.seal`/`open(…lanes:)` (lane offsets, public). Branches: `AESBitsliced` only its round loops; `Poly1305.tag` and
+the P-256 selects none; BLAKE2s compress only the stack guard; `HMAC.init` on the key's length and bounds traps;
+`constantTimeEquals` on the length.
+
+Left: none of the G1/G2 items. RSA's private operations aren't in the count list (verification and its public
+modulus only).
+
+## 2026-12-21: API surface (A1, S1, A2; `Writeups/BytesCrypto-Plan-2026-12-21.md`)
+
+M3 Ultra, Xcode's Swift 6.4, other agents building: instruction counts only, no times.
+
+**A1, narrowing.** BytesCrypto's symbol graph had 630 public symbols; 423 are left, 207 narrowed to `package` (31
+of them enum cases of `TLSAlert`/`TLSContentType` and synthesized members). The real surface came from the symbol
+graph against the sources of every client: the archive packages, SocketStream, HTTPBytes, MQTT, Unwrap, this package,
+BytesCompression's tests and benchmarks, and Bytes' `CryptoBenchmarks` and `CryptoTiming`. What no other package
+uses became `package`: `ASN1Tag`, `ASN1Element`, `DERLength` and the DER reader extension (the DER parsing works
+in BytesCrypto only; X.509's types stay public, reached through `X509Certificate`), `BLAKE2s` (`BLAKE2sp`, which RAR5
+and BLAKE2 users call, stays public), `TLSSecret`, `TLSTranscript`, `TLSContentType`, `TLSAlert`, and most of the
+TLS records' and key schedule's members. Also 21 rarely used `ASN1ObjectIdentifier` constants, RSA public keys'
+modulus accessors, P-256/P-384's compressed forms, HPKE's `exportSecret`, `ParallelCiphers`' limits, the AEADs'
+`maximumMessageByteCount`, and five `X509Certificate` accessors. Kept public: what a public API takes or returns, and
+what a client reads (`TLSRecordProtection.sequence` from BytesCompression's pipeline benchmarks,
+`TLSTrafficKeys.init(trafficSecret:)` from its pipeline tests, `X509KeyUsage.digitalSignature`/`keyCertSign` from
+NativeAEA). The narrowed members lost `@inlinable`/`@export(implementation)`/`@frozen`. `package` access allows
+`@inlinable` (SE-0386), but nothing outside the package inlines them now, and BytesCrypto's own callers are in the
+same module. The DocC links to narrowed symbols are now in code voice. After review, `X509Certificate.signature` and
+`RSA.PublicKey.init(modulus:publicExponent:)` became `package` too: no client uses them, and `signature` is no use
+without the (package) TBS. Public docs that showed or promised package API were rewritten: X.509's example uses
+`isSigned(by:)`, `TLSKeySchedule`'s handshake example moved to its package `init`, and the TLS record stages' docs
+promise `BytesError` and `.finished` instead of `alert`.
+
+| CryptoTiming, instructions per op (min of 3) | before | after A1 |
+|---|---:|---:|
+| gcm-seal-0 | 526.4 | 527.4 |
+| gcm-seal-64 | 662.7 | 657.2 |
+| gcm-seal-1350 | 4,105.5 | 4,106.6 |
+| gcm-open-64 | 1,835.3 | 1,836.0 |
+| chacha-seal-0 | 1,431.4 | 1,431.7 |
+| chacha-seal-64 | 2,068.9 | 2,069.5 |
+| chacha-seal-1350 | 12,791.5 | 12,791.9 |
+| ctr-1kb | 1,856.0 | 1,853.0 |
+| poly1305-key | 2,903.6 | 2,901.3 |
+| hmac-key | 1,413.3 | 1,406.8 |
+| hkdf-key | 3,575.8 | 3,576.2 |
+| blake2s-key | 30,978.5 | 30,992.5 |
+| blake2sp-key | 32,635.6 | 32,631.6 |
+| tls-key-schedule | 17,466.9 | 17,467.1 |
+| sha256-1mb | 1,649,629.0 | 1,649,641.8 |
+| sha512-1mb | 3,796,454.2 | 3,796,470.9 |
+| sha1-1mb | 1,764,279.6 | 1,764,291.4 |
+| md5-1mb | 10,154,009.7 | 10,154,027.7 |
+
+Every row is within ±0.8%. `CryptoBenchmarks` baselines `a1-before` → `a1-after`: AEAD seal 64 B, SHA-256 and HMAC
+64 B, HKDF, PEM P-256 parse, both X.509 parse rows (G3 8,618 and 8,618) and both parse-and-read rows unchanged.
+BLAKE2s 64 B −2.1% (jitter); ECDSA verify P-256 +0.2%. `__text`: `CryptoBenchmarks` 2,510,776 → 2,511,340 bytes
+(+564), `CryptoTiming` 1,615,904 → 1,616,624 (+720).
+
+**S1** (the five ASN.1 reader members from `@inlinable` to `@export(implementation)`): superseded. A1 made them
+`package` members with neither attribute: `@export(implementation)` matters only to other modules, and none calls
+them. The X.509 parse counts are unchanged (above), and `__text` grew 0.02–0.04%
+for all of A1.
+
+**A2, `@inlinable` on small-message entry points.** `SHA256.hash` and `AES.Counter`'s initializers were already
+`@inlinable`, and `HMAC` was already `@export(implementation)`. Measured in a copy:
+
+| CryptoTiming, instructions per op | not inlinable | inlinable |
+|---|---:|---:|
+| chacha-seal-0 | 1,431.5 | 1,442.8 |
+| chacha-seal-64 | 2,069.4 | 2,079.6 |
+| chacha-seal-1350 | 12,791.8 | 12,802 |
+| chacha-seal-key | 13,141.1 | 13,137.3 |
+| chacha-open-key | 13,149.7 | 13,149.9 |
+| ctr-1kb (`counterMode` over a `@usableFromInline` body) | 1,852.97 | 1,850.45 |
+| ctr-key | 4,547.68 | 4,549.23 |
+
+ChaCha20-Poly1305 was inlined with everything it calls, and a seal took about 10 instructions more. CTR's results
+were noise. Neither was marked; their entry points carry the comment "not inlinable: measured, per-key or per-message
+work". AES-GCM's `seal`/`open` (the GCM work was still landing) carry the same comment but weren't measured.
+
+## 2026-12-21: wave 3 gate fixes
+
+Two rows of wave 3's final `Tools/ct-check --gates` run said `differs`; neither was the secret's, and no BytesCrypto
+source changed. Both were kernel work billed to the process, which `proc_pid_rusage`'s instruction count includes.
+
+**Portable `tag-compare`** (2,000,000 compares a run): 48.0 instructions for every secret, noise 0 (each variant's two
+smallest runs equal), yet `differs`: `random:1`'s minimum was 96,009,696 against 96,009,721 for the rest, 25 instructions
+in a run of 96 M. With noise 0 the limit was 0. `ct-check` now takes `--floor F` (default 300), a whole run's difference
+always accepted: the limit is max(T, 3 × noise, F / per), and stderr names the term that set it. A dependence inside
+the operation repeats with every operation, so it shows as at least 1 an operation; F / per is at most 1 for every row
+of `Bytes/ct-gates.tsv` with 300 operations a run or more, 1.5 for the P-384 rows (of 2.1 M an operation), and 15 and
+30 for MD5's and GCM's megabyte rows, whose tolerances (2,000 and 5,000) are larger.
+
+**Default `p384-sign`**: `random:1` 33.3 instructions an operation above six secrets that agreed within 0.4 (6,660 a run
+of 200); the caller's rerun moved the step to `1` and `top`. Not the code:
+
+- `Tools/runtime-count` at 2 and 6 iterations: `memcpy`/`_platform_memmove`, `_platform_memset`, `_platform_bzero`,
+  `memset_s`, `__chkstk_darwin` don't grow with iterations: the harness's three static `memcpy` call sites aren't in
+  its loop's path, and `Residue.power`'s out-of-line `InlineArray(repeating:)` closure fills the table with stores,
+  no library call whose cost follows an address.
+- `CT_CHECK_PAD` of 0–96 spaces (13 sizes, 3 runs each), secret `1`: minimums 422,772,101–422,772,173 a run
+  (2,113,860.5–2,113,860.9 an operation), where P-256's stack-aligned copy swung 192 an operation.
+- In time, all secrets together: about 70 processes over several minutes all sat at 2,113,860–2,113,861, above the
+  gate run's 2,113,828 (which the code can't exceed: billing only adds). `p384-ecdh`'s same secrets read 1,961,126.3,
+  1,961,158.6, 1,961,145.0, and 1,961,126.8 in four whole reruns. A per-process (stack or ASLR) mode would mix within
+  a rerun's 35 processes; these levels held for a rerun's whole length and changed between them.
+- Floors at 50, 200, and 800 operations a run don't fit a line (2,113,882 / 2,113,860.5 / 2,113,846 an operation), and
+  16 runs at 50 stepped by 25 instructions above their minimum.
+
+Run variant by variant, a drift during the row landed on the variants run last (`random:1` is the list's last).
+`ct-check` now runs round-robin, every variant's first run and then every second, so each variant's minimum is taken
+over the same minutes; `Tools/tests/ct-check.sh` checks it with a stand-in whose count steps up halfway (the old order:
+1.0 an operation apart, `differs`; round-robin: `same`) and the floor with equal-noise variants 25 apart in a run.
+
+Gates after the change, the wave's release builds (unchanged sources), beside other agents' builds (noise 2–10× the
+first run's): default, 5 repeats, all 39 rows `same` (P-384: spreads 80–129, noise 68–115 an operation of 2 M;
+`tag-compare` 0.0 and 0.0, limit set by the floor); Portable, 9 repeats, all 39 `same` (P-384: spreads 20–68, noise
+17–96; `tag-compare` 0.0 and 0.0). A loaded machine's noise widens every row's limit: judge a gate on a quiet one
+(three P-384-only reruns between other agents' builds had spreads of 0.6–51).
+
+**On a quiet machine** (same day, nothing else running, load under 3; release builds of the current tree in their own
+scratch paths, default and `--traits Portable`; `Tools/ct-check --gates Bytes/ct-gates.tsv`):
+
+| Build | Repeats | First run | Reruns of the rows that differed |
+|---|---:|---|---|
+| default | 5 | 38 of 39 `same`; `chacha-open-key` `differs` | `same` 4 times (3 at 5 repeats, 1 at 9): spreads 0.0–0.2, noise 0.1–0.4 |
+| Portable | 9 | 38 of 39 `same`; `p384-public-key` `differs` | `same` 3 times at 9 repeats (with `p384-ecdh`): spreads 0.5–13.5, noise 5.6–18.2 |
+
+Neither is the secret's. `chacha-open-key` (13,095.5 instructions an operation for every secret): `random:2` read
+13,095.6, about 0.1 an operation (≈2,000 a run of 20,000, over the 300 floor) above the rest, with noise 0.0 (each
+variant's two smallest runs equal), so the limit was 3 × noise ≈ 0. `p384-public-key` (Portable): `random:1`
+1,953,089.0 against 1,953,070.3–1,953,071.7 for the other six, 18.7 an operation (3,740 a run of 200), noise 0.8; in
+the reruns every variant sat within 13.5. Both are the one-variant step of billed kernel work this section describes,
+now on an idle machine and with round-robin order: a variant's minimum over 5–9 runs can carry a step of a few
+thousand instructions a run when every run of that variant lands on it. Everything else: default P-384 spreads
+11.8–24.3 (noise 16.6–21.0; 68–129 under load before), Portable 0.2–13.5 outside the one row; GCM's keyed rows 0.0–0.1
+(default) and 0.5–1.7 (Portable); `tag-compare` 0.0 in both. The quiet run tightens every limit, which is what let a
+single 0.1-an-operation step through: if it recurs, the floor (300 a run) is the term to revisit for the short rows,
+not the code.
+
 ## Left open after the 2026-11-28 and 2026-11-29 rounds
 
 Each with its measured reason; M1 Max unless said. (Later sections may have moved a row: the 2026-12-05 pass above.)
@@ -488,14 +1197,23 @@ Each with its measured reason; M1 Max unless said. (Later sections may have move
   `Tools/counters` on `gcm-seal-0`/`-64`) wasn't run.
 - **`sealBatches`' per-batch costs** (GCM seal 16 KB–1 MB 1.10–1.20×): peeling the first batch to drop nine `cbz` on
   `hashing` (about 2% of a batch's instructions); Karatsuba's middle factor in general registers; seven constant reloads
-  a batch.
+  a batch. Done on 2026-12-21 ("AES-GCM batch loops"): on the quiet machine, sealing is 0.98 (AES-128, 16 KB, a tie),
+  0.93–0.95 of BoringSSL (AES-128 1 MB, AES-256 16 KB–1 MB), and opening 0.82 (AES-128) and 0.94–0.95 (AES-256).
 - **Round 2's code-review leads**: counter mode's tail keeps the counter in memory; the portable remainder's up to four
   passes; `encrypt(_:)`'s stack-protector check.
 - **ChaCha20-Poly1305 at 16–1,373 B** (seal 1.18–1.32×, open 1.20–1.23× at 16–64 B): the four-block vector pass's
   latency; no change identified.
 - **AES-CTR at 1 MB** (1.13–1.25× CommonCrypto): 4.4 cycles a block against 3.8, about 12.5–12.9 vector µops a block.
 - **The P-256 field product and RSA's Montgomery products against assembly** (P-256 1.09–1.31×; RSA verify
-  1.23–1.33×, 9.6 instructions a product against 6.2): register allocation at the assembly level.
+  1.23–1.33×, 9.6 instructions a product against 6.2): register allocation at the assembly level. On 2026-12-21 RSA's
+  products became CIOS in four-limb windows, 5.6–5.9 instructions a product at the two multipliers' bound (a verify
+  −37%/−33% instructions, −18%/−13% cycles at 2048/4096 bits: "2026-12-21: RSA Montgomery products"); on the quiet
+  machine RSA verification now ties BoringSSL: 0.97 at 2048 bits (both paddings), 0.97 and 1.03 at 4096 (PKCS #1 v1.5,
+  PSS), so RSA verify is off this list. On 2026-12-21
+  P-256 got the dedicated order type and square and lost every saved flag in its products (signing −9.8%
+  instructions, −7.7% cycles; ECDH −3.8%, −1.6%: that section); quiet, P-256 signing is 1.17–1.18× BoringSSL and ECDH
+  1.22–1.23× (ECDH at 1.02× its instructions), and what's left is register allocation, the inline-assembly question
+  considered separately.
 - **Portable hashes against BoringSSL `NoAsm`**: SHA-1 1.20×, SHA-256 1.08×, SHA-512 1.05× (Swift's codegen of the
   unrolled rounds).
 - **DIT around the symmetric ciphers**: about 38 ns an enable and restore, 30–37% of a 0-byte AEAD; off today, the

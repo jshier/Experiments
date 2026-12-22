@@ -19,6 +19,105 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2026-12-22: CRC-16/ARC folded, code pages 932 and 1252 (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, under load)
+
+A byte at a time, CRC-16/ARC ran at about 400 MB/s, longer than LHA's decoder takes for the bytes it checks. It folds with `pmull` from 64 bytes now
+(`CRCFold`, moved here from BytesCompression; the constants are x^(d+63) and x^(d-1) mod P in the top 16 bits of each lane), with slicing by 8
+below that, and by 16 in portable builds.
+
+| CRC-16/ARC | Instructions | Time | |
+|---|---:|---:|---|
+| 256 KB × 128 | 9.46 M | 0.79 ms | 42 GB/s |
+| 1 KB × 32 K | 14 M | 0.61 ms | 55 GB/s |
+| 64 B × 512 K | 72 M | 2.8 ms | 12 GB/s |
+| 256 KB × 128, `Portable` | 160 M → 128 M | 12–13 → 8.4 ms | 2.8 → 4.0 GB/s: slicing by 16 (4 KB more of tables, only in the builds without the folded form) |
+
+`CodePage932`'s table is 18.8 KB of constant data. Its `Evidence` was tried on 40 French, German, Spanish, and Nordic words in code pages 437 and 850, Latin-1,
+and Mac Roman, each alone and all together: none is taken for Japanese; of ten Japanese names, eight are alone, and all ten together.
+
+
+## 2026-12-21: `CryptoBenchmarks`, BytesCrypto's rows in one target (G3/G4 of `Writeups/BytesCrypto-Plan-2026-12-21.md`; M3 Ultra 24P+8E, macOS 27.3, Swift 6.4.4, other agents building: counts only)
+
+**Where the rows went.** BytesCrypto's benchmarks are the `CryptoBenchmarks` target here
+(`Benchmarks/CryptoBenchmarks/`, `./bench --target CryptoBenchmarks`). They were:
+
+- BytesCompression's `CompressionBenchmarks` (ciphers and AEADs, TLS records, SHA/HMAC/HKDF/PBKDF2, scrypt, X.509,
+  ECC, RSA): their older numbers are in `../BytesCompression/.benchmarkBaselines/CompressionBenchmarks/`, the last
+  `g3-before-move`, and in BytesCompression's RESULTS files. The two deflate + TLS pipeline gates and the pipeline
+  rows stay there (Bytes can't depend on BytesCompression).
+- This package's `BytesBenchmarks` (SHA-224, BLAKE2s/sp, MD5, ECDSA signing, RSA-PSS): older numbers in
+  `.benchmarkBaselines/BytesBenchmarks/`, the last `g3-before-move` (its filter missed the BLAKE2 rows, which moved
+  unchanged). `BytesBenchmarks` has no crypto rows now.
+
+The first baseline is `.benchmarkBaselines/CryptoBenchmarks/g3-after-move` (147 rows). Row names are unchanged, so
+`Tools/bench-table` lines them up across the two packages' baselines by name. Instruction counts and mallocs of
+every Bytes row are the same before and after the move (within 0.1%: ChaCha20-Poly1305 seal 16 KB 8.004 → 8.008 M);
+only two CryptoKit rows moved, +2–3% (ChaCha20-Poly1305 seal 64 B, HKDF-SHA256 32 B), the reference's noise.
+
+| Row | Instructions, `g3-before-move` | `g3-after-move` |
+|---|---:|---:|
+| AES-128-GCM seal 16 KB (x64): Bytes | 2.499 M | 2.499 M |
+| SHA-256 1 MB: Bytes | 1.641 M | 1.641 M |
+| SHA-224 1 MB: Bytes | 1.640 M | 1.640 M |
+| MD5 1 MB: Bytes | 10.0 M | 10.0 M |
+| ECDH P-256: Bytes | 489 K | 489 K |
+| ECDSA sign P-256: Bytes | 190 K | 190 K |
+| RSA verify 2048 SHA-256: Bytes | 182 K | 182 K |
+| scrypt N=2^14 r=8 p=1: Bytes, scratch | 194 M | 194 M |
+
+**Gates.** 26 in `Thresholds/CryptoBenchmarks.Allocations:*`, every one counting mallocs and system calls: the 15 from
+BytesCompression (renamed `CryptoBenchmarks.…`), the 3 from BytesBenchmarks (ECDSA signing, MD5, RSA-PSS), and 8 new
+ones (AES-CTR, the CBC decryptor, BLAKE2s/sp, SHA-224, AES-256-GCM, HPKE seal, PEM P-256 parse, ParallelCiphers).
+`./bench thresholds check --target CryptoBenchmarks --filter 'Allocations:.*'` passes. All zero but two:
+
+- **PEM P-256 public key parse: 3 mallocs**, no system calls: `PEM.decode` returns the DER as an array, from
+  `decodeAll`'s array of blocks. Its threshold is 3, so removing them shows as an improvement (the API pass's to take).
+- **ParallelCiphers, 1 MB on 4 lanes** (AES-CTR twice, AES-256-GCM and ChaCha20-Poly1305 sealed and opened): 42–44
+  mallocs and 35–42 system calls an iteration, about 7 and 6 per call, all `DispatchQueue.concurrentPerform`'s (the
+  ciphers' lane results are an `InlineArray`). Its threshold holds them near that (±8 mallocs, ±16 calls at p90).
+
+**Rule checks (G4).** Registration: `time .build/release/CryptoBenchmarks --filter NOTHING` 0.2 s wall, 0.01 s CPU.
+The longest row, scrypt N=2^20 (scratch), runs 3.6 s end to end (setup's 1 GiB, a warmup, two iterations); the whole
+target, 147 rows, 56 s. Fixtures are `Lazy` values made in `setup:`. Setups now check what they didn't: AES-CTR
+(first and last blocks from `encrypt(_:)`), CBC decryption and PBKDF2 (CommonCrypto), HMAC-SHA1 (CryptoKit), TLS
+seal (records opened back), scrypt N=2^14 (RFC 7914's answer) and p=4 (one lane's key); N=2^20 isn't checked (a
+fourth 1.2 s run would pass 5 s; the same code as 2^14).
+
+## 2026-12-21: SE-0525 safe loads (Bytes core) (`bc-se525-before` → `bc-se525-after`; M3 Ultra 24P+8E, macOS 27.3, Swift 6.4.4)
+
+Wave 0 of `Writeups/BytesCrypto-Plan-2026-12-21.md` (E2, E3 for Bytes' core). The rule: convert only where SE-0525's
+checked form (`RawSpan.chunks(of: InlineArray<n, UInt8>.self)` read by `bitCast`, or `load`/`storeBytes`) compiles the
+same or better. One run each, under other agents' load: judge by instructions. New rows: `Adler-32 checksum(_:)` at
+16 B, 64 B (512 Ki checksums an iteration) and 1 MB (32 an iteration). `bc-se525-after` measured the views, since
+reverted.
+
+| Row | Instructions before | With `chunks(of:)` views | Change | Time |
+|---|---|---|---|---|
+| Adler-32 checksum(_:), 16 B | 67.0 M | 78.0 M | +16.4% | −3.7% |
+| Adler-32 checksum(_:), 64 B | 44.0 M | 60.0 M | +36.4% | +30.1% |
+| Adler-32 checksum(_:), 1 MB | 6.844 M | 6.849 M | +0.1% | −2.0% |
+
+- **Adler-32: reverted, unchecked.** The views (a 32-byte one for the portable loop, a 128-byte and a 64-byte one for
+  the UDOT loop) kept both inner loops' code (`Tools/loops`: 26 instructions with 16 `udot` and 4 `ldp`; 16 with one
+  `ldp`), with the checks in the outer loops (per 64 KiB or 2 KiB), but setting the views up cost 21 instructions a call
+  at 16 bytes and 30 at 64. The comment in `Adler32.swift` says so.
+- **`CRC32.updateRegister(_:bytes:)`: converted** for its 16-byte blocks (a `chunks(of: InlineArray<16, UInt8>.self)`
+  view read as `SIMD2<UInt64>`): the loop went from 8 instructions to 6 (`ldp`, two `crc32x`), and the function from 52
+  instructions to 43, with no `brk`. Its tails stay unchecked: checked `load(fromByteOffset:as:)`s kept a compare and a
+  trap each (2 `brk` even with guards written `end - offset >= size`). The CRC-32 rows don't call it (`checksum(_:)`
+  folds through `_hardwareUpdate`) and didn't change; the gate is static.
+- **`Shuffle.unpack`, `GroupShuffle.unpack`: left unchecked.** Their loads overlap (64 bytes every 40–56, 16 bytes every
+  10–14), which a view's disjoint chunks can't express. Comments at both sites.
+- **E3: nothing to convert in the core.** Its `withUnsafeBytes(of:)` sites hand a value's bytes to a closure
+  (`ByteGroup.withBytes`, `Array.append(_:as:_:)`) or a pointer to `_utf8Errors` (`UTF8Validation`), and aren't value
+  reads; the one value read, `Load.lowBytes` (a generic `R` of 9–15 bytes from a `UInt128`), can't be a `bitCast` (the
+  sizes differ), and its comment already gives the checked form's measured +46%.
+- **Not attempted in this pass:** the cursors (`Load.native/little/group`, excluded by the plan), `CRC32._foldShort`,
+  `ByteScan`'s and `BytesReader`'s/`BytesWriter`'s vector scans and copies, and `BitRegister`/`BitBuffer` refills.
+- Gate (`codegen-gates.tsv`): `CRC32.updateRegister(_:bytes:)` requires `crc32x`, `ldp`, and forbids `bl`, `brk`.
+- Tests: Adler-32 at every length 0–640 from starts 1, 3 and 7, both ending where the array ends and followed by more
+  bytes; CRC-32's `updateRegister(_:bytes:)` test (every length to 70, every start to 16) also ends at the array's end.
+
 ## 2026-12-20: small CRC-32, short-match copies without division, SE-0524 (`ci-w0-before` → `ci-w0-after`; M3 Ultra 24P+8E, macOS 27.3, Swift 6.4.4)
 
 Wave 0 of `Writeups/Codec-Improvements-Plan-2026-12-20.md` (items #3, C5, SE-0524). One run each, the machine
@@ -4528,3 +4627,21 @@ iteration; per MB:
   under 16 bytes are gathered a byte at a time, their unused lanes cleared (a test for zero would count them).
   `ByteCountTests` checks every length through 300 at four alignments and the flushes; breaking the clear or the
   255-pass limit fails them.
+
+## AES-GCM's tail: nine steps written out, not a loop (2026-12-21, M3 Ultra, macOS 27.3.1, Swift 6.4.4; `CryptoTiming`, interleaved minimums)
+
+`AESGCM.aggregate` looped over a tail's one to nine blocks, relying on LLVM to unroll it. From six blocks on it no longer
+did, and a loop indexes the nine-entry power tables by a variable, which copies them to the stack for every block. The
+steps are now written out, each guarded by `index < count`, which folds where the count is a constant.
+
+| AES-128, bytes | Open, cycles | Seal, cycles |
+|---|---|---|
+| 16 | 103 → 78 | 82 → 79 |
+| 64 | 113 → 96 | 94 → 93 |
+| 80 | 228 → 101 | 217 → 95 |
+| 127 | 344 → 137 | 319 → 115 |
+| 1,350 (a TLS record) | 806 → **682** | 802 → **665** |
+
+AES-192 and 256 at 1,350 bytes with the key schedule: open 1,537 → 1,404 and 2,276 → 2,133 cycles, seal 1,545 → 1,417
+and 2,272 → 2,163. The regression this repays was 727 → 806 at 1,350 bytes, open, from the same day's batch loops; tails
+of 81–127 bytes had copied the tables since 2026-11-29. Constant-time gates 39 of 39; the suites pass in all three builds.

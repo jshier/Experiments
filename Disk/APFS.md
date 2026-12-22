@@ -259,11 +259,11 @@ Reads mirror writes. `read` copies from cache pages; a miss makes the kernel ask
 2.6) and read them from the drive, usually a bigger range than asked for (**read-ahead**: the kernel notices sequential
 access and fetches in advance). `mmap` maps cache pages directly into the program's address space, so reading a mapped
 file is a memory load that faults when the page is not resident, with no `read` syscall at all; Disk reads archives
-through a mapping (`MappedFile`) and issues `madvise(MADV_WILLNEED)` for cold files (`MappedFile.willNeed`). The one
+through a mapping (`MappedFile`) and asks for cold files' pages ahead of itself (`F_RDADVISE`: `MappedFile.willNeed`). The one
 sharp edge of mapping is that a file shrinking under a mapping makes the access fault (`SIGBUS`): exFAT and FAT do it,
 APFS and HFS+ return the original bytes, which is why Disk's reader checks the file's size and device instead of
 trusting the mapping.
-<!-- src: Disk/RESULTS.md "2026-12-10: `MappedFile.willNeed`, read-ahead for a mapped cold file"; LESSONS.md "A truncated mapping faults on FAT and exFAT, not on APFS or HFS+" (SIGBUS on 675 of 676 pages of an exFAT image; original bytes on APFS, cold pages too) -->
+<!-- src: Disk/RESULTS.md "2026-12-22: cold archives"; LESSONS.md "A truncated mapping faults on FAT and exFAT, not on APFS or HFS+" (SIGBUS on 675 of 676 pages of an exFAT image; original bytes on APFS, cold pages too) -->
 
 ### 2. Inside APFS
 
@@ -1722,12 +1722,13 @@ with `fcopyfile` into an unlinked temporary file on the internal volume. From a 
 pass took 94 ms for 256 MB against 137 ms of page faults on the file; cached, 131 against 12. Cloning would cost nothing
 to make but has its own page cache (1.5 s against 46 ms for a cached gigabyte), and FAT has none.
 
-**Read-ahead.** A sequential decoder on a cold file stalls on page faults as it goes. `MappedFile.willNeed` asks the
-kernel to read a range in (`MADV_WILLNEED`, advice only), and `ReadAhead` keeps a window asked for: 32 MiB ahead, asked
-again once the reader is within half a window of the end, nothing for runs under 1 MiB, started over when the reader
-moves to another file. Its rule is a pure function (`step(sameFile:from:to:)`) so it is tested apart from the advice. It
-is adopted only where it wins cold: NativeRar's solid streams decoded on one thread went from 1.6 s to 1.05 to 1.35 s.
-<!-- src: Disk/ARCHITECTURE.md §2 "Outside a destination" (`MappedFile`, `OutputFile`, SIGBUS "675 of 676 pages", "94 ms for 256 MB against 137 ms … cached, 131 against 12", "1.5 s against 46 ms", ReadAhead "32 MiB ahead … 1.6 s → 1.05–1.35 s cold"); Disk/Sources/Disk/InputFile.swift doc comment; Disk/Sources/Disk/Files.swift `ReadAhead` (window 32 << 20, minimumRun 1 << 20) -->
+**Read-ahead.** A reader of a cold mapping stalls on page faults as it goes: about 500 MB/s, whatever the drive gives.
+`MappedFile.willNeed` asks the kernel to read a range in: with `fcntl(F_RDADVISE)` on the file's descriptor, which starts the
+reads and returns (5 ms for 146 MB), rather than `madvise(MADV_WILLNEED)`, which on macOS returns only once they're nearly
+done (53 ms). All readers of a mapping share one read-ahead (`readAhead(at:within:)`): the file in stretches of 16 MiB, a
+reader entering one asking for it and the next, with three more, unless another did. Its rule is a pure function (`AskedStretches.step`), so
+it is tested apart from the advice. A stored ZIP of 146 MB went from 258 to 45 ms cold; warm runs are unchanged.
+<!-- src: Disk/ARCHITECTURE.md §2 "Outside a destination" (`MappedFile`, `OutputFile`, SIGBUS "675 of 676 pages", "94 ms for 256 MB against 137 ms … cached, 131 against 12", "1.5 s against 46 ms", ReadAhead "32 MiB ahead … 1.6 s → 1.05–1.35 s cold"); Disk/Sources/Disk/InputFile.swift doc comment; Disk/Sources/Disk/Files.swift `readAhead(at:within:)`; Disk/RESULTS.md 2026-12-22 "Cold archives" -->
 
 #### 4.2 How bytes are written
 

@@ -196,6 +196,56 @@ func openRecord(_ protection: inout TLSRecordProtection, _ record: [UInt8]) thro
         }
     }
 
+    /// The stages cross isolation (a connection's reader and writer tasks): checked `Sendable`, which this states at
+    /// compile time.
+    @Test func stagesAreSendable() {
+        func isSendable<T: Sendable & ~Copyable>(_: T.Type) -> Bool { true }
+        #expect(isSendable(TLSRecordSealer.self) && isSendable(TLSRecordOpener.self))
+    }
+
+    /// The opener fed a byte more each call (what it hasn't consumed, plus the next byte): every record, a KeyUpdate
+    /// and close_notify among them, opened once it's whole and not before, with nothing re-scanned per byte (a
+    /// quadratic re-scan of the kept record would pass the time limit).
+    @Test(.timeLimit(.minutes(1)), arguments: TLSCipherSuite.allCases)
+    func openerTrickled(suite: TLSCipherSuite) throws {
+        let secret = TLSSecret([UInt8](repeating: 9, count: suite.hashByteCount).span.bytes, suite: suite)
+        var sealer = TLSRecordSealer(secret: secret)
+        var rng = SplitMix64(seed: 0x7472_6963 &+ UInt64(suite.rawValue))
+        let message = rng.bytes(40_000)
+        var wire: [UInt8] = []
+        _ = try sealer.transform(message.span.bytes.extracting(0..<100), appending: &wire, flush: .flush)
+        try sealer.updateKeys()
+        _ = try sealer.transform(message.span.bytes.extracting(100...), appending: &wire, flush: .flush)
+        sealer.send(.closeNotify)
+        _ = try sealer.transform(RawSpan(), appending: &wire, flush: .none)
+        // Where each record ends: a 5-byte header whose last two bytes are the length.
+        var recordEnds: Set<Int> = []
+        var at = 0
+        while at < wire.count {
+            at += 5 + Int(wire[at + 3]) << 8 + Int(wire[at + 4])
+            recordEnds.insert(at)
+        }
+        #expect(at == wire.count && recordEnds.count >= 5)
+
+        var opener = TLSRecordOpener(secret: secret)
+        var plaintext: [UInt8] = []
+        var consumed = 0
+        var status = TransformStatus.needsInput
+        for end in 1...wire.count {
+            let before = plaintext.count
+            let progress = try opener.transform(wire.span.bytes.extracting(consumed..<end), appending: &plaintext, flush: .none)
+            consumed += progress.consumed
+            status = progress.status
+            if plaintext.count != before {
+                #expect(recordEnds.contains(end), "plaintext released at \(end), inside a record")
+            }
+            if status == .finished { break }
+            #expect(status == .needsInput)
+        }
+        #expect(plaintext == message)
+        #expect(status == .finished && consumed == wire.count && opener.isClosed && opener.alert == .closeNotify)
+    }
+
     /// Sealing on several lanes gives the same stream as one: record order, sequence numbers, and key updates.
     @Test(arguments: [nil, 7] as [UInt64?])
     func parallelSealingMatchesSerial(recordLimit: UInt64?) throws {

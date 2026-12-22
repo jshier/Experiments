@@ -1,5 +1,6 @@
 import Bytes
 import BytesCompression
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
@@ -112,7 +113,7 @@ import Testing
 
     /// Every format at sizes around the piece size (1 MiB): empty, small (one block, one job), exactly one piece,
     /// several with a short last one.
-    @Test(arguments: kinds, [0, 1_000, 1 << 20, 3 * (1 << 20) + 17])
+    @Test(.systemTools("compression_tool"), arguments: kinds, [0, 1_000, 1 << 20, 3 * (1 << 20) + 17])
     func decodesIntoOneFile(_ kind: Kind, _ size: Int) async throws {
         // `compress` writes nothing for empty input: there's no `.Z` of nothing.
         guard kind != .compress || size > 0 else { return }
@@ -146,7 +147,7 @@ import Testing
     /// A stream whose middle is damaged, or that's cut short, fails, and leaves no file (Disk removes a file it didn't
     /// finish). Not `.Z`: LZW has no checksum and no end (its stream ends wherever its input does, as `uncompress`
     /// reads it). Apple's frames have no checksum: only cut ones are caught (their end marker is missing). Nor has Brotli.
-    @Test(arguments: kinds.filter { $0 != .gzipMembers && $0 != .compress })
+    @Test(.systemTools("compression_tool"), arguments: kinds.filter { $0 != .gzipMembers && $0 != .compress })
     func damagedAndCutStreamsFail(_ kind: Kind) async throws {
         let directory = try TemporaryDirectory(prefix: "CompressedFileTests")
         defer { directory.remove() }

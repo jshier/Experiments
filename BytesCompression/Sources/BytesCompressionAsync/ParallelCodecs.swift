@@ -33,7 +33,7 @@ extension ChunkBatch {
     /// output is full, or the task is cancelled).
     nonisolated(nonsending) func runConcurrently() async -> ChunkDelivery {
         await withTaskCancellationHandler {
-            await withDiscardingTaskGroup { group in
+            try? await withThrowingDiscardingTaskGroup { group in
                 for w in 0..<workerCount {
                     // A child task's closure isn't isolated to the caller: the workers run on the global executor.
                     group.addTask { work(w) }
@@ -283,7 +283,7 @@ extension UnsafeDecoder {
         do throws(BytesError) {
             if let plan = unsafe pointer.pointee.plan(source.span) {
                 let batch = unsafe pointer.pointee.segmentBatch(plan, input: source, output: target, stop: stop)
-                await withDiscardingTaskGroup { group in
+                try? await withThrowingDiscardingTaskGroup { group in
                     for w in 0..<batch.workerCount {
                         group.addTask { batch.work(w) }
                     }

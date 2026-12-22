@@ -145,7 +145,7 @@ enum ArchiveWalker {
             }
         }
         guard inHeader, carry == 0, position == streamEnd else {
-            throw .invalidArchive("the stream ends inside an entry")
+            throw .invalidArchive(AEAError.endsInAnEntry)
         }
     }
 }

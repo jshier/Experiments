@@ -1,3 +1,4 @@
+import BytesAsync
 public import Disk
 import Foundation
 import Synchronization
@@ -33,7 +34,7 @@ public final class ExpansionAdmission: Sendable {
     /// What admission reads and how often.
     package struct Configuration: Sendable {
         /// The bytes admitted expansions' estimates may add up to.
-        package var memory = Int(clamping: ProcessInfo.processInfo.physicalMemory / 2)
+        package var memory = SystemResources.current.memory / 2
         /// A container's backlog time over the interval, as a fraction of it, past which nothing more starts there.
         package var saturatedFraction = 0.5
         /// How often waiters are evaluated, and how long the last expansion started on a container runs before another
@@ -221,7 +222,7 @@ public final class ExpansionAdmission: Sendable {
         do throws(CancellationError) {
             let admitted = try await admit(
                 container: VolumeSlots.shared(forDirectoryAt: directory), estimate: Self.estimate(for: archive, options: options), progress: progress,
-                // Where opening read it (ZIP, 7z, RAR, one compressed file): a small archive may join a large one.
+                // Where opening read it (ZIP, 7z, RAR, LHA, cabinets, one compressed file): a small archive may join a large one.
                 entries: archive.knownEntryCount
             )
             // Cancelled as it was admitted: given back before anything is made.
@@ -416,12 +417,13 @@ public final class ExpansionAdmission: Sendable {
     /// What an expansion of `archive` needs, roughly: its format's decoding memory as configured, and Disk's per
     /// writer buffers (its plan, ~250 bytes an entry, is 40 MB for Xcode's 167 K: left out).
     package static func estimate(for archive: Archive, options: ArchiveOptions) -> Int {
-        let cores = ProcessInfo.processInfo.activeProcessorCount
         let decoding = switch archive.format {
-        // AEA's extraction buffer budget (`AEAReadOptions`): the larger of 1 GiB and 64 MiB a core.
-        case .appleEncryptedArchive, .appleArchive, .xip: max(1 << 30, cores << 26)
-        // Their decoders' memory (768 MiB) and buffer budgets (1 GiB each), and a stream with a larger window decoded alone.
-        case .sevenZip, .rar: 2_816 << 20
+        // AEA's extraction buffer budget.
+        case .appleEncryptedArchive, .appleArchive, .xip: options.read.bufferBudget ?? options.read.defaultBufferBudget
+        // Their decoded chunks, and the dictionary budgets of the stream workers and of the writers.
+        case .sevenZip, .rar: options.resources.decodedChunkMemory + 2 * options.resources.dictionaryMemory
+        // Two chunks and a decoder's tables a writer, inside what's counted for writers below; nothing else.
+        case .lha: 0
         default: 256 << 20
         }
         return decoding + max(1, options.disk.writers) * (8 << 20)

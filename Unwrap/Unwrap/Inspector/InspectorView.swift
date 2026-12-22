@@ -223,6 +223,11 @@ private struct InspectorStatusLine: View {
                     Text(.inspectorMatches(count: matches))
                         .textRole(.numeric)
                 }
+                if let problem = model.problem {
+                    StatusNote(.warning, Text(verbatim: problem))
+                        .lineLimit(1)
+                        .help(Text(verbatim: problem))
+                }
             }
             Spacer()
             // On the trailing side, so the counts line up with the legend below them; its place is kept when reading

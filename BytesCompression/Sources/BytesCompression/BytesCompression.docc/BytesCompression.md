@@ -23,6 +23,7 @@ when made and not again.
 - ``CompressionFormat``
 - ``DecompressionFormat``
 - ``ChunkedDecompressor``
+- ``FrameHeaders``
 
 ### DEFLATE, zlib, and gzip
 
@@ -60,6 +61,17 @@ when made and not again.
 - ``PPMd7zDecoder``
 - ``PPMd7zParameters``
 
+### LHA
+
+- ``LHACoding``
+- ``LHADecoder``
+- ``LZHUFDecoder``
+- ``LArcDecoder``
+### Cabinets
+
+- ``CabinetDecoder``
+- ``CabinetMethod``
+
 ### StuffIt
 
 - ``StuffItCoding``
@@ -71,5 +83,5 @@ when made and not again.
 - ``StuffItFixedHuffmanDecoder``
 - ``StuffItIronDecoder``
 - ``StuffItHuffmanDecoder``
-- ``StuffItLZAHDecoder``
+- ``LZHUFDecoder``
 - ``StuffItMWDecoder``

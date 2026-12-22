@@ -126,6 +126,8 @@ struct RAR4HeaderTests {
         defer { archive.close() }
         #expect(archive.entries[0].hasDamagedHeader)
         #expect(try await archive.verify().isEmpty)
+        // Said of the archive too.
+        #expect(archive.problems.map(\.description) == ["Invalid header of 'f' (its CRC doesn't match): the archive is damaged."])
         // The data's own CRC decides.
         let bad = try Self.open(RAR4Builder.archive(RAR4Builder.main(), RAR4Builder.file(Array("f".utf8), data: data, crc: 1), RAR4Builder.end), in: directory, name: "b.rar")
         defer { bad.close() }

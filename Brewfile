@@ -27,3 +27,8 @@ brew "unar"        # The Unarchiver's unar and lsar
 brew "zstd"        # zstd, pzstd
 brew "brotli"
 brew "libdeflate"  # libdeflate-gunzip
+brew "lhasa"       # lha: LHA and LZH
+brew "cabextract"  # Microsoft cabinets
+brew "gcab"        # makes cabinets (MSZIP, stored) for test data
+brew "dpkg"        # dpkg-deb: Debian packages, made and unpacked
+brew "rpm"         # rpmbuild and rpm2cpio: RPM packages, made and unpacked

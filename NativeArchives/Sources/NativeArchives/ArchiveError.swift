@@ -1,6 +1,8 @@
 public import Disk
 public import Native7z
 public import NativeAEA
+public import NativeCab
+public import NativeLha
 public import NativeMacEncodings
 public import NativeRar
 public import NativeStuffIt
@@ -9,6 +11,12 @@ public import NativeZip
 /// Why an archive couldn't be opened, read, or extracted: each package's error as it threw it (composed, not
 /// flattened), so what to do (ask again, report a cancellation, show a failure) is decided by case, never by message.
 public enum ArchiveError: Error, Sendable, CustomStringConvertible {
+    /// A part of a split file (`NAME.EXT.001`, …) isn't there: its path. (ZIP's, 7z's, and RAR's own volumes are their
+    /// packages' errors.)
+    case missingVolume(FilePath)
+    /// A split file's parts end before what's in them does, or aren't all of one size, and this one, shorter than others,
+    /// seems cut short (or another set's): its path.
+    case shortVolume(FilePath)
     /// The archive needs a password or key the user hasn't entered (or entered wrongly).
     case credential(CredentialRequest)
     /// Neither the file's first bytes nor its extension is an archive's this reads: its name.
@@ -31,6 +39,10 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
     case rar(RarError)
     /// NativeStuffIt's.
     case stuffIt(StuffItError)
+    /// NativeLha's.
+    case lha(LhaError)
+    /// NativeCab's.
+    case cabinet(CabinetError)
     /// NativeAEA's, for plain XAR archives.
     case xar(XARError)
     /// Disk's: opening the archive file, making, publishing, or discarding the destination.
@@ -57,15 +69,37 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
         case let .sevenZip(error): error.isCancellation
         case let .rar(error): error.isCancellation
         case let .stuffIt(error): error.isCancellation
+        case let .lha(error): error.isCancellation
+        case let .cabinet(error): error.isCancellation
         case let .xar(error): error.isCancellation
-        case .credential, .unrecognizedFormat, .archiveFile, .unsupported, .disk, .option, .notWritable, .entryNotFound, .invalidRequest: false
+        case .missingVolume, .shortVolume, .credential, .unrecognizedFormat, .archiveFile, .unsupported, .disk, .option, .notWritable, .entryNotFound, .invalidRequest: false
+        }
+    }
+
+    /// Whether it's a format's own, about what's in the archive's bytes (damage, or a feature not read), not the disk's,
+    /// the caller's, or a missing password's.
+    var isFormatError: Bool {
+        if isCancellation || diskError != nil { return false }
+        return switch self {
+        case .zip, .appleArchive, .macEncoding, .sevenZip, .rar, .stuffIt, .xar, .lha, .cabinet: true
+        default: false
+        }
+    }
+
+    /// Whether the archive's bytes end before what's in them does.
+    var isTruncation: Bool {
+        switch self {
+        case let .appleArchive(error): error.isTruncation
+        case .xar(.truncated), .macEncoding(.truncated), .stuffIt(.truncated), .stuffIt(.decoding(.insufficientData, _)),
+             .rar(.truncated), .rar(.decoding(.insufficientData, _)), .lha(.truncated), .cabinet(.truncated): true
+        default: false
         }
     }
 
     /// Disk's error, whichever package passed it on.
     public var diskError: DiskError? {
         switch self {
-        case let .disk(error), let .zip(.disk(error)), let .appleArchive(.disk(error)), let .macEncoding(.disk(error)), let .sevenZip(.disk(error)), let .rar(.disk(error)), let .stuffIt(.disk(error)), let .xar(.disk(error)): error
+        case let .disk(error), let .zip(.disk(error)), let .appleArchive(.disk(error)), let .macEncoding(.disk(error)), let .sevenZip(.disk(error)), let .rar(.disk(error)), let .stuffIt(.disk(error)), let .lha(.disk(error)), let .cabinet(.disk(error)), let .xar(.disk(error)): error
         default: nil
         }
     }
@@ -101,6 +135,8 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
             case (.recipientPrivateKey, false): "the archive is encrypted for a recipient and needs the recipient’s private key"
             case (.recipientPrivateKey, true): "the private key isn’t the archive’s recipient’s (or isn’t a P-256 key in PEM, hex, or base64)"
             }
+        case let .missingVolume(path): "volume '\(path.string)' is missing"
+        case let .shortVolume(path): SplitParts.cutPartMessage(path.string)
         case let .unrecognizedFormat(name): "“\(name)” isn’t an archive or a compressed file"
         case let .archiveFile(call, path, code): "\(call) “\(path.lastComponent?.string ?? path.string)”: \(Errno(rawValue: code).description)"
         case let .unsupported(what): "\(what) can’t be read"
@@ -110,6 +146,8 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
         case let .sevenZip(error): error.description
         case let .rar(error): error.description
         case let .stuffIt(error): error.description
+        case let .lha(error): error.description
+        case let .cabinet(error): error.description
         case let .xar(error): error.description
         case let .disk(error): error.description
         case .cancelled: "cancelled"
@@ -133,5 +171,12 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
     public static func sentence(_ text: String) -> String {
         let capitalized = text.prefix(1).uppercased() + text.dropFirst()
         return capitalized.hasSuffix(".") ? capitalized : capitalized + "."
+    }
+}
+
+extension ArchiveError {
+    /// What opening a package or an `ar` archive failed with: a form that isn't read is unsupported, not damaged.
+    init(opening error: AEAError) {
+        if case let .unsupportedArchive(what) = error { self = .unsupported(what) } else { self = .appleArchive(error) }
     }
 }

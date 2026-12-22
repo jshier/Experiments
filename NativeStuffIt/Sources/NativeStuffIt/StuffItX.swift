@@ -18,7 +18,7 @@ import Disk
 /// A P2 integer is a count n of 1 bits before a 0, then bits until n + 1 of them were 1: those bits, least significant
 /// first, are the value plus 1. Forks are slices of data streams: a stream decodes to its forks' bytes one after another
 /// in index order, so files share streams (solid) and several files can name the same fork (copies).
-enum StuffItX {
+package enum StuffItX {
     /// Element types.
     static let end: UInt64 = 0, data: UInt64 = 1, file: UInt64 = 2, fork: UInt64 = 3, folder: UInt64 = 4
     static let catalog: UInt64 = 5, clue: UInt64 = 6, root: UInt64 = 7
@@ -55,43 +55,66 @@ enum StuffItX {
 
     /// Bits least significant first from a byte position, as XADMaster's `CSHandle` reads them: reading bytes moves the
     /// position, and the bits left in a partly read byte are dropped.
-    struct Bits: ~Escapable {
+    package struct Bits: ~Escapable {
         let bytes: RawSpan
-        /// The next byte to read.
-        var position: Int
-        var current: UInt8 = 0
-        var left = 0
+        /// Zeros past the end of `bytes`: what reads them throws ``checkEnd()``'s error.
+        private var register: BitRegister<LeastSignificantFirst>
+
+        /// The next whole byte to read.
+        package var position: Int { (register.bitPosition + 7) >> 3 }
 
         @_lifetime(copy bytes)
-        init(_ bytes: RawSpan, at position: Int) {
+        package init(_ bytes: RawSpan, at position: Int) {
             self.bytes = bytes
-            self.position = position
+            register = BitRegister(byteOffset: position)
         }
 
-        mutating func bit() throws(StuffItError) -> UInt64 {
-            if left == 0 {
-                current = try rethrowing(as: { _ in StuffItError.truncated("the StuffIt X headers") }) { () throws(BytesError) in
-                    var reader = try AlignedBytesReader(bytes, atByteOffset: position)
-                    return try reader.read(UInt8.self)
-                }
-                position += 1
-                left = 8
-            }
-            let bit = UInt64(current >> (8 - left) & 1)
-            left -= 1
+        /// Throws if bits past the end of `bytes` were read.
+        private func checkEnd() throws(StuffItError) {
+            guard register.bitPosition <= bytes.byteCount * 8 else { throw .truncated("the StuffIt X headers") }
+        }
+
+        package mutating func bit() throws(StuffItError) -> UInt64 {
+            if register.bitCount == 0 { register.refill(from: bytes) }
+            let bit = register.read(bitCount: 1)
+            try checkEnd()
             return bit
         }
 
         /// A P2 integer: at most 63 bits of value (XADMaster's limit).
-        mutating func p2() throws(StuffItError) -> UInt64 {
+        package mutating func p2() throws(StuffItError) -> UInt64 {
+            register.refill(from: bytes)
+            // The whole number within the 56 bits a refill promises, as nearly all are: the count's 1s, then the value
+            // up to its last 1, found by clearing the ones before it. That 1 is the data's (zeros follow its end), so
+            // the end needs no check.
+            let word = register.peek(bitCount: 56)
+            let ones = (~word).trailingZeroBitCount
+            if ones < 56 {
+                let rest = word >> UInt64(ones + 1)
+                var last = rest
+                for _ in 0..<ones {
+                    last &= last &- 1
+                }
+                if last != 0 {
+                    let length = last.trailingZeroBitCount + 1
+                    register.consume(bitCount: ones + 1 + length)
+                    return rest & (1 << UInt64(length) &- 1) &- 1
+                }
+            }
+            return try longP2()
+        }
+
+        /// ``p2()`` a bit at a time: a number longer than a refill, past the limit, or cut short.
+        @inline(never)
+        private mutating func longP2() throws(StuffItError) -> UInt64 {
             var count = 1
             while try bit() == 1 {
                 count += 1
-                guard count < 64 else { throw .invalidHeader("a StuffIt X number past 64 bits") }
+                guard count < 64 else { throw .invalidHeader("StuffIt X number (past 64 bits)") }
             }
             var value: UInt64 = 0, place: UInt64 = 1
             while count > 0 {
-                guard place != 0 else { throw .invalidHeader("a StuffIt X number past 64 bits") }
+                guard place != 0 else { throw .invalidHeader("StuffIt X number (past 64 bits)") }
                 if try bit() == 1 {
                     count -= 1
                     value |= place
@@ -109,29 +132,42 @@ enum StuffItX {
         }
 
         /// `count` whole bits read as bytes, most significant byte first (XADMaster's `ReadSitxUInt32`/`UInt64`).
-        mutating func integer(bytes count: Int) throws(StuffItError) -> UInt64 {
+        package mutating func integer(bytes count: Int) throws(StuffItError) -> UInt64 {
             var value: UInt64 = 0
-            for _ in 0..<count {
-                var byte: UInt64 = 0
-                for place in 0..<8 {
-                    byte |= try bit() << UInt64(place)
-                }
-                value = value << 8 | byte
+            var remaining = count
+            while remaining > 0 {
+                let byteCount = min(remaining, 4)
+                register.refill(from: bytes)
+                // The first byte in the lowest bits: swapped to the top of 32 bits, then down to `byteCount` bytes.
+                let word = UInt32(truncatingIfNeeded: register.read(bitCount: byteCount * 8)).byteSwapped >> UInt32(32 - byteCount * 8)
+                value = value << UInt64(byteCount * 8) | UInt64(word)
+                remaining -= byteCount
             }
+            try checkEnd()
             return value
+        }
+
+        /// Skips `count` bytes' bits, from wherever in a byte they start.
+        package mutating func skip(bytes count: Int) throws(StuffItError) {
+            let bits = register.bitPosition & 7
+            register = BitRegister(byteOffset: register.bitPosition >> 3 + count)
+            register.refill(from: bytes)
+            register.consume(bitCount: bits)
+            try checkEnd()
         }
 
         /// Drops the bits left in the current byte.
         mutating func flush() {
-            left = 0
+            register.alignToByte()
         }
 
         /// `count` bytes from the next whole byte: their range, the position moved past them.
-        mutating func take(_ count: Int) throws(StuffItError) -> Range<Int> {
-            left = 0
-            guard count <= bytes.byteCount - position else { throw .truncated("the StuffIt X headers") }
-            defer { position += count }
-            return position..<(position + count)
+        package mutating func take(_ count: Int) throws(StuffItError) -> Range<Int> {
+            let start = position
+            register = BitRegister(byteOffset: start)
+            guard count <= bytes.byteCount - start else { throw .truncated("the StuffIt X headers") }
+            register = BitRegister(byteOffset: start + count)
+            return start..<(start + count)
         }
     }
 
@@ -344,9 +380,7 @@ extension StuffItX {
                 case 4, 5:
                     let first = try bits.integer(bytes: 8)
                     let flags = try bits.integer(bytes: 2)
-                    for _ in 0..<22 {
-                        _ = try bits.integer(bytes: 1)
-                    }
+                    try bits.skip(bytes: 22)
                     // "slnkrhap": a symbolic link.
                     if first == 0x736C_6E6B_7268_6170 {
                         object.isLink = true

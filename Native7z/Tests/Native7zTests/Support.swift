@@ -92,8 +92,8 @@ enum Fixtures {
     }
 
     /// 7-Zip's extraction of `name`, from its manifest.
-    static func manifest(_ name: String) throws -> [Item] {
-        try TabSeparated.rows(contentsOf: url("\(name).manifest")).map { fields in
+    static func manifest(_ name: String, set: String = set) throws -> [Item] {
+        try TabSeparated.rows(contentsOf: TestData.file(set: set, name: "\(name).manifest")).map { fields in
             let parts = fields[4].split(separator: ".")
             let seconds = Int64(parts[0])!
             let micros = Int64(parts[1])!
@@ -140,6 +140,8 @@ enum Fixtures {
             // Times to the microsecond: the manifest rounds a float to six places, the tree's is truncated.
             var matched = found
             if abs(found.mtime - item.mtime) <= 1 { matched.mtime = item.mtime }
+            // Where links have no mode of their own (Linux: always 0777), the manifests' are macOS's.
+            if item.type == "l", !TestDisk.current.has(.symbolicLinkModes) { matched.mode = item.mode }
             if matched != item { result.append("expected \(item), got \(found)") }
         }
         for item in byPath.values {

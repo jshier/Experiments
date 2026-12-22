@@ -29,9 +29,14 @@ public final class CompressedFile: Sendable {
     ///
     /// - Throws: ``AEAError/invalidHeader(_:)`` for a file that isn't one of the streaming formats (or a `.lzma` whose
     ///   header is invalid); Disk's errors opening or reading it.
-    public init(path: FilePath) throws(AEAError) {
+    public convenience init(path: FilePath) throws(AEAError) {
+        try self.init(file: AEAArchive.open(path), path: path)
+    }
+
+    /// ``init(path:)`` for a file the caller opened (a split one's parts, `InputFile(parts:)`), named `path`: its extension
+    /// says what its bytes don't. The archive's to close from here on, also when this throws.
+    public init(file: InputFile, path: FilePath) throws(AEAError) {
         // Closed by `close()`, or here if `init` throws.
-        let file = try AEAArchive.open(path)
         do throws(AEAError) {
             let head = try AEAArchive.read(file, at: 0, count: min(file.count, 16))
             let (format, start) = try Self.format(of: head, pathExtension: path.extension)
@@ -209,9 +214,11 @@ public final class CompressedFile: Sendable {
         // The consumer holds the block it's waiting with and the one before it (the last piece is known only when the
         // stream ends). Independent units (xz blocks, bzip2 blocks, Zstandard frames) decode in parallel; one stream in
         // order.
-        ParallelStreamSource.make(
+        let decoders = options.decoders(for: format, into: held > 0 ? .oneFile : .memory)
+        return ParallelStreamSource.make(
             stage: ArchiveFileStage(file: file), format: format, file: streamStart..<size, blockSize: Self.pieceSize,
-            decoders: options.decodeThreads, extraBuffers: options.resolvedExtraBuffers(held: held), heldBuffers: held, consumerBuffers: 2,
+            decoders: decoders, chosenFor: options.chosenResources,
+            extraBuffers: options.resolvedExtraBuffers(held: held, decoders: decoders), heldBuffers: held, consumerBuffers: 2,
             budget: options.resolvedBufferBudget(held: held)
         )
     }
@@ -252,7 +259,10 @@ public final class CompressedFile: Sendable {
         let pool = source.pool
         let progress = options.disk.progress
         progress?.setExpected(entries: 1, bytes: inputSize)
-        let settings = options.scheduling(for: pool)
+        var settings = options.scheduling(for: pool)
+        // One file written plain: a writer only hands its piece to a file system lane and waits, so more writers than
+        // lanes do nothing but wait (and how many started followed the disk's stalls, ~5 mallocs each).
+        settings.writers = min(settings.writers, max(1, settings.fileSystemWidth))
         let nameBytes = Array(name.utf8)
         var decoded = 0
         let report: ExtractionReport<Never>

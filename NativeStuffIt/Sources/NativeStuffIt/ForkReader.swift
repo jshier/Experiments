@@ -37,7 +37,12 @@ import Disk
         var leftover: Range<Int>
     }
 
-    package init() {
+    /// Keeps the fork's bytes asked for ahead of the decoder.
+    var readAhead: MappedFile.ReadAhead
+
+    /// - Parameter readsWhole: This reader and those beside it read every fork between them (small ones are read ahead too).
+    package init(readsWhole: Bool = false) {
+        readAhead = MappedFile.ReadAhead(readsWhole: readsWhole)
         // Unsafe: the buffer's memory. Safe: freed once, in `deinit`; used only through `output` spans below.
         unsafe buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: Self.pieceSize, alignment: 16)
     }
@@ -85,12 +90,13 @@ import Disk
                 guard packedCount % 8 == 0, plainCount >= 0 else { throw .invalidHeader("encryption of '\(path)'") }
             }
             try await decodeEnciphered(
-                fork, of: path, input.extracting(..<packedCount), plainCount: plainCount, cipher: &cipher, crc: &crc, produced: &produced, body
+                fork, of: path, file: file, input.extracting(..<packedCount), plainCount: plainCount, cipher: &cipher, crc: &crc, produced: &produced, body
             )
         } else if fork.method == .stored {
             guard fork.packedSize == fork.size else { throw .invalidHeader("sizes of stored '\(path)'") }
             var start = 0
             while start < fork.size {
+                readAhead.advance(file, from: fork.offset + start, to: fork.offset + fork.size)
                 let piece = input.extracting(start..<min(fork.size, start + Self.pieceSize))
                 crc.update(piece)
                 try await body(piece)
@@ -104,6 +110,7 @@ import Disk
             try rethrowing(as: { StuffItError.decoding($0, path) }) { () throws(BytesError) in try decompressor.reset(for: format) }
             var consumed = 0
             while true {
+                readAhead.advance(file, from: fork.offset + consumed, to: fork.offset + fork.packedSize)
                 let step = try decodeStep(input, consumed: &consumed, path: path)
                 if step.count > 0 {
                     // Unsafe: a view of the bytes just decoded. Safe: `count` bytes initialized; the view ends with the call.
@@ -126,8 +133,8 @@ import Disk
     /// compressed or stored bytes, the rest padding), then decoded or handed on. Bytes a decoder leaves unconsumed move
     /// to the front of `plain` before more are deciphered after them.
     nonisolated(nonsending) mutating func decodeEnciphered(
-        _ fork: StuffItFork, of path: String, _ input: RawSpan, plainCount: Int, cipher: inout ForkCipher, crc: inout CRC16ARC,
-        produced: inout Int, _ body: (RawSpan) async throws(StuffItError) -> Void
+        _ fork: StuffItFork, of path: String, file: MappedFile, _ input: RawSpan, plainCount: Int, cipher: inout ForkCipher,
+        crc: inout CRC16ARC, produced: inout Int, _ body: (RawSpan) async throws(StuffItError) -> Void
     ) async throws(StuffItError) {
         // Unsafe: the reader's buffer for deciphered bytes. Safe: it outlives this call (freed in `deinit`); reached only
         // through the steps and the views below.
@@ -137,6 +144,7 @@ import Disk
             guard plainCount == fork.size else { throw .invalidHeader("sizes of stored '\(path)'") }
             // Unsafe: the step deciphers into `plain`. Safe: it writes only within `plain` (`region` checks), past `held`.
             while let valid = unsafe Self.decipherStep(input, plainCount: plainCount, into: plain, state: &state, cipher: &cipher) {
+                readAhead.advance(file, from: fork.offset + state.deciphered, to: fork.offset + input.byteCount)
                 // Unsafe: a view of the bytes just deciphered. Safe: `valid` bytes initialized; the view ends with the call.
                 let piece = unsafe plain.bytes.extracting(..<valid)
                 crc.update(piece)
@@ -150,6 +158,7 @@ import Disk
         }
         try rethrowing(as: { StuffItError.decoding($0, path) }) { () throws(BytesError) in try decompressor.reset(for: format) }
         while true {
+            readAhead.advance(file, from: fork.offset + state.deciphered, to: fork.offset + input.byteCount)
             // Unsafe: the step deciphers into `plain` and moves its unconsumed bytes. Safe: within `plain` (`region` checks;
             // the move is `held - consumed` bytes, consumed ≤ valid ≤ held).
             let step = try unsafe decipheredStep(input, plainCount: plainCount, plain: plain, state: &state, cipher: &cipher, path: path)
@@ -489,7 +498,9 @@ import Disk
         if format == nil {
             // RC4 over the stored bytes (StuffIt X's "obscured": a one-byte key), from the stream's first byte.
             var rc4 = Self.obscuredCipher(method: fork.method, parameters: parameters)
+            readOn(archive.file, blocks: blocks, at: cursor)
             while position < stopsAt, let from = storedStreamStep(bytes, blocks: blocks, cursor: &cursor, limit: stopsAt - position, rc4: &rc4) {
+                readOn(archive.file, blocks: blocks, at: cursor)
                 let count = from.count
                 // Unsafe: the bytes the step deciphered into the buffer. Safe: `count` bytes initialized; the view ends
                 // with this iteration.
@@ -527,6 +538,7 @@ import Disk
             defer { swap(&staged, &carry) }
             swap(&staged, &carry)
             while position < stopsAt, !finished {
+                readOn(archive.file, blocks: blocks, at: at.cursor)
                 let step = try streamStep(bytes, blocks: blocks, at: &at, staged: &staged, path: path)
                 let count = step.count
                 if count > 0 {
@@ -559,6 +571,14 @@ import Disk
         if checks, let expected = stream.crc, crc.value != expected {
             throw .crcMismatch(path, expected: expected, actual: crc.value)
         }
+    }
+
+    /// Asks for a StuffIt X stream's bytes ahead of `cursor`: its blocks, which follow one another in the file, to the last.
+    @inline(__always)
+    mutating func readOn(_ file: MappedFile, blocks: [Range<Int>], at cursor: BlockCursor) {
+        guard cursor.index < blocks.count else { return }
+        let position = blocks[cursor.index].lowerBound + cursor.offset
+        readAhead.advance(file, from: position, to: max(position, blocks[blocks.count - 1].upperBound))
     }
 
     /// The part of a piece of `count` bytes at `position` in the stream that falls in `wanted`, in the piece's offsets.

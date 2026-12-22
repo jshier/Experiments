@@ -675,6 +675,18 @@ extension XARCatalog {
         }
     }
 
+    /// Where the last member's data or attribute ends in the heap (at most half of `Int`'s range: an offset can be anything).
+    var heapEnd: Int {
+        var end = checksum.map { $0.offset.addingReportingOverflow($0.size).partialValue } ?? 0
+        func add(_ data: XARDataRef) {
+            guard data.offset >= 0, data.length >= 0 else { return }
+            end = max(end, min(data.offset, Int.max / 4) + min(data.length, Int.max / 4))
+        }
+        for record in records { if let data = record.data { add(data) } }
+        for attribute in attributes { add(attribute.data) }
+        return end
+    }
+
     /// Members whose data or attributes aren't within the heap fail.
     private mutating func checkData(heapSize: Int) {
         for index in records.indices {

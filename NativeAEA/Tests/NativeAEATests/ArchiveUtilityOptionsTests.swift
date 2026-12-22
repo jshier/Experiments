@@ -1,3 +1,4 @@
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
@@ -10,7 +11,7 @@ import Testing
 /// the helpers it opens encrypted archives with. Measured against Archive Utility in NativeAEA/RESULTS.md, 2026-11-21.
 @Suite(.diskLifetimes) struct ArchiveUtilityOptionsTests {
     /// `aa archive -d DIR` writes an entry for the root: with the option, the destination gets its mode and time.
-    @Test(arguments: [false, true])
+    @Test(.systemTools("aa"), arguments: [false, true])
     func rootEntrySetsTheDestination(_ restores: Bool) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -60,7 +61,7 @@ import Testing
         #expect(metadata["Xcode.app/Contents/link"]?.modification?.seconds != 1_700_000_000)
     }
 
-    @Test func readsTheProfileWithoutAKey() throws {
+    @Test(.systemTools("aea")) func readsTheProfileWithoutAKey() throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let stream = directory.path("plain.aar")

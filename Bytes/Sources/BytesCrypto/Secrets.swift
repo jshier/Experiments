@@ -30,7 +30,8 @@ public final class SecretBytes: @unchecked Sendable {
     public init(copying bytes: RawSpan) {
         // At least one byte: an empty allocation's base address is unspecified.
         let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: max(bytes.byteCount, 1), alignment: 16)
-        // Unsafe: `buffer` was just allocated with room for `bytes`; the source is read only within the closure.
+        // Unsafe: `buffer` was just allocated with room for `bytes`; the source is read only within the closure. (A bulk
+        // copy into raw memory, not a value read: SE-0525's `bitCast` and `RawSpan` loads don't replace it.)
         bytes.withUnsafeBytes { source in unsafe buffer.copyMemory(from: source) }
         // Unsafe: the slice is within the allocation.
         unsafe storage = UnsafeMutableRawBufferPointer(rebasing: buffer[0..<bytes.byteCount])
@@ -63,6 +64,7 @@ public final class SecretBytes: @unchecked Sendable {
     ///
     /// - Parameter body: What reads the secret; the span is valid only during the call.
     /// - Returns: What `body` returns.
+    /// - Throws: What `body` throws.
     public func withBytes<R, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
         // Unsafe: `storage` is initialized and immutable, and lives as long as `self`, which is kept alive until `body`
         // returns; the span doesn't escape `body`.
@@ -104,7 +106,8 @@ public func secureZero(_ bytes: inout [UInt8]) {
 ///
 /// - Parameter bytes: The bytes to clear; every one becomes 0.
 public func secureZero(_ bytes: inout MutableRawSpan) {
-    // Unsafe: the pointer is used only within the closure, over the span's own bytes.
+    // Unsafe: the pointer is used only within the closure, over the span's own bytes. (`memset_s` takes a pointer: no
+    // safe span form reaches it.)
     bytes.withUnsafeMutableBytes { buffer in unsafe secureZero(buffer) }
 }
 

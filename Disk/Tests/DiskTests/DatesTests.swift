@@ -20,6 +20,19 @@ import Glibc
         "America/Santiago", "America/Nuuk", "Asia/Gaza", "UTC",
     ]
 
+    /// Whether Foundation reads the system's zone files, as Disk does. On Linux it carries a copy of the zone database
+    /// (ICU's), of another version than the system's and with names the system may not install.
+    static let foundationReadsSystemZones: Bool = {
+        #if canImport(Darwin)
+        true
+        #else
+        false
+        #endif
+    }()
+
+    /// Whether Foundation can be the reference for the zone: it reads the same file, or its copy says the same.
+    static func isComparable(_ name: String) -> Bool { foundationReadsSystemZones || identifierMismatch(name) == nil }
+
     static func dosDate(_ year: Int, _ month: Int, _ day: Int) -> UInt16 { UInt16(truncatingIfNeeded: (year - 1980) << 9 | month << 5 | day) }
     static func dosTime(_ hour: Int, _ minute: Int, _ second: Int) -> UInt16 { UInt16(truncatingIfNeeded: hour << 11 | minute << 5 | second / 2) }
 
@@ -93,7 +106,7 @@ import Glibc
 
     /// Edge fields, every 30 minutes around each offset change 2008–2025, 2030–2045, and 2100–2107 (after 2037: the
     /// zone's rule, not its table), the same times shuffled (a converter jumping around), and random fields.
-    @Test(arguments: zones)
+    @Test(arguments: zones.filter(isComparable))
     func dosTimesMatchCalendar(zoneName: String) throws {
         let zone = try #require(TimeZone(identifier: zoneName))
         var times = Self.edgeDates.flatMap { date in Self.edgeTimes.map { (date, $0) } }
@@ -112,7 +125,7 @@ import Glibc
     /// Every zone the system knows, every hour around each offset change 1980–2107.
     @Test(.bulk) func everyZoneDOSTimesMatchCalendar() {
         var compared = 0
-        for name in TimeZone.knownTimeZoneIdentifiers {
+        for name in TimeZone.knownTimeZoneIdentifiers where Self.isComparable(name) {
             guard let zone = TimeZone(identifier: name) else { continue }
             let times = Self.transitionTimes(zone, years: 1980...2107, step: 60)
             compared += times.count
@@ -164,9 +177,11 @@ import Glibc
     }
 
     /// Every zone file Foundation knows by name, the same names in other cases, offsets, and names that aren't zones
-    /// (or reach outside the zone directory): known to us exactly when Foundation knows them, with its offsets.
+    /// (or reach outside the zone directory): known to us exactly when Foundation knows them, with its offsets. (The zone
+    /// files only where Foundation reads them too; everywhere, ``zonesByIdentifierMatchTheSystem()``.)
     @Test func zonesByIdentifierMatchFoundation() {
-        var names = TimeZone.knownTimeZoneIdentifiers + ["posixrules", "+VERSION", "zone.tab", "localtime"]
+        var names = Self.foundationReadsSystemZones ? TimeZone.knownTimeZoneIdentifiers + ["localtime"] : []
+        names += ["posixrules", "+VERSION", "zone.tab"]
         names += ["america/new_york", "AMERICA/New_York", "America/new_york", "us/Eastern", "utc", "Gmt", "est"]
         names += ["", "Nowhere/Invalid", "../zoneinfo/UTC", "America/../UTC", "./UTC", "America//New_York", "/etc/localtime", "America/", "/usr/share/zoneinfo/Asia/Tokyo"]
         names += Self.offsetNames
@@ -174,6 +189,43 @@ import Glibc
         #expect(mismatches == [])
         #expect(names.count > 10_000)
         #expect(DOSTimeConverter(timeZoneIdentifier: "Nowhere/Invalid") == nil)
+    }
+
+    /// Where Foundation has zones of its own: every one it knows by name, against the C library's `localtime_r`, which
+    /// reads the system's files as we do: known to us when it has a file, with its offsets. In a process of its own: `TZ`
+    /// is the process's. (Not on Darwin, whose C library is an hour off after 2037 in Greenland, where Foundation and
+    /// we agree: those zones' rules change at a negative hour.)
+    @Test(.enabled(if: !foundationReadsSystemZones, "Foundation reads the system's zones here: zonesByIdentifierMatchFoundation compares them"))
+    func zonesByIdentifierMatchTheSystem() async throws {
+        let result = try await #require(processExitsWith: .success, observing: [\.standardOutputContent]) {
+            var compared = 0
+            for name in TimeZone.knownTimeZoneIdentifiers {
+                let isInstalled = FileManager.default.fileExists(atPath: "/usr/share/zoneinfo/\(name)")
+                guard let rules = TimeZoneRules(identifier: name) else {
+                    if isInstalled { print("mismatch: \(name) isn't known") }
+                    continue
+                }
+                if !isInstalled { print("mismatch: \(name) has no file") }
+                compared += 1
+                setenv("TZ", ":\(name)", 1)
+                tzset()
+                for instant in DatesTests.instants {
+                    var seconds = time_t(instant), fields = tm()
+                    localtime_r(&seconds, &fields)
+                    guard fields.tm_gmtoff != rules.offset(atSecondsSince1970: instant) else { continue }
+                    print("mismatch: \(name) at \(instant): \(rules.offset(atSecondsSince1970: instant)), the system's \(fields.tm_gmtoff)")
+                    break
+                }
+            }
+            if compared < 300 { print("mismatch: only \(compared) zones compared") }
+            fflush(nil)
+        }
+        #expect(Self.mismatchLines(result.standardOutputContent) == [])
+    }
+
+    /// The `mismatch: …` lines an exit test printed (the testing library's own output may be among them).
+    static func mismatchLines(_ output: [UInt8]) -> [String] {
+        String(decoding: output, as: UTF8.self).split(separator: "\n").filter { $0.contains("mismatch: ") }.map(String.init)
     }
 
     @Test func abbreviationsMatchFoundation() {
@@ -196,9 +248,8 @@ import Glibc
     /// `TimeZone.current` under the same values: zones, abbreviations (`EST` is New York), offsets, case, values
     /// Foundation ignores (an unknown name, a POSIX rule, a path), `TZFILE` before `TZ`, and the cache replaced as they
     /// change.
-    @Test func currentFollowsTZLikeFoundation() async {
-        await #expect(processExitsWith: .success) {
-            var mismatches: [String] = []
+    @Test func currentFollowsTZLikeFoundation() async throws {
+        let result = try await #require(processExitsWith: .success, observing: [\.standardOutputContent]) {
             func compare(_ label: String) {
                 NSTimeZone.resetSystemTimeZone()
                 let ours = TimeZoneRules.current
@@ -206,7 +257,7 @@ import Glibc
                 if let instant = DatesTests.instants.first(where: {
                     ours.offset(atSecondsSince1970: $0) != theirs.secondsFromGMT(for: Date(timeIntervalSince1970: Double($0)))
                 }) {
-                    mismatches.append("\(label): Foundation's \(theirs.identifier) differs at \(instant)")
+                    print("mismatch: \(label): Foundation's \(theirs.identifier) differs at \(instant)")
                 }
             }
             compare("unset")
@@ -215,12 +266,16 @@ import Glibc
                 "GMT+5", "UTC+3", "GMT-3", "GMT+0530", "GMT", "UTC", "Etc/GMT+5", "US/Eastern", "america/new_york",
                 "posixrules", "Nowhere/Invalid", "EST5EDT4,M3.2.0,M11.1.0", "/usr/share/zoneinfo/Asia/Tokyo", "../UTC", "",
             ]
-            for value in values {
+            // Names Foundation's own copy knows and Linux distributions no longer install by themselves
+            // (`tzdata-legacy`): left out there.
+            let isComparable = { (value: String) in DatesTests.foundationReadsSystemZones || value != "US/Eastern" }
+            for value in values where isComparable(value) {
                 setenv("TZ", value, 1)
                 compare("TZ=\(value)")
             }
             setenv("TZ", "Asia/Tokyo", 1)
-            for value in ["America/St_Johns", "EST", "GMT+2", "Nowhere/Invalid"] {
+            // `EST`: the file here, not the abbreviation, and one of those.
+            for value in ["America/St_Johns", "EST", "GMT+2", "Nowhere/Invalid"] where DatesTests.foundationReadsSystemZones || value != "EST" {
                 setenv("TZFILE", value, 1)
                 compare("TZFILE=\(value) TZ=Asia/Tokyo")
             }
@@ -231,8 +286,9 @@ import Glibc
             // it resets every process's zone on the machine.)
             TimeZoneRules.resetCurrent()
             compare("after a reset")
-            precondition(mismatches.isEmpty, mismatches.joined(separator: "\n"))
+            fflush(nil)
         }
+        #expect(Self.mismatchLines(result.standardOutputContent) == [])
     }
 }
 
@@ -251,6 +307,20 @@ import Glibc
         #expect(Failure.disk(.cancelled).isCancellation)
         #expect(!Failure.disk(.stopped).isCancellation)
         #expect(!Failure.damaged(1).isCancellation)
+    }
+
+    /// What ends an extraction that records failures: a cancellation, whoever says it, and Disk having stopped.
+    @Test func whatStopsAnExtraction() {
+        var settings = ExtractionSettings()
+        settings.stopsOnFirstFailure = false
+        for error in [.cancelled, .disk(.cancelled), .disk(.stopped)] as [Failure] {
+            #expect(settings.stops(for: error), "\(error)")
+        }
+        for error in [.damaged(1), .disk(.exists("a"))] as [Failure] {
+            #expect(!settings.stops(for: error), "\(error)")
+        }
+        settings.stopsOnFirstFailure = true
+        #expect(settings.stops(for: Failure.damaged(1)) && settings.stops(for: Failure.disk(.exists("a"))))
     }
 
     @Test func sentences() {

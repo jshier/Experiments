@@ -3,9 +3,12 @@ import BytesCompression
 package import Disk
 import Native7z
 import NativeAEA
+import NativeCab
+import NativeLha
 public import NativeMacEncodings
 import NativeRar
 import NativeStuffIt
+import NativeZip
 
 /// The archive formats `NativeArchives` reads, recognized by their first bytes (then by extension): which reader opens
 /// a file. (Moved from NativeAEA's `ArchiveKind`, 2026-11-27.)
@@ -37,9 +40,22 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
     /// RAR (NativeRar's `RarArchive`): RAR5 (`Rar!` 0x1A 0x07 0x01 0x00), any volume of a set; RAR 1.5–4.x's and 1.4's
     /// signatures too, recognized and not read.
     case rar
+    /// A split file's parts (`NAME.EXT.001`, …) that make a file of no format above: read as that file.
+    case splitFile
     /// StuffIt (NativeStuffIt's `StuffItArchive`): the classic container (`SIT!`, the Installer's `ST??`, with `rLau` at
     /// 10), StuffIt 5 (`StuffIt (c)1997-`), StuffIt X (`StuffIt!`), and Windows self-extractors (`.exe`) holding one.
     case stuffIt
+    /// A Debian package (NativeAEA's `DebianPackage`): an `ar` archive whose first member is `debian-binary`.
+    case debianPackage
+    /// An RPM package (NativeAEA's `StreamArchive`): its lead's magic.
+    case rpm
+    /// `ar` (`.a`, `.ar`; NativeAEA's `StreamArchive`): `!<arch>`, and thin archives (`!<thin>`), which aren't read.
+    case ar
+    /// LHA (NativeLha's `LhaArchive`): `.lzh`, `.lha`, LArc's `.lzs`, a method's name at 2 (`-lh5-`) in a header whose sum
+    /// checks, and Windows self-extractors (`.exe`) holding one.
+    case lha
+    /// Microsoft cabinets (NativeCab's `CabinetArchive`): `MSCF`, any cabinet of a set, and Windows programs (`.exe`) holding one.
+    case cabinet
 
     /// The bytes ``init(magic:pathExtension:)`` looks at: a file's first 512 (a tar header).
     package static let magicCount = 512
@@ -69,6 +85,12 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
         case .sevenZip: "7z"
         case .rar: "RAR"
         case .stuffIt: "StuffIt"
+        case .debianPackage: "Debian package"
+        case .rpm: "RPM package"
+        case .ar: "ar archive"
+        case .lha: "LHA"
+        case .cabinet: "cabinet"
+        case .splitFile: "split file"
         }
     }
 
@@ -86,6 +108,12 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
         // `BZh9…`, `PK…`), and a header that sums right is no accident.
         if Tar.startsAnArchive(head.span.bytes) {
             self = .tar
+        } else if starts("!<arch>\n") {
+            self = head.dropFirst(8).starts(with: "debian-binary".utf8) ? .debianPackage : .ar
+        } else if starts("!<thin>\n") {
+            self = .ar
+        } else if head.starts(with: [0xED, 0xAB, 0xEE, 0xDB]) {
+            self = .rpm
         } else if starts("PK\u{3}\u{4}") || starts("PK\u{5}\u{6}") || starts("PK\u{7}\u{8}") {
             self = .zip
         } else if AEAArchive.hasMagic(bytes) {
@@ -100,6 +128,10 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
             self = .rar
         } else if StuffItArchive.isStuffIt(bytes) {
             self = .stuffIt
+        } else if LhaArchive.hasMagic(bytes) {
+            self = .lha
+        } else if CabinetArchive.hasMagic(bytes) {
+            self = .cabinet
         } else if let format = DecompressionFormat(detecting: bytes.extracting(0..<min(16, bytes.byteCount))), format.streamsAsAFile {
             self = .compressedFile
         } else if let kind = StreamArchive.kind(of: head) {
@@ -117,6 +149,11 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
             case "7z": self = .sevenZip
             case "rar": self = .rar
             case "sit", "sitx", "sea": self = .stuffIt
+            case "deb", "udeb": self = .debianPackage
+            case "rpm": self = .rpm
+            case "a", "ar": self = .ar
+            case "lzh", "lha", "lzs", "pma": self = .lha
+            case "cab": self = .cabinet
             case let ext? where Self.compressedExtensions.contains(ext): self = .compressedFile
             default: return nil
             }
@@ -141,14 +178,34 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
             if case let .system(call, _, code) = error { throw .archiveFile(call: call, path: path, code: code.rawValue) }
             throw .disk(error)
         }
-        // A Windows program named `.exe` is an archive only as StuffIt's self-extractor, its archive after the program
-        // (found from the section table, so the whole file is mapped).
+        // A Windows program named `.exe` is an archive only as a self-extractor: StuffIt's, its archive after the program, one with
+        // a cabinet, in its resources or after it (found from the section table, so the whole file is mapped), a RAR or a ZIP
+        // archive after the program, or LHA's, last since it searches for bytes.
         if head.starts(with: [0x4D, 0x5A]), path.extension?.lowercased() == "exe" {
-            guard let file = try? MappedFile(path: path), StuffItArchive.isSelfExtractor(file.bytes) else { return nil }
-            self = .stuffIt
+            guard let file = try? MappedFile(path: path) else { return nil }
+            if StuffItArchive.isSelfExtractor(file.bytes) {
+                self = .stuffIt
+            } else if CabinetArchive.isSelfExtractor(file.bytes) {
+                self = .cabinet
+            } else if RarArchive.isSelfExtractor(file.bytes) {
+                self = .rar
+            } else if ZipArchive.isSelfExtractor(file) {
+                self = .zip
+            } else if LhaArchive.isSelfExtractor(file.bytes) {
+                self = .lha
+            } else {
+                return nil
+            }
             return
         }
-        self.init(magic: head.span.bytes, pathExtension: path.extension, fileSize: fileSize)
+        if let format = ArchiveFormat(magic: head.span.bytes, pathExtension: path.extension, fileSize: fileSize) {
+            self = format
+        } else if let name = path.lastComponent, ZipArchive.lastVolumeNames(ofFileNamed: name.string) != nil {
+            // A split ZIP's middle files start anywhere in it (its first, and RAR's `NAME.z05`, have a signature).
+            self = .zip
+        } else {
+            return nil
+        }
     }
 }
 

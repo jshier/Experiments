@@ -54,7 +54,20 @@ enum Duplicates {
     }
 
     /// The entry every archive starts with, held back for ``Ordering/bothQueued``.
+    /// `variant`, another spelling of `name` in case or normalization, where the tests' disk takes the two for one item;
+    /// `name` itself where it doesn't: entries that collide do so on every disk.
+    static func same(_ variant: String, as name: String) -> String { TestDisk.current.spelling(variant, of: name) }
+
     static let blocker = Item.file("blocker.txt", "blocker")
+
+    /// Decomposing names is Foundation's `fileSystemRepresentation`, a Mac's: elsewhere two spellings are two names.
+    static var foundationDecomposes: Bool {
+        #if canImport(Darwin)
+        true
+        #else
+        false
+        #endif
+    }
 
     /// The archive of `items` after ``blocker``, laid out as `layout`, in `directory`.
     static func archive(_ items: [Item], layout: Layout, in directory: TemporaryDirectory) throws -> SevenZipArchive {
@@ -118,8 +131,8 @@ enum Duplicates {
         let directory = try TemporaryDirectory(prefix: "Native7zDuplicates")
         defer { directory.remove() }
         let pairs: [(String, String, String)] = [
-            ("same", "x.txt", "x.txt"), ("dot", "a.txt", "./a.txt"), ("slashes", "d/a.txt", "d//a.txt"), ("case", "Readme.txt", "README.txt"),
-            ("normalization", "caf\u{E9}.txt", "cafe\u{301}.txt"), ("nested", "d/Name", "d/NAME"),
+            ("same", "x.txt", "x.txt"), ("dot", "a.txt", "./a.txt"), ("slashes", "d/a.txt", "d//a.txt"), ("case", "Readme.txt", Duplicates.same("README.txt", as: "Readme.txt")),
+            ("normalization", "caf\u{E9}.txt", Duplicates.same("cafe\u{301}.txt", as: "caf\u{E9}.txt")), ("nested", "d/Name", Duplicates.same("d/NAME", as: "d/Name")),
         ]
         for layout in Duplicates.Layout.allCases {
             for (label, first, second) in pairs {
@@ -149,28 +162,31 @@ enum Duplicates {
         defer { directory.remove() }
         let options = Duplicates.options(policy, .earlierDelayed)
         for layout in Duplicates.Layout.allCases {
-            let merged = try Duplicates.archive([.directory("Docs"), .file("Docs/a.txt", "a"), .directory("docs"), .file("docs/b.txt", "b")], layout: layout, in: directory)
+            let docs = Duplicates.same("docs", as: "Docs")
+            let merged = try Duplicates.archive([.directory("Docs"), .file("Docs/a.txt", "a"), .directory(docs), .file("\(docs)/b.txt", "b")], layout: layout, in: directory)
             let (mergedSummary, mergedRoot) = try await Fixtures.extract(merged, into: directory, name: "merged-\(layout)", options: options)
             let merging = try Duplicates.listing(mergedRoot)
             #expect(merging.count(where: { $0.item.kind == .directory }) == 1, "\(layout): \(merging.map(\.path))")
             #expect(Duplicates.text(Duplicates.item("docs/a.txt", in: merging)) == "a" && Duplicates.text(Duplicates.item("docs/b.txt", in: merging)) == "b")
             #expect(mergedSummary.failures.isEmpty && mergedSummary.report.duplicatesDropped == 0, "\(layout): \(mergedSummary.failures)")
 
-            let fileFirst = try Duplicates.archive([.file("data", "file"), .file("DATA/x.txt", "beneath")], layout: layout, in: directory)
+            let upper = Duplicates.same("DATA", as: "data")
+            let fileFirst = try Duplicates.archive([.file("data", "file"), .file("\(upper)/x.txt", "beneath")], layout: layout, in: directory)
             let (fileSummary, fileRoot) = try await Fixtures.extract(fileFirst, into: directory, name: "file-first-\(layout)", options: options)
             let fileListing = try Duplicates.listing(fileRoot)
             #expect(fileListing.count == 1 && Duplicates.text(Duplicates.item("data", in: fileListing)) == "file", "\(layout): \(fileListing.map(\.path))")
             #expect(fileSummary.report.duplicatesDropped == (policy == .keepFirst ? 1 : 0))
-            #expect(fileSummary.failures.map(\.entry.path) == (policy == .keepFirst ? [] : ["DATA/x.txt"]), "\(layout): \(fileSummary.failures)")
+            #expect(fileSummary.failures.map(\.entry.path) == (policy == .keepFirst ? [] : ["\(upper)/x.txt"]), "\(layout): \(fileSummary.failures)")
 
             // `e.7z`'s order (7-Zip lists a directory before the files): the directory, its file, then the colliding file.
-            let directoryFirst = try Duplicates.archive([.directory("DATA"), .file("DATA/x.txt", "beneath"), .file("data", "file")], layout: layout, in: directory)
+            let lower = Duplicates.same("data", as: "DATA")
+            let directoryFirst = try Duplicates.archive([.directory("DATA"), .file("DATA/x.txt", "beneath"), .file(lower, "file")], layout: layout, in: directory)
             let (directorySummary, directoryRoot) = try await Fixtures.extract(directoryFirst, into: directory, name: "directory-first-\(layout)", options: options)
             let directoryListing = try Duplicates.listing(directoryRoot)
             #expect(Duplicates.item("data", in: directoryListing)?.kind == .directory, "\(layout): \(directoryListing.map(\.path))")
             #expect(Duplicates.text(Duplicates.item("data/x.txt", in: directoryListing)) == "beneath")
             #expect(directorySummary.report.duplicatesDropped == (policy == .keepFirst ? 1 : 0))
-            #expect(directorySummary.failures.map(\.entry.path) == (policy == .keepFirst ? [] : ["data"]), "\(layout): \(directorySummary.failures)")
+            #expect(directorySummary.failures.map(\.entry.path) == (policy == .keepFirst ? [] : [lower]), "\(layout): \(directorySummary.failures)")
         }
     }
 
@@ -185,7 +201,7 @@ enum Duplicates {
         try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
         let options = Duplicates.options(policy, ordering)
         for layout in Duplicates.Layout.allCases {
-            let linkFirst = try Duplicates.archive([.link("l", "somewhere"), .file("L", "file")], layout: layout, in: directory)
+            let linkFirst = try Duplicates.archive([.link("l", "somewhere"), .file(Duplicates.same("L", as: "l"), "file")], layout: layout, in: directory)
             let (linkSummary, linkRoot) = try await Fixtures.extract(linkFirst, into: directory, name: "link-first-\(layout)", options: options)
             let linkListing = try Duplicates.listing(linkRoot)
             #expect(linkListing.count == 1, "\(layout): \(linkListing.map(\.path))")
@@ -196,7 +212,7 @@ enum Duplicates {
             }
             #expect(linkSummary.failures.count == (policy == .fail ? 1 : 0), "\(layout): \(linkSummary.failures)")
 
-            let fileFirst = try Duplicates.archive([.file("f", "file"), .link("F", "somewhere")], layout: layout, in: directory)
+            let fileFirst = try Duplicates.archive([.file("f", "file"), .link(Duplicates.same("F", as: "f"), "somewhere")], layout: layout, in: directory)
             let (fileSummary, fileRoot) = try await Fixtures.extract(fileFirst, into: directory, name: "file-first-\(layout)", options: options)
             let fileListing = try Duplicates.listing(fileRoot)
             #expect(fileListing.count == 1, "\(layout): \(fileListing.map(\.path))")
@@ -262,10 +278,11 @@ enum Duplicates {
     @Test func failingDuplicatesThrowAfterEverythingElse() async throws {
         let directory = try TemporaryDirectory(prefix: "Native7zDuplicates")
         defer { directory.remove() }
-        let archive = try Duplicates.archive([.file("x", "first"), .file("X", "second"), .file("y", "after")], layout: .stored, in: directory)
+        let second = Duplicates.same("X", as: "x")
+        let archive = try Duplicates.archive([.file("x", "first"), .file(second, "second"), .file("y", "after")], layout: .stored, in: directory)
         var options = SevenZipExtractionOptions()
         options.disk.duplicates = .fail
-        await #expect(throws: SevenZipError.disk(.exists("X"))) { _ = try await Fixtures.extract(archive, into: directory, options: options) }
+        await #expect(throws: SevenZipError.disk(.exists(second))) { _ = try await Fixtures.extract(archive, into: directory, options: options) }
         let listing = try Duplicates.listing(directory.path("out"))
         #expect(Duplicates.text(Duplicates.item("x", in: listing)) == "first" && Duplicates.text(Duplicates.item("y", in: listing)) == "after")
     }
@@ -282,6 +299,7 @@ enum Duplicates {
     /// The top-level names as Archive Utility counts a 7z's: decomposed, so an NFC and an NFD spelling of one folder
     /// are one name (Disk counted them as stored: two); a case pair stays two.
     @Test func topLevelNamesAreCountedDecomposed() async throws {
+        let onePath = Duplicates.foundationDecomposes
         let directory = try TemporaryDirectory(prefix: "Native7zDuplicates")
         defer { directory.remove() }
         func names(_ items: [(Crafted.Entry, String)]) async throws -> TopLevelNames {
@@ -289,7 +307,8 @@ enum Duplicates {
             return try await Fixtures.extract(archive, into: directory, name: UUID().uuidString).0.report.topLevelNames
         }
         let normalization = try await names([(.file("caf\u{E9}/a"), "a"), (.file("cafe\u{301}/b"), "b")])
-        #expect(normalization.isSingle && normalization.first == Array("cafe\u{301}".utf8))
+        #expect(normalization.isSingle == onePath)
+        if onePath { #expect(normalization.first == Array("cafe\u{301}".utf8)) }
         let ascii = try await names([(.file("folder/a"), "a"), (.file("folder/b"), "b")])
         #expect(ascii.isSingle && ascii.first == Array("folder".utf8))
         #expect(try await !names([(.file("Folder/a"), "a"), (.file("folder/b"), "b")]).isSingle)

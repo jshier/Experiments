@@ -16,6 +16,7 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 - ``AESGCM``
 - ``ChaCha20Poly1305``
 - ``AES``
+- ``ParallelCiphers``
 - ``HPKE``
 
 ### Archive encryption
@@ -29,10 +30,10 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 - ``SHA1``
 - ``SHA1/scheduleTail(of:)``
 - ``MD5``
+- ``SHA224``
 - ``SHA256``
 - ``SHA384``
 - ``SHA512``
-- ``BLAKE2s``
 - ``BLAKE2sp``
 - ``HMAC``
 - ``HKDF``
@@ -58,14 +59,10 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 
 - ``TLSCipherSuite``
 - ``TLSKeySchedule``
-- ``TLSSecret``
 - ``TLSTrafficKeys``
-- ``TLSTranscript``
 - ``TLSRecordProtection``
 - ``TLSRecordSealer``
 - ``TLSRecordOpener``
-- ``TLSContentType``
-- ``TLSAlert``
 
 ### Certificates and encodings
 
@@ -79,8 +76,5 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 - ``X509KeyUsage``
 - ``X509ObjectIdentifiers``
 - ``X509Time``
-- ``ASN1Element``
-- ``ASN1Tag``
-- ``DERLength``
 - ``ASN1ObjectIdentifier``
 - ``PEM``

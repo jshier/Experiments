@@ -1,3 +1,4 @@
+import BytesTesting
 import BytesTestSupport
 import Disk
 import Foundation
@@ -52,6 +53,26 @@ struct SampleTests {
         #expect(Self.actual(outcome) == Self.expected(name), "open \(outcome.open), verify \(outcome.failures)")
     }
 
+    /// One decoder (verifying in order on the calling task) finds what several (batches claimed by workers) do: every
+    /// 12th sample, all of them in `SampleBulkTests`.
+    @Test(arguments: stride(from: 0, to: Samples.names.count, by: 12).map { Samples.names[$0] })
+    func oneDecoderFindsTheSame(_ name: String) async throws {
+        try await Self.checkOneDecoder(name)
+    }
+
+    /// Verifies a sample with one decoder and with four, if it opens (without a password).
+    static func checkOneDecoder(_ name: String) async throws {
+        guard let archive = try? RarArchive(path: Samples.path(name)) else { return }
+        defer { archive.close() }
+        var options = RarExtractionOptions()
+        options.maxDecoders = 1
+        let alone = try await archive.verify(options: options)
+        options.maxDecoders = 4
+        let several = try await archive.verify(options: options)
+        #expect(alone.map(\.entry.index) == several.map(\.entry.index))
+        #expect(alone.map(\.error) == several.map(\.error))
+    }
+
     /// A sample that isn't a volume set, with unrar's listing: its entries are that listing (names, kinds, sizes), and the
     /// files unrar tests fail or pass here too.
     @Test(.enabled(if: !Samples.listedSingles.isEmpty, "no single-volume RAR5 sample opens with a reference listing"), arguments: Samples.listedSingles)
@@ -103,5 +124,12 @@ struct SampleTests {
         #expect(comment?.hasPrefix("abcdef12345") == true, "\(comment ?? "nil")")
         let plain = try RarArchive(path: Samples.path("rarfile/rar5-solid.rar"))
         #expect(try plain.comment() == nil)
+    }
+}
+
+@Suite(.bulk, .reference) struct SampleBulkTests {
+    /// Every sample, as `SampleTests.oneDecoderFindsTheSame(_:)`.
+    @Test(arguments: Samples.names) func oneDecoderFindsTheSame(_ name: String) async throws {
+        try await SampleTests.checkOneDecoder(name)
     }
 }

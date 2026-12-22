@@ -140,6 +140,10 @@ import Testing
                     let bytes = data.span.bytes.extracting(start..<(start + count))
                     let expected = ~Self.reference(Array(data[start..<(start + count)]), from: ~register)
                     #expect(CRC32.updateRegister(register, bytes: bytes) == expected, "register \(register), start \(start), count \(count)")
+                    // Ending where its array ends: the 16-byte view (2026-12-21) and the tail's loads read nothing
+                    // past it.
+                    let exact = Array(data[..<(start + count)])
+                    #expect(CRC32.updateRegister(register, bytes: exact.span.bytes.extracting(start...)) == expected, "at the end, \(start), \(count)")
                 }
             }
         }

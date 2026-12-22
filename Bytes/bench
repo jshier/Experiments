@@ -12,7 +12,9 @@
 #   ./bench portable-no-c --filter '.*CRC.*'
 #
 # The portable builds run only the rows in Benchmarks/portable-subset.txt (one --filter per line: what the
-# builds change; the codecs' and ciphers' rows are BytesCompression's, ../BytesCompression/bench) unless given a --filter of their own; `--filter '.*'` runs every row.
+# builds change: CryptoBenchmarks' ciphers and hashes among them; the codecs' rows are BytesCompression's,
+# ../BytesCompression/bench) unless given a --filter of their own; `--filter '.*'` runs every row.
+# One suite: `--target CryptoBenchmarks` (or BytesBenchmarks, Base64Benchmarks).
 # Use this rather than plain `swift package --disable-sandbox benchmark`, which also runs CryptoTiming and fails.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -20,7 +22,7 @@ cd "$(dirname "$0")"
 build=optimized
 case "${1:-}" in
 optimized | portable | portable-no-c) build=$1; shift ;;
--h | --help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+-h | --help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 
 case $build in

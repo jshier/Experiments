@@ -9,8 +9,9 @@ import Foundation
 import Synchronization
 import Testing
 
-/// Entries that are one item on the destination's volume (``DuplicatePolicy``), on the boot volume (case-insensitive
-/// APFS); the other volume types are `DuplicateBulkTests`'. A time limit on every test: a replacement that waits
+/// Entries that are one item on the destination's volume (``DuplicatePolicy``), on the tests' disk: names
+/// differing in case where it ignores case (a Mac's boot volume), the same name twice where it doesn't (`spelled(_:as:)`).
+/// The other volume types are `DuplicateBulkTests`'. A time limit on every test: a replacement that waits
 /// forever (a lost wake-up) is cancelled, which resumes it (a stop resumes every wait), and fails the test.
 @Suite(.diskLifetimes, .timeLimit(.minutes(1))) struct DuplicateTests {
     /// The review's 30 name pairs: one item exactly where the volume says so (APFS folds σ/ς and ß/ss, keeps the
@@ -46,8 +47,8 @@ import Testing
         let files = (0..<4).map { Array("contents \($0)".utf8) }
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
-        let steps: [Step] = [.file("x/a", 0), .file("x/A", 1), .file("x/b", 2), .file("x/c", 3)]
-        await #expect(throws: ExtractionError<DiskError, DecodingFailure>.disk(.exists("x/A"))) {
+        let steps: [Step] = [.file("x/a", 0), .file(spelled("x/A", as: "x/a"), 1), .file("x/b", 2), .file("x/c", 3)]
+        await #expect(throws: ExtractionError<DiskError, DecodingFailure>.disk(.exists(spelled("x/A", as: "x/a")))) {
             _ = try await extract(steps, source: GatedSource(files), into: destination, settings: duplicateSettings(.fail, stops: true))
         }
         let found = try items(in: directory.path("out/x"))
@@ -65,7 +66,7 @@ import Testing
             let destination = try Destination(directory.filePath("out"))
             defer { destination.close() }
             let steps: [Step] = [
-                .file("k/a", 0, hardLinked: true), .hardLink("k/a2", to: 0), .file("k/A", 1, hardLinked: true), .hardLink("k/b", to: 2),
+                .file("k/a", 0, hardLinked: true), .hardLink("k/a2", to: 0), .file(spelled("k/A", as: "k/a"), 1, hardLinked: true), .hardLink("k/b", to: 2),
             ]
             let report = try await extract(steps, files: files, ordering: ordering, into: destination, settings: duplicateSettings(.keepFirst))
             let tree = try readTree(directory.path("out"), including: [.contents, .hardLinks])
@@ -80,7 +81,7 @@ import Testing
             let destination = try Destination(directory.filePath("out"))
             defer { destination.close() }
             let steps: [Step] = [
-                .file("k/a", 0, hardLinked: true), .hardLink("k/a2", to: 0), .file("k/A", 1), .hardLink("k/b", to: 0),
+                .file("k/a", 0, hardLinked: true), .hardLink("k/a2", to: 0), .file(spelled("k/A", as: "k/a"), 1), .hardLink("k/b", to: 0),
             ]
             let report = try await extract(steps, files: files, ordering: ordering, into: destination, settings: duplicateSettings(.keepLast))
             let tree = try readTree(directory.path("out"), including: [.contents, .hardLinks])
@@ -101,7 +102,7 @@ import Testing
         let files = (0..<2).map { Array("tar \($0)".utf8) }
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
-        let steps: [Step] = [.file("t/a", 0), .hardLinkPath("t/b", target: "t/a"), .file("t/A", 1), .hardLinkPath("t/c", target: "t/A")]
+        let steps: [Step] = [.file("t/a", 0), .hardLinkPath("t/b", target: "t/a"), .file(spelled("t/A", as: "t/a"), 1), .hardLinkPath("t/c", target: spelled("t/A", as: "t/a"))]
         let report = try await extract(steps, files: files, ordering: ordering, into: destination, settings: duplicateSettings(policy))
         let tree = try readTree(directory.path("out"), including: [.contents, .hardLinks])
         let survivor = tree["t/a"] ?? tree["t/A"]
@@ -130,23 +131,23 @@ import Testing
         do {
             let destination = try Destination(directory.filePath("keepFirst"))
             defer { destination.close() }
-            let steps: [Step] = [.file("n/x", 0), .attachments("n/x", attribute: first), .file("n/X", 1), .attachments("n/X", attribute: late)]
+            let steps: [Step] = [.file("n/x", 0), .attachments("n/x", attribute: first), .file(spelled("n/X", as: "n/x"), 1), .attachments(spelled("n/X", as: "n/x"), attribute: late)]
             try await extract(steps, files: files, ordering: ordering, into: destination, settings: duplicateSettings(.keepFirst))
             let tree = try readTree(directory.path("keepFirst"), including: [.contents, .attributes])
-            #expect(tree["n/x"]?.attributes?["com.example.t"] == first, "\(tree)")
+            #expect(tree["n/x"]?.attributes?["com.example.t"] == kept(first, .extendedAttributes), "\(tree)")
         }
         do {
             let destination = try Destination(directory.filePath("keepLast"))
             defer { destination.close() }
             let steps: [Step] = [
-                .file("n/y", 0), .attachments("n/y", attribute: first), .file("n/Y", 1),
-                .file("n/z", 2), .attachments("n/z", attribute: first), .file("n/Z", 3), .attachments("n/Z", attribute: second),
+                .file("n/y", 0), .attachments("n/y", attribute: first), .file(spelled("n/Y", as: "n/y"), 1),
+                .file("n/z", 2), .attachments("n/z", attribute: first), .file(spelled("n/Z", as: "n/z"), 3), .attachments(spelled("n/Z", as: "n/z"), attribute: second),
             ]
             try await extract(steps, files: files, ordering: ordering, into: destination, settings: duplicateSettings(.keepLast))
             let tree = try readTree(directory.path("keepLast"), including: [.contents, .attributes])
             let y = tree["n/Y"] ?? tree["n/y"], z = tree["n/Z"] ?? tree["n/z"]
             #expect(y?.contents == files[1] && y?.attributes?["com.example.t"] == nil, "\(tree)")
-            #expect(z?.contents == files[3] && z?.attributes?["com.example.t"] == second, "\(tree)")
+            #expect(z?.contents == files[3] && z?.attributes?["com.example.t"] == kept(second, .extendedAttributes), "\(tree)")
         }
     }
 
@@ -174,7 +175,7 @@ import Testing
         settings.onJobWait = { _ in release(nil) }
         let report = try await Extraction.run(into: destination, source: source, settings: settings) { (planner: inout Planner<GatedSource>) throws(DiskError) in
             // Each earlier file under way (so waited for, then moved aside) before its replacement is planned.
-            for (earlier, later) in [(Step.file("s/f", 0, metadata: locked, attribute: Array("value".utf8)), Step.file("s/F", 1)), (.file("s/g", 2, metadata: locked), .file("s/G", 3))] {
+            for (earlier, later) in [(Step.file("s/f", 0, metadata: locked, attribute: Array("value".utf8)), Step.file(spelled("s/F", as: "s/f"), 1)), (.file("s/g", 2, metadata: locked), .file(spelled("s/G", as: "s/g"), 3))] {
                 try await plan([earlier], files: files, &planner)
                 guard case let .file(_, contents, _, _, _) = earlier else { continue }
                 await source.events.until { $0.started.contains(contents) }
@@ -205,10 +206,10 @@ import Testing
         defer { destination.close() }
         let time = EntryTimes(modification: Timestamp(seconds: 1_500_000_000))
         let steps: [Step] = [
-            .directory("m/d", mode: 0o700), .file("m/d/one", 0), .directory("m/D", mode: 0o750), .file("m/D/two", 1),
+            .directory("m/d", mode: 0o700), .file("m/d/one", 0), .directory(spelled("m/D", as: "m/d"), mode: 0o750), .file(spelled("m/D/two", as: "m/d/two"), 1),
             .directory("m/e", mode: 0o700), .directory("m/e", mode: 0o750),
             // The first listing's fix sets a time, the second's doesn't: one of them is applied.
-            .directory("m/f", mode: 0o700, times: time), .directory("m/F", mode: 0o750),
+            .directory("m/f", mode: 0o700, times: time), .directory(spelled("m/F", as: "m/f"), mode: 0o750),
         ]
         let files = (0..<2).map { Array("merged \($0)".utf8) }
         let report = try await extract(steps, source: GatedSource(files), into: destination, settings: duplicateSettings(policy))
@@ -229,7 +230,7 @@ import Testing
         let files = (0..<2).map { Array("file \($0)".utf8) }
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
-        let steps: [Step] = [.link("l/one", target: "t1"), .file("l/ONE", 0), .file("l/two", 1), .link("l/TWO", target: "t2")]
+        let steps: [Step] = [.link("l/one", target: "t1"), .file(spelled("l/ONE", as: "l/one"), 0), .file("l/two", 1), .link(spelled("l/TWO", as: "l/two"), target: "t2")]
         let report = try await extract(steps, files: files, ordering: ordering, into: destination, settings: duplicateSettings(policy))
         let found = try items(in: directory.path("out/l"))
         #expect(found.count == 2, "\(found)")
@@ -279,15 +280,15 @@ import Testing
         let report = try await Extraction.run(into: destination, source: source, settings: duplicateSettings(.keepFirst)) { (planner: inout Planner<GatedSource>) throws(DiskError) in
             try await plan([.file("blocker/x", 0)], files: files, &planner)
             try? FileManager.default.removeItem(at: blocker)
-            try await plan([.file("BLOCKER/X", 1)], files: files, &planner)
+            try await plan([.file(spelled("BLOCKER/X", as: "blocker/x"), 1)], files: files, &planner)
         }
         #expect(report.duplicatesDropped == 0 && report.failures.count == 1, "\(report.failures)")
-        #expect(listedItems(in: directory.path("out/BLOCKER")).first?.contents == files[1])
+        #expect(listedItems(in: directory.path("out/" + spelled("BLOCKER", as: "blocker"))).first?.contents == files[1])
         try Data("in the way".utf8).write(to: directory.path("out/taken"))
         // A large file whose create fails leaves no claim either.
         let pieces = GatedSource([], pieces: [Array(repeating: 1, count: 70_000)])
         let large = try await Extraction.run(into: destination, source: pieces, settings: duplicateSettings(.keepFirst)) { (planner: inout Planner<GatedSource>) throws(DiskError) in
-            for name in ["taken", "Taken"] {
+            for name in ["taken", spelled("Taken", as: "taken")] {
                 let file = try await withPathAsync(name) { path async throws(DiskError) in
                     try await planner.beginLargeFile(path, size: 70_000, first: RawSpan(), minimumPieceSize: 70_000)
                 }
@@ -314,9 +315,9 @@ import Testing
         #expect(!names.isSingle && folder.lastComponent?.string == "Two")
         let (single, solo) = try await expand([.file("solo.txt", 2)], as: "Solo")
         #expect(solo.isSingle && single.lastComponent?.string == "solo.txt")
-        // A device without root is skipped: one name, nothing there.
+        // A device without root is skipped: one name, nothing there. (Root, a container's usual user, makes it.)
         let (empty, device) = try await expand([.device(Array("dev".utf8))], as: "Device", allowsDevices: true)
-        #expect(device.isSingle && empty.lastComponent?.string == "Device")
+        #expect(device.isSingle && empty.lastComponent?.string == (geteuid() == 0 ? "dev" : "Device"))
         var merged = TopLevelNames()
         merged.add(solo)
         #expect(merged.isSingle)
@@ -334,8 +335,8 @@ import Testing
         let source = GatedSource([Array("claimed".utf8)])
         try await Extraction.run(into: destination, source: source) { (planner: inout Planner<GatedSource>) throws(DiskError) in
             try await plan([.file("q/File.txt", 0, metadata: EntryMetadata(times: EntryTimes(modification: time))), .link("q/link", target: "x")], files: source.files, &planner)
-            let file = try withPath("q/FILE.TXT") { path throws(DiskError) in try planner.claim(at: path) }
-            let folder = try withPath("Q") { path throws(DiskError) in try planner.claim(at: path) }
+            let file = try withPath(spelled("q/FILE.TXT", as: "q/File.txt")) { path throws(DiskError) in try planner.claim(at: path) }
+            let folder = try withPath(spelled("Q", as: "q")) { path throws(DiskError) in try planner.claim(at: path) }
             let link = try withPath("q/link") { path throws(DiskError) in try planner.claim(at: path) }
             let none = try withPath("q/none") { path throws(DiskError) in try planner.claim(at: path) }
             #expect(file?.kind == .file && file?.modification == time)
@@ -354,7 +355,7 @@ import Testing
             let link = try withPath("r/l") { path throws(DiskError) in try planner.reserveSymbolicLink(path) }
             let replaced = try withPath("r/n") { path throws(DiskError) in try planner.reserveSymbolicLink(path) }
             _ = try withPath("r/m") { path throws(DiskError) in try planner.reserveSymbolicLink(path, tag: 7) }
-            try await plan([.file("r/x", 0), .file("r/N", 1)], files: source.files, &planner)
+            try await plan([.file("r/x", 0), .file(spelled("r/N", as: "r/n"), 1)], files: source.files, &planner)
             try planner.fillSymbolicLink(link, target: Array("x".utf8).span.bytes)
             try planner.fillSymbolicLink(replaced, target: Array("x".utf8).span.bytes)
         }
@@ -396,12 +397,12 @@ import Testing
                 await source.events.until { $0.started.contains(0) }
                 if plannerWaits {
                     if !cancels { try await plan([.file("w/z", 2)], files: files, &planner) }
-                    let file = try await withPathAsync("w/F") { path async throws(DiskError) in
+                    let file = try await withPathAsync(spelled("w/F", as: "w/f")) { path async throws(DiskError) in
                         try await planner.beginLargeFile(path, size: files[1].count, first: RawSpan(), minimumPieceSize: files[1].count)
                     }
                     try await planner.piece(-1, of: file, at: 0, count: files[1].count)
                 } else {
-                    try await plan([.file("w/F", 1)], files: files, &planner)
+                    try await plan([.file(spelled("w/F", as: "w/f"), 1)], files: files, &planner)
                     if !cancels { try await plan([.file("w/z", 2)], files: files, &planner) }
                 }
             }
@@ -452,7 +453,7 @@ import Testing
         for pair in 0..<pairs {
             steps.append(.file("s\(pair % 7)/p\(pair)", 2 * pair))
             if pair % 5 == 0 { steps.append(.file("other/o\(pair)", 2 * pair + 1)) }
-            steps.append(.file("s\(pair % 7)/P\(pair)", 2 * pair + 1))
+            steps.append(.file(spelled("s\(pair % 7)/P\(pair)", as: "s\(pair % 7)/p\(pair)"), 2 * pair + 1))
         }
         let source = GatedSource(files, yields: yields)
         let planned = steps
@@ -530,7 +531,7 @@ import Testing
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
         let files = [Array("chain".utf8)]
-        let steps: [Step] = [.file("t/a", 0), .hardLinkPath("t/b", target: "t/a"), .hardLinkPath("t/A", target: "t/b")]
+        let steps: [Step] = [.file("t/a", 0), .hardLinkPath("t/b", target: "t/a"), .hardLinkPath(spelled("t/A", as: "t/a"), target: "t/b")]
         let report = try await extract(steps, files: files, ordering: ordering, into: destination, settings: duplicateSettings(.keepLast))
         let found = listedItems(in: directory.path("out/t"))
         #expect(found.count == 2 && found.allSatisfy { $0.contents == files[0] }, "\(found.map(\.name))")
@@ -545,7 +546,7 @@ import Testing
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
         let files = (0..<2).map { Array("refused \($0)".utf8) }
-        let steps: [Step] = [.file("n/x", 0), .file("n/X", 1), .attachments("n/X", attribute: Array("late".utf8))]
+        let steps: [Step] = [.file("n/x", 0), .file(spelled("n/X", as: "n/x"), 1), .attachments(spelled("n/X", as: "n/x"), attribute: Array("late".utf8))]
         let report = try await extract(steps, source: GatedSource(files), into: destination, settings: duplicateSettings(.fail))
         let tree = try readTree(directory.path("out"), including: [.contents, .attributes])
         #expect(tree["n/x"]?.contents == files[0] && tree["n/x"]?.attributes?["com.example.t"] == nil, "\(tree)")
@@ -584,8 +585,8 @@ import Testing
         // `.keepFirst`: the second `h/a` drops, written hidden, `h/b` linked to it. `.keepLast`: the first is replaced,
         // hidden for `h/b`.
         let steps: [Step] = policy == .keepFirst
-            ? [.file("h/a", 0), .file("h/A", 1, metadata: locked, hardLinked: true), .hardLink("h/b", to: 1)]
-            : [.file("h/a", 0, metadata: locked, hardLinked: true), .hardLink("h/b", to: 0), .file("h/A", 1)]
+            ? [.file("h/a", 0), .file(spelled("h/A", as: "h/a"), 1, metadata: locked, hardLinked: true), .hardLink("h/b", to: 1)]
+            : [.file("h/a", 0, metadata: locked, hardLinked: true), .hardLink("h/b", to: 0), .file(spelled("h/A", as: "h/a"), 1)]
         let report = try await extract(steps, source: GatedSource(files), into: destination, settings: duplicateSettings(policy))
         let tree = try readTree(directory.path("out"), including: [.contents, .flags])
         #expect(tree["h/b"]?.flags.map { $0 & FileFlags([.immutable, .noDump]).rawValue } == FileFlags([.immutable, .noDump]).rawValue, "\(tree)")
@@ -602,7 +603,7 @@ import Testing
         defer { destination.close() }
         let files = [Array("self".utf8)]
         let progress = ExtractionProgress(expectedEntries: 4, expectedBytes: files[0].count)
-        let steps: [Step] = [.file("s/a", 0, hardLinked: true), .hardLink("s/A", to: 0), .hardLinkPath("s/a", target: "s/a"), .hardLinkPath("s/A", target: "s/a")]
+        let steps: [Step] = [.file("s/a", 0, hardLinked: true), .hardLink(spelled("s/A", as: "s/a"), to: 0), .hardLinkPath("s/a", target: "s/a"), .hardLinkPath(spelled("s/A", as: "s/a"), target: "s/a")]
         let report = try await extract(steps, source: GatedSource(files), into: destination, settings: duplicateSettings(.keepLast, progress: progress))
         #expect(progress.entries == 4 && progress.fractionCompleted == 1)
         #expect(report.failures.isEmpty && report.duplicatesDropped == 0)
@@ -637,8 +638,8 @@ import Testing
         let files = (0..<2).map { Array("cluster \($0)".utf8) }
         let source = GatedSource(files, pieces: [Array(repeating: 5, count: 70_000)])
         let report = try await Extraction.run(into: destination, source: source, settings: duplicateSettings(policy)) { (planner: inout Planner<GatedSource>) throws(DiskError) in
-            try await plan([.file("c/DATA", 0), .file("c/data/x.txt", 1, hardLinked: true), .hardLink("c/y.txt", to: 1)], files: files, &planner)
-            let large = try await withPathAsync("c/data/big") { path async throws(DiskError) in
+            try await plan([.file("c/DATA", 0), .file(spelled("c/data/x.txt", as: "c/DATA/x.txt"), 1, hardLinked: true), .hardLink("c/y.txt", to: 1)], files: files, &planner)
+            let large = try await withPathAsync(spelled("c/data/big", as: "c/DATA/big")) { path async throws(DiskError) in
                 try await planner.beginLargeFile(path, size: 70_000, first: RawSpan(), minimumPieceSize: 70_000, hardLinked: true)
             }
             try await planner.piece(-1, of: large, at: 0, count: 70_000)
@@ -660,7 +661,7 @@ import Testing
         let destination = try Destination(directory.filePath("out"))
         defer { destination.close() }
         let files = (0..<2).map { Array("tar \($0)".utf8) }
-        let steps: [Step] = [.file("t/DATA", 0), .file("t/data/x.txt", 1), .hardLinkPath("t/l", target: "t/data/x.txt")]
+        let steps: [Step] = [.file("t/DATA", 0), .file(spelled("t/data/x.txt", as: "t/DATA/x.txt"), 1), .hardLinkPath("t/l", target: spelled("t/data/x.txt", as: "t/DATA/x.txt"))]
         let report = try await extract(steps, source: GatedSource(files), into: destination, settings: duplicateSettings(policy, stops: policy == .keepFirst))
         let found = listedItems(in: directory.path("out/t"))
         #expect(found.count == 1 && found.first?.contents == files[0], "\(found.map(\.name))")
@@ -685,7 +686,7 @@ import Testing
 
     /// A hidden item with a deny-delete ACL (its deferred record's): the probe directory is still removed, and the
     /// links keep the ACL.
-    @Test func hiddenItemsWithADenyDeleteACL() async throws {
+    @Test(.needs(.accessControlLists)) func hiddenItemsWithADenyDeleteACL() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let destination = try Destination(directory.filePath("out"))
@@ -697,7 +698,7 @@ import Testing
         let source = GatedSource(files)
         try await Extraction.run(into: destination, source: source, settings: duplicateSettings(.keepFirst)) { (planner: inout Planner<GatedSource>) throws(DiskError) in
             try await plan([.file("h/a", 0)], files: files, &planner)
-            let hidden = try await withPathAsync("h/A") { path async throws(DiskError) in
+            let hidden = try await withPathAsync(spelled("h/A", as: "h/a")) { path async throws(DiskError) in
                 try await planner.file(path, size: files[1].count, contents: 1, attachments: true, hardLinked: true)
             }
             try planner.addAccessControlList(acl.bytes.span.bytes, to: hidden)
@@ -720,8 +721,8 @@ import Testing
         let report = try await Extraction.run(into: destination, source: source, settings: duplicateSettings(.keepLast)) { (planner: inout Planner<GatedSource>) throws(DiskError) in
             try await plan([.file("r/x", 0)], files: files, &planner)
             await source.events.until { $0.released.contains(0) }
-            let link = try withPath("r/X") { path throws(DiskError) in try planner.reserveSymbolicLink(path) }
-            try planner.fillSymbolicLink(link, target: Array(repeating: 0x61, count: 1_100).span.bytes)
+            let link = try withPath(spelled("r/X", as: "r/x")) { path throws(DiskError) in try planner.reserveSymbolicLink(path) }
+            try planner.fillSymbolicLink(link, target: Array(repeating: 0x61, count: 5_000).span.bytes)
         }
         #expect(listedItems(in: directory.path("out/r")).isEmpty)
         #expect(report.duplicatesDropped == 1 && report.failures.count == 1, "\(report.failures)")

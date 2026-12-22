@@ -241,6 +241,8 @@ enum Shuffle {
         _ indices: (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>)
     ) -> (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>) {
         let offset = start &+ step &* bytesPerStep(T.byteCount)
+        // Unchecked, not SE-0525's `chunks(of:)` view (2026-12-21): steps overlap (each reads 64 bytes, `bytesPerStep`
+        // apart: 40 to 56), and a view's chunks don't.
         let packed = unsafe (
             span.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: SIMD16<UInt8>.self),
             span.unsafeLoadUnaligned(fromUncheckedByteOffset: offset &+ 16, as: SIMD16<UInt8>.self),

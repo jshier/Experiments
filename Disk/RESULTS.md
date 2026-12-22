@@ -13,6 +13,126 @@ swift package --traits SyscallCounting --scratch-path .build-syscalls --disable-
 Tools/bench-table Disk --metric 'wall|Disk syscalls|Malloc' syscalls disk-1
 ```
 
+## 2026-12-22: cold archives, one read-ahead for every mapped reader (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2–3)
+
+Every format read from a mapping got about 500 MB/s from a cold archive, a page fault at a time, where the disk gives 6 GB/s.
+Ways to copy 145.7 MB from a cold mapping to a new file, each byte summed first (a C probe, 5–11 rounds, fresh clones, medians;
+the time in the advice calls themselves apart):
+
+| Way | Cold | In the advice | Warm |
+|---|---:|---:|---:|
+| The mapping as it is, 8 MiB pieces | 257 ms | – | 23–25 ms |
+| `madvise(MADV_WILLNEED)`, all of it | 69 ms | 54 ms | 19 ms |
+| `madvise(MADV_WILLNEED)`, 32 MiB windows (what `ReadAhead` did) | 117 ms | 102 ms | 19 ms |
+| **`fcntl(F_RDADVISE)`, all of it** | **30 ms** | 5 ms | 23 ms |
+| `F_RDADVISE`, windows of 32 / 64 / 128 MiB | 37 / 38 / 37 ms | 3–6 ms | 23 ms |
+| `F_RDADVISE`, windows of 16 / 8 MiB | 60 / 66 ms | 3 ms | |
+| `pread` into an 8 MiB buffer (1 MiB) | 42 ms (58) | – | |
+| `pread` and `pwrite` on 2 / 4 / 8 threads | 45 / 41 / 39 ms | – | |
+| `fcopyfile` | 42 ms | – | |
+| Every page touched from 8 threads first | 77 ms | 62 ms | |
+
+- **`MADV_WILLNEED` waits on macOS**: 1.9 ms for 16 MiB, nearly the reading itself; `F_RDADVISE` starts the same reads in
+  0.7 ms, and costs 12 µs and 82 K instructions where they're cached already. It takes a descriptor, so `MappedFile` keeps the
+  one it was made with (files of 1 MiB up, 64 a process), closed when the mapping goes: no call more, the `close` later.
+- So writing from the mapping was never the slow part, and nothing else is needed: with the pages on their way it beats a
+  buffer (a copy more), several threads, and `fcopyfile`.
+- The window is a grid over the file (16 MiB stretches; a reader entering one has it and the next asked for, with three more:
+  `AskedStretches`), shared by all readers of the mapping, so that small entries, parallel runs, and parallel writers are read
+  ahead too, with one call for each 64 MiB however many they are. (Asked for one at a time, a verification of RAR's `howfar`,
+  266 MB in 29,210 entries, made 18 system calls where its threshold allows 8.) Before, a window was each reader's own, for pieces of 1 MiB and more.
+- `MADV_WILLNEED` over each piece just before it's read, after `F_RDADVISE`, takes 17% off a warm stored copy (92 → 77 M
+  cycles, the same faults and instructions) at a call for each piece: not adopted, not explained.
+
+What each format gained: `NativeZipArchive/Benchmarks/RESULTS.md`, `Native7z/RESULTS.md`, and the others', same date. All
+thresholds hold.
+
+## 2026-12-22: `PayloadPump` (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+Entries compressed one by one, read in pieces to an async body: stored, decoded inline, or (4 MiB and over) decoded by a child task beside the body.
+NativeLha's extraction is the first on it: 60 mallocs for 200 stored files with one writer, 64 for 2,000 (`NativeLha/Thresholds/`). No code of
+Disk's own changed.
+
+
+## 2026-12-22: one closure for every worker (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5.67; mallocs)
+
+A closure written in a task group's `addTask` is boxed for every task, whatever it captures: the operation is
+`@isolated(any)` and its context carries the isolation (40 bytes, 48 with a writer's index). Alike workers now start from
+one closure made before the first (BytesAsync's `ChildTaskBody`): Disk's writers, `forEachClaimed`'s workers,
+BytesCompressionAsync's decoders. What told them apart, their index, each takes from a counter as it runs. One malloc
+fewer per worker after the first in every loop; found from `CompressedFile-zst-32MiB`, whose count follows how many
+writers the disk's stalls start (74–86 against a limit of 81; now 76 usually, 81 with all five).
+
+What still varies there: a writer more is a task and its two slabs (3), a lane's node, and libdispatch's per-thread
+continuations (64 bytes, 0–5 a run).
+
+| Row (p90) | Limit before | After |
+|---|--:|--:|
+| `SDK-aar`, `-tar-gz`, `-cpgz` | 850, 806, 811 | 739, 702, 712 |
+| `StreamArchive-tar-4000files` | 352 | 325 |
+| `CompressedFile-bz2-32MiB` | 255 | 219 |
+| 7z `Extract-sdk-shaped`, `-solid-on-4000files` | 776, 368 | 685, 340 |
+| ZIP `Allocations-Extract-sdk-ditto`, `-2000-files`, `Verify-2000` | 873, 533, 169 | 778, 500, 150 |
+
+## 2026-12-21, night: tasks sized by the work, and one box fewer each (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; mallocs)
+
+Every threshold's history was read from git (17 commits). Ten rows of NativeAEA and Native7z stood above their first
+values, taken 2026-11-29 on a Mac with 8 performance and 2 efficiency cores; run here with workers sized for those cores
+(`-8P2E` rows), nine were below them already, and `SDK-aar` wasn't (664 against 656). What brought it, and the rest, down:
+
+| Change | Saves |
+|---|---|
+| A pass after the writers starts a worker for every 4 items (copies: 1), and runs one worker's worth itself: the directory pass goes level by level, and started up to 6 tasks for a level of one directory | ~60 for the SDK tree's 22 levels |
+| `withThrowingDiscardingTaskGroup` where writers start (and BytesCompressionAsync's decoders): the other group boxes each child's closure again | 1 a writer, 1 a decoder |
+| `count`, not `isEmpty` or `indices`, on arrays of records: those call the standard library's unspecialized code, which looks the conformance up | 29 of a process's first extraction |
+
+| Row (p90) | Threshold before | After |
+|---|--:|--:|
+| `Non-ASCII-names-2000-small-files`: later runs, a process's first | 0–1,050 | 70, **231** (0–240) |
+| `Single-writer-2000-forked-files`: the same | 0–400 | 54, **231** (0–240) |
+
+The non-ASCII row's range had been widened from 250 to 1,050 on 2026-12-11. The time is the same (24 interleaved rounds:
+`.aar` −0.6% and −8.4%, tar.gz +0.4%, zip +3.5%, minimums, on a Mac busy with Spotlight and Time Machine).
+
+## 2026-12-21: fewer allocations per writer (M3 Ultra 24P+8E, macOS 27.3, Swift 6.4.4; counts, other work running)
+
+NativeAEA's tar and cpio rows were 43 mallocs over their thresholds since 2026-12-13 (547 → 590), about two per writer:
+`FileOutput` grew with resource forks, and the writers' async frames took more of the task allocator's 1 KiB slabs.
+Fixed, and the rest of a writer's fixed cost cut with it (`Tools/allocations --history`, per extraction, 24 writers):
+
+| Per writer | Before | After |
+|---|--:|--:|
+| Task-allocator slabs | 7–8 (from the totals) | 2 |
+| Prepared files' arenas and lists (a second set, swapped with the first) | 4 | 2 |
+| Lane job nodes | 2 | 1 (one block for every node's storage) |
+
+- **Slabs:** the runtime keeps a slab that empties and takes later frames from it while they fit, so a task that first
+  takes 8 KiB (`reserveTaskStack()`, BytesAsync) needs no more. The writer is in a function of its own, called after
+  that: in the child task's closure it outgrew the task's first slab.
+- **Arenas:** a writer handed its prepared files to a lane and went on with a second arena, but it waits for the lane,
+  so the emptied one goes back and the second (1.5 MiB) is never made.
+
+| Row (p90 mallocs) | Threshold before | Measured before | After |
+|---|--:|--:|--:|
+| `StreamArchive-tar-1000files` / `-4000files` | 548 / 559 | 591 / 604 | 376 / 389 |
+| `StreamArchive-cpio-1000files` / `-4000files` | 538 / 549 | 581 / 590 | 369 / 376 |
+| `SDK-aar` / `-cpgz` / `-tar-gz` | 1,229 / 1,074 / 1,078 | 1,173 / 1,120 / 1,110 | 947 / 895 / 892 |
+| `CompressedFile-*` (one file; writers as needed, below) | 231–449 | 231–449 | 77–351 |
+| 7z `Extract-sdk-shaped` / `-solid-off-1000files` | 1,102 / 781 | as before | 859 / 542 |
+
+**Writers start as files need them** (`ARCHITECTURE.md` §5): one is started, and a writer taking a
+job while none waits for the next starts one for each job still queued, at least one. One stream's pieces start a few
+writers instead of 24 (gzip, 8 MiB: 182 → 75 mallocs, −3% instructions). Trees of many files still start all 24. An
+adversarial review modelled every interleaving of the queue (no job without a writer coming for it) and found that
+starting one at a time made a chain, 12.6 ms to start 24 writers on a pool kept busy with 1 ms tasks against 0.5: hence
+one per queued job. Holding starts back while the lanes have a backlog did nothing: the writers all start before the
+first lane is busy.
+
+**Instructions**: 1.13 G and 4.48 G for tar's rows, against 0.97 and 3.84 G recorded on 2026-12-11. It's macOS, not
+this code: the 2026-12-11 commit built and run today, interleaved, reads 1.13 and 4.48 G too (27.2.1 → 27.3.1; its
+mallocs 546 and 558). System calls stay at about 4.3 a file (create, write, attributes, close). Thresholds lowered, so a
+rise from here fails.
+
 ## 2026-12-19, later: `VolumeSlots`, slots shared by every extraction on a container (M3 Ultra 24P+8E, macOS 27.3, load 6–9)
 
 What a lone extraction pays for finding its container's pool and taking slots (baselines `followups-after` →

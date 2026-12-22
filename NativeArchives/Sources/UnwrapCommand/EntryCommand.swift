@@ -30,11 +30,20 @@ struct EntryCommand {
         // Unsafe: two descriptors written into the array's storage.
         guard unsafe pipe(&pipeEnds) == 0 else { throw EntryCommandError(message: "can't make a pipe: \(Self.errorText(errno))") }
         // Writes return `EPIPE` instead of raising the signal, whatever the process's disposition.
+        #if canImport(Darwin)
         _ = fcntl(pipeEnds[1], F_SETNOSIGPIPE, 1)
-        _ = fcntl(pipeEnds[1], F_SETFD, FD_CLOEXEC)
+        #endif // (Linux has no such flag: `unwrap` ignores the signal.)
+        for end in pipeEnds {
+            _ = fcntl(end, F_SETFD, FD_CLOEXEC)
+        }
 
+        #if canImport(Darwin)
         var actions: posix_spawn_file_actions_t?
         var attributes: posix_spawnattr_t?
+        #else
+        var actions = posix_spawn_file_actions_t()
+        var attributes = posix_spawnattr_t()
+        #endif
         // Unsafe: the spawn objects, initialized here and destroyed below.
         unsafe posix_spawn_file_actions_init(&actions)
         unsafe posix_spawnattr_init(&attributes)
@@ -43,8 +52,13 @@ struct EntryCommand {
             unsafe posix_spawnattr_destroy(&attributes)
         }
         unsafe posix_spawn_file_actions_adddup2(&actions, pipeEnds[0], STDIN_FILENO)
+        #if canImport(Darwin)
         unsafe posix_spawn_file_actions_addinherit_np(&actions, STDOUT_FILENO)
         unsafe posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO)
+        let onlyThese = POSIX_SPAWN_CLOEXEC_DEFAULT
+        #else
+        let onlyThese: Int32 = 0 // The archive's files are opened with `O_CLOEXEC`, as Disk opens every file.
+        #endif
         var defaults = sigset_t()
         unsafe sigemptyset(&defaults)
         // Ignored here and inherited across `execve`: `SIGPIPE` (unwrap sees `EPIPE`), `SIGINT` and `SIGTERM` (routed to
@@ -57,7 +71,7 @@ struct EntryCommand {
         unsafe sigemptyset(&unblocked)
         unsafe posix_spawnattr_setsigmask(&attributes, &unblocked)
         unsafe posix_spawnattr_setpgroup(&attributes, 0)
-        unsafe posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP))
+        unsafe posix_spawnattr_setflags(&attributes, Int16(Int32(POSIX_SPAWN_SETSIGDEF) | Int32(POSIX_SPAWN_SETSIGMASK) | onlyThese | Int32(POSIX_SPAWN_SETPGROUP)))
 
         let added = Set(environment.map(\.name))
         var environmentLines: [[UInt8]] = ProcessInfo.processInfo.environment.compactMap { added.contains($0.key) ? nil : Array("\($0.key)=\($0.value)".utf8) }

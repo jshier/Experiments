@@ -36,11 +36,13 @@
 #
 # Environment: FORMAT (text|tsv), BODY (1: print each loop's blocks, in address order, with gaps marked), REQUIRE /
 # FORBID (comma-separated mnemonics, with or without their numeric or lane suffix: `zip` matches `zip1.16b`, `bl`
-# doesn't match `tbl` or `blr`; checked against the innermost loops), LOOPS_CONST (a file of
+# doesn't match `tbl` or `blr`; checked against the innermost loops), FORBID_OPERAND (a Perl regex no instruction of
+# a passing innermost loop may have in its operands: `\[sp`, spills; with --tsv, every loop's count of such
+# instructions in a 13th column), LOOPS_CONST (a file of
 # `objdump -r -s --section=__const` output), LOOPS_SYMBOLS (`nm -p -a`: the symbol table in its order), LOOPS_RELOCS
 # (`otool -r`) and LOOPS_SECTIONS (`objdump -h`), for reading jump tables; LOOPS_JOBS and LOOPS_TMP for analyzing in
 # parallel. Output is the same whatever Perl's hash order (every hash is read in sorted order).
-# Exit status 1 if REQUIRE/FORBID are given and some copy of a function has no innermost loop satisfying them; 2 if a
+# Exit status 1 if REQUIRE/FORBID/FORBID_OPERAND are given and some copy of a function has no innermost loop satisfying them; 2 if a
 # parallel worker failed.
 use strict;
 use warnings;
@@ -49,7 +51,9 @@ no warnings 'portable';   # addresses above 0xffffffff in linked binaries
 my $format = $ENV{FORMAT} // 'text';
 my %require = map { $_ => 1 } grep { length } split /,/, ($ENV{REQUIRE} // '');
 my %forbid = map { $_ => 1 } grep { length } split /,/, ($ENV{FORBID} // '');
-my $checking = %require || %forbid;
+# FORBID_OPERAND: a Perl regex no instruction's operands may match (`\[sp`: a spill or a reload in the loop).
+my $forbid_operand = length($ENV{FORBID_OPERAND} // '') ? qr/$ENV{FORBID_OPERAND}/ : undef;
+my $checking = %require || %forbid || defined $forbid_operand;
 # Notes and check results for stderr: in program order with stdout (flushed first), or marked in a worker's stdout.
 my $in_worker = 0;
 sub err { if ($in_worker) { print "\x01$_[0]" } else { STDOUT->flush; print STDERR $_[0] } }
@@ -981,6 +985,8 @@ sub analyze {
             $lane++ if $base =~ /^(mov|ins|umov|smov)$/ && $o =~ /\bv\d+(\.\w+)?\[\d+\]/ && $o =~ /\b[wx]\d+\b/;
             $calls++ if $base =~ /^(bl|blr|blraa|blrab|blraaz|blrabz)$/;
         }
+        # The instructions whose operands match FORBID_OPERAND (relocations and comments aren't operands).
+        my @operand_hits = defined $forbid_operand ? grep { $_->{operands} =~ $forbid_operand } @insns[@indexes] : ();
         my $verdict = $v128 ? 'vector128' : $v64 ? 'vector64' : 'scalar';
         $verdict .= '+lane-moves' if $lane;
         $verdict .= '+calls' if $calls;
@@ -1012,13 +1018,15 @@ sub analyze {
             };
             my $ok = !grep { !$present->($_) } keys %require;
             $ok &&= !grep { $present->($_) } keys %forbid;
+            $ok &&= !@operand_hits;
             $satisfied ||= $ok;
         }
 
         if ($format eq 'tsv') {
+            # With FORBID_OPERAND, a 13th column: how many of the loop's instructions have a matching operand.
             print join("\t", $name, "loop$number", sprintf("%x", $from), sprintf("%x", $to), scalar @indexes, $loop->{depth},
                 $innermost ? 'innermost' : 'outer', $verdict, $mix, join(',', map { sprintf "%x", $_ } @headers), $runs,
-                $kind), "\n";
+                $kind, defined $forbid_operand ? (scalar @operand_hits) : ()), "\n";
             next;
         }
         printf "  loop %d  0x%x–0x%x  %d instructions  depth %d%s  %s%s\n", $number, $from, $to, scalar @indexes, $loop->{depth},
@@ -1032,6 +1040,12 @@ sub analyze {
             print "    $header_text\n";
         }
         print "    $mix\n";
+        if (@operand_hits) {
+            my @shown = @operand_hits > 4 ? @operand_hits[0 .. 3] : @operand_hits;
+            printf "    %d with operands matching /%s/: %s%s\n", scalar @operand_hits, $ENV{FORBID_OPERAND},
+                join('; ', map { sprintf "%x: %s %s", $_->{address}, $_->{mnemonic}, $_->{operands} } @shown),
+                @operand_hits > 4 ? '; …' : '';
+        }
         next unless $ENV{BODY};
         for my $r (0 .. $#runs) {
             if ($r > 0) {
@@ -1051,7 +1065,8 @@ sub analyze {
 
     if ($checking) {
         err(($satisfied ? "ok" : "FAIL") . ": $name: require [" . join(',', sort keys %require) . "] forbid ["
-            . join(',', sort keys %forbid) . "] in an innermost loop\n");
+            . join(',', sort keys %forbid) . "]"
+            . (defined $forbid_operand ? " forbid-operand /$ENV{FORBID_OPERAND}/" : '') . " in an innermost loop\n");
     }
     return $satisfied || !$checking;
 }

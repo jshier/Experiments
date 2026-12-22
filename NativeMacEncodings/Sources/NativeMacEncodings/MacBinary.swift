@@ -103,17 +103,7 @@ enum MacBinary {
     static func header(_ input: RawSpan, version: Int) throws(MacEncodingError) -> Header {
         var reader = AlignedBytesReader(input)
         guard let fields = try? reader.read(Fields.self) else { throw .notRecognized }
-        // As Apple's `macbinary` writes them: type, creator, the flags it keeps, position, folder; in the extended
-        // info, the extended flags it keeps (at offset 8) and the script (9).
-        var finderInfo = FinderInfo()
-        finderInfo.type = fields.type
-        finderInfo.creator = fields.creator
-        finderInfo.flags = (UInt16(fields.flagsHigh) << 8 | UInt16(fields.flagsLow)) & FinderInfo.macBinaryKeptFlags
-        finderInfo.vertical = fields.vertical
-        finderInfo.horizontal = fields.horizontal
-        finderInfo.folder = fields.folder
-        finderInfo.extendedInfo[8] = fields.extendedFlags & FinderInfo.keptExtendedFlags
-        finderInfo.extendedInfo[9] = fields.script
+        let finderInfo = finderInfo(fields)
         let secondary = version >= 2 ? fields.secondaryHeaderLength : 0
         let dataStart = 128 + padded(secondary)
         let dataLength = fields.dataLength, resourceLength = fields.resourceLength
@@ -126,5 +116,22 @@ enum MacBinary {
             created: Timestamp(macLocal: fields.created), modified: Timestamp(macLocal: fields.modified),
             data: dataStart..<(dataStart + dataLength), resource: resourceStart..<(resourceStart + resourceLength)
         )
+    }
+}
+
+extension MacBinary {
+    /// As Apple's `macbinary` writes them: type, creator, the flags it keeps, position, folder; in the extended info, the
+    /// extended flags it keeps (at offset 8) and the script (9).
+    static func finderInfo(_ fields: Fields) -> FinderInfo {
+        var finderInfo = FinderInfo()
+        finderInfo.type = fields.type
+        finderInfo.creator = fields.creator
+        finderInfo.flags = (UInt16(fields.flagsHigh) << 8 | UInt16(fields.flagsLow)) & FinderInfo.macBinaryKeptFlags
+        finderInfo.vertical = fields.vertical
+        finderInfo.horizontal = fields.horizontal
+        finderInfo.folder = fields.folder
+        finderInfo.extendedInfo[8] = fields.extendedFlags & FinderInfo.keptExtendedFlags
+        finderInfo.extendedInfo[9] = fields.script
+        return finderInfo
     }
 }

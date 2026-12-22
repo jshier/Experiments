@@ -93,7 +93,14 @@ struct MacContents: PieceSource {
         switch contents {
         case let .mapped(range):
             let mapping = mapping
-            try await EntryError<Never>.fromDisk { () async throws(DiskError) in try await output.write(mapping.bytes.extracting(range)) }
+            var position = range.lowerBound
+            while position < range.upperBound {
+                // To where the next stretch has to be asked for: whole, for most.
+                let next = min(mapping.readAhead(at: position, within: range), range.upperBound)
+                let start = position
+                try await EntryError<Never>.fromDisk { () async throws(DiskError) in try await output.write(mapping.bytes.extracting(start..<next)) }
+                position = next
+            }
         case let .piece(index, count):
             let buffers = pool!.buffers
             try await EntryError<Never>.fromDisk { () async throws(DiskError) in try await output.write(buffers.bytes(index, count: count)) }
@@ -242,6 +249,7 @@ extension MacEncodedFile {
             // Unsafe: buffers over the mapping and the pool's staging, to the decoder. Safe: `mapped` and `pool` are
             // held for the whole extraction, and this decoder is the staging's only user.
             var decoder = try unsafe BinHexDecoder(text: mapped.buffer(textStart..<mapped.count), staging: pool.staging)
+            decoder.readAhead(of: mapped, from: textStart)
             let resourceBytes = try await Self.planBinHex(
                 &decoder, &planner, name: names[0], metadata: Self.metadata(files[0]), finderInfo: files[0].finderInfo,
                 pool: pool, options: options
@@ -256,6 +264,7 @@ extension MacEncodedFile {
                 // are held for the whole extraction, and one decoder at a time uses the staging (each ends with its
                 // turn).
                 var decoder = unsafe UUDecoder(input: mapped.buffer(0..<mapped.count), section: section, staging: pool.staging)
+                decoder.readAhead(of: mapped)
                 var metadata = EntryMetadata()
                 if !options.archiveUtility { metadata.mode = section.mode & 0o777 }
                 summary.dataForkBytes += try await Self.planStreamed(&decoder, &planner, name: names[index], metadata: metadata, pool: pool)
@@ -451,9 +460,8 @@ extension MacEncodedFile {
     /// `com.apple.FinderInfo`, unless it's all zeros.
     private static func addFinderInfo(_ finderInfo: FinderInfo?, to token: EntryToken, _ planner: inout Planner<MacContents>) throws(DiskError) {
         guard let finderInfo, !finderInfo.isZero else { return }
-        let bytes = finderInfo.bytes
         var blob = ExtendedAttributeBlob()
-        blob.append(name: "com.apple.FinderInfo", value: bytes.span.bytes)
+        blob.append(finderInfo)
         try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token)
     }
 
@@ -573,6 +581,7 @@ extension MacEncodedFile {
             let staging = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[..<(buffer.count - verifyScratch)])
             var scratch = unsafe MutableRawSpan(_unsafeBytes: UnsafeMutableRawBufferPointer(rebasing: buffer[(buffer.count - verifyScratch)...]))
             var decoder = try unsafe BinHexDecoder(text: mapped.buffer(textStart..<mapped.count), staging: staging)
+            decoder.readAhead(of: mapped, from: textStart)
             while decoder.dataRemaining > 0 {
                 try checkCancellation()
                 _ = try scratch.withOutputRawSpan { output throws(MacEncodingError) -> Int in
@@ -595,6 +604,7 @@ extension MacEncodedFile {
             let staging = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[..<(buffer.count - verifyScratch)])
             var scratch = unsafe MutableRawSpan(_unsafeBytes: UnsafeMutableRawBufferPointer(rebasing: buffer[(buffer.count - verifyScratch)...]))
             var decoder = unsafe UUDecoder(input: mapped.buffer(0..<mapped.count), section: section, staging: staging)
+            decoder.readAhead(of: mapped)
             var total = 0
             while !decoder.finished {
                 try checkCancellation()

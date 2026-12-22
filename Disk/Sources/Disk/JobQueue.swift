@@ -74,6 +74,13 @@ extension DiskError {
 /// path bytes (or is empty), not by every pop: then it refills the queue in one run instead of waking once per job.
 /// (BytesAsync's `AsyncQueue` is the general queue: it hands each element to a waiting consumer and wakes a producer
 /// per pop, and carries no bytes beside its elements.)
+///
+/// It also says when more consumers are worth starting, so an extraction starts writers as its files need them: a job
+/// taken while no consumer waits for one names the next consumers to start (``Taken/starts``), up to the limit: one for
+/// each job still queued, and at least one. Its taker starts them before it works on the job, so a job never waits for a
+/// busy consumer while another could be started: whichever job is queued next finds a consumer waiting, or one on its way
+/// that starts another when it takes a job. (One started at a time made a chain: with the thread pool busy, each waited
+/// its turn there only after the one before had, and again as they ended.)
 @safe
 final class JobQueue<Job: Sendable>: @unchecked Sendable {
     // Unchecked: `ring` and `paths` are written by the pusher and read by poppers only under `state`'s lock (their
@@ -92,6 +99,8 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
         var pathTail = 0
         var pathUsed = 0
         var closed = false
+        /// Consumers started, or named to be (``Taken/starts``). The caller starts the first.
+        var started = 1
         var consumers: WaiterQueue<Continuation<Void, Never>>
         var producers: WaiterQueue<Continuation<Void, Never>>
 
@@ -105,6 +114,7 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
     /// `capacity` slots, uninitialized but for the jobs queued: `head..<head + count` (wrapping), in the state.
     private let ring: UnsafeMutablePointer<Slot>
     private let capacity: Int
+    private let consumerLimit: Int
     private let paths: RawStorage
     private let pathCapacity: Int
     /// The state's `count`, stored under the lock after every change, read without it by ``tryPop(pathInto:)``: a
@@ -119,15 +129,17 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
     /// - Parameters:
     ///   - capacity: Jobs held at once.
     ///   - pathBytes: Bytes of paths held at once (at least `PATH_MAX`).
-    ///   - waiters: Consumers expected to wait at once, reserved for.
-    init(capacity: Int, pathBytes: Int, waiters: Int) {
+    ///   - consumers: The most consumers started, the first by the caller and the rest as ``Taken/starts`` says. Room to
+    ///     wait is reserved for all of them.
+    init(capacity: Int, pathBytes: Int, consumers: Int) {
         self.capacity = max(1, capacity)
+        consumerLimit = consumers
         // Unsafe: a raw allocation of slots. Safe: owned by the queue and freed in `deinit`; a slot is initialized
         // only while it holds a job (`offer`, `pop`, `deinit`).
         unsafe ring = .allocate(capacity: self.capacity)
         pathCapacity = max(pathBytes, Int(PATH_MAX) * 4)
         paths = RawStorage(byteCount: pathCapacity, alignment: RawStorage.small)
-        state = Mutex(State(consumers: WaiterQueue(capacity: waiters), producers: WaiterQueue(capacity: 2)))
+        state = Mutex(State(consumers: WaiterQueue(capacity: consumers), producers: WaiterQueue(capacity: 2)))
     }
 
     deinit {
@@ -158,9 +170,19 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
         return state.pathTail - state.pathHead > count ? state.pathHead : nil
     }
 
+    /// A job taken from the queue.
+    struct Taken {
+        var job: Job
+        /// Bytes of its path, copied into the consumer's buffer.
+        var pathCount: Int
+        /// The indexes of the consumers to start now, before working on the job: none while one waits for the next job,
+        /// or once the limit is reached.
+        var starts: Range<Int>
+    }
+
     /// What `pop` does, decided under the lock: noncopyable, as it carries a producer's continuation out.
     private enum Take: ~Copyable {
-        case job(Job, Int, Continuation<Void, Never>?)
+        case job(Taken, Continuation<Void, Never>?)
         case done
         case wait
     }
@@ -224,14 +246,14 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
     /// Takes the oldest job, copying its path bytes into `pathBuffer` (``WriterCore/pathCapacity`` bytes: one path, or
     /// two with a NUL between them) with a NUL after them; suspends while the queue is empty. `nil` once it's closed
     /// and empty.
-    nonisolated(nonsending) func pop(pathInto pathBuffer: UnsafeMutableRawPointer) async -> (job: Job, pathCount: Int)? {
+    nonisolated(nonsending) func pop(pathInto pathBuffer: UnsafeMutableRawPointer) async -> Taken? {
         while true {
             // Unsafe: the caller's buffer to `take`. Safe: the caller's contract, as `take` needs.
             let take: Take = state.withLock { unsafe self.take(pathInto: pathBuffer, &$0) }
             switch consume take {
-            case let .job(job, count, producer):
+            case let .job(taken, producer):
                 producer?.resume()
-                return (job, count)
+                return taken
             case .done:
                 return nil
             case .wait:
@@ -246,14 +268,14 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
 
     /// The oldest job, as ``pop(pathInto:)`` takes it, if one is queued now; `nil` (never suspending) if none is, closed
     /// or not. A writer holding prepared files takes its next job this way, and writes them before it waits.
-    func tryPop(pathInto pathBuffer: UnsafeMutableRawPointer) -> (job: Job, pathCount: Int)? {
+    func tryPop(pathInto pathBuffer: UnsafeMutableRawPointer) -> Taken? {
         if queued.load(ordering: .relaxed) == 0 { return nil }
         // Unsafe: the caller's buffer to `take`. Safe: the caller's contract, as `take` needs.
         let take: Take = state.withLock { unsafe self.take(pathInto: pathBuffer, &$0) }
         switch consume take {
-        case let .job(job, count, producer):
+        case let .job(taken, producer):
             producer?.resume()
-            return (job, count)
+            return taken
         case .done:
             return nil
         case .wait:
@@ -274,17 +296,26 @@ final class JobQueue<Job: Sendable>: @unchecked Sendable {
         unsafe pathBuffer.copyMemory(from: paths.base + start, byteCount: count)
         // Unsafe: the NUL after them. Safe: within the caller's buffer, as above.
         unsafe pathBuffer.storeBytes(of: 0, toByteOffset: count, as: UInt8.self)
-        let job = slot.job
         state.head = (state.head + 1) % capacity
         state.count -= 1
         queued.store(state.count, ordering: .relaxed)
         state.pathTail = start + count
         state.pathUsed -= count
+        let started = state.started
+        if started < consumerLimit, state.consumers.isEmpty, !(state.closed && state.isEmpty) {
+            state.started += min(consumerLimit - started, max(1, state.count))
+        }
+        let taken = Taken(job: slot.job, pathCount: count, starts: started..<state.started)
         // A waiting producer is woken at the low-water mark. Some pop reaches it: an empty queue meets it.
         guard !state.producers.isEmpty, state.count <= capacity / 2, state.pathUsed <= pathCapacity / 2 else {
-            return .job(job, count, nil)
+            return .job(taken, nil)
         }
-        return .job(job, count, state.producers.popFirst())
+        return .job(taken, state.producers.popFirst())
+    }
+
+    /// Consumers started, the first included.
+    var consumersStarted: Int {
+        state.withLock { $0.started }
     }
 
     /// No more jobs: waiting consumers finish once the queue is empty, and waiting producers give up.

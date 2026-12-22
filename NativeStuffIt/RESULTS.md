@@ -3,6 +3,30 @@
 The plan and its progress: `Writeups/StuffIt-Plan-2026-12-12.md`. The codec's own numbers (method 13, memory to memory)
 are BytesCompression's (`BytesCompression/RESULTS.md`, "StuffIt method 13").
 
+## 2026-12-22: cold archives (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2–3)
+
+Whole `unwrap expand` runs from a fresh APFS clone (its own page cache: cold; read once first: warm), before and after interleaved, medians in ms (Disk's shared read-ahead, `Disk/RESULTS.md`, same date). A classic archive of one stored fork, 145.7 MB: expand
+266 → 54 cold (−80%), 37 → 37 warm; test 179 → 34 cold, 17 → 17 warm. Compressed forks, encrypted ones, and StuffIt X's streams ask
+the same way (`ForkReader.readAhead`, `readOn`); no large sample of those to time.
+
+## 2026-12-22: verification on every core, classic and StuffIt 5 (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; baselines `check-each-before` → `check-each-after`)
+
+`verify(workers:password:)` checks a fork an item through BytesAsync's `checkEach`; StuffIt X stays in its streams' order. The
+rows that were there now ask for one worker, which runs inline: the same mallocs. `Verify-parallel` is `application` with up to
+8 workers (its 1.6 MB of forks need 2).
+
+| Row | Instructions | Mallocs | Wall |
+|---|--:|--:|--:|
+| Verify-application | 19.5 M → 19.5 M | 2 → 2 | 2.29 → 2.32 ms |
+| Verify-icons | 7.43 M → 7.47 M | 2 → 2 | 665 → 681 µs |
+| Verify-solid (StuffIt X) | 639 M → 638 M | 19 → 19 | 80 → 79 ms |
+| Verify-parallel | — → 19.6 M | — → 19 | — → 1.35 ms |
+
+The 30–40 µs more a call is probably the move to the global executor and back, once (`unwrap` is there already): not isolated.
+
+("Before" was built with BytesCompression from earlier the same day, without its gzip padding, RAR, LZX and Brotli changes;
+everything else was the same. The mallocs, and the opening rows, don't depend on it.)
+
 ## 2026-12-12 first benchmarks, and paths kept as bytes (baselines `initial` → `byte-paths`; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
 
 `swift package --disable-sandbox benchmark` (every row under 5 s; samples from `Tools/test-data fetch
@@ -136,3 +160,21 @@ counts"). Verification is sequential; extraction (the writers decode) looped in 
 | | default | 0.16 s | 0.14 s | 0.87 G | 0.59 G | 0.681 |
 
 No difference; the samples hold no archive with thousands of entries, so many small forks in parallel are unmeasured.
+
+## StuffIt X's headers read by the word (2026-12-21; Apple M3 Ultra 24P+8E, macOS 27.3.1, Swift 6.4.4)
+
+`StuffItX.Bits` read one bit at a time, and since the Bytes API review (2026-12-15) made a reader and an error mapping
+for every header byte: Open-solid had gone from 3.15 to 3.23 M instructions. It's now Bytes'
+`BitRegister<LeastSignificantFirst>`: a P2 number comes out of one refill (its count by trailing ones, its value's end by
+clearing the count's 1s), and the bit loop is left for a number longer than a refill, past the limit, or cut short.
+
+| Row | Before the review | Before | After |
+|---|--:|--:|--:|
+| Open-solid (iGlasses, 54 entries), instructions | 3.15 M | 3.23 M | **2.32 M** |
+| Open-application, Open-icons (classic headers) | 290 K, 611 K | 292 K, 594 K | 289 K, 591 K |
+
+`StuffItXBitsTests` compares it with the format's definition read a bit at a time: the same values, positions, and
+errors, on 400 random inputs cut at every length, and on numbers at the limits.
+
+The recorded +4.7% (OrgPlus) and +2.2% (YellowView) of the command-line tool weren't StuffIt's: every archive cost the
+tool the same 8–9 M more since 1.2.1 (`Unwrap/RESULTS.md`, 2026-12-21).

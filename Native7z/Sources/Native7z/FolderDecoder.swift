@@ -1,5 +1,6 @@
 internal import Bytes
 internal import BytesCompression
+internal import BytesCrypto
 internal import Disk
 
 /// Decodes folders: wires each folder's coder graph from coder objects it keeps (their decoders' windows and buffers
@@ -8,12 +9,14 @@ internal import Disk
 /// One per decoding task: a writer's, a folder worker's, or a listing's.
 final class FolderDecoder {
     private let archive: ArchiveStorage
+    private let readsWhole: Bool
     /// Coders by their position in the folder.
     private var coders: [CoderObject] = []
 
     private enum CoderObject {
         case copy(CopyStream)
         case decoder(DecoderStream)
+        case brotli(BrotliStream)
         case filter(FilterStream)
         case aes(AESStream)
         case bcj2(BCJ2Stream)
@@ -22,6 +25,7 @@ final class FolderDecoder {
             switch self {
             case let .copy(stream): stream
             case let .decoder(stream): stream
+            case let .brotli(stream): stream
             case let .filter(stream): stream
             case let .aes(stream): stream
             case let .bcj2(stream): stream
@@ -33,6 +37,7 @@ final class FolderDecoder {
             switch self {
             case let .copy(stream): stream.input
             case let .decoder(stream): stream.input
+            case let .brotli(stream): stream.input
             case let .filter(stream): stream.input
             case let .aes(stream): stream.input
             case let .bcj2(stream):
@@ -47,11 +52,13 @@ final class FolderDecoder {
     }
 
     private enum Kind {
-        case copy, decoder, filter, aes, bcj2
+        case copy, decoder, brotli, filter, aes, bcj2
     }
 
-    init(archive: ArchiveStorage) {
+    /// - Parameter readsWhole: This decoder and those beside it decode every folder between them.
+    init(archive: ArchiveStorage, readsWhole: Bool = false) {
         self.archive = archive
+        self.readsWhole = readsWhole
     }
 
     /// Frees the coders (their windows and models): after a large folder, or when the decoder will sit idle.
@@ -69,8 +76,10 @@ final class FolderDecoder {
     private static func kind(of method: UInt64) -> (Kind, inputs: Int)? {
         switch method {
         case Coder.Method.copy: (.copy, 1)
-        case Coder.Method.lzma, Coder.Method.lzma2, Coder.Method.deflate, Coder.Method.deflate64, Coder.Method.bzip2, Coder.Method.ppmd:
+        case Coder.Method.lzma, Coder.Method.lzma2, Coder.Method.deflate, Coder.Method.deflate64, Coder.Method.bzip2, Coder.Method.ppmd,
+             Coder.Method.zstandard, Coder.Method.lz4:
             (.decoder, 1)
+        case Coder.Method.brotli: (.brotli, 1)
         case Coder.Method.delta, Coder.Method.x86, Coder.Method.ppc, Coder.Method.ia64, Coder.Method.arm, Coder.Method.armThumb,
              Coder.Method.sparc, Coder.Method.arm64, Coder.Method.riscv, Coder.Method.swap2, Coder.Method.swap4:
             (.filter, 1)
@@ -124,9 +133,59 @@ final class FolderDecoder {
     /// The most an LZMA window keeps past its dictionary (BytesCompression's room for decoding ahead of it).
     static let lzmaRoom = 4 << 20
 
-    /// The memory decoding `folder` takes, its coders' outputs capped at `output` bytes if given (a segment of one LZMA2
-    /// block run; otherwise each coder's own unpack size). Run after ``check(_:in:hasPassword:)``.
-    static func memory(of folder: Folder, in database: Database, output: Int? = nil) -> Memory {
+    /// A Brotli decoder's window: 16 MiB at most, and room to decode ahead of it.
+    static let brotliWindow = 32 << 20
+    /// An LZ4 frame decoder's block and history.
+    static let lz4Workspace = (4 << 20) + (64 << 10)
+    /// The windows Zstandard decoders are made for: most levels', the highest's, and `long`'s. A few, so a decoder goes from
+    /// folder to folder without its memory being made again.
+    static let zstandardWindows = [8 << 20, 128 << 20, 2 << 30]
+
+    /// The window coder `position` of `folder`, a Zstandard one, is given: the least of ``zstandardWindows`` that its first
+    /// frame needs. Where the frame can't be read without decoding (behind another coder than 7zAES), the largest. Both what
+    /// it's charged and its decoder's limit: a frame that needs more fails.
+    static func zstandardWindow(of folder: Folder, coder position: Int, in archive: ArchiveStorage) -> Int {
+        let database = archive.database, largest = zstandardWindows[zstandardWindows.count - 1]
+        func packStream(_ input: Int) -> Range<Int>? {
+            guard database.inputSources[folder.inputSources.lowerBound + input] < 0,
+                  let packed = folder.packedInputs.firstIndex(where: { database.packedInputs[$0] == Int32(input) }) else { return nil }
+            let stream = folder.firstPackStream + (packed - folder.packedInputs.lowerBound)
+            return database.packOffsets[stream]..<database.packOffsets[stream + 1]
+        }
+        let input = database.coders[folder.coders.lowerBound + position].firstInput
+        var scratch: RawStorage?
+        var header: FrameHeaders.Zstandard?
+        if var range = packStream(input) {
+            // Past skippable frames: a few, or it isn't worth knowing.
+            for _ in 0..<16 {
+                let head = range.lowerBound..<min(range.upperBound, range.lowerBound + FrameHeaders.maximumByteCount)
+                header = archive.parts.withBytes(head, scratch: &scratch) { FrameHeaders.zstandard($0) }
+                guard case let .skippable(byteCount) = header, byteCount < range.count else { break }
+                range = (range.lowerBound + byteCount)..<range.upperBound
+            }
+        } else {
+            let source = Int(database.inputSources[folder.inputSources.lowerBound + input])
+            guard source >= 0 else { return largest }
+            let coder = database.coders[folder.coders.lowerBound + source]
+            guard coder.method == Coder.Method.aes, let password = archive.password, let range = packStream(coder.firstInput), range.count >= 16,
+                  let properties = try? AESProperties(database.properties[coder.properties].span.bytes) else { return largest }
+            // The first block, decrypted: a frame's header up to its window. The key is derived once for the folders.
+            var block = InlineArray<16, UInt8>(repeating: 0)
+            var span = block.mutableSpan
+            var bytes = MutableRawSpan(mutating: &span)
+            archive.parts.withBytes(range.lowerBound..<(range.lowerBound + 16), scratch: &scratch) { bytes.copyBytes(from: $0, toByteOffset: 0) }
+            var decryptor = AES.CBCDecryptor(key: archive.keys.key(for: properties, password: password).span.bytes, iv: properties.iv)
+            decryptor.decrypt(&bytes)
+            header = FrameHeaders.zstandard(block.span.bytes)
+        }
+        guard case let .frame(windowSize) = header else { return largest }
+        return zstandardWindows.first { UInt64($0) >= windowSize } ?? largest
+    }
+
+    /// The memory decoding `folder` takes, its coders' outputs capped at `output` bytes if given (a segment of one
+    /// independent run; otherwise each coder's own unpack size). Run after ``check(_:in:hasPassword:)``.
+    static func memory(of folder: Folder, in archive: ArchiveStorage, output: Int? = nil) -> Memory {
+        let database = archive.database
         var memory = Memory()
         for position in 0..<folder.coders.count {
             let coder = database.coders[folder.coders.lowerBound + position]
@@ -145,6 +204,14 @@ final class FolderDecoder {
                     | Int(properties[properties.startIndex + 3]) << 16 | Int(properties[properties.startIndex + 4]) << 24
             case Coder.Method.bzip2:
                 memory.model &+= bzip2Workspace
+            case Coder.Method.zstandard:
+                // The window and as much again to decode ahead of it, no more than the output.
+                let window = zstandardWindow(of: folder, coder: position, in: archive)
+                memory.model &+= min(window &+ min(window, 16 << 20), size)
+            case Coder.Method.brotli:
+                memory.model &+= min(brotliWindow, size)
+            case Coder.Method.lz4:
+                memory.model &+= min(lz4Workspace, size)
             default:
                 break
             }
@@ -171,6 +238,7 @@ final class FolderDecoder {
             let object: CoderObject = switch kind {
             case .copy: .copy(CopyStream())
             case .decoder: .decoder(DecoderStream(minimumWindowSize: archive.lzmaWindowHint))
+            case .brotli: .brotli(BrotliStream())
             case .filter: .filter(FilterStream())
             case .aes: .aes(AESStream())
             case .bcj2: .bcj2(BCJ2Stream())
@@ -182,7 +250,8 @@ final class FolderDecoder {
             let coder = database.coders[folder.coders.lowerBound + position]
             let size = database.unpackSizes[folder.unpackSizes.lowerBound + position]
             let properties = database.properties[coder.properties]
-            try configure(coders[position], method: coder.method, properties: properties, size: size)
+            let window = coder.method == Coder.Method.zstandard ? Self.zstandardWindow(of: folder, coder: position, in: archive) : 0
+            try configure(coders[position], method: coder.method, properties: properties, size: size, window: window)
         }
         // Each input's source: another coder's output, or a pack stream.
         for position in 0..<count {
@@ -198,7 +267,7 @@ final class FolderDecoder {
                         throw .invalidHeader("folder's packed streams")
                     }
                     let stream = folder.firstPackStream + (packed - folder.packedInputs.lowerBound)
-                    target.reset(file: archive.file, range: database.packOffsets[stream]..<database.packOffsets[stream + 1])
+                    target.reset(archive.parts, range: database.packOffsets[stream]..<database.packOffsets[stream + 1], readsWhole: readsWhole)
                 }
             }
         }
@@ -209,6 +278,7 @@ final class FolderDecoder {
         switch object {
         case .copy: .copy
         case .decoder: .decoder
+        case .brotli: .brotli
         case .filter: .filter
         case .aes: .aes
         case .bcj2: .bcj2
@@ -216,11 +286,15 @@ final class FolderDecoder {
     }
 
     /// Sets a coder object up for a folder: its method's properties (read in place: nothing is allocated for a
-    /// folder like the last) and output size.
-    private func configure(_ object: CoderObject, method: UInt64, properties: ArraySlice<UInt8>, size: Int) throws(SevenZipError) {
+    /// folder like the last), output size, and for Zstandard the window it may take.
+    private func configure(
+        _ object: CoderObject, method: UInt64, properties: ArraySlice<UInt8>, size: Int, window: Int
+    ) throws(SevenZipError) {
         @inline(__always) func byte(_ index: Int) -> UInt8 { properties[properties.startIndex + index] }
         switch object {
         case let .copy(stream):
+            stream.reset(size: size)
+        case let .brotli(stream):
             stream.reset(size: size)
         case let .decoder(stream):
             switch method {
@@ -242,6 +316,11 @@ final class FolderDecoder {
                     try PPMd7zParameters(properties: properties.span.bytes)
                 }
                 try stream.reset(format: .ppmd7z(parameters, decodedSize: size), size: size)
+            // Their properties say which version wrote them and at what level: nothing the decoder needs.
+            case Coder.Method.zstandard:
+                try stream.reset(format: .zstd(maximumWindowSize: window, sizeHint: size), size: size)
+            case Coder.Method.lz4:
+                try stream.reset(format: .lz4Frame, size: size)
             default:
                 try stream.reset(format: .bzip2, size: size)
             }

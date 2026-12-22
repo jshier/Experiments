@@ -1,6 +1,8 @@
 internal import Bytes
 internal import BytesAsync
 internal import BytesCompression
+internal import BytesCrypto
+import Disk
 import Synchronization
 
 /// Reusable decompression state: a decoder for every supported method plus output buffers.
@@ -22,6 +24,12 @@ public struct ZipDecoder: ~Copyable {
     /// The current encrypted entry's decryption, and its payload (in the mapped file), which it reads.
     private var decryptor: PayloadDecryptor?
     private var payload = unsafe UnsafeRawBufferPointer(start: nil, count: 0)
+    /// The current entry's payload when parts of a split archive cut it (``payload`` is then empty): it goes through the
+    /// staged input as an encrypted one does, a part's bytes at a time. How far it's been taken, unless it's encrypted
+    /// (``decryptor`` then knows); and room for a piece the cut goes through.
+    private var cut: CutPayload?
+    private var cutPosition = 0
+    private var cutScratch: RawStorage?
     /// For an LZMA entry whose flags say it ends with an end marker: its recorded size (the decoder stops at the first
     /// byte past it with `mismatch`, which is reported as ``ZipError/sizeMismatch(_:expected:actual:)``). `nil`
     /// otherwise.
@@ -29,6 +37,14 @@ public struct ZipDecoder: ~Copyable {
     /// The entry ``nextChunk(into:)`` hands out: its name (for errors), and whether it's a stored entry being decrypted.
     private var entryName = ZipEntry.Name("")
     private var decryptsStored = false
+    /// Keeps the entry's payload asked for ahead of where it's read. The file is held only for a payload that has to ask
+    /// again: a retain an entry is a count every worker writes.
+    private var readAhead = MappedFile.ReadAhead()
+    /// Where the payload ends in ``readAhead``'s file (or in the split archive); 0 when there's nothing more to ask for.
+    private var payloadEnd = 0
+    /// Whether this decoder and those beside it read every entry of the archive between them
+    /// (`MappedFile.ReadAhead.readsWhole`).
+    var readsWhole = false
 
     /// Creates a decoder and allocates its buffers (about 2 MB; the second buffer's pages are touched only by
     /// pipelined extraction).
@@ -91,35 +107,34 @@ public struct ZipDecoder: ~Copyable {
     /// arrives here only when it's encrypted: its plaintext is one chunk.
     ///
     /// - Parameters:
-    ///   - payload: The entry's payload, as stored in the archive.
+    ///   - file: The archive.
+    ///   - range: The entry's payload in it, as stored.
     ///   - entry: The entry.
     ///   - password: The password for an encrypted entry.
     ///   - body: Called with each non-empty chunk, in order.
-    /// - Throws: The errors of ``beginEntry(_:entry:password:)`` and ``nextChunk(into:)``; whatever `body` throws.
+    /// - Throws: The errors of ``beginEntry(of:_:entry:password:)`` and ``nextChunk(into:)``; whatever `body` throws.
     @usableFromInline
     mutating func decode(
-        _ payload: RawSpan, entry: ZipEntry, password: String?, _ body: (RawSpan) throws(ZipError) -> Void
+        of file: MappedFile, _ range: Range<Int>, entry: ZipEntry, password: String?, _ body: (RawSpan) throws(ZipError) -> Void
     ) throws(ZipError) {
         defer { endDecryption() }
-        try payload.withUnsafeBytes { payload throws(ZipError) in
-            let input = try unsafe prepareInput(payload, entry: entry, password: password)
-            if entry.method == ZipArchive.Method.stored {
-                if decryptor != nil {
-                    // Decrypted straight into the output buffer, a chunk at a time.
-                    while decryptor?.isFinished == false {
-                        // Unsafe: a span over the decoder's buffer. Safe: as for decoded chunks, valid for the call.
-                        let chunk = unsafe decryptStored(into: 0)
-                        try body(unsafe RawSpan(_unsafeBytes: chunk.bytes))
-                    }
-                } else if unsafe !input.isEmpty {
-                    // Unsafe: a span over the payload. Safe: it's in the mapped archive, valid for the call.
-                    try body(unsafe RawSpan(_unsafeBytes: input))
+        let input = try unsafe prepareInput(of: file, range, entry: entry, password: password)
+        if entry.method == ZipArchive.Method.stored {
+            if decryptor != nil {
+                // Decrypted straight into the output buffer, a chunk at a time.
+                while decryptor?.isFinished == false {
+                    // Unsafe: a span over the decoder's buffer. Safe: as for decoded chunks, valid for the call.
+                    let chunk = unsafe decryptStored(into: 0)
+                    try body(unsafe RawSpan(_unsafeBytes: chunk.bytes))
                 }
-                return
+            } else if unsafe !input.isEmpty {
+                // Unsafe: a span over the payload. Safe: it's in the mapping, which the caller's file keeps.
+                try body(unsafe RawSpan(_unsafeBytes: input))
             }
-            try unsafe begin(input, method: entry.method, size: entry.uncompressedSize, endMarker: entry.flags[ZipFlags.lzmaEndMarker], name: entry.name)
-            try run(name: entry.name, body)
+            return
         }
+        try unsafe begin(input, method: entry.method, size: entry.uncompressedSize, endMarker: entry.flags[ZipFlags.lzmaEndMarker], name: entry.name)
+        try run(name: entry.name, body)
     }
 
     /// Steps the current stream to its end, calling `body` with each chunk.
@@ -148,8 +163,8 @@ public struct ZipDecoder: ~Copyable {
     /// ``endEntry()``.
     ///
     /// - Parameters:
-    ///   - payload: The entry's payload, as stored. It must stay valid until ``endEntry()`` (it points into a
-    ///     ``MappedFile``).
+    ///   - file: The archive: it must stay mapped until ``endEntry()``.
+    ///   - range: The entry's payload in it, as stored.
     ///   - entry: The entry: compressed, or stored and encrypted (unencrypted stored entries are their payload).
     ///   - password: The password for an encrypted entry.
     /// - Throws: ``ZipError/unsupportedMethod(_:_:)``; the errors of decryption (``ZipError/passwordRequired(_:)``,
@@ -157,9 +172,9 @@ public struct ZipDecoder: ~Copyable {
     ///   ``ZipError/unsupportedEncryption(_:)``, ``ZipError/truncated(_:)``); ``ZipError/decoding(_:_:)`` for a stream
     ///   whose header can't be read.
     @usableFromInline
-    mutating func beginEntry(_ payload: UnsafeRawBufferPointer, entry: ZipEntry, password: String?) throws(ZipError) {
+    mutating func beginEntry(of file: MappedFile, _ range: Range<Int>, entry: ZipEntry, password: String?) throws(ZipError) {
         endEntry()
-        let input = try unsafe prepareInput(payload, entry: entry, password: password)
+        let input = try unsafe prepareInput(of: file, range, entry: entry, password: password)
         entryName = entry.name
         if entry.method == ZipArchive.Method.stored {
             precondition(decryptor != nil, "an unencrypted stored entry is its payload")
@@ -168,6 +183,25 @@ public struct ZipDecoder: ~Copyable {
         }
         decryptsStored = false
         try unsafe begin(input, method: entry.method, size: entry.uncompressedSize, endMarker: entry.flags[ZipFlags.lzmaEndMarker], name: entry.name)
+    }
+
+    /// ``beginEntry(of:_:entry:password:)`` for a payload that parts of a split archive cut: its parts' mappings are held until
+    /// ``endEntry()``.
+    @usableFromInline
+    mutating func beginEntry(_ payload: CutPayload, entry: ZipEntry, password: String?) throws(ZipError) {
+        endEntry()
+        try prepareInput(payload, entry: entry, password: password)
+        entryName = entry.name
+        decryptsStored = entry.method == ZipArchive.Method.stored
+        if decryptsStored {
+            precondition(decryptor != nil, "an unencrypted stored entry is its payload")
+            return
+        }
+        // Unsafe: no input is borrowed (an empty buffer): it's staged.
+        try unsafe begin(
+            UnsafeRawBufferPointer(start: nil, count: 0), method: entry.method, size: entry.uncompressedSize,
+            endMarker: entry.flags[ZipFlags.lzmaEndMarker], name: entry.name
+        )
     }
 
     /// The entry's next chunk of output, decoded (or decrypted) into buffer `index` (0 or 1), and whether it's the last.
@@ -188,7 +222,7 @@ public struct ZipDecoder: ~Copyable {
         return unsafe (Chunk(bytes: output), finished)
     }
 
-    /// Ends the entry ``beginEntry(_:entry:password:)`` started (its decryption): after its last chunk, or a failure.
+    /// Ends the entry ``beginEntry(of:_:entry:password:)`` started (its decryption): after its last chunk, or a failure.
     @usableFromInline
     mutating func endEntry() {
         endDecryption()
@@ -203,28 +237,102 @@ public struct ZipDecoder: ~Copyable {
     /// - Throws: ``ZipError/passwordRequired(_:)`` without a password; ``ZipError/incorrectPassword(_:)``
     ///   when its check fails; ``ZipError/authenticationFailed(_:)`` for an AES entry whose authentication
     ///   code doesn't match; ``ZipError/unsupportedEncryption(_:)``; ``ZipError/truncated(_:)``.
-    private mutating func prepareInput(_ payload: UnsafeRawBufferPointer, entry: ZipEntry, password: String?) throws(ZipError) -> UnsafeRawBufferPointer {
+    private mutating func prepareInput(of file: MappedFile, _ range: Range<Int>, entry: ZipEntry, password: String?) throws(ZipError) -> UnsafeRawBufferPointer {
+        // Unsafe: a pointer into the mapping, which the caller keeps until the entry's end.
+        let payload = unsafe file.buffer(range)
+        follow(file, range)
         guard let encryption = entry.encryption else { return unsafe payload }
+        let source = file.bytes.extracting(range)
+        let readsWhole = readsWhole
+        let head = min(source.byteCount, Self.encryptionHeaderSize), tail = max(source.byteCount - WinZipAES.macSize, 0)
+        decryptor = try Self.makeDecryptor(
+            encryption, entry: entry, password: password, payloadSize: source.byteCount, head: source.extracting(0..<head),
+            tail: source.extracting(tail..<source.byteCount)
+        ) { ciphertext, mac in
+            // All of it, before any is decrypted.
+            file.forEachPiece(in: (range.lowerBound + ciphertext.lowerBound)..<(range.lowerBound + ciphertext.upperBound), readsWhole: readsWhole) {
+                mac.update($0)
+            }
+        }
+        unsafe self.payload = payload
+        return unsafe UnsafeRawBufferPointer(start: nil, count: 0)
+    }
+
+    /// ``prepareInput(of:_:entry:password:)`` for a payload that parts of a split archive cut: staged, encrypted or not.
+    private mutating func prepareInput(_ payload: CutPayload, entry: ZipEntry, password: String?) throws(ZipError) {
+        if let encryption = entry.encryption {
+            let count = payload.range.count
+            let readsWhole = readsWhole
+            // The ends copied: a few bytes, for calls that take both and read the middle between them.
+            let head = payload.withBytes(0..<min(count, Self.encryptionHeaderSize), scratch: &cutScratch) { [UInt8](copying: $0) }
+            let tail = payload.withBytes(max(count - WinZipAES.macSize, 0)..<count, scratch: &cutScratch) { [UInt8](copying: $0) }
+            decryptor = try Self.makeDecryptor(
+                encryption, entry: entry, password: password, payloadSize: count, head: head.span.bytes, tail: tail.span.bytes
+            ) { ciphertext, mac in
+                var position = payload.range.lowerBound + ciphertext.lowerBound
+                let end = payload.range.lowerBound + ciphertext.upperBound
+                while position < end {
+                    let run = payload.parts.run(at: position..<end)
+                    run.file.forEachPiece(in: run.range, readsWhole: readsWhole) { mac.update($0) }
+                    position += run.range.count
+                }
+            }
+        }
+        cut = payload
+        cutPosition = 0
+        readAhead = MappedFile.ReadAhead(readsWhole: readsWhole)
+        payloadEnd = payload.range.upperBound
+    }
+
+    /// Asks for the payload's first bytes, and goes on with ``readAhead`` if there are more than were asked for.
+    private mutating func follow(_ file: MappedFile, _ range: Range<Int>) {
+        let next = file.readAhead(at: range.lowerBound, within: readsWhole ? 0..<file.count : range)
+        guard next < range.upperBound else { return }
+        readAhead = MappedFile.ReadAhead(file, range, readsWhole: readsWhole)
+        payloadEnd = range.upperBound
+    }
+
+    /// Asks for what comes after the `unread` last bytes of the payload start.
+    @inline(__always)
+    private mutating func readOn(unread: Int) {
+        guard payloadEnd > 0 else { return }
+        if let cut { readAhead.advance(cut.parts, from: payloadEnd - unread, to: payloadEnd) } else { readAhead.advance(to: payloadEnd - unread) }
+    }
+
+    /// The most bytes an encrypted payload starts with before its ciphertext: AES-256's salt and verifier.
+    private static var encryptionHeaderSize: Int { WinZipAES.saltSize(bits: 256) + WinZipAES.verifierSize }
+
+    /// An entry's decryption, its password checked (and for AES, the payload's authentication code).
+    ///
+    /// - Parameters:
+    ///   - head: The payload's first ``encryptionHeaderSize`` bytes, or all of a shorter one's.
+    ///   - tail: Its last ``WinZipAES/macSize`` bytes, or all of a shorter one's.
+    ///   - authenticate: Runs the authentication over the payload's bytes in a range.
+    @inline(__always)
+    private static func makeDecryptor(
+        _ encryption: ZipEncryption, entry: ZipEntry, password: String?, payloadSize: Int, head: RawSpan, tail: RawSpan,
+        authenticate: (Range<Int>, inout HMAC<SHA1>) -> Void
+    ) throws(ZipError) -> PayloadDecryptor {
         if case .unsupported = encryption { throw .unsupportedEncryption(entry.path) }
         guard let password else { throw .passwordRequired(entry.path) }
         var key = password
-        // Unsafe: a span over `payload`, valid for this call (it's in the mapped archive).
-        let source = unsafe RawSpan(_unsafeBytes: payload)
-        let decryptor: PayloadDecryptor
         switch encryption {
         case .traditional:
             let header = TraditionalCipher.headerSize
-            guard source.byteCount >= header else { throw .truncated("encryption header for '\(entry.path)'") }
+            guard head.byteCount >= header else { throw .truncated("encryption header for '\(entry.path)'") }
             var cipher = key.withUTF8 { unsafe TraditionalCipher(password: RawSpan(_unsafeBytes: UnsafeRawBufferPointer($0))) }
-            guard cipher.checkByte(source.extracting(0..<header)) == TraditionalCipher.checkByte(for: entry) else { throw .incorrectPassword(entry.path) }
-            decryptor = PayloadDecryptor(cipher: .traditional(cipher), ciphertext: header..<source.byteCount, position: header)
+            guard cipher.checkByte(head.extracting(0..<header)) == TraditionalCipher.checkByte(for: entry) else { throw .incorrectPassword(entry.path) }
+            return PayloadDecryptor(cipher: .traditional(cipher), ciphertext: header..<payloadSize, position: header)
         case let .aes(bits, _):
             do throws(WinZipAES.Failure) {
                 // Unsafe: the password's UTF-8 as a span, valid inside `withUTF8`'s closure, which it doesn't outlive.
                 let (aes, counter, ciphertext) = try key.withUTF8 { utf8 throws(WinZipAES.Failure) in
-                    try unsafe WinZipAES.open(source, bits: bits, password: RawSpan(_unsafeBytes: UnsafeRawBufferPointer(utf8)))
+                    try unsafe WinZipAES.open(
+                        payloadSize: payloadSize, head: head, tail: tail, bits: bits,
+                        password: RawSpan(_unsafeBytes: UnsafeRawBufferPointer(utf8)), authenticate: authenticate
+                    )
                 }
-                decryptor = PayloadDecryptor(cipher: .aes(aes, counter), ciphertext: ciphertext, position: ciphertext.lowerBound)
+                return PayloadDecryptor(cipher: .aes(aes, counter), ciphertext: ciphertext, position: ciphertext.lowerBound)
             } catch {
                 switch error {
                 case .badPassword: throw .incorrectPassword(entry.path)
@@ -235,19 +343,58 @@ public struct ZipDecoder: ~Copyable {
         case .unsupported:
             throw .unsupportedEncryption(entry.path)
         }
-        unsafe self.payload = payload
-        self.decryptor = decryptor
-        return unsafe UnsafeRawBufferPointer(start: nil, count: 0)
     }
 
     /// Decrypts the next chunk of a stored entry into buffer `index`.
     private mutating func decryptStored(into index: Int) -> Chunk {
+        readOn(unread: payloadUnread)
         let output = unsafe chunks.chunkRoom(index)
         // Unsafe: spans over the payload (in the mapped archive, valid for the entry) and over this decoder's
         // buffer; neither outlives the call.
         var span = unsafe MutableRawSpan(_unsafeBytes: output)
-        let count = unsafe decryptor!.decryptNext(from: RawSpan(_unsafeBytes: payload), into: &span)
+        let count = if let cut {
+            decryptor!.decryptNext(from: cut, into: &span, scratch: &cutScratch)
+        } else {
+            unsafe decryptor!.decryptNext(from: RawSpan(_unsafeBytes: payload), into: &span)
+        }
         return unsafe Chunk(bytes: UnsafeRawBufferPointer(rebasing: output[..<count]))
+    }
+
+    /// The bytes of an encrypted or cut payload not yet taken (an AES one's code after them not counted).
+    private var payloadUnread: Int {
+        if let decryptor { return decryptor.ciphertext.upperBound - decryptor.position }
+        return cut.map { $0.range.count - cutPosition } ?? 0
+    }
+
+    /// ``refillInput(name:)`` for a payload that parts of a split archive cut.
+    private mutating func refillCutInput(_ cut: CutPayload, name: ZipEntry.Name) throws(ZipError) -> Int {
+        guard decryptor.map({ !$0.isFinished }) ?? (cutPosition < cut.range.count) else {
+            chunks.endInput()
+            return 0
+        }
+        readOn(unread: payloadUnread)
+        let from = cutPosition
+        // Out of `self` for the closures: `chunks` is borrowed for the fill.
+        var decryptor = decryptor
+        var scratch = cutScratch
+        let count = try rethrowing(as: { ZipError(decoding: $0, name.string) }) { () throws(BytesError) in
+            try chunks.fillInput { span in
+                if decryptor != nil { return decryptor!.decryptNext(from: cut, into: &span, scratch: &scratch) }
+                // As much as there's room for, from as many parts as it takes.
+                var filled = 0
+                while filled < span.byteCount, from + filled < cut.range.count {
+                    let start = cut.range.lowerBound + from + filled
+                    let run = cut.parts.run(at: start..<min(start + span.byteCount - filled, cut.range.upperBound))
+                    span.copyBytes(from: run.bytes, toByteOffset: filled)
+                    filled += run.range.count
+                }
+                return filled
+            }
+        }
+        self.decryptor = decryptor
+        cutScratch = scratch
+        cutPosition += count
+        return count
     }
 
     /// Decrypts the next piece of ciphertext into the chunked decompressor's staged input.
@@ -256,10 +403,12 @@ public struct ZipDecoder: ~Copyable {
     ///   all the ciphertext has been (the staged input has then ended: the stream must finish with what's staged).
     /// - Throws: ``ZipError/decoding(_:_:)`` when the staged input is full (the decoder holds more than it takes).
     private mutating func refillInput(name: ZipEntry.Name) throws(ZipError) -> Int {
+        if let cut { return try refillCutInput(cut, name: name) }
         guard var decryptor, !decryptor.isFinished else {
             if decryptor != nil { chunks.endInput() }
             return 0
         }
+        readOn(unread: decryptor.ciphertext.upperBound - decryptor.position)
         // Unsafe: a span over the payload, in the mapped archive and valid for the entry.
         let source = unsafe RawSpan(_unsafeBytes: payload)
         let count = try rethrowing(as: { ZipError(decoding: $0, name.string) }) { () throws(BytesError) in
@@ -271,7 +420,12 @@ public struct ZipDecoder: ~Copyable {
 
     /// Forgets the entry's decryption.
     private mutating func endDecryption() {
+        if payloadEnd > 0 {
+            readAhead.reset()
+            payloadEnd = 0
+        }
         decryptor = nil
+        cut = nil
         unsafe payload = UnsafeRawBufferPointer(start: nil, count: 0)
     }
 
@@ -289,7 +443,7 @@ public struct ZipDecoder: ~Copyable {
         _ input: UnsafeRawBufferPointer, method: UInt16, size: UInt64?, endMarker: Bool, name: ZipEntry.Name
     ) throws(ZipError) {
         lzmaMarkerSize = nil
-        if decryptor != nil { chunks.stageInput() } else { unsafe chunks.borrowInput(input) }
+        if decryptor != nil || cut != nil { chunks.stageInput() } else { unsafe chunks.borrowInput(input) }
         let format: DecompressionFormat
         if method == ZipArchive.Method.lzma {
             format = try lzmaFormat(size: size, endMarker: endMarker, name: name)
@@ -342,6 +496,12 @@ public struct ZipDecoder: ~Copyable {
     ///   (``ZipError/cancelled`` for a cancelled one); ``ZipError/sizeMismatch(_:expected:actual:)`` for an LZMA stream
     ///   with an end marker that runs past the entry's size.
     private mutating func step(into index: Int, name: ZipEntry.Name) throws(ZipError) -> (chunk: UnsafeRawBufferPointer, finished: Bool) {
+        // A payload read in place (the others ask as they're staged).
+        if payloadEnd > 0, cut == nil, decryptor == nil {
+            // Unsafe: the pending input's size only.
+            let unread = unsafe chunks.pendingInput.count
+            readAhead.advance(to: payloadEnd - unread)
+        }
         while true {
             let next: ChunkedDecompressor.Step
             do throws(BytesError) {
@@ -404,5 +564,13 @@ extension ZipDecoder {
     @usableFromInline
     static func crc32(_ crc: UInt, _ bytes: RawSpan) -> UInt {
         UInt(CRC32.checksum(bytes, continuing: UInt32(truncatingIfNeeded: crc)))
+    }
+
+    /// The CRC-32 of a stored entry's bytes, `range` of `file`, asked for ahead as they're read.
+    @usableFromInline
+    func checksum(of range: Range<Int>, in file: MappedFile, continuing crc: UInt = 0) -> UInt {
+        var crc = crc
+        file.forEachPiece(in: range, readsWhole: readsWhole) { crc = Self.crc32(crc, $0) }
+        return crc
     }
 }

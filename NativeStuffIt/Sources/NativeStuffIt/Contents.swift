@@ -252,6 +252,7 @@ private struct ContentReader: ~Copyable {
                     try rethrowing(as: { StuffItError.decoding($0, "") }) { () throws(BytesError) in try reader.decompressor.reset(for: format) }
                     while outcome == .continue {
                         if Task.isCancelled { throw .cancelled }
+                        reader.readAhead.advance(file, from: fork.offset + state.deciphered, to: fork.offset + packedCount)
                         // Unsafe: the step deciphers into `plain` and moves its unconsumed bytes. Safe: within `plain`
                         // (`region` checks; the move is `held - consumed` bytes, consumed ≤ valid ≤ held).
                         let step = try unsafe reader.decipheredStep(packed, plainCount: plainCount, plain: plain, state: &state, cipher: &cipher, path: "")
@@ -268,6 +269,7 @@ private struct ContentReader: ~Copyable {
                     while outcome == .continue,
                           let valid = unsafe ForkReader.decipherStep(packed, plainCount: plainCount, into: plain, state: &state, cipher: &cipher) {
                         if Task.isCancelled { throw .cancelled }
+                        reader.readAhead.advance(file, from: fork.offset + state.deciphered, to: fork.offset + packedCount)
                         // Unsafe: a view of the bytes just deciphered. Safe: `valid` bytes initialized; the view ends with the call.
                         let chunk = unsafe plain.bytes.extracting(..<valid)
                         if checksums { crc.update(chunk) }
@@ -279,6 +281,7 @@ private struct ContentReader: ~Copyable {
                 var consumed = 0
                 while outcome == .continue {
                     if Task.isCancelled { throw .cancelled }
+                    reader.readAhead.advance(file, from: fork.offset + consumed, to: fork.offset + fork.packedSize)
                     let step = try reader.decodeStep(input, consumed: &consumed, path: "")
                     if step.count > 0 {
                         // Unsafe: a view of the bytes just decoded. Safe: `count` bytes initialized; the view ends with the call.
@@ -297,6 +300,7 @@ private struct ContentReader: ~Copyable {
                 }
                 while start < fork.size {
                     if Task.isCancelled { throw .cancelled }
+                    reader.readAhead.advance(file, from: fork.offset + start, to: fork.offset + fork.size)
                     let chunk = input.extracting(start..<min(fork.size, start + ForkReader.pieceSize))
                     if checksums, !sought { crc.update(chunk) }
                     start += chunk.byteCount
@@ -416,6 +420,7 @@ private struct ContentReader: ~Copyable {
         var position = 0
         // Unsafe: the reader's buffer. Safe: it outlives this call; reached only through the spans below.
         let buffer = unsafe reader.buffer
+        reader.readOn(file, blocks: blocks, at: startCursor)
         if format == nil {
             // RC4 over the stored bytes (StuffIt X's "obscured": a one-byte key), from the stream's first byte.
             var rc4 = ForkReader.obscuredCipher(method: method, parameters: parameters)
@@ -423,6 +428,7 @@ private struct ContentReader: ~Copyable {
             while position < stopsAt, !forks.isDone,
                   let from = reader.storedStreamStep(bytes, blocks: blocks, cursor: &cursor, limit: stopsAt - position, rc4: &rc4) {
                 if Task.isCancelled { throw .cancelled }
+                reader.readOn(file, blocks: blocks, at: cursor)
                 // Unsafe: the bytes the step deciphered into the buffer. Safe: `count` bytes initialized; the view ends with
                 // this iteration.
                 let chunk = rc4 == nil ? bytes.extracting(from.start..<(from.start + from.count)) : unsafe buffer.bytes.extracting(..<from.count)
@@ -439,6 +445,7 @@ private struct ContentReader: ~Copyable {
             defer { swap(&staged, &reader.carry) }
             while position < stopsAt, !forks.isDone {
                 if Task.isCancelled { throw .cancelled }
+                reader.readOn(file, blocks: blocks, at: at.cursor)
                 let step = try reader.streamStep(bytes, blocks: blocks, at: &at, staged: &staged, path: "")
                 let count = step.count
                 if count > 0 {

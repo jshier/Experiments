@@ -1,4 +1,5 @@
 import Bytes
+public import BytesAsync
 import BytesCompression
 public import Disk
 #if canImport(Darwin)
@@ -36,6 +37,9 @@ public struct StuffItArchive: Sendable {
     /// StuffIt X's decoded catalog, which its records' names are ranges of (the other containers' names are in the
     /// mapping).
     var names: [UInt8] = []
+    /// How many of a StuffIt 5 archive's headers don't match their CRCs. They're read, as unar reads them: some tools' never
+    /// do. (A classic archive's must match.)
+    public private(set) var damagedHeaderCount = 0
     /// StuffIt X's data streams, which its forks are slices of.
     var streams: [StuffItX.Stream] = []
     /// A classic archive's `MKey` resource (from the archive file's resource fork), which its encrypted forks' keys need.
@@ -107,7 +111,7 @@ public struct StuffItArchive: Sendable {
             masterKey = resourceFork.flatMap(Self.masterKey(in:))
         } else if StuffIt5.hasMagic(head) {
             format = .stuffIt5
-            var records = try StuffIt5.catalog(bytes, base: range.lowerBound)
+            var records = try StuffIt5.catalog(bytes, base: range.lowerBound, mismatched: &damagedHeaderCount)
             try Record.checkDepth(&records)
             self.records = records
             passwordHash = StuffIt5.passwordHash(bytes, base: range.lowerBound)
@@ -159,6 +163,17 @@ public struct StuffItArchive: Sendable {
     /// Every entry, in the archive's order (a folder before its entries).
     public var entries: StuffItEntries { StuffItEntries(archive: self) }
 
+    /// The archive's size in bytes, and what its header says it is (`nil` for StuffIt X, whose header doesn't): more for one
+    /// cut short, which reads as whole when the cut comes between entries.
+    public var byteCount: Int { range.count }
+    public var statedByteCount: Int? {
+        switch format {
+        case .classic: (try? file.bytes.read(Classic.ArchiveHeader.self, at: range.lowerBound)).map { Int($0.totalSize) }
+        case .stuffIt5: (try? file.bytes.read(StuffIt5.ArchiveHeader.self, at: range.lowerBound)).map { Int($0.totalSize) }
+        default: nil
+        }
+    }
+
     /// Ends this copy's use of the archive. (The mapping goes with the last copy.)
     public func close() {}
 
@@ -209,61 +224,76 @@ public struct StuffItArchive: Sendable {
         return bytes
     }
 
-    /// Decodes every fork and checks its CRC-16, one after another.
+    /// Decodes every fork and checks its CRC-16, on every core by default, largest forks first; StuffIt X's one after
+    /// another, in their streams' order (a solid stream decodes once, going on from the last fork).
     ///
-    /// - Parameter password: The password, for encrypted forks (without it, they fail
-    ///   ``StuffItError/passwordRequired(_:)``).
-    /// - Returns: The forks that failed, in the archive's order.
+    /// - Parameters:
+    ///   - workers: The most forks to decode at once.
+    ///   - password: The password, for encrypted forks (without it, they fail
+    ///     ``StuffItError/passwordRequired(_:)``).
+    /// - Returns: The forks that failed, in the archive's order (a file's resource fork first, as it's stored).
     /// - Throws: ``StuffItError/cancelled`` if cancelled before every fork was checked.
-    public func verify(password: String? = nil) async throws(StuffItError) -> [StuffItFailure] {
-        let password = password.map(Self.passwordBytes)
-        var reader = ForkReader()
-        let entries = entries
-        // Nothing per entry but its forks, read from its header: a path is made only for a failure. The resource fork
-        // first, as the archive stores them.
-        var failed: [(position: Int, isData: Bool, failure: StuffItFailure)] = []
-        if format == .stuffItX {
-            // In their streams' order, so a solid stream decodes once (the reader goes on from the last fork); the
-            // failures listed in the entries' order.
-            var forks: [(position: Int, isData: Bool, fork: StuffItFork)] = []
-            forks.reserveCapacity(entries.count * 2)
-            for position in entries.indices where !records[position].isDirectory {
-                let pair = entries.forks(of: position)
-                if let fork = pair.resource { forks.append((position, false, fork)) }
-                if let fork = pair.data { forks.append((position, true, fork)) }
-            }
-            forks.sort { ($0.fork.stream, $0.fork.offset, $0.position) < ($1.fork.stream, $1.fork.offset, $1.position) }
-            for (position, isData, fork) in forks {
-                try await check(fork, of: position, isData: isData, entries: entries, reader: &reader, password: password, failed: &failed)
-            }
-            failed.sort { ($0.position, $0.isData ? 1 : 0) < ($1.position, $1.isData ? 1 : 0) }
-        } else {
-            for position in entries.indices where !records[position].isDirectory {
-                let pair = entries.forks(of: position)
-                if let fork = pair.resource {
-                    try await check(fork, of: position, isData: false, entries: entries, reader: &reader, password: password, failed: &failed)
-                }
-                if let fork = pair.data {
-                    try await check(fork, of: position, isData: true, entries: entries, reader: &reader, password: password, failed: &failed)
-                }
+    public func verify(workers: Int = SystemResources.current.cores, password: String? = nil) async throws(StuffItError) -> [StuffItFailure] {
+        let checks = ForkChecks(archive: self, password: password.map(Self.passwordBytes))
+        // Nothing per entry but its forks, read from its header: a path is made only for a failure.
+        guard format == .stuffItX else {
+            guard let failures = await checkEach(checks, workers: workers) else { throw .cancelled }
+            return failures.map { failure(of: $0.item, $0.error) }
+        }
+        var reader = checks.makeState()
+        var forks: [(item: Int, fork: StuffItFork)] = []
+        forks.reserveCapacity(checks.itemCount)
+        for item in 0..<checks.itemCount {
+            if let fork = checks.fork(item) { forks.append((item, fork)) }
+        }
+        forks.sort { ($0.fork.stream, $0.fork.offset, $0.item) < ($1.fork.stream, $1.fork.offset, $1.item) }
+        var failed: [(item: Int, error: StuffItError)] = []
+        for (item, _) in forks {
+            if Task.isCancelled { throw .cancelled }
+            switch await checks.check(item, with: &reader) {
+            case .intact: break
+            case let .failed(error): failed.append((item, error))
+            case .stopped: throw .cancelled
             }
         }
-        return failed.map(\.failure)
+        failed.sort { $0.item < $1.item }
+        return failed.map { failure(of: $0.item, $0.error) }
     }
 
-    /// Decodes a fork for ``verify(password:)``, adding its failure to `failed`.
-    ///
-    /// - Throws: ``StuffItError/cancelled``.
-    private nonisolated(nonsending) func check(
-        _ fork: StuffItFork, of position: Int, isData: Bool, entries: StuffItEntries, reader: inout ForkReader, password: [UInt8]?,
-        failed: inout [(position: Int, isData: Bool, failure: StuffItFailure)]
-    ) async throws(StuffItError) {
-        if Task.isCancelled { throw .cancelled }
+    /// The failure of one of ``ForkChecks``' items.
+    private func failure(of item: Int, _ error: StuffItError) -> StuffItFailure {
+        let path = entries.path(of: item / 2)
+        return StuffItFailure(path: path, fork: item % 2 == 0 ? .resource : .data, error: error.named(path))
+    }
+}
+
+/// An archive's forks as `checkEach` checks them, two items an entry: its resource fork, then its data fork.
+private struct ForkChecks: ItemChecker {
+    let archive: StuffItArchive
+    let password: [UInt8]?
+
+    var itemCount: Int { archive.records.count * 2 }
+
+    /// The item's fork, if its entry is a file with one.
+    func fork(_ item: Int) -> StuffItFork? {
+        // Its fields where they are: a copy of the archive (`entries`) retains what every worker shares.
+        guard !archive.records[item / 2].isDirectory else { return nil }
+        return item % 2 == 0 ? archive.records[item / 2].resourceFork : archive.records[item / 2].dataFork
+    }
+
+    func size(of item: Int) -> UInt64? { fork(item).map { UInt64($0.size) } }
+
+    func makeState() -> ForkReader { ForkReader(readsWhole: true) }
+
+    nonisolated(nonsending) func check(_ item: Int, with reader: inout ForkReader) async -> ItemCheck<StuffItError> {
         do throws(StuffItError) {
-            try await reader.decode(fork, of: "", in: self, password: password) { (_: RawSpan) throws(StuffItError) in }
+            guard let fork = fork(item) else { return .intact }
+            try await reader.decode(fork, of: "", in: archive, password: password) { (_: RawSpan) throws(StuffItError) in
+                if Task.isCancelled { throw .cancelled }
+            }
+            return .intact
         } catch {
-            let path = entries.path(of: position)
-            failed.append((position, isData, StuffItFailure(path: path, fork: isData ? .data : .resource, error: error.named(path))))
+            return error == .cancelled ? .stopped : .failed(error)
         }
     }
 }

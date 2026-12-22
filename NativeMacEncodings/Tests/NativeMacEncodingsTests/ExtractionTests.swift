@@ -35,7 +35,7 @@ import Testing
         #expect(progress.entries == 1 && progress.bytes == file.data.count, "\(progress.entries) entries, \(progress.bytes) bytes")
         #expect(progress.expectedEntries == 1 && progress.expectedBytes == file.data.count)
         let items = try readTree(url, including: [.attributes])
-        #expect(items["Sample"]?.attributes?["com.apple.quarantine"] == Self.quarantine.value)
+        #expect(items["Sample"]?.attributes?["com.apple.quarantine"] == TestDisk.current.kept(Self.quarantine.value, .extendedAttributes))
     }
 
     /// Disk's duplicates policy reaches the planner through `options.disk`: a uuencoded file whose two sections name one
@@ -47,7 +47,8 @@ import Testing
         var first = MacFile(), second = MacFile()
         first.name = Array("a.txt".utf8)
         first.data = Array("first section\n".utf8)
-        second.name = Array("A.txt".utf8)
+        let later = TestDisk.current.spelling("A.txt", of: "a.txt")
+        second.name = Array(later.utf8)
         second.data = Array("second section, longer\n".utf8)
         let opened = try open(first.uuencoded() + second.uuencoded(), named: "two.uu", in: directory)
         defer { opened.close() }
@@ -63,14 +64,14 @@ import Testing
         } else {
             let summary = try await opened.extract(into: destination, options: options)
             #expect(summary.report.duplicatesDropped == 1 && summary.report.failures.isEmpty)
-            #expect(summary.report.topLevelNames.first == first.name && !summary.report.topLevelNames.isSingle)
+            #expect(summary.report.topLevelNames.first == first.name && summary.report.topLevelNames.isSingle == (later == "a.txt"))
             #expect(progress.entries == 2 && progress.expectedEntries == 2 && progress.bytes == progress.expectedBytes, "\(progress.read())")
         }
         let names = try treePaths(under: url)
         let items = try readTree(url)
         #expect(items.count == 1, "\(items)")
         if policy == .keepLast {
-            #expect(names == ["A.txt"] && items["A.txt"]?.contents == second.data, "\(items)")
+            #expect(names == [later] && items[later]?.contents == second.data, "\(items)")
         } else {
             #expect(names == ["a.txt"] && items["a.txt"]?.contents == first.data, "\(items)")
         }

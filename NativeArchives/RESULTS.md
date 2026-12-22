@@ -10,6 +10,62 @@ swift package --disable-sandbox benchmark baseline update NAME --no-progress
 ../Tools/slim-baselines . && ../Tools/bench-table . selection-before selection-after
 ```
 
+## 2026-12-22: split sets and 7z's added coders, whole programs (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; `Tools/compare-runs`, 5–9 rounds, under load: cycles are the figure to read)
+
+`unwrap extract` against 7-Zip 26.06, 7-Zip-zstd 26.05-v1.5.7-R1, unar 1.10.7, and py7zr 1.0.0, each a process. "One" is
+`--decoders 1 --writers 1` and `-mmt=1`. Cycles in millions, wall in seconds (10 ms steps):
+
+| Archive | `unwrap`, all | `7zz`, all | `unwrap`, one | `7zz`, one | Other |
+|---|--:|--:|--:|--:|--:|
+| ZIP in 9 parts, 100 MB deflated | 479, 0.12 | 1,360, 0.38 | **476**, 0.12 | 1,380, 0.38 | unar 669, 0.19 |
+| ZIP in 9 parts, 100 MB stored | 104, 0.03 | 126, 0.03 | **102**, 0.03 | 122, 0.03 | unar 170, 0.05 |
+| ZIP `.z01`…, 200 MB in 12 parts | 582, 0.12 | 1,540, 0.43 | **572**, 0.14 | 1,520, 0.43 | unar 845, 0.24 |
+| 7z in 9 parts, 100 MB LZMA2 | 234, 0.05 | 322, 0.09 | **234**, 0.05 | 303, 0.08 | unar 408, 0.11 |
+| 7z in 9 parts, 100 MB stored | 98, 0.03 | 123, 0.03 | **99**, 0.03 | 123, 0.03 | unar 167, 0.05 |
+| 7z Zstandard, 100 MB | 362, 0.09 | 399, 0.11 | **356**, 0.08 | 398, 0.11 | py7zr 767, 0.22 |
+| 7z Brotli, 100 MB | 956, 0.03 | 1,030, 0.04 | 892, 0.23 | **884**, 0.24 | py7zr refuses it |
+| 7z LZ4, 100 MB | 324, 0.03 | 362, 0.03 | **220**, 0.05 | 304, 0.08 | |
+| 7z Zstandard, 1,000 small files | 433, 0.03 | 271, 0.07 | 279, 0.07 | **268**, 0.07 | |
+| 7z Brotli, 1,000 small files | 499, 0.04 | 296, 0.08 | 310, 0.08 | **297**, 0.08 | |
+| 7z LZ4, 1,000 small files | 442, 0.03 | 272, 0.07 | **284**, 0.07 | 291, 0.08 | |
+
+Not ahead in cycles on one thread: Brotli's large folder (1%, a tie), and a thousand small files in Zstandard and Brotli (4%,
+the same wall). The small files' gap isn't the coders': the same tree in LZMA2 is 300 against `7zz`'s 292, and starting
+`unwrap` takes 35 M cycles where starting `7zz` takes 26 M. On every core the writers spend more cycles to halve the wall.
+
+## 2026-12-21: decoders from a description of the machine (M3 Ultra 24P+8E, 256 GB, macOS 27.3, idle; `Fixtures/DecoderWidths`)
+
+Each format asks `ArchiveOptions.resources` for its decoders and memory (ARCHITECTURE.md, §2; the plan and the sweeps
+behind the rules: `../Writeups/Decoder-Widths-Plan-2026-12-21.md`). Old defaults (32 decoders; 24 for 7z and RAR) against
+new, medians of 3–5 rounds, the two builds alternated twice (the mean of the two here; Xcode once):
+
+| Archive | | Time, ms | CPU, ms | Peak, MB |
+|---|---|--:|--:|--:|
+| `.lz4` with a content checksum, 212 MB | verify | 21.4 → 21.2 | 104 → 82 | 355 → 165 |
+| The same, 1,060 MB | verify | 101 → 99 | 496 → 420 | 382 → 176 |
+| `.lz4` without one, 1,060 MB | verify | 18.6 → 18.7 | 434 → 424 | 393 → 395 |
+| `.zst`, 1,060 MB | verify | 35.6 → 36.3 | 816 → 817 | 355 → 321 |
+| `.aar`, LZFSE | verify | 25.4 → 25.6 | 736 → 736 | 634 → 634 |
+| ZIP | verify | 60.8 → 60.7 | 1,017 → 1,018 | 42 → 43 |
+| 7z, LZMA, a folder a file | verify | 509 → 483 | 6,745 → 7,231 | 491 → 482 |
+| RAR5, 28 volumes | verify | 145 → 123 | 3,365 → 3,709 | 46 → 58 |
+| `.zst`, 212 MB, one file | extract | 29.4 → 28.3 | 188 → 174 | 253 → 108 |
+| `.zst`, 1,060 MB, one file | extract | 156 → 149 | 971 → 880 | 290 → 111 |
+| `.lz4`, 1,060 MB, one file | extract | 148 → 148 | 655 → 561 | 316 → 103 |
+| `.aar`, LZFSE | extract | 127 → 127 | 892 → 834 | 357 → 218 |
+| `.aar`, zlib | extract | 129 → 126 | 1,194 → 1,140 | 359 → 253 |
+| `.aar`, LZMA | extract | 280 → 274 | 7,318 → 7,374 | 355 → 355 |
+| 7z, LZMA, a folder a file | extract | 479 → 480 | 7,458 → 7,652 | 610 → 1,013 |
+| 7z, 64 MiB dictionaries | extract | 1,021 → 1,021 | 14,341 → 14,356 | 1,115 → 1,100 |
+| RAR5, 28 volumes | extract | 367 → 372 | 4,531 → 4,526 | 117 → 108 |
+| Xcode 27.3 RC `.xip` | verify | 1,560 → 1,570 | 48,573 → 48,565 | 2,402 → 2,403 |
+| The same | extract | 10,266 → 10,162 | 144,138 → 144,736 | 1,447 → 1,452 |
+
+Extracting 7z with every core rather than the performance ones gains nothing here for 400 MB more. It stays because an
+M1's efficiency cores should be a larger part of its decoding (4 of 8; estimated, not measured), and its budgets (768 MiB with 8 GB) are
+smaller than the old ones. `DescribedMachineTests` extracts nine archives (AAR, AEA, ZIP, 7z, RAR) as one core with 1 GB, as an M1 with a
+10 MB/s disk, and as a 36-core machine: the trees are this machine's.
+
 ## The inspector's tree and catalog feed (2026-12-19, inspector)
 
 `ArchiveTree` (built on `PathClaims`: nodes are claim records plus links and totals) and `CatalogFeed` (batches of

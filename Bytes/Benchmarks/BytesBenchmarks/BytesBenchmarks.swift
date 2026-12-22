@@ -58,7 +58,7 @@ let benchmarks: @Sendable () -> Void = {
     registerTypedCursorBenchmarks()
     registerCoreAdditionsBenchmarks()
     registerAsyncBenchmarks()
-    registerCryptoBenchmarks()
+    // (The crypto rows, SHA-224, BLAKE2s/sp, MD5, ECDSA signing, and RSA-PSS, moved to CryptoBenchmarks on 2026-12-21.)
 
     // MARK: Field parsing: a 2,000-entry zip central directory (~170 KB)
 
@@ -176,5 +176,5 @@ let benchmarks: @Sendable () -> Void = {
         ("ByteBuffer: 64 MB through 256 KB", { blackHole(streamThroughByteBuffer(byteBufferFixture.value)) }),
     ] + runsAndCopiesWorkloads().map { workload in
         (workload.name, { blackHole(workload.run()) })
-    } + cryptoAllocationWorkloads())
+    })
 }

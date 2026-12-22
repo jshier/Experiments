@@ -9,7 +9,7 @@ import Foundation
 // What a test can set up and check on this platform's files, with one answer per platform here, so tests write no
 // `#if`: DiskTesting's `.needs(…)` trait skips a test visibly where a capability is missing.
 
-/// Something about files a test may need that not every platform has.
+/// Something about files a test may need that not every disk or platform has (``TestDisk`` measures them).
 public enum TestCapability: String, Sendable, CaseIterable, CustomStringConvertible {
     /// Extended attributes, which Disk writes only on Darwin (``ExtendedAttributes``).
     case extendedAttributes = "extended attributes"
@@ -24,31 +24,21 @@ public enum TestCapability: String, Sendable, CaseIterable, CustomStringConverti
     case fileCompression = "file compression"
     /// Disk images of other file systems, attached for a test (``TestVolume``, `hdiutil`): Darwin only.
     case diskImages = "disk images"
-    /// Case-insensitive names on the temporary directory's volume (APFS as Macs format it): what tests of name
-    /// collisions in one directory need. Linux's usual volumes are case-sensitive.
-    case caseInsensitiveTemporaryDirectory = "a case-insensitive temporary directory"
+    /// Names differing only in case are one item (APFS as Macs format it). Linux's usual formats tell them apart:
+    /// ``TestDisk/spelling(_:of:)`` makes names that collide on either.
+    case caseInsensitiveNames = "case-insensitive names"
+    /// Hard links: exFAT and FAT have none.
+    case hardLinks = "hard links"
+    /// Symbolic links with modes of their own: Darwin's formats. Linux's are always 0777.
+    case symbolicLinkModes = "symbolic link modes"
 
-    /// Whether this platform has it.
-    public var isAvailable: Bool {
-        switch self {
-        case .extendedAttributes: ExtendedAttributes.isSupported
-        case .fileFlags: FileFlags.isSupported
-        case .diskImages: TestVolume.isSupported
-        case .caseInsensitiveTemporaryDirectory:
-            VolumeTraits(at: FileManager.default.temporaryDirectory.path(percentEncoded: false)).isCaseSensitive == false
-        case .creationTimes, .accessControlLists, .fileCompression:
-            #if canImport(Darwin)
-            true
-            #else
-            false
-            #endif
-        }
-    }
+    /// Whether the disk the tests run on has it (``TestDisk/current``).
+    public var isAvailable: Bool { TestDisk.current.has(self) }
 
     public var description: String { rawValue }
 }
 
-/// A test setup or check this platform can't do (``TestCapability``).
+/// A test setup or check this disk or platform can't do (``TestCapability``).
 public struct Unsupported: Error, CustomStringConvertible {
     /// What's missing.
     public let capability: TestCapability

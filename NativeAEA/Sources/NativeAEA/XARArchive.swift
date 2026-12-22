@@ -1,4 +1,5 @@
 import Bytes
+public import BytesAsync
 import BytesCompression
 public import Disk
 
@@ -52,7 +53,7 @@ public struct XARArchive: Sendable {
     }
 
     /// The archive in `file`, mapped by the caller.
-    init(file: MappedFile, path: FilePath, maximumTOCSize: Int) throws(XARError) {
+    public init(file: MappedFile, path: FilePath, maximumTOCSize: Int = defaultMaximumTOCSize) throws(XARError) {
         self.file = file
         self.path = path
         let maximumTOCSize = min(maximumTOCSize, Self.maximumTOCSizeLimit)
@@ -86,6 +87,10 @@ public struct XARArchive: Sendable {
         catalog = try XARCatalog.parse(xml.span.bytes, heapSize: heapSize, maximumByteCount: maximumTOCSize)
         try Self.checkTableOfContents(compressed, algorithm: Int(header.checksumAlgorithm), catalog: catalog, heap: bytes.extracting(heapStart...))
     }
+
+    /// Where the archive ends, by its table of contents: after the last member's data or attribute. Past the file's end when
+    /// the file is cut short.
+    public var end: Int { heapStart.addingReportingOverflow(catalog.heapEnd).partialValue }
 
     /// The TOC's checksum, as bsdtar checks it: none when the header says none (0); otherwise the TOC's checksum
     /// element names its style and place in the heap, over the compressed TOC.
@@ -146,44 +151,74 @@ public struct XARArchive: Sendable {
         return bytes
     }
 
-    /// Decodes every member's data and extended attributes and checks their checksums and sizes, one after another.
+    /// Decodes every member's data and extended attributes and checks their checksums and sizes, on every core by default,
+    /// largest members first.
     ///
-    /// Verification is sequential: a member's checksums are checked as it decodes, and extraction decodes in parallel.
-    ///
+    /// - Parameter workers: The most members to decode at once.
     /// - Returns: The members that failed, in the TOC's order: their own problems (names, fields, attributes' names, hard
-    ///   links' originals) and their data's. Members beneath one that failed aren't checked or listed, as extraction
-    ///   doesn't make them.
+    ///   links' originals) and their data's. Members beneath one that failed aren't listed, as extraction doesn't make
+    ///   them.
     /// - Throws: ``XARError/cancelled`` if cancelled before every member was checked; ``XARError/limitExceeded(_:)``
     ///   when the failures' paths pass the TOC's limit.
-    public func verify() async throws(XARError) -> [XARFailure] {
-        var reader = XARMemberReader()
+    public func verify(workers: Int = SystemResources.current.cores) async throws(XARError) -> [XARFailure] {
+        guard let failed = await checkEach(MemberChecks(archive: self), workers: workers) else { throw .cancelled }
+        guard !failed.isEmpty else { return [] }
         var failures = XARFailureList(budget: maximumByteCount)
         var walker = XARPathWalker()
-        var failed = [Bool](repeating: false, count: catalog.records.count)
+        // Failed, or beneath one that did (a parent comes before its members).
+        var isOut = [Bool](repeating: false, count: catalog.records.count)
+        var next = 0
         for index in catalog.records.indices {
-            if Task.isCancelled { throw .cancelled }
-            let record = catalog.records[index]
-            if record.parent >= 0, failed[Int(record.parent)] {
-                failed[index] = true
-                continue
+            let parent = Int(catalog.records[index].parent)
+            let isBeneathFailure = parent >= 0 && isOut[parent]
+            isOut[index] = isBeneathFailure
+            guard next < failed.count, failed[next].item == index else { continue }
+            if !isBeneathFailure {
+                isOut[index] = true
+                walker.move(to: index, in: catalog)
+                try failures.append(index: index, path: walker.path, failed[next].error)
             }
-            walker.move(to: index, in: catalog)
-            do throws(XARError) {
-                try catalog.check(index)
-                for attribute in record.attributes {
-                    try reader.decode(catalog.attributes[Int(attribute)].data, in: self) { (_: RawSpan) throws(XARError) in }
-                }
-                if let data = record.data {
-                    try reader.decode(data, in: self) { (_: RawSpan) throws(XARError) in }
-                }
-            } catch {
-                failed[index] = true
-                try failures.append(index: index, path: walker.path, error)
-            }
-            // Each member's decoding is synchronous: other tasks get the thread between members.
-            await Task.yield()
+            next += 1
         }
         return failures.sorted()
+    }
+}
+
+/// The members as `checkEach` checks them: what the TOC says of each, then its attributes and data decoded.
+private struct MemberChecks: ItemChecker {
+    let archive: XARArchive
+
+    var itemCount: Int { archive.catalog.records.count }
+
+    func size(of item: Int) -> UInt64? {
+        let record = archive.catalog.records[item]
+        var bytes = UInt64(clamping: record.data?.size ?? 0)
+        for attribute in record.attributes {
+            bytes = bytes.addingSaturating(UInt64(clamping: archive.catalog.attributes[Int(attribute)].data.size))
+        }
+        return bytes
+    }
+
+    func makeState() -> XARMemberReader { XARMemberReader(readsWhole: true) }
+
+    nonisolated(nonsending) func check(_ item: Int, with reader: inout XARMemberReader) async -> ItemCheck<XARError> {
+        // (The catalog where it is: a copy retains what every worker shares.)
+        let record = archive.catalog.records[item]
+        do throws(XARError) {
+            try archive.catalog.check(item)
+            for attribute in record.attributes {
+                try reader.decode(archive.catalog.attributes[Int(attribute)].data, in: archive, Self.drop)
+            }
+            if let data = record.data { try reader.decode(data, in: archive, Self.drop) }
+            return .intact
+        } catch {
+            return error == .cancelled ? .stopped : .failed(error)
+        }
+    }
+
+    /// A piece decoded: nothing to do with it but see whether to go on.
+    static func drop(_: RawSpan) throws(XARError) {
+        if Task.isCancelled { throw .cancelled }
     }
 }
 
@@ -314,7 +349,12 @@ struct XARPathWalker {
     var decompressor = Decompressor()
     let buffer: UnsafeMutableRawBufferPointer
 
-    init() {
+    /// Keeps a member's stored bytes asked for ahead of the decoder.
+    var readAhead: MappedFile.ReadAhead
+
+    /// - Parameter readsWhole: This reader and those beside it read every member between them (small ones are read ahead too).
+    init(readsWhole: Bool = false) {
+        readAhead = MappedFile.ReadAhead(readsWhole: readsWhole)
         // Unsafe: the buffer's memory. Safe: freed once, in `deinit`; used only through spans within `decode`.
         unsafe buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: Self.pieceSize, alignment: 16)
     }

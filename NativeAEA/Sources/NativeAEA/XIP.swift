@@ -77,9 +77,14 @@ public final class XIPArchive: Sendable {
     /// The compressed TOC (what its checksum and signature cover).
     let tocCompressed: [UInt8]
 
-    public init(path: FilePath, signature check: XIPSignatureCheck = .certificateChain) throws(AEAError) {
+    public convenience init(path: FilePath, signature check: XIPSignatureCheck = .certificateChain) throws(AEAError) {
+        try self.init(file: AEAArchive.open(path), path: path, signature: check)
+    }
+
+    /// ``init(path:signature:)`` for an archive the caller opened (a split one's parts, `InputFile(parts:)`), named `path`.
+    /// The archive's to close from here on, also when this throws.
+    public init(file: InputFile, path: FilePath, signature check: XIPSignatureCheck = .certificateChain) throws(AEAError) {
         // Closed by `close()`, or here if `init` throws.
-        let file = try AEAArchive.open(path)
         self.file = file
         self.path = path
         do throws(AEAError) {
@@ -248,9 +253,10 @@ public final class XIPArchive: Sendable {
     /// The decoded content as a chunk source (not yet running): BytesCompressionAsync's engine over the pbzx stream's
     /// place in the file. The cpio walker reads the blocks: they carry its headers and names.
     func source(_ options: AEAReadOptions, heldBeyondDecoding held: Int) -> FileBlocks {
-        FileBlocks(
+        let decoders = options.decoders(for: DecompressionFormat(pbzBlock: .lzma), into: held > 0 ? .files : .memory)
+        return FileBlocks(
             stage: ArchiveFileStage(file: file), pbz: .lzma, blockSize: blockSize, file: contentStart..<(contentStart + contentSize),
-            decoders: options.decodeThreads, extraBuffers: options.resolvedExtraBuffers(held: held), heldBuffers: held,
+            decoders: decoders, extraBuffers: options.resolvedExtraBuffers(held: held, decoders: decoders), heldBuffers: held,
             consumerBuffers: ExtractionSink.walkBuffers(held: held, blockCapacity: blockSize),
             carryCapacity: AppleArchive.headerCarryCapacity, budget: options.resolvedBufferBudget(held: held)
         )
@@ -316,41 +322,8 @@ public final class XIPArchive: Sendable {
     }
 
     /// The check of the content as stored, if the TOC gives its SHA-1.
-    func contentCheck() -> ContentDigestCheck? {
+    func contentCheck() -> RangeDigestCheck<SHA1>? {
         guard let expected = contentChecksum else { return nil }
-        return ContentDigestCheck(file: file, start: contentStart, count: contentSize, expected: expected)
-    }
-}
-
-/// SHA-1 of a range of a file: positioned reads of 4 MiB into one buffer, made once, run as a child task beside the
-/// decoding.
-struct ContentDigestCheck: Sendable {
-    let file: InputFile
-    let start: Int
-    let count: Int
-    let expected: [UInt8]
-
-    /// Hashes the range: `nil` if it matches, the failure otherwise (or ``AEAError/cancelled``, checked between reads).
-    ///
-    /// `@concurrent`: background work (gigabytes of reads and SHA-1) run beside the extraction in an `async let`, so it
-    /// never runs on its caller's executor, whatever the module's default isolation for `async` functions.
-    @concurrent
-    func run() async -> AEAError? {
-        var buffer = [UInt8](repeating: 0, count: 4 << 20)
-        var hash = SHA1()
-        var offset = 0
-        while offset < count {
-            if Task.isCancelled { return .cancelled }
-            let piece = min(4 << 20, count - offset)
-            do throws(DiskError) {
-                try buffer.withOutputRawSpan { output throws(DiskError) in try file.read(at: start + offset, count: piece, into: &output) }
-            } catch {
-                return AEAError(error)
-            }
-            hash.update(buffer.span.bytes.extracting(0..<piece))
-            offset += piece
-        }
-        let digest = hash.finalize()
-        return digest.span.bytes.bytesEqual(expected.span.bytes) ? nil : .authenticationFailed("the xip's Content SHA-1")
+        return RangeDigestCheck(file: file, range: contentStart..<(contentStart + contentSize), expected: expected, what: "the xip's Content SHA-1")
     }
 }

@@ -3,10 +3,10 @@ internal import Bytes
 // P-256's field in its own type: four limbs as stored properties, and the Montgomery product written for the prime's
 // shape, p = 2²⁵⁶ − 2²²⁴ + 2¹⁹² + 2⁹⁶ − 1 (limbs FFFFFFFFFFFFFFFF, 00000000FFFFFFFF, 0, FFFFFFFF00000001; −p⁻¹ mod 2⁶⁴
 // = 1). The generic `Residue<4, …>` spent about 200 instructions on a product (RESULTS-ecc.md's attempts at P-256's
-// special reduction inside it were slower); this one about 120 (a square about 105: LLVM merges the repeated cross
-// products): the 512-bit product first, its rows' carries in `adcs` chains, then four reduction rounds each adding m·2³²
-// (two shifts: m ≪ 32 and m ≫ 32 into the next two limbs) and m·p₃ (one full-width multiplication by p's top limb) in
-// one carry chain (CryptoComparison/RESULTS.md, phase 3).
+// special reduction inside it were slower); this one about 120 (a square, `square`'s ten products, 102 in the
+// inversion's loop): the 512-bit product first, its rows' carries in `adcs` chains, then four reduction rounds each
+// adding m·2³² (two shifts: m ≪ 32 and m ≫ 32 into the next two limbs) and m·p₃ (one full-width multiplication by p's
+// top limb) in one carry chain (CryptoComparison/RESULTS.md, phase 3).
 //
 // The carries are LLVM's overflow intrinsics through `Builtin` (`adc` and `sbb`, over ECField.swift's `addWithCarry`
 // and `subtractWithBorrow`): two `uadd.with.overflow`s and the OR of their overflow bits, exactly what clang emits for
@@ -117,15 +117,27 @@ package struct P256Field: ModularArithmetic {
         var c: UInt64 = 0
         var z1 = adc(l1, h0, &c), z2 = adc(l2, h1, &c), z3 = adc(l3, h2, &c)
         var z4 = h3 &+ c
-        var z5: UInt64 = 0, z6: UInt64 = 0, z7: UInt64 = 0, z8: UInt64 = 0
+        var z5: UInt64 = 0, z6: UInt64 = 0, z7: UInt64 = 0
         // Rows 1–3, each summed in one chain and added at its offset in another.
         row(a, b.w1, &z1, &z2, &z3, &z4, &z5)
         row(a, b.w2, &z2, &z3, &z4, &z5, &z6)
         row(a, b.w3, &z3, &z4, &z5, &z6, &z7)
+        return reduce(z0, z1, z2, z3, z4, z5, z6, z7)
+    }
+
+    /// z·R⁻¹ mod p for the 512-bit z = z₀…z₇ below p·R.
+    @inline(__always)
+    static func reduce(
+        _ z0: UInt64, _ z1: UInt64, _ z2: UInt64, _ z3: UInt64, _ z4: UInt64, _ z5: UInt64, _ z6: UInt64, _ z7: UInt64
+    ) -> Self {
+        var z1 = z1, z2 = z2, z3 = z3, z4 = z4, z5 = z5, z6 = z6, z7 = z7, z8: UInt64 = 0
+        var c: UInt64
         // Reduction: each round's carry runs on through the words above it, to z₈, in the round's own chain. (Folding
         // it into the next round's chain saved 10% of the instructions, the flags' saves and restores between the
         // interleaved chains, but cost 3.5% of ECDH's cycles: the rounds then wait on each other. Deferring all four
-        // carries to one chain at the end was slower in both.)
+        // carries to one chain at the end was slower in both. BoringSSL's shape, m·p₃ by a borrow chain and the low half
+        // reduced in a rolling four-word window with the upper half added once, had 16 `umulh` against 20 and was 3%
+        // faster a square in a probe, but here took 1.0% more instructions an ECDH for the same cycles: 2026-12-21.)
         c = reductionRound(z0, &z1, &z2, &z3, &z4)
         z5 = adc(z5, 0, &c)
         z6 = adc(z6, 0, &c)
@@ -177,13 +189,65 @@ package struct P256Field: ModularArithmetic {
         return c
     }
 
-    /// self·self. (A dedicated square, ten products instead of sixteen, was slower here: 787 K instructions an ECDH
-    /// against 776 K, 239 K cycles against 223 K. Its doubling shift and extra carry chains cost more than the six
-    /// products saved, as RESULTS-ecc.md found for P-256 in the generic field. With clang's carry builtins in C, too:
-    /// 520 K instructions an ECDH against 537 K, but 170 K cycles against 164 K. The doubling's shifts are one serial
-    /// chain. Each row's reduction round right after it, coarsely integrated operand scanning with five words of running
-    /// sum, was slower in C as well: 721 K instructions an ECDH and 215 K cycles, against 537 K and 164 K.)
-    package var squared: Self { @inline(__always) get { self * self } }
+    /// self·self, by the dedicated square: 2026-12-21, against `self * self`, ECDH −3.8% instructions and −2.0% cycles,
+    /// a public key −2.4% of both (CryptoComparison/RESULTS.md). The doubling is x + x by `adds`/`adcs`, one chain of
+    /// 1-cycle additions. (Earlier dedicated squares lost: with UInt128 carries, 787 K instructions an ECDH against
+    /// 776 K and 239 K cycles against 223 K; in C with clang's carry builtins but doubling by shifts, one serial chain
+    /// of `extr`s, 520 K instructions against 537 K but 170 K cycles against 164 K. Each row's reduction round right
+    /// after it, coarsely integrated operand scanning with five words of running sum, was slower in C as well: 721 K
+    /// instructions an ECDH and 215 K cycles, against 537 K and 164 K.)
+    package var squared: Self { @inline(__always) get { Self.square(self) } }
+
+    /// a²R⁻¹ mod p, BoringSSL's dedicated square: the six cross products in three chains, doubled by `adds`/`adcs`
+    /// (x + x, not shifts), the diagonal's squares added in one chain, then `reduce`.
+    @inline(__always)
+    static func square(_ a: Self) -> Self {
+        let (h01, l01) = a.w0.multipliedFullWidth(by: a.w1)
+        let (h02, l02) = a.w0.multipliedFullWidth(by: a.w2)
+        let (h03, l03) = a.w0.multipliedFullWidth(by: a.w3)
+        let (h12, l12) = a.w1.multipliedFullWidth(by: a.w2)
+        let (h13, l13) = a.w1.multipliedFullWidth(by: a.w3)
+        let (h23, l23) = a.w2.multipliedFullWidth(by: a.w3)
+        // a₀'s row at offset 1.
+        var c: UInt64 = 0
+        var z2 = adc(h01, l02, &c), z3 = adc(h02, l03, &c)
+        var z4 = h03 &+ c
+        // a₁'s row (a₁a₂, a₁a₃) at offset 3, summed, then added.
+        c = 0
+        let w4 = adc(h12, l13, &c)
+        let w5 = h13 &+ c
+        c = 0
+        z3 = adc(z3, l12, &c)
+        z4 = adc(z4, w4, &c)
+        var z5 = w5 &+ c
+        // a₂a₃ at offset 5.
+        c = 0
+        z5 = adc(z5, l23, &c)
+        var z6 = h23 &+ c
+        // Doubled.
+        c = 0
+        var z1 = adc(l01, l01, &c)
+        z2 = adc(z2, z2, &c)
+        z3 = adc(z3, z3, &c)
+        z4 = adc(z4, z4, &c)
+        z5 = adc(z5, z5, &c)
+        z6 = adc(z6, z6, &c)
+        var z7 = c
+        // The squares on the diagonal.
+        let (s0h, z0) = a.w0.multipliedFullWidth(by: a.w0)
+        let (s1h, s1l) = a.w1.multipliedFullWidth(by: a.w1)
+        let (s2h, s2l) = a.w2.multipliedFullWidth(by: a.w2)
+        let (s3h, s3l) = a.w3.multipliedFullWidth(by: a.w3)
+        c = 0
+        z1 = adc(z1, s0h, &c)
+        z2 = adc(z2, s1l, &c)
+        z3 = adc(z3, s1h, &c)
+        z4 = adc(z4, s2l, &c)
+        z5 = adc(z5, s2h, &c)
+        z6 = adc(z6, s3l, &c)
+        z7 = adc(z7, s3h, &c)
+        return reduce(z0, z1, z2, z3, z4, z5, z6, z7)
+    }
 
     package var zeroMask: UInt64 { @inline(__always) get { BytesCrypto.zeroMask(w0 | w1 | w2 | w3) } }
 
@@ -199,8 +263,8 @@ package struct P256Field: ModularArithmetic {
 
     /// self^exponent with a fixed 4-bit window, as `Residue.power` (the exponent public).
     package func power(_ exponent: InlineArray<6, UInt64>) -> Self {
-        var table = InlineArray<16, Self>(repeating: .one)
-        table[1] = self
+        // A literal: `InlineArray(repeating:)` left an out-of-line call to its closure.
+        var table: InlineArray<16, Self> = [.one, self, self, self, self, self, self, self, self, self, self, self, self, self, self, self]
         for index in 2..<16 {
             table[index] = table[index &- 1] * self
         }

@@ -124,7 +124,8 @@ public protocol OrderedBlockSource<Failure>: AnyObject, Sendable {
     var pool: BlockBufferPool { get }
     /// Every pool the source decodes into (an upstream's and staging too), for checking that none leaks.
     var pools: [BlockBufferPool] { get }
-    /// Decodes the stream with child tasks, returning when they've all ended.
+    /// Decodes the stream with child tasks, returning when they've all ended. Call it on a task of its own (as
+    /// `withDecoding` does): a framed stream's producer runs on `run()`'s task, reading the stage there.
     nonisolated(nonsending) func run() async
     /// What the consumer calls first, while ``run()`` decodes: a source that must look at the decoded stream to know
     /// how to read it waits for its first block here.
@@ -398,11 +399,14 @@ public struct UpstreamBlocks<Failure: BlockDecodingFailure>: BlockStage {
 ///   an atomic add, the last few (as many as decoding holds) largest stored first, so the slowest don't end the stream
 ///   alone.
 /// - **`pbz` in a file** (``BlockReadingStage``): its block headers read up front, it runs as an indexed stream (up to
-///   a few thousand blocks); otherwise a producer task reads each block header from the stage's input and queues the
+///   a few thousand blocks); otherwise a producer reads each block header from the stage's input and queues the
 ///   block. Decoders read the blocks themselves.
 /// - **`pbz` in an upstream source's blocks** (``UpstreamBlocks``): the producer reads the headers and copies each
 ///   block's stored bytes into a staging pool (blocks cross the upstream's), and decoders decode from staging.
 /// - **Slices** (``BlockReadingStage``): a plain stream, read from the stage's input in slices.
+///
+/// An indexed stream starts its decoders up front (at most one per block). A framed one's producer runs on ``run()``'s
+/// task and starts a decoder for each block it queues, up to the count, so a stream of few blocks starts few.
 ///
 /// The consumer takes blocks 0, 1, 2, … and releases each buffer through the pool when it's done with it.
 ///
@@ -418,9 +422,12 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
     /// initializer, which a client specializes): no generic dispatch per block. It captures nothing, or a `pbz` stream's
     /// blocks described up front.
     @usableFromInline typealias DescribeBlock = @Sendable (Stage, Int) -> BlockJob
-    /// The producer of a `pbz` stream in a reading stage's input (``produceFromFile(index:)``, which calls the stage's
-    /// ``BlockReadingStage/read(at:into:)`` directly), taken the same way; called once per run.
-    @usableFromInline typealias ProduceFromFile = nonisolated(nonsending) @Sendable (ParallelBlockDecoder, inout Int) async throws(Failure) -> Void
+    /// The producer of a `pbz` stream in a reading stage's input (``produceFromFile(index:_:_:)``, which calls the stage's
+    /// ``BlockReadingStage/read(at:into:)`` directly), taken the same way; called once per run, on ``run()``'s task, with
+    /// the group and the count it starts decoders in.
+    @usableFromInline typealias ProduceFromFile = nonisolated(nonsending) @Sendable (
+        ParallelBlockDecoder, inout Int, inout ThrowingDiscardingTaskGroup<any Error>, inout WorkerStarts
+    ) async throws(Failure) -> Void
 
     /// Where the blocks come from: one case per initializer, so a combination no initializer makes (slices of an
     /// upstream source's blocks) can't be written.
@@ -492,13 +499,19 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
     @usableFromInline let kind: BlockKind
     /// The blocks' format (`nil`: every block is stored).
     @usableFromInline let format: DecompressionFormat?
+    /// Decoder tasks at most: an indexed stream starts them all (its count is at most its blocks'); a framed one starts
+    /// one for each block its producer queues, up to this many.
     @usableFromInline let decoderCount: Int
+    /// Decoder tasks started, published once ``run()``'s tasks have ended (for tests: an indexed stream's count, or one
+    /// per block a framed stream's producer queued, up to ``decoderCount``; 0 until then).
+    @usableFromInline package let decodersStarted = Atomic<Int>(0)
     /// Each decoder's read buffer's size, if they read into one.
     @usableFromInline let scratchCapacity: Int?
     /// Copies of blocks' stored bytes from upstream buffers (their blocks cross them freely).
     @usableFromInline let staging: BlockBufferPool?
-    /// A framed stream's blocks to decode, from the producer to the decoders (BytesAsync's bounded queue).
-    @usableFromInline let jobs: AsyncQueue<BlockJob>?
+    /// A framed stream's blocks to decode, from the producer to the decoders it starts (BytesAsync's bounded queue,
+    /// pushed to only through ``queue(_:to:_:_:)``).
+    @usableFromInline let jobs: StartedJobs<BlockJob>?
     /// An indexed stream's next block to claim.
     @usableFromInline let nextIndex = Atomic<Int>(0)
     /// ``State/limit``, for the decoders and the producer to check without the lock: only lowered, under it.
@@ -557,7 +570,7 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
             tailStart = count > 1 ? range.upperBound - count : .max
             tailOrder = count > 1 ? Self.largestFirst(range.suffix(count), stage: stage, describe: describe) : []
         } else {
-            jobs = AsyncQueue(capacity: decoders * 2 + 2, waiters: decoders)
+            jobs = StartedJobs(capacity: decoders * 2 + 2, workerLimit: decoders)
             consumed = 0
             endIndex = nil
             tailStart = .max
@@ -660,7 +673,9 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
             blockCapacity: blockSize, carryCapacity: carryCapacity, decoders: decoders, extraBuffers: extraBuffers, heldBuffers: heldBuffers,
             consumerBuffers: consumerBuffers, scratchCapacity: blockSize + 64, budget: budget
         )
-        let produce: ProduceFromFile = { engine, index throws(Failure) in try await engine.produceFromFile(index: &index) }
+        let produce: ProduceFromFile = { engine, index, group, starts throws(Failure) in
+            try await engine.produceFromFile(index: &index, &group, &starts)
+        }
         self.init(
             stage: stage, source: .pbz(blockSize: blockSize, file: file, produce: produce), kind: .pbz,
             format: DecompressionFormat(pbzBlock: compression), decoders: sizing.decoders,
@@ -807,12 +822,25 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
 
     @inlinable
     public nonisolated(nonsending) func run() async {
-        await withDiscardingTaskGroup { group in
-            if jobs != nil { group.addTask { await self.produce() } }
-            for _ in 0..<decoderCount {
-                group.addTask { await self.decodeTask() }
+        // The throwing group, though nothing throws: the other boxes each child's closure once more, to make it throwing.
+        let started = try? await withThrowingDiscardingTaskGroup(returning: Int.self) { group in
+            // One closure for every decoder (`ChildTaskBody`).
+            let decoder: ChildTaskBody = { await self.decodeTask() }
+            guard jobs != nil else {
+                // Indexed: every decoder claims from the start (their count is at most the blocks').
+                for _ in 0..<decoderCount {
+                    group.addTask(operation: decoder)
+                }
+                return decoderCount
             }
+            // Framed: the producer runs here and starts a decoder for each block it queues, up to the count
+            // (``queue(_:to:_:_:)``): a stream of fewer blocks starts no decoder it doesn't need (each was a task, its
+            // allocations, and 8–10 µs: 6–10% of a small `.aea` of `pbz` in segments at 32 decoders).
+            var starts = WorkerStarts(decoder)
+            await produce(&group, &starts)
+            return starts.started
         }
+        decodersStarted.store(started ?? 0, ordering: .relaxed)
     }
 
     // MARK: Consuming
@@ -949,7 +977,7 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
     @inlinable
     public func releaseUnconsumed() {
         state.withLock { state in
-            for position in state.slots.indices where state.slots[position].index >= 0 {
+            for position in 0..<state.slots.count where state.slots[position].index >= 0 {
                 pool.release(state.slots[position].buffer)
                 state.slots[position].index = -1
             }
@@ -975,7 +1003,7 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
     }
 
     @inlinable
-    nonisolated(nonsending) func produce() async {
+    nonisolated(nonsending) func produce(_ group: inout ThrowingDiscardingTaskGroup<any Error>, _ starts: inout WorkerStarts) async {
         guard let jobs else { return }
         // The block being produced: a failure is this block's (the ones before it are queued).
         var index = 0
@@ -984,26 +1012,39 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
             case .indexed:
                 return
             case let .pbz(_, _, produceFromFile):
-                try await produceFromFile(self, &index)
+                try await produceFromFile(self, &index, &group, &starts)
             case let .upstream(blockSize, upstream):
                 guard let staging else { return }
-                try await produce(blockSize: blockSize, from: upstream, staging: staging, into: jobs, index: &index)
+                try await produce(blockSize: blockSize, from: upstream, staging: staging, into: jobs, index: &index, &group, &starts)
             case let .slices(size, file):
-                await produce(slices: size, file: file, into: jobs, index: &index)
+                await produce(slices: size, file: file, into: jobs, index: &index, &group, &starts)
             }
         } catch {
             fail(error, at: index)
         }
     }
 
+    /// Queues `job` for the decoders, then starts one per block queued (up to the count): the producers'
+    /// only way to queue.
+    @inlinable
+    nonisolated(nonsending) func queue(
+        _ job: BlockJob, to jobs: StartedJobs<BlockJob>, _ group: inout ThrowingDiscardingTaskGroup<any Error>, _ starts: inout WorkerStarts
+    ) async -> Bool {
+        await starts.push(job, to: jobs, &group)
+    }
+
     /// Queues slices of the stage's input; decoders read them.
     @inlinable
-    nonisolated(nonsending) func produce(slices size: Int, file: Range<Int>, into jobs: AsyncQueue<BlockJob>, index: inout Int) async {
+    nonisolated(nonsending) func produce(
+        slices size: Int, file: Range<Int>, into jobs: StartedJobs<BlockJob>, index: inout Int, _ group: inout ThrowingDiscardingTaskGroup<any Error>,
+        _ starts: inout WorkerStarts
+    ) async {
         var offset = file.lowerBound, rawOffset = 0
         while offset < file.upperBound {
             guard index < limit.load(ordering: .relaxed) else { return }
             let count = min(size, file.upperBound - offset)
-            guard await jobs.push(BlockJob(index: index, rawOffset: rawOffset, rawSize: count, storedSize: count, fileOffset: offset)) else { return }
+            let job = BlockJob(index: index, rawOffset: rawOffset, rawSize: count, storedSize: count, fileOffset: offset)
+            guard await queue(job, to: jobs, &group, &starts) else { return }
             offset += count
             rawOffset += count
             index += 1
@@ -1015,8 +1056,8 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
     /// buffer (blocks cross the upstream's).
     @inlinable
     nonisolated(nonsending) func produce(
-        blockSize: Int, from upstream: any OrderedBlockSource<Failure>, staging: BlockBufferPool, into jobs: AsyncQueue<BlockJob>,
-        index: inout Int
+        blockSize: Int, from upstream: any OrderedBlockSource<Failure>, staging: BlockBufferPool, into jobs: StartedJobs<BlockJob>,
+        index: inout Int, _ group: inout ThrowingDiscardingTaskGroup<any Error>, _ starts: inout WorkerStarts
     ) async throws(Failure) {
         var reader = UpstreamReader(source: upstream)
         defer { reader.release() }
@@ -1043,7 +1084,8 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
             guard copied == stored else { throw Failure(.framing(.blockCutShort(block: index))) }
             // The job holds the staging buffer by index (jobs are copyable), until a decoder releases it.
             let held = buffer.detach()
-            guard await jobs.push(BlockJob(index: index, rawOffset: rawOffset, rawSize: raw, storedSize: stored, fileOffset: -1, staging: held)) else {
+            let job = BlockJob(index: index, rawOffset: rawOffset, rawSize: raw, storedSize: stored, fileOffset: -1, staging: held)
+            guard await queue(job, to: jobs, &group, &starts) else {
                 staging.release(held)
                 return
             }
@@ -1147,7 +1189,9 @@ extension ParallelBlockDecoder where Stage: BlockReadingStage {
     /// themselves. (Called through ``Source/pbz(blockSize:file:produce:)``, which the initializer that knows the stage
     /// reads forms.)
     @inlinable
-    nonisolated(nonsending) func produceFromFile(index: inout Int) async throws(Failure) {
+    nonisolated(nonsending) func produceFromFile(
+        index: inout Int, _ group: inout ThrowingDiscardingTaskGroup<any Error>, _ starts: inout WorkerStarts
+    ) async throws(Failure) {
         guard case let .pbz(blockSize, file, _) = source, let jobs else { return }
         let end = file.upperBound
         var offset = file.lowerBound + PBZ.headerSize, rawOffset = 0
@@ -1155,7 +1199,7 @@ extension ParallelBlockDecoder where Stage: BlockReadingStage {
         while offset < end {
             guard index < limit.load(ordering: .relaxed) else { return }
             let job = try Self.blockJob(stage: stage, header: header, at: offset, end: end, index: index, rawOffset: rawOffset, blockSize: blockSize)
-            guard await jobs.push(job) else { return }
+            guard await queue(job, to: jobs, &group, &starts) else { return }
             offset = job.fileOffset + job.storedSize
             rawOffset += job.rawSize
             index += 1

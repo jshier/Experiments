@@ -7,12 +7,12 @@ import Testing
     static let valid = [
         "", "a", "a/b", "a/b/c.txt", "Xcode.app/Contents/Info.plist", ".hidden", "a/.hidden", "a/..b", "a/b..", "...", "a/...",
         "a/.b/c", String(repeating: "x", count: 15), String(repeating: "x", count: 16), String(repeating: "y", count: 17),
-        String(repeating: "abcdefghijklmno/", count: 20) + "end", String(repeating: "z", count: 1023),
+        String(repeating: "abcdefghijklmno/", count: 20) + "end", String(repeating: "z", count: EntryPath.maximumByteCount),
     ]
     static let invalid = [
         "/", "/a", "a/", "a//b", ".", "..", "a/.", "a/..", "../a", "a/../b", "./a", "a/./b", "a\0b", "\0",
         String(repeating: "abcdefghijklmno/", count: 3) + "..", String(repeating: "abcdefghijklmn/", count: 3) + "/x",
-        String(repeating: "z", count: 1024), String(repeating: "q", count: 40) + "\0",
+        String(repeating: "z", count: EntryPath.maximumByteCount + 1), String(repeating: "q", count: 40) + "\0",
     ]
 
     @Test(arguments: valid)

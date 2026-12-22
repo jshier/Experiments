@@ -35,6 +35,11 @@ import Testing
         #expect(Self.format("StuffIt!........") == .stuffIt)
         #expect(Self.format("......", "sea") == .stuffIt)
         #expect(Self.format("......", "SIT") == .stuffIt)
+        // LHA: a method's name at 2 and a level that exists; the name alone isn't enough.
+        #expect(Self.format("..-lh5-aaaabbbbcccc \u{2}........") == .lha)
+        #expect(Self.format("..-lh5-aaaabbbbcccc \u{4}........") == nil)
+        #expect(Self.format("..-lh5-") == nil)
+        #expect(Self.format("......", "LZH") == .lha)
         #expect(Self.format("%PDF-1.7") == nil)
         // Too short to say, or nothing at all.
         #expect(Self.format("PK") == nil)

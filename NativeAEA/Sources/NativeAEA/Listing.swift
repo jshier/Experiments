@@ -1,4 +1,5 @@
-import BytesAsync
+public import BytesAsync
+import BytesCompression
 import BytesCompressionAsync
 public import Disk
 import Foundation
@@ -14,16 +15,44 @@ public struct AAEntry: Sendable {
 
 /// Settings for reading segments: how many decode at once, how they're read, and what's checked.
 public struct AEAReadOptions: Sendable {
-    public init() {}
+    /// Options for a machine with `resources`, by default this one.
+    public init(resources: SystemResources = .current) {
+        self.resources = resources
+    }
 
-    /// Segments (or blocks) decoded at once: one child task each.
-    public var decodeThreads = ProcessInfo.processInfo.activeProcessorCount
+    /// The machine the choices left to the reader are made for: ``decodeThreads``, and through it ``extraBuffers``, and
+    /// ``bufferBudget``.
+    public var resources: SystemResources
+    /// Segments (or blocks) decoded at once: one child task each. `nil` chooses by the format and where its bytes go
+    /// (``decoders(for:into:)``).
+    public var decodeThreads: Int?
+    /// The decoded segments a reader that writes nothing holds beyond one per decoder, for each decoder, when
+    /// ``extraBuffers`` is `nil` (``resolvedExtraBuffers(held:decoders:)``).
+    public var extraBuffersPerDecoder = 3
+
+    /// ``decodeThreads``, or as many as keep busy decoding `format` (`nil`: stored) into `output` on ``resources``: all
+    /// the cores with nothing written; as many as the writes take in otherwise (LZFSE 11 and LZMA every one of an M3
+    /// Ultra's 32 for a tree of files; Writeups/Decoder-Widths-Plan-2026-12-21.md).
+    ///
+    /// - Parameter checked: Whether each block is authenticated and checksummed too, as an AEA segment is.
+    package func decoders(for format: DecompressionFormat?, into output: DecodedOutput, checked: Bool = false) -> Int {
+        if let decodeThreads { return max(1, decodeThreads) }
+        // The time a byte takes: its decoding's, and its checks' (a stored block is all copying or checks).
+        let checking = checked || format == nil ? 1 / Self.checkingRate : 0
+        return resources.decoders(decodingAt: 1 / ((format.map { 1 / $0.decodingRate } ?? 0) + checking), into: output)
+    }
+
+    /// ``resources``, when the decoders are chosen for them rather than asked for.
+    package var chosenResources: SystemResources? { decodeThreads == nil ? resources : nil }
+
+    /// Bytes a second a core copies, or authenticates (HMAC-SHA256) and checksums: about SHA-256's on Apple silicon.
+    private static let checkingRate = 2e9
     /// Decoded segments held at once beyond one per decoder: how far decoding may run ahead of what reads it. `nil`
-    /// chooses by the reader (``resolvedExtraBuffers(held:)``).
+    /// chooses by the reader (``resolvedExtraBuffers(held:decoders:)``).
     public var extraBuffers: Int?
 
     /// ``extraBuffers``, or one chosen by the reader when it's `nil`: 8 for an extraction (writers holding `held`
-    /// buffers), three times the decoders for a reader that writes nothing (verifying, listing, decrypting to a file),
+    /// buffers), three times the `decoders` for a reader that writes nothing (verifying, listing, decrypting to a file),
     /// within its budget (``resolvedBufferBudget(held:)``). Segments are consumed in order, and one several times slower
     /// than the rest (LZMA's time per byte varies 4x with content) keeps every buffer decoded after it: a short window
     /// stops each decoder that finishes ahead. Twice the decoders took verifying Xcode 27.3 beta 2's `.aea` from 2.60 to
@@ -33,10 +62,10 @@ public struct AEAReadOptions: Sendable {
     /// verifying Xcode 27.2's and 27.3 RC's `.xip` (1.57 and 1.59 s against 1.59 and 1.59), on 32 cores; twice was 2–3%
     /// slower (2026-12-19). An extraction is bound by the file system: there the deeper window changed nothing but the
     /// memory.
-    package func resolvedExtraBuffers(held: Int) -> Int {
+    package func resolvedExtraBuffers(held: Int, decoders: Int) -> Int {
         // Clamped: `decodeThreads` is the caller's, and three times `Int.max` traps (a window past 12,288 segments is no
         // deeper in practice: the budget bounds it).
-        extraBuffers ?? (held > 0 ? 8 : 3 * min(max(1, decodeThreads), 1 << 12))
+        extraBuffers ?? (held > 0 ? 8 : extraBuffersPerDecoder * min(max(1, decoders), 1 << 12))
     }
 
     /// Bytes of buffers decoding may take at once, or `nil` to have the reader choose (``resolvedBufferBudget(held:)``):
@@ -52,7 +81,7 @@ public struct AEAReadOptions: Sendable {
     /// ``bufferBudget``, or one chosen by the reader when it's `nil`: an extraction's (writers holding `held` buffers),
     /// ``defaultBufferBudget``; a reader's that writes nothing, ``readerBufferBudget``.
     package func resolvedBufferBudget(held: Int) -> Int {
-        bufferBudget ?? (held > 0 ? Self.defaultBufferBudget : Self.readerBufferBudget)
+        bufferBudget ?? (held > 0 ? defaultBufferBudget : readerBufferBudget)
     }
 
     /// The budget of a `pbz` stream's blocks decoded from segments whose buffers take `segments` bytes: what those leave
@@ -60,22 +89,21 @@ public struct AEAReadOptions: Sendable {
     /// least half of ``defaultBufferBudget``, so a deep window of large segments can't leave the blocks one decoder.
     package func blockBudget(held: Int, beside segments: Int) -> Int {
         let left = resolvedBufferBudget(held: held) - segments
-        return bufferBudget == nil ? max(left, Self.defaultBufferBudget / 2) : left
+        return bufferBudget == nil ? max(left, defaultBufferBudget / 2) : left
     }
 
-    /// An extraction's budget: 64 MiB per active processor, at least 1 GiB. With 16 MiB blocks (Xcode's) the default
+    /// An extraction's budget: 64 MiB per core, at least 1 GiB, and at most an eighth of the memory (512 MiB where that's
+    /// less). With 16 MiB blocks (Xcode's) the default
     /// counts take 594 MiB extracting on 10 cores (8 performance), 851 MiB on 16 (12), 1,557 MiB on 32 (24): about 48
     /// MiB a core, which this keeps (1 GiB on 10 cores, 2 GiB on 32).
-    public static var defaultBufferBudget: Int { max(1 << 30, ProcessInfo.processInfo.activeProcessorCount &* (64 << 20)) }
+    public var defaultBufferBudget: Int { resources.memoryBudget(max(1 << 30, resources.cores &* (64 << 20)), share: 8, floor: 512 << 20) }
 
     /// A budget for a reader that writes nothing (verifying, listing, decrypting to a file): room for its deeper window,
-    /// 100 MiB per active processor (with 16 MiB blocks, a decoder's buffer and read buffer and four decoded blocks), at
+    /// 100 MiB per core (with 16 MiB blocks, a decoder's buffer and read buffer and four decoded blocks), at
     /// most an eighth of the memory, and at least ``defaultBufferBudget``: 3.1 GiB on 32 cores, the default where memory
     /// is short.
-    public static var readerBufferBudget: Int {
-        let process = ProcessInfo.processInfo
-        let memory = Int(clamping: process.physicalMemory)
-        return max(defaultBufferBudget, min(memory / 8, process.activeProcessorCount &* (100 << 20)))
+    package var readerBufferBudget: Int {
+        max(defaultBufferBudget, min(resources.memory / 8, resources.cores &* (100 << 20)))
     }
 
     /// How segments' stored bytes are read, or `nil` to have the archive choose (``resolvedInput(encrypted:mappingCanFault:)``).
@@ -224,12 +252,24 @@ public enum Lister {
     public nonisolated(nonsending) static func list(
         _ source: some ChunkSource, format: StreamFormat = .appleArchive, _ body: ((AAEntry) -> Void)?
     ) async throws(AEAError) -> AEAStatistics {
+        try await list(source, format: format, package: nil, body)
+    }
+
+    nonisolated(nonsending) static func list(
+        _ source: some ChunkSource, format: StreamFormat, package: PackageWalk?, reservesControl: Bool = false, _ body: ((AAEntry) -> Void)?
+    ) async throws(AEAError) -> AEAStatistics {
         let started = MonotonicClock.now
         var sink = ListingSink(body: body)
+        // A `.deb`'s control archive first, before the data's decoding starts.
+        try await package?.walkControl(into: &sink, offsetBit: 0)
         let failure: AEAError? = await source.withDecoding { _ in
             do throws(AEAError) {
                 try await source.prepare()
-                try await format.walk(source, into: &sink)
+                if let package {
+                    try await package.walkData(source, format: format, into: &sink, offsetBit: package.listingBit, reservesControl: reservesControl)
+                } else {
+                    try await format.walk(source, into: &sink)
+                }
                 return nil
             } catch {
                 return error

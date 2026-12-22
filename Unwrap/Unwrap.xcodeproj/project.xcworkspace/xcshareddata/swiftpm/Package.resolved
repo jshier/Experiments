@@ -1,96 +1,96 @@
 {
-  "originHash": "dcb8667b4f4353331b4a22843fd67838d632fbc1c87d65c71440d9b8dcfd9f73",
-  "pins": [
+  "originHash" : "dcb8667b4f4353331b4a22843fd67838d632fbc1c87d65c71440d9b8dcfd9f73",
+  "pins" : [
     {
-      "identity": "swift-argument-parser",
-      "kind": "remoteSourceControl",
-      "location": "https://github.com/apple/swift-argument-parser",
-      "state": {
-        "revision": "6a52f3251125d74daf04fcbd5e6f08a75d074382",
-        "version": "1.8.2"
+      "identity" : "swift-argument-parser",
+      "kind" : "localSourceControl",
+      "location" : "https://github.com/apple/swift-argument-parser",
+      "state" : {
+        "branch" : "unwrap",
+        "revision" : "1f4b386e94298183c580c31b739ffd1b5d957756"
       }
     },
     {
-      "identity": "swift-case-paths",
-      "kind": "remoteSourceControl",
-      "location": "https://github.com/pointfreeco/swift-case-paths",
-      "state": {
-        "branch": "protocol-case-paths",
-        "revision": "b095a9786793f6ceb2b42b4a7b681b4d48b28507"
+      "identity" : "swift-case-paths",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/pointfreeco/swift-case-paths",
+      "state" : {
+        "branch" : "protocol-case-paths",
+        "revision" : "b095a9786793f6ceb2b42b4a7b681b4d48b28507"
       }
     },
     {
-      "identity": "swift-clocks",
-      "kind": "remoteSourceControl",
-      "location": "https://github.com/pointfreeco/swift-clocks",
-      "state": {
-        "branch": "clocks-2",
-        "revision": "30e479b6161b46a9a9bc352d8860a0db4658894d"
+      "identity" : "swift-clocks",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/pointfreeco/swift-clocks",
+      "state" : {
+        "branch" : "clocks-2",
+        "revision" : "30e479b6161b46a9a9bc352d8860a0db4658894d"
       }
     },
     {
-      "identity": "swift-collections",
-      "kind": "remoteSourceControl",
-      "location": "https://github.com/apple/swift-collections",
-      "state": {
-        "revision": "1fafba0208bc3daf47ecd707fc41d2f40c4337e7",
-        "version": "1.7.7"
+      "identity" : "swift-collections",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-collections",
+      "state" : {
+        "revision" : "1fafba0208bc3daf47ecd707fc41d2f40c4337e7",
+        "version" : "1.7.7"
       }
     },
     {
-      "identity": "swift-custom-dump",
-      "kind": "remoteSourceControl",
-      "location": "https://github.com/pointfreeco/swift-custom-dump",
-      "state": {
-        "revision": "4fb9e7cbb4b8f5a7354005db39447f570d6b3e19",
-        "version": "1.7.3"
+      "identity" : "swift-custom-dump",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/pointfreeco/swift-custom-dump",
+      "state" : {
+        "revision" : "4fb9e7cbb4b8f5a7354005db39447f570d6b3e19",
+        "version" : "1.7.3"
       }
     },
     {
-      "identity": "swift-debug-snapshots",
-      "kind": "remoteSourceControl",
-      "location": "https://github.com/pointfreeco/swift-debug-snapshots",
-      "state": {
-        "revision": "a55c8408bec0b8bdeab281fcecc7b9bc5a4ae46c",
-        "version": "0.5.4"
+      "identity" : "swift-debug-snapshots",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/pointfreeco/swift-debug-snapshots",
+      "state" : {
+        "revision" : "a55c8408bec0b8bdeab281fcecc7b9bc5a4ae46c",
+        "version" : "0.5.4"
       }
     },
     {
-      "identity": "swift-issue-reporting",
-      "kind": "remoteSourceControl",
-      "location": "https://github.com/pointfreeco/swift-issue-reporting",
-      "state": {
-        "revision": "b23bb4493c439d3e05152bc167014235ba3d47fc",
-        "version": "2.1.2"
+      "identity" : "swift-issue-reporting",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/pointfreeco/swift-issue-reporting",
+      "state" : {
+        "revision" : "b23bb4493c439d3e05152bc167014235ba3d47fc",
+        "version" : "2.1.2"
       }
     },
     {
-      "identity": "swift-syntax",
-      "kind": "remoteSourceControl",
-      "location": "https://github.com/swiftlang/swift-syntax",
-      "state": {
-        "revision": "050f1a346fbbac0ca2cfb15a95274f7bd1cf0ccf",
-        "version": "604.0.0"
+      "identity" : "swift-syntax",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/swiftlang/swift-syntax",
+      "state" : {
+        "revision" : "050f1a346fbbac0ca2cfb15a95274f7bd1cf0ccf",
+        "version" : "604.0.0"
       }
     },
     {
-      "identity": "swift-system",
-      "kind": "remoteSourceControl",
-      "location": "https://github.com/apple/swift-system",
-      "state": {
-        "revision": "97add3185a407c9c2a8b5a09578c49bda2706dba",
-        "version": "1.9.1"
+      "identity" : "swift-system",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-system",
+      "state" : {
+        "revision" : "97add3185a407c9c2a8b5a09578c49bda2706dba",
+        "version" : "1.9.1"
       }
     },
     {
-      "identity": "tca26",
-      "kind": "remoteSourceControl",
-      "location": "git@github.com:pointfreeco/TCA26.git",
-      "state": {
-        "branch": "main",
-        "revision": "47007a07cb16fc31f6c36a39f499263caad074ca"
+      "identity" : "tca26",
+      "kind" : "remoteSourceControl",
+      "location" : "git@github.com:pointfreeco/TCA26.git",
+      "state" : {
+        "branch" : "main",
+        "revision" : "47007a07cb16fc31f6c36a39f499263caad074ca"
       }
     }
   ],
-  "version": 3
+  "version" : 3
 }

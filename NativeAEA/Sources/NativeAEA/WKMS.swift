@@ -62,4 +62,9 @@ public extension AEAArchive {
         defer { file.close() }
         return try readPrologue(file)
     }
+
+    /// ``prologue(at:)`` for an archive the caller opened: a split one's parts.
+    static func prologue(of file: InputFile) throws(AEAError) -> AEAPrologue {
+        try readPrologue(file)
+    }
 }

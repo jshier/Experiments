@@ -74,7 +74,7 @@ import Testing
             let extracted = try await extract(file, in: directory, out: out)
             let item = try #require(extracted.items["Report.sit"])
             #expect(item.contents == Self.data)
-            #expect(item.attributes?["com.apple.ResourceFork"] == Self.resource)
+            #expect(item.attributes?["com.apple.ResourceFork"] == TestDisk.current.kept(Self.resource, .extendedAttributes))
         }
     }
 

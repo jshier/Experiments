@@ -82,6 +82,7 @@ let package = Package(
                 .product(name: "Disk", package: "Disk"),
                 // The segment benchmarks' decoders: BytesCompression's, and Compression's as the reference.
                 .product(name: "Bytes", package: "Bytes"),
+                .product(name: "BytesAsync", package: "Bytes"),
                 .product(name: "BytesCompression", package: "BytesCompression"),
                 .product(name: "BytesReferenceCodecs", package: "BytesCompression"),
                 .product(name: "BytesTestSupport", package: "Bytes"),

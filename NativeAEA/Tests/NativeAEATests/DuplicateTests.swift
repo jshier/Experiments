@@ -173,6 +173,14 @@ enum Collision: String, CaseIterable, Sendable, CustomStringConvertible {
     static let composed = "\u{E9}.txt"
     static let decomposed = "e\u{301}.txt"
 
+    /// Whether the tests' disk takes the two spellings for one name (a Mac's volumes do; Linux's usual ones don't).
+    static let foldsNormalization: Bool = {
+        guard let directory = try? TemporaryDirectory() else { return false }
+        defer { directory.remove() }
+        guard (try? Data().write(to: directory.path(composed))) != nil else { return false }
+        return FileManager.default.fileExists(atPath: directory.path(decomposed).path(percentEncoded: false))
+    }()
+
     var entries: [Duplicates.Entry] {
         let first = Duplicates.first, second = Duplicates.second
         return switch self {
@@ -205,7 +213,8 @@ enum Collision: String, CaseIterable, Sendable, CustomStringConvertible {
         let first = Duplicates.file(Duplicates.first), second = Duplicates.file(Duplicates.second)
         // Two files: one name on the volume, or two.
         func pair(_ a: String, _ b: String, collide: Bool) -> Expectation {
-            guard collide else { return Expectation(tree: [a: first, b: second]) }
+            // Two names Swift's `==` may hold equal (NFC and NFD): spelled, so both are keys.
+            guard collide else { return Expectation(tree: self == .normalization ? [Duplicates.spelled(a): first, Duplicates.spelled(b): second] : [a: first, b: second]) }
             return switch policy {
             case .keepFirst: Expectation(tree: [a: first], dropped: 1)
             case .keepLast: Expectation(tree: [b: second], dropped: 1)
@@ -215,7 +224,7 @@ enum Collision: String, CaseIterable, Sendable, CustomStringConvertible {
         switch self {
         case .sameName: return pair("dup.txt", "dup.txt", collide: true)
         case .casePair: return pair("Readme.txt", "README.txt", collide: foldsCase)
-        case .normalization: return pair(Self.composed, Self.decomposed, collide: true)
+        case .normalization: return pair(Self.composed, Self.decomposed, collide: Self.foldsNormalization)
         case .directoryTwice:
             guard foldsCase else { return Expectation(tree: ["Docs": "directory", "Docs/a.txt": first, "docs": "directory", "docs/b.txt": second]) }
             // Merged into the first-made directory, its fix the first listing's (the last's under `.keepLast`).
@@ -275,7 +284,7 @@ enum Collision: String, CaseIterable, Sendable, CustomStringConvertible {
 
 @Suite(.diskLifetimes, .timeLimit(.minutes(2))) struct DuplicateTests {
     /// Whether the temporary directory's volume folds case (the boot volume's case-insensitive APFS does).
-    static let foldsCase = TestCapability.caseInsensitiveTemporaryDirectory.isAvailable
+    static let foldsCase = TestCapability.caseInsensitiveNames.isAvailable
 
     /// Every case, in every format, under every policy, on the boot volume: exact names (the later's spelling under
     /// `.keepLast`, as bsdtar gives it), modes, counts, progress.
@@ -329,7 +338,7 @@ enum Collision: String, CaseIterable, Sendable, CustomStringConvertible {
         let input = archive.path(percentEncoded: false), output = directory.path(percentEncoded: false)
         switch tool {
         case "aa": try ExternalTool.run("/usr/bin/aa", ["extract", "-t", "1", "-i", input, "-d", output])
-        case "bsdtar": try ExternalTool.run("/usr/bin/tar", ["-x", "-f", input, "-C", output])
+        case "bsdtar": try ExternalTool.run(bsdtar, ["-x", "-f", input, "-C", output])
         case "ditto": try ExternalTool.run("/usr/bin/ditto", ["-x", input, output])
         default: try ExternalTool.run("/usr/bin/cpio", ["-i", "-d", "-I", input], in: directory)
         }
@@ -352,7 +361,7 @@ enum Collision: String, CaseIterable, Sendable, CustomStringConvertible {
     /// ("Cannot extract through symlink"; exit 1 and 0). Ours: `.keepLast` as `aa` leaves the tree (the directory replaces
     /// the link, counted as a duplicate, no failure); `.keepFirst` as bsdcpio (the link stays, `planted` dropped);
     /// `.fail` as bsdtar (the link stays, `planted` refused, the extraction fails at the end).
-    @Test(arguments: Duplicates.policies)
+    @Test(.systemTools("aea"), arguments: Duplicates.policies)
     func neverWritesThroughALink(_ policy: DuplicatePolicy) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -395,7 +404,7 @@ enum Collision: String, CaseIterable, Sendable, CustomStringConvertible {
     /// (written under a hidden name, linked from there, the hidden name gone after); one whose first name is replaced
     /// (`.keepLast`) keeps the first contents for its other names, the replacement standing alone. NativeAEA's cluster
     /// tokens are Disk's: an aar's `HLC`, a cpio's inode.
-    @Test(arguments: [Duplicates.Format.aar, .cpio], Duplicates.policies)
+    @Test(.needs(.caseInsensitiveNames), arguments: [Duplicates.Format.aar, .cpio], Duplicates.policies)
     func hardLinkClustersKeepTheirContents(_ format: Duplicates.Format, _ policy: DuplicatePolicy) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -455,7 +464,7 @@ enum Collision: String, CaseIterable, Sendable, CustomStringConvertible {
     /// tar's hard links name their targets by path: `g` to `f` before `F` replaces it keeps `f`'s first contents, as
     /// bsdtar gives them; `h` to `F` after links the survivor (`F` under `.keepLast`; `f` when `F` is dropped or
     /// refused). Under `.keepLast` the tree is bsdtar's, link groups included.
-    @Test(arguments: Duplicates.policies)
+    @Test(.needs(.caseInsensitiveNames), arguments: Duplicates.policies)
     func tarLinksToDroppedAndReplacedNames(_ policy: DuplicatePolicy) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -571,7 +580,9 @@ enum Collision: String, CaseIterable, Sendable, CustomStringConvertible {
     func oneWriter(_ format: Duplicates.Format) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
-        for collision in [Collision.sameName, .casePair, .normalization] {
+        let collisions = [Collision.sameName]
+            + (Self.foldsCase ? [.casePair] : []) + (Collision.foldsNormalization ? [.normalization] : [])
+        for collision in collisions {
             let archive = try Duplicates.write(Duplicates.bytes(collision.entries, as: format), "\(collision)", format, in: directory.url)
             let out = directory.path("\(collision)-out")
             let (statistics, progress) = try await Duplicates.extract(archive, format, into: out, policy: .keepLast, writers: 1)

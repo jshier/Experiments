@@ -164,6 +164,29 @@ enum SHA {
         precondition(blocks.byteCount % n == 0, "SHA blocks must be whole")
         return blocks.chunks(of: type)
     }
+
+    /// A digest buffer's bytes as big-endian words (a digest's words: PBKDF2's U and T).
+    @inline(__always)
+    static func bigEndianWords(_ bytes: InlineArray<64, UInt8>) -> InlineArray<16, UInt32> {
+        var words = bitCast(bytes, to: InlineArray<16, UInt32>.self)
+        for index in 0..<16 {
+            words[index] = UInt32(bigEndian: words[index])
+        }
+        return words
+    }
+
+    /// Writes `words` big-endian over the start of a digest buffer, keeping its other bytes.
+    ///
+    /// - Precondition: `n` is at most 16 (a constant: the check folds away).
+    @inline(__always)
+    static func storeBigEndianWords<let n: Int>(_ words: InlineArray<n, UInt32>, into bytes: inout InlineArray<64, UInt8>) {
+        precondition(n <= 16, "A digest buffer holds 16 words")
+        var all = bitCast(bytes, to: InlineArray<16, UInt32>.self)
+        for index in 0..<n {
+            all[index] = words[index].bigEndian
+        }
+        bytes = bitCast(all, to: InlineArray<64, UInt8>.self)
+    }
 }
 
 /// Writes `words` big-endian to the start of `digest`, `count` of them.
@@ -252,51 +275,59 @@ public struct SHA1: HashFunction {
     static func compressWithInstructions(_ state: inout InlineArray<5, UInt32>, blocks: RawSpan) {
         var abcd = SIMD4(state[0], state[1], state[2], state[3])
         var e = state[4]
-        let k0 = SIMD4<UInt32>(repeating: 0x5A82_7999), k1 = SIMD4<UInt32>(repeating: 0x6ED9_EBA1)
-        let k2 = SIMD4<UInt32>(repeating: 0x8F1B_BCDC), k3 = SIMD4<UInt32>(repeating: 0xCA62_C1D6)
         let chunks = SHA.wholeBlocks(blocks, of: InlineArray<64, UInt8>.self)
         for index in chunks.indices {
-            let (savedABCD, savedE) = (abcd, e)
             // The block's sixteen big-endian words, as four vectors.
             let block = ByteBlock(chunks[index])
-            var w0 = bytes_rev32(block.lanes0.vector)
-            var w1 = bytes_rev32(block.lanes1.vector)
-            var w2 = bytes_rev32(block.lanes2.vector)
-            var w3 = bytes_rev32(block.lanes3.vector)
-            // 20 groups of four rounds; the function changes every 5. Written out: the compiler then keeps every
-            // vector in a register and the constants hoisted.
-            @inline(__always) func group(_ function: Int, _ k: SIMD4<UInt32>, _ w: SIMD4<UInt32>) {
-                let next = bytes_sha1h(abcd[0])
-                switch function {
-                case 0: abcd = bytes_sha1c(abcd, e, w &+ k)
-                case 1: abcd = bytes_sha1p(abcd, e, w &+ k)
-                default: abcd = bytes_sha1m(abcd, e, w &+ k)
-                }
-                e = next
-            }
-            @inline(__always) func schedule() {
-                let next = bytes_sha1su1(bytes_sha1su0(w0, w1, w2), w3)
-                (w0, w1, w2, w3) = (w1, w2, w3, next)
-            }
-            group(0, k0, w0); schedule(); group(0, k0, w0); schedule(); group(0, k0, w0); schedule()
-            group(0, k0, w0); schedule(); group(0, k0, w0); schedule()
-            group(1, k1, w0); schedule(); group(1, k1, w0); schedule(); group(1, k1, w0); schedule()
-            group(1, k1, w0); schedule(); group(1, k1, w0); schedule()
-            group(2, k2, w0); schedule(); group(2, k2, w0); schedule(); group(2, k2, w0); schedule()
-            group(2, k2, w0); schedule(); group(2, k2, w0); schedule()
-            group(1, k3, w0); schedule(); group(1, k3, w0); schedule(); group(1, k3, w0); schedule()
-            group(1, k3, w0); schedule(); group(1, k3, w0)
-            abcd &+= savedABCD
-            e &+= savedE
+            rounds(&abcd, &e, bytes_rev32(block.lanes0.vector), bytes_rev32(block.lanes1.vector),
+                   bytes_rev32(block.lanes2.vector), bytes_rev32(block.lanes3.vector))
         }
         (state[0], state[1], state[2], state[3], state[4]) = (abcd[0], abcd[1], abcd[2], abcd[3], e)
+    }
+
+    /// One block's eighty rounds on `abcd` and `e`, the block's sixteen words given as four vectors (already in the
+    /// hash's word order), the chaining values added at the end: the block function of both the byte path and
+    /// PBKDF2's word loop (``pbkdf2Iterate(inner:outer:u:t:count:)``), whose blocks are words to begin with.
+    @inline(__always)
+    static func rounds(_ abcd: inout SIMD4<UInt32>, _ e: inout UInt32, _ w0: SIMD4<UInt32>, _ w1: SIMD4<UInt32>,
+                       _ w2: SIMD4<UInt32>, _ w3: SIMD4<UInt32>) {
+        let k0 = SIMD4<UInt32>(repeating: 0x5A82_7999), k1 = SIMD4<UInt32>(repeating: 0x6ED9_EBA1)
+        let k2 = SIMD4<UInt32>(repeating: 0x8F1B_BCDC), k3 = SIMD4<UInt32>(repeating: 0xCA62_C1D6)
+        var (w0, w1, w2, w3) = (w0, w1, w2, w3)
+        let (savedABCD, savedE) = (abcd, e)
+        var (current, currentE) = (abcd, e)
+        // 20 groups of four rounds; the function changes every 5. Written out: the compiler then keeps every
+        // vector in a register and the constants hoisted.
+        @inline(__always) func group(_ function: Int, _ k: SIMD4<UInt32>, _ w: SIMD4<UInt32>) {
+            let next = bytes_sha1h(current[0])
+            switch function {
+            case 0: current = bytes_sha1c(current, currentE, w &+ k)
+            case 1: current = bytes_sha1p(current, currentE, w &+ k)
+            default: current = bytes_sha1m(current, currentE, w &+ k)
+            }
+            currentE = next
+        }
+        @inline(__always) func schedule() {
+            let next = bytes_sha1su1(bytes_sha1su0(w0, w1, w2), w3)
+            (w0, w1, w2, w3) = (w1, w2, w3, next)
+        }
+        group(0, k0, w0); schedule(); group(0, k0, w0); schedule(); group(0, k0, w0); schedule()
+        group(0, k0, w0); schedule(); group(0, k0, w0); schedule()
+        group(1, k1, w0); schedule(); group(1, k1, w0); schedule(); group(1, k1, w0); schedule()
+        group(1, k1, w0); schedule(); group(1, k1, w0); schedule()
+        group(2, k2, w0); schedule(); group(2, k2, w0); schedule(); group(2, k2, w0); schedule()
+        group(2, k2, w0); schedule(); group(2, k2, w0); schedule()
+        group(1, k3, w0); schedule(); group(1, k3, w0); schedule(); group(1, k3, w0); schedule()
+        group(1, k3, w0); schedule(); group(1, k3, w0)
+        abcd = current &+ savedABCD
+        e = currentE &+ savedE
     }
     #endif
 
     /// The portable block function: eighty rounds on a sixteen-word circular schedule.
     @inline(never)
     package static func compressPortably(_ state: inout InlineArray<5, UInt32>, blocks: RawSpan) {
-        var (h0, h1, h2, h3, h4) = (state[0], state[1], state[2], state[3], state[4])
+        var h = (state[0], state[1], state[2], state[3], state[4])
         var w = InlineArray<16, UInt32>(repeating: 0)
         let chunks = SHA.wholeBlocks(blocks, of: InlineArray<64, UInt8>.self)
         for block in chunks.indices {
@@ -304,35 +335,112 @@ public struct SHA1: HashFunction {
             for index in 0..<16 {
                 w[index] = UInt32(bigEndian: words[index])
             }
-            var (a, b, c, d, e) = (h0, h1, h2, h3, h4)
-            // Five rounds at a time with the variables renamed instead of shifted (each round changes only e and b:
-            // the next round's a is this one's e), the round function fixed for each 20-round phase; the rolled loop
-            // shifted five words and chose the function every round.
-            @inline(__always) func word(_ round: Int) -> UInt32 {
-                scheduleWord(&w, round)
-            }
-            @inline(__always) func round(_ a: UInt32, _ b: inout UInt32, _ c: UInt32, _ d: UInt32, _ e: inout UInt32,
-                                         _ phase: Int, _ round: Int) {
-                let (f, k): (UInt32, UInt32) = switch phase {
-                case 0: (d ^ (b & (c ^ d)), 0x5A82_7999)
-                case 1: (b ^ c ^ d, 0x6ED9_EBA1)
-                case 2: ((b & c) | (d & (b | c)), 0x8F1B_BCDC)
-                default: (b ^ c ^ d, 0xCA62_C1D6)
-                }
-                e &+= a.rotatedLeft(by: 5) &+ f &+ k &+ word(round)
-                b = b.rotatedLeft(by: 30)
-            }
-            for group in stride(from: 0, to: 80, by: 5) {
-                let phase = group / 20
-                round(a, &b, c, d, &e, phase, group)
-                round(e, &a, b, c, &d, phase, group &+ 1)
-                round(d, &e, a, b, &c, phase, group &+ 2)
-                round(c, &d, e, a, &b, phase, group &+ 3)
-                round(b, &c, d, e, &a, phase, group &+ 4)
-            }
-            h0 &+= a; h1 &+= b; h2 &+= c; h3 &+= d; h4 &+= e
+            portableRounds(&h, &w)
         }
-        (state[0], state[1], state[2], state[3], state[4]) = (h0, h1, h2, h3, h4)
+        (state[0], state[1], state[2], state[3], state[4]) = h
+    }
+
+    /// One block's eighty rounds on the chaining values `h`, the block's sixteen words in `w` (in the hash's word
+    /// order; the schedule overwrites them), the chaining values added at the end: the portable block function of both
+    /// the byte path and PBKDF2's word loop.
+    ///
+    /// `@inline(always)`: the SIL inliner declined `__always`'s hint in PBKDF2's loop, which calls it twice.
+    @inline(always)
+    static func portableRounds(_ h: inout (UInt32, UInt32, UInt32, UInt32, UInt32), _ w: inout InlineArray<16, UInt32>) {
+        var (a, b, c, d, e) = h
+        // Written out, five rounds at a time with the variables renamed instead of shifted (each round changes only e
+        // and b: the next round's a is this one's e). Every round's number is a constant, so its function and constant
+        // (fixed for each 20-round phase) and its schedule slot (`scheduleWord`'s `round >= 16` and indices) fold: a
+        // loop over the groups chose the function and indexed the schedule at run time (5,283 instructions a PBKDF2
+        // iteration against SHA-256's 3,605, 2026-12-21).
+        @inline(__always) func round(_ a: UInt32, _ b: inout UInt32, _ c: UInt32, _ d: UInt32, _ e: inout UInt32,
+                                     _ w: inout InlineArray<16, UInt32>, _ round: Int) {
+            let (f, k): (UInt32, UInt32) = switch round / 20 {
+            case 0: (d ^ (b & (c ^ d)), 0x5A82_7999)
+            case 1: (b ^ c ^ d, 0x6ED9_EBA1)
+            case 2: ((b & c) | (d & (b | c)), 0x8F1B_BCDC)
+            default: (b ^ c ^ d, 0xCA62_C1D6)
+            }
+            e &+= a.rotatedLeft(by: 5) &+ f &+ k &+ scheduleWord(&w, round)
+            b = b.rotatedLeft(by: 30)
+        }
+        @inline(__always) func five(_ a: inout UInt32, _ b: inout UInt32, _ c: inout UInt32, _ d: inout UInt32, _ e: inout UInt32,
+                                    _ w: inout InlineArray<16, UInt32>, _ first: Int) {
+            round(a, &b, c, d, &e, &w, first)
+            round(e, &a, b, c, &d, &w, first &+ 1)
+            round(d, &e, a, b, &c, &w, first &+ 2)
+            round(c, &d, e, a, &b, &w, first &+ 3)
+            round(b, &c, d, e, &a, &w, first &+ 4)
+        }
+        five(&a, &b, &c, &d, &e, &w, 0); five(&a, &b, &c, &d, &e, &w, 5)
+        five(&a, &b, &c, &d, &e, &w, 10); five(&a, &b, &c, &d, &e, &w, 15)
+        five(&a, &b, &c, &d, &e, &w, 20); five(&a, &b, &c, &d, &e, &w, 25)
+        five(&a, &b, &c, &d, &e, &w, 30); five(&a, &b, &c, &d, &e, &w, 35)
+        five(&a, &b, &c, &d, &e, &w, 40); five(&a, &b, &c, &d, &e, &w, 45)
+        five(&a, &b, &c, &d, &e, &w, 50); five(&a, &b, &c, &d, &e, &w, 55)
+        five(&a, &b, &c, &d, &e, &w, 60); five(&a, &b, &c, &d, &e, &w, 65)
+        five(&a, &b, &c, &d, &e, &w, 70); five(&a, &b, &c, &d, &e, &w, 75)
+        h.0 &+= a; h.1 &+= b; h.2 &+= c; h.3 &+= d; h.4 &+= e
+    }
+
+    /// PBKDF2-HMAC-SHA1's iterations as words (`PBKDF2.Chain.iterate`'s SHA-1 path): Uⱼ = HMAC(password, Uⱼ₋₁), each
+    /// XORed into T, `count` times. Each HMAC is two blocks, the inner hash's and the outer's, both a 20-byte message
+    /// after a block of padded key: the message's five words, then SHA-1's padding as constant words (0x80, zeros, and
+    /// the length, (64 + 20) × 8 bits). The inner digest's words are the outer block's message, and the outer digest's
+    /// the next U, so nothing is buffered, padded, or byte-swapped per iteration.
+    ///
+    /// - Parameters:
+    ///   - inner: The HMAC's inner state after its padded key's block (its buffer empty).
+    ///   - outer: The outer state, likewise.
+    ///   - u: U, the last HMAC's digest bytes (the first 20 used, the rest kept).
+    ///   - t: T, likewise.
+    ///   - count: The iterations, 0 or more.
+    @usableFromInline @inline(never)
+    package static func pbkdf2Iterate(inner: InlineArray<5, UInt32>, outer: InlineArray<5, UInt32>, u: inout InlineArray<64, UInt8>,
+                                      t: inout InlineArray<64, UInt8>, count: Int) {
+        let uWords = SHA.bigEndianWords(u), tWords = SHA.bigEndianWords(t)
+        var u0 = SIMD4(uWords[0], uWords[1], uWords[2], uWords[3]), u4 = uWords[4]
+        var t0 = SIMD4(tWords[0], tWords[1], tWords[2], tWords[3]), t4 = tWords[4]
+        #if HardwareCrypto && arch(arm64) && !Portable
+        let innerABCD = SIMD4(inner[0], inner[1], inner[2], inner[3]), innerE = inner[4]
+        let outerABCD = SIMD4(outer[0], outer[1], outer[2], outer[3]), outerE = outer[4]
+        // The padding's words: 0x80 after the message's fifth word, the length in bits last.
+        let zero = SIMD4<UInt32>(repeating: 0), length = SIMD4<UInt32>(0, 0, 0, (64 + 20) &* 8)
+        for _ in 0..<count {
+            var abcd = innerABCD, e = innerE
+            rounds(&abcd, &e, u0, SIMD4(u4, 0x8000_0000, 0, 0), zero, length)
+            let digest = abcd
+            let digestE = e
+            abcd = outerABCD
+            e = outerE
+            rounds(&abcd, &e, digest, SIMD4(digestE, 0x8000_0000, 0, 0), zero, length)
+            u0 = abcd
+            u4 = e
+            t0 ^= u0
+            t4 ^= u4
+        }
+        #else
+        let innerH = (inner[0], inner[1], inner[2], inner[3], inner[4])
+        let outerH = (outer[0], outer[1], outer[2], outer[3], outer[4])
+        // The block's words: five of message, 0x80, zeros, and the length in bits.
+        @inline(__always) func block(_ m0: SIMD4<UInt32>, _ m4: UInt32) -> InlineArray<16, UInt32> {
+            [m0[0], m0[1], m0[2], m0[3], m4, 0x8000_0000, 0, 0, 0, 0, 0, 0, 0, 0, 0, (64 + 20) &* 8]
+        }
+        for _ in 0..<count {
+            var h = innerH
+            var w = block(u0, u4)
+            portableRounds(&h, &w)
+            w = block(SIMD4(h.0, h.1, h.2, h.3), h.4)
+            h = outerH
+            portableRounds(&h, &w)
+            u0 = SIMD4(h.0, h.1, h.2, h.3)
+            u4 = h.4
+            t0 ^= u0
+            t4 ^= u4
+        }
+        #endif
+        SHA.storeBigEndianWords([u0[0], u0[1], u0[2], u0[3], u4] as InlineArray<5, UInt32>, into: &u)
+        SHA.storeBigEndianWords([t0[0], t0[1], t0[2], t0[3], t4] as InlineArray<5, UInt32>, into: &t)
     }
 
     /// Schedule word `round` on a sixteen-word circular schedule `w`: for round 16 and later, W[t] = rol1(W[t-3] ^
@@ -598,63 +706,79 @@ public struct SHA256: HashFunction {
     static func compressWithInstructions(_ state: inout InlineArray<8, UInt32>, blocks: RawSpan) {
         var abcd = SIMD4(state[0], state[1], state[2], state[3])
         var efgh = SIMD4(state[4], state[5], state[6], state[7])
-        // The round constants as sixteen vectors, loaded once: in a loop over the groups, building each from the
-        // table and the schedule's conditional kept the loop rolled (2.8x CryptoKit's instructions).
-        let k = roundConstants
-        @inline(__always) func constants(_ group: Int) -> SIMD4<UInt32> {
-            SIMD4(k[4 &* group], k[4 &* group &+ 1], k[4 &* group &+ 2], k[4 &* group &+ 3])
-        }
-        let c0 = constants(0), c1 = constants(1), c2 = constants(2), c3 = constants(3)
-        let c4 = constants(4), c5 = constants(5), c6 = constants(6), c7 = constants(7)
-        let c8 = constants(8), c9 = constants(9), c10 = constants(10), c11 = constants(11)
-        let c12 = constants(12), c13 = constants(13), c14 = constants(14), c15 = constants(15)
+        let constants = ConstantVectors()
         let chunks = SHA.wholeBlocks(blocks, of: InlineArray<64, UInt8>.self)
         for index in chunks.indices {
-            let (savedABCD, savedEFGH) = (abcd, efgh)
             let block = ByteBlock(chunks[index])
-            var w0 = bytes_rev32(block.lanes0.vector)
-            var w1 = bytes_rev32(block.lanes1.vector)
-            var w2 = bytes_rev32(block.lanes2.vector)
-            var w3 = bytes_rev32(block.lanes3.vector)
-            // Four rounds with the next schedule words `w`, then (while the schedule continues) the next four words.
-            @inline(__always) func quad(_ w: SIMD4<UInt32>, _ c: SIMD4<UInt32>) {
-                let wk = w &+ c
-                let previous = abcd
-                abcd = bytes_sha256h(abcd, efgh, wk)
-                efgh = bytes_sha256h2(efgh, previous, wk)
-            }
-            // (92.8 cycles a block over 1 MB against the libraries' ~83: LLVM ties `sha256h` to a fresh copy of abcd,
-            // and the instruction run on a just-copied register costs the difference. BoringSSL copies abcd for
-            // `sha256h2`'s source and runs both in place: 85.1 cycles in a C probe with that register use pinned by
-            // inline assembly, which this repository doesn't write. Reordering, or `sha256h2` first, changed nothing.)
-            quad(w0, c0); w0 = bytes_sha256su1(bytes_sha256su0(w0, w1), w2, w3)
-            quad(w1, c1); w1 = bytes_sha256su1(bytes_sha256su0(w1, w2), w3, w0)
-            quad(w2, c2); w2 = bytes_sha256su1(bytes_sha256su0(w2, w3), w0, w1)
-            quad(w3, c3); w3 = bytes_sha256su1(bytes_sha256su0(w3, w0), w1, w2)
-            quad(w0, c4); w0 = bytes_sha256su1(bytes_sha256su0(w0, w1), w2, w3)
-            quad(w1, c5); w1 = bytes_sha256su1(bytes_sha256su0(w1, w2), w3, w0)
-            quad(w2, c6); w2 = bytes_sha256su1(bytes_sha256su0(w2, w3), w0, w1)
-            quad(w3, c7); w3 = bytes_sha256su1(bytes_sha256su0(w3, w0), w1, w2)
-            quad(w0, c8); w0 = bytes_sha256su1(bytes_sha256su0(w0, w1), w2, w3)
-            quad(w1, c9); w1 = bytes_sha256su1(bytes_sha256su0(w1, w2), w3, w0)
-            quad(w2, c10); w2 = bytes_sha256su1(bytes_sha256su0(w2, w3), w0, w1)
-            quad(w3, c11); w3 = bytes_sha256su1(bytes_sha256su0(w3, w0), w1, w2)
-            quad(w0, c12)
-            quad(w1, c13)
-            quad(w2, c14)
-            quad(w3, c15)
-            abcd &+= savedABCD
-            efgh &+= savedEFGH
+            rounds(&abcd, &efgh, bytes_rev32(block.lanes0.vector), bytes_rev32(block.lanes1.vector),
+                   bytes_rev32(block.lanes2.vector), bytes_rev32(block.lanes3.vector), constants)
         }
         (state[0], state[1], state[2], state[3]) = (abcd[0], abcd[1], abcd[2], abcd[3])
         (state[4], state[5], state[6], state[7]) = (efgh[0], efgh[1], efgh[2], efgh[3])
+    }
+
+    /// The round constants as sixteen vectors, made once before a loop over blocks: in a loop over the groups, building
+    /// each from the table and the schedule's conditional kept the loop rolled (2.8x CryptoKit's instructions).
+    struct ConstantVectors {
+        let c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15: SIMD4<UInt32>
+
+        @inline(__always)
+        init() {
+            let k = SHA256.roundConstants
+            @inline(__always) func constants(_ group: Int) -> SIMD4<UInt32> {
+                SIMD4(k[4 &* group], k[4 &* group &+ 1], k[4 &* group &+ 2], k[4 &* group &+ 3])
+            }
+            (c0, c1, c2, c3) = (constants(0), constants(1), constants(2), constants(3))
+            (c4, c5, c6, c7) = (constants(4), constants(5), constants(6), constants(7))
+            (c8, c9, c10, c11) = (constants(8), constants(9), constants(10), constants(11))
+            (c12, c13, c14, c15) = (constants(12), constants(13), constants(14), constants(15))
+        }
+    }
+
+    /// One block's 64 rounds on `abcd` and `efgh`, the block's sixteen words given as four vectors (already in the
+    /// hash's word order), the chaining values added at the end: the block function of both the byte path and PBKDF2's
+    /// word loop (``pbkdf2Iterate(inner:outer:u:t:count:)``), whose blocks are words to begin with.
+    @inline(__always)
+    static func rounds(_ abcd: inout SIMD4<UInt32>, _ efgh: inout SIMD4<UInt32>, _ w0: SIMD4<UInt32>, _ w1: SIMD4<UInt32>,
+                       _ w2: SIMD4<UInt32>, _ w3: SIMD4<UInt32>, _ c: ConstantVectors) {
+        var (w0, w1, w2, w3) = (w0, w1, w2, w3)
+        let (savedABCD, savedEFGH) = (abcd, efgh)
+        var (current, currentEFGH) = (abcd, efgh)
+        // Four rounds with the next schedule words `w`, then (while the schedule continues) the next four words.
+        @inline(__always) func quad(_ w: SIMD4<UInt32>, _ c: SIMD4<UInt32>) {
+            let wk = w &+ c
+            let previous = current
+            current = bytes_sha256h(current, currentEFGH, wk)
+            currentEFGH = bytes_sha256h2(currentEFGH, previous, wk)
+        }
+        // (92.8 cycles a block over 1 MB against the libraries' ~83: LLVM ties `sha256h` to a fresh copy of abcd,
+        // and the instruction run on a just-copied register costs the difference. BoringSSL copies abcd for
+        // `sha256h2`'s source and runs both in place: 85.1 cycles in a C probe with that register use pinned by
+        // inline assembly, which this repository doesn't write. Reordering, or `sha256h2` first, changed nothing.)
+        quad(w0, c.c0); w0 = bytes_sha256su1(bytes_sha256su0(w0, w1), w2, w3)
+        quad(w1, c.c1); w1 = bytes_sha256su1(bytes_sha256su0(w1, w2), w3, w0)
+        quad(w2, c.c2); w2 = bytes_sha256su1(bytes_sha256su0(w2, w3), w0, w1)
+        quad(w3, c.c3); w3 = bytes_sha256su1(bytes_sha256su0(w3, w0), w1, w2)
+        quad(w0, c.c4); w0 = bytes_sha256su1(bytes_sha256su0(w0, w1), w2, w3)
+        quad(w1, c.c5); w1 = bytes_sha256su1(bytes_sha256su0(w1, w2), w3, w0)
+        quad(w2, c.c6); w2 = bytes_sha256su1(bytes_sha256su0(w2, w3), w0, w1)
+        quad(w3, c.c7); w3 = bytes_sha256su1(bytes_sha256su0(w3, w0), w1, w2)
+        quad(w0, c.c8); w0 = bytes_sha256su1(bytes_sha256su0(w0, w1), w2, w3)
+        quad(w1, c.c9); w1 = bytes_sha256su1(bytes_sha256su0(w1, w2), w3, w0)
+        quad(w2, c.c10); w2 = bytes_sha256su1(bytes_sha256su0(w2, w3), w0, w1)
+        quad(w3, c.c11); w3 = bytes_sha256su1(bytes_sha256su0(w3, w0), w1, w2)
+        quad(w0, c.c12)
+        quad(w1, c.c13)
+        quad(w2, c.c14)
+        quad(w3, c.c15)
+        abcd = current &+ savedABCD
+        efgh = currentEFGH &+ savedEFGH
     }
     #endif
 
     /// The portable block function: 64 rounds on a sixteen-word circular schedule.
     @inline(never)
     package static func compressPortably(_ state: inout InlineArray<8, UInt32>, blocks: RawSpan) {
-        let k = roundConstants
         var w = InlineArray<16, UInt32>(repeating: 0)
         let chunks = SHA.wholeBlocks(blocks, of: InlineArray<64, UInt8>.self)
         for block in chunks.indices {
@@ -662,47 +786,115 @@ public struct SHA256: HashFunction {
             for index in 0..<16 {
                 w[index] = UInt32(bigEndian: words[index])
             }
-            var (a, b, c, d) = (state[0], state[1], state[2], state[3])
-            var (e, f, g, h) = (state[4], state[5], state[6], state[7])
-            // Eight rounds at a time with the variables renamed instead of shifted (each round changes only d and h:
-            // the next round's a is this one's h), as C implementations unroll it; the rolled loop shifted eight words
-            // a round and branched on the schedule. Choice and majority in their four- and three-operation forms.
-            // Rounds 0–15 read the block's words; each later pass of 16 extends the schedule in place, word j of the
-            // pass at index j (a constant in each written-out round).
-            @inline(__always) func word(_ base: Int, _ j: Int) -> UInt32 {
-                if base > 0 {
-                    let w15 = w[(j &+ 1) & 15], w2 = w[(j &+ 14) & 15]
-                    let s0 = w15.rotatedRight(by: 7) ^ w15.rotatedRight(by: 18) ^ (w15 &>> 3)
-                    let s1 = w2.rotatedRight(by: 17) ^ w2.rotatedRight(by: 19) ^ (w2 &>> 10)
-                    w[j] = w[j] &+ s0 &+ w[(j &+ 9) & 15] &+ s1
-                }
-                return w[j] &+ k[base &+ j]
-            }
-            @inline(__always) func round(_ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: inout UInt32, _ e: UInt32, _ f: UInt32,
-                                         _ g: UInt32, _ h: inout UInt32, _ base: Int, _ j: Int) {
-                let sum1 = e.rotatedRight(by: 6) ^ e.rotatedRight(by: 11) ^ e.rotatedRight(by: 25)
-                let temp1 = h &+ sum1 &+ (g ^ (e & (f ^ g))) &+ word(base, j)
-                let sum0 = a.rotatedRight(by: 2) ^ a.rotatedRight(by: 13) ^ a.rotatedRight(by: 22)
-                d &+= temp1
-                h = temp1 &+ sum0 &+ ((a & b) | (c & (a | b)))
-            }
-            @inline(__always) func sixteen(_ base: Int) {
-                round(a, b, c, &d, e, f, g, &h, base, 0); round(h, a, b, &c, d, e, f, &g, base, 1)
-                round(g, h, a, &b, c, d, e, &f, base, 2); round(f, g, h, &a, b, c, d, &e, base, 3)
-                round(e, f, g, &h, a, b, c, &d, base, 4); round(d, e, f, &g, h, a, b, &c, base, 5)
-                round(c, d, e, &f, g, h, a, &b, base, 6); round(b, c, d, &e, f, g, h, &a, base, 7)
-                round(a, b, c, &d, e, f, g, &h, base, 8); round(h, a, b, &c, d, e, f, &g, base, 9)
-                round(g, h, a, &b, c, d, e, &f, base, 10); round(f, g, h, &a, b, c, d, &e, base, 11)
-                round(e, f, g, &h, a, b, c, &d, base, 12); round(d, e, f, &g, h, a, b, &c, base, 13)
-                round(c, d, e, &f, g, h, a, &b, base, 14); round(b, c, d, &e, f, g, h, &a, base, 15)
-            }
-            sixteen(0)
-            sixteen(16)
-            sixteen(32)
-            sixteen(48)
-            state[0] &+= a; state[1] &+= b; state[2] &+= c; state[3] &+= d
-            state[4] &+= e; state[5] &+= f; state[6] &+= g; state[7] &+= h
+            portableRounds(&state, &w)
         }
+    }
+
+    /// One block's 64 rounds on the chaining values `state`, the block's sixteen words in `w` (in the hash's word
+    /// order; the schedule overwrites them), the chaining values added at the end: the portable block function of both
+    /// the byte path and PBKDF2's word loop.
+    @inline(__always)
+    static func portableRounds(_ state: inout InlineArray<8, UInt32>, _ w: inout InlineArray<16, UInt32>) {
+        let k = roundConstants
+        var (a, b, c, d) = (state[0], state[1], state[2], state[3])
+        var (e, f, g, h) = (state[4], state[5], state[6], state[7])
+        // Eight rounds at a time with the variables renamed instead of shifted (each round changes only d and h:
+        // the next round's a is this one's h), as C implementations unroll it; the rolled loop shifted eight words
+        // a round and branched on the schedule. Choice and majority in their four- and three-operation forms.
+        // Rounds 0–15 read the block's words; each later pass of 16 extends the schedule in place, word j of the
+        // pass at index j (a constant in each written-out round). The schedule is passed `inout`, not captured: a
+        // captured `var` cost an exclusivity check (`swift_beginAccess`) per access.
+        @inline(__always) func word(_ w: inout InlineArray<16, UInt32>, _ base: Int, _ j: Int) -> UInt32 {
+            if base > 0 {
+                let w15 = w[(j &+ 1) & 15], w2 = w[(j &+ 14) & 15]
+                let s0 = w15.rotatedRight(by: 7) ^ w15.rotatedRight(by: 18) ^ (w15 &>> 3)
+                let s1 = w2.rotatedRight(by: 17) ^ w2.rotatedRight(by: 19) ^ (w2 &>> 10)
+                w[j] = w[j] &+ s0 &+ w[(j &+ 9) & 15] &+ s1
+            }
+            return w[j] &+ k[base &+ j]
+        }
+        @inline(__always) func round(_ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: inout UInt32, _ e: UInt32, _ f: UInt32,
+                                     _ g: UInt32, _ h: inout UInt32, _ w: inout InlineArray<16, UInt32>, _ base: Int, _ j: Int) {
+            let sum1 = e.rotatedRight(by: 6) ^ e.rotatedRight(by: 11) ^ e.rotatedRight(by: 25)
+            let temp1 = h &+ sum1 &+ (g ^ (e & (f ^ g))) &+ word(&w, base, j)
+            let sum0 = a.rotatedRight(by: 2) ^ a.rotatedRight(by: 13) ^ a.rotatedRight(by: 22)
+            d &+= temp1
+            h = temp1 &+ sum0 &+ ((a & b) | (c & (a | b)))
+        }
+        @inline(__always) func sixteen(_ w: inout InlineArray<16, UInt32>, _ base: Int) {
+            round(a, b, c, &d, e, f, g, &h, &w, base, 0); round(h, a, b, &c, d, e, f, &g, &w, base, 1)
+            round(g, h, a, &b, c, d, e, &f, &w, base, 2); round(f, g, h, &a, b, c, d, &e, &w, base, 3)
+            round(e, f, g, &h, a, b, c, &d, &w, base, 4); round(d, e, f, &g, h, a, b, &c, &w, base, 5)
+            round(c, d, e, &f, g, h, a, &b, &w, base, 6); round(b, c, d, &e, f, g, h, &a, &w, base, 7)
+            round(a, b, c, &d, e, f, g, &h, &w, base, 8); round(h, a, b, &c, d, e, f, &g, &w, base, 9)
+            round(g, h, a, &b, c, d, e, &f, &w, base, 10); round(f, g, h, &a, b, c, d, &e, &w, base, 11)
+            round(e, f, g, &h, a, b, c, &d, &w, base, 12); round(d, e, f, &g, h, a, b, &c, &w, base, 13)
+            round(c, d, e, &f, g, h, a, &b, &w, base, 14); round(b, c, d, &e, f, g, h, &a, &w, base, 15)
+        }
+        sixteen(&w, 0)
+        sixteen(&w, 16)
+        sixteen(&w, 32)
+        sixteen(&w, 48)
+        state[0] &+= a; state[1] &+= b; state[2] &+= c; state[3] &+= d
+        state[4] &+= e; state[5] &+= f; state[6] &+= g; state[7] &+= h
+    }
+
+    /// PBKDF2-HMAC-SHA256's iterations as words (`PBKDF2.Chain.iterate`'s SHA-256 path): Uⱼ = HMAC(password, Uⱼ₋₁),
+    /// each XORed into T, `count` times. Each HMAC is two blocks, the inner hash's and the outer's, both a 32-byte
+    /// message after a block of padded key: the message's eight words, then SHA-256's padding as constant words (0x80,
+    /// zeros, and the length, (64 + 32) × 8 bits). The inner digest's words are the outer block's message, and the outer
+    /// digest's the next U, so nothing is buffered, padded, or byte-swapped per iteration.
+    ///
+    /// - Parameters:
+    ///   - inner: The HMAC's inner state after its padded key's block (its buffer empty).
+    ///   - outer: The outer state, likewise.
+    ///   - u: U, the last HMAC's digest bytes (the first 32 used, the rest kept).
+    ///   - t: T, likewise.
+    ///   - count: The iterations, 0 or more.
+    @usableFromInline @inline(never)
+    package static func pbkdf2Iterate(inner: InlineArray<8, UInt32>, outer: InlineArray<8, UInt32>, u: inout InlineArray<64, UInt8>,
+                                      t: inout InlineArray<64, UInt8>, count: Int) {
+        let uWords = SHA.bigEndianWords(u), tWords = SHA.bigEndianWords(t)
+        var u0 = SIMD4(uWords[0], uWords[1], uWords[2], uWords[3]), u1 = SIMD4(uWords[4], uWords[5], uWords[6], uWords[7])
+        var t0 = SIMD4(tWords[0], tWords[1], tWords[2], tWords[3]), t1 = SIMD4(tWords[4], tWords[5], tWords[6], tWords[7])
+        #if HardwareCrypto && arch(arm64) && !Portable
+        let innerABCD = SIMD4(inner[0], inner[1], inner[2], inner[3]), innerEFGH = SIMD4(inner[4], inner[5], inner[6], inner[7])
+        let outerABCD = SIMD4(outer[0], outer[1], outer[2], outer[3]), outerEFGH = SIMD4(outer[4], outer[5], outer[6], outer[7])
+        // The padding's words: 0x80 right after the message, the length in bits last.
+        let pad = SIMD4<UInt32>(0x8000_0000, 0, 0, 0), length = SIMD4<UInt32>(0, 0, 0, (64 + 32) &* 8)
+        let constants = ConstantVectors()
+        for _ in 0..<count {
+            var abcd = innerABCD, efgh = innerEFGH
+            rounds(&abcd, &efgh, u0, u1, pad, length, constants)
+            let (digest0, digest1) = (abcd, efgh)
+            abcd = outerABCD
+            efgh = outerEFGH
+            rounds(&abcd, &efgh, digest0, digest1, pad, length, constants)
+            u0 = abcd
+            u1 = efgh
+            t0 ^= u0
+            t1 ^= u1
+        }
+        #else
+        // The block's words: eight of message, 0x80, zeros, and the length in bits.
+        @inline(__always) func block(_ m0: SIMD4<UInt32>, _ m1: SIMD4<UInt32>) -> InlineArray<16, UInt32> {
+            [m0[0], m0[1], m0[2], m0[3], m1[0], m1[1], m1[2], m1[3], 0x8000_0000, 0, 0, 0, 0, 0, 0, (64 + 32) &* 8]
+        }
+        for _ in 0..<count {
+            var state = inner
+            var w = block(u0, u1)
+            portableRounds(&state, &w)
+            w = block(SIMD4(state[0], state[1], state[2], state[3]), SIMD4(state[4], state[5], state[6], state[7]))
+            state = outer
+            portableRounds(&state, &w)
+            u0 = SIMD4(state[0], state[1], state[2], state[3])
+            u1 = SIMD4(state[4], state[5], state[6], state[7])
+            t0 ^= u0
+            t1 ^= u1
+        }
+        #endif
+        SHA.storeBigEndianWords([u0[0], u0[1], u0[2], u0[3], u1[0], u1[1], u1[2], u1[3]] as InlineArray<8, UInt32>, into: &u)
+        SHA.storeBigEndianWords([t0[0], t0[1], t0[2], t0[3], t1[0], t1[1], t1[2], t1[3]] as InlineArray<8, UInt32>, into: &t)
     }
 }
 

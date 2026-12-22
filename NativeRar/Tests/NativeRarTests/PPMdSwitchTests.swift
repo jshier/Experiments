@@ -88,11 +88,14 @@ struct PPMdSwitchTests {
         // Past the writers' buffer (8 MiB), so a writer has written part of the file when the model is refused.
         let (bytes, files) = try Self.archive(shape, literals: 9 << 20)
         let path = try RobustnessTests.write(bytes, "switch.rar", in: directory)
-        let reference = directory.path("unrar")
-        try FileManager.default.createDirectory(at: reference, withIntermediateDirectories: true)
-        _ = try ExternalTool.run(OwnerRecordTests.unrar, ["x", "-idq", path.string, reference.path(percentEncoded: false) + "/"])
-        for (name, contents) in files {
-            #expect(try Data(contentsOf: reference.appending(path: name)) == Data(contents), "unrar's \(name)")
+        // The fixture itself against unrar, where it runs; what's extracted is checked against `files` everywhere.
+        if OwnerRecordTests.unrarRuns {
+            let reference = directory.path("unrar")
+            try FileManager.default.createDirectory(at: reference, withIntermediateDirectories: true)
+            _ = try ExternalTool.run(OwnerRecordTests.unrar, ["x", "-idq", path.string, reference.path(percentEncoded: false) + "/"])
+            for (name, contents) in files {
+                #expect(try Data(contentsOf: reference.appending(path: name)) == Data(contents), "unrar's \(name)")
+            }
         }
         let archive = try RarArchive(path: path)
         defer { archive.close() }

@@ -258,6 +258,14 @@ every streaming decoder but RAR5's already had `decompress(_:into:) -> Transform
 past the size), and NativeRar gives the overrun after the size's bytes once the checksum covers it
 (`NativeRar/RESULTS.md`, "Overrun: give what the checksum covers").
 
+**An exception: blocks a container frames whole** (`CabinetDecoder`, `LZXDecoder`, `QuantumDecoder`, 2026-12-22). A cabinet's data block holds at
+most 38,912 packed bytes and decodes to at most 32,768; MSZIP's and Quantum's can't be delimited from their bits, so the decoder must be told
+where one ends, and every caller has the whole block (a split one is joined first). These decoders take one block a call,
+`decompress(_:byteCount:into:)`, all or nothing, instead of `TransformProgress`: their loops have no state for input that stops mid-symbol. Limits,
+`reset()`, `releaseMemory()`, errors, and ownership are the shape's; so is the mapping (`CabinetMethod(typeCompress:)` in `ContainerFormats.swift`). A
+WIM chunk and a `.chm` frame are the same kind of unit: `LZXDecoder` would need only their header rules (a reset interval; a fixed E8 size and a
+block-size flag).
+
 **Declined, with the reason:**
 
 - RAR5 as a `DecompressionFormat` case (`.rar5(RAR5Parameters, solid:, decodedSize:)` through `Decompressor` and

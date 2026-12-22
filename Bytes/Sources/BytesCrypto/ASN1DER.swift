@@ -6,76 +6,74 @@ public import Bytes
 
 /// A DER identifier octet: class, constructed bit, and tag number (only the low-tag-number form, numbers 0–30, which
 /// is all X.509 uses).
-public struct ASN1Tag: RawRepresentable, Hashable, Sendable, CustomStringConvertible {
+package struct ASN1Tag: RawRepresentable, Hashable, Sendable, CustomStringConvertible {
     /// The identifier octet.
-    public var rawValue: UInt8
+    package var rawValue: UInt8
 
     /// A tag from its identifier octet.
     ///
     /// - Parameter rawValue: The octet.
-    @inlinable
-    public init(rawValue: UInt8) { self.rawValue = rawValue }
+    package init(rawValue: UInt8) { self.rawValue = rawValue }
 
     /// `BOOLEAN`: one byte, `00` or `FF` in DER.
-    @inlinable public static var boolean: Self { Self(rawValue: 0x01) }
+    package static var boolean: Self { Self(rawValue: 0x01) }
     /// `INTEGER`: two's complement, big-endian, shortest form.
-    @inlinable public static var integer: Self { Self(rawValue: 0x02) }
+    package static var integer: Self { Self(rawValue: 0x02) }
     /// `BIT STRING`: an unused-bits count, then the bits.
-    @inlinable public static var bitString: Self { Self(rawValue: 0x03) }
+    package static var bitString: Self { Self(rawValue: 0x03) }
     /// `OCTET STRING`.
-    @inlinable public static var octetString: Self { Self(rawValue: 0x04) }
+    package static var octetString: Self { Self(rawValue: 0x04) }
     /// `NULL`: no contents.
-    @inlinable public static var null: Self { Self(rawValue: 0x05) }
+    package static var null: Self { Self(rawValue: 0x05) }
     /// `OBJECT IDENTIFIER` (``ASN1ObjectIdentifier``).
-    @inlinable public static var objectIdentifier: Self { Self(rawValue: 0x06) }
+    package static var objectIdentifier: Self { Self(rawValue: 0x06) }
     /// `UTF8String`.
-    @inlinable public static var utf8String: Self { Self(rawValue: 0x0C) }
+    package static var utf8String: Self { Self(rawValue: 0x0C) }
     /// `PrintableString`: a subset of ASCII.
-    @inlinable public static var printableString: Self { Self(rawValue: 0x13) }
+    package static var printableString: Self { Self(rawValue: 0x13) }
     /// `TeletexString` (T61String), read as Latin-1.
-    @inlinable public static var teletexString: Self { Self(rawValue: 0x14) }
+    package static var teletexString: Self { Self(rawValue: 0x14) }
     /// `IA5String`: ASCII.
-    @inlinable public static var ia5String: Self { Self(rawValue: 0x16) }
+    package static var ia5String: Self { Self(rawValue: 0x16) }
     /// `UTCTime`: `YYMMDDHHMMSSZ` (``X509Time``).
-    @inlinable public static var utcTime: Self { Self(rawValue: 0x17) }
+    package static var utcTime: Self { Self(rawValue: 0x17) }
     /// `GeneralizedTime`: `YYYYMMDDHHMMSSZ` (``X509Time``).
-    @inlinable public static var generalizedTime: Self { Self(rawValue: 0x18) }
+    package static var generalizedTime: Self { Self(rawValue: 0x18) }
     /// `UniversalString`: UTF-32, big-endian.
-    @inlinable public static var universalString: Self { Self(rawValue: 0x1C) }
+    package static var universalString: Self { Self(rawValue: 0x1C) }
     /// `BMPString`: UTF-16, big-endian, the basic multilingual plane.
-    @inlinable public static var bmpString: Self { Self(rawValue: 0x1E) }
+    package static var bmpString: Self { Self(rawValue: 0x1E) }
     /// `SEQUENCE` and `SEQUENCE OF` (always constructed).
-    @inlinable public static var sequence: Self { Self(rawValue: 0x30) }
+    package static var sequence: Self { Self(rawValue: 0x30) }
     /// `SET` and `SET OF` (always constructed).
-    @inlinable public static var set: Self { Self(rawValue: 0x31) }
+    package static var set: Self { Self(rawValue: 0x31) }
 
     /// A context-specific tag, `[number]`, as X.509's optional fields use.
     ///
     /// - Parameters:
     ///   - number: The tag number, 0 through 30.
     ///   - constructed: Whether the element contains elements: true for `EXPLICIT` tags.
-    @inlinable
-    public static func contextSpecific(_ number: UInt8, constructed: Bool) -> Self {
+    package static func contextSpecific(_ number: UInt8, constructed: Bool) -> Self {
         Self(rawValue: 0x80 | (constructed ? 0x20 : 0) | (number & 0x1F))
     }
 
     /// Whether the element's contents are elements themselves.
-    @inlinable public var isConstructed: Bool { rawValue & 0x20 != 0 }
+    package var isConstructed: Bool { rawValue & 0x20 != 0 }
 
-    public var description: String {
+    package var description: String {
         let hex = String(rawValue, radix: 16, uppercase: true)
         return "0x" + (hex.count == 1 ? "0" + hex : hex)
     }
 }
 
 /// One DER element: its tag, and where it and its contents are, as byte offsets in the span its reader reads.
-public struct ASN1Element: Hashable, Sendable {
+package struct ASN1Element: Hashable, Sendable {
     /// The element's tag.
-    public var tag: ASN1Tag
+    package var tag: ASN1Tag
     /// The whole element: identifier, length, and contents.
-    public var range: Range<Int>
+    package var range: Range<Int>
     /// The contents only.
-    public var contents: Range<Int>
+    package var contents: Range<Int>
 
     /// An element at the given offsets.
     ///
@@ -83,15 +81,14 @@ public struct ASN1Element: Hashable, Sendable {
     ///   - tag: The tag.
     ///   - range: The whole element.
     ///   - contents: The contents, a suffix of `range`.
-    @inlinable
-    public init(tag: ASN1Tag, range: Range<Int>, contents: Range<Int>) {
+    package init(tag: ASN1Tag, range: Range<Int>, contents: Range<Int>) {
         self.tag = tag
         self.range = range
         self.contents = contents
     }
 }
 
-public extension GenericBytesReader where Mode == ByteAligned {
+package extension GenericBytesReader where Mode == ByteAligned {
     /// Reads one DER element's identifier and length and skips its contents, returning where they are.
     ///
     /// ```swift
@@ -107,7 +104,6 @@ public extension GenericBytesReader where Mode == ByteAligned {
     /// - Throws: ``BytesError/insufficientData`` if the element runs past the end; ``BytesError/invalidValue`` for
     ///   anything DER forbids: a high tag number, an indefinite length, a length not in its shortest form, or one of
     ///   more than four bytes. Nothing is consumed then.
-    @inlinable
     mutating func readASN1Element() throws(BytesError) -> ASN1Element {
         let element = try ASN1Element.parseHeader(span, at: byteOffset)
         try seek(toByteOffset: element.range.upperBound)
@@ -120,7 +116,6 @@ public extension GenericBytesReader where Mode == ByteAligned {
     /// - Returns: The element.
     /// - Throws: ``BytesError/mismatch`` if the next element has another tag (nothing is consumed), or what
     ///   ``readASN1Element()`` throws.
-    @inlinable
     mutating func readASN1Element(_ tag: ASN1Tag) throws(BytesError) -> ASN1Element {
         let element = try ASN1Element.parseHeader(span, at: byteOffset)
         guard element.tag == tag else { throw .mismatch }
@@ -142,7 +137,6 @@ public extension GenericBytesReader where Mode == ByteAligned {
     /// - Parameter tag: The expected tag.
     /// - Returns: A reader over the element's contents, borrowing the same memory.
     /// - Throws: What ``readASN1Element(_:)`` throws. Nothing is consumed then.
-    @inlinable
     @_lifetime(copy self)
     mutating func readASN1(_ tag: ASN1Tag) throws(BytesError) -> Self {
         let element = try readASN1Element(tag)
@@ -168,7 +162,6 @@ public extension GenericBytesReader where Mode == ByteAligned {
     ///   or what `body` throws, except that ``BytesError/insufficientData`` from `body` becomes
     ///   ``BytesError/invalidValue``: the element is all there, so contents that end too soon are malformed, not
     ///   waiting for more input.
-    @export(implementation)
     mutating func readASN1<R: ~Copyable>(_ tag: ASN1Tag, _ body: (inout Self) throws(BytesError) -> R) throws(BytesError) -> R {
         let start = position
         var contents = try readASN1(tag)
@@ -183,7 +176,6 @@ public extension GenericBytesReader where Mode == ByteAligned {
     }
 
     /// The next element's tag, or nil at the end.
-    @inlinable
     var nextASN1Tag: ASN1Tag? {
         isAtEnd ? nil : ASN1Tag(rawValue: span.byte(at: byteOffset))
     }
@@ -191,7 +183,6 @@ public extension GenericBytesReader where Mode == ByteAligned {
 
 extension ASN1Element {
     /// The element whose identifier is at `start` in `bytes`; it must end within `bytes`.
-    @inlinable
     static func parseHeader(_ bytes: RawSpan, at start: Int) throws(BytesError) -> ASN1Element {
         let count = bytes.byteCount
         guard start >= 0, count &- start >= 2 else { throw .insufficientData }
@@ -220,22 +211,21 @@ extension ASN1Element {
 /// ```
 ///
 /// A reader's `readASN1(_:)` reads a whole element (identifier and length) with it.
-@frozen
-public struct DERLength: IntegerEncoding, Hashable {
+package struct DERLength: IntegerEncoding, Hashable {
     /// DER's length encoding.
-    @inlinable @inline(__always)
-    public init() {}
+    @inline(__always)
+    package init() {}
 
     /// 5: the first byte and four length bytes.
-    @inlinable @inline(__always)
-    public var maximumByteCount: Int { 5 }
+    @inline(__always)
+    package var maximumByteCount: Int { 5 }
 
     /// The bytes `value` takes (1 through 5), or `nil` from 4 GiB.
     ///
     /// - Parameter value: The length.
     /// - Returns: The byte count, or `nil`.
-    @inlinable @inline(__always)
-    public func byteCount(of value: UInt64) -> Int? {
+    @inline(__always)
+    package func byteCount(of value: UInt64) -> Int? {
         if value < 0x80 { return 1 }
         guard value <= 0xFFFF_FFFF else { return nil }
         // The first byte, then one per started byte of the value.
@@ -249,8 +239,8 @@ public struct DERLength: IntegerEncoding, Hashable {
     ///   - offset: Where the length starts, 0 through `bytes.byteCount`.
     /// - Returns: The length and its byte count; a byte count of 0 if `bytes` ends inside it, −1 for the indefinite
     ///   form (`0x80`), more than four length bytes, or a length not in its shortest form.
-    @inlinable @inline(__always)
-    public func decode(_ bytes: RawSpan, at offset: Int) -> (value: UInt64, byteCount: Int) {
+    @inline(__always)
+    package func decode(_ bytes: RawSpan, at offset: Int) -> (value: UInt64, byteCount: Int) {
         // One compare for both ends: a negative offset is a caller's mistake, the end is "wait for more".
         guard likely(UInt(bitPattern: offset) < UInt(bitPattern: bytes.byteCount)) else {
             precondition(offset >= 0, "A negative offset")
@@ -262,7 +252,6 @@ public struct DERLength: IntegerEncoding, Hashable {
     }
 
     /// The long form of ``decode(_:at:)``, out of line: `first` is `0x80 | n`.
-    @usableFromInline
     static func decodeLongForm(_ bytes: RawSpan, at offset: Int, first: UInt8) -> (value: UInt64, byteCount: Int) {
         // 0x80 is the indefinite form, BER only; more than four length bytes would be 4 GiB.
         let count = Int(first & 0x7F)
@@ -281,8 +270,8 @@ public struct DERLength: IntegerEncoding, Hashable {
     ///   - byteCount: Its byte count, from ``byteCount(of:)``.
     ///   - bytes: The buffer to write into.
     ///   - offset: Where the length starts.
-    @inlinable @inline(__always)
-    public func encode(_ value: UInt64, byteCount: Int, to bytes: inout MutableRawSpan, at offset: Int) {
+    @inline(__always)
+    package func encode(_ value: UInt64, byteCount: Int, to bytes: inout MutableRawSpan, at offset: Int) {
         guard byteCount > 1 else {
             bytes.storeBytes(of: UInt8(truncatingIfNeeded: value), toByteOffset: offset, as: UInt8.self)
             return
@@ -295,9 +284,9 @@ public struct DERLength: IntegerEncoding, Hashable {
     }
 }
 
-public extension IntegerEncoding where Self == DERLength {
+package extension IntegerEncoding where Self == DERLength {
     /// DER's length octets: see ``DERLength``.
-    @inlinable @inline(__always)
+    @inline(__always)
     static var der: DERLength { DERLength() }
 }
 
@@ -307,7 +296,7 @@ public extension IntegerEncoding where Self == DERLength {
 /// `2A 86 48 CE 3D 04 03 02`.
 ///
 /// ```swift
-/// if certificate.signatureAlgorithm == .ecdsaWithSHA256 { … }
+/// if certificate.publicKeyAlgorithm == .ecPublicKey, certificate.namedCurve == .prime256v1 { … }
 /// let oid = try ASN1ObjectIdentifier("1.2.840.113635.100.6.2.6")
 /// print(oid)                                   // "1.2.840.113635.100.6.2.6"
 /// ```
@@ -481,23 +470,23 @@ package extension ASN1ObjectIdentifier {
 public extension ASN1ObjectIdentifier {
     // Signature algorithms (RFC 5758, RFC 8017, RFC 8410).
     /// `1.2.840.10045.4.3.2`, ecdsa-with-SHA256.
-    @inlinable static var ecdsaWithSHA256: Self { Self(known: [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]) }
+    package static var ecdsaWithSHA256: Self { Self(known: [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]) }
     /// `1.2.840.10045.4.3.3`, ecdsa-with-SHA384.
-    @inlinable static var ecdsaWithSHA384: Self { Self(known: [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03]) }
+    package static var ecdsaWithSHA384: Self { Self(known: [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03]) }
     /// `1.2.840.10045.4.3.4`, ecdsa-with-SHA512.
-    @inlinable static var ecdsaWithSHA512: Self { Self(known: [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04]) }
+    package static var ecdsaWithSHA512: Self { Self(known: [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04]) }
     /// `1.2.840.113549.1.1.5`, sha1WithRSAEncryption.
-    @inlinable static var sha1WithRSAEncryption: Self { Self(known: [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05]) }
+    package static var sha1WithRSAEncryption: Self { Self(known: [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05]) }
     /// `1.2.840.113549.1.1.11`, sha256WithRSAEncryption.
-    @inlinable static var sha256WithRSAEncryption: Self { Self(known: [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B]) }
+    package static var sha256WithRSAEncryption: Self { Self(known: [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B]) }
     /// `1.2.840.113549.1.1.12`, sha384WithRSAEncryption.
-    @inlinable static var sha384WithRSAEncryption: Self { Self(known: [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C]) }
+    package static var sha384WithRSAEncryption: Self { Self(known: [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C]) }
     /// `1.2.840.113549.1.1.13`, sha512WithRSAEncryption.
-    @inlinable static var sha512WithRSAEncryption: Self { Self(known: [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D]) }
+    package static var sha512WithRSAEncryption: Self { Self(known: [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D]) }
     /// `1.2.840.113549.1.1.10`, RSASSA-PSS.
-    @inlinable static var rsassaPSS: Self { Self(known: [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A]) }
+    package static var rsassaPSS: Self { Self(known: [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A]) }
     /// `1.3.101.112`, Ed25519 (as a signature and a key algorithm).
-    @inlinable static var ed25519: Self { Self(known: [0x2B, 0x65, 0x70]) }
+    package static var ed25519: Self { Self(known: [0x2B, 0x65, 0x70]) }
 
     // Public key algorithms and curves (RFC 5480, RFC 8017).
     /// `1.2.840.10045.2.1`, id-ecPublicKey.
@@ -509,21 +498,21 @@ public extension ASN1ObjectIdentifier {
     /// `1.3.132.0.34`, secp384r1 (P-384).
     @inlinable static var secp384r1: Self { Self(known: [0x2B, 0x81, 0x04, 0x00, 0x22]) }
     /// `1.3.132.0.35`, secp521r1 (P-521).
-    @inlinable static var secp521r1: Self { Self(known: [0x2B, 0x81, 0x04, 0x00, 0x23]) }
+    package static var secp521r1: Self { Self(known: [0x2B, 0x81, 0x04, 0x00, 0x23]) }
 
     // Name attributes (X.520).
     /// `2.5.4.3`, commonName.
     @inlinable static var commonName: Self { Self(known: [0x55, 0x04, 0x03]) }
     /// `2.5.4.6`, countryName.
-    @inlinable static var countryName: Self { Self(known: [0x55, 0x04, 0x06]) }
+    package static var countryName: Self { Self(known: [0x55, 0x04, 0x06]) }
     /// `2.5.4.10`, organizationName.
-    @inlinable static var organizationName: Self { Self(known: [0x55, 0x04, 0x0A]) }
+    package static var organizationName: Self { Self(known: [0x55, 0x04, 0x0A]) }
     /// `2.5.4.11`, organizationalUnitName.
-    @inlinable static var organizationalUnitName: Self { Self(known: [0x55, 0x04, 0x0B]) }
+    package static var organizationalUnitName: Self { Self(known: [0x55, 0x04, 0x0B]) }
 
     // Certificate extensions (RFC 5280, 4.2).
     /// `2.5.29.14`, subjectKeyIdentifier.
-    @inlinable static var subjectKeyIdentifier: Self { Self(known: [0x55, 0x1D, 0x0E]) }
+    package static var subjectKeyIdentifier: Self { Self(known: [0x55, 0x1D, 0x0E]) }
     /// `2.5.29.15`, keyUsage.
     @inlinable static var keyUsage: Self { Self(known: [0x55, 0x1D, 0x0F]) }
     /// `2.5.29.17`, subjectAltName.
@@ -533,23 +522,23 @@ public extension ASN1ObjectIdentifier {
     /// `2.5.29.32`, certificatePolicies.
     @inlinable static var certificatePolicies: Self { Self(known: [0x55, 0x1D, 0x20]) }
     /// `2.5.29.35`, authorityKeyIdentifier.
-    @inlinable static var authorityKeyIdentifier: Self { Self(known: [0x55, 0x1D, 0x23]) }
+    package static var authorityKeyIdentifier: Self { Self(known: [0x55, 0x1D, 0x23]) }
     /// `2.5.29.37`, extKeyUsage.
     @inlinable static var extendedKeyUsage: Self { Self(known: [0x55, 0x1D, 0x25]) }
 
     // Extended key usages (RFC 5280, 4.2.1.12).
     /// `1.3.6.1.5.5.7.3.1`, id-kp-serverAuth.
-    @inlinable static var serverAuthentication: Self { Self(known: [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]) }
+    package static var serverAuthentication: Self { Self(known: [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]) }
     /// `1.3.6.1.5.5.7.3.2`, id-kp-clientAuth.
-    @inlinable static var clientAuthentication: Self { Self(known: [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]) }
+    package static var clientAuthentication: Self { Self(known: [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]) }
     /// `1.3.6.1.5.5.7.3.3`, id-kp-codeSigning.
-    @inlinable static var codeSigning: Self { Self(known: [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03]) }
+    package static var codeSigning: Self { Self(known: [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03]) }
     /// `1.3.6.1.5.5.7.3.4`, id-kp-emailProtection.
-    @inlinable static var emailProtection: Self { Self(known: [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04]) }
+    package static var emailProtection: Self { Self(known: [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04]) }
     /// `1.3.6.1.5.5.7.3.8`, id-kp-timeStamping.
-    @inlinable static var timeStamping: Self { Self(known: [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08]) }
+    package static var timeStamping: Self { Self(known: [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08]) }
     /// `1.3.6.1.5.5.7.3.9`, id-kp-OCSPSigning.
-    @inlinable static var ocspSigning: Self { Self(known: [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09]) }
+    package static var ocspSigning: Self { Self(known: [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09]) }
 }
 
 // MARK: - Times
@@ -580,7 +569,7 @@ public struct X509Time: Hashable, Comparable, Sendable, CustomStringConvertible 
     ///   - minute: The minute.
     ///   - second: The second.
     @inlinable
-    public init(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int) {
+    package init(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int) {
         self.year = year
         self.month = month
         self.day = day
@@ -593,11 +582,10 @@ public struct X509Time: Hashable, Comparable, Sendable, CustomStringConvertible 
     ///
     /// - Parameters:
     ///   - contents: The element's contents: ASCII digits and a final `Z`.
-    ///   - tag: ``ASN1Tag/utcTime`` or ``ASN1Tag/generalizedTime``.
+    ///   - tag: `ASN1Tag.utcTime` or `ASN1Tag.generalizedTime`.
     /// - Throws: ``BytesError/invalidValue`` for another tag, length, or character, a field out of range (including
     ///   a day past the month's end), fractional seconds, or a time zone other than `Z`.
-    @inlinable
-    public init(contents: RawSpan, tag: ASN1Tag) throws(BytesError) {
+    package init(contents: RawSpan, tag: ASN1Tag) throws(BytesError) {
         let yearDigits: Int
         if tag == .utcTime { yearDigits = 2 } else if tag == .generalizedTime { yearDigits = 4 } else { throw .invalidValue }
         guard contents.byteCount == yearDigits &+ 11, contents.byte(at: yearDigits &+ 10) == 0x5A else { throw .invalidValue }

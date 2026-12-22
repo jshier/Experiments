@@ -64,7 +64,7 @@ import Testing
 
     /// Xcode's layout (every file `AFT` 14, `FLG` 0x20) onto exFAT, which can't hold APFS compression: every file
     /// written plain, with its contents, and nothing counted (`UF_COMPRESSED` isn't an archived flag Disk restores).
-    @Test(.timeLimit(.minutes(1))) func extractsCompressedFilesPlainOntoExFAT() async throws {
+    @Test(.systemTools("aea"), .timeLimit(.minutes(1))) func extractsCompressedFilesPlainOntoExFAT() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let (url, keys, files) = try ExtractionTests.xcodeStyleArchive()

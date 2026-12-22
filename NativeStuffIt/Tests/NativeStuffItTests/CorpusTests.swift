@@ -190,6 +190,22 @@ struct ManifestTests {
     }
 }
 
+/// What shows an archive isn't whole: every sample StuffIt wrote states its size, and StuffIt 5's headers match their CRCs and
+/// lead to its end. (stuffit-rs's archives don't.)
+@Suite(.enabled(if: StuffItSamples.available, "no StuffIt samples: Tools/test-data fetch stuffit-samples"))
+struct StatedSizeTests {
+    @Test func everySample() throws {
+        var archives = 0
+        for name in try StuffItSamples.readable() where !name.contains("stuffit-rs/") {
+            guard let archive = try? StuffItArchive(path: StuffItSamples.path(name)), let stated = archive.statedByteCount else { continue }
+            defer { archive.close() }
+            #expect(stated == archive.byteCount && archive.damagedHeaderCount == 0, "\(name): \(stated) of \(archive.byteCount), \(archive.damagedHeaderCount) damaged")
+            archives += 1
+        }
+        #expect(archives >= 90)
+    }
+}
+
 /// The stuffit-manifests set: `lsar -j` per sample.
 enum StuffItManifests {
     static let directory = TestData.directory(set: "stuffit-manifests")

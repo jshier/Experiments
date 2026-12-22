@@ -232,12 +232,18 @@ struct TarWalker: ~Copyable {
         entryBytes.reserveCapacity(2 * Int(PATH_MAX) + 2)
     }
 
-    nonisolated(nonsending) static func walk<Sink: ArchiveSink & ~Copyable>(_ source: some ChunkSource, into sink: inout Sink) async throws(AEAError) {
+    /// - Parameter requiresEnd: Whether a stream that ends between entries, without a zero block, is cut short, and one that
+    ///   goes on after it is wrong: a split file's, whose parts may be missing or out of order.
+    nonisolated(nonsending) static func walk<Sink: ArchiveSink & ~Copyable>(
+        _ source: some ChunkSource, into sink: inout Sink, requiresEnd: Bool = false
+    ) async throws(AEAError) {
         var walker = TarWalker(maximumMetadataByteCount: sink.maximumMetadataByteCount, maximumAppleDoubleByteCount: sink.maximumAppleDoubleByteCount)
-        try await walker.walk(source, into: &sink)
+        try await walker.walk(source, into: &sink, requiresEnd: requiresEnd)
     }
 
-    nonisolated(nonsending) mutating func walk<Sink: ArchiveSink & ~Copyable>(_ source: some ChunkSource, into sink: inout Sink) async throws(AEAError) {
+    nonisolated(nonsending) mutating func walk<Sink: ArchiveSink & ~Copyable>(
+        _ source: some ChunkSource, into sink: inout Sink, requiresEnd: Bool = false
+    ) async throws(AEAError) {
         let pool = source.pool
         var position = 0 // In the stream.
         var inHeader = true
@@ -260,7 +266,10 @@ struct TarWalker: ~Copyable {
             }
             previousStart = start
             previous = consume chunk // Releases the one before.
-            if ended { continue } // Zero blocks and a record's padding after the end.
+            if ended { // Zero blocks and a record's padding after the end.
+                if requiresEnd { try Self.checkPadding(pool.bytes(buffer, at: 0, count: end - start)) }
+                continue
+            }
 
             while true {
                 if inHeader {
@@ -274,6 +283,7 @@ struct TarWalker: ~Copyable {
                         // The end: what follows is the second zero block and padding.
                         position = headerStart + Tar.blockSize
                         ended = true
+                        if requiresEnd { try Self.checkPadding(pool.bytes(buffer, at: position - start, count: end - position)) }
                         break
                     }
                     let header = try TarHeader(block)
@@ -321,8 +331,18 @@ struct TarWalker: ~Copyable {
         // Ended by its zero block, or by the stream ending between entries (many tars lack the zero blocks): after an
         // entry's data, with no more than its padding (or part of it) left, not inside the next header.
         let nextHeader = (position + Tar.blockSize - 1) & ~(Tar.blockSize - 1)
-        guard ended || (inHeader && nextHeader >= streamEnd) else { throw .invalidArchive("the tar stream ends inside an entry") }
+        guard ended || (inHeader && nextHeader >= streamEnd) else { throw .invalidArchive(AEAError.tarEndsInAnEntry) }
+        guard ended || !requiresEnd else { throw .invalidArchive(AEAError.tarHasNoEnd) }
         try attachUnmatched(into: &sink)
+    }
+
+    /// Checks that only zeros follow a tar's end.
+    private static func checkPadding(_ bytes: RawSpan) throws(AEAError) {
+        var reader = AlignedBytesReader(bytes)
+        while reader.remainingByteCount >= Tar.blockSize {
+            guard let block = try? reader.read(byteCount: Tar.blockSize), Tar.isZero(block) else { throw .invalidArchive(AEAError.tarGoesOn) }
+        }
+        guard reader.remainingBytes.withUnsafeBytes({ unsafe $0.allSatisfy { $0 == 0 } }) else { throw .invalidArchive(AEAError.tarGoesOn) }
     }
 
     /// Gives the sink the entry `entry(_:…)` made: its header (the path and link target in `entryBytes`), then its
@@ -402,8 +422,8 @@ struct TarWalker: ~Copyable {
         case "g": return try gather(.paxGlobal, limit: maximumMetadataByteCount)
         case "L": return try gather(.longName, limit: Self.maximumLongName)
         case "K": return try gather(.longLink, limit: Self.maximumLongName)
-        case "S": throw .invalidArchive("sparse files (GNU tar's type S) aren't supported")
-        case "M": throw .invalidArchive("multivolume tar archives aren't supported")
+        case "S": throw .unsupportedArchive("sparse files in a tar (GNU tar's type S)")
+        case "M": throw .unsupportedArchive("tar archives in several volumes")
         case "V", "N":
             // A volume label, an old GNU long-name record: nothing to make.
             body = .skipped
@@ -675,7 +695,7 @@ struct TarWalker: ~Copyable {
             }
             pendingAttributes.append(name: name, value: decoded.span.bytes)
         } else if key.starts(with: "GNU.sparse.".utf8) {
-            throw .invalidArchive("sparse files (pax GNU.sparse) aren't supported")
+            throw .unsupportedArchive("sparse files in a tar (pax's GNU.sparse)")
         }
     }
 

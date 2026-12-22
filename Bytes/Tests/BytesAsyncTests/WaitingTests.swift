@@ -35,6 +35,34 @@ import Testing
         #expect(none.popFirst() == nil)
     }
 
+    /// Frames past ``reserveTaskStack()``'s slab, and frames in it across suspensions, keep their values.
+    @Test(.ownThreads(timeLimit: .minutes(1))) func framesAfterReservingTheTaskStack() async {
+        func deep(_ level: Int) async -> UInt64 {
+            // 1 KiB a level: 12 levels go past the 8 KiB reserved.
+            var frame = InlineArray<128, UInt64>(repeating: UInt64(level))
+            frame[level] = 1000
+            let below = level == 0 ? 0 : await deep(level - 1)
+            await Task.yield()
+            var sum = below
+            for index in frame.indices {
+                sum += frame[index]
+            }
+            return sum
+        }
+        let expected = (0...12).reduce(UInt64(0)) { $0 + UInt64($1) * 127 + 1000 }
+        await withTaskGroup(of: UInt64.self) { group in
+            for _ in 0..<32 {
+                group.addTask {
+                    await reserveTaskStack()
+                    return await deep(12)
+                }
+            }
+            for await sum in group {
+                #expect(sum == expected)
+            }
+        }
+    }
+
     /// Noncopyable elements keep their order through wrapping, growth, and removal from the middle, and each is
     /// destroyed exactly once.
     @Test func waiterQueueMovesNoncopyableElements() {

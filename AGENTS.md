@@ -20,15 +20,17 @@ Independent experiments, each its own SwiftPM package (no root package):
 | Project | What | Record |
 |---|---|---|
 | `Bytes` | Span-based binary reading/writing (bit and byte cursors, bit fields, records), SIMD scanning (`ByteLanes`, NEON via `CBytesNEON`), checksums, buffers; `BytesBase64`; `BytesAsync` (async pipelines and the waiting primitives Disk, NativeAEA, NativeZip share); `BytesMacros`; `BytesFoundation`; `BytesCrypto` (AEADs on ARM's AES/PMULL, hashes, KDFs, TLS 1.3, P-256/P-384, HPKE, RSA, DER/PEM/X.509) | `Benchmarks/RESULTS.md`, `RESULTS-*.md` |
-| `BytesCompression` | The codecs: DEFLATE/zlib/gzip, Brotli, Zstandard (and encoding at levels 1–4), LZMA/LZMA2/xz/lzip, bzip2, RAR5, Apple's LZFSE/LZVN/LZ4/LZBITMAP/LZRAVEN; containers' identifiers mapped to formats, `Compressor`, `ChunkedDecompressor`, `PBZ`; `BytesCompressionAsync` (`ParallelBlockDecoder`); `BytesReferenceCodecs` | `RESULTS.md`, `Benchmarks/RESULTS-*.md` |
+| `BytesCompression` | The codecs: DEFLATE/zlib/gzip, Brotli, Zstandard (and encoding at levels 1–4), LZMA/LZMA2/xz/lzip, bzip2, RAR, LHA, StuffIt's, Apple's LZFSE/LZVN/LZ4/LZBITMAP/LZRAVEN; containers' identifiers mapped to formats, `Compressor`, `ChunkedDecompressor`, `PBZ`; `BytesCompressionAsync` (`ParallelBlockDecoder`); `BytesReferenceCodecs` | `RESULTS.md`, `Benchmarks/RESULTS-*.md` |
 | `MQTT` | MQTT 5 packets on Bytes | `Benchmarks/RESULTS.md` |
 | `SocketStream` | MQTT over sockets with a PR toolchain's I/O, compressed and TLS-encrypted through Bytes pipelines | `RESULTS.md` |
-| `NativeZipArchive` | ZIP extraction, every method and encryption in Swift; `ZipExtractor`; typed `throws(ZipError)` | `Benchmarks/RESULTS.md` |
-| `NativeAEA` | `.aea` (all six profiles), `.aar`, `.xip`, plain `.xar`, extracted as `aa extract`/`xip --expand`/`xar -x` do; `FORMAT.md`, `ARCHITECTURE.md` | `RESULTS.md`, `XIP-REPORT.md` |
-| `Native7z` | 7z extraction (every coder 7-Zip writes, AES), folders in parallel through Disk | `RESULTS.md` |
+| `NativeZipArchive` | ZIP extraction, every method and encryption in Swift, split sets (`.z01`, `.zip.001`); `ZipExtractor`; typed `throws(ZipError)` | `Benchmarks/RESULTS.md` |
+| `NativeAEA` | `.aea` (all six profiles), `.aar`, `.xip`, plain `.xar`, extracted as `aa extract`/`xip --expand`/`xar -x` do; tar, cpio, `ar`, Debian (`DebianPackage`) and RPM packages through its streaming layer (`StreamArchive`); `FORMAT.md`, `ARCHITECTURE.md` | `RESULTS.md`, `XIP-REPORT.md` |
+| `Native7z` | 7z extraction (every coder 7-Zip writes, 7-Zip-zstd's Zstandard, Brotli and LZ4, AES, volumes), folders in parallel through Disk | `RESULTS.md` |
 | `NativeRar` | RAR 1.4–5 extraction (multi-volume sets in every naming, solid streams, links and file copies; RAR5 AES-256, RAR 2.9–4.x AES-128, RAR 2.0/1.5/1.3 ciphers, encrypted headers) on BytesCompression's `RAR5Decoder` and `RAR4Decoder` (1.5, 2.0 with audio, 2.9 LZ with the standard filters and PPMd), streams in parallel through Disk; references unrar and 7-Zip in `TestData/rar-references` | `RESULTS.md` |
 | `NativeMacEncodings` | MacBinary, BinHex, uuencode, AppleSingle/AppleDouble, StuffIt split files decoded through Disk; a wrapped file's data and resource forks for read-through | `RESULTS.md` |
 | `NativeStuffIt` | StuffIt: the classic container (StuffIt 1.5–4.5), StuffIt 5, StuffIt X, Windows and Mac self-extractors; every method but StuffIt X's Blend and preprocessing (BytesCompression's StuffIt decoders, method 6 and Darkhorse beyond unar), and classic and StuffIt 5 encryption; forks and Finder info through Disk, compared item by item with unar (`Writeups/StuffIt-Plan-2026-12-12.md`) | `RESULTS.md` |
+| `NativeCab` | Microsoft cabinets (`.cab`, and the one in an IExpress or self-extracting program): stored, MSZIP, LZX, Quantum (BytesCompression's `CabinetDecoder`), sets from any member with what's missing or damaged in `problems`; folders in parallel through BytesAsync's `SolidStreamTable` and Disk, compared item by item with cabextract | `RESULTS.md`, `ARCHITECTURE.md` |
+| `NativeLha` | LHA and LArc (`.lzh`, `.lha`, `.lzs`): header levels 0–3, lh0–lh1, lh4–lh7, lhx, LHARK, lzs, lz5 (lh2, lh3 and PMarc's refused by name), names in the archive's code page, MacBinary inside, self-extractors; each entry decoded on its own through Disk's `PayloadPump`, compared item by item with lhasa | `RESULTS.md`, `ARCHITECTURE.md` |
 | `NativeArchives` | The archive layer over every format (`Archive`, `ArchiveExpansion`, credentials, errors) the tools and the app share; `nunzip`, `unwrap` (its command in the `UnwrapCommand` library, which the app embeds) | — |
 | `Disk` | Writing extracted trees (contained paths, staging, writers, `decmpfs`, metadata, quarantine, progress), `MappedFile`/`InputFile`/`OutputFile`, explicit `close()` | `RESULTS.md`, `ARCHITECTURE.md` |
 | `HTTPBytes` | HTTP/1.1, HTTP/2, HTTP/3 framing and fields, no allocations per message; benchmarks are their own package | `RESULTS.md`, `WRITEUP.md` |
@@ -53,6 +55,9 @@ package's `.benchmarkBaselines/`, allocation thresholds in `Thresholds/`.
 
 - **Measure, don't assume**: a baseline before and after every optimization claim, numbers in the project's
   `RESULTS.md` (`Tools/bench-table` makes the table).
+- **Ask the system what the machine is** (`Tools/machine`; `--line` heads a section of results) before saying or writing
+  anything about it: never from memory, an older record (many name another Mac), or a described `SystemResources`, which
+  sets worker counts and nothing else.
 - **Check the machine code, not just the timing**: "vectorized" means `Tools/loops` says `vector128` for the hot loop
   (and `Tools/counters --mode simd_fp_unit_instructions` shows SIMD work); "no allocations" means a zero-malloc
   threshold passes (`Tools/allocations` explains any that don't). Fewer instructions isn't the whole goal: hot code
@@ -60,6 +65,11 @@ package's `.benchmarkBaselines/`, allocation thresholds in `Thresholds/`.
   SHA-1/256/512/SHA-3, AES, PMULL, DotProd, I8MM, BF16, FP16, RDM, LSE, no SVE or SME): `crc32x`/PMULL folding,
   `aesd` with blocks in flight, `sha1*`, `tbl`/`tbx` lookups and gathers, `ld2`–`ld4`/`st2`–`st4` for channels,
   `udot` for byte sums, `ldp q` copies. Gate with `Tools/loops --require`, and say why a loop that stays scalar must.
+- **Thresholds are gates**: work that breaks a threshold a previous correct version met (allocations, system calls,
+  instructions, codegen and constant-time gates) isn't done. Fix the code. Raising a threshold isn't an acceptable
+  change, except where the old value came from a bug or an incorrect implementation (say which, in `RESULTS.md`). Lower
+  them after improvements; run `benchmark thresholds check` in every package a change reaches, its clients included (Bytes:
+  `./bench thresholds check`, which skips the two executables in `Benchmarks/` that aren't suites).
 - **Swift-native primitives**: every crypto primitive and compression method is Swift. C only exposes what Swift
   can't reach: one-instruction `static inline` wrappers (`pmull`, `aesd`, `sha1c`, `tbl`, `udot`, `eor3`, `crc32x`)
   and OS calls Swift's modules don't export. No algorithms, arithmetic chains, or fallbacks in C. "Swift compiles it
@@ -149,6 +159,7 @@ of a protected folder, or on its first URLSession request to a new domain, is wa
 ## Start here
 
 ```sh
+Tools/machine       # what this Mac is and whether it's quiet, from the system
 Tools/doctor        # CPU, SIP, Xcode, toolchains, generators' dependencies, Homebrew and the Brewfile; exit 1 if anything required is missing
 Tools/tests/run     # the Tools' own regression checks (or `run NAME…`; some attach: the prompt above)
 Tools/test-data fetch   # TestData on a fresh clone
@@ -177,12 +188,12 @@ One line each; the reference is `Tools/README.md`.
 
 | Tool | Use |
 |---|---|
-| `loops FILE\|--target PKG TARGET PATTERN [--require OPS] [--forbid OPS]` | Natural and irreducible loops of matching functions with a verdict (`vector128`, `scalar`, `+lane-moves`, `+calls`); an assertion with `--require`/`--forbid` (ops are mnemonics or a verdict: `vector128`). PATTERN is a regex on demangled names without parameter types: anchor it (`…:\)`) |
-| `codegen-gates PKG [--filter RE]` | The package's `codegen-gates.tsv` (target, pattern, require, forbid, reason): every `loops` gate on a release build, ok/FAIL per row, exit 1 on any failure; a forbid-only row checks outer loops too |
+| `loops FILE\|--target PKG TARGET PATTERN [--require OPS] [--forbid OPS] [--forbid-operand RE]` | Natural and irreducible loops of matching functions with a verdict (`vector128`, `scalar`, `+lane-moves`, `+calls`); an assertion with `--require`/`--forbid` (ops are mnemonics or a verdict: `vector128`), `--forbid-operand '\[sp'` for spills. PATTERN is a regex on demangled names without parameter types: anchor it (`…:\)`) |
+| `codegen-gates PKG [--filter RE]` | The package's `codegen-gates.tsv` (target, pattern, require, forbid, reason): every `loops` gate on a release build, ok/FAIL per row, exit 1 on any failure; a forbid-only row checks outer loops too; a require of `none` (no call matching the forbid) or `nobranch` (no conditional branch whose mnemonic matches) checks whole functions |
 | `remarks` | Swift's own LLVM optimization remarks (vectorized or why not; `--passes sil-inliner`, `inline`, …) |
 | `swiftc-target PKG TARGET -- ARGS` | A target's exact `swiftc` command plus yours: SIL, IR, assembly with real flags |
 | `calls FILE\|--target … PATTERN [--callee REGEX] [--sum] [--branches \| --loads]` | Static call sites per caller and callee; exit 1 when nothing matches (that's the answer to "no `swift_retain`"); `--branches`: conditional branches and their direction, constant-time code's review list; `--loads`: loads whose address could depend on data (`table indexed`: a lookup table, the cache-timing leak counts can't see; gate with `--callee 'table indexed'`) |
-| `ct-check --variant V… -- PROGRAM ARGS` | Constant time by counts: a program's retired instructions per secret (`{}` in ARGS), minimum of repeats, against the noise; Bytes' `CryptoTiming` is the driver |
+| `ct-check --variant V… -- PROGRAM ARGS`, `ct-check --gates FILE -- PROGRAM '{op}' … '{}' … '{per}'` | Constant time by counts: a program's retired instructions per secret (`{}` in ARGS), minimum of repeats, against the noise; Bytes' `CryptoTiming` is the driver; `--gates` runs a list (`Bytes/ct-gates.tsv`: every secret-key operation), exit 1 on any difference |
 | `sil-trace` | SIL instructions matching MATCH after every pass that changed them |
 | `mca` | llvm-mca on the loop `loops` finds; a lower bound (Apple models derive from Cyclone) |
 | `bn` | Binary Ninja's MCP server from the shell; `loop-il` prints loops' IL |
@@ -199,6 +210,7 @@ One line each; the reference is `Tools/README.md`.
 | `slim-baselines` | Shrinks saved baselines ~9x without changing what they report; run after every `baseline update` |
 | `debuggable PROGRAM` | Prints a `get-task-allow`-signed copy |
 | `job start\|run\|wait\|stop\|status\|log NAME` | A long command that can be waited for reliably (`~/Scratch/jobs.noindex`); `stop` ends it and everything it started (benchmark runs when the user needs the machine) |
+| `machine [--line\|--json]` | What this Mac is and its state now, read from the system: chip, cores by level, caches, CPU features it has and lacks, memory, macOS, Xcode, Swift, SIP, load, power, thermals, busiest processes. `--line` is the heading of a `RESULTS.md` section |
 | `disk-space [--check GB]` | Free, available (with purgeable), and opportunistic space: use instead of `df` before large writes |
 | `untracked -- CMD` | Runs CMD as a launchd job, outside provenance tracking |
 | `socket-ceiling` | The kernel's local-socket throughput: the ceiling for networking benchmarks |
@@ -238,7 +250,8 @@ The details and numbers are in `LESSONS.md`; these came up more than once.
   functions taking values.
 - **Hidden allocations**: a `var` pointer assigned in branches and borrowed by a span is heap-boxed (use `let`s set on
   every path); `do { } catch` around typed throws boxes (write `do throws(E)`); nested functions capturing state are
-  boxed. Check new hot code with `Tools/calls … --callee swift_allocObject`.
+  boxed; a closure literal in `addTask` is boxed for every task, so alike workers share one `ChildTaskBody` made before
+  the loop. Check new hot code with `Tools/calls … --callee swift_allocObject`.
 - **Allocations per item** (`LESSONS.md`, "Mallocs and system calls toward zero"): `Array` never reallocs, so reserve
   once from a known count or grow ×2, never an exact `reserveCapacity(count + n)` in a loop; `withUnsafeTemporaryAllocation`
   is on the stack only up to 1,024 bytes, an `InlineArray` only in a synchronous frame; work handed between threads
@@ -266,7 +279,8 @@ The details and numbers are in `LESSONS.md`; these came up more than once.
   input can expand; reserve from claims with a cap.
 - **Compare with the real tool, item by item** (manifests of every attribute) before believing what it reportedly
   does; find its rules from every file, in its units.
-- **File systems**: APFS creation and links peak at a cluster's performance cores (6 on the M3 Ultra) with nothing
+- **File systems**: measure archives cold as well as warm (a fresh `cp -c` clone is cold: a benchmark that rereads one file never sees
+  the disk). APFS creation and links peak at a cluster's performance cores (6 on the M3 Ultra) with nothing
   else running, 5 lanes beside decoders; keep CPU work outside the file-system limiter. Parallel file system work
   claims spread items, not neighbours (they share files and folders). A nearly full
   volume inflates kernel-heavy rows (`Tools/disk-space`); benchmark output goes in a `*.noindex` directory.
@@ -294,22 +308,34 @@ without special cases. The decisions and their reasons: `BytesCompression/ARCHIT
 - **Extractors share one shape**: options embed `disk: ExtractionSettings` (writers, progress, duplicates,
   `stopsOnFirstFailure`, timings) rather than copying its fields; the driver sets `fileSystemWidth =
   min(disk.fileSystemWidth, writers)` and runs through Disk's `Extraction.run(…mappingDisk:)`, with failures made the
-  format's by `EntryError.flattened(_:)` and totals from `ExpectedWork`. Progress is Disk's `ExtractionProgress`
-  (polled atomic counters), never Foundation's `Progress`. Format-specific options sit beside `disk`, not in it.
+  format's by `EntryError.flattened(_:)` and totals from `ExpectedWork`. The caller describes the machine and the
+  format chooses: options that choose decoders or memory have `init(resources: SystemResources = .current)` (cores by
+  level, memory, the disk's rate once seen), and counts and budgets come from it where the format and the output are
+  known (`decoders(decodingAt:into:)`, `memoryBudget`), never from `activeProcessorCount`; what's set by hand wins.
+  Progress is Disk's `ExtractionProgress` (polled atomic counters), never Foundation's `Progress`. Format-specific
+  options sit beside `disk`, not in it.
   NativeArchives reaches each format through its `package` `ArchiveReading` adapter (one `*Reading.swift` per
   format; `Archive.reading` is the only switch over `Archive.Reader`), whose `ArchiveOptions.disk` wins over the
   format's own; summaries come from `ArchiveSummary.init(report:failures:)`. A new format adds an adapter and a
-  `Reader` case, and then the CLIs and Unwrap need nothing of their own.
+  `Reader` case, says what shows its end when it's cut into parts (`Archive.setProblems`, a row in `DamagedSetTests`), and
+  then the CLIs and Unwrap need nothing of their own.
 - **Shared primitives, not copies**: worker loops are BytesAsync's `forEachClaimed` (it keeps claiming after
-  cancellation, which is what wakes waiting writers), buffers `AsyncSegmentBufferPool`, decoder memory
+  cancellation, which is what wakes waiting writers), verifying items that stand alone `checkEach`, buffers `AsyncSegmentBufferPool`, decoder memory
   `AsyncOrderedByteBudget`/`AsyncByteBudget` (every early return passes its ticket), planning beside the workers
-  `withBackgroundWork`, per-writer state Disk's `WriterLocal`, read-ahead `MappedFile.ReadAhead` (adopted only where
-  it wins cold), test lifetimes `DiskTesting`'s `.diskLifetimes`. Headers parse on Bytes' cursors and
+  `withBackgroundWork`, a task that goes deep in large async frames `reserveTaskStack()` first, per-writer state Disk's `WriterLocal`, a mapped archive's read-ahead
+  `MappedFile.ReadAhead`/`readAhead(at:within:)` (every reader of a mapping; `readsWhole` when all entries are read), test lifetimes `DiskTesting`'s `.diskLifetimes`. Headers parse on Bytes' cursors and
   `IntegerEncoding`s; errors map with `rethrowing(as:)` (closure form: a method reference captures a stale `self`);
-  Windows FILETIMEs with `Timestamp(windowsFileTime:)`; test builders with `append(_:as:)`. Slack-refilled bit reading
+  Windows FILETIMEs with `Timestamp(windowsFileTime:)`; test builders with `append(_:as:)`. A payload compressed on its own (stored, whole, or overlapped with its writing) is Disk's `PayloadPump`; a stream of files
+  decoded by one worker and written by others BytesAsync's `SolidStreamTable` with Disk's `FileOutput.write(_:of:checking:)`;
+  a Windows program's overlay and resources Disk's `PortableExecutable`; x86 call filters `X86Calls`; what's wrong with an
+  archive itself, not with an entry, `ArchiveReading.problems`; a file cut into parts Disk's `MappedParts` (readers of
+  mappings) or `InputFile(parts:)` (readers at offsets), its parts' names `NumberedParts`, opened through NativeArchives'
+  `ArchiveSource`, grouped by `ArchiveVolumeSet`, and what's wrong with it said by `SetReading`; names in a
+  Windows code page `CodePage932` (with `Evidence`, deciding over a whole archive), `CodePage1252`, `CodePage437`. Slack-refilled bit reading
   is Bytes' `BitRegister<MostSignificantFirst|LeastSignificantFirst>`, canonical Huffman codes with lenient lengths
   `HuffmanTable.CanonicalCode` (`.firstPlace` or `.invalid` for codes past the used symbols, as the reference tool
-  does); keys and checksums BytesCrypto's (BLAKE2 keyed, `AES.CBCDecryptor`, `PBKDF2.Chain`). A second copy of any of
+  does), with literal pairs `PairedCodeTable` (RAR's, LHA's, LZX's); CRCs of 64 bytes and up fold with Bytes' `CRCFold`;
+  keys and checksums BytesCrypto's (BLAKE2 keyed, `AES.CBCDecryptor`, `PBKDF2.Chain`). A second copy of any of
   these is a review finding; a new primitive goes where its second user can reach it.
 - **Same answers across formats**: verification throws `.cancelled` when cancelled before every item was checked
   (never partial results that look clean); results, failures, and skipped entries are structs, not tuples; an
@@ -337,6 +363,9 @@ without special cases. The decisions and their reasons: `BytesCompression/ARCHIT
   `TestData.file`, `TemporaryDirectory`, `ExternalTool.run`), `BytesTesting` (`.bulk`), `BytesReferenceCodecs`, Disk's
   `DiskTestSupport` (`readTree` with `readdir`, `TreeParts`, xattrs/ACLs/`decmpfs`; `com.apple.provenance` ignored by
   default).
+- **Expectations about files are the disk's, not the platform's**: DiskTestSupport's `TestDisk.current` (`kept`,
+  `spelling(_:of:)`, `has`), `.needs(…)` only where nothing is left to check; Disk's suite passes on Linux too
+  (`Tools/linux swift Disk test`).
 - Every suite that touches Disk carries `.diskLifetimes`: close what a test opens at the end of its use.
 - **Tests run as fast as they can, with no real-time delays**: no sleeps, wall-clock deadlines, or "wait a bit and
   check" in the regular sets. Wait on the signals the code gives (hooks, gates, continuations), or inject a clock and

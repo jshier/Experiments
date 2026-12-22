@@ -713,7 +713,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         let (offset, count) = storeHiddenPath(number)
         let from = claims[index].start
         redirects[from] = offset
-        for link in hardLinks.indices where hardLinks[link].target == from {
+        for link in 0..<hardLinks.count where hardLinks[link].target == from {
             hardLinks[link].target = offset
         }
         // Its metadata and attachments by path go where it goes.
@@ -1373,7 +1373,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     /// link's file, the inode they share (they were refused the same way: the file had more names than the record
     /// allowed). Records whose path still names nothing are applied by path, as before.
     mutating func resolveAttachmentTargets() throws(DiskError) {
-        for index in deferred.indices where deferred[index].attachmentsOnly && deferred[index].file < 0 && !deferred[index].struck {
+        for index in 0..<deferred.count where deferred[index].attachmentsOnly && deferred[index].file < 0 && !deferred[index].struck {
             var count = setPath(stored: deferred[index].path)
             var found = try findClaim(count, hash: fold(count))
             // A hard link's file: its target's claim, through links to links (bounded, as a file system bounds links).
@@ -2086,8 +2086,8 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     /// refused: struck (what it replaced still set aside, as for a link whose target failed) and its failure recorded.
     /// Against the whole plan, so the order of the links doesn't matter.
     mutating func refuseLinksLeavingDestination() throws(DiskError) {
-        guard destination.options.symbolicLinks == .withinDestination, !links.isEmpty else { return }
-        for index in links.indices where !links[index].struck && links[index].target >= 0 {
+        guard destination.options.symbolicLinks == .withinDestination, links.count > 0 else { return }
+        for index in 0..<links.count where !links[index].struck && links[index].target >= 0 {
             let link = links[index]
             if try stays(link: Array(arena[link.path..<(link.path + link.count)]), target: arenaString(at: link.target)) { continue }
             links[index].struck = true
@@ -2095,7 +2095,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             if link.deferred >= 0 { deferred[link.deferred].struck = true }
             try refuseLink(at: link.path, tag: link.tag)
         }
-        for index in hardLinks.indices where hardLinks[index].toLink && !hardLinks[index].struck {
+        for index in 0..<hardLinks.count where hardLinks[index].toLink && !hardLinks[index].struck {
             let link = hardLinks[index]
             guard let target = try linkTarget(at: arenaString(at: link.target)) else { continue }
             if try stays(link: arenaString(at: link.path), target: target) { continue }

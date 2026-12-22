@@ -29,6 +29,11 @@
 	lzip (.lz, and .tlz, a tar in lzip) and Brotli (.br) have only dynamic types on macOS 27.2, so they're imported as
 	org.nongnu.lzip-archive and org.brotli.brotli-compressed-data; a plain XAR archive (.xar) is the system's
 	com.apple.xar-archive, and installer packages (.pkg, com.apple.installer-package-archive) aren't claimed (2026-12-12).
+
+	Cabinets (.cab, com.microsoft.cab) and static libraries (.a, public.ar-archive) are the system's types. Debian and RPM
+	packages, LHA (.lzh, .lha, .lzs), .zipx, and a split set's first part (.001, .z01) have only dynamic types on macOS
+	27.3, so they're imported; .zipx conforms to ZIP. Static libraries and split parts are claimed as an alternate: other
+	apps have a better claim to a .a, and a .001 can be anything (2026-12-22).
 	-->
 
 	<!--
@@ -118,6 +123,112 @@
 				<key>public.mime-type</key>
 				<array>
 					<string>application/x-lzma</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.debian.deb-archive</string>
+			<key>UTTypeDescription</key>
+			<string>Debian Package</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>deb</string>
+					<string>udeb</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/vnd.debian.binary-package</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.redhat.rpm-archive</string>
+			<key>UTTypeDescription</key>
+			<string>RPM Package</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>rpm</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/x-rpm</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.jonshier.unwrap.lha-archive</string>
+			<key>UTTypeDescription</key>
+			<string>LHA Archive</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>lzh</string>
+					<string>lha</string>
+					<string>lzs</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/x-lzh-compressed</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.winzip.zipx-archive</string>
+			<key>UTTypeDescription</key>
+			<string>ZIPX Archive</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.zip-archive</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>zipx</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.jonshier.unwrap.split-archive</string>
+			<key>UTTypeDescription</key>
+			<string>Split Archive</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>001</string>
+					<string>z01</string>
+					<string>zx01</string>
 				</array>
 			</dict>
 		</dict>
@@ -340,6 +451,67 @@
 				<string>com.apple.xar-archive</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Linux Package</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>$(UNWRAP_HANDLER_RANK)</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>org.debian.deb-archive</string>
+				<string>com.redhat.rpm-archive</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Cabinet Archive</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>$(UNWRAP_HANDLER_RANK)</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.microsoft.cab</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>LHA Archive</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>$(UNWRAP_HANDLER_RANK)</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.jonshier.unwrap.lha-archive</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Split Archive</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.jonshier.unwrap.split-archive</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Ar Archive</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.ar-archive</string>
+			</array>
+		</dict>
 	</array>
 	<!--
 	Services: Inspect with Unwrap and Expand with Unwrap in Finder's context menu (and the Services menu) for every
@@ -376,17 +548,23 @@
 				<string>com.apple.xar-archive</string>
 				<string>com.apple.xip-archive</string>
 				<string>com.facebook.zstandard-archive</string>
+				<string>com.jonshier.unwrap.lha-archive</string>
+				<string>com.jonshier.unwrap.split-archive</string>
+				<string>com.microsoft.cab</string>
 				<string>com.rarlab.rar-archive</string>
+				<string>com.redhat.rpm-archive</string>
 				<string>com.stuffit.archive.sit</string>
 				<string>com.stuffit.archive.sitx</string>
 				<string>org.7-zip.7-zip-archive</string>
 				<string>org.brotli.brotli-compressed-data</string>
+				<string>org.debian.deb-archive</string>
 				<string>org.gnu.gnu-zip-archive</string>
 				<string>org.lz4.lz4-archive</string>
 				<string>org.nongnu.lzip-archive</string>
 				<string>org.tukaani.lzma-archive</string>
 				<string>org.tukaani.tar-xz-archive</string>
 				<string>org.tukaani.xz-archive</string>
+				<string>public.ar-archive</string>
 				<string>public.bzip2-archive</string>
 				<string>public.cpio-archive</string>
 				<string>public.tar-archive</string>
@@ -419,17 +597,23 @@
 				<string>com.apple.xar-archive</string>
 				<string>com.apple.xip-archive</string>
 				<string>com.facebook.zstandard-archive</string>
+				<string>com.jonshier.unwrap.lha-archive</string>
+				<string>com.jonshier.unwrap.split-archive</string>
+				<string>com.microsoft.cab</string>
 				<string>com.rarlab.rar-archive</string>
+				<string>com.redhat.rpm-archive</string>
 				<string>com.stuffit.archive.sit</string>
 				<string>com.stuffit.archive.sitx</string>
 				<string>org.7-zip.7-zip-archive</string>
 				<string>org.brotli.brotli-compressed-data</string>
+				<string>org.debian.deb-archive</string>
 				<string>org.gnu.gnu-zip-archive</string>
 				<string>org.lz4.lz4-archive</string>
 				<string>org.nongnu.lzip-archive</string>
 				<string>org.tukaani.lzma-archive</string>
 				<string>org.tukaani.tar-xz-archive</string>
 				<string>org.tukaani.xz-archive</string>
+				<string>public.ar-archive</string>
 				<string>public.bzip2-archive</string>
 				<string>public.cpio-archive</string>
 				<string>public.tar-archive</string>

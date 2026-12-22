@@ -359,3 +359,28 @@ public struct RAR5Parameters: Hashable, Sendable {
         return size
     }
 }
+
+// MARK: Cabinets
+
+public extension CabinetMethod {
+    /// Reads a folder's `CFFOLDER.typeCompress`: the method in bits 0–3, Quantum's level in 4–7 (not needed to decode), and the
+    /// window's power of two in 8–12.
+    ///
+    /// - Parameter typeCompress: The field.
+    /// - Throws: ``BytesError/unsupported`` for a method other than the four; ``BytesError/invalidValue`` for a window
+    ///   the method doesn't have.
+    init(typeCompress: UInt16) throws(BytesError) {
+        let windowBits = Int(typeCompress >> 8 & 0x1F)
+        switch typeCompress & 0xF {
+        case 0: self = .stored
+        case 1: self = .msZip
+        case 2:
+            guard windowBits >= 10, windowBits <= 21 else { throw .invalidValue }
+            self = .quantum(windowBits: windowBits)
+        case 3:
+            guard windowBits >= 15, windowBits <= 21 else { throw .invalidValue }
+            self = .lzx(windowBits: windowBits)
+        default: throw .unsupported
+        }
+    }
+}

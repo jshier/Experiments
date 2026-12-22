@@ -154,11 +154,11 @@ struct HostileTests {
     func unsupportedMethodsAreNamed() async throws {
         let directory = try TemporaryDirectory(prefix: "Native7zTests")
         defer { directory.remove() }
-        // Zstandard (7-Zip's forks' 04F71101).
-        let header = Self.header(coders: [([0x04, 0xF7, 0x11, 0x01], 1)], bindings: [], packedInputs: [0], packSize: 4, unpackSizes: [4])
+        // LZ5 (7-Zip's forks' 04F71101).
+        let header = Self.header(coders: [([0x04, 0xF7, 0x11, 0x05], 1)], bindings: [], packedInputs: [0], packSize: 4, unpackSizes: [4])
         let error = await Self.attempt(Self.archive(packed: [1, 2, 3, 4], header: header), in: directory)
-        #expect(error == .unsupportedMethod(0x04F7_1101, "f0"))
-        #expect(error?.description.contains("ZSTD") == true)
+        #expect(error == .unsupportedMethod(0x04F7_1105, "f0"))
+        #expect(error?.description.contains("LZ5") == true)
     }
 
     /// A decoder's limit isn't damage: its message says so (LZMA's dictionary past the decoder's limit).

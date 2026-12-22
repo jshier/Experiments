@@ -9,13 +9,13 @@ import Testing
 /// every mode (`CollisionMatrix`). The package tests force orderings within one format; this is the matrix across
 /// them, through the archive layer.
 @Suite(.diskLifetimes, .timeLimit(.minutes(2))) struct CollisionTests {
-    @Test(.needs(.caseInsensitiveTemporaryDirectory), arguments: CollisionFormat.everyMac, CollisionCase.allCases)
+    @Test(.needs(.caseInsensitiveNames), arguments: CollisionFormat.everyMac, CollisionCase.allCases)
     func collisions(format: CollisionFormat, kase: CollisionCase) async throws {
         try await Self.check(format, kase)
     }
 
     @Test(
-        .needs(.caseInsensitiveTemporaryDirectory), .enabled(if: CollisionFormat.sevenZipTool != nil, "7zz isn't installed (brew install sevenzip)"),
+        .needs(.caseInsensitiveNames), .enabled(if: CollisionFormat.sevenZipTool != nil, "7zz isn't installed (brew install sevenzip)"),
         arguments: CollisionCase.allCases
     )
     func sevenZipCollisions(kase: CollisionCase) async throws {

@@ -2,6 +2,7 @@
 # pattern, required ops (mnemonics, or a verdict such as vector128), forbidden ops, reason. A row with only a forbid
 # checks every loop. Gates require ops, not counts: blocks in flight are checked by eye (Tools/loops prints the mix).
 Bytes	CRC32\._fold\(	vector128,pmull,pmull2,eor3	bl	CRC-32: 128-bit folding by PMULL, three-way eor
+Bytes	CRC16ARC\.fold\(	vector128,pmull,pmull2,eor3	bl	CRC-16/ARC (LHA, StuffIt): four accumulators folded 64 bytes a step by PMULL
 Bytes	CRC32\._hardwareUpdate\(	crc32x	bl	CRC-32 after folding: the CRC32 instruction, 8 bytes at a time
 Bytes	CRC32\._hardwareUpdate\(	vector128,pmull,pmull2,eor3	bl	CRC-32 of 64–255 bytes: four accumulators folded 64 bytes a step by PMULL (_foldShort, inlined)
 Bytes	specialized static Adler32\.checksum\(_:continuing:\)	vector128,udot	bl	Adler-32: byte sums and weighted sums by udot
@@ -10,16 +11,64 @@ BytesBase64	Base64\.decodeBlocks\(	vector128,tbl,tbx	bl	Base64 decoding: the alp
 BytesCrypto	AES\.CBCDecryptor\.decrypt\(_:_:count:\)	vector128,aesd,aesimc,eor3	bl	AES-CBC decryption: aesd/aesimc, 8 blocks in flight (80/96/112 aesd a loop for 128/192/256-bit keys)
 BytesCrypto	AES\.counterModeBatches\(	vector128,aese,aesmc	bl	AES-CTR: aese/aesmc on batches of counters
 BytesCrypto	AES\.counterModeBatches12\(	vector128,aese,aesmc	bl	AES-CTR with 12-byte nonces: aese/aesmc batches
-BytesCrypto	AESGCM\.sealBatches\(	vector128,aese,aesmc,pmull,pmull2	bl	AES-GCM sealing: CTR and GHASH (PMULL) interleaved
-BytesCrypto	AESGCM\.openBatches\(	vector128,aese,aesmc,pmull,pmull2	bl	AES-GCM opening: CTR and GHASH (PMULL) interleaved
-BytesCrypto	AESGCM\.absorbBatches\(	vector128,pmull,pmull2	bl	GHASH of whole batches by PMULL
+BytesCrypto	AESGCM\.sealBatches\(	vector128,aese,aesmc,pmull,pmull2,eor3,zip1,zip2	bl,cbz,extr	AES-GCM sealing: CTR and GHASH interleaved, blocks paired by zip1/zip2 against packed power sums, no general-register lane moves (extr); AES-128's loop hashes unconditionally (group 0 peeled: no cbz)
+BytesCrypto	AESGCM\.openBatches\(	vector128,aese,aesmc,pmull,pmull2,eor3,zip1,zip2	bl,extr	AES-GCM opening: CTR and GHASH interleaved, blocks paired by zip1/zip2, no general-register lane moves (extr)
+BytesCrypto	AESGCM\.absorbBatches\(	vector128,pmull,pmull2,eor3,zip1,zip2	bl,extr	GHASH of whole batches by PMULL, blocks paired by zip1/zip2, no general-register lane moves (extr)
+BytesCrypto	AESGCM\.(seal|open)Batches\(	-	bl,extr	AES-GCM's stitched loops, every one (the rows above check one body per function): no calls, no general-register lane moves
+# An optional sixth field forbids operands (Tools/loops --forbid-operand): `\[sp` is a spill or reload. AES-CTR's and
+# CBC's batch loops keep every state and key in registers (2026-12-21: 0 in each); GCM's stitched loops can't (2026-12-21,
+# after #17 of Writeups/BytesCrypto-Plan-2026-12-21.md: sealBatches 5 for AES-128 and 11 for AES-192/256, openBatches
+# 12, 8, and 19 by key size), so they aren't gated on it; absorbBatches has none.
+BytesCrypto	AESGCM\.absorbBatches\(	vector128,pmull,pmull2	bl	GHASH of whole batches: powers and sums in registers, no stack spills or reloads	\[sp
+BytesCrypto	AES\.counterModeBatches(12)?\(	vector128,aese,aesmc	bl	AES-CTR's batch loops: states and round keys in registers, no stack spills or reloads	\[sp
+BytesCrypto	AES\.CBCDecryptor\.decrypt\(_:_:count:\)	vector128,aesd,aesimc	bl	AES-CBC decryption's batch loops: no stack spills or reloads	\[sp
 BytesCrypto	SHA1\.compressWithInstructions\(	sha1c,sha1p,sha1m,sha1h,sha1su0,sha1su1	bl	SHA-1 by the SHA-1 instructions
 BytesCrypto	SHA256\.compressWithInstructions\(	sha256h,sha256h2,sha256su0,sha256su1	bl	SHA-256 by the SHA-256 instructions (one and two streams)
 BytesCrypto	SHA512Core\.compressWithInstructions\(	sha512h,sha512h2,sha512su0,sha512su1	bl	SHA-384/512 by the SHA-512 instructions
+BytesCrypto	SHA1\.pbkdf2Iterate\(	sha1c,sha1p,sha1m,sha1h,sha1su0,sha1su1	bl	PBKDF2-HMAC-SHA1's word loop: an iteration's two blocks by the SHA-1 instructions, no stack spills or reloads	\[sp
+BytesCrypto	specialized static SHA256\.pbkdf2Iterate\(	sha256h,sha256h2,sha256su0,sha256su1	bl	PBKDF2-HMAC-SHA256's word loop: an iteration's two blocks by the SHA-256 instructions (2 constants reloaded from the stack an iteration, 2026-12-21: 34 live vectors for 32 registers; the unspecialized name is a thunk)
+BytesCrypto	specialized static MD5\.compress\(	scalar,ldp,ror,orn	bl	MD5: 64 rounds written out in the loop over the blocks, its words loaded there by ldp (619 instructions a block; the rolled round loop, 2026-12-20, fails it)
 BytesCrypto	BLAKE2sp\.compressStripes\(	vector128,add,eor,usra	bl	BLAKE2sp: eight stripes in vector lanes
 BytesCrypto	ChaCha20\.xor\(	vector128,add,eor,usra	bl	ChaCha20: blocks in vector lanes
 BytesCrypto	ChaCha20\.seal\(	vector128,add,eor,usra	bl	ChaCha20-Poly1305 sealing: ChaCha20 in vector lanes
+BytesCrypto	RSAModulus\.multiply\(	umulh,adcs,cinc	bl,brk	RSA's Montgomery product: CIOS, two limbs of b a pass, 16 products a four-limb window (84–85 instructions, 8 cinc: its rows' top limbs), no spills in the window loop (the pass loop has 6–8, once a pass)	\[sp
+BytesCrypto	RSAModulus\.square\(	umulh,adcs,cinc	bl,brk	RSA's square: the cross products' window and the reduction's, four rows each (85 instructions, 8 cinc; cinc keeps the doubling loop, which has none, from meeting the gate), no spills in the window loops (the pass loops have 6–8, once a pass)	\[sp
+BytesCrypto	RSAModulus\.reduce\(	umulh,adcs,cinc	bl,brk	RSA's Montgomery reduction: four rows of n to a window (85 instructions, 8 cinc), no spills in the window loop (the pass loop has 6–8, once a pass)	\[sp
+BytesCrypto	RSAModulus\.toMontgomery\(	umulh,adcs,sbcs	bl,brk	RSA's long division into Montgomery form: x·2⁶⁴ − q·n′ four limbs at a time (the only loop with sbcs and umulh), no spills in that loop (the digit loop around it has 4)	\[sp
+# P-256's field and order inversions (2026-12-21, #16 and #13b of Writeups/BytesCrypto-Plan-2026-12-21.md): their squaring
+# loops are the products' straight-line code repeated, so a loop gate sees the product: Builtin carry chains, no flags saved
+# through general registers (mrs/msr NZCV), no calls, no stack operands. P-384's Residue.power still has 56 mrs/msr (its
+# 6-limb square's UInt128 carries), so it isn't gated.
+BytesCrypto	P256Scalar\.inverted\.getter	umulh,adcs	mrs,msr,bl	P-256 order inversion: the CIOS product's carry chains in registers, no saved flags (#16)	\[sp
+BytesCrypto	P256Scalar\.inverted\.getter	-	mrs,msr,bl	P-256 order inversion: no saved flags or calls in any loop; the window loops read the table through a span (passed by value it was copied, a memcpy per step) (#16)
+BytesCrypto	P256Field\.inverted\.getter	umulh,adcs	mrs,msr,bl	P-256 field inversion: the dedicated square's carry chains in registers, no saved flags (#13b)	\[sp
 Bytes	RawSpan\.firstByteOffset\(of:from:\)	vector128	bl,blr	Substring search: first and last bytes filtered 16 at a time, candidates checked by byte(at:) inline
 Bytes	static _ASCIIDigits\.checkedValue\(of:\)	ldrb	bl,blr	Decimal fields: digits loaded by byte(at:) inline, no calls
 Bytes	static _ASCIIDigits\.octalField\(	ldrb	bl,blr	Octal fields (tar, ar): byte(at:) inline, no calls
+Bytes	static CRC32\.updateRegister\(_:bytes:\)	crc32x,ldp	bl,brk	CRC-32 of a span through the register: 16-byte blocks by a chunks(of:) view (SE-0525, 2026-12-21), two crc32x, no traps
 BytesBenchmarks	count(Delimiters|Newlines)ByLanes\(	vector128	bl,blr	RawSpan.countBytes: compares subtracted into four counters per test, 64 bytes a pass, no calls (the second test's counters gone when it matches nothing)
+# BytesCrypto's remaining gates (2026-12-21, G1 of Writeups/BytesCrypto-Plan-2026-12-21.md): the rows of
+# CryptoComparison/codegen.txt that weren't here (retired), and the kernels nobody gated. A third field of `none` or
+# `nobranch` checks whole functions by Tools/calls: no call to a callee matching the fourth field, or no conditional
+# branch whose mnemonic does. The two `none` rows' patterns: the crypto types' functions, and the hot ones (table
+# building, `JacobianPoint.multiples` and arrays' buffers, and the tests' DIT hook excluded).
+BytesCrypto	static ChaCha20\.(seal|open)\(	vector128,add,eor,usra	bl,blr	ChaCha20-Poly1305: ChaCha20 in vector lanes, no calls (direct or indirect)
+BytesCrypto	ChaCha20\.xor\(	vector128,add,eor,usra,rev32	bl,blr	ChaCha20's 16-bit rotation as rev32.8h (codegen.txt's stricter row)
+BytesCrypto	AES\.counterModeBatches12\(	vector128,aese,aesmc,eor3	bl,blr	AES-CTR with 12-byte nonces: the keystream XORed with the last round key in one eor3 (codegen.txt's stricter row)
+BytesCrypto	AESGCM\.(seal|open|absorb)Batches\(	vector128,pmull,pmull2	blr	GCM's batch loops: no indirect calls either
+BytesCrypto	(SHA1|SHA256|SHA512Core)\.compressWithInstructions\(	vector128	blr	The SHA instruction compressions: no indirect calls either
+BytesCrypto	RSAModulus\.(multiply|square)\(	mul,umulh,adds,adcs	bl,blr	RSA's products: 64×64→128 products (mul and umulh) summed with carries in flags, no calls
+BytesCrypto	JacobianPoint\.combSelect\(	cmeq.2d,and.16b,orr.16b	bl,blr	The P-256 comb's table scan: every entry loaded (128 bits at a time) and ANDed with a cmeq mask, no calls
+BytesCrypto	JacobianPoint|P256Field|P256Scalar|Residue|AESGCM|ChaCha20|Poly1305|SHA1|SHA256|SHA512|RSAModulus|HMAC|PBKDF2|Scrypt|BLAKE2	none	_checkIndex	No bounds check left as a call in the crypto types' functions (a P-384 product with InlineArray temporaries had 3,643)
+BytesCrypto	^(?!.*(?:ArrayBuffer|ditIsSetWhileSigning))(?:.*JacobianPoint\.(?!multiples)|.*P256Field\.|.*P256Scalar\.|.*Residue|.*AESGCM\.(seal|open)|.*ChaCha20\.|.*Poly1305\.|.*SHA1\.|.*SHA256\.|.*SHA512Core\.|.*RSAModulus)	none	swift_allocObject|swift_once	No allocation or lazy global in the hot functions
+BytesCrypto	specialized Residue\.init\(canonicalWords:\)	nobranch	b\.(lo|hs|hi|ls|lt|ge|gt|le)	A secret compared with the modulus (RFC 6979's candidates, imported keys): one test of the final borrow, no unsigned branch a limb (review 2026-12-05)
+BytesCrypto	static ChaCha20\.(seal|open)\(	scalar,mul,umulh,adcs	bl	Poly1305's absorb loop (the blocks after the vector loop): 64×64→128 products, carries in flags, no calls, no stack operands	\[sp
+BytesCrypto	Poly1305\.tag\(\)	nobranch	.*	Poly1305's final reduction (h − p chosen by a mask) and the pad's sum: no conditional branch at all (the out-of-line copy; seal and open inline it)
+BytesCrypto	Scrypt\.romix\(	scalar,add,eor	bl,blr	scrypt's Salsa20/8 double rounds (BlockMix and Salsa inlined in ROMix: its innermost loops): 16 words in registers, rotations folded into eor's operands	\[sp
+BytesCrypto	BLAKE2sNode\.compress\(	none	swift_|memmove|memcpy|_checkIndex	BLAKE2s compression (straight-line, out of line already; keyed BLAKE2s's key block goes through it): no runtime calls or copies, only the stack guard
+BytesCrypto	BLAKE2sNode\.compress\(	nobranch	cbn?z|tbn?z|b\.(eq|lo|hs|hi|ls|lt|ge|gt|le|mi|pl)	BLAKE2s compression: no conditional branch but the stack guard's b.ne (last and lastNode selected by masks)
+BytesCrypto	static AESBitsliced\.(en|de)crypt\(	scalar,eor,and,bfi	bl,blr	Portable AES (the Portable builds' cipher, compiled in every build): the bitsliced S-box as eor/and, no calls
+BytesCrypto	static SHA(1|256|512Core)\.compressPortably\(	scalar,ror,eor,bic	bl,blr	Portable SHA-1/256/512 (the Portable builds' hashes, compiled in every build): rounds written out, no calls
+BytesCrypto	^constantTimeEquals\(	vector128,eor.16b,orr.16b	bl,blr	The tag compare: differences ORed 64 bytes a step (an early exit on a differing byte, b.ne, doesn't vectorize and fails this)
+BytesCrypto	^constantTimeEquals\(	nobranch	cbnz|tbn?z	The tag compare: no test of the running difference (cbnz or tbnz on it); its branches are on the length
+BytesCrypto	static P256(Field|Scalar)\.select\(	nobranch	.*	P-256's field and order selects (a·~mask | b·mask): no conditional branch at all

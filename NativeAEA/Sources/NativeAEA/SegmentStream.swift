@@ -67,10 +67,13 @@ extension AEAArchive {
         // A decoder's read buffer: for positioned reads, and for decrypting (mapped input too). Only compressed segments
         // use it (a stored one is read, and decrypted, in its output buffer).
         let scratch = input == .read || isEncrypted ? largestCompressedSegment + 64 : nil
+        let format = DecompressionFormat(aeaSegment: rootHeader.compression)
+        // Decrypting to a file holds no buffers: its decoders write, every core one.
+        let decoders = options.decoders(for: format, into: heldBuffers > 0 ? .files : .memory, checked: true)
         return ParallelBlockDecoder(
-            stage: stage, blocks: range ?? 0..<segments.count, format: DecompressionFormat(aeaSegment: rootHeader.compression),
-            blockCapacity: rootHeader.segmentSize, decoders: options.decodeThreads, extraBuffers: options.resolvedExtraBuffers(held: heldBuffers),
-            heldBuffers: heldBuffers, consumerBuffers: consumerBuffers, heldUntilActivated: heldUntilActivated, scratchCapacity: scratch,
+            stage: stage, blocks: range ?? 0..<segments.count, format: format, blockCapacity: rootHeader.segmentSize, decoders: decoders,
+            extraBuffers: options.resolvedExtraBuffers(held: heldBuffers, decoders: decoders), heldBuffers: heldBuffers,
+            consumerBuffers: consumerBuffers, heldUntilActivated: heldUntilActivated, scratchCapacity: scratch,
             carryCapacity: carryCapacity, budget: options.resolvedBufferBudget(held: heldBuffers)
         )
     }
@@ -78,7 +81,8 @@ extension AEAArchive {
     /// How this archive's segments are read under `options` (``AEAReadOptions/resolvedInput(encrypted:mappingCanFault:)``).
     func segmentInput(_ options: AEAReadOptions) -> SegmentInput {
         // The volume is asked only when the options leave it to the archive.
-        if let input = options.input { return input }
+        // A split archive is read, whatever they say: its parts can't be mapped as one.
+        if let input = options.input { return file.isSplit ? .read : input }
         return options.resolvedInput(encrypted: isEncrypted, mappingCanFault: !isEncrypted && file.mappingCanFault)
     }
 }

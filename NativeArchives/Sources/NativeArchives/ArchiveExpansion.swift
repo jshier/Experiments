@@ -1,5 +1,4 @@
 public import Disk
-import Foundation
 import NativeRar
 import Synchronization
 
@@ -44,7 +43,7 @@ public enum ArchiveExpansion {
         options: ArchiveOptions = .init(), copiesQuarantine: Bool = true, admission: ExpansionAdmission? = nil
     ) async throws(ArchiveError) -> Result {
         progress.setStage(.preparing)
-        let opened = try Archive.open(absolute(archive), credentials: credentials)
+        let opened = try Archive.open(archive.absolute, credentials: credentials)
         return try await expand(opened, progress: progress, options: options, copiesQuarantine: copiesQuarantine, admission: admission)
     }
 
@@ -57,7 +56,8 @@ public enum ArchiveExpansion {
     ) async throws(ArchiveError) -> Result {
         progress.setStage(.preparing)
         defer { opened.close() }
-        let archive = absolute(opened.path)
+        // What's published (and reported) is a full path, and the archive's folder is never an empty path.
+        let archive = opened.path.absolute
         guard let admission else {
             return try await expandAdmitted(opened, at: archive, progress: progress, options: options, copiesQuarantine: copiesQuarantine, waited: .zero)
         }
@@ -72,7 +72,7 @@ public enum ArchiveExpansion {
     ) async throws(ArchiveError) -> Result {
         let folder = archive.removingLastComponent().appending(folderName(for: archive))
         var destinationOptions = DestinationOptions()
-        destinationOptions.quarantine = opened.format == .xip || !copiesQuarantine ? nil : Quarantine(copyingFrom: archive)
+        destinationOptions.quarantine = opened.format == .xip || !copiesQuarantine ? nil : Quarantine(strictestOf: opened.volumePaths)
         destinationOptions.quarantinesDestination = true
         for removal in Destination.sweepAbandoned(in: archive.removingLastComponent()) {
             keep(removal)
@@ -96,9 +96,15 @@ public enum ArchiveExpansion {
         extraction.disk.duplicates = .keepFirst
         extraction.existingItems = .fail
         extraction.disk.progress = progress
+        // The archive's own problems (a missing end block, a header that hides what follows) are said beside what came
+        // out, when every entry it lists did: a failed entry still fails the expansion.
+        extraction.leavesProblems = true
         do throws(ArchiveError) {
-            let summary = try await opened.extract(into: staging, options: extraction)
+            var summary = try await opened.extract(into: staging, options: extraction)
+            summary.problems = opened.problems
             opened.close()
+            // Nothing came out of a damaged archive: nothing to publish.
+            if summary.entries == 0, let problem = summary.problems.first { throw problem.error }
             if Task.isCancelled { throw .cancelled }
             progress.setStage(.publishing)
             let published: FilePath
@@ -124,22 +130,19 @@ public enum ArchiveExpansion {
         }
     }
 
-    /// `path` absolute and without `.` or `..`: what's published (and reported) is a full path, and the archive's folder
-    /// is never an empty path.
-    static func absolute(_ path: FilePath) -> FilePath {
-        (path.isAbsolute ? path : FilePath(FileManager.default.currentDirectoryPath).pushing(path)).lexicallyNormalized()
-    }
-
     /// The archive's name without its extension, as Archive Utility names the folder: `Archive.zip` → `Archive`,
     /// `backup.tar.zip` → `backup.tar`; a compressed tar or cpio loses both (`site.tar.gz`, `site.tar.lz`, `site.tgz`,
     /// `site.cpio.gz`, `site.cpgz` → `site`; every compression ``ArchiveFormat`` reads by extension), and so does a
-    /// wrapped StuffIt archive (`old.sit.hqx`, `old.sea.bin` → `old`); a RAR volume is named for its set
-    /// (`backup.part03.rar` → `backup`, whichever volume was opened).
+    /// wrapped StuffIt archive (`old.sit.hqx`, `old.sea.bin` → `old`); a volume is named for its set
+    /// (`backup.part03.rar`, `backup.z02` → `backup`, whichever volume was opened), and a numbered part as the file its
+    /// set makes would be (`site.tar.gz.002` → `site`).
     public static func folderName(for archive: FilePath) -> String {
-        guard let name = archive.lastComponent else { return "Archive" }
+        guard var name = archive.lastComponent else { return "Archive" }
         if let set = RarArchive.volumeSet(ofFileNamed: name.string) {
             return usable(set.name, or: name.string)
         }
+        // Its extension is a number: what's left says how it's named.
+        if let part = NumberedParts(fileName: name.string), let whole = FilePath.Component(part.wholeName) { name = whole }
         // The stem's own extension, under a compression's: `.tar` or `.cpio` go too.
         if let ext = name.extension?.lowercased(), ArchiveFormat.compressionExtensions.contains(ext) {
             let stem = name.stem, lowered = stem.lowercased()
@@ -154,22 +157,24 @@ public enum ArchiveExpansion {
         return usable(name.stem, or: name.string)
     }
 
-    /// The multi-volume set `archive` is named as part of (a RAR set's `name.partN.rar`, or `name.rar` and `name.r00` …
-    /// `name.z99`), as a key equal for every volume of the set whatever its number's width or the names' case (the
-    /// folder, the set's name, and its numbering, lowercased), or `nil` if the name isn't a volume's: any volume stands
-    /// for the set, which expands once.
-    ///
-    /// - Parameter archive: An archive's path.
-    /// - Returns: The set's key, or `nil`.
-    public static func volumeSet(of archive: FilePath) -> String? {
-        guard let name = archive.lastComponent, let set = RarArchive.volumeSet(ofFileNamed: name.string) else { return nil }
-        return archive.removingLastComponent().appending(set.name + (set.isNewNumbering ? ".part#.rar" : ".rar")).string.lowercased()
-    }
-
     /// `stem`, unless it can't name an item (empty, `.`, `..`: `..gz`, `...tar.gz`): then the whole name, as Archive
     /// Utility names it (made unique beside the archive: `..gz 2`).
     static func usable(_ stem: String, or name: String) -> String {
         stem.isEmpty || stem == "." || stem == ".." ? name : stem
+    }
+
+    /// The warning for an expansion: what's wrong with the archive itself (``ArchiveSummary/problems``: the first, and how
+    /// many more), then what the volume couldn't hold (``warning(for:)``); `nil` when neither.
+    public static func warning(for summary: ArchiveSummary) -> String? {
+        var sentences: [String] = []
+        if let first = summary.problems.first {
+            sentences.append(ArchiveError.sentence(first.error.message))
+            let more = summary.problems.count - 1
+            if more > 0 { sentences.append(more == 1 ? "There is 1 more problem." : "There are \(more) more problems.") }
+            sentences.append("Everything it lists was expanded.")
+        }
+        if let shortfalls = warning(for: summary.shortfalls) { sentences.append(shortfalls) }
+        return sentences.isEmpty ? nil : sentences.joined(separator: " ")
     }
 
     /// The warning for what an expansion's volume couldn't hold that the user should know about, or `nil`: items not

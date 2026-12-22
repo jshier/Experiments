@@ -158,7 +158,7 @@ extension PrimeCurve {
 /// P-256 (secp256r1, prime256v1).
 package enum P256Curve: PrimeCurve {
     package typealias Field = P256Field
-    package typealias Scalar = Residue<4, P256OrderModulus>
+    package typealias Scalar = P256Scalar
     typealias Hash = SHA256
 
     static var b: Field {

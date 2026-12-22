@@ -117,29 +117,19 @@ enum StuffItSplit {
     static func join(_ parts: [FilePath], fields: Fields) throws(MacEncodingError) -> (file: MappedFile, header: MacBinary.Header) {
         let header = Self.header(fields)
         let total = header.resource.count + header.data.count
-        let descriptor = try rethrowing(as: { MacEncodingError.disk($0) }) { () throws(DiskError) in
-            try MappedFile.unlinkedTemporaryFile()
-        }
-        defer { MappedFile.closeTemporaryFile(descriptor) }
-        var written = 0
+        var pieces: [MappedParts.Part] = []
+        pieces.reserveCapacity(parts.count)
+        var found = 0
         for part in parts {
-            if Task.isCancelled { throw .cancelled }
             let mapped = try rethrowing(as: { MacEncodingError($0) }) { () throws(DiskError) in
                 try MappedFile(path: part, access: .sequential)
             }
             let piece = mapped.count - headerSize
-            guard piece >= 0, written + piece <= total else { throw .invalid("StuffIt split file: the parts hold more than its forks") }
-            do {
-                // Unsafe: the part's bytes after its header, to `write`. Safe: the mapping is alive for the call.
-                _ = try unsafe descriptor.writeAll(toAbsoluteOffset: Int64(written), mapped.buffer(headerSize..<mapped.count))
-            } catch {
-                throw .disk(.system("write", path: "a temporary file", (error as? Errno) ?? .ioError))
-            }
-            written += piece
+            guard piece >= 0, found + piece <= total else { throw .invalid("StuffIt split file: the parts hold more than its forks") }
+            pieces.append(.init(file: mapped, range: headerSize..<mapped.count))
+            found += piece
         }
-        guard written == total else { throw .truncated("StuffIt split file (\(parts.count) parts found)") }
-        return try rethrowing(as: { MacEncodingError.disk(.system("mmap", path: "a temporary file", $0)) }) { () throws(Errno) in
-            try (MappedFile(descriptor, count: total, access: .random), header)
-        }
+        guard found == total, !pieces.isEmpty else { throw .truncated("StuffIt split file (\(parts.count) parts found)") }
+        return try rethrowing(as: { MacEncodingError($0) }) { () throws(DiskError) in try (MappedParts(pieces).joined(), header) }
     }
 }

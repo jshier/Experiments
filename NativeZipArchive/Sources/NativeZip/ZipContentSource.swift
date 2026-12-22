@@ -12,6 +12,8 @@ final class ArchiveJob: Sendable {
     let prefix: String
     /// ``ZipExtractionOptions/beforeWrite``.
     let beforeWrite: (@Sendable (Int) async -> Void)?
+    /// Every entry of the archive is selected: its writers read all of the file between them.
+    let readsWhole: Bool
 
     init(archive: ZipArchive, entries: [ZipEntry], password: String?, prefix: String, beforeWrite: (@Sendable (Int) async -> Void)? = nil) {
         self.archive = archive
@@ -19,6 +21,7 @@ final class ArchiveJob: Sendable {
         self.password = password
         self.prefix = prefix
         self.beforeWrite = beforeWrite
+        readsWhole = entries.count >= archive.entries.count
     }
 }
 
@@ -74,24 +77,38 @@ struct ZipContentSource: ContentSource {
         _ entry: ZipEntry, of job: ArchiveJob, to output: inout FileOutput, decoders: WriterLocal<ZipDecoder>
     ) async throws(EntryError<ZipError>) {
         let archive = job.archive
-        let range = try rethrowing(as: { EntryError<ZipError>.source($0) }) { () throws(ZipError) in
-            try archive.payloadRange(of: entry)
+        // The entry's payload: in the archive's mapping, or one of a split archive's.
+        let payload: Range<Int>
+        var part: MappedFile?
+        var cut: CutPayload?
+        if let volumes = archive.volumes {
+            let place = try rethrowing(as: { EntryError<ZipError>.source($0) }) { () throws(ZipError) in try archive.locatePayload(of: entry) }
+            if place.isCut { cut = CutPayload(volumes.parts, place.range) } else { part = place.file }
+            payload = place.range
+        } else {
+            payload = try rethrowing(as: { EntryError<ZipError>.source($0) }) { () throws(ZipError) in
+                try archive.payloadRange(of: entry)
+            }
         }
-        // Unsafe: a pointer into the mapping, which `job.archive` keeps alive for the extraction (the job outlives the
-        // write: the queue holds it until `release`).
-        let payload = unsafe archive.file.buffer(range)
         guard let size = Int(exactly: entry.uncompressedSize) else {
             throw .source(.invalidRecord(.invalidValue, "size of '\(entry.path)'"))
         }
         if entry.method == ZipArchive.Method.stored, !entry.isEncrypted {
-            try await unsafe writeStored(entry, payload: payload, size: size, to: &output)
+            if let cut { return try await writeStored(entry, cut: cut, size: size, readsWhole: job.readsWhole, to: &output) }
+            try await writeStored(entry, payload: payload, in: part ?? archive.file, size: size, readsWhole: job.readsWhole, to: &output)
             return
         }
         // The writer's own decoder (`WriterLocal`: no other writer touches its slot).
         let decoder = decoders.slot(for: output)
+        decoder.value.readsWhole = job.readsWhole
         try rethrowing(as: { EntryError<ZipError>.source($0) }) { () throws(ZipError) in
-            // Unsafe: the payload, a pointer into the mapping (above), valid until `endEntry`.
-            try unsafe decoder.value.beginEntry(payload, entry: entry, password: job.password)
+            if let cut {
+                try decoder.value.beginEntry(cut, entry: entry, password: job.password)
+            } else {
+                // The mapping outlives the entry: `job.archive` keeps it for the extraction (the job outlives the write: the
+                // queue holds it until `release`).
+                try decoder.value.beginEntry(of: part ?? archive.file, payload, entry: entry, password: job.password)
+            }
         }
         defer { decoder.value.endEntry() }
         if entry.method != ZipArchive.Method.stored, entry.uncompressedSize >= overlapThreshold {
@@ -102,23 +119,47 @@ struct ZipContentSource: ContentSource {
     }
 
     /// An unencrypted stored entry, from the mapped archive.
-    @unsafe
     private nonisolated(nonsending) static func writeStored(
-        _ entry: ZipEntry, payload: UnsafeRawBufferPointer, size: Int, to output: inout FileOutput
+        _ entry: ZipEntry, payload: Range<Int>, in file: MappedFile, size: Int, readsWhole: Bool, to output: inout FileOutput
     ) async throws(EntryError<ZipError>) {
         guard payload.count == size else {
             throw .source(.sizeMismatch(entry.path, expected: entry.uncompressedSize, actual: UInt64(payload.count)))
         }
-        // Unsafe: the mapping, valid for the extraction (`write`'s comment).
-        let bytes = unsafe RawSpan(_unsafeBytes: payload)
+        // Unsafe: the payload's bytes as a span of their own. Safe: the mapping is the extraction's (`write`'s comment).
+        let bytes = unsafe RawSpan(_unsafeBytes: file.buffer(payload))
+        let whole = readsWhole ? 0..<file.count : payload
+        var next = payload.lowerBound
         // Whole, or in pieces each checksummed just before it's written; a failed check removes the file.
         var crc: UInt = 0
         var offset = 0
         while offset < size {
+            if payload.lowerBound + offset >= next { next = file.readAhead(at: payload.lowerBound + offset, within: whole) }
             let piece = bytes.extracting(offset..<min(offset + storedPieceSize, size))
             crc = ZipDecoder.crc32(crc, piece)
             try await writeBytes(piece, to: &output)
             offset += piece.byteCount
+        }
+        try check(entry, written: size, crc: crc)
+    }
+
+    /// An unencrypted stored entry that parts of a split archive cut: each part's bytes, in pieces.
+    private nonisolated(nonsending) static func writeStored(
+        _ entry: ZipEntry, cut: CutPayload, size: Int, readsWhole: Bool, to output: inout FileOutput
+    ) async throws(EntryError<ZipError>) {
+        guard cut.range.count == size else {
+            throw .source(.sizeMismatch(entry.path, expected: entry.uncompressedSize, actual: UInt64(cut.range.count)))
+        }
+        var crc: UInt = 0
+        var position = cut.range.lowerBound
+        var readAhead = MappedFile.ReadAhead(readsWhole: readsWhole)
+        while position < cut.range.upperBound {
+            readAhead.advance(cut.parts, from: position, to: cut.range.upperBound)
+            let run = cut.parts.run(at: position..<min(position + storedPieceSize, cut.range.upperBound))
+            // Unsafe: the part's mapped bytes. Safe: `run` keeps the mapping past this write.
+            let piece = unsafe RawSpan(_unsafeBytes: run.file.buffer(run.range))
+            crc = ZipDecoder.crc32(crc, piece)
+            try await writeBytes(piece, to: &output)
+            position += run.range.count
         }
         try check(entry, written: size, crc: crc)
     }

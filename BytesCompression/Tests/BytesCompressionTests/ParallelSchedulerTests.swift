@@ -123,8 +123,9 @@ final class HeldBatch: Sendable {
     }
 
     /// Parked workers are woken in turn as chunk 0 and those after it are delivered: the stream is a plain call's, in
-    /// every form, for DEFLATE and Brotli.
-    @Test(.ownThreads(timeLimit: .minutes(2)))
+    /// every form, for DEFLATE and Brotli. (Eight of the encoder's own workers have to run at once, on threads a full suite's
+    /// synchronous tests may hold for over two minutes: half a second alone.)
+    @Test(.ownThreads(timeLimit: .minutes(6)))
     func deliversWithWorkersParked() async throws {
         let data = Self.input(2 << 20)
         var reference = ParallelDeflateEncoder(format: .gzip, level: 1, chunkSize: 32 << 10, lanes: 8)

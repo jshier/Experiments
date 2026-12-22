@@ -215,9 +215,11 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 
 - ``GenericBytesWriter/write(hexadecimal:uppercase:)``
 
-### Code page 437
+### Code pages
 
 - ``CodePage437``
+- ``CodePage932``
+- ``CodePage1252``
 
 ### Dates and times
 

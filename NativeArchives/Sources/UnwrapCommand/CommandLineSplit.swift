@@ -2,7 +2,8 @@
 /// follows is the selectors (`NativeArchives/ARCHITECTURE.md`, "Inspection: `unwrap`'s command line").
 ///
 /// argument-parser 1.8.2 parses `@Argument(parsing: .postTerminator)` after another positional array in release builds,
-/// but a debug-only validator traps on the shape; until its fix ships, the split follows argument-parser's own rules:
+/// but a debug-only validator traps on the shape. The fork's branch this builds on has the fix (`ARCHITECTURE.md`, "The
+/// argument-parser branch"), not used yet; the split follows argument-parser's own rules:
 ///
 /// 1. Only the arguments after the program's name; no split when the first is `---completion` (completion requests
 ///    use `--` themselves).

@@ -119,6 +119,27 @@ import Testing
         }
     }
 
+    /// Valid archives this doesn't read say so: calling them invalid would say they're damaged. (macOS's `tar` writes the pax
+    /// form for any file with holes.)
+    @Test func sparseFilesAreUnsupportedNotInvalid() async throws {
+        let directory = try TemporaryDirectory(prefix: "TarEdgeTests")
+        defer { directory.remove() }
+        let archives = [
+            "pax": Self.pax([("GNU.sparse.major", Array("1".utf8))]) + Self.entry("GNUSparseFile.0/a", Array("data".utf8)) + Self.end,
+            "gnu": Self.header("a", type: "S") + Self.end,
+            "multivolume": Self.header("a", type: "M") + Self.end,
+        ]
+        for (name, bytes) in archives {
+            let opened = try Self.archive(bytes, "\(name).tar", in: directory)
+            defer { opened.close() }
+            let error = await #expect(throws: AEAError.self) { try await opened.verify() }
+            guard case .unsupportedArchive = error else {
+                Issue.record("\(name): \(String(describing: error))")
+                continue
+            }
+        }
+    }
+
     /// The archive's own `com.apple.quarantine` (which may say a user approved the file) never replaces the one the
     /// extraction sets; with none set, it's restored as the archive has it.
     @Test func theExtractionsQuarantineWins() async throws {
@@ -131,10 +152,10 @@ import Testing
         var options = DestinationOptions()
         options.quarantine = Quarantine(value: Array("0083;65000000;Safari;".utf8))
         let quarantined = try await Self.extract(opened, in: directory, options: options)
-        #expect(Self.attribute(quarantined.appending(path: "f"), "com.apple.quarantine") == "0083;65000000;Safari;")
-        #expect(Self.attribute(quarantined.appending(path: "f"), "user.note") == "n")
+        #expect(Self.attribute(quarantined.appending(path: "f"), "com.apple.quarantine") == TestDisk.current.kept("0083;65000000;Safari;", .extendedAttributes))
+        #expect(Self.attribute(quarantined.appending(path: "f"), "user.note") == TestDisk.current.kept("n", .extendedAttributes))
         let plain = try await Self.extract(opened, in: directory)
-        #expect(Self.attribute(plain.appending(path: "f"), "com.apple.quarantine") == "00c1;00000000;Approved;")
+        #expect(Self.attribute(plain.appending(path: "f"), "com.apple.quarantine") == TestDisk.current.kept("00c1;00000000;Approved;", .extendedAttributes))
     }
 
     /// Many tars have no end blocks: the stream ending after an entry's data (padded, or with its padding cut) is the
@@ -244,7 +265,7 @@ import Testing
         let out = try await Self.extract(opened, in: directory)
         #expect(Self.info(out.appending(path: "d")).st_mode & S_IFMT == S_IFDIR)
         #expect(FileManager.default.fileExists(atPath: out.appending(path: "d/f").path))
-        #expect(Self.attribute(out.appending(path: "g"), "user.kept") == "k")
+        #expect(Self.attribute(out.appending(path: "g"), "user.kept") == TestDisk.current.kept("k", .extendedAttributes))
     }
 
     /// macOS tar's `tar -C dir .` writes `._.` for the root before `./`: merged into the root, not a failure.

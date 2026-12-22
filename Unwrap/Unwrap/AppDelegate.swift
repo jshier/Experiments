@@ -46,6 +46,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UTType(importedAs: "org.nongnu.lzip-archive"),
         UTType(importedAs: "org.brotli.brotli-compressed-data"),
         UTType("com.apple.xar-archive"),
+        UTType("com.microsoft.cab"),
+        UTType(importedAs: "com.jonshier.unwrap.lha-archive"),
+        UTType(importedAs: "org.debian.deb-archive"),
+        UTType(importedAs: "com.redhat.rpm-archive"),
+        UTType(importedAs: "com.jonshier.unwrap.split-archive"),
+        UTType("public.ar-archive"),
     ].compactMap(\.self)
 
     private lazy var progressWindow = ProgressWindowController(store: store)

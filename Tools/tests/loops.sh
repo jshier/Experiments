@@ -1642,3 +1642,56 @@ check "merged, another part's reference to its own ltmp1 + 0x14: the table not c
 
 "$loops" "$work/cases.o" 'no_such_function' > /dev/null 2>&1
 check "no matching function" "$?" 1
+
+# --forbid-operand: _spill's innermost loop reloads from and spills to the stack; _no_spill's doesn't; _outer_spill's
+# innermost loop is clean and only its outer loop touches the stack.
+cat > "$work/spill.s" <<'EOF'
+    .text
+    .p2align 2
+    .globl _spill
+_spill:
+Lsp_head:
+    ldr q0, [sp, #0x40]
+    ldr q1, [x0], #16
+    eor.16b v0, v0, v1
+    str q0, [sp, #0x40]
+    subs x3, x3, #1
+    b.ne Lsp_head
+    ret
+
+    .globl _no_spill
+_no_spill:
+Lns_head:
+    ldr q1, [x0], #16
+    eor.16b v0, v0, v1
+    subs x3, x3, #1
+    b.ne Lns_head
+    ret
+
+    .globl _outer_spill
+_outer_spill:
+Los_outer:
+    ldr x4, [sp, #0x10]
+Los_inner:
+    ldr x2, [x0], #8
+    subs x4, x4, #1
+    b.ne Los_inner
+    subs x3, x3, #1
+    b.ne Los_outer
+    ret
+EOF
+xcrun clang -c -arch arm64 -o "$work/spill.o" "$work/spill.s" || { echo "FAIL: couldn't assemble spill.s"; exit 1; }
+"$loops" "$work/spill.o" '^_spill$' --require eor --forbid-operand '\[sp' > /dev/null 2> "$work/err"
+check "--forbid-operand: a stack reload in the loop fails" "$?" 1
+check "--forbid-operand: the check's line names the regex" "$(grep -c 'FAIL: _spill: .* forbid-operand /\\\[sp/' "$work/err")" 1
+check "--forbid-operand: the text lists the two" "$("$loops" "$work/spill.o" '^_spill$' --forbid-operand '\[sp' 2> /dev/null | grep -c '2 with operands matching /\\\[sp/: [0-9a-f]*: ldr q0, \[sp, #0x40\]; [0-9a-f]*: str q0')" 1
+"$loops" "$work/spill.o" '^_no_spill$' --require eor --forbid-operand '\[sp' > /dev/null 2>&1
+check "--forbid-operand: a loop without one passes" "$?" 0
+"$loops" "$work/spill.o" '^_outer_spill$' --forbid-operand '\[sp' > /dev/null 2>&1
+check "--forbid-operand: the innermost rule (the outer loop's reload isn't checked)" "$?" 0
+check "--forbid-operand: --tsv's 13th column counts every loop's" "$("$loops" "$work/spill.o" '^_(spill|outer_spill)$' --tsv --forbid-operand '\[sp' 2> /dev/null | cut -f1,7,13 | tr '\t\n' ': ')" "_outer_spill:outer:1 _outer_spill:innermost:0 _spill:innermost:2 "
+check "--tsv without it: 12 columns" "$("$loops" "$work/spill.o" '^_spill$' --tsv 2> /dev/null | awk -F'\t' '{ print NF }')" 12
+"$loops" "$work/spill.o" '^_spill$' --forbid-operand '[sp' > /dev/null 2>&1
+check "--forbid-operand: not a regex" "$?" 2
+"$loops" "$work/spill.o" '^_spill$' --forbid-operand > /dev/null 2>&1
+check "--forbid-operand without a value" "$?" 2

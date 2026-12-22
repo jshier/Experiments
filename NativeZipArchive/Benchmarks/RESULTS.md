@@ -5,6 +5,70 @@ Each step is saved as a named baseline in `.benchmarkBaselines/` and can be re-c
 `../Tools/bench-table . --metric 'Time \(wall clock\)|Instructions|Malloc' <a> <b>`.
 The 2026-11-19 section below compares this machine's numbers with an M1 Max's (baseline `m1max`).
 
+## 2026-12-22: `checkEach`, and names in code page 932 (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; baselines `check-each-before` → `check-each-after`)
+
+Verification's loop is BytesAsync's `checkEach`, shared with LHA, StuffIt, and XAR. Interleaved, three rounds each:
+
+| Verify 2,000 small files (parallel) | Before | After |
+|---|--:|--:|
+| Mallocs | 150 | 150 |
+| Instructions | 162.0 M | 161.0 M |
+| CPU | 18.0 ms | 17.9 ms |
+| Wall | 1.20 ms | 1.13 ms |
+
+("Before" was built with BytesCompression from earlier the same day, without its gzip padding, RAR, LZX and Brotli changes;
+everything else was the same. The mallocs, and the opening rows, don't depend on it.)
+
+Names that are neither UTF-8 nor given in Unicode are read in code page 932 when together they look Japanese
+(`CodePage932.Evidence`), by a second walk over the directory that only an archive with such a name takes. Opening others costs
+what it did or less (what an entry's header says of its origin is worked out in one place now):
+
+| | Before | After |
+|---|--:|--:|
+| Parse central directory (2,000 entries), instructions | 1.859 M | 1.829 M |
+| The same, DOS times only | 1.601 M | 1.556 M |
+| `Allocations-Open-2000`, `-Open-split-2000` | 3, 3 | 3, 3 |
+
+With unar 1.10.7 on made archives, whole and as `.zip.001`, …: the same Japanese names (`NameTests.unarAgrees`). Names in
+code page 437 stay right, where unar reads them as Windows-1252; that code page's stay wrong here and right there.
+
+## 2026-12-22: split archives (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, under load: counts are the firm numbers)
+
+`NAME.z01`, …, `NAME.zip` (`zip -s`, WinZip's naming) and `NAME.zip.001`, … (`7zz -v`) open from any of their files, through
+Disk's `MappedParts`. The records of the first kind name a disk and an offset on it: the end record's and ZIP64's, the
+locator's, and each entry's (its ZIP64 field too, after the sizes and offset that are there). An entry in one part is read as
+in one file; one that goes on into the next has its compressed bytes staged, as an encrypted entry's are, or, stored, is
+given a part at a time. Before today a spanned ZIP64 archive wasn't refused but misread (the check came after ZIP64's
+return).
+
+100 MB in nine parts of no page's size, one worker (`extract`):
+
+| | Whole: instructions, cycles | Nine parts | `7zz` 26.06 `-mmt=1` on the parts | `unar` 1.10.7 |
+|---|--:|--:|--:|--:|
+| One deflated entry, cut eight times | 839 M, 439 M | 845 M, 442 M | 3,297 M, 1,377 M | 1,640 M, 668 M |
+| One stored entry | 82.9 M, 43.6 M | 84.4 M, 41.5 M | 197 M, 121 M | 512 M, 164 M |
+
+Staging the whole of a cut entry, not only around its cuts, costs that 0.7%: borrowing each part's run isn't worth another
+kind of input.
+
+One file, before and after (instructions): opening the SDK's 6,649 entries −0.2% to +0.1%, reading them +0.05%,
+AES and ZipCrypto entries 0.0%. Entries' disks are placed by a second pass over the directory, for sets only: as a parameter
+of the parser they cost every entry of every archive 19 instructions (2%).
+
+Mallocs: every threshold as it was; `Allocations-Open-split-2000` 3 (as one file), `Extract-split-2000-files` 500 (500),
+`Extract-split-one-file` 70 (69).
+
+## 2026-12-22: one closure for every worker (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; p90 mallocs)
+
+Limits lowered to what the shared worker closure leaves (`Disk/RESULTS.md`, same date).
+
+Allocations-Extract-sdk-ditto 873 → 778, -Extract-2000-files 533 → 500, -Verify-2000 169 → 150.
+
+## 2026-12-21: tasks sized by the work (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; p90 mallocs)
+
+Disk's changes of the same date (`../../Disk/RESULTS.md`): `Allocations-Extract-2000-files` 556 → **533**,
+`Allocations-Extract-sdk-ditto` 954 → **873**, thresholds with them.
+
 ## 2026-12-11 malloc round total (`sweep-after` → `round-after`, quiet machine; M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4)
 
 Both ZIP batches below plus Disk's allocation-free lane jobs and writer clamp, Bytes' `RawStorage` and waiter queues.
@@ -1570,3 +1634,45 @@ counts"): `TestData/sdk-shaped/sdk-ditto.zip` (5,933 files) in one process loopi
 Nothing to fix: `sample` stacks of the parallel verification (17 K thread samples) and extraction (16 K) hold 3 and 4
 samples in `swift_retain`/`swift_release`. Verification is within 10% of one thread; extraction's extra cycles are the
 kernel's (sys time doubles: APFS creating files in parallel), user time +17%.
+
+## Allocations per extraction, now gated (2026-12-21; Apple M3 Ultra 24P+8E, macOS 27.3.1, Swift 6.4.4)
+
+Disk starts its writers as files need them (`Disk/RESULTS.md`, 2026-12-21), and a task's async frames share one slab.
+Mallocs:
+
+| Archive | Before | After |
+|---|--:|--:|
+| 2,000 files | 724 | 553 |
+| The SDK, ditto's ZIP (5,933 files) | 1,447 | 954 |
+| The SDK, `zip -ry` | 1,141 | 954 |
+| Eight archives at once | 427 | 316 |
+| One file | 77 | 67 |
+
+package-benchmark can't keep a threshold for a name with spaces, so ZIP had none. The new `Allocations-*` rows
+(`Open-2000`, `Verify-2000`, `Extract-one-file`, `Extract-2000-files`, `Extract-sdk-ditto`) have them, in `Thresholds/`:
+3, 169, 69, 556, and 954.
+
+Parsing 2,000 entries with extended times, recorded at +3.2% on 2026-12-16 (1.80 → 1.86 M instructions), reads 1.77 M.
+
+## Cold archives (2026-12-22; Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2–3)
+
+Whole `unwrap expand` runs from a fresh APFS clone (its own page cache: cold; read once first: warm), before and after interleaved, medians in ms (145.7 MB of Silesia files as one entry; Disk's shared read-ahead, `Disk/RESULTS.md`, same date):
+
+| Archive | Command | Cold | Warm |
+|---|---|---:|---:|
+| Stored | expand | 258 → 45 (−83%) | 32 → 32 |
+| | test | 168 → 29 (−83%) | 17 → 17 |
+| | cat | 169 → 30 (−82%) | 17 → 18 |
+| Deflated | expand | 247 → 149 (−40%) | 142 → 143 |
+| | test | 180 → 134 (−26%) | 132 → 132 |
+| AES-256, deflated | expand | 257 → 206 (−20%) | 211 → 212 |
+| Stored, 7 volumes | expand | 261 → 42 (−84%) | 37 → 37 |
+| The SDK, ditto's (5,933 files) | expand | 179–184 → 171–179 (noise) | 169 → 167 |
+| | test | 19 → 16 (−15%) | 12 → 12 |
+
+The writer asks for each entry's place in the file, the decoder for the rest of a large one's as it goes (`ZipDecoder.follow`,
+`readOn`); an AES entry's authentication pass and a stored entry's checksum before `body` are cut where there's more to ask
+for. With every entry selected all of it is one read-ahead over the file, else each entry of 1 MiB and more its own.
+
+Warm, `test` retires 151.1 → 151.9 M instructions stored and 1,077.0 → 1,078.0 M deflated. Extractions of many files allocate less
+(2,000 files 500 → 476, split 500 → 475, the SDK 778 → 755; not traced), and the thresholds follow.

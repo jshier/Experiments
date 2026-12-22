@@ -286,6 +286,15 @@ func gunzipEveryWay(_ data: [UInt8], cuts: [Int] = [], outputChunk: Int = 4096, 
         #expect(consumed == stream.count)
         #expect(output == data + Self.file.decoded)
         #expect(decoder.lastSegmentCount > 1)
+
+        // Zero padding straight after a member decoded in parallel.
+        let padded = Array(first.prefix(count)) + Array(repeating: 0, count: 10_000)
+        var whole = [UInt8](repeating: 0, count: data.count)
+        let taken = try whole.withOutputRawSpan { span throws(BytesError) -> Int in
+            try decoder.decompressAll(padded.span.bytes, into: &span)
+        }
+        #expect(taken == padded.count)
+        #expect(whole == data)
     }
 
     /// After a member: another member's header, or the end. Anything else throws `invalidValue`, as soon as a byte
@@ -293,7 +302,7 @@ func gunzipEveryWay(_ data: [UInt8], cuts: [Int] = [], outputChunk: Int = 4096, 
     /// may mean a field a later gzip adds).
     @Test func bytesAfterAMember() {
         let member = Self.small.members[0]
-        for garbage: [UInt8] in [[0], [1, 2, 3], [0x1F, 0x8C], [0x1F, 0x8B, 0x07], Array(repeating: 0, count: 100)] {
+        for garbage: [UInt8] in [[1, 2, 3], [0x1F, 0x8C], [0x1F, 0x8B, 0x07], [0, 1], Array(repeating: 0, count: 100) + [1]] {
             for (name, result) in gunzipEveryWay(member + garbage, cuts: [member.count]) {
                 #expect(result == .failure(.invalidValue), "\(name), \(garbage.prefix(4))")
             }
@@ -308,6 +317,26 @@ func gunzipEveryWay(_ data: [UInt8], cuts: [Int] = [], outputChunk: Int = 4096, 
             for (name, result) in gunzipEveryWay(member + truncated, cuts: [member.count]) {
                 #expect(result == .failure(.insufficientData), "\(name), \(truncated.count) bytes")
             }
+        }
+    }
+
+    /// Zeros after the last member (what `tar` writing to a pipe pads its last record with) are taken and ignored,
+    /// however the input is cut; a member after them is damage, as any byte that isn't zero.
+    @Test func zeroPadding() {
+        let file = Self.small
+        for count in [1, 15, 16, 17, 511, 10_000] {
+            let padded = file.bytes + Array(repeating: 0, count: count)
+            let cuts = [file.bytes.count - 1, file.bytes.count, file.bytes.count + 1, file.bytes.count + count / 2]
+            for (name, result) in gunzipEveryWay(padded, cuts: cuts, outputChunk: 97) {
+                #expect(result == .success(file.decoded), "\(name), \(count) zeros")
+            }
+            for (name, result) in gunzipEveryWay(padded + file.members[0], cuts: cuts) {
+                #expect(result == .failure(.invalidValue), "\(name), a member after \(count) zeros")
+            }
+        }
+        let padded = file.bytes + Array(repeating: 0, count: 40)
+        for (name, result) in gunzipEveryWay(padded, cuts: Array(0..<padded.count), outputChunk: 5, whole: false) {
+            #expect(result == .success(file.decoded), "\(name), a byte at a time")
         }
     }
 

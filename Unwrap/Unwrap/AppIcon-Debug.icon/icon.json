@@ -1,0 +1,259 @@
+{
+  "fill-specializations" : [
+    {
+      "value" : {
+        "linear-gradient" : [
+          "extended-srgb:0.22745,0.16471,0.30588,1.00000",
+          "extended-srgb:0.07843,0.10196,0.18824,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance" : "dark",
+      "value" : "automatic"
+    },
+    {
+      "appearance" : "tinted",
+      "value" : "automatic"
+    }
+  ],
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "glass" : false,
+          "image-name" : "drive-light.svg",
+          "name" : "drive-light"
+        },
+        {
+          "blend-mode" : "plus-lighter",
+          "glass" : false,
+          "image-name" : "drive-light-glow.svg",
+          "name" : "drive-light-glow"
+        }
+      ],
+      "name" : "Activity light",
+      "shadow" : {
+        "kind" : "none",
+        "opacity" : 0
+      },
+      "specular" : false,
+      "translucency" : {
+        "enabled" : false,
+        "value" : 0
+      }
+    },
+    {
+      "blur-material" : 0.40000000000000002,
+      "layers" : [
+        {
+          "glass" : true,
+          "image-name" : "drive-mark.svg",
+          "name" : "drive-mark"
+        },
+        {
+          "glass" : true,
+          "image-name" : "drive-groove.svg",
+          "name" : "drive-groove"
+        },
+        {
+          "glass" : true,
+          "image-name" : "drive-panel.svg",
+          "name" : "drive-panel"
+        },
+        {
+          "glass" : true,
+          "image-name" : "drive-body.svg",
+          "name" : "drive-body"
+        }
+      ],
+      "lighting" : "combined",
+      "name" : "Drive",
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.5
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.5
+      }
+    },
+    {
+      "layers" : [
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "extended-gray:1.00000,1.00000"
+              }
+            }
+          ],
+          "glass" : true,
+          "image-name" : "flame-core-middle.svg",
+          "name" : "flame-core-middle"
+        },
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "extended-gray:1.00000,1.00000"
+              }
+            }
+          ],
+          "glass" : true,
+          "image-name" : "flame-core-right.svg",
+          "name" : "flame-core-right"
+        },
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "extended-gray:1.00000,1.00000"
+              }
+            }
+          ],
+          "glass" : true,
+          "image-name" : "flame-core-left.svg",
+          "name" : "flame-core-left"
+        },
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "extended-gray:0.82000,1.00000"
+              }
+            }
+          ],
+          "glass" : true,
+          "image-name" : "flame-middle-middle.svg",
+          "name" : "flame-middle-middle"
+        },
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "extended-gray:0.82000,1.00000"
+              }
+            }
+          ],
+          "glass" : true,
+          "image-name" : "flame-middle-right.svg",
+          "name" : "flame-middle-right"
+        },
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "extended-gray:0.82000,1.00000"
+              }
+            }
+          ],
+          "glass" : true,
+          "image-name" : "flame-middle-left.svg",
+          "name" : "flame-middle-left"
+        },
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "extended-gray:0.64000,1.00000"
+              }
+            }
+          ],
+          "glass" : true,
+          "image-name" : "flame-outer-middle.svg",
+          "name" : "flame-outer-middle"
+        },
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "extended-gray:0.64000,1.00000"
+              }
+            }
+          ],
+          "glass" : true,
+          "image-name" : "flame-outer-right.svg",
+          "name" : "flame-outer-right"
+        },
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "extended-gray:0.64000,1.00000"
+              }
+            }
+          ],
+          "glass" : true,
+          "image-name" : "flame-outer-left.svg",
+          "name" : "flame-outer-left"
+        },
+        {
+          "glass" : false,
+          "hidden-specializations" : [
+            {
+              "appearance" : "dark",
+              "value" : true
+            },
+            {
+              "appearance" : "tinted",
+              "value" : true
+            }
+          ],
+          "image-name" : "glow.svg",
+          "name" : "glow"
+        }
+      ],
+      "lighting" : "individual",
+      "name" : "Flames",
+      "shadow" : {
+        "kind" : "layer-color",
+        "opacity" : 0.5
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.40000000000000002
+      }
+    },
+    {
+      "layers" : [
+        {
+          "glass" : false,
+          "image-name" : "sash-marks.svg",
+          "name" : "sash-marks"
+        },
+        {
+          "glass" : true,
+          "image-name" : "sash-tape.svg",
+          "name" : "sash-tape"
+        }
+      ],
+      "name" : "Debug sash",
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.5
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.14999999999999999
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : [
+      "macOS"
+    ]
+  }
+}

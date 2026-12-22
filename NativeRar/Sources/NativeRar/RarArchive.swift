@@ -41,6 +41,16 @@ public struct RarArchive: Sendable {
         }
     }
 
+    /// Whether the program `bytes` is a self-extracting RAR archive: a Windows program with the signature where its
+    /// sections end, or another (MS-DOS's, Linux's) with the signature where ``init(path:password:)`` finds it and
+    /// headers that read after it.
+    public static func isSelfExtractor(_ bytes: RawSpan) -> Bool {
+        if let program = PortableExecutable(bytes) {
+            return program.overlayStart.map { hasMagic(bytes.extracting($0...)) } ?? false
+        }
+        return (try? HeaderParser.volume(bytes, index: 0)) != nil
+    }
+
     /// Where an entry named `name` is extracted, relative to the destination: unrar's `ConvertPath` (past the last
     /// `/../`, a `//server/share/` prefix, leading `.`s and `/`s), then cleaned as Disk cleans names; `nil` when nothing
     /// is left. For callers that must know an archive's paths before extracting it (archives extracted together into one
@@ -85,11 +95,44 @@ public struct RarArchive: Sendable {
         if volumes[0].shadow != nil { storage.verifyPassword() }
     }
 
+    /// Opens the archive in `file`, mapped by the caller and named `path`: one volume, for an archive that was cut into
+    /// parts without looking (`NAME.rar.001`) and joined. RAR's own volumes are found by ``init(path:password:)``.
+    ///
+    /// - Throws: As ``init(path:password:)``; ``RarError/missingVolume(_:)`` for a volume of a set.
+    public init(file: MappedFile, path: FilePath, password: String? = nil) throws(RarError) {
+        let password = password?.isEmpty == true ? nil : password
+        let keyCache = KeyCache()
+        let volume = try VolumeSet.open(file, path: path, index: 0, keys: HeaderKeys(password: password, cache: keyCache))
+        if volume.headers.headerEncryption != nil, volume.shadow == nil { throw .passwordRequired("headers") }
+        guard volume.headers.main.volumeNumber == 0, !VolumeSet.continues(volume) else { throw .missingVolume(path.string) }
+        self.path = path
+        storage = try ArchiveStorage(volumes: [volume], password: password, keyCache: keyCache)
+        if volume.shadow != nil { storage.verifyPassword() }
+    }
+
+    /// What's wrong with the archive itself, known once it's open, though its entries may all be whole: a RAR5 volume
+    /// without its end block (``RarError/missingEndBlock(_:)``: it may be cut short, and what followed isn't listed), a
+    /// volume with damaged blocks other than file headers, and entries whose own headers are damaged (both
+    /// ``RarError/invalidHeader(_:)``). ``extract(into:options:observer:)`` and ``verify(options:)`` don't report them.
+    /// (A RAR 1.5–4.x volume without an end block is common, and isn't one.)
+    public var problems: [RarError] { storage.problems }
+
     /// Every entry, in the archive's order (a file split across volumes is one entry; service headers aren't entries).
     public var entries: RarEntries { RarEntries(catalog: storage.catalog) }
 
     /// The volumes' paths, the first first (one for an archive that isn't a volume set).
     public var volumePaths: [FilePath] { storage.volumes.map(\.path) }
+
+    /// Whether the archive ends with a header that says so: its last volume does. RAR 2.x and older wrote none.
+    public var isEndMarked: Bool { storage.end == .marked }
+
+    /// Whether the header an archive of its format ends with isn't there: the last file read was cut short, or more should
+    /// follow it. RAR5 always writes one; an older set's volumes all have one or none does.
+    public var isEndMissing: Bool { storage.end == .missing }
+
+    /// How many headers that don't match their checksums were read, or read past, as unrar does, in RAR 4.x and older: files'
+    /// (their entries say so), and others, each of which may have been a file's.
+    public var damagedHeaderCount: Int { storage.damagedBlocks }
 
     /// Whether the main header says the archive is solid (files compressed as one stream; each file says it too).
     public var isSolid: Bool { storage.isSolid }
@@ -122,7 +165,7 @@ public struct RarArchive: Sendable {
             return storage.encryptionFailure(index, named: "") == nil
         }
         var proof: (index: Int, size: UInt64)?
-        for index in encrypted where storage.streamStarts[index] == index && storage.failure(of: index) == nil {
+        for index in encrypted where storage.streamStart(of: index) == index && storage.failure(of: index) == nil {
             guard let size = catalog.size(index), size > 0, size <= Self.passwordProofLimit, size < proof?.size ?? .max else { continue }
             proof = (index, size)
         }
@@ -209,10 +252,12 @@ public struct RarArchive: Sendable {
 /// What every copy of an archive shares: the volumes' mappings, the catalog, and the password.
 @safe
 final class ArchiveStorage: Sendable {
-    /// A volume's mapping and its path (one array for both: one allocation).
-    struct Volume: Sendable {
-        let file: MappedFile
+    /// A volume's path, and its mapping's bytes, which live as long as `files` (and `self`): one array for both.
+    @safe
+    struct Volume: @unchecked Sendable {
         let path: FilePath
+        // Unsafe: an address. Safe: read-only memory `files` keeps mapped.
+        let bytes: UnsafeRawBufferPointer
     }
 
     let volumes: [Volume]
@@ -220,42 +265,67 @@ final class ArchiveStorage: Sendable {
     /// touches no reference count (copying a `Volume` retained its file and path, objects all 24 workers shared:
     /// howfar's parallel verification spent a third of its time in contended `swift_retain`).
     let files: [MappedFile]
-    /// Each mapping's bytes, which live as long as `files` (and `self`).
-    nonisolated(unsafe) let mappings: [UnsafeRawBufferPointer]
     let catalog: Catalog
     let password: String?
     let isSolid: Bool
     let isLocked: Bool
+    /// Whether the last volume ends as its format's do.
+    let end: End
+    /// How many headers don't match their checksums.
+    let damagedBlocks: Int
+    enum End { case marked, missing, unmarked }
     /// For each entry, the first entry of its decoding stream (itself for a stored file, a directory, or a file that
-    /// starts a stream).
+    /// starts a stream). Empty when every entry starts its own (``streamStart(of:)``): an archive that isn't solid.
     let streamStarts: [Int]
     /// The password's keys, by salt.
     let keyCache: KeyCache
+    /// ``RarArchive/problems``, found as the archive was opened.
+    let problems: [RarError]
     /// Whether the password is proven (``isPasswordVerified``): set once, by any copy reading this storage.
     let passwordVerified = Atomic<Bool>(false)
 
     init(volumes: [OpenedVolume], password: String?, keyCache: KeyCache = KeyCache()) throws(RarError) {
-        self.volumes = volumes.map { Volume(file: $0.file, path: $0.path) }
         files = volumes.map(\.file)
         // Unsafe: the mappings' addresses. Safe: each lives as long as its file, which `files` keeps.
-        unsafe mappings = files.map { unsafe $0.buffer(0..<$0.count) }
+        self.volumes = volumes.map { unsafe Volume(path: $0.path, bytes: $0.file.buffer(0..<$0.file.count)) }
         catalog = try Catalog(volumes, keys: HeaderKeys(password: password, cache: keyCache))
         self.password = password
         isSolid = volumes[0].headers.main.isSolid
         isLocked = volumes[0].headers.main.isLocked
+        damagedBlocks = volumes.reduce(0) { $0 + $1.headers.damagedBlocks } + catalog.records.count { $0.flags.contains(.headerDamaged) }
+        end = volumes[volumes.count - 1].headers.hasEnd ? .marked
+            : volumes[0].headers.format == .rar50 || volumes.contains { $0.headers.hasEnd } ? .missing : .unmarked
         streamStarts = Self.streams(catalog)
+        problems = Self.problems(volumes, catalog)
         self.keyCache = keyCache
+    }
+
+    /// ``RarArchive/problems`` of the volumes' headers and the catalog. Allocates only when there's one.
+    private static func problems(_ volumes: [OpenedVolume], _ catalog: Catalog) -> [RarError] {
+        var problems: [RarError] = []
+        for volume in volumes {
+            let headers = volume.headers
+            if headers.format == .rar50, !headers.hasEnd { problems.append(.missingEndBlock(volume.path.string)) }
+            if headers.damagedBlocks > 0 {
+                problems.append(.invalidHeader("block in '\(volume.path.lastComponent?.string ?? volume.path.string)' (its CRC doesn't match)"))
+            }
+        }
+        for index in catalog.records.indices where catalog.records[index].flags.contains(.headerDamaged) {
+            problems.append(.invalidHeader("header of '\(catalog.entry(index).path)' (its CRC doesn't match)"))
+        }
+        return problems
     }
 
     /// Which compressed files continue the stream of the one before: a compressed file with the solid flag continues
     /// the last compressed file's stream (stored files, directories, and links don't touch it); any other starts one.
+    /// Empty when none continues another's.
     static func streams(_ catalog: Catalog) -> [Int] {
-        var starts = [Int](repeating: 0, count: catalog.count)
+        var starts: [Int] = []
         var current = -1
-        for index in 0..<catalog.count {
-            starts[index] = index
-            guard isCompressed(catalog, index) else { continue }
+        for index in 0..<catalog.count where isCompressed(catalog, index) {
             if catalog.records[index].compression & 0x40 != 0, current >= 0 {
+                // The first that continues a stream: the array is made, every entry its own start until set.
+                if starts.isEmpty { starts = Array(0..<catalog.count) }
                 starts[index] = current
             } else {
                 current = index
@@ -272,7 +342,7 @@ final class ArchiveStorage: Sendable {
 
     func isInStream(_ index: Int) -> Bool { Self.isCompressed(catalog, index) }
 
-    func streamStart(of index: Int) -> Int { streamStarts[index] }
+    func streamStart(of index: Int) -> Int { streamStarts.isEmpty ? index : streamStarts[index] }
 
     /// The file a file copy at `index` copies, its target resolved as extraction resolves it (``RarPaths/target(_:)``):
     /// the last entry before it at that path in the destination, followed through hard links and copies to a file; or
@@ -353,7 +423,8 @@ final class ArchiveStorage: Sendable {
         // Unsafe: a span over the mapping's address. Safe: the mapping lives as long as `self` (its `files`), which the
         // caller holds through `body`; every piece's range was checked against its volume's size when its header was
         // read. (Through the address, not `files[volume].bytes`: no reference count touched, see `files`.)
-        let span = unsafe RawSpan(_unsafeBytes: mappings[volume])
+        let bytes = unsafe volumes[volume].bytes
+        let span = unsafe RawSpan(_unsafeBytes: bytes)
         return try body(span.extracting(range))
     }
 
@@ -370,9 +441,9 @@ final class ArchiveStorage: Sendable {
     func failure(of index: Int) -> RarError? {
         if let error = ownFailure(index, named: false) { return error }
         // A solid file after one that can't be decoded can't be either.
-        let start = streamStarts[index]
+        let start = streamStart(of: index)
         if start != index {
-            for earlier in start..<index where isInStream(earlier) && streamStarts[earlier] == start {
+            for earlier in start..<index where isInStream(earlier) && streamStart(of: earlier) == start {
                 if let error = ownFailure(earlier, named: true) { return failure(after: earlier, error) }
             }
         }
@@ -409,7 +480,7 @@ final class ArchiveStorage: Sendable {
             let stream = streamStart(of: index)
             if isInStream(index), stream != index {
                 // The stream's files before it, read past.
-                for earlier in stream..<index where isInStream(earlier) && streamStarts[earlier] == stream {
+                for earlier in stream..<index where isInStream(earlier) && streamStart(of: earlier) == stream {
                     do throws(RarError) {
                         try reader.start(earlier, continuing: earlier != stream)
                         try reader.drain()
@@ -457,13 +528,14 @@ final class ArchiveStorage: Sendable {
     fileprivate init(sharing other: ArchiveStorage, password: String) {
         volumes = other.volumes
         files = other.files
-        // Unsafe: the shared mappings' addresses. Safe: `files` keeps them alive here as there.
-        unsafe mappings = other.mappings
         catalog = other.catalog
         self.password = password
         isSolid = other.isSolid
         isLocked = other.isLocked
+        end = other.end
+        damagedBlocks = other.damagedBlocks
         streamStarts = other.streamStarts
+        problems = other.problems
         keyCache = KeyCache()
     }
 
@@ -471,13 +543,14 @@ final class ArchiveStorage: Sendable {
     init(single record: EntryRecord, of other: ArchiveStorage) {
         volumes = other.volumes
         files = other.files
-        // Unsafe: the shared mappings' addresses. Safe: `files` keeps them alive here as there.
-        unsafe mappings = other.mappings
         catalog = Catalog(single: record, of: other.catalog)
         password = other.password
         isSolid = false
         isLocked = other.isLocked
-        streamStarts = [0]
+        end = other.end
+        damagedBlocks = 0
+        streamStarts = []
+        problems = []
         keyCache = other.keyCache
     }
 }
@@ -545,4 +618,64 @@ struct StreamGroups {
         self.offsets = offsets
         self.files = files
     }
+}
+
+/// One decoding stream's files, in archive order, read from the catalog as they're asked for (no array): the entry that
+/// starts the stream, and for a compressed one the solid files after it that continue it, past anything between them.
+struct StreamFiles: Sequence {
+    private let archive: ArchiveStorage
+    /// The stream's first file.
+    let first: Int
+    /// Past the stream's last file.
+    private let end: Int
+
+    /// The stream that starts at entry `start`, or `nil` if none does (not a file, or one that continues a stream).
+    init?(_ archive: ArchiveStorage, startingAt start: Int) {
+        guard archive.catalog.kind(start) == .file, archive.streamStart(of: start) == start else { return nil }
+        self.archive = archive
+        first = start
+        var end = start + 1
+        // Up to the next compressed file that starts a stream: each entry is passed once for all the streams together.
+        if archive.isInStream(start) {
+            for index in end..<archive.catalog.count where archive.isInStream(index) {
+                guard archive.streamStart(of: index) == start else { break }
+                end = index + 1
+            }
+        }
+        self.end = end
+    }
+
+    /// The stream whose files are `files` (``StreamGroups/files(_:)``'s, never empty).
+    init(_ archive: ArchiveStorage, of files: ArraySlice<Int>) {
+        self.archive = archive
+        first = files[files.startIndex]
+        end = files[files.endIndex - 1] + 1
+    }
+
+    /// How many streams `archive` has.
+    static func count(_ archive: ArchiveStorage) -> Int {
+        var count = 0
+        for index in 0..<archive.catalog.count where archive.catalog.kind(index) == .file && archive.streamStart(of: index) == index {
+            count += 1
+        }
+        return count
+    }
+
+    /// Whether the stream is one file.
+    var isOneFile: Bool { end == first + 1 }
+
+    struct Iterator: IteratorProtocol {
+        fileprivate let files: StreamFiles
+        fileprivate var index: Int
+
+        mutating func next() -> Int? {
+            while index < files.end {
+                defer { index += 1 }
+                if files.archive.streamStart(of: index) == files.first { return index }
+            }
+            return nil
+        }
+    }
+
+    func makeIterator() -> Iterator { Iterator(files: self, index: first) }
 }

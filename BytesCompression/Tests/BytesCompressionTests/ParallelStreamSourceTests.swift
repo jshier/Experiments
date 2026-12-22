@@ -142,8 +142,24 @@ import Testing
         }
         drained.failure = failure
         #expect(source.pool.buffersInUse == 0)
-        if let parallel = source as? ParallelStreamSource<MemoryStage> { #expect(parallel.slotsInUse == 0) }
+        if let parallel = source as? ParallelStreamSource<MemoryStage> {
+            #expect(parallel.slotsInUse == 0)
+            checkDecodersStarted(parallel)
+        }
         return drained
+    }
+
+    /// A decoder started for each unit queued, up to the count: exactly that once the producer finished (it counted the
+    /// units), at most the count otherwise (stopped, or failed before its end). Before decoders started as units were
+    /// queued, every source started the count.
+    static func checkDecodersStarted(_ source: ParallelStreamSource<MemoryStage>, sourceLocation: SourceLocation = #_sourceLocation) {
+        let started = source.decodersStarted.load(ordering: .relaxed)
+        let units = source.unitsProduced.load(ordering: .relaxed)
+        if units > 0 {
+            #expect(started == min(source.decoderCount, units), "\(units) units, \(source.decoderCount) decoders", sourceLocation: sourceLocation)
+        } else {
+            #expect(started <= source.decoderCount, sourceLocation: sourceLocation)
+        }
     }
 
     /// The parallel source's outcome against the serial one's: both decode it (to the same bytes), or both fail (the
@@ -666,6 +682,8 @@ import Testing
             #expect(source.decoderCount == count, "\(decoders), mapped \(mapped)")
             let result = await Self.drained(source)
             #expect(result.failure == nil && result.bytes == expected, "\(decoders), mapped \(mapped)")
+            // Read or mapped, a decoder per frame: read, the count is unknown up front, but decoders start per unit.
+            #expect(source.decodersStarted.load(ordering: .relaxed) == min(decoders, 4), "\(decoders), mapped \(mapped)")
         }
         let cut = Array(stream.dropLast(5))
         let source = try #require(Self.parallel(cut, .zstd(), blockSize: 8_192, decoders: 8, mapped: true))
@@ -934,6 +952,26 @@ extension ParallelStreamSourceTests {
             }
             #expect(Self.parallel(changed, .lzip) != nil)
             await Self.agree(changed, .lzip, whole: expected, "data size \(delta)")
+        }
+    }
+}
+
+extension ParallelStreamSourceTests {
+    /// A stream that is a range of its input (a member of a package, between others): the same bytes, at offsets that
+    /// aren't a multiple of anything, read and mapped.
+    @Test(arguments: fixtures, [1, 4_097])
+    func decodesAtARange(fixture: Fixture, start: Int) async throws {
+        let around = [UInt8](repeating: 0xA5, count: 777)
+        let input = [UInt8](repeating: 0x5A, count: start) + fixture.stream + around
+        for mapped in [false, true] {
+            let source = try #require(ParallelStreamSource.parallel(
+                stage: Self.stage(input, mapped: mapped), format: fixture.format, file: start..<(start + fixture.stream.count), blockSize: 65_536,
+                decoders: 4, extraBuffers: 2, smallUnits: true
+            ), "\(fixture.name)")
+            let result = await Self.drained(source)
+            #expect(result.failure == nil, "\(fixture.name): \(String(describing: result.failure))")
+            #expect(result.bytes == fixture.expected, "\(fixture.name) mapped: \(mapped)")
+            #expect(source.consumedInput.load(ordering: .relaxed) == fixture.stream.count, "\(fixture.name)")
         }
     }
 }

@@ -51,6 +51,15 @@ struct CpioBuilder {
     mutating func end() { entry("TRAILER!!!", mode: 0, inode: 0, links: 1, mtime: 0) }
 }
 
+/// `block` as xz: libcompression's, or the `xz` tool's where there's none.
+private func xzBlock(_ block: [UInt8]) -> [UInt8] {
+    #if canImport(Compression)
+    AppleCompression.encode(block, .lzma, capacity: block.count + 4096) ?? []
+    #else
+    (try? ExternalTool.output("/usr/bin/xz", ["--check=none", "-c"], input: block)) ?? []
+    #endif
+}
+
 /// `contents` in pbzx blocks of `blockSize`: xz from libcompression, or stored when that's no smaller (or `store`).
 func pbzx(_ contents: [UInt8], blockSize: Int, store: Bool = false) -> [UInt8] {
     var output = Array("pbzx".utf8)
@@ -58,7 +67,7 @@ func pbzx(_ contents: [UInt8], blockSize: Int, store: Bool = false) -> [UInt8] {
     var offset = 0
     while offset < contents.count {
         let block = Array(contents[offset..<min(offset + blockSize, contents.count)])
-        let encoded = store ? [] : AppleCompression.encode(block, .lzma, capacity: block.count + 4096) ?? []
+        let encoded = store ? [] : xzBlock(block)
         let stored = !encoded.isEmpty && encoded.count < block.count ? encoded : block
         output.append(UInt64(block.count), as: Byte8.self, .bigEndian)
         output.append(UInt64(stored.count), as: Byte8.self, .bigEndian)
@@ -133,8 +142,10 @@ private func sha1(_ bytes: [UInt8]) -> [UInt8] {
     return (0..<20).map { digest[$0] }
 }
 
-/// zlib (RFC 1950) of `bytes`: libcompression's raw DEFLATE between the header and the Adler-32.
+/// zlib (RFC 1950) of `bytes`: libcompression's raw DEFLATE between the header and the Adler-32 (zlib's own where
+/// there's no libcompression).
 private func zlib(_ bytes: [UInt8]) -> [UInt8] {
+    #if canImport(Compression)
     let encoded = AppleCompression.encode(bytes, .zlib, capacity: bytes.count + 1024) ?? []
     var a: UInt32 = 1, b: UInt32 = 0
     for byte in bytes {
@@ -143,6 +154,9 @@ private func zlib(_ bytes: [UInt8]) -> [UInt8] {
     }
     let adler = b << 16 | a
     return [0x78, 0x9C] + encoded + [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: adler >> $0) }
+    #else
+    Zlib.compress(bytes, windowBits: Zlib.Container.zlib.windowBits)
+    #endif
 }
 
 /// A `.xip` of `content` (the pbzx stream) and a small `Metadata` member, laid out as Xcode's: the TOC's SHA-1 at the

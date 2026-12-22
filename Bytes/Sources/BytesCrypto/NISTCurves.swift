@@ -75,10 +75,10 @@ public enum P256 {
         public var x963Bytes: InlineArray<65, UInt8> { inlineBytes { core.point.writeX963(to: &$0) } }
 
         /// 02 or 03 ‖ x: 33 bytes.
-        public var compressedRepresentation: [UInt8] { core.compressed }
+        package var compressedRepresentation: [UInt8] { core.compressed }
 
-        /// ``compressedRepresentation`` without allocating.
-        public var compressedBytes: InlineArray<33, UInt8> { inlineBytes { core.point.writeCompressed(to: &$0) } }
+        /// `compressedRepresentation` without allocating.
+        package var compressedBytes: InlineArray<33, UInt8> { inlineBytes { core.point.writeCompressed(to: &$0) } }
 
         /// SubjectPublicKeyInfo DER, the point uncompressed: what ``init(derRepresentation:)`` reads.
         public var derRepresentation: [UInt8] { core.subjectPublicKeyInfo }
@@ -219,6 +219,7 @@ public enum P256 {
         ///
         /// - Parameter body: What reads d (32 bytes); the span is valid only during the call.
         /// - Returns: What `body` returns.
+        /// - Throws: What `body` throws.
         public func withRawRepresentation<R, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
             try core.withRaw(body)
         }
@@ -363,10 +364,10 @@ public enum P384 {
         public var x963Bytes: InlineArray<97, UInt8> { inlineBytes { core.point.writeX963(to: &$0) } }
 
         /// 02 or 03 ‖ x: 49 bytes.
-        public var compressedRepresentation: [UInt8] { core.compressed }
+        package var compressedRepresentation: [UInt8] { core.compressed }
 
-        /// ``compressedRepresentation`` without allocating.
-        public var compressedBytes: InlineArray<49, UInt8> { inlineBytes { core.point.writeCompressed(to: &$0) } }
+        /// `compressedRepresentation` without allocating.
+        package var compressedBytes: InlineArray<49, UInt8> { inlineBytes { core.point.writeCompressed(to: &$0) } }
 
         /// SubjectPublicKeyInfo DER, the point uncompressed: what ``init(derRepresentation:)`` reads.
         public var derRepresentation: [UInt8] { core.subjectPublicKeyInfo }
@@ -504,6 +505,7 @@ public enum P384 {
         ///
         /// - Parameter body: What reads d (48 bytes); the span is valid only during the call.
         /// - Returns: What `body` returns.
+        /// - Throws: What `body` throws.
         public func withRawRepresentation<R, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
             try core.withRaw(body)
         }

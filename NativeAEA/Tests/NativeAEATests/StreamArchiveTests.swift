@@ -1,4 +1,5 @@
 import Bytes
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
@@ -28,7 +29,7 @@ import Testing
         var testDescription: String { name }
 
         static func tar(_ name: String, _ ext: String, _ arguments: [String], attributes: Bool) -> Maker {
-            Maker(name: name, fileName: "tree.\(ext)", tool: "/usr/bin/tar", arguments: ["-c"] + arguments + ["-f"], keepsAttributes: attributes)
+            Maker(name: name, fileName: "tree.\(ext)", tool: bsdtar, arguments: ["-c"] + arguments + ["-f"], keepsAttributes: attributes)
         }
 
         static func cpio(_ format: String) -> Maker {
@@ -70,8 +71,11 @@ import Testing
         #expect(link(tree.appending(path: "hello.txt").path, tree.appending(path: "hard.txt").path) == 0)
         if fifo { #expect(mkfifo(tree.appending(path: "fifo").path, 0o644) == 0) }
         try Data("noted\n".utf8).write(to: tree.appending(path: "attr.txt"))
-        #expect(throws: Never.self) {
-            try ExtendedAttributes.set("com.example.note", to: Array("a note".utf8), onItemAt: tree.appending(path: "attr.txt").path)
+        // Where Disk writes attributes (a Mac): elsewhere the archives hold none and none is expected.
+        if TestDisk.current.has(.extendedAttributes) {
+            #expect(throws: Never.self) {
+                try ExtendedAttributes.set("com.example.note", to: Array("a note".utf8), onItemAt: tree.appending(path: "attr.txt").path)
+            }
         }
         // Every path, parents first, for cpio's stdin.
         return ["Tree", "Tree/hello.txt", "Tree/empty.txt", "Tree/big.bin", "Tree/café.txt", "Tree/link", "Tree/hard.txt", "Tree/attr.txt"]
@@ -79,7 +83,7 @@ import Testing
             + (1...6).map { "Tree/" + long.split(separator: "/").prefix($0).joined(separator: "/") }
     }
 
-    @Test(arguments: makers)
+    @Test(.systemTools("ditto"), arguments: makers)
     func extractsAsTheSourceTree(_ maker: Maker) async throws {
         let directory = try TemporaryDirectory(prefix: "StreamArchiveTests", resolvingSymbolicLinks: true)
         defer { directory.remove() }
@@ -129,7 +133,7 @@ import Testing
             try Data(SampleBytes.text(700 + index * 300, seed: UInt64(index))).write(to: tree.appending(path: "f\(index).txt"))
         }
         let archive = directory.url.appending(path: "small.tar")
-        _ = try ExternalTool.run("/usr/bin/tar", ["-c", "--format", "ustar", "-f", archive.path, "Small"], in: directory.url)
+        _ = try ExternalTool.run(bsdtar, ["-c", "--format", "ustar", "-f", archive.path, "Small"], in: directory.url)
         let bytes = try [UInt8](Data(contentsOf: archive))
         let cut = directory.url.appending(path: "cut.tar")
         for length in stride(from: 513, to: bytes.count, by: 97) {

@@ -336,8 +336,6 @@ struct VolumeHeaders {
     var oldComment: OldComment?
     /// Blocks other than file and main headers whose CRC didn't match (unrar warns and reads on).
     var damagedBlocks = 0
-    /// `UOW` service headers read as their file's owner (not passed on as service headers).
-    var skippedOwners = 0
     var main = MainHeader()
     /// Set when the headers after the main header are encrypted: none of them are read.
     var headerEncryption: HeaderEncryption?

@@ -15,12 +15,15 @@ struct XARReading: ArchiveReading {
 
     /// Opens the archive at `path`. An installer package (`.pkg`, `.mpkg`) is ``ArchiveError/unsupported(_:)``;
     /// a member with an encoding without a decoder fails when it's extracted (the others are extracted).
-    static func open(_ path: FilePath) throws(ArchiveError) -> Archive.Reader {
+    ///
+    /// - Parameter file: The archive's mapping, for one joined from parts (`path` then only names it).
+    static func open(_ path: FilePath, file: MappedFile? = nil) throws(ArchiveError) -> Archive.Reader {
         let name = path.lastComponent?.string ?? path.string
         if let ext = path.extension?.lowercased(), ext == "pkg" || ext == "mpkg" {
             throw .unsupported("“\(name)”, an installer package,")
         }
         do throws(XARError) {
+            if let file { return try .xar(XARArchive(file: file, path: path)) }
             return try .xar(XARArchive(path: path))
         } catch {
             if case let .unsupportedVersion(version) = error { throw .unsupported("“\(name)”, a XAR archive of version \(version),") }
@@ -49,9 +52,9 @@ struct XARReading: ArchiveReading {
     }
 
     /// Every member's data and attributes checked, each failure reported; a cancellation before the last is thrown.
-    @concurrent func verify(options _: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure] {
+    @concurrent func verify(options: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure] {
         do throws(XARError) {
-            return try await archive.verify().map { ArchiveFailure(path: $0.path, error: .xar($0.error)) }
+            return try await archive.verify(workers: options.verificationWorkers).map { ArchiveFailure(path: $0.path, error: .xar($0.error)) }
         } catch {
             throw .xar(error)
         }

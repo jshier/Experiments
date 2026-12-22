@@ -7,6 +7,119 @@ and `aea-2` (both decoders, the synthetic archive and Xcode's: `NATIVEAEA_ARCHIV
 synthetic archive is `Tools/test-data fetch nativeaea-synthetic`. The 2026-11-19 section compares these numbers with an
 M1 Max's (baseline `m1max`).
 
+## 2026-12-22: cold XARs (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2–3)
+
+Whole `unwrap expand` runs from a fresh APFS clone (its own page cache: cold; read once first: warm), before and after interleaved, medians in ms (one member of 145.7 MB; Disk's shared read-ahead, `Disk/RESULTS.md`, same date): stored, expand 566 → 367 cold (−35%),
+365 → 369 warm, test 694 → 365 and 361 → 353; gzip, expand 265 → 215 cold (−19%), 222 → 226 warm. The pass over a
+member's stored bytes for its archived checksum reads ahead, then the decoding (`XARMemberReader.readAhead`).
+
+## 2026-12-22: XAR verified on every core (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; baselines `check-each-before` → `check-each-after`)
+
+`XARArchive.verify(workers:)` checks a member an item through BytesAsync's `checkEach`, where it checked one after another and
+made every member's path as it went (and yielded between them): now a path is made for a failure only. New rows, gzip
+members of bsdtar's:
+
+| Row | Instructions | Mallocs | Wall |
+|---|--:|--:|--:|
+| XARArchive-verify-1000files (one worker) | 42–54 M → 36.8 M | 1,020 → 3 | 5.4–5.9 → 4.0 ms |
+| XARArchive-verify-4000files (one worker) | 232–247 M → 165 M | 4,021 → 3 | 24–29 → 19 ms |
+| XARArchive-verify-4000files-all-cores | — → 169 M | — → 66 | — → 2.8 ms |
+
+("Before" was built with BytesCompression from earlier the same day, without its gzip padding, RAR, LZX and Brotli changes;
+everything else was the same. The mallocs, and the opening rows, don't depend on it.)
+
+`CompressedFile-xz-32MiB` read 79–82 mallocs before and after, interleaved on a busy machine (its threshold is 74 and 4).
+
+## 2026-12-22: Debian and RPM packages, `ar` (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; loaded machine, other builds running: rough times, counts)
+
+New rows (`PackageBenchmarks.swift`, 8P2E, p50; mallocs are the gate, flat in the files):
+
+| Row | Instructions | Mallocs | Wall |
+|---|---|---|---|
+| deb (gzip) 1,000 / 10,000 files | 1.1 / 11 G | 198 / 212 | 47 / 432 ms |
+| RPM v4 (gzip) 1,000 / 10,000 | 1.1 / 11 G | 177 / 194 | 42 / 437 ms |
+| RPM v6 (gzip) 1,000 / 10,000 | 1.1 / 11 G | 190 / 205 | 41 / 433 ms |
+| `ar` 1,000 / 10,000 members | 1.1 G / — | 150 / 163 | 42 ms / — |
+| open deb / rpm4 / rpm6 / ar | 239 / 281 / 277 / 184 K | 19 / 22 / 18 / 3 | 18 / 24 / 24 / 14 µs |
+
+Against other tools, extracting the sdk-shaped tree (6,650 items, 33 MB; `Tools/compare-runs`, 3 rounds, load 9–29):
+
+| Input | unwrap | unwrap, 1 decoder, 1 writer | dpkg-deb -R | rpm2cpio + bsdcpio | bsdtar 3.8 | 7zz (two steps) |
+|---|---|---|---|---|---|---|
+| `.deb` (xz) | 0.29 s | 0.55 s | 0.70 s | | | 0.73 s (refuses 27 links) |
+| `.deb` (zstd) | 0.28 s | 0.55 s | 0.71 s | | | 0.73 s (same) |
+| `.rpm` v6 (zstd) | 0.22 s | 0.58 s | | 2.73 s | can't open | |
+| `.rpm` v4 (zstd) | 0.26 s | 0.61 s | | 2.73 s | 1.15 s | |
+
+`unwrap`'s trees are `dpkg-deb -R`'s and `rpm2cpio | bsdcpio`'s item for item (6,652 lines of name, type, mode, size,
+links, time; contents by `diff -r`).
+
+Thresholds: the existing rows are unchanged. `CompressedFile-xz-32MiB` (threshold 74, tolerance 4) read 79–82 under
+load here and 80 on the untouched base tree, so it flutters with load; `SDK-tar-gz` and `SDK-tar-gz-8P2E` each
+exceeded once by under 10 and passed on the next runs (`SDK-tar-gz-8P2E` also before the change).
+
+## 2026-12-22: one closure for every worker (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; p90 mallocs)
+
+Limits lowered to what the shared worker closure leaves (`Disk/RESULTS.md`, same date).
+
+SDK-aar 850 → 739 (`-8P2E` 607 → 541), SDK-tar-gz 806 → 702 (558 → 500), SDK-cpgz 811 → 712 (562 → 501); StreamArchive rows −24 to −27 (`-8P2E` −10);
+CompressedFile-bz2-32MiB 255 → 219, -bz2-8MiB 138 → 125, -xz-32MiB 79 → 74; XARArchive-extract 420, 425 → 394, 398. CompressedFile-zst-32MiB now stays
+within its limit (81): usually 76, 81 with every writer started.
+
+## 2026-12-21, night: below 2026-11-29's counts at the same cores (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; p90 mallocs)
+
+Rows ending in `-8P2E` size their workers for 8 performance and 2 efficiency cores, on any Mac, so their thresholds don't
+follow the machine, and compare with the first ones, recorded on 2026-11-29 on a Mac with those cores. Only worker counts
+are described: hardware, system, and compiler are this Mac's.
+
+| Row | 2026-11-29 | `-8P2E` | This Mac's 24P+8E: this morning, now |
+|---|--:|--:|--:|
+| SDK-aar | 656 | **607** | 947, **850** |
+| SDK-cpgz, SDK-tar-gz | – | 562, 558 | 895, 892, **811, 806** |
+| StreamArchive tar (1,000 and 4,000 files) | 279, 293 | **192, 202** | 376, 389, **339, 352** |
+| StreamArchive cpio | 274, 284 | **183, 191** | 369, 376, **331, 338** |
+| CompressedFile bz2 (8 and 32 MiB) | 287, 287 | **129, 137** | 154, 377, **138, 255** |
+| CompressedFile gz, xz, zst | 139–145 | **72–76** | 78–85, **74–83** |
+| XARArchive-extract (1,000 and 4,000 files) | – | – | no threshold until now: **420, 425** |
+
+Disk's changes (`../Disk/RESULTS.md`), the decoders' tasks started the same way, and one here: a single file's writers are
+no more than the file system lanes. A writer of a plain file only hands its piece over and waits, and how many of the 24
+started followed the disk's stalls (gz and zst at 32 MiB read 97–148 from run to run; now 81–86).
+
+## 2026-12-21, later: writers started as files need them (Disk; M3 Ultra 24P+8E, macOS 27.3.1, loaded machine: mallocs)
+
+Disk's side of the same idea (`../Disk/RESULTS.md`, 2026-12-21), and one slab for a task's async frames. Thresholds
+lowered to the new counts:
+
+| Row | Before | After |
+|---|--:|--:|
+| CompressedFile gz, xz, zst (8 and 32 MiB) | 182–186 | **78–85** |
+| CompressedFile-bz2-8MiB, -32MiB | 261, 398 | **154, 377** |
+| StreamArchive tar (1,000 and 4,000 files) | 546 | **374** |
+| SDK aar, cpgz, tar.gz | 1,255 (aar; threshold 1,229) | **942, 889, 887** |
+
+`SDK-aar`'s drift past its threshold, left open below, is repaid with it.
+
+## 2026-12-21 decoders started as blocks and units arrive (BytesCompressionAsync; M3 Ultra 24P+8E, macOS 27.3, loaded machine: mallocs and instructions)
+
+BytesCompression's `ParallelStreamSource` and `ParallelBlockDecoder`'s framed streams now start a decoder per unit or
+block queued, up to `decodeThreads`, rather than all of them up front. The numbers and the design are in
+`../BytesCompression/RESULTS.md` ("2026-12-21: #4 second pass") and `../Writeups/R3-Second-Pass-Plan-2026-12-21.md`.
+NativeAEA's sources needed no change. Mallocs per extraction:
+
+| Row (`thresholds`) | Before | After |
+|---|--:|--:|
+| CompressedFile-bz2-8MiB | 451 (HEAD measured 423) | **311** |
+| CompressedFile-bz2-32MiB | 479 | **449** |
+| The other CompressedFile rows | 231–237 | within ±3 |
+
+The two bz2 thresholds were re-taken. `SDK-aar` reads 1,255–1,259 against its 1,229 threshold (+2.2%, over the 1%
+tolerance) with HEAD's block decoder and stream source as well as the new ones: the drift predates this change (an
+indexed stream, untouched by it). That threshold was left for whoever owns the change behind the drift.
+
+`unwrap test` on 60 small `.aea` files (1 MiB, PBZ in segments, 4 blocks each) at 32 decoders: 912 → 883 M
+instructions (−3.2%), which is what 2 decoders cost. Compressed segments (indexed): 938 M, unchanged.
+
 ## 2026-12-19 peak memory: mapped segments by default, a window of three times the decoders (M3 Ultra 24P+8E, macOS 27.3, `Tools/compare-runs`, 2 interleaved rounds, a lightly loaded machine)
 
 Inspect follow-ups, item 5. The peaks were the configured window,

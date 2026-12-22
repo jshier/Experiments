@@ -1,4 +1,4 @@
-import BytesAsync
+public import BytesAsync
 import Disk
 import Foundation
 import NativeArchives
@@ -43,15 +43,20 @@ public final class LiveArchiveExpander: ArchiveExpander {
     /// each starts at once, or shares one of its own, never the process's).
     private let admission: ExpansionAdmission?
 
+    /// The machine expansions run on: each format takes from it the decoders, memory, and widths it can use.
+    private let resources: SystemResources
+
     public convenience init() {
         self.init(journal: .shared, admission: .shared) { LiveWorkspace.expansionSettings }
     }
 
     public init(
-        journal: SweepJournal?, admission: ExpansionAdmission? = nil, settings: @escaping @Sendable () -> ExpansionSettings = { ExpansionSettings() }
+        journal: SweepJournal?, admission: ExpansionAdmission? = nil, resources: SystemResources = .current,
+        settings: @escaping @Sendable () -> ExpansionSettings = { ExpansionSettings() }
     ) {
         self.journal = journal
         self.admission = admission
+        self.resources = resources
         self.settings = settings
     }
 
@@ -88,7 +93,7 @@ public final class LiveArchiveExpander: ArchiveExpander {
         let settings = settings()
         let outcome = await withPriority(.userInitiated) { () async -> ExpansionOutcome in
             do throws(ArchiveError) {
-                var options = ArchiveOptions()
+                var options = ArchiveOptions(resources: resources)
                 options.diskCompression = settings.diskCompression
                 // The inspector's choice: only those entries, re-rooted at their common parent.
                 if let selection {
@@ -113,7 +118,7 @@ public final class LiveArchiveExpander: ArchiveExpander {
                 if dropped > 0 {
                     Self.log.notice("\(archive.lastPathComponent, privacy: .public): \(dropped) entries not expanded: an earlier entry had the same name")
                 }
-                return .expanded(URL(filePath: result.path.string), warning: ArchiveExpansion.warning(for: shortfalls))
+                return .expanded(URL(filePath: result.path.string), warning: ArchiveExpansion.warning(for: result.summary))
             } catch {
                 if case let .credential(request) = error { return .needsCredential(request) }
                 if Task.isCancelled || error.isCancellation { return .cancelled }

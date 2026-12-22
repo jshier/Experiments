@@ -149,6 +149,9 @@ struct DescriptorSlot: ~Copyable, Sendable {
         return true
     }
 
+    /// Empties the slot without closing: the caller closes the descriptor. -1 if it was closed.
+    func release() -> Int32 { value.exchange(-1, ordering: .acquiringAndReleasing) }
+
     /// ``close()``, with `close`'s error: 0, or its `errno` (0 too if it was already closed).
     func closeChecked() -> Int32 {
         let descriptor = value.exchange(-1, ordering: .acquiringAndReleasing)

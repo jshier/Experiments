@@ -37,6 +37,10 @@ let package = Package(
         // Test and benchmark support: the SDK's zlib and Compression as reference codecs (other packages' tests and
         // benchmarks use them too).
         .library(name: "BytesReferenceCodecs", targets: ["BytesReferenceCodecs"]),
+        // Test support: an encoder of LHA's streams (NativeLha's tests use it too).
+        .library(name: "LHATestArchives", targets: ["LHATestArchives"]),
+        // Test support: cabinets with any LZX, Quantum, MSZIP, or stored data (NativeCab's tests and benchmarks).
+        .library(name: "CabinetTestArchives", targets: ["CabinetTestArchives"]),
     ],
     // Bytes' traits, each passed on to Bytes, so the three builds are Bytes' three (see `bench`):
     // - default: the C modules' NEON and CRC instructions (what Apple silicon gets);
@@ -134,11 +138,27 @@ let package = Package(
             path: "Tests/StuffItTestArchives",
             swiftSettings: commonSettings
         ),
+        // LHA archives' files and an encoder of streams no LHA program writes, for its codecs' tests and benchmarks and
+        // NativeLha's tests.
+        .target(
+            name: "LHATestArchives",
+            dependencies: [.product(name: "Bytes", package: "Bytes")],
+            path: "Tests/LHATestArchives",
+            swiftSettings: commonSettings
+        ),
+        // Cabinets and the LZX and Quantum streams in them, written for the tests (no tool here writes them): NativeCab's
+        // tests too, so a product.
+        .target(
+            name: "CabinetTestArchives",
+            dependencies: ["BytesReferenceCodecs", .product(name: "BytesTestSupport", package: "Bytes")],
+            path: "Tests/CabinetTestArchives",
+            swiftSettings: commonSettings
+        ),
         .testTarget(
             name: "BytesCompressionTests",
             dependencies: [
                 "BytesCompression", "BytesCompressionAsync", "CLibDeflate", "CBrotli", "CZstd", "CLZMA", "CBZip2",
-                "BytesReferenceCodecs", "RAR5TestArchives", "StuffItTestArchives",
+                "BytesReferenceCodecs", "RAR5TestArchives", "StuffItTestArchives", "LHATestArchives", "CabinetTestArchives",
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
                 // Pipelines of codecs and TLS records (PipelineTests).
@@ -149,8 +169,8 @@ let package = Package(
             // Not strict memory safety: the tests call the reference libraries' C APIs.
             swiftSettings: commonSettings + portableSwiftSettings
         ),
-        // Named as when it was in Bytes, so its thresholds and baselines still match. (It has BytesCrypto's rows too:
-        // ciphers, hashes, ECC, RSA, TLS records, and pipelines of codecs and records.)
+        // Named as when it was in Bytes, so its thresholds and baselines still match. (BytesCrypto's own rows moved to
+        // Bytes' CryptoBenchmarks on 2026-12-21; the pipelines of codecs and TLS records stay here.)
         .executableTarget(
             name: "CompressionBenchmarks",
             dependencies: [
@@ -164,6 +184,7 @@ let package = Package(
                 "BytesReferenceCodecs",
                 "RAR5TestArchives",
                 "StuffItTestArchives",
+                "LHATestArchives", "CabinetTestArchives",
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
                 .product(name: "BytesCrypto", package: "Bytes"),

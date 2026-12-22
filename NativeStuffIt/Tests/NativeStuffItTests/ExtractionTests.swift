@@ -30,10 +30,10 @@ struct ExtractionTests {
         let tree = try readTree(out, including: [.contents, .attributes, .modification])
         #expect(Set(tree.keys) == ["both", "Folder", "Folder/big fork", "Folder/big data", "empty"])
         #expect(tree["both"]?.contents == Array("data".utf8))
-        #expect(tree["both"]?.attributes?["com.apple.ResourceFork"] == Array(repeating: 0xAB, count: 300))
-        let finderInfo = try #require(tree["both"]?.attributes?["com.apple.FinderInfo"])
-        #expect(Array(finderInfo[0..<10]) == Array("APPLttxt".utf8) + [0x20, 0x00])
-        #expect(tree["Folder/big fork"]?.contents == [] && tree["Folder/big fork"]?.attributes?["com.apple.ResourceFork"] == big)
+        #expect(tree["both"]?.attributes?["com.apple.ResourceFork"] == TestDisk.current.kept(Array(repeating: 0xAB, count: 300), .extendedAttributes))
+        let finderInfo = tree["both"]?.attributes?["com.apple.FinderInfo"].map { Array($0.prefix(10)) }
+        #expect(finderInfo == TestDisk.current.kept(Array("APPLttxt".utf8) + [0x20, 0x00], .extendedAttributes))
+        #expect(tree["Folder/big fork"]?.contents == [] && tree["Folder/big fork"]?.attributes?["com.apple.ResourceFork"] == TestDisk.current.kept(big, .extendedAttributes))
         #expect(tree["Folder/big data"]?.contents == big && tree["Folder/big data"]?.attributes?["com.apple.ResourceFork"] == nil)
         #expect(tree["empty"]?.contents == [])
         // 0xB000_0000 seconds since 1904, local time: the same instant `Timestamp(macLocal:)` gives.
@@ -77,6 +77,16 @@ struct ExtractionTests {
             ])
         }
         #expect(try Set(readTree(out).keys) == ["fine"])
+        // Stopping at the first failure, the error names the entry too.
+        try await withArchive(ClassicWriter.archive([unknown])) { archive in
+            let destination = FilePath(directory.url.appending(path: "stopped").path(percentEncoded: false))
+            do throws(StuffItError) {
+                try await archive.extract(to: destination)
+                Issue.record("extracted")
+            } catch {
+                #expect(error == .unsupportedMethod(.other(4), "unknown"), "\(error)")
+            }
+        }
     }
 }
 
@@ -95,7 +105,7 @@ struct CorpusExtractionTests {
             let data = try await archive.contents(of: entry)
             let resource = try await archive.contents(of: entry, fork: .resource)
             #expect(tree[entry.path]?.contents == data, "\(entry.path)")
-            #expect(tree[entry.path]?.attributes?["com.apple.ResourceFork"] == (resource.isEmpty ? nil : resource), "\(entry.path)")
+            #expect(tree[entry.path]?.attributes?["com.apple.ResourceFork"] == (resource.isEmpty ? nil : TestDisk.current.kept(resource, .extendedAttributes)), "\(entry.path)")
         }
     }
 
@@ -137,7 +147,7 @@ struct CorpusExtractionTests {
                 let data = try await archive.contents(of: entry)
                 let resource = try await archive.contents(of: entry, fork: .resource)
                 #expect(tree[entry.path]?.contents == data, "\(entry.path), byte \(position)")
-                #expect(tree[entry.path]?.attributes?["com.apple.ResourceFork"] == (resource.isEmpty ? nil : resource), "\(entry.path)")
+                #expect(tree[entry.path]?.attributes?["com.apple.ResourceFork"] == (resource.isEmpty ? nil : TestDisk.current.kept(resource, .extendedAttributes)), "\(entry.path)")
             }
         }
         return damaged

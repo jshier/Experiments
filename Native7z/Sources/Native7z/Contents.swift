@@ -149,7 +149,7 @@ private struct ContentReader {
         let decoder = decoder
         // A model too large to keep goes after its folder (as verification's and the writers' do).
         defer {
-            if FolderDecoder.memory(of: folder, in: database).model > FolderDecoder.keptMemory { decoder.releaseMemory() }
+            if FolderDecoder.memory(of: folder, in: storage).model > FolderDecoder.keptMemory { decoder.releaseMemory() }
         }
         // The entry being read, or the next one (bytes dropped before it): what errors are named after.
         var name = entries[selected[selected.startIndex]].path

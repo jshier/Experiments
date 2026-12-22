@@ -37,7 +37,10 @@ struct ComparisonTests {
     /// Differences in one field (`mode`, `mtime`) from `expected`, for the items both have of the same type. Times the
     /// reference set when it ran (the archive has none) aren't compared.
     static func fieldDifferences(_ actual: [TreeItem], _ expected: [TreeItem], field: String) -> [String] {
-        let generated = Int64((try? FileManager.default.attributesOfItem(atPath: Extractions.root.appending(path: "extractions.tsv").path(percentEncoded: false))[.creationDate] as? Date)?.timeIntervalSince1970 ?? 0) - 3600
+        // The earlier of its birth and modification: Linux has no birth time to report through a container's mount.
+        let attributes = try? FileManager.default.attributesOfItem(atPath: Extractions.root.appending(path: "extractions.tsv").path(percentEncoded: false))
+        let made = [attributes?[.creationDate] as? Date, attributes?[.modificationDate] as? Date].compactMap(\.self).min()
+        let generated = Int64(made?.timeIntervalSince1970 ?? 0) - 3600
         var byPath: [[UInt8]: TreeItem] = [:]
         for item in actual {
             byPath[Array(item.path.utf8)] = item

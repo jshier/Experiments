@@ -1,5 +1,5 @@
 import Bytes
-import BytesAsync
+public import BytesAsync
 import BytesCompressionAsync
 public import Disk
 import Foundation
@@ -87,10 +87,14 @@ extension DiskCompressionMode: RawRepresentable {
 /// ``XIPArchive/extract(to:options:)``. The tree is written by Disk (`Disk/ARCHITECTURE.md`): these map onto its
 /// `ExtractionSettings` and `DestinationOptions`.
 public struct AEAExtractionOptions: Sendable {
-    public init() {}
+    /// Options for a machine with `resources`, by default this one: ``read``'s decoders and memory, ``disk``'s widths.
+    public init(resources: SystemResources = .current) {
+        read = AEAReadOptions(resources: resources)
+        disk = ExtractionSettings(resources: resources)
+    }
 
     /// Decoding: decoders, decoder, input, checks.
-    public var read = AEAReadOptions()
+    public var read: AEAReadOptions
     /// How Disk writes: `writers` (child tasks writing files, and compressing them with
     /// ``DiskCompressionMode/archived``: one per performance core by default), `fileSystemWidth` (writers in file
     /// system calls at once; APFS contends beyond a few, so compression runs outside this limit and the calls inside
@@ -115,7 +119,7 @@ public struct AEAExtractionOptions: Sendable {
     /// extract`, bsdtar, and `ditto -x` keep the later entry (`aa` and `ditto` under the first's name, bsdtar and Disk
     /// under the later's). bsdcpio keeps the first without `-u`, as it keeps any existing file; Archive Utility keeps
     /// the first (`.keepFirst`). ``AEAStatistics/duplicatesDropped`` counts what was left out.
-    public var disk = ExtractionSettings()
+    public var disk: ExtractionSettings
     /// How files are stored: compressed as the archive asks, or not.
     public var diskCompression = DiskCompressionMode.archived
     /// Replace existing files and links (otherwise an existing one is an error). Existing directories are reused.
@@ -283,16 +287,30 @@ public enum StreamFormat: Sendable {
     case cpio
     /// tar (v7, ustar, pax, GNU): a `.tar` or a compressed tar.
     case tar
+    /// `ar` (BSD and GNU long names): a `.a` or `.ar`, a `.deb`'s container.
+    case ar
+    /// An RPM's stripped cpio payload, its metadata in the package's header: walked only through ``StreamArchive``,
+    /// which holds the header (``Lister`` and ``Extractor`` given this format alone throw).
+    case rpm
+    /// tar from a split file (`NAME.tar.001`, …): one that doesn't end with a zero block is missing its last parts.
+    case splitTar
 }
 
 extension StreamFormat {
     /// Walks `source`'s entries into `sink` with this format's walker.
-    nonisolated(nonsending) func walk<Sink: ArchiveSink & ~Copyable>(_ source: some ChunkSource, into sink: inout Sink) async throws(AEAError) {
+    nonisolated(nonsending) func walk<Sink: ArchiveSink & ~Copyable>(
+        _ source: some ChunkSource, into sink: inout Sink, files: RPMHeader? = nil
+    ) async throws(AEAError) {
         switch self {
         case .appleArchive: try await ArchiveWalker.walk(source, into: &sink)
         case .xipCpio: try await CpioWalker.walk(source, into: &sink, policy: .xip)
         case .cpio: try await CpioWalker.walk(source, into: &sink, policy: .archive)
         case .tar: try await TarWalker.walk(source, into: &sink)
+        case .ar: try await ArWalker.walk(source, into: &sink)
+        case .rpm:
+            guard let files else { throw .invalidArchive("an RPM payload without its header") }
+            try await RPMStrippedWalker.walk(source, into: &sink, header: files)
+        case .splitTar: try await TarWalker.walk(source, into: &sink, requiresEnd: true)
         }
     }
 }
@@ -336,11 +354,20 @@ public enum Extractor {
         _ source: some ChunkSource, format: StreamFormat = .appleArchive, into target: Destination, options: AEAExtractionOptions,
         expectedBytes: Int = 0, reader: any RewalkableArchive? = nil
     ) async throws(AEAError) -> AEAStatistics {
+        try await extract(source, format: format, into: target, options: options, expectedBytes: expectedBytes, reader: reader, package: nil)
+    }
+
+    /// ``extract(_:format:into:options:expectedBytes:reader:)``, of a package's data stream: with `package`, what it
+    /// adds (a `.deb`'s control files, walked into the same extraction first; an RPM's file table).
+    nonisolated(nonsending) static func extract(
+        _ source: some ChunkSource, format: StreamFormat, into target: Destination, options: AEAExtractionOptions,
+        expectedBytes: Int, reader: any RewalkableArchive?, package: PackageWalk?
+    ) async throws(AEAError) -> AEAStatistics {
         let started = MonotonicClock.now
         options.disk.progress?.setExpected(entries: 0, bytes: max(0, expectedBytes))
         let outcome: Result<AEAStatistics, AEAError> = await source.withDecoding { _ in
             do throws(AEAError) {
-                return try await .success(extract(source, format: format, into: target, options: options, reader: reader))
+                return try await .success(walkAndExtract(source, format: format, into: target, options: options, reader: reader, package: package))
             } catch {
                 return .failure(error)
             }
@@ -350,6 +377,8 @@ public enum Extractor {
         var statistics = try outcome.get()
         statistics.seconds = MonotonicClock.seconds(since: started)
         statistics.unreleasedBuffers = source.pools.reduce(0) { $0 + $1.buffersInUse }
+            + (package?.control?.pools.reduce(0) { $0 + $1.buffersInUse } ?? 0)
+            + (package?.lateControl?.pools.reduce(0) { $0 + $1.buffersInUse } ?? 0)
         return statistics
     }
 
@@ -358,17 +387,38 @@ public enum Extractor {
     ///
     /// - Throws: What the walk throws; ``AEAError/invalidArchive(_:)`` if a file's entry isn't found again.
     private nonisolated(nonsending) static func walkAgain(
-        _ archive: any RewalkableArchive, format: StreamFormat, files: [FilterState.LateFile], late: LatePool, options: AEAExtractionOptions,
-        compression: inout DiskCompressionCounts, planner: inout Planner<SegmentContents>, walkedEntries: inout Int
+        _ archive: any RewalkableArchive, format: StreamFormat, files: [FilterState.LateFile], late: LatePool, lateControl: LatePool?,
+        options: AEAExtractionOptions,
+        compression: inout DiskCompressionCounts, planner: inout Planner<SegmentContents>, walkedEntries: inout Int, package: PackageWalk?
     ) async throws(AEAError) {
         let source = try archive.extractionSource(options)
         // tar's attachments by path came to the late files from the first walk (``ExtractionSink/applyHeldAttachments()``).
-        var sink = LateFileSink(planner, files: files, late: late, options: options, diskCompression: compression, attachesByPath: format != .tar)
-        let failure: AEAError? = await source.withDecoding { _ in
+        var sink = LateFileSink(
+            planner, files: files, late: late, lateControl: lateControl, options: options, diskCompression: compression,
+            attachesByPath: format != .tar && format != .splitTar
+        )
+        // A `.deb`'s control archive too, when a refused file is in it (its entries' offsets marked).
+        var controlFailure: AEAError?
+        if let package, files.contains(where: { $0.refused.headerOffset & PackageWalk.partBit != 0 }) {
+            var control = package
+            control.control = package.lateControl
+            do throws(AEAError) {
+                try await control.walkControl(into: &sink, offsetBit: PackageWalk.partBit, prepared: { pool, sink in
+                    sink.attach(pool, ofControl: true)
+                })
+            } catch {
+                controlFailure = error
+            }
+        }
+        let failure: AEAError? = controlFailure != nil || sink.isDone ? controlFailure : await source.withDecoding { _ in
             do throws(AEAError) {
                 try await source.prepare()
                 sink.attach(source.pool)
-                try await format.walk(source, into: &sink)
+                if let package {
+                    try await package.walkData(source, format: format, into: &sink, offsetBit: 0)
+                } else {
+                    try await format.walk(source, into: &sink)
+                }
                 return nil
             } catch {
                 return error
@@ -384,9 +434,9 @@ public enum Extractor {
     }
 
     /// The extraction inside the decoding: once the source knows its pool, Disk's extraction with the walk as its plan.
-    private nonisolated(nonsending) static func extract(
+    private nonisolated(nonsending) static func walkAndExtract(
         _ source: some ChunkSource, format: StreamFormat, into destination: Destination, options: AEAExtractionOptions,
-        reader: any RewalkableArchive?
+        reader: any RewalkableArchive?, package: PackageWalk?
     ) async throws(AEAError) -> AEAStatistics {
         try await source.prepare()
         let pool = source.pool
@@ -396,19 +446,34 @@ public enum Extractor {
         let report: ExtractionReport<Never>
         // With a filter: the pool of the second walk, which makes hard links whose file was refused.
         let late = options.filter != nil ? LatePool() : nil
+        // A `.deb`'s control files: the pool they're decoded into, held for the writers.
+        let prologue = package?.control == nil ? nil : LatePool()
+        let lateControl = package?.lateControl == nil ? nil : LatePool()
         // With a filter: entries made without attachments the walk couldn't hold (``FilterState/heldAttachmentLimit``).
         var attachmentFailures: [EntryFailure<Never>] = []
         do throws(ExtractionError<AEAError, Never>) {
-            report = try await Extraction.run(into: destination, source: SegmentContents(pool: pool, late: late), settings: settings) {
+            let contents = SegmentContents(pool: pool, late: late, prologue: prologue, lateControl: lateControl)
+            report = try await Extraction.run(into: destination, source: contents, settings: settings) {
                 (planner: inout Planner<SegmentContents>) async throws(AEAError) in
                 // The sink holds the planner while the walk runs, and hands it back after.
                 var sink = ExtractionSink(
                     planner, pool: pool, options: options, keepsDirectoryTimes: format != .xipCpio || options.restoresXIPDirectoryTimes,
-                    linksByPath: format == .tar
+                    linksByPath: format == .tar || format == .splitTar
                 )
                 var failure: AEAError?
                 do throws(AEAError) {
-                    try await format.walk(source, into: &sink)
+                    if let package {
+                        if let prologue {
+                            try await package.walkControl(into: &sink, offsetBit: PackageWalk.partBit, prepared: { controlPool, sink in
+                                prologue.set(controlPool)
+                                sink.decodes(into: controlPool, asPrologue: true, contents: contents)
+                            })
+                            sink.decodes(into: pool, asPrologue: false, contents: contents)
+                        }
+                        try await package.walkData(source, format: format, into: &sink, offsetBit: 0, reservesControl: true)
+                    } else {
+                        try await format.walk(source, into: &sink)
+                    }
                 } catch {
                     failure = error
                 }
@@ -431,8 +496,8 @@ public enum Extractor {
                 if let late, !lateFiles.isEmpty {
                     guard let reader else { throw .invalidArchive("hard links whose file was refused, with no archive to walk again") }
                     try await walkAgain(
-                        reader, format: format, files: lateFiles, late: late, options: options, compression: &compression, planner: &planner,
-                        walkedEntries: &walked.walkedEntries
+                        reader, format: format, files: lateFiles, late: late, lateControl: lateControl, options: options, compression: &compression, planner: &planner,
+                        walkedEntries: &walked.walkedEntries, package: package
                     )
                 }
             }
@@ -480,10 +545,28 @@ public struct SegmentContents: PieceSource, Sendable {
     let pool: BlockBufferPool
     /// A filtered extraction's second walk's pool (``LatePool``), whose buffers ``Contents`` name below -1.
     let late: LatePool?
+    /// A `.deb`'s control files' pool, whose buffers ``Contents`` name below those (``prologueBase``).
+    let prologue: LatePool?
 
-    init(pool: BlockBufferPool, late: LatePool? = nil) {
+    /// Where the second pool's buffers start among the names below -1: far past any pool's count.
+    static let prologueBase = 1 << 40
+
+    /// The pool of a second walk of the control files, named from twice ``prologueBase``.
+    let lateControl: LatePool?
+
+    init(pool: BlockBufferPool, late: LatePool? = nil, prologue: LatePool? = nil, lateControl: LatePool? = nil) {
         self.pool = pool
         self.late = late
+        self.prologue = prologue
+        self.lateControl = lateControl
+    }
+
+    /// The pool and index a buffer below -1 names.
+    private func other(_ buffer: Int) -> (pool: BlockBufferPool?, index: Int) {
+        let number = -2 - buffer
+        if number < Self.prologueBase { return (late?.pool, number) }
+        if number < 2 * Self.prologueBase { return (prologue?.pool, number - Self.prologueBase) }
+        return (lateControl?.pool, number - 2 * Self.prologueBase)
     }
 
     /// One or two ranges of buffers: offsets from each buffer's segment base. A buffer below -1 is buffer `-2 - buffer`
@@ -502,39 +585,43 @@ public struct SegmentContents: PieceSource, Sendable {
             if contents.buffer >= 0 {
                 // The job's reference keeps the buffer's bytes until `release`, after the write.
                 try await output.write(pool.bytes(contents.buffer, at: contents.offset, count: contents.count))
-            } else if contents.buffer < -1, let pool = late?.pool {
-                // A buffer of the second walk, held the same way.
-                try await output.write(pool.bytes(-2 - contents.buffer, at: contents.offset, count: contents.count))
+            } else if contents.buffer < -1, case let (pool?, index) = other(contents.buffer) {
+                // A buffer of another walk's pool, held the same way.
+                try await output.write(pool.bytes(index, at: contents.offset, count: contents.count))
             }
             if contents.secondBuffer >= 0 {
                 // Same, for the second buffer.
                 try await output.write(pool.bytes(contents.secondBuffer, at: contents.secondOffset, count: contents.secondCount))
-            } else if contents.secondBuffer < -1, let pool = late?.pool {
-                try await output.write(pool.bytes(-2 - contents.secondBuffer, at: contents.secondOffset, count: contents.secondCount))
+            } else if contents.secondBuffer < -1, case let (pool?, index) = other(contents.secondBuffer) {
+                try await output.write(pool.bytes(index, at: contents.secondOffset, count: contents.secondCount))
             }
         }
     }
 
     public func release(_ contents: Contents) {
-        if contents.buffer >= 0 { pool.release(contents.buffer) } else if contents.buffer < -1 { late?.pool?.release(-2 - contents.buffer) }
+        if contents.buffer >= 0 {
+            pool.release(contents.buffer)
+        } else if contents.buffer < -1, case let (pool?, index) = other(contents.buffer) {
+            pool.release(index)
+        }
         if contents.secondBuffer >= 0 {
             pool.release(contents.secondBuffer)
-        } else if contents.secondBuffer < -1 {
-            late?.pool?.release(-2 - contents.secondBuffer)
+        } else if contents.secondBuffer < -1, case let (pool?, index) = other(contents.secondBuffer) {
+            pool.release(index)
         }
     }
 
     public func retain(_ contents: Contents) {
         // Pieces only: one range.
-        if contents.buffer >= 0 { pool.retain(contents.buffer) } else { late?.pool?.retain(-2 - contents.buffer) }
+        if contents.buffer >= 0 { pool.retain(contents.buffer) } else if case let (pool?, index) = other(contents.buffer) { pool.retain(index) }
     }
 
     public func withPiece<R>(_ contents: Contents, _ body: (inout MutableRawSpan) throws(DiskError) -> R) throws(DiskError) -> R {
         // A piece's range of its buffer, held by the job until its last release, and read by no one else (the walker
         // reads only past it, and the buffer's next user gets it after the release).
         if contents.buffer >= 0 { return try pool.withMutableBytes(contents.buffer, at: contents.offset, count: contents.count, body) }
-        guard let pool = late?.pool else { throw .refused("a piece of a second walk's buffer without its pool") }
-        return try pool.withMutableBytes(-2 - contents.buffer, at: contents.offset, count: contents.count, body)
+        guard case let (pool?, index) = other(contents.buffer) else { throw .refused("a piece of another walk's buffer without its pool") }
+        return try pool.withMutableBytes(index, at: contents.offset, count: contents.count, body)
     }
 }
 
@@ -670,7 +757,13 @@ struct FilterState {
 /// to their entry once it ends.
 public struct ExtractionSink: ArchiveSink, ~Copyable {
     private var planner: Planner<SegmentContents>
-    let pool: BlockBufferPool
+    /// The pool the current walk's buffers are of.
+    private(set) var pool: BlockBufferPool
+    /// What releases a buffer by the name its ``SegmentContents/Contents`` gives it, and that name of buffer `n`:
+    /// `(n ^ nameMask) &+ nameBase` (`n` itself, except for a `.deb`'s control files).
+    private var holder: SegmentContents
+    private var nameMask = 0
+    private var nameBase = 0
     private let mode: DiskCompressionMode
     private let restoresOwnership: Bool
     private let restoresDestinationMetadata: Bool
@@ -678,9 +771,9 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
     private let keepsDirectoryTimes: Bool
     private let progress: ExtractionProgress?
     /// Files up to this size are written whole even when they cross a segment boundary (they span two at most).
-    private let smallSpanLimit: Int
+    private var smallSpanLimit: Int
     /// The segments' size: every piece of a large file but the first and last is a whole segment.
-    private let segmentSize: Int
+    private var segmentSize: Int
     /// ``AEAExtractionOptions/maximumMetadataByteCount``: the walker refuses more at the header.
     let maximumMetadataByteCount: Int
     var statistics = AEAStatistics()
@@ -734,6 +827,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
         }
         self.planner = planner
         self.pool = pool
+        holder = SegmentContents(pool: pool)
         mode = options.diskCompression
         restoresOwnership = options.restoresOwnership
         restoresDestinationMetadata = options.restoresDestinationMetadata
@@ -744,6 +838,20 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
         // A batch of chunks (1 MiB, Disk's staging buffer), or a segment if that's smaller.
         smallSpanLimit = min(1 << 20, pool.blockCapacity)
     }
+
+    /// The walk that follows takes its buffers from `pool`: a `.deb`'s control files' (`asPrologue`), or the data's.
+    mutating func decodes(into pool: BlockBufferPool, asPrologue: Bool, contents: SegmentContents) {
+        self.pool = pool
+        holder = contents
+        nameMask = asPrologue ? -1 : 0
+        nameBase = asPrologue ? -1 - SegmentContents.prologueBase : 0
+        segmentSize = pool.blockCapacity
+        smallSpanLimit = min(1 << 20, pool.blockCapacity)
+    }
+
+    /// Buffer `buffer` of ``pool`` as ``SegmentContents/Contents`` names it.
+    @inline(__always)
+    private func named(_ buffer: Int) -> Int { (buffer ^ nameMask) &+ nameBase }
 
     /// The buffers a walk holds while it waits for its next block of up to `blockCapacity` bytes (a source's
     /// `consumerBuffers`): for a listing (`held` 0), the block it read; for an extraction, also the earlier pieces of a
@@ -760,10 +868,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
     /// After the walk: releases what's held for a file that never got its second range, sets the progress's exact
     /// totals if the walk got to the end, and hands the planner back.
     consuming func finish(walked: Bool) -> Planner<SegmentContents> {
-        if let pending {
-            if pending.buffer >= 0 { pool.release(pending.buffer) }
-            if pending.secondBuffer >= 0 { pool.release(pending.secondBuffer) }
-        }
+        if let pending { holder.release(pending) }
         if walked, let progress {
             progress.setExpected(entries: planned.entries, bytes: planned.bytes)
         }
@@ -900,7 +1005,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
         do throws(DiskError) {
             entryPath = try EntryPath(validating: pathStorage.span.bytes.extracting(0..<pathCount))
         } catch {
-            SegmentContents(pool: pool).release(contents)
+            holder.release(contents)
             throw error
         }
         token = try await planner.file(
@@ -918,11 +1023,11 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
             // The second range of a small file across a segment boundary.
             pending = nil
             pool.retain(buffer)
-            contents.secondBuffer = buffer
+            contents.secondBuffer = named(buffer)
             contents.secondOffset = offset
             contents.secondCount = count
             guard fileOffset == contents.count, fileOffset + count == size else {
-                SegmentContents(pool: pool).release(contents)
+                holder.release(contents)
                 throw .invalidArchive("a small file spans more than two segments")
             }
             try await rethrowingAsync(as: { AEAError($0) }) { () async throws(DiskError) in
@@ -934,13 +1039,13 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
             if fileOffset == 0, count == size {
                 // The whole file in one buffer: one job.
                 pool.retain(buffer)
-                try await planFile(size: size, contents: SegmentContents.Contents(buffer: buffer, offset: offset, count: count))
+                try await planFile(size: size, contents: SegmentContents.Contents(buffer: named(buffer), offset: offset, count: count))
                 return
             }
             if fileOffset == 0, size <= smallSpanLimit {
                 // A small file across a segment boundary: one job with two ranges, queued with the second.
                 pool.retain(buffer)
-                pending = SegmentContents.Contents(buffer: buffer, offset: offset, count: count)
+                pending = SegmentContents.Contents(buffer: named(buffer), offset: offset, count: count)
                 return
             }
             if fileOffset == 0 {
@@ -957,7 +1062,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
             }
             guard let largeFile else { return }
             pool.retain(buffer)
-            try await planner.piece(SegmentContents.Contents(buffer: buffer, offset: offset, count: count), of: largeFile, at: fileOffset, count: count)
+            try await planner.piece(SegmentContents.Contents(buffer: named(buffer), offset: offset, count: count), of: largeFile, at: fileOffset, count: count)
         }
     }
 
@@ -1236,7 +1341,10 @@ struct LateFileSink: ArchiveSink, ~Copyable {
     private let files: [FilterState.LateFile]
     private let byHeader: [Int: Int]
     private let late: LatePool
+    private let lateControl: LatePool?
     private var pool: BlockBufferPool?
+    /// Where this walk's buffers' names start (``SegmentContents``).
+    private var nameBase = 0
     private let mode: DiskCompressionMode
     private let restoresOwnership: Bool
     let maximumMetadataByteCount: Int
@@ -1264,9 +1372,10 @@ struct LateFileSink: ArchiveSink, ~Copyable {
     private let attachesByPath: Bool
 
     init(
-        _ planner: consuming Planner<SegmentContents>, files: [FilterState.LateFile], late: LatePool, options: AEAExtractionOptions,
-        diskCompression: DiskCompressionCounts, attachesByPath: Bool
+        _ planner: consuming Planner<SegmentContents>, files: [FilterState.LateFile], late: LatePool, lateControl: LatePool?,
+        options: AEAExtractionOptions, diskCompression: DiskCompressionCounts, attachesByPath: Bool
     ) {
+        self.lateControl = lateControl
         self.attachesByPath = attachesByPath
         self.planner = planner
         self.files = files
@@ -1291,19 +1400,23 @@ struct LateFileSink: ArchiveSink, ~Copyable {
     var isWalkComplete: Bool { isDone }
 
     /// The walk's pool, once its source is prepared: its buffers are named to the writers through ``LatePool``.
-    mutating func attach(_ pool: BlockBufferPool) {
+    mutating func attach(_ pool: BlockBufferPool, ofControl: Bool = false) {
         self.pool = pool
-        late.set(pool)
+        if ofControl { lateControl!.set(pool) } else { late.set(pool) }
+        nameBase = ofControl ? 2 * SegmentContents.prologueBase : 0
     }
+
+    /// What releases a buffer by its name (a second walk's names never reach `pool` itself).
+    private var holder: SegmentContents { SegmentContents(pool: pool!, late: late, lateControl: lateControl) }
 
     /// After the walk: releases what's held for a file that never got its second range, and hands the planner back.
     consuming func finish() -> Planner<SegmentContents> {
-        if let pending { SegmentContents(pool: pool!, late: late).release(pending) }
+        if let pending { holder.release(pending) }
         return planner
     }
 
     /// A buffer of this walk's pool, as ``SegmentContents/Contents`` names it.
-    private static func named(_ buffer: Int) -> Int { -2 - buffer }
+    private func named(_ buffer: Int) -> Int { -2 - nameBase - buffer }
 
     mutating func entryStarts(at offset: Int) {
         nextHeaderOffset = offset
@@ -1340,7 +1453,7 @@ struct LateFileSink: ArchiveSink, ~Copyable {
         do throws(DiskError) {
             entryPath = try EntryPath(validating: file.path.span.bytes)
         } catch {
-            SegmentContents(pool: pool!, late: late).release(contents)
+            holder.release(contents)
             throw error
         }
         token = try await planner.file(
@@ -1358,11 +1471,11 @@ struct LateFileSink: ArchiveSink, ~Copyable {
             // The second range of a small file across a segment boundary.
             pending = nil
             pool.retain(buffer)
-            contents.secondBuffer = Self.named(buffer)
+            contents.secondBuffer = named(buffer)
             contents.secondOffset = offset
             contents.secondCount = count
             guard fileOffset == contents.count, fileOffset + count == size else {
-                SegmentContents(pool: pool, late: late).release(contents)
+                holder.release(contents)
                 throw .invalidArchive("a small file spans more than two segments")
             }
             try await rethrowingAsync(as: { AEAError($0) }) { () async throws(DiskError) in
@@ -1373,12 +1486,12 @@ struct LateFileSink: ArchiveSink, ~Copyable {
         try await rethrowingAsync(as: { AEAError($0) }) { () async throws(DiskError) in
             if fileOffset == 0, count == size {
                 pool.retain(buffer)
-                try await planFile(size: size, contents: SegmentContents.Contents(buffer: Self.named(buffer), offset: offset, count: count))
+                try await planFile(size: size, contents: SegmentContents.Contents(buffer: named(buffer), offset: offset, count: count))
                 return
             }
             if fileOffset == 0, size <= smallSpanLimit {
                 pool.retain(buffer)
-                pending = SegmentContents.Contents(buffer: Self.named(buffer), offset: offset, count: count)
+                pending = SegmentContents.Contents(buffer: named(buffer), offset: offset, count: count)
                 return
             }
             if fileOffset == 0 {
@@ -1394,7 +1507,7 @@ struct LateFileSink: ArchiveSink, ~Copyable {
             guard let largeFile else { return }
             pool.retain(buffer)
             try await planner.piece(
-                SegmentContents.Contents(buffer: Self.named(buffer), offset: offset, count: count), of: largeFile, at: fileOffset, count: count
+                SegmentContents.Contents(buffer: named(buffer), offset: offset, count: count), of: largeFile, at: fileOffset, count: count
             )
         }
     }

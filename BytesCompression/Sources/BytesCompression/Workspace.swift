@@ -4,6 +4,8 @@
 
 #if canImport(Darwin)
 internal import Darwin
+#elseif canImport(Glibc)
+internal import Glibc
 #endif
 
 /// Where the workspaces' memory comes from: malloc for most, the system's own pages for large ones.
@@ -12,6 +14,7 @@ internal import Darwin
 /// touched 96 MiB window, freed, stayed in it (as did four of them, 385 MB), and neither time nor
 /// `malloc_zone_pressure_relief` gave it back (2026-11-25, RESULTS.md). Pages mapped here go back to the system when
 /// they're unmapped, so a decoder freeing a large window gives its memory back at once. They also start zeroed.
+/// (glibc on Linux likewise: it maps large blocks itself only until the first free of one raises its threshold.)
 enum CodecMemory {
     /// Allocations at least this large are mapped: streaming windows for large dictionaries (Zstandard's past 8 MiB, raw
     /// LZMA's and xz's from `xz -5`'s 12 MiB window), not the codecs' tables (bzip2's 7.8 MB is the largest) or HTTP's
@@ -24,7 +27,7 @@ enum CodecMemory {
     /// - Returns: The memory, and whether it's already zeroed (mapped pages are).
     static func allocate(byteCount: Int, alignment: Int) -> (base: UnsafeMutableRawPointer, isZeroed: Bool) {
         let byteCount = max(byteCount, 1)
-        #if canImport(Darwin)
+        #if canImport(Darwin) || canImport(Glibc)
         if byteCount >= mappedThreshold {
             // Unsafe: an anonymous private mapping. Safe: `byteCount` bytes, page-aligned (more than any alignment
             // asked here), zero-filled, owned by the caller until `deallocate` unmaps it.
@@ -41,7 +44,7 @@ enum CodecMemory {
 
     /// Frees what ``allocate(byteCount:alignment:)`` returned for the same `byteCount`.
     static func deallocate(_ base: UnsafeMutableRawPointer, byteCount: Int) {
-        #if canImport(Darwin)
+        #if canImport(Darwin) || canImport(Glibc)
         if max(byteCount, 1) >= mappedThreshold {
             // Unsafe: unmapping. Safe: exactly the mapping `allocate` made for this size, unmapped once.
             _ = unsafe munmap(base, byteCount)

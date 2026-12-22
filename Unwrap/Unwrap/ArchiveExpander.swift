@@ -53,7 +53,8 @@ public struct ExpansionSelection: Equatable, Sendable {
 public enum ExpansionOutcome: Equatable, Sendable {
     /// Published at this URL (the single top-level item, or the folder holding several), with a warning for the user
     /// if the volume couldn't hold everything they should know about: items it couldn't quarantine (Gatekeeper won't
-    /// check them) or couldn't make (``ExpansionFailure/warning(for:)``).
+    /// check them) or couldn't make, or the archive itself is damaged beside what it lists (``ArchiveExpansion``'s
+    /// `warning(for:)`).
     case expanded(URL, warning: String? = nil)
     /// Failed with this message; nothing was left behind.
     case failed(String)

@@ -31,6 +31,35 @@ import Unwrap
         }
     }
 
+    /// A RAR5 archive of `one.txt` without its end block: everything it lists comes out, with a warning saying what's
+    /// wrong with the archive, which stays where it is; its inspector says so too.
+    @Test func `an archive damaged beside its entries expands with a warning`() async throws {
+        try await withTemporaryDirectory { directory in
+            let bytes: [UInt8] = [
+                0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00, 0xC5, 0x1A, 0x33, 0x32, 0x03, 0x01, 0x00, 0x00, 0x71, 0x36, 0xE1, 0xA7, 0x16, 0x02,
+                0x02, 0x03, 0x04, 0x03, 0xA4, 0x83, 0x02, 0xF1, 0x86, 0x6C, 0x7A, 0x00, 0x01, 0x07, 0x6F, 0x6E, 0x65, 0x2E, 0x74, 0x78, 0x74, 0x6F,
+                0x6E, 0x65,
+            ]
+            let archive = directory.appending(path: "cut.rar")
+            try Data(bytes).write(to: archive)
+            let outcome = await LiveArchiveExpander(journal: nil).expand(archive, id: UUID(), credentials: ArchiveCredentials())
+            guard case let .expanded(item, warning) = outcome else {
+                Issue.record("\(outcome)")
+                return
+            }
+            #expect(item == directory.appending(path: "one.txt"))
+            #expect(try Data(contentsOf: item) == Data("one".utf8))
+            #expect(warning?.contains("no end-of-archive block") == true, "\(warning ?? "no warning")")
+            #expect(try Data(contentsOf: archive) == Data(bytes))
+
+            let inspector = LiveArchiveInspector()
+            let id = UUID()
+            #expect(await inspector.read(archive, id: id, credentials: ArchiveCredentials()) == .read)
+            #expect(await inspector.problem(of: id)?.contains("no end-of-archive block") == true)
+            inspector.close(id)
+        }
+    }
+
     /// A single compressed file expands to one file beside it, named for it (`gzip`'s own output here).
     @Test func `a compressed file expands to the file it holds`() async throws {
         try await withTemporaryDirectory { directory in

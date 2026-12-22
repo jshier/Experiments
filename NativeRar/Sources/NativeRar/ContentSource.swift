@@ -332,10 +332,10 @@ final class SourceState: Sendable {
         probe = options.probe
         let packedChecks = PackedChecksumLog()
         self.packedChecks = packedChecks
-        let maximumDictionarySize = options.maximumDictionarySize, probe = options.probe
+        let maximumDictionarySize = options.maximumDictionarySize, probe = options.probe, readsWhole = options.readsWhole
         kits = WriterLocal(writers: writers) {
             WriterKit(reader: DataReader(
-                archive: archive, maximumDictionarySize: maximumDictionarySize, probe: probe, packedChecks: packedChecks
+                archive: archive, maximumDictionarySize: maximumDictionarySize, probe: probe, packedChecks: packedChecks, readsWhole: readsWhole
             ))
         }
         beforeWrite = options.beforeWrite

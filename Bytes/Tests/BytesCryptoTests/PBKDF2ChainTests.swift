@@ -118,6 +118,99 @@ import CommonCrypto
                           "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783")
     }
 
+    /// The chain as RFC 8018 defines it, an HMAC an iteration through the public HMAC API: the reference for SHA-1's and
+    /// SHA-256's word loops (and what `iterate` did for every hash before them). Returns T at every count from 1 to
+    /// `iterations`.
+    static func referenceValues<H: HashFunction>(_: H.Type, _ password: [UInt8], _ salt: [UInt8], blockIndex: UInt32 = 1,
+                                                 iterations: Int) -> [[UInt8]] {
+        var mac = HMAC<H>(key: password.span.bytes)
+        mac.update(salt.span.bytes)
+        let index: [UInt8] = [UInt8(blockIndex >> 24), UInt8(truncatingIfNeeded: blockIndex >> 16),
+                              UInt8(truncatingIfNeeded: blockIndex >> 8), UInt8(truncatingIfNeeded: blockIndex)]
+        mac.update(index.span.bytes)
+        var u = mac.finalize()
+        var t = u
+        var values = [t]
+        for _ in 1..<max(iterations, 1) {
+            var next = HMAC<H>(key: password.span.bytes)
+            next.update(u.span.bytes)
+            u = next.finalize()
+            for byte in t.indices {
+                t[byte] ^= u[byte]
+            }
+            values.append(t)
+        }
+        return values
+    }
+
+    /// SHA-1's and SHA-256's word loops against the HMAC chain, one iteration at a time from 1 to 65 then to 1,000, for
+    /// passwords around a block's length (hashed first past 64 bytes) and salts around the padding's boundaries; SHA-512
+    /// (the HMAC path) alongside. `iterate(0)` changes nothing.
+    @Test(arguments: [0, 1, 20, 32, 63, 64, 65, 129, 200])
+    func wordLoopMatchesHMACChain(passwordLength: Int) {
+        var rng = SplitMix64(seed: UInt64(passwordLength) &+ 100)
+        let password = rng.bytes(passwordLength)
+        for saltLength in [0, 1, 16, 51, 52, 55, 56, 63, 64, 65, 119, 120, 200] {
+            let salt = rng.bytes(saltLength)
+            Self.checkSteps(SHA1.self, password, salt)
+            Self.checkSteps(SHA256.self, password, salt)
+        }
+        Self.checkSteps(SHA512.self, password, rng.bytes(16))
+    }
+
+    /// One chain stepped from 1 to 65 iterations, each count's value and `iterate(0)` checked, then (for the salts of 0 and
+    /// 16 bytes, to keep the debug run short) taken to 1,000.
+    static func checkSteps<H: HashFunction>(_: H.Type, _ password: [UInt8], _ salt: [UInt8]) {
+        let last = salt.count == 0 || salt.count == 16 ? 1000 : 65
+        let reference = referenceValues(H.self, password, salt, iterations: last)
+        var chain = PBKDF2.Chain<H>(password: password.span.bytes, salt: salt.span.bytes)
+        let context = "\(H.self), password \(password.count) B, salt \(salt.count) B"
+        for count in 1...65 {
+            #expect(value(chain) == reference[count - 1], "\(context), \(count)")
+            chain.iterate(0)
+            #expect(chain.iterationCount == count && value(chain) == reference[count - 1], "\(context), iterate(0) at \(count)")
+            chain.iterate(1)
+        }
+        guard last > 66 else { return }
+        chain.iterate(last - chain.iterationCount)
+        #expect(value(chain) == reference[last - 1], "\(context), \(last)")
+    }
+
+    /// Every salt length from 0 to 200, at 1, 2, and 3 iterations (the word loop's first and second steps), SHA-1 and
+    /// SHA-256, against the HMAC chain; and later blocks of a key (index 2 and 2³² − 1).
+    @Test func everySaltLength() {
+        var rng = SplitMix64(seed: 77)
+        let password = rng.bytes(24), salts = rng.bytes(200)
+        for saltLength in 0...200 {
+            let salt = Array(salts.prefix(saltLength))
+            for blockIndex: UInt32 in saltLength % 50 == 0 ? [1, 2, .max] : [1] {
+                let sha1 = Self.referenceValues(SHA1.self, password, salt, blockIndex: blockIndex, iterations: 3)
+                let sha256 = Self.referenceValues(SHA256.self, password, salt, blockIndex: blockIndex, iterations: 3)
+                var chain1 = PBKDF2.Chain<SHA1>(password: password.span.bytes, salt: salt.span.bytes, blockIndex: blockIndex)
+                var chain256 = PBKDF2.Chain<SHA256>(password: password.span.bytes, salt: salt.span.bytes, blockIndex: blockIndex)
+                for count in 1...3 {
+                    #expect(Self.value(chain1) == sha1[count - 1], "SHA-1, salt \(saltLength) B, block \(blockIndex), \(count)")
+                    #expect(Self.value(chain256) == sha256[count - 1], "SHA-256, salt \(saltLength) B, block \(blockIndex), \(count)")
+                    chain1.iterate(1)
+                    chain256.iterate(1)
+                }
+            }
+        }
+    }
+
+    /// RAR5's pattern for SHA-1 too: one chain read at N, N + 16, and N + 32 against the HMAC chain at each count.
+    @Test(arguments: [1, 2, 17, 1000])
+    func resumedSHA1MatchesHMACChain(n: Int) {
+        var rng = SplitMix64(seed: UInt64(n) &+ 9)
+        let password = rng.bytes(13), salt = rng.bytes(16)
+        let reference = Self.referenceValues(SHA1.self, password, salt, iterations: n + 32)
+        var chain = PBKDF2.Chain<SHA1>(password: password.span.bytes, salt: salt.span.bytes)
+        for (step, at) in [(n - 1, n), (16, n + 16), (16, n + 32)] {
+            chain.iterate(step)
+            #expect(chain.iterationCount == at && Self.value(chain) == reference[at - 1], "SHA-1 at \(at)")
+        }
+    }
+
     /// `wipe()` clears the chain's value (and its keyed HMAC, which the value no longer reveals).
     @Test func wipeClears() {
         var chain = PBKDF2.Chain<SHA256>(password: Array("secret".utf8).span.bytes, salt: Array("salt".utf8).span.bytes)

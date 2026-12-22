@@ -83,7 +83,7 @@ import Testing
         let path = directory.url.appending(path: "T.\(tool)").path(percentEncoded: false)
         switch tool {
         case "zip": try ExternalTool.run(#require(ExternalTool.systemTool("zip")), ["-q", "-r", "-y", path] + members, in: source)
-        case "cpio": try ExternalTool.run(#require(ExternalTool.systemTool("tar")), ["--format", "newc", "-cf", path] + members, in: source)
+        case "cpio": try ExternalTool.run(#require(ExternalTool.systemTool("bsdtar")), ["--format", "newc", "-cf", path] + members, in: source)
         default: try ExternalTool.run(#require(ExternalTool.systemTool("tar")), ["-cf", path] + members, in: source)
         }
         return try Archive.open(FilePath(path))

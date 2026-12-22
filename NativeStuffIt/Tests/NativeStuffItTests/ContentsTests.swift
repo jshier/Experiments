@@ -339,7 +339,7 @@ struct ContentsTests {
             }
             let tree = try readTree(out, including: [.contents, .attributes])
             #expect(tree["F/a"]?.contents == Array("hello".utf8) && tree["b"]?.contents == Array("world".utf8), "\(coded.0) \(blockSize)")
-            #expect(tree["F/a"]?.attributes?["com.apple.ResourceFork"] == Array("rsrc".utf8), "\(coded.0) \(blockSize)")
+            #expect(tree["F/a"]?.attributes?["com.apple.ResourceFork"] == TestDisk.current.kept(Array("rsrc".utf8), .extendedAttributes), "\(coded.0) \(blockSize)")
         }
     }
 

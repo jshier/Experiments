@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesAsync
 internal import Disk
 internal import Dispatch
 internal import Foundation
@@ -70,68 +71,68 @@ enum VolumeNames {
     }
 
     /// The first volume's name in new numbering (unrar's `VolNameToFirstName`): the number's rightmost digit 1, the
-    /// others 0. `nil` when the name has no number.
-    static func firstNew(_ name: [UInt8]) -> [UInt8]? {
-        var result = name
-        let end = numberPosition(name)
-        guard end > 0, isDigit(name[end]) else { return nil }
-        var digit = UInt8(ascii: "1")
-        var position = end
-        while position > 0, isDigit(result[position]) {
-            result[position] = digit
+    /// others 0, written over the name. `false`, the name unchanged, when it has no number.
+    static func makeFirstNew(_ name: inout [UInt8]) -> Bool {
+        setNumber(&name, lastDigit: UInt8(ascii: "1"))
+    }
+
+    /// The volume number's digits all 0 (`name.000.rar`), as some tools number sets from 0; `false`, the name unchanged,
+    /// when it has no number.
+    static func makeZeroNew(_ name: inout [UInt8]) -> Bool {
+        setNumber(&name, lastDigit: UInt8(ascii: "0"))
+    }
+
+    /// Sets the volume number's digits to 0 and its rightmost to `lastDigit`; `false` when the name has no number.
+    private static func setNumber(_ name: inout [UInt8], lastDigit: UInt8) -> Bool {
+        var position = numberPosition(name)
+        guard position > 0, isDigit(name[position]) else { return false }
+        var digit = lastDigit
+        while position > 0, isDigit(name[position]) {
+            name[position] = digit
             digit = UInt8(ascii: "0")
             position -= 1
         }
-        return result
-    }
-
-    /// The volume number's digits all 0 (`name.000.rar`), as some tools number sets from 0; `nil` when the name has no
-    /// number.
-    static func zeroNew(_ name: [UInt8]) -> [UInt8]? {
-        var result = name
-        var position = numberPosition(name)
-        guard position > 0, isDigit(name[position]) else { return nil }
-        while position > 0, isDigit(result[position]) {
-            result[position] = UInt8(ascii: "0")
-            position -= 1
-        }
-        return result
+        return true
     }
 
     /// The first volume's name in old numbering: the extension `rar`.
-    static func firstOld(_ name: [UInt8]) -> [UInt8] {
-        let base = extensionDot(name).map { Array(name[..<$0]) } ?? name
-        return base + Array(".rar".utf8)
+    static func makeFirstOld(_ name: inout [UInt8]) {
+        if let dot = extensionDot(name) { name.removeSubrange(dot...) }
+        name.append(contentsOf: ".rar".utf8)
     }
 
     /// A name as unrar's `NextVolumeName` starts from: `.rar` added when there's no extension, and a self-extractor's
     /// `.exe` or `.sfx` (or an empty extension) made `.rar`.
-    static func withVolumeExtension(_ name: [UInt8]) -> [UInt8] {
-        guard let dot = extensionDot(name) else { return name + Array(".rar".utf8) }
-        let ext = String(decoding: name[(dot + 1)...], as: UTF8.self).lowercased()
-        guard ext.isEmpty || ext == "exe" || ext == "sfx" else { return name }
-        return Array(name[...dot]) + Array("rar".utf8)
+    private static func makeVolumeExtension(_ name: inout [UInt8]) {
+        guard let dot = extensionDot(name) else {
+            name.append(contentsOf: ".rar".utf8)
+            return
+        }
+        let ext = name[(dot + 1)...]
+        // Letters in either case: a byte with 0x20 set is a lowercase letter only for that letter.
+        guard ext.isEmpty || ext.lazy.map({ $0 | 0x20 }).elementsEqual("exe".utf8) || ext.lazy.map({ $0 | 0x20 }).elementsEqual("sfx".utf8) else { return }
+        name.removeSubrange((dot + 1)...)
+        name.append(contentsOf: "rar".utf8)
     }
 
     /// The next volume's name in new numbering (unrar's `NextVolumeName`): the number incremented, a digit inserted on
-    /// a carry past its first. `nil` when the name has no number.
-    static func nextNew(_ name: [UInt8]) -> [UInt8]? {
-        let name = withVolumeExtension(name)
-        var result = name
+    /// a carry past its first, written over the name. `false` when it has no number.
+    static func makeNextNew(_ name: inout [UInt8]) -> Bool {
+        makeVolumeExtension(&name)
         var position = numberPosition(name)
-        guard position > 0, isDigit(name[position]) else { return nil }
+        guard position > 0, isDigit(name[position]) else { return false }
         while true {
-            result[position] += 1
-            guard result[position] == UInt8(ascii: "9") + 1 else { break }
-            result[position] = UInt8(ascii: "0")
+            name[position] += 1
+            guard name[position] == UInt8(ascii: "9") + 1 else { break }
+            name[position] = UInt8(ascii: "0")
             if position == 0 { break }
             position -= 1
-            if !isDigit(result[position]) {
-                result.insert(UInt8(ascii: "1"), at: position + 1)
+            if !isDigit(name[position]) {
+                name.insert(UInt8(ascii: "1"), at: position + 1)
                 break
             }
         }
-        return result
+        return true
     }
 
     /// The set a name shows it belongs to, from the name alone (no headers): new numbering's `name.partN.rar` (`part`
@@ -141,6 +142,7 @@ enum VolumeNames {
     static func set(of name: [UInt8]) -> (first: [UInt8], name: [UInt8], isNew: Bool)? {
         guard let dot = extensionDot(name), dot > 0 else { return nil }
         let ext = name[(dot + 1)...].map { $0 | 0x20 }
+        var first = name
         if ext.elementsEqual("rar".utf8) {
             // `name.partN.rar`: digits, then `part`, then a dot.
             var position = dot
@@ -150,37 +152,37 @@ enum VolumeNames {
             let part = Array(".part".utf8)
             if position < dot, position >= part.count,
                name[(position - part.count)..<position].map({ $0 | 0x20 }).elementsEqual(part),
-               let first = firstNew(name) {
+               makeFirstNew(&first) {
                 return (first, Array(name[..<(position - part.count)]), true)
             }
             return (name, Array(name[..<dot]), false)
         }
         // Old numbering: a letter from `r` to `z` and two digits.
         guard ext.count == 3, ext[0] >= UInt8(ascii: "r"), ext[0] <= UInt8(ascii: "z"), isDigit(ext[1]), isDigit(ext[2]) else { return nil }
-        return (firstOld(name), Array(name[..<dot]), false)
+        makeFirstOld(&first)
+        return (first, Array(name[..<dot]), false)
     }
 
     /// The next volume's name in old numbering: `rar` → `r00`, `r99` → `s00`, ….
-    static func nextOld(_ name: [UInt8]) -> [UInt8] {
-        let name = withVolumeExtension(name)
+    static func makeNextOld(_ name: inout [UInt8]) {
+        makeVolumeExtension(&name)
         guard let dot = extensionDot(name), name.count - dot >= 4, isDigit(name[dot + 2]), isDigit(name[dot + 3]) else {
             // The extension's first letter kept, its digits 00 (`.rar` → `.r00`).
-            guard let dot = extensionDot(name), dot + 1 < name.count else { return name + Array("00".utf8) }
-            return Array(name[...(dot + 1)]) + Array("00".utf8)
+            if let dot = extensionDot(name), dot + 1 < name.count { name.removeSubrange((dot + 2)...) }
+            name.append(contentsOf: "00".utf8)
+            return
         }
-        var result = name
-        var position = result.count - 1
+        var position = name.count - 1
         while true {
-            result[position] += 1
-            guard result[position] == UInt8(ascii: "9") + 1 else { break }
-            if position == 0 || result[position - 1] == UInt8(ascii: ".") {
-                result[position] = UInt8(ascii: "a")
+            name[position] += 1
+            guard name[position] == UInt8(ascii: "9") + 1 else { break }
+            if position == 0 || name[position - 1] == UInt8(ascii: ".") {
+                name[position] = UInt8(ascii: "a")
                 break
             }
-            result[position] = UInt8(ascii: "0")
+            name[position] = UInt8(ascii: "0")
             position -= 1
         }
-        return result
     }
 }
 
@@ -191,7 +193,11 @@ enum VolumeSet {
 
     /// Maps and parses the volume at `path`.
     static func open(_ path: FilePath, index: Int, keys: HeaderKeys? = nil) throws(RarError) -> OpenedVolume {
-        let file = try rethrowing(as: RarError.init) { () throws(DiskError) in try MappedFile(path: path) }
+        try open(rethrowing(as: RarError.init) { () throws(DiskError) in try MappedFile(path: path) }, path: path, index: index, keys: keys)
+    }
+
+    /// Parses the volume in `file`, mapped from `path`.
+    static func open(_ file: MappedFile, path: FilePath, index: Int, keys: HeaderKeys? = nil) throws(RarError) -> OpenedVolume {
         let headers = try HeaderParser.volume(file.bytes, index: index)
         guard headers.headerEncryption != nil, let keys, keys.password != nil else { return OpenedVolume(path: path, file: file, headers: headers) }
         // Encrypted headers, and a password: read again, decrypted into a shadow of the volume.
@@ -204,15 +210,14 @@ enum VolumeSet {
         let opened = try open(path, index: 0, keys: keys)
         let main = opened.headers.main
         guard main.isVolume, opened.headers.headerEncryption == nil || opened.shadow != nil else { return [opened] }
-        var ahead = ParsedAhead(from: opened, keys: keys)
-        var first = opened
-        if main.volumeNumber != 0 { first = try firstVolume(of: opened, ahead: &ahead) }
-        var volumes = [first]
+        var search = VolumeSearch(from: opened, keys: keys)
+        let first = main.volumeNumber != 0 ? try search.first() : opened
+        var volumes: [OpenedVolume] = []
+        volumes.reserveCapacity(search.aheadCount + 1)
+        volumes.append(first)
         while continues(volumes[volumes.count - 1]) {
             guard volumes.count < maximumVolumes else { throw .invalidHeader("archive (too many volumes)") }
-            let previous = volumes[volumes.count - 1]
-            let next = try nextVolume(after: previous, first: first, number: volumes.count, reusing: opened, ahead: &ahead)
-            volumes.append(next)
+            try volumes.append(search.next(after: volumes[volumes.count - 1], first: first, number: volumes.count))
         }
         return volumes
     }
@@ -221,87 +226,6 @@ enum VolumeSet {
     static func continues(_ volume: OpenedVolume) -> Bool {
         if volume.headers.nextVolume { return true }
         return volume.headers.continuing != nil
-    }
-
-    private static func directoryAndName(_ path: FilePath) -> (FilePath, [UInt8]) {
-        var directory = path
-        let name = directory.lastComponent.map { Array($0.string.utf8) } ?? []
-        directory.removeLastComponent()
-        return (directory, name)
-    }
-
-    private static func sibling(_ directory: FilePath, _ name: [UInt8]) -> FilePath {
-        directory.appending(String(decoding: name, as: UTF8.self))
-    }
-
-    private static func exists(_ path: FilePath) -> Bool {
-        var info = stat()
-        // Unsafe: `stat` reads a C string and writes `info`. Safe: the platform string lives for the call; `info` is a
-        // local `stat` the call fills.
-        return unsafe path.withPlatformString { unsafe stat($0, &info) } == 0 && info.st_mode & S_IFMT == S_IFREG
-    }
-
-    /// The set's first volume, from a later one.
-    private static func firstVolume(of opened: OpenedVolume, ahead: inout ParsedAhead) throws(RarError) -> OpenedVolume {
-        let (directory, name) = directoryAndName(opened.path)
-        var candidates: [[UInt8]] = []
-        if !VolumeNames.isOldNumbered(name), let new = VolumeNames.firstNew(name) {
-            candidates.append(new)
-            // A set numbered from 0 (`name.000.rar`): its `001` is the second volume (unrar's `VolNameToFirstName` stops at
-            // `001`; unrar then reads from the volume it was given rather than the set's first).
-            if let zero = VolumeNames.zeroNew(name), zero != new { candidates.append(zero) }
-        }
-        candidates.append(VolumeNames.firstOld(name))
-        for candidate in candidates {
-            let path = sibling(directory, candidate)
-            guard exists(path), let volume = try? open(path, index: 0, ahead: &ahead), isFirst(volume, of: opened) else { continue }
-            return volume
-        }
-        // A first volume with another extension (a self-extractor's `.exe`): any `base.*` that says it's first.
-        let base = VolumeNames.extensionDot(candidates[0]).map { Array(candidates[0][..<$0]) } ?? candidates[0]
-        let prefix = String(decoding: base + [UInt8(ascii: ".")], as: UTF8.self)
-        if let names = try? FileManager.default.contentsOfDirectory(atPath: directory.string) {
-            for other in names.sorted() where other.hasPrefix(prefix) && other.utf8.count > prefix.utf8.count {
-                let path = directory.appending(other)
-                guard path != opened.path, exists(path), let volume = try? open(path, index: 0, keys: ahead.keys), isFirst(volume, of: opened) else { continue }
-                return volume
-            }
-        }
-        throw .missingVolume(sibling(directory, candidates[0]).string)
-    }
-
-    private static func isFirst(_ volume: OpenedVolume, of later: OpenedVolume) -> Bool {
-        let main = volume.headers.main
-        return main.isVolume && main.volumeNumber == 0 && main.isSolid == later.headers.main.isSolid && (volume.headers.headerEncryption == nil) == (later.headers.headerEncryption == nil)
-    }
-
-    /// Volume `number` after `previous`: its new-numbering name if that's the set's, else its old-numbering one.
-    private static func nextVolume(after previous: OpenedVolume, first: OpenedVolume, number: Int, reusing opened: OpenedVolume, ahead: inout ParsedAhead) throws(RarError) -> OpenedVolume {
-        let (directory, name) = directoryAndName(previous.path)
-        // The new-numbering name first, then the old one (no array of candidates: two names, tried in turn).
-        let new = VolumeNames.isOldNumbered(name) ? nil : VolumeNames.nextNew(name)
-        let old = VolumeNames.nextOld(name)
-        var refused: (path: FilePath, error: RarError)?
-        for candidate in 0..<2 {
-            guard let candidateName = candidate == 0 ? new : old else { continue }
-            let path = sibling(directory, candidateName)
-            guard exists(path) else { continue }
-            do throws(RarError) {
-                // The volume the archive was opened with is mapped once.
-                let volume = try path == opened.path ? opened : open(path, index: number, ahead: &ahead)
-                try check(volume, number: number, after: previous, first: first)
-                return volume
-            } catch {
-                if refused == nil { refused = (path, error) }
-            }
-        }
-        if let refused {
-            switch refused.error {
-            case .disk, .truncated: throw refused.error
-            default: throw .wrongVolume(refused.path.string)
-            }
-        }
-        throw .missingVolume(sibling(directory, new ?? old).string)
     }
 
     /// Whether `volume` is the set's volume `number`, following `previous`.
@@ -334,111 +258,324 @@ extension FileHeader {
     var isUnsplitService: Bool { isService && !splitBefore && !splitAfter }
 }
 
-extension VolumeSet {
-    /// Opens `path` as volume `index`: from `ahead` if it was opened there.
-    private static func open(_ path: FilePath, index: Int, ahead: inout ParsedAhead) throws(RarError) -> OpenedVolume {
-        if let volume = try ahead.take(path, index: index) { return volume }
-        return try open(path, index: index, keys: ahead.keys)
+/// The files beside the opened volume, asked for by name: one buffer holds the path, its name written in place (no path
+/// or string made per name tried).
+struct VolumeSiblings {
+    /// The opened volume's directory, up to and including its last `/` (nothing for a relative name), then the name
+    /// asked for last and a NUL.
+    private var path: [UInt8]
+    private let directoryCount: Int
+    /// The opened volume's name.
+    let openedName: [UInt8]
+
+    init(of opened: FilePath) {
+        // Unsafe: the path's C string. Safe: it lives for the call, which copies its bytes.
+        var bytes = unsafe opened.withPlatformString { unsafe [UInt8](UnsafeRawBufferPointer(start: $0, count: strlen($0))) }
+        directoryCount = (bytes.lastIndex(of: UInt8(ascii: "/")) ?? -1) + 1
+        openedName = Array(bytes[directoryCount...])
+        // Room for a name with a digit more, or an extension added.
+        bytes.reserveCapacity(bytes.count + 8)
+        path = bytes
     }
 
-    /// The set's other volumes, opened ahead of the search and all at once: opening one walks its headers, a page
-    /// fault each on a cold file (6,715 in sg2's 7 volumes: 0.48 s cold, 0.023 s warm), and a volume's walk doesn't
-    /// depend on another's. The search (`volumes(from:)`) still decides every volume as before; it takes one from here
-    /// only where its path and number are the ones opened, and the rest are dropped (unmapped) with this.
-    ///
-    /// The names follow from the opened volume's alone, as the search tries them: the first (if the opened one isn't), then
-    /// each next, the new-numbering name if it exists, else the old one; up to the first missing, in batches (4, doubling up to
-    /// a core's worth), and no batch after one whose volume fails, has another number, or ends the set. (Unbounded, 33
-    /// non-member names after sg2 doubled its open, and on volumes `MappedFile` copies, each was copied.)
-    struct ParsedAhead {
-        private var volumes: [FilePath: (index: Int, result: Result<OpenedVolume, RarError>)] = [:]
-        /// How encrypted headers are read (the volumes opened here and by the search).
-        private(set) var keys: HeaderKeys?
+    private mutating func set(_ name: [UInt8]) {
+        path.removeSubrange(directoryCount...)
+        path.append(contentsOf: name)
+        path.append(0)
+    }
 
-        init() {}
+    /// Whether `name` is a regular file.
+    mutating func exists(_ name: [UInt8]) -> Bool {
+        set(name)
+        var info = stat()
+        // Unsafe: `stat` reads a C string and writes `info`. Safe: `path` ends with a NUL and lives for the call; `info`
+        // is a local `stat` the call fills.
+        return path.withUnsafeBytes { unsafe stat($0.baseAddress!.assumingMemoryBound(to: CChar.self), &info) } == 0 && info.st_mode & S_IFMT == S_IFREG
+    }
 
-        init(from opened: OpenedVolume, keys: HeaderKeys? = nil) {
-            self.keys = keys
-            let (directory, openedName) = VolumeSet.directoryAndName(opened.path)
-            /// The new-numbering name if it exists, else the old one if it does.
-            func existing(_ new: [UInt8]?, _ old: [UInt8]) -> (name: [UInt8], path: FilePath)? {
-                if let new {
-                    let path = VolumeSet.sibling(directory, new)
-                    if VolumeSet.exists(path) { return (new, path) }
-                }
-                let path = VolumeSet.sibling(directory, old)
-                return VolumeSet.exists(path) ? (old, path) : nil
+    /// The path of `name`.
+    mutating func path(of name: [UInt8]) -> FilePath {
+        set(name)
+        // Unsafe: a C string. Safe: `path` ends with a NUL and lives for the call, which copies it.
+        return path.withUnsafeBytes { unsafe FilePath(platformString: $0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
+    }
+
+    /// The directory, for listing it (`""` for the current one).
+    var directory: String { String(decoding: path[..<directoryCount], as: UTF8.self) }
+}
+
+/// Finds a set's volumes from an opened one: the first by name, then each next after the one before.
+struct VolumeSearch {
+    private let opened: OpenedVolume
+    private let keys: HeaderKeys?
+    private var siblings: VolumeSiblings
+    private var ahead: ParsedAhead
+    /// The name of the volume found last, and room for the name tried after it: swapped, never made again.
+    private var name: [UInt8]
+    private var candidate: [UInt8] = []
+
+    init(from opened: OpenedVolume, keys: HeaderKeys?) {
+        self.opened = opened
+        self.keys = keys
+        siblings = VolumeSiblings(of: opened.path)
+        name = siblings.openedName
+        name.reserveCapacity(name.count + 8)
+        candidate.reserveCapacity(name.count + 8)
+        ahead = ParsedAhead(from: opened, keys: keys, siblings: &siblings)
+    }
+
+    /// The volumes opened ahead: about as many as the set has.
+    var aheadCount: Int { ahead.count }
+
+    /// Opens the volume named ``candidate`` as number `index`: from ``ahead`` if it was opened there (it exists, then:
+    /// not asked again), or `nil` if there's no such file.
+    private mutating func open(index: Int) throws(RarError) -> OpenedVolume? {
+        if let volume = try ahead.take(candidate, index: index) { return volume }
+        guard siblings.exists(candidate) else { return nil }
+        return try VolumeSet.open(siblings.path(of: candidate), index: index, keys: keys)
+    }
+
+    /// The set's first volume, from a later one.
+    mutating func first() throws(RarError) -> OpenedVolume {
+        // `firstNew`, `zeroNew`, then `firstOld` (no array of candidates: names tried in turn).
+        for attempt in 0..<3 {
+            candidate.replaceContents(with: siblings.openedName)
+            switch attempt {
+            case 0:
+                guard !VolumeNames.isOldNumbered(candidate), VolumeNames.makeFirstNew(&candidate) else { continue }
+            case 1:
+                // A set numbered from 0 (`name.000.rar`): its `001` is the second volume (unrar's `VolNameToFirstName`
+                // stops at `001`; unrar then reads from the volume it was given rather than the set's first).
+                guard !VolumeNames.isOldNumbered(candidate), VolumeNames.makeZeroNew(&candidate) else { continue }
+            default:
+                VolumeNames.makeFirstOld(&candidate)
             }
-            // The names, one at a time (`next()`): `firstVolume`'s candidates, then `nextVolume`'s, the opened volume
-            // skipped (it's open already) or ending them if it ends the set.
-            var name = openedName
-            var index = opened.headers.main.volumeNumber
-            var first: (path: FilePath, index: Int)?
-            if index != 0 {
-                let new = VolumeNames.isOldNumbered(openedName) ? nil : VolumeNames.firstNew(openedName)
-                // A set numbered from 0: its `000`, when there is one.
-                let zero = VolumeNames.isOldNumbered(openedName) ? nil : VolumeNames.zeroNew(openedName)
-                var zeroFound: (name: [UInt8], path: FilePath)?
-                if let zero, zero != new, VolumeSet.exists(VolumeSet.sibling(directory, zero)) {
-                    zeroFound = (zero, VolumeSet.sibling(directory, zero))
-                }
-                // No first, or only the opened volume under its first name (no `part1`, or a `.exe` first): the search
-                // finds what it finds without this.
-                guard let found = zeroFound ?? existing(new, VolumeNames.firstOld(openedName)), found.path != opened.path else { return }
-                first = (found.path, 0)
-                name = found.name
-                index = 0
-            }
-            func next() -> (path: FilePath, index: Int)? {
-                if let pending = first {
-                    first = nil
-                    return pending
-                }
-                while index + 1 < VolumeSet.maximumVolumes {
-                    let new = VolumeNames.isOldNumbered(name) ? nil : VolumeNames.nextNew(name)
-                    guard let (following, path) = existing(new, VolumeNames.nextOld(name)) else { return nil }
-                    name = following
-                    index += 1
-                    guard path == opened.path else { return (path, index) }
-                    guard VolumeSet.continues(opened) else { return nil }
-                }
-                return nil
-            }
-            // Batches of 4, doubling up to a core's worth, up to the first volume that ends the set, fails, or isn't the
-            // number it would be (past it the search opens nothing ahead): names that exist but aren't the set's cost one
-            // batch at most, no larger than the set before it.
-            let cores = max(ProcessInfo.processInfo.activeProcessorCount, 4)
-            var width = 4
-            while true {
-                var batch: [(path: FilePath, index: Int)] = []
-                while batch.count < width, let item = next() {
-                    batch.append(item)
-                }
-                // One volume gains nothing from another thread.
-                guard batch.count > 1 || !volumes.isEmpty, !batch.isEmpty else { return }
-                let candidates = batch, keys = keys
-                let results = Mutex([Result<OpenedVolume, RarError>?](repeating: nil, count: candidates.count))
-                DispatchQueue.concurrentPerform(iterations: candidates.count) { item in
-                    let result = Result { () throws(RarError) in try VolumeSet.open(candidates[item].path, index: candidates[item].index, keys: keys) }
-                    results.withLock { $0[item] = result }
-                }
-                let parsed = results.withLock { $0 }
-                for (item, result) in parsed.enumerated() {
-                    guard let result else { return }
-                    volumes[candidates[item].path] = (candidates[item].index, result)
-                    guard case let .success(volume) = result, !volume.headers.main.volumeNumberStated || volume.headers.main.volumeNumber == candidates[item].index,
-                          VolumeSet.continues(volume)
-                    else { return }
-                }
-                width = min(width * 2, cores)
+            guard let volume = try? open(index: 0), isFirst(volume) else { continue }
+            swap(&name, &candidate)
+            return volume
+        }
+        // A first volume with another extension (a self-extractor's `.exe`): any `base.*` that says it's first.
+        var expected = siblings.openedName
+        if VolumeNames.isOldNumbered(expected) || !VolumeNames.makeFirstNew(&expected) { VolumeNames.makeFirstOld(&expected) }
+        let base = VolumeNames.extensionDot(expected).map { expected[..<$0] } ?? expected[...]
+        let prefix = String(decoding: base + [UInt8(ascii: ".")], as: UTF8.self)
+        if let names = try? FileManager.default.contentsOfDirectory(atPath: siblings.directory) {
+            for other in names.sorted() where other.hasPrefix(prefix) && other.utf8.count > prefix.utf8.count {
+                candidate.replaceContents(with: Array(other.utf8))
+                guard candidate != siblings.openedName, siblings.exists(candidate),
+                      let volume = try? VolumeSet.open(siblings.path(of: candidate), index: 0, keys: keys), isFirst(volume)
+                else { continue }
+                swap(&name, &candidate)
+                return volume
             }
         }
+        throw .missingVolume(siblings.path(of: expected).string)
+    }
 
-        /// The volume at `path` opened as number `index` (or how opening it failed), once; `nil` if it wasn't.
-        mutating func take(_ path: FilePath, index: Int) throws(RarError) -> OpenedVolume? {
-            guard let entry = volumes[path], entry.index == index else { return nil }
-            volumes[path] = nil
-            return try entry.result.get()
+    private func isFirst(_ volume: OpenedVolume) -> Bool {
+        let main = volume.headers.main
+        return main.isVolume && main.volumeNumber == 0 && main.isSolid == opened.headers.main.isSolid
+            && (volume.headers.headerEncryption == nil) == (opened.headers.headerEncryption == nil)
+    }
+
+    /// Volume `number` after `previous` (the volume found last): its new-numbering name if that's the set's, else its
+    /// old-numbering one.
+    mutating func next(after previous: OpenedVolume, first: OpenedVolume, number: Int) throws(RarError) -> OpenedVolume {
+        var refused: (path: String, error: RarError)?
+        for attempt in 0..<2 {
+            guard setNext(isNew: attempt == 0) else { continue }
+            do throws(RarError) {
+                // The volume the archive was opened with is mapped once.
+                guard let volume = try candidate == siblings.openedName ? opened : open(index: number) else { continue }
+                try VolumeSet.check(volume, number: number, after: previous, first: first)
+                swap(&name, &candidate)
+                return volume
+            } catch {
+                if refused == nil { refused = (siblings.path(of: candidate).string, error) }
+            }
         }
+        if let refused {
+            switch refused.error {
+            case .disk, .truncated: throw refused.error
+            default: throw .wrongVolume(refused.path)
+            }
+        }
+        if !setNext(isNew: true) { _ = setNext(isNew: false) }
+        throw .missingVolume(siblings.path(of: candidate).string)
+    }
+
+    /// Makes ``candidate`` the name after ``name`` in new or old numbering: `false` if it has none in new numbering.
+    private mutating func setNext(isNew: Bool) -> Bool {
+        candidate.replaceContents(with: name)
+        if isNew { return !VolumeNames.isOldNumbered(name) && VolumeNames.makeNextNew(&candidate) }
+        VolumeNames.makeNextOld(&candidate)
+        return true
+    }
+}
+
+private extension [UInt8] {
+    /// Copies `other` over the array, in the memory it has when it fits.
+    mutating func replaceContents(with other: [UInt8]) {
+        removeAll(keepingCapacity: true)
+        append(contentsOf: other)
+    }
+}
+
+/// The set's other volumes, opened ahead of the search and all at once: opening one walks its headers, a page
+/// fault each on a cold file (6,715 in sg2's 7 volumes: 0.48 s cold, 0.023 s warm), and a volume's walk doesn't
+/// depend on another's. The search (``VolumeSearch``) still decides every volume as before; it takes one from here
+/// only where its name and number are the ones opened, and the rest are dropped (unmapped) with this.
+///
+/// The names follow from the opened volume's alone, as the search tries them: the first (if the opened one isn't), then
+/// each next, the new-numbering name if it exists, else the old one; up to the first missing, in batches (4, doubling up to
+/// a core's worth), and no batch after one whose volume fails, has another number, or ends the set. (Unbounded, 33
+/// non-member names after sg2 doubled its open, and on volumes `MappedFile` copies, each was copied.)
+struct ParsedAhead {
+    /// A volume opened (or how opening it failed), as number `index`.
+    private struct Entry {
+        let path: FilePath
+        let index: Int
+        var result: Result<OpenedVolume, RarError>?
+    }
+
+    /// In the order of their numbers, which leave out at most the opened volume's.
+    private var entries: [Entry]
+
+    var count: Int { entries.count }
+
+    init(from opened: OpenedVolume, keys: HeaderKeys?, siblings: inout VolumeSiblings) {
+        entries = Self.entries(from: opened, keys: keys, siblings: &siblings)
+    }
+
+    private static func entries(from opened: OpenedVolume, keys: HeaderKeys?, siblings: inout VolumeSiblings) -> [Entry] {
+        guard var names = AheadNames(from: opened, siblings: &siblings) else { return [] }
+        // Batches of 4, doubling up to a core's worth, up to the first volume that ends the set, fails, or isn't the
+        // number it would be (past it the search opens nothing ahead): names that exist but aren't the set's cost one
+        // batch at most, no larger than the set before it.
+        let cores = max(SystemResources.current.cores, 4)
+        var width = 4
+        // One array for the paths, their results, and what's kept.
+        var found: [Entry] = []
+        found.reserveCapacity(12)
+        while true {
+            let start = found.count
+            while found.count - start < width, let (path, index) = names.next(&siblings) {
+                found.append(Entry(path: path, index: index))
+            }
+            let count = found.count - start
+            // One volume gains nothing from another thread.
+            guard count > 0 else { return found }
+            guard count > 1 || start > 0 else { return [] }
+            let batch = Mutex(found)
+            found = []
+            DispatchQueue.concurrentPerform(iterations: count) { item in
+                let (path, index) = batch.withLock { ($0[start + item].path, $0[start + item].index) }
+                let result = Result { () throws(RarError) in try VolumeSet.open(path, index: index, keys: keys) }
+                batch.withLock { $0[start + item].result = result }
+            }
+            found = batch.withLock { found in
+                let opened = found
+                found = []
+                return opened
+            }
+            for at in start..<found.count {
+                guard case let .success(volume)? = found[at].result,
+                      !volume.headers.main.volumeNumberStated || volume.headers.main.volumeNumber == found[at].index,
+                      VolumeSet.continues(volume)
+                else {
+                    found.removeSubrange((at + 1)...)
+                    return found
+                }
+            }
+            width = min(width * 2, cores)
+        }
+    }
+
+    /// The volume named `name` opened as number `index` (or how opening it failed), once; `nil` if it wasn't.
+    mutating func take(_ name: [UInt8], index: Int) throws(RarError) -> OpenedVolume? {
+        guard let base = entries.first?.index else { return nil }
+        // Its place, or one before it past the opened volume, which isn't here.
+        for skipped in 0...1 {
+            let at = index - base - skipped
+            guard entries.indices.contains(at), entries[at].index == index else { continue }
+            // Every entry is in the opened volume's directory: the names tell them apart.
+            guard let result = entries[at].result, entries[at].path.isNamed(name) else { return nil }
+            entries[at].result = nil
+            return try result.get()
+        }
+        return nil
+    }
+}
+
+private extension FilePath {
+    /// Whether the path's last component is `name`, byte for byte.
+    func isNamed(_ name: [UInt8]) -> Bool {
+        // Unsafe: the path's C string. Safe: it lives for the call; read up to its NUL.
+        unsafe withPlatformString { string in
+            let bytes = unsafe UnsafeRawBufferPointer(start: string, count: strlen(string))
+            return unsafe bytes.count >= name.count && bytes.suffix(name.count).elementsEqual(name)
+                && (bytes.count == name.count || bytes[bytes.count - name.count - 1] == UInt8(ascii: "/"))
+        }
+    }
+}
+
+/// The names ``ParsedAhead`` opens, one at a time: `VolumeSearch.first()`'s candidates, then `next(after:…)`'s, the opened
+/// volume skipped (it's open already) or ending them if it ends the set.
+private struct AheadNames {
+    private let opened: OpenedVolume
+    private var name: [UInt8]
+    private var candidate: [UInt8]
+    private var index: Int
+    /// Whether ``name`` is the first volume's, not given yet.
+    private var givesFirst = false
+
+    /// `nil` when no first volume but the opened one is found under its first names (no `part1`, or a `.exe` first): the
+    /// search finds what it finds without this.
+    init?(from opened: OpenedVolume, siblings: inout VolumeSiblings) {
+        self.opened = opened
+        name = siblings.openedName
+        name.reserveCapacity(name.count + 8)
+        candidate = []
+        candidate.reserveCapacity(name.count + 8)
+        index = opened.headers.main.volumeNumber
+        guard index != 0 else { return }
+        index = 0
+        givesFirst = true
+        let isNew = !VolumeNames.isOldNumbered(name)
+        // A set numbered from 0: its `000`, when there is one; else the first in new numbering, else in old.
+        for attempt in 0..<3 {
+            candidate.replaceContents(with: name)
+            switch attempt {
+            case 0: guard isNew, VolumeNames.makeZeroNew(&candidate) else { continue }
+            case 1: guard isNew, VolumeNames.makeFirstNew(&candidate) else { continue }
+            default: VolumeNames.makeFirstOld(&candidate)
+            }
+            guard siblings.exists(candidate) else { continue }
+            guard candidate != siblings.openedName else { return nil }
+            swap(&name, &candidate)
+            return
+        }
+        return nil
+    }
+
+    mutating func next(_ siblings: inout VolumeSiblings) -> (path: FilePath, index: Int)? {
+        if givesFirst {
+            givesFirst = false
+            return (siblings.path(of: name), 0)
+        }
+        while index + 1 < VolumeSet.maximumVolumes {
+            // The new-numbering name if it exists, else the old one if it does (the opened volume does).
+            candidate.replaceContents(with: name)
+            if VolumeNames.isOldNumbered(name) || !VolumeNames.makeNextNew(&candidate) || !(candidate == siblings.openedName || siblings.exists(candidate)) {
+                candidate.replaceContents(with: name)
+                VolumeNames.makeNextOld(&candidate)
+                guard candidate == siblings.openedName || siblings.exists(candidate) else { return nil }
+            }
+            swap(&name, &candidate)
+            index += 1
+            guard name == siblings.openedName else { return (siblings.path(of: name), index) }
+            guard VolumeSet.continues(opened) else { return nil }
+        }
+        return nil
     }
 }

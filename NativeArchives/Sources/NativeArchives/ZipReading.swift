@@ -15,10 +15,16 @@ struct ZipReading: ArchiveReading {
 
     /// Opens `path`: a password is needed if any entry is encrypted, checked against the first encrypted file (its
     /// check bytes, or AES's verification value).
-    static func open(_ path: FilePath, credentials: ArchiveCredentials) throws(ArchiveError) -> Archive.Reader {
+    ///
+    /// - Parameter volumes: The numbered set `path` is one of, if it's been found.
+    static func open(_ path: FilePath, volumes: SplitParts? = nil, credentials: ArchiveCredentials) throws(ArchiveError) -> Archive.Reader {
         let zip: ZipArchive
         do throws(ZipError) {
-            zip = try ZipArchive(path: path)
+            if let volumes {
+                zip = try ZipArchive(path: path, volumes: volumes)
+            } else {
+                zip = try ZipArchive(path: path)
+            }
         } catch {
             throw .zip(error)
         }
@@ -81,11 +87,7 @@ struct ZipReading: ArchiveReading {
     /// Every entry checked, each failure reported; a cancellation before the last is thrown.
     @concurrent func verify(options: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure] {
         do throws(ZipError) {
-            let failures = if let concurrency = options.zipVerifyConcurrency {
-                try await zip.verify(maxConcurrency: concurrency, password: password)
-            } else {
-                try await zip.verify(password: password)
-            }
+            let failures = try await zip.verify(maxConcurrency: options.verificationWorkers, password: password)
             return failures.map { ArchiveFailure(path: $0.entry.path, error: .zip($0.error)) }
         } catch {
             throw .zip(error)
@@ -208,12 +210,6 @@ extension ZipReading {
         }
         return result
     }
-}
-
-package extension ArchiveOptions {
-    /// The entries NativeZip's verification decompresses at once: ``decoders`` when set, else `nil` (ZIP's own default,
-    /// one per active core).
-    var zipVerifyConcurrency: Int? { decoders }
 }
 
 package extension ZipArchive {

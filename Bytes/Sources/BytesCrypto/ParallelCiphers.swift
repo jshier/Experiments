@@ -30,10 +30,10 @@ func parallelChunks(_ count: Int, lanes: Int, unit: Int, minimum: Int) -> (chunk
 /// The parallel forms' limits.
 public enum ParallelCiphers {
     /// The most lanes a message is split across.
-    public static var maximumLanes: Int { 32 }
+    package static var maximumLanes: Int { 32 }
     /// The smallest chunk a lane takes (64 KiB): a lane's wake-up and the combining cost a few microseconds, a few
     /// percent of a 64 KiB chunk's time on one core.
-    public static var minimumChunk: Int { 64 * 1024 }
+    package static var minimumChunk: Int { 64 * 1024 }
     /// The performance cores, or every core where the system doesn't say.
     public static var defaultLanes: Int {
         #if canImport(Darwin)
@@ -56,7 +56,7 @@ public extension AES {
     ///   - bytes: The bytes, replaced by the result.
     ///   - counter: The counter, advanced past the blocks used (as the serial form leaves it).
     ///   - lanes: How many cores at most; ``ParallelCiphers/defaultLanes`` is the performance cores. Inputs shorter
-    ///     than two ``ParallelCiphers/minimumChunk`` chunks run on the caller's thread.
+    ///     than two `ParallelCiphers.minimumChunk` (64 KiB) chunks run on the caller's thread.
     func counterMode(_ bytes: inout MutableRawSpan, counter: inout Counter, lanes: Int) {
         let count = bytes.byteCount
         let (chunks, chunkSize) = parallelChunks(count, lanes: lanes, unit: 192, minimum: ParallelCiphers.minimumChunk)
@@ -97,7 +97,7 @@ extension AESGCM {
     ///   - nonce: 12 bytes, never reused with this key.
     ///   - aad: Additional data authenticated but not encrypted.
     ///   - lanes: How many cores at most (``ParallelCiphers/defaultLanes``: the performance cores). Messages shorter
-    ///     than two ``ParallelCiphers/minimumChunk`` chunks are sealed on the caller's thread.
+    ///     than two `ParallelCiphers.minimumChunk` (64 KiB) chunks are sealed on the caller's thread.
     /// - Returns: The 16-byte tag.
     public func seal(_ message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan, lanes: Int) -> InlineArray<16, UInt8> {
         let count = message.byteCount
@@ -239,7 +239,7 @@ extension ChaCha20Poly1305 {
     ///   - nonce: 12 bytes, never reused with this key.
     ///   - aad: Additional data authenticated but not encrypted.
     ///   - lanes: How many cores at most (``ParallelCiphers/defaultLanes``: the performance cores). Messages shorter
-    ///     than two ``ParallelCiphers/minimumChunk`` chunks are sealed on the caller's thread.
+    ///     than two `ParallelCiphers.minimumChunk` (64 KiB) chunks are sealed on the caller's thread.
     /// - Returns: The 16-byte tag.
     public func seal(_ message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan, lanes: Int) -> InlineArray<16, UInt8> {
         let count = message.byteCount

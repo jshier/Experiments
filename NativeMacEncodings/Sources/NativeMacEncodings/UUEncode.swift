@@ -1,5 +1,6 @@
 import Bytes
 import BytesBase64
+import Disk
 
 /// uuencode (`.uu`, `.uue`) and its Base64 form (`uuencode -m`): `begin MODE NAME` (or `begin-base64 MODE NAME`), lines
 /// of data, then `end` (or `====`). Text around and between files is ignored, so one input can hold several (mail).
@@ -124,6 +125,8 @@ struct UUDecoder: ~Copyable {
     private let section: UUEncode.Section
     /// The next byte of the body to read.
     private var position: Int
+    /// Keeps the text asked for ahead of `position` (``readAhead(of:)``).
+    private var readAhead: MappedFile.ReadAhead?
     /// The data ended (a line of length 0, or `====`).
     private(set) var finished = false
     /// The line being read, counting from the body's first (for errors).
@@ -159,7 +162,13 @@ struct UUDecoder: ~Copyable {
     ///   length says; ``MacEncodingError/truncated(_:)`` if the input ends before the data does.
     mutating func read(into output: inout OutputRawSpan) throws(MacEncodingError) -> Int {
         if finished { return 0 }
+        if readAhead != nil { readAhead!.advance(to: min(position, section.body.upperBound)) }
         return section.isBase64 ? try readBase64(into: &output) : try readUU(into: &output)
+    }
+
+    /// For a decoder about to read all of its section of `file` (the whole input): it's asked for ahead of it.
+    mutating func readAhead(of file: MappedFile) {
+        readAhead = MappedFile.ReadAhead(file, position..<section.body.upperBound, readsWhole: true)
     }
 
     // MARK: uuencode

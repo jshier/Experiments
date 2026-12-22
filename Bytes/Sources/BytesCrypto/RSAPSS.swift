@@ -83,7 +83,7 @@ public extension RSA {
 public extension RSA.PublicKey {
     /// Whether `signature` is this key's RSASSA-PSS signature (RFC 8017, 8.1.2) of a message whose digest is `digest`.
     ///
-    /// The signature must be exactly ``modulusByteCount`` bytes and below n; s^e mod n must be a well-formed EM for
+    /// The signature must be exactly the modulus' byte count and below n; s^e mod n must be a well-formed EM for
     /// `parameters` (every check of EMSA-PSS-VERIFY). An `id-RSASSA-PSS` key with parameters accepts its hashes only, and
     /// a salt at least as long as its own (RFC 4055, 3.3). Allocates nothing.
     ///

@@ -1,4 +1,5 @@
 import Bytes
+import Synchronization
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -37,6 +38,18 @@ public final class MappedFile: Sendable {
 
     /// Bytes mapped before `base`: a range's start rounded down to a page (`mmap` maps from page boundaries).
     private let lead: Int
+    /// The file, kept open for ``willNeed(_:)`` (`F_RDADVISE` takes a descriptor); -1 when it isn't: a range of a file, a
+    /// private copy, a file too small to ask for, one past ``keptDescriptorLimit``, or Linux.
+    private let descriptor: Int32
+    /// What this mapping's readers have asked for (``readAhead(at:within:)``).
+    private let asked = AskedStretches()
+
+    #if canImport(Darwin)
+    /// Descriptors that mappings keep in this process, and the most they may: of a set of thousands of volumes, the first
+    /// keep theirs, and the rest ask through the mapping.
+    private static let keptDescriptors = Atomic<Int>(0)
+    private static let keptDescriptorLimit = 64
+    #endif
 
     /// How the mapping will be read: advice for the kernel's read-ahead.
     public enum Access: Sendable {
@@ -74,7 +87,7 @@ public final class MappedFile: Sendable {
     /// - Throws: ``DiskError/system(_:path:_:)`` with `open`'s, `fstat`'s, or `mmap`'s error.
     public convenience init(path: FilePath, access: Access = .random, source: Source = .automatic) throws(DiskError) {
         let file = try InputFile(path)
-        // The mapping outlives the descriptor: closed as soon as the file is mapped.
+        // Closed as soon as the file is mapped, unless the mapping keeps the descriptor (below).
         defer { file.close() }
         var descriptor = file.descriptorForMapping
         let copy = switch source {
@@ -104,7 +117,24 @@ public final class MappedFile: Sendable {
             throw .system("mmap", path: path.string, error)
         }
         // Unsafe: the mapping just made, `count` bytes after `lead`. Safe: owned from here by `self`.
-        unsafe self.init(base: base, count: count, lead: lead, isPrivateCopy: copy >= 0)
+        unsafe self.init(
+            base: base, count: count, lead: lead, isPrivateCopy: copy >= 0, descriptor: copy < 0 ? Self.keep(file, count: count) : -1
+        )
+    }
+
+    /// `file`'s descriptor, for the mapping to keep and close with itself; -1 when it isn't worth one, or enough are kept.
+    private static func keep(_ file: InputFile, count: Int) -> Int32 {
+        #if canImport(Darwin)
+        guard count >= AskedStretches.minimumRun else { return -1 }
+        guard keptDescriptors.add(1, ordering: .relaxed).newValue <= keptDescriptorLimit else {
+            keptDescriptors.subtract(1, ordering: .relaxed)
+            return -1
+        }
+        return file.releaseDescriptor()
+        #else
+        // Linux's `madvise(MADV_WILLNEED)` starts the reads and returns: a descriptor would add nothing.
+        return -1
+        #endif
     }
 
     /// Whether a mapping of `descriptor`'s file can fault when someone else truncates it: true except on APFS and HFS+
@@ -256,14 +286,36 @@ public final class MappedFile: Sendable {
         unsafe self.init(base: base, count: range.count, lead: lead)
     }
 
+    /// The bytes in `range` of several parts, copied into memory of their own (``MappedParts/mapped(_:)``): read and kept
+    /// as any mapping is.
+    ///
+    /// - Throws: `mmap`'s `Errno`.
+    /// - Precondition: `range` isn't empty, and is within the parts.
+    convenience init(copying range: Range<Int>, of parts: MappedParts) throws(Errno) {
+        precondition(!range.isEmpty, "nothing to copy")
+        Sys.countOther()
+        // Unsafe: `mmap` returns a raw pointer. Safe: a private anonymous mapping of `range.count` bytes, which no one
+        // else has; unmapped by `deinit`, once it's `self`'s.
+        let mapping = unsafe mmap(nil, range.count, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+        guard unsafe mapping != MAP_FAILED, let mapping = unsafe mapping else { throw Errno(rawValue: errno) }
+        // Unsafe: an output span over the mapping. Safe: exactly its bytes, written here, before anyone reads them.
+        let buffer = unsafe UnsafeMutableRawBufferPointer(start: mapping, count: range.count)
+        var output = unsafe OutputRawSpan(buffer: buffer, initializedCount: 0)
+        parts.copyBytes(range, into: &output)
+        _ = unsafe output.finalize(for: buffer)
+        // Unsafe: the mapping just filled. Safe: owned from here by `self`, and never written again.
+        unsafe self.init(base: UnsafeRawPointer(mapping), count: range.count, lead: 0, isPrivateCopy: true)
+    }
+
     /// Takes ownership of a mapping: `count` bytes at `base`, mapped from `lead` bytes before it.
     @unsafe
-    private init(base: UnsafeRawPointer?, count: Int, lead: Int, isPrivateCopy: Bool = false) {
+    private init(base: UnsafeRawPointer?, count: Int, lead: Int, isPrivateCopy: Bool = false, descriptor: Int32 = -1) {
         // Unsafe: stores the pointer. Safe: the caller's mapping, valid until `deinit` unmaps it.
         unsafe self.base = base
         self.count = unsafe base == nil ? 0 : count
         self.lead = lead
         self.isPrivateCopy = isPrivateCopy
+        self.descriptor = descriptor
     }
 
     /// Maps `range` of `descriptor` read-only, from the page that holds its start: the address of its first byte and
@@ -290,6 +342,12 @@ public final class MappedFile: Sendable {
         // Unsafe: unmaps. Safe: the range `init` mapped (from `lead` bytes before `base`), once; spans and buffers of
         // it don't outlive `self` (theirs borrow it, and `buffer(_:)`'s callers promise).
         if let base = unsafe base { _ = unsafe munmap(UnsafeMutableRawPointer(mutating: base - lead), count + lead) }
+        #if canImport(Darwin)
+        if descriptor >= 0 {
+            Self.keptDescriptors.subtract(1, ordering: .relaxed)
+            Sys.close(descriptor)
+        }
+        #endif
     }
 
     /// The whole file. The span borrows `self`, which keeps the mapping alive.
@@ -322,14 +380,21 @@ public final class MappedFile: Sendable {
         return unsafe UnsafeRawBufferPointer(start: base + range.lowerBound, count: range.count)
     }
 
-    /// Asks the kernel to read `range` in ahead of use, without waiting (`MADV_WILLNEED`): a reader of a cold file keeps
-    /// a window paged in ahead of itself rather than stalling on each page's fault (a solid RAR stream decoded on one
-    /// thread: 1.6 s → 1.05 s cold, Disk/RESULTS.md 2026-12-10). Advice only: nothing is read here, nothing fails.
+    /// Asks the kernel to read `range` in ahead of use: a reader of a cold file whose pages come one fault at a time gets
+    /// about 500 MB/s, whatever the disk gives. Advice only: nothing fails. A sequential reader asks a stretch at a time
+    /// (``readAhead(at:within:)``, ``ReadAhead``).
+    ///
+    /// `F_RDADVISE` on the file's descriptor where the mapping keeps it, which starts the reads and returns (146 MB: 5 ms);
+    /// else `madvise(MADV_WILLNEED)`, which on macOS returns only as the last ones finish (53 ms: Disk/RESULTS.md,
+    /// 2026-12-22).
     ///
     /// - Precondition: `range` lies within `0...count`.
     public func willNeed(_ range: Range<Int>) {
         precondition(range.lowerBound >= 0 && range.upperBound <= count, "a range outside the mapping")
         guard let base = unsafe base, !range.isEmpty else { return }
+        #if canImport(Darwin)
+        if descriptor >= 0, advise(range) { return }
+        #endif
         // From the page holding the range's start (`madvise` takes page-aligned addresses); the mapping itself starts
         // `lead` bytes before `base`, on a page boundary.
         let page = Int(getpagesize())
@@ -339,83 +404,145 @@ public final class MappedFile: Sendable {
         // range.lowerBound`) to the range's end, inside it; advice changes no contents.
         _ = unsafe madvise(UnsafeMutableRawPointer(mutating: base - lead + first), lead + range.upperBound - first, MADV_WILLNEED)
     }
+
+    #if canImport(Darwin)
+    /// Asks for `range` through the kept descriptor.
+    ///
+    /// - Returns: `false` when the file system doesn't take such advice.
+    private func advise(_ range: Range<Int>) -> Bool {
+        var from = range.lowerBound
+        while from < range.upperBound {
+            // The count is an `int`.
+            let count = min(range.upperBound - from, 1 << 30)
+            var advice = radvisory(ra_offset: off_t(from), ra_count: Int32(count))
+            Sys.countOther()
+            // Unsafe: `fcntl` reads through a pointer to `advice`. Safe: a local `radvisory`, the type the command takes.
+            guard unsafe fcntl(descriptor, F_RDADVISE, &advice) == 0 else { return false }
+            from += count
+        }
+        return true
+    }
+    #endif
+
+    /// The read-ahead every reader of this mapping shares: asks for the stretches of the file (16 MiB each, by their place in
+    /// it) that hold `position` and what follows, unless some reader has, so 16 to 80 MiB are on their way wherever anyone
+    /// reads. Many readers of neighbouring entries, or of one stream's parts, ask once between them.
+    ///
+    /// - Parameters:
+    ///   - position: Where the caller reads next.
+    ///   - range: What's asked for lies within it: the bytes this reader goes on to read (an entry's), or, for one of
+    ///     several that read nearly all of the file between them, all of it. Under 1 MiB from `position` on, nothing is.
+    /// - Returns: Where in `range` to call again: nothing changes before (``ReadAhead`` keeps it).
+    /// - Precondition: `position` is in `range`, or its end; `range` lies within `0...count`.
+    public func readAhead(at position: Int, within range: Range<Int>) -> Int {
+        let (stretches, next) = asked.step(at: position, within: range)
+        if let stretches { willNeed(stretches) }
+        return next
+    }
+
+    /// Calls `body` with the bytes in `range`, in order, in pieces that end where the read-ahead has to ask again: a pass
+    /// over all of an entry before anything else reads it (a checksum, an authentication code). One piece when it's short.
+    ///
+    /// - Parameter readsWhole: As ``ReadAhead/readsWhole``.
+    /// - Precondition: `range` lies within `0...count`.
+    @inlinable
+    public func forEachPiece<E: Error>(in range: Range<Int>, readsWhole: Bool = false, _ body: (RawSpan) throws(E) -> Void) throws(E) {
+        var position = range.lowerBound
+        while position < range.upperBound {
+            let next = min(readAhead(at: position, within: readsWhole ? 0..<count : range), range.upperBound)
+            try body(bytes.extracting(position..<next))
+            position = next
+        }
+    }
 }
 
 public extension MappedFile {
-    /// A sequential reader's read-ahead: keeps ``window`` bytes asked for (``MappedFile/willNeed(_:)``) ahead of where
-    /// it reads in a cold mapping, so a decoder on one thread doesn't stall on each page's fault (NativeRar's solid
-    /// streams: 1.6 s → 1.05–1.35 s cold, Disk/RESULTS.md 2026-12-10).
-    ///
-    /// The first call in a file asks for a window from the position, within the run (the bytes the reader will read
-    /// from here: a piece of the file); later calls ask for nothing until the reader is within half a window of what
-    /// was asked for, then for the next stretch from there. Runs shorter than ``minimumRun`` aren't asked for (small
-    /// files are read soon enough). It holds the file it last advised: a call with another starts over there.
+    /// One sequential reader's place in the read-ahead (``MappedFile/readAhead(at:within:)``): when it has to ask again. A
+    /// comparison or two for each piece it reads; it holds the file it reads, and moves to another's by itself.
     ///
     /// ```swift
     /// var readAhead = MappedFile.ReadAhead()
     /// readAhead.advance(volume, from: offset, to: piece.upperBound)   // before each slice given to the decoder
     /// ```
     struct ReadAhead: Sendable {
-        /// Bytes kept asked for ahead of the reader.
-        public let window: Int
-        /// The shortest run asked for at all.
-        public let minimumRun: Int
-        /// The file last advised (`nil`: none since ``reset()``).
+        /// Whether this reader and those beside it read nearly all of each file: they ask for the file's stretches, whatever
+        /// the size of the pieces each reads. Otherwise only for what this one says it reads, in pieces of 1 MiB and more.
+        public let readsWhole: Bool
+        /// The file being read (`nil` before the first, and after ``reset()``).
         @export(implementation) var file: MappedFile?
-        /// The end of what was asked for in it.
-        @export(implementation) var end = 0
+        /// Nothing to ask for from `from` up to `next`.
+        @export(implementation) var from = 0
+        @export(implementation) var next = 0
+        /// What's asked for lies within it.
+        @export(implementation) var range = 0..<0
 
-        /// A read-ahead of `window` bytes, for runs of at least `minimumRun`.
-        ///
-        /// - Precondition: `window` is positive and `minimumRun` isn't negative.
         @inlinable
-        public init(window: Int = 32 << 20, minimumRun: Int = 1 << 20) {
-            precondition(window > 0 && minimumRun >= 0, "a read-ahead needs a positive window")
-            self.window = window
-            self.minimumRun = minimumRun
+        public init(readsWhole: Bool = false) {
+            self.readsWhole = readsWhole
         }
 
-        /// The reader is at `position` in `file` and will read on to `end` (the run: the rest of the piece it reads):
-        /// asks for what ``step(sameFile:from:to:)`` says.
+        /// A reader about to read `range` of `file` from its start: asks for what it needs first.
+        ///
+        /// - Precondition: `range` lies within `0...file.count`.
+        @inlinable
+        public init(_ file: MappedFile, _ range: Range<Int>, readsWhole: Bool = false) {
+            self.init(readsWhole: readsWhole)
+            move(to: range.lowerBound, end: range.upperBound, in: file)
+        }
+
+        /// The reader is at `position` in `file` and will read on to `end` (the rest of the piece it reads).
         ///
         /// - Precondition: `position...end` lies within `0...file.count`.
         @inlinable
         public mutating func advance(_ file: MappedFile, from position: Int, to end: Int) {
-            guard let range = step(sameFile: file === self.file, from: position, to: end) else { return }
-            self.file = file
-            file.willNeed(range)
+            if position < next, position >= from, file === self.file { return }
+            move(to: position, end: end, in: file)
         }
 
-        /// Forgets the file it holds (a reader done with its input, or about to read elsewhere).
+        /// The reader is at `position`, further on in the piece it last named.
+        @inlinable
+        public mutating func advance(to position: Int) {
+            if position < next { return }
+            ask(at: position)
+        }
+
+        /// ``advance(_:from:to:)`` for a reader at `position` in several files' bytes, that reads on to `end`.
+        ///
+        /// - Precondition: `position...end` lies within `0...parts.count`.
+        public mutating func advance(_ parts: MappedParts, from position: Int, to end: Int) {
+            let run = parts.run(at: position..<end)
+            let from = run.range.lowerBound
+            if from < next, from >= self.from, run.file === file { return }
+            move(to: from, end: run.range.upperBound, in: run.file)
+            // What follows in the next files, this one's last bytes being near.
+            parts.readAhead(position + run.range.count, to: end, from: position, readsWhole: readsWhole)
+        }
+
+        /// Forgets the file (a reader done with its input).
         @inlinable
         public mutating func reset() {
             file = nil
-            end = 0
+            from = 0
+            next = 0
+            range = 0..<0
         }
 
-        /// The end of what was last asked for (0 after ``reset()``).
-        package var advisedEnd: Int { end }
-
-        /// The read-ahead's rule, without the advice: the range to ask for with the reader at `position` and its run
-        /// ending at `runEnd`, in the file it holds (`sameFile`) or another, or `nil` for nothing; the state moves on
-        /// when there's a range.
-        @inlinable
-        package mutating func step(sameFile: Bool, from position: Int, to runEnd: Int) -> Range<Int>? {
-            let from: Int
-            if sameFile, position < end {
-                // Still more than half a window asked for ahead: nothing yet.
-                guard end - position < window / 2 else { return nil }
-                from = end
-            } else {
-                // A new file, or past what was asked for: a long enough run only.
-                guard runEnd - position >= minimumRun else { return nil }
-                from = position
-            }
-            let to = min(runEnd, position + window)
-            guard to > from else { return nil }
-            end = to
-            return from..<to
+        @usableFromInline
+        mutating func move(to position: Int, end: Int, in file: MappedFile) {
+            if file !== self.file { self.file = file }
+            range = readsWhole ? 0..<file.count : position..<end
+            from = position
+            next = file.readAhead(at: position, within: range)
         }
+
+        @usableFromInline
+        mutating func ask(at position: Int) {
+            guard let file, position < range.upperBound else { return }
+            next = file.readAhead(at: position, within: range)
+        }
+
+        /// Where it asks next, for tests.
+        package var nextPosition: Int { next }
     }
 }
 

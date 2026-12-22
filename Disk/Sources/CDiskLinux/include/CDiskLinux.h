@@ -26,10 +26,6 @@ int disk_renameat2(int fromDirectory, const char *from, int toDirectory, const c
 /// `errno` set.
 long disk_copy_file_range(int source, int64_t *sourceOffset, int target, int64_t *targetOffset, size_t count);
 
-/// The CPUs this process may run on (`sched_getaffinity`'s set, which a container's `cpuset` narrows), or 0 if it
-/// can't be read.
-int disk_cpu_count(void);
-
 /// `makedev(major, minor)`: Linux's device number.
 uint64_t disk_makedev(unsigned int major, unsigned int minor);
 

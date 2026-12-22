@@ -1,7 +1,6 @@
 internal import Bytes
-internal import BytesAsync
+public import BytesAsync
 public import Disk
-internal import Foundation
 #if canImport(Darwin)
 internal import Darwin
 #elseif canImport(Glibc)
@@ -65,14 +64,23 @@ public struct RarExtractionObserver {
 /// Settings for ``RarArchive/extract(into:options:observer:)``.
 public struct RarExtractionOptions: Sendable {
     /// Creates options with the defaults below.
-    public init() {}
+    public init(resources: SystemResources = .current) {
+        self.resources = resources
+        disk = ExtractionSettings(resources: resources)
+        decodingMemory = resources.decodedChunkMemory
+        decoderMemory = resources.dictionaryMemory
+    }
+
+    /// The machine ``maxDecoders`` is chosen for when it's `nil`; the defaults of ``disk``, ``decodingMemory``, and
+    /// ``decoderMemory`` are for the one the options were made with.
+    public var resources: SystemResources
 
     /// Disk's settings: the writers (``ExtractionSettings/writers``: the most files written at once; Disk's machine
     /// default), the file-system width (at most the writers), stopping at the first failure (on by default: throw it)
     /// or recording failures and going on, duplicates (an entry that's the same item as an earlier one on the
     /// destination's volume; the default, `.keepLast`, is `unrar x -o+`'s), progress (entries and bytes counted as
     /// they're written, for a client to poll, its totals set from the headers first), and timings.
-    public var disk = ExtractionSettings()
+    public var disk: ExtractionSettings
     /// What to do when an item already exists at an entry's path: Disk's policy (fail, replace, skip). Items an earlier
     /// entry made are ``disk``'s `duplicates` to decide.
     public var existingItems = ExistingItemPolicy.fail
@@ -98,21 +106,31 @@ public struct RarExtractionOptions: Sendable {
     /// under a hidden name and the links and copies made from it. Folders above a selected entry are made with default
     /// metadata.
     public var subset: EntrySubset?
-    /// The most streams (solid streams and large files) decoded at once by the stream workers. `nil`: Disk's default
-    /// writers (`DiskDefaults.writers`).
+    /// Whether every entry is read: the readers then ask for each volume ahead of them as one file.
+    var readsWhole: Bool { subset == nil }
+    /// The most streams (solid streams and large files) decoded at once by the stream workers. `nil`: every core, fewer
+    /// writing to a slow disk (`SystemResources.archiveDecoders(into:)`).
     public var maxDecoders: Int?
-    /// The most memory the stream workers' chunks take (decoded data waiting for its writers). Default 768 MiB. Under 8
-    /// MiB (two chunks), the chunks are made smaller to fit, down to 8 KiB in all.
-    public var decodingMemory = 768 << 20
+    /// ``maxDecoders``, or the machine's.
+    func decoders(into output: DecodedOutput) -> Int { decoders(into: output, items: 1, memory: 0) }
+    /// ``maxDecoders``, or the machine's for `items` streams whose windows take `memory` bytes of ``decoderMemory`` in all.
+    func decoders(into output: DecodedOutput, items: Int, memory: Int) -> Int {
+        max(1, maxDecoders ?? resources.archiveDecoders(into: output, each: memory / max(1, items), within: decoderMemory))
+    }
+
+    /// The most memory the stream workers' chunks take (decoded data waiting for its writers). Default: the machine's
+    /// `SystemResources.decodedChunkMemory` (768 MiB on an M3 Ultra, 256 MiB on an M1). Under 8 MiB (two chunks), the
+    /// chunks are made smaller to fit, down to 8 KiB in all.
+    public var decodingMemory: Int
     /// The most memory the decoders' windows take at once (a stream's share: its dictionary, as far as its data reaches
     /// into it). Streams wait for their share in archive order; one needing more than all of it is decoded alone.
-    /// Default 1 GiB.
+    /// Default: the machine's `SystemResources.dictionaryMemory` (1 GiB on an M3 Ultra, 512 MiB with 8 GB of memory).
     ///
     /// Outside it: a compressed file of 8 MiB or less that's alone in its stream is decoded by its writer (one at a time
     /// per writer, ``disk``'s `writers`), whose decoder touches no more than the file, its last write-outs, and the
     /// decoder's own buffers: under 26 MiB per writer, whatever its dictionary. (Files of unknown size decoded by
     /// writers take their whole window from a budget of this size of their own.)
-    public var decoderMemory = 1 << 30
+    public var decoderMemory: Int
     /// The largest dictionary (decoding window) a file may need: one past it fails with
     /// ``RarError/dictionaryTooLarge(_:_:)`` before anything is allocated. Default 4 GiB, unrar's default limit (it
     /// asks beyond it; RAR7 archives may need up to 64 GiB).
@@ -228,9 +246,8 @@ public extension RarArchive {
     func extract(
         to path: FilePath, options: RarExtractionOptions = .init(), observer: RarExtractionObserver = .init()
     ) async throws(RarError) -> RarSummary {
-        let root = (path.isAbsolute ? path : FilePath(FileManager.default.currentDirectoryPath).pushing(path)).lexicallyNormalized()
         let target = try rethrowing(as: RarError.init) { () throws(DiskError) in
-            try Destination(root, options: Self.destinationOptions(options, quarantine: nil))
+            try Destination(path.absolute, options: Self.destinationOptions(options, quarantine: nil))
         }
         return try await RarExtractor.extract(storage.with(password: options.password), into: target, options: options, observer: observer)
     }
@@ -314,6 +331,8 @@ struct ExtractionLayout {
     var tables: [StreamTable] = []
     /// The stream workers' chunks: a segment per stream, in stream order.
     var pool: AsyncSegmentBufferPool?
+    /// The stream workers.
+    var decoders = 1
     /// The decoder memory the stream workers' windows take at once (``RarExtractionOptions/decoderMemory``), granted
     /// to streams in their order (a ticket per stream: its segment), as the pool's reservations go.
     var budget: AsyncOrderedByteBudget?
@@ -400,7 +419,7 @@ struct ExtractionLayout {
             pending.append((used, sizes))
         }
         guard !pending.isEmpty else { return }
-        let decoders = max(1, options.maxDecoders ?? DiskDefaults.writers)
+        decoders = options.decoders(into: .files)
         let capacity = max(options.decodingMemory / chunkSize, 2)
         // A segment for each stream, and a spare for each RAR 1.5–4.x stream: its second pass, if it defers (segments
         // past the streams', reserved in order after them; spares not used are never waited for).
@@ -431,6 +450,7 @@ struct ExtractionLayout {
                 if let subset = options.subset, !subset.isNeeded(index) { table.releaseAll(file: local) }
             }
         }
+        decoders = options.decoders(into: .files, items: tables.count, memory: tables.reduce(0) { $0 + $1.window })
     }
 
     /// A file whose redirection record has a type past 5 (a file copy): unrar reports "Unknown extra field" and extracts
@@ -469,13 +489,14 @@ struct ExtractionLayout {
     /// window, plus ``decoderOverhead``. A file of unknown size may fill the whole window. A RAR 2.9 stream that starts
     /// with a PPMd block adds the model its first file asks for (`RAR4Decoder.ppmdMemory`; the solid files after it
     /// reuse that model).
-    static func window(_ archive: ArchiveStorage, files: some Collection<Int>) -> Int {
+    static func window(_ archive: ArchiveStorage, files: some Sequence<Int>) -> Int {
         // The catalog read in place (a local copy retains the arrays every worker shares: `DataReader.start`).
-        let model = files.first.map { archive.ppmdModel($0) } ?? 0
+        var model: Int?
         var dictionary = 0
         var reach = 0
         var unknown = false
         for index in files {
+            if model == nil { model = archive.ppmdModel(index) }
             dictionary = max(dictionary, max(archive.catalog.data(index).dictionarySize, 1 << 18))
             if let size = archive.catalog.size(index) {
                 reach = reach.addingSaturating(Int(clamping: size)).addingSaturating(overrunPerFile)
@@ -483,7 +504,7 @@ struct ExtractionLayout {
                 unknown = true
             }
         }
-        return (unknown ? dictionary : min(dictionary, reach)) + decoderOverhead + model
+        return (unknown ? dictionary : min(dictionary, reach)) + decoderOverhead + (model ?? 0)
     }
 }
 
@@ -500,10 +521,12 @@ enum StreamWorkers {
     @concurrent
     static func run(
         _ archive: ArchiveStorage, tables: [StreamTable], pool: AsyncSegmentBufferPool, budget: AsyncOrderedByteBudget, count: Int,
-        maximumDictionarySize: UInt64, probe: ExtractionProbe?, packedChecks: PackedChecksumLog
+        maximumDictionarySize: UInt64, probe: ExtractionProbe?, packedChecks: PackedChecksumLog, readsWhole: Bool
     ) async {
         await forEachClaimed(tables.count, workers: count) {
-            DataReader(archive: archive, maximumDictionarySize: maximumDictionarySize, probe: probe, packedChecks: packedChecks)
+            DataReader(
+                archive: archive, maximumDictionarySize: maximumDictionarySize, probe: probe, packedChecks: packedChecks, readsWhole: readsWhole
+            )
         } onCancel: {
             pool.close()
             budget.close()

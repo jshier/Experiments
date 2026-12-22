@@ -1,6 +1,5 @@
 import Bytes
 public import Disk
-import Foundation
 
 /// Settings for ``XARArchive/extract(into:options:)``.
 public struct XARExtractionOptions: Sendable {
@@ -66,9 +65,8 @@ public extension XARArchive {
     /// directory). Nothing extracted gets a quarantine.
     @concurrent @discardableResult
     func extract(to path: FilePath, options: XARExtractionOptions = .init()) async throws(XARError) -> XARSummary {
-        let root = (path.isAbsolute ? path : FilePath(FileManager.default.currentDirectoryPath).pushing(path)).lexicallyNormalized()
         let target = try rethrowing(as: { XARError($0) }) { () throws(DiskError) in
-            try Destination(root, options: Self.destinationOptions(options, quarantine: nil))
+            try Destination(path.absolute, options: Self.destinationOptions(options, quarantine: nil))
         }
         return try await XARExtractor.extract(self, into: target, options: options)
     }
@@ -101,9 +99,9 @@ struct XARContentSource: ContentSource {
     let archive: XARArchive
     let readers: WriterLocal<XARMemberReader>
 
-    init(archive: XARArchive, writers: Int) {
+    init(archive: XARArchive, writers: Int, readsWhole: Bool) {
         self.archive = archive
-        readers = WriterLocal(writers: writers) { XARMemberReader() }
+        readers = WriterLocal(writers: writers) { XARMemberReader(readsWhole: readsWhole) }
     }
 
     func write(_ contents: Contents, to output: inout FileOutput) async throws(EntryError<XARError>) {
@@ -166,11 +164,12 @@ struct XARStepper {
         let heap = archive.file.bytes.extracting(archive.heapStart...)
         guard XARCatalog.isWithinHeap(data, heapSize: heap.byteCount) else { throw .truncated("") }
         let input = heap.extracting(data.offset..<(data.offset + data.length))
+        let start = archive.heapStart + data.offset, end = start + data.length
         if !started {
             started = true
             if let kind = data.archived.kind {
                 var digest = XARDigest(kind)
-                digest.update(input)
+                archive.file.forEachPiece(in: start..<end, readsWhole: reader.readAhead.readsWhole) { digest.update($0) }
                 guard digest.finalize(matching: catalog.text(data.archived.digest)) else { throw .checksumMismatch("", .archived) }
             }
             extracted = data.extracted.kind.map { XARDigest($0) }
@@ -183,6 +182,7 @@ struct XARStepper {
             }
         }
         while !finished {
+            reader.readAhead.advance(archive.file, from: start + consumed, to: end)
             if !compressed {
                 guard consumed < input.byteCount else {
                     finished = true
@@ -275,7 +275,7 @@ enum XARExtractor {
         }
         let settings = options.disk.scheduled(for: expected)
         settings.progress?.addExpected(expected)
-        let source = XARContentSource(archive: archive, writers: settings.writers)
+        let source = XARContentSource(archive: archive, writers: settings.writers, readsWhole: options.subset == nil)
         var failures = XARFailureList(budget: archive.maximumByteCount)
         var report = try await Extraction.run(into: target, source: source, settings: settings, mappingDisk: XARError.init) {
             (planner: inout Planner<XARContentSource>) async throws(XARError) in
@@ -290,7 +290,7 @@ enum XARExtractor {
             var originals = [EntryToken?](repeating: nil, count: catalog.referencedOriginals)
             var links: [Int32] = []
             func fail(_ index: Int, _ error: XARError) throws(XARError) {
-                if error.isCancellation || error == .disk(.stopped) || options.disk.stopsOnFirstFailure { throw error }
+                if options.disk.stops(for: error) { throw error }
                 failed[index] = true
                 try failures.append(index: index, path: walker.path, error)
             }

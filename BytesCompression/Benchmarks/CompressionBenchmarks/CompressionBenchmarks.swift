@@ -30,12 +30,16 @@ let benchmarks: @Sendable () -> Void = {
     registerStuffItArsenicAllocationBenchmarks()
     registerStuffItClassicBenchmarks()
     registerStuffItClassicAllocationBenchmarks()
+    registerLHABenchmarks()
+    registerLHAAllocationBenchmarks()
     registerStuffItBrimstoneBenchmarks()
     registerStuffItBrimstoneAllocationBenchmarks()
     registerStuffItXBWTBenchmarks()
     registerStuffItXBWTAllocationBenchmarks()
     registerStuffItDarkhorseBenchmarks()
     registerStuffItDarkhorseAllocationBenchmarks()
+    registerCabinetBenchmarks()
+    registerCabinetAllocationBenchmarks()
     registerLZMAStreamingBenchmarks()
     registerDecompressorBenchmarks()
     registerDeflate64Benchmarks()
@@ -52,17 +56,11 @@ let benchmarks: @Sendable () -> Void = {
     registerBZip2StreamingBenchmarks()
     registerStreamedFormatsBenchmarks()
     registerStreamedFormatsAllocationBenchmarks()
-    registerScryptBenchmarks()
-    registerX509Benchmarks()
-    registerECCBenchmarks()
-    registerECCAllocationBenchmarks()
-    registerRSABenchmarks()
-    registerRSAAllocationBenchmarks()
+    // (BytesCrypto's rows, ciphers, hashes, ECC, RSA, scrypt, X.509, and TLS records, moved to Bytes' CryptoBenchmarks
+    // on 2026-12-21; the pipelines of codecs and TLS records stay here.)
     registerParallelBenchmarks()
-    registerCryptoBenchmarks()
-    registerPrimitiveBenchmarks()
     registerPipelineBenchmarks()
-    registerCryptoAllocationBenchmarks()
+    registerPipelineAllocationBenchmarks()
     registerOffloadedBenchmarks()
     registerSmallInputBenchmarks()
     registerStreamSourceBenchmarks()
@@ -75,20 +73,17 @@ final class BrotliEncodeFixture {
     let input: [UInt8]
     var output: [UInt8]
     var encoder: BrotliEncoder
-    var fragment = BrotliFragmentEncoder()
+    /// At quality 1, the one-shot on the engine (`allowsFragments` off): the search streams at quality 1 run.
+    var engine: BrotliEncoder?
 
     init(_ sample: Fixtures.Sample, quality: Int) {
         input = sample.bytes
         output = [UInt8](repeating: 0, count: BrotliEncoder.maximumCompressedSize(forByteCount: input.count))
         encoder = BrotliEncoder(quality: quality)
-    }
-}
-
-@inline(__always)
-func brotliFragmentEncodeAll(_ encoder: inout BrotliFragmentEncoder, _ input: [UInt8], into output: inout [UInt8]) -> Int {
-    output.withOutputRawSpan { span in
-        try! encoder.compressAll(input.span.bytes, windowBits: 22, into: &span)
-        return span.byteCount
+        if quality == 1 {
+            engine = BrotliEncoder(quality: 1)
+            engine!.allowsFragments = false
+        }
     }
 }
 
@@ -110,10 +105,10 @@ func registerBrotliEncodeBenchmarks() {
                 GoogleBrotli.compress(f.input, quality: Int32(quality), into: &f.output)
             }
             if quality == 1 {
-                // The port of Google's quality 1 (`BrotliFragmentEncoder`), whose output is Google's: option (A) of the
-                // Brotli quality 1 plan, against today's engine above.
-                register("Brotli encode q1 \(sample.label): Bytes, fragment", configuration: configuration, fixture, check: roundTrips) { f in
-                    brotliFragmentEncodeAll(&f.fragment, f.input, into: &f.output)
+                // Quality 1's one-shot is Google's fragment encoder (the row above); the engine's search, which streams
+                // at quality 1 run, in one call.
+                register("Brotli encode q1 \(sample.label): Bytes, engine", configuration: configuration, fixture, check: roundTrips) { f in
+                    brotliEncodeAll(&f.engine!, f.input, into: &f.output)
                 }
             }
             if sample.name == "Main.js" && quality == 5 {
@@ -434,16 +429,17 @@ func registerCodecAllocationBenchmarks() {
     }) { f in
         brotliEncodeAll(&f.encoder, f.input, into: &f.output)
     }
+    // Streams at quality 1 run the engine: sized against its one-shot.
     register("Allocations:Brotli_encode_q1_streaming", configuration: configuration, brotli1, check: { f, count in
-        Fixtures.sizeMatches(count, oneShot: brotliEncodeAll(&f.encoder, f.input, into: &f.output))
+        Fixtures.sizeMatches(count, oneShot: brotliEncodeAll(&f.engine!, f.input, into: &f.output))
     }) { f in
         brotliEncodeStreaming(&f.encoder, f.input, chunk: 16 << 10, into: &f.output)
     }
-    // The fragment encoder (Google's quality 1) one-shot: setup's checked call sizes its buffers, then nothing.
-    register("Allocations:Brotli_encode_q1_fragment", configuration: configuration, brotli1, check: { f, count in
+    // Quality 1 one-shot (Google's fragment encoder): setup's checked call sizes its buffers, then nothing.
+    register("Allocations:Brotli_encode_q1", configuration: configuration, brotli1, check: { f, count in
         Fixtures.brotliDecodes(f.output[..<count], to: f.input)
     }) { f in
-        brotliFragmentEncodeAll(&f.fragment, f.input, into: &f.output)
+        brotliEncodeAll(&f.encoder, f.input, into: &f.output)
     }
     let brotliStream = Lazy {
         var compressed = [UInt8](repeating: 0, count: content.value.byteCount + 1024)

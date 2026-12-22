@@ -10,7 +10,7 @@ import NativeArchives
 
 extension Unwrap.Cat {
     func execute() async throws {
-        var options = ArchiveOptions()
+        var options = ArchiveOptions(resources: .current)
         readTuning.apply(to: &options)
         let run = ArchiveRun(credentials: credentials, verification: verification, verbosity: verbosity, options: options)
         let selection = try selection()
@@ -21,7 +21,7 @@ extension Unwrap.Cat {
         let command = self
         try await run.run(archives) { archive async throws(ArchiveError) -> Bool in
             let name = archive.path.lastComponent?.string ?? archive.path.string
-            var contentOptions = ContentOptions()
+            var contentOptions = ContentOptions(resources: run.options.resources)
             contentOptions.verifies = run.verify
             contentOptions.decoders = command.readTuning.decoders
             let entries: ContentRequest.Entries
@@ -32,6 +32,7 @@ extension Unwrap.Cat {
                 let catalog = try await archive.catalog(options: contentOptions)
                 let files = catalog.indices.filter { catalog.kinds[$0] == .file && !catalog[$0].path.description.hasSuffix("/..namedfork/rsrc") }
                 guard files.count == 1 else {
+                    _ = ArchiveRun.reportProblems(of: archive)
                     Console.error("unwrap: \(name): \(catalog.count) entries: name the ones to print after -- (unwrap list shows them)")
                     return false
                 }
@@ -53,7 +54,8 @@ extension Unwrap.Cat {
             for selector in result.stoppedEarly ? [] : result.unmatched {
                 Console.error("unwrap: \(name): \(selector)")
             }
-            return !sink.failed && (result.stoppedEarly || result.unmatched.isEmpty)
+            // (Its reader left: quietly, as any other read.)
+            return (result.stoppedEarly || ArchiveRun.reportProblems(of: archive)) && !sink.failed && (result.stoppedEarly || result.unmatched.isEmpty)
         }
     }
 
@@ -265,7 +267,7 @@ struct OutputSink: ContentSink {
 
 extension Unwrap.List {
     func execute() async throws {
-        var options = ArchiveOptions()
+        var options = ArchiveOptions(resources: .current)
         readTuning.apply(to: &options)
         let run = ArchiveRun(credentials: credentials, verification: verification, verbosity: verbosity, options: options)
         let selection = selectors.isEmpty ? nil : EntrySelection(selectors, scope: .subtrees, caseInsensitive: matching.ignoreCase)
@@ -273,7 +275,7 @@ extension Unwrap.List {
         try await run.run(archives) { archive async throws(ArchiveError) -> Bool in
             if command.verbosity.verbose { ArchiveRun.printInfo(archive, onStandardError: command.json) }
             let name = archive.path.lastComponent?.string ?? archive.path.string
-            var contentOptions = ContentOptions()
+            var contentOptions = ContentOptions(resources: run.options.resources)
             contentOptions.verifies = run.verify
             contentOptions.decoders = command.readTuning.decoders
             let catalog = try await archive.catalog(options: contentOptions)
@@ -301,7 +303,9 @@ extension Unwrap.List {
                 Console.error("unwrap: \(name): no entry “\(selector)”")
                 found = false
             }
-            return found
+            // After what's known of it.
+            lines.flush()
+            return (Console.outputFailure != nil || ArchiveRun.reportProblems(of: archive)) && found
         }
     }
 
@@ -378,7 +382,7 @@ extension Unwrap.Test {
     /// standard error, entries without a check noted with `-v`.
     func testSelected(_ selection: EntrySelection, in archive: Archive, run: ArchiveRun) async throws(ArchiveError) -> Bool {
         let name = archive.path.lastComponent?.string ?? archive.path.string
-        var options = ContentOptions()
+        var options = ContentOptions(resources: run.options.resources)
         options.verifies = run.verify
         options.decoders = readTuning.decoders
         var sink = CheckingSink(verbose: verbosity.verbose, archiveName: name)
@@ -388,7 +392,7 @@ extension Unwrap.Test {
             Console.error("unwrap: \(name): \(selector)")
         }
         if verbosity.verbose { Console.error("unwrap: \(name): \(sink.checked) checked, \(sink.unchecked) without a check") }
-        return sink.failures == 0 && result.unmatched.isEmpty
+        return ArchiveRun.reportProblems(of: archive) && sink.failures == 0 && result.unmatched.isEmpty
     }
 }
 

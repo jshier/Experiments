@@ -180,15 +180,19 @@ import Testing
             }
         }
         finished.names.withLock { $0.append(name) }
+        finished.count.update { $0 += 1 }
     }
 
     /// The order extractions finished in.
     final class Finished: Sendable {
         let names = Mutex<[String]>([])
+        /// How many have: what a test waits for.
+        let count = Watched(0)
     }
 
     /// A younger extraction runs in the slots an older one leaves: beside a large one using one of two slots, a small one
-    /// started later finishes first.
+    /// started later finishes first. (The large one plans its last file only once the small one is done, however fast the
+    /// volume: a small one that had to wait for it would never finish.)
     @Test(.ownThreads(timeLimit: .minutes(1)))
     func aYoungerExtractionTakesTheSlotsLeft() async throws {
         let directory = try TemporaryDirectory()
@@ -203,7 +207,9 @@ import Testing
         settings.volumeSlots = slots
         try await withThrowingTaskGroup { [settings] group in
             group.addTask(executorPreference: OwnThreads.executor) {
-                try await Self.extractRecording(large, source: largeSource, named: "large", in: directory, settings: settings, finished: finished)
+                try await Self.extractRecording(large, source: largeSource, named: "large", in: directory, settings: settings, finished: finished) { index in
+                    if index == 3_999 { await finished.count.until { $0 == 1 } }
+                }
             }
             group.addTask(executorPreference: OwnThreads.executor) {
                 await largeSource.released.until { $0 >= 300 }
@@ -219,13 +225,16 @@ import Testing
     }
 
     /// A younger extraction never takes an older one's slot: with the only slot busy with a long queue, one started later
-    /// waits for it to end (an expansion opened later doesn't slow one running).
+    /// waits for the queue to end (an expansion opened later doesn't slow one running): the older one's lane never hands
+    /// its slot over. (Which finishes first isn't promised: a volume faster than the older one's writers runs its queue
+    /// dry, as Linux's does, and the slot is then the younger one's.)
     @Test(.ownThreads(timeLimit: .minutes(1)))
     func aYoungerExtractionWaitsForAFullPool() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let slots = VolumeSlots(width: 1)
-        let large = Self.files(4_000, seed: 2), small = Self.files(40, seed: 98)
+        // Too few files for the younger one's lane to reach its own share of jobs, and hand its slot to the older.
+        let large = Self.files(4_000, seed: 2), small = Self.files(10, seed: 98)
         let largeSource = ArraySource(large.map(\.bytes))
         let finished = Finished()
         var settings = ExtractionSettings()
@@ -242,8 +251,10 @@ import Testing
             }
             try await group.waitForAll()
         }
-        #expect(finished.names.withLock { $0 } == ["large", "small"])
+        #expect(slots.handOvers == 0)
+        #expect(finished.names.withLock { $0.count } == 2)
         await slots.idle()
+        try Self.expectTree(directory.path("large"), large)
         try Self.expectTree(directory.path("small"), small)
     }
 

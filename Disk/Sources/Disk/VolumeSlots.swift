@@ -63,11 +63,19 @@ public final class VolumeSlots: Sendable {
     private let oldestWaiting = Atomic<UInt64>(.max)
     /// Time extractions had jobs waiting for a lane (their lanes at their width, or no slot free).
     private let backlog = Mutex(Backlog())
+    /// How fast the container takes large writes (``storage``).
+    let writeRate: Mutex<WriteRateMeter>
     /// The most slots held at once so far, for tests.
     private let peak = Atomic<Int>(0)
 
     /// A pool of `width` slots (at least 1).
-    public init(width: Int) {
+    public convenience init(width: Int) {
+        self.init(width: width, rateWindow: WriteRateMeter.defaultWindow)
+    }
+
+    /// A pool taking its container's rate from every `rateWindow` bytes: tests take few.
+    package init(width: Int, rateWindow: Int) {
+        writeRate = Mutex(WriteRateMeter(window: rateWindow))
         self.width = max(1, width)
         state = Mutex(State(free: self.width))
     }
@@ -169,6 +177,14 @@ public final class VolumeSlots: Sendable {
         }
     }
 
+    private let handedOver = Atomic<Int>(0)
+
+    /// Notes that a lane with jobs of its own left gives its slot to an older extraction, for ``handOvers``.
+    func noteHandOver() { handedOver.add(1, ordering: .relaxed) }
+
+    /// Times a lane did that since the pool was made (``FileSystemLanes``).
+    package var handOvers: Int { handedOver.load(ordering: .relaxed) }
+
     /// The most slots held at once since the pool was made.
     package var peakHeld: Int { peak.load(ordering: .relaxed) }
 
@@ -222,7 +238,7 @@ public final class VolumeSlots: Sendable {
     // MARK: Containers
 
     /// Pools by container key, and the same pools by volume (its file system id): an extraction finds its pool from one
-    /// `fstatfs` and a lookup by integer; a container's key (a string) is made once per volume.
+    /// `fstatfs` and a lookup by integer; a container's key (a string) is made once per volume, from the same answer.
     private struct Pools {
         var byVolume: [UInt64: VolumeSlots] = [:]
         var byContainer: [String: VolumeSlots] = [:]
@@ -232,10 +248,11 @@ public final class VolumeSlots: Sendable {
 
     /// The pool of the container holding the directory open at `descriptor` (made on first use, kept).
     package static func shared(for descriptor: Int32) -> VolumeSlots {
-        let volume = volumeID(of: descriptor)
+        let info = volumeInfo(of: descriptor)
+        let volume = info.map(volumeID)
         if let volume, let pool = pools.withLock({ $0.byVolume[volume] }) { return pool }
         // The rare path: once per volume.
-        let key = containerKey(of: descriptor) ?? "unknown"
+        let key = info.map(containerKey) ?? "unknown"
         return pools.withLock { pools in
             let pool = pools.byContainer[key] ?? VolumeSlots(width: defaultWidth)
             pools.byContainer[key] = pool
@@ -253,37 +270,43 @@ public final class VolumeSlots: Sendable {
         return shared(for: descriptor)
     }
 
-    /// The volume's identity: its file system id (`fstatfs`), or its device (`fstat`) where there's none.
-    static func volumeID(of descriptor: Int32) -> UInt64? {
+    #if canImport(Darwin)
+    private typealias VolumeInfo = statfs
+    #else
+    private typealias VolumeInfo = stat
+    #endif
+
+    /// What identifies the volume: `fstatfs`'s answer, or `fstat`'s where there are no file system ids.
+    private static func volumeInfo(of descriptor: Int32) -> VolumeInfo? {
+        var info = VolumeInfo()
+        // Unsafe: the call writes `info`. Safe: a local of the type it writes.
         #if canImport(Darwin)
-        var info = statfs()
-        // Unsafe: `fstatfs` writes `info`. Safe: a local `statfs`.
-        guard unsafe fstatfs(descriptor, &info) == 0 else { return nil }
-        return UInt64(UInt32(bitPattern: info.f_fsid.val.0)) << 32 | UInt64(UInt32(bitPattern: info.f_fsid.val.1))
+        return unsafe fstatfs(descriptor, &info) == 0 ? info : nil
         #else
-        var info = stat()
-        // Unsafe: `fstat` writes `info`. Safe: a local `stat`.
-        guard unsafe fstat(descriptor, &info) == 0 else { return nil }
-        return UInt64(info.st_dev)
+        return unsafe fstat(descriptor, &info) == 0 ? info : nil
+        #endif
+    }
+
+    /// The volume's identity: its file system id, or its device where there's none.
+    private static func volumeID(_ info: VolumeInfo) -> UInt64 {
+        #if canImport(Darwin)
+        UInt64(UInt32(bitPattern: info.f_fsid.val.0)) << 32 | UInt64(UInt32(bitPattern: info.f_fsid.val.1))
+        #else
+        UInt64(info.st_dev)
         #endif
     }
 
     /// A key equal for every volume of one container: an APFS volume's device `/dev/diskNsM…` names its container
     /// `diskN`; other file systems are keyed by their file system id.
-    static func containerKey(of descriptor: Int32) -> String? {
+    private static func containerKey(_ info: VolumeInfo) -> String {
         #if canImport(Darwin)
-        var info = statfs()
-        // Unsafe: `fstatfs` writes `info`. Safe: a local `statfs`.
-        guard unsafe fstatfs(descriptor, &info) == 0 else { return nil }
+        var info = info
         // The device's name, a NUL-terminated C string in the fixed-size field `fstatfs` filled.
         let device = withUnsafeBytes(of: &info.f_mntfromname) { raw in
             unsafe String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
         }
         return containerKey(device: device, fileSystemID: (info.f_fsid.val.0, info.f_fsid.val.1))
         #else
-        var info = stat()
-        // Unsafe: `fstat` writes `info`. Safe: a local `stat`.
-        guard unsafe fstat(descriptor, &info) == 0 else { return nil }
         return "dev:\(info.st_dev)"
         #endif
     }

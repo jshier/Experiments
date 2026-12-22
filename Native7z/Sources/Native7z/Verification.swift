@@ -3,19 +3,21 @@ internal import BytesAsync
 internal import Disk
 
 /// Decodes every folder and checks each entry's CRC, writing nothing (`7zz t`): folders in parallel, and a folder of
-/// LZMA2 blocks split into runs as extraction splits it (``ExtractionLayout/lzma2Runs(_:in:size:minimumSegment:)``),
+/// independent runs split as extraction splits it (``ExtractionLayout/independentRuns(_:in:size:minimumSegment:)``),
 /// its entries' CRCs combined from the runs' pieces. Each worker has its own coder objects and a 1 MiB buffer.
 enum SevenZipVerifier {
     /// A worker's decoders, buffer, and what it found.
     struct Worker {
         let decoder: FolderDecoder
-        /// The raw LZMA2 decoder for a split folder's runs.
-        let block = DecoderStream()
+        /// The decoder for a split folder's runs.
+        let block = RunDecoder(readsWhole: true)
         let buffer = RawStorage(byteCount: 1 << 20)
         var failures: [SevenZipExtractionFailure] = []
-        /// The runs' results, for ``combine(_:items:pieces:index:archive:)``.
+        /// The runs' results, for ``combine(_:items:pieces:pieceCRCs:index:archive:)``.
         var pieces: [(item: Int, piece: Piece)] = []
-        /// A whole folder's CRCs, reused across whole folders (a run's array goes to its piece).
+        /// The runs' CRCs, end to end: each piece's are a range of them (no array a run).
+        var pieceCRCs: [UInt32] = []
+        /// An item's CRCs, reused across items.
         var crcs: [UInt32] = []
         /// Whether an item went unchecked (cancelled before or while it was decoded).
         var cancelled = false
@@ -27,14 +29,15 @@ enum SevenZipVerifier {
         }
     }
 
-    /// What one worker decodes at a time: a whole folder, or one run of a split folder's LZMA2 blocks.
+    /// What one worker decodes at a time: a whole folder, or one of a split folder's independent runs.
     struct Item {
         let folder: Int
         /// The folder's output it decodes, and how: through the folder's coders, or a run's blocks.
         let run: ExtractionLayout.Run
         /// The folder's entries (indices into ``FolderEntries/all``) with bytes in the run: all of a whole folder's.
         let entries: Range<Int>
-        let dictionarySize: Int
+        /// How a run is decoded.
+        let format: RunFormat?
         /// The decoder memory it takes from the budget: 0 for a model small enough to keep.
         let budgeted: Int
         /// The folder's first item (``SevenZipExtractionOptions/beforeVerify`` is called once a folder).
@@ -44,7 +47,8 @@ enum SevenZipVerifier {
     /// A run's result: the CRC of each of its entries' bytes in it, in order, up to the error that stopped it (its
     /// later entries unchecked).
     struct Piece {
-        var crcs: [UInt32]
+        /// Where the CRCs are, in the worker's ``Worker/pieceCRCs`` (in all the workers', once they're done).
+        var crcs: Range<Int>
         var error: SevenZipError?
     }
 
@@ -62,9 +66,10 @@ enum SevenZipVerifier {
         // Workers by the work: no more than the items, nor one per MiB they decode to (each worker makes its own coders
         // and a 1 MiB buffer). One per 256 KiB halved small archives' wall time for 44–47% more CPU and 3.4x the
         // syscalls: declined (RESULTS.md, 2026-12-12).
-        let workers = min(options.maxDecoders ?? DiskDefaults.writers, max(1, items.count), 1 + index.bytes >> 20)
+        let memory = items.reduce(0) { $0 + $1.budgeted }
+        let workers = min(options.decoders(into: .memory, items: items.count, memory: memory), max(1, items.count), 1 + index.bytes >> 20)
         let results = await forEachClaimed(
-            items.count, workers: workers, state: { Worker(decoder: FolderDecoder(archive: archive)) },
+            items.count, workers: workers, state: { Worker(decoder: FolderDecoder(archive: archive, readsWhole: true)) },
             onCancel: { budget?.close() }
         ) { position, worker in
             // Every item is claimed after cancellation too: each one left is noted unchecked, at once.
@@ -87,7 +92,7 @@ enum SevenZipVerifier {
                 budget.release(item.budgeted)
             }
         } finish: { worker in
-            (failures: worker.failures, pieces: worker.pieces, cancelled: worker.cancelled)
+            (failures: worker.failures, pieces: worker.pieces, pieceCRCs: worker.pieceCRCs, cancelled: worker.cancelled)
         }
         options.decoderMemoryHeld?(budget?.largestHeld ?? 0)
         guard !results.contains(where: \.cancelled) else { throw .cancelled }
@@ -97,13 +102,16 @@ enum SevenZipVerifier {
         }
         if !splitFolders.isEmpty {
             var pieces = [Piece?](repeating: nil, count: items.count)
+            var crcs: [UInt32] = []
+            crcs.reserveCapacity(results.reduce(0) { $0 + $1.pieceCRCs.count })
             for result in results {
                 for (item, piece) in result.pieces {
-                    pieces[item] = piece
+                    pieces[item] = Piece(crcs: (piece.crcs.lowerBound + crcs.count)..<(piece.crcs.upperBound + crcs.count), error: piece.error)
                 }
+                crcs += result.pieceCRCs
             }
             for folderItems in splitFolders {
-                failures += combine(items[folderItems.lowerBound].folder, items: items[folderItems], pieces: pieces, index: index, archive: archive)
+                failures += combine(items[folderItems.lowerBound].folder, items: items[folderItems], pieces: pieces, pieceCRCs: crcs, index: index, archive: archive)
             }
         }
         // In archive order (each worker's are in its folders' order already).
@@ -131,10 +139,10 @@ enum SevenZipVerifier {
             } catch {
                 decodable = false
             }
-            guard decodable, let split = ExtractionLayout.lzma2Runs(folder, in: archive, size: size, minimumSegment: options.minimumSegment) else {
-                let memory = FolderDecoder.memory(of: folder, in: database)
+            guard decodable, let split = ExtractionLayout.independentRuns(folder, in: archive, size: size, minimumSegment: options.minimumSegment) else {
+                let memory = FolderDecoder.memory(of: folder, in: archive)
                 items.append(Item(
-                    folder: folderIndex, run: ExtractionLayout.Run(output: 0..<size, packed: nil), entries: entries, dictionarySize: 0,
+                    folder: folderIndex, run: ExtractionLayout.Run(output: 0..<size, packed: nil), entries: entries, format: nil,
                     budgeted: memory.model > keptMemory ? memory.total : 0, isFirst: true
                 ))
                 continue
@@ -157,9 +165,9 @@ enum SevenZipVerifier {
                         last += 1
                     }
                 }
-                let memory = FolderDecoder.memory(of: folder, in: database, output: run.output.count)
+                let memory = FolderDecoder.memory(of: folder, in: archive, output: run.output.count)
                 items.append(Item(
-                    folder: folderIndex, run: run, entries: first..<max(first, last), dictionarySize: split.dictionarySize,
+                    folder: folderIndex, run: run, entries: first..<max(first, last), format: split.format,
                     budgeted: memory.model > keptMemory ? memory.total : 0, isFirst: number == 0
                 ))
             }
@@ -174,24 +182,21 @@ enum SevenZipVerifier {
     }
 
     /// One item: a whole folder's entries checked (their failures appended to the worker's), or a run's piece kept for
-    /// ``combine(_:items:pieces:index:archive:)``.
+    /// ``combine(_:items:pieces:pieceCRCs:index:archive:)``.
     ///
     /// - Returns: `false` if the task was cancelled before the item was checked (its results so far are dropped).
     private static func verify(_ item: Item, at position: Int, index: FolderEntries, archive: ArchiveStorage, worker: inout Worker) -> Bool {
-        // Taken from the worker, so the array has one reference and keeps its capacity; a run's goes to its piece.
+        // Taken from the worker, so the array has one reference and keeps its capacity.
         var crcs: [UInt32] = []
         swap(&crcs, &worker.crcs)
+        defer { swap(&crcs, &worker.crcs) }
         crcs.removeAll(keepingCapacity: true)
         var error: SevenZipError?
         do throws(SevenZipError) {
-            let stream: any ByteStream
-            if let packed = item.run.packed {
-                let size = item.run.output.count
-                try worker.block.reset(format: .lzma2(dictionarySize: item.dictionarySize, sizeHint: size), size: size)
-                worker.block.input.reset(file: archive.file, range: packed)
-                stream = worker.block
+            let stream: any ByteStream = if let packed = item.run.packed, let format = item.format {
+                try worker.block.start(format, archive.parts, packed: packed, size: item.run.output.count)
             } else {
-                stream = try worker.decoder.start(item.folder)
+                try worker.decoder.start(item.folder)
             }
             try checksum(item, stream: stream, index: index, archive: archive, buffer: worker.buffer, into: &crcs)
         } catch let stopped {
@@ -199,7 +204,9 @@ enum SevenZipVerifier {
             error = stopped
         }
         if item.run.packed != nil {
-            worker.pieces.append((position, Piece(crcs: crcs, error: error)))
+            let start = worker.pieceCRCs.count
+            worker.pieceCRCs += crcs
+            worker.pieces.append((position, Piece(crcs: start..<worker.pieceCRCs.count, error: error)))
             return true
         }
         let encrypted = archive.blamesPassword(archive.database.folders[item.folder].isEncrypted)
@@ -215,7 +222,6 @@ enum SevenZipVerifier {
                 worker.failures.append(failure(archive.entries[index.all[later]], error, encrypted: encrypted))
             }
         }
-        worker.crcs = crcs
         return true
     }
 
@@ -258,7 +264,7 @@ enum SevenZipVerifier {
     /// entry a run couldn't check fails with that run's error (the runs after it are checked on their own). Every entry
     /// of the folder is checked: an empty one in no run (at the start, or on a boundary) against the CRC of no bytes.
     private static func combine(
-        _ folderIndex: Int, items: ArraySlice<Item>, pieces: [Piece?], index: FolderEntries, archive: ArchiveStorage
+        _ folderIndex: Int, items: ArraySlice<Item>, pieces: [Piece?], pieceCRCs: [UInt32], index: FolderEntries, archive: ArchiveStorage
     ) -> [SevenZipExtractionFailure] {
         let folder = archive.database.folders[folderIndex]
         let entries = index.starts[folderIndex]..<index.starts[folderIndex + 1]
@@ -268,7 +274,7 @@ enum SevenZipVerifier {
             let item = items[position]
             // Every piece is there: a run left unchecked cancels the verification.
             guard let piece = pieces[position] else { continue }
-            for (offset, crc) in piece.crcs.enumerated() {
+            for (offset, crc) in pieceCRCs[piece.crcs].enumerated() {
                 let slot = item.entries.lowerBound + offset
                 let entry = archive.entries[index.all[slot]]
                 let start = max(entry.folderOffset, item.run.output.lowerBound)

@@ -140,8 +140,10 @@ public extension MacEncodedFile {
                     var position = window.firstWantedOffset
                     window.skip(to: position)
                     let limit = min(fork.count, window.range.upperBound)
+                    var readAhead = MappedFile.ReadAhead()
                     while position < limit {
                         try checkCancellation()
+                        readAhead.advance(mapped, from: fork.lowerBound + position, to: fork.lowerBound + limit)
                         let count = min(pieceSize, limit - position)
                         let start = fork.lowerBound + position
                         outcome = window.give(bytes.extracting(start..<(start + count)), to: piece)
@@ -208,6 +210,7 @@ public extension MacEncodedFile {
         try unsafe withDecodingMemory(stagingByteCount: BinHexStream.stagingByteCount) { staging, scratch throws(MacEncodingError) -> Bool in
             // Unsafe: the decoder over the mapping and the staging memory. Safe: both outlive it (it ends with this call).
             var decoder = try unsafe BinHexDecoder(text: mapped.buffer(textStart..<mapped.count), staging: staging)
+            decoder.readAhead(of: mapped, from: textStart)
             // Whether the data fork's CRC has been read.
             var dataFinished = false
             for (file, fork) in selected {
@@ -282,6 +285,7 @@ public extension MacEncodedFile {
                     if !window.wantsBytes { return .partialRange }
                     // Unsafe: the decoder over the mapping and the staging memory. Safe: both outlive it (it ends here).
                     var decoder = unsafe UUDecoder(input: mapped.buffer(0..<mapped.count), section: sections[file], staging: staging)
+                    decoder.readAhead(of: mapped)
                     // Unsafe: the scratch buffer, to the pump. Safe: it is this read's, alive past the call.
                     let outcome = try unsafe pump(scratch: scratch, window: &window, piece: piece) { output throws(MacEncodingError) -> Int? in
                         decoder.finished ? nil : try decoder.read(into: &output)

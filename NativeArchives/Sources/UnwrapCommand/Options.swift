@@ -89,8 +89,8 @@ let maximumWorkers = 4096
 
 /// Tuning for reading: the decoders and their buffers.
 struct ReadTuning: ParsableArguments, Sendable {
-    // The defaults' rules are in the help; argument-parser adds this machine's values where it knows them.
-    @Option(help: "Streams decoded at once, a task each: the Apple formats' segments (default: one per active core), RAR's streams and 7z's folders (default: one per writer), ZIP's entries when verifying (default: one per active core).")
+    // Unset, each format chooses from the system's description (`SystemResources`): the rules are in the help.
+    @Option(help: "Streams decoded at once, a task each: the Apple formats' segments, compressed streams' blocks, RAR's streams, 7z's folders, ZIP's entries when verifying. Default: every core when nothing is written; writing, as many as the format, the volume, and the machine can keep busy.")
     var decoders: Int?
 
     @Option(help: "Decoded segments held beyond one per decoder and writer: 8 extracting, twice the decoders printing (cat), three times verifying, listing, or decrypting.")
@@ -118,26 +118,30 @@ struct ReadTuning: ParsableArguments, Sendable {
 }
 
 /// Tuning for writing: the writers and the file system's width.
-struct WriteTuning: ParsableArguments, Sendable {
-    @Option(help: "Writers (tasks) compressing and writing files: one per performance core.")
-    var writers = DiskDefaults.writers
+package struct WriteTuning: ParsableArguments, Sendable {
+    package init() {}
 
-    @Option(help: "Writers in file system calls at once: a quarter of the performance cores, 2 to 5.")
-    var fileSystemWidth = DiskDefaults.fileSystemWidth
+    // Unset, the options keep the widths made from the system's description.
+    @Option(help: "Writers (tasks) compressing and writing files. Default: one per performance core (\(DiskDefaults.writers) here).")
+    var writers: Int?
 
-    @Option(help: "Threads in the passes after the writers (hard links, copies, metadata, directories): the performance cores of one cluster.")
-    var passWidth = DiskDefaults.passWidth
+    @Option(help: "Writers in file system calls at once. Default: a quarter of the performance cores, 2 to 5 (\(DiskDefaults.fileSystemWidth) here).")
+    var fileSystemWidth: Int?
 
-    func validate() throws {
-        guard (1...maximumWorkers).contains(writers), (1...maximumWorkers).contains(passWidth), fileSystemWidth >= 1 else {
+    @Option(help: "Threads in the passes after the writers (hard links, copies, metadata, directories). Default: the performance cores of one cluster (\(DiskDefaults.passWidth) here).")
+    var passWidth: Int?
+
+    package func validate() throws {
+        let workers = 1...maximumWorkers
+        guard writers.map(workers.contains) ?? true, passWidth.map(workers.contains) ?? true, (fileSystemWidth ?? 1) >= 1 else {
             throw ValidationError("--writers and --pass-width must be from 1 to \(maximumWorkers), --file-system-width at least 1.")
         }
     }
 
-    func apply(to options: inout ArchiveOptions) {
-        options.disk.writers = writers
-        options.disk.fileSystemWidth = fileSystemWidth
-        options.disk.passWidth = passWidth
+    package func apply(to options: inout ArchiveOptions) {
+        if let writers { options.disk.writers = writers }
+        if let fileSystemWidth { options.disk.fileSystemWidth = fileSystemWidth }
+        if let passWidth { options.disk.passWidth = passWidth }
     }
 }
 

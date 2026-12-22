@@ -35,6 +35,10 @@ struct Coder: Sendable, Hashable {
         static let deflate64: UInt64 = 0x04_0109
         static let bzip2: UInt64 = 0x04_0202
         static let aes: UInt64 = 0x06F1_0701
+        // 7-Zip-zstd's.
+        static let zstandard: UInt64 = 0x04F7_1101
+        static let brotli: UInt64 = 0x04F7_1102
+        static let lz4: UInt64 = 0x04F7_1104
     }
 
     /// 7-Zip's name for `method`, for errors (`nil` for an ID it doesn't name).
@@ -65,9 +69,9 @@ struct Coder: Sendable, Hashable {
         case 0x04_0302: "Rar2"
         case 0x04_0303: "Rar3"
         case 0x04_0305: "Rar5"
-        case 0x04F7_1101: "ZSTD"
-        case 0x04F7_1102: "Brotli"
-        case 0x04F7_1104: "LZ4"
+        case Method.zstandard: "ZSTD"
+        case Method.brotli: "Brotli"
+        case Method.lz4: "LZ4"
         case 0x04F7_1105: "LZ5"
         case 0x04F7_1106: "Lizard"
         case 0x04F7_1201: "Fast LZMA2"

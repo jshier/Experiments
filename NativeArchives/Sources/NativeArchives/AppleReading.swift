@@ -27,8 +27,20 @@ extension AEAArchive: AppleArchiveFormat {}
 extension AppleArchiveFile: AppleArchiveFormat {}
 extension XIPArchive: AppleArchiveFormat {}
 extension StreamArchive: AppleArchiveFormat {}
+extension DebianPackage: AppleArchiveFormat {}
 
-/// The Apple formats, tar, and cpio behind ``ArchiveReading``: NativeAEA's readers, their statistics as the summary.
+extension ArchiveFormat {
+    /// What `stream` holds.
+    init(of stream: StreamArchive) {
+        self = switch stream.kind {
+        case .tar: .tar
+        case .cpio: stream.isRPM ? .rpm : .cpio
+        case .ar: .ar
+        }
+    }
+}
+
+/// The Apple formats, tar, cpio, `ar`, and Linux packages behind ``ArchiveReading``: NativeAEA's readers, their statistics as the summary.
 struct AppleReading<Format: AppleArchiveFormat>: ArchiveReading {
     let archive: Format
     let format: ArchiveFormat
@@ -128,9 +140,11 @@ struct CompressedFileReading: ArchiveReading {
 extension Archive {
     /// Opens an `.aea` with the key or password its profile needs, and its signer's public key if given: what's
     /// missing or wrong is a ``ArchiveError/credential(_:)`` to ask for.
-    static func openEncryptedArchive(_ path: FilePath, credentials: ArchiveCredentials) throws(ArchiveError) -> AEAArchive {
+    static func openEncryptedArchive(_ source: ArchiveSource, credentials: ArchiveCredentials) throws(ArchiveError) -> AEAArchive {
         let profile: AEAProfile
-        do throws(AEAError) { profile = try AEAArchive.profile(at: path) } catch { throw .appleArchive(error) }
+        let head = try source.openFile()
+        defer { head.close() }
+        do throws(AEAError) { profile = try AEAArchive.profile(of: head) } catch { throw .appleArchive(error) }
         var decryptionKey: AEADecryptionKey?
         var decryptionKind: CredentialKind?
         switch profile {
@@ -162,8 +176,9 @@ extension Archive {
             guard let key = try? AEASigningKey.publicKey(text: text) else { throw .credential(CredentialRequest(kind: .signingPublicKey, isRetry: true)) }
             signingKey = key
         }
+        let file = try source.openFile()
         do throws(AEAError) {
-            return try AEAArchive(path: path, signingKey: signingKey, decryptionKey: decryptionKey)
+            return try AEAArchive(file: file, path: source.wholePath, signingKey: signingKey, decryptionKey: decryptionKey)
         } catch {
             switch error {
             case .untrustedSigningKey where profile.isSigned && credentials[.signingPublicKey] == nil:
@@ -448,9 +463,9 @@ extension ContentOptions {
     /// holds twice the decoders' worth of segments ahead of the walk, a listing NativeAEA's own default (three times:
     /// throughput, nothing written).
     func aeaReadOptions(listing: Bool) -> AEAReadOptions {
-        var read = AEAReadOptions()
+        var read = AEAReadOptions(resources: resources)
         if let decoders { read.decodeThreads = max(1, decoders) }
-        if !listing { read.extraBuffers = 2 * min(read.decodeThreads, 1 << 12) }
+        if !listing { read.extraBuffersPerDecoder = 2 }
         read.bufferBudget = memoryBudget
         return read
     }

@@ -12,11 +12,16 @@ private func archives(_ given: [String]) -> [String] {
     given + CommandLineContext.split.selectors
 }
 
+/// The subcommands' parent, named so that a subcommand parsed directly (`Unwrap.parseCommand`) skips argument-parser's
+/// checks for a completion script's options (0.75 M instructions): only the root answers those.
+private let superCommandName = "unwrap"
+
 package extension Unwrap {
     /// `unwrap [expand] ARCHIVE…`: beside each archive, as Archive Utility expands it.
     struct Expand: AsyncParsableCommand, Sendable {
         package static let configuration = CommandConfiguration(
             commandName: "expand",
+            _superCommandName: superCommandName,
             abstract: "Expand each archive beside itself, as Archive Utility does (the default subcommand).",
             discussion: """
             One top-level item is moved out; several go in a folder named after the archive; the archive's quarantine \
@@ -69,7 +74,7 @@ package extension Unwrap {
         }
 
         package func run() async throws {
-            var options = ArchiveOptions()
+            var options = ArchiveOptions(resources: .current)
             readTuning.apply(to: &options)
             writeTuning.apply(to: &options)
             options.diskCompression = storage.diskCompression
@@ -79,7 +84,7 @@ package extension Unwrap {
             // Several archives all open at once, each a row, as Unwrap's window takes them: NativeArchives' admission
             // starts each as the machine and its volume take it (few-entry archives at once, Xcode-sized ones on one
             // volume in turn), and each finishes as it does. One archive skips the admission.
-            let admission: ExpansionAdmission? = archives.count > 1 ? .shared : nil
+            let admission: ExpansionAdmission? = ArchiveRun.distinct(archives).count > 1 ? .shared : nil
             try await run.run(archives, together: true) { archive async throws(ArchiveError) -> Bool in
                 if command.verbosity.verbose { ArchiveRun.printInfo(archive) }
                 let progress = ExtractionProgress()
@@ -98,7 +103,11 @@ package extension Unwrap {
                 run.note("unwrap: \(name): expanded to \(result.path)\(details)")
                 // The expansion keeps the first of entries with one name, whatever the options say.
                 run.report(result.summary, duplicates: .keepFirst)
-                return true
+                // Everything listed came out, but the archive itself is damaged: said, and not a clean run.
+                for problem in result.summary.problems {
+                    Console.error("unwrap: \(name): \(problem.error.message)")
+                }
+                return result.summary.problems.isEmpty
             }
         }
     }
@@ -107,6 +116,7 @@ package extension Unwrap {
     struct Extract: AsyncParsableCommand, Sendable {
         package static let configuration = CommandConfiguration(
             commandName: "extract",
+            _superCommandName: superCommandName,
             abstract: "Extract each archive into a directory.",
             usage: "unwrap extract -d <directory> [<options>] <archives> ... [-- <selectors> ...]",
             discussion: """
@@ -164,7 +174,7 @@ package extension Unwrap {
         }
 
         package func run() async throws {
-            var options = ArchiveOptions()
+            var options = ArchiveOptions(resources: .current)
             readTuning.apply(to: &options)
             writeTuning.apply(to: &options)
             options.diskCompression = storage.diskCompression
@@ -186,7 +196,7 @@ package extension Unwrap {
             // Several archives all at once, as `expand` runs them (NativeArchives' admission, on the directory's volume),
             // except that one which may make a path an earlier one makes waits for it to end (`ExtractionTurns`): every
             // result is the one extracting them in turn gives. One archive skips both.
-            let several = archives.count > 1
+            let several = ArchiveRun.distinct(archives).count > 1
             let admission: ExpansionAdmission? = several ? .shared : nil
             try await run.run(archives, together: true, inTurnsWhereTheyMeet: several) { archive, turn async throws(ArchiveError) -> Bool in
                 if command.verbosity.verbose { ArchiveRun.printInfo(archive) }
@@ -197,7 +207,7 @@ package extension Unwrap {
                 options.disk.progress = progress
                 // The archive's quarantine on everything, as `aa extract` copies it; a `.xip`'s contents get none, as
                 // `xip --expand` leaves them.
-                let quarantine = !command.storage.quarantine || archive.format == .xip ? nil : Quarantine(copyingFrom: archive.path)
+                let quarantine = !command.storage.quarantine || archive.format == .xip ? nil : Quarantine(strictestOf: archive.volumePaths)
                 let name = archive.path.lastComponent?.string ?? archive.path.string
                 let started = ContinuousClock.now
                 var waited = Duration.zero
@@ -233,6 +243,7 @@ package extension Unwrap {
     struct List: AsyncParsableCommand, Sendable {
         package static let configuration = CommandConfiguration(
             commandName: "list",
+            _superCommandName: superCommandName,
             abstract: "List each archive's entries.",
             usage: "unwrap list [-l] [<options>] <archives> ... [-- <selectors> ...]",
             discussion: """
@@ -276,6 +287,7 @@ package extension Unwrap {
     struct Cat: AsyncParsableCommand, Sendable {
         package static let configuration = CommandConfiguration(
             commandName: "cat",
+            _superCommandName: superCommandName,
             abstract: "Write entries' contents to standard output.",
             usage: "unwrap cat [-r <range>] [-a] [<options>] <archives> ... [-- <selectors> ...]",
             discussion: """
@@ -342,6 +354,7 @@ package extension Unwrap {
     struct Test: AsyncParsableCommand, Sendable {
         package static let configuration = CommandConfiguration(
             commandName: "test",
+            _superCommandName: superCommandName,
             abstract: "Verify each archive: read and check everything, write nothing.",
             usage: "unwrap test [--authenticate] [<options>] <archives> ... [-- <selectors> ...]",
             discussion: """
@@ -373,7 +386,7 @@ package extension Unwrap {
         }
 
         package func run() async throws {
-            var options = ArchiveOptions()
+            var options = ArchiveOptions(resources: .current)
             readTuning.apply(to: &options)
             // Standard output carries notes only (`-v`): its reader leaving doesn't stop the checks, whose failures set
             // the status.
@@ -388,9 +401,17 @@ package extension Unwrap {
                 // Interrupted before everything was checked, it throws a cancellation (exit 130), never a list whose
                 // unchecked entries would read as intact.
                 let failures = try await archive.verify(options: run.options)
+                if case let .stream(stream) = archive.reader, stream.isHeaderUnvouched {
+                    Console.error("unwrap: \(name): no digest covers the package's header: its names and modes are only parsed")
+                }
+                if case let .stream(stream) = archive.reader, stream.isPayloadUnvouched {
+                    Console.error("unwrap: \(name): no digest covers the package's payload: it was only decoded and parsed")
+                }
                 for failure in failures {
                     Console.error("unwrap: \(name): \(failure)")
                 }
+                // Not a failure: nothing says it isn't whole, and nothing that it is.
+                if failures.isEmpty, let unshown = archive.unshownEnd { Console.error("unwrap: \(name): \(unshown)") }
                 return failures.isEmpty
             }
         }
@@ -414,6 +435,7 @@ package extension Unwrap {
     struct Info: AsyncParsableCommand, Sendable {
         package static let configuration = CommandConfiguration(
             commandName: "info",
+            _superCommandName: superCommandName,
             abstract: "Print each archive's header."
         )
 
@@ -434,13 +456,15 @@ package extension Unwrap {
         }
 
         package func run() async throws {
-            let run = ArchiveRun(credentials: credentials, verification: verification, verbosity: verbosity, options: ArchiveOptions())
+            let run = ArchiveRun(credentials: credentials, verification: verification, verbosity: verbosity, options: ArchiveOptions(resources: .current))
             // Several archives' headers each under its name, as `head` names its files.
-            let named = archives.count > 1
+            let named = ArchiveRun.distinct(archives).count > 1
             try await run.run(archives) { archive async throws(ArchiveError) -> Bool in
                 if named { Console.out("\(archive.path.string):") }
                 ArchiveRun.printInfo(archive)
-                return true
+                // A header says nothing of a set's last volumes where only reading what they hold does.
+                try await archive.checkEnd()
+                return ArchiveRun.reportProblems(of: archive)
             }
         }
     }
@@ -449,6 +473,7 @@ package extension Unwrap {
     struct Decrypt: AsyncParsableCommand, Sendable {
         package static let configuration = CommandConfiguration(
             commandName: "decrypt",
+            _superCommandName: superCommandName,
             abstract: "Decrypt an Apple Encrypted Archive's contents, whatever they are (like `aea decrypt`).",
             discussion: "To the file -o names, else to standard output (through a temporary file when it isn't a regular file)."
         )
@@ -480,7 +505,7 @@ package extension Unwrap {
         }
 
         package func run() async throws {
-            var options = ArchiveOptions()
+            var options = ArchiveOptions(resources: .current)
             readTuning.apply(to: &options)
             let run = ArchiveRun(credentials: credentials, verification: verification, verbosity: verbosity, options: options)
             let command = self

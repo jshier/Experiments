@@ -1,4 +1,5 @@
 import ArchiveCommandLine
+import Bytes
 import BytesTestSupport
 import Foundation
 import Testing
@@ -48,6 +49,32 @@ struct UnwrapCommandLineTests {
     }
 
     // MARK: Parsing through the split
+
+    /// The parse of the one command named answers as argument-parser's parse from the root does: the same command, or
+    /// the same message (help, usage, version, completions) and exit status.
+    @Test(arguments: splitCases.map(\.arguments) + [
+        ["a.zip"], ["-v", "a.zip", "b.zip"], ["expand", "a.zip", "-q"], ["expand", "list"], ["a.zip", "list"], ["a.zip", "--password", "list"],
+        ["expand"], ["-v"], ["--nope", "a.zip"], ["a.zip", "--nope"], ["-v", "list", "a.zip"], ["expandd", "a.zip"], ["List", "a.zip"],
+        ["--version"], ["expand", "--version"], ["list", "--version"], ["-h"], ["--help"], ["a.zip", "--help"], ["expand", "-h"], ["help"], ["help", "extract"],
+        ["help", "nope"], ["extract", "help"], ["expand", "help"], ["list", "help", "a.zip"], ["--help-hidden"], ["--generate-completion-script", "zsh"],
+        ["list", "--generate-completion-script", "zsh"], ["--experimental-dump-help"], ["extract", "a.zip"], ["extract", "-d", "out", "a.zip"],
+        ["extract", "--writers", "0", "-d", "out", "a.zip"], ["test", "a.zip"], ["test"], ["cat", "a.zip", "-r", "0-10"], ["cat", "a.zip", "-r", "x"],
+        ["info", "a.aea"], ["info"], ["decrypt", "a.aea", "-o", "-"], ["decrypt", "a.aea", "--existing", "nope"], [""], ["-"], ["", "list"],
+    ])
+    func theCommandNamedParsesAsFromTheRoot(_ arguments: [String]) {
+        func answer(_ parse: () throws -> Any) -> String {
+            do {
+                var text = ""
+                try dump(parse(), to: &text)
+                return text
+            } catch {
+                let failure = Unwrap.failure(for: error)
+                return "exit \(failure.status): \(failure.message)"
+            }
+        }
+        let split = CommandLineSplit(arguments)
+        #expect(answer { try Unwrap.parsed(arguments) } == answer { try Unwrap.parsedFromRoot(split) })
+    }
 
     @Test func selectorsReachTheirSubcommand() throws {
         let list = try #require(Unwrap.parsed(["list", "A", "-l", "B", "--", "*.json", "-l"]) as? Unwrap.List)
@@ -252,9 +279,21 @@ struct UnwrapCommandLineTests {
         var descriptors: [Int32] = [0, 0]
         #expect(pipe(&descriptors) == 0)
         close(descriptors[0])
-        #expect(fcntl(descriptors[1], F_SETNOSIGPIPE, 1) == 0)
         let bytes: [UInt8] = Array("line\n".utf8)
+        #if canImport(Darwin)
+        #expect(fcntl(descriptors[1], F_SETNOSIGPIPE, 1) == 0)
         #expect(Console.writeAll(descriptors[1], bytes.span.bytes) == EPIPE)
+        #else
+        // Linux has no such flag: `SIGPIPE` blocked on this thread alone, and the one raised taken off its queue.
+        var pipeSignal = sigset_t(), previous = sigset_t()
+        sigemptyset(&pipeSignal)
+        sigaddset(&pipeSignal, SIGPIPE)
+        #expect(pthread_sigmask(SIG_BLOCK, &pipeSignal, &previous) == 0)
+        #expect(Console.writeAll(descriptors[1], bytes.span.bytes) == EPIPE)
+        var now = timespec()
+        _ = sigtimedwait(&pipeSignal, nil, &now)
+        #expect(pthread_sigmask(SIG_SETMASK, &previous, nil) == 0)
+        #endif
         close(descriptors[1])
     }
 
@@ -372,12 +411,18 @@ struct UnwrapCommandLineTests {
 enum UnwrapExecutable {
     /// `unwrap` in the build's products directory (the test bundle's: `….xctest/Contents/MacOS/…`), if it was built.
     static let path: String? = {
+        #if canImport(Darwin)
         var info = Dl_info()
         guard dladdr(#dsohandle, &info) != 0, let name = info.dli_fname else { return nil }
         var url = URL(filePath: String(cString: name))
         for _ in 0..<4 {
             url.deleteLastPathComponent()
         }
+        #else
+        // The test runner is itself in the products directory.
+        guard var url = try? URL(filePath: FileManager.default.destinationOfSymbolicLink(atPath: "/proc/self/exe")) else { return nil }
+        url.deleteLastPathComponent()
+        #endif
         let candidate = url.appending(path: "unwrap").path(percentEncoded: false)
         return FileManager.default.isExecutableFile(atPath: candidate) ? candidate : nil
     }()
@@ -522,5 +567,65 @@ final class PendingBytes: Sendable {
             condition.wait()
         }
         return bytes!
+    }
+}
+
+/// LHA archives with damage past which nothing can be read: every command says so and fails, after what it can do.
+@Suite(.enabled(if: UnwrapExecutable.path != nil, "`unwrap` isn't built beside the tests"))
+struct UnwrapLhaDamageTests {
+    /// A stored level 0 file, its header's sum off by `damage`.
+    static func entry(_ name: String, _ contents: String, method: String = "-lh0-", damage: UInt8 = 0) -> [UInt8] {
+        func le(_ value: Int, _ count: Int) -> [UInt8] { (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) } }
+        let data = Array(contents.utf8)
+        var body = Array(method.utf8) + le(data.count, 4) + le(data.count, 4) + le(0, 4) + [0x20, 0, UInt8(name.utf8.count)] + Array(name.utf8)
+        body += le(Int(CRC16ARC.checksum(data.span)), 2)
+        return [UInt8(body.count), body.reduce(damage, &+)] + body + data
+    }
+
+    @Test func everyCommandSaysSo() throws {
+        let directory = try TemporaryDirectory(prefix: "UnwrapLhaDamageTests")
+        defer { directory.remove() }
+        let first = Self.entry("one.txt", "one")
+        let archive = directory.path("damaged.lzh"), path = archive.path(percentEncoded: false)
+        try Data(first + Self.entry("two.txt", "two", damage: 1) + Self.entry("three.txt", "three") + [0]).write(to: archive)
+        let out = directory.path("out")
+        for arguments in [
+            ["test", path], ["test", path, "--", "one.txt"], ["list", path], ["info", path], ["cat", path], ["cat", path, "--", "one.txt"],
+            ["extract", "-d", out.path(percentEncoded: false), path],
+        ] {
+            let result = try UnwrapExecutable.run(arguments, closedOutput: false)
+            #expect(result.status == 1, "\(arguments.first!)")
+            #expect(result.errors.contains("header 2 at byte \(first.count)"), "\(arguments.first!): \(result.errors)")
+            if arguments[0] == "list" { #expect(result.output == "one.txt\n") }
+            if arguments[0] == "cat" { #expect(result.output == "one") }
+        }
+        #expect(try String(contentsOf: out.appending(path: "one.txt"), encoding: .utf8) == "one")
+        // The first header: no command opens it.
+        try Data(Self.entry("one.txt", "one", damage: 1) + first + [0]).write(to: archive)
+        for command in ["test", "list", "info"] {
+            let result = try UnwrapExecutable.run([command, path], closedOutput: false)
+            #expect(result.status == 1 && result.errors.contains("header 1 at byte 0") && !result.output.contains("txt"), "\(command)")
+        }
+        // Without damage, quiet.
+        try Data(first + [0, 9, 9]).write(to: archive)
+        let whole = try UnwrapExecutable.run(["test", path], closedOutput: false)
+        #expect(whole.status == 0 && whole.errors.isEmpty)
+    }
+
+    /// Sizes of 64 bits that add up to more than one holds; a method without a decoder, named with its file.
+    @Test func hostileSizesAndNames() throws {
+        let directory = try TemporaryDirectory(prefix: "UnwrapLhaDamageTests")
+        defer { directory.remove() }
+        // Level 2: a name, and the sizes in an extended header (0x42), the second past `Int.max` / 2.
+        let sizes = [UInt8](repeating: 0, count: 8) + [UInt8](repeating: 0xFF, count: 7) + [0x7F]
+        let chain: [UInt8] = [4, 0, 1, 0x61, 19, 0, 0x42] + sizes + [0, 0]
+        let header = [UInt8(24 + chain.count), 0] + Array("-lh0-".utf8) + [UInt8](repeating: 0, count: 12) + [0x20, 2, 0, 0, UInt8(ascii: "U")] + chain
+        let archive = directory.path("huge.lzh"), path = archive.path(percentEncoded: false)
+        try Data(header + header + [0]).write(to: archive)
+        let info = try UnwrapExecutable.run(["info", path], closedOutput: false)
+        #expect(info.status == 0 && info.output.contains("\(Int.max) bytes"), "\(info)")
+        try Data(Self.entry("old.txt", "x", method: "-lh2-") + [0]).write(to: archive)
+        let extract = try UnwrapExecutable.run(["extract", "-d", directory.path("o").path(percentEncoded: false), path], closedOutput: false)
+        #expect(extract.status == 1 && extract.errors.contains("-lh2- for 'old.txt'"), "\(extract.errors)")
     }
 }

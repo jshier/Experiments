@@ -5,7 +5,9 @@ internal import Bytes
 // buffer. (The checksums' checked word reads, XXH64's and CRC-64's, are Bytes' `RawSpan.chunks(of:)` elements read
 // with `UInt64(littleEndianBytes:)` since 2026-11-25.) Every client compiles to the same instructions as before
 // (RESULTS.md, 2026-11-24, E2). The unchecked loads stay here, not in Bytes: their safety rests on each
-// encoder's invariants, and nothing outside the encoders needs them.
+// encoder's invariants, and nothing outside the encoders needs them. SE-0525's checked `RawSpan.load(fromByteOffset:
+// as:)` isn't a replacement: it adds a range check (a `subs`, a `cmp`, two branches, and a `brk`) to every load,
+// which the match finders can't hoist (BytesCompression/RESULTS.md, 2026-12-21).
 //
 // (Brotli's encoder borrowed `DeflateCompressor.load64`, and each LZ encoder had its own copy of the 4-byte load:
 // review 2026-11-23, §3.) Zstandard's match finder keeps its own `ZstdMatchInput.load32`/`load64`: the same loads

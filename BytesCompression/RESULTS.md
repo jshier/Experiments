@@ -8,6 +8,428 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-22 (later): Brotli's fast loop on `BitRegister`, LZX's and RAR 2.0's next entry ahead of the refill (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, under load 6–20; baselines `r2-before` → `r2-after`)
+
+**Brotli: 9–14% fewer instructions past 100 KB, about 5% at 1.6 KB, and 0–3% fewer cycles.** The fast command loop reads through a
+`BitRegister` with unchecked refills instead of `BitBuffer`, whose every refill checked for the input's end: its 14 calls to the slow refill are
+gone, and the loop is 1,118 → 741 instructions.
+
+| Row | Instructions | |
+|---|--:|--:|
+| decode q5 dickens (9.7 MB), one call | 283 → 245 M | −13.4% |
+| decode q11 dickens (9.7 MB), one call | 220 → 191 M | −13.2% |
+| decode q5 Main.js (3.8 MB), streaming 4 KB | 59 → 51 M | −13.6% |
+| decode q11 x-ray (8.1 MB), one call | 442 → 392 M | −11.3% |
+| decode q5 JSON (119 KB), one call | 1,424 → 1,270 K | −10.8% |
+| decode q5, q11 JSON (1.6 KB), one call (whole processes, below) | 48.6 → 46.2, 60.6 → 57.5 K | −5% |
+| Pipeline TLS + brotli receive Main.js (3.8 MB) | 78 → 70 M | −10.3% |
+
+| Whole process, interleaved, minimums of 7 | Instructions | Cycles |
+|---|--:|--:|
+| 100 MB of text, once (output summed) | 3.59 → 3.20 G | 1.010 → 1.009 G |
+| q11 dickens × 5 | 1.207 → 1.060 G | 360 → 344 M |
+| q11 x-ray × 7 | 3.19 → 2.84 G | 1.053 → 1.045 G |
+| q11 JSON (1.6 KB) × 36,585 | 2.22 → 2.10 G | 542 → 538 M |
+
+- **The margin.** Unchecked refills need the input's end to be out of reach. The first form kept 192 bits after the literals instead of 128 and worked,
+  but the loop then left the last 8 bytes more to the careful loop: 2% more cycles on 1.6 KB streams. The refill between a code and its extra bits was never
+  needed (15 + 24 bits, of the 56 a refill leaves), and without it 128 bits are enough: no refill's load ends more than 127 bits past the refill before
+  it. `BrotliStream.literalMargin` has the proof, step by step.
+- **Its tests**, `BrotliFastMarginTests`: streams written symbol by symbol (Google's decoder agrees with them), nearly every code 15 bits, block switches
+  with 24 extra bits, cut at every byte, the input's end against an unreadable page; and random bits as commands. With that refill put back, or the margin at
+  112, they crash. An address-sanitizer build (release) found nothing over the Brotli, LZX, and cabinet suites with their bulk tests, nor over every cut of three of
+  Google's streams (290 B, 269 B, 13 KB), 15 trickle sizes, and 60,000 mutations, each input in an allocation of exactly its size.
+- The unchecked decode has one form now, on the register; the careful loop keeps the checked one on `BitBuffer`, which reads up to the input's end.
+- A gate holds the refills inline (`codegen-gates.tsv`: no call matching `[rR]efill` in `decodeCommandsFast`).
+
+**LZX: 8–10% fewer cycles, 1.5–2.4% fewer instructions.**
+
+| Whole process verifying, minimums of 7–9 | Instructions | Cycles |
+|---|--:|--:|
+| `lzx.cab` (89 MB of Silesia) | 1,336 → 1,304 M | 523 → 469 M |
+| DirectX's 154 cabinets, one pass (87 LZX, 67 MSZIP) | 3,048 → 3,002 M | 1,555 → 1,431 M |
+| `folders.cab` (LZX and MSZIP) × 5 | 1,611 → 1,579 M | 495 → 454 M |
+| `Aug2009_d3dcsx_42_x86.cab` × 20 | 1,259 → 1,259 M | 660 → 662 M |
+
+- **The next entry is looked up when a symbol's bits are consumed**, before the refill, as LHA's, RAR's, and DEFLATE's loops do: a match's 53 bits and the lookup's 11 are
+  exactly the 64 a refill leaves. Alone it was −8% cycles but +2.5% instructions, as the loop's two conditions no longer shared a branch.
+- **The loop in two stages**: until 6 bytes before the run's end, then a literal at a time, instead of asking at each literal whether there's room for
+  three pairs. That, and testing a literal's kind by one mask, took the instructions below where they were. (The first form lost failures: a bad match after a literal that
+  passed the stage's end went on into the next stage. `badMatches` and `offsetsPastTheWindow` caught it.)
+- The last row is a cabinet whose blocks the predictors have learned (20 times over): nothing gained or lost there.
+
+**RAR 2.0, the one loop of RAR's, LHA's, and DEFLATE's with both faults**: `decode20Run` refilled for each code and each field and looked nothing up ahead. A match takes at most 51 bits (codes
+of 15 and 15, 5 and 16 extra), so one refill a symbol is enough, and the next lookup's 11 fit the 64. tmm030a1, 64 MB: 155 → 149 M instructions (−3.9%), 95 against 87
+decodes a second (runs one after the other, so roughly); with CRC-32 193 → 188 M (baselines `r2-rar20-before` → `r2-rar20-after`). `DeflateDecoder`, `LHADecoder`,
+`RAR4Decoder` for 2.9, and `RAR5Decoder` already look the next entry up before an unchecked refill, and no other hot loop reads through `BitBuffer` (DEFLATE's and Brotli's
+careful loops, Zstandard's and LZFSE's table headers do). StuffIt's loops weren't looked at.
+
+**The portable builds** change the same way: Brotli −4 to −15% in both, LZX equal in instructions on its two rows, no row up (baselines `r2-portable`, `r2-portable-no-c`). Every codegen gate passes. The `Allocations:` thresholds
+all passed in one full check; of seven later checks of these codecs' rows, three failed, each time on 1 to 4 context switches in other rows (Quantum; MSZIP and RAR5; LZX), two of them
+of decoders that weren't changed, with no malloc or system call: other work on the machine. Check them once more when it's quiet.
+
+## 2026-12-22: LHA, and one table for RAR's, LZX's, and LHA's codes (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, under load)
+
+`LHADecoder` (`-lh4-` to `-lh7-`, `-lhx-`, LHARK's `-lh7-`), `LArcDecoder` (`-lzs-`, `-lz5-`), and `LZHUFDecoder`, StuffIt's method 5 decoder
+renamed: it is `-lh1-`. Behind `DecompressionFormat.lha(LHACoding, decodedSize:)`, through `ChunkedDecompressor` (whole files up to 1 MiB and
+the static methods' larger ones straight into its buffers; `-lhx-`'s 1 MiB of history goes through the decoder's window). Rows with their CRC-16.
+
+| Benchmark | Instructions | per byte | Time | Mallocs |
+|---|---:|---:|---:|---:|
+| LHA lh5 (Silesia, 88.4 MB) | 926 M | 10.5 | 111 ms | 0 |
+| LHA lh7 (Silesia, 88.4 MB) | 802 M | 9.1 | 93 ms | 0 |
+| LHA lh1 (Silesia, 15.5 MB) | 548 M | 35 | 73 ms | 0 |
+| LHA lh5 (2,000 small files, 8.9 MB) | 188 M | 21 | 20 ms | 0 |
+| lhasa's long files: lh5, lh7, lhx (1.24 MB each) | 5.50, 3.42, 3.64 M | 4.4, 2.8, 2.9 | 0.86, 0.27, 0.28 ms | 0 |
+| lhasa's long files: LHARK (400 KB), lz5, lzs (1.24 MB) | 5.26, 7.41, 10 M | 13, 6.0, 8 | 0.41, 0.35, 0.46 ms | 0 |
+| StuffIt 5 LZAH (482 KB) | 42.0 → 41 M | 85 | 6.9 → 6.2 ms | 0 |
+
+(Whole processes for scale: bsdtar decodes the lh5 row in 2.26 G instructions, 7zz in 2.75 G: `NativeLha/RESULTS.md`.) The design's goal was 7
+instructions a byte on lh5; it takes 10.5, in 4.6 cycles. Three literal lookups an iteration instead of two took 3% of the instructions and no
+cycles; moving the long codes' search out of line cost 1% of them, and no cycles: those are the literal-or-match branch's. LZHUF's change is one refill a symbol without a test per bit (its code is at most 23 bits deep).
+
+**`PairedCodeTable<Rules>`** is `RARCodeTable` made general: the longest code and what unassigned bits mean are constants of its type, so they fold
+in functions that aren't inlined. The release object's 3,990 functions were the same before and after (disassembly compared as a multiset,
+without names and addresses), so RAR's rows can't have moved; nor can CRC-64's and bzip2's by `CRCFold`'s move to Bytes, checked the same way.
+
+## 2026-12-22: cabinets' codecs, LZX, Quantum, and MSZIP (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+`CabinetDecoder` (`Sources/BytesCompression/Cabinet/`), a block at a time (`ARCHITECTURE.md` §6 says why there's no streaming form). Times under load
+(10–18): provisional. Counts from `/usr/bin/time -l` on a driver that only decodes, a decode's share.
+
+| Row | Instructions | Cycles | Time (p50) | Whole program: 7zz, cabextract (cycles) |
+|---|--:|--:|--:|--:|
+| `LZX decode` (d3dcsx_42 x86: 3.3 → 5.5 MB) | 59 M | 32 M | 8.7 ms | 95 M, 110 M |
+| LZX, 89 MB of Silesia | 1.29 G | 0.51 G | | 0.72 G, 1.55 G |
+| `MSZIP decode` (MDX1 archive, 4.2 MB) | 30 M | | 4.3 ms | 43 M, – |
+| `Quantum decode` (generated, 1 MB) | 128 M | | 23 ms | |
+| Quantum, 89 MB of Silesia | 6.1 G | 3.8 G | | 4.45 G, 6.21 G |
+
+(7-Zip's and cabextract's figures are whole programs testing the same folders; cabextract's also computes MD5.) A decode
+repeated is one the branch predictors have learned: a first pass over the 87 real LZX cabinets (164 MB) takes 1.17 G cycles, 7.1 a byte, and each later one 1.06 G. No mallocs and no system calls, resets
+included (`Allocations:LZX_decode`, `Quantum_decode`, `MSZIP_decode`: limits 0). The `Portable` and no-C builds take the same cycles within 3% (MSZIP 11% more
+instructions in `Portable`), so nothing was tuned for them.
+
+What was tried:
+
+- **LZX main table of 10, 11, 12 bits**, over the 87 real LZX cabinets: 6.81, 6.48–6.63, 6.44 G cycles. 11: 12 saves 1% for twice the memory.
+- **Matches copied 32 bytes at once**: same counts, same cycles. Not kept.
+- **Quantum's model search** as four sums instead of one chain of eight: −13% cycles; its two divisions by the total as one reciprocal, ready before the symbol is:
+  −6%. What's left is a chain per symbol (a division by the range, the search, the renormalization) that nothing else can overlap.
+- **RAR's E8 scan** moved to `X86Calls`, which LZX shares: the function is one instruction shorter (77 → 76), its gate unchanged.
+
+Tests decode streams written symbol by symbol by encoders of their own (`Tests/CabinetTestArchives`), which 7-Zip and cabextract decode to the same bytes at
+every window; all 154 of DirectX's cabinets decode to 7-Zip's bytes. Corrupted: 200,000 changed LZX and Quantum folders in the bulk set, no trap, no write past the
+output.
+
+## 2026-12-22: one closure for every decoder task (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; p90 mallocs)
+
+Every decoder task of a stream starts from one `ChildTaskBody` (`WorkerStarts`) instead of a closure of its own, and takes its
+index from a counter (`Disk/RESULTS.md`, same date). Limits lowered, then checked in a second run (equal).
+
+| `Allocations:Stream_*_parallel` | Limit before (small, 32 MiB) | After |
+|---|--:|--:|
+| bzip2 (4 MiB) | 55, 81 | **47, 73** |
+| bzip2 (8 MiB) | 65 | **59** (within the check's tolerance, so it said "equal") |
+| lz4 (8 MiB) | 71, 72 | **62, 64** |
+| xz (8 MiB) | 83, 85 | **74, 75** |
+| zstd (8 MiB) | 81, 81 | **73, 73** |
+
+## 2026-12-21, night: a box fewer per decoder task (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; p90 mallocs)
+
+The block and stream decoders start their tasks from `withThrowingDiscardingTaskGroup` (nothing throws: `try?`). The
+non-throwing group boxes each child's closure once more. The thresholds follow the counts down.
+
+| `Allocations:Stream_*_parallel` | Threshold before (8, 32 MiB) | After |
+|---|--:|--:|
+| bzip2 | 73, 93 | **65, 81** |
+| lz4 | 82, 84 | **71, 72** |
+| xz | 95, 95 | **83, 85** |
+| zstd | 92, 93 | **81, 81** |
+
+## 2026-12-21: parallel streams, one slab per task (M3 Ultra 24P+8E, macOS 27.3, Xcode 27.3's Swift, load 5–14 from other agents: mallocs, instructions; times interleaved)
+
+The parallel rows' thresholds had drifted above the best values earlier versions met. `Tools/allocations --history`
+(events under `ParallelStreamSource`, divided by the run's 7 decodes) showed where they went, and all are now below
+those bests:
+
+| Row (mallocs per decode, p90) | Best before | Threshold before | After |
+|---|--:|--:|--:|
+| Allocations:Stream_lz4_parallel_1MiB | 52 | 52 | **43** |
+| Allocations:Stream_lz4_parallel_8MiB / 32MiB | 99 / 101 | 100 / 103 | **82 / 84** |
+| Allocations:Stream_xz_parallel_8MiB / 32MiB | 107 / 110 | 107 / 112 | **95 / 95** |
+| Allocations:Stream_zstd_parallel_1MiB | 56 | 56 | **45** |
+| Allocations:Stream_zstd_parallel_8MiB / 32MiB | 117 / 118 | 120 / 120 | **92 / 93** |
+| Allocations:Stream_bzip2_parallel_4MiB | 63 | 63 | **55** |
+| Allocations:Stream_bzip2_parallel_8MiB / 32MiB | 81 / 100 | 81 / 100 | **73 / 93** |
+
+- **Task-allocator slabs.** Besides the slab each task is created with, a Zstandard decoder took 3 (its own frame of
+  1,104 bytes, `nextJob`'s, `copyAssigned`'s), an LZ4 one 2, the emitter 3–4, and `run()`'s task 3. Each now calls
+  BytesAsync's `reserveTaskStack()` first and takes one. `run()` is only that call and `runTasks()`: a frame made
+  before the reservation takes a slab anyway.
+- **The emitter's frame was 138 KB.** `emitUnits` held a `ChunkedDecompressor?` for the frames it decodes in order,
+  which most streams have none of, and its decoders' tables are stored in the struct: a 138,656-byte malloc for every
+  `.xz`, `.zst`, lzip and `.lz4` stream. It is a class now (`InlineDecoder`), made for the first such unit.
+- **Structures, one malloc each a stream:** the queue of assigned units shares the ring's array (`RingEntry`), the
+  read buffers are the slot pool's extra bytes rather than a storage of their own, and `StartedJobs` is a struct
+  (`ParallelBlockDecoder`'s framed streams use it too).
+- **What's left** (Zstandard, 10 decoders): 6 per decoder (task, its first slab, its reserved slab, two closure
+  contexts, the codec's workspace), 5 for the emitter's task, 1 for `run()`'s slab, and about 25 for the source, its
+  pools and queues, and the shape walk.
+- **Not slower.** Instructions are unchanged on every row (32 MiB: zstd 141 M, lz4 117 M, xz 2,592 M, bzip2 2,038 M
+  before and after). Old and new built side by side, three rounds alternated under load, p50 of each round in µs:
+
+  | Stream source, parallel | Before | After |
+  |---|--:|--:|
+  | zstd 1 MiB | 185 / 181 / 181 | 182 / 179 / 181 |
+  | zstd 8 MiB | 1,112 / 351 / 351 | 364 / 356 / 341 |
+  | zstd 32 MiB | 1,431 / 1,046 / 1,035 | 946 / 1,004 / 975 |
+  | lz4 1 MiB | 200 / 198 / 191 | 189 / 191 / 189 |
+  | lz4 8 MiB | 943 / 962 / 919 | 913 / 898 / 909 |
+  | lz4 32 MiB | 3,275 / 3,559 / 3,330 | 3,256 / 3,439 / 3,367 |
+  | bzip2 4 MiB | 4,190 / 4,092 / 4,047 | 4,055 / 4,049 / 4,035 |
+  | bzip2 8 MiB | 4,686 / 4,678 / 4,600 | 4,592 / 4,452 / 4,522 |
+  | xz 8 MiB | 5,583 / 4,317 / 4,231 | 4,243 / 4,227 / 4,239 |
+
+  The first round's 1,112, 1,431 and 5,583 are the load's.
+- **Under heavy load the counts spread**: one run beside other agents' builds read p90s of 89 (lz4 8 MiB) and 97
+  (zstd 32 MiB), with p50s of 83 and 94. The thresholds are the higher p90 of two calmer runs. The benchmark's
+  tolerance (16 over the threshold) is unchanged, so a check fails only past that: compare the counts themselves.
+
+## 2026-12-21: quiet wall times for the 2026-12-20 round (baseline `quiet-1221`; M3 Ultra 24P+8E, macOS 27.3, Xcode 27.3's Swift; idle machine, load under 3, no other agent)
+
+The round's items measured instructions under load and left wall times for a quiet pass
+(`../Writeups/Codec-Improvements-Plan-2026-12-20.md`, wave 4). Old binaries of bzip2's and Brotli's decoders weren't
+kept and can't be built beside the new from one tree, so those rows compare one quiet run of today's code with the
+saved baselines, which are **separate runs under load**: rows whose code didn't change read 8–12% faster quiet, so
+only differences well beyond that mean anything. Brotli quality 1 needs no old build: the engine it replaced is still
+a row (`…: Bytes, engine`), timed in the same run.
+
+- **Brotli quality 1** (p50, one quiet run; fragment = today's `Bytes` row):
+
+  | Input | Bytes (fragment) | Bytes, engine | Google | Bytes ÷ engine | Bytes ÷ Google |
+  |---|--:|--:|--:|--:|--:|
+  | JSON 1.6 KB | 5.21 µs | 10 µs | 5.96 µs | 0.52 | 0.87 |
+  | JSON 119 KB | 95 µs | 175 µs | 152 µs | 0.54 | 0.63 |
+  | Main.css 376 KB | 445 µs | 775 µs | 597 µs | 0.57 | 0.75 |
+  | dickens 9.7 MB | 38 ms | 51 ms | 45 ms | 0.75 | 0.84 |
+  | x-ray 8.1 MB | 16 ms | 21 ms | 27 ms | 0.76 | 0.59 |
+  | 64 B, reused encoder | 3.25 µs | (2.83 in `ci-q1-before`) | | +15% | |
+  | 64 B, new encoder per stream | 8.46 µs | (8.38 in `ci-q1-before`) | | +1% | |
+
+  Faster than Google's quality 1 at every size measured, and 0.52–0.76 of the engine's time. The 64 B reused-encoder
+  cost (+15%) is what its instructions said (+15%).
+- **Brotli small-input decode** (`ci-brdec-before` → `quiet-1221`): new decoder per 64 B stream 3.59 → 2.71 µs (−24%),
+  reused 2.38 → 1.88 µs (−21%), q11 JSON 1.6 KB 5.34 → 4.29 µs (−20%), q5 JSON 1.6 KB 3.71 → 3.38 µs (−9%). These
+  exceed the load's 8–12%. The 119 KB and Main.css rows (−3.1 to −3.5% instructions, today's including later changes)
+  read +2.8% to −11%: within what separate runs carry.
+- **bzip2 move-to-front** (`ci-bz-before` → `quiet-1221`): x-ray 57 → 39 ms (−32%), mozilla 264 → 199 ms (−25%), samba
+  76 → 61 ms (−20%), against dickens 41 → 36 ms (−12%) and xml 11 → 9.9 ms (−10%), whose instructions didn't move.
+  Taking dickens as the load's share leaves about −22%, −14%, and −9%, in line with the interleaved harness's cycles
+  (−23% x-ray, −15% mozilla). 64 B streams: new decoder 1.83 → 1.71 µs, reused 1.63 → 1.67 µs (unchanged code).
+- **lz4 parallel source** (`r3a-after-quiet`, above): 8 MiB 906 µs parallel against 1,611 in order (1.78×), 32 MiB
+  3,402 against 6,676 (1.96×), 4 KiB blocks 4,973 against 7,401; 32 MiB parallel 575 syscalls (736 under load).
+- **LZBITMAP run copies**: not adopted, so nothing to time.
+- **Scheduler**: timed quietly in its own section (`ci-sched-quiet-*`).
+
+## 2026-12-21: #4 second pass, decoders started as units arrive (baselines `r3a-before` → `r3a-after`; M3 Ultra 24P+8E, macOS 27.3, Xcode 27.3's Swift, load 4–11 from other agents: instructions and mallocs; wall times re-checked quietly, `r3a-after-quiet`)
+
+Plan, measurements, and the forms rejected: `../Writeups/R3-Second-Pass-Plan-2026-12-21.md`. The first pass ("#4 (R3):
+designed, not built", below) priced per-stream setup at 20–40 µs. Most of the real per-stream cost was elsewhere:
+**decoder tasks that never got a unit**. `make` started `decoders` tasks whenever a stream's unit count wasn't known
+up front: `.zst` and `.lz4` read rather than mapped (NativeAEA's `ArchiveFileStage` reads), and every `.bz2`.
+NativeAEA asks for `activeProcessorCount` decoders, 32 here, so a 2-frame `.zst` started 30 idle tasks at about 6
+mallocs and 8–10 µs of CPU each.
+
+- **What changed:**
+  - The producer runs on `run()`'s own task and the emitter is a child, so the task count is unchanged.
+  - The producer starts a decoder for each unit it queues, up to the count. This goes through `WorkerStarts.swift`'s
+    `StartedJobs`, which has no push of its own, and `WorkerStarts.push(_:to:_:)`, which starts a worker before
+    pushing. A bare `jobs.push` doesn't compile.
+  - The count started is published once the group has ended (`decodersStarted`, for tests). `decoderCount` is now
+    `package`.
+  - Nothing is held across streams. The review's 5,760-run stress probe (cancellation, failing reads, trickled input
+    and consumers, 2/3/32 decoders) found no hangs, leaks, or wrong results; it is
+    `~/Scratch/r3-review.noindex/BytesCompression/Probes/R3Probe/Stress.swift`.
+- **Rejected forms:** a cache of stream resources, R3-lite, the full set, and folding `make`'s structures. The plan
+  gives the numbers. In short: after this change, reuse could save at most 15–20 mallocs and ≤ 10 µs per stream.
+
+Mallocs per decode (package-benchmark, 5 iterations). The 8 and 32 MiB rows run at **10 decoders** (as since
+2026-12-05), which is why they read about 100–120 where the plan's interposer read 259 at 32. The new small rows run
+at every core, as NativeAEA does:
+
+| Row | Before | After |
+|---|--:|--:|
+| Allocations:Stream_zstd_parallel_1MiB (new, 2 frames) | 236 | **56** |
+| Allocations:Stream_lz4_parallel_1MiB (new) | 202 | **52** |
+| Allocations:Stream_bzip2_parallel_4MiB (new, 5 blocks) | 205 | **63** |
+| Allocations:Stream_bzip2_parallel_8MiB / 32MiB | 97 / 101 | **81** / 100 |
+| Allocations:Stream_zstd_parallel_8MiB / 32MiB | 120 / 121 | 118 / 120 |
+| Allocations:Stream_xz_parallel_8MiB / 32MiB (count known: the control) | 108 / 112 | 107 / 111 |
+| Allocations:Stream_lz4_parallel_8MiB / 32MiB | 101 / 103 | 100 / 102 |
+
+All eleven thresholds were re-taken from `r3a-after`.
+
+Instructions (every core asked for). Wall times come from one run each under load and need a quiet re-check:
+
+| Row (parallel) | Instructions before | after | Wall before → after (µs) |
+|---|--:|--:|--:|
+| Stream source zstd 1 MiB | 5.75 M | **4.58 M** (−20%) | 247 → 189 |
+| Stream source lz4 1 MiB | 4.62 M | **3.87 M** (−16%) | 211 → 193 |
+| Stream source zstd 8 MiB | 37 M | 35 M (−5%) | 423 → 368 |
+| Stream source lz4 8 MiB | 30 M | 29 M (−3%) | 971 → 909 |
+| Stream source bzip2 4 / 8 / 32 MiB | 257 / 503 / 2,041 M | 256 / 501 / 2,038 M | 4,037 → 4,057, 4,502 → 4,760, 7,553 → 7,651 |
+| Stream source xz 1 / 8 / 32 MiB | 84 / 636 / 2,592 M | unchanged | 3,830 → 3,521, 4,256 → 4,166, 11,000 → 10,000 |
+| Stream source zstd 32 MiB, lz4 32 MiB | 145 M, 120 M | 144 M, 120 M | 994 → 1,046, 3,176 → 3,432 |
+
+- bzip2's wall times moved +0.5 to +5.7% and the 32 MiB zstd/lz4 rows +5–8%. Their instructions didn't move, and
+  the review's interleaved probe (3 rounds, `~/Scratch/r3-review.noindex/measure.tsv`) found no change in them. The
+  quiet re-check (below) confirms it: interleaved at the rows' 10 decoders, those streams are within 1.5%.
+- **Quiet re-check (same day; the machine idle, load under 3, no other agent).**
+  - **The probe, interleaved**: the review's `R3Probe-before` and `R3Probe-after` (built before the push-then-start
+    and `@inline(__always)` fixes) and a build of the current tree with the review's probe target ("current";
+    `~/Scratch/r3-impl-review.noindex/BytesCompression/Probes/R3Probe/`), alternated per stream; fixtures from the
+    plan's `gen.sh` (seed 51). Medians over rounds of each run's median:
+
+    | Stream (decoders) | Wall before | after | current | CPU before | after | current |
+    |---|--:|--:|--:|--:|--:|--:|
+    | zstd 1 MiB (32) | 227 µs | 193 | **186** (−18%) | 590 µs | 358 | **344** (−42%) |
+    | lz4 1 MiB (32) | 197 | 183 | **181** (−8%) | 488 | 318 | **313** (−36%) |
+    | bzip2 2 MiB (32) | 3,430 | 3,396 | 3,394 (−1%) | 5,988 | 5,526 | 5,514 (−8%) |
+    | zstd 8 MiB (32) | 405 | 356 | **358** (−12%) | 3,571 | 2,984 | 2,993 (−16%) |
+    | bzip2 8 MiB (32) | 4,759 | 4,750 | 4,747 | 28,288 | 27,981 | 27,900 |
+    | zstd 32 MiB (32) | 994 | 988 | 990 | 14,753 | 14,428 | 14,393 |
+    | bzip2 32 MiB (32) | 7,607 | 7,588 | 7,593 | 127,261 | 126,828 | 126,551 |
+    | xz 8 MiB (32) | 4,180 | 4,176 | 4,160 | 56,787 | 56,706 | 56,492 |
+    | bzip2 8 MiB (10) | 4,746 | 4,755 | 4,751 | 28,004 | 27,932 | 27,925 |
+    | bzip2 32 MiB (10) | 12,649 | 12,818 | 12,840 (+1.5%) | 111,392 | 111,367 | 111,360 |
+    | zstd 8 / 32 MiB (10) | 428 / 1,188 | 428 / 1,183 | 426 / 1,184 | 2,817 / 10,846 | 2,791 / 10,860 | 2,793 / 10,857 |
+    | lz4 8 / 32 MiB (10) | 899 / 3,368 | 878 / 3,358 | 884 / 3,356 | 2,608 / 10,515 | 2,590 / 10,541 | 2,587 / 10,530 |
+
+    32 decoders: 7 rounds of 50 decodes; 10 decoders: 5 rounds of 30. The fixes changed nothing measurable (current
+    against after: −4% to +1%, CPU −4% to +0.3%). bzip2 32 MiB at 10 decoders is +1.5% in the median, inside its
+    rounds' spread (before 12.60–12.83 ms, current 12.75–12.91), with CPU unchanged; every other stream of 8 MiB or
+    more is within −1.7% to +0.1% of before.
+  - **package-benchmark** (`r3a-after-quiet`, one quiet run; old and new can't be built side by side from one tree, so
+    this is a separate run from `r3a-before` and `r3a-after`, both taken under load 4–11): zstd 1 MiB parallel
+    247 → 186 µs, lz4 1 MiB 211 → 193, zstd 8 MiB 423 → 355, xz 1 MiB 3,830 → 3,504; bzip2 4 / 8 / 32 MiB 4,037 /
+    4,502 / 7,553 → 4,078 / 4,747 / 7,750, zstd 32 MiB 994 → 1,061, lz4 32 MiB 3,176 → 3,402. The quiet run matches
+    `r3a-after` within 3% on every parallel row, and the in-order rows (unchanged code) read 5–11% faster quiet than
+    in `r3a-before`, so the separate runs carry more than the change; the probe above is the comparison. Instructions
+    as `r3a-after`; lz4 32 MiB parallel 575 syscalls (536 in `ci-stream-after`, 736 under load in `-after2`).
+- bzip2 under 4 MiB isn't recorded: `make` decodes files under 1 MiB in order.
+- **The probe, 32 decoders, interleaved** (the review's `measure.tsv`, medians of 3 rounds):
+  - zstd 1 MiB: CPU 724 → 370 µs, wall 244 → 195 µs;
+  - lz4 1 MiB: CPU 664 → 347 µs, wall 227 → 199 µs;
+  - zstd 8 MiB: CPU 3,661 → 3,068 µs;
+  - bzip2 8 and 32 MiB, and xz 8 MiB: within noise.
+  The probe's sources are `~/Scratch/r3-plan.noindex/BytesCompression/Probes/R3Probe/main.swift` and
+  `~/Scratch/r3-plan.noindex/mcount/mcount.c` (a malloc-counting interposer).
+- **`ParallelBlockDecoder`'s streaming paths** (`ParallelBlockDecoder.swift:811`: `.upstream` PBZ in AEA segments,
+  `.pbz` from a file it can't describe up front) start `decoders` tasks the same way. Through `unwrap test` on 60
+  small `.aea` files (1 MiB each, profile 1; instructions; real times 0.03–0.04 s, below `time`'s resolution):
+
+  | Set | `--decoders 32` | `--decoders 2` |
+  |---|--:|--:|
+  | PBZ in segments (`-a none` over a pbz `.aar`) | 693–723 M | 652–653 M (6–10% fewer) |
+  | Segments compressed | 706–745 M | 695 M (2–7% fewer) |
+
+  This shows, though it's smaller than the `.zst` case (17%).
+- **Adopted there too (same day).** A framed stream's producer (`.upstream`, `.pbz` past `describedBlockLimit` or not
+  framed to its end, `.slices`) runs on `run()`'s task. It starts a decoder per block it queues through
+  `ParallelBlockDecoder.queue(_:to:_:_:)` and `WorkerStarts`.
+  - Indexed streams (AEA segments, described `pbz` files) still start `min(decoders, blocks)` up front.
+  - `jobs` is a `StartedJobs<BlockJob>`; `ProduceFromFile` also takes the group and the count.
+  - `decodersStarted` is published as in `ParallelStreamSource`.
+  - `WorkerStarts.swift`'s types became `@usableFromInline` with `@inlinable` members (the decoder's code is
+    inlinable; `public import BytesAsync`), plus `StartedJobs.drain(_:)`. `WorkerStarts.started` lost its
+    `private(set)`, because inlinable code can't use a narrower setter. `ParallelStreamSource` needed no change.
+  - NativeAEA needed no change: it reaches these paths through the public initializers.
+  - Review fixes for form A, folded in here:
+    - `WorkerStarts.push` now pushes first, then starts a worker. No worker starts after the queue closed, and
+      `StartedJobs.init` preconditions `capacity >= workerLimit`. While fewer workers run than the limit, every push
+      started one, so a push can't wait. The invariant stays exact, because `unitsProduced` is stored only when the
+      producer finishes, after every push succeeded.
+    - `push`, `pop`, and `close` are `@inline(__always)`. In the release objects, `ParallelStreamSource.queue` and
+      `nextJob` reach `AsyncQueue.push`/`pop` with no `WorkerStarts`/`StartedJobs` frame between. Those calls are
+      unspecialized, as at HEAD: `UnitJob` is generic over the stage. `ParallelBlockDecoder` calls
+      `specialized AsyncQueue.push`/`pop` for `BlockJob`, as at HEAD.
+    - No `codegen-gates.tsv` row: the gates check machine loops, and an async producer's loop is split across
+      suspension points, so `Tools/loops` finds none.
+    - `StartedJobs.queue` stays internal, not `fileprivate`: the inlinable members read it, so it must be
+      `@usableFromInline`.
+    - The parallel stream rows' setups precondition that `make` returned a `ParallelStreamSource`.
+  - The review's stress probe (`~/Scratch/r3-impl-review.noindex/BytesCompression/Probes/R3Probe/Stress.swift`), run
+    against these changes: 4,032 runs, 0 problems.
+
+  Interleaved `Tools/compare-runs`, 5 rounds, 60 files, 32 decoders, before/after binaries built from the same tree
+  (instructions are minimums; wall times 0.03–0.05 s, below `time`'s 10 ms resolution; load 7–8):
+
+  | Set | before | after | after, `--decoders 2` |
+  |---|--:|--:|--:|
+  | PBZ in segments (4 blocks a file) | 912 M | **883 M** (−3.2%) | 879 M |
+  | Segments compressed (indexed: unchanged) | 938 M | 938 M | — |
+
+  Cycles were 275 → 253 M for PBZ in segments. After the change, 32 decoders cost what 2 do, give or take 0.5%. This
+  set is 1 MiB of Swift source; the 6–10% above came from a different 1 MiB.
+
+  Quiet re-check (same binaries, `~/Scratch/r3-pbd.noindex/bin/`, 5 rounds, idle machine): PBZ in segments 913 M →
+  883 M instructions (−3.3%; `--decoders 2` 878 M), cycles 279 → 253 M (−9.3%), peak memory 11.8 → 6.9 MiB; segments
+  compressed 938 M both, cycles 315 → 314 M. Wall times 0.03–0.08 s, still below `time`'s 10 ms resolution.
+- **Block decoder tests:**
+  - `decodesPBZFromAFileAndFromUpstream` now runs at 1, 4, and 32 decoders and checks the counts.
+  - New `Tests/BytesCompressionTests/BlockDecoderStartTests.swift`:
+    - starts per block at 1–32 decoders over an upstream source (3 blocks), with the segments' indexed count;
+    - a `pbz` file cut in block 2's header: 2 started;
+    - a producer failing before any block (an unreadable first header, or a failing first segment): 0 started;
+    - cancellation while the producer waits on a held segment: 1–2 of 8 started;
+    - short after long (a file past the described limit starts 8, then 2).
+  - With every decoder started, 5 tests fail: the four starting ones and `decodesPBZFromAFileAndFromUpstream`.
+  - Suites:
+    - BytesCompression, in full: 747 tests;
+    - NativeAEA: 213;
+    - NativeArchives: 201;
+    - the real tree's block decoder and stream suites: 86.
+  - The real tree builds with tests and no warnings; SwiftFormat is clean.
+  - `Tools/codegen-gates BytesCompression`: 24 ok. The `Allocations:Stream_*` thresholds pass, with the new setup
+    preconditions.
+  - NativeAEA's thresholds: `CompressedFile-bz2-8MiB` 451 → 311 and `-32MiB` 479 → 449 mallocs (form A), both
+    re-taken.
+    - `SDK-aar` is over its threshold (1,255 against 1,229) with HEAD's code as well, so the drift predates this
+      change. It is recorded in `../NativeAEA/RESULTS.md`.
+- **Checks:**
+  - Tests: the stream suites in debug (53 tests) and in release with `BULK_TESTS=1` (56 in 4 suites) pass.
+  - The invariant `decodersStarted == min(decoderCount, unitsProduced)` is checked on every drained source, and new
+    tests cover the start counts, starts between scan reads, a producer failing before any unit, cancellation while
+    the producer is held in a read, and short after long and cancelled
+    (`Tests/BytesCompressionTests/ParallelStreamSourceStartTests.swift`). With the old behavior (every decoder
+    started, tried once), they fail across the suite: the new tests, `cutStreams`, `damagedStreams`, and
+    `blocksPastTheLevelFail` among others.
+  - NativeAEA's 213 and NativeArchives' 201 tests pass.
+  - `Tools/codegen-gates BytesCompression`: 24 ok.
+  - `Tools/calls … 'ParallelStreamSource.*(queue|produce|startDecoder|run)' --callee swift_allocBox`: none. The
+    `addTask` closure contexts are `startDecoder`'s 5 `swift_allocObject` sites, one per plan, as the old `run()` had.
+
+## 2026-12-21: BytesCrypto's rows moved to Bytes' `CryptoBenchmarks`
+
+`CompressionBenchmarks`' crypto rows (ciphers and AEADs, TLS records alone, SHA/HMAC/HKDF/PBKDF2, scrypt, X.509, ECC,
+RSA; `ECCBenchmarks.swift`, `RSABenchmarks.swift`, `ScryptX509Benchmarks.swift`, `PrimitiveBenchmarks.swift`, and
+`PipelineBenchmarks.swift`'s cipher part) and their 15 gates moved to `../Bytes/Benchmarks/CryptoBenchmarks/`, names
+unchanged, thresholds renamed `CryptoBenchmarks.…` (record: `../Bytes/Benchmarks/RESULTS.md`, 2026-12-21). Their
+numbers until then stay in this package's baselines; the last is `g3-before-move` (117 rows, M3 Ultra, Swift 6.4.4).
+What stays here: the pipelines of codecs and TLS records (`Pipeline …`, `Two passes …`) and their two gates
+(`Allocations:Pipeline_deflate_TLS_send`, `Allocations:Pipeline_TLS_inflate_receive`), since Bytes can't depend on
+BytesCompression. `Benchmarks/portable-subset.txt`'s cipher and hash lines moved with them.
+
+## 2026-12-21: SE-0525 checked loads (E5, `Writeups/BytesCrypto-Plan-2026-12-21.md`)
+
+`BrotliStream`'s `isTrivial` scan now uses the checked `RawSpan.load(fromByteOffset:as: SIMD16<UInt8>.self)` in place
+of `unsafeLoadUnaligned`. In a `swiftc -O` probe, LLVM merged the checked and unchecked functions: the same
+instructions, an `ldp q` pair per 32 bytes, with the range checked once before the loop. The span always ends where
+the last block type's map ends, and the Brotli tests pass. `WordReads` stays unchecked: there the checked load adds a
+`subs`, a `cmp`, two branches and a `brk` to every load, against a single `ldr`, and the match finders' loads can't
+hoist it. Neither change was measured on the Brotli benchmark rows.
+
 ## 2026-12-20: scheduler: signal after unlock, encoder copy, parking at once (baselines `ci-sched-before` → `ci-sched-after`, `ci-sched-waits` under load 8–28 from other agents; `ci-sched-quiet-1`…`3`, `ci-sched-final` on an idle machine, load 3.9 before the first round, the benchmark itself the only load after; M3 Ultra 24P+8E, macOS 27.3, Swift 6.4.4)
 
 `ChunkScheduler` (`ParallelScheduler.swift`), the parallel DEFLATE and Brotli encoders' one-shot forms
@@ -194,7 +616,7 @@ removed. The tests stay (`runs`, `runEdges`, `periodicRuns`, `capacities`, trunc
 streams' compressed chunks (level 0's variant, `COMPRESSION_LZBITMAP` at 0x700), as before. The encoder probe (two groups
 evaluated speculatively) wasn't attempted in the time box.
 
-## 2026-12-20: Brotli quality 1, Google's two-pass fragment encoder (built, not adopted) (baselines `ci-brenc-before` → `ci-brenc-after`; M3 Ultra 24P+8E, Swift 6.4.4, other agents building: instructions and mallocs; times indicative)
+## 2026-12-20: Brotli quality 1, Google's two-pass fragment encoder (adopted 2026-12-21 for one-shot calls) (baselines `ci-brenc-before` → `ci-brenc-after`; M3 Ultra 24P+8E, Swift 6.4.4, other agents building: instructions and mallocs; times indicative)
 
 `BrotliFragmentEncoder` (`package`) ports Google's quality 1, `BrotliCompressFragmentTwoPass` (brotli v1.2.1,
 pinned in `Tools/test-data`'s `c-references`): calls of `1 << windowBits` bytes, 128 KB meta-blocks, a one-entry hash
@@ -203,7 +625,8 @@ from their histograms and written; a stored meta-block where the literals look i
 (`ShouldCompress`), and the whole call rewritten stored when that's smaller. Google's tree builders
 (`BrotliCreateHuffmanTree`, `BrotliBuildAndStoreHuffmanTreeFast`, `BrotliStoreHuffmanTree`) are a second algorithm in
 `HuffmanCodeBuilder`, beside `build`. Its one-shot entry, `compressAll(_:windowBits:into:)`, takes windows 18–24 (below 18 Google's
-header says 18 while its calls stay smaller). It is not wired into `BrotliEncoder`.
+header says 18 while its calls stay smaller). Wired into `BrotliEncoder`'s quality 1 one-shot on 2026-12-21
+("Adopted", below).
 
 **Identity**: the same bytes as Google's `BrotliEncoderCompress(quality: 1)` for every size 0–600 of five kinds of
 input (text, random, runs, repeats, and a mix), past the window at 18 and 20 bits, short inputs after long ones
@@ -279,6 +702,78 @@ Also after review: `log2` from Musl on static Linux builds; the corpus tests ski
 (bulk: 16 MB is 7 s in debug); the remaining out-of-line `InlineArray(repeating:)` closures (`Tools/calls`) replaced by
 literals, except the engine's `size`-generic run-length scratch and `build`'s 180 buckets. `log2Table` stays a literal
 `static let` array: statically initialized, no `swift_once` (`Tools/calls`).
+
+**Adopted (2026-12-21; baselines `ci-q1-before` → `ci-q1-after`; M3 Ultra, other agents building: instructions and
+mallocs)**: the user chose option (A), "as long as it isn't really larger than Google's". `BrotliEncoder.compressAll`
+at quality 1 (and 0) with a window of 18 bits or more runs `BrotliFragmentEncoder`, so `Compressor.compressAll` (both
+forms) does too: Google's quality 1 bytes. Everything else keeps the engine, by the decisions above: windows 10–17
+(decision 1), streams through `compress(_:into:flush:)` and so `ByteTransform` pipelines, HTTPBytes' content coding
+and SocketStream (decision 2: a stream is the engine's even when one call carries all of it, so its bytes don't depend
+on the output's room), and `ParallelBrotliEncoder` (lanes prime history across chunks). The fragment encoder is a
+stored property that allocates on its first input; `reset()` now resets the engine only once a stream's header was
+written. `package var allowsFragments` reaches the engine's one-shot for tests, the size report, and the new
+`Brotli encode q1 …: Bytes, engine` rows (which replace `…: Bytes, fragment`); `Allocations:Brotli_encode_q1`
+(renamed from `…_q1_fragment`) now gates the public one-shot: **0 mallocs**, as are `…_q1_streaming` and `…_q5`.
+
+Instructions, `Brotli encode q1 …: Bytes` (engine → fragment): JSON 1.6 KB 152 → 80 K (−47%), JSON 119 KB 3.26 →
+2.05 M (−37%), Main.css 12.0 → 5.54 M (−54%), Main.js 140 → 67 M (−52%), dickens 601 → 296 M (−51%), xml 119 → 61 M
+(−49%), x-ray 331 → 192 M (−42%), samba 670 → 359 M (−46%); q5 rows +0.0%. **The 64 B rows got worse**: reused encoder
+33 → 38 K (+15%), new encoder per stream 76 → 92 K (+21%: the fragment workspace's buffers, made on first input). At
+64 B the fragment encoder builds and writes codes before its whole-call check stores the input.
+
+**No small-input threshold (stage 2)**: a threshold below which one-shot quality 1 keeps the engine was measured and
+declined. Instructions per call (`COMPRESSION_REPORT=1 swift test -c release --filter BrotliQualityOneCrossoverReport`:
+`proc_pid_rusage`'s retired instructions over 2,000 calls; prefixes of the 200 KB text sample, the 119 KB JSON, and
+random bytes; reused encoder / new encoder per call), and the engine's size against Google's:
+
+| Input | Engine, reused | Fragment, reused | Engine, new | Fragment, new | Engine size | Google | Engine vs Google |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| text 64 B | 58.7 K | 34.5 K | 99.2 K | 80.5 K | 68 | 67 | +1.5% |
+| text 128 B | 59.3 K | 41.0 K | 99.6 K | 86.9 K | 132 | 94 | **+40%** |
+| text 256 B | 65.9 K | 47.0 K | 106 K | 92.4 K | 260 | 135 | **+93%** |
+| text 512 B | 119 K | 57.2 K | 159 K | 102 K | 199 | 210 | −5.2% |
+| text 1 KB | 149 K | 72.6 K | 189 K | 118 K | 320 | 348 | −8.1% |
+| text 2 KB | 207 K | 101 K | 248 K | 146 K | 578 | 630 | −8.3% |
+| text 4 KB | 314 K | 150 K | 354 K | 195 K | 1,039 | 1,160 | −10.4% |
+| text 8 KB | 527 K | 246 K | 568 K | 292 K | 1,961 | 2,195 | −10.7% |
+| JSON 64 B | 31.4 K | 38.8 K | 71.8 K | 83.9 K | 68 | 68 | 0% |
+| JSON 128 B | 59.0 K | 40.9 K | 99.4 K | 86.3 K | 132 | 116 | **+14%** |
+| JSON 256 B | 63.0 K | 45.1 K | 103 K | 90.4 K | 260 | 135 | **+93%** |
+| JSON 512 B | 105 K | 54.1 K | 145 K | 99.1 K | 160 | 193 | −17% |
+| JSON 1 KB – 8 KB | 126–341 K | 67.8–181 K | 167–382 K | 113–227 K | | | −17 to −22% |
+| random 64 B – 8 KB | 33.9–179 K | 55.5–247 K | 74.1–220 K | 101–292 K | stored | stored | 0% |
+
+The fragment encoder costs fewer instructions than the engine on text from 64 B and on JSON from 128 B; the engine is
+cheaper only on random input (its sampled entropy check stores without building codes) and the 64 B JSON. And the
+engine fails the size bar below 512 B: it stores 128–256 B inputs that Google compresses (+14% to +93%), and is 1.5%
+larger on the 64 B text. Every threshold above 64 B breaks the bar, and none at or below it saves anything on text, so
+one-shot quality 1 takes the fragment encoder at every size. The 64 B rows' regression (the benchmarks' 64 B piece
+behaves as the JSON and random rows here) stays. The engine storing 128–256 B text is its own lead: streams at
+quality 1 that flush small messages (SocketStream, HTTPBytes) pay it.
+
+Sizes against Google's quality 1 for each call shape (`COMPRESSION_REPORT=1 swift test -c release --filter
+BrotliFragmentSizeReport`; window 22 unless named; "Google streamed" is Google's stream API in the same pieces,
+`BROTLI_OPERATION_PROCESS` or `FLUSH`; parallel: 24 lanes, 256 KB chunks, against Google's one-shot):
+
+| Input | Google | One-shot (fragment) | Engine one-shot (before) | Streamed 64 KB vs Google streamed | Streamed in one call | Window 16 vs Google 16 | Window 18 flushed per 64 KB vs Google streamed | Parallel |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| dickens 64 B | 68 | 68 (0%) | 68 (0%) | 68 (0%) | 68 (0%) | 68 (0%) | 68 (0%) | 68 (0%) |
+| dickens 1 KB | 612 | 612 (0%) | 586 (−4.3%) | 586 (−4.3%) | 586 (−4.3%) | 586 (−4.3%) | 586 (−4.3%) | 586 (−4.3%) |
+| JSON 1.6 KB | 394 | 394 (0%) | 332 (−15.7%) | 332 (−15.7%) | 332 (−15.7%) | 331 (−16.0%) | 332 (−15.7%) | 332 (−15.7%) |
+| JSON 119 KB | 16,126 | 16,126 (0%) | 16,394 (+1.7%) | 16,394 (**+1.9%**) | 16,394 (**+1.7%**) | 16,240 (+0.9%) | 16,325 (**+1.5%**) | 16,068 (−0.4%) |
+| text 200 KB | 44,585 | 44,585 (0%) | 44,144 (−1.0%) | 44,144 (−4.2%) | 44,144 (−1.0%) | 44,113 (−4.3%) | 44,249 (−4.0%) | 44,341 (−0.6%) |
+| x-ray | 6,688,645 | 6,688,645 (0%) | 6,644,204 (−0.7%) | 6,645,372 (−1.9%) | 6,645,372 (−0.7%) | 6,758,630 (−0.2%) | 6,681,272 (−1.4%) | 6,682,252 (−0.1%) |
+| Main.js | 893,140 | 893,140 (0%) | 841,970 (−5.7%) | 841,970 (−14.4%) | 841,970 (−5.7%) | 891,363 (−9.4%) | 864,283 (−12.1%) | 861,270 (−3.6%) |
+| dickens | 4,042,051 | 4,042,051 (0%) | 3,819,337 (−5.5%) | 3,819,341 (−15.0%) | 3,819,341 (−5.5%) | 4,001,778 (−10.9%) | 3,864,927 (−14.0%) | 3,847,229 (−4.8%) |
+
+The engine's paths are smaller than Google's everywhere but the 119 KB JSON, where they are 1.5–1.9% larger (the one
+input where the fragment encoder also beat the engine one-shot): over the 1% bar, recorded rather than hidden. Tests
+(`BrotliQualityOneTests`): Google's bytes through `BrotliEncoder.compressAll` (new, reused, quality 0) and both
+`Compressor.compressAll` forms at windows 18, 22, 24 over five kinds of input at 15 sizes and the samples; windows
+10–17 declare their own window and decode; a stream with all its input in the finishing call gives the engine's
+one-shot bytes, and pieces decode; one encoder and one `Compressor` alternating one-shots, streams (finished and
+not), and qualities 1, 5, 9. Breaking the window gate (17) traps the fragment encoder's precondition in
+`smallWindowsKeepTheEngine`.
 
 ## 2026-12-20: stream source frames, locks, parallel .lz4 (baselines `ci-stream-before` → `ci-stream-after` → `ci-stream-r10a` → `ci-stream-after2` → `ci-stream-after3`; M3 Ultra 24P+8E, Swift 6.4.4, load 6–42 from other agents: mallocs, syscalls, instructions; times indicative)
 
@@ -416,6 +911,9 @@ repetitions were clean. Two follow-ups:
   errors as they are, and `lz4Agree`'s comment describes the case. 73 tests pass in the four suites.
 
 ### #4 (R3): designed, not built
+
+The second pass (2026-12-21, at the top of this file) found the per-stream cost was mostly decoders that never got a
+unit, and built that instead: decoders start as units are queued.
 
 The design covers both steps of plan item #4, and its review decided against building them now. The per-decode
 malloc counts below come from `Tools/allocations --history` on `Allocations:Stream_bzip2_parallel_8MiB`; the slab row

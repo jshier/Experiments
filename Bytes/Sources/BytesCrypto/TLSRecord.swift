@@ -41,17 +41,17 @@ extension KeyedAEAD {
     }
 }
 
-/// One direction's record protection: the AEAD, the IV, and the record sequence. Seals or opens one record at a
-/// time; ``TLSRecordSealer`` and ``TLSRecordOpener`` drive it as pipeline stages.
+/// One direction's record protection: the AEAD, the IV, and the record sequence, inside a ``TLSRecordSealer`` or
+/// ``TLSRecordOpener``. Publicly it reports the record ``sequence``.
 public struct TLSRecordProtection: Sendable {
     /// The cipher suite.
-    public let suite: TLSCipherSuite
+    package let suite: TLSCipherSuite
     var aead: KeyedAEAD
     var iv: InlineArray<12, UInt8>
     /// The next record's sequence number.
     public private(set) var sequence: UInt64 = 0
     /// The traffic secret the keys came from, if known: needed to update them.
-    public private(set) var secret: TLSSecret?
+    package private(set) var secret: TLSSecret?
     /// The records one key may protect (``TLSCipherSuite/recordLimit``; lower in tests).
     let recordLimit: UInt64
 
@@ -59,7 +59,7 @@ public struct TLSRecordProtection: Sendable {
     /// record limit is reached, sealing fails.
     ///
     /// - Parameter keys: The traffic keys.
-    public init(keys: TLSTrafficKeys) {
+    package init(keys: TLSTrafficKeys) {
         suite = keys.suite
         aead = KeyedAEAD(keys: keys)
         iv = keys.iv
@@ -73,7 +73,7 @@ public struct TLSRecordProtection: Sendable {
     /// - Parameters:
     ///   - secret: The traffic secret.
     ///   - recordLimit: The records per key; the suite's limit unless testing.
-    public init(secret: TLSSecret, recordLimit: UInt64? = nil) {
+    package init(secret: TLSSecret, recordLimit: UInt64? = nil) {
         let keys = TLSTrafficKeys(secret: secret)
         suite = secret.suite
         aead = KeyedAEAD(keys: keys)
@@ -83,12 +83,12 @@ public struct TLSRecordProtection: Sendable {
     }
 
     /// Whether the key has one record left, which the KeyUpdate itself needs: the sender must update it now.
-    public var needsKeyUpdate: Bool { sequence >= recordLimit &- 1 }
+    package var needsKeyUpdate: Bool { sequence >= recordLimit &- 1 }
 
     /// Moves to the next traffic secret's keys (RFC 8446, 7.2), from sequence number 0.
     ///
     /// - Precondition: The protection was made from a secret.
-    public mutating func update() {
+    package mutating func update() {
         guard let current = secret else { preconditionFailure("Updating keys needs the traffic secret") }
         let next = current.updated
         let keys = TLSTrafficKeys(secret: next)
@@ -109,7 +109,7 @@ public struct TLSRecordProtection: Sendable {
     /// - Returns: The record's size.
     /// - Throws: ``TLSAlert/internalError`` if the key has protected its limit of records (update it first).
     /// - Precondition: The content and padding fit a record, and `output` has room.
-    public mutating func seal(
+    package mutating func seal(
         _ content: RawSpan, type: TLSContentType, padding: Int = 0, into output: inout MutableRawSpan
     ) throws(TLSAlert) -> Int {
         precondition(padding >= 0 && content.byteCount &+ padding <= TLSRecord.maximumPlaintext, "A record holds at most 2^14 bytes")
@@ -146,7 +146,7 @@ public struct TLSRecordProtection: Sendable {
     /// - Returns: The content type and the content's length (at the start of `output`).
     /// - Throws: ``TLSAlert/badRecordMAC`` if it doesn't authenticate; ``TLSAlert/recordOverflow`` if its content
     ///   is over 2¹⁴ bytes; ``TLSAlert/unexpectedMessage`` if it has no content type or an unknown one.
-    public mutating func open(header: RawSpan, body: RawSpan, into output: inout MutableRawSpan) throws(TLSAlert) -> (type: TLSContentType, count: Int) {
+    package mutating func open(header: RawSpan, body: RawSpan, into output: inout MutableRawSpan) throws(TLSAlert) -> (type: TLSContentType, count: Int) {
         guard body.byteCount > TLSRecord.tagSize else { throw .badRecordMAC }
         let encryptedLength = body.byteCount &- TLSRecord.tagSize
         precondition(output.byteCount >= encryptedLength, "No room for the record's plaintext")
@@ -183,17 +183,17 @@ public struct TLSRecordProtection: Sendable {
 /// appended. Otherwise the plaintext is buffered first.
 ///
 /// Made from a traffic secret, it updates its keys itself before they reach their record limit (RFC 8446, 5.5),
-/// sending a KeyUpdate first. ``alert`` holds the alert to send after a failure.
-public struct TLSRecordSealer: ~Copyable {
+/// sending a KeyUpdate first. Failures throw ``BytesError``.
+public struct TLSRecordSealer: ~Copyable, Sendable {
     var protection: TLSRecordProtection
     /// Plaintext waiting to fill a record.
     var plaintext: ByteBuffer
     /// Sealed records waiting for room in the output: up to a KeyUpdate and a full record.
     var sealed: ByteBuffer
     /// Zeros added to each record (RFC 8446, 5.4).
-    public var padding: Int = 0
+    package var padding: Int = 0
     /// The alert to send for the last failure, if any.
-    public private(set) var alert: TLSAlert?
+    package private(set) var alert: TLSAlert?
     /// How many cores may seal at once. With more than one, a call given several full records' worth of input and
     /// room for them seals them in parallel, each straight into its place in the output; records keep their order and
     /// sequence numbers, so the stream is the same as with one.
@@ -213,7 +213,7 @@ public struct TLSRecordSealer: ~Copyable {
     /// - Parameters:
     ///   - secret: The application traffic secret.
     ///   - recordLimit: The records per key; the suite's limit unless testing.
-    public init(secret: TLSSecret, recordLimit: UInt64? = nil) {
+    package init(secret: TLSSecret, recordLimit: UInt64? = nil) {
         self.init(protection: TLSRecordProtection(secret: secret, recordLimit: recordLimit))
     }
 
@@ -224,7 +224,7 @@ public struct TLSRecordSealer: ~Copyable {
         sealed = ByteBuffer(capacity: 2 &* TLSRecord.size(content: TLSRecord.maximumPlaintext, padding: 0) &+ 256, compactingBelow: 0)
     }
 
-    /// The record protection: its suite and sequence number.
+    /// The record protection: its next record's sequence number (``TLSRecordProtection/sequence``).
     public var recordProtection: TLSRecordProtection { protection }
 
     /// Updates the keys now, sending a KeyUpdate (with `requested` asking the peer to update theirs too): as a
@@ -232,7 +232,7 @@ public struct TLSRecordSealer: ~Copyable {
     ///
     /// - Parameter requested: Whether to ask the peer to update its keys as well.
     /// - Throws: ``TLSAlert/internalError`` if the sealer has no traffic secret.
-    public mutating func updateKeys(requestingPeerUpdate requested: Bool = false) throws(TLSAlert) {
+    package mutating func updateKeys(requestingPeerUpdate requested: Bool = false) throws(TLSAlert) {
         guard protection.secret != nil else { throw .internalError }
         let message = TLSRecord.keyUpdate(requested: requested)
         try sealRecord(message.span.bytes, type: .handshake)
@@ -243,7 +243,7 @@ public struct TLSRecordSealer: ~Copyable {
     /// delivered by the next `transform`.
     ///
     /// - Parameter alert: The alert to send.
-    public mutating func send(_ alert: TLSAlert) {
+    package mutating func send(_ alert: TLSAlert) {
         let message: InlineArray<2, UInt8> = [alert.isFatal ? 2 : 1, alert.rawValue]
         try? sealRecord(message.span.bytes, type: .alert)
     }
@@ -294,7 +294,7 @@ public struct TLSRecordSealer: ~Copyable {
 }
 
 extension TLSRecordSealer: ResettableByteTransform {
-    /// Failures are ``BytesError/invalidValue``, with ``alert`` saying why.
+    /// Failures are ``BytesError/invalidValue``.
     public typealias Failure = BytesError
 
     /// Discards buffered plaintext and sealed bytes not yet delivered. The record sequence continues: with the
@@ -311,8 +311,8 @@ extension TLSRecordSealer: ResettableByteTransform {
     ///   - output: Where to append records.
     ///   - flush: `.flush` or `.finish` to end the current record.
     /// - Returns: What was consumed and produced, and why it returned.
-    /// - Throws: ``BytesError/invalidValue`` if a record can't be sealed (``alert`` is
-    ///   ``TLSAlert/internalError``: the keys are at their limit and can't be updated).
+    /// - Throws: ``BytesError/invalidValue`` if a record can't be sealed: the keys are at their limit and can't be
+    ///   updated.
     public mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(BytesError) -> TransformProgress {
         var consumed = 0
         var produced = 0
@@ -384,30 +384,29 @@ extension TLSRecordSealer: ResettableByteTransform {
 /// A record is a unit: it's opened only once all of it has arrived (its tag covers it all), straight into the
 /// output: ciphertext copied in, tag checked, decrypted in place. Plaintext is never released before its record
 /// is authenticated. Other content: a close_notify alert ends the stream (`.finished`); another alert throws; a
-/// KeyUpdate updates the keys (the opener must have the traffic secret), and asks for one in return if the peer
-/// requested it (``peerRequestedKeyUpdate``); NewSessionTicket messages are skipped. Any failure throws
-/// ``BytesError/invalidValue`` or ``BytesError/mismatch`` with the alert to send (or the one received) in ``alert``.
+/// KeyUpdate updates the keys (the opener must have the traffic secret); NewSessionTicket messages are skipped. Any
+/// failure throws ``BytesError/invalidValue`` or ``BytesError/mismatch``.
 ///
 /// A handshake message may span records (RFC 8446, 5.1): its first part is kept until the rest arrives, in a buffer
-/// allocated only then and capped at ``maximumHandshakeMessageByteCount`` (a local limit, not the protocol's). Until it
+/// allocated only then and capped at 256 KiB (a local limit, not the protocol's). Until it
 /// completes, only handshake records may follow: anything else, the end of the input included, is an error. A KeyUpdate
 /// must end its record, so no message spans a key change.
-public struct TLSRecordOpener: ~Copyable {
+public struct TLSRecordOpener: ~Copyable, Sendable {
     var protection: TLSRecordProtection
     /// The start of a handshake message whose rest is in later records; empty (no storage) otherwise.
     var handshakeCarry: [UInt8] = []
     /// The alert for the last failure: to send, or ``receivedAlert`` when the peer sent it.
-    public private(set) var alert: TLSAlert?
+    package private(set) var alert: TLSAlert?
     /// Whether ``alert`` came from the peer.
-    public private(set) var receivedAlert = false
+    package private(set) var receivedAlert = false
     /// The peer sent a KeyUpdate with `update_requested`: the sealer should update its keys
     /// (``TLSRecordSealer/updateKeys(requestingPeerUpdate:)``). Cleared by reading it with
     /// ``takePeerKeyUpdateRequest()``.
-    public private(set) var peerRequestedKeyUpdate = false
+    package private(set) var peerRequestedKeyUpdate = false
     /// Whether the peer sent close_notify.
-    public private(set) var isClosed = false
+    package private(set) var isClosed = false
     /// Whether to drop the unprotected change_cipher_spec records TLS 1.3 tolerates during a handshake.
-    public var allowsChangeCipherSpec = false
+    package var allowsChangeCipherSpec = false
 
     /// Creates an opener for one direction's keys. It can't follow a KeyUpdate: one throws.
     ///
@@ -419,15 +418,15 @@ public struct TLSRecordOpener: ~Copyable {
     /// Creates an opener for one direction's traffic secret, which follows the peer's KeyUpdates.
     ///
     /// - Parameter secret: The application traffic secret.
-    public init(secret: TLSSecret) {
+    package init(secret: TLSSecret) {
         protection = TLSRecordProtection(secret: secret)
     }
 
     /// The record protection: its suite and sequence number.
-    public var recordProtection: TLSRecordProtection { protection }
+    package var recordProtection: TLSRecordProtection { protection }
 
     /// Reads and clears ``peerRequestedKeyUpdate``.
-    public mutating func takePeerKeyUpdateRequest() -> Bool {
+    package mutating func takePeerKeyUpdateRequest() -> Bool {
         defer { peerRequestedKeyUpdate = false }
         return peerRequestedKeyUpdate
     }
@@ -435,7 +434,7 @@ public struct TLSRecordOpener: ~Copyable {
     /// The longest handshake message kept while its records arrive, header included: 2¹⁸ bytes. A local limit (the
     /// protocol allows 2²⁴); the largest NewSessionTicket TLS 1.3 allows is about 131 KB. A longer one is a
     /// decode_error.
-    public static var maximumHandshakeMessageByteCount: Int { 1 << 18 }
+    package static var maximumHandshakeMessageByteCount: Int { 1 << 18 }
 
     /// The post-handshake messages a peer may send.
     enum HandshakeType: UInt8 {
@@ -514,7 +513,7 @@ public struct TLSRecordOpener: ~Copyable {
 
 extension TLSRecordOpener: ResettableByteTransform {
     /// Failures are ``BytesError/invalidValue`` (``BytesError/mismatch`` for records that don't authenticate,
-    /// ``BytesError/insufficientData`` for a stream cut short), with ``alert`` saying why.
+    /// ``BytesError/insufficientData`` for a stream cut short).
     public typealias Failure = BytesError
 
     /// A whole record: header and up to 16,640 bytes of ciphertext and tag.
@@ -546,9 +545,8 @@ extension TLSRecordOpener: ResettableByteTransform {
     ///   record opened.
     /// - Throws: ``BytesError/mismatch`` for a record that fails authentication; ``BytesError/invalidValue`` for one
     ///   that's malformed or unexpected (a record other than handshake while a handshake message is split across
-    ///   records, or a split message longer than ``maximumHandshakeMessageByteCount``), or an alert from the peer;
+    ///   records, or a split message longer than 256 KiB), or an alert from the peer other than close_notify;
     ///   ``BytesError/insufficientData`` at `.finish` with a partial record or a split handshake message left.
-    ///   ``alert`` says which.
     public mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(BytesError) -> TransformProgress {
         var consumed = 0
         var produced = 0

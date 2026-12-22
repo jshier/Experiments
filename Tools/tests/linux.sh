@@ -4,7 +4,8 @@
 # exits 2; the image is the newest patch at or below the compiler's, then the newest Ubuntu base for it (not Debian's,
 # not a newer Ubuntu without an image), or --distro's; the choice is remembered for a day; with Docker Hub unreachable,
 # the best local image with a note, and none exits 2; `swift` runs in the full image for linux/arm64 with the package's
-# scratch path, the target-CPU flags after the subcommand (none for --cpu generic), the cache volume, and the
+# scratch path, the target-CPU flags after the subcommand (none for --cpu generic), a cache volume no other run has
+# (four started together get four), and the
 # container's exit status; `exec` runs the program in the slim image with its directory mounted; `list` shows swift.org's
 # images, their containers, the volume, builds, static SDKs, and caches as current, stale, or custom, and `prune`
 # removes the stale ones (`--all`: everything but a running container and a directory outside a .build-linux).
@@ -48,6 +49,11 @@ case "$*" in
     "builder start"* | "builder stop"* | "build "*) echo "$*" >> "${FAKE_BUILDS:-/dev/null}"; exit 0 ;;
     "image delete "* | "volume delete "* | "delete "* | "builder delete") echo "$*" >> "$FAKE_DELETED"; exit 0 ;;
 esac
+if [[ -n "${FAKE_HOLD:-}" ]]; then # started with others: say with which volume, then stay until the pipe closes
+    printf '%s\n' "$@" | grep -o '^swift-linux-cache[^:]*' >> "$FAKE_HOLD.volumes"
+    read -r _ < "$FAKE_HOLD"
+    exit 0
+fi
 printf '%s\n' "$@" > "$FAKE_LOG"
 exit "${FAKE_STATUS:-0}"
 EOF
@@ -179,6 +185,26 @@ args="$(tr '\n' ' ' < "$work/args")"
 has "swift: another cache volume while one is held" "$args" "--volume swift-linux-cache-3:/root/.cache"
 check "swift: the volume created" "$(cat "$work/created")" "volume create swift-linux-cache-3"
 has "swift: a note says so" "$(cat "$work/err")" "using swift-linux-cache-3"
+
+# Runs starting together, before any container is listed as holding a volume: one volume each, free again after them.
+mkfifo "$work/hold"
+runs=()
+for _ in 1 2 3 4; do
+    FAKE_HOLD="$work/hold" "$tools/linux" swift "$work/package" > /dev/null 2>&1 &
+    runs+=("$!")
+done
+for (( tries = 0; tries < 300; tries++ )); do # (30 s at most: a hang detector)
+    [[ -f "$work/hold.volumes" && "$(wc -l < "$work/hold.volumes")" -ge 4 ]] && break
+    sleep 0.1
+done
+exec 8<> "$work/hold"
+printf '\n\n\n\n' >&8
+wait "${runs[@]}"
+exec 8>&-
+check "swift: started together, a volume each" "$(sort "$work/hold.volumes" | tr '\n' ' ')" \
+    "swift-linux-cache swift-linux-cache-2 swift-linux-cache-3 swift-linux-cache-4 "
+"$tools/linux" swift "$work/package" > /dev/null 2>&1
+has "swift: the first volume again once they've ended" "$(tr '\n' ' ' < "$work/args")" "--volume swift-linux-cache:/root/.cache"
 
 "$tools/linux" exec "$work/programs/hello" one two > /dev/null 2>&1
 check "exec" "$?" 0

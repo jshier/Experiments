@@ -52,7 +52,7 @@ public enum StuffItCoding: Sendable, Hashable {
         switch self {
         case .compress: LZWDecoder.maximumUnitByteCount
         case .huffman: StuffItHuffmanDecoder.maximumUnitByteCount
-        case .lzah: StuffItLZAHDecoder.maximumUnitByteCount
+        case .lzah: LZHUFDecoder.maximumUnitByteCount
         case .fixedHuffman: StuffItFixedHuffmanDecoder.maximumUnitByteCount
         case .mw: StuffItMWDecoder.maximumUnitByteCount
         case .method13: StuffIt13Decoder.maximumUnitByteCount
@@ -71,7 +71,7 @@ struct StuffItDecoders: ~Copyable {
     var coding = StuffItCoding.method13
     var compress: LZWDecoder?
     var huffman: StuffItHuffmanDecoder?
-    var lzah: StuffItLZAHDecoder?
+    var lzah: LZHUFDecoder?
     var fixedHuffman: StuffItFixedHuffmanDecoder?
     var mw: StuffItMWDecoder?
     var method13: StuffIt13Decoder?
@@ -105,7 +105,7 @@ struct StuffItDecoders: ~Copyable {
             if huffman == nil { huffman = StuffItHuffmanDecoder() }
             huffman!.reset(decodedSize: size)
         case .lzah:
-            if lzah == nil { lzah = StuffItLZAHDecoder() }
+            if lzah == nil { lzah = LZHUFDecoder() }
             lzah!.reset(decodedSize: size)
         case .fixedHuffman:
             if fixedHuffman == nil { fixedHuffman = StuffItFixedHuffmanDecoder() }

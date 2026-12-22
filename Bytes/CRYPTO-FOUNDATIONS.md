@@ -3465,7 +3465,7 @@ which compares a scalar with the curve's order (RFC 6979's nonce candidates, imp
 borrow out is kept, and LLVM turns that chain into a limb-by-limb comparison with an early `b.lo`, a branch on the value
 compared. So the comparison takes the borrow through bit 64 of a `UInt128`
 (`borrowOut`): bit 127, the same value, still leaves a branch on P-384's order, whose top three limbs are all ones, and bit 64
-leaves one test of the final borrow. `codegen-check` asserts it ([§9.5](#95-how-this-repository-checks-it-and-what-the-checks-cannot-see)).
+leaves one test of the final borrow. A `nobranch` row of `Bytes/codegen-gates.tsv` asserts it ([§9.5](#95-how-this-repository-checks-it-and-what-the-checks-cannot-see)).
 <!-- src: Bytes/Sources/BytesCrypto/ECField.swift borrowOut doc comment, Residue.init(canonicalWords:); LESSONS.md "A benchmark pass on the M3 Ultra" (Constant time); CryptoComparison/RESULTS.md "2026-12-05" ("A review found the borrow rewrite had put a secret-dependent `b.lo` into the scalar range check") -->
 <!-- src: Bytes/Sources/BytesCrypto/ECField.swift zeroMask ("`value | −value` has its top bit set exactly when value ≠ 0"), Residue.select; P256Field.swift select, reduceOnce; ECCurve.swift JacobianPoint.select; probes/cf-c/select.swift → select.s (selectByMask: bic, and, orr; selectByBranch: mul, cmp, csel) and probes/cf-c/borrow.swift → borrow.s (subtractReporting with ||: nine conditional branches, b.hs, tbnz, b.hs, cbz, tbnz, tbnz, b.lo, tbnz, cbz; subtractReportingOr with |: subs, sbcs ×3, cset), xcrun swiftc -O -parse-as-library -emit-assembly, Swift 6.4.4 -->
 
@@ -3663,8 +3663,8 @@ are ORed 64 bytes a pass in vectors, then 8, then 1, and the result is `tst w9, 
 and its inlined copies inside the `open` functions were not inspected one by one.
 <!-- src: listings/constant-time-equals.txt (xcrun objdump --disassemble-symbols of $s11BytesCrypto18constantTimeEqualsySbs7RawSpanV_ADtF, release object of BytesCrypto, Xcode 27.3, Swift 6.4.4); listings/README.md "constantTimeEquals standalone" -->
 
-**Codegen as an aid.** `CryptoComparison/codegen.txt` lists what the hot loops' machine code must hold, checked after
-each phase of work: the comb's scan must contain `cmeq.2d`, `and.16b`, `orr.16b` and no calls, and the hot functions must
+**Codegen as an aid.** `Bytes/codegen-gates.tsv` (`Tools/codegen-gates Bytes`; `CryptoComparison/codegen.txt` until
+2026-12-21) lists what the hot loops' machine code must hold, checked after each phase of work: the comb's scan must contain `cmeq.2d`, `and.16b`, `orr.16b` and no calls, and the hot functions must
 call none of `_checkIndex`, `swift_allocObject`, or `swift_once`. A `nobranch` line goes further than a required
 instruction: it fails if a function has a conditional branch of the listed kinds, and the scalar range check
 `Residue.init(canonicalWords:)` carries one for `b.lo`, `b.hs`, and their kin. It guards against the compiler quietly
@@ -3675,7 +3675,7 @@ changing what a review approved.
 | `ct-check` (counts) | a secret-dependent loop or path of different length | branches of equal length; addresses; per-instruction timing; anything below its noise |
 | `calls --branches` (static) | every conditional branch, whatever the path lengths | memory addresses; instruction timing; code reached through calls it does not list |
 | `constantTimeEquals` listing | the standalone function's branches | its inlined copies |
-| `codegen.txt` | required instructions present, forbidden calls and branches absent | anything not listed |
+| `codegen-gates.tsv` | required instructions present, forbidden calls and branches absent | anything not listed |
 | DIT | operand-dependent instruction timing, for the instructions it covers | branches, addresses, speculation |
 <!-- src: Tools/README.md (ct-check: "The exact check is static (Tools/calls --branches); this one catches a secret-dependent loop or path of different length"); LESSONS.md "Instruction counts from proc_pid_rusage…" ("Counts catch paths of different length; equal-length secret branches need the static list"); CryptoComparison/codegen.txt -->
 

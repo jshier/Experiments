@@ -37,6 +37,10 @@ struct SharedArena: @unchecked Sendable {
     }
 }
 
+// Arrays of records here are asked for their `count`, never `isEmpty` or `indices`: on an array of a type of our own
+// those are calls into the standard library's unspecialized code, which first looks up the array's conformance (6 to 9
+// mallocs a type, once a process, before a pass with nothing to do returns).
+
 extension Planner {
     /// The passes after the writers: file copies, hard links, special files, symbolic links, deferred metadata,
     /// refused hard links' copies, directories (each timed as its ``ExtractionPhase``).
@@ -98,12 +102,18 @@ extension Planner {
     /// order, they'd all work on neighbouring items, which share folders and files: a `.xip`'s consecutive hard links
     /// mostly name the same file from sibling SDKs. The Xcode 27.3 RC's 26,164 links took 5.9–6.3 s claimed in order,
     /// 3.2 s spread, 2.8 s spread over six workers (Disk/RESULTS.md, 2026-12-18).
-    private func inLanes(_ count: Int, width: Int, _ body: @escaping @Sendable (Int) throws(DiskError) -> Void) async throws(DiskError) {
+    ///
+    /// - Parameter itemsPerWorker: Items worth another worker (a task: 3 mallocs, and tens of microseconds until it
+    ///   runs): 1 where one can be long (a copy), more for a few short calls each. One worker's worth runs here, without
+    ///   a task.
+    private func inLanes(
+        _ count: Int, width: Int, itemsPerWorker: Int = 1, _ body: @escaping @Sendable (Int) throws(DiskError) -> Void
+    ) async throws(DiskError) {
         guard count > 0 else { return }
         // The first failure of the pass, over its lanes.
         let failure = FirstFailure<DiskError>()
         let context = context
-        let workers = min(max(width, 1), count)
+        let workers = min(max(width, 1), (count + itemsPerWorker - 1) / itemsPerWorker)
         let stride = (count + workers - 1) / workers
         // Every claim is made after cancellation too (`forEachClaimed`): each returns at once. The claims past the last
         // item (fewer than `workers`: the last stride's shortfall) do nothing.
@@ -144,7 +154,7 @@ extension Planner {
     /// writers: each set aside through its own spelling (removed, or kept under a hidden name for the links to it).
     /// One at a time: rare.
     private func setAsideReplaced(_ arena: SharedArena) throws(DiskError) {
-        guard let states = context.jobStates, !asides.isEmpty else { return }
+        guard let states = context.jobStates, asides.count > 0 else { return }
         let destination = destination, probe = context.probe, asides = asides
         func setAside(_ index: Int, path: Int, tag: Int) throws(DiskError) {
             guard index >= 0, states.isMade(asides[index].after) else { return }
@@ -181,12 +191,12 @@ extension Planner {
         let links = hardLinks, destination = destination
         let context = context
         // Nothing to make: return before the counters, the lock, and the closure allocate.
-        if links.isEmpty { return [] }
+        if links.count == 0 { return [] }
         if toLinks {
             // An index loop: `contains(where: \.toLink)` ran the standard library's unspecialized `Sequence` code, which
             // boxed every record twice (2 mallocs a hard link: LESSONS, 2026-11-28).
             var any = false
-            for index in links.indices where links[index].toLink {
+            for index in 0..<links.count where links[index].toLink {
                 any = true
                 break
             }
@@ -194,7 +204,7 @@ extension Planner {
         }
         let counter = RelaxedCounter(), skipped = RelaxedCounter()
         let refused = Mutex<[Int]>([])
-        try await inLanes(links.count, width: width) { index throws(DiskError) in
+        try await inLanes(links.count, width: width, itemsPerWorker: 4) { index throws(DiskError) in
             let link = links[index]
             // Replaced by a later entry at the same item; not this pass's; or a copy (made before).
             if link.struck || link.toLink != toLinks || link.isFileCopy { return }
@@ -227,14 +237,14 @@ extension Planner {
     /// The copies (``Planner/fileCopy(_:ofPath:metadata:tag:)``), each a file of its own with its own metadata
     /// (``Destination/makeFileCopy(_:of:metadata:made:)``). Counted in ``ExtractionReport/files``.
     private mutating func fileCopyPass(_ arena: SharedArena, width: Int, progress: ExtractionProgress.Slot?) async throws(DiskError) {
-        guard !copies.isEmpty else { return }
+        guard copies.count > 0 else { return }
         // A copy whose source had nothing planned may copy what was in the destination, not what a later entry made
         // there (unrar refuses a reference to a later entry): those fail.
         var later: Set<Int> = []
         // Copies whose check failed (the volume's probe of a name that folds like the source's): each fails with that
         // error, as it might copy what a later entry makes.
         var unchecked: [Int: DiskError] = [:]
-        for index in hardLinks.indices where hardLinks[index].sourceUnplanned && !hardLinks[index].struck {
+        for index in 0..<hardLinks.count where hardLinks[index].sourceUnplanned && !hardLinks[index].struck {
             let count = setPath(stored: hardLinks[index].target)
             do throws(DiskError) {
                 if try findClaim(count, hash: fold(count)) >= 0 { later.insert(index) }
@@ -331,9 +341,9 @@ extension Planner {
         let links = links, deferred = deferred, destination = destination
         let context = context
         // Nothing to make: return before the counters and the closure allocate.
-        if links.isEmpty { return }
+        if links.count == 0 { return }
         let counter = RelaxedCounter(), skipped = RelaxedCounter()
-        try await inLanes(links.count, width: width) { index throws(DiskError) in
+        try await inLanes(links.count, width: width, itemsPerWorker: 4) { index throws(DiskError) in
             let link = links[index]
             // Replaced by a later entry at the same item.
             if link.struck { return }
@@ -373,7 +383,7 @@ extension Planner {
         // four mallocs a file for the two passes).
         var full: [Int] = []
         var attachmentsOnly: [Int] = []
-        for index in deferred.indices where deferred[index].kind == .file && !deferred[index].struck {
+        for index in 0..<deferred.count where deferred[index].kind == .file && !deferred[index].struck {
             if deferred[index].attachmentsOnly {
                 attachmentsOnly.append(index)
             } else {
@@ -404,7 +414,7 @@ extension Planner {
             names.append(1 + (file >= 0 ? linksTo[file] ?? 0 : 0))
         }
         let allowedNames = names
-        try await inLanes(indices.count, width: width) { index throws(DiskError) in
+        try await inLanes(indices.count, width: width, itemsPerWorker: 4) { index throws(DiskError) in
             let entry = deferred[indices[index]]
             // Unsafe: a C string from the arena, kept for this item. Safe: `entry.path` is the offset `storePath`
             // returned for the file's path: NUL-terminated, in the arena, which outlives the pass. Every `PathRef` of
@@ -634,27 +644,29 @@ extension Planner {
     /// Directories' quarantine, attachments, mode, times, owner, and flags: deepest first (a parent's mode may stop
     /// opening what's in it), each depth's in parallel.
     private func directoryPass(_ arena: SharedArena, width: Int) async throws(DiskError) {
-        guard !fixes.isEmpty else { return }
+        guard fixes.count > 0 else { return }
         // Indices sorted, not the records: filtering and sorting these records runs unspecialized and boxes them (about
         // 17 mallocs a directory).
         let fixes = fixes
         var sorted: [Int] = []
         sorted.reserveCapacity(fixes.count)
-        for index in fixes.indices where !fixes[index].struck {
+        for index in 0..<fixes.count where !fixes[index].struck {
             sorted.append(index)
         }
         sorted.sort { fixes[$0].depth > fixes[$1].depth }
+        let deepestFirst = sorted
         let context = context
         let deferred = deferred, destination = destination
         var start = 0
-        while start < sorted.count {
+        while start < deepestFirst.count {
             var end = start
-            while end < sorted.count, fixes[sorted[end]].depth == fixes[sorted[start]].depth {
+            while end < deepestFirst.count, fixes[deepestFirst[end]].depth == fixes[deepestFirst[start]].depth {
                 end += 1
             }
-            let level = Array(sorted[start..<end])
-            try await inLanes(level.count, width: width) { index throws(DiskError) in
-                let fix = fixes[level[index]]
+            // Deep trees have many levels of a few directories: those run here, without tasks.
+            let level = start
+            try await inLanes(end - start, width: width, itemsPerWorker: 4) { index throws(DiskError) in
+                let fix = fixes[deepestFirst[level + index]]
                 // Unsafe: a C string from the arena, kept for this item. Safe: `fix.path` is the offset `storePath`
                 // returned for the directory's path: `fix.count` bytes and a NUL, in the arena, which outlives the
                 // pass.
@@ -690,9 +702,9 @@ extension Planner {
     /// After a failure that kept the directory pass from running: directories that were there get their own modes back
     /// all the same (deepest first; errors ignored: the extraction's failure is what's reported).
     func restoreLentDirectories() {
-        guard !fixes.isEmpty else { return }
+        guard fixes.count > 0 else { return }
         var lent: [Int] = []
-        for index in fixes.indices where fixes[index].restoresMode != nil && !fixes[index].struck {
+        for index in 0..<fixes.count where fixes[index].restoresMode != nil && !fixes[index].struck {
             lent.append(index)
         }
         let fixes = fixes

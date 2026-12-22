@@ -1,5 +1,6 @@
 import Bytes
 import BytesCompression
+import BytesReferenceCodecs
 import Testing
 
 // Every codec's whole-buffer call starts a new stream, whatever the value did before: a value used by a one-shot
@@ -119,6 +120,58 @@ import Testing
         }
     }
 
+    /// `decoders()` for Apple's formats, whose fixtures Apple's Compression encodes.
+    @Test(.enabled(if: AppleCompression.isAvailable, "compares with Compression, which only Apple's platforms have"))
+    func appleDecoders() {
+        let encodings = DecompressorTests.encodings
+        func fixture(_ format: DecompressionFormat) -> (stream: [UInt8], data: [UInt8], cut: [UInt8]) {
+            let (_, stream, data) = encodings.first { $0.format == format }!
+            return (stream, data, Array(stream.prefix(stream.count * 2 / 3)))
+        }
+        do {
+            let (stream, data, cut) = fixture(.lzfse)
+            var used = LZFSEDecoder()
+            var fresh = LZFSEDecoder()
+            Self.check("LZFSE", before: cut, input: stream, capacity: data.count, expected: data,
+                       used: { input, output throws(BytesError) in _ = try used.decompressAll(input, into: &output) },
+                       fresh: { input, output throws(BytesError) in _ = try fresh.decompressAll(input, into: &output) })
+        }
+        do {
+            let (stream, data, cut) = fixture(.lzvn)
+            let decoder = LZVNDecoder()
+            Self.check("LZVN", before: cut, input: stream, capacity: data.count, expected: data,
+                       used: { input, output throws(BytesError) in _ = try decoder.decompressAll(input, into: &output) },
+                       fresh: { input, output throws(BytesError) in _ = try LZVNDecoder().decompressAll(input, into: &output) })
+        }
+        do {
+            let (raw, data, rawCut) = fixture(.lz4(framed: false))
+            let (framed, _, framedCut) = fixture(.lz4(framed: true))
+            let decoder = LZ4Decoder()
+            Self.check("LZ4 raw", before: rawCut, input: raw, capacity: data.count, expected: data,
+                       used: { input, output throws(BytesError) in try decoder.decompressRaw(input, into: &output, decodedSize: data.count) },
+                       fresh: { input, output throws(BytesError) in try LZ4Decoder().decompressRaw(input, into: &output, decodedSize: data.count) })
+            Self.check("LZ4 framed", before: framedCut, input: framed, capacity: data.count, expected: data,
+                       used: { input, output throws(BytesError) in _ = try decoder.decompressFramed(input, into: &output) },
+                       fresh: { input, output throws(BytesError) in _ = try LZ4Decoder().decompressFramed(input, into: &output) })
+        }
+        do {
+            let (stream, data, cut) = fixture(.lzbitmap)
+            var used = LZBitmapDecoder()
+            var fresh = LZBitmapDecoder()
+            Self.check("LZBITMAP", before: cut, input: stream, capacity: data.count, expected: data,
+                       used: { input, output throws(BytesError) in _ = try used.decompressAll(input, into: &output) },
+                       fresh: { input, output throws(BytesError) in _ = try fresh.decompressAll(input, into: &output) })
+        }
+        do {
+            let (stream, data, cut) = fixture(.lzraven)
+            var used = LZRAVENDecoder()
+            var fresh = LZRAVENDecoder()
+            Self.check("LZRAVEN", before: cut, input: stream, capacity: data.count, expected: data,
+                       used: { input, output throws(BytesError) in _ = try used.decompressAll(input, into: &output) },
+                       fresh: { input, output throws(BytesError) in _ = try fresh.decompressAll(input, into: &output) })
+        }
+    }
+
     /// Each decoder first fails on a cut-short stream (or is left in the middle of one by a streaming call), then
     /// decodes the whole stream twice.
     @Test func decoders() {
@@ -195,48 +248,6 @@ import Testing
                        fresh: { input, output throws(BytesError) in _ = try fresh.decompressLZMAFile(input, into: &output) })
             let (xz, xzData, xzCut) = fixture(.xz())
             Self.check("xz", before: xzCut, input: xz, capacity: xzData.count, expected: xzData,
-                       used: { input, output throws(BytesError) in _ = try used.decompressAll(input, into: &output) },
-                       fresh: { input, output throws(BytesError) in _ = try fresh.decompressAll(input, into: &output) })
-        }
-        do {
-            let (stream, data, cut) = fixture(.lzfse)
-            var used = LZFSEDecoder()
-            var fresh = LZFSEDecoder()
-            Self.check("LZFSE", before: cut, input: stream, capacity: data.count, expected: data,
-                       used: { input, output throws(BytesError) in _ = try used.decompressAll(input, into: &output) },
-                       fresh: { input, output throws(BytesError) in _ = try fresh.decompressAll(input, into: &output) })
-        }
-        do {
-            let (stream, data, cut) = fixture(.lzvn)
-            let decoder = LZVNDecoder()
-            Self.check("LZVN", before: cut, input: stream, capacity: data.count, expected: data,
-                       used: { input, output throws(BytesError) in _ = try decoder.decompressAll(input, into: &output) },
-                       fresh: { input, output throws(BytesError) in _ = try LZVNDecoder().decompressAll(input, into: &output) })
-        }
-        do {
-            let (raw, data, rawCut) = fixture(.lz4(framed: false))
-            let (framed, _, framedCut) = fixture(.lz4(framed: true))
-            let decoder = LZ4Decoder()
-            Self.check("LZ4 raw", before: rawCut, input: raw, capacity: data.count, expected: data,
-                       used: { input, output throws(BytesError) in try decoder.decompressRaw(input, into: &output, decodedSize: data.count) },
-                       fresh: { input, output throws(BytesError) in try LZ4Decoder().decompressRaw(input, into: &output, decodedSize: data.count) })
-            Self.check("LZ4 framed", before: framedCut, input: framed, capacity: data.count, expected: data,
-                       used: { input, output throws(BytesError) in _ = try decoder.decompressFramed(input, into: &output) },
-                       fresh: { input, output throws(BytesError) in _ = try LZ4Decoder().decompressFramed(input, into: &output) })
-        }
-        do {
-            let (stream, data, cut) = fixture(.lzbitmap)
-            var used = LZBitmapDecoder()
-            var fresh = LZBitmapDecoder()
-            Self.check("LZBITMAP", before: cut, input: stream, capacity: data.count, expected: data,
-                       used: { input, output throws(BytesError) in _ = try used.decompressAll(input, into: &output) },
-                       fresh: { input, output throws(BytesError) in _ = try fresh.decompressAll(input, into: &output) })
-        }
-        do {
-            let (stream, data, cut) = fixture(.lzraven)
-            var used = LZRAVENDecoder()
-            var fresh = LZRAVENDecoder()
-            Self.check("LZRAVEN", before: cut, input: stream, capacity: data.count, expected: data,
                        used: { input, output throws(BytesError) in _ = try used.decompressAll(input, into: &output) },
                        fresh: { input, output throws(BytesError) in _ = try fresh.decompressAll(input, into: &output) })
         }

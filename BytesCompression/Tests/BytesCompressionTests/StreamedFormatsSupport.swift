@@ -14,9 +14,16 @@ enum ReferenceTools {
     static let lz4 = ExternalTool.locate("lz4")
     static let compressionTool = ExternalTool.locate("compression_tool")
 
+    /// ncompress (Linux) exits 2 without `-f` when a stream comes out no smaller than its input.
+    #if os(Linux)
+    private static let compressOptions = ["-c", "-f"]
+    #else
+    private static let compressOptions = ["-c"]
+    #endif
+
     /// `compress -c -b bits` of `data`.
     static func compressLZW(_ data: [UInt8], bits: Int = 16) throws -> [UInt8] {
-        try ExternalTool.output(#require(compress), ["-c", "-b", "\(bits)"], input: data)
+        try ExternalTool.output(#require(compress), compressOptions + ["-b", "\(bits)"], input: data)
     }
 
     /// `lz4 OPTIONS` of `data`, through files (so `--content-size` knows the size).
@@ -25,6 +32,10 @@ enum ReferenceTools {
         defer { directory.remove() }
         let input = directory.path("in.bin"), output = directory.path("out.lz4")
         try Data(data).write(to: input)
+        #if os(Linux)
+        // lz4 before 1.11 (Ubuntu's 1.10) spells `--single-thread` `-T1`.
+        let options = options.map { $0 == "--single-thread" ? "-T1" : $0 }
+        #endif
         try ExternalTool.run(#require(lz4), ["-q", "-f"] + options + [input.path, output.path])
         return try [UInt8](Data(contentsOf: output))
     }

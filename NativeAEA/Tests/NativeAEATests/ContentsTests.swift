@@ -1,4 +1,5 @@
 import Bytes
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
@@ -142,7 +143,7 @@ private func makeTree(in directory: TemporaryDirectory) throws -> URL {
         let directory = try TemporaryDirectory()
         let source = try makeTree(in: directory)
         let file = directory.path(name)
-        try ExternalTool.run("/usr/bin/tar", arguments + [file.path, "-C", source.path, "Tree"])
+        try ExternalTool.run(bsdtar, arguments + [file.path, "-C", source.path, "Tree"])
         let destination = directory.path("out")
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
         let archive = try StreamArchive(path: FilePath(file.path))
@@ -257,7 +258,7 @@ private func makeTree(in directory: TemporaryDirectory) throws -> URL {
         let directory = try TemporaryDirectory()
         let source = try makeTree(in: directory)
         let file = directory.path("tree.tar")
-        try ExternalTool.run("/usr/bin/tar", ["-c", "--format", "ustar", "-f", file.path, "-C", source.path, "Tree"])
+        try ExternalTool.run(bsdtar, ["-c", "--format", "ustar", "-f", file.path, "-C", source.path, "Tree"])
         // 4 KiB blocks: the archive is about a thousand.
         let archive = try StreamArchive(path: FilePath(file.path), blockSize: 4096)
         defer { archive.close() }
@@ -325,7 +326,7 @@ private func makeTree(in directory: TemporaryDirectory) throws -> URL {
 
     // MARK: XAR
 
-    @Test func xarMatchesContentsOf() throws {
+    @Test(.systemTools("xar")) func xarMatchesContentsOf() throws {
         let directory = try TemporaryDirectory()
         let source = try makeTree(in: directory)
         let file = directory.path("tree.xar")

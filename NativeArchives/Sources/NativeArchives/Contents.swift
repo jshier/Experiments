@@ -1,4 +1,5 @@
 public import Bytes
+public import BytesAsync
 public import Disk
 import Foundation
 import NativeAEA
@@ -171,7 +172,7 @@ public struct ArchiveItem: Sendable, Hashable, Identifiable {
 
     /// Where an entry's data is, as its format finds it again: opaque outside the archive layer.
     public struct Location: Sendable, Hashable {
-        /// An entry's index (ZIP, 7z, RAR, StuffIt, XAR, Mac encodings) or its header's offset in the decoded stream
+        /// An entry's index (ZIP, 7z, RAR, StuffIt, LHA, cabinets, XAR, Mac encodings) or its header's offset in the decoded stream
         /// (the Apple formats, tar, cpio).
         package var primary: Int
         /// A second coordinate where the format needs one (a StuffIt fork, a pbz block), else 0.
@@ -904,6 +905,8 @@ public struct ContentRequest: Sendable {
 
 /// How contents are read.
 public struct ContentOptions: Sendable {
+    /// The machine each format chooses its decoders and memory for.
+    public var resources: SystemResources
     /// Entries, segments, or blocks decoded at once (`nil`: each format's own default).
     public var decoders: Int?
     /// The most bytes of decoded data held at once (`nil`: the format's default for reading, about twice the
@@ -923,7 +926,10 @@ public struct ContentOptions: Sendable {
     /// What the catalog a walk builds publishes to (set by ``Archive/catalog(options:)`` from ``feed``, only there).
     var feeder: CatalogFeeder?
 
-    public init() {}
+    /// Options for a machine with `resources`, by default this one.
+    public init(resources: SystemResources = .current) {
+        self.resources = resources
+    }
 }
 
 /// What a read found.
@@ -1047,7 +1053,7 @@ enum ContentSelection {
     }
 }
 
-/// The read every format with an index takes (7z, RAR, StuffIt, XAR, the Mac encodings): the request's items found in
+/// The read every format with an index takes (7z, RAR, StuffIt, LHA, cabinets, XAR, the Mac encodings): the request's items found in
 /// the catalog, the format's primitive given their locations, and each answer passed between it and the sink.
 enum IndexedContentRead {
     /// Runs `read` (the format's primitive over locations, in any order; it reads in its own data order) for the
@@ -1112,7 +1118,7 @@ let archiveIDs = Atomic<UInt64>(0)
 
 public extension Archive {
     /// Every entry, its metadata, and where its data is, in archive order: free for formats with a directory (ZIP, 7z,
-    /// RAR, StuffIt, XAR, the Mac encodings); a walk of the headers for the stream formats (`.aea`, `.aar`, `.xip`, tar,
+    /// RAR, StuffIt, LHA, cabinets, XAR, the Mac encodings); a walk of the headers for the stream formats (`.aea`, `.aar`, `.xip`, tar,
     /// cpio).
     ///
     /// With ``ContentOptions/feed``, the entries are published to the feed as they're recorded (every 1,024, and the
@@ -1156,7 +1162,7 @@ public extension Archive {
         switch reader {
         case let .appleEncryptedArchive(archive): archive.rootHeader.rawSize
         case let .appleArchive(file):
-            file.compression == nil ? (try? FileManager.default.attributesOfItem(atPath: path.string)[.size] as? Int) ?? nil : nil
+            file.compression == nil ? file.size : nil
         default: nil
         }
     }

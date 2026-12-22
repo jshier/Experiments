@@ -20,9 +20,16 @@ struct ListingTimeTests {
             calendar: calendar
         )
         // 1900 through 2107 (a DOS time's last year), the extended timestamp field's ends, and random times between.
-        let first: Int64 = -2_208_988_800, last: Int64 = 4_354_819_199
+        var first: Int64 = -2_208_988_800
+        let last: Int64 = 4_354_819_199
+        #if !canImport(Darwin)
+        // Foundation's formatting reads ICU's own time zone data on Linux, which differs from the system's (and ours)
+        // for Dublin before 1970 (`zdump` agrees with ours).
+        if zoneName == "Europe/Dublin" { first = 0 }
+        #endif
         var times: [Int64] = [first, last, Int64(Int32.min), Int64(Int32.max), 0, -1, 1_700_000_000]
         var random = SplitMix64(seed: 0x7157)
+        times.removeAll { $0 < first }
         times += (0..<3_000).map { _ in first + Int64(random.next() % UInt64(last - first + 1)) }
         var mismatches: [String] = []
         for seconds in times {

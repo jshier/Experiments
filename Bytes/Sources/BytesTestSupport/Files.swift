@@ -9,17 +9,23 @@ public final class TemporaryDirectory: Sendable {
     /// The directory.
     public let url: URL
 
-    /// Makes a directory in the user's temporary directory.
+    /// Where directories are made: the one `EXPERIMENTS_TEST_DIRECTORY` names (an existing directory, on another disk
+    /// say: the suites then run on it), or the user's temporary directory. (`TMPDIR` doesn't move that one on Darwin.)
+    public static let root: URL = ProcessInfo.processInfo.environment["EXPERIMENTS_TEST_DIRECTORY"]
+        .map { URL(filePath: $0, directoryHint: .isDirectory) } ?? FileManager.default.temporaryDirectory
+
+    /// Makes a directory in ``root``, or in `parent`.
     ///
     /// - Parameter prefix: The start of its name (a test target's, say); a UUID follows.
+    /// - Parameter parent: The directory to make it in: ``root`` if `nil`.
     /// - Parameter indexed: Whether Spotlight may index it: by default it's named `….noindex`, so indexing what a
     ///   test writes doesn't load the machine.
     /// - Parameter resolvingSymbolicLinks: Whether ``url`` is the directory's real path, with every symbolic link
     ///   resolved: `/private/var/folders/…` rather than `/var/folders/…`, for tests comparing it with paths the file
     ///   system reports (`realpath`, `F_GETPATH`, an app's open panel).
     /// - Throws: What creating it throws.
-    public init(prefix: String = "BytesTests", indexed: Bool = false, resolvingSymbolicLinks: Bool = false) throws {
-        let url = FileManager.default.temporaryDirectory
+    public init(prefix: String = "BytesTests", in parent: URL? = nil, indexed: Bool = false, resolvingSymbolicLinks: Bool = false) throws {
+        let url = (parent ?? Self.root)
             .appending(path: "\(prefix)-\(UUID().uuidString)\(indexed ? "" : ".noindex")")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         // Not `URL.resolvingSymlinksInPath()`: it takes `/private` off the paths it resolves, giving `/var/…` back.

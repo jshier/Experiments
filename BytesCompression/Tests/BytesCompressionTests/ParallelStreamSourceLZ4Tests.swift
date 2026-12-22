@@ -1,4 +1,5 @@
 import Bytes
+import BytesAsync
 import BytesCompression
 import BytesCompressionAsync
 import BytesTesting
@@ -367,9 +368,12 @@ extension ParallelStreamSourceTests {
         return frame
     }
 
+    /// Whether `lz4` takes `-B` as a size in bytes: before 1.11 it writes 64 KiB blocks whatever it's given.
+    static let lz4TakesBlockSizes = (try? lz4BlockHeaders(lz4([UInt8](repeating: 0, count: 4096), ["-B1024"])).count).map { $0 > 2 } ?? false
+
     /// Small blocks in a frame allowing large ones (a streaming writer's flushes): runs by what each block can decode to
     /// (255 times its bytes, less 1,001), not one block a run by the frame's largest.
-    @Test(.enabled(if: lz4Available, "lz4 isn't installed"))
+    @Test(.enabled(if: lz4TakesBlockSizes, "needs lz4 1.11 or later (-B in bytes)"))
     func lz4SmallBlocksGroup() async throws {
         let text = Self.text
         for options in [["-B1024"], ["-B1024", "--content-size", "-BX"]] {
@@ -481,9 +485,32 @@ extension ParallelStreamSourceTests {
             #expect(source.decoderCount == count, "\(decoders), mapped \(mapped)")
             let result = await Self.drained(source)
             #expect(result.failure == nil && result.bytes == Array(text[..<400_000]), "\(decoders), mapped \(mapped)")
+            // Read or mapped, a decoder per run: read, the count is unknown up front, but decoders start per unit.
+            #expect(source.decodersStarted.load(ordering: .relaxed) == min(decoders, 4), "\(decoders), mapped \(mapped)")
         }
         let cut = try #require(Self.parallel(Array(stream.dropLast(5)), .lz4Frame, decoders: 8, mapped: true))
         #expect(cut.decoderCount == 8)
+    }
+
+    /// A count chosen for a machine comes down to what the content checksums, hashed in order, keep busy, and only for
+    /// frames that have them; a count someone asked for stands.
+    @Test(.enabled(if: lz4Available, "lz4 isn't installed"), .ownThreads(timeLimit: .minutes(1)))
+    func lz4ContentChecksumsLimitChosenDecoders() async throws {
+        let system = SystemResources(coreLevels: [.init(.performance, count: 24, clusterCores: 6), .init(.efficiency, count: 8)], memory: 256 << 30)
+        let one = SystemResources(coreLevels: [.init(.performance, count: 1)], memory: 1 << 30)
+        let text = Self.text
+        for (options, chosen, count) in [
+            (["-B4"], system, 6), (["-B4", "--no-frame-crc"], system, 32), (["-B4"], nil, 32), (["-B4"], one, 2),
+        ] as [([String], SystemResources?, Int)] {
+            let stream = Self.lz4(text, options)
+            let source = try #require(ParallelStreamSource.parallel(
+                stage: Self.stage(stream), format: .lz4Frame, file: 0..<stream.count, blockSize: 65536, decoders: 32, chosenFor: chosen,
+                extraBuffers: 2, smallUnits: true
+            ))
+            #expect(source.decoderCount == count, "\(options)")
+            let result = await Self.drained(source)
+            #expect(result.failure == nil && result.bytes == text, "\(options)")
+        }
     }
 }
 

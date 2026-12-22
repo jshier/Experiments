@@ -51,7 +51,8 @@ import Testing
         #expect(source.releaseCount == files.count)
         #expect(report.files == 6 && report.directories == 2 && report.symbolicLinks == 1 && report.hardLinks == 1 && report.specialFiles == 1)
         #expect(report.fileBytes == files.reduce(0) { $0 + $1.count })
-        #expect(report.forkFiles == 2 && report.plainFiles == 4)
+        let forks = kept(2, .fileCompression) ?? 0
+        #expect(report.forkFiles == forks && report.plainFiles == 6 - forks)
         #expect(progress.entries == 11)
         #expect(progress.bytes == files.reduce(0) { $0 + $1.count })
         #expect(progress.fractionCompleted == 1)
@@ -65,11 +66,11 @@ import Testing
         #expect(tree["implicit/parents/empty"]?.contents == [])
         #expect(tree["top/large"]?.contents == files[4] && tree["top/large"]?.modification == restored)
         #expect(tree["top/ro"]?.mode == 0o444)
-        #expect(extendedAttribute("com.example.a", of: out.appending(path: "top/ro")) == [1, 2])
+        #expect(extendedAttribute("com.example.a", of: out.appending(path: "top/ro")) == kept([1, 2], .extendedAttributes))
         #expect(tree["top/link"]?.linkTarget == "a.txt" && tree["top/link"]?.modification == restored)
         #expect(tree["top/pipe"]?.kind == .fifo)
         #expect(stat(out.appending(path: "other-name"))!.st_ino == stat(out.appending(path: "top/a.txt"))!.st_ino)
-        #expect(decmpfsType(out.appending(path: "top/locked/b.bin")) == 14)
+        #expect(decmpfsType(out.appending(path: "top/locked/b.bin")) == kept(14, .fileCompression))
         #expect(decmpfsType(out.appending(path: "top/random")) == nil)
     }
 
@@ -145,7 +146,7 @@ import Testing
                 try await planner.beginLargeFile(path, size: size, metadata: EntryMetadata(mode: 0o644), storage: .compressed(.appleArchive),
                                                  first: bytes.span.bytes, minimumPieceSize: pieceSize)
             }
-            #expect(file.isCompressed)
+            #expect(file.isCompressed == TestDisk.current.has(.fileCompression))
             #expect(file.entry == .none)
             var offset = 0
             for index in pieces.indices {
@@ -159,7 +160,7 @@ import Testing
         #expect(progress.fractionCompleted == 1)
         let url = directory.path("out/big")
         #expect(try readItem(at: url).contents == bytes)
-        #expect(decmpfsType(url) == (compressible ? 14 : nil))
+        #expect(decmpfsType(url) == (compressible ? kept(14, .fileCompression) : nil))
         // The same file written whole is stored the same.
         let whole = try Destination(directory.filePath("whole"))
         defer { whole.close() }

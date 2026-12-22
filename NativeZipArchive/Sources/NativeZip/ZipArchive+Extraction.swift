@@ -310,10 +310,8 @@ public struct ZipExtractor: ~Copyable {
         disk: ExtractionSettings = defaultSettings,
         _ plan: (inout ZipExtractor) async throws(ZipError) -> Void
     ) async throws(ZipError) -> ZipExtractionSummary {
-        let root = (destination.isAbsolute ? destination : FilePath(FileManager.default.currentDirectoryPath).pushing(destination))
-            .lexicallyNormalized()
         let target = try rethrowing(as: { ZipError($0) }) { () throws(DiskError) in
-            try Destination(root, options: destinationOptions(quarantine: nil))
+            try Destination(destination.absolute, options: destinationOptions(quarantine: nil))
         }
         return try await extract(target, disk: disk, plan)
     }

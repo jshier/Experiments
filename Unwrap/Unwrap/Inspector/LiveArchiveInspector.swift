@@ -1,4 +1,4 @@
-import BytesAsync
+public import BytesAsync
 import Foundation
 import NativeArchives
 import os
@@ -22,11 +22,21 @@ public final class LiveArchiveInspector: ArchiveInspector {
     private let registry = Mutex(Registry())
     /// Reads that walk the archive's stream to list it (the Apple formats, tar, StuffIt: an Xcode archive takes every
     /// core for about 2 s) go one at a time: an archive opened while another is read doesn't slow it. Those whose
-    /// entries opening read (ZIP, 7z, RAR, one compressed file: ``Archive/knownEntryCount``) list them at once.
+    /// entries opening read (ZIP, 7z, RAR, LHA, cabinets, one compressed file: ``Archive/knownEntryCount``) list them at once.
     private static let walks = AsyncLimiter(1)
     private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.jonshier.Unwrap", category: "inspection")
 
-    public init() {}
+    /// The machine archives are read on: each format takes from it the decoders and memory it can use.
+    private let resources: SystemResources
+
+    public init(resources: SystemResources = .current) {
+        self.resources = resources
+    }
+
+    /// What document `id`'s window says is wrong with its archive, for tests.
+    @MainActor public func problem(of id: UUID) -> String? {
+        existingDocument(id)?.model.problem
+    }
 
     /// The node at `path` in document `id` (an archive path as stored), for tests choosing what to extract.
     public func node(in id: UUID, at path: String) -> Int32? {
@@ -76,12 +86,15 @@ public final class LiveArchiveInspector: ArchiveInspector {
             return .failed(error.message)
         }
         defer { opened.close() }
+        // Said beside the entries: a set's missing volume, a header that hides what follows it.
+        let problem = opened.problems.first?.error.message
+        await MainActor.run { document.model.problem = problem }
         let walks = opened.knownEntryCount == nil
         // Not cancellable: a window closed meanwhile waits for the read ahead (its read then ends at once).
         if walks { await Self.walks.acquire() }
         defer { if walks { Self.walks.release() } }
         let feed = CatalogFeed()
-        var options = ContentOptions()
+        var options = ContentOptions(resources: resources)
         options.feed = feed
 
         // The walk in this task; beside it, the document's timer taking its batches until it ends.

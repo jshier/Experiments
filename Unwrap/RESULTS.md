@@ -19,6 +19,10 @@ SDK tree of 6,649 items, 91 MB, in six formats), `sdk-compressed` (the same tree
 codec; new set), `archive-coverage`, `nativezip-formats`, `native7z-formats`, `mac-encodings`, and with `--xcode` the
 Xcode archives in `~/Scratch`.
 
+**Measure what `mise run build --release` made last.** `mise run test --release` builds into the same place, with the
+packages as frameworks in the app: a different program (its helper loads BytesCompression twice). Build again after it;
+a product to measure has no `Contents/Frameworks`.
+
 **The CLI against the last release and the other tools** (`mise run compare`, `Scripts/compare-cli`): its runs, and
 how they're made, are in `COMPARISONS.md` from 2026-12-17 on; the README's tables come from there.
 
@@ -62,6 +66,79 @@ frame's 8.3 ms, but over a third of it: "Continuous zoom" below).
   no footprint without reading them through.
 - With several archives, `expand`'s published names (`X`, `X 2`) follow which finishes first, as in the app; tool rows
   count East Asian ambiguous characters as one column; off a terminal, notes come in the order archives finish.
+
+## 2026-12-22: 1.4.0's app (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, quiet)
+
+`mise run bench`, one round, the app's logged seconds: the SDK tree in 17 formats 0.155 (tar.gz) to 0.270 (tar.lz), archive-coverage's nine 0.063–0.099,
+the solid VTK RAR 1.065. The bench's clones aren't in the page cache, so read-ahead shows here.
+
+Against the installed 1.3.2, three alternated rounds:
+
+| Archive | 1.3.2 | 1.4.0 |
+|---|---|---|
+| big.7z (4.8 GB out) | 0.788, 0.985, 1.245 | 1.126, 0.972, 1.013 |
+| sg2, RAR5, 7 volumes | 1.207, 1.264, 1.225 | 1.037, 0.750, 0.805 (−30%) |
+
+(`big.7z` took 2.753 in the first full round, once: the disk. A single round can't be compared.) Tests: 77 unit tests, and 52 on real archives, on the
+Release build. The tool against 1.3.2 and every other tool: `COMPARISONS.md`, same date. The `unwrap` tool is 11.6 MB stripped (1.3.2: 9.1) for the
+four new formats, and starts with 62.8 M instructions (70.8).
+
+**The public README's app tables**: the notarized 1.4.0 (11), `mise run bench --rounds 3`, archives not in the page cache, minimum of three: Xcode 27.3 RC
+`.xip` 9.87 (`open -W` 11.31), `.aea` 8.05 (9.34); the SDK tree in 17 formats and XAR 0.156 (aar) to 0.255 (7z); big.7z 0.847, VTK RAR 0.975, sg2 0.708,
+howfar 1.215, code4bench 2.730, S3 0.159, MITgcm 0.143; small archives 0.002–0.040. Raw: `~/Scratch/unwrap-release.noindex/app-all.tsv`. Archive
+Utility's Xcode times there are still 1.2's, from macOS 27.2.1.
+
+New here: file types for `.cab`, `.lzh`/`.lha`/`.lzs`, `.deb`, `.rpm`, `.zipx`, and a split set's first part (`.001`, `.z01`; as an alternate, like
+`.a`); an archive's own problems shown in the inspector and as an expansion's warning.
+
+## 2026-12-22, after 1.4.0: `unwrap` on the argument-parser branch
+
+Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4. The same sources on argument-parser 1.8.2 and on the fork's
+`unwrap` branch (NativeArchives/ARCHITECTURE.md, "The argument-parser branch"), SwiftPM release builds, fewest of three launches
+on a one-file ZIP:
+
+| Command | 1.8.2 | Branch |
+|---|--:|--:|
+| `list` | 62.0 M | 60.1 M |
+| `list -l` | 62.0 M | 60.3 M |
+| `--version` | 63.3 M | 60.1 M |
+| `--help` | 64.5 M | 61.2 M |
+| An unknown option | 78.2 M | 72.6 M |
+
+In time it's under the noise: about 7 ms either way, the order of the two deciding which was ahead (400 launches each, both orders).
+
+**What's left of a parse** (`list a.zip` through `Unwrap.parseAsRoot`): the first 6–8 M, each later one 1.9 M (0.11 ms). So a launch
+pays the runtime's first uses, not the library's work: about 1.1 M at the first generic container (33 page faults), 0.5 M for
+`Mirror`'s first `CustomReflectable` check, which a type fails only after every loaded image is searched, and 0.1 M for each
+command's and option group's `KeyedDecodingContainer`. The warm 1.9 M is spread thin: reflecting the option groups 47%, decoding
+20%. **Before `main` is most of a launch**: a C program is 10.8 M, a Swift one with Foundation 25.1 M (734 libraries loaded, whose
+initializers even make ColorSync profiles), `unwrap` about 46 M. Only fewer imports, or no Foundation, would change that.
+
+## 2026-12-21: what a launch of the tool costs, against 1.2.1 (1.4)
+
+M3 Ultra (24P+8E), macOS 27.3.1, load 3–5. `COMPARISONS.md`'s +4.7% for a small StuffIt archive was the tool's own: a
+one-file ZIP, tar, or tar.gz costs 1.3.2 the same 8.5 M instructions more than 1.2.1. 1.2.1's source and today's, built
+alike, each stage's instructions and time read inside the process (`proc_pid_rusage`, the fewest of 9–15 runs):
+
+| Stage | 1.2.1 | 1.4, before | 1.4 |
+|---|--:|--:|--:|
+| Launch, to `main` (dyld, libSystem) | 48.9 M, 5.2–5.5 ms | 52.3 M, 5.5–5.7 ms | the same |
+| Arguments parsed | 9.5 M, 0.88 ms | about 14 M | **11.2 M**, 0.97 ms |
+| Opened, extracted, published | 8.1 M, 1.05 ms | 8.5 M, 1.13 ms | 8.4 M |
+| A one-file ZIP, whole process | 63.8 M, 8.0 ms | 72.3 M, 8.7 ms (1.3.2) | **69.4 M, 8.5 ms** |
+
+- **A command line is parsed as the one command it names** (`Unwrap.parseCommand`; `expand` when it names none), not from
+  the root, which reflects over the whole tree first. Whatever that parse refuses is parsed again from the root, whose
+  answer is shown, so help, errors, the version, and completions are argument-parser's as before
+  (`theCommandNamedParsesAsFromTheRoot` compares the two over about 60 command lines). −2.2 M; naming the parent
+  command, which skips the completion script's checks, −0.75 M.
+- `SystemResources` reads the machine with 11 calls to `sysctl` instead of 14 (a name costs two, about 5 µs each).
+- **Left: 5.5 M instructions, 0.5 ms a launch, the price of the subcommands.** dyld looks up each of 1,531 imported symbols
+  (1,380 in 1.2.1), about 1 µs each; Swift makes argument-parser's generic types for six option groups. No linker or
+  compiler setting changes it: `-conditional-runtime-records`, `-no_exported_symbols`, and stripping each left the same
+  fixups and counts. What would: libSystem's symbols bound to its sub-libraries directly (about 0.45 ms; declined
+  2026-12-18) or parsing by hand (against the rules).
+- A trap in the measuring: 1.2.1 has no `-q`, so a loop passing it timed a usage error, 1 ms faster than an expansion.
 
 ## 2026-12-19, later: `extract` runs its archives together (1.3)
 

@@ -331,15 +331,17 @@ struct WriterCore: ~Copyable {
         }
     }
 
-    /// Writes `form` (and `data` for a plain file) to the new file.
+    /// Writes `form` (and `data` for a plain file, timed for `slots`' container) to the new file.
     ///
     /// - Returns: Whether it's compressed.
-    mutating func write(_ descriptor: Int32, form: Form, data: UnsafeRawPointer?, count: Int) throws(DiskError) -> Bool {
+    mutating func write(_ descriptor: Int32, form: Form, data: UnsafeRawPointer?, count: Int, slots: VolumeSlots?) throws(DiskError) -> Bool {
         switch form {
         case .plain:
-            // Unsafe: reads the optional pointer, then passes it to `writeFully`. Safe: `data`, when not `nil`, is
-            // `count` bytes the caller keeps valid for the call; `writeFully` only reads them, during it.
-            if let data = unsafe data, count > 0 { try unsafe FileIO.writeFully(descriptor, data, count: count, at: 0, path: pathRef) }
+            // Unsafe: reads the optional pointer, then passes it to `writeMeasured`. Safe: `data`, when not `nil`, is
+            // `count` bytes the caller keeps valid for the call; `writeMeasured` only reads them, during it.
+            if let data = unsafe data, count > 0 {
+                try unsafe FileIO.writeMeasured(descriptor, data, count: count, at: 0, path: pathRef, slots: slots)
+            }
             return false
         case let .inline(attributeCount, _):
             // Unsafe: the output's base to `setAttribute`. Safe: `prepare` (which made this form) wrote the header
@@ -564,7 +566,7 @@ package struct FileWriter: ~Copyable {
                 } else {
                     // Unsafe: `data` to `write`. Safe: the contents' `count` bytes (or `nil`), valid in this closure;
                     // `form` is what `prepare` just made from them, its bytes still in the output.
-                    compressed = try unsafe core.write(descriptor, form: form, data: data, count: count)
+                    compressed = try unsafe core.write(descriptor, form: form, data: data, count: count, slots: nil)
                     switch form {
                     case .inline: stored = .inline
                     case .fork: stored = .resourceFork

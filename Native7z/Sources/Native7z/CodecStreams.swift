@@ -48,8 +48,11 @@ final class DecoderStream: ByteStream {
             }
             switch progress.status {
             case .finished:
-                // The stream ended before its size.
-                throw .decoding(.insufficientData, "")
+                // A frame's end (LZ4's, Zstandard's), with more to come: in what's here, or after a volume's end. The
+                // stream's own end before its size when nothing is.
+                if input.availableCount > 0, progress.consumed > 0 { continue }
+                guard !inputEnded, input.availableCount == 0 else { throw .decoding(.insufficientData, "") }
+                if try !input.fill() { inputEnded = true }
             case .needsOutput:
                 return true
             case .needsInput:

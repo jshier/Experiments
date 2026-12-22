@@ -268,7 +268,7 @@ struct DataReader: ~Copyable {
     private var rar4: RAR4Decoder?
     /// The largest PPMd model the RAR 1.5–4.x decoder may make: what the stream's budget share paid for. A block asking
     /// for more (a stream switching to PPMd after an LZ start, or to a larger model) fails `limitExceeded`, and the
-    /// stream is verified again with ``maximumPPMdModel`` once the other streams are done (`RarVerifier.verify`).
+    /// stream is verified again with ``maximumPPMdModel`` after it (`RarVerifier`).
     private(set) var ppmdLimit = DataReader.maximumPPMdModel
     /// RAR4Decoder's own default limit: the most RAR 2.9 states (MaxMB 255, plus one).
     static let maximumPPMdModel = 257 << 20
@@ -299,9 +299,8 @@ struct DataReader: ~Copyable {
     /// Room for output that's dropped (past a file's size, or a file drained).
     private var scratch: RawStorage?
     /// Keeps the volume being read asked for ahead of the reader: a cold archive's pages arrive while the decoder works
-    /// instead of each stalling it on a fault (a solid stream decoded on one thread: 1.6 s → 1.05 s cold). Disk's
-    /// defaults: 32 MiB ahead, pieces under 1 MiB not at all (a small file's few pages cost less than the call).
-    private var readAhead = MappedFile.ReadAhead()
+    /// instead of each stalling it on a fault (a solid stream decoded on one thread: 1.6 s → 1.05 s cold).
+    private var readAhead: MappedFile.ReadAhead
 
     /// The most input given to the decoder in one call: its work per call is bounded by this and the output's room.
     static let inputSlice = 4 << 20
@@ -335,10 +334,12 @@ struct DataReader: ~Copyable {
     ///     4 GiB by default).
     ///   - probe: Counts what the decoder produces, for tests.
     ///   - packedChecks: Where parts whose packed checksums don't match are noted (`nil`: they aren't checked).
+    ///   - readsWhole: This reader and those beside it read every entry between them (small ones are read ahead too).
     init(
         archive: ArchiveStorage, maximumDictionarySize: UInt64 = 4 << 30, probe: ExtractionProbe? = nil,
-        packedChecks: PackedChecksumLog? = nil
+        packedChecks: PackedChecksumLog? = nil, readsWhole: Bool = false
     ) {
+        readAhead = MappedFile.ReadAhead(readsWhole: readsWhole)
         self.archive = archive
         self.packedChecks = packedChecks
         self.probe = probe
@@ -701,6 +702,11 @@ struct DataReader: ~Copyable {
     /// Starts the current piece's packed checksum (when there's a log and the piece has one).
     /// Most pieces have none (every file's last): only the tag is cleared for them, not the whole state rewritten.
     private mutating func enterPiece() {
+        // An entry going on in the next volume: what it starts with there, before this one's end is near.
+        if piece + 1 < pieceEnd {
+            let after = archive.catalog.pieces[piece + 1], file = archive.files[Int(after.volume)]
+            _ = file.readAhead(at: after.range.lowerBound, within: readAhead.readsWhole ? 0..<file.count : after.range)
+        }
         if packedChecks != nil, piece < pieceEnd, archive.catalog.pieces[piece].check >= 0 {
             pieceCheck = archive.pieceChecksum(piece)
         } else {

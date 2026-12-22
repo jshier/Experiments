@@ -93,6 +93,23 @@ import zlib
         }
     }
 
+    /// Every length through four 128-byte steps plus a 64-byte block and a 32-byte one (every remainder of each loop),
+    /// from starts 1, 3 and 7, both as a slice ending where its array ends and as one followed by bytes a read past its
+    /// end would add (2026-12-21: the checks for SE-0525's block views, which were measured and not adopted).
+    @Test(arguments: [1, 3, 7])
+    func adlerAtOddStartsAndEnds(start: Int) {
+        let data = Self.bytes(start + 640 + 64, seed: UInt64(start))
+        for count in 0...640 {
+            let expected = Self.zlibAdler(Array(data[start..<(start + count)]))
+            let exact = Array(data[..<(start + count)]) // Ends with the slice.
+            #expect(Adler32.checksum(exact.span.bytes.extracting(start...)) == expected, "\(count) from \(start), at the end")
+            #expect(
+                Adler32.checksum(data.span.bytes.extracting(start..<(start + count))) == expected,
+                "\(count) from \(start), bytes after"
+            )
+        }
+    }
+
     @Test func adlerIncremental() {
         let data = Self.bytes(10_000, seed: 7)
         var adler = Adler32()

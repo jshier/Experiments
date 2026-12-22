@@ -30,6 +30,10 @@ import Testing
         var dosDate = 0x21
         /// More extra fields for the central directory, after ZIP64's.
         var extra: [UInt8] = []
+        /// The name as it's stored, when it isn't `name` in UTF-8.
+        var storedName: [UInt8]?
+        /// The system it says it was made on: 3 is Unix, 0 MS-DOS and Windows.
+        var host = 3
     }
 
     /// How errors name a damaged central directory entry: its number and where it starts in the file.
@@ -49,12 +53,12 @@ import Testing
 
     /// A stored archive of `entries` (CRC-32s of their data), after `leading` bytes that its offsets don't count (a
     /// self-extractor's program), written to `directory`.
-    static func archive(_ entries: [Entry], leading: Int = 0, in directory: URL) throws -> URL {
+    static func archive(_ entries: [Entry], leading: Int = 0, comment: [UInt8] = [], in directory: URL) throws -> URL {
         var output = [UInt8](repeating: 0x5A, count: leading)
         var central: [UInt8] = []
         for entry in entries {
             let offset = UInt32(output.count - leading)
-            let name = Array(entry.name.utf8)
+            let name = entry.storedName ?? Array(entry.name.utf8)
             let crc = UInt32(entry.data.withUnsafeBufferPointer { crc32(0, $0.baseAddress, uInt($0.count)) })
             let count = UInt32(entry.data.count)
             let stored = entry.payload ?? entry.data
@@ -81,7 +85,7 @@ import Testing
             // The central directory's header: signature, versions made by and needed, flags, method, time, date;
             // CRC-32, sizes; name, extra, and comment lengths, disk, internal attributes; external attributes, offset.
             central.append(0x0201_4B50, as: Byte4.self, .littleEndian)
-            for field in [0x031E, 45, entry.flags, entry.method, entry.dosTime, entry.dosDate] {
+            for field in [entry.host << 8 | 0x1E, 45, entry.flags, entry.method, entry.dosTime, entry.dosDate] {
                 central.append(UInt16(field), as: Byte2.self, .littleEndian)
             }
             for field in [crc, entry.compressedSize == nil ? storedCount : 0xFFFF_FFFF, entry.uncompressedSize == nil ? count : 0xFFFF_FFFF] {
@@ -106,7 +110,8 @@ import Testing
         for field in [UInt32(central.count), directoryOffset] {
             output.append(field, as: Byte4.self, .littleEndian)
         }
-        output.append(0, as: Byte2.self, .littleEndian)
+        output.append(UInt16(comment.count), as: Byte2.self, .littleEndian)
+        output += comment
         let url = directory.appending(path: "hostile-\(UUID().uuidString).zip")
         try Data(output).write(to: url)
         return url

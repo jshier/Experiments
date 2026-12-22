@@ -166,7 +166,8 @@ private let largeFixtures = [
             let observer = ZipExtractionObserver(onEvent: { if case .skipped = $0 { skipped += 1 } })
             try await fixture("duplicates.zip").extract(to: FilePath(directory.path), options: options, observer: observer)
             #expect(try contents(directory.appending(path: "same.txt")) == expected)
-            #expect(skipped == (expected == "first\n" ? 2 : 0))
+            // The second `same.txt`, and `case.txt` where it is `Case.txt`.
+            #expect(skipped == (expected == "first\n" ? (TestDisk.current.has(.caseInsensitiveNames) ? 2 : 1) : 0))
         }
     }
 
@@ -391,10 +392,11 @@ private let largeFixtures = [
         }.failures
         pooledDestination.close()
         #expect(failures.isEmpty)
+        let kept = TestDisk.current.kept(quarantine.value, .extendedAttributes)
         for (root, prefix) in [(single, ""), (pooled, "x/y/")] {
             for item in items {
                 let url = root.appending(path: prefix + item)
-                #expect(attribute(url) == quarantine.value, "\(prefix)\(item)")
+                #expect(attribute(url) == kept, "\(prefix)\(item)")
                 #expect(mode(url) == mode(plain.appending(path: item)), "\(prefix)\(item)")
             }
             #expect(attribute(root) == nil)
@@ -402,7 +404,7 @@ private let largeFixtures = [
             #expect(try FileManager.default.destinationOfSymbolicLink(atPath: root.appending(path: prefix + "a/link").path) == "b/one.txt")
         }
         // The subdirectory the archive went into was made on the way too.
-        #expect(attribute(pooled.appending(path: "x")) == quarantine.value && attribute(pooled.appending(path: "x/y")) == quarantine.value)
+        #expect(attribute(pooled.appending(path: "x")) == kept && attribute(pooled.appending(path: "x/y")) == kept)
     }
 }
 

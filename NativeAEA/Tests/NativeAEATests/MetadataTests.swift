@@ -1,3 +1,4 @@
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
@@ -47,7 +48,7 @@ import Testing
         try ExternalTool.run("/bin/chmod", ["+a", "everyone allow list,add_file,file_inherit,directory_inherit", root.appending(path: "dir/inner").path])
     }
 
-    @Test(arguments: [1, 4])
+    @Test(.systemTools("aa"), arguments: [1, 4])
     func restoresMetadataAsAppleDoes(_ threads: Int) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -138,7 +139,7 @@ import Testing
         #expect(extendedAttribute("com.apple.quarantine", of: published) == nil)
     }
 
-    @Test func makesFIFOsAndSkipsWhatItCannot() async throws {
+    @Test(.systemTools("aea")) func makesFIFOsAndSkipsWhatItCannot() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let keys = try SharedFixtures.keys.get()

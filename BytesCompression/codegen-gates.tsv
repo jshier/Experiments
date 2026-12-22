@@ -18,9 +18,21 @@ BytesCompression	PPMdH\.decodeSymbol\(\)	tbl,tbx,ldp	bl	PPMd: symbol searches by
 BytesCompression	InflateStream\.decodeSymbols(64)?\(	-	sdiv,udiv	Inflate fast loop: short-match stride and start from a table (copyShortMatch), no division
 BytesCompression	BrotliStream\.decodeCommands(Fast)?\(	-	sdiv,udiv	Brotli command loops: short-match stride and start from a table (copyShortMatch), no division
 BytesCompression	BrotliStream\.decodeCommandsFast\(	-	blr	Brotli fast command loop: no indirect calls
+BytesCompression	BrotliStream\.decodeCommandsFast\(	none	[rR]efill	Brotli fast command loop: every refill inline and unchecked (BrotliStream.literalMargin)
 BytesCompression	MoveToFront\.inverse\(	vector128,umax	-	Brotli context maps' inverse move-to-front: the highest-value scan (the move loop, tbl and ext, isn't innermost)
 BytesCompression	BrotliStream\.readCompressedHeader\(	vector128,eor	-	Brotli trivial literal trees: a block type's 64 map entries compared 16 at a time
 BytesCompression	BrotliFragmentEncoder\.createCommands[46]\(	-	blr	Brotli quality 1 fragment match finder: no indirect calls (scalar: one hash and compare per position, as Google's)
 BytesCompression	BrotliFragmentEncoder\.writeCommands\(	-	blr,bl	Brotli quality 1 fragment command writer: no calls (scalar: the bit writer's shifts and ORs are a serial chain)
 BytesCompression	BZip2Stream\.decodeSymbols\(	tbl,cmhi,bsl	bl,blr	bzip2 symbol loop: the front register's tbl pick, moves past it in one fixed shape (cmhi, bsl), no calls in the innermost loop (the outer group loop calls decodeGroupCarefully near the input's end, by design)
 BytesCompression	BZip2Stream\.decodeSymbolsResumably\(	tbl,cmhi,bsl	bl,blr	bzip2 streaming symbol loop (as decodeSymbols): the front register's tbl pick, moves past it in one fixed shape (cmhi, bsl), no calls in the innermost loop
+BytesCompression	LHADecoder\.decodeSymbols\(	vector128,ldr,str	-	LHA match copies: 16-byte moves
+BytesCompression	LHADecoder\.decodeSymbols\(	-	blr	LHA symbol loop: no indirect calls
+BytesCompression	LHADecoder\.decodeShortBlock\(	-	blr	LHA short blocks: no indirect calls
+BytesCompression	LHADecoder\.decodeSymbols\(	none	swift_	LHA symbol loop: no runtime calls (retains, allocations, exclusivity)
+BytesCompression	LZHUFDecoder\.decode\(	-	blr	lh1 (StuffIt 5): no indirect calls
+BytesCompression	LZXDecoder\.decodeRun\(	vector128,ldr,str	-	LZX match copies: 16-byte moves
+BytesCompression	LZXDecoder\.decodeRun\(	-	blr	LZX symbol loop: no indirect calls
+BytesCompression	LZXDecoder\.swapWords\(	vector128,rev16.16b	bl	LZX frames' words swapped 16 bytes at a time
+BytesCompression	LZXDecoder\.restoreCalls\(	vector128,cmeq	-	LZX E8 translation: a 16-byte scan for the opcode bytes
+BytesCompression	QuantumDecoder\.decodeFrame\(	vector128,ldr,str	-	Quantum match copies: 16-byte moves (the model search, cmhi and addv, is in the outer loop, which a require can't check)
+BytesCompression	QuantumDecoder\.decodeFrame\(	-	blr	Quantum symbol loop: no indirect calls

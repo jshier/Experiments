@@ -90,7 +90,7 @@ struct DerivedKeys: Sendable {
 /// ``capacity`` kept (unrar keeps 4); dropped ones and those kept when the archive goes have their MAC keys, check
 /// values, and IVs cleared (the AES schedules inside `CBCDecryptor`s can't be reached from here: they, and copies of
 /// them, aren't).
-final class KeyCache: Sendable {
+struct KeyCache: Sendable {
     /// What a key is derived from, besides the password: the salt (16 bytes for RAR5, 8 or none for RAR 2.9–4.x) and
     /// the scheme (RAR5's iteration count, or -1 for RAR 2.9–4.x, -2 for no salt). Fixed size: a lookup allocates
     /// nothing.

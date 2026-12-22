@@ -294,3 +294,22 @@ The two sections above plus Disk's allocation-free lane jobs and writer clamp (`
 
 Thresholds re-taken: every Verify gate 0 (was 4–8), Extract gates 73–86 (were 103–269: the text formats no longer
 grow with the input). Fast tests 38 pass (with the staging-size differential), bulk 5.
+
+## 2026-12-21: one writer for one file (Apple M3 Ultra 24P+8E, macOS 27.3.1, Swift 6.4.4; mallocs per extraction)
+
+An encoded file is one or two forks, and Disk now starts one writer for it instead of one per core
+(`Disk/RESULTS.md`, 2026-12-21). Thresholds lowered: MacBinary and AppleSingle 60 → **48**, BinHex 73 → **63**.
+
+## 2026-12-22: cold files (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2–3)
+
+Whole `unwrap expand` runs from a fresh APFS clone (its own page cache: cold; read once first: warm), before and after interleaved, medians in ms (one file of 145.7 MB; Disk's shared read-ahead, `Disk/RESULTS.md`, same date):
+
+| File | Cold | Warm |
+|---|---:|---:|
+| MacBinary | 261 → 42 (−84%) | 32 → 32 |
+| BinHex | 420 → 157 (−63%) | 153 → 153 |
+| uuencode | 276 → 79 (−71%) | 64 → 65 |
+| Base64 | 270 → 80 (−70%) | 64 → 64 |
+
+A mapped data fork is written up to where the next stretch is asked for (it was one write). uuencode's open looks for the files'
+end lines over all of the text, so it asks for the text first (256 MiB at most).

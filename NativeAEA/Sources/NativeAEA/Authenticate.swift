@@ -34,7 +34,7 @@ public extension AEAArchive {
         // Two segments a claim when there are more segments than tasks: hashed together they take two thirds of the time
         // one task takes for both. With a task for every segment, each alone on its own core is faster (2–8 segments of
         // 4 MiB on 8 threads: 1.9–2.3 ms alone, 2.4–2.7 ms paired).
-        let threads = max(1, options.decodeThreads)
+        let threads = max(1, options.decodeThreads ?? options.resources.cores)
         let step = count > threads ? 2 : 1
         // A claim is segment `index` and, in pairs, `index + 1`: a worker's two are adjacent in the file. Every claim is
         // made after cancellation or a failure too (`forEachClaimed`), each returning at once.

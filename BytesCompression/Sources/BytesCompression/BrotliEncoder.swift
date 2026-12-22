@@ -17,8 +17,15 @@ public import Bytes
 /// cost). Each meta-block has one block type per category and one literal code; incompressible data goes in
 /// uncompressed meta-blocks. Qualities 1 through 9 differ in search depth; 0 is 1, and 10 and 11 are 9.
 ///
-/// Encoding allocates nothing after initialization. Table positions are absolute and offset per stream, so
-/// ``reset()`` normally doesn't clear the tables (only when positions near 2^32).
+/// Quality 1 in one call (``compressAll(_:into:)``) with a window of 18 bits or more is Google's quality 1 instead,
+/// bit for bit: each window's worth of input compressed on its own in two passes (a one-entry hash table, then
+/// codes from the histograms), about half the instructions of the search above. Its output is 1–6% larger on text
+/// than the search's, and up to 19% on inputs of a few KB, the same as Google's. Streams, and smaller windows,
+/// keep the search at every quality.
+///
+/// Encoding allocates nothing after initialization (quality 1's one-shot buffers: after the first call of a size).
+/// Table positions are absolute and offset per stream, so ``reset()`` normally doesn't clear the tables (only when
+/// positions near 2^32).
 @safe
 public struct BrotliEncoder: ~Copyable {
     /// The quality, 1 through 9.
@@ -36,6 +43,12 @@ public struct BrotliEncoder: ~Copyable {
     private var headerWritten = false
     private var isFinished = false
     private var flushed = false
+    /// Quality 1's one-shot encoder: Google's two-pass fragment encoder, the same bytes as Google's quality 1. Its
+    /// buffers are made on its first input, so an encoder that never takes that path allocates nothing for it.
+    private var fragment = BrotliFragmentEncoder()
+    /// Whether ``compressAll(_:into:)`` at quality 1 takes the fragment encoder (on by default); tests and size
+    /// reports turn it off to reach the engine's one-shot.
+    package var allowsFragments = true
 
     /// Input room in the streaming window beyond the history.
     static var area: Int { 256 << 10 }
@@ -60,7 +73,8 @@ public struct BrotliEncoder: ~Copyable {
 
     /// Prepares to encode a new stream, discarding anything not delivered. Keeps the allocations.
     public mutating func reset() {
-        engine.reset()
+        // The engine is untouched until a stream's header is written (quality 1's one-shot never touches it).
+        if headerWritten { engine.reset() }
         windowEnd = 0
         position = 0
         headerWritten = false
@@ -96,6 +110,15 @@ public struct BrotliEncoder: ~Copyable {
     ///   it). ``maximumCompressedSize(forByteCount:)`` bytes of free capacity are always enough.
     public mutating func compressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) {
         if headerWritten { reset() }
+        // Quality 1 one-shot: Google's fragment encoder, about half the engine's instructions, Google's bytes. Only
+        // whole inputs (a fragment meta-block inside an engine stream would desynchronize the decoder's last
+        // distances) and windows of 18 bits and up (its header says at least 18 while its calls are the window's
+        // size, so a smaller window could get distances past it). The engine isn't touched: `headerWritten` stays
+        // false, and the next call starts a new stream without resetting it.
+        if quality == 1 && windowBits >= 18 && allowsFragments {
+            try fragment.compressAll(input, windowBits: windowBits, into: &output)
+            return
+        }
         engine.writeStreamHeader()
         headerWritten = true
         var position = 0

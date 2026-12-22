@@ -14,37 +14,64 @@ protocol ByteStream: AnyObject {
 /// Where a coder reads its input: a pack stream in the mapped archive (all of it available at once, read in place),
 /// or another coder's output, staged in a buffer.
 ///
+/// A pack stream that a set's volumes cut is read in place too, a volume at a time. Around each cut, ``fill()`` gathers
+/// what's unconsumed with the bytes after it in the staging buffer, so a coder that needs several bytes at once (a unit,
+/// a block) gets them together, and goes back to the mapping past it.
+///
 /// Decoders that work a unit at a time (BytesCompression's: a unit is consumed only once all of it is there) get the
 /// unconsumed bytes back with the next ones after them: the staging buffer is compacted before each fill, and is
 /// larger than any decoder's unit (xz's 65,542 bytes the largest).
 final class StreamInput {
     static let stagingCapacity = 256 << 10
 
+    /// The mapping being read in place; `nil` while the staging buffer is read.
     private var file: MappedFile?
     /// The pack stream's bytes still to read, in the mapping.
     private var mapped: Range<Int> = 0..<0
+    /// A pack stream cut by volumes: the volumes (`nil` for one in a single mapping), and its bytes past those at hand.
+    private var parts: MappedParts?
+    private var rest: Range<Int> = 0..<0
     private var upstream: any ByteStream?
     private var staging: RawStorage?
     private var start = 0
     private var end = 0
     private var upstreamDone = false
+    /// The place in the mapping from which there's more to ask the kernel for (`MappedFile.readAhead`), and within what.
+    private var next = 0
+    private var within: Range<Int> = 0..<0
+    /// This input and those beside it read all of the archive's streams between them (`MappedFile.ReadAhead.readsWhole`).
+    private var readsWhole = false
 
     init() {}
 
-    /// Reads a pack stream from the mapped archive.
-    func reset(file: MappedFile, range: Range<Int>) {
-        self.file = file
-        mapped = range
+    /// Reads on in `run`, whose bytes are asked for as they're consumed.
+    private func enter(_ run: MappedParts.Part) {
+        file = run.file
+        mapped = run.range
+        within = readsWhole ? 0..<run.file.count : run.range
+        next = run.range.lowerBound
+    }
+
+    /// Reads a pack stream, `range` of the mapped archive, with others that read all of the archive's between them
+    /// (`readsWhole`) or on its own.
+    func reset(_ archive: MappedParts, range: Range<Int>, readsWhole: Bool) {
+        self.readsWhole = readsWhole
+        let run = archive.run(at: range)
+        enter(run)
+        rest = (range.lowerBound + run.range.count)..<range.upperBound
+        parts = rest.isEmpty ? nil : archive
         upstream = nil
         start = 0
         end = 0
-        upstreamDone = true
+        upstreamDone = rest.isEmpty
     }
 
     /// Reads another coder's output.
     func reset(upstream: any ByteStream) {
         file = nil
         mapped = 0..<0
+        parts = nil
+        rest = 0..<0
         self.upstream = upstream
         if staging == nil { staging = RawStorage(byteCount: Self.stagingCapacity) }
         start = 0
@@ -55,6 +82,8 @@ final class StreamInput {
     /// Drops the references (the archive's mapping, other coders) between folders.
     func clear() {
         file = nil
+        parts = nil
+        rest = 0..<0
         upstream = nil
         mapped = 0..<0
         start = 0
@@ -70,6 +99,8 @@ final class StreamInput {
     /// Calls `body` with the unconsumed bytes at hand; it returns how many it consumed, and its result.
     func consume<R>(_ body: (RawSpan) throws(SevenZipError) -> (consumed: Int, result: R)) throws(SevenZipError) -> R {
         if let file {
+            // One comparison a call (`ReadAhead`'s own several cost 0.8 to 3.6% of an extraction: RESULTS.md).
+            if mapped.lowerBound >= next, !mapped.isEmpty { ask(file) }
             // Unsafe: the mapping's bytes in `mapped`, within the file (pack streams are checked against the file's size
             // when the header is read). Safe: `file` keeps the mapping alive past this call, and the span ends with it.
             let buffer = unsafe file.buffer(mapped)
@@ -90,11 +121,54 @@ final class StreamInput {
         return result
     }
 
+    /// Asks for what comes after the bytes at hand, in the volumes after this one too.
+    @inline(never)
+    private func ask(_ file: MappedFile) {
+        next = file.readAhead(at: mapped.lowerBound, within: within)
+        parts?.readAhead(rest.lowerBound, to: rest.upperBound, from: rest.lowerBound - mapped.count, readsWhole: readsWhole)
+    }
+
+    /// The bytes gathered around a volume's end: twice the largest unit a decoder may need whole (65,542 bytes), so one
+    /// gather always lets it go on.
+    static let gatheredCount = 128 << 10
+
+    /// ``fill()`` for a pack stream cut by volumes: the next bytes in place when enough of them lie together after what's
+    /// unconsumed (or all that's left does), else gathered.
+    ///
+    /// - Returns: Whether there's more at hand than there was.
+    private func fillFromParts(_ parts: MappedParts) -> Bool {
+        guard !rest.isEmpty else { return false }
+        let unconsumed = availableCount
+        let position = rest.lowerBound - unconsumed
+        let left = position..<rest.upperBound
+        let run = parts.run(at: left)
+        let count: Int
+        if run.range.count > unconsumed, run.range.count >= Self.gatheredCount || run.range.count == left.count {
+            enter(run)
+            count = run.range.count
+        } else {
+            if staging == nil { staging = RawStorage(byteCount: Self.stagingCapacity) }
+            let storage = staging!
+            count = min(left.count, unconsumed + Self.gatheredCount, storage.byteCount)
+            // Unsafe: the staging buffer's bytes, written over. Safe: `count` is within it, this input its only user; the
+            // bytes come from the mappings, never from the buffer, so what's unconsumed in it is only written again.
+            unsafe storage.withOutputRawSpan(overwriting: 0..<count) { parts.copyBytes(position..<(position + count), into: &$0) }
+            file = nil
+            mapped = 0..<0
+            start = 0
+            end = count
+        }
+        rest = (position + count)..<rest.upperBound
+        upstreamDone = rest.isEmpty
+        return count > unconsumed
+    }
+
     /// Brings more input: compacts what's unconsumed to the front of the staging buffer, then reads from the
     /// upstream coder until the buffer is full or it ends.
     ///
     /// - Returns: `false` if nothing more came (the input has ended).
     func fill() throws(SevenZipError) -> Bool {
+        if let parts { return fillFromParts(parts) }
         guard let upstream, let storage = staging, !upstreamDone else { return false }
         if start > 0 {
             let count = end - start

@@ -1,7 +1,11 @@
 import Bytes
 import BytesCompression
 public import Disk
-import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Settings for ``StuffItArchive/extract(into:options:)``.
 public struct StuffItExtractionOptions: Sendable {
@@ -97,9 +101,8 @@ public extension StuffItArchive {
     /// directory). Nothing extracted gets a quarantine.
     @concurrent @discardableResult
     func extract(to path: FilePath, options: StuffItExtractionOptions = .init()) async throws(StuffItError) -> StuffItSummary {
-        let root = (path.isAbsolute ? path : FilePath(FileManager.default.currentDirectoryPath).pushing(path)).lexicallyNormalized()
         let target = try rethrowing(as: { StuffItError($0) }) { () throws(DiskError) in
-            try Destination(root, options: Self.destinationOptions(options, quarantine: nil))
+            try Destination(path.absolute, options: Self.destinationOptions(options, quarantine: nil))
         }
         return try await StuffItExtractor.extract(self, into: target, options: options)
     }
@@ -151,8 +154,8 @@ enum StuffItExtractor {
                 do throws(StuffItError) {
                     try await plan(position, of: entries, path: walker.path, options: options, blob: &blob, links: &links, password: password, &planner)
                 } catch {
-                    if error.isCancellation || error == .disk(.stopped) || options.disk.stopsOnFirstFailure { throw error }
                     let entry = entries[position]
+                    if options.disk.stops(for: error) { throw error.named(entry.path) }
                     planFailures.append(StuffItExtractionFailure(entry: entry, path: FilePath(entry.path), error: error.named(entry.path)))
                 }
             }
@@ -214,8 +217,7 @@ enum StuffItExtractor {
             }
             if hasFinderInfo {
                 blob.removeAll(keepingCapacity: true)
-                let info = finderInfo.bytes
-                blob.append(name: "com.apple.FinderInfo", value: info.span.bytes)
+                blob.append(finderInfo)
                 try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token)
             }
         }

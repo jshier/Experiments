@@ -4,39 +4,78 @@
 # prints `count<TAB>NAME<TAB>VALUE` lines for what it measured around its loop (Bytes/Benchmarks/CryptoTiming prints
 # the instructions and cycles `proc_pid_rusage` counted). Kernel work billed to the process adds noise, never removes
 # any, so each variant's count is its minimum over the repeats; the noise is the largest gap between a variant's two
-# smallest runs (one run interrupted more can't widen it: the largest spread did, and hid a real difference).
+# smallest runs (one run interrupted more can't widen it: the largest spread did, and hid a real difference). The runs
+# go round the variants (each variant's first run, then each one's second, …), so a change in what the kernel bills
+# while the check runs reaches every variant alike: run variant by variant, P-384 signing's last variant read 33
+# instructions an operation (6,600 a run) above the rest, and a rerun moved the step to other variants; the same
+# secrets' minimums of P-384 ECDH moved by as much between whole reruns, no secret or environment size involved
+# (CryptoComparison/RESULTS.md, 2026-12-21, "wave 3 gate fixes").
 #
-# usage: Tools/ct-check [--repeats R] [--per N] [--tolerance T] [--compare NAME]... --variant V [--variant V]...
+# usage: Tools/ct-check [--repeats R] [--per N] [--tolerance T] [--floor F] [--compare NAME]... --variant V [--variant V]...
 #                       -- PROGRAM ARGS...
 #
 #   --repeats R      runs per variant (default 5)
 #   --per N          operations per run: counts print per operation (default 1)
 #   --tolerance T    per-operation difference always accepted (default 0)
+#   --floor F        whole-run difference always accepted, F / N an operation (default 300)
 #   --compare NAME   the counts compared (default `instructions`); others (cycles) print for information
 #
 # Output, tab-separated: `variant NAME COUNT…` per variant (minimum per operation), then per compared count
-# `spread NAME BETWEEN NOISE verdict`, verdict `same` when the spread between variants is within max(T, 3 × noise),
-# else `differs`. Exit 1 when any compared count differs, 2 for bad usage, a run that fails or prints no counts, or a
-# compared name no run printed.
+# `spread NAME BETWEEN NOISE verdict`, verdict `same` when the spread between variants is within
+# max(T, 3 × noise, F / N), else `differs`; on stderr, per compared count, the limit and the term that set it. Exit 1
+# when any compared count differs, 2 for bad usage, a run that fails or prints no counts, or a compared name no run
+# printed. Each run's environment gets CT_CHECK_PAD, spaces that bring every variant's arguments to one total length,
+# so a longer secret name doesn't move the program's stack buffers (below).
+#
+# The floor: whole-process counts carry kernel work billed to the process, tens to hundreds of instructions a run that
+# no number of repeats removes (Bytes' tag compare at 2 M operations a run: every variant's two smallest runs equal, so
+# noise 0, and one variant's 25 instructions lower in 96 M; PBKDF2's chains, 100–265 a run). A dependence inside the
+# operation repeats with every operation, so it shows as at least 1 an operation, N a run: 300 a run is at most that
+# for every row of Bytes' gates list with 300 operations a run or more; its 200-operation P-384 rows accept 1.5 an
+# operation (of 2 M), and its 10- and 20-operation rows 30 and 15, under their tolerances (5,000 and 2,000) anyway.
 #
 # Counts: exact within a run, but the kernel's interrupts and page faults land on whatever runs, so a few hundred
 # instructions per operation of noise are normal at microsecond operations; a secret-dependent branch per window or
 # limb shows above it. The exact check is static: no conditional branch on secrets in the compiled code (Tools/loops,
 # objdump), which this complements.
+#
+# Gates: every operation of a list, each checked as above, one line each:
+#
+#        Tools/ct-check --gates FILE [--filter REGEX] [--repeats R] [--floor F] [--compare NAME]... -- PROGRAM ARGS...
+#
+#   --gates FILE    the list, tab-separated, one operation a row (`#` comments and blank lines skipped):
+#                     operation  substituted for each `{op}` in ARGS
+#                     variants   comma-separated, at least two (each substituted for `{}`)
+#                     per        operations a run: --per, and substituted for each `{per}` in ARGS
+#                     tolerance  optional: --tolerance for this row (default 0, or `-`)
+#   --filter REGEX  only the rows whose operation matches this Perl regex
+# Output, tab-separated, one line a row in file order: ok|FAIL, operation, the compared count's smallest minimum per
+# operation, the spread between variants, the noise, `same`|`differs`|`error`. A row's own output goes to stderr when
+# it doesn't pass. Exit 1 when any row differs, 2 for a malformed list or a row whose runs fail (the others still run).
+#
+# example (Bytes' list, its CryptoTiming built in release; the placeholders quoted, since zsh reads `{per} > FILE` as a
+# redirection that names a file descriptor `per`, and the argument disappears):
+#   Tools/ct-check --gates Bytes/ct-gates.tsv -- Bytes/.build/release/CryptoTiming '{op}' --secret '{}' --iterations '{per}'
 source "$(dirname "$0")/lib/common.sh" || exit 2
 
 repeats=5
 per=1
 tolerance=0
+floor=300
 compare=()
 variants=()
+gates=""
+filter=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --repeats) need_value "$@"; need_number "$1" "$2"; repeats="$2"; shift ;;
         --per) need_value "$@"; need_number "$1" "$2"; per="$2"; shift ;;
         --tolerance) need_value "$@"; need_decimal "$1" "$2"; tolerance="$2"; shift ;;
+        --floor) need_value "$@"; need_number "$1" "$2"; floor="$2"; shift ;;
         --compare) need_value "$@"; compare+=("$2"); shift ;;
         --variant) need_value "$@"; variants+=("$2"); shift ;;
+        --gates) need_value "$@"; gates="$2"; shift ;;
+        --filter) need_value "$@"; filter="$2"; shift ;;
         -h|--help) usage ;;
         --) shift; break ;;
         *) die "unknown option $1 (PROGRAM goes after --)" ;;
@@ -44,19 +83,93 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 [[ $# -ge 1 ]] || die "no PROGRAM (after --)"
+
+if [[ -n "$gates" ]]; then
+    [[ ${#variants[@]} -eq 0 && "$per" == 1 && "$tolerance" == 0 ]] ||
+        die "--gates takes its variants, per, and tolerance from the list, not --variant, --per, or --tolerance"
+    [[ -f "$gates" ]] || die "no gates file $gates"
+    if [[ -n "$filter" ]]; then
+        perl -e 'eval { qr/$ARGV[0]/ } or exit 1' "$filter" || die "--filter isn't a Perl regex: $filter"
+    fi
+    # The rows, checked before anything runs.
+    rows="$(perl -F'\t' -lane '
+        BEGIN { $filter = shift @ARGV }
+        next if /^\s*(#|$)/;
+        die "row $.: want 3 or 4 tab-separated fields (operation, variants, per[, tolerance]), got " . scalar(@F) . "\n" if @F < 3 || @F > 4;
+        my @variants = grep { length } split /,/, $F[1];
+        die "row $.: at least two variants\n" if @variants < 2;
+        die "row $.: per is a whole number of at least 1, not $F[2]\n" unless $F[2] =~ /^[1-9][0-9]{0,14}$/;
+        $F[3] = 0 if @F < 4 || $F[3] eq "-" || $F[3] eq "";
+        die "row $.: the tolerance is a non-negative decimal, not $F[3]\n" unless $F[3] =~ /^[0-9]+(\.[0-9]+)?$/;
+        next if length($filter) && $F[0] !~ /$filter/;
+        print join("\t", $F[0], join(",", @variants), $F[2], $F[3]);
+    ' "$filter" "$gates" 2>&1)" || die "$gates: $rows"
+    [[ -n "$rows" ]] || die "no rows${filter:+ matching '$filter'} in $gates"
+    compared="${compare[0]:-instructions}"
+    differs=0 errors=0
+    while IFS=$'\t' read -r operation list row_per row_tolerance; do
+        arguments=()
+        for argument in "$@"; do
+            argument="${argument//\{op\}/$operation}"
+            arguments+=("${argument//\{per\}/$row_per}")
+        done
+        options=(--repeats "$repeats" --per "$row_per" --tolerance "$row_tolerance" --floor "$floor")
+        for name in ${compare[@]+"${compare[@]}"}; do options+=(--compare "$name"); done
+        IFS=, read -r -a row_variants <<< "$list"
+        for variant in "${row_variants[@]}"; do options+=(--variant "$variant"); done
+        rc=0
+        output="$("$0" "${options[@]}" -- "${arguments[@]}" 2>&1 < /dev/null)" || rc=$?
+        # The compared count's line, and the smallest variant's minimum.
+        summary="$(printf '%s\n' "$output" | perl -F'\t' -lane '
+            BEGIN { $name = shift @ARGV }
+            if ($F[0] eq "variant") { for (my $i = 2; $i + 1 < @F; $i += 2) { $low = $F[$i + 1] if $F[$i] eq $name && (!defined $low || $F[$i + 1] < $low) } }
+            $spread = "$F[2]\t$F[3]\t$F[4]" if $F[0] eq "spread" && $F[1] eq $name;
+            END { print defined $spread ? ($low // "-") . "\t$spread" : "-\t-\t-\terror" }
+        ' "$compared")"
+        if [[ $rc -eq 0 ]]; then
+            printf 'ok\t%s\t%s\n' "$operation" "$summary"
+        else
+            if [[ $rc -eq 1 ]]; then differs=$((differs + 1)); else errors=$((errors + 1)); fi
+            printf 'FAIL\t%s\t%s\n' "$operation" "$summary"
+            note "== $operation: Tools/ct-check exit $rc"
+            note "$output"
+        fi
+    done <<< "$rows"
+    [[ $errors -eq 0 ]] || { note "$errors row(s) couldn't run"; exit 2; }
+    [[ $differs -eq 0 ]] || { note "$differs row(s) differ"; exit 1; }
+    exit 0
+fi
+[[ -z "$filter" ]] || die "--filter goes with --gates"
 [[ ${#variants[@]} -ge 2 ]] || die "at least two --variant values to compare"
 [[ "$repeats" -ge 1 && "$per" -ge 1 ]] || die "--repeats and --per are at least 1"
 [[ ${#compare[@]} -ge 1 ]] || compare=(instructions)
 
 results="$(mktemp)" || die "no temporary file"
 trap 'rm -f "$results"' EXIT
+# The arguments' strings sit at the top of the new process's stack, so a longer variant name moves every stack buffer:
+# a copy or clear whose instruction count follows its buffer's alignment (libSystem's memset_s, bzero, memcpy) then
+# counts differently by the name's length, not the secret (TLS-384's key schedule: 25–55 instructions, 2026-12-21).
+# Each run gets CT_CHECK_PAD, padding every variant's arguments to the same total length.
+longest=0
 for variant in "${variants[@]}"; do
-    for ((run = 1; run <= repeats; run++)); do
+    length=0
+    for argument in "$@"; do
+        argument="${argument//\{\}/$variant}"
+        length=$((length + ${#argument}))
+    done
+    [[ $length -le $longest ]] || longest=$length
+done
+# Round the variants, one run each a round (the header: what the kernel bills drifts over the check's minutes).
+for ((run = 1; run <= repeats; run++)); do
+    for variant in "${variants[@]}"; do
         command=()
+        length=0
         for argument in "$@"; do
             command+=("${argument//\{\}/$variant}")
+            length=$((length + ${#command[${#command[@]} - 1]}))
         done
-        output="$("${command[@]}")" || die "run failed: ${command[*]}"
+        padding="$(printf '%*s' $((longest - length)) '')"
+        output="$(CT_CHECK_PAD="$padding" "${command[@]}")" || die "run failed: ${command[*]}"
         counts="$(printf '%s\n' "$output" | grep -E $'^count\t' || true)"
         [[ -n "$counts" ]] || die "no count lines from: ${command[*]}"
         while IFS=$'\t' read -r _ name value; do
@@ -68,7 +181,7 @@ done
 perl -e '
     use strict; use warnings;
     $SIG{__DIE__} = sub { print STDERR "error: $_[0]"; exit 2 };
-    my ($file, $per, $tolerance, $compared, @order) = @ARGV;
+    my ($file, $per, $tolerance, $floor, $compared, @order) = @ARGV;
     my %compare = map { $_ => 1 } split /,/, $compared;
     my (%runs, @names, %seen);
     open my $in, "<", $file or die;
@@ -96,10 +209,14 @@ perl -e '
     for my $name (grep { $compare{$_} } @names) {
         my @values = sort { $a <=> $b } values %{$min{$name}};
         my $between = $values[-1] - $values[0];
-        my $limit = $tolerance > 3 * $noise{$name} ? $tolerance : 3 * $noise{$name};
+        # The limit, and which term set it: the tolerance, the noise, or the floor (a whole run`s difference).
+        my ($limit, $term) = ($tolerance, "tolerance $tolerance");
+        ($limit, $term) = (3 * $noise{$name}, sprintf("3 × noise %.1f", $noise{$name})) if 3 * $noise{$name} > $limit;
+        ($limit, $term) = ($floor / $per, "floor $floor / per $per") if $floor / $per > $limit;
         my $verdict = $between <= $limit ? "same" : "differs";
         $failed = 1 if $verdict eq "differs";
         printf "spread\t%s\t%.1f\t%.1f\t%s\n", $name, $between, $noise{$name}, $verdict;
+        printf STDERR "%s: limit %.1f an operation, from %s\n", $name, $limit, $term;
     }
     exit $failed;
-' "$results" "$per" "$tolerance" "$(IFS=,; echo "${compare[*]}")" "${variants[@]}"
+' "$results" "$per" "$tolerance" "$floor" "$(IFS=,; echo "${compare[*]}")" "${variants[@]}"

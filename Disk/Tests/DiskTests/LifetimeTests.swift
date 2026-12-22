@@ -2,6 +2,7 @@ import Bytes
 import BytesTestSupport
 import Disk
 import DiskTesting
+import DiskTestSupport
 import Foundation
 import Testing
 
@@ -62,11 +63,13 @@ import Testing
     }
 
     /// Each call an extraction makes, failed in turn, with failures recorded and the extraction going on: no
-    /// descriptor is left open or closed twice, and none is closed late.
+    /// descriptor is left open or closed twice, and none is closed late. (Only calls made on this disk.)
     @Test(arguments: [
         [SyscallKind.pwrite: ENOSPC], [.fsetattrlist: EIO], [.fsetxattr: EIO], [.mkdirat: EACCES], [.openat: EMFILE],
         [.linkat: EMLINK], [.symlinkat: EIO], [.fchflags: EPERM], [.pwrite: ENOSPC, .unlinkat: EBUSY],
-    ])
+    ].filter { (failing: [SyscallKind: Int32]) in
+        (failing[.fsetxattr] == nil || TestDisk.current.has(.extendedAttributes)) && (failing[.fchflags] == nil || TestDisk.current.has(.fileFlags))
+    })
     func everyDescriptorClosesOnceWhenACallFails(_ failing: [SyscallKind: Int32]) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }

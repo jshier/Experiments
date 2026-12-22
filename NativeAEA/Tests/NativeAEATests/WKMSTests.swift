@@ -1,4 +1,5 @@
 import BytesCrypto
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
@@ -59,7 +60,7 @@ import Testing
 
     /// A profile 1 archive with a WKMS request in its auth data, as an IPSW's disk image has: the request read from the
     /// prologue, its wrapped key opened with the private key's PEM, and the archive opened with that key.
-    @Test func opensAWKMSRequest() async throws {
+    @Test(.systemTools("aea")) func opensAWKMSRequest() async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let symmetric = testBytes(32, seed: 77, compressible: false)
@@ -109,7 +110,7 @@ import Testing
     }
 
     /// Malformed responses in the auth data are the archive's error, not a crash or a silent `nil`.
-    @Test func rejectsAMalformedResponse() throws {
+    @Test(.systemTools("aea")) func rejectsAMalformedResponse() throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         let input = directory.path("image.dmg")

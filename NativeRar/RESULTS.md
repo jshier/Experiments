@@ -118,9 +118,9 @@ still latency-bound. Asking for whole volumes at open (`willNeed`) would come cl
 byte even to list the set: left out.
 
 Malloc thresholds (`Thresholds/`): Open-* and Verify-solid, the deterministic rows. Opening allocates nothing per entry
-now (121 mallocs for 6,715 entries: the catalog's arrays, reserved from the first pass's counts). Verify-solid's 16
-mallocs for 1.78 GB (425 chunks of 4 MiB) is the check that nothing allocates per chunk or per block; the process's first
-verification adds 26 once (the budget's types on first use), so its p90 threshold is 42. The parallel rows' counts move
+now (50 mallocs for 6,715 entries in 7 volumes: the catalog's arrays, reserved from the first pass's counts). Verify-solid's 3
+mallocs for 1.78 GB (425 chunks of 4 MiB) are the check that nothing allocates per chunk or per block; the process's first
+verification adds 17 once (the runtime's type records), so its p90 threshold is 20. The parallel rows' counts move
 by thousands between runs (task interleaving), so they have none.
 
 Open-7volumes was 363 M instructions before names' UTF-8 check stopped calling `String(validating:)` per scalar (an
@@ -424,6 +424,46 @@ Thresholds re-taken from `sweep-after` (`thresholds update sweep-after`, `malloc
 for the process's first: the budget's types now add 13, not 26); `Open-solid` stays 11. Tolerance ±16 as before.
 `thresholds check` passes.
 
+## Verifying and opening under earlier thresholds (2026-12-21; M3 Ultra 24P+8E, macOS 27.3, Swift 6.4.4)
+
+`Verify-solid`'s p90 is the process's first verification (two iterations): 42 against a threshold of 25 taken
+2026-12-11. `Open-7volumes` allocated 121 on 2026-12-10, then 191 and 168, and its threshold had followed it; `Open-solid`
+was 14 against 10, within its tolerance. Every allocation was named with `Tools/allocations --history`; all are fixed in
+code, and the thresholds only go down.
+
+- **One worker verifies in order on the calling task** (`RarVerifier.verifyInOrder`: a single stream, or `maxDecoders`
+  1): no claims, budget, batches, or per-worker results, which made 9 allocations a verification and 13 of the runtime's
+  once-per-process type records. Memory follows the budget's rules for one holder: a share is given back before the next is
+  taken, unless it covers the next (the PPMd model kept counted at its size). A stream whose model outgrows its share is
+  verified again at once, with the share for the whole limit, rather than after the others. Streams are read from the
+  catalog (`StreamFiles`), without arrays.
+- **Volume names are made in place** (`VolumeSearch`, `VolumeSiblings`): every name tried had made arrays, a string, and
+  paths, twice over (opening ahead, then searching). Now two name buffers and one path buffer serve all of them, a volume
+  opened ahead is taken by its number without being asked for again, and what's opened ahead is one array (it was a
+  dictionary and two arrays a batch). The new name functions gave the old ones' answers on 1.65 M random names.
+- **Every open**: `KeyCache` is a struct around its cache, a volume's path and bytes share an array, a header is added
+  without an array, and `streamStarts` is empty when nothing continues a stream.
+
+| Row (p50; Verify-solid's first run in brackets) | Mallocs before | after | Syscalls before | after | Instructions before | after |
+|---|---:|---:|---:|---:|---:|---:|
+| Verify-solid | 12 (42) | 3 (20) | 15 (29) | 15 (29) | 9.120 G | 9.123 G |
+| Verify-howfar-1thread | 15 (40) | 6 (19) | 6 (8) | 6 (8) | 17 G | 17 G |
+| Verify-S3-1thread | 17 (41) | 7 (24) | 10 (11) | 8 (9) | 11 G | 11 G |
+| Verify-MITgcm-1thread | 15 (39) | 6 (19) | 13 (14) | 13 (14) | 5.801 G | 5.805 G |
+| Verify-7volumes (parallel) | 300 | 303 | 105 | 82 | 38 G | 38 G |
+| Open-7volumes | 177 | 50 | 69 | 61 | 90 M | 89 M |
+| Open-solid | 14 | 10 | 8 | 8 | 3.750 M | 3.744 M |
+| Open-howfar | 14 | 10 | 8 | 8 | 312 M | 309 M |
+
+Left in a verification: the decoder's tables, the 256 KiB buffer, and one outside `RarVerifier`. The first adds 17, once per
+process: the machine's description (2), type records for `RawStorage`'s buffer (4) and `ExtractionProbe` (3), a task
+allocator slab (1), and the rest in the runtime. Left in `Open-7volumes`: 2 per volume in Disk's `MappedFile`, a path per
+volume, and 12 in the two `concurrentPerform`s.
+
+Thresholds: `Verify-solid` 25 → 20, `Open-7volumes` 168 → 50, `Open-solid` 10 (met exactly), `Allocations-Open-howfar`
+15 → 10, `Allocations-Verify-howfar-1thread` 42 → 19. The parallel rows have none: `Verify-7volumes` makes 303, against 206
+on 2026-12-11 (not looked into here).
+
 ## Malloc/syscall round, phase B (2026-12-11; baselines `b-before` → `b-after`; Apple M3 Ultra 24P+8E, macOS 27.2.1, Swift 6.4.4, under load: counts only)
 
 Attribution: `~/Scratch/malloc-round.noindex/rar/FINDINGS.md`. `b-before` already has phase A (Disk's allocation-free lane
@@ -674,6 +714,23 @@ Its three samples are 15, 15, and 42 mallocs (p90 of three is the largest). The 
 batches (a few arrays per verification, `RarVerifier.batches`), which cut parallel verification's syscalls 97%; the
 trees before both PPMd budget rounds measure the same 15/42. One verification of howfar's 29,210 entries allocating
 15–42 times stays the goal; the threshold follows the measurement.
+
+## Cold archives, again (2026-12-22; Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2–3)
+
+Whole `unwrap expand` runs from a fresh APFS clone (its own page cache: cold; read once first: warm), before and after interleaved, medians in ms (Disk's shared read-ahead, `Disk/RESULTS.md`, same date; "before" had RAR's own 32 MiB windows of `MADV_WILLNEED`, which
+waits):
+
+| Archive | Cold | Warm |
+|---|---:|---:|
+| 7 volumes, 640 MB, 6,714 files | 1,241 → 756 (−39%) | 454 → 450 |
+| One solid stream, 189 MB | 1,075 → 940 (−13%) | 955 → 963 |
+| `stereo.wav.rar`, 35 MB | 135 → 122 (−9%) | 123 → 123 |
+| `MITgcm_c67k.rar`, 99 MB | 168 → 163 | 153 → 130 |
+
+Small files are read ahead now (they were under the shortest run), and an entry going on in the next volume has its start there
+asked for. Of the set's 756 ms, 270 are the open, which walks each volume's headers a page fault at a time (`unwrap list`, cold,
+272 → 270; 14 warm): asking for the volumes there would help an extraction and make a listing read them whole. Not done: the
+open would have to be told which it's for.
 
 ## Open items
 

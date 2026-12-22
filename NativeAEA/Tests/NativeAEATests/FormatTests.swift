@@ -1,5 +1,6 @@
 import Bytes
 import BytesCrypto
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
@@ -35,7 +36,7 @@ import Security
         return (directory, keys, url, writer)
     }
 
-    @Test func readsTheContainer() throws {
+    @Test(.systemTools("aea")) func readsTheContainer() throws {
         let (directory, keys, url, writer) = try archive()
         defer { directory.remove() }
         let archive = try AEAArchive(url: url, signingKey: keys.signingKey)
@@ -54,7 +55,7 @@ import Security
         #expect(String(hexadecimal: identifier.span.bytes) == id)
     }
 
-    @Test(arguments: ["lzma", "lzfse", "lzbitmap", "lzraven", "lz4", "zlib", "copy"])
+    @Test(.systemTools("aea"), arguments: ["lzma", "lzfse", "lzbitmap", "lzraven", "lz4", "zlib", "copy"])
     func decodesEverySegmentCompression(_ compression: String) async throws {
         let (directory, keys, url, writer) = try archive(compression: compression)
         defer { directory.remove() }
@@ -67,7 +68,7 @@ import Security
         _ = writer
     }
 
-    @Test(arguments: ["none", "murmur64", "sha256"])
+    @Test(.systemTools("aea"), arguments: ["none", "murmur64", "sha256"])
     func verifiesEveryChecksum(_ checksum: String) async throws {
         let (directory, keys, url, _) = try archive(checksum: checksum)
         defer { directory.remove() }
@@ -77,7 +78,7 @@ import Security
         try await archive.forEachEntry { _ in }
     }
 
-    @Test(arguments: ["lzma", "lz4"], ["1k", "4m"])
+    @Test(.systemTools("aea"), arguments: ["lzma", "lz4"], ["1k", "4m"])
     func readsOtherSegmentSizes(_ compression: String, _ blockSize: String) async throws {
         let (directory, keys, url, _) = try archive(compression: compression, blockSize: blockSize)
         defer { directory.remove() }
@@ -89,7 +90,7 @@ import Security
         #expect(statistics.files == 3)
     }
 
-    @Test func readsTheCertificateChain() throws {
+    @Test(.systemTools("aea")) func readsTheCertificateChain() throws {
         let (directory, keys, url, _) = try archive(withCertificateChain: true)
         defer { directory.remove() }
         // Self-signed: not trusted, but usable when asked.
@@ -204,7 +205,7 @@ import Security
         #expect(throws: AEAError.self) { try CertificateChain.verify(chain, anchors: nil, at: Timestamp(seconds: 0)) }
     }
 
-    @Test func rejectsAnotherKey() throws {
+    @Test(.systemTools("aea")) func rejectsAnotherKey() throws {
         let (directory, _, url, _) = try archive()
         defer { directory.remove() }
         let other = try SigningKeys(in: directory)
@@ -221,7 +222,7 @@ import Security
         return copy
     }
 
-    @Test func detectsTampering() async throws {
+    @Test(.systemTools("aea")) func detectsTampering() async throws {
         let (directory, keys, url, _) = try archive()
         defer { directory.remove() }
         let key = try keys.signingKey
@@ -255,7 +256,7 @@ import Security
         }
     }
 
-    @Test func detectsTruncation() throws {
+    @Test(.systemTools("aea")) func detectsTruncation() throws {
         let (directory, keys, url, _) = try archive()
         defer { directory.remove() }
         var bytes = try Data(contentsOf: url)

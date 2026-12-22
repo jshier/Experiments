@@ -145,7 +145,7 @@ struct GlobHardCaseTests {
 
     /// On ASCII, Glob.swift says it is Darwin's `fnmatch(3)` with `FNM_PATHNAME`, but for `**`, an unclosed `[`, and a
     /// trailing `\`: random ASCII patterns (classes, ranges, escapes, `/` in classes) and names against `fnmatch` itself.
-    @Test func asciiAgainstFnmatch() {
+    @Test(.enabled(if: Self.isDarwin, "the comparison is with Darwin's fnmatch")) func asciiAgainstFnmatch() {
         var random = SplitMix64(seed: 0xF1A7)
         let atoms = ["a", "b", "c", "-", "]", "!", "^", "*", "?", "/", "[", "\\", "[ab]", "[!a]", "[]a]", "[a-c]", "[^b]", "[a-]",
                      "[\\]]", "[a/b]", "[!/]", "\\*", "\\[", "\\a"]
@@ -193,10 +193,22 @@ struct GlobHardCaseTests {
         return false
     }
 
+    static var isDarwin: Bool {
+        #if canImport(Darwin)
+        true
+        #else
+        false
+        #endif
+    }
+
     static func fnmatch(_ pattern: [UInt8], _ name: [UInt8]) -> Bool {
         let pattern = String(decoding: pattern, as: UTF8.self)
         let name = String(decoding: name, as: UTF8.self)
+        #if canImport(Darwin)
         return Darwin.fnmatch(pattern, name, FNM_PATHNAME) == 0
+        #else
+        fatalError("compared with Darwin's only")
+        #endif
     }
 
     /// Patterns a backtracking matcher takes exponential time on, over names of 64 KiB: linear here (Glob.swift: no

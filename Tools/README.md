@@ -20,7 +20,7 @@ PACKAGE_DIR TARGET` (built release, objects merged into `.build/agent-tools/TARG
 waits for another build of the same package, as `swift build` does, its own SwiftPM temporary directories stay in
 TMPDIR, as with `swift build`, and a TERM, HUP, or INT stops it with the tool).
 
-**`Tools/loops FILE|--target PKG TARGET PATTERN [--tsv] [--body] [--require OPS] [--forbid OPS]`** — the natural
+**`Tools/loops FILE|--target PKG TARGET PATTERN [--tsv] [--body] [--require OPS] [--forbid OPS] [--forbid-operand REGEX]`** — the natural
 loops of each matching function's control-flow graph (`lib/loops.pl`: basic blocks from numeric branch targets,
 dominators, a back edge latch→header where the header dominates the latch, the body every block that reaches the
 latch without passing the header, loops sharing a header merged), `irreducible` loops (cycles entered at more than
@@ -68,17 +68,36 @@ Tools/loops --target Bytes BytesBase64 'encode\(_:into:alphabet:\)' --require ld
 PATTERN is a regex on simplified demangled names, which don't include parameter types: anchor it (`…:\)`)
 or overloads and similarly named functions match too and must each pass. An op can also be a verdict (`vector128`,
 `vector64`, `scalar`): a q-register `ldr` prints as plain `ldr`, so `--require vector128,ldr,str` is how a copy loop is
-held to 16-byte moves.
+held to 16-byte moves. Ops are mnemonics only, so they can't see spills: `--forbid-operand REGEX` (a Perl regex on the
+operands as objdump prints them, comments and relocations excluded) adds that the passing innermost loop has no
+instruction whose operands match, `'\[sp'` for stack spills and reloads (`ldr q0, [sp, #0x40]`). Its text output
+lists each loop's matching instructions (the first four), and `--tsv` gets a 13th column, every loop's count of them
+(where a spill count is recorded rather than required to be zero):
+
+```sh
+Tools/loops --target Bytes BytesCrypto 'AESGCM\.sealBatches\(' --require pmull --forbid-operand '\[sp'
+```
 
 **`Tools/codegen-gates PACKAGE_DIR [--filter REGEX] [--object TARGET=FILE]... [--file GATES]`** — a package's
-machine-code gates, the `--require`/`--forbid` checks above kept in `PACKAGE_DIR/codegen-gates.tsv` so they run
-together and fail: one row per gate (target, pattern, require, forbid, reason; `-` for none, `#` comments), each target
+machine-code gates, the `--require`/`--forbid`/`--forbid-operand` checks above kept in `PACKAGE_DIR/codegen-gates.tsv`
+so they run together and fail: one row per gate (target, pattern, require, forbid, reason, and an optional sixth field,
+the forbid-operand regex; `-` for none, `#` comments), each target
 built once (release, as `--target`). A row with a require follows `Tools/loops`' rule (every matching function has an
-innermost loop with every required op and no forbidden one); a row with only a forbid checks every loop of every
-matching function, outer loops included (`blr` in a decoder's symbol loop, which isn't innermost). A pattern that
+innermost loop with every required op, no forbidden one, and no forbidden operand); a row without a require checks
+every loop of every matching function, outer loops included (`blr` in a decoder's symbol loop, which isn't innermost;
+a reload from the stack in an outer loop). A pattern that
 matches nothing fails, so a renamed function can't pass silently. Output: `ok`/`FAIL`, target, pattern, reason; a
 failure's `Tools/loops` lines on stderr; exit 1 when any gate fails. `--object` skips the build (a build already made,
-or the Tools' own check). BytesCompression's file gates the RAR and PPMd hot loops:
+or the Tools' own check). Two kinds check whole functions with `Tools/calls` instead of loops (straight-line code,
+calls outside loops): a require of **`none`** makes the forbid a Perl regex on callees (`_checkIndex`,
+`swift_allocObject|swift_once`: no bounds check, allocation, or lazy global called), and **`nobranch`** a regex on
+conditional branches' mnemonics, anchored (`b\.(lo|hs)`, `cbnz|tbn?z`, `.*` for none at all: constant-time code whose
+branches may only test public values). Both fail on a pattern that matches no function; a function without calls or
+branches passes. A mnemonic doesn't say which register a branch tests, so for a loop whose length branches look like a
+leak's, pair `nobranch` with a loop row the leak would break (BytesCrypto's `constantTimeEquals`: an early exit on a
+differing byte is a `b.ne` like the length checks, but it stops the loop vectorizing). BytesCompression's file gates the
+RAR and PPMd hot loops; Bytes' the checksums, Base64, and BytesCrypto (with the function kinds; they replaced
+CryptoComparison's `codegen.txt` on 2026-12-21):
 
 ```sh
 Tools/codegen-gates BytesCompression                  # every gate
@@ -256,18 +275,43 @@ recheck with the display awake and unlocked before relying on them.
 samples per thread with kernel waits folded into "(waiting)". No Instruments; attaches to a running process. A
 launched PROGRAM is stopped once sampling ends; a `--pid` process is left running.
 
-**`Tools/ct-check [--repeats R] [--per N] [--tolerance T] [--compare NAME]... --variant V... -- PROGRAM ARGS`** —
+**`Tools/ct-check [--repeats R] [--per N] [--tolerance T] [--floor F] [--compare NAME]... --variant V... -- PROGRAM ARGS`** —
 constant time by counts: PROGRAM runs once per variant (a secret's name, substituted for each `{}` in ARGS) and repeat,
 printing `count<TAB>NAME<TAB>VALUE` lines for its measured loop (Bytes/Benchmarks/CryptoTiming prints `proc_pid_rusage`'s
 instructions and cycles, after an unmeasured warm-up pass). Each variant's count is its minimum over the repeats (the
 kernel's interrupts and page faults only add); the noise is the largest gap between a variant's two smallest runs (the
 widest spread, used first, let one interrupted run hide a real difference: the review's probe, 2026-11-28). Prints each
 variant's counts per operation, then per compared count (`instructions` by default) the spread between variants, the
-noise, and `same` (within max(T, 3 × noise)) or `differs`; exit 1 when any differs, 2 for bad usage, a run that fails
-or prints no counts, or a `--compare` name no run printed. Noise at microsecond operations: about 50–300 instructions
+noise, and `same` (within max(T, 3 × noise, F / N)) or `differs`, with the limit and the term that set it on stderr;
+exit 1 when any differs, 2 for bad usage, a run that fails or prints no counts, or a `--compare` name no run printed.
+The floor F (default 300) is a whole run's difference always accepted: kernel work billed to the process leaves tens
+to hundreds of instructions a run that no number of repeats removes (the Portable tag compare: noise 0, one variant 25
+lower in 96 M instructions, 2026-12-21), while a dependence inside the operation repeats with it, at least 1 an
+operation, N a run. The runs go round the variants (every variant's first run, then every second): billing drifts
+over a check's minutes (P-384's minimums moved 32 instructions an operation between whole reruns, the same secrets),
+and run variant by variant, the drift landed on whichever variants ran late. Noise at microsecond operations: about 50–300 instructions
 per operation; the positive control (ECDSA verification, variable-time by design, `p256-verify-control`) differs by
 3,459 against 63. The exact check is static
-(`Tools/calls --branches`); this one catches a secret-dependent loop or path of different length.
+(`Tools/calls --branches`); this one catches a secret-dependent loop or path of different length. Each run's
+environment gets `CT_CHECK_PAD`, spaces that bring every variant's arguments to one length: the arguments sit at the top
+of the stack, and a longer secret name moved its buffers, which changed what libSystem's `memset_s`/`bzero` retired
+(TLS-384's key schedule read 25–55 instructions apart by the name's length, not the secret, 2026-12-21). A driver's
+setup counted with its loop can also differ by data: `memset` of zeros uses `dc zva` (CryptoTiming's fill bytes are
+never zero for that reason).
+
+**`Tools/ct-check --gates FILE [--filter REGEX] [--repeats R] [--floor F] [--compare NAME]... -- PROGRAM ARGS`** — every operation
+of a list, each the check above: rows of operation, comma-separated variants, operations a run (`--per`), and an
+optional tolerance (`-` or none for 0), tab-separated with `#` comments. `{op}` and `{per}` in ARGS become the row's
+operation and count, `{}` each variant; quote them in zsh (`{per} > FILE` there is a redirection naming a file
+descriptor, and the argument vanishes). One line a row: `ok`/`FAIL`, operation, the compared count's smallest minimum
+per operation, spread, noise, verdict (`error` when the runs failed); a failing row's own output on stderr. Exit 1 when
+any row differs, 2 for a malformed list or a row that couldn't run (the rest still run). `Bytes/ct-gates.tsv` lists
+every BytesCrypto operation with a secret, run on each build's `CryptoTiming` (about five minutes for the default
+build, longer for Portable):
+
+```sh
+Tools/ct-check --gates Bytes/ct-gates.tsv -- Bytes/.build/release/CryptoTiming '{op}' --secret '{}' --iterations '{per}'
+```
 
 **`Tools/runtime-count [--break SYM[@MODULE]]... [--who SYM=REG]... [--timeout S] -- PROGRAM ARGS`** — LLDB breakpoints
 that count and continue: `swift_task_switch@libswift_Concurrency.dylib` (executor hops), `swift_allocObject`,
@@ -393,6 +437,14 @@ their own and survive a signal to COMMAND's group), KILL to what's left after 2 
 10 s) for the runner to record the status (143, or 137), after which the runner is stopped too. It prints the state and
 exits 0 once the job has ended (or had already), 1 if something still runs, 2 for no such job. See "Parallel agents"
 for when to wait.
+
+**`Tools/machine [--line | --json]`** — what this Mac is and the state it's in, read from the system on every run (2 s):
+tab-separated area, item, value (`machine`, `cores` with each level's L2 clusters and caches, `features` the CPU has and
+lacks, `memory`, `storage`, `software`, `security`, `state`: load, power, Low Power Mode, thermal warnings, processes over
+20% of a core). `--line` prints a results section's heading: `Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift
+6.4.4, load 4.32`. A level's letter is its name's first (an M5's `S`uper cores). A fact the system doesn't give is
+"unknown". It prints no serial number, host name, or account. What a core can do is `cpu-probe`'s to measure; what's
+installed for performance work, `doctor`'s.
 
 **`Tools/disk-space [--check GB] [PATH]`** — a volume's space three ways: free now (`statfs`, what `df` shows),
 available (free plus purgeable space the system frees on demand: Finder's figure), and opportunistic (what background
@@ -647,7 +699,9 @@ Tools/linux prune [--dry-run] [--all]            # remove the stale items (--all
 - **Building in the image** (`swift`): the Experiments directory and the package are mounted at their own paths
   (so diagnostics' paths are the Mac's, and `../Bytes` dependencies resolve), the build goes to
   `PACKAGE/.build-linux/IMAGE_TAG` (ignored by `.build*/`, kept between runs), and SwiftPM's repository cache to the
-  `swift-linux-cache` volume. `--scratch-path` and the target-CPU flags go right after the subcommand.
+  `swift-linux-cache` volume. A volume attaches to one VM at a time, so each run locks one for as long as it lasts
+  (`tools-cache.noindex/linux-volumes/NAME.lock`) and takes `swift-linux-cache-2`, `-3`, … when others have the
+  first: runs can start together. `--scratch-path` and the target-CPU flags go right after the subcommand.
 - **Cross-compiling** (`cross`): the static Linux SDK needs the open-source toolchain of exactly its version, never
   Xcode's, so Xcode's X.Y picks the newest registered `swift-X.Y.N` release (`swift-6.4.3`); `Tools/linux sdk`
   installs that version's SDK from swift.org with its published checksum. The products are static (musl):

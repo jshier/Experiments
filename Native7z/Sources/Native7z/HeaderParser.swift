@@ -161,13 +161,17 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     let dataEnd: Int
     /// What errors' offsets count from: the archive file, or a decoded header (``isDecoded``).
     let root: RawSpan
+    /// Where `root` starts in the archive: 0, but for a volume of a set.
+    let rootOffset: Int
     let isDecoded: Bool
 
-    /// A parser of `bytes`, part of `root`: the file (the header as stored), or an encoded header's decoded bytes.
+    /// A parser of `bytes`, part of `root`: the file (the header as stored; `rootOffset` bytes into the archive, for a
+    /// volume of a set), or an encoded header's decoded bytes.
     @_lifetime(copy bytes, copy root)
-    package init(_ bytes: RawSpan, in root: RawSpan, isDecoded: Bool, dataStart: Int, dataEnd: Int) {
+    package init(_ bytes: RawSpan, in root: RawSpan, rootOffset: Int = 0, isDecoded: Bool, dataStart: Int, dataEnd: Int) {
         reader = AlignedBytesReader(bytes)
         self.root = root
+        self.rootOffset = rootOffset
         self.isDecoded = isDecoded
         self.dataStart = dataStart
         self.dataEnd = dataEnd
@@ -176,7 +180,7 @@ package struct HeaderParser: ~Copyable, ~Escapable {
     /// The header is malformed (it passed its CRC, so this is how it was written, or damage the CRC missed): found with
     /// the cursor at this offset in the file, or in the decoded header.
     var malformed: SevenZipError {
-        Self.malformed(at: reader.located(.invalidValue, in: root).byteOffset, isDecoded: isDecoded)
+        Self.malformed(at: rootOffset + reader.located(.invalidValue, in: root).byteOffset, isDecoded: isDecoded)
     }
 
     /// The error ``malformed`` describes. Out of line: the message is made only when the header is malformed.
@@ -651,7 +655,7 @@ extension HeaderParser {
             let type = try number()
             if type == PropertyID.end { break }
             let section = try bytes(size())
-            var property = HeaderParser(section, in: root, isDecoded: isDecoded, dataStart: dataStart, dataEnd: dataEnd)
+            var property = HeaderParser(section, in: root, rootOffset: rootOffset, isDecoded: isDecoded, dataStart: dataStart, dataEnd: dataEnd)
             switch type {
             case PropertyID.emptyStream:
                 emptyStream = try property.bits(fileCount)
@@ -716,7 +720,7 @@ extension HeaderParser {
                 do throws(BytesError) {
                     path = try nameReader.read(utf16TerminatedBy: 0, .littleEndian)
                 } catch {
-                    throw Self.malformed(at: nameReader.located(error, in: root).byteOffset, isDecoded: isDecoded)
+                    throw Self.malformed(at: rootOffset + nameReader.located(error, in: root).byteOffset, isDecoded: isDecoded)
                 }
             }
             while path.hasSuffix("/") {

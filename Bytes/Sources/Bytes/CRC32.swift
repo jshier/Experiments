@@ -185,25 +185,27 @@ public struct CRC32: Hashable, Sendable {
         #if HardwareCRC && arch(arm64) && !Portable
         var register = register
         let end = bytes.byteCount
-        var offset = 0
-        // Unsafe (every load below): within `bytes` (each `offset + size <= end`, checked).
-        while offset &+ 16 <= end {
-            let low = unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt64.self)
-            let high = unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset &+ 8, as: UInt64.self)
-            register = updateRegister(updateRegister(register, word: UInt64(littleEndian: low)), word: UInt64(littleEndian: high))
-            offset &+= 16
+        // Whole 16-byte blocks as a checked view (`chunks(of:)`): one bound, none per element.
+        let blocks = bytes.chunks(of: InlineArray<16, UInt8>.self)
+        for index in blocks.indices {
+            let words = bitCast(blocks[index], to: SIMD2<UInt64>.self)
+            register = updateRegister(updateRegister(register, word: UInt64(littleEndian: words[0])), word: UInt64(littleEndian: words[1]))
         }
-        if offset &+ 8 <= end {
+        var offset = blocks.count &<< 4
+        // Unsafe (every load below): within `bytes` (each `offset + size <= end`, checked). Unchecked: SE-0525's checked
+        // loads kept a compare and a trap per tail (2 `brk` left in the function after the guards were rewritten to
+        // `end - offset >= size`), 2026-12-21.
+        if end &- offset >= 8 {
             let word = unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt64.self)
             register = updateRegister(register, word: UInt64(littleEndian: word))
             offset &+= 8
         }
-        if offset &+ 4 <= end {
+        if end &- offset >= 4 {
             let word = unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt32.self)
             register = UInt32(Builtin.int_aarch64_crc32w(register._value, UInt32(littleEndian: word)._value))
             offset &+= 4
         }
-        if offset &+ 2 <= end {
+        if end &- offset >= 2 {
             let half = unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: offset, as: UInt16.self)
             register = UInt32(Builtin.int_aarch64_crc32h(register._value, UInt32(UInt16(littleEndian: half))._value))
             offset &+= 2

@@ -126,16 +126,14 @@ import Testing
         }
     }
 
-    /// The temporary directory's volume (the internal disk's APFS data volume) can't fault a mapping.
+    /// The temporary directory's volume (a Mac's internal APFS data volume, or any of Linux's) can't fault a mapping.
     @Test func mappingOnTheTemporaryVolumeCantFault() throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
         try Data([1, 2, 3]).write(to: directory.path("file"))
         let file = try InputFile(directory.filePath("file"))
         defer { file.close() }
-        #if canImport(Darwin)
         #expect(!file.mappingCanFault)
-        #endif
     }
 
     /// Several tasks read one file at once (`pread` keeps no position).

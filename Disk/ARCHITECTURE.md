@@ -169,14 +169,25 @@ don't apply (the path is the caller's, links in it followed as `open` follows th
   `volumeIsInternal` agrees through Disk Arbitration, while `volumeIsRemovable`/`volumeIsEjectable` (the media's and
   the drive's) are false for an external disk. `Source.automatic` keeps the truncation rule only: its alternative is a
   copy of the whole file. `isPrivateCopy` says which was mapped. `willNeed(_:)` asks the kernel to read
-  a range in ahead (`MADV_WILLNEED`, advice only), and `ReadAhead` keeps a sequential reader's window asked for with
-  it: 32 MiB ahead, asked again once the reader is within half a window of the end, nothing for runs under 1 MiB,
-  started over when the reader moves to another file (NativeRar's solid streams decoded on one thread: 1.6 s →
-  1.05–1.35 s cold, RESULTS.md 2026-12-10). Its rule is a pure step (`step(sameFile:from:to:)`), tested apart from
-  the advice.
+  a range in ahead: `F_RDADVISE` through the file's descriptor, which starts the reads and returns, where `MADV_WILLNEED` on
+  macOS returns only as the last ones finish (146 MB: 5 ms against 53). So a mapping of 1 MiB or more made by path keeps its
+  descriptor and closes it with itself, 64 of them a process at most (a set's later volumes, ranges of an open file, and
+  file systems without the advice use `madvise`; Linux always does, where it doesn't wait).
+  `readAhead(at:within:)` is the one read-ahead every reader of a mapping shares: the file is cut into stretches of 16 MiB by
+  position, and a reader entering one has it and the next asked for, with three more, unless another reader did: 16 to 80 MiB are on
+  their way wherever anyone reads, one call for each 64 MiB of archive however many readers and entries, and never more
+  ahead (the page cache isn't the archive's to fill). When the readers go over nearly all of the file between them
+  (`readsWhole`: every entry extracted, a verification) they ask within the whole file, small entries included; else each
+  within what it reads itself, under 1 MiB not at all. `ReadAhead` is one reader's place in it: a comparison or two a piece.
+  `forEachPiece(in:readsWhole:_:)` is a pass over a range (a checksum before the decoding), and `MappedParts` goes on into
+  the next files. The rule is a pure step (`AskedStretches.step(at:within:)`), tested apart from the advice. Every mapped
+  reader uses it (cold runs −20 to −84% where a fault a page was the limit, warm ones unchanged: RESULTS.md, 2026-12-22).
 - `OutputFile`: one file created at a path (`O_EXCL`, or truncated when replacing), written with positioned writes
   to the end (`write(_:at:)`, the same loop the writers use), closed by `close()` (which reports `close`'s error:
   the last sign data didn't reach the disk): NativeAEA's decryption to a file.
+- `PortableExecutable`: a Windows program's section table and resources, for the archives in self-extractors: where its sections end
+  (`overlayStart`: StuffIt's, and cabinets appended to `extract.exe`) and a raw data resource by name (`rawDataResource(named:)`: IExpress's cabinets).
+  Moved here from NativeStuffIt when NativeCab needed it (2026-12-22); RAR, 7z, and ZIP self-extractors could use `overlayStart`.
 
 ## 3. Metadata, in order
 
@@ -308,8 +319,13 @@ sequenceDiagram
 ```
 
 `Extraction.run(into:source:settings:_:)` is `@concurrent`; everything inside is `nonisolated(nonsending)`. It starts the
-writers in a `DiscardingTaskGroup`, runs the plan closure on the calling task, closes the queue, waits for the writers,
-then runs the passes after them. One `withTaskCancellationHandler` around the group is the operation's only
+first writer in a `DiscardingTaskGroup`, runs the plan closure on the calling task, closes the queue, waits for the writers,
+then runs the passes after them. **Writers start as files need them**: a writer that takes a job while none waits for the
+next starts one for each job still queued, and at least one, as child tasks in a group of its own, before it works on the
+job (`JobQueue.Taken.starts`, decided under the queue's lock), up to `ExtractionSettings.writers`. So a job never waits
+behind busy writers while another could start (a source's write may wait for a later file's), and one stream's pieces
+start a few writers rather than 24. Several at once keep the tree of writers shallow: in a chain, each starts and ends a
+turn of the thread pool after the one before. The planner can't start them itself without its group escaping into it. One `withTaskCancellationHandler` around the group is the operation's only
 cancellation handler.
 
 **The client's side.** A `ContentSource` names a file's contents with a small `Contents` value the queue carries. A
@@ -339,6 +355,14 @@ error type, Disk's errors mapped into it and the target closed on every path; `E
 same mapping for a failure listed without stopping. `Timestamp(windowsFileTime:)` converts RAR's and 7z's FILETIMEs,
 exactly for every value.
 
+**Entries compressed one by one** (`PayloadPump`, 2026-12-22): a `Payload` (a range of the mapped archive, its format, its stated
+size) read in pieces, each checksummed and given to an async body. The body is what differs: a writer's `write`, a router that cuts
+a Mac file's stream into forks, or nothing (verification). Contents of 4 MiB and over are decoded by a child task into one buffer while
+the body has the other, which is why it's a class: a child can't borrow a noncopyable value's `mutating` self. Synchronous readers
+(contents to a sink) call `begin(_:of:)` and `next(into:)` themselves. NativeLha is on it. ZIP's three writers have the same loops, and
+would keep `ZipDecoder` for encrypted entries (their input is staged as it's deciphered); classic StuffIt's `ForkReader` likewise for
+its plain forks.
+
 **Large files in pieces** (`PieceSource`, `Planner.beginLargeFile`, `piece(_:of:at:count:)`): NativeAEA's design.
 The planner opens the file, and each piece is a job; every piece writes in its turn, in order (a `Mutex` plus
 continuations): plain pieces are `pwrite`s (APFS serializes one file's writes, and racing for them costs 40%: RESULTS.md,
@@ -360,7 +384,7 @@ are public (a large file's blobs and hard links need its `EntryToken`).
 **Writers.** Each owns its scratch (`WriterCore`: compressed output for a batch, a chunk table, a chunk buffer, a staging
 buffer, encoders), made on its first job, each buffer the first time it's needed, and moves it into the `FileOutput`
 while the source writes; the path buffers are one allocation for all writers (`ExtractionContext.writerPaths`). A writer
-that never gets a job allocates nothing (a one-file extraction with 24 writers makes one scratch), and one writing plain
+that never gets a job costs its task and nothing else, and one writing plain
 files whole makes no buffer at all (about 2.3 MB and 8 allocations a writer when everything is used). A writer suspends only where a thread would
 have blocked: for a job, a file system lane's work, and a fork's turn.
 
@@ -549,8 +573,13 @@ pieces come later): it fails (a link or special file can: it sets the file aside
   which the slot pool, the latch, this package's queue, the job states, and a large file's fork turns all wait
   with (a lane's `run` takes an `UnsafeContinuation` in debug too: its job resumes it exactly once).
 - One cancellation handler per operation.
-- Writer counts and widths from the machine (`DiskDefaults`): writers = performance cores, width = a quarter of them,
-  2 to 5 (6 before lanes; RESULTS.md, "Lanes, width 5 (the default now)"). Measured on this M3 Ultra; configurable.
+- Writer counts and widths from a description of the machine (BytesAsync's `SystemResources`, given to
+  `ExtractionSettings(resources:)`; `DiskDefaults`): writers = performance cores of every level, width = a quarter of
+  them, 2 to 5 (6 before lanes; RESULTS.md, "Lanes, width 5 (the default now)"), the later passes = one cluster's.
+  Measured on this M3 Ultra; configurable.
+- A container's speed is found from the writes extractions make (`WriteRateMeter`, in `VolumeSlots`): bytes over the
+  time any write of 1 MiB or more was in flight, per GiB, the latest standing. `Destination.storage` gives it to
+  whoever chooses decoders; nothing is written to find it, so a process's first GiB on a volume goes without.
 - Memory is bounded by the queue (16,384 jobs, 4 MiB of paths), the client's own buffers (released as written), and
   each writer's scratch (about 1.2 MB plus its staging buffer, made on its first job). What isn't used isn't made:
   writers' scratch, large-file slots, and the job ring's pages (RESULTS.md: a one-file extraction went from 963 to
@@ -597,7 +626,29 @@ again) fails against the old code, and every descriptor closes once when any one
 The cost: an `OwnedDescriptor?` is 8 bytes (its kind is a byte), and taking it is a load, a tag test, and a store:
 13–17 instructions per file on the writers' paths, no calls (RESULTS.md, 2026-11-23).
 
-## 10. Linux
+## 10. Split files
+
+A file cut into parts is read as one through two types; a single file pays nothing for either (one nil check).
+
+- **`MappedParts`** for what reads mappings (7z, ZIP): the parts' mappings and where each starts. `run(at:)` gives the
+  longest stretch in one part, in place; `withBytes(_:scratch:_:)` joins a short range that crosses, `mapped(_:)` one that
+  must be kept (an archive's directory), `joined()` everything, in an unlinked temporary file, for readers that take one
+  mapping (StuffIt, XAR, RAR inside numbered parts, StuffIt's own split files). Parts are any ranges of mapped files.
+- **`InputFile(parts:)`** for what reads with `pread` (NativeAEA's formats): parts are opened as they're read, 16 idle ones
+  kept, so a set of thousands works under a limit of 256 descriptors.
+- **`NumberedParts`** is the names' rule (`NAME.EXT.001`, …): one `stat` a part, ended only by `ENOENT`; a part that can't
+  be asked about, and a set numbered from 000, are errors that name the file. `7zz x` joins what it finds before a gap and
+  reports success; this never does.
+- **`SplitParts.shortPart` and `cutPart`** say which part seems cut short: one before the last smaller than another, or the
+  last when what's in the set goes on past it. When the last is as long as the others and the set isn't whole, the next is
+  missing. Sizes aren't proof (`7zz -v10m -v20m`): a format whose own sizes add up is right first.
+
+**Not contiguous mappings.** Parts that are multiples of the page size can be mapped end to end with `MAP_FIXED` (probed:
+ten parts of 10 MiB compare equal to the whole), and a set would then be one `MappedFile`. Not done: floppy, decimal, and
+4 GiB − 1 parts can't be, so pieces are needed anyway, and would then run only on rare sets, by the page size (4, 16, or
+64 KiB). Pieces cost 7z and ZIP under 1% on 100 MB in nine parts (`Native7z/RESULTS.md`, 2026-12-22).
+
+## 11. Linux
 
 Disk, the format packages, and `unwrap`/`nunzip` build and run on Linux arm64 (glibc; swift.org's image through
 `Tools/linux`) and extract the same trees as on macOS, with the same containment (2026-12-13). Every Linux path is
@@ -662,6 +713,16 @@ paths, types, modes, sizes, mtimes, SHA-256s, and link targets as macOS, debug a
 `../../x`, absolute names) refused or contained as on the Mac. Differences are the volume's: ext4 is case-sensitive, so
 the collision archives extract every name. DOS times are local: compare with `TZ=America/Detroit` (swift-foundation
 takes a zone name from `TZ`, not a POSIX rule).
+
+**Tests on other disks** (2026-12-22). Disk's suite runs whole on Linux and macOS: 283 tests, what a disk can't have shown
+as skipped with its reason. Tests don't ask which platform they're on but what their disk does: `TestDisk`
+(DiskTestSupport), measured by making items on it, never by Disk's own code. `TestDisk.current` is the disk the
+temporary directories are on; `spelling(_:of:)` gives a second name that is the same item there (another case, or the
+same name where case counts), so the duplicate tests collide on every format; `kept(_:_:)` is a value where the disk
+keeps it and `nil` elsewhere; `.needs(…)` is for tests with nothing left to check. One disk is tested on each platform so
+far, the image's and the boot volume; `EXPERIMENTS_TEST_DIRECTORY` (`TemporaryDirectory.root`) or `TestVolume.disk` point
+the same tests at another format. Time zones are compared with the C library there, not with Foundation, whose Linux
+build carries its own copy of the zone database.
 
 **Left open**: archived `user.*` extended attributes from Linux tars (a passthrough must never pass `security.*`,
 `trusted.*`, or `system.*`); ext4 `casefold` directories are treated as case-sensitive; device majors past 255 are cut

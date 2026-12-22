@@ -1,0 +1,13 @@
+{
+  "object" : [
+    {
+      "mirror" : "/Users/jshier/Code/swift-argument-parser",
+      "original" : "https://github.com/apple/swift-argument-parser"
+    },
+    {
+      "mirror" : "/Users/jshier/Code/swift-argument-parser",
+      "original" : "https://github.com/apple/swift-argument-parser.git"
+    }
+  ],
+  "version" : 1
+}

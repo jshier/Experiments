@@ -1,4 +1,5 @@
 import Benchmark
+import BytesAsync
 import BytesCompression
 import BytesTestSupport
 import Disk
@@ -26,6 +27,24 @@ import Synchronization
 /// (`Xcode_27.3_beta_2.aea`, about 10 s an extraction), never in the repository:
 ///
 ///     NATIVEAEA_ARCHIVE=~/Scratch/Xcode_27.3_beta_2.aea swift package --disable-sandbox benchmark --filter '.*Xcode.*'
+/// The cores the malloc-counted rows size their workers for: this Mac's, or a fixed 8 performance and 2 efficiency ones.
+/// Mallocs follow the workers, which follow the cores, so the fixed rows' thresholds hold on every Mac, and compare with
+/// those taken on 2026-11-29 on a Mac with these cores. Only the worker counts are described: the hardware, the system,
+/// and so the times are this Mac's.
+enum CountedCores: CaseIterable {
+    case current, eightAndTwo
+
+    var suffix: String { self == .current ? "" : "-8P2E" }
+    var resources: SystemResources {
+        self == .current ? .current : SystemResources(
+            coreLevels: [.init(.performance, count: 8, clusterCores: 4), .init(.efficiency, count: 2)], memory: 64 << 30
+        )
+    }
+
+    /// The fixed rows are for their counts, not their times.
+    func iterations(_ current: Int) -> Int { self == .current ? current : 3 }
+}
+
 enum Fixtures {
     static let directory = TestData.directory(set: "nativeaea-synthetic")
     static let synthetic = directory.appending(path: "synthetic.aea")
@@ -154,6 +173,7 @@ final class DecodeState: @unchecked Sendable {
 }
 
 let benchmarks: @Sendable () -> Void = {
+    packageBenchmarks()
     // Single-threaded, microseconds or less: instructions and mallocs are the same every iteration, and up to 1,000
     // iterations give the time a stable p50.
     Benchmark.defaultConfiguration = .init(
@@ -475,15 +495,15 @@ let benchmarks: @Sendable () -> Void = {
     // a difference between the two sizes (none: 128–131 for either, the pool, tasks, and destination). 10 iterations,
     // into one directory. Thresholds: `Thresholds/NativeAEABenchmarks.CompressedFile-*`.
     for format in CompressedFixtures.Format.allCases {
-        for mebibytes in [8, 32] {
+        for (mebibytes, cores) in [8, 32].flatMap({ size in CountedCores.allCases.map { (size, $0) } }) {
             Benchmark(
                 // No spaces: these rows have malloc thresholds (package-benchmark#373).
-                "CompressedFile-\(format)-\(mebibytes)MiB",
+                "CompressedFile-\(format)-\(mebibytes)MiB\(cores.suffix)",
                 configuration: .init(
                     metrics: threadedMetrics + [.throughput],
                     warmupIterations: 1,
                     maxDuration: .seconds(3),
-                    maxIterations: 10,
+                    maxIterations: cores.iterations(10),
                     // Counts vary by one or two between processes (the cooperative pool's threads): a growth per
                     // piece (8 or 32 of them) is past this.
                     thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 4])],
@@ -498,7 +518,7 @@ let benchmarks: @Sendable () -> Void = {
                 defer { file.close() }
                 let destination = try Destination(FilePath(Fixtures.output.appending(path: "single-\(UUID().uuidString)").path))
                 defer { destination.close() }
-                let options = AEAExtractionOptions()
+                let options = AEAExtractionOptions(resources: cores.resources)
                 benchmark.startMeasurement()
                 for iteration in benchmark.scaledIterations {
                     try await blackHole(file.extract(into: destination, name: "out-\(iteration)", options: options))
@@ -512,14 +532,14 @@ let benchmarks: @Sendable () -> Void = {
     // Many small files (1,000 and 4,000 of 1–3 KB), so mallocs per entry show as the difference between the two
     // sizes. Each iteration extracts into its own directory, removed in the teardown.
     for format in [StreamFixtures.Format.tar, .cpio] {
-        for files in [1_000, 4_000] {
+        for (files, cores) in [1_000, 4_000].flatMap({ files in CountedCores.allCases.map { (files, $0) } }) {
             Benchmark(
-                "StreamArchive-\(format)-\(files)files",
+                "StreamArchive-\(format)-\(files)files\(cores.suffix)",
                 configuration: .init(
                     metrics: threadedMetrics,
                     warmupIterations: 1,
                     maxDuration: .seconds(3),
-                    maxIterations: 10,
+                    maxIterations: cores.iterations(10),
                     // A malloc per entry (1,000 or 4,000 of them) is far past this; the counts vary by a few.
                     thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 6])],
                     setup: {
@@ -531,7 +551,7 @@ let benchmarks: @Sendable () -> Void = {
             ) { (benchmark: Benchmark) async throws in
                 let archive = try StreamArchive(path: StreamFixtures.file(format, files: files))
                 defer { archive.close() }
-                let options = AEAExtractionOptions()
+                let options = AEAExtractionOptions(resources: cores.resources)
                 benchmark.startMeasurement()
                 for _ in benchmark.scaledIterations {
                     let destination = try Destination(FilePath(Fixtures.output.appending(path: "stream-\(UUID().uuidString)").path))
@@ -590,6 +610,30 @@ let benchmarks: @Sendable () -> Void = {
         }
     }
 
+    // Every member decoded and checked, on one worker (inline, so that the counts don't depend on who claims what): a reader's
+    // mallocs, not one per member. And on every core.
+    for files in [1_000, 4_000] {
+        for workers in files == 1_000 ? [1] : [1, 32] {
+            Benchmark(
+                "XARArchive-verify-\(files)files\(workers == 1 ? "" : "-all-cores")",
+                configuration: .init(
+                    metrics: [.wallClock, .instructions, .mallocCountTotal], warmupIterations: 1, maxDuration: .seconds(2), maxIterations: 50,
+                    setup: { _ = try StreamFixtures.file(.xar, files: files) }
+                )
+            ) { (benchmark: Benchmark) async throws in
+                let archive = try XARArchive(path: StreamFixtures.file(.xar, files: files))
+                defer { archive.close() }
+                var failures: [XARFailure] = []
+                benchmark.startMeasurement()
+                for _ in benchmark.scaledIterations {
+                    failures = try await archive.verify(workers: workers)
+                }
+                benchmark.stopMeasurement()
+                precondition(failures.isEmpty, "\(failures)")
+            }
+        }
+    }
+
     // Headers alone, parsed from memory (the extraction rows above are file-system work, blind to a header's
     // instructions): 4,000 of each kind, every field varied.
     for kind in CpioHeaderFixtures.Kind.allCases {
@@ -621,10 +665,10 @@ let benchmarks: @Sendable () -> Void = {
     // sdk-shaped): 6,649 items, 91 MB of a macOS SDK's headers and frameworks, as `aa archive` (LZFSE), `/usr/bin/tar
     // -czf`, and `ditto -c -z` make them. About a third of a second an extraction: 3 iterations, each into its own
     // directory, removed in the teardown. Thresholds: `Thresholds/NativeAEABenchmarks.SDK-*`.
-    for (row, name) in SDKFixtures.archives {
+    for ((row, name), cores) in SDKFixtures.archives.flatMap({ archive in CountedCores.allCases.map { (archive, $0) } }) {
         Benchmark(
             // No spaces: these rows have malloc thresholds (package-benchmark#373).
-            "SDK-\(row)",
+            "SDK-\(row)\(cores.suffix)",
             configuration: .init(
                 metrics: threadedMetrics,
                 warmupIterations: 1,
@@ -642,7 +686,7 @@ let benchmarks: @Sendable () -> Void = {
             )
         ) { (benchmark: Benchmark) async throws in
             let path = FilePath(TestData.directory(set: SDKFixtures.set).appending(path: name).path)
-            let options = AEAExtractionOptions()
+            let options = AEAExtractionOptions(resources: cores.resources)
             if name.hasSuffix(".aar") {
                 let archive = try AppleArchiveFile(path: path)
                 defer { archive.close() }

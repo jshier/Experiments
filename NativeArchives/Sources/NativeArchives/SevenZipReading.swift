@@ -16,11 +16,17 @@ struct SevenZipReading: ArchiveReading {
     /// Opens `path`: an encrypted header needs the password to open (a wrong one fails its decoding or CRC); encrypted
     /// data alone opens without one, and is asked for before anything is extracted, checked against the first
     /// encrypted folder.
-    static func open(_ path: FilePath, credentials: ArchiveCredentials) throws(ArchiveError) -> Archive.Reader {
+    ///
+    /// - Parameter volumes: The set `path` is one of, if it's been found.
+    static func open(_ path: FilePath, volumes: SplitParts? = nil, credentials: ArchiveCredentials) throws(ArchiveError) -> Archive.Reader {
         let password = credentials[.password]
         let archive: SevenZipArchive
         do throws(SevenZipError) {
-            archive = try SevenZipArchive(path: path, password: password)
+            if let volumes {
+                archive = try SevenZipArchive(path: path, volumes: volumes, password: password)
+            } else {
+                archive = try SevenZipArchive(path: path, password: password)
+            }
         } catch {
             switch error {
             case .passwordRequired: throw .credential(CredentialRequest(kind: .password))
@@ -77,7 +83,7 @@ package extension ArchiveOptions {
     /// Native7z's options from these: Disk's settings, the policies, and the decoders only when ``decoders`` says (else
     /// 7z's own default). The password is the reader's.
     var sevenZipOptions: SevenZipExtractionOptions {
-        var sevenZipOptions = SevenZipExtractionOptions()
+        var sevenZipOptions = SevenZipExtractionOptions(resources: resources)
         sevenZipOptions.disk = disk
         sevenZipOptions.existingItems = existingItems
         sevenZipOptions.keepsSpecialBits = keepsSpecialBits

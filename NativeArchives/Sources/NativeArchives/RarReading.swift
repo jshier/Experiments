@@ -7,6 +7,7 @@ struct RarReading: ArchiveReading {
 
     var format: ArchiveFormat { .rar }
     var knownEntryCount: Int? { archive.entries.count }
+    var problems: [ArchiveFailure] { archive.problems.map { ArchiveFailure(path: "", error: .rar($0)) } }
 
     func close() {
         archive.close()
@@ -17,12 +18,18 @@ struct RarReading: ArchiveReading {
     /// alone opens without one, and is asked for before anything is extracted, checked by `checkPassword()` (RAR5's
     /// check value, or the smallest encrypted file decoded). What this reader can't read is
     /// ``ArchiveError/unsupported(_:)``: formats newer than RAR5.
-    static func open(_ path: FilePath, credentials: ArchiveCredentials) throws(ArchiveError) -> Archive.Reader {
+    ///
+    /// - Parameter file: The archive's mapping, for one joined from parts (`path` then only names it).
+    static func open(_ path: FilePath, file: MappedFile? = nil, credentials: ArchiveCredentials) throws(ArchiveError) -> Archive.Reader {
         let name = path.lastComponent?.string ?? path.string
         let password = credentials[.password]
         let archive: RarArchive
         do throws(RarError) {
-            archive = try RarArchive(path: path, password: password)
+            if let file {
+                archive = try RarArchive(file: file, path: path, password: password)
+            } else {
+                archive = try RarArchive(path: path, password: password)
+            }
         } catch {
             switch error {
             case .passwordRequired: throw .credential(CredentialRequest(kind: .password))
@@ -65,13 +72,18 @@ struct RarReading: ArchiveReading {
         }
         var summary = ArchiveSummary(report: result.report, failures: result.failures.map { ArchiveFailure(path: $0.path.string, error: .rar($0.error)) })
         summary.unmatched = chosen?.unmatched ?? []
+        // NativeRar leaves the archive's own problems to its caller: thrown after what could be extracted, or recorded.
+        if !options.leavesProblems, let problem = archive.problems.first {
+            if options.disk.stopsOnFirstFailure { throw .rar(problem) }
+            summary.failures += problems
+        }
         return summary
     }
 
     /// Every file checked, each failure reported; a cancellation before the last is thrown.
     @concurrent func verify(options: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure] {
         do throws(RarError) {
-            return try await archive.verify(options: options.rarOptions).map { ArchiveFailure(path: $0.path.string, error: .rar($0.error)) }
+            return try await archive.verify(options: options.rarOptions).map { ArchiveFailure(path: $0.path.string, error: .rar($0.error)) } + problems
         } catch {
             throw .rar(error)
         }
@@ -82,7 +94,7 @@ package extension ArchiveOptions {
     /// NativeRar's options from these: Disk's settings, the policies, and the decoders only when ``decoders`` says
     /// (else RAR's own default). The password is the archive's.
     var rarOptions: RarExtractionOptions {
-        var rarOptions = RarExtractionOptions()
+        var rarOptions = RarExtractionOptions(resources: resources)
         rarOptions.disk = disk
         rarOptions.existingItems = existingItems
         rarOptions.keepsSpecialBits = keepsSpecialBits
