@@ -218,7 +218,11 @@ Decided 2026-12-19 after an adversarial review of the inspector's plan; open ite
   Expands, as Archive Utility) applies to Finder double-clicks, `open`, the Dock, and Open With; the launch window's
   Expand… and Inspect… ignore it, and the CLI is unaffected. Opening an inspector calls `comeForward()` (the app
   launches background-only); Reopen with no windows shows the launch window. An archive already inspected brings its
-  inspector forward (found by `ArchiveExpansion.volumeSet(of:)` and file identity). `Archiver.State.isIdle` is false
+  inspector forward (found by its volume set and file identity: `ArchiveVolumeSet.identities(of:)`). Asking that waits for
+  the disk, off the main actor, so what's asked for waits in `Archiver.State.openRequests`: only new archives are asked
+  about, each answer is opened in one change of the state, against what's open then (an archive opened twice at once is
+  still one), and requests keep their order, but one whose server hasn't answered lets the next go ahead after 250 ms.
+  Opened while quitting, an archive is expanded first (`QuitSequence`). `Archiver.State.isIdle` is false while a request waits, or
   while any inspector, its walk or extraction, or the launch window exists; quitting after a launch's archives are done
   happens only with no inspectors, and cancels their walks and extractions and waits for removals, as for expansions.
 - **Bulk data never enters TCA state** (diffing 170 K entries per change, and `DebugSnapshot` dumping them): the
@@ -368,6 +372,12 @@ archives at once" and after).
 - The main actor never waits behind a layout: what a window sets (size, zoom, coloring) has a lock of its own, the
   tree another that only the document's queue and the reader's `@concurrent` calls take. A feature's task runs on the
   main actor, so anything it awaits that opens an archive or walks the tree is `@concurrent`.
+- No file system call on the main actor, however small: a folder on a server that doesn't answer stops the app there.
+  Reducers ask through a dependency whose live methods are `@concurrent`, NativeArchives gives apps only async entry points
+  (`Archive.open(at:)`), and icons are looked up and rendered elsewhere (`ArchiveIcon`; an `NSImage` opens its cached
+  image as it's first drawn). Debug builds check: Disk's calls and those marked `MainThreadCalls.note(_:)` are reported on
+  the main thread, as a runtime warning in the app and a failure in a test (`MainActorTests`). What's left there is
+  AppKit's own: the open panel, a window's `representedURL` (set once the archive's file has answered), localized strings.
 - Work on a queue of the document's own, not the cooperative pool: a walk's parallel decoding fills the pool, and a
   pump there ran every 300 ms instead of every 33.
 - Per pointer move, only the hover: what depends on the snapshot and the selection (the selected rectangles,

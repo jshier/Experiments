@@ -1,4 +1,5 @@
 import Benchmark
+import BytesBenchmarking
 import BytesTestSupport
 import Disk
 import Foundation
@@ -47,7 +48,7 @@ enum Trees {
 let benchmarks: @Sendable () -> Void = {
     let metrics: [BenchmarkMetric] = [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .syscalls, .contextSwitches, diskSyscalls, plannerWaits]
     Benchmark.defaultConfiguration = .init(
-        metrics: metrics, warmupIterations: 0, scalingFactor: .one, maxDuration: .seconds(5), maxIterations: 5,
+        metrics: metrics, warmupIterations: 0, scalingFactor: .one, maxDuration: .seconds(3), maxIterations: 5,
         teardown: { Output.remove() }
     )
     // Per-benchmark configurations don't inherit the default's teardown: each passes it.
@@ -225,6 +226,7 @@ let benchmarks: @Sendable () -> Void = {
     // MARK: Probes: raw calls, before choosing (Darwin's: registered only there)
 
     registerProbes(teardown: teardown)
+    BenchmarkLimit.enforce()
 }
 
 /// One large file from memory, handed to the writer in pieces (as a decoder would): streamed.

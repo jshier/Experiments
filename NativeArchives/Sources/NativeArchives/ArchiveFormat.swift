@@ -8,6 +8,7 @@ import NativeLha
 public import NativeMacEncodings
 import NativeRar
 import NativeStuffIt
+import NativeTNEF
 import NativeZip
 
 /// The archive formats `NativeArchives` reads, recognized by their first bytes (then by extension): which reader opens
@@ -22,8 +23,11 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
     case appleArchive
     /// `.xip` (NativeAEA's `XIPArchive`: a XAR archive, `xar!`, named `.xip`).
     case xip
-    /// A XAR archive that isn't a `.xip` (NativeAEA's `XARArchive`); a `.pkg` or `.mpkg` is recognized, not read.
+    /// A XAR archive that isn't a `.xip` or a package (NativeAEA's `XARArchive`).
     case xar
+    /// An installer package (NativeAEA's `InstallerPackage`: a XAR archive named `.pkg` or `.mpkg`), extracted with its payloads and
+    /// scripts as folders, as `pkgutil --expand-full` gives it. Never installed. One that's a folder isn't read.
+    case installerPackage
     /// A single compressed file (NativeAEA's `CompressedFile`): gzip, bzip2, xz, or Zstandard by their magic; `.lzma`
     /// and `.br` (which have none) and the others by extension.
     case compressedFile
@@ -35,7 +39,7 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
     /// A classic Mac encoding (NativeMacEncodings' `MacEncodedFile`): MacBinary, BinHex, uuencode or `begin-base64`,
     /// AppleSingle, AppleDouble.
     case macEncoded(MacEncodingFormat)
-    /// 7z (Native7z's `SevenZipArchive`): `7z` 0xBC 0xAF 0x27 0x1C.
+    /// 7z (Native7z's `SevenZipArchive`): `7z` 0xBC 0xAF 0x27 0x1C, and self-extractors for Windows, Linux, and the Mac.
     case sevenZip
     /// RAR (NativeRar's `RarArchive`): RAR5 (`Rar!` 0x1A 0x07 0x01 0x00), any volume of a set; RAR 1.5–4.x's and 1.4's
     /// signatures too, recognized and not read.
@@ -43,7 +47,7 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
     /// A split file's parts (`NAME.EXT.001`, …) that make a file of no format above: read as that file.
     case splitFile
     /// StuffIt (NativeStuffIt's `StuffItArchive`): the classic container (`SIT!`, the Installer's `ST??`, with `rLau` at
-    /// 10), StuffIt 5 (`StuffIt (c)1997-`), StuffIt X (`StuffIt!`), and Windows self-extractors (`.exe`) holding one.
+    /// 10), StuffIt 5 (`StuffIt (c)1997-`), StuffIt X (`StuffIt!`), Compact Pro's archives, and Windows self-extractors (`.exe`) holding one.
     case stuffIt
     /// A Debian package (NativeAEA's `DebianPackage`): an `ar` archive whose first member is `debian-binary`.
     case debianPackage
@@ -56,6 +60,8 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
     case lha
     /// Microsoft cabinets (NativeCab's `CabinetArchive`): `MSCF`, any cabinet of a set, and Windows programs (`.exe`) holding one.
     case cabinet
+    /// TNEF (NativeTNEF's `TNEFArchive`): Outlook's `winmail.dat`, its signature whatever its name.
+    case tnef
 
     /// The bytes ``init(magic:pathExtension:)`` looks at: a file's first 512 (a tar header).
     package static let magicCount = 512
@@ -78,6 +84,7 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
         case .appleArchive: "Apple Archive"
         case .xip: "XIP"
         case .xar: "XAR"
+        case .installerPackage: "installer package"
         case .compressedFile: "compressed file"
         case .tar: "tar"
         case .cpio: "cpio"
@@ -90,6 +97,7 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
         case .ar: "ar archive"
         case .lha: "LHA"
         case .cabinet: "cabinet"
+        case .tnef: "TNEF"
         case .splitFile: "split file"
         }
     }
@@ -119,7 +127,11 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
         } else if AEAArchive.hasMagic(bytes) {
             self = .appleEncryptedArchive
         } else if XAR.hasMagic(bytes) {
-            self = ext == "xip" ? .xip : .xar
+            self = switch ext {
+            case "xip": .xip
+            case "pkg", "mpkg": .installerPackage
+            default: .xar
+            }
         } else if AppleArchive.hasMagic(bytes) || starts("pbz") {
             self = .appleArchive
         } else if SevenZipArchive.hasMagic(bytes) {
@@ -132,11 +144,13 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
             self = .lha
         } else if CabinetArchive.hasMagic(bytes) {
             self = .cabinet
+        } else if TNEFArchive.hasMagic(bytes) {
+            self = .tnef
         } else if let format = DecompressionFormat(detecting: bytes.extracting(0..<min(16, bytes.byteCount))), format.streamsAsAFile {
             self = .compressedFile
         } else if let kind = StreamArchive.kind(of: head) {
             self = kind == .tar ? .tar : .cpio
-        } else if let fileSize, let format = MacEncodingFormat(detecting: bytes, fileSize: fileSize, pathExtension: pathExtension) {
+        } else if let fileSize, let format = MacEncodingFormat(detecting: bytes, fileSize: fileSize, pathExtension: pathExtension, holdsArchive: StuffItReading.mayHoldArchive) {
             self = .macEncoded(format)
         } else {
             switch ext {
@@ -144,11 +158,12 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
             case "aea": self = .appleEncryptedArchive
             case "aar", "yaa": self = .appleArchive
             case "xip": self = .xip
+            case "pkg", "mpkg": self = .installerPackage
             case "tar": self = .tar
             case "cpio": self = .cpio
             case "7z": self = .sevenZip
             case "rar": self = .rar
-            case "sit", "sitx", "sea": self = .stuffIt
+            case "sit", "sitx", "sea", "cpt": self = .stuffIt
             case "deb", "udeb": self = .debianPackage
             case "rpm": self = .rpm
             case "a", "ar": self = .ar
@@ -160,11 +175,19 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
         }
     }
 
+    /// Whether a file starting with `head` is a program for Linux (ELF) or the Mac (Mach-O, or several in one).
+    private static func isUnixProgram(_ head: [UInt8]) -> Bool {
+        [[0x7F, 0x45, 0x4C, 0x46], [0xCF, 0xFA, 0xED, 0xFE], [0xCE, 0xFA, 0xED, 0xFE], [0xCA, 0xFE, 0xBA, 0xBE]].contains { head.starts(with: $0) }
+    }
+
     /// The format of the file at `path`.
     ///
     /// - Returns: `nil` if neither its bytes nor its extension says.
     /// - Throws: ``ArchiveError/archiveFile(call:path:code:)`` if the file can't be opened or read.
     package init?(detecting path: FilePath) throws(ArchiveError) {
+        if let ext = path.extension?.lowercased(), ext == "pkg" || ext == "mpkg", Self.isFolder(path) {
+            throw .unsupported("“\(path.lastComponent?.string ?? path.string)”, an installer package that’s a folder,")
+        }
         let head: [UInt8]
         let fileSize: Int
         do throws(DiskError) {
@@ -178,15 +201,31 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
             if case let .system(call, _, code) = error { throw .archiveFile(call: call, path: path, code: code.rawValue) }
             throw .disk(error)
         }
-        // A Windows program named `.exe` is an archive only as a self-extractor: StuffIt's, its archive after the program, one with
-        // a cabinet, in its resources or after it (found from the section table, so the whole file is mapped), a RAR or a ZIP
+        let ext = path.extension?.lowercased()
+        let isWindowsProgram = head.starts(with: [0x4D, 0x5A])
+        // A program for Linux or the Mac, or a file named `.sfx`, is an archive only as 7z's or RAR's self-extractor.
+        if Self.isUnixProgram(head) || (ext == "sfx" && !isWindowsProgram) {
+            guard let file = try? MappedFile(path: path) else { return nil }
+            if SevenZipArchive.isSelfExtractor(file.bytes) {
+                self = .sevenZip
+            } else if RarArchive.isSelfExtractor(file.bytes) {
+                self = .rar
+            } else {
+                return nil
+            }
+            return
+        }
+        // A Windows program named `.exe` or `.sfx` is an archive only as a self-extractor: StuffIt's, its archive after the program, one with
+        // a cabinet, in its resources or after it (found from the section table, so the whole file is mapped), a 7z, a RAR, or a ZIP
         // archive after the program, or LHA's, last since it searches for bytes.
-        if head.starts(with: [0x4D, 0x5A]), path.extension?.lowercased() == "exe" {
+        if isWindowsProgram, ext == "exe" || ext == "sfx" {
             guard let file = try? MappedFile(path: path) else { return nil }
             if StuffItArchive.isSelfExtractor(file.bytes) {
                 self = .stuffIt
             } else if CabinetArchive.isSelfExtractor(file.bytes) {
                 self = .cabinet
+            } else if SevenZipArchive.isSelfExtractor(file.bytes) {
+                self = .sevenZip
             } else if RarArchive.isSelfExtractor(file.bytes) {
                 self = .rar
             } else if ZipArchive.isSelfExtractor(file) {
@@ -196,6 +235,11 @@ public enum ArchiveFormat: Sendable, Hashable, CustomStringConvertible {
             } else {
                 return nil
             }
+            return
+        }
+        // Compact Pro's only signature is a first byte of 1: its directory, at the file's end, says so by its CRC.
+        if StuffItArchive.mayBeCompactPro(head.span.bytes, size: fileSize), let file = try? MappedFile(path: path), StuffItArchive.isCompactPro(file.bytes) {
+            self = .stuffIt
             return
         }
         if let format = ArchiveFormat(magic: head.span.bytes, pathExtension: path.extension, fileSize: fileSize) {

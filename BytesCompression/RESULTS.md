@@ -8,6 +8,67 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-22: Compact Pro (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 20–60 from other agents: counts)
+
+`CompactProDecoder`, reached as `.stuffIt(.compactPro(.lzh))` and `.stuffIt(.compactPro(.runs))`: 8 KiB LZ77 with three static codes a block, then `81 82`
+runs, which are found and copied by Bytes' `append(copying:upTo:)`. A lookup of 11 bits holds both kinds of symbol, literals and match lengths, the bit
+that tells them apart first; its two halves are built as `CanonicalCode`s. The format, and how it was checked: `NativeStuffIt/RESULTS.md`.
+
+| Row (the `compactpro-archives` set) | Decoded | Instructions | Mallocs | System calls |
+|---|--:|--:|--:|--:|
+| Compact Pro LZH decode | 2,454,499 bytes, 174 forks | 38 M (15.5 a byte, CRC-32 included) | 0 | 0 |
+| Compact Pro runs decode | 2,373 bytes, 9 forks | 11 K | 0 | 0 |
+
+The symbol loop keeps one pointer to its tables: passing each code's view cost 3% more instructions over 36.5 MB of real forks (648 → 627 M, whole
+process). No time was compared here: the machine was busy.
+
+## 2026-12-22: ZIP's old methods, Shrink, Reduce, and Implode (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, under load 20–115: counts are the firm numbers)
+
+`PKZIPDecoder` decodes methods 1–6, behind `DecompressionFormat.pkzip(PKZIPCoding, decodedSize:)` and `DecompressionFormat(zipMethod:uncompressedSize:flags:)`.
+One type, three engines (`PKZIPDecoder+Shrink.swift`, `+Reduce.swift`, `+Implode.swift`) over `SlidingOutput`'s 64 KiB window: all three read least
+significant bit first, need the stated size (nothing marks the end), and take what's before the stream for zeros.
+
+| Row (hwzip's archives, CRC-32 included) | Instructions a byte | Cycles a byte | Mallocs, system calls |
+|---|---:|---:|---:|
+| Shrink, text / binary | 25.0 / 31.5 | 4.3 / 5.2 | 0 |
+| Reduce 1, text / binary | 20.2 / 16.9 | 9.7 / 8.2 | 0 |
+| Reduce 4, text / binary | 16.3 / 14.7 | 8.4 / 7.3 | 0 |
+| Implode 4 KiB, 2 codes, text / binary | 8.2 / 6.4 | 4.0 / 2.5 | 0 |
+| Implode 8 KiB, 3 codes, text / binary | 10.0 / 8.4 | 7.2 / 5.5 | 0 |
+
+What mattered:
+
+- **Shrink's strings are written from their end, 8 bytes a store.** An entry holds its string's last 1–8 bytes and the code of the string without them, so a
+  string of 8 or fewer takes one load and one store. Nothing refers to the output, so there's no history to keep (positions would need all of it).
+- **The next string is in the table before it's known**, as if the next code's string started as this one: right when that code is its own (`KwKwK`), and
+  otherwise one byte is stored again. No branch, and no case for it.
+- **Clearing the table without a branch: 1.7 to 1.9 times as fast overall** (438 → 824 MB/s on text, 392 → 651 on binary). Which strings go is as good as random;
+  guessing took more than half of all of Shrink's time. That way looks at all 8,192 codes, so it's for a clear after
+  512 strings or more, every encoder's. After fewer, `clearFew` keeps a bit for each code and a count of each prefix's strings, and does 128 words of work and a little for
+  each string added and taken away: 1 MB of clears went from 38.4 to 1.36 G instructions (7.4 to 0.29 G cycles), and the review's `clears.zip` (4 MiB) from 12.7 s to 0.33.
+  Ordinary data costs what it did (4.3 and 5.2 cycles a byte; 3% more instructions). Used for every clear, the bits took 60% more cycles. A call returns after 1 MiB of input
+  that decodes to nothing.
+- **Reduce with a branch: 15% fewer cycles** (9.9 → 8.4 a byte, level 4 on text) for 11% more instructions. A follower then waits only for its entry; choosing by mask made
+  every byte wait for the bits too. The opposite of the clear: here the guess is mostly right.
+
+**What the format is where descriptions differ**, each checked with streams made for it, read by `unzip` 6.0 and 7-Zip 26.06 as here (and by hwzip 2.4):
+
+- After a partial clear, the string before may be gone. The next one added then has a prefix that isn't in the table, and stands for nothing until something else is
+  added at that code; added at its prefix's own code, it never does, and is never cleared. `unar` fails on these and on long streams with them; `unzip` reads
+  these but not all of hwzip's long ones (`zip-legacy/readers.tsv`), which 7-Zip reads, as does this.
+- A Reduce match of 3 bytes at a distance of 256 or less can't be written: its first byte would be 0, which is a literal 144.
+- **PKZIP 1.01 and 1.02 count Implode's lengths from the wrong minimum**: 3 for an 8 KiB window, not for a literal code (hwzip's article, from Jason Summers).
+  The archive doesn't say. Only streams with one of the two flags differ. With the wrong minimum most fail or end before their input does, but not all: 39 of 2,000 texts of 40
+  bytes ended in the same byte (the review's finding; the first version went by that). So it's a coding of its own here (`hasPKZIP101Lengths`), and NativeZip tries it when an entry
+  fails or its CRC-32 is wrong, and takes it only if the CRC-32 is then right. `unzip`, 7-Zip, and `unar` fail on these. A stream decoded a
+  piece at a time (in ZIP: past 1 MiB, encrypted, or cut by a split archive) can't be tried again: it's read by the specification, and fails. No real archive of
+  1.01's was at hand: the ones tested are ours, which hwzip reads.
+
+Whole processes over 21 MB, one run each on a loaded machine, for scale only (the coordinator's `compare-cli` has the comparison): Implode with 3 codes, `unzip -p` 177 ms,
+`7zz e -so -mmt=1` 152, `unar` 387, hwzip 151; the decoder here takes 42 ms of CPU. Shrink text: 508, 349, fails, 192; here 26. Reduce: only hwzip reads it, 156; here 49.
+
+Compared with the original files through NativeZip (`PKZIPMethodTests`, bulk set included): all 72 single-entry archives of the zip-legacy set and `mixed.zip`'s nine entries (0 bytes to 21 MB, every level, window, and number of codes).
+
 ## 2026-12-22 (later): Brotli's fast loop on `BitRegister`, LZX's and RAR 2.0's next entry ahead of the refill (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, under load 6–20; baselines `r2-before` → `r2-after`)
 
 **Brotli: 9–14% fewer instructions past 100 KB, about 5% at 1.6 KB, and 0–3% fewer cycles.** The fast command loop reads through a

@@ -91,7 +91,7 @@ func registerStuffItBenchmarks() {
     }
     guard StuffIt13Fixture.available else { return }
     let configuration = Benchmark.Configuration(
-        metrics: [.wallClock, .instructions, .throughput], maxDuration: .seconds(5), maxIterations: 100
+        metrics: [.wallClock, .instructions, .throughput], maxDuration: .seconds(3), maxIterations: 100
     )
     register("StuffIt 13 decode (3 forks, 2.43 MB)", configuration: configuration, fixture, check: { $1 == $0.decodedSize }) { f in
         f.decode()
@@ -108,7 +108,7 @@ func registerStuffItAllocationBenchmarks() {
     let configuration = Benchmark.Configuration(
         metrics: [.mallocCountTotal, .syscalls, .contextSwitches],
         warmupIterations: 1,
-        maxDuration: .seconds(5),
+        maxDuration: .seconds(3),
         maxIterations: 5,
         thresholds: [.mallocCountTotal: zero, .syscalls: zero, .contextSwitches: zero]
     )

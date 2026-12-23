@@ -60,11 +60,8 @@ public final class LiveArchiveExpander: ArchiveExpander {
         self.settings = settings
     }
 
-    /// Whether a removal of a discarded or abandoned staging directory is still running (Disk removes them in the
-    /// background), for quitting to wait on.
-    public static var hasPendingRemovals: Bool { ArchiveExpansion.hasPendingRemovals }
-
-    /// Waits for every removal started so far.
+    /// Waits for every removal of a discarded or abandoned staging directory started so far (Disk removes them in the
+    /// background), for quitting.
     public static func waitForRemovals() async {
         await ArchiveExpansion.waitForRemovals()
     }

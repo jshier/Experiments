@@ -102,7 +102,7 @@ enum TypeFamily: Int, CaseIterable, Sendable {
                          "xcstrings", "nib", "storyboardc"]),
             (.archive, ["zip", "aar", "aea", "xip", "tar", "gz", "tgz", "bz2", "xz", "zst", "lz", "lzma", "lz4", "7z",
                         "rar", "sit", "sitx", "cpio", "pax", "xar", "pkg", "dmg", "iso", "jar", "whl", "ipa",
-                        "cab", "lzh", "lha", "deb", "rpm", "zipx", "001", "z01"]),
+                        "cab", "lzh", "lha", "deb", "rpm", "zipx", "001", "z01", "cpt", "mpkg"]),
             (.executable, ["dylib", "a", "o", "so", "tbd", "exe", "dll", "app", "framework", "bundle", "plugin",
                            "appex", "xpc", "kext", "swiftmodule"]),
             (.data, ["plist", "json", "xml", "yaml", "yml", "toml", "csv", "tsv", "db", "sqlite", "sqlite3", "bin",

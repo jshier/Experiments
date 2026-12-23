@@ -19,6 +19,7 @@ import Glibc
 // - pax: `x` entries before the one they describe, holding `LENGTH KEY=VALUE\n` records (path, linkpath, size, times
 //   with fractions, uid, gid, extended attributes as `SCHILY.xattr.NAME` raw or `LIBARCHIVE.xattr.NAME` Base64); `g`
 //   entries' global records (skipped, as most readers do).
+// - Sparse files, in GNU's form and pax's three: TarSparse.swift.
 //
 // macOS `tar` stores a file's extended attributes and resource fork as an AppleDouble entry `._NAME` just before it
 // (copyfile's): merged into the entry, as Archive Utility merges them, never written as a file.
@@ -176,6 +177,8 @@ struct TarWalker: ~Copyable {
     enum Body {
         /// A file's contents, to the sink.
         case contents
+        /// A sparse file's: its map, in the forms that have it there, then its pieces' bytes, to the sink.
+        case sparse
         /// Gathered into `gathered`, then used: a pax record set (local or global), a GNU long name or link target, or
         /// an AppleDouble entry for the next entry.
         case paxLocal, paxGlobal, longName, longLink, appleDouble
@@ -222,6 +225,12 @@ struct TarWalker: ~Copyable {
     var hasRawAttributes = false
     /// The entry's path and link target, as the sink gets them (the header range's bytes).
     var entryBytes: [UInt8] = []
+    /// The sparse entry being read, or what pax records say of the next one.
+    var sparse = TarSparse()
+    /// A sparse entry whose map is still being read: the sink gets it once its data's place is known.
+    var held: Made?
+    /// Where the records before the next entry start (pax's, GNU's long names), or -1.
+    var recordsStart = -1
     let maximumMetadataByteCount: Int
     /// The largest `._NAME` entry merged (the sink's ``ArchiveSink/maximumAppleDoubleByteCount``, within the metadata's).
     let maximumAppleDoubleByteCount: Int
@@ -290,7 +299,7 @@ struct TarWalker: ~Copyable {
                     // The first bytes after the header, as far as this chunk has them (an AppleDouble entry's magic).
                     let bodyStart = headerStart + Tar.blockSize
                     let following = pool.bytes(buffer, at: bodyStart - start, count: min(end - bodyStart, 4))
-                    guard let size = try entry(header, following: following, buffer: buffer, into: &sink, body: &body) else {
+                    guard let size = try entry(header, block: block, start: headerStart, following: following, buffer: buffer, into: &sink, body: &body) else {
                         // Its first bytes are in the next chunk: the header is carried there and read again.
                         carry = end - position
                         break
@@ -298,7 +307,7 @@ struct TarWalker: ~Copyable {
                     position = bodyStart
                     if let made = emitted {
                         emitted = nil
-                        sink.entryStarts(at: headerStart)
+                        sink.entryStarts(at: made.start)
                         try await give(made, into: &sink)
                         entryOpen = true
                     }
@@ -318,6 +327,13 @@ struct TarWalker: ~Copyable {
                         try await sink.data(bytes, offset: position - start, fileOffset: position - dataStart, buffer: buffer, segment: segment)
                     case .skipped:
                         break
+                    case .sparse:
+                        dataEnd = try await sparseBody(
+                            bytes, offset: position - start, position: position, bodyEnd: dataEnd, buffer: buffer, segment: segment, into: &sink
+                        )
+                        // After a block of its map, the body goes on in this chunk.
+                        position = stop
+                        if position < min(dataEnd, end) { continue }
                     default:
                         gathered.append(copying: bytes)
                     }
@@ -347,14 +363,17 @@ struct TarWalker: ~Copyable {
 
     /// Gives the sink the entry `entry(_:…)` made: its header (the path and link target in `entryBytes`), then its
     /// blobs.
+    /// (Inlined in the walk, once an entry, though sparse files give theirs from elsewhere too.)
+    @inline(__always)
     nonisolated(nonsending) mutating func give<Sink: ArchiveSink & ~Copyable>(
-        _ made: (entry: AAEntryHeader, attributes: [UInt8], accessControlList: [UInt8], buffer: Int), into sink: inout Sink
+        _ made: Made, into sink: inout Sink
     ) async throws(AEAError) {
         // A local copy of the array (no bytes copied), so the span doesn't borrow `self`.
         let bytes = entryBytes
         try await sink.entry(made.entry, header: bytes.span.bytes, buffer: made.buffer)
         if !made.attributes.isEmpty { try sink.metadata(.extendedAttributes, made.attributes.span.bytes, offset: 0) }
         if !made.accessControlList.isEmpty { try sink.metadata(.accessControlList, made.accessControlList.span.bytes, offset: 0) }
+        if made.entry.isSparse { try await sink.sparse(sparse.map) }
     }
 
     /// After an entry's body: the entry ended for the sink (whatever its body: contents, or data read past), or a
@@ -363,11 +382,14 @@ struct TarWalker: ~Copyable {
         if entryOpen {
             entryOpen = false
             try await sink.endEntry()
+            if case .sparse = body { sparse.reset() }
             return
         }
         switch body {
         case .contents, .skipped:
             break
+        case .sparse:
+            try await endHeld(into: &sink)
         case .paxLocal:
             try parsePax(local: true)
         case .paxGlobal:
@@ -400,11 +422,13 @@ struct TarWalker: ~Copyable {
 
     /// One header: an entry given to the sink, or a body to gather or skip. Sets `body`.
     ///
-    /// - Parameter following: The body's first bytes, as many of its first 4 as the chunk has.
+    /// - Parameters:
+    ///   - block: The header's 512 bytes, at `start` in the stream.
+    ///   - following: The body's first bytes, as many of its first 4 as the chunk has.
     /// - Returns: The size of the body that follows, or `nil` (nothing done) if a `._NAME` entry's first 4 bytes are
     ///   needed and `following` doesn't have them: whether it's AppleDouble.
     mutating func entry<Sink: ArchiveSink & ~Copyable>(
-        _ header: TarHeader, following: RawSpan, buffer: Int, into sink: inout Sink, body: inout Body
+        _ header: TarHeader, block: RawSpan, start: Int, following: RawSpan, buffer: Int, into sink: inout Sink, body: inout Body
     ) throws(AEAError) -> Int? {
         let type = header.type
         let headerSize = try Tar.number(header.size)
@@ -415,6 +439,8 @@ struct TarWalker: ~Copyable {
             // Reserved up to a point: the bytes must come before more is.
             gathered.reserveCapacity(min(headerSize, Self.gatherReservation))
             body = kind
+            // What reading the next entry again starts from.
+            if kind != .paxGlobal, recordsStart < 0 { recordsStart = start }
             return headerSize
         }
         switch type {
@@ -422,7 +448,6 @@ struct TarWalker: ~Copyable {
         case "g": return try gather(.paxGlobal, limit: maximumMetadataByteCount)
         case "L": return try gather(.longName, limit: Self.maximumLongName)
         case "K": return try gather(.longLink, limit: Self.maximumLongName)
-        case "S": throw .unsupportedArchive("sparse files in a tar (GNU tar's type S)")
         case "M": throw .unsupportedArchive("tar archives in several volumes")
         case "V", "N":
             // A volume label, an old GNU long-name record: nothing to make.
@@ -432,10 +457,13 @@ struct TarWalker: ~Copyable {
         }
         let size = pending.size ?? headerSize
         guard size <= Self.maximumEntrySize else { throw .invalidArchive("a tar entry of \(size) bytes") }
+        let isSparse = type == "S" || sparse.isPending
 
         // The path: a long name, a pax `path`, or the prefix and the name.
         entryBytes.removeAll(keepingCapacity: true)
-        if let path = pending.path {
+        if isSparse, sparse.hasName {
+            entryBytes.append(contentsOf: sparse.name)
+        } else if let path = pending.path {
             entryBytes.append(contentsOf: path)
         } else {
             if header.isPOSIX, !header.prefix.isEmpty {
@@ -473,7 +501,7 @@ struct TarWalker: ~Copyable {
         // magic, is the file it is.)
         let path = entryBytes[pathOffset..<(pathOffset + pathCount)]
         let pathBytes = entryBytes
-        if entryType == .regularFile, type != "1", size >= 4, size <= maximumAppleDoubleByteCount,
+        if entryType == .regularFile, type != "1", !isSparse, size >= 4, size <= maximumAppleDoubleByteCount,
            Self.appleDoubleTarget(pathBytes.span.bytes.extracting(pathOffset..<(pathOffset + pathCount)), into: &targetBuffer) {
             guard following.byteCount >= 4 else { return nil }
             if AppleDouble.hasMagic(following) {
@@ -481,6 +509,7 @@ struct TarWalker: ~Copyable {
                 try attachUnmatched(into: &sink)
                 appleDouble = (targetBuffer, [], [])
                 pending = Pending()
+                recordsStart = -1
                 pendingAttributes.removeAll(keepingCapacity: true)
                 gathered.reserveCapacity(min(size, Self.gatherReservation))
                 body = .appleDouble
@@ -539,16 +568,28 @@ struct TarWalker: ~Copyable {
         pendingAttributes.removeAll(keepingCapacity: true)
         if !entryAttributes.isEmpty { entry.extendedAttributes = AAHeaderRange(offset: 0, count: entryAttributes.bytes.count) }
         if !accessControlList.isEmpty { entry.accessControlList = AAHeaderRange(offset: 0, count: accessControlList.count) }
+        // An entry whose size or map is in the records before it is read again from those.
+        let first = (isSparse || pending.size != nil) && recordsStart >= 0 ? recordsStart : start
+        entry.byteCount += start - first
+        recordsStart = -1
         pending = Pending()
 
         // The sink's calls are async; this one isn't: the walk gives the entry to the sink (`emit`) right after.
-        emitted = (entry, entryAttributes.bytes, accessControlList, buffer)
+        if isSparse {
+            if entryType == .regularFile, entry.hardLinkTarget == nil {
+                body = .sparse
+                return beginSparse((entry, entryAttributes.bytes, accessControlList, buffer, first), block: block, isGNU: type == "S")
+            }
+            // Records that say a link or a directory is sparse say nothing.
+            sparse.reset()
+        }
+        emitted = (entry, entryAttributes.bytes, accessControlList, buffer, first)
         body = entryType == .regularFile && entry.hardLinkTarget == nil ? .contents : .skipped
         return size
     }
 
     /// The entry `entry(_:…)` made, for the walk to give the sink: its header, attributes, and ACL.
-    var emitted: (entry: AAEntryHeader, attributes: [UInt8], accessControlList: [UInt8], buffer: Int)?
+    var emitted: Made?
     /// The sink has an entry that hasn't ended: its body's end ends it.
     var entryOpen = false
 
@@ -695,7 +736,7 @@ struct TarWalker: ~Copyable {
             }
             pendingAttributes.append(name: name, value: decoded.span.bytes)
         } else if key.starts(with: "GNU.sparse.".utf8) {
-            throw .unsupportedArchive("sparse files in a tar (pax's GNU.sparse)")
+            sparse.apply(key: key.dropFirst(11), value: value)
         }
     }
 

@@ -31,10 +31,11 @@ public enum StreamEntryKind: Sendable, Hashable {
 /// Where an entry is in the decoded stream (the Apple Archive, tar, or cpio bytes after decryption and decompression):
 /// what going back to an entry by location needs.
 public struct StreamEntryLocation: Sendable, Hashable {
-    /// Its header's offset (tar: the entry's own 512-byte header, after any pax or long-name records), or -1 where the
-    /// walker gives it out of place (a cpio hard link's names held until the name carrying its data).
+    /// Its header's offset (tar: the entry's own 512-byte header, after any pax or long-name records; the first of those where
+    /// they hold its size or its map), or -1 where the walker gives it out of place (a cpio hard link's names held until the name carrying its data).
     public var headerOffset: Int
-    /// Its data's offset (-1 when ``headerOffset`` is), and its size (-1 when unknown: a lone compressed file's).
+    /// Its data's offset (-1 when ``headerOffset`` is), and its size in the stream (-1 when unknown: a lone compressed file's;
+    /// a sparse tar file's without its holes).
     public var dataOffset: Int
     public var dataSize: Int
 
@@ -92,6 +93,17 @@ package final class ContentReadCounter: Sendable {
     package let segmentsDecoded = Atomic<Int>(0)
 
     package init() {}
+}
+
+/// The damaged entries an archive's walks met, by where their headers are: each once, however often it's walked.
+final class DamagedEntries: Sendable {
+    private let found = Mutex<[Int: DamagedEntry]>([:])
+
+    var all: [DamagedEntry] { found.withLock { entries in entries.sorted { $0.key < $1.key }.map(\.value) } }
+
+    func add(_ entry: DamagedEntry, at headerOffset: Int) {
+        found.withLock { $0[headerOffset] = entry }
+    }
 }
 
 /// What vouches for a stream format's entries' bytes.
@@ -183,6 +195,17 @@ struct ContentReadSink: ArchiveSink, ~Copyable {
     /// A block holding the current entry's bytes wasn't verified by a check of its own.
     var unchecked = false
     var stopped = false
+    /// Where the archive keeps the damaged entries it meets; `nil`: one ends the read.
+    var damaged: DamagedEntries?
+    /// What's wrong with the current entry: no bytes come.
+    var problem: AEAError?
+    /// Added to header offsets for ``damaged`` (a walk that starts at an entry).
+    var damagedBase = 0
+    /// The current entry's map, while it's a sparse file being read, and the place in its stored bytes.
+    var sparseMap: SparseMap?
+    var sparseCursor = SparseMap.Cursor()
+    /// What a sparse file's holes are given as: made at the first.
+    var zeros: [UInt8] = []
 
     /// Blobs aren't kept: any size is read past.
     var maximumMetadataByteCount: Int { .max }
@@ -213,10 +236,11 @@ struct ContentReadSink: ArchiveSink, ~Copyable {
         let link = entry.linkTarget ?? entry.hardLinkTarget
         let location = StreamEntryLocation(
             headerOffset: headerOffset, dataOffset: headerOffset < 0 ? -1 : headerOffset + entry.byteCount + (entry.data?.offset ?? 0),
-            dataSize: size
+            // (Data that goes on in later members, their headers between, is found again by walking.)
+            dataSize: entry.mayContinue ? -1 : entry.isSparse ? entry.blobByteCount : size
         )
         let made = StreamEntryHeader(
-            index: index, kind: kind, type: entry.type, size: kind == .file ? size : 0, modificationTime: entry.modificationTime,
+            index: index, kind: kind, type: entry.type, size: entry.mayContinue ? nil : kind == .file ? size : 0, modificationTime: entry.modificationTime,
             mode: entry.mode, hardLinkCluster: entry.hardLinkCluster, path: entry.path.map { $0.offset..<($0.offset + $0.count) } ?? 0..<0,
             linkTarget: link.map { $0.offset..<($0.offset + $0.count) }, location: location
         )
@@ -243,7 +267,7 @@ struct ContentReadSink: ArchiveSink, ~Copyable {
         }
         current = made
         state = .reading
-        window = ContentWindow(range: range, size: size)
+        window = ContentWindow(range: range, size: entry.mayContinue ? nil : size)
         unchecked = false
     }
 
@@ -265,14 +289,67 @@ struct ContentReadSink: ArchiveSink, ~Copyable {
         }
     }
 
+    nonisolated(nonsending) mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) async throws(AEAError) {
+        guard let damaged else { throw problem }
+        damaged.add(DamagedEntry(entry, header: header, problem), at: nextHeaderOffset + damagedBase)
+        try await self.entry(entry, header: header, buffer: buffer)
+        if state == .reading { self.problem = problem }
+    }
+
+    nonisolated(nonsending) mutating func sparse(_ map: SparseMap) async throws(AEAError) {
+        guard state == .reading else { return }
+        sparseMap = map
+        sparseCursor = SparseMap.Cursor()
+    }
+
+    nonisolated(nonsending) mutating func sparseData(_ bytes: RawSpan, offset: Int, storedOffset: Int, buffer: Int, segment: Int) async throws(AEAError) {
+        var taken = 0
+        while state == .reading, taken < bytes.byteCount, let map = sparseMap {
+            let run = sparseCursor.next(bytes.byteCount - taken, in: map)
+            try giveHole(run.hole)
+            try await data(bytes.extracting(taken..<(taken + run.count)), offset: offset + taken, fileOffset: run.offset, buffer: buffer, segment: segment)
+            taken += run.count
+        }
+    }
+
+    /// A hole's zeros, as many as the range wants of them.
+    private mutating func giveHole(_ range: Range<Int>) throws(AEAError) {
+        guard state == .reading, !range.isEmpty else { return }
+        guard window.wantsBytes else {
+            state = .rangeEnded
+            return
+        }
+        // A hole can be larger than anything could be given: straight to the range's start, and no further than its end
+        // (where `give` says so).
+        let first = min(range.upperBound, max(range.lowerBound, window.firstWantedOffset))
+        if first > window.decoded { window.skip(to: first) }
+        if zeros.isEmpty { zeros = [UInt8](repeating: 0, count: Self.zeroPieceSize) }
+        let zeros = zeros
+        while state == .reading, window.decoded < range.upperBound {
+            if Task.isCancelled { throw .cancelled }
+            let count = min(zeros.count, range.upperBound - window.decoded)
+            switch window.give(zeros.span.bytes.extracting(0..<count), to: piece) {
+            case .continue: break
+            case .rangeEnd: state = .rangeEnded
+            case .skipEntry: state = .skipped
+            case .stop: throw stop()
+            }
+        }
+    }
+
+    /// The zeros given at once.
+    static let zeroPieceSize = 256 << 10
+
     mutating func metadata(_ blob: AAMetadataBlob, _ bytes: RawSpan, offset: Int) throws(AEAError) {}
 
     nonisolated(nonsending) mutating func endEntry() async throws(AEAError) {
         guard let made = current else { return }
+        if let map = sparseMap.take() { try giveHole(sparseCursor.lastHole(in: map)) }
         current = nil
         let check: ContentCheck<AEAError>
         switch state {
         case .idle: return
+        case _ where problem != nil: check = .failed(problem.take()!)
         case .skipped: check = .skipped
         case .rangeEnded, .reading:
             let stoppedEarly = state == .rangeEnded || ((made.size ?? 0) > 0 && !window.wantsBytes)
@@ -297,7 +374,8 @@ enum ContentWalk {
     /// - Returns: `true` if a body or `decide` stopped the walk.
     nonisolated(nonsending) static func read<Source: ChunkSource>(
         _ source: Source, format: StreamFormat, assurance: ContentAssurance, counter: ContentReadCounter?,
-        decide: Decide, range: Range<Int>?, verifies: Bool, begin: Begin, piece: Piece, end: End, package: PackageWalk? = nil
+        decide: Decide, range: Range<Int>?, verifies: Bool, begin: Begin, piece: Piece, end: End, package: PackageWalk? = nil,
+        damaged: DamagedEntries? = nil, damagedBase: Int = 0
     ) async throws(AEAError) -> Bool {
         // The bodies are the caller's, used only during this call: the sink holds them for the walk. They're made
         // escaping one at a time by local functions (which may capture the others, being passed on only as
@@ -312,6 +390,8 @@ enum ContentWalk {
                             decide: decide, begin: begin, piece: piece, end: end, range: range, verifies: verifies, assurance: assurance,
                             ledger: ledger
                         )
+                        sink.damaged = damaged
+                        sink.damagedBase = damagedBase
                         // A `.deb`'s control archive first, before the data's decoding starts: a read that stops in
                         // it decodes none of the data.
                         func observe(_ control: some ChunkSource) -> any ChunkSource {
@@ -477,8 +557,8 @@ public extension StreamArchive {
         end: (StreamEntryHeader, ContentCheck<AEAError>) -> ContentFlow
     ) async throws(AEAError) -> Bool {
         try await ContentWalk.read(
-            source(options, heldBeyondDecoding: 0), format: streamFormat, assurance: .none, counter: counter,
-            decide: decide, range: range, verifies: verifies, begin: begin, piece: piece, end: end, package: package
+            source(options, heldBeyondDecoding: 0), format: streamFormat, assurance: blocks == nil ? .none : .blocks, counter: counter,
+            decide: decide, range: range, verifies: verifies, begin: begin, piece: piece, end: end, package: package, damaged: damaged
         )
     }
 }

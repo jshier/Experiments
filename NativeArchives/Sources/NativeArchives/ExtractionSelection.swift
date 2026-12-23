@@ -117,6 +117,11 @@ extension ArchiveReading {
 package final class SelectionFilter: EntryFilter, @unchecked Sendable {
     let selection: EntrySelection
     private var matched: [Bool]
+    /// For one part of an archive made of several (``CompositeReading``): the folder its entries are in, which their names lack. Set
+    /// before each part's walk.
+    var folder: [UInt8] = []
+    /// A part's entry's name in the whole, made here.
+    private var wholeName: [UInt8] = []
     /// Every name so far, claimed in order (claims keep the names' arena alive).
     private var claims = PathClaims()
     /// Where names are copied, in chunks (no allocation per entry).
@@ -171,8 +176,19 @@ package final class SelectionFilter: EntryFilter, @unchecked Sendable {
     }
 
     package func selects(_ path: RawSpan, kind: FilteredEntryKind, linkTarget: RawSpan?, ordinal _: Int) -> Bool {
-        // Unsafe: the path's bytes, read within the call and copied (normalized) into the arena.
-        let name = path.withUnsafeBytes { unsafe ArchivePath(bytes: $0, in: arena) }
+        let name: ArchivePath
+        if folder.isEmpty {
+            // Unsafe: the path's bytes, read within the call and copied (normalized) into the arena.
+            name = path.withUnsafeBytes { unsafe ArchivePath(bytes: $0, in: arena) }
+        } else {
+            wholeName.removeAll(keepingCapacity: true)
+            // Unsafe: as above, copied after the folder's.
+            let inPart = path.withUnsafeBytes { unsafe ArchivePath(bytes: $0, in: arena) }
+            wholeName.append(contentsOf: folder)
+            if inPart.count > 0 { wholeName.append(0x2F) }
+            wholeName.append(copying: inPart.bytes)
+            name = ArchivePath(bytes: wholeName, in: arena)
+        }
         let kind: ArchiveItem.Kind = switch kind {
         case .file: .file
         case .hardLink: .hardLink

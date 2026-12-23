@@ -7,6 +7,52 @@ and `aea-2` (both decoders, the synthetic archive and Xcode's: `NATIVEAEA_ARCHIV
 synthetic archive is `Tools/test-data fetch nativeaea-synthetic`. The 2026-11-19 section compares these numbers with an
 M1 Max's (baseline `m1max`).
 
+## 2026-12-22: one writer for one file (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 8–47)
+
+A single compressed file's pieces are written in order, each in its turn, and up to 5 writers (a file system lane's count) started to do it: one whenever none waited as
+a piece came, so their number followed the disk. Each is 3 mallocs, and two that wait make two queues' rings. With one writer, and Disk's changes of the same date:
+
+| Row, mallocs at p90 | Limit was | Before, quiet | Now, quiet | Now, 60 busy processes | Limit |
+|---|--:|--:|--:|--:|--:|
+| `CompressedFile-xz-32MiB` | 74 | 79–81 | 64–67 | 64–66 | 67 |
+| `CompressedFile-zst-32MiB` | 81 | 80–81 | 64 | | 65 |
+| `CompressedFile-gz-32MiB` | 81 | 77 | 60–61 | | 62 |
+| `CompressedFile-bz2-32MiB` | 219 | 217–218 | 202 | | 204 |
+| `SDK-tar-gz` | 702 | 705 | 450 | 460 | 456 |
+| `SDK-aar` | 739 | 740 | 482 | 489–492 | 488 |
+
+28 limits lowered, none raised; every other row equal. Five alternated runs, medians: instructions −0.1 to −0.4%, wall −4.2% (xz), −0.1% (gz), −1.8% (bz2), +2.1% (zst, 13 ms).
+
+## 2026-12-22: sparse files in a tar (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 15–50)
+
+GNU's type `S` and pax's 0.0, 0.1, and 1.0 (the last what macOS's `tar` writes for any file with holes), refused until now. The
+`tar-sparse` set: one tree in each form, `gtar`'s and `bsdtar`'s, and 62 archives of one file, most with a map that lies or claims 8 EB. Every file of the tree came out
+as it went in from all five archives and two compressed ones; `7zz` reads GNU's map only and writes pax's as the file's bytes. New rows
+(eight performance and two efficiency cores described; times under load, so indicative):
+
+| Row | Instructions | Mallocs | System calls | Time |
+|---|---:|---:|---:|---:|
+| `SparseTar-extract-tree` (15 files, one of 5,000 pieces) | 1.23 G | 162 | 11 K | 144–184 ms |
+| `SparseTar-extract-pieces` (a file of 100,000 one-byte pieces, pax 1.0) | 1.26 G | 98 | 106 K | 88–97 ms |
+| `SparseTar-extract-pieces-gnu` | 1.29 G | 109 | 106 K | 93–102 ms |
+| `SparseTar-read-tree` (93 MB with its zeros) | 9.8 M | 39 | 98 | 1.1 ms |
+| `SparseTar-read-pieces` | 72 M | 38 | 8 | 3.5 ms |
+| `SparseTar-read-pieces-gnu` | 101 M | 49 | 12 | 4.3 ms |
+
+`/usr/bin/tar` took 1.47 G instructions and 140–220 ms for the tree, 2.84 G and 260–450 ms for the pieces, whole processes, on the
+same loaded machine; it leaves APFS to fill the small holes. A piece a job, the first version, took 2.74 G and 9.7 G (`Disk/RESULTS.md`,
+same date); setting the size before the pieces, not after, took the one-byte pieces from 2.34 to 1.26 G (no write grows the file). In
+turn with `tar` on the tree, whole processes: 160, 170, 160 ms against 190, 130, 150. 85% of ours is `F_PUNCHHOLE`, 5,000 calls that
+keep 20 MB of holes `tar` loses; nothing in user space is worth taking out.
+
+Ordinary files: extraction's instructions didn't move past their noise (4,000 files in a tar 4.47 → 4.50 G, a cpio, whose code didn't
+change, 4.56 → 4.63; an SDK's `.tar.gz` 9.22 → 8.88). The walk alone (`StreamArchive-verify-tar-4000files`, new): 47.02 → 47.22 M, 49
+instructions a file. It was 47.5 until the entry's hand-over to the sink, called from two places now, was inlined again
+(`@inline(__always)`).
+
+An entry whose size is in its pax records alone (as some writers do from 8 GiB) can now be read by its location: its header was read without
+them, and refused.
+
 ## 2026-12-22: cold XARs (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2–3)
 
 Whole `unwrap expand` runs from a fresh APFS clone (its own page cache: cold; read once first: warm), before and after interleaved, medians in ms (one member of 145.7 MB; Disk's shared read-ahead, `Disk/RESULTS.md`, same date): stored, expand 566 → 367 cold (−35%),

@@ -40,6 +40,10 @@ import Testing
         #expect(Self.format("..-lh5-aaaabbbbcccc \u{4}........") == nil)
         #expect(Self.format("..-lh5-") == nil)
         #expect(Self.format("......", "LZH") == .lha)
+        // TNEF: its signature, whatever the name.
+        let tnef: [UInt8] = [0x78, 0x9F, 0x3E, 0x22, 1, 0]
+        #expect(ArchiveFormat(magic: tnef.span.bytes, pathExtension: "bin") == .tnef)
+        #expect(Self.format("x", "dat") == nil)
         #expect(Self.format("%PDF-1.7") == nil)
         // Too short to say, or nothing at all.
         #expect(Self.format("PK") == nil)
@@ -85,12 +89,12 @@ import Testing
         #expect(Archive.decompressedName(for: "/a/...tgz") == "...tgz")
     }
 
-    /// A XAR archive is a `.xip` only when it's named one: a `.pkg` or a plain `.xar` is recognized, not read as a
-    /// `.xip`.
+    /// A XAR archive is a `.xip` only when it's named one, and an installer package only when it's named one.
     @Test func xarIsAXipOnlyByName() {
         #expect(Self.format("xar!....", "xip") == .xip)
         #expect(Self.format("xar!....", "XIP") == .xip)
-        #expect(Self.format("xar!....", "pkg") == .xar)
+        #expect(Self.format("xar!....", "pkg") == .installerPackage)
+        #expect(Self.format("xar!....", "MPKG") == .installerPackage)
         #expect(Self.format("xar!....", "xar") == .xar)
         #expect(Self.format("xar!....") == .xar)
     }

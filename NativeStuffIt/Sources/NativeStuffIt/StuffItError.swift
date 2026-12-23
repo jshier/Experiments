@@ -1,4 +1,5 @@
 public import Bytes
+import BytesCompression
 public import Disk
 
 /// A StuffIt fork's compression method: the low four bits of a classic entry header's method byte (StuffIt 5 uses the
@@ -40,6 +41,10 @@ public enum StuffItMethod: Sendable, Hashable, CustomStringConvertible {
     case iron
     /// StuffIt X with no compression.
     case storedX
+    /// Compact Pro: LZ77 with Huffman codes, then runs.
+    case compactPro
+    /// Compact Pro: runs alone.
+    case compactProRuns
     /// Another classic or StuffIt 5 number.
     case other(UInt8)
     /// Another StuffIt X number.
@@ -80,7 +85,8 @@ public enum StuffItMethod: Sendable, Hashable, CustomStringConvertible {
         }
     }
 
-    /// The method's number in its container: classic and StuffIt 5's, or StuffIt X's own (255 for its stored).
+    /// The method's number in its container: classic and StuffIt 5's, or StuffIt X's own (255 for its stored); for Compact
+    /// Pro, whether its forks' LZH flag is set.
     public var number: UInt8 {
         switch self {
         case .stored: 0
@@ -95,6 +101,8 @@ public enum StuffItMethod: Sendable, Hashable, CustomStringConvertible {
         case .arsenic: 15
         case let .other(number): number
         case .storedX: 0xFF
+        case .compactPro: 1
+        case .compactProRuns: 0
         case .brimstone: 0
         case .cyanide: 1
         case .darkhorse: 2
@@ -121,6 +129,8 @@ public enum StuffItMethod: Sendable, Hashable, CustomStringConvertible {
         case .arsenic: "Arsenic"
         case let .other(number): "method \(number)"
         case .storedX: "stored"
+        case .compactPro: "LZH"
+        case .compactProRuns: "RLE"
         case .brimstone: "Brimstone"
         case .cyanide: "Cyanide"
         case .darkhorse: "Darkhorse"
@@ -146,6 +156,17 @@ public enum StuffItMethod: Sendable, Hashable, CustomStringConvertible {
     }
 }
 
+extension StuffItFork {
+    /// The decoder of a compressed fork outside StuffIt X's streams, or `nil` for a method without one.
+    var decompression: DecompressionFormat? {
+        switch method {
+        case .compactPro: .stuffIt(.compactPro(.lzh), decodedSize: size)
+        case .compactProRuns: .stuffIt(.compactPro(.runs), decodedSize: size)
+        default: .stuffIt(method: method.number, decodedSize: size)
+        }
+    }
+}
+
 /// What reading a StuffIt archive can throw.
 public enum StuffItError: DiskFailing, Sendable, CustomStringConvertible {
     /// The file doesn't start with a StuffIt signature.
@@ -158,7 +179,7 @@ public enum StuffItError: DiskFailing, Sendable, CustomStringConvertible {
     case invalidHeader(String)
     /// A fork compressed with a method this version can't decode: the method, then the entry's path.
     case unsupportedMethod(StuffItMethod, String)
-    /// The entry's fork is encrypted in a way this can't decrypt: StuffIt X's encryption, StuffIt 7's keys, or a classic
+    /// The entry's fork is encrypted in a way this can't decrypt: StuffIt X's encryption, Compact Pro's, StuffIt 7's keys, or a classic
     /// archive opened without its file's resource fork (whose `MKey` its keys need).
     case encrypted(String)
     /// The entry's fork is encrypted and no password was given.
@@ -166,8 +187,15 @@ public enum StuffItError: DiskFailing, Sendable, CustomStringConvertible {
     /// The password doesn't match the archive's check.
     case incorrectPassword(String)
     /// A fork decoded to bytes whose CRC isn't the one stored: the entry's path and fork, the stored CRC, the computed
-    /// one (a fork's CRC-16, or a CRC-32 of the stream holding it: StuffIt X's, Arsenic's).
+    /// one (a fork's CRC-16; a CRC-32 of the stream holding it, StuffIt X's and Arsenic's; or of the file's two forks, Compact Pro's).
     case crcMismatch(String, expected: UInt32, actual: UInt32)
+    /// A Compact Pro file's two forks don't match the one CRC-32 they have: the entry's path, the stored CRC, the computed one. Which fork is
+    /// damaged can't be told, so neither is given as checked; either can be read without its check.
+    case sharedCRCMismatch(String, expected: UInt32, actual: UInt32)
+    /// A Compact Pro fork decoded but can't be checked, since its file's other fork, which their one CRC covers too, can't be read.
+    case otherForkUnreadable(String)
+    /// The Compact Pro entry has bytes in another volume of its set: sets aren't joined.
+    case otherVolume(String)
     /// The fork's compressed data is damaged: the decoder's error, then the entry's path and fork.
     case decoding(BytesError, String)
     /// Reading the archive or writing the tree failed.
@@ -187,6 +215,11 @@ public enum StuffItError: DiskFailing, Sendable, CustomStringConvertible {
         case let .incorrectPassword(path): "The password is incorrect for '\(path)'."
         case let .crcMismatch(path, expected, actual):
             "CRC mismatch for '\(path)': expected \(String(expected, radix: 16)), got \(String(actual, radix: 16))."
+        case let .sharedCRCMismatch(path, expected, actual):
+            "CRC mismatch for '\(path)': expected \(String(expected, radix: 16)), got \(String(actual, radix: 16)). One checksum covers its data and resource forks, so which is damaged can't be told; either can be read unchecked."
+        case let .otherForkUnreadable(path):
+            "'\(path)' can't be checked: one checksum covers its data and resource forks, and the other is damaged. It can be read unchecked."
+        case let .otherVolume(path): "'\(path)' isn't wholly in this volume of its Compact Pro set, and sets aren't supported."
         case let .decoding(error, path):
             error == .limitExceeded ? "'\(path)' needs more memory to decompress than allowed." : "Corrupt data in '\(path)': \(error)."
         case let .disk(error): error.sentence

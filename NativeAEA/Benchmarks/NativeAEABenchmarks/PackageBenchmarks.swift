@@ -102,7 +102,7 @@ func packageBenchmarks() {
             configuration: .init(
                 metrics: metrics,
                 warmupIterations: 1,
-                maxDuration: .seconds(5),
+                maxDuration: .seconds(3),
                 maxIterations: 3,
                 thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 8])],
                 setup: {

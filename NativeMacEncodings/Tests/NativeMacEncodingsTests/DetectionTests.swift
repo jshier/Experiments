@@ -34,6 +34,50 @@ import Testing
         #expect(Self.detect(file.appleSingle(double: true)) == .appleDouble)
     }
 
+    /// MacBinary I as some programs of its time wrote it: anything after byte 98, or a data fork not padded. Taken for it only where the
+    /// caller says the data fork is an archive's, and everything else holds.
+    @Test func looseMacBinary() throws {
+        let file = Self.sample
+        let padded = file.macBinary(version: 1)
+        var littered = padded
+        littered.replaceSubrange(99..<128, with: (0..<29).map { UInt8($0 + 1) })
+        let unpadded = Array(padded[..<(128 + 300)]) + file.resource
+        let directory = try TemporaryDirectory()
+        func detect(_ bytes: [UInt8], holdsArchive: Bool = true) -> MacEncodingFormat? {
+            MacEncodingFormat(detecting: bytes.span.bytes, fileSize: bytes.count, pathExtension: nil) { head, size in
+                #expect(size == 300 && head.byteCount == min(300, bytes.count - 128) && head.byte(at: 0) == 0x41)
+                return holdsArchive
+            }
+        }
+        for (index, bytes) in [littered, unpadded].enumerated() {
+            #expect(Self.detect(bytes) == nil && detect(bytes, holdsArchive: false) == nil)
+            let format = try #require(detect(bytes))
+            #expect(format == .macBinary(version: 1))
+            let url = directory.url.appending(path: "\(index)")
+            try Data(bytes).write(to: url)
+            let path = FilePath(url.path(percentEncoded: false))
+            #expect(throws: MacEncodingError.self) { _ = try MacEncodedFile(path: path) }
+            let opened = try MacEncodedFile(path: path, format: format)
+            defer { opened.close() }
+            let fork = try #require(try opened.dataForkMapping())
+            let data = [UInt8](copying: fork.file.bytes.extracting(fork.range))
+            #expect(data == file.data && fork.resourceFork == file.resource)
+            // What's after byte 98 isn't version I's.
+            #expect(opened.files[0].finderInfo?.flags == (UInt16(bytes[73]) << 8) & 0xFF00 && opened.files[0].finderInfo?.extendedInfo[9] == 0)
+            // Cut short, it's one still, to say so.
+            let cut = Array(bytes.prefix(200))
+            #expect(detect(cut) == .macBinary(version: 1))
+            // Sizes that aren't the file's, control characters in the name, the type, and the creator, and the bytes every version has as 0.
+            // (With nothing after byte 98, more after the forks is what version I has always allowed.)
+            #expect(index == 1 || detect(bytes + [UInt8](repeating: 0, count: 200)) == nil)
+            for offset in [0, 2, 65, 69, 74, 82] {
+                var changed = bytes
+                changed[offset] = offset == 0 || offset > 73 ? 1 : 7
+                #expect(detect(changed) == nil, "byte \(offset)")
+            }
+        }
+    }
+
     /// Each of MacBinary's checks, broken alone: the header isn't one.
     @Test(arguments: 1...3)
     func macBinaryChecks(version: Int) {

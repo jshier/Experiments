@@ -1,4 +1,5 @@
 import Benchmark
+import BytesBenchmarking
 import BytesTestSupport
 import Disk
 import Foundation
@@ -161,7 +162,7 @@ let benchmarks: @Sendable () -> Void = {
     }
 
     // Files from macOS's own encoders, for the comparisons with the system's tools (RESULTS.md).
-    let external = Benchmark.Configuration(warmupIterations: 1, maxDuration: .seconds(5), maxIterations: 5, teardown: { Inputs.remove() })
+    let external = Benchmark.Configuration(warmupIterations: 1, maxDuration: .seconds(3), maxIterations: 5, teardown: { Inputs.remove() })
     for url in Inputs.external {
         let name = url.lastPathComponent
         let path = FilePath(url.path(percentEncoded: false))
@@ -186,4 +187,5 @@ let benchmarks: @Sendable () -> Void = {
             }
         }
     }
+    BenchmarkLimit.enforce()
 }

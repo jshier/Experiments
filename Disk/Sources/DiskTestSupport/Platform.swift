@@ -31,6 +31,8 @@ public enum TestCapability: String, Sendable, CaseIterable, CustomStringConverti
     case hardLinks = "hard links"
     /// Symbolic links with modes of their own: Darwin's formats. Linux's are always 0777.
     case symbolicLinkModes = "symbolic link modes"
+    /// Files whose holes take no space: HFS+, exFAT, and FAT have none.
+    case sparseFiles = "sparse files"
 
     /// Whether the disk the tests run on has it (``TestDisk/current``).
     public var isAvailable: Bool { TestDisk.current.has(self) }

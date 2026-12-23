@@ -1,4 +1,5 @@
 import Benchmark
+import BytesBenchmarking
 import BytesTestSupport
 import Foundation
 
@@ -25,6 +26,7 @@ let benchmarks: @Sendable () -> Void = {
     registerSigningAndHashBenchmarks()
     registerSigningAndHashAllocationBenchmarks()
     registerCryptoAllocationBenchmarks()
+    BenchmarkLimit.enforce()
 }
 
 /// Registers `name`: `run` once per iteration on the fixture. Setup makes the fixture, then runs `run` once and

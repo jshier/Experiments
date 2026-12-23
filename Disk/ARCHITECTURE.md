@@ -249,7 +249,10 @@ from a ZIP, cpio, or tar carries one) makes the kernel decompress the file when 
 `UF_COMPRESSED` gone): the report counts it plain (it counted it compressed), and the flags put back don't claim
 compression. (`ditto --hfsCompression` onto APFS left a file with a fork, and one without, uncompressed: no reference
 for what Apple's tools do here.)
-Directories get their mode, times, flags, and attachments last of all, deepest first, each depth in parallel.
+Directories get their mode, times, flags, and attachments last of all, together and in any order, but for those whose mode or ACL
+may close them to their owner (and those that were there and get their own mode back): these come after the rest, deepest first, each
+depth in parallel, since nothing in them can be opened by path afterwards. Finishing one directory doesn't change the times of the one
+it's in, except where attributes are files (`._NAME`: exFAT, FAT), where all of them go by depth.
 
 ## 4. APFS compression
 
@@ -380,6 +383,21 @@ The last job's completion finishes the file (the whole-file storage decision, th
 slots, since a slot is held until its last piece is written, behind the queue. A slot is made the first time the planner
 takes it (`LargeFileTable`): an extraction without large files makes none. `LargeFileToken.entry` and `isCompressed`
 are public (a large file's blobs and hard links need its `EntryToken`).
+
+**Sparse files** (`Planner.beginSparseFile`, `SparseMap`): a large file whose pieces are the bytes stored, one after another, and a map
+of where they go. The planner checks and queues them as any large file's (their offsets, sizes, progress, and counts are of
+stored bytes, so a size that's only an archive's word overflows nothing), as jobs of their own kind (`sparsePiece`): an ordinary
+piece's path is as it was. The map is copied into the file's slot, and the job whose turn it is moves a cursor over it: a run of bytes
+to each place, in the turn of their piece. A file with nothing stored is one job, queued with it. On APFS a hole under 16 MiB lasts only if
+it's punched once the page it's in is last written, and a small one costs least as zeros: pieces and the holes up to 128 KiB between them go
+in one `pwritev` of up to 4 MiB, larger holes are left out, and the punches follow 16 to 32 MiB behind the writes, which is all the zeros ever
+take on the disk. (A write for each piece allocates for each; a stretch written without a gap makes the punches in it three times as fast.) The size is
+set before the first piece. Only with 4 GiB free, asked for each file: the zeros are space that a file
+beside this one can't have meanwhile, and its write would fail for good. If such a write fails all the same, what it wrote is punched away and the rest of the
+file goes a piece at a time. Every
+hole stays one, to the block (`SparseFileTests` checks it after `fsync`). Other file systems need no punch: Linux's keep their holes, and HFS+,
+exFAT, and FAT have none, where the size is set last, so zeros aren't written under the pieces. A punch that fails only costs space, and
+a size the volume refuses fails the file (APFS takes 2^55 - 1 bytes). Never compressed.
 
 **Writers.** Each owns its scratch (`WriterCore`: compressed output for a batch, a chunk table, a chunk buffer, a staging
 buffer, encoders), made on its first job, each buffer the first time it's needed, and moves it into the `FileOutput`
@@ -598,6 +616,10 @@ In debug builds the same wrappers take injected failures (`SyscallFaults`, a tas
 it sets, for the task that sets it and the tasks it starts) and record every descriptor opened and closed, in order.
 Release builds compile none of it. Tests reach the paths a working volume rarely takes (a refused quarantine, a full
 disk, a failed link) and check `doubleCloses` and `leftOpen` are empty.
+
+Debug builds also tell an app of calls on its main thread (`MainThreadCalls`): each wrapper, and a client's own calls
+marked with `note(_:)`, reports to the handler the app sets as it launches, or to a test's (`reporting(to:_:)`, a
+task-local). No handler, no check: a tool's main thread is its own.
 
 ## 9. Descriptor lifetimes
 

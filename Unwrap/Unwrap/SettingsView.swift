@@ -166,6 +166,8 @@ struct CommandLineSettingsView: View {
                 } label: {
                     Text(.commandLineLabel)
                     Text(status)
+                        // Until it's first read, no status, rather than a build without the command.
+                        .opacity(store.toolState == nil && store.statusRead.isRunning ? 0 : 1)
                 }
                 if let failure = store.failure {
                     StatusNote(.critical, failure.message)

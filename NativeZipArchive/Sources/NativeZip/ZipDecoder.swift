@@ -8,8 +8,8 @@ import Synchronization
 /// Reusable decompression state: a decoder for every supported method plus output buffers.
 ///
 /// Create one per worker and pass it to ``ZipArchive/contents(of:using:password:_:)-77zt7``. Every method decodes with
-/// `BytesCompression`, in Swift: DEFLATE and Deflate64, bzip2, LZMA, xz, and Zstandard, a chunk at a time by its
-/// `ChunkedDecompressor` (one `Decompressor` and two output buffers). Its buffers and each method's state are allocated
+/// `BytesCompression`, in Swift: PKZIP 1's methods, DEFLATE and Deflate64, bzip2, LZMA, xz, and Zstandard, a chunk at a time
+/// by its `ChunkedDecompressor` (one `Decompressor` and two output buffers). Its buffers and each method's state are allocated
 /// once (a method's on the first entry that needs it), so steady-state decoding performs no allocations. Encrypted
 /// entries are decrypted in pieces into the chunked decompressor's staged input as it takes them: no entry is held
 /// whole in memory. What's ZIP's stays here: the methods (``ZipArchive/Method``, mapped to BytesCompression's formats,
@@ -34,6 +34,10 @@ public struct ZipDecoder: ~Copyable {
     /// byte past it with `mismatch`, which is reported as ``ZipError/sizeMismatch(_:expected:actual:)``). `nil`
     /// otherwise.
     private var lzmaMarkerSize: UInt64?
+    /// Whether the entry is one of PKZIP 1's methods, whose chunks are looked at first (``checked(_:finished:into:name:)``), and
+    /// what's needed to decode it again if it may have PKZIP 1.01's lengths.
+    private var isPKZIP = false
+    private var imploded: ImplodedEntry?
     /// The entry ``nextChunk(into:)`` hands out: its name (for errors), and whether it's a stored entry being decrypted.
     private var entryName = ZipEntry.Name("")
     private var decryptsStored = false
@@ -44,7 +48,7 @@ public struct ZipDecoder: ~Copyable {
     private var payloadEnd = 0
     /// Whether this decoder and those beside it read every entry of the archive between them
     /// (`MappedFile.ReadAhead.readsWhole`).
-    var readsWhole = false
+    @usableFromInline var readsWhole = false
 
     /// Creates a decoder and allocates its buffers (about 2 MB; the second buffer's pages are touched only by
     /// pipelined extraction).
@@ -61,7 +65,7 @@ public struct ZipDecoder: ~Copyable {
     /// - Throws: ``ZipError/decoding(_:_:)`` for invalid or truncated data; whatever `body` throws.
     mutating func inflate(_ payload: RawSpan, path: String, _ body: (RawSpan) throws(ZipError) -> Void) throws(ZipError) {
         try payload.withUnsafeBytes { input throws(ZipError) in
-            try unsafe begin(input, method: ZipArchive.Method.deflated, size: nil, endMarker: false, name: ZipEntry.Name(path))
+            try unsafe begin(input, method: ZipArchive.Method.deflated, size: nil, flags: 0, name: ZipEntry.Name(path))
             try run(name: ZipEntry.Name(path), body)
         }
     }
@@ -89,7 +93,7 @@ public struct ZipDecoder: ~Copyable {
         let path = "payload"
         var written: UInt64 = 0
         try payload.withUnsafeBytes { input throws(ZipError) in
-            try unsafe begin(input, method: method, size: uncompressedSize, endMarker: hasEndMarker, name: ZipEntry.Name(path))
+            try unsafe begin(input, method: method, size: uncompressedSize, flags: hasEndMarker ? 1 << UInt16(ZipFlags.lzmaEndMarker.bit) : 0, name: ZipEntry.Name(path))
             try run(name: ZipEntry.Name(path)) { piece throws(ZipError) in
                 written += UInt64(piece.byteCount)
                 guard written <= uncompressedSize else {
@@ -133,7 +137,8 @@ public struct ZipDecoder: ~Copyable {
             }
             return
         }
-        try unsafe begin(input, method: entry.method, size: entry.uncompressedSize, endMarker: entry.flags[ZipFlags.lzmaEndMarker], name: entry.name)
+        try unsafe begin(input, method: entry.method, size: entry.uncompressedSize, flags: entry.flags, name: entry.name)
+        if entry.method <= ZipArchive.Method.imploded { try unsafe beginPKZIP(entry, input) }
         try run(name: entry.name, body)
     }
 
@@ -182,7 +187,8 @@ public struct ZipDecoder: ~Copyable {
             return
         }
         decryptsStored = false
-        try unsafe begin(input, method: entry.method, size: entry.uncompressedSize, endMarker: entry.flags[ZipFlags.lzmaEndMarker], name: entry.name)
+        try unsafe begin(input, method: entry.method, size: entry.uncompressedSize, flags: entry.flags, name: entry.name)
+        if entry.method <= ZipArchive.Method.imploded { try unsafe beginPKZIP(entry, input) }
     }
 
     /// ``beginEntry(of:_:entry:password:)`` for a payload that parts of a split archive cut: its parts' mappings are held until
@@ -200,7 +206,7 @@ public struct ZipDecoder: ~Copyable {
         // Unsafe: no input is borrowed (an empty buffer): it's staged.
         try unsafe begin(
             UnsafeRawBufferPointer(start: nil, count: 0), method: entry.method, size: entry.uncompressedSize,
-            endMarker: entry.flags[ZipFlags.lzmaEndMarker], name: entry.name
+            flags: entry.flags, name: entry.name
         )
     }
 
@@ -436,20 +442,21 @@ public struct ZipDecoder: ~Copyable {
     ///
     /// - Parameters:
     ///   - size: The entry's recorded size; `nil` for a bare stream of unknown size (``inflate(_:path:_:)``).
-    ///   - endMarker: For LZMA, general-purpose flag bit 1: the stream ends with an end marker.
+    ///   - flags: The general-purpose bit flags: LZMA's end marker (bit 1), Implode's window and literal code (1 and 2).
     ///
     /// - Throws: ``ZipError/unsupportedMethod(_:_:)``; ``ZipError/decoding(_:_:)`` when the decoder can't start.
     private mutating func begin(
-        _ input: UnsafeRawBufferPointer, method: UInt16, size: UInt64?, endMarker: Bool, name: ZipEntry.Name
+        _ input: UnsafeRawBufferPointer, method: UInt16, size: UInt64?, flags: UInt16, name: ZipEntry.Name
     ) throws(ZipError) {
         lzmaMarkerSize = nil
+        isPKZIP = false
         if decryptor != nil || cut != nil { chunks.stageInput() } else { unsafe chunks.borrowInput(input) }
         let format: DecompressionFormat
         if method == ZipArchive.Method.lzma {
-            format = try lzmaFormat(size: size, endMarker: endMarker, name: name)
+            format = try lzmaFormat(size: size, endMarker: flags[ZipFlags.lzmaEndMarker], name: name)
         } else {
             // Zip method 95 stores a whole `.xz` stream; the recorded size keeps a small entry's window small.
-            guard let mapped = DecompressionFormat(zipMethod: method, uncompressedSize: size.flatMap { Int(exactly: $0) }) else {
+            guard let mapped = DecompressionFormat(zipMethod: method, uncompressedSize: size.flatMap { Int(exactly: $0) }, flags: flags) else {
                 throw .unsupportedMethod(method, name.string)
             }
             format = mapped
@@ -513,10 +520,14 @@ public struct ZipDecoder: ~Copyable {
                     // first byte past it.
                     throw .sizeMismatch(name.string, expected: lzmaMarkerSize, actual: lzmaMarkerSize &+ 1)
                 }
+                if isPKZIP, let entry = imploded, let chunk = unsafe decodeOtherLengths(of: entry, into: index) {
+                    return unsafe (chunk, true)
+                }
                 throw ZipError(decoding: error, name.string)
             }
             switch unsafe next {
             case let .chunk(chunk, finished):
+                if unlikely(isPKZIP) { return try unsafe (checked(chunk, finished: finished, into: index, name: name), finished) }
                 return unsafe (chunk, finished)
             case .needsInput:
                 // Decrypt more; when there's none, the input has ended, and the next step finishes the stream or
@@ -524,6 +535,78 @@ public struct ZipDecoder: ~Copyable {
                 _ = try refillInput(name: name)
             }
         }
+    }
+}
+
+// MARK: - PKZIP 1's methods
+
+/// An Implode entry whose shortest match depends on the program that wrote it: one whose window and literal code flags differ, read
+/// in one call.
+@safe
+private struct ImplodedEntry {
+    /// Its payload, in the mapped file, which it's read from until the entry ends.
+    let payload: UnsafeRawBufferPointer
+    let coding: PKZIPCoding
+    let size: Int
+    let crc32: UInt32
+}
+
+extension ZipDecoder {
+    /// What an entry of methods 1 through 6, just started from `payload`, needs that the others don't.
+    ///
+    /// PKZIP 1.01 and 1.02 took an Implode entry's shortest match from its window's flag, not its literal code's, and nothing in the
+    /// archive says so. Decoded in one call, an entry is there whole before any of it is handed out: if it fails, or its CRC-32 isn't
+    /// the entry's, it's decoded the other way, which is taken only if the CRC-32 then is. An entry decoded in pieces (over 1 MiB,
+    /// encrypted, or cut by a split archive) is read as the format has it.
+    @inline(never)
+    private mutating func beginPKZIP(_ entry: ZipEntry, _ payload: UnsafeRawBufferPointer) throws(ZipError) {
+        isPKZIP = true
+        imploded = nil
+        guard decryptor == nil, cut == nil, entry.uncompressedSize <= UInt64(chunks.chunkSize) else { return }
+        let flags = entry.flags
+        // Unsafe: the payload's size, and where it is. Safe: read only until the entry ends, which its mapping outlives.
+        if payload.count > 2 &* chunks.chunkSize {
+            // Much more than it says it decodes to (Shrink's control codes decode to nothing): in calls that return, not in one.
+            let format = DecompressionFormat(zipMethod: entry.method, uncompressedSize: Int(entry.uncompressedSize), flags: flags)!
+            try rethrowing(as: { ZipError(decoding: $0, entry.path) }) { () throws(BytesError) in try chunks.start(format, decodedSize: nil) }
+        } else if entry.method == ZipArchive.Method.imploded, flags >> 1 & 1 != flags >> 2 & 1, entry.checksCRC {
+            let coding = PKZIPCoding.implode(has8KWindow: flags & 2 != 0, hasLiteralTree: flags & 4 != 0)
+            unsafe imploded = ImplodedEntry(payload: payload, coding: coding, size: Int(entry.uncompressedSize), crc32: entry.crc32)
+        }
+    }
+
+    /// A chunk of an entry of methods 1 through 6, or, if it's all of an Implode entry and only the other lengths give its CRC-32,
+    /// theirs.
+    @inline(never)
+    private mutating func checked(
+        _ chunk: UnsafeRawBufferPointer, finished: Bool, into index: Int, name: ZipEntry.Name
+    ) throws(ZipError) -> UnsafeRawBufferPointer {
+        // A long stretch of input that decoded to nothing: a chance to stop.
+        if unsafe chunk.isEmpty, !finished, Task.isCancelled { throw .cancelled }
+        // Unsafe: a span over the decoder's buffer, and chunks of it. Safe: read before the next decoding call.
+        guard let entry = imploded, unsafe Self.crc32(0, RawSpan(_unsafeBytes: chunk)) != UInt(entry.crc32) else { return unsafe chunk }
+        if let other = unsafe decodeOtherLengths(of: entry, into: index) { return unsafe other }
+        // Neither is: the format's own again, for the caller to refuse.
+        return try unsafe rethrowing(as: { ZipError(decoding: $0, name.string) }) { () throws(BytesError) in try unsafe decodeWhole(entry, as: entry.coding, into: index) }
+    }
+
+    /// `entry` decoded with PKZIP 1.01's lengths; `nil` if that fails or its CRC-32 isn't the entry's.
+    @inline(never)
+    private mutating func decodeOtherLengths(of entry: ImplodedEntry, into index: Int) -> UnsafeRawBufferPointer? {
+        guard case let .implode(has8KWindow, hasLiteralTree, _) = entry.coding else { return nil }
+        let coding = PKZIPCoding.implode(has8KWindow: has8KWindow, hasLiteralTree: hasLiteralTree, hasPKZIP101Lengths: true)
+        // Unsafe and safe as `checked`.
+        guard let chunk = try? unsafe decodeWhole(entry, as: coding, into: index), unsafe Self.crc32(0, RawSpan(_unsafeBytes: chunk)) == UInt(entry.crc32) else { return nil }
+        return unsafe chunk
+    }
+
+    private mutating func decodeWhole(_ entry: ImplodedEntry, as coding: PKZIPCoding, into index: Int) throws(BytesError) -> UnsafeRawBufferPointer {
+        // Unsafe: the payload, in the mapping, and a chunk in the decompressor's buffer. Safe: the mapping is kept until the entry's
+        // end; the chunk is read before the next call.
+        unsafe chunks.borrowInput(entry.payload)
+        try unsafe chunks.start(.pkzip(coding, decodedSize: entry.size), decodedSize: entry.size)
+        guard case let .chunk(chunk, _) = try unsafe chunks.nextChunk(into: index) else { throw .insufficientData }
+        return unsafe chunk
     }
 }
 
@@ -567,10 +650,12 @@ extension ZipDecoder {
     }
 
     /// The CRC-32 of a stored entry's bytes, `range` of `file`, asked for ahead as they're read.
+    ///
+    /// Static, given what it needs of a decoder: as a method, its callers moved the whole decoder (7 KB) for each stored entry.
     @usableFromInline
-    func checksum(of range: Range<Int>, in file: MappedFile, continuing crc: UInt = 0) -> UInt {
+    static func checksum(of range: Range<Int>, in file: MappedFile, readsWhole: Bool, continuing crc: UInt = 0) -> UInt {
         var crc = crc
-        file.forEachPiece(in: range, readsWhole: readsWhole) { crc = Self.crc32(crc, $0) }
+        file.forEachPiece(in: range, readsWhole: readsWhole) { crc = crc32(crc, $0) }
         return crc
     }
 }

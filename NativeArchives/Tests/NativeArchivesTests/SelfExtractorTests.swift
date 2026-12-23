@@ -5,7 +5,7 @@ import Foundation
 import NativeArchives
 import Testing
 
-/// RAR and ZIP self-extractors named `.exe`: after a Windows program's sections, or after another program.
+/// Self-extractors: 7z, RAR, and ZIP archives after a Windows program's sections, or after another program.
 @Suite(.diskLifetimes) struct SelfExtractorTests {
     /// A Windows program of one section holding one byte, then `overlay`.
     static func windowsProgram(overlay: [UInt8]) -> [UInt8] {
@@ -34,6 +34,38 @@ import Testing
         process.waitUntilExit()
         #expect(process.terminationStatus == 0)
         return try Array(Data(contentsOf: directory.appending(path: "made.zip")))
+    }
+
+    /// A 7z archive after each kind of program, an installer's text between them, and programs that only hold a signature.
+    @Test(.enabled(if: (try? TestData.file(set: "native7z-formats", name: "lzma2.7z")) != nil, "Tools/test-data fetch native7z-formats")) func sevenZip() async throws {
+        let directory = try TemporaryDirectory()
+        let bytes = try Array(Data(contentsOf: TestData.file(set: "native7z-formats", name: "lzma2.7z")))
+        let plain = try Archive.open(FilePath(TestData.file(set: "native7z-formats", name: "lzma2.7z").path(percentEncoded: false)))
+        defer { plain.close() }
+        let names = try await plain.catalog().map(\.path.description)
+        let text = Array(";!@Install@!UTF-8!\nTitle=\"7z\"\n;!@InstallEnd@!".utf8)
+        let elf = [0x7F] + Array("ELF".utf8) + [UInt8](repeating: 0x37, count: 5_000)
+        let machO: [UInt8] = [0xCF, 0xFA, 0xED, 0xFE] + [UInt8](repeating: 0, count: 9_000)
+        // The program holds the signature too, as 7-Zip's own code does: only one with a header that checks counts.
+        let signature: [UInt8] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]
+        let programs: [(String, [UInt8])] = [
+            ("a.exe", Self.windowsProgram(overlay: bytes)), ("b.exe", Self.windowsProgram(overlay: text + bytes)),
+            ("c", elf + signature + elf + bytes), ("d.run", machO + bytes), ("e.sfx", [UInt8](repeating: 0, count: 100) + bytes),
+        ]
+        for (name, program) in programs {
+            let url = directory.url.appending(path: name), path = FilePath(url.path(percentEncoded: false))
+            try Data(program).write(to: url)
+            #expect(try ArchiveFormat(detecting: path) == .sevenZip, "\(name)")
+            let archive = try Archive.open(path)
+            defer { archive.close() }
+            #expect(try await archive.catalog().map(\.path.description) == names, "\(name)")
+            #expect(try await archive.verify().isEmpty, "\(name)")
+        }
+        for (name, program) in [("f", elf + signature + elf), ("g.exe", Self.windowsProgram(overlay: text + signature)), ("h", machO)] {
+            let url = directory.url.appending(path: name)
+            try Data(program).write(to: url)
+            #expect(try ArchiveFormat(detecting: FilePath(url.path(percentEncoded: false))) == nil, "\(name)")
+        }
     }
 
     @Test func rarAndZip() async throws {

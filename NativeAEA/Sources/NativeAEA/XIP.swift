@@ -253,13 +253,8 @@ public final class XIPArchive: Sendable {
     /// The decoded content as a chunk source (not yet running): BytesCompressionAsync's engine over the pbzx stream's
     /// place in the file. The cpio walker reads the blocks: they carry its headers and names.
     func source(_ options: AEAReadOptions, heldBeyondDecoding held: Int) -> FileBlocks {
-        let decoders = options.decoders(for: DecompressionFormat(pbzBlock: .lzma), into: held > 0 ? .files : .memory)
-        return FileBlocks(
-            stage: ArchiveFileStage(file: file), pbz: .lzma, blockSize: blockSize, file: contentStart..<(contentStart + contentSize),
-            decoders: decoders, extraBuffers: options.resolvedExtraBuffers(held: held, decoders: decoders), heldBuffers: held,
-            consumerBuffers: ExtractionSink.walkBuffers(held: held, blockCapacity: blockSize),
-            carryCapacity: AppleArchive.headerCarryCapacity, budget: options.resolvedBufferBudget(held: held)
-        )
+        PBZStream(compression: .lzma, blockSize: blockSize)
+            .source(file: file, range: contentStart..<(contentStart + contentSize), options: options, heldBeyondDecoding: held)
     }
 
     /// Extracts the archive beneath `destination`, as `xip --expand` does; see ``AEAArchive/extract(to:options:)``.

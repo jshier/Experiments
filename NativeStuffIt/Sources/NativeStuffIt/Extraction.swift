@@ -68,6 +68,9 @@ extension StuffItError {
         case .passwordRequired: .passwordRequired(path)
         case .incorrectPassword: .incorrectPassword(path)
         case let .crcMismatch(_, expected, actual): .crcMismatch(path, expected: expected, actual: actual)
+        case let .sharedCRCMismatch(_, expected, actual): .sharedCRCMismatch(path, expected: expected, actual: actual)
+        case .otherForkUnreadable: .otherForkUnreadable(path)
+        case .otherVolume: .otherVolume(path)
         case let .decoding(error, _): .decoding(error, path)
         case .truncated: .truncated("the data of '\(path)'")
         case let .invalidHeader(what): .invalidHeader(what.replacing("''", with: "'\(path)'")) // The reader's message, naming the entry.
@@ -233,6 +236,7 @@ enum StuffItExtractor {
     /// decode the fork (the contents read) derives its key once.
     static func checkedCipher(_ fork: StuffItFork?, in archive: StuffItArchive, password: [UInt8]?) throws(StuffItError) -> ForkCipher? {
         guard let fork else { return nil }
+        if fork.isElsewhere { throw .otherVolume("") }
         var cipher: ForkCipher?
         if fork.isEncrypted {
             if fork.stream >= 0 { throw .encrypted("") }
@@ -242,7 +246,7 @@ enum StuffItExtractor {
             _ = try ForkReader.format(of: archive.streams[Int(fork.stream)], method: fork.method, path: "")
             return cipher
         }
-        if fork.method != .stored, DecompressionFormat.stuffIt(method: fork.method.number, decodedSize: fork.size) == nil {
+        if fork.method != .stored, fork.decompression == nil {
             throw .unsupportedMethod(fork.method, "")
         }
         return cipher

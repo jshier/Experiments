@@ -344,7 +344,7 @@ import Testing
         let url = try makeAEA(stream, keys: keys, in: directory)
         var options = AEAExtractionOptions()
         options.disk.fileSystemWidth = 1
-        options.overwrite = overwrite
+        options.existingItems = overwrite ? .replace : .fail
         let opened = try AEAArchive(url: url, signingKey: keys.signingKey)
         defer { opened.close() }
         _ = try? await opened.extract(to: FilePath(directory.path("out").path), options: options)
@@ -397,7 +397,7 @@ import Testing
         #expect(!path.isEmpty)
         #expect(error?.description == "already exists: \(path)")
         var options = AEAExtractionOptions()
-        options.overwrite = true
+        options.existingItems = .replace
         let statistics = try await archive.extract(to: destination, options: options)
         #expect(statistics.unreleasedBuffers == 0)
     }

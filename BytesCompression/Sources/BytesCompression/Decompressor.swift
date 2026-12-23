@@ -92,6 +92,10 @@ public enum DecompressionFormat: Hashable, Sendable {
     /// one, the static Huffman methods (`-lh4-` to `-lhx-`) end at the input's end; the others need it (``BytesError/invalidValue``
     /// from ``Decompressor/reset(for:)``).
     case lha(LHACoding, decodedSize: Int? = nil)
+    /// A ZIP entry of PKZIP 1's methods: Shrink, Reduce, Implode (zip's 1 through 6, ``PKZIPCoding``). Streams. Nothing in it marks its
+    /// end: `decodedSize`, the entry's, does (without one, ``Decompressor/reset(for:)`` throws ``BytesError/invalidValue``). An Implode
+    /// stream of PKZIP 1.01 or 1.02 is another coding (``PKZIPCoding/implode(has8KWindow:hasLiteralTree:hasPKZIP101Lengths:)``).
+    case pkzip(PKZIPCoding, decodedSize: Int? = nil)
     /// A 7z PPMd coder's stream (method 030401: ``PPMd7zDecoder``). Streams.
     ///
     /// - Parameters:
@@ -110,7 +114,7 @@ public enum DecompressionFormat: Hashable, Sendable {
     /// LZBITMAP, and LZRAVEN, which decode only whole buffers (``Decompressor/decompressAll(_:into:decodedSize:)``).
     public var isStreamable: Bool {
         switch self {
-        case .deflate, .deflate64, .brotli, .zstd, .bzip2, .lzma, .xz, .lzma2, .lzfse, .lz4(framed: true), .lz4Frame, .lzw, .lzip, .stuffIt, .lha, .ppmd7z: true
+        case .deflate, .deflate64, .brotli, .zstd, .bzip2, .lzma, .xz, .lzma2, .lzfse, .lz4(framed: true), .lz4Frame, .lzw, .lzip, .stuffIt, .lha, .pkzip, .ppmd7z: true
         case .lzvn, .lz4(framed: false), .lzbitmap, .lzraven: false
         }
     }
@@ -204,6 +208,7 @@ public enum DecompressionFormat: Hashable, Sendable {
         case .lzip: LzipDecoder.maximumUnitByteCount
         case let .stuffIt(coding, _): coding.maximumUnitByteCount
         case let .lha(coding, _): coding.maximumUnitByteCount
+        case .pkzip: PKZIPDecoder.maximumUnitByteCount
         case .ppmd7z: PPMd7zDecoder.maximumUnitByteCount
         case .lzvn, .lz4(framed: false), .lzbitmap, .lzraven: nil
         }
@@ -245,7 +250,7 @@ public struct Decompressor: ~Copyable {
 
     /// Which decoder the current format uses.
     private enum Codec {
-        case none, deflate, deflate64, brotli, zstd, bzip2, lzma, xz, lzfse, lzvn, lz4Raw, lz4Framed, lzbitmap, lzraven, lz4Frame, lzw, lzip, stuffIt, lha, ppmd7z
+        case none, deflate, deflate64, brotli, zstd, bzip2, lzma, xz, lzfse, lzvn, lz4Raw, lz4Framed, lzbitmap, lzraven, lz4Frame, lzw, lzip, stuffIt, lha, pkzip, ppmd7z
     }
 
     private var codec: Codec
@@ -279,6 +284,7 @@ public struct Decompressor: ~Copyable {
     private var lzip: LzipDecoder?
     private var stuffIt: StuffItDecoders?
     private var lha: LHADecoders?
+    private var pkzip: PKZIPDecoder?
     private var ppmd7z: PPMd7zDecoder?
 
     /// The default ``maximumDictionarySize``: 4 GiB, more than any raw LZMA or xz header can state (their dictionary
@@ -408,6 +414,11 @@ public struct Decompressor: ~Copyable {
             codec = .lha
             if lha == nil { lha = LHADecoders(maximumMemory: maximumDictionarySize) }
             try lha!.reset(coding, decodedSize: decodedSize)
+        case let .pkzip(coding, decodedSize):
+            guard let decodedSize, decodedSize >= 0 else { throw .invalidValue }
+            codec = .pkzip
+            if pkzip == nil { pkzip = PKZIPDecoder(maximumWindowSize: maximumDictionarySize) }
+            try pkzip!.reset(coding, decodedSize: decodedSize)
         case let .ppmd7z(parameters, decodedSize):
             codec = .ppmd7z
             if ppmd7z == nil { ppmd7z = PPMd7zDecoder(maximumMemorySize: maximumDictionarySize) }
@@ -452,6 +463,7 @@ public struct Decompressor: ~Copyable {
         lzip = nil
         stuffIt = nil
         lha = nil
+        pkzip = nil
         ppmd7z = nil
     }
 
@@ -544,6 +556,7 @@ public struct Decompressor: ~Copyable {
         case .lzip: !streamPending && { switch lzip { case let .some(d): d.isFinished; case .none: false } }()
         case .stuffIt: switch stuffIt { case let .some(d): d.isFinished; case .none: false }
         case .lha: switch lha { case let .some(d): d.isFinished; case .none: false }
+        case .pkzip: switch pkzip { case let .some(d): d.isFinished; case .none: false }
         case .ppmd7z: switch ppmd7z { case let .some(d): d.isFinished; case .none: false }
         case .none, .lzvn, .lz4Raw, .lzbitmap, .lzraven: false
         }
@@ -579,6 +592,7 @@ public struct Decompressor: ~Copyable {
         case .lzip: try lzip!.decompress(input, into: &output)
         case .stuffIt: try stuffIt!.decompress(input, into: &output)
         case .lha: try lha!.decompress(input, into: &output)
+        case .pkzip: try pkzip!.decompress(input, into: &output)
         case .ppmd7z: try ppmd7z!.decompress(input, into: &output)
         case .lzvn, .lz4Raw, .lzbitmap, .lzraven: throw .unsupported
         case .none: throw .invalidValue
@@ -720,6 +734,8 @@ public struct Decompressor: ~Copyable {
             guard case let .lha(coding, statedSize)? = format else { preconditionFailure("LHA's format") }
             try lha!.reset(coding, decodedSize: statedSize)
             consumed = try lha!.decompressAll(input, into: &output)
+        case .pkzip:
+            consumed = try pkzip!.decompressAll(input, into: &output)
         case .ppmd7z:
             guard case let .ppmd7z(parameters, statedSize)? = format else { preconditionFailure("7z PPMd's format") }
             try ppmd7z!.reset(parameters, decodedSize: statedSize)
@@ -814,7 +830,7 @@ public struct Decompressor: ~Copyable {
             return XZ.lastStreamSize(input)
         case let .lzma(_, uncompressedSize, _):
             return uncompressedSize
-        case let .ppmd7z(_, decodedSize), let .lha(_, decodedSize):
+        case let .ppmd7z(_, decodedSize), let .lha(_, decodedSize), let .pkzip(_, decodedSize):
             return decodedSize
         case .lz4(framed: true):
             return LZ4Decoder.framedSize(input)
@@ -893,6 +909,7 @@ extension Decompressor: ResettableByteTransform {
         case .lzip: try lzip!.transform(input, into: &output, flush: flush)
         case .stuffIt: try stuffIt!.transform(input, into: &output, flush: flush)
         case .lha: try lha!.transform(input, into: &output, flush: flush)
+        case .pkzip: try pkzip!.transform(input, into: &output, flush: flush)
         case .ppmd7z: try ppmd7z!.transform(input, into: &output, flush: flush)
         case .lzvn, .lz4Raw, .lzbitmap, .lzraven: throw .unsupported
         case .none: throw .invalidValue

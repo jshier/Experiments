@@ -14,6 +14,8 @@ import IssueReporting
         public var failure: CommandLineTool.Failure?
         /// Homebrew links a copy of the command too (in its own folder).
         public var isLinkedByHomebrew = false
+        /// Reads the status: the last one asked for is the one shown.
+        @StoreTaskID public var statusRead
         /// An install or uninstall is running: the buttons are disabled.
         public var isWorking = false
         /// `nil`: this build has no command (previews), or the status hasn't been read yet.
@@ -49,13 +51,27 @@ import IssueReporting
         Update { state, action in
             switch action {
             case .applicationBecameActive, .paneAppeared:
-                state.refresh(from: installer.status())
+                readStatus(state)
 
             case .installButtonTapped, .updateButtonTapped:
                 perform(.install, in: &state)
 
             case .uninstallButtonTapped:
                 perform(.uninstall, in: &state)
+            }
+        }
+    }
+
+    /// Reads the status, off the main actor. (An install or uninstall running reads it as it ends.)
+    private func readStatus(_ state: State) {
+        guard !state.isWorking else { return }
+        store.addTask {
+            // The one asked for before: `addTask(id:)` leaves it running beside this one.
+            store.statusRead.cancel()
+            try await withStoreTaskCancellation(id: store.statusRead) {
+                let status = await installer.status()
+                try Task.checkCancellation()
+                try store.modify { $0.refresh(from: status) }
             }
         }
     }
@@ -67,10 +83,12 @@ import IssueReporting
         state.failure = nil
         state.isWorking = true
         store.addTask {
+            // What it finds is about to change.
+            store.statusRead.cancel()
             var failure: CommandLineTool.Failure?
             do throws(CommandLineTool.Failure) {
                 do throws(CommandLineTool.Failure) {
-                    try installer.perform(action)
+                    try await installer.perform(action)
                 } catch .needsAdministrator {
                     try await installer.performAsAdministrator(action)
                 }
@@ -79,7 +97,7 @@ import IssueReporting
             } catch {
                 failure = error
             }
-            let status = installer.status()
+            let status = await installer.status()
             try store.modify { state in
                 state.isWorking = false
                 state.failure = failure
@@ -113,9 +131,9 @@ public struct CommandLineStatus: Equatable, Sendable {
 /// the administrator prompt), so tests control it.
 public protocol CommandLineInstaller: Sendable {
     /// `nil` in a build without the command.
-    func status() -> CommandLineStatus?
+    func status() async -> CommandLineStatus?
     /// Installs or uninstalls as the user. Throws `.needsAdministrator` where the user can't write.
-    func perform(_ action: CommandLineTool.Action) throws(CommandLineTool.Failure)
+    func perform(_ action: CommandLineTool.Action) async throws(CommandLineTool.Failure)
     /// Installs or uninstalls as an administrator (the system's password prompt; `.cancelled` when it's dismissed).
     func performAsAdministrator(_ action: CommandLineTool.Action) async throws(CommandLineTool.Failure)
 }
@@ -130,41 +148,46 @@ public extension FeatureEnvironmentValues {
     var commandLineInstaller: any CommandLineInstaller = UnimplementedCommandLineInstaller()
 }
 
-/// The app's own command (``CommandLineTool/embedded(in:directory:)``), linked in /usr/local/bin.
+/// The app's own command (``CommandLineTool/embedded(in:directory:)``), linked in /usr/local/bin. Everything it does asks
+/// the file system: never on the main actor.
 public struct LiveCommandLineInstaller: CommandLineInstaller {
     /// `nil` in a build without it.
-    public let tool: CommandLineTool?
+    private let tool: @Sendable () -> CommandLineTool?
 
-    public init(tool: CommandLineTool?) {
+    /// `tool` is found when it's used, not here: the app makes its installer on the main actor.
+    public init(tool: @autoclosure @escaping @Sendable () -> CommandLineTool?) {
         self.tool = tool
     }
 
-    public func status() -> CommandLineStatus? {
-        guard let tool else { return nil }
+    @concurrent
+    public func status() async -> CommandLineStatus? {
+        guard let tool = tool() else { return nil }
         let homebrew = CommandLineTool(tool: tool.tool, directory: CommandLineTool.homebrewDirectory)
         return CommandLineStatus(state: tool.state, isLinkedByHomebrew: homebrew.state == .installed)
     }
 
-    public func perform(_ action: CommandLineTool.Action) throws(CommandLineTool.Failure) {
-        guard let tool else { return }
+    @concurrent
+    public func perform(_ action: CommandLineTool.Action) async throws(CommandLineTool.Failure) {
+        guard let tool = tool() else { return }
         switch action {
         case .install: try tool.install()
         case .uninstall: try tool.uninstall()
         }
     }
 
+    @concurrent
     public func performAsAdministrator(_ action: CommandLineTool.Action) async throws(CommandLineTool.Failure) {
-        try await tool?.runAsAdministrator(action)
+        try await tool()?.runAsAdministrator(action)
     }
 }
 
 struct UnimplementedCommandLineInstaller: CommandLineInstaller {
-    func status() -> CommandLineStatus? {
+    func status() async -> CommandLineStatus? {
         reportIssue("UnimplementedCommandLineInstaller.\(#function)")
         return nil
     }
 
-    func perform(_ action: CommandLineTool.Action) throws(CommandLineTool.Failure) {
+    func perform(_ action: CommandLineTool.Action) async throws(CommandLineTool.Failure) {
         reportIssue("UnimplementedCommandLineInstaller.\(#function)")
     }
 

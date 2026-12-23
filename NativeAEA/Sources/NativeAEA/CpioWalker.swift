@@ -152,6 +152,12 @@ enum CpioPolicy {
     case xip
     /// A `.cpio` or `.cpgz`, as `cpio -i` and Archive Utility write it: files plain, every entry's time.
     case archive
+    /// As ``archive``, with files cut into members of `memberSize` bytes, one after another under one name, the last shorter:
+    /// `pkgbuild --large-payload`'s, whose cpio can't say a size over 8 GB. (Its members of a file have inodes of their own, or a
+    /// hard-linked file's one.)
+    case segmented(memberSize: Int)
+
+    var isXIP: Bool { if case .xip = self { true } else { false } }
 }
 
 /// Walks a cpio stream (odc, newc, or crc, entry by entry) across decoded chunks, routing its entries to an
@@ -205,7 +211,13 @@ enum CpioWalker {
         // Only a `.xip`'s walk may stop once the sink wants nothing more (``ArchiveSink/isWalkComplete``): its policy
         // never gathers a `._NAME`, so nothing later belongs to an entry already walked. Another cpio's `._NAME` can come
         // anywhere after its file.
-        let stopsWhenComplete = policy == .xip
+        let stopsWhenComplete = policy.isXIP
+        // A file of a segmented payload whose last member was a full one, not ended yet: the next member under its name goes on
+        // with it. Its name, and its bytes so far.
+        let memberSize: Int? = if case let .segmented(size) = policy { size } else { nil }
+        var isOpen = false
+        var openName: [UInt8] = []
+        var openBytes = 0
         while let chunk = try await source.nextBlock() {
             let buffer = chunk.buffer.index, segment = chunk.index
             let start = chunk.rawOffset
@@ -280,14 +292,44 @@ enum CpioWalker {
                     if nameCount == 10, headerBytes.extracting(size..<(size + nameCount)).hasPrefix(Byte10(ascii: "TRAILER!!!")) {
                         position = headerStart + count
                         ended = true
+                        if isOpen {
+                            isOpen = false
+                            try await sink.endEntry()
+                        }
                         try await flushHeld(&held, order: heldOrder, into: &sink)
                         break
                     }
-                    let entry = try entryHeader(header, type: type, bytes: headerBytes, headerSize: size, linkOffset: dataOffset, policy: policy)
+                    var entry = try entryHeader(header, type: type, bytes: headerBytes, headerSize: size, linkOffset: dataOffset, policy: policy)
                     let bodyStart = headerStart + count
+                    if let memberSize {
+                        let name = headerBytes.extracting(size..<(size + nameCount))
+                        if isOpen {
+                            if type == .regularFile, header.fileSize > 0, header.fileSize <= memberSize, name.bytesEqual(openName.span.bytes) {
+                                position = bodyStart
+                                padded = header.isNewc
+                                inHeader = false
+                                dataStart = position - openBytes
+                                dataEnd = position + header.fileSize
+                                isOpen = header.fileSize == memberSize
+                                openBytes += header.fileSize
+                                continue
+                            }
+                            isOpen = false
+                            current = nil
+                            try await sink.endEntry()
+                        }
+                        // (Never a `._NAME` gathered below: those are at most `appleDoubleLimit`, under a full member's size.)
+                        if type == .regularFile, header.fileSize == memberSize {
+                            isOpen = true
+                            openName.removeAll(keepingCapacity: true)
+                            openName.append(copying: name)
+                            openBytes = memberSize
+                            entry.mayContinue = true
+                        }
+                    }
                     // (`ditto` gives them its files' link counts: hard-linked or not, they're attachments. One that
                     // isn't AppleDouble, by its magic, is the file it is.)
-                    if policy == .archive, type == .regularFile, header.fileSize >= 4, header.fileSize <= appleDoubleLimit,
+                    if !policy.isXIP, type == .regularFile, header.fileSize >= 4, header.fileSize <= appleDoubleLimit,
                        let path = entry.path, TarWalker.appleDoubleTarget(headerBytes.extracting(path.offset..<(path.offset + path.count)), into: &target) {
                         let following = pool.bytes(buffer, at: bodyStart - start, count: min(end - bodyStart, 4))
                         if following.byteCount < 4 {
@@ -357,6 +399,7 @@ enum CpioWalker {
                     }
                     continue
                 }
+                if isOpen { continue }
                 try await sink.endEntry()
                 // Before the names held for it: once complete, none of them can be selected.
                 if stopsWhenComplete, sink.isWalkComplete { return }
@@ -419,7 +462,7 @@ enum CpioWalker {
             // unless the extraction asks for theirs (``AEAExtractionOptions/restoresXIPDirectoryTimes``; the sink drops
             // them).
             if type == .regularFile || type == .directory { entry.modificationTime = Timestamp(seconds: Int64(cpio.mtime)) }
-        case .archive:
+        case .archive, .segmented:
             entry.modificationTime = Timestamp(seconds: Int64(cpio.mtime))
         }
         switch type {
@@ -429,7 +472,7 @@ enum CpioWalker {
             entry.data = AAHeaderRange(offset: 0, count: cpio.fileSize)
             // `xip --expand`'s compression: LZVN forks for files over 16 KiB, stored by Disk's `StoragePolicy.lzvnForks`
             // (whether one pays, and PNGs, are decided with the data: the rest of `.xipExpand`'s rules).
-            if policy == .xip, cpio.fileSize > xipCompressionThreshold { entry.diskCompression = 8 }
+            if policy.isXIP, cpio.fileSize > xipCompressionThreshold { entry.diskCompression = 8 }
             entry.blobByteCount = cpio.fileSize
             // A file with other names: the first one written, the others linked to it.
             // (`dev` mixed by a multiplication: newc's is its major and minor, 64 bits together.)

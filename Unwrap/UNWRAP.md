@@ -1,36 +1,23 @@
 # Inside Unwrap: an archive app and a command-line tool that share one fast engine
 
 Unwrap is a macOS app that replaces Archive Utility, and `unwrap` is a command-line tool inside it. Both open the same
-archives, in every format the repository's Native packages read, entirely in Swift: ZIP, 7z, RAR, StuffIt, Apple
-Archive and Apple Encrypted Archive, Xcode's `.xip`, XAR, tar, cpio, the single-file compressors, and the classic Mac
-encodings. The app expands an archive beside itself, or opens an **inspector** that draws the archive's contents as a
-map you can zoom into byte by byte. The tool does the same from a shell. This document explains how the pieces fit,
-why the app's windows stay smooth with an archive of 167,552 entries, and why the tool runs several times faster than
-the tools it replaces.
+archives through one layer of Swift. This document explains how the pieces fit, why the app's windows stay smooth with
+an archive of 167,552 entries, how to write SwiftUI and TCA26 features that stay that way, and why the tool runs
+several times faster than the tools it replaces.
 
-**Who it is for.** You write Swift, and you have used SwiftUI enough to know a `View` has a `body`. Everything past
-that is built from first principles here: what makes SwiftUI redraw, which thread runs what, why a list can cost more
-than the rows it shows, how a process's launch costs instructions before `main` runs, and how a program that writes a
-hundred thousand files decides how many of them to write at once. No knowledge of archive formats is assumed.
+**What Unwrap is.** It expands ZIP, 7z, RAR, StuffIt, LHA, Microsoft cabinets, Apple Archive and Apple Encrypted
+Archive, Xcode's `.xip`, XAR, Debian and RPM packages, `ar`, tar, cpio, compressed files, and the classic Mac
+encodings, including sets split into parts. The app expands an archive beside itself, or opens an **inspector** that
+draws its contents as a map you can zoom into byte by byte. The tool does the same from a shell.
 
-**Where it comes from.** Every example is from the repository: the app in `Unwrap/Unwrap/`, the shared layer in
-`NativeArchives/Sources/`, the formats in the `Native*` packages, and the writing layer in `Disk/`. Every number is from
-the measurements in `Unwrap/RESULTS.md` and `Unwrap/COMPARISONS.md`, or from the investigations recorded in
-`LESSONS.md`. The sibling documents cover the layers underneath: [APFS.md](../Disk/APFS.md) explains the file system
-and how Disk writes a tree, [CONCURRENCY.md](../Bytes/CONCURRENCY.md) the Swift concurrency the decoders and writers
-run on, and [OPTIMIZATION.md](../Bytes/OPTIMIZATION.md) the Bytes APIs and codecs that decode the formats. A part of
-this document revisits the architecture of the app's earlier name, Nunarchiver, which was written up on 2026-11-19; what
-is still true is kept, and what changed is updated.
+**How to read it.** Sections 1 and 2 describe the architecture, section 3 the interface, and section 4 the tool; each
+term is in **bold** where it is defined and collected in the [Glossary](#glossary). [APFS.md](../Disk/APFS.md),
+[CONCURRENCY.md](../Bytes/CONCURRENCY.md), and [OPTIMIZATION.md](../Bytes/OPTIMIZATION.md) cover the layers underneath.
 
-**How to read it.** Each term is in **bold** where it is defined, and the [Glossary](#glossary) collects them. Every
-number is followed by an HTML comment naming its source, which rendered Markdown hides and the online page shows on
-request. The online page draws the figures as interactive diagrams you can step through; in the Markdown, each figure
-has a text version in its place.
-
-**The machine.** Unless a section says otherwise, numbers are from an Apple M3 Ultra (24 performance and 8 efficiency
-cores, 256 GB), macOS 27.3, release builds, with the Xcode 27.3 toolchain. A few older rows are from macOS 27.2.1 on the
-same machine, and each says so.
-<!-- src: sysctl -n machdep.cpu.brand_string hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu on the authoring machine (Apple M3 Ultra, 24, 8); Unwrap/COMPARISONS.md "2026-12-19: archive inspection, the selection followups, and the `.aea`'s mapping" (M3 Ultra 24P+8E, 256 GB, macOS 27.3 (26C62)); Unwrap/RESULTS.md "2026-12-13: 1.2.0 against 1.1.2" (macOS 27.2.1 (26B131)) -->
+**The machine.** Numbers are from an Apple M3 Ultra (24 performance and 8 efficiency cores, 256 GB), macOS 27.3 and
+27.3.1, release builds with Xcode 27.3 and Swift 6.4.4. A few rows are from macOS 27.2.1 on the same machine, and each
+says so.
+<!-- src: Unwrap/COMPARISONS.md "2026-12-22: 1.4.0, against 1.3.2 and every other tool" (M3 Ultra 24P+8E, 256 GB, macOS 27.3.1, Swift 6.4.4); Unwrap/RESULTS.md "2026-12-13: 1.2.0 against 1.1.2" (macOS 27.2.1) -->
 
 ## Contents
 
@@ -47,7 +34,6 @@ same machine, and each says so.
     writers](#25-the-pipeline-inside-a-format-chunks-a-walker-and-writers)
   - [2.6 The command: one library, two executables](#26-the-command-one-library-two-executables)
   - [2.7 The app: features, clients, and windows](#27-the-app-features-clients-and-windows)
-  - [2.8 What changed since the Nunarchiver page](#28-what-changed-since-the-nunarchiver-page)
 - [3. How the interface stays fast](#3-how-the-interface-stays-fast)
   - [3.1 What SwiftUI does, and what it costs](#31-what-swiftui-does-and-what-it-costs)
   - [3.2 The rule: the main actor draws, nothing else](#32-the-rule-the-main-actor-draws-nothing-else)
@@ -62,6 +48,7 @@ same machine, and each says so.
   - [3.11 Progress without pushing](#311-progress-without-pushing)
   - [3.12 Search and selection](#312-search-and-selection)
   - [3.13 Measuring frames](#313-measuring-frames)
+  - [3.14 Writing the views and features: SwiftUI and TCA26](#314-writing-the-views-and-features-swiftui-and-tca26)
 - [4. The command-line tool](#4-the-command-line-tool)
   - [4.1 What it does](#41-what-it-does)
   - [4.2 Launch cost](#42-launch-cost)
@@ -76,20 +63,22 @@ same machine, and each says so.
 
 ### 1.1 One engine, two front ends
 
-Unwrap began as Nunarchiver, a tool for Apple's `.aea`, `.aar`, and `.xip` archives, and grew into a replacement for
-Archive Utility that reads every format its sibling packages implement. It is two programs built from one library:
+Unwrap is two programs built from one library:
 
-- **The app** (`Unwrap/Unwrap/`, an Xcode project, TCA26 for its state) opens archives from Finder, a drop, or the open
-  panel. It either expands them, as Archive Utility does, or opens an inspector window for the archive's contents.
-- **The tool** (`unwrap`) is `NativeArchives`' `UnwrapCommand` library behind a five-line `main`, built twice: as a
-  SwiftPM executable, and as the copy the app embeds at `Contents/Helpers/unwrap`, which Settings can install into
-  `/usr/local/bin`. The two are the same code, and their output was compared for identical text, exit statuses, and
-  trees over a set of archives.
-<!-- src: Unwrap/RESULTS.md "2026-12-13: 1.2.0 against 1.1.2" ("One tool": the two mains are the same five lines; 8 archives x list, test, extract with -d, expand beside: identical stdout, stderr, exit status, and trees; 0 differences); PACKAGES.md "NativeArchives" and "Unwrap" rows -->
+- **The app** (an Xcode project, with TCA26 for its state) opens archives from Finder, a drop, or the open panel. It
+  either expands them, as Archive Utility does, or opens an inspector window for the archive's contents.
+- **The tool** (`unwrap`) is the `UnwrapCommand` library of NativeArchives (the layer over every format) behind a
+  five-line `main`, built twice: as a SwiftPM executable, and as the copy the app embeds at
+  `Contents/Helpers/unwrap`, which Settings can install into `/usr/local/bin`. The two are the same code, and they give
+  identical output, exit statuses, and trees.
+<!-- src: Unwrap/RESULTS.md "2026-12-13: 1.2.0 against 1.1.2" ("One tool": identical stdout, stderr, exit status, trees); Unwrap/Unwrap/CommandLineTool.swift -->
 
-Neither front end knows a format. Both ask one layer, NativeArchives, to open a path, and it returns an `Archive` that
-can extract, list, verify, and read entries, whatever the format. A new format adds an adapter to that layer, and the
-app and the tool gain it with no code of their own ([section 2.3](#23-nativearchives-archive-and-archivereading)).
+Neither front end knows a format. Both ask NativeArchives to open a path, and it returns an `Archive` that can extract,
+list, verify, and read entries, whatever the format. A new format adds an adapter to that layer, and the app and the
+tool gain it with no code of their own ([section 2.3](#23-nativearchives-archive-and-archivereading)). One exception
+is a matter of registration: archives inside Windows programs (`.exe` self-extractors and installers that hold a
+cabinet) are opened by the tool, and the app does not claim `.exe` files.
+<!-- src: ~/Scratch/unwrap-release.noindex/notes-1.4.0.md ("Archives inside Windows programs (.exe), with the unwrap tool") -->
 
 ### 1.2 What an expansion does, as Archive Utility does it
 
@@ -100,26 +89,28 @@ the quarantine flag that Gatekeeper reads is set on what came from the internet.
 folder beside the archive, and the finished tree is moved into place at the end, so a failed or cancelled expansion
 leaves nothing behind but a folder that is removed in the background.
 
-NativeArchives' `ArchiveExpansion` does all of that on Disk's staging: it sweeps stale staging folders, stages,
-extracts, publishes the result under the right name, and discards what a failure leaves. The app and `unwrap`'s default
-command (`expand`) call the same function, which is why they give the same trees.
-<!-- src: NativeArchives/Sources/NativeArchives/ArchiveExpansion.swift; PACKAGES.md "NativeArchives" row (`ArchiveExpansion` (Archive Utility's expansion on Disk's staging: sweep, stage, extract, `publishUnwrapped`, discard in the background)) -->
+NativeArchives' `ArchiveExpansion` does all of that on the staging of Disk (the package that writes trees to the file
+system): it sweeps stale staging folders, stages, extracts, publishes the result under the right name, and discards
+what a failure leaves. The app and `unwrap`'s default command (`expand`) call the same function, which is why they
+give the same trees.
+<!-- src: NativeArchives/Sources/NativeArchives/ArchiveExpansion.swift -->
 
 An expansion that crashes mid-way is handled too: the app keeps a journal of the folders it is expanding in
-(`Application Support/Unwrap/Sweep Folders.json`) and sweeps them at the next launch.
+(a file in `Application Support/Unwrap` for each running copy) and sweeps them at the next launch.
 <!-- src: PACKAGES.md "Unwrap" row (a journal of folders being expanded in, swept at the next launch after a crash or force quit) -->
 
 ### 1.3 The headline
 
-Expanding Xcode 27.3 RC's two archives, the `.xip` (what you download from Apple) and the `.aea` (its encrypted-archive
-form), 167,000 entries each, took Archive Utility 54 and 72 seconds, took Unwrap 11.5 and 9.4 to 9.8 seconds by wall
-time around the whole launch, and took `unwrap` on the command line 10.2 and 8.2 seconds. The tool Apple ships for
-`.xip` files, `xip --expand`, takes 47.5 seconds for the same archive.
-<!-- src: Unwrap/RESULTS.md "2026-12-13: 1.2.0 against 1.1.2" ("Archive Utility on the RC archives": .xip 53.76-53.98 s against Unwrap open -W 11.49-11.63 s; .aea 72.16-73.05 against 9.42-9.82; macOS 27.2.1); Unwrap/COMPARISONS.md "2026-12-19: archive inspection…" (`unwrap` .xip 10.17 s, .aea 8.24 s; `xip --expand` 47.5 s (4.7x; 186 s CPU)) -->
+Expanding the two forms of Xcode 27.3 RC, the `.xip` you download from Apple and its `.aea` encrypted-archive form
+(167,000 entries each), takes Unwrap 9.87 and 8.05 seconds, or 11.31 and 9.34 seconds by wall time around a whole
+launch. `unwrap` on the command line takes 10.99 and 8.55 seconds, and the tool Apple ships for `.xip` files,
+`xip --expand`, takes 49.6. Archive Utility takes 54 and 73 seconds against an earlier Unwrap's 11.5 and 9.4 to 9.8,
+all on macOS 27.2.1 and measured around the launch.
+<!-- src: Unwrap/RESULTS.md "2026-12-22: 1.4.0's app" (public README's tables: .xip 9.87 (open -W 11.31), .aea 8.05 (9.34), minimum of three) and "2026-12-13: 1.2.0 against 1.1.2" (Archive Utility 53.76-53.98 / 72.16-73.05 against 11.49-11.63 / 9.42-9.82; macOS 27.2.1); Unwrap/COMPARISONS.md 2026-12-22 (unwrap 10.990, 8.546; xip 49.638) -->
 
-The rest of this document is about why. The short answer has three parts, each a section below: decode on every core
-and write to the file system only as fast as it can take files (sections 2 and 4), keep every thread that is not
-drawing away from the main actor (section 3), and spend nothing before the first byte is read (section 4.2).
+The rest of this document is about why. The short answer has three parts: decode on every core and write to the file
+system only as fast as it can take files (sections 2 and 4), keep everything that is not drawing away from the main
+actor (section 3), and spend as little as possible before the first byte is read (section 4.2).
 
 ## 2. Architecture
 
@@ -134,23 +125,23 @@ The layers, from the bottom (a text version of the figure):
 | Layer | Packages | What it knows | What it never knows |
 |---|---|---|---|
 | Bytes | `Bytes`, `BytesCompression`, `BytesCrypto`, `BytesAsync` | cursors, SIMD scans, every codec and cipher, waiting primitives | any archive format |
-| Formats | `NativeZipArchive`, `Native7z`, `NativeRar`, `NativeStuffIt`, `NativeAEA`, `NativeMacEncodings` | one container's headers, entries, methods, encryption | the others, or any window |
+| Formats | `NativeZipArchive`, `Native7z`, `NativeRar`, `NativeStuffIt`, `NativeLha`, `NativeCab`, `NativeAEA`, `NativeMacEncodings` | one family of containers: headers, entries, methods, encryption | the others, or any window |
 | Disk | `Disk` | writing a tree: contained paths, staging, writers, metadata, `decmpfs`, quarantine, progress counters | what format the entries came from |
-| NativeArchives | `Archive`, `ArchiveReading` adapters, `ArchiveExpansion`, `ExpansionAdmission`, `UnwrapCommand` | which format a path is, one set of options, results, and errors | how any decoder works |
+| NativeArchives | `Archive`, `ArchiveReading` adapters, `ArchiveExpansion`, `ExpansionAdmission`, `UnwrapCommand` | which format a path is, which files make its set, one set of options, results, and errors | how any decoder works |
 | Front ends | the app's TCA26 features and windows; the `unwrap` executable | what to show, when | any format |
 <!-- /viz -->
-<!-- src: AGENTS.md "Repository" table and "Shared designs"; PACKAGES.md "NativeArchives", "Disk", and format rows -->
+<!-- src: PACKAGES.md "NativeArchives", "Disk", and format rows -->
 
 ### 2.2 The formats and the shape they share
 
 Each format package is a complete reader and extractor of its container, built on Bytes' cursors and BytesCompression's
-decoders, with no use of zlib, libarchive, or any C library for the algorithms. They differ in what they read, but the
-repository's "Shared designs" rules give them one shape so the layer above has no special cases:
+decoders, with no use of zlib, libarchive, or any C library for the algorithms. They differ in what they read, but they
+keep one shape, so the layer above has no special cases:
 
 - **Decoders** take their limits at `init` (a window or dictionary size past the limit throws before anything is
-  allocated), take per-stream parameters in `reset(…)`, and decode with
-  `decompress(_:into:) -> TransformProgress`. A call given input or room makes progress unless it returns `.needsInput`
-  with fewer bytes unconsumed than a unit needs, so no driver counts stalls.
+  allocated), take per-stream parameters in `reset(…)`, and decode with `decompress(_:into:) -> TransformProgress`. A
+  call given input or room makes progress unless it returns `.needsInput` with fewer bytes unconsumed than a unit needs,
+  so no driver counts stalls.
 - **Extractors** embed Disk's `ExtractionSettings` rather than copying its fields, run through Disk's
   `Extraction.run`, report through Disk's polled `ExtractionProgress`, and make their failures the format's own with
   `EntryError.flattened`.
@@ -165,7 +156,7 @@ archive, and a ZIP with WinZip AES the same way: each is an adapter's three or f
 
 ### 2.3 NativeArchives: `Archive` and `ArchiveReading`
 
-`Archive` is the layer's public face. `Archive.open(_:credentials:)` detects the format (first bytes, then extension),
+`Archive` is the layer's public face. `Archive.open(at:credentials:)` detects the format (first bytes, then extension),
 opens the matching reader, and returns an `Archive` whose `extract`, `verify`, `catalog`, and `read` do what their names
 say. Behind it is one protocol, `ArchiveReading`, and one enum of readers:
 
@@ -173,6 +164,7 @@ say. Behind it is one protocol, `ArchiveReading`, and one enum of readers:
 package protocol ArchiveReading: Sendable {
     var format: ArchiveFormat { get }
     var knownEntryCount: Int? { get }
+    var problems: [ArchiveFailure] { get }   // what is wrong with the archive itself
     func close()
     @concurrent func extract(into destination: Destination, options: ArchiveOptions) async throws(ArchiveError) -> ArchiveSummary
     @concurrent func verify(options: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure]
@@ -189,9 +181,7 @@ run on it (a `nonisolated async` method runs on its caller's actor under the app
 every call that opens an archive or walks it says it never waits on the caller's actor
 ([section 3.2](#32-the-rule-the-main-actor-draws-nothing-else)). The second is typed throws, `throws(ArchiveError)`:
 every entry point declares the one error type, an enum composed from each package's own error (`zip`, `appleArchive`,
-`disk`, `credential`, `cancelled`), so callers switch over cases instead of casting an `any Error`. (The repository's
-rule is to write `do throws(E)` where a `do`/`catch` would otherwise box; this document does not measure the cost of the
-conversion between layers.)
+`disk`, `credential`, `cancelled`), so callers switch over cases instead of casting an `any Error`.
 
 `Archive.reading` is the only `switch` over the reader enum, which has one case per container:
 
@@ -202,23 +192,43 @@ package enum Reader: Sendable {
     case appleArchive(AppleArchiveFile)
     case xip(XIPArchive)
     case compressedFile(CompressedFile)
-    case stream(StreamArchive)          // a tar or cpio archive, plain or compressed
+    case stream(StreamArchive)          // tar, cpio, ar, or RPM, plain or compressed
     case macEncoded(MacEncodedFile)     // MacBinary, BinHex, uuencode, AppleSingle
     case sevenZip(SevenZipArchive, password: String?)
     case rar(RarArchive)
     case stuffIt(StuffItArchive, password: String?)
+    case lha(LhaArchive)
+    case cabinet(CabinetArchive)
     case xar(XARArchive)
+    case debian(DebianPackage)
+    case splitFile(SplitFile)           // numbered parts of a file in none of these formats
 }
 ```
 <!-- src: NativeArchives/Sources/NativeArchives/Archive.swift (`Archive.Reader`, trimmed) -->
 
-A new format adds its `Reader` case, its arm in `Archive.reading`, an adapter file (`ZipReading.swift`,
-`RarReading.swift`, and so on), its `ArchiveFormat`, and its `ArchiveError` case. The app and the tool need nothing.
+A new format adds its `Reader` case, its arm in `Archive.reading`, an adapter (`ZipReading`, `RarReading`, and so
+on), its `ArchiveFormat`, and its `ArchiveError` case. The app and the tool need nothing.
 
 The layer also owns what is common to them: **credentials** (a password or key asked for once, the request carrying what
 kind it is), `ExpansionProgress` (what a row of the progress window or a terminal shows, built from Disk's counters),
-and the admission that decides how many expansions run together ([section
-4.4](#44-parallel-expansion-and-several-archives-at-once)).
+and the admission that decides how many expansions run together ([section 4.4](#44-parallel-expansion-and-several-archives-at-once)).
+
+#### Sets of files, and damage
+
+An archive is not always one file. RAR splits into volumes, ZIP has its `.z01`, `.z02`, …, `.zip` sets, and any file
+can be cut into numbered parts (`NAME.7z.001`). `ArchiveVolumeSet` groups files by name, so that any volume stands for
+its set, and a set opened twice, or with several of its parts selected, expands once. What is opened is an
+**archive source**: the file, or the parts joined, with the format detected from their bytes. Formats that find their
+own volumes are opened by path, the Apple formats, tar, cpio, and compressed files read the parts through Disk's
+multi-part input, and StuffIt, XAR, and the Mac encodings get them joined in a temporary file.
+<!-- src: NativeArchives/Sources/NativeArchives/ArchiveVolumeSet.swift; NativeArchives/ARCHITECTURE.md §1 ("ArchiveSource", "A set is one archive") -->
+
+A set that is not whole says so in every use, naming the file. Archives that are damaged in other ways do the same:
+`Archive.problems` lists what is wrong with the archive itself (a missing volume, a header that cannot be read and
+hides what follows), separately from what goes wrong with an entry. Extracting and verifying report them too. When every
+entry the archive lists is whole you still get them, with a warning, because the alternative is to show fewer files
+without a word.
+<!-- src: NativeArchives/Sources/NativeArchives/ArchiveReading.swift (`problems`); NativeArchives/ARCHITECTURE.md §1; notes-1.4.0.md ("Damage that used to pass quietly is reported") -->
 
 ### 2.4 Disk: writing the tree
 
@@ -239,20 +249,34 @@ nothing uses Foundation's `Progress`. That choice is why the progress window cos
 3.11](#311-progress-without-pushing)).
 <!-- src: AGENTS.md (memory "Progress without Foundation Progress"; "Shared designs": Progress is Disk's `ExtractionProgress` (polled atomic counters), never Foundation's `Progress`) -->
 
+#### Archives that are not in the page cache
+
+A benchmark that rereads one file never sees the disk, because the second read comes from memory. An archive you have
+just copied, or open after a restart, does not: every mapped page that is touched for the first time is a page fault,
+and a decoder that takes them one at a time waits for the disk once per page. The mapped readers therefore use
+**read-ahead**: they ask for what is coming. The request is `fcntl` with `F_RDADVISE`, which queues the reads and returns at once;
+`madvise(MADV_WILLNEED)` on macOS waits while the pages are read (54 ms against 5 for 146 MB). The read-ahead is cut by
+positions in the file, in stretches of 16 MiB, and remembered in the mapping, so that many writers of small entries and
+parallel decoders ask once between them.
+<!-- src: LESSONS.md "Cold archives: the advice that waits, and a window its readers share (2026-12-22)"; Disk/Sources/Disk (MappedFile.ReadAhead) -->
+
+One 146 MB entry, not cached, without the read-ahead and with it: a stored ZIP takes 0.263 and 0.040 s, a stored 7z
+0.261 and 0.041, a deflated ZIP 0.249 and 0.144.
+<!-- src: Unwrap/COMPARISONS.md "2026-12-22: 1.4.0…" ("One 146 MB entry, 8 runs") -->
+
 ### 2.5 The pipeline inside a format: chunks, a walker, and writers
 
-The oldest of the format packages, NativeAEA (Apple's archives and Xcode's `.xip`), established the pipeline shape the
-others follow, and the earlier Nunarchiver architecture page documents it end to end. It has three parts.
+NativeAEA, the package for Apple's archives and Xcode's `.xip` (and for tar, cpio, `ar`, Debian, and RPM through its
+streaming layer), shows the pipeline shape most clearly. It has three parts.
 
 A **chunk source** decodes the archive into large buffers with many decoders. An AEA archive is cut into segments whose
 table is known once the headers are read, so every decoder claims the next segment with one atomic add, reads it, checks
 its MAC, decrypts, and decodes into a buffer. A `.xip` holds a pbzx stream of blocks whose sizes are known only by
 reading each block's header, so one producer reads the headers and queues jobs for the decoders. Both publish into
 numbered slots, and the consumer takes them in stream order. The decoders are child **tasks** of the call, not threads
-the library starts: the earlier page described threads, and since then everything runs on Swift concurrency's
-cooperative pool, with waits that suspend a task instead of blocking a thread
-([CONCURRENCY.md](../Bytes/CONCURRENCY.md)).
-<!-- src: NativeAEA/ARCHITECTURE.md "Chunk sources" and §9 ("There are no threads of the library's own: everything runs on Swift concurrency's cooperative pool… as child tasks of the call"); the earlier Nunarchiver Architecture page (artifact 623b0d38…, 2026-11-19), section 4 and 9 (threads, `--scheduler tasks`: since replaced) -->
+the library starts: everything runs on Swift concurrency's cooperative pool, with waits that suspend a task instead of
+blocking a thread ([CONCURRENCY.md](../Bytes/CONCURRENCY.md)).
+<!-- src: NativeAEA/ARCHITECTURE.md "Chunk sources" and §9 ("There are no threads of the library's own: everything runs on Swift concurrency's cooperative pool… as child tasks of the call") -->
 
 A **walker** (the calling task) takes the chunks in order and parses entry headers in place: it hands the sink
 a pointer into the buffer for each header and for each piece of a file's contents, and never copies a file's bytes. A
@@ -280,17 +304,16 @@ numbers have taken every buffer, segment 12 starves. Taking the buffer first mea
 has somewhere to put it. [CONCURRENCY.md](../Bytes/CONCURRENCY.md) treats this ordering, and the waiting primitives that
 implement it, in depth.
 
-The pipeline described on the earlier page has changed in detail. Unencrypted AEA segments are now read through a memory
-mapping on internal volumes with `madvise(MADV_WILLNEED)` per segment, instead of `pread` into per-thread buffers, and
-a listing or a verification takes three times the decoders' count of extra buffers. The shape is the same.
-<!-- src: NativeAEA/ARCHITECTURE.md "extraBuffers by reader" (three times the decoders when nothing holds buffers; four until 2026-12-19); Unwrap/RESULTS.md "2026-12-19, night: performance pass against 1.2.1, and late opens" (mapped segments, `willNeed`); LESSONS.md "A mapping faults every page, `willNeed` or not (2026-12-19)" -->
+Unencrypted AEA segments are read through a memory mapping on internal volumes, with `madvise(MADV_WILLNEED)` per
+segment.
+<!-- src: NativeAEA/ARCHITECTURE.md; Unwrap/RESULTS.md "2026-12-19, night: performance pass against 1.2.1, and late opens" (mapped segments, `willNeed`) -->
 
-The mapping was a real trade, and a good example of measuring before believing. It removes the read buffers and 200 MB
+The mapping is a real trade, and a good example of measuring before believing. It removes the read buffers and 200 MB
 of peak footprint (1.26 against 1.46 to 1.55 GB), but every 16 KB page of the 2.17 GB archive still takes its own page
 fault: 132,587 faults against 28 for positioned reads, even with the whole segment requested ahead. The extra work is
 kernel instructions (2 to 8 G of a roughly 1,020 G run) at identical cycles, system time, and wall time. A first
-version without the advice was 8.5% slower than positioned reads; with it, the `.aea` came out 5% faster than the
-previous release.
+version without the advice was 8.5% slower than positioned reads; with it, the `.aea` came out 5% faster than Unwrap
+1.2.1.
 <!-- src: Unwrap/RESULTS.md "2026-12-19, night: performance pass against 1.2.1, and late opens" (132,587 page faults against 28; 1.7 GB more resident; 2-8 G kernel instructions; cycles 401-404 G every run; peak footprint 1.26 against 1.46-1.55 GB); Unwrap/COMPARISONS.md "2026-12-19: archive inspection…" (mapping cost 8.5% against positioned reads; the .aea 5% faster than 1.2.1 and peaks at 1,256 MiB instead of 1,464) -->
 
 #### After the walk: the passes
@@ -303,10 +326,9 @@ come after everything else, so no file or hard link is ever created through one 
 and stays beneath the destination). A directory's times are set after everything inside it exists, and a read-only
 directory mode never blocks a child. Compressed files get their flags and times in one `fsetattrlist`: set separately,
 `fchflags` resets the modification time.
-<!-- src: NativeAEA/ARCHITECTURE.md §8 ("After the walk: links, metadata, directories": the passes' order and reasons) and §7 "The writers (Disk)" (one `fsetattrlist` with times, mode, owner, and flags; `fchflags` reset them); Disk/RESULTS.md "2026-12-18: the passes' claims spread, and a width of their own" (passes' own width `passWidth`); earlier Nunarchiver Architecture page §8 -->
+<!-- src: NativeAEA/ARCHITECTURE.md §8 ("After the walk: links, metadata, directories": the passes' order and reasons) and §7 "The writers (Disk)" (one `fsetattrlist` with times, mode, owner, and flags; `fchflags` reset them); Disk/RESULTS.md "2026-12-18: the passes' claims spread, and a width of their own" (passes' own width `passWidth`) -->
 
-The earlier page offered hard links made during the writes, which measured 11% slower on the `.xip` and went away with
-the move to Disk.
+Making hard links during the writes instead measures 11% slower on the `.xip`.
 <!-- src: NativeAEA/ARCHITECTURE.md §8 ("Making them during the writes… measured 11% slower on the xip and went with the move") -->
 
 #### Tasks, queues, and locks
@@ -388,8 +410,8 @@ broke builds when the app target and the tool target differed only in case: both
 
 ### 2.7 The app: features, clients, and windows
 
-The app is a **TCA26** app: state in value types, changes through actions, effects as tasks, and every side effect
-behind a **client** (a protocol the tests replace). Three features carry it:
+The app is a **TCA26** app (version 2 of the Composable Architecture): state in value types, changes through actions,
+effects as tasks, and every side effect behind a **client**, a protocol that tests replace. Three features carry it:
 
 - **`Archiver`** is the root. It owns the list of running expansions and open inspectors, decides what an opened archive
   does (expand or inspect), shows the progress window after a delay, polls progress, and handles quitting.
@@ -398,35 +420,16 @@ behind a **client** (a protocol the tests replace). Three features carry it:
 
 The boundary to the file system is the `ArchiveExpander` protocol: `expand(_:id:credentials:selection:)` does a whole
 job (staging, extraction, naming, publishing or discarding) and never throws, and `progress(of:)` is a plain read of the
-running expansion's counters. The live implementation calls NativeArchives; tests use a scripted one, so the unit
-tests (46 of them) run in debug in 0.02 to 0.04 s.
-<!-- src: Unwrap/Unwrap/ArchiveExpander.swift (doc comment of `ArchiveExpander`); LESSONS.md "Unwrap's three test sets (2026-12-19)" (unit tests on scripted clients in Debug: 46 tests, 0.02-0.04 s) -->
+running expansion's counters. The live implementation calls NativeArchives; tests use a scripted one.
+<!-- src: Unwrap/Unwrap/ArchiveExpander.swift -->
 
-The windows are not SwiftUI scenes. The launch window, each inspector, and the progress window are `NSWindow`s with an
-`NSHostingView`, made and closed by the app delegate as the store's state says, so windows follow TCA state. Two
-reasons: the app is background-only (`LSBackgroundOnly`) until it has a window to show, so that launching it to open a
-file never takes focus from the caller, and the progress window must appear without activating the app, which a scene
-cannot do. Several inspectors become tabs of one window through AppKit's window tabbing. Settings stays a SwiftUI
-`Settings` scene.
-<!-- src: Unwrap/DESIGN.md "Windows" (SwiftUI content in AppKit-hosted windows; several archives as tabs); LESSONS.md "An app that doesn't take focus when launched to open files (2026-12-11)" (only launching background-only never takes focus) -->
-
-### 2.8 What changed since the Nunarchiver page
-
-The earlier page, written for the tool before Unwrap existed, described `nunarchiver` as a synchronous
-`ParsableCommand` for three formats. What it described is still the core of NativeAEA, and what moved is in this table.
-
-| Then (2026-11-19) | Now |
-|---|---|
-| A command for `.aea`, `.aar`, and `.xip`, choosing a path by the file's first four bytes | `unwrap`, one command for every format: `Archive.open` detects it, and seven subcommands act on it |
-| The command was a synchronous `ParsableCommand`, with threads the library starts itself | an `AsyncParsableCommand` in a library both the tool and the app embed; the decoders and writers are child tasks on Swift concurrency's cooperative pool, with no threads of the packages' own |
-| No admission or progress rows are described | progress rows from the polled counters the app also reads, and several archives together, admitted by what they are ([section 4.4](#44-parallel-expansion-and-several-archives-at-once)) |
-| `.aea` segments read with `pread` into per-thread buffers | read through a mapping with `willNeed` where the volume allows ([section 2.5](#25-the-pipeline-inside-a-format-chunks-a-walker-and-writers)) |
-| The pool held decoders + 8 extra + writers + 1 buffers | `decoders + extraBuffers + held + walk`, with the extras three times the decoders when nothing holds buffers (listing, verifying) |
-| No app: results were a command's output | a TCA26 app on the same layer, with an inspector over a catalog feed |
-<!-- src: the earlier Nunarchiver Architecture page (claude.ai artifact 623b0d38…, 2026-11-19), sections 1, 4, 5, 7; NativeAEA/ARCHITECTURE.md "The buffer pool" and "`extraBuffers` by reader"; Unwrap/RESULTS.md heading note (Nunarchiver until 1.1, 2026-12-11); PACKAGES.md "NativeArchives" row -->
-
-What did not change is the discipline: a decoder takes a buffer before it claims work, jobs hold pointers and not
-copies, and a buffer's reference count, not a timer or a heuristic, decides when memory comes back.
+The windows are not SwiftUI scenes. The launch window, each inspector, and the progress window are `NSWindow`s with a
+hosting view, made and closed by the app delegate as the store's state says, so windows follow TCA state. Two reasons:
+the app is background-only (`LSBackgroundOnly`) until it has a window to show, so that launching it to open a file
+never takes focus from the caller, and the progress window must appear without activating the app, which a scene cannot
+do. Several inspectors become tabs of one window through AppKit's window tabbing. Settings stays a SwiftUI `Settings`
+scene.
+<!-- src: Unwrap/DESIGN.md "Windows"; Unwrap/Unwrap/AppDelegate.swift, HostedWindow.swift -->
 
 ## 3. How the interface stays fast
 
@@ -495,16 +498,16 @@ the views that read `snapshot` are invalidated. Its measured cost is 0.02 ms at 
 
 **`@concurrent`.** A TCA26 feature's effect task starts on the main actor. A dependency method declared
 `nonisolated async` and awaited there runs on the main actor too, under the approachable-concurrency settings
-(`NonisolatedNonsendingByDefault`). The app's first expander did its bookkeeping on the main thread while its child
-task did the work, and at launch, when the main thread is busy, each expansion's end waited 46 ms. The tell was several
-independent tasks all finishing in the same millisecond. Every method that opens an archive or walks a tree is
+(`NonisolatedNonsendingByDefault`). An expander that does only its bookkeeping there, with a
+child task doing the work, still waits 46 ms at the end of each expansion at launch, when the main thread is busy. The
+tell is several independent tasks all finishing in the same millisecond. Every method that opens an archive or walks a tree is
 `@concurrent`, which says it never runs on its caller's actor.
 <!-- src: LESSONS.md "The app against its command-line tool: launch, the main actor, cold headers (2026-12-10)" (`nonisolated async` runs on the main actor when called from it; each expansion's end waited ~46 ms); "The inspector: streaming a tree into a drawn view (2026-12-19)" (a TCA26 feature's `.run` task runs on the main actor; mark such methods `@concurrent`) -->
 
 **Two locks.** The document guards what the window sets (its size, zoom, coloring) with one lock and the tree with
-another, and never holds one inside the other. An earlier single lock made the main actor wait for a whole layout every
-time the window resized or the map zoomed, because the layout held the lock while it ran. Now the main actor's lock is
-held only to read or write a handful of values.
+another, and never holds one inside the other. With a single lock, the main actor would wait for a whole layout every
+time the window resized or the map zoomed, because the layout holds the lock while it runs. With two, the main actor's
+lock is held only to read or write a handful of values.
 
 <!-- viz: unw-locks -->
 A text version: what the main actor does in one frame while a layout runs, with one lock and with two.
@@ -514,7 +517,7 @@ A text version: what the main actor does in one frame while a layout runs, with 
 | One lock over everything | `setSize` or `setView` asks for the lock and waits until the layout finishes | holds the lock for the whole layout (1.9 to 2.7 ms median, up to 6.9 ms) | the frame is late by up to the layout's time |
 | Two locks | `setSize` takes the small lock for a few values and returns at once | holds only the tree's lock | the frame draws on time |
 
-In the figure the same frame is a flow: a layout token takes a lock and stays there; a `setSize` token reaches the one lock and waits (the draw token waits behind it, and the frame is late), or takes the small values lock for a few values and returns at once (the draw meets its 8.3 ms deadline).
+<!-- web -->In the figure the same frame is a flow: a layout token takes a lock and stays there; a `setSize` token reaches the one lock and waits (the draw token waits behind it, and the frame is late), or takes the small values lock for a few values and returns at once (the draw meets its 8.3 ms deadline).<!-- /web -->
 <!-- /viz -->
 <!-- src: Unwrap/Unwrap/Inspector/InspectorDocument.swift (doc comment of `InspectorDocument`: "Two locks, never one inside the other"); LESSONS.md "The inspector: streaming a tree into a drawn view (2026-12-19)" (a lock the main actor takes must not be the one held across a layout); Unwrap/RESULTS.md "2026-12-19, later: the inspector" (Layout p50 1.9-2.7 ms, max 3.5-6.9 ms) -->
 
@@ -550,10 +553,9 @@ entry. The map's total comes from the archive when it says so (an `.aea`'s root 
 where it cannot, the map scales to what has been read and re-scales as the read grows.
 <!-- src: NativeArchives/Sources/NativeArchives/CatalogFeed.swift (`batchSize` = 1024; flush on return, throw, cancellation); Unwrap/DESIGN.md "The inspector: data, extraction, outline, search", "Entries as they're recorded" and "The tree shows what expanding would write" (ArchiveTree on PathClaims, ~28 bytes a node, 12-15 MB at 170 K; batches of arrays sharing one arena reference; `.aea` reports its decoded total exactly; otherwise the map scales to what's read and re-scales as it grows) -->
 
-The queue is the document's own rather than the cooperative thread pool, for a reason that cost a measurement to find.
-Reading an archive decodes in parallel, and those decoding tasks fill the cooperative pool. A pump scheduled there ran
-about every 300 ms instead of every 33. A serial `DispatchQueue` at `userInitiated` quality of service and a
-`DispatchSourceTimer` on it ran on time.
+The queue is the document's own rather than the cooperative thread pool. Reading an archive decodes in parallel, and
+those decoding tasks fill the cooperative pool. A pump scheduled there runs about every 300 ms instead of every 33. A
+serial `DispatchQueue` at `userInitiated` quality of service and a `DispatchSourceTimer` on it run on time.
 <!-- src: LESSONS.md "The inspector: streaming a tree into a drawn view (2026-12-19)" (Don't pump a feed from the cooperative pool while a walk decodes in parallel: ran about every 300 ms; a serial DispatchQueue of the document's own ran on time); Unwrap/DESIGN.md "Performance rules for UI" (a pump there ran every 300 ms instead of every 33) -->
 
 The lesson generalizes: a feature that must keep a schedule while the machine's thread pool is saturated needs a thread
@@ -561,11 +563,10 @@ of its own. [CONCURRENCY.md](../Bytes/CONCURRENCY.md) covers why the cooperative
 what happens to a timer when every one is busy.
 
 The queue also serializes the tree's mutations, which makes ordering a property you can state: batches are appended in
-the order taken. That is also where a subtle bug lived. `DispatchSourceTimer.cancel()` does not wait for a handler that
-is running. A tick that had taken batches from the feed and was preempted before appending them could be overtaken by
-the final take, made after the cancel, which appended first. The tree's precondition for ordered appends then trapped.
-The fix is to cancel and make the final take on the timer's own serial queue, where no tick can be mid-run. An
-adversarial review found it; every test had passed.
+the order taken. It also avoids a subtle trap. `DispatchSourceTimer.cancel()` does not wait for a handler that
+is running. A tick that has taken batches from the feed and is preempted before appending them can be overtaken by
+a final take made after the cancel, which appends first, and the tree's precondition for ordered appends traps. So the
+document cancels and makes the final take on the timer's own serial queue, where no tick can be mid-run.
 <!-- src: LESSONS.md "The inspector: streaming a tree into a drawn view (2026-12-19)" (`DispatchSourceTimer.cancel()` doesn't wait for a running handler); Unwrap/Unwrap/Inspector/InspectorDocument.swift (`finish` runs on the queue) -->
 
 ### 3.4 The map: a treemap built off the main actor
@@ -666,8 +667,8 @@ func drawing(from other: MapTransform) -> CGAffineTransform {
 ```
 <!-- src: Unwrap/Unwrap/Inspector/MapLayout.swift (`MapTransform.drawing(from:)`) -->
 
-The transform lives in an `@Observable` object, `MapViewport`, that only the map's canvases read. That is the first
-invalidation rule at work: a frame of a zoom invalidates the two canvases and nothing around them, so the toolbar, the
+The transform lives in an `@Observable` object, `MapViewport`, that only the map view reads. That is the first
+invalidation rule at work: a frame of a zoom redraws the map's canvases and nothing around the map, so the toolbar, the
 legend, the outline, and the pane are not re-evaluated while the map moves.
 
 Magnifying a picture only gets you so far: scaled up four times, a snapshot is blurry rectangles and missing detail,
@@ -689,7 +690,7 @@ to 1.25 of the last snapshot's".
 | 4 | 1.26 | 1.26 (outside 0.8 to 1.25) | lay out again (off the main actor), then draw the new snapshot |
 | … | | | one layout per four steps in this model |
 
-The figure draws each step as a token travelling from the gesture to the transform, to the canvases (which draw the last snapshot under it), and to a ratio test; a token goes on to the document (off the main actor) only when the ratio leaves 0.8 to 1.25, and the new snapshot flows back to replace the old one. At 3% a step the first layout comes at step 8, at 15% at step 2.
+<!-- web -->The figure draws each step as a token travelling from the gesture to the transform, to the canvases (which draw the last snapshot under it), and to a ratio test; a token goes on to the document (off the main actor) only when the ratio leaves 0.8 to 1.25, and the new snapshot flows back to replace the old one.<!-- /web --> At 3% a step the first layout comes at step 8, at 15% at step 2.
 <!-- /viz -->
 <!-- src: Unwrap/DESIGN.md "Performance rules for UI" (a new snapshot is laid out when the scale leaves [0.8, 1.25] of the last's, the view leaves its 25% overscan, or the gesture settles); the figure's table is arithmetic on a 6% step, not a measurement; Unwrap/RESULTS.md "2026-12-19, night: continuous zoom" for the measured run -->
 
@@ -702,7 +703,7 @@ pan ends, never during one. Double-clicking a folder, choosing a breadcrumb, or 
 interpolating the scale's logarithm so the zoom feels even.
 <!-- src: Unwrap/DESIGN.md "Data colors" ("Zoom", "The geometry"); Unwrap/Unwrap/Inspector/MapLayout.swift (`MapTransform.maximumScale` = 100,000) -->
 
-It was measured by driving the app itself. A launch argument, `-MapZoomProbe YES`, makes the app zoom in 90 steps of 6%
+We measure it by driving the app itself. A launch argument, `-MapZoomProbe YES`, makes the app zoom in 90 steps of 6%
 into the view's centre, 8 ms apart, to about 190 times once the archive is read, settle, and zoom back out; the map's
 own signposts record each layout and draw into the same trace as everything else. A scripted interaction inside the app
 needs no Accessibility permission and puts the probe's events beside the work they cause.
@@ -716,10 +717,10 @@ needs no Accessibility permission and puts the probe's events beside the work th
 
 A layout ran about one step in three, as the rule predicts, and every draw was under the 8.3 ms of a 120 Hz frame. At
 deep zoom a draw is slower than at the opening view (3.14 ms against about 0.9 ms) because more of the cells are large
-enough to be drawn with borders and labels. The probe also found a bug the tests did not: opening a run of small items
-whose first members merged into a run again found the outer run's cached layout, because the cache was keyed by parent
-and first member, and recursed until the stack overflowed. Runs are now keyed by both ends and open with their largest
-member alone, so each inner run is strictly smaller and recursion ends whatever the floating point does.
+enough to be drawn with borders and labels. Scripted zooms also reach cases that tests miss. Opening a
+run of small items whose first members merge into a run again must not find the outer run's cached layout: a cache keyed
+by parent and first member recurses until the stack overflows. So runs are keyed by both ends and open with their
+largest member alone, and each inner run is strictly smaller.
 <!-- src: Unwrap/RESULTS.md "2026-12-19, night: continuous zoom" (the first runs of the probe crashed… keyed by both ends); LESSONS.md "Continuous zoom in Unwrap's map (2026-12-19)" -->
 
 ### 3.7 Gestures without conflicts
@@ -820,17 +821,17 @@ A text version: how many ids a `List` reads on a change, by archive size (model:
 | 10,000 | 10,000 | 5,000 | the visible ones |
 | 167,552 (Xcode's `.aea`) | 167,552 | 5,000 | the visible ones |
 
-(The one measured count of visible rows is ListLaziness's, not the inspector's: in its test window, with lazy row
-handles, 23 row bodies ran on macOS where 10,000 elements had been read before.)
+(The one measured count of visible rows is from a separate test window, not the inspector: with lazy row handles, it
+loaded 23 elements on macOS where 10,000 had been read before.)
 <!-- /viz -->
 <!-- src: LESSONS.md "What SwiftUI's List reads…" and "Lazy rows for List, and closures that defeat its diffing (2026-12-14)" (loads fell from 10,000 to the visible rows, 23 on macOS, with lazy handles; `List` still walks every handle and id); Unwrap/Unwrap/Inspector/InspectorOutline.swift (caps); the table is arithmetic on those rules, not a measurement -->
 
-The 2026-12-14 investigation behind the design found a second trap that the app avoids. A row closure that captures
-another closure made `List(data) { … }` walk the whole collection on every parent update, 10,000 elements and ids for an
-unrelated state change, while `List { ForEach(data) { … } }` with the same closure read nothing. SwiftUI compares
-closures by what they capture: a closure capturing an `Int`, or the same object, on every update compares equal, and one
-capturing a new object made in `body` does not, so every visible row reloads on each unrelated update. The rule: do not
-make objects in `body` that row closures capture, and pass row content as function references.
+There is a second trap. A row closure that captures another closure makes `List(data) { … }` walk the whole collection
+on every parent update, 10,000 elements and ids for an unrelated state change, in a test of ours, while `List {
+ForEach(data) { … } }` with the same closure read nothing. SwiftUI compares closures by what they capture: a closure
+capturing an `Int`, or the same object, on every update compares equal, and one capturing a new object made in `body`
+does not, so every visible row reloads on each unrelated update. The rule: do not make objects in `body` that row
+closures capture, and pass row content as function references.
 <!-- src: LESSONS.md "Lazy rows for List, and closures that defeat its diffing (2026-12-14)" -->
 
 ### 3.10 Tabs read only when shown
@@ -900,7 +901,7 @@ A text version: body evaluations per second for the progress window, by design (
 | Pushes coalesced to the display rate | 120 | at most one per frame |
 | Unwrap: polled counters | 4 | one per 250 ms tick, whatever the writers do |
 
-In the figure, finished files travel from four writer lanes either to the main actor's state one by one (each a body evaluation and a diff), or into atomic counters that a 250 ms timer reads, sending one sample to the progress view.
+<!-- web -->In the figure, finished files travel from four writer lanes either to the main actor's state one by one (each a body evaluation and a diff), or into atomic counters that a 250 ms timer reads, sending one sample to the progress view.<!-- /web -->
 <!-- /viz -->
 <!-- src: Unwrap/Unwrap/Archiver.swift (`pollInterval`); Unwrap/RESULTS.md "2026-12-19, later: `extract` runs its archives together (1.3)" (33,552 files, 0.36 s); the table is arithmetic -->
 
@@ -933,19 +934,18 @@ expansion, with Disk's `strippedComponents` doing the re-rooting.
 
 ### 3.13 Measuring frames
 
-All of this was verified with tools, not by feel. `Tools/frames` reads an app's frame timing from `os_signpost` events:
-AppKit signposts every update cycle (`com.apple.AppKit`, `UpdateCycle`, with a start and a deadline), so the gaps
-between them show each stall, and the tool reports frames, the target interval, p50, p95, p99 and max, and the number of
-frames over 1.5 and 2 times the target. The map adds its own signposts, in the category `inspection`: `Layout`, `Draw`,
-`Apply`, `Ingest`, `Transition…`, `ZoomProbe`. A launch argument, `-FrameProbe YES`, adds a small square that changes
-every display refresh, so the signposts have something to measure when the map is still.
-<!-- src: LESSONS.md "Frame timing for a SwiftUI app: what records (2026-12-19)" (AppKit signposts every update cycle); Tools/README.md `frames`; Unwrap/Unwrap/Inspector/InspectorView.swift (`FrameProbe`); Unwrap/DESIGN.md "Performance rules for UI" -->
+All of this is checked with tools, not by feel. AppKit signposts every update cycle (`com.apple.AppKit`,
+`UpdateCycle`, with a start and a deadline), so a recording made with `xctrace` or Instruments shows each stall as a gap
+between them, and a short script turns the recording into frames, the target interval, p50, p95, p99 and max, and the
+number of frames over 1.5 and 2 times the target. The map adds its own signposts in the category `inspection`:
+`Layout`, `Draw`, `Apply`, and `ZoomProbe` among them. A launch argument, `-FrameProbe YES`, adds a small square that
+changes every display refresh, so the signposts have something to measure when the map is still.
+<!-- src: LESSONS.md "Frame timing for a SwiftUI app: what records (2026-12-19)"; Unwrap/Unwrap/Inspector/InspectorView.swift (`FrameProbe`) -->
 
-One caveat took a day to learn. With the screen locked, AppKit still runs its update cycles, but at 60 Hz on a 120 Hz
-display, with a 16.2 ms budget, and a `CADisplayLink` created from a view never fires. Animation Hitches recorded
-nothing for a launched app in that state. So the runs below show the map's own costs and are a 60 Hz measurement; 120 Hz
-remains to be confirmed on an awake, unlocked display.
-<!-- src: LESSONS.md "Frame timing for a SwiftUI app: what records (2026-12-19)" (screen locked: update cycles at 60 Hz, a 16.2 ms budget; Animation Hitches recorded nothing); Unwrap/RESULTS.md "2026-12-19, later: the inspector" ("The screen was locked for every run… 120 Hz remains to be confirmed") -->
+One caveat matters. With the screen locked, AppKit still runs its update cycles, but at 60 Hz on a 120 Hz display, with
+a 16.2 ms budget, and a `CADisplayLink` created from a view never fires. The runs below were taken in that state, so
+they show the map's own costs and are a 60 Hz measurement; 120 Hz on an unlocked display is unmeasured.
+<!-- src: LESSONS.md "Frame timing…" (screen locked: 60 Hz, 16.2 ms budget); Unwrap/RESULTS.md "2026-12-19, later: the inspector" -->
 
 Opening Xcode 27.3 RC's `.aea` (167,552 entries) in the inspector, with the Release build, recorded for 7 seconds from
 launch:
@@ -953,7 +953,7 @@ launch:
 | What | Result |
 |---|---|
 | Reading, open to last entry | 1.89 to 1.92 s (the map laid out about 14 times, 6 transitions while streaming) |
-| Frames after the first 0.3 s (last three runs) | 389 to 397 frames, p99 19.6 to 19.9 ms, max 24.6 to 28.0 ms |
+| Frames after the first 0.3 s (three runs) | 389 to 397 frames, p99 19.6 to 19.9 ms, max 24.6 to 28.0 ms |
 | Frames over 1.5 times the budget | one or two per run: the window's first appearance (about 385 ms in) and, in one run of three, the frame where reading ends |
 | Layout (off the main actor) | p50 1.9 to 2.7 ms, max 3.5 to 6.9 ms |
 | Draw (main actor) | p50 0.85 to 1.09 ms, max 1.23 to 1.34 ms |
@@ -965,8 +965,298 @@ launch:
 What remains at 60 Hz is the window's own first appearance: in the 143 ms gap at the open, 91 of 127 main-thread samples
 were spent making the inspector's `NSWindow` and its SwiftUI hierarchy (type metadata, generic instantiation). Hiding
 rather than removing the status line's spinner, and loading ICU's formatters early, did not remove the frame where
-reading ends, and those experiments were not kept.
+reading ends, so the app does neither.
 <!-- src: Unwrap/RESULTS.md "2026-12-19, later: the inspector" (What the window's first frame spends: 91 of 127 main-thread samples); LESSONS.md "The inspector: streaming a tree into a drawn view (2026-12-19)" (What's left at 60 Hz) -->
+
+### 3.14 Writing the views and features: SwiftUI and TCA26
+
+The sections above are about the inspector. This one collects the habits behind it, which apply to any SwiftUI app, and
+says where each comes from in Unwrap's code.
+
+#### Read little, in small views
+
+Observation tracks the properties a `body` reads, one property at a time, and a value passed into a view is compared as
+a whole. Both point the same way: give each view only what it shows, and put a value that changes often in a view of
+its own. The progress window's row is the plainest case:
+
+```swift
+struct ExpansionRow: View {
+    let store: StoreOf<Expansion>
+
+    var body: some View {
+        HStack(spacing: Spacing.standard) {
+            ArchiveIcon(archive: store.archive, size: .medium)
+            if let request = store.credentialRequest {
+                // … the prompt
+            } else {
+                ExpansionProgressView(store: store)
+            }
+        }
+    }
+}
+```
+<!-- src: Unwrap/Unwrap/ProgressWindow.swift (`ExpansionRow`, trimmed) -->
+
+The row reads the archive and whether a prompt is up. The fraction, the counts, and the title change four times a
+second, and only `ExpansionProgressView` reads them. `ArchiveIcon` takes a `URL` and nothing else, because its body
+asks `NSWorkspace` for an icon: with the lookup in the same body as the progress, it ran four times a second per row.
+Over a 10-second expansion the split views evaluate the icon once, the row once, the list once, and the progress view
+39 times.
+<!-- src: LESSONS.md "Reviewing the Nunarchiver app (2026-11-21, review pass)" ("Split a row by what the poll timer changes": icon 1, row 1, list 1, progress 39) -->
+
+The inspector follows the same rule with a model. `InspectorModel` is `@Observable`, its snapshot is replaced when a
+newer one arrives and the rest is assigned only when it differs, and each small view reads its own: the breadcrumb reads `breadcrumb`, the legend `shares`,
+the status line the totals, and the outline `breadcrumb`, `outline`, and `matchCount`. The outline never reads
+`snapshot`, which changes up to 30 times a second while an archive streams in. The window's own body passes the model
+down without reading it, so it runs only when the feature's state changes, which is when the person does something.
+These are separate `View` structs on purpose: a computed property that returns a view is inlined into the caller's
+body and shares its dependencies.
+<!-- src: Unwrap/Unwrap/Inspector/InspectorView.swift (file header; `InspectorBreadcrumb`, `InspectorStatusLine`, `InspectorLegend`, `InspectorOutline`); InspectorDocument.swift (`InspectorModel.apply`) -->
+
+Which of the inspector's views run when each value changes:
+
+| What changes | Views that run | Views that do not |
+|---|---|---|
+| a new snapshot (up to 30 a second) | the map pane, the status line | the window, the outline, the legend (unless its shares differ) |
+| the map's transform (a pan or zoom frame) | the map view and its canvases | the pane, the window, the toolbar |
+| the hovered rectangle | the pane, the map view, the overlay canvas | the base canvas, the window |
+| the selection | the window (the Extract button's title), the pane, the outline | the base canvas |
+
+<!-- src: Unwrap/Unwrap/Inspector/InspectorView.swift, MapPane.swift, MapView.swift (which properties each body reads); model, not a measurement -->
+
+#### Tell SwiftUI what equal means
+
+SwiftUI skips a child's body when its inputs compare equal, but only if it can compare them. A closure is compared by
+what it captures, and a large value is compared field by field unless you say otherwise. The map says otherwise in two
+places. A `MapSnapshot` is equal to another when its layout version is the same, so comparing two costs one integer
+and no walk over thousands of rectangles. `MapBaseLayer` holds the snapshot, the drawing transform, and the HDR
+setting, is `Equatable`, and is used with `.equatable()`: a hover changes none of the three, so the base canvas is not
+drawn again.
+
+The pane above it does run on every pointer move, since the hover tag follows the pointer. What that run must not do is
+repeat the work below it. The selected rectangles are kept in `@State` and recomputed in an `onChange` keyed by the
+snapshot's version and the selection, and VoiceOver's items, which need a sort of every rectangle, sit behind an
+equality that ignores their one closure:
+
+```swift
+private struct MapAccessibilityItems: View, Equatable {
+    let snapshot: MapSnapshot
+    let selection: Set<Int32>
+    let open: (Int32, Bool) -> Void
+
+    static func ==(lhs: Self, rhs: Self) -> Bool {
+        lhs.snapshot.version == rhs.snapshot.version && lhs.selection == rhs.selection
+    }
+    // …
+}
+```
+<!-- src: Unwrap/Unwrap/Inspector/MapPane.swift (`MapAccessibilityItems`, trimmed; `selected`, `SelectionKey`); MapView.swift (`MapSnapshot: Equatable`, `MapBaseLayer`) -->
+
+Leaving the closure out of `==` is safe only because it sends to the store, which is the same store for the life of the
+view. A closure that captured a value the view shows would have to take part.
+
+#### Identity, lists, and rows
+
+`ForEach` and `List` match rows by id, so ids must be stable and unique: a node number in the inspector's outline, a
+`UUID` in the progress window. A `List` also reads every id when its collection changes, while running only the visible
+rows' bodies ([section 3.9](#39-the-outline-what-a-list-reads)). Three things follow:
+
+- **Make ids cheap.** The outline's id is an `Int32` already in the row.
+- **Bound the collection.** A cap of 5,000 rows bounds what one update costs, whatever the archive holds.
+- **Watch what row closures capture.** A row closure that captures another closure made `List(data) { … }` walk all
+  10,000 elements of a test collection on every unrelated update of the parent, where `List { ForEach(data) { … } }`
+  read nothing. A closure that captures an object made anew in `body` reloads every visible row each time. Capture
+  values or long-lived objects, or pass function references.
+<!-- src: LESSONS.md "Lazy rows for List, and closures that defeat its diffing (2026-12-14)"; Unwrap/Unwrap/Inspector/InspectorOutline.swift -->
+
+When a collection is too expensive to read in full, a `List` can be given lazy **row handles** instead: small values
+holding an id, a position, and the collection, with the element read in the row's `body`. In a test window this cut
+element loads from 10,000 to the visible rows, 23 on macOS, though the ids are still walked. Unwrap's outline does not
+need this: its rows are a prebuilt array of at most a few thousand values.
+<!-- src: LESSONS.md "Lazy rows for List…" (loads 10,000 to 23 on macOS); ListLaziness/RESULTS.md "LazyRows" -->
+
+Past a few thousand items, the question is whether they should be views at all. A `Canvas` is one view with one
+identity, however many rectangles it draws.
+
+#### Keep per-frame values out of feature state
+
+A feature's state is for what the person intends and what the app must remember: the focus folder, the selection, how
+the map is colored, whether the outline is shown. A pointer position, a hovered rectangle, a drag in progress, and a
+zoom transform change on every frame and mean nothing once the gesture ends. In the map pane they are `@State`, and the
+transform lives in an `@Observable` object of its own that only the map view reads:
+
+```swift
+@MainActor @Observable
+final class MapViewport {
+    var transform = MapTransform.identity
+    private(set) var size = CGSize.zero
+    // …
+}
+```
+<!-- src: Unwrap/Unwrap/Inspector/MapView.swift (`MapViewport`); MapPane.swift (`@State` hovered, pointer, marquee, drag, viewport) -->
+
+The feature hears about the gesture when it has an outcome: a click, a marquee's items, the folder the view settled on.
+It sends nothing for the frames between.
+
+The same holds for data that is large rather than fast. An archive's tree has hundreds of thousands of entries, and a
+feature's state is a value that is copied, compared, and observed. So the tree is not in it. It lives in a document
+object held by the `ArchiveInspector` client, keyed by the inspector's id; the state holds the id and the person's
+choices, and views draw from the immutable snapshots the document publishes.
+<!-- src: Unwrap/Unwrap/Inspector/Inspector.swift (doc comment of `Inspector`); LiveArchiveInspector.swift (`Registry`, `document(for:)`); AppDelegate.swift (`InspectorView(store: child, document: document)`) -->
+
+#### Bindings and state changes
+
+A simple edit needs no action. A view binds to the state (`$store.colorBy`, `$store.searchText`,
+`$store.credentialText`), and the feature reacts to the change, not to an event that describes it:
+
+```swift
+.onChange(of: ViewKey(zoom: store.zoom, colorBy: store.colorBy)) { _, key, state in
+    archiveInspector.setView(of: state.id, zoom: key.zoom, colorBy: key.colorBy)
+}
+.onChange(of: store.isOutlineVisible) { _, isVisible, state in
+    archiveInspector.setWantsOutline(of: state.id, isVisible)
+}
+```
+<!-- src: Unwrap/Unwrap/Inspector/Inspector.swift (`body`) -->
+
+Many things change the zoom (a double-click, the breadcrumb, a search, a settled scroll), and the document hears about
+all of them from one place. Actions remain for what has logic: what a click with ⌘ does to the selection, or what
+emptying the search field restores.
+
+`onChange` runs in the same transaction as the change that caused it, which matters where two pieces of state must
+never disagree. When the last expansion's row is removed, the progress window closes in that same change:
+
+```swift
+.onChange(of: store.expansions.isEmpty) { state in
+    if state.expansions.isEmpty { state.isProgressWindowVisible = false }
+}
+```
+<!-- src: Unwrap/Unwrap/Archiver.swift (`body`) -->
+
+#### Effects and their lifetimes
+
+`Update` is synchronous: it changes state, and asynchronous work goes through `store.addTask`. The point to hold on to
+is that a task **runs until it ends or is cancelled**. Nothing cancels it because the action that started it happens
+again, and `addTask(id:)` with an id already in use does not stop the earlier task. So each effect needs an answer to
+the question of what ends it.
+
+Work that should restart when a value changes is `run(id:)`, which cancels the previous run when the id changes. It is
+to a feature what `task(id:)` is to a view. The archive read restarts when a password is submitted or the window is
+first seen, and the search restarts on every keystroke:
+
+```swift
+.run(id: ReadKey(attempt: store.attempt, isShown: store.isShown), priority: .userInitiated) {
+    guard store.isShown else { return }
+    try await read()
+}
+.run(id: store.query) {
+    try await search()
+}
+```
+<!-- src: Unwrap/Unwrap/Inspector/Inspector.swift (`body`); LESSONS.md "TCA26 without autocancellation (2026-12-14)" and "Unwrap's three test sets (2026-12-19)" (`addTask(id:)` doesn't cancel) -->
+
+`search()` sleeps on the feature's clock before it scans, so the cancellation of a superseded run is the debounce. The
+progress window has the same structure: one `run(id:)` waits out the 500 ms delay and ends when the last expansion does,
+another polls while the window is visible. Without the ids, a quick expansion would leave an empty window to appear
+later, and each reopening of the window would add another timer.
+<!-- src: Unwrap/Unwrap/Archiver.swift (`showWindowAfterDelay`, `pollWhileVisible`); LESSONS.md "TCA26 without autocancellation" -->
+
+Work that belongs to one row lives in that row's feature. `Archiver` composes `Expansion` with
+`.forEach(\.expansions)`, each starts its own task from `onMount`, and a row's cancel button cancels that task through
+a `@StoreTaskID` in its state:
+
+```swift
+@Trigger public var cancel
+@StoreTaskID public var expansion
+// …
+store.addTask(id: state.expansion, priority: .userInitiated) { /* expand, then send the outcome */ }
+// …
+store.addTask { store.expansion.cancel() }
+```
+<!-- src: Unwrap/Unwrap/Expansion.swift (`State`, `expand`, `cancel`; trimmed) -->
+
+A parent commands a child through a **trigger** in the child's state, not by sending the child's actions. When the app
+quits, `Archiver` calls `expansion.cancel()` on each row, and the row does what its own button does, including staying
+until what it staged is removed. In the other direction, an inspector asks the app to extract or to close by posting an
+**event** (`ExtractionRequested`, `InspectorClosed`) that the parent handles with `onEvent`, so the child knows nothing
+about its parent.
+<!-- src: Unwrap/Unwrap/Archiver.swift (`quitRequested`, `onEvent`); Inspector.swift (`store.post`) -->
+
+#### Which actor the work runs on
+
+A feature's `run` task starts on the store's actor, which in an app is the main actor, and under
+`NonisolatedNonsendingByDefault` a `nonisolated async` function awaited there stays on it. The work that must leave says
+so: the live expander's `expand` and the inspector's `read` and `extraction(of:)` are `@concurrent`. The reverse also
+happens. `Inspector.search()` is `nonisolated(nonsending)` so that its clock sleep runs on the store's actor, where a
+test can advance it deterministically.
+<!-- src: Unwrap/Unwrap/LiveArchiveExpander.swift (`expand`); Inspector/LiveArchiveInspector.swift (`read`, `extraction`); Inspector/Inspector.swift (`search`) -->
+
+Priority needs saying too. Expansions and reads ask for `.userInitiated`: an app without a window in front otherwise
+ran its writers at background quality of service, on the efficiency cores, and Xcode's `.xip` took minutes instead of
+10 seconds.
+<!-- src: Unwrap/Unwrap/LiveArchiveExpander.swift (comment in `expand`) -->
+
+#### Clients, and tests that are exact
+
+Every side effect is a protocol read with `@FeatureEnvironment`: the expander, the inspector, the workspace (Finder
+reveals, the open panel, settings), the clock, and UUIDs. The test value of each reports an issue when called, so a
+test that reaches the file system by accident fails. A test then replaces what it uses and runs the feature on a
+`TestStoreActor`, on an actor of its own, in parallel with the rest:
+
+```swift
+@Suite(
+    .ownThreads(timeLimit: .seconds(5)),
+    .transformEnvironment {
+        $0.archiveExpander = ScriptedExpander()
+        $0.continuousClock = TestClock<Duration>()
+        $0.uuid = .incrementing
+        $0.workspace = MockWorkspace(revealsExpandedItems: true)
+    }
+)
+struct ArchiverTests {
+    // …
+}
+```
+<!-- src: Unwrap/UnwrapTests/ArchiverTests.swift; Unwrap/Unwrap/ArchiveExpander.swift (`UnimplementedArchiveExpander`, `UnimplementedWorkspace`) -->
+
+The store is exhaustive: every state change is asserted, so a test that advances the clock past a task's next step and
+sees nothing unexpected has shown that the task ended. No test sleeps. One library limit is worth knowing: a
+`TestClock` cannot wait for a sleep to begin, so a test that advances it before the feature reaches its `sleep` hangs.
+The inspector's tests use a clock that registers its sleepers and lets the test wait for one.
+<!-- src: LESSONS.md "Unwrap's three test sets (2026-12-19)" and "TCA26 without autocancellation"; Unwrap/UnwrapTests/ControlledClock.swift -->
+
+#### Windows that follow the store
+
+The same store drives AppKit. The app delegate watches it with `Observations`, an `AsyncSequence` of the values its
+closure reads, and makes or closes windows to match:
+
+```swift
+for await ids in Observations({ store.inspectors.map(\.id) }) {
+    self?.updateInspectorWindows(ids)
+}
+```
+<!-- src: Unwrap/Unwrap/AppDelegate.swift (`observe`, trimmed) -->
+
+A window's close button does not close the window. It sends an action, the feature leaves the state, and the window
+goes because its state did, so a window and its feature cannot outlive each other.
+<!-- src: Unwrap/Unwrap/HostedWindow.swift -->
+
+#### The rules
+
+| What to do | Why | What it saves or costs |
+|---|---|---|
+| Put a fast-changing value in the smallest view that shows it | a body depends on everything it reads | the icon lookup runs once, not 4 times a second per row |
+| Compare by a version, and mark expensive views `Equatable` | SwiftUI skips equal inputs | one integer compare in place of a redraw of the map |
+| Keep a `Canvas` in the hierarchy | a new canvas draws from nothing | 6.9 ms first draw after a swap, against 1.1–1.6 ms |
+| Draw thousands of items in a `Canvas` | one view, not thousands | 0.91 ms median to draw Xcode's `.aea` |
+| Cap or preprocess what a `List` is given | it reads every id on a change | at most 5,000 rows, built off the main actor |
+| Capture values, not fresh objects, in row closures | closures compare by captures | 10,000 element reads per unrelated update avoided |
+| Keep hover, drag, and transform out of feature state | they change every frame | a zoom frame redraws the map only |
+| Keep large data outside the store | state is copied and observed | a tree of 170,000 entries costs the state one id |
+| Poll counters instead of sending an action per event | the UI has no use for more than a few updates a second | 4 updates a second in place of about 93,000 |
+| Use `run(id:)` for restartable work | `addTask` is never cancelled for you | no duplicate timers, no stale search |
+| Mark work `@concurrent` | async functions stay on their caller's actor | about 46 ms of waiting at launch removed |
+<!-- src: the sources given with each rule above; Unwrap/RESULTS.md "2026-12-19, evening: the map's cells and HDR" (Draw p50 0.91 ms); LESSONS.md "The inspector: streaming a tree…" (6.9 ms) and "The app against its command-line tool…" (46 ms) -->
 
 ## 4. The command-line tool
 
@@ -976,7 +1266,7 @@ reading ends, and those experiments were not kept.
 without the app: `extract -d DIR` writes into a chosen folder, `list [-l]` lists entries, `cat` writes entries to
 standard output (or runs `--exec CMD` once per entry with the entry on its standard input), `test` verifies every
 checksum and MAC without writing, `info` prints a header, and `decrypt` decrypts an `.aea` to a file, optionally a
-byte range. Selectors after `--` name the entries to act on, so reading one file out of Xcode's archive does not expand
+byte range. Given any volume or part of a set, a command takes the whole set. Selectors after `--` name the entries to act on, so reading one file out of Xcode's archive does not expand
 the rest: that took 8,315 heap allocations in the whole process, none per entry walked.
 <!-- src: NativeArchives/Sources/UnwrapCommand/Unwrap.swift (`Unwrap.configuration`: subcommands Expand, Extract, List, Cat, Test, Info, Decrypt; selectors after `--`); Unwrap/RESULTS.md "2026-12-19: inspection and the selection followups, no app regression" (One file out of Xcode's `.aea`: 8,315 heap allocations in the whole process, none per entry walked) -->
 
@@ -993,63 +1283,63 @@ reaches the whole group.
 ### 4.2 Launch cost
 
 For most archives, `unwrap` finishes before a person could notice, so how long it takes to *start* is a large share of
-its time. A listing of a one-file ZIP takes 5.6 ms, `unar` takes 5.6 ms, and `unzip` takes 1.6 ms. A Swift program that
-does nothing takes 1.9 ms, and one that links Foundation takes 2.4 ms. For the small StuffIt archives in the
-comparisons, launch is about 40% of the time (the rows take 12 to 16 ms).
-<!-- src: Unwrap/RESULTS.md "2026-12-18: the `.xip` fixed, howfar cleared, and what the margins are made of" (The small rows' floor: `unwrap --help` 5.2 ms, a one-file zip 5.6 ms (`unar` 5.6 ms, `unzip` 1.6 ms), against 1.9 ms for a Swift "hello" and 2.4 ms with Foundation: 40% of the 12-16 ms StuffIt rows) -->
+its time. Listing a one-file ZIP takes about 7 ms, several times what a small C tool such as `unzip` takes, and most of
+it is spent before `main`.
+<!-- src: Unwrap/RESULTS.md "2026-12-22, after 1.4.0: `unwrap` on the argument-parser branch" (about 7 ms) and "2026-12-18…" (unwrap and unar 5.6 ms against unzip 1.6 on an earlier build) -->
 
-A process's launch is instructions the CPU runs before your code does. To see where they go, a scratch executable
-linking the same modules returned at chosen points, and `time -l` counted instructions (medians):
+A process's launch is instructions the CPU runs before your code does, and `time -l` counts them:
 
 <!-- viz: unw-launch -->
-Instructions by stage of `unwrap`'s launch (a text version of the figure; each row includes the ones above):
+Instructions for a whole run, or up to `main` (a text version of the figure):
 
-| Stage | Instructions | What the step added |
-|---|---:|---|
-| A Swift "hello" with Foundation (async) | 24.9 M | the process, dyld, the runtime, Foundation |
-| The top of `unwrap`'s `main` | 45.9 M | +21 M: dyld binding 1,365 imports (927 libswiftCore's, 137 libSystem's) |
-| Arguments parsed | 55.1 M | +9.1 M: swift-argument-parser (conformance lookups, Unicode properties, allocations) |
-| A one-file zip listed | 56.9 M | +1.8 M: the work |
+| Program | Instructions |
+|---|---:|
+| A C program | 10.8 M |
+| A Swift program that imports Foundation | 25.1 M |
+| `unwrap`, up to `main` | about 46 M |
+| `unwrap list` on a one-file ZIP | 60.1 M |
 <!-- /viz -->
-<!-- src: Unwrap/RESULTS.md "2026-12-18: the `.xip` fixed, howfar cleared, and what the margins are made of" (table; "A scratch executable linking the same modules, returning at chosen points; medians of `time -l`'s instructions"; M3 Ultra, macOS 27.3) -->
+<!-- src: Unwrap/RESULTS.md "2026-12-22, after 1.4.0…" (C 10.8 M, Swift with Foundation 25.1 M, unwrap about 46 M before main; list 60.1 M, SwiftPM release build) -->
 
-Listing a ZIP is 1.8 M instructions of the 56.9 M. The rest is the cost of being a Swift program with a few thousand
-symbols to bind. **dyld**, the dynamic linker, resolves every imported symbol when the process starts. Page faults
-differed by only 17 between the stages, so this is CPU work, not I/O. Profiles of 800 launches each put the time in
-dyld's symbol lookup (`GenericTrie::find`, `parse_segment_command`, `hasExportedSymbol`). C programs importing exactly
-the binary's symbols from one library measured what each import costs: about 39 K instructions for each of libSystem's
-(dyld searches its roughly 40 re-exported sub-libraries in turn) and about 10 K for each of libswiftCore's, with
-Foundation's 67 and Concurrency's 82 imports costing next to nothing.
-<!-- src: LESSONS.md "Verifying split folders, and what a Swift tool's launch costs (2026-12-18)" (page faults differ by 17; GenericTrie::find, parse_segment_command, hasExportedSymbol; libSystem's 137 cost 39 K instructions each, libswiftCore's 927 about 10 K each, Foundation's 67 and Concurrency's 82 next to nothing); Unwrap/RESULTS.md "2026-12-18…" -->
+Most of the difference between a C program and a Swift one with Foundation is loading: 734 libraries, whose
+initializers run whether or not you use them. The rest of `unwrap`'s is **dyld**, the dynamic linker, resolving every
+symbol the binary imports, about 1,500 of them at about 1 µs each. This is CPU work, not I/O. Measured with C programs
+importing exactly the binary's symbols from one library, each of libSystem's costs about 39 K instructions (dyld
+searches its roughly 40 re-exported sub-libraries in turn) and each of libswiftCore's about 10 K, while Foundation's
+and Concurrency's cost next to nothing.
+<!-- src: Unwrap/RESULTS.md "2026-12-21: what a launch of the tool costs" (1,531 imported symbols, about 1 µs each) and "2026-12-22, after 1.4.0" (734 libraries); LESSONS.md "Verifying split folders, and what a Swift tool's launch costs (2026-12-18)" -->
 
-There is a trick that removes most of libSystem's cost: link `/usr/lib/system/*.tbd` directly so the imports name
-`libsystem_kernel`, `libsystem_c`, and the others instead of the umbrella. It saved 3.8 M instructions a launch (7%),
-and it was declined. A symbol that Apple moves between those sub-libraries in a later macOS would fail the launch,
-where the umbrella would have found it, and a shipped tool should not trade compatibility for 0.4 ms. Lazy binding is
-worse, adding 3 M, since most imports are data (descriptors, metadata) that bind at load either way.
-<!-- src: LESSONS.md "Verifying split folders, and what a Swift tool's launch costs (2026-12-18)" (Binding libSystem's sub-libraries directly saves the re-export walk: unwrap -3.8 M a launch (-7%); declined); Unwrap/RESULTS.md "2026-12-18…" (Lazy binding is worse (+3 M)); AGENTS memory "Compatible dylib binding" -->
+Linking the libSystem sub-libraries directly, so that each import names `libsystem_kernel` or `libsystem_c` and not the
+umbrella, removes most of that walk: 3.8 M instructions a launch, 7%. We do not do it. A symbol that Apple moves between
+sub-libraries in a later macOS would fail the launch, where the umbrella would have found it, and a shipped tool should
+not trade compatibility for 0.4 ms. Lazy binding is worse, adding 3 M, since most imports are data (descriptors,
+metadata) that bind at load either way.
+<!-- src: LESSONS.md "Verifying split folders…"; Unwrap/RESULTS.md "2026-12-18…" -->
 
-The cost is not static. Version 1.3 added subcommands (expand, extract, list, cat, test, info, decrypt), growing the
-binary's `__text` by 22% (5.74 to 7.02 MB). `unwrap --version` went from 61.5 M to 67.7 M instructions, about 1.5 ms: a
-launch of about 7 ms, of which dyld binding is about 3.8 ms (20 K fixups against 17 K) and argument-parser building the
-command tree about 2 ms.
-<!-- src: Unwrap/RESULTS.md "2026-12-19, night: performance pass against 1.2.1, and late opens" (Small archives: `unwrap --version` runs 67.7 M instructions against 61.5 M (about 1.5 ms)… dyld binding (~3.8 ms; 20 K fixups against 17 K) and swift-argument-parser building the command tree (~2 ms, `ArgumentSet.init`)… `__text` (5.74 → 7.02 MB)) -->
+Subcommands have a price of their own, about 0.5 ms a launch: more imports, and Swift builds argument-parser's generic
+types for six option groups. No linker or compiler setting changes it. Each new format adds imports too.
+<!-- src: Unwrap/RESULTS.md "2026-12-21…" ("Left: 5.5 M instructions, 0.5 ms a launch, the price of the subcommands") -->
 
 ### 4.3 Argument parsing
 
-The repository's rule is that executables with options use swift-argument-parser, never hand-parsed
-`CommandLine.arguments`. That makes its cost the program's cost, so it was measured on a fork. A parse's cost is in
-describing the command, not reading the arguments: one argument costs 4.42 M instructions where eight cost 4.56 M,
-because each parse builds the argument set by reflecting over the command's properties, and builds it twice (78% of a
-warm parse), then makes two more parsers to check for a completion-script request (10%). A prototype in a copy of the
-fork (one argument set per command, an ASCII fast path for snake-casing names, and the completion check only when an
-argument could match) cut a warm parse from 4.56 M to 2.19 M instructions (−52%), and a launch by 2.7 M of 9.7 M. For
-`unwrap` that is about 0.25 ms of a 5.5 ms launch. It remains a prototype and a candidate upstream change; the shipped
-tool uses the stock parser.
-<!-- src: Writeups/SwiftArgumentParser-Performance-2026-12-18.md ("What it costs": Wide.parse (8 arguments) warm 4.56 M, (1 argument) 4.42 M; "Where a warm parse goes" 1 (78%) and 3 (10%); "A prototype of the three cheapest fixes": 4.56 M to 2.19 M (-52%), one launch +9.7 M to +7.1 M (-2.7 M); "For `unwrap` that's about 0.25 ms of its 5.5 ms launch"); AGENTS.md "Executables with options use swift-argument-parser" -->
+`unwrap` parses its command line with swift-argument-parser, which gives it help, errors, completions, and a typed
+command, at a cost that is part of every run. That cost is in describing the command, not in reading the arguments:
+one argument costs 4.42 M instructions where eight cost 4.56 M, because each parse builds the argument set by
+reflecting over the command's properties. The stock library builds it twice (78% of a warm parse) and then makes two
+more parsers to check for a completion-script request (10%).
+<!-- src: Writeups/SwiftArgumentParser-Performance-2026-12-18.md ("What it costs", "Where a warm parse goes"; measured on argument-parser 1.8.2) -->
+
+Two changes keep it down. The tool builds against a branch of the library that builds one argument set per parse, makes
+the completion parsers only when their flag is given, and converts property names to option names by bytes (proposed
+upstream as pull requests 1023 to 1025). And it parses a command line as the one command it names (`expand` when it
+names none), not from the root, which reflects over the whole command tree first. Whatever that parse refuses is parsed
+again from the root, so help, errors, the version, and completions are the library's own. The second saves about
+2.2 M instructions, and the first about 2 to 3 M of 62 to 64 M, a difference too small to see in wall time.
+<!-- src: NativeArchives/Package.swift (argument-parser branch `unwrap`); NativeArchives/ARCHITECTURE.md "The argument-parser branch"; NativeArchives/Sources/UnwrapCommand/Unwrap.swift (`parseCommand`); Unwrap/RESULTS.md "2026-12-21…" (-2.2 M) and "2026-12-22, after 1.4.0" (list 62.0 -> 60.1 M, --version 63.3 -> 60.1 M) -->
 
 The command also splits its arguments itself, in one place: everything after the first `--` is bound as selectors before
-the parser sees the rest (`CommandLineSplit`, bound in a task-local), because a selector may look like an option.
+the parser sees the rest, because a selector may look like an option.
+<!-- src: NativeArchives/ARCHITECTURE.md §3 ("Selectors after `--`") -->
 
 ### 4.4 Parallel expansion, and several archives at once
 
@@ -1086,18 +1376,17 @@ Time to finish, by how the archives are started (seconds; a text version of the 
 
 With admission, the four Xcode archives are ready at 12.0, 23.3, 30.4, and 40.1 s.
 
-The figure shows the gate: four Xcode archives wait under "Waiting to expand…" and are admitted one at a time as each reaches its passes (ready at those times), while eight single-file `.xz` archives are all admitted at once.
+<!-- web -->The figure shows the gate: four Xcode archives wait<!-- /web --><!-- book: Four Xcode archives wait --> under "Waiting to expand…" and are admitted one at a time as each reaches its passes (ready at those times), while eight single-file `.xz` archives are all admitted at once.
 <!-- /viz -->
 <!-- src: Unwrap/RESULTS.md "2026-12-19, late: many archives at once (1.3)" (table; 4 Xcode archives 64.3 s before, 40.1 s with admission (ready at 12.0 / 23.3 / 30.4 / 40.1 s), 38.9 s in turn; 8 x 400 MB .xz 2.47 / 2.74 / ~17 s; M3 Ultra 24P+8E, 256 GB, one volume); LESSONS.md "Many expansions at once: what the process can and can't see (2026-12-19)" -->
 
-The design came from measurements that failed. A shared slot pool per volume (Disk's `VolumeSlots`) cut the four from
-64.3 to 44.7 s, and only running many-file archives in turn matched the in-turn time. A backlog fraction read over one
-100 ms tick swung enough to admit a third archive, so the history is a window. And the coordinator that decides whether
-`extract -d` archives may run together by comparing their paths (they may meet in one folder) was first written to
-re-check every waiter against every earlier archive at every event. It passed all tests and was free for eight archives.
-With 200 disjoint archives of 500 small files it spent two thirds of its samples on set intersections, and the run took
-6.2 to 14.1 s against 2.4 s in turn. Each archive's paths are now looked up once in an index of those already said, and
-each waiter's check is two comparisons: 2.35 s, as fast as one process doing them in turn.
+The simpler designs fall short. A shared slot pool per volume (Disk's `VolumeSlots`) brings the four from 64.3 to
+44.7 s, and only running many-file archives in turn matches the in-turn time. A backlog fraction read over a single
+100 ms tick swings enough to admit a third archive, so the history is a window. And the coordinator that decides whether
+`extract -d` archives may run together, by comparing their paths (they may meet in one folder), must not re-check every
+waiter against every earlier archive at every event: that is free for eight archives, but with 200 disjoint archives of
+500 small files it spends two thirds of its samples on set intersections and takes 6.2 to 14.1 s against 2.4 s in turn.
+Looking each archive's paths up once, in an index of those already seen, leaves two comparisons per waiter: 2.35 s.
 <!-- src: LESSONS.md "Many expansions at once: what the process can and can't see (2026-12-19)" (VolumeSlots cut the four from 64.3 to 44.7 s; single-sample fractions are noise) and "Coordinators that re-check every waiter against every peer (2026-12-19)"; Unwrap/RESULTS.md "2026-12-19, later: `extract` runs its archives together (1.3)" (200 disjoint ZIPs of 500 small files: together before 6.16-14.1 s, after 2.35 s, 1.2.1 one process in turn 2.44 s) -->
 
 Where archives are few and large, running together pays. Eight ZIPs, each holding one 100 MB base64 file, take 0.75 s
@@ -1108,136 +1397,107 @@ them.
 
 ### 4.5 Against the other tools
 
-Each comparison runs every command on a fresh folder (unwrap expands an APFS clone beside itself; the others extract
-into an empty folder), with hyperfine in two passes with the commands in opposite orders, then again under
-`Tools/compare-runs` for instructions, cycles, and peak memory. The numbers below are mean seconds from the 2026-12-18
-run, on the M3 Ultra (24P+8E, 256 GB, macOS 27.3), with load around 3 to 7; the ratio is the other tool's time over
-`unwrap`'s.
+Each comparison runs every command on a fresh folder, with every tool reading an archive already in the page cache
+(`unwrap` expands a clone beside itself; the others extract into an empty folder). hyperfine times them in two passes
+with the commands in opposite orders, and a second run counts instructions, cycles, and peak memory with `time -l`. The
+numbers are mean seconds on a quiet machine, and the ratio is the other tool's time over `unwrap`'s.
+<!-- src: Unwrap/COMPARISONS.md "How it's run" and "2026-12-22: 1.4.0…" -->
 
 <!-- viz: unw-compare -->
 Mean seconds, `unwrap` against each format's usual tool (a text version of the figure):
 
 | Archive | `unwrap` | Other tool | Ratio |
 |---|---:|---|---:|
-| SDK zip (19.4 MB, 91 MB written) | 0.19 | `ditto -x -k` 1.63; `unzip` 1.07 | 8.7x; 5.7x |
-| SDK 7z | 0.25 | `7zz x -snld20` 0.76 | 3.0x |
-| SDK aar | 0.17 | `aa extract` 1.06 | 6.1x |
-| SDK tar.gz | 0.17 | `bsdtar -xf` 1.60 | 9.2x |
-| SDK tar.bz2 | 0.17 | `bsdtar -xf` 2.52 | 15.1x |
-| SDK XAR (gzip) | 0.19 | `xar -xf` 1.40 | 7.3x |
-| big.7z (4.8 GB written) | 0.80 | `7zz x` 1.01 | 1.3x |
-| big.7z, verified | 0.36 | `7zz t` 0.56 | 1.5x |
-| VTK RAR5, solid (1.78 GB) | 1.02 | `unrar x` 1.26; `unar` 3.84 | 1.2x; 3.7x |
-| sg2 RAR5, 7 volumes (2.66 GB) | 1.21 | `unrar x` 7.49; `unar` 11.74 | 6.2x; 9.7x |
-| howfar, RAR 2.9 (29,210 items) | 1.20 | `unrar x` 5.88; `7zz x` 5.22 | 4.9x; 4.4x |
-| MITgcm, RAR 2.9 | 0.16 | `unrar x` 1.42; `7zz x` 1.17 | 8.8x; 7.3x |
-| S3, RAR 2.9 PPMd | 0.19 | `unrar x` 2.25; `7zz x` 1.80 | 11.7x; 9.4x |
-| code4bench, RAR 2.9 (6.86 GB written) | 3.04 | `unrar x` 7.61; `7zz x` 7.65 | 2.5x |
-| BirdFluWAVE.sitx | 0.32 | `unar` 1.01 | 3.1x |
-| OrgPlus1.0.sit (classic StuffIt) | 0.012 | `unar` 0.020 | 1.7x |
-| Xcode 27.3 RC `.xip` (9.57 GB) | 11.21 | `xip --expand` 48.94 | 4.4x |
+| SDK zip (19.4 MB, 91 MB written) | 0.176 | `ditto -x -k` 1.639; `unzip` 1.072 | 9.3x; 6.1x |
+| SDK 7z | 0.251 | `7zz` 0.775 | 3.1x |
+| SDK aar | 0.167 | `aa extract` 1.032 | 6.2x |
+| SDK tar.gz | 0.174 | `bsdtar` 1.641 | 9.4x |
+| SDK tar.bz2 | 0.176 | `bsdtar` 2.660 | 15.1x |
+| SDK XAR (gzip) | 0.193 | `xar` 1.437 | 7.4x |
+| SDK 7z (Zstandard) | 0.171 | `7zz-zstd` 0.572 | 3.3x |
+| big.7z (4.8 GB written) | 0.950 | `7zz` 1.274 | 1.3x |
+| big.7z, verified | 0.332 | `7zz t` 0.558 | 1.7x |
+| VTK RAR5, solid (1.78 GB) | 1.000 | `unrar` 1.288; `unar` 4.006 | 1.3x; 4.0x |
+| sg2 RAR5, 7 volumes (2.66 GB) | 0.455 | `unrar` 7.559; `unar` 12.120 | 16.6x; 26.6x |
+| howfar, RAR 2.9 (29,210 items) | 0.994 | `unrar` 6.079; `7zz` 5.471 | 6.1x; 5.5x |
+| S3, RAR 2.9 PPMd | 0.109 | `unrar` 2.292; `7zz` 1.841 | 21.1x; 17.0x |
+| code4bench, RAR 2.9 (6.86 GB written) | 2.725 | `unrar` 7.952; `7zz` 8.075 | 2.9x; 3.0x |
+| deb, linux-headers | 0.429 | `dpkg-deb` 1.438 | 3.4x |
+| rpm, git-core | 0.025 | `rpm2cpio` and `bsdcpio` 0.151 | 6.0x |
+| cabinet, 10,000 small files | 0.203 | `7zz` 0.699; `cabextract` 0.875 | 3.4x; 4.3x |
+| LHA, lh5 | 0.079 | `lha` 1.164 | 14.8x |
+| BirdFluWAVE.sitx | 0.312 | `unar` 1.047 | 3.4x |
+| Xcode 27.3 RC `.xip` (9.57 GB) | 10.99 | `xip --expand` 49.64 | 4.5x |
 <!-- /viz -->
-<!-- src: Unwrap/COMPARISONS.md "2026-12-18: the passes spread and split 7z verification, against 1.2.1 and every other tool" ("The README's tables, new `unwrap` against each format's usual tool"); tool versions in "2026-12-17" and Unwrap/RESULTS.md "2026-12-13" (7-Zip 26.06, UnRAR 7.30 beta 2, unar 1.10.7, bsdtar 3.5.3) -->
+<!-- src: Unwrap/COMPARISONS.md "2026-12-22: 1.4.0, against 1.3.2 and every other tool" ("1.4.0 against every other tool"; all sets 10 runs, rar4 5, xcode 3) -->
 
-A later run, on 2026-12-19 with the new inspection subcommands and the `.aea`'s mapping, repeats the picture with larger
-ratios (`ditto` 2.63 s, 13.1 times) because the other tools' SDK rows ran slower under `fseventsd` and Spotlight load
-while `unwrap`'s rows did not move, so the 2026-12-18 ratios above are the steadier figures. The `.xip` in that run:
-`unwrap` 10.17 s against `xip --expand` at 47.5 s (4.7 times, 186 s of CPU).
-<!-- src: Unwrap/COMPARISONS.md "2026-12-19: archive inspection, the selection followups, and the `.aea`'s mapping, against 1.2.1 and every other tool" (the final paragraph about the other tools' SDK rows running slower; `.xip` 10.17 vs 47.5 (4.7x; 186 s CPU)) -->
+The margins hold for the newer formats on one thread too: with one decoder and one writer, `unwrap` is still first
+against every single-threaded tool in every comparison but the small cabinet below.
+<!-- src: Unwrap/COMPARISONS.md 2026-12-22 ("On one thread it's first against every tool on one thread, but for that row") -->
 
-Against its own previous release, `unwrap` changes less than the noise: in the 2026-12-19 run, every row but the flagged
-ones is within about 7% and its standard deviation, with instructions within 2.7%, except the two changes that were made
-on purpose (7z verification at 95% less time, and the `.aea` at 5% less). The comparison tooling flags a row where the
-new build is more than 5% slower and by more than the old build's standard deviation, or runs 3% more instructions, and
-every flagged row is re-run with more rounds. Five were flagged on 2026-12-19, and one was real: the `.aea` was 10%
-slower, and an A/B on one binary put it on the mapping, which asking for each segment ahead (`MADV_WILLNEED`) fixed.
-<!-- src: Unwrap/COMPARISONS.md "How it's run" (flags: more than 5% slower and by more than old's sigma, or more than 3% more instructions) and "2026-12-19: archive inspection…" (Five rows were flagged and re-run; The `.aea` was real: +10% in the re-run; "Every other row is within ±7% and its σ, with instructions within ±2.7%") -->
+The one row we lose is a 3 MB cabinet, where `bsdtar` takes 14 ms to `unwrap`'s 18. That is start-up: `unwrap` spends
+about 21 M cycles before it opens anything, most of them in Foundation and argument-parser.
+<!-- src: Unwrap/COMPARISONS.md 2026-12-22 -->
 
 ### 4.6 Where the margins end
 
 Not every row is a big win, and the thin ones say what the limits are.
 
-- **VTK (RAR5, one solid 1.78 GB stream) is 1.2 times `unrar`.** One thread decodes a single solid stream, with `pwrite`
-  overlapped on the file-system lanes: 853 ms busy, with `RAR5Decoder.decodeFast` 59% of it, the bit refill 9%, and
-  unaligned loads and stores 13%. A single solid stream cannot be split, so a faster decoder is the only lever.
-- **big.7z (LZMA2, one 4.8 GB file) is 1.3 times `7zz`.** 95% of samples are in the LZMA range decoder on 25 threads,
-  and the wall time is flat from 12 to 32 decoders (700 to 740 ms), so decoding stops being the limit at about 12; `7zz
-  t` decodes it in 0.56 s, so writing costs about 0.15 s.
-- **Verifying big.7z took 7.48 s, 13 times `7zz t`'s 0.56 s,** until verification learned to split a folder the way
-  extraction did. The parallel path for one operation did not cover its sibling, because the run planning lived inside
-  extraction. It was factored out, and verification now combines each entry's CRC from its runs' pieces (CRC-32's
-  combine operation): 0.36 s. When a mode becomes parallel, list the other modes reading the same data and time each
-  against the reference tool.
-<!-- src: Unwrap/RESULTS.md "2026-12-18: the `.xip` fixed, howfar cleared, and what the margins are made of" (VTK 853 ms busy, decodeFast 59%, bit refill 9%, unaligned loads and stores 13%; big.7z 95% of samples in the LZMA range decoder on 25 threads, flat from 12 to 32 decoders: 700-740 ms; 7zz t 0.56 s; `unwrap -t big.7z` 7.48 s on one thread, now 0.36-0.62 s); Unwrap/COMPARISONS.md 2026-12-18 table; LESSONS.md "Verifying split folders, and what a Swift tool's launch costs (2026-12-18)" -->
+- **VTK (RAR5, one solid 1.78 GB stream) is 1.3 times `unrar`.** One thread decodes a single solid stream, with writes
+  overlapped on the file-system lanes. In a profile the RAR5 decode loop is 59% of the busy time, the bit refill 9%,
+  and unaligned loads and stores 13%. A single solid stream cannot be split, so a faster decoder is the only lever.
+- **big.7z (LZMA2, one 4.8 GB file) is 1.3 times `7zz`.** 95% of samples are in the LZMA range decoder, and the wall
+  time is flat from 12 to 32 decoders, so decoding stops being the limit at about 12.
+- **A parallel path for one operation does not cover its sibling.** Verifying big.7z on one thread takes 7.48 s, 13
+  times `7zz t`. It takes 0.33 s when verification splits a folder the way extraction does and combines each entry's
+  CRC from its runs' pieces (CRC-32's combine operation). When a mode becomes parallel, list the other modes that read
+  the same data and time each against the reference tool.
+<!-- src: Unwrap/RESULTS.md "2026-12-18: the `.xip` fixed, howfar cleared, and what the margins are made of"; LESSONS.md "Verifying split folders…"; Unwrap/COMPARISONS.md 2026-12-22 (verify 0.332) -->
 
-The `.xip` is a case where the margin was lost and recovered. A change to Disk's pass loop made the hard-link pass
-(32,169 links in Xcode's `.xip`) take 6.2 s instead of 3.3 s, and the `.xip` 22% slower than the previous release,
-though CPU time and instructions were equal. The cause was claim order: workers claiming consecutive items worked on
-neighbors in the same directory and contended on it. Spreading the claims so concurrent workers land far apart, at the
-width where `linkat`, creation, and `mkdirat` peak (6 threads, one cluster's performance cores), put the `.xip` at 10.72
-s against the release's 10.96 s. A new test sweeping widths 1 to 7 failed with the slots miscounted where the 244
-earlier tests had passed. [APFS.md](../Disk/APFS.md) covers the file-system side of that.
-<!-- src: Disk/RESULTS.md "2026-12-18: the passes' claims spread, and a width of their own" (hard links 3,261 -> 6,165 ms for 32,169 links; the claim order; probes found linkat, creation and mkdirat peak at 6 threads; `.xip` 13.98 -> 10.72 s (1.2.1: 10.96 s); a new test sweeps widths 1-7: it failed where the 244 earlier tests passed); Unwrap/RESULTS.md "2026-12-18…" (10.96 ± 0.40 s for 1.2.1, 10.72 ± 0.50 s new) -->
+**The order of claims matters.** In Xcode's `.xip`, the hard-link pass makes 32,169 links. Workers that claim
+consecutive items work on neighbors in one directory and contend on it, and the pass takes 6.2 s. Spreading the claims
+so that concurrent workers land far apart, at the width where `linkat`, creation, and `mkdirat` peak (6 threads, one
+cluster's performance cores), takes it back to about 3.3 s. CPU time and instruction counts are equal in both, so only
+the wall time shows it. [APFS.md](../Disk/APFS.md) covers the file-system side.
+<!-- src: Disk/RESULTS.md "2026-12-18: the passes' claims spread, and a width of their own" (3,261 -> 6,165 ms for 32,169 links) -->
 
 ## 5. How it is built, tested, and released
 
-Everything about the app's lifecycle is a `mise` task in `Unwrap/mise.toml`, so a build or a release is one command
-whoever runs it:
+Building, testing, and releasing the app are each one command, so they run the same way every time. The pieces
+underneath are public tools: `xcodebuild build` and `test`, `xcodebuild archive` with `-exportArchive` for Developer ID
+signing, `xcrun notarytool` and `xcrun stapler` for notarization, and `hyperfine` for timing. Measure a Release build;
+a Debug build's costs are different ones.
 
-| Task | What it does |
-|---|---|
-| `mise run build [--release]` | builds the app, Debug as "Unwrap Debug.app" or Release as "Unwrap.app", the one to measure |
-| `mise run test` | unit tests (Debug); `--archives` real-archive tests; `--ui` the UI tests; `--all` |
-| `mise run version` | prints or changes the version and build; the literals `unwrap --version` prints are written from it |
-| `mise run archive [--notarize]` | archives a Release build, exports it with Developer ID signing, and checks it for notarization |
-| `mise run notarize` | uploads the export to Apple, staples the ticket, and zips it |
-| `mise run publish` | makes the GitHub release with the app's and the tool's zips, and updates the Homebrew casks |
-| `mise run bench` | expands every format's test archives through the app, timed by its own log line |
-| `mise run compare` | times `unwrap` against the older release and each format's usual tool, interleaved |
-| `mise run icons` | draws the app's icons |
-<!-- src: Unwrap/mise.toml (task descriptions: build, test, version, archive, notarize, publish, bench, compare, icons) -->
-
-**Three test sets.** Unit tests on scripted clients run in Debug and take a few hundredths of a second (46 tests).
-Real-archive tests (`UnwrapArchiveTests`) sweep the archive-coverage set through the live expander and inspector in
-Release, in 6.5 to 8.3 s (35 tests). UI tests drive the Release app through XCUIAutomation (7 tests, 27 s) and take over
-the screen. The unit tests need no sleeps: a controlled clock that registers sleepers and lets the test wait for a
-sleep to start before advancing it replaced polling.
-<!-- src: LESSONS.md "Unwrap's three test sets (2026-12-19)" (46 tests, 0.02-0.04 s; 35 tests, 6.5-8.3 s; 7 tests, 27 s; `ControlledClock.waitForSleep(endingIn:)`) -->
-
-`mise run bench` times each format's test archives through the app, from the app's own log line (the expansion from its
-start to the tree published, without the launch). On the SDK-shaped set (one tree of 6,649 items, 91 MB, in six formats)
-the app's expansions took 0.156 to 0.260 s (aar 0.168, ditto's ZIP 0.177, 7z 0.252, tar.lzma 0.260), and the
-archive-coverage set 0.054 to 0.073 s.
-<!-- src: Unwrap/RESULTS.md "2026-12-19: inspection and the selection followups, no app regression" (`mise run bench`, one round: the SDK-shaped set 0.156-0.260 s, archive-coverage 0.054-0.073 s) and "How it's measured" (sdk-shaped: 6,649 items, 91 MB, in six formats; timed by the app's log line); M3 Ultra (24P+8E), macOS 27.3 -->
+**Three test sets.** Unit tests on scripted clients run in Debug (77 tests). Real-archive tests sweep a set of
+generated and downloaded archives through the live expander and inspector in Release (52 tests). UI tests drive the
+Release app through XCUIAutomation and take over the screen.
+<!-- src: Unwrap/RESULTS.md "2026-12-22: 1.4.0's app" (77 unit tests, 52 on real archives); LESSONS.md "Unwrap's three test sets (2026-12-19)" -->
 
 **Probes inside the app.** Launch arguments turn the app into its own test rig: `-FrameProbe YES` for a square that
-changes every refresh, `-MapZoomProbe YES` for the scripted zoom, and `-MapPanProbe YES` for a pan the UI tests drive
+changes every refresh, `-MapZoomProbe YES` for the scripted zoom, and `-MapPanProbe YES` for a pan that UI tests drive
 and the app reports. Scripted interaction inside the app beats driving it from outside: it needs no Accessibility
-permission and records in the same trace as the signposts. Every launch of the app for measurement passes `--args
--RevealsExpandedItems NO`, or each archive opens a Finder window.
-<!-- src: LESSONS.md "Continuous zoom in Unwrap's map (2026-12-19)" (A scripted interaction inside the app beats driving it from outside); Unwrap/Unwrap/Inspector/MapPane.swift (`MapZoomProbe`), InspectorView.swift (`FrameProbe`); Unwrap/UnwrapUITests/UnwrapUITests.swift (`-MapPanProbe`); AGENTS.md "Repository" (`Unwrap` row: bench and any launch pass `--args -RevealsExpandedItems NO`) -->
+permission and records in the same trace as the signposts.
+<!-- src: LESSONS.md "Continuous zoom in Unwrap's map (2026-12-19)"; Unwrap/Unwrap/Inspector/MapPane.swift, InspectorView.swift -->
 
-The UI tests have their own rules, learned by failing: `XCUIApplication.open(_:)` launches a new instance even when
-one is running, so opening an archive in the running app goes through the open panel; reading a missing element's label
-in a failure message is fatal to the runner; and Xcode's parallel testing launches several runners that close each
-other's app, so it is off. They also found what no other test did, an outline row with no VoiceOver label.
+The UI tests have rules of their own. `XCUIApplication.open(_:)` launches a new instance even when one is running, so
+opening an archive in the running app goes through the open panel. Reading a missing element's label in a failure
+message is fatal to the runner. Xcode's parallel testing launches several runners that close each other's app, so it is
+off. They also catch what no other test does, such as an outline row with no VoiceOver label.
 <!-- src: LESSONS.md "Unwrap's three test sets (2026-12-19)" -->
 
-**Release.** `archive` builds the Release app and exports it with Developer ID signing. Notarization is Apple's check of
-a signed build: `notarize` zips the export, uploads it, waits for the verdict, and staples the ticket to the app. The
-ticket covers every signed binary in the submission by code hash, so the embedded `unwrap` copied out on its own passes
-the notarization check and runs quarantined from Terminal, and shipping the tool needs no second submission (a bare
-Mach-O cannot be stapled anyway). The tool's zip is therefore the notarized app's own `Contents/Helpers/unwrap`, and
-`publish` checks the zip holds exactly that binary (`cmp`). Publishing is public and outward-facing, so it has a
-`--dry-run` that checks everything and shows the release notes and the casks' diff without sending anything. The git
-preconditions (branch, fast-forward, clean casks, `git push --dry-run`) are checked before anything is sent, because an
-adversarial review found that a push failing after the irreversible release left a local commit and a re-run that
-reported success.
-<!-- src: LESSONS.md "Publishing: releases, casks, and measuring against other tools (2026-12-11)" (A notarization ticket covers every signed binary in the submission; the adversarial review of the publish task); Unwrap/RESULTS.md "2026-12-13: 1.2.0 against 1.1.2" (`mise run notarize` zips the notarized app's own `Contents/Helpers/unwrap`; `publish` checks the zip holds exactly that binary (`cmp`)); Unwrap/mise.toml (`publish`) -->
+**Release.** Notarization is Apple's check of a signed build: you upload the exported app, wait for the verdict, and
+staple the ticket to the app. The ticket covers every signed binary in the submission by code hash, so the embedded
+`unwrap` copied out on its own passes the check and runs quarantined from Terminal, and shipping the tool needs no
+second submission (a bare Mach-O cannot be stapled anyway). The tool's download is therefore the notarized app's own
+`Contents/Helpers/unwrap`, and the release step compares the two byte for byte. Publishing is public, so it has a dry
+run that checks everything and shows the release notes and the Homebrew casks' changes without sending anything. The
+git preconditions are checked before anything is sent, because a push that fails after the irreversible release leaves
+a local commit and a second run that reports success.
+<!-- src: LESSONS.md "Publishing: releases, casks, and measuring against other tools (2026-12-11)"; Unwrap/mise.toml (`publish`) -->
 
-The app and its tool share one version: `mise run version` writes the literals that `unwrap --version` prints, and
-checks they agree with the app's `Info.plist`.
-<!-- src: PACKAGES.md "NativeArchives" row (`--version` from `UnwrapVersion`, literals `mise run version` writes with the app's and checks (2026-12-19)) -->
+The app and its tool share one version: the release step writes the string that `unwrap --version` prints and checks
+that it agrees with the app's `Info.plist`.
+<!-- src: PACKAGES.md "NativeArchives" row (`UnwrapVersion`) -->
 
 ## Glossary
 
@@ -1246,26 +1506,32 @@ Each term is bold where the text first defines it; this list collects them alpha
 primitives in [CONCURRENCY.md's glossary](../Bytes/CONCURRENCY.md#glossary), and terms about the file system in
 [APFS.md's glossary](../Disk/APFS.md#glossary).
 
+- **archive source**: what is opened, a file or the numbered parts it is one of, joined.
 - **aggregate**: a rectangle on the map standing for a run of items too small to draw, labeled with a count.
-- **chunk source**: the part of a format's pipeline that decodes an archive into large buffers with many decoder tasks,
-  delivered in stream order.
-- **client**: in TCA26, a protocol behind which a feature's side effects live, so tests replace it with a scripted one.
-- **credentials**: a password or key an archive needs, asked for once and passed to the format's reader.
-- **dyld**: the dynamic linker, which resolves a process's imported symbols before `main` runs.
-- **hosted window**: an `NSWindow` made by the app delegate with an `NSHostingView` for SwiftUI content, as opposed to a
-  SwiftUI scene.
-- **inspector**: the window that draws an archive's contents as a zoomable map with an outline beside it.
-- **invalidated**: marked by Observation as needing its `body` run again, because a value it read has changed.
-- **main actor**: the main thread as Swift's type system sees it; code isolated to it runs there.
-- **map snapshot**: an immutable struct of arrays (rectangles, fills, names, paths) laid out off the main actor, which
-  the main actor only draws.
-- **ordered strip treemap**: a treemap layout that fills strips across a rectangle's shorter side in the items' own
-  order, closing a strip when the next item would worsen its worst aspect ratio.
-- **polled counters**: atomic integers that workers bump and a UI reads on a timer, instead of workers pushing updates.
-- **signpost**: an `os_signpost` event or interval recorded into a trace, used here to time layouts, draws, and frames.
-- **staging**: expanding into a hidden folder beside the archive and moving the finished tree into place, so a failed
-  expansion leaves nothing.
+- **writer**: a task that compresses and writes one file at a time, entering the file system through a limit.
+- **walker**: the calling task, which parses decoded chunks in order into entries for a sink.
 - **transform**: the scale and origin from which the map is seen; panning and zooming change it, and the last snapshot
   is drawn under the matching affine transform.
-- **walker**: the calling task, which parses decoded chunks in order into entries for a sink.
-- **writer**: a task that compresses and writes one file at a time, entering the file system through a limit.
+- **volume set**: the files that make one archive (RAR volumes, ZIP's `.z01` set, numbered parts).
+- **trigger**: in TCA26, a command a parent gives a child through the child's state.
+- **staging**: expanding into a hidden folder beside the archive and moving the finished tree into place, so a failed
+  expansion leaves nothing.
+- **signpost**: an `os_signpost` event or interval recorded into a trace, used here to time layouts, draws, and frames.
+- **polled counters**: atomic integers that workers bump and a UI reads on a timer, instead of workers pushing updates.
+- **ordered strip treemap**: a treemap layout that fills strips across a rectangle's shorter side in the items' own
+  order, closing a strip when the next item would worsen its worst aspect ratio.
+- **map snapshot**: an immutable struct of arrays (rectangles, fills, names, paths) laid out off the main actor, which
+  the main actor only draws.
+- **main actor**: the main thread as Swift's type system sees it; code isolated to it runs there.
+- **invalidated**: marked by Observation as needing its `body` run again, because a value it read has changed.
+- **inspector**: the window that draws an archive's contents as a zoomable map with an outline beside it.
+- **hosted window**: an `NSWindow` made by the app delegate with an `NSHostingView` for SwiftUI content, as opposed to a
+  SwiftUI scene.
+- **dyld**: the dynamic linker, which resolves a process's imported symbols before `main` runs.
+- **row handle**: a small value standing for a list row, whose element is read only in the row's `body`.
+- **read-ahead**: asking the disk for the parts of a mapped file that will be read next, before they are touched.
+- **credentials**: a password or key an archive needs, asked for once and passed to the format's reader.
+- **client**: in TCA26, a protocol behind which a feature's side effects live, so tests replace it with a scripted one.
+- **event**: in TCA26, a value a child feature posts for an ancestor to handle.
+- **chunk source**: the part of a format's pipeline that decodes an archive into large buffers with many decoder tasks,
+  delivered in stream order.

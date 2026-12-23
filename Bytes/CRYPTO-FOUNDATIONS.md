@@ -1,66 +1,32 @@
 # From bits to ciphertext: the mathematics and hardware behind BytesCrypto
 
-A cryptographic primitive is a small function with a precisely stated promise: this cipher's output looks random to
-anyone without the key, this tag can't be forged, this signature can only come from the private key. Every design
-choice in BytesCrypto follows from such a promise and from the machine that keeps it. A nonce is 12 bytes and must never
-repeat because counter mode's promise depends on it. A tag is compared without an early exit because the time a
-comparison takes can reveal how much of a forgery was right. ECDSA nonces come from HMAC over the key and the message
-because a nonce used twice reveals the key. A table index must not depend on a key because the cache remembers which
-line was read. This document explains those promises, the mathematics each algorithm needs to keep them, and the ARMv8
-instructions that make them fast.
+A cryptographic primitive is a small function with a precisely stated promise, and every design choice in BytesCrypto
+follows from such a promise and from the machine that keeps it. A nonce must never repeat because counter mode's
+promise depends on it. A tag is compared without an early exit because the time a comparison takes can reveal how much
+of a forgery was right. This page explains those promises, the mathematics that keeps them, and the ARMv8 instructions
+that make them fast.
 
-**Who it is for.** You have a computer science degree, you write Swift, and you know cryptography as "encryption,
-hashes, and keys exist". You have read [FOUNDATIONS.md](FOUNDATIONS.md), or you follow its links when a section uses a
-pipeline, a vector lane, or a dependency chain. Everything else is built up here: groups and fields before elliptic
-curves, modular arithmetic before Montgomery form, GF(2⁸) before AES, GF(2¹²⁸) before GHASH.
-
-**What it builds up.** First the vocabulary: what each primitive is for (§1). Then the arithmetic every algorithm
-needs (§2). Then each primitive in turn, each with a worked small example and the standard's own test vector: AES and
-counter mode (§3), authenticated encryption (§4), hashes and key derivation (§5), elliptic curves (§6), and RSA, HPKE,
-certificates, and TLS 1.3 (§7). It ends with the hardware: ARMv8's cryptography instructions (§8), and what "constant
-time" means on a core that predicts branches and caches memory (§9).
-
-**What it does not do.** It designs no protocols and proves nothing: security notions appear only as far as they
-explain a design choice. It makes no audit claim. BytesCrypto says of itself that it is not independently audited.
+**What BytesCrypto is.** The cryptography module of Bytes, our Swift package for reading and writing binary data. It is
+not independently audited. This page designs no protocols and proves nothing: security notions appear only as far as
+they explain a design choice.
 <!-- src: Bytes/Sources/BytesCrypto/ChaCha20Poly1305.swift, the type's documentation ("not independently audited") -->
-The companion document, [CRYPTO-OPTIMIZATION.md](CRYPTO-OPTIMIZATION.md), covers BytesCrypto's APIs, the techniques
-that make each primitive fast in Swift, and how it compares with CryptoKit, Security, CommonCrypto, BoringSSL, and
-swift-crypto.
 
-**How to read it.** Each section introduces its terms in **bold** where it defines them; the [Glossary](#glossary)
-collects them. Every number is followed by an HTML comment naming its source in the repository, invisible in rendered
-Markdown (the online page shows them on request). The online page draws the figures marked in the text as interactive
-diagrams: you can step through an AES round, type numbers into a Montgomery product, and add points on a small curve.
-In the Markdown each figure has a text version in its place.
+**How to read it.** The vocabulary comes first (§1), then the arithmetic (§2), each primitive with a worked example
+(§3–§7), the hardware (§8), constant time (§9), and a [Glossary](#glossary). [FOUNDATIONS.md](FOUNDATIONS.md) explains
+pipelines, vector lanes, dependency chains, and ARM64 assembly, and
+[CRYPTO-OPTIMIZATION.md](CRYPTO-OPTIMIZATION.md) covers the APIs, the fast paths, and the comparisons with other
+libraries.
 
-**The machines.** Numbers come from an Apple M1 Max (8 performance and 2 efficiency cores, about 3.23 GHz) or an Apple
-M3 Ultra (24 performance and 8 efficiency cores, about 4.05 GHz), and each number says which. (The M1 Max's
-performance cores measured 3.21 GHz under the AES loops: §8.) CryptoComparison's
-measurements through 2026-11-29 and the records of 2026-11-27 and 2026-11-28 are M1 Max, and its 2026-12-05 pass is M3
-Ultra; the older sections of `Bytes/Benchmarks/RESULTS.md`
-and its `RESULTS-ecc.md`, `RESULTS-rsa.md`, and `RESULTS-scrypt-x509.md` are M3 Ultra. The two machines never share a
-table: their clocks and cores differ, so a ratio across them means nothing. Software: macOS 27.2 and release builds;
-CryptoComparison and the listings use Xcode 27.3 with Swift 6.4.4, and the older M3 Ultra log names its own compiler
-(Swift 6.4.2).
-The M3 Ultra's instruction and memory measurements (§8) are the hardware probes of 2026-11-29 (macOS 27.2.1, Xcode 27.3,
-Swift 6.4.4; clock 4.05 GHz, median of three calibrations: 4.043–4.052 GHz). The probe set of 2026-12-16 (macOS 27.3,
-Xcode 27.3 (27C47), clock 4.055 GHz) repeats them within noise; where it differs, a figure below says so.
+**The machine.** Each number names one of two Macs: an Apple M1 Max (8 performance and 2 efficiency cores, about 3.23
+GHz) or an Apple M3 Ultra (24 performance and 8 efficiency cores, about 4.05 GHz). Their clocks and cores differ, so a
+ratio across them means nothing. Software is macOS 27.2 to 27.3, Xcode 27.3, and Swift 6.4.4 (some M3 Ultra
+measurements use Swift 6.4.2), in release builds. Unless a listing says otherwise, its assembly is what that compiler
+emits for BytesCrypto's default build, printed by `xcrun objdump -d --no-show-raw-insn --symbolize-operands`.
 <!-- src: Tools/probes/results/M3-Ultra-2026-12-16/machine.tsv (macos 27.3 (26C62); xcode 27.3 (27C47); swift 6.4.4) and insn-clock.tsv (median 4.055 GHz); insn.tsv of that set against 2026-11-29 (every instruction row this document quotes within noise; the `aese`+`aesmc` pair reads 2.67 cycles, not 2.70); sysctl 2026-12-20: Apple M3 Ultra, 24 performance and 8 efficiency cores; Bytes/FOUNDATIONS.md "The machines"; Bytes/Benchmarks/RESULTS.md lines 10–11 (M3 Ultra except the sections marked M1 Max); CryptoComparison/RESULTS.md header (M1 Max); Tools/probes/results/M3-Ultra-2026-11-29/machine.tsv (macos 27.2.1 (26B131), xcode 27.3, swift 6.4.4) and insn-clock.tsv (median 4.050 GHz) -->
 
-**A note on the listings.** Assembly in this document comes from the release object of BytesCrypto (Xcode 27.3, Swift
-6.4.4, the default build), disassembled with `xcrun objdump -d --no-show-raw-insn --symbolize-operands`, or from small
-probes compiled for this document; each listing says which. What a probe shows is the compiler's output for that
-probe, not a number from the benchmarks. Files named `listings/…` and `probes/…` are the documents' working set, kept
-outside the repository (`~/Scratch/crypto-docs.noindex/` on the machine that made them). Each is reproducible: a
-listing by running the command it names (`Tools/loops`, `Tools/calls`, or `objdump`) on BytesCrypto's release object
-(`swift build -c release --target BytesCrypto` in `Bytes`), a probe by compiling its source as the text says.
+## Standards
 
-**Prerequisites from FOUNDATIONS.md.** [§1.2, latency and dependency chains](FOUNDATIONS.md#12-latency-throughput-and-dependency-chains),
-[§2, SIMD and NEON](FOUNDATIONS.md#2-simd-and-neon), [§2.9, the carry-less multiply, AES, and SHA
-instructions](FOUNDATIONS.md#29-carry-less-multiply-crc-aes-and-sha-instructions), [§3.4, flags and
-selects](FOUNDATIONS.md#34-compare-branch-and-select), and [§5.1, instructions against cycles](FOUNDATIONS.md#51-instructions-cycles-and-time).
-
-**The standards.** Each section cites the standard it follows by section number.
+Each section cites the standard it follows by section number.
 
 | Standard | What it defines | Used in |
 |---|---|---|
@@ -80,6 +46,7 @@ selects](FOUNDATIONS.md#34-compare-branch-and-select), and [§5.1, instructions 
 
 ## Contents
 
+- [Standards](#standards)
 - [1. What each primitive is for](#1-what-each-primitive-is-for)
   - [1.1 Primitives, keys, and nonces](#11-primitives-keys-and-nonces)
   - [1.2 Confidentiality: block ciphers, stream ciphers, modes](#12-confidentiality-block-ciphers-stream-ciphers-modes)
@@ -142,7 +109,7 @@ selects](FOUNDATIONS.md#34-compare-branch-and-select), and [§5.1, instructions 
   - [9.2 Techniques](#92-techniques)
   - [9.3 Data Independent Timing](#93-data-independent-timing)
   - [9.4 What is deliberately variable time](#94-what-is-deliberately-variable-time)
-  - [9.5 How this repository checks it, and what the checks cannot see](#95-how-this-repository-checks-it-and-what-the-checks-cannot-see)
+  - [9.5 How we check it, and what the checks cannot see](#95-how-we-check-it-and-what-the-checks-cannot-see)
 - [Glossary](#glossary)
 
 ## 1. What each primitive is for
@@ -167,10 +134,10 @@ vector) is the older name for the per-message input of a mode, sometimes a nonce
 **tag** is a short value computed over a message with a key, which lets the receiver check that the message is the one
 that was sent. **Associated data** (AAD) is data the tag covers but the cipher leaves readable, such as a record header.
 
-BytesCrypto's authenticated ciphers show all of these in one call. The example is the `AESGCM` doc comment:
+BytesCrypto's authenticated ciphers show all of these in one call. The example is `AESGCM`:
 
 ```swift
-// Bytes/Sources/BytesCrypto/AESGCM.swift, the AESGCM doc comment
+// AESGCM
 let aead = AESGCM(key: key)                                         // 16 or 32 bytes for TLS
 let tag = aead.seal(&message, nonce: nonce, authenticating: header)  // encrypts `message` in place
 try aead.open(&message, nonce: nonce, authenticating: header, tag: tag.span.bytes)  // throws `.mismatch` if forged
@@ -194,11 +161,11 @@ The rest of this section introduces one role at a time. The table is the map:
 
 | Role | Promise | BytesCrypto | Section |
 |---|---|---|---|
-| Block cipher | a keyed permutation of 16-byte blocks that looks random without the key | `AES` (encryption only) | [§3](#3-block-ciphers-aes-and-counter-mode) |
+| Block cipher | a keyed permutation of 16-byte blocks that looks random without the key | `AES` | [§3](#3-block-ciphers-aes-and-counter-mode) |
 | Mode of operation | turns the block cipher into a cipher for messages of any length | `AES.Counter`, `AES.counterMode(_:into:counter:)` | [§3.4](#34-counter-mode-and-its-three-layouts) |
 | Stream cipher | a keystream that looks random, XORed with the message | ChaCha20 (internal, inside the AEAD) | [§4.4](#44-chacha20-add-rotate-xor) |
 | AEAD | confidentiality and integrity of a message and its associated data | `AESGCM`, `ChaCha20Poly1305` | [§4](#4-authenticated-encryption-gcm-chacha20-poly1305) |
-| Hash | a fixed-size fingerprint nobody can make collide | `SHA1`, `SHA224`, `SHA256`, `SHA384`, `SHA512` | [§5](#5-hashes-macs-and-key-derivation) |
+| Hash | a fixed-size fingerprint nobody can make collide | `SHA1`, `SHA224`, `SHA256`, `SHA384`, `SHA512`, `BLAKE2sp`; `MD5` for formats that require it | [§5](#5-hashes-macs-and-key-derivation) |
 | MAC | a tag nobody without the key can forge | `HMAC`; GHASH and Poly1305 inside the AEADs | [§5.3](#53-hmac), [§4.1](#41-authenticating-with-a-polynomial-universal-hashing) |
 | KDF | keys from a secret that is not yet a uniform key | `HKDF` | [§5.4](#54-hkdf) |
 | Password hash | keys from a password, made expensive to guess | `PBKDF2`, `Scrypt` | [§5.5](#55-pbkdf2), [§5.6](#56-scrypt) |
@@ -206,7 +173,7 @@ The rest of this section introduces one role at a time. The table is the map:
 | Signature | proof that the holder of a private key approved a message | ECDSA (`P256`, `P384`: sign and verify); RSA PKCS #1 v1.5 and PSS (verify only) | [§6.7](#67-ecdsa-and-its-nonces), [§7.1](#71-rsa) |
 | Public-key encryption | encrypt to a public key | `HPKE` (RSA encryption is not implemented) | [§7.4](#74-hpke-rfc-9180-base-mode) |
 | Certificate | a public key bound to a name by a signature | `X509Certificate`, `isSigned(by:)` | [§7.5](#75-der-pem-and-x509) |
-<!-- src: Bytes/Sources/BytesCrypto: AES.swift (`AES` has `encrypt` only), ChaCha20Poly1305.swift (`enum ChaCha20` has no access modifier: internal), SHA.swift (public SHA1, SHA224, SHA256, SHA384, SHA512), KeyDerivation.swift (public HMAC, PBKDF2, HKDF), Scrypt.swift, NISTCurves.swift (sharedSecret(with:), signature(for:), isValidSignature), RSA.swift lines 30–32 ("RSASSA-PSS verification is isValidPSSSignature …; signing and encryption aren't implemented"), HPKE.swift, X509Certificate.swift -->
+<!-- src: Bytes/Sources/BytesCrypto: MD5.swift, BLAKE2.swift, AESDecryption.swift (AES.decrypt, AES.CBCDecryptor), ChaCha20Poly1305.swift (`enum ChaCha20` has no access modifier: internal), SHA.swift (public SHA1, SHA224, SHA256, SHA384, SHA512), KeyDerivation.swift (public HMAC, PBKDF2, HKDF), Scrypt.swift, NISTCurves.swift (sharedSecret(with:), signature(for:), isValidSignature), RSA.swift lines 30–32 ("RSASSA-PSS verification is isValidPSSSignature …; signing and encryption aren't implemented"), HPKE.swift, X509Certificate.swift -->
 
 ### 1.2 Confidentiality: block ciphers, stream ciphers, modes
 
@@ -284,12 +251,12 @@ BytesCrypto's general-purpose MAC is `HMAC` ([§5.3](#53-hmac)); the AEADs carry
 
 Checking a tag has a trap. The obvious comparison stops at the first differing byte, so it returns sooner the earlier
 the difference is. An attacker who can time it learns how many leading bytes of a guessed tag were right, and finds a
-valid tag a byte at a time: at most 256 guesses per byte, 16 × 256 for a 16-byte tag (times the measurements each
-guess needs), instead of 2¹²⁸. BytesCrypto compares tags with
-`constantTimeEquals(_:_:)`, which ORs the differences of every byte together and looks at the result once:
+valid tag a byte at a time: at most 256 guesses per byte, 16 × 256 for a 16-byte tag (times the measurements each guess
+needs), instead of 2¹²⁸. BytesCrypto compares tags with `constantTimeEquals(_:_:)`, which ORs the differences of every
+byte together and looks at the result once:
 
 ```swift
-// Bytes/Sources/BytesCrypto/SHA.swift
+// constantTimeEquals
 @inlinable
 public func constantTimeEquals(_ a: RawSpan, _ b: RawSpan) -> Bool {
     guard a.byteCount == b.byteCount else { return false }
@@ -302,7 +269,7 @@ public func constantTimeEquals(_ a: RawSpan, _ b: RawSpan) -> Bool {
 ```
 
 The lengths are public, so the length check may exit early. The standalone function's machine code has no branch that
-depends on the bytes ([§9.5](#95-how-this-repository-checks-it-and-what-the-checks-cannot-see) has the listing).
+depends on the bytes ([§9.5](#95-how-we-check-it-and-what-the-checks-cannot-see) has the listing).
 <!-- src: listings/README.md "constantTimeEquals standalone" and listings/constant-time-equals.txt (the release object of BytesCrypto, Xcode 27.3, Swift 6.4.4): every conditional branch tests the length or a loop counter; the result is cset -->
 
 An **AEAD** (authenticated encryption with associated data) is encryption and a MAC designed together under one key:
@@ -337,11 +304,11 @@ labeled by an `info` string so that different uses get unrelated keys. TLS 1.3's
 
 A password is a different problem. A random 128-bit key cannot be guessed; a password can, because people choose from a
 small space, and an attacker who steals a password's derived key or verifier can try candidates offline as fast as the
-derivation runs. A **password hash** makes each guess expensive. PBKDF2
-([RFC 8018](https://www.rfc-editor.org/rfc/rfc8018) §5.2) iterates HMAC thousands of times, which costs time but almost no
-memory, so a GPU runs thousands of guesses side by side. scrypt ([RFC 7914](https://www.rfc-editor.org/rfc/rfc7914)) also
-needs a large table in memory for each guess (16 MiB at N = 2¹⁴, r = 8), so parallel guessing needs parallel memory.
-A random key needs neither: it is already uniform, and there is nothing to guess.
+derivation runs. A **password hash** makes each guess expensive. PBKDF2 ([RFC
+8018](https://www.rfc-editor.org/rfc/rfc8018) §5.2) iterates HMAC thousands of times, which costs time but almost no
+memory, so a GPU runs thousands of guesses side by side. scrypt ([RFC 7914](https://www.rfc-editor.org/rfc/rfc7914))
+also needs a large table in memory for each guess (16 MiB at N = 2¹⁴, r = 8), so parallel guessing needs parallel
+memory. A random key needs neither: it is already uniform, and there is nothing to guess.
 <!-- src: Bytes/Sources/BytesCrypto/Scrypt.swift Scrypt doc comment ("ROMix's table is N × 128 × r bytes (16 MiB for N = 2¹⁴, r = 8 …)") -->
 
 ### 1.5 Public keys: agreement, signatures, encryption, certificates
@@ -406,22 +373,18 @@ flowchart TD
 
 What BytesCrypto does not implement, so that you do not look for it:
 
-- **AES decryption.** `AES` has `encrypt` only: counter mode and GCM never run the inverse cipher.
-- **RSA signing and RSA encryption.** RSA is public-key operations only (`RSA.swift`: "signing and encryption aren't
-  implemented").
-- **SHA-3, X25519, HPKE over X25519, and Ed25519.** Planned: `Writeups/Codecs-Crypto-Plan-2026-11-28.md`, decision 10 and
-  step 4 of its "Order". The sources hold only the Ed25519 object identifier (`ASN1ObjectIdentifier.ed25519`) and a
-  mention of X25519 in a `TLS.swift` doc comment.
-- **X.509 path validation.** `isSigned(by:)` checks one link; building and validating a chain under a policy
-  (`X509Validator`) is planned (the same plan, decision 9 and step 5).
-- **TLS handshake messages.** `TLS.swift` provides the key schedule, traffic keys, and the record layer; the application
+- **RSA signing and RSA encryption.** RSA is public-key operations only.
+- **SHA-3, X25519, HPKE over X25519, and Ed25519.** Only the Ed25519 object identifier
+  (`ASN1ObjectIdentifier.ed25519`) is there.
+- **X.509 path validation.** `isSigned(by:)` checks one link; nothing builds or validates a chain under a policy.
+- **TLS handshake messages.** BytesCrypto has the key schedule, traffic keys, and the record layer; the application
   builds and parses the handshake and feeds the key schedule its shared secret and transcript.
-- **AES-CBC.** Native7z decrypts 7-Zip's AES-256-CBC with its own C target, a proposal for BytesCrypto.
+- **CBC encryption.** `AES.CBCDecryptor` decrypts CBC, which some archive formats use; nothing writes it.
 - **Argon2.**
-<!-- src: Bytes/Sources/BytesCrypto/AES.swift header ("Only encryption: counter mode and GCM never run the inverse cipher"); RSA.swift doc comment lines 30–32; ASN1DER.swift ASN1ObjectIdentifier.ed25519; TLS.swift lines 3–9 and the sharedSecret doc comment ("32 bytes for X25519"); Writeups/Codecs-Crypto-Plan-2026-11-28.md "Decisions" 9 and 10 and "Order" steps 4 and 5; PACKAGES.md Native7z row ("7zAES (AES-256-CBC with hardware AES through its CNative7z C target: a proposal for BytesCrypto)"); no SHA-3, Keccak, X25519 implementation, validator, CBC, or Argon2 in Bytes/Sources/BytesCrypto (rg, 2026-11-28) -->
+<!-- src: Bytes/Sources/BytesCrypto/AESDecryption.swift header (CBC decryption only); RSA.swift doc comment; ASN1DER.swift ASN1ObjectIdentifier.ed25519; TLS.swift; no SHA-3, Keccak, X25519, validator, or Argon2 in BytesCrypto -->
 
-Each API is documented with examples, and the code it replaces, in
-[CRYPTO-OPTIMIZATION §2](CRYPTO-OPTIMIZATION.md#2-the-apis-one-primitive-at-a-time).
+Each API is documented with examples, and the code it replaces, in [CRYPTO-OPTIMIZATION
+§2](CRYPTO-OPTIMIZATION.md#2-the-apis-one-primitive-at-a-time).
 
 ## 2. Arithmetic: groups, fields, limbs, and Montgomery
 
@@ -494,7 +457,9 @@ exponent; P-256's field by a fixed addition chain of 255 squarings and 12 produc
 would take 252 squarings and 46 products on p − 2: 31 fewer operations, 267 against 298,
 [§6.5](#65-field-inversion-and-square-roots)) and public values by a binary form of Euclid
 (`invertedVariableTime`, used for the s of an ECDSA signature being verified), which is faster and branches on the
-value's bits.
+value's bits. The scalars modulo P-256's group order have their own chain (`P256Scalar.inverted`, 253 squarings and 53
+products against the window's 252 and 69).
+<!-- src: Bytes/Sources/BytesCrypto/P256Scalar.swift inverted doc comment -->
 <!-- src: window counts: P256Field.power skips zero nibbles; p − 2 has 33 nonzero nibbles: 252 squarings, 14 + 32 = 46 products (reviews/rv-1.md finding 3, its probe; FIX-BRIEF settled fact 7) -->
 <!-- src: Bytes/Sources/BytesCrypto/ECField.swift Residue.inverted (power(M.inversionExponent): "A fixed 4-bit window") and invertedVariableTime ("Variable-time, its branches following the value's bits: for public values only (ECDSA verification's s)"); P256Field.swift P256Field.inverted ("255 squarings and 12 products … Constant time") -->
 
@@ -507,10 +472,8 @@ may branch on e's bits because e is public).
 
 A 256-bit number does not fit a register, so it is stored as an array of 64-bit **limbs**, least significant first: x =
 x₀ + x₁·2⁶⁴ + x₂·2¹²⁸ + x₃·2¹⁹². The limb size is the **radix**, 2⁶⁴ here. BytesCrypto uses four limbs for P-256 (the
-field `P256Field` stores four as properties; the scalars modulo the group order are `Residue<4, P256OrderModulus>`) and
-six for P-384 (`Residue<6, …>`). The moduli's constants are written as six limbs for both curves, a 4-limb modulus using
-the first four with zeros above (`MontgomeryModulus` in `ECField.swift`, the moduli in `ECCurve.swift`). RSA uses 16 to
-64 limbs, 1024 to 4096 bits.
+field `P256Field` and the scalars modulo the group order, `P256Scalar`, each store four as properties) and six for P-384
+(`Residue<6, …>`). RSA uses 16 to 64 limbs, 1024 to 4096 bits.
 <!-- src: Bytes/Sources/BytesCrypto/P256Field.swift (var w0, w1, w2, w3); ECCurve.swift (P256Curve Scalar = Residue<4, P256OrderModulus>, P384 Residue<6, P384OrderModulus>; P256FieldModulus.modulus [p0, p1, 0, p3, 0, 0]); ECField.swift MontgomeryModulus ("six of them, of which a 4-limb modulus uses the first four"); RSA.swift header ("specialized for 16, 24, 32, 48, and 64 limbs (1024 to 4096 bits") -->
 
 Adding limbs needs a **carry**: the sum of two 64-bit limbs and a carry in can be 65 bits, and the 65th bit goes into the
@@ -524,13 +487,13 @@ up.
 
 - **Operand scanning** goes row by row: for each bᵢ, form the whole row a·bᵢ, then add it to the running sum at offset i.
   Each row has two carry chains: one combining its products' high and low limbs into the row, one adding the row to the
-  sum. `P256Field.row` is written that way ("each summed in one chain and added at its offset in another"), and
-  `ECField.montgomeryRow` interleaves a row of the product with a row of the reduction (CIOS, "coarsely integrated
-  operand scanning").
+  sum. `P256Field.row` is written that way, `ECField.montgomeryRow` and `P256Scalar.row` interleave a row of the product
+  with a row of the reduction (CIOS, "coarsely integrated operand scanning"), and `RSAModulus` adds rows four limbs
+  wide into a window held in registers.
 - **Product scanning** goes column by column: for result limb k, add every aⱼ·bₖ₋ⱼ into a three-limb accumulator, emit
   the accumulator's low limb as result limb k, shift the accumulator down a limb, and go on. One carry chain runs through
-  the accumulator. `RSAModulus.multiply` works this way.
-<!-- src: Bytes/Sources/BytesCrypto/P256Field.swift `*` (until 2026-12-12 `swiftProduct`) ("Rows 1–3, each summed in one chain and added at its offset in another") and row; ECField.swift montgomeryRow ("One CIOS row"); RSA.swift RSAModulus.multiply ("by product scanning … one column of the product a·b + q·n at a time") -->
+  the accumulator.
+<!-- src: Bytes/Sources/BytesCrypto/P256Field.swift `*` and row; ECField.swift montgomeryRow; P256Scalar.swift row; RSA.swift RSAModulus.multiply -->
 
 With 8-bit limbs the whole computation fits on a page. a = `0xffeedd` and b = `0xccbbaa` have limbs a₀ = `dd`,
 a₁ = `ee`, a₂ = `ff` and b₀ = `aa`, b₁ = `bb`, b₂ = `cc`. Product scanning:
@@ -554,26 +517,22 @@ a · b = `0xccadf58c0dc2`. The same products by operand scanning, a row at a tim
 | 2 | `cbf2581c` | `ccadf58c0dc2` |
 
 Column k of a 3 × 3 product has min(k + 1, 5 − k) products, each added after the previous one: the column's carry chain
-has that many links. Row i's two chains have three and four links. (The figure does a 4 × 4 product, with 8-bit or
-64-bit limbs you type.)
+has that many links. Row i's two chains have three and four links. <!-- web -->(The figure does a 4 × 4 product, with 8-bit or
+64-bit limbs you type.)<!-- /web -->
 <!-- /viz -->
 <!-- src: probes/cf-a/check-model.mjs, "3-limb" lines (node; the same model the figure runs, checked against BigInt multiplication on 400 random 4-limb pairs) -->
 
-The order matters to the machine. In product scanning each product costs `mul`, `umulh`, and `adds`, `adcs`, `cinc` into
-the accumulator: five instructions. BytesCrypto's RSA code started with CIOS, whose inner loop was 20 instructions for
-two products in two separate carry chains; product scanning took a 2048-bit verification from 385 K to 366 K
-instructions (M3 Ultra).
-<!-- src: Bytes/Benchmarks/RESULTS-rsa.md "Optimization log" (M3 Ultra): rows v1 (385 K instr. 2048) and v2 (366 K), and the "v1 → v2, product scanning" bullet ("CIOS's inner loop (two products per column of a row) was 20 instructions: two separate carry chains …; product scanning … mul, umulh, adds, adcs, cinc per product") -->
+The order matters to the machine. A straightforward product scan costs five instructions a product (`mul`, `umulh`, `adds`,
+`adcs`, `cinc`) and runs one carry chain through the accumulator. RSA instead works in blocks of four limbs: a row of
+four products is summed in one chain and added to the window in a second, so a block of 16 products keeps the window in
+registers. The window loops take 5.3 instructions a product, and the whole functions 5.6–5.9, where product scanning
+takes 7.9–9.5. The block form runs at 1.05–1.13 cycles a product, the bound of the two multipliers (M3 Ultra).
+<!-- src: Bytes/Sources/BytesCrypto/RSA.swift RSAModulus doc comment; CryptoComparison/RESULTS.md "2026-12-21: RSA Montgomery products" -->
 
-The carry chain is also a dependency chain ([FOUNDATIONS §1.2](FOUNDATIONS.md#12-latency-throughput-and-dependency-chains)):
-each `adcs` reads the flag the previous one wrote, so a column of 16 products is a chain of 16 links, and no amount of
-issue width runs it faster than one link at a time. If `adcs` takes one cycle, as the scalar `add` does in the
-repository's clock calibration, a 16-link chain takes at least 16 cycles; `adcs` itself was not measured there.
-`RSAModulus.Column` therefore keeps two accumulators, t and u, adds alternate products to each, and merges them once per
-column: two chains of half the length. That took 3–5% fewer cycles at 2048 bits and 8–10% at 4096, for 2–3% more
-instructions (M3 Ultra). [§8.6](#86-integer-multiply-carries-and-flags) shows the instructions and what the compiler
-does with interleaved chains.
-<!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do: instruction and memory measurements (one P core)" (M1 Max): "Cycles come from the clock measured in the same run with a dependent chain of scalar adds (1 cycle each)"; table lists no adcs row; Bytes/Benchmarks/RESULTS-rsa.md (M3 Ultra) "v6 → v8, two carry chains" bullet ("took 3–5% fewer cycles at 2048 bits and 8–10% at 4096 …, for 2–3% more instructions"); RSA.swift RSAModulus.Column doc comment -->
+A carry chain is also a dependency chain ([FOUNDATIONS §1.2](FOUNDATIONS.md#12-latency-throughput-and-dependency-chains)):
+each `adcs` reads the flag the previous one wrote, and no amount of issue width runs one chain faster than a link at a
+time. Splitting a long chain into shorter independent ones lets them overlap.
+[§8.6](#86-integer-multiply-carries-and-flags) shows the instructions and what the compiler does with interleaved chains.
 
 Subtraction works the same way with borrows, and modular arithmetic adds one more step: after an addition the sum may
 exceed the modulus, and after a Montgomery product the result may be up to twice it, so each operation ends by
@@ -636,7 +595,7 @@ product is (1 + e)(1 − e) = 1 − e², which is ≡ 1 (mod 2²ʲ). From 3 bits
 `RSALimbs.negativeInverse` is exactly that loop:
 
 ```swift
-// Bytes/Sources/BytesCrypto/RSA.swift
+// RSALimbs.negativeInverse
 /// −n₀⁻¹ mod 2⁶⁴ for odd n₀, by Newton's iteration: n₀ is its own inverse mod 8, and each step doubles the bits.
 package static func negativeInverse(_ n0: UInt64) -> UInt64 {
     var inverse = n0
@@ -664,11 +623,10 @@ limb 3:  m·p₃                                       one 64 × 64 → 128-bit 
 ```
 
 In the source, each of the four reduction rounds is therefore two shifts and one full-width multiplication, added in one
-carry chain, with no subtraction (the compiled C product strength-reduces the low half of m·p₃ to a shift and a
-subtraction, keeping `umulh` for the high half):
+carry chain, with no subtraction:
 
 ```swift
-// Bytes/Sources/BytesCrypto/P256Field.swift, P256Field.reductionRound (its comment about a slower variant omitted)
+// P256Field.reductionRound
 @inline(__always)
 static func reductionRound(_ m: UInt64, _ s1: inout UInt64, _ s2: inout UInt64, _ s3: inout UInt64, _ s4: inout UInt64) -> UInt64 {
     let (high, low) = m.multipliedFullWidth(by: p3)
@@ -681,13 +639,13 @@ static func reductionRound(_ m: UInt64, _ s1: inout UInt64, _ s2: inout UInt64, 
 }
 ```
 
-Until 2026-12-12 the optimized build ran the same algorithm in C (`bytes_p256_multiply` in `CBytesCrypto.h`), whose
-carry builtins compiled to shorter chains than Swift's `UInt128` carries; every build now runs the Swift, its carries
-written as the same LLVM intrinsics through `Builtin` (`addWithCarry`, `subtractWithBorrow`), which compiles to the C's
-instructions. [CRYPTO-OPTIMIZATION §3.8](CRYPTO-OPTIMIZATION.md#38-p-256-a-field-in-c-a-comb-masked-selection-signed-windows)
-measures both. P-384's prime has −p⁻¹ mod 2⁶⁴ = `0x0000_0001_0000_0001` (its low limb is 2³² − 1, and
-(2³² − 1)(2³² + 1) = 2⁶⁴ − 1 ≡ −1), so its m costs one multiplication.
-<!-- src: listings/p256-multiply-c.txt (the release object of BytesCrypto, Xcode 27.3, Swift 6.4.4): `sub x16, x15, x15, lsl #32` (m − m·2³², the low half of m·p₃) and `umulh x15, x15, x12` -->
+The carries are written as LLVM's overflow intrinsics through Swift's `Builtin` module (`addWithCarry`,
+`subtractWithBorrow`), which compile to one `adcs` or `sbcs` chain. Carries written through `UInt128` compile to longer
+chains that save and restore the flags between interleaved additions. [CRYPTO-OPTIMIZATION
+§3.8](CRYPTO-OPTIMIZATION.md#38-p-256-a-field-written-for-p-a-comb-masked-selection-signed-windows) has the
+measurements. P-384's prime has −p⁻¹ mod 2⁶⁴ = `0x0000_0001_0000_0001` (its low limb is 2³² − 1, and (2³² − 1)(2³² + 1) =
+2⁶⁴ − 1 ≡ −1), so its m costs one multiplication.
+<!-- src: Bytes/Sources/BytesCrypto/P256Field.swift header comment; LESSONS.md "Carry chains as clang writes them" -->
 <!-- src: Bytes/Sources/BytesCrypto/P256Field.swift header and reductionRound; ECCurve.swift P256FieldModulus (modulus limbs, negativeInverse 1) and P384FieldModulus (negativeInverse 0x0000_0001_0000_0001); probes/cf-a/check-model.mjs (Newton on each low limb gives 1, 0x100000001, and P256OrderModulus's 0xCCD1_C8AA_EE00_BC4F) -->
 
 **Entering and leaving.** A value enters Montgomery form by a Montgomery product with R² mod n, a constant per modulus:
@@ -703,9 +661,9 @@ Montgomery form runs through every public-key primitive in BytesCrypto:
 
 | Where | Modulus | Limbs | Type |
 |---|---|---|---|
-| P-256 field (coordinates) | p | 4 | `P256Field` (C product in the optimized build) |
+| P-256 field (coordinates) | p | 4 | `P256Field` |
 | P-384 field | p | 6 | `Residue<6, P384FieldModulus>` |
-| ECDSA scalars: s = k⁻¹(e + r·d) mod n | the group order n | 4 or 6 | `Residue<4, P256OrderModulus>`, `Residue<6, P384OrderModulus>` |
+| ECDSA scalars: s = k⁻¹(e + r·d) mod n | the group order n | 4 or 6 | `P256Scalar`, `Residue<6, P384OrderModulus>` |
 | RSA verification: sᵉ mod n | the key's modulus | 16, 24, 32, 48, or 64 | `RSAModulus<limbs>` |
 <!-- src: Bytes/Sources/BytesCrypto/P256Field.swift; ECCurve.swift (Scalar typealiases); RSA.swift header -->
 
@@ -720,7 +678,7 @@ code makes a **mask**, a word of all ones or all zeros, from the condition witho
 `select(a, b, mask)` = (a & ~mask) | (b & mask). `zeroMask` makes the mask for "is this zero":
 
 ```swift
-// Bytes/Sources/BytesCrypto/ECField.swift
+// zeroMask
 /// All ones if `value` is zero, else zero, without a branch.
 @inline(__always)
 func zeroMask(_ value: UInt64) -> UInt64 {
@@ -729,9 +687,9 @@ func zeroMask(_ value: UInt64) -> UInt64 {
 }
 ```
 
-`Residue.select` (P-384, and every scalar) and `P256Field.select` (P-256's field) apply a mask limb by limb, and the
-compiler emits `csel` or bitwise selects. Exponentiations may branch on the exponent's bits when the exponent is public
-(p − 2 for inversion, e for RSA). [§9](#9-constant-time) covers what else can leak and how the repository checks it.
+`Residue.select` (P-384), `P256Field.select`, and `P256Scalar.select` apply a mask limb by limb, and the compiler emits
+`csel` or bitwise selects. Exponentiations may branch on the exponent's bits when the exponent is public (p − 2 for
+inversion, e for RSA). [§9](#9-constant-time) covers what else can leak and how we check it.
 <!-- src: Bytes/Sources/BytesCrypto/ECField.swift header ("Carries and borrows are arithmetic, and the conditional subtraction after each operation picks its result with masks, not branches. The exponentiations … branch only on bits of their exponent, a public constant"), zeroMask, Residue.select, subtractModulusIfAbove; P256Field.swift select and reduceOnce -->
 
 ## 3. Block ciphers: AES and counter mode
@@ -763,8 +721,9 @@ Before the first round the state is XORed with round key 0, and the last round o
 **SubBytes** is the only nonlinear step: without it AES would be a linear map over GF(2), solvable from a few
 plaintext–ciphertext pairs. **ShiftRows** and **MixColumns** spread each byte's influence: after two rounds every output
 byte depends on every input byte. **AddRoundKey** is the only step that involves the key. The inverse cipher runs the
-inverse steps in reverse; BytesCrypto does not implement it, because counter mode and GCM only ever encrypt.
-<!-- src: Bytes/Sources/BytesCrypto/AES.swift AES.init(key:) (rounds = wordCount &+ 6), header ("Only encryption"), encryptPortably (the steps in FIPS 197's order, no MixColumns in the last round) -->
+inverse steps in reverse. Counter mode and GCM only ever encrypt; BytesCrypto implements decryption (`AES.decrypt`,
+`AES.CBCDecryptor`) for the archive formats that use CBC.
+<!-- src: Bytes/Sources/BytesCrypto/AES.swift AES.init(key:) (rounds = wordCount &+ 6), encryptPortably (the steps in FIPS 197's order, no MixColumns in the last round); AESDecryption.swift -->
 
 ### 3.2 GF(2⁸): another field, behind SubBytes and MixColumns
 
@@ -782,7 +741,7 @@ Multiplying by x is a shift left by one bit. If bit 7 was set, the result has an
 branch, the top bit turned into a mask:
 
 ```swift
-// Bytes/Sources/BytesCrypto/AES.swift
+// AES.double
 /// `x × 2` in AES's field, GF(2⁸) modulo x⁸ + x⁴ + x³ + x + 1.
 @inline(__always)
 static func double(_ x: UInt8) -> UInt8 {
@@ -816,7 +775,7 @@ form a multiplicative group of order 255, so b²⁵⁵ = 1 and b²⁵⁴ = b⁻�
 computes x²⁵⁴ on sixteen bytes at once with eleven field multiplications, then the affine map:
 
 ```swift
-// Bytes/Sources/BytesCrypto/AES.swift
+// AES.substitute
 /// SubBytes on all lanes: the inverse (x²⁵⁴, which maps 0 to 0) then the affine map, by arithmetic alone.
 static func substitute(_ x: SIMD16<UInt8>) -> SIMD16<UInt8> {
     let x2 = multiply(x, x)
@@ -842,7 +801,7 @@ and three rows below it in the same column (wrapping). Since 3b = 2b ⊕ b, that
 byte. `AES.mixColumns` writes exactly that, with the column neighbours as lane rotations r1, r2, r3:
 
 ```swift
-// Bytes/Sources/BytesCrypto/AES.swift, AES.mixColumns (the rotations r1, r2, r3 built above it)
+// AES.mixColumns (the rotations r1, r2, r3 built above it)
 let sum = s ^ r1
 return doubled(sum) ^ r1 ^ r2 ^ r3
 ```
@@ -852,10 +811,10 @@ Those bytes depend on the key, and which cache lines a table lookup touches is v
 CPU's cache or times the cipher: Bernstein recovered AES keys from a server's timing this way ("Cache-timing attacks on
 AES", 2005, [PDF](https://cr.yp.to/antiforgery/cachetiming-20050414.pdf)). BytesCrypto has no AES tables. On Apple
 silicon the `aese` instruction does SubBytes in hardware ([§8.2](#82-aes-aese-aesmc-and-why-twelve-blocks)). The
-portable builds' cipher is **bitsliced** ([§8.7](#87-what-the-portable-builds-do-instead)), and the arithmetic S-box above
-runs only in the portable builds' key schedule (`subWord`; with the instructions it is an `aese`, [§3.3](#33-aes-round-by-round-fips-197s-example)) and
-in `encryptPortably`, a `package` reference the tests compare against.
-[§9.2](#92-techniques) generalizes the rule.
+portable builds' cipher is **bitsliced** ([§8.7](#87-what-the-portable-builds-do-instead)), and the arithmetic S-box
+above runs only in the portable builds' key schedule (`subWord`; with the instructions it is an `aese`,
+[§3.3](#33-aes-round-by-round-fips-197s-example)) and in `encryptPortably`, a `package` reference the tests compare
+against. [§9.2](#92-techniques) generalizes the rule.
 <!-- src: Bytes/Sources/BytesCrypto/AES.swift header ("Elsewhere, and in Portable builds, the cipher is bitsliced (AESBitsliced …) … The arithmetic S-box below … runs only in the portable builds' key schedule and in encryptPortably, the tests' second reference; with the instructions the key schedule's SubWord is an `aese`"), subWord, encryptPortably (package) -->
 
 ### 3.3 AES round by round: FIPS 197's example
@@ -867,7 +826,7 @@ with a round constant **Rcon** in its first byte (1, 2, 4, 8, …, doubled in GF
 SubWord at i mod 8 = 4. `AES.init(key:)` follows the standard line for line, the words little-endian in memory order:
 
 ```swift
-// Bytes/Sources/BytesCrypto/AES.swift, AES.init(key:)
+// AES.init(key:)
 for index in wordCount..<(4 &* (rounds &+ 1)) {
     var word = words[index &- 1]
     if index % wordCount == 0 {
@@ -912,8 +871,8 @@ After ten rounds the output is `3925841d02dc09fbdc118597196a0b32`, Appendix B's.
 <!-- /viz -->
 <!-- src: FIPS 197 (2001) Appendix A.1 (round key 1 = w4…w7) and Appendix B (round-by-round states, output 3925841d…); every grid recomputed by probes/cf-a/check-model.mjs (node), whose AES also matches App. C.1 and node:crypto's AES-128/192/256 on 200 random blocks each -->
 
-Click a byte in the figure to see where it came from: one byte for SubBytes, another position for ShiftRows, a whole
-column for MixColumns. Two rounds after any change, every byte has moved.
+<!-- web -->Click a byte in the figure to see where it came from: one byte for SubBytes, another position for ShiftRows, a whole
+column for MixColumns.<!-- /web --><!-- book: Each output byte comes from one byte for SubBytes, another position for ShiftRows, and a whole column for MixColumns. --> Two rounds after any change, every byte has moved.
 
 **ARM's formulation.** The ARMv8 instructions group the steps differently. `aese` XORs a round key **first**, then does
 SubBytes and ShiftRows; `aesmc` is MixColumns. So `aese` with round key r − 1 followed by `aesmc` is FIPS 197's
@@ -922,7 +881,7 @@ more `aese` for round 10 (which has no MixColumns), and a final XOR with round k
 code:
 
 ```swift
-// Bytes/Sources/BytesCrypto/AES.swift, AES.encrypt (the hardware path)
+// AES.encrypt (the hardware path)
 var state = block
 for round in 0..<(rounds &- 1) {
     state = aesRound(state, roundKeys[round])   // aese then aesmc
@@ -930,13 +889,13 @@ for round in 0..<(rounds &- 1) {
 return bytes_aese(state, roundKeys[rounds &- 1]) ^ roundKeys[rounds]
 ```
 
-The figure's second tab steps through the same encryption in this order; the state after `aese` with round key 0 is the
+<!-- web -->The figure's second tab steps through the same encryption<!-- /web --><!-- book: The figure also gives the same encryption --> in this order; the state after `aese` with round key 0 is the
 state after round 1's ShiftRows above. [§8.2](#82-aes-aese-aesmc-and-why-twelve-blocks) covers the instructions'
 latency, their fusion, and why twelve blocks are kept in flight.
 <!-- src: Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h bytes_aese (vaeseq_u8), bytes_aesmc (vaesmcq_u8); AES.swift `aesRound` (`bytes_aesmc(bytes_aese(…))`) and AES.encrypt (through `encryptBlocks`); probes/cf-a/check-model.mjs "aese(in, k0) = FIPS round 1 after ShiftRows" and "ARM order … gives App. B" -->
 
-BytesCrypto's own known-answer test for AES is FIPS 197 Appendix C (one key of each size,
-`Tests/BytesCryptoTests/PrimitiveTests.swift`).
+Our known-answer test for AES is FIPS 197 Appendix C, one key of each size.
+<!-- src: Bytes/Tests/BytesCryptoTests/PrimitiveTests.swift -->
 
 ### 3.4 Counter mode and its three layouts
 
@@ -952,8 +911,8 @@ supports each:
 | `bigEndian64`, `init(bigEndian64BitCounterIn:)` | CommonCrypto's CTR mode (`kCCModeOptionCTR_BE`), so Apple Encrypted Archives | the last 8, big-endian | the last 8 bytes wrap to zero, no carry into bytes 0–7 |
 <!-- src: Bytes/Sources/BytesCrypto/AES.swift AES.Counter.Layout doc comments and the three inits; LESSONS.md "CommonCrypto's CTR mode (kCCModeOptionCTR_BE) counts only the block's last 8 bytes" ("wrapping with no carry into the first 8 (checked from an IV at 2⁶⁴ − 1)") -->
 
-The difference shows only at a wrap, which is why the repository checked CommonCrypto's behavior from an IV at 2⁶⁴ − 1:
-its documentation does not say, and a 128-bit counter would have carried. Near each wrap:
+The difference shows only at a wrap. CommonCrypto's documentation does not say what its counter does there, so we checked
+from an IV at 2⁶⁴ − 1: a 128-bit counter would have carried. Near each wrap:
 
 <!-- viz: cf-ctr-layouts -->
 | Layout | Counter block k | k + 1 | k + 2 |
@@ -962,8 +921,8 @@ its documentation does not say, and a 128-bit counter would have carried. Near e
 | `bigEndian64` (first half `a0a1a2a3a4a5a6a7`) | `a0a1a2a3a4a5a6a7fffffffffffffffe` | `…a6a7ffffffffffffffff` | `…a6a70000000000000000` |
 | `littleEndian128` (value 2⁶⁴ − 2) | `feffffffffffffff0000000000000000` | `ffffffffffffffff0000000000000000` | `00000000000000000100000000000000` |
 
-Each block's keystream is AES of that block; the ciphertext is the data XORed with it. The figure animates this as a
-data flow, one block a step: the counter block goes into AES under the key, the keystream block that comes out meets
+Each block's keystream is AES of that block; the ciphertext is the data XORed with it. <!-- web -->The figure animates this as a
+data flow, one block a step: the counter block<!-- /web --><!-- book: One block at a time: the counter block --> goes into AES under the key, the keystream block that comes out meets
 sixteen bytes of plaintext at an XOR, and the ciphertext block lands in the output; the counter then advances in the
 layout's way.
 <!-- /viz -->
@@ -972,7 +931,7 @@ layout's way.
 `Counter.next()` returns the current block and advances it in the layout's way:
 
 ```swift
-// Bytes/Sources/BytesCrypto/AES.swift, AES.Counter.next()
+// AES.Counter.next()
 let current = bitCast(block, to: SIMD16<UInt8>.self)
 switch layout {
 case .littleEndian128:
@@ -1006,10 +965,10 @@ Two details of `AES.counterMode(_:into:counter:)` matter for streams. The keystr
 a call that ends mid-block keeps the unused bytes in the counter (`pending`, `pendingCount`) and the next call uses them
 first: a stream can be processed in pieces of any size and get the same bytes as one call. And because every block is
 independent, a long message can be split into chunks that start their counters at `advance(by:)` blocks along, each on
-its own core ([CRYPTO-OPTIMIZATION §6.2](CRYPTO-OPTIMIZATION.md#62-counter-mode-advance-by-the-chunks-start)). Inside one
-block the ten rounds are a dependency chain; across blocks there is none, which is what lets the hardware path keep
-twelve blocks in flight ([§8.2](#82-aes-aese-aesmc-and-why-twelve-blocks),
-[CRYPTO-OPTIMIZATION §3.1](CRYPTO-OPTIMIZATION.md#31-aes-counter-mode-twelve-chains-in-flight)).
+its own core ([CRYPTO-OPTIMIZATION §6.2](CRYPTO-OPTIMIZATION.md#62-counter-mode-advance-by-the-chunks-start)). Inside
+one block the ten rounds are a dependency chain; across blocks there is none, which is what lets the hardware path keep
+twelve blocks in flight ([§8.2](#82-aes-aese-aesmc-and-why-twelve-blocks), [CRYPTO-OPTIMIZATION
+§3.1](CRYPTO-OPTIMIZATION.md#31-aes-counter-mode-twelve-chains-in-flight)).
 <!-- src: Bytes/Sources/BytesCrypto/AES.swift counterMode(_:into:counter:) doc comment ("a call that ends mid-block keeps the rest of that block's keystream for the next call"), Counter.pending/pendingCount, Counter.advance(by:) (package; "where a lane's chunk of a message starts") -->
 
 ### 3.5 What AES alone does not give
@@ -1089,7 +1048,7 @@ reduction folded in as an XOR of `0xE1` into the top byte when a bit falls off. 
 (the portable builds multiply by integer products, [§8.7](#87-what-the-portable-builds-do-instead)).
 
 ```swift
-// Bytes/Sources/BytesCrypto/AESGCM.swift, FieldElement.multiplyPortably's loop
+// FieldElement.multiplyPortably's loop
 for index in 0..<128 {
     // Bit `index` of X, most significant first.
     let bit = index < 64 ? (x.high &>> UInt64(63 &- index)) & 1 : (x.low &>> UInt64(127 &- index)) & 1
@@ -1118,9 +1077,10 @@ x₀h₁ ⊕ x₁h₀       = (x₀ ⊕ x₁)(h₀ ⊕ h₁) ⊕ x₀h₀ ⊕ x�
 
 So `AESGCM.multiply` makes three products, `low` = x₀·h₀ (`pmull`), `high` = x₁·h₁ (`pmull2`), and `middle` =
 (x₀ ⊕ x₁)·(h₀ ⊕ h₁) (`pmull`), and assembles the 255-bit product P = high·2¹²⁸ ⊕ (middle ⊕ low ⊕ high)·2⁶⁴ ⊕ low.
-(In the aggregated loops below, `AESGCM.powerSums` stores h₀ ⊕ h₁ for each power of H, so that half of the middle factor
-costs nothing per block.)
-<!-- src: Bytes/Sources/BytesCrypto/AESGCM.swift AESGCM.multiply (bytes_pmull_low(a, b), bytes_pmull_low(a ^ swapped(a), b ^ swapped(b)), bytes_pmull_high(a, b)), reduceInVectors's first lines (middle ^ low ^ high), powerSums doc comment ("each one's halves XORed (Karatsuba's middle factor)") -->
+(`AESGCM.powerSums` stores h₀ ⊕ h₁ for each power of H, so that half of the middle factor costs nothing per block. The
+batch loops go further: they pair blocks, so that one register holds both blocks' x₀ ⊕ x₁ and one register both powers'
+sums, and `pmull` and `pmull2` make the two middle products.)
+<!-- src: Bytes/Sources/BytesCrypto/AESGCM.swift AESGCM.multiply (bytes_pmull_low(a, b), bytes_pmull_low(a ^ swapped(a), b ^ swapped(b)), bytes_pmull_high(a, b)), GroupSums.add (paired middle factors), reduceInVectors's first lines (middle ^ low ^ high), powerSums doc comment ("each one's halves XORed (Karatsuba's middle factor)") -->
 
 **The shift by one.** Each operand's integer holds its polynomial reflected in 128 bits: coefficient i at bit 127 − i.
 In the integer product, bit k collects the products of bits j and k − j, which are the coefficients of x^(127 − j) and
@@ -1133,32 +1093,31 @@ part above the field, and the high 128 bits G hold x¹²⁷ … x⁰. The identi
 x^(128 + k) down to x^(k + 7) + x^(k + 2) + x^(k + 1) + x^k. In the reflected order, raising a degree moves a bit toward
 the integer's low end, so folding all of L is L ⊕ (L ≫ 1) ⊕ (L ≫ 2) ⊕ (L ≫ 7) moved into G's position, and the bits that
 those right shifts push off L's low end land back in L's range and need a second, much smaller fold. The scalar
-reference `AESGCM.reduce` does this in shifts and XORs. The current code, `reduceInVectors`, does each fold as one more
+reference `AESGCM.reduce` does this in shifts and XORs. The hardware path, `reduceInVectors`, does each fold as one more
 carry-less product by the constant c = `0xC2` ≪ 56 = 2⁶³ + 2⁶² + 2⁵⁷: for a 64-bit limb l, the 128-bit product l·c has low
 half (l ≪ 63) ⊕ (l ≪ 62) ⊕ (l ≪ 57) and high half (l ≫ 1) ⊕ (l ≫ 2) ⊕ (l ≫ 7), the two pieces the scalar form computes
 with six shifts. Folding twice, swapping the halves between:
 
 ```swift
-// Bytes/Sources/BytesCrypto/AESGCM.swift, AESGCM.reduceInVectors
-let middle = middle ^ low ^ high
-// The 256-bit product as two halves: L = (x₀, x₁), H = (x₂, x₃).
-var l = low ^ SIMD2(0, middle[0])
-var h = high ^ SIMD2(middle[1], 0)
+// AESGCM.reduceInVectors
+let middle = xor3(middle, low, high)
+// The 256-bit product as two halves: L and H.
+let l = low ^ ext8(zero, middle)
+let h = high ^ ext8(middle, zero)
 // Shifted left by one: the product of two reflected elements is the reflected product shifted right by one.
-h = h &<< 1 | SIMD2(l[1] &>> 63, h[0] &>> 63)
-l = l &<< 1 | SIMD2(0, l[0] &>> 63)
+let shiftedHigh = xor3(h &<< 1, ext8(l, h) &>> 63, zero)
+let shiftedLow = xor3(l &<< 1, ext8(zero, l) &>> 63, zero)
 let c = SIMD2<UInt64>(0xC200_0000_0000_0000, 0)
-let t = bytes_pmull_low(l, c)
-let m = swapped(l) ^ t
+let t = bytes_pmull_low(shiftedLow, c)
+let m = xor3(swapped(shiftedLow), t, zero)
 let u = bytes_pmull_low(m, c)
-return h ^ swapped(m) ^ u
+return xor3(shiftedHigh, swapped(m), u)
 ```
 
-That is T = L × c, M = swap(L) ⊕ T, U = M × c, and the result H ⊕ swap(M) ⊕ U (H here is the product's high half, not the
-hash key). It is the reduction every hardware GHASH path calls: `AESGCM.multiply`, `absorbAggregated`, and the stitched
+`xor3` is one `eor3` where the CPU has it, and `ext8` one `ext`. That is T = L × c, M = swap(L) ⊕ T, U = M × c, and the
+result H ⊕ swap(M) ⊕ U (H here is the product's high half, not the hash key). It is the reduction every hardware GHASH path calls: `AESGCM.multiply`, `absorbAggregated`, and the stitched
 loops `sealBatches` and `openBatches`. `reduce` stays as the scalar reference the tests compare it with, and both equal
-the bit-serial definition. The method is Gueron and Kounavis's reflected reduction, as the `AESGCM.swift` header
-credits it; [§8.3](#83-pmull-and-ghash) has the instructions' costs and
+the bit-serial definition. The method is Gueron and Kounavis's reflected reduction; [§8.3](#83-pmull-and-ghash) has the instructions' costs and
 [CRYPTO-OPTIMIZATION §3.2](CRYPTO-OPTIMIZATION.md#32-aes-gcm-stitching-aggregated-ghash-and-the-short-path) the loops
 that use them.
 <!-- src: Bytes/Sources/BytesCrypto/AESGCM.swift header ("Gueron and Kounavis's reflected method, its shift-XOR folds done as two more pmulls by 0xC2…: reduceInVectors; reduce, the same in scalar shifts and XORs, is the tests' reference"), reduceInVectors doc comment ("The scalar form's (x₀ ≪ 63) ⊕ (x₀ ≪ 62) ⊕ (x₀ ≪ 57) and (x₀ ≫ 1) ⊕ (x₀ ≫ 2) ⊕ (x₀ ≫ 7) are the low and high halves of x₀ × c"); calls to reduceInVectors in absorbAggregated, multiply, sealBatches, openBatches (rg); probes/cf-a/check-model.mjs: reduceInVectors = reduce = bit-serial on 500 random products -->
@@ -1213,8 +1172,8 @@ independent `pmull`s and two dependent ones where they saw a chain.
 | 4 | 4 products and 4 reductions in a chain | 4 independent products, 1 reduction |
 | 8 | 8 products and 8 reductions in a chain: 40 `pmull`s, three of them per step one after another | 8 independent products (24 `pmull`s), 1 reduction (2 more) |
 
-Both give the same Yₙ (the figure checks it on random blocks); aggregation needs the powers H¹ … Hⁿ. The figure animates
-both as a data flow. Serial: the blocks wait while one running Y passes through n multiply-and-reduce steps, one after
+Both give the same Yₙ<!-- web --> (the figure checks it on random blocks)<!-- /web -->; aggregation needs the powers H¹ … Hⁿ. <!-- web -->The figure animates
+both as a data flow.<!-- /web --> Serial: the blocks wait while one running Y passes through n multiply-and-reduce steps, one after
 another. Aggregated: all n blocks enter their own products at once (each against a different power of H), the 256-bit
 products are XORed unreduced, and one reduction gives Yₙ.
 <!-- /viz -->
@@ -1248,7 +1207,7 @@ flowchart LR
 <!-- src: SP 800-38D §7.1 (GCM-AE steps 1–6); Bytes/Sources/BytesCrypto/AESGCM.swift init(key:), j0 ("J₀ = nonce ‖ 0³¹ ‖ 1 in memory order, from two loads"), counterBlocks, AES.Counter(gcmJ0:) ("J₀ + 1 onward"), finishTag ("the bit lengths hashed in last, then XOR E(K, J₀)"), absorbTail -->
 
 Test case 2 completes the picture: AES(K, J₀) = `58e2fccefa7e3061367f1d57a4e7455a`, and the tag is GHASH ⊕ that =
-`ab6e47d42cec13bdf53a67b21257bddf`, the specification's T and the value `AESGCMTests.specificationVectors` checks.
+`ab6e47d42cec13bdf53a67b21257bddf`, the specification's T and the value our tests check.
 <!-- src: McGrew and Viega (2005), Appendix B test case 2 (T); probes/cf-a/check-model.mjs "test case 2" lines (node; the model's full AES-GCM also equals node:crypto on 60 messages with associated data); Bytes/Tests/BytesCryptoTests/AESGCMTests.swift specificationVectors -->
 
 **The limits follow from the counter.** The counter block's last 32 bits start at 2 and must not wrap back to J₀'s 1,
@@ -1267,7 +1226,7 @@ keystream overwrites it), because one pass over the data is faster than two; if 
 same keystream over the decrypted part again, restoring the ciphertext, and throws:
 
 ```swift
-// Bytes/Sources/BytesCrypto/AESGCM.swift, AESGCM.open (the hardware path)
+// AESGCM.open (the hardware path)
 guard constantTimeEquals(expected.span.bytes, tag) else {
     if done > 0 {
         // The same keystream again: the ciphertext, as it was.
@@ -1288,7 +1247,7 @@ So the contract holds at return, by path:
 | Portable builds (both), every size | before anything is decrypted | the ciphertext, until the tag matches |
 
 In every case a forged message leaves `open` throwing `BytesError.mismatch` with the buffer as it was given. The rule
-for callers is the one the doc comment states: don't read the buffer from another thread while `open` runs.
+for callers: don't read the buffer from another thread while `open` runs.
 [§4.7](#47-the-aead-interface-as-a-contract) states the rest of the interface, including ChaCha20-Poly1305's threshold,
 and [CRYPTO-OPTIMIZATION §2.1](CRYPTO-OPTIMIZATION.md#21-aeads-aesgcm-and-chacha20poly1305) the same contract for the
 multi-core `lanes:` forms.
@@ -1304,8 +1263,7 @@ is nonlinear when bits are viewed as elements of GF(2), because of its carries; 
 integers mod 2³²; rotation moves bits between positions, so the carries' effects keep spreading. Alternating the
 three leaves no algebraic structure an attacker can work in. None of the three looks anything up in
 memory and none branches, so the cipher has no table indexed by the key or the data and no data-dependent branch.
-BytesCrypto's implementation is that and nothing more (`Bytes/Sources/BytesCrypto/ChaCha20Poly1305.swift`, enum
-`ChaCha20`); §9 says what "constant time" can and cannot promise beyond it.
+BytesCrypto's implementation (the internal `ChaCha20` type) is that and nothing more; §9 says what "constant time" can and cannot promise beyond it.
 
 **The state.** One ChaCha20 block works on 16 words of 32 bits, drawn as a 4×4 matrix:
 
@@ -1495,7 +1453,7 @@ d1 = h0·r1 + h1·r0 + h2·s1 + carry    (two 64 × 64 → 128-bit products and 
 top = h2·r0 + carry                   (one 64-bit product), the bits at 2¹²⁸ and above
 ```
 
-That is the "four 64 × 64 → 128-bit products and two 64-bit ones a block" of the `Poly1305` doc comment. The fold of
+That is the "four 64 × 64 → 128-bit products and two 64-bit ones a block" per block. The fold of
 `top` is the last trick: top·2¹²⁸ = (top >> 2)·2¹³⁰ + (top & 3)·2¹²⁸ ≡ 5·(top >> 2) + (top & 3)·2¹²⁸, and 5·(top >> 2)
 is computed as (top >> 2) + (top & ~3) with no multiplication (`Poly1305.absorb`):
 
@@ -1512,13 +1470,13 @@ always equal to it. Full reduction waits for the tag. `tag()` computes g = h + 5
 ≥ p and h − p is g's low bits; a mask built from that bit selects g or h without a branch, and s is added mod 2¹²⁸.
 
 Other radixes trade products for headroom. Radix 2⁴⁴ (three limbs, poly1305-donna-64) took nine 128-bit products a block
-(the `Poly1305` doc comment). Radix 2²⁶ (five limbs, poly1305-donna-32) takes 25 products of 32-bit limbs into 64-bit
-sums, and it needs no clamping of the second factor: BytesCrypto uses it in `Poly1305.multiply` (`ParallelCiphers.swift`)
-to combine lanes by powers of r, which are not clamped ([CO §6.4](CRYPTO-OPTIMIZATION.md#64-combining-poly1305-h--hrᴸ--g-mod-2--5)).
+per block. Radix 2²⁶ (five limbs, poly1305-donna-32) takes 25 products of 32-bit limbs into 64-bit
+sums, and it needs no clamping of the second factor: BytesCrypto uses it in `Poly1305.multiply`
+to combine lanes by powers of r, which are not clamped ([Fast, Safe Cryptography §6.4](CRYPTO-OPTIMIZATION.md#64-combining-poly1305-h--hrᴸ--g-mod-2--5)).
 
 Every block's step depends on the h of the step before: Poly1305 is **one chain**, with a multiply latency in each link.
 BytesCrypto keeps it scalar, in general-purpose registers, where it runs beside ChaCha20's vector work
-([CO §3.4](CRYPTO-OPTIMIZATION.md#34-poly1305-limbs-and-stitching-with-chacha20)).
+([Fast, Safe Cryptography §3.4](CRYPTO-OPTIMIZATION.md#34-poly1305-limbs-and-stitching-with-chacha20)).
 
 **One time only.** RFC 8439 §4 states the guarantee: forged messages are "rejected with a probability of 1-(n/(2^102))
 for a 16n-byte message, even after sending 2^64 legitimate messages". It holds only if (r, s) authenticates one message.
@@ -1568,15 +1526,14 @@ flowchart LR
 Because every MAC input is padded to 16 bytes, BytesCrypto's `Poly1305.blocks` always adds 2¹²⁸ (a partial last block
 is zero-padded first, as step 3 requires), and the lengths block is one more `absorb` (`Poly1305.lengths`). The RFC's
 §2.8.2 example (the "Ladies and Gentlemen of the class of '99" message) is test case 1 of Project Wycheproof's
-`chacha20_poly1305_test.json`, which `WycheproofTests.chaCha20Poly1305` runs with every other vector in that file.
+ChaCha20-Poly1305 vectors, all of which our tests run.
 <!-- src: TestData/wycheproof/chacha20_poly1305_test.json, tcId 1, comment "RFC 7539"; Bytes/Tests/BytesCryptoTests/WycheproofTests.swift, `chaCha20Poly1305` -->
 
 **Limits.** The block counter is 32 bits and block 0 is the key, so one message is at most 2³² − 1 blocks of 64 bytes
 (`ChaCha20Poly1305.maximumMessageByteCount`: `UInt32.max × 64`, 274,877,906,880 bytes, about 256 GiB).
 <!-- src: arithmetic, (2³² − 1) × 64, on `ChaCha20Poly1305.maximumMessageByteCount` and RFC 8439 §2.8 -->
- Past that the
-counter would wrap to 0 and reuse the key block as keystream. The nonce rule is absolute: a (key, nonce) pair encrypts
-one message, because a repeat gives the same keystream (§1.2) and the same (r, s) (§4.5).
+ Past that the counter would wrap to 0 and reuse the key block as keystream. The nonce rule is absolute: a (key, nonce)
+ pair encrypts one message, because a repeat gives the same keystream (§1.2) and the same (r, s) (§4.5).
 
 **Open.** `ChaCha20Poly1305.open` has three paths, all with one outcome: a message whose tag does not match is left as it
 was, and `open` throws `BytesError.mismatch`.
@@ -1584,7 +1541,7 @@ was, and `open` throws `BytesError.mismatch`.
 - Up to 192 bytes, block 0 and the keystream come from one four-block pass; the tag is checked, then the message is
   decrypted.
 - Up to 511 bytes, the tag is checked first and the message is decrypted after.
-- From 512 bytes on, ChaCha20 decrypts while Poly1305 reads the ciphertext in the same loop (CO §3.4's stitching); if the
+- From 512 bytes on, ChaCha20 decrypts while Poly1305 reads the ciphertext in the same loop (Fast, Safe Cryptography §3.4's stitching); if the
   tag then fails, `open` XORs the same keystream in again, which restores the ciphertext (`if stitched {
   ChaCha20.xor(&message, …) }`). Another thread reading the buffer during the call could see plaintext, which the doc
   comment warns about.
@@ -1608,15 +1565,14 @@ was, and `open` throws `BytesError.mismatch`.
 The side-channel posture follows from the operations. AES in software needs care (a table S-box leaks through the cache;
 BytesCrypto's answers are the hardware instructions or bitslicing), while ChaCha20 and Poly1305 use only additions,
 XORs, rotations, and multiplications by any build. On a CPU without AES instructions, ChaCha20-Poly1305 is the fast and
-safe choice; on Apple silicon both have fast paths, in [CO §3.2](CRYPTO-OPTIMIZATION.md#32-aes-gcm-stitching-aggregated-ghash-and-the-short-path)
-for AES-GCM and [CO §3.3](CRYPTO-OPTIMIZATION.md#33-chacha20-eight-blocks-across-lanes-and-the-three-short-paths)–3.4 for
+safe choice; on Apple silicon both have fast paths, in [Fast, Safe Cryptography §3.2](CRYPTO-OPTIMIZATION.md#32-aes-gcm-stitching-aggregated-ghash-and-the-short-path)
+for AES-GCM and [Fast, Safe Cryptography §3.3](CRYPTO-OPTIMIZATION.md#33-chacha20-eight-blocks-across-lanes-and-the-three-short-paths)–3.4 for
 ChaCha20-Poly1305.
 
 ### 4.7 The AEAD interface as a contract
 
 `AESGCM` and `ChaCha20Poly1305` keep one contract, written down as the `package protocol AEAD`
-(`Bytes/Sources/BytesCrypto/AEAD.swift`), through which the TLS record layer, HPKE, and the tests treat them alike.
-Each rule below is in the sources:
+through which the TLS record layer, HPKE, and the tests treat them alike:
 
 | Rule | Where it is enforced |
 |---|---|
@@ -1631,17 +1587,16 @@ Each rule below is in the sources:
 The last rule is the one the type system cannot check. `perMessageNonce` XORs the big-endian sequence number into the
 nonce's last eight bytes, so consecutive records under one key get distinct nonces as long as the sequence number never
 goes back; [§7.6](#76-tls-13-the-key-schedule-and-the-record-layer) shows where TLS keeps that promise, and
-[CO §2.1](CRYPTO-OPTIMIZATION.md#21-aeads-aesgcm-and-chacha20poly1305) shows the calls.
+[Fast, Safe Cryptography §2.1](CRYPTO-OPTIMIZATION.md#21-aeads-aesgcm-and-chacha20poly1305) shows the calls.
 
 ## 5. Hashes, MACs, and key derivation
 
 A hash function maps any message to a short digest that nobody can steer ([§1.3](#13-integrity-hashes-macs-aead)
 defines the three resistances). This section builds the SHA-2 family from its compression function, shows SHA-256's
 round in full with FIPS 180-2's worked example, and then layers on it the keyed constructions BytesCrypto implements:
-HMAC, HKDF, PBKDF2, and scrypt. The code is `Bytes/Sources/BytesCrypto/SHA.swift`, `KeyDerivation.swift`, and
-`Scrypt.swift`; the standards are FIPS 180-4 (<https://doi.org/10.6028/NIST.FIPS.180-4>), RFC 2104, 5869, 8018, and 7914.
+HMAC, HKDF, PBKDF2, and scrypt. The standards are FIPS 180-4 (<https://doi.org/10.6028/NIST.FIPS.180-4>), RFC 2104, 5869, 8018, and 7914.
 The instructions behind the hardware rounds are [§8.4](#84-sha-instructions); the techniques that make them fast are
-[CO §3.5–3.7](CRYPTO-OPTIMIZATION.md#35-sha-hardware-rounds-constants-and-the-register-assignment-limit).
+[Fast, Safe Cryptography §3.5–3.7](CRYPTO-OPTIMIZATION.md#35-sha-hardware-rounds-constants-and-the-register-assignment-limit).
 
 ### 5.1 The Merkle–Damgård construction
 
@@ -1672,7 +1627,8 @@ suffix-free, which the security argument of the construction needs: no padded me
 keeps a partial block and the total length, completes the partial block first, compresses every whole block straight
 from the caller's bytes without copying, and keeps the rest for the next call.
 
-**The family**, as BytesCrypto implements it (`HashFunction.blockByteCount` and `digestByteCount` on each type):
+**The family**, as BytesCrypto implements it (`HashFunction.blockByteCount` and `digestByteCount` on each type; the last
+two rows are formats' hashes):
 
 | Hash | Block | State | Rounds | Digest | Status |
 |---|---|---|---|---|---|
@@ -1681,10 +1637,12 @@ from the caller's bytes without copying, and keeps the rest for the next call.
 | `SHA256` | 64 bytes | eight 32-bit words | 64 | 32 bytes | |
 | `SHA384` | 128 bytes | eight 64-bit words | 80 | 48 bytes | SHA-512 with other initial values, truncated |
 | `SHA512` | 128 bytes | eight 64-bit words | 80 | 64 bytes | |
+| `MD5` | 64 bytes | four 32-bit words | 64 | 16 bytes | broken; for formats that use it (StuffIt 5's password check) |
+| `BLAKE2sp` | 64 bytes | eight parallel BLAKE2s leaves | 10 | up to 32 bytes | not Merkle–Damgård; RAR5 uses it |
+<!-- src: Bytes/Sources/BytesCrypto/MD5.swift doc comment; BLAKE2.swift BLAKE2sp -->
 
 SHA-1 is broken for collision resistance: Stevens, Bursztein, Karpman, Albertini, and Markov published two different
-PDF files with one SHA-1 digest ("The first collision for full SHA-1", CRYPTO 2017). The `SHA1` doc comment states why it
-stays: HMAC's security does not rest on collision resistance, and WinZip AES and TOTP require HMAC-SHA1.
+PDF files with one SHA-1 digest ("The first collision for full SHA-1", CRYPTO 2017). It stays: HMAC's security does not rest on collision resistance, and WinZip AES and TOTP require HMAC-SHA1.
 
 **Length extension.** The digest of a Merkle–Damgård hash is its whole final state. Anyone who knows H(m) and the length
 of m can set the state to H(m), compute the padding m had, and continue hashing: they obtain H(m ‖ pad(m) ‖ m′) for any
@@ -1739,7 +1697,7 @@ and the digest is
 ba7816bf 8f01cfea 414140de 5dae2223 b00361a3 96177a9c b410ff61 f20015ad
 ```
 
-which `PrimitiveTests` checks against `SHA256.hash`. <!-- src: Bytes/Tests/BytesCryptoTests/PrimitiveTests.swift, the `SHA256.hash(abc…)` expectation -->
+which our tests check against `SHA256.hash`. <!-- src: Bytes/Tests/BytesCryptoTests/PrimitiveTests.swift, the `SHA256.hash(abc…)` expectation -->
 
 **SHA-1** in a paragraph: five words a…e, 80 rounds, a schedule W[t] = (W[t−3] ⊕ W[t−8] ⊕ W[t−14] ⊕ W[t−16]) ⋘ 1, and a
 round function that changes every 20 rounds (choose, parity, majority, parity), each phase with its own constant. Its
@@ -1759,16 +1717,16 @@ operand, so the old (a, b, c, d) that `sha256h2` needs must be copied first. Tha
 ```swift
 @inline(__always) func quad(_ w: SIMD4<UInt32>, _ c: SIMD4<UInt32>) {
     let wk = w &+ c
-    let previous = abcd
-    abcd = bytes_sha256h(abcd, efgh, wk)
-    efgh = bytes_sha256h2(efgh, previous, wk)
+    let previous = current
+    current = bytes_sha256h(current, currentEFGH, wk)
+    currentEFGH = bytes_sha256h2(currentEFGH, previous, wk)
 }
 ```
 
 `sha256su0` and `sha256su1` extend the schedule four words at a time: su0 adds σ₀ of the next four words, su1 adds
 W[t − 7] and σ₁ of W[t − 2], two of which it has just made itself. Sixteen quads make the 64 rounds. The figure's
 instruction view models both instructions from Arm's pseudocode and checks every quad against the plain rounds. Why the
-copy costs cycles, and what BoringSSL does about it, is [CO §3.5](CRYPTO-OPTIMIZATION.md#35-sha-hardware-rounds-constants-and-the-register-assignment-limit).
+copy costs cycles, and what BoringSSL does about it, is [Fast, Safe Cryptography §3.5](CRYPTO-OPTIMIZATION.md#35-sha-hardware-rounds-constants-and-the-register-assignment-limit).
 
 **SHA-512's pairing.** The SHA-512 instructions (ARMv8.2) do **two** rounds per pair, on 128-bit vectors of two 64-bit
 lanes, and the state must be arranged for them. BytesCrypto keeps it as four pairs, AB, CD, EF, GH (`SHA512Pairs`; A in
@@ -1786,10 +1744,9 @@ AB′ = sha512h2(t1, CD, AB)     the new a and b
 The last line is the renaming again, done on pairs: after two rounds the old a and b are the new c and d, the old e and f
 the new g and h, and the new e and f are the old c and d plus the two T₁ values. `sha512su0` and `sha512su1` extend the
 schedule two words at a time from the pairs at j, j + 1, the pair straddling j + 9, and j + 14 (`SHA512Window.advance`;
-the instructions' operand meaning is in the doc comments of `bytes_sha512h` and its neighbours in
-`Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h`). A port to another instruction set needs exactly this: which lane
-holds which round, and that the state rotates by a pair every two rounds. The figure steps through all 40 pairs of a
-block and checks each against two plain rounds. [§8.4](#84-sha-instructions) gives the instructions' latencies.
+Arm's reference defines the instructions' operands). A port to another instruction set needs exactly this: which lane
+holds which round, and that the state rotates by a pair every two rounds. <!-- web -->The figure steps through all 40 pairs of a
+block and checks each against two plain rounds.<!-- /web --> [§8.4](#84-sha-instructions) gives the instructions' latencies.
 
 <!-- viz: cf-sha256 -->
 Padding "abc" to one 64-byte block (hex):
@@ -1848,7 +1805,7 @@ flowchart LR
 states, so copying it copies the key setup. For SHA-256 and a message shorter than 56 bytes, one MAC costs four
 compressions when the key is set up for it (the ipad block, the message's block, the opad block, the inner digest's
 block) and two when a keyed `HMAC` made earlier is copied (arithmetic on `HMAC.init` and `finalize`). HKDF, PBKDF2, and
-RFC 6979's nonce generator all copy keyed states this way; [CO §3.6](CRYPTO-OPTIMIZATION.md#36-hmac-hkdf-pbkdf2-reuse-the-keyed-state)
+RFC 6979's nonce generator all copy keyed states this way; [Fast, Safe Cryptography §3.6](CRYPTO-OPTIMIZATION.md#36-hmac-hkdf-pbkdf2-reuse-the-keyed-state)
 measures it.
 
 ### 5.4 HKDF
@@ -1897,10 +1854,13 @@ key = T₁ ‖ T₂ ‖ …                cut to the length wanted
 
 c is the **iteration count**, and each output block of a digest's size costs c HMACs. The salt S makes each user's
 computation different, so one precomputed table cannot attack many passwords. With the keyed states of §5.3, an
-iteration whose U fits one block costs two compressions (`PBKDF2.deriveKey` copies `keyed` for every U).
+iteration costs two compressions. For SHA-1 and SHA-256, `PBKDF2.Chain.iterate` goes further: it runs the iterations on
+words, starting each compression from the keyed states, so nothing is copied, buffered, padded, or byte-swapped per
+iteration. `PBKDF2.Chain` also lets several keys share one chain and a long derivation proceed in steps.
+<!-- src: Bytes/Sources/BytesCrypto/KeyDerivation.swift Chain.iterate; SHA.swift pbkdf2Iterate -->
 
 WinZip AES uses PBKDF2-HMAC-SHA1 with 1,000 iterations and 66 bytes of output for AES-256 (an encryption key, a MAC key,
-and a 2-byte verifier), which is four SHA-1 output blocks. <!-- src: CryptoComparison/RESULTS.md "Left open after the 2026-11-28 and 2026-11-29 rounds", PBKDF2 ("WinZip AES-256's 66 bytes: 4 SHA-1 blocks"); KeyDerivation.swift, the `PBKDF2` doc comment (1,000 iterations) --> At two compressions an iteration that is
+and a 2-byte verifier), which is four SHA-1 output blocks. <!-- src: CryptoComparison/RESULTS.md, PBKDF2 ("WinZip AES-256's 66 bytes: 4 SHA-1 blocks"); KeyDerivation.swift, the `PBKDF2` doc comment (1,000 iterations) --> At two compressions an iteration that is
 8,000 SHA-1 compressions per password (arithmetic on those two numbers).
 
 PBKDF2's weakness is its size. Its state is two hash states and a digest, a few hundred bytes, so a GPU or an ASIC runs
@@ -1932,8 +1892,8 @@ for i = 0 … N−1:   j = Integerify(X) mod N;  X = BlockMix(X ⊕ V[j])  phase
 ```
 
 Integerify(X) reads the first 8 bytes of X's last 64-byte block as a little-endian integer. The table V holds N blocks,
-N·128·r bytes: 16 MiB for N = 2¹⁴ and r = 8 (the `Scrypt` doc comment). `Scrypt.romix` keeps V and the two working
-blocks in one scratch region, and phase 2 alternates X and Y two reads at a time.
+N·128·r bytes: 16 MiB for N = 2¹⁴ and r = 8 . `Scrypt.romix` keeps V and the two working blocks in one scratch region,
+and phase 2 alternates X and Y two reads at a time.
 
 **BlockMix** (RFC 7914 §4) splits its input into 2r blocks of 64 bytes, B₀…B₂ᵣ₋₁, and chains them through Salsa20/8:
 
@@ -1944,7 +1904,7 @@ output = Y₀ ‖ Y₂ ‖ … ‖ Y₂ᵣ₋₂ ‖ Y₁ ‖ Y₃ ‖ … ‖ Y
 ```
 
 Each Salsa20/8 call starts from the one before, so a BlockMix is one dependency chain, and ROMix is a chain of 2N of
-those. That is the property [CO §3.7](CRYPTO-OPTIMIZATION.md#37-scrypt-memory-and-a-chain-that-stays-scalar) and
+those. That is the property [Fast, Safe Cryptography §3.7](CRYPTO-OPTIMIZATION.md#37-scrypt-memory-and-a-chain-that-stays-scalar) and
 [§8.5](#85-neon-for-arx-chacha20-across-lanes) build on: there is nothing to put in parallel lanes inside one ROMix.
 
 **Salsa20/8** (RFC 7914 §3) is ChaCha20's predecessor reduced to eight rounds: 16 words, a column round and a row round
@@ -1967,15 +1927,14 @@ Memory falls by k and phase 2's work grows by about (k + 1)/2: the product of me
 An attacker can trade memory for time; they cannot avoid paying for one of them. (Percival argued this for an attacker
 that stores whole blocks; Alwen, Chen, Pietrzak, Reyzin, and Tessaro proved scrypt's cumulative memory cost is of the
 order of N² for any attacker, "Scrypt is Maximally Memory-Hard", EUROCRYPT 2017.) On a GPU, memory is the scarce resource per guess, which is what scrypt charges for.
-The figure runs ROMix for real at N = 16, recomputes the missing entries, and checks each against the stored value.
+<!-- web -->The figure runs ROMix for real at N = 16, recomputes the missing entries, and checks each against the stored value.<!-- /web -->
 
 **Not constant time, by design.** Phase 2 reads V at an index derived from the password: an attacker who shares the
 CPU's caches can learn which lines were touched and, from that, something about the password. Every scrypt has this
-property (the `Scrypt` doc comment says so; [§9.4](#94-what-is-deliberately-variable-time) lists it with the other
-deliberate exceptions). Argon2 (RFC 9106, <https://www.rfc-editor.org/rfc/rfc9106>), which BytesCrypto does not
-implement, splits the difference: Argon2id "works as Argon2i for the first half of the first pass over the memory and
-as Argon2d for the rest" (§1), that is, with data-independent addressing first and data-dependent addressing after
-(§3.4.1.3).
+property ([§9.4](#94-what-is-deliberately-variable-time) lists it with the other deliberate exceptions). Argon2 (RFC
+9106, <https://www.rfc-editor.org/rfc/rfc9106>), which BytesCrypto does not implement, splits the difference: Argon2id
+"works as Argon2i for the first half of the first pass over the memory and as Argon2d for the rest" (§1), that is, with
+data-independent addressing first and data-dependent addressing after (§3.4.1.3).
 
 <!-- viz: cf-romix -->
 scrypt with password "", salt "", N = 16, r = 1, p = 1 (RFC 7914 §12's first vector). Phase 2's 16 reads choose j = 4,
@@ -1998,9 +1957,7 @@ Elliptic curves give public-key cryptography with short keys: a 256-bit curve ke
 well as a 3,072-bit RSA key (NIST SP 800-57 Part 1, Table 2). This section builds the group of points on a curve from the
 group and field vocabulary of [§2.1](#21-modular-arithmetic-groups-and-fields), shows the two curves BytesCrypto
 implements, P-256 and P-384, then the coordinates and scalar-multiplication algorithms it uses and why, and ends with
-ECDH and ECDSA with RFC 6979's nonces. The code is `Bytes/Sources/BytesCrypto/ECCurve.swift` (curves, points, scalar
-multiplication), `ECKeys.swift` (keys, ECDH, verification), `ECDSASigning.swift`, `NISTCurves.swift` (the public `P256`
-and `P384`), and the fields in `P256Field.swift` and `ECField.swift`. The standards are SEC 1 version 2
+ECDH and ECDSA with RFC 6979's nonces. The public types are `P256` and `P384`. The standards are SEC 1 version 2
 (<https://www.secg.org/sec1-v2.pdf>), FIPS 186-5 (<https://doi.org/10.6028/NIST.FIPS.186-5>) with the curve parameters
 in NIST SP 800-186 (<https://doi.org/10.6028/NIST.SP.800-186>), and RFC 6979.
 
@@ -2050,7 +2007,7 @@ x₃ = 12² − 1 − 15 = 128 ≡ 9
 y₃ = 12·(1 − 9) − 1 = −97 ≡ 5          so 3P = (9, 5)
 ```
 
-and 9³ − 27 + 3 = 705 = 41·17 + 8, while 5² = 25 = 17 + 8. The figure below computes any sum on this curve and two others.
+and 9³ − 27 + 3 = 705 = 41·17 + 8, while 5² = 25 = 17 + 8. <!-- web -->The figure below computes any sum on this curve and two others.<!-- /web -->
 
 **Order.** The number of points, ∞ included, is the group's **order** n. The **order of a point** P is the smallest k > 0
 with k·P = ∞, where k·P means P added to itself k times; it divides n (Lagrange's theorem). On the curve above n = 23 is
@@ -2063,17 +2020,17 @@ well-chosen curve, Pollard's rho and its relatives, take about √n group operat
 discrete logarithm mod p of §2.1, there is no faster index-calculus attack known for these curves, which is why 256-bit
 curve keys suffice.
 
-**Small curves misbehave.** A toy curve shows the arithmetic but can hide a property that matters. Searching every
-a = −3 curve for p in {17, 23, 97} by brute force (a Node probe written for this document) finds that most have composite
-order: of the 21 such curves over GF(23), 4 have prime order. <!-- src: probe probes/cf-b/curves.mjs in ~/Scratch/crypto-docs.noindex (node), its p = 23 lines: 21 curves with 4a³ + 27b² ≢ 0, prime order for b = 1, 8, 15, 20 --> On y² = x³ − 3x + 4 over GF(23), n = 30, and its points have orders 2, 3, 5,
+**Small curves misbehave.** A toy curve shows the arithmetic but can hide a property that matters. A brute-force search
+of every a = −3 curve for p in {17, 23, 97} finds that most have composite order: of the 21 such curves over GF(23), 4
+have prime order. <!-- src: probe probes/cf-b/curves.mjs in ~/Scratch/crypto-docs.noindex (node), its p = 23 lines: 21 curves with 4a³ + 27b² ≢ 0, prime order for b = 1, 8, 15, 20 --> On y² = x³ − 3x + 4 over GF(23), n = 30, and its points have orders 2, 3, 5,
 6, 10, 15, and 30. A point of order 5 generates a subgroup of 5 elements. If a protocol multiplies such a point by a
 secret d, the result reveals d mod 5 to anyone who tries the five possibilities: an **invalid-curve** or **small-subgroup
 attack**, which is why a public key must be checked. P-256 and P-384 have prime order n and **cofactor** 1 (the cofactor is
 the curve's order divided by the generator's), so every point on the curve except ∞ generates the whole group, and the
 only checks a public key needs are that it is not ∞, its coordinates are below p, and it lies on the curve (SEC 1
 §3.2.2.1, with cofactor 1). BytesCrypto's parsing does all three: `AffinePoint(x963:)` rejects the identity's encoding,
-the field's `init(bigEndian:)` rejects a coordinate of p or more, and `AffinePoint(validatingX:y:)` checks the equation;
-the `ECCurve.swift` header states why that is enough. Curves with a cofactor
+the field's `init(bigEndian:)` rejects a coordinate of p or more, and `AffinePoint(validatingX:y:)` checks the equation.
+Curves with a cofactor
 (Curve25519 has 8) need more care; X25519 handles it by clamping the scalar to a multiple of the cofactor, which
 BytesCrypto, having no X25519, does not need.
 
@@ -2088,7 +2045,7 @@ On y² = x³ − 3x + 3 over GF(17) (order 23, prime), the multiples of P = (1, 
 | 22 | (1, 16) | 23 | ∞ |
 
 The two slopes: chord λ = (y₂ − y₁)/(x₂ − x₁), tangent λ = (3x₁² + a)/(2y₁), both mod p; then x₃ = λ² − x₁ − x₂ and y₃ =
-λ(x₁ − x₃) − y₁. The curves in the figure: p = 17, b = 3 (order 23); p = 23, b = 8 (order 31); p = 23, b = 4 (order 30:
+λ(x₁ − x₃) − y₁. <!-- web -->The curves in the figure:<!-- /web --><!-- book: More small curves of this kind: --> p = 17, b = 3 (order 23); p = 23, b = 8 (order 31); p = 23, b = 4 (order 30:
 point orders 2, 3, 5, 6, 10, 15, 30); p = 97, b = 6 (order 107); p = 97, b = 15 (order 91 = 7 · 13).
 <!-- /viz -->
 
@@ -2106,19 +2063,19 @@ parameters from SP 800-186:
 | field element, scalar | 32 bytes (4 limbs) | 48 bytes (6 limbs) |
 | ECDSA hash (`PrimeCurve.Hash`) | SHA-256 | SHA-384 |
 | field type | `P256Field` | `Residue<6, P384FieldModulus>` |
+| scalar type | `P256Scalar` | `Residue<6, P384OrderModulus>` |
 
 Both primes are sums and differences of powers of two (**generalized Mersenne primes**), which makes reduction cheap
-([§2.3](#23-montgomery-form) shows P-256's reduction rounds). The constants b, G, and n are in `ECCurve.swift`
-(`P256Curve`, `P384Curve`, and the moduli, with b and G stored in Montgomery form).
+([§2.3](#23-montgomery-form) shows P-256's reduction rounds). The constants b, G, and n belong to `P256Curve` and
+`P384Curve` and the moduli types, with b and G stored in Montgomery form.
 
 **Why a = −3.** In the doubling formula the numerator 3X² + a·Z⁴ (in the Jacobian coordinates of §6.3) becomes 3(X² −
 Z⁴) = 3(X − Z²)(X + Z²): one multiplication of two cheap sums replaces the squarings X² and (Z²)² and the multiplication
-by a. That is
-the `product = (x - delta) * (x + delta)` line in `JacobianPoint.doubled`.
+by a. That is the `product = (x - delta) * (x + delta)` line in `JacobianPoint.doubled`.
 
 **Keys.** A private key is an integer d in [1, n − 1]; its public key is the point Q = d·G, where G is the curve's
 fixed **generator** (base point). Recovering d from Q is the discrete logarithm problem. The encodings BytesCrypto reads
-and writes (`P256.PublicKey` and `P256.PrivateKey` in `NISTCurves.swift`):
+and writes (`P256.PublicKey` and `P256.PrivateKey`):
 
 | Form | Bytes (P-256 / P-384) | Initializer and property |
 |---|---|---|
@@ -2160,15 +2117,15 @@ every addition that reads one.
 itself (the chord formula divides by x₂ − x₁ = 0; the doubling formula is needed), adding a point to its negative, and
 adding ∞. Code that branches on them leaks, through timing, whether a case occurred, and the case depends on the secret
 scalar. Renes, Costello, and Batina's **complete** formulas ("Complete addition formulas for prime order elliptic
-curves", EUROCRYPT 2016) have no special cases at all, so they are branch-free by construction, and BytesCrypto's first
-version used them. They cost more: a doubling is 8M + 3S against Jacobian's 3M + 5S (the `ECCurve.swift` header). The
-current code uses Jacobian formulas and handles each special case by computing every candidate and choosing with masks
-(§9.2). Moving the constant-time ladder from complete projective formulas to Jacobian coordinates with masked special
-cases removed 28% of P-256 ECDH's instructions, 1,138 K → 820 K per operation, M3 Ultra. <!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Optimization log", rows v1 and v6, P-256 ECDH (instructions, thousands); "What worked, what didn't", first bullet; M3 Ultra per Bytes/Benchmarks/RESULTS.md's machine note --> The log's steps between v1 and v6 that touched ECDH were reverted, so the 28% is the change of formulas
-and ladder (then 4-bit unsigned windows; the current ladder's 5-bit Booth windows came later).
+curves", EUROCRYPT 2016) have no special cases at all, so they are branch-free by construction, which makes them the
+obvious alternative. They cost more: a doubling is 8M + 3S against Jacobian's 3M + 5S. BytesCrypto uses Jacobian
+formulas and handles each special case by computing every candidate and choosing with masks (§9.2). With 4-bit unsigned
+windows on both sides, the masked Jacobian ladder takes 28% fewer instructions for a P-256 ECDH than the complete
+formulas,
+820 K against 1,138 K (M3 Ultra). <!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Optimization log", rows v1 and v6, P-256 ECDH (instructions, thousands); ECCurve.swift header -->
 
 **Which special cases can occur.** Masking every case would still cost the work of computing each. The code instead
-proves which cases are possible for its scalars and computes only those (the doc comment on `JacobianPoint.multiply`).
+proves which cases are possible for its scalars and computes only those (`JacobianPoint.multiply`).
 The ladder of §6.4 processes k in signed 5-bit windows from the top; before window j's addition, the accumulator holds
 32k′·P, where k′ is the value of the digits above window j, and the addition adds the table entry d·P with |d| ≤ 16. The
 cases:
@@ -2186,10 +2143,10 @@ cases:
   never meet. Opposite points need k ≡ 0 (mod n), excluded by k in [1, n − 1].
 
 This is a proved non-case, not a tested one: the tests cannot reach it because no scalar does. The code still computes the
-doubling in the last window and selects it by mask (one doubling per ECDH, which the doc comment puts at 0.2%), so the
+doubling in the last window and selects it by mask (one doubling per ECDH, about 0.2%), so the
 ladder stays correct for a curve whose order would allow the case. <!-- src: ECCurve.swift, the doc comment on `JacobianPoint.multiply` ("one doubling an ECDH, 0.2%") -->
-The comb for k·G (§6.4) rules out the special cases below its top window by size; for the top window the doc comment on
-`JacobianPoint.multiplyGenerator` reports an exhaustive check for P-256 (no k gives equal points there), which is a
+The comb for k·G (§6.4) rules out the special cases below its top window by size; for the top window of
+`JacobianPoint.multiplyGenerator` an exhaustive check for P-256 applies (no k gives equal points there), which is a
 search, not a proof, and the doubling is computed and selected there too.
 
 ### 6.4 Scalar multiplication
@@ -2211,8 +2168,8 @@ answer is to read every entry and keep the right one with masks, so the table's 
 digits −16 … 16. Recoding k into signed digits halves the table for the same window width. BytesCrypto's ladder,
 `JacobianPoint.multiply`, uses BoringSSL's `booth_recode_w5`: window j looks at the six bits 5j − 1 … 5j + 4 of k (bit −1 is
 0), and a value v of those six bits gives the digit ⌈v/2⌉ for v < 32 and −⌈(63 − v)/2⌉ for v ≥ 32. Written as a sum,
-digit j = b₅ⱼ₋₁ + b₅ⱼ + 2b₅ⱼ₊₁ + 4b₅ⱼ₊₂ + 8b₅ⱼ₊₃ − 16b₅ⱼ₊₄, and the sum over windows of digitⱼ·32ʲ telescopes to k (the
-figure checks it for any k you type). P-256 has 52 windows ((256 + 5)/5, rounded down), P-384 77. Each window is five
+digit j = b₅ⱼ₋₁ + b₅ⱼ + 2b₅ⱼ₊₁ + 4b₅ⱼ₊₂ + 8b₅ⱼ₊₃ − 16b₅ⱼ₊₄, and the sum over windows of digitⱼ·32ʲ telescopes to k<!-- web --> (the
+figure checks it for any k you type)<!-- /web -->. P-256 has 52 windows ((256 + 5)/5, rounded down), P-384 77. Each window is five
 doublings, a masked scan of all 16 table entries, a masked negation, and one addition; the top window skips its
 doublings.
 
@@ -2247,17 +2204,18 @@ if window & 1 != 0 {
 ```
 
 **Shamir's trick.** Verification needs u₁·G + u₂·Q. Two scalar multiplications would double twice as often; Shamir's
-trick shares one chain of doublings and adds from either table where either NAF has a digit (`ECVerification.linearCombination`).
-G's table is a literal (64 affine points in `ECGeneratorTables.swift`, so mixed additions); Q's is computed per
+trick shares one chain of doublings and adds from either table where either NAF has a digit
+(`ECVerification.linearCombination`). G's table is a literal (64 affine points, so mixed additions); Q's is computed per
 verification (one doubling and seven additions, Jacobian).
 
 **The fixed-base comb.** When P is the fixed generator G, more precomputation pays: P-256's comb stores, for each of 37
-windows of 7 bits, the 64 multiples 1·2⁷ⁱG … 64·2⁷ⁱG in affine form (37 × 64 = 2,368 points, literal tables generated by
-`Benchmarks/CryptoTables` into `ECGeneratorTables.swift`). Window i's signed digit d (Booth's recoding again, 7 bits, |d| ≤
-64, `combBits`) selects |d|·2⁷ⁱG from window i's own table, so k·G = Σ dᵢ·2⁷ⁱ·G is 37 mixed additions and **no doublings between windows**
-(`JacobianPoint.multiplyGenerator`); one defensive doubling is computed and selected in the last window. Each selection scans all 64 entries under a mask, with NEON compare-and-mask
-instructions ([CO §3.8](CRYPTO-OPTIMIZATION.md#38-p-256-a-field-in-c-a-comb-masked-selection-signed-windows)). P-384 has
-no comb (`generatorComb` is `[]`) and computes k·G with the ladder.
+windows of 7 bits, the 64 multiples 1·2⁷ⁱG … 64·2⁷ⁱG in affine form (37 × 64 = 2,368 points, literal tables generated
+ahead of time). Window i's signed digit d (Booth's recoding again, 7 bits, |d| ≤ 64, `combBits`) selects |d|·2⁷ⁱG from
+window i's own table, so k·G = Σ dᵢ·2⁷ⁱ·G is 37 mixed additions and **no doublings between windows**
+(`JacobianPoint.multiplyGenerator`); one defensive doubling is computed and selected in the last window. Each selection
+scans all 64 entries under a mask, with NEON compare-and-mask instructions ([Fast, Safe Cryptography
+§3.8](CRYPTO-OPTIMIZATION.md#38-p-256-a-field-written-for-p-a-comb-masked-selection-signed-windows)). P-384 has no comb
+(`generatorComb` is `[]`) and computes k·G with the ladder.
 
 **Counts for P-256**, per operation, from the code's constants (the figure computes them for any k):
 
@@ -2270,20 +2228,17 @@ no comb (`generatorComb` is `[]`) and computes k·G with the ladder.
 (Field products are arithmetic on the formula costs, counting a squaring as a product; the verification row is an
 average, from one nonzero digit in w + 2. Every row adds one field inversion at the end, §6.5.) The comb's 415 field
 products against the ladder's 3,056 are why deriving a public key and signing are several times cheaper than ECDH.
-`CryptoTiming`'s instruction counts on an idle M1 Max moved in the same direction when the comb and the other curve
-work of the plan's phase 3 went in: public key 817 K → 133 K instructions, signing 890 K → 206 K, ECDH 816 K → 513 K,
-verification 828 K → 572 K. <!-- src: CryptoComparison/RESULTS.md "2026-11-28: phase 3, the curves", the CryptoTiming before/after table (instructions per operation); M1 Max per that file's header and "Method" ("one interleaved run, idle M1 Max") --> Those changes include the field's own speed-ups, so the ratio is not the
-comb's alone; [CO §3.8](CRYPTO-OPTIMIZATION.md#38-p-256-a-field-in-c-a-comb-masked-selection-signed-windows) separates them.
+[Fast, Safe Cryptography §3.8](CRYPTO-OPTIMIZATION.md#38-p-256-a-field-written-for-p-a-comb-masked-selection-signed-windows) has the instruction counts
+for each operation.
 
 <!-- viz: cf-ec-scalar -->
 Per P-256 operation, from BytesCrypto's constants: ECDH by 5-bit Booth windows, 52 windows (table: 8 doublings + 7
 additions; ladder: 255 doublings + 52 additions, plus a selected doubling in the last window); public key and signing's
 k·G by the comb, 37 mixed additions and no doublings between windows (one defensive doubling computed and selected in
-the last window); verification by
-Shamir's trick over a width-7 NAF of u₁ (64 odd multiples of G) and a width-4 NAF of u₂ (8 odd multiples of Q), up to
-256 shared doublings. Doubling 3M + 5S, addition 11M + 5S, mixed addition 7M + 4S. The same instructions run for every k
-in the Booth ladder and the comb; double-and-add and the NAFs vary with k. For the RFC 6979 nonce k =
-`a6e3c57d…8aad60`, x(k·G) mod n is RFC 6979 A.2.5's r = `efd48b2a…4eaf3716`.
+the last window); verification by Shamir's trick over a width-7 NAF of u₁ (64 odd multiples of G) and a width-4 NAF of
+u₂ (8 odd multiples of Q), up to 256 shared doublings. Doubling 3M + 5S, addition 11M + 5S, mixed addition 7M + 4S. The
+same instructions run for every k in the Booth ladder and the comb; double-and-add and the NAFs vary with k. For the RFC
+6979 nonce k = `a6e3c57d…8aad60`, x(k·G) mod n is RFC 6979 A.2.5's r = `efd48b2a…4eaf3716`.
 <!-- /viz -->
 
 ### 6.5 Field inversion and square roots
@@ -2313,13 +2268,14 @@ r = r^(2²)·x1                       a zero and a one
 
 That is 255 squarings and 12 products. The 4-bit window power on the same exponent would take 252 squarings and 46
 products: 14 for its table and one for each nonzero nibble after the first, since `power` skips zero nibbles and p − 2
-has 33 nonzero ones. The chain saves 31 products, 298 → 267 operations (the doc comment of `P256Field.inverted`). A BigInt replay of the chain, written for
-this document, confirms the chain's counts and that the result is a^(p−2). <!-- src: P256Field.swift, `inverted` (the chain) and `power` (`if nibble != 0`); p − 2 = ffffffff00000001000000000000000000000000fffffffffffffffffffffffd: 33 nonzero nibbles, arithmetic; probes/cf-b/check-model.mjs (chain counts) -->
+has 33 nonzero ones. The chain saves 31 operations, 267 against 298. Scalars have the same need modulo the group order
+(ECDSA's k⁻¹), and `P256Scalar.inverted` builds its exponent's top half from the same xₖ and its low half from 4-bit
+windows: 253 squarings and 53 products. <!-- src: P256Field.swift, `inverted` (the chain) and `power` (`if nibble != 0`); p − 2 = ffffffff00000001000000000000000000000000fffffffffffffffffffffffd: 33 nonzero nibbles, arithmetic; probes/cf-b/check-model.mjs (chain counts) -->
 
 
 **Variable time for public values.** ECDSA verification inverts s, which is part of the public signature, so it may use
 the faster **binary extended Euclidean algorithm** (`Residue.invertedVariableTime`): shifts and subtractions whose
-sequence follows the value's bits. Replacing Fermat by it for s⁻¹ removed 8% of a verification's instructions on both
+sequence follows the value's bits. Using it for s⁻¹ instead of Fermat saves 8% of a verification's instructions on both
 curves. <!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Optimization log", row v7 (P-256 verify 825 K, −8%; P-384 2,984 K, −8%), M3 Ultra -->
 
 **Square roots** for decompression are one more fixed power, c^((p+1)/4) (§6.2), by the window power.
@@ -2351,8 +2307,9 @@ s = k⁻¹·(e + r·d) mod n                 retry if s = 0
 signature = (r, s)
 ```
 
-x(k·G) is below p, and p < 2n on both curves, so x mod n is at most one subtraction (`ECDSASigning.swift`,
-`signatureSteps`). The scalar arithmetic mod n runs in Montgomery form ([§2.3](#23-montgomery-form)), k⁻¹ by Fermat.
+x(k·G) is below p, and p < 2n on both curves, so x mod n is at most one subtraction. The scalar arithmetic mod n runs in
+Montgomery form ([§2.3](#23-montgomery-form)), k⁻¹ by Fermat.
+<!-- src: Bytes/Sources/BytesCrypto/ECDSASigning.swift signatureSteps -->
 
 **Verifying** (SEC 1 §4.1.4) with public key Q: check r and s are in [1, n − 1], then
 
@@ -2425,11 +2382,11 @@ r = EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716
 s = F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8
 ```
 
-`ECDSASigningTests` checks these with every hash and both messages of A.2.5 and A.2.6, and the figure in §6.4 recomputes r
+Our tests check these with every hash and both messages of A.2.5 and A.2.6, and the figure in §6.4 recomputes r
 from k. <!-- src: Bytes/Tests/BytesCryptoTests/ECDSASigningTests.swift, `p256Examples` (SHA-256, "sample") and `p256Key` -->
 
 **What the API exposes.** Every form that cannot give the key away is public; the two that can are `package`
-(`NISTCurves.swift`, the `P256` doc comment):
+(on `P256`):
 
 | Method | Nonce | Access |
 |---|---|---|
@@ -2442,10 +2399,9 @@ from k. <!-- src: Bytes/Tests/BytesCryptoTests/ECDSASigningTests.swift, `p256Exa
 Signing runs inside `withDataIndependentTiming`, nonce generation included (`ECPrivateKeyCore.signature(e:nonces:)`); k·G
 is the comb, k⁻¹ is Fermat's, and the range checks are retries. A candidate k of n or more is rejected with probability
 about 2⁻³² on P-256 ((2²⁵⁶ − n)/2²⁵⁶, n being about 2²⁵⁶ − 2²²⁴) and about 2⁻¹⁹⁴ on P-384; r or s of 0 has
-probability about 1/n. A retry depends only on HMAC output, so it reveals only that it happened (the `ECDSASigning.swift`
-header). <!-- src: Bytes/Sources/BytesCrypto/ECDSASigning.swift header; arithmetic on P-256's and P-384's n (ECCurve.swift, `P256OrderModulus`, `P384OrderModulus`); Bytes/Tests/BytesCryptoTests/ECDSASigningTests.swift, the retry test's comment ("it's 1 − 2⁻³² likely") --> The APIs with examples are
-[CO §2.5](CRYPTO-OPTIMIZATION.md#25-elliptic-curves-p256-and-p384); how verification and signing are made fast is
-[CO §3.10](CRYPTO-OPTIMIZATION.md#310-ecdsa-verification-and-signing).
+probability about 1/n. A retry depends only on HMAC output, so it reveals only that it happened. <!-- src: Bytes/Sources/BytesCrypto/ECDSASigning.swift header; arithmetic on P-256's and P-384's n (ECCurve.swift, `P256OrderModulus`, `P384OrderModulus`); Bytes/Tests/BytesCryptoTests/ECDSASigningTests.swift, the retry test's comment ("it's 1 − 2⁻³² likely") --> The APIs with examples are
+[Fast, Safe Cryptography §2.5](CRYPTO-OPTIMIZATION.md#25-elliptic-curves-p256-and-p384); how verification and signing are made fast is
+[Fast, Safe Cryptography §3.10](CRYPTO-OPTIMIZATION.md#310-ecdsa-verification-and-signing).
 
 ## 7. RSA, HPKE, certificates, and TLS 1.3
 
@@ -2474,20 +2430,18 @@ signatures into a third (s₁·s₂ is a signature on m₁·m₂). Real signatur
 hash of the message (section 7.2), and real moduli have 2048 bits or more.
 
 Verification uses only public values: the key, the signature, and the message. So it may run in variable time, branching
-on the exponent's bits and on comparisons, and BytesCrypto's does (the `RSA.swift` header: "verification handles only
-public values … so the arithmetic branches on them freely"). Signing uses d and would have to run in constant time
-(section 9); BytesCrypto does not implement RSA signing or RSA encryption (`RSA` doc comment). It accepts moduli of 1024
+on the exponent's bits and on comparisons, and BytesCrypto's does. Signing uses d and would have to run in constant time
+(section 9); BytesCrypto does not implement RSA signing or RSA encryption. It accepts moduli of 1024
 to 4096 bits (`RSA.PublicKey.minimumModulusBitCount`, `maximumModulusBitCount`) and odd exponents from 3 to 2⁶⁴ − 1
 (`RSA.PublicKey.init(modulus:publicExponent:)`).
 
 **Why e = 65537.** Verification costs one squaring per bit of e below its top bit, plus one multiplication per 1 bit
 below the top bit (square-and-multiply, section [2.1](#21-modular-arithmetic-groups-and-fields)). 65537 = 2¹⁶ + 1 has two 1 bits: 16
-squarings and 1 multiplication. It is prime, cheap, and what nearly every key uses (the `RSA` doc comment says "65537
-nearly always").
+squarings and 1 multiplication. It is prime, cheap, and what nearly every key uses.
 `RSAModulus.power` runs this left to right: the accumulator starts as the base (the exponent's top bit), then each lower
 bit squares it and, for a 1, multiplies by the base. The figure's first tab runs it on the toy key.
 
-**Cost, derived and measured.** Today's verification of s against a key of L limbs (L = 32 for 2048 bits:
+**Cost.** Verification of s against a key of L limbs (L = 32 for 2048 bits:
 `RSALimbs.arithmeticLimbCount`) is:
 
 1. take s into Montgomery form by long division (section 7.3): one row of L products per limb, L² products;
@@ -2496,16 +2450,13 @@ bit squares it and, for a 1, multiplies by the base. The figure's first tab runs
 
 A Montgomery product of L limbs computes a·b (L² products of 64 × 64 bits) and adds q·n to clear the low half (another
 L², section [2.3](#23-montgomery-form)); a square computes each cross product once and doubles it, L(L + 1)/2 for a² plus
-the L² of q·n. For 2048 bits that is 16 · 1,552 + 2,048 + 1,024 + 1,024 = 28,928 products, counted from the loops. The
-record measured the same arithmetic at "about 30,000 products (60,000 `mul` and `umulh`) in 42,600 cycles: 1.4 cycles
-per product, at 6.9 instructions per cycle", on an M3 Ultra, when the signature still entered Montgomery form by a
-product with a precomputed Rᵉ mod n instead of by division.
-<!-- src: product count: probes/cf-c/vectors.mjs (16 squarings × (32·33/2 + 32²) + 2·32² + 32·32 + 32²), from RSAModulus.square, multiply, toMontgomery, reduce's loops in Bytes/Sources/BytesCrypto/RSA.swift; measurement: Bytes/Benchmarks/RESULTS-rsa.md "Optimization log", bullet "v6 → v8, two carry chains" (M3 Ultra; the v1–v8 scheme with R^e, superseded) -->
+the L² of q·n. For 2048 bits that is 16 · 1,552 + 2,048 + 1,024 + 1,024 = 28,928 products of 64 × 64 bits.
+<!-- src: product count: 16 squarings × (32·33/2 + 32²) + 2·32² + 32·32 + 32², from RSAModulus.square, multiply, toMontgomery, reduce -->
 
-On the M1 Max, a whole 2048-bit verification takes 16 µs against BoringSSL's 12 µs (and 33 against 26 at 3072 bits, 58
-against 45 at 4096); the gap is BoringSSL's Montgomery product in assembly (CRYPTO-OPTIMIZATION
+On an idle M3 Ultra, a 2048-bit PKCS #1 v1.5 verification takes 8.888 µs against BoringSSL's 9.175 µs, and a 4096-bit
+one 33 µs against 34 µs: a tie with BoringSSL's assembly (CRYPTO-OPTIMIZATION
 [§3.11](CRYPTO-OPTIMIZATION.md#311-rsa-verification)).
-<!-- src: CryptoComparison/RESULTS.md "2026-11-28: the final run" (M1 Max), Behind table, row "RSA verify" (16 / 33 / 58 µs, BoringSSL 12 / 26 / 45, "Montgomery products (C against assembly)") -->
+<!-- src: CryptoComparison/RESULTS.md "2026-12-21: RSA Montgomery products", "Against BoringSSL, quiet" -->
 
 ### 7.2 Padding: PKCS #1 v1.5 and PSS
 
@@ -2537,8 +2488,7 @@ The way to check this encoding matters. A verifier that decrypts and then *parse
 DER, take the digest) must decide what to do with a missing `NULL`, a BER length, or bytes after the digest, and every
 lenient choice is room for a forgery: bytes the verifier ignores are bytes a forger can choose. BytesCrypto does the opposite: it *builds* the EM the digest would give and compares it with sᵉ mod n limb by
 limb (`RSA.PublicKey.isValidSignature(_:digest:digestAlgorithm:)`). Nothing in the decrypted block is parsed, so no
-variant is accepted, including DigestInfo without its `NULL`, which Wycheproof calls "acceptable" and BytesCrypto rejects
-(`RSA.swift` header; `RESULTS-rsa.md` "API").
+variant is accepted, including DigestInfo without its `NULL`, which Wycheproof calls "acceptable" and BytesCrypto rejects.
 
 **EMSA-PSS** (RFC 8017 §9.1), the **probabilistic signature scheme**, mixes a random **salt** into every signature:
 
@@ -2563,8 +2513,8 @@ the digest, which is `PSSParameters`' default.
 A key can also restrict itself. A public key whose algorithm identifier is `id-RSASSA-PSS` instead of `rsaEncryption`
 (RFC 4055 [§1.2](https://www.rfc-editor.org/rfc/rfc4055#section-1.2)) may verify PSS signatures only, and if it carries
 parameters, only with those (a longer salt allowed: §3.3). BytesCrypto records both (`isPSSOnly`, `pssParameters`) and
-refuses everything else: a v1.5 signature under such a key fails, and so does a PSS signature with other hashes (LESSONS.md
-**"A key's algorithm identifier is a restriction"**). Equality of keys includes the restriction, so pinning a key by `==`
+refuses everything else: a v1.5 signature under such a key fails, and so does a PSS signature with other hashes. A key's
+algorithm identifier is a restriction. Equality of keys includes the restriction, so pinning a key by `==`
 cannot let the less restricted one through (`RSA.PublicKey.==`).
 
 <!-- viz: cf-rsa -->
@@ -2606,21 +2556,20 @@ EMSA-PSS for a 2048-bit key, SHA-256, a 32-byte salt (emBits 2047, emLen 256):
 
 `RSAModulus<let limbs: Int>` does RSA's arithmetic in Montgomery form (section [2.3](#23-montgomery-form)) on 16, 24,
 32, 48, or 64 limbs of 64 bits; a modulus of another size runs in the next size up, its top limbs zero. Its product
-works by **product scanning**: one column of the double-length product a·b + q·n at a time, the reduction's multiplier
-q[i] chosen at the end of column i so that the column's low limb becomes zero (`RSAModulus.multiply`; the comparison
-with operand scanning is section [2.2](#22-big-integers-as-limbs)). Each product is a `mul` and a `umulh` added into a
-three-limb accumulator with `adds`, `adcs`, and a carry into the top limb; section 8.6 shows the instructions. Squares
-have their own loop that computes each cross product aᵢaⱼ once and doubles the column's sum (`RSAModulus.square`,
-`addSquareColumn`). Everything lives in one stack array of six blocks of L limbs (`RSAModulus.withWorkspace`); nothing
-allocates.
+(`RSAModulus.multiply`) is CIOS, two limbs of b a pass, in blocks of four limbs: each window of 16 products holds a
+four-limb sum in registers while the rows of a and of n land in it, and the multipliers chosen in a pass's first window
+make its two low limbs zero (section [2.2](#22-big-integers-as-limbs)). Squares (`RSAModulus.square`) compute each
+cross product aᵢaⱼ once, double the sum while adding the diagonal, then reduce; `RSAModulus.reduce` is that reduction
+alone. Everything lives in one stack array of six blocks of L limbs (`RSAModulus.withWorkspace`); nothing allocates.
+<!-- src: Bytes/Sources/BytesCrypto/RSA.swift RSAModulus doc comment, multiply, square -->
 
 **Entering Montgomery form.** The exponentiation needs s̄ = s·R mod n, R = 2^(64L). The usual way is one Montgomery
-product with R² mod n: REDC(s · R²) = s·R mod n. But R² mod n depends on the key and costs real work to compute.
-Before the change described here, BytesCrypto computed it when a key was parsed, about a third of a verification; a
-certificate chain or an archive uses each key once, so that cost counted in full (RESULTS-rsa.md "v9"). BoringSSL
-computes it at a key's first verification and caches it in the key (`RSA.PublicKey` doc comment).
+product with R² mod n: REDC(s · R²) = s·R mod n. But R² mod n depends on the key and costs real work to compute:
+computing it when a key is parsed would cost about a third of a verification, and a certificate chain or an archive uses
+each key once, so that cost counts in full. BoringSSL computes it at a key's first verification and caches it in the
+key.
 
-Today `RSAModulus.toMontgomery` computes s·R mod n directly, by **long division**: L times, multiply x by 2⁶⁴ and reduce
+`RSAModulus.toMontgomery` computes s·R mod n directly, by **long division**: L times, multiply x by 2⁶⁴ and reduce
 mod n. On a toy with 8-bit limbs (n = 3233, two limbs, R = 2¹⁶) and x = 588:
 
 ```text
@@ -2631,21 +2580,19 @@ step 2: 1810 · 2⁸ = 463,360 = 143 · 3233 + 1,041      quotient digit 143
 <!-- src: probes/cf-c/vectors.mjs (46, 1810; 143, 1041; 588·65536 mod 3233 = 1041) -->
 
 Each step needs one quotient digit: the (m + 1)-limb value x·2⁶⁴ divided by the m-limb modulus, the digit estimated from
-the top three limbs.
-ARM64's `udiv` divides 64 bits by 64; there is no 128-by-64 division. `RSAModulus.divide` estimates the digit from the
-top two limbs with **Möller and Granlund's algorithm 4** ("Improved division by invariant integers", IEEE Transactions on
-Computers, 2011): n is first shifted left until its top bit is set (**normalized**), and its top limb's **reciprocal**
-⌊(2¹²⁸ − 1)/d⌋ − 2⁶⁴, computed once, turns every division by d into two multiplications and a few corrections. Knuth's
-step D3 then compares the estimate against the third limb and lowers it (at most twice) while it is too big, which leaves
-it at most one too big. The step subtracts q̂·n′ from x·2⁶⁴ in one pass, and when that went negative (q̂ was one too big
-after all) adds n′ back. The add-back is rare: Knuth puts its probability near 2/b for a base b, about 2 in 2⁶⁴ steps
-here, for random input. A test that only used random
-input would never reach it, so `RSATests` uses Hacker's Delight's divmnu case, whose normalized top limbs reach it every
-time; removing the add-back makes that test fail (LESSONS.md **"Constructed inputs reach 'rare' branches"**).
+the top three limbs. ARM64's `udiv` divides 64 bits by 64; there is no 128-by-64 division. `RSAModulus.divide` estimates
+the digit from the top two limbs with **Möller and Granlund's algorithm 4** ("Improved division by invariant integers",
+IEEE Transactions on Computers, 2011): n is first shifted left until its top bit is set (**normalized**), and its top
+limb's **reciprocal** ⌊(2¹²⁸ − 1)/d⌋ − 2⁶⁴, computed once, turns every division by d into two multiplications and a few
+corrections. Knuth's step D3 then compares the estimate against the third limb and lowers it (at most twice) while it is
+too big, which leaves it at most one too big. The step subtracts q̂·n′ from x·2⁶⁴ in one pass, and when that went
+negative (q̂ was one too big after all) adds n′ back. The add-back is rare: Knuth puts its probability near 2/b for a
+base b, about 2 in 2⁶⁴ steps here, for random input. A test that only used random input would never reach it, so our
+tests use Hacker's Delight's divmnu case, whose normalized top limbs reach it every time; removing the add-back makes
+that test fail.
 
-The consequence, in the run that measured the change (CryptoComparison's phase 4, M1 Max): a parsed key costs
-0.12–0.15 µs instead of 6.4–22 µs (2048 to 4096 bits), 0.42–0.45× BoringSSL's parse, and parse-and-verify is within 7–12%
-of BoringSSL.
+With division, parsing a key costs 0.12–0.15 µs (2048 to 4096 bits), 0.42–0.45x BoringSSL's parse, and parse-and-verify
+is within 7–12% of BoringSSL (M1 Max).
 <!-- src: CryptoComparison/RESULTS.md "2026-11-28: phase 4, RSA (baseline cmp-phase4-rsa-division)" (M1 Max): public key parse before 6.4 / 13 / 22 µs, Bytes 0.124 / 0.133 / 0.145, ratio 0.42 / 0.44 / 0.45; "parse-and-verify, the common case, is within 7–12% of BoringSSL"; Bytes/Sources/BytesCrypto/RSA.swift RSAModulus.toMontgomery (m significant limbs; the D3 loop `while !rOverflowed`) and divide doc comments; the add-back's probability: Knuth, The Art of Computer Programming, vol. 2, §4.3.1 (Algorithm D and its analysis), not opened for this document; LESSONS.md "Constructed inputs reach 'rare' branches" says "about once in 2⁶⁴ steps" -->
 
 Leaving Montgomery form needs no product at all: REDC of x̄ alone is x̄·R⁻¹ = x, a Montgomery product with 1 without its
@@ -2717,11 +2664,11 @@ sequenceDiagram
     Note over R: open with base_nonce XOR 1
 ```
 
-Decapsulation is constant time in the private key, because ECDH is (`HPKE.swift` header; section 9). The use that
-brought HPKE into the repository is Apple's encrypted firmware archives (`.dmg.aea`): an entry's `enc-request` is `enc`
-and its `wrapped-key` is the archive key sealed with AES-256-GCM, empty info and associated data, opened with a P-256
-private key (`HPKE.swift` header). RFC 9180's own vectors for DHKEM(P-256, HKDF-SHA256) test every AEAD
-(`HPKETests.rfc9180Vectors`).
+Decapsulation is constant time in the private key, because ECDH is (section 9). One use of it is Apple's encrypted
+firmware archives (`.dmg.aea`): an entry's `enc-request` is `enc` and its `wrapped-key` is the archive key sealed with
+AES-256-GCM, empty info and associated data, opened with a P-256 private key. Our tests run RFC 9180's vectors for
+DHKEM(P-256, HKDF-SHA256) with every AEAD.
+<!-- src: Bytes/Sources/BytesCrypto/HPKE.swift header; HPKETests.rfc9180Vectors -->
 
 ### 7.5 DER, PEM, and X.509
 
@@ -2754,12 +2701,11 @@ more than four length bytes, or a length not in its shortest form; `insufficient
 parent; and the typed readers add `X509Layout.checkInteger` (at least one byte, no superfluous leading `00` or `FF`), a
 sign check where an unsigned value is expected (`readASN1UnsignedInteger`: RSA's n and e, ECDSA's r and s), whole-byte
 BIT STRINGs for keys (`readASN1BitString`), and `readASN1(_:_:)`, which calls `expectEnd()` and throws `trailingData`
-for bytes left over in an element. Elements are offsets into the input, so parsing allocates nothing (`ASN1DER.swift`
-header).
+for bytes left over in an element. Elements are offsets into the input, so parsing allocates nothing.
 <!-- src: Bytes/Sources/BytesCrypto/ASN1DER.swift (header; ASN1Element.parseHeader: identifier & 0x1F != 0x1F, lengthByteCount 1…4, "Shortest form: no leading zero byte, and the long form only from 128"; ASN1ObjectIdentifier.validate); Bytes/Sources/BytesCrypto/DER.swift (readASN1UnsignedInteger: checkInteger then first & 0x80 == 0; readASN1BitString allowingUnusedBits false); Bytes/Sources/BytesCrypto/ASN1DER.swift readASN1(_:_:) (`try contents.expectEnd()`, "``BytesError/trailingData`` if `body` leaves contents unread"); Bytes/Sources/BytesCrypto/X509Certificate.swift X509Layout.checkInteger; X.690 §8.1.2, §8.1.3, §8.3.2, §10.1 -->
 
 **Worked: an ECDSA signature.** ECDSA's signature (section [6.7](#67-ecdsa-and-its-nonces)) is SEQUENCE { INTEGER r,
-INTEGER s }. Wycheproof's `ecdsa_secp256r1_sha256_test.json`, test 1, is:
+INTEGER s }. Test 1 of Wycheproof's P-256 ECDSA vectors is:
 
 ```text
 30 45                                  SEQUENCE, 69 bytes
@@ -2780,7 +2726,7 @@ The figure reads these and three of the file's invalid encodings of another sign
 <!-- src: TestData/wycheproof/ecdsa_secp256r1_sha256_test.json (tcId 1 valid "pseudorandom signature"; tcId 8 "length of sequence [r, s] uses long form encoding", BerEncodedSignature; tcId 84 "prepending 0's to r"; tcId 6 "Legacy: ASN encoding of s misses leading 0", MissingZero; group 0's publicKeyDer); the reader's verdicts: probes/cf-c/figure-logic.mjs running viz/cf-c.js's readDER; Bytes/Tests/BytesCryptoTests/ECCTests.swift runs this file (ECDSAVectors.p256) -->
 
 <!-- viz: cf-der -->
-Wycheproof `ecdsa_secp256r1_sha256_test.json` test 1, read strictly (offsets in bytes):
+Wycheproof P-256 ECDSA test 1, read strictly (offsets in bytes):
 
 ```text
 0–70   SEQUENCE (30) length 69, short form
@@ -2798,8 +2744,7 @@ accepted: 71 bytes, one element, nothing after it
 
 **PEM** ([RFC 7468](https://www.rfc-editor.org/rfc/rfc7468)) is DER in Base64 between `-----BEGIN label-----` and
 `-----END label-----` lines. BytesCrypto's `PEM` is strict too: every block needs an end line with the same label, its
-Base64 may hold only the alphabet and whitespace, with the padding RFC 4648 requires and zero padding bits (`PEM`
-doc comment). A lax decoder would read "TR==" and "TQ==" as the same bytes; this one rejects the first (`ECCTests`).
+Base64 may hold only the alphabet and whitespace, with the padding RFC 4648 requires and zero padding bits. A lax decoder would read "TR==" and "TQ==" as the same bytes; this one rejects the first.
 
 **X.509** ([RFC 5280](https://www.rfc-editor.org/rfc/rfc5280) §4.1) certificates are DER:
 
@@ -2824,19 +2769,17 @@ the inner `signature` field. `X509Certificate` parses all of it in one pass into
 | extensions | `extensions`, `extension(_:)`, `basicConstraints`, `keyUsage`, `extendedKeyUsage` |
 <!-- src: Bytes/Sources/BytesCrypto/X509Certificate.swift X509Certificate's public properties; RFC 5280 §4.1 -->
 
-Its strictness list (the `X509Certificate` doc comment): definite lengths in their shortest form, no bytes after any
-element inside its parent or after the certificate, booleans `00` or `FF`, integers in their shortest form, bit strings
-with zero padding, times in RFC 5280's forms (UTC, to the second), the two signature algorithms identical, no extension
-twice, extensions only in v3, and no field equal to its `DEFAULT` written out. It does not check the order of `SET OF`
-elements.
+Its strictness list: definite lengths in their shortest form, no bytes after any element inside its parent or after the
+certificate, booleans `00` or `FF`, integers in their shortest form, bit strings with zero padding, times in RFC 5280's
+forms (UTC, to the second), the two signature algorithms identical, no extension twice, extensions only in v3, and no
+field equal to its `DEFAULT` written out. It does not check the order of `SET OF` elements.
 
 `isSigned(by:)` checks one signature: the certificate's, with the issuer's key. It accepts RSA PKCS #1 v1.5 with SHA-1,
 SHA-224, SHA-256, SHA-384, or SHA-512 (parameters `NULL` or absent, as RFC 4055 lets verifiers accept); RSASSA-PSS with
 SHA-256, SHA-384, or SHA-512 and MGF1 over the same hash; and ECDSA with SHA-256, SHA-384, or SHA-512 over a P-256 or
 P-384 key. Anything else returns false. Everything around one signature is the caller's: names, validity periods, basic
-constraints and key usage, and trusting the root by its identity; the doc comment's example does these for a `.xip`
-archive's leaf, intermediate, and root. Path building, revocation, and name constraints are **not implemented**; an
-`X509Validator` is planned (`Writeups/Codecs-Crypto-Plan-2026-11-28.md`, phase 5).
+constraints and key usage, and trusting the root by its identity; the example in its documentation does these for a `.xip`
+archive's leaf, intermediate, and root. Path building, revocation, and name constraints are **not implemented**.
 <!-- src: Bytes/Sources/BytesCrypto/X509Certificate.swift isSigned(by:) (doc comment and body: RSA.DigestAlgorithm(signatureAlgorithm:), NULL-or-absent parameters per RFC 4055, rsassaPSS with maskDigestAlgorithm == digestAlgorithm and SHA-256/384/512 only, ecdsaWithSHA256/384/512 with prime256v1 or secp384r1); X509Validator: Writeups/Codecs-Crypto-Plan-2026-11-28.md, phase 5 and decision 9 -->
 
 ### 7.6 TLS 1.3: the key schedule and the record layer
@@ -2845,9 +2788,9 @@ TLS 1.3 ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446)) has a handshake, wh
 layer**, which protects data with them. BytesCrypto implements what a TLS 1.3 implementation derives and protects with:
 the cipher suites, the **key schedule** (§7.1), traffic keys (§7.3) and their updates (§7.2), the **transcript hash**
 (§4.4.1), and the record layer (§5). It does not build or parse handshake messages, do the (EC)DHE, or verify
-certificates: an application supplies the shared secret and the transcript hashes from its own handshake (`TLS.swift`
-header). The tests replay [RFC 8448](https://www.rfc-editor.org/rfc/rfc8448) §3's trace byte for byte: every secret of
-the schedule and every protected record (`TLSTests.rfc8448KeySchedule`, `rfc8448Records`).
+certificates: an application supplies the shared secret and the transcript hashes from its own handshake. Our tests replay [RFC 8448](https://www.rfc-editor.org/rfc/rfc8448) §3's trace byte for byte: every secret of
+the schedule and every protected record.
+<!-- src: TLSTests.rfc8448KeySchedule, rfc8448Records -->
 
 **The key schedule** is a ladder of HKDF-Extract steps (section [5.4](#54-hkdf)), each stage's secret salting the next,
 with labeled expansions branching off. Every label is expanded through one function:
@@ -2878,7 +2821,7 @@ flowchart TD
 With no PSK, the early secret is HKDF-Extract(0, 0) over 32 zero bytes:
 `33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a`, and Derive-Secret(early, "derived", "") is
 `6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba`, the salt of the handshake secret's extraction (RFC
-8448 §3; recomputed in a probe). `TLSKeySchedule` follows the ladder: `init(suite:preSharedKey:)` makes the early secret,
+8448 §3). `TLSKeySchedule` follows the ladder: `init(suite:preSharedKey:)` makes the early secret,
 `addSharedSecret(_:)` moves to the handshake secret, `finishHandshakeSecrets()` to the master secret, and
 `secret(_:transcriptHash:)` derives any labeled secret from the current stage. `TLSTrafficKeys(secret:)` expands a
 traffic secret into the AEAD key and the 12-byte **IV** with the labels "key" and "iv", and `TLSSecret.updated` is the
@@ -2899,8 +2842,7 @@ So an IV of `00 01 02 … 0B` gives record 1 the nonce `00 01 … 09 0A 0A`. The
 over zeros to the type byte (`TLSRecordProtection.open`). Every record's nonce is distinct because the sequence only
 counts up. This is where nonce reuse can hide: a sealer that is reset with the same keys must not start its sequence
 again, or new records go out under nonces already used. `TLSRecordSealer.reset()` discards buffered bytes and keeps the
-sequence; the opener's `reset(sequence:)`, for replaying records in tests, is explicit (LESSONS.md **"Nonce reuse hides
-in `reset()`"**). Once each record's sequence number is fixed, records are independent, which is what sealing them on
+sequence; the opener's `reset(sequence:)`, for replaying records in tests, is explicit. Once each record's sequence number is fixed, records are independent, which is what sealing them on
 several cores relies on (CRYPTO-OPTIMIZATION [§6.6](CRYPTO-OPTIMIZATION.md#66-tls-records-and-scrypt)).
 <!-- src: Bytes/Sources/BytesCrypto/TLSRecord.swift TLSRecordProtection.seal (header [23, 0x03, 0x03, length], content, type, padding zeros, nonce from sequence), open (strip zeros back to the type), TLSRecordSealer.reset() doc comment; Bytes/Sources/BytesCrypto/AEAD.swift perMessageNonce; nonce example computed in probes/cf-c/vectors.mjs; RFC 8446 §5.2, §5.3 -->
 
@@ -2916,15 +2858,15 @@ refuses at the limit.
 ## 8. The hardware: ARMv8's cryptography instructions
 
 Sections 3 to 6 defined the computations; this section is about the machine that runs them. ARMv8 has instructions for
-whole steps of AES, GHASH, and SHA, and integer instructions that make big-number arithmetic cheap. For each, this section
-says what it computes in the earlier sections' terms, how fast it is on the M1 Max's performance core (the repository's
-own measurements), and what dependency structure decides how fast an algorithm built on it can go.
-[FOUNDATIONS.md §2.9](FOUNDATIONS.md#29-carry-less-multiply-crc-aes-and-sha-instructions) introduced these instructions;
-here they get their cryptographic meaning. The words latency, throughput, chain, and issue slot are FOUNDATIONS
+whole steps of AES, GHASH, and SHA, and integer instructions that make big-number arithmetic cheap. For each, this
+section says what it computes in the earlier sections' terms, how fast it is on the M1 Max's performance core as we
+measured it, and what dependency structure decides how fast an algorithm built on it can go. [FOUNDATIONS.md
+§2.9](FOUNDATIONS.md#29-carry-less-multiply-crc-aes-and-sha-instructions) introduced these instructions; here they get
+their cryptographic meaning. The words latency, throughput, chain, and issue slot are FOUNDATIONS
 [§1.1](FOUNDATIONS.md#11-instructions-pipelines-and-issue-width) and
 [§1.2](FOUNDATIONS.md#12-latency-throughput-and-dependency-chains)'s.
 
-The numbers below come from one table, measured by `Tools/cpu-probe insn` on one P core of an M1 Max: latency from one
+The numbers below come from one table, measured on one P core of an M1 Max: latency from one
 dependent chain of 32 copies of an instruction, throughput from 16 independent chains, cycles from a clock calibrated
 with a chain of scalar `add`s (1 cycle each) at 3.209–3.221 GHz (the chip's documented clock is 3.23 GHz).
 
@@ -2941,7 +2883,7 @@ with a chain of scalar `add`s (1 cycle each) at 3.209–3.221 GHz (the chip's do
 | `add` (the clock calibration) | scalar | 1 | not measured |
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-19, M1 Max experiments…" › "What the cores can do: instruction and memory measurements (one P core)" (M1 Max; Tools/cpu-probe insn re-run 2026-11-21; latency 32-chain, throughput 16 chains (7 scalar), best of 5; clock 3.209–3.221 GHz from a scalar add chain at 1 cycle; table rows as given) -->
 
-The same probe on an M3 Ultra P core (4.05 GHz, the set of 2026-11-29) reads the same table with one difference: `aese`
+The same measurements on an M3 Ultra P core (4.05 GHz) read the same table with one difference: `aese`
 alone has 2.67 cycles of latency, not 3, and the fused `aese`+`aesmc` pair 2.70, with 4 a cycle in both (16 chains).
 `aesmc` is 2.0 and 4 a cycle, `pmull`/`pmull2` 3.0 and 4 (8 chains reach only 2.67 a cycle), `eor3` and `bcax` 2.0 and 4
 (about 2.8 a cycle at 24 chains), `sha256h` 4.0 and 0.5, `sha512h` 2.0 and 0.5, `sha1c` 4.0 and 0.25, `mul` 3.0 and 2, and
@@ -2959,16 +2901,15 @@ timing, section 9.3). Every Apple silicon Mac has all of them. Arm documents eac
 and the pages beside them).
 
 Code can ask for an extension when it is compiled or when it runs. BytesCrypto decides at **compile time** for
-everything but DIT. `CBytesCrypto.h` defines its wrappers only when `__aarch64__`, `__ARM_FEATURE_AES`, and
+everything but DIT. A small C header defines the instruction wrappers only when `__aarch64__`, `__ARM_FEATURE_AES`, and
 `__ARM_FEATURE_SHA2` are defined and `BYTES_PORTABLE` is not; the Swift side compiles its hardware paths under
 `#if HardwareCrypto && arch(arm64) && !Portable`. SHA-512's instructions have their own flag: the header exposes
 `__ARM_FEATURE_SHA512` as the constant `BYTES_HAS_SHA512_INSTRUCTIONS`, which folds, and notes that Swift's importer
 defines that feature for arm64 macOS, so on every Apple silicon Mac SHA-512 runs on its instructions. A13 and later
 devices have them too, but a build for another platform uses them only if the CPU it targets defines the feature;
 otherwise the constant folds to 0 and SHA-512 takes the portable path (CRYPTO-OPTIMIZATION
-[§1.3](CRYPTO-OPTIMIZATION.md#13-three-builds-and-the-c-shim)). `eor3` has no wrapper: LLVM selects it for a
-three-way `^` of vectors in Swift where the target has the SHA-3 extension (a `bytes_xor3` wrapper did the same until it
-was removed unused), and uses two `eor`s without it.
+[§1.3](CRYPTO-OPTIMIZATION.md#13-three-builds-and-the-c-shim)). LLVM selects `eor3` for a three-way `^` of vectors in Swift where the target has the SHA-3 extension, and uses two
+`eor`s without it. Where LLVM must not see through the XOR (the GHASH sums), a `bytes_eor3` wrapper names it.
 <!-- src: Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h (the #if on __aarch64__, __ARM_FEATURE_AES, __ARM_FEATURE_SHA2, !BYTES_PORTABLE; the SHA-512 paragraph); Bytes/Sources/BytesCrypto/AES.swift `AES.finish` and AESGCM.swift `reduceInVectors` (three-way `^`, the `eor3` of the listings below); Bytes/Sources/BytesCrypto/AES.swift and SHA.swift (#if HardwareCrypto && arch(arm64) && !Portable) -->
 
 DIT alone is checked at **run time**, because writing PSTATE.DIT traps on a CPU without the feature: Apple's
@@ -2977,12 +2918,11 @@ DIT alone is checked at **run time**, because writing PSTATE.DIT traps on a CPU 
 platforms the DIT code compiles away.
 
 **Why a C shim.** Swift has no public intrinsics for these instructions, so BytesCrypto reaches them through
-`CBytesCrypto.h`: one `static inline __attribute__((always_inline))` C function per instruction over C vector types
+that header: one `static inline __attribute__((always_inline))` C function per instruction over C vector types
 that Swift imports as `SIMD16<UInt8>`, `SIMD4<UInt32>`, and `SIMD2<UInt64>`, so each call compiles to the instruction
 itself (FOUNDATIONS [§2.10](FOUNDATIONS.md#210-reaching-these-from-swift)). Swift's internal `Builtin` module can reach
 `aese`, `aesmc`, `sha256h`, and `pmull`, but not overloaded intrinsics such as `tbl1`, and the shims are already inlined,
-so moving them would change which module holds them and not the code (LESSONS.md **"Swift's `Builtin` reaches `aese`,
-`aesmc`, `sha256h`, and `pmull`"**). Everything else (key schedules, modes, padding, the rounds' order) is Swift,
+so moving them would change which module holds them and not the code. Everything else (key schedules, modes, padding, the rounds' order) is Swift,
 including the small compositions of wrappers (`aesRound` is `bytes_aesmc(bytes_aese(…))`).
 
 ### 8.2 AES: `aese`, `aesmc`, and why twelve blocks
@@ -2990,8 +2930,8 @@ including the small compositions of wrappers (`aesRound` is `bytes_aesmc(bytes_a
 `aese` computes AddRoundKey (an XOR with its key operand), then SubBytes and ShiftRows, on one 16-byte block; `aesmc`
 computes MixColumns. Section [3.3](#33-aes-round-by-round-fips-197s-example) shows why that order makes a round's key
 addition belong to the start of the *next* instruction pair: AES-128 is nine `aese`+`aesmc` pairs, then `aese` with the
-tenth key, then an XOR with the eleventh (`AES.swift`: `aesRound`, `bytes_aesmc` of `bytes_aese`, is
-"one full middle round but its key addition").
+tenth key, then an XOR with the eleventh. `aesRound`, `bytes_aesmc` of `bytes_aese`, is one full middle round but its
+key addition.
 
 **Fusion.** Apple's cores fuse an `aese` with the `aesmc` right after it into one operation: the pair has 3 cycles of
 latency (the separate instructions 3 and 2) and issues 3.7–3.95 pairs a cycle. Fusion needs the two adjacent and on one register (`aesmc vN, vN` right after `aese vN`). The listing of
@@ -3000,8 +2940,7 @@ layouts).
 <!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do" (aese / aesmc 3 / 2; fused pair 3 per pair, 3.7–3.95 pairs; M1 Max); listings/aes-ctr-batches12.txt (Tools/loops BytesCrypto.o 'AES\.counterModeBatches12' --body, release object of BytesCrypto, Xcode 27.3, Swift 6.4.4: loops of 108, 108, 108, 132, 132, 156, 156, 132, 156 aesmc, 1,188 in all; each aesmc follows its aese); Bytes/Benchmarks/RESULTS.md "2026-11-27" ("every aesmc right after its aese (1,188 pairs, checked in the disassembly)") -->
 
 The assembly listings in this document are ARM64 (the instruction set of Apple silicon) in the disassembler's syntax, as
-Apple's tools print it. FOUNDATIONS' [Reading ARM64 assembly](FOUNDATIONS.md#3-reading-arm64-assembly) is the primer. On
-the web version, hovering over or tapping an instruction explains it in general and links Arm's reference page; the
+Apple's tools print it. FOUNDATIONS' [Reading ARM64 assembly](FOUNDATIONS.md#3-reading-arm64-assembly) is the primer. The
 `;` comments here say what each line does in this code.
 
 ```asm
@@ -3020,26 +2959,25 @@ the web version, hovering over or tapping an instruction explains it in general 
   aese.16b v8, v17             ; round 10: no MixColumns
   eor3.16b v31, v31, v8, v19   ; v31 = v31 ^ v8 ^ v19: plaintext ⊕ keystream ⊕ k10 in one instruction
 ```
-<!-- src: listings/aes-ctr-batches12.txt loop 1 (0x110c–0x15a8, 296 instructions: 120 aese, 108 aesmc, 12 eor3, 12 rev32, 11 add.4s), lines at 0x11cc–0x1228 abridged; release object of BytesCrypto (Xcode 27.3, Swift 6.4.4), Tools/loops … --body -->
+<!-- src: xcrun objdump -d of BytesCrypto.o (release, Xcode 27.3, Swift 6.4.4), AES.counterModeBatches12 loop 0xe54–0x12f0 (296 instructions: 120 aese, 108 aesmc, 12 eor3, 12 rev32, 11 add.4s), lines 0xf14–0xf70 abridged -->
 
 **Chains needed = latency × throughput.** One block's ten rounds are a chain: each round waits 3 cycles for the last. Blocks
 in counter mode are independent (section [3.4](#34-counter-mode-and-its-three-layouts)): no chain runs across blocks. So the
 core is busy only if enough chains are in flight to cover the latency: with c chains, at most c ÷ 3 pairs can start each
 cycle. To reach the 3.7–3.95 a cycle the units can issue, it takes 3 × 3.7 to 3 × 3.95, about 11 to 12 chains; eight
-chains cap the pair at 8 ÷ 3 = 2.7 a cycle (arithmetic on the table). The figure runs this for any count and any row of
-the table.
+chains cap the pair at 8 ÷ 3 = 2.7 a cycle (arithmetic on the table). <!-- web -->The figure runs this for any count and any row of
+the table.<!-- /web -->
 
-The record shows the step from eight to twelve. With eight blocks in flight, a group of 128 bytes took about ten rounds
-of 3 cycles plus the final XOR, about 32 cycles: 4 bytes a cycle, a 12.8 GB/s bound at 3.21 GHz, and AES-128-CTR measured
-12 GB/s at 1 MB, at that bound. Twelve chains (`counterModeBatches12`) took AES-128-CTR at 1 MB from 85 to 70 µs (−18%,
-15.1 GB/s) and AES-256-CTR from 120 to 90 µs (−25%), in BytesCompression's benchmarks at p25 (M1 Max). Against other
-libraries the comparison of record is CryptoComparison's final run (M1 Max, p50), a different harness: there
-CommonCrypto's assembly stays ahead at 1 MB, 78 µs against Bytes' 88 for AES-128 (BoringSSL 87), 1.13×, and 107 against
-129 for AES-256 (CRYPTO-OPTIMIZATION [§9.1](CRYPTO-OPTIMIZATION.md#91-where-the-gap-is-and-what-it-is)). Counting the
-rounds alone had predicted 1.5× from eight to twelve chains. Once the chains stop binding, issue binds: the rounds, the counter's `add` and
-`rev32`, the last round, and the final XOR come to about 12.5 vector µops a block in all, so twelve blocks need 12 × 12.5
-÷ 4 = 37.5 cycles of issue per 192 bytes, not the 30 the rounds alone would take (LESSONS.md **"Count every vector µop,
-not just the bound you're attacking"**; CRYPTO-OPTIMIZATION
+Eight blocks against twelve shows it. With eight blocks in flight, a group of 128 bytes takes about ten rounds of 3
+cycles plus the final XOR, about 32 cycles: 4 bytes a cycle, a 12.8 GB/s bound at 3.21 GHz, and a loop of eight measures
+12 GB/s for AES-128-CTR at 1 MB, at that bound. With twelve chains (`counterModeBatches12`), AES-128-CTR at 1 MB takes
+70 µs against the eight-block loop's 85 (−18%, 15.1 GB/s) and AES-256-CTR 90 µs against 120 (−25%) (p25, M1 Max).
+Against other libraries, in a separate harness (p50, M1 Max), CommonCrypto's assembly stays ahead at 1 MB, 78 µs against
+Bytes' 88 for AES-128 (BoringSSL 87), 1.13x, and 107 against 129 for AES-256 (CRYPTO-OPTIMIZATION
+[§9.1](CRYPTO-OPTIMIZATION.md#91-where-the-gap-is-and-what-it-is)). Counting the rounds alone had predicted 1.5x from
+eight to twelve chains. Once the chains stop binding, issue binds: the rounds, the counter's `add` and `rev32`, the last
+round, and the final XOR come to about 12.5 vector µops a block in all, so twelve blocks need 12 × 12.5 ÷ 4 = 37.5
+cycles of issue per 192 bytes, not the 30 the rounds alone would take (CRYPTO-OPTIMIZATION
 [§3.1](CRYPTO-OPTIMIZATION.md#31-aes-counter-mode-twelve-chains-in-flight)).
 <!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do" paragraph (eight blocks, about 32 cycles a 128-byte group, 4 bytes a cycle or 12.8 GB/s at 3.21 GHz, measured 12 GB/s at 1 MB; M1 Max) and "2026-11-27: AES-CTR with 12 blocks in flight" (BytesCompression baselines ctr12-old-{1,2} → ctr12-new-{1,2}, p25: AES-128-CTR 85 / 84 → 70 / 69 µs, −18%, 15.1 GB/s; AES-256-CTR 120 → 90 µs, −25%; M1 Max); CryptoComparison/RESULTS.md "2026-11-28: the final run" (baseline cmp-final-optimized, M1 Max, p50), Behind table row "AES-CTR 1 MB" (88 / 129 µs, CommonCrypto 78 / 107, 1.13 / 1.21), BoringSSL's 87 µs from the same baseline; 12.5 vector µops a block in all: Bytes/Benchmarks/RESULTS.md "2026-11-27: AES-CTR with 12 blocks in flight" ("about 12.5 vector µops a block in all"; "37–38 cycles per 192 bytes at four vector µops a cycle"; 12 × 12.5 ÷ 4 = 37.5); 3 × 3.7 = 11.1, 3 × 3.95 = 11.85, 8 ÷ 3 = 2.67: probes/cf-c/vectors.mjs -->
 
@@ -3062,13 +3000,12 @@ Chains needed for each instruction (latency × throughput, arithmetic on the tab
 
 **Registers.** Twelve blocks need their states, the round keys, and the counter's offsets in registers at once. AES-128
 has 11 round keys and AES-256 15, so 11 + 12 or 15 + 12 (27) of the 32 vector registers hold keys and states if each
-block has its own register (RESULTS.md "What the cores can do": "11 round keys and 12 states fit in 32 registers";
-LESSONS.md: "12 states plus 15 keys fit with no spill"). The compiled loop does something slightly different, which the
+block has its own register: 12 states and 15 keys fit with no spill. The compiled loop does something slightly different, which the
 listing shows: the twelve blocks are written one after another, each in `v8` (the first in `v31`), with the ten round
 keys in `v0`–`v7`, `v16`, `v17`, the last key in `v19`, and the counter offsets in `v20` and up. The independence is still
-there: block 2's `add.4s v8, v18, v21` does not read block 1's `v8`, so the core's **register renaming** gives each block
+there: block 3's `add.4s v8, v18, v21` does not read block 2's `v8`, so the core's **register renaming** gives each block
 its own physical register and overlaps their chains (FOUNDATIONS [§1.3](FOUNDATIONS.md#register-renaming)). The loop has
-no stack traffic (RESULTS.md 2026-11-27).
+no stack traffic.
 
 The key schedule needs no special instruction (ARM has no key-generation instruction for AES): `AES.init(key:)` computes
 SubWord with `aese` (section [3.3](#33-aes-round-by-round-fips-197s-example)); the portable builds use the arithmetic S-box of
@@ -3084,60 +3021,87 @@ as a vector `add` (table above).
 One GHASH multiplication X·H in GF(2¹²⁸) (section 4.2) takes **three** of them by Karatsuba's trick: X₀·H₀ (`pmull`),
 X₁·H₁ (`pmull2`), and (X₀ ⊕ X₁)·(H₀ ⊕ H₁) (`pmull` again), the middle term recovered by XORing the other two out. The
 **reduction** modulo x¹²⁸ + x⁷ + x² + x + 1 takes **two** more, by the constant `0xC2…` (`reduceInVectors`). The GHASH
-block arrives in GCM's byte order and must be reversed (`reverse16` in `AESGCM.swift`: `bytes_rev64` then `bytes_ext8`, a `rev64` then an `ext`), and the
-two halves are swapped with `ext`; `eor3` (a three-way `^` in Swift) adds three terms in one instruction. Aggregation (section 4.2) needs only one
-reduction for eight blocks: the stitched seal loop has 18 `pmull` and 8 `pmull2`, three per block for eight blocks and
-two for the one reduction.
+block arrives in GCM's byte order and must be reversed (`reverse16`: `bytes_rev64` then `bytes_ext8`, a `rev64` then an `ext`), and the
+two halves are swapped with `ext`; `eor3` adds three terms in one instruction. Aggregation (section 4.2) needs only one
+reduction for eight blocks. The batch loops also pair blocks: the low and high products of a block are a `pmull` and a
+`pmull2`, and two blocks' middle factors, zipped into one register, are multiplied by their packed power sums with one
+`pmull` and one `pmull2`, so the middle term stays in vector registers.
+<!-- src: Bytes/Sources/BytesCrypto/AESGCM.swift GroupSums.add -->
+
+A single block's middle factor, alone in one lane, would be moved through general registers, because a `pmull` takes a
+single 64-bit value and the compiler turns a vector used for one lane into scalar code. Here is one pair from AES-128's
+sealing loop:
 
 ```asm
-; AESGCM.sealBatches: one of the eight blocks' GHASH products (against its power of H in v7).
-; v20 holds the block X being multiplied; v19, v17 and v18 accumulate the low, high and middle Karatsuba
-; products; x20 and x21 are scratch general registers. Notation: "mov.d x20, v20[1]" reads lane 1 (the upper
-; 64 bits) of a vector register, "fmov x21, d20" reads lane 0 (d20 is the low 64 bits of v20), "[sp, #0x30]" is
-; the memory 48 bytes above the stack pointer, and ".1q" means the register is one 128-bit lane.
-  rev64.16b v20, v20         ; reverse the bytes inside each 64-bit half: GCM's byte order …
-  ext.16b   v20, v20, v20, #0x8   ; … then swap the halves: the block as one 128-bit integer
-  mov.d     x20, v20[1]      ; X₁ (the upper half) to a general register,
-  fmov      x21, d20         ; X₀ (the lower half) to another, for the middle term below
-  pmull.1q  v21, v20, v7     ; X₀·H₀: carry-less product of the two lower halves, a 128-bit result
-  eor.16b   v19, v19, v21    ; summed (XOR is carry-less addition) with the other blocks' low products
-  pmull2.1q v20, v20, v7     ; X₁·H₁: carry-less product of the two upper halves
-  eor.16b   v17, v17, v20    ; summed with the other blocks' high products
-  eor       x20, x21, x20    ; X₀ ⊕ X₁ in a general register
-  fmov      d20, x20         ; moved back into the low lane of v20 (its upper lane becomes zero)
-  ldr       q1, [sp, #0x30]  ; load (H₀ ⊕ H₁) for this power of H from the stack
-  pmull.1q  v20, v20, v1     ; the Karatsuba middle product (X₀ ⊕ X₁)·(H₀ ⊕ H₁)
-  eor.16b   v18, v18, v20    ; summed with the other blocks' middle products
-; … after the eight blocks, the reduction, mostly in general registers:
-  extr      x23, x20, x22, #0x3f   ; x23 = the pair x20:x22 shifted right by 63 bits: this line and the next
-  extr      x20, x21, x20, #0x3f   ;   shift the 256-bit product left by one (GCM's reflected bit order)
-  …
-  lsl       x19, x19, #1     ; the lowest word shifted left by one
-  fmov      d17, x19         ; into the low lane of v17, ready for pmull
-  fmov      d18, x7          ; the constant 0xC2… from x7, likewise
-  pmull.1q  v17, v17, v18    ; first fold: multiply by the reduction constant
-  …                          ; its halves XORed in general registers; v17 and v19 rebuilt
-  pmull.1q  v17, v17, v18    ; second fold, by the same constant
-  …                          ; v18 rebuilt from general registers
-  eor3.16b  v1, v18, v17, v19     ; v1 = v18 ^ v17 ^ v19: the reduced 128-bit result
+; AESGCM.sealBatches, AES-128's loop: the products for one pair of the previous group's blocks.
+; x9 points into the group's ciphertext; v23 and v27 hold the pair's two powers of H; v8 and v9 are the
+; running low and high sums; v30 is zero. pmull is a carry-less multiply, 64 x 64 -> 128 bits.
+  ldp       q21, q10, [x9, #-0x20]     ; load two 16-byte blocks
+  rev64.16b v21, v21                   ; reverse the bytes in each 64-bit half (GCM's byte order) …
+  ext.16b   v21, v21, v21, #0x8        ; … and swap the halves: a full 16-byte reversal
+  rev64.16b v10, v10                   ; the same for the second block
+  ext.16b   v11, v10, v10, #0x8        ; second block, reversed, into v11
+  pmull.1q  v10, v21, v23              ; first block: low half x low half of its power
+  ldr       q27, [sp, #0xe0]           ; the second block's power, from the stack
+  pmull.1q  v12, v11, v27              ; second block: low x low
+  eor3.16b  v8, v8, v10, v12           ; both into the low sum in one instruction
+  zip2.2d   v10, v21, v11              ; the two blocks' high halves side by side
+  mov.16b   v12, v21                   ; copy the first block
+  mov.d     v12[1], v11[0]             ; now the two low halves side by side
+  eor3.16b  v10, v12, v10, v30         ; low XOR high in each lane: both middle factors in one register
+  mov.16b   v12, v14                   ; restore a value the loop keeps
+  pmull2.1q v21, v21, v23              ; first block: high x high (pmull2 reads the upper halves)
+  pmull2.1q v11, v11, v27              ; second block: high x high
+  eor3.16b  v9, v9, v21, v11           ; both into the high sum
 ```
-<!-- src: listings/aes-gcm-batches.txt AESGCM.sealBatches loop 1 (0xba38–0xc13c, 450 instructions; 18 pmull.1q, 8 pmull2.1q, 120 aese, 111 aesmc), lines 0xbb10–0xbb40 (one block) and 0xbce8–0xbd2c (the reduction: 0xbce8, 0xbcec, 0xbcf4, 0xbcf8, 0xbcfc, 0xbd00, 0xbd1c, 0xbd2c shown, the general-register instructions between them elided), abridged; release object of BytesCrypto (Xcode 27.3, Swift 6.4.4), Tools/loops … --body -->
+<!-- src: xcrun objdump -d of BytesCrypto.o (release, Xcode 27.3, Swift 6.4.4), AESGCM.sealBatches 0x11a64–0x11aa4 -->
 
-The reduction itself runs mostly in general registers: the shift by one (`extr`, `lsl`) and the folding XORs, with only
-the two `pmull`s by `0xC2…` and the final `eor3` in vectors. The middle term's X₀ ⊕ X₁ is computed in general registers
-too, not in a vector: the compiler's choice, and the better one
-here. Forcing it into vectors with `ext` made GCM open 18% slower, because the loop is bound by vector throughput and the
-integer pipes are free capacity (LESSONS.md **"The compiler's scalarization can be the better code"**, M1 Max).
+The middle factors in `v10` are multiplied by the two powers' packed sums with one `pmull` and one `pmull2`. After the
+eighth block comes the one reduction:
 
-**Why the stitched loop is not waiting on a chain.** AES-GCM puts eight blocks' AES rounds and the previous eight
-blocks' GHASH in one loop body (CRYPTO-OPTIMIZATION
-[§3.2](CRYPTO-OPTIMIZATION.md#32-aes-gcm-stitching-aggregated-ghash-and-the-short-path)). The compiled loop is not
-interleaved instruction by instruction: it does the eight GHASH products and their reduction first, then the AES rounds
-(the listing above, then `rev32` and the `aese`s from `0xbd34` on), and the out-of-order core overlaps the two. It runs
-about 65 cycles a 128-byte group against 32 for the AES chains alone, which looks like a chain that binds. It is not: the CPU counters show
-67% of issue slots retiring useful work at 2.30 SIMD instructions a cycle (the CTR loop: 2.64), and shortening the GHASH
-recurrence cut 6–8% of instructions and no time (M1 Max). The loop is busy, not waiting.
-<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-27: … GCM measured and left" (about 65 cycles a group against 32; 67% of slots, 2.30 SIMD instructions a cycle, CTR's 12-block loop 2.64; instructions −6–8%, time unchanged; ext forcing slowed open 18%, 158 → 188 µs at 16 KB; M1 Max) -->
+```asm
+; The same loop: reducing the group's sums. v8 = low, v9 = high, v20 = middle; x10 = the constant c; v30 = zero.
+  eor3.16b v20, v20, v8, v9            ; middle ^= low ^ high (Karatsuba's correction)
+  ext.16b  v20, v20, v20, #0x8         ; swap middle's halves
+  eor.16b  v21, v8, v20                ; lane 1 is the low half's upper word (L)
+  eor.16b  v20, v9, v20                ; lane 0 is the high half's lower word (H)
+  ext.16b  v31, v21, v20, #0x8         ; the two words whose top bits carry upward in the shift
+  mov.d    v20[1], v9[1]               ; assemble H
+  mov.16b  v9, v26                     ; restore a value the loop keeps
+  ushr.2d  v31, v31, #0x3f             ; keep only those top bits
+  add.2d   v20, v20, v20               ; H << 1 (adding a value to itself shifts it left)
+  fmov     x11, d8                     ; the lowest word, into a general register
+  mov.d    v8[1], v21[1]               ; assemble L
+  add.2d   v21, v8, v8                 ; L << 1
+  eor3.16b v20, v20, v31, v30          ; H with the carried bits
+  lsr      x11, x11, #63               ; the lowest word's top bit
+  movi.2d  v31, #0000000000000000      ; clear v31
+  mov.d    v31[1], x11                 ; that bit, into the upper lane
+  fmov     d8, x10                     ; the constant c into a vector register
+  eor3.16b v21, v21, v31, v30          ; L with its carried bit
+  pmull.1q v31, v21, v8                ; T = L's low half x c
+  ext.16b  v21, v21, v21, #0x8         ; swap L
+  eor3.16b v21, v21, v31, v30          ; M = swap(L) ^ T
+```
+<!-- src: the same object, AESGCM.sealBatches 0x11b0c–0x11b5c -->
+
+The second multiplication by c runs a few AES rounds of the next group later, where the compiler scheduled it:
+
+```asm
+  pmull.1q v8, v21, v8                 ; U = M's low half x c
+  ext.16b  v21, v21, v21, #0x8         ; swap M
+  eor3.16b v20, v20, v21, v8           ; the reduced result: H ^ swap(M) ^ U
+```
+<!-- src: the same object, AESGCM.sealBatches 0x11bac–0x11bb4 -->
+
+**Stitching.** AES-GCM puts eight blocks' AES rounds and the GHASH of another group in one loop body
+(CRYPTO-OPTIMIZATION [§3.2](CRYPTO-OPTIMIZATION.md#32-aes-gcm-stitching-aggregated-ghash-and-the-short-path)). Sealing
+encrypts the first group alone and then, during each later group's rounds, hashes the group before it, one block per
+round; opening hashes each group's ciphertext while it makes that group's keystream. The blocks enter the sums in the
+order 2 to 7, then 0 and 1, so that the running hash, which rides on block 0, joins last and the chain from one group
+to the next is one product, one `eor3`, and the reduction. In order 0 to 7, sealing, whose hashing waits on the previous
+group's encryption, takes 85 cycles a group against 55 (M3 Ultra).
+<!-- src: Bytes/Sources/BytesCrypto/AESGCM.swift GroupSums doc comment, sealGroups, openGroups; CryptoComparison/RESULTS.md "2026-12-21: AES-GCM batch loops" -->
 
 ### 8.4 SHA instructions
 
@@ -3150,7 +3114,7 @@ state words a…h, with a message schedule of 64 words. ARM does four rounds in 
 
 So a quad of rounds is `wk = w + k`, `abcd′ = sha256h(abcd, efgh, wk)`, `efgh′ = sha256h2(efgh, abcd, wk)`. Because
 `sha256h` writes its own first operand, the old ABCD that `sha256h2` needs must be copied first
-(`SHA256.compressWithInstructions`). The listing shows the copy:
+(`SHA256.compressWithInstructions`). A listing of the block loop shows the copy:
 
 ```asm
 ; SHA256.compressWithInstructions, quads 1 and 2 (v1 = ABCD, v0 = EFGH at the block's start).
@@ -3170,7 +3134,7 @@ So a quad of rounds is `wk = w + k`, `abcd′ = sha256h(abcd, efgh, wk)`, `efgh�
   sha256h.4s q9, q26, v31      ; … and run sha256h on the fresh copy
   sha256h2.4s q26, q8, v31     ; the new EFGH, from the previous ABCD in v8
 ```
-<!-- src: listings/sha-instructions.txt, specialized static SHA256.compressWithInstructions(_:blocks:), loop 1 (0xb9bd0–0xb9d5c, 100 instructions: 16 sha256h, 16 sha256h2, 12 sha256su0, 12 sha256su1, 18 add.4s, 17 mov.16b), lines 0xb9bec–0xb9c14; release object of BytesCrypto (Xcode 27.3, Swift 6.4.4); operand roles per Arm's SHA256H and SHA256H2 pages -->
+<!-- src: xcrun objdump -d of BytesCrypto.o (release, Xcode 27.3, Swift 6.4.4), SHA256.compressWithInstructions(_:blocks:), loop 0xbcebc–0xbd048 (100 instructions: 16 sha256h, 16 sha256h2, 12 sha256su0, 12 sha256su1, 18 add.4s, 17 mov.16b), lines 0xbced8–0xbcf00; operand roles per Arm's SHA256H and SHA256H2 pages -->
 
 `sha256h` has 4 cycles of latency and starts one every 2 cycles; `sha512h` 2 and one every 2; `sha1c` 4 and one every 4
 (table above). A block of SHA-256 is 100 instructions in the listing's loop and took 92.8 cycles on the M1 Max against
@@ -3187,19 +3151,18 @@ BoringSSL copies ABCD for `sha256h2`'s operand and runs both in place:
 ```
 <!-- src: TestData/swift-crypto/Sources/CCryptoBoringSSL/gen/bcm/sha256-armv8-apple.S lines 1077–1079 (the file encodes the SHA instructions as .long words with the mnemonics in comments: "sha256h v0.16b,v1.16b,v16.4s", "sha256h2 v1.16b,v2.16b,v16.4s"); CRYPTO-OPTIMIZATION §3.5 quotes the same sequence -->
 
-A C probe with BoringSSL's assignment pinned by
-inline assembly ran 85.1 cycles a block against 93.4 for the same C without it, and no Swift source order changed LLVM's
-choice (LESSONS.md **"A destructive instruction run on a just-copied register costs latency"**; CRYPTO-OPTIMIZATION
+A C version with BoringSSL's register assignment pinned by inline assembly runs 85.1 cycles a block against 93.4 for the
+same C without it, and no Swift source order changes LLVM's choice (CRYPTO-OPTIMIZATION
 [§3.5](CRYPTO-OPTIMIZATION.md#35-sha-hardware-rounds-constants-and-the-register-assignment-limit)).
 <!-- src: CryptoComparison/RESULTS.md "2026-11-28: phase 5, the hashes" (92.8 cycles a block, libraries ~82–83, 100 instructions a block; C probe 85.1 against 93.4; idle M1 Max per that file's header); listings/sha-instructions.txt (100 instructions); RESULTS.md "What the cores can do" (latencies, throughputs) -->
 
 SHA-1 has `sha1c`, `sha1p`, and `sha1m` (four rounds each with the choose, parity, and majority functions), `sha1h` (a
-rotation left by 30: `SHA1.compressWithInstructions` applies it to A to get the next group's E), and `sha1su0`/`sha1su1`; its loop is 107 instructions a block. SHA-512 and SHA-384 use `sha512h` and
-`sha512h2` (two rounds each) and `sha512su0`/`sha512su1` (two schedule words): 40 of each round instruction for 80
-rounds, 462 instructions in the listing's loop (the record from 2026-11-19 counted 489 a block, M3 Ultra). Every one of
-these loops is a single chain through the state, one block after another: no instruction choice changes that, only
-hashing several independent messages at once would (section 8.8). `cf-sha256`'s instruction view
-([§5.2](#52-sha-256-schedule-rounds-and-sha-512s-pairing)) steps through one quad.
+rotation left by 30: `SHA1.compressWithInstructions` applies it to A to get the next group's E), and
+`sha1su0`/`sha1su1`; its loop is 107 instructions a block. SHA-512 and SHA-384 use `sha512h` and `sha512h2` (two rounds
+each) and `sha512su0`/`sha512su1` (two schedule words): 40 of each round instruction for 80 rounds, 462 instructions in
+the listing's loop. Every one of these loops is a single chain through the state, one block after another: no
+instruction choice changes that, only hashing several independent messages at once would (section 8.8). The figure in
+[§5.2](#52-sha-256-schedule-rounds-and-sha-512s-pairing) steps through one quad in instructions.
 <!-- src: listings/sha-instructions.txt (SHA512Core.compressWithInstructions loop 1: 462 instructions, 40 sha512h, 40 sha512h2, 32 sha512su0, 32 sha512su1; SHA1.compressWithInstructions loop 1: 107 instructions, 5 sha1c, 10 sha1p, 5 sha1m, 20 sha1h); Bytes/Benchmarks/RESULTS.md "Crypto cleanup (2026-11-19)" ("489 instructions a block", M3 Ultra); Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h SHA-1 and SHA-512 wrappers' doc comments -->
 
 ### 8.5 NEON for ARX: ChaCha20 across lanes
@@ -3209,40 +3172,39 @@ and XORs on 32-bit words, which NEON's ordinary lanes do well. The trick is the 
 four *different* blocks (counters c, c + 1, c + 2, c + 3 in word 12), so every step of a quarter round is one vector
 instruction for four blocks, and the 16 words of four blocks take 16 registers. Eight blocks use `SIMD8<UInt32>`, two
 registers a word, all 32 vector registers (`ChaCha20.xor`). At the end, a 4 × 4 transpose turns "word i of each block"
-back into "each block's 16 words" (`xorTransposed`). `cf-chacha` in section 4.4 draws the layout.
+back into "each block's 16 words" (`xorTransposed`). The figure in section 4.4 draws the layout.
 
 NEON has no rotate instruction. A rotation left by k is `shl` by k, then `usra` (unsigned shift right by 32 − k and
 accumulate, which adds, and the two parts share no bits); the rotation by 16 is a single `rev32.8h`, which swaps the
 halves of each word:
 
 ```asm
-; ChaCha20Poly1305.seal, one quarter-round step on four blocks' words.
-; Each register holds one state word (a, b, c or d of the quarter round) for four blocks, one block per
-; 32-bit lane: v9 is a, v27 and v26 hold b, v24 is c, v29 holds d. The compiler renames them as it goes, so
-; the same variable lives in different registers on different lines. Notation: ".4s" is four 32-bit lanes,
-; ".8h" eight 16-bit lanes; "#0xc" is the constant 12 in hexadecimal.
-  add.4s   v9, v9, v27          ; a += b, in all four lanes
-  eor.16b  v29, v9, v29         ; d ^= a (XOR does not care about lane size)
-  rev32.8h v29, v29             ; d <<<= 16: swap each word's halves
-  add.4s   v24, v29, v24        ; c += d
-  eor.16b  v26, v24, v27        ; b ^= c
-  shl.4s   v27, v26, #0xc       ; b <<<= 12: shift left 12 …
-  usra.4s  v27, v26, #0x14      ; … plus b >> 20 (shift right 20, added into v27: the two parts share no bits)
-  add.4s   v9, v27, v9          ; a += b
-  eor.16b  v26, v9, v29         ; d ^= a
-  shl.4s   v29, v26, #0x8       ; d <<<= 8: shift left 8 …
-  usra.4s  v29, v26, #0x18      ; … plus d >> 24
+; ChaCha20Poly1305.seal, one quarter round on four blocks' words. The compiler interleaves the four quarter
+; rounds of a column round; these are one quarter round's lines. Each register holds one state word for four
+; blocks, one block per 32-bit lane: v25 is a, v9 and then v8 hold b, v29 is c, v24 and then v30 hold d,
+; because the compiler renames them as it goes. Notation: ".4s" is four 32-bit lanes, ".8h" eight 16-bit
+; lanes; "#0xc" is the constant 12 in hexadecimal.
+  add.4s   v25, v25, v9          ; a += b, in all four lanes
+  eor.16b  v24, v25, v24         ; d ^= a (XOR does not care about lane size)
+  rev32.8h v24, v24              ; d <<<= 16: swap each word's halves
+  add.4s   v29, v24, v29         ; c += d
+  eor.16b  v30, v29, v9          ; b ^= c
+  shl.4s   v8, v30, #0xc         ; b <<<= 12: shift left 12 …
+  usra.4s  v8, v30, #0x14        ; … plus b >> 20 (shift right 20, added into v8: the two parts share no bits)
+  add.4s   v25, v8, v25          ; a += b
+  eor.16b  v24, v25, v24         ; d ^= a
+  shl.4s   v30, v24, #0x8        ; d <<<= 8: shift left 8 …
+  usra.4s  v30, v24, #0x18       ; … plus d >> 24
 ```
-<!-- src: listings/chacha-seal.txt, ChaCha20Poly1305.seal(_:nonce:authenticating:), loop 5 (0x146b4–0x14898, 122 instructions: 32 add.4s, 32 eor.16b, 24 shl.4s, 24 usra.4s, 8 rev32.8h), lines 0x146c0–0x146f4 abridged; release object of BytesCrypto (Xcode 27.3, Swift 6.4.4) -->
+<!-- src: xcrun objdump -d of BytesCrypto.o (release, Xcode 27.3, Swift 6.4.4), ChaCha20Poly1305.seal(_:nonce:authenticating:), the loop at 0x25648–0x2582c (122 instructions: 32 add.4s, 32 eor.16b, 24 shl.4s, 24 usra.4s, 8 rev32.8h), one quarter round's lines from 0x25648–0x256c0 -->
 
-**Rejected:** a rotation by 8 as a byte shuffle (`tbl`), one instruction instead of two. Its table needed a register,
-and in a loop that uses all 32 that forced spills: the double round went from 264 to 323 instructions (RESULTS.md, M3
-Ultra; reverted).
+A rotation by 8 could also be a byte shuffle (`tbl`), one instruction instead of two. Its table needs a register, and
+in a loop that uses all 32 that forces spills: the double round grows from 264 to 323 instructions (M3 Ultra).
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-18, crypto in Swift, TLS 1.3, parallel sealing…" › "Tried and reverted" ("ChaCha20's rotate by 8 as a tbl (double round 264 → 323 instructions: the table's register forced spills)"), M3 Ultra -->
 
 **Why eight blocks.** With four blocks, each quarter round's steps are four dependent chains of 2- and 3-cycle vector
-instructions, which leave half the vector pipes idle; eight blocks are eight chains. Going from four to eight took
-ChaCha20-Poly1305 at 1 MB from 1.00 to 1.34 GB/s in the harness of the time (M3 Ultra).
+instructions, which leave half the vector pipes idle; eight blocks are eight chains. ChaCha20-Poly1305 at 1 MB runs at
+1.00 GB/s with four blocks and 1.34 GB/s with eight (M3 Ultra).
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-15…" › "ChaCha20-Poly1305 against CryptoKit" bullet ("ChaCha20 eight blocks at a time (SIMD8<UInt32>, all 32 NEON registers: four blocks are four dependent quarter-round chains and leave half the vector pipes idle) 1.00 → 1.34"), M3 Ultra -->
 
 **When not to vectorize.** scrypt's Salsa20/8 (section [5.6](#56-scrypt)) is ARX too, but a single scrypt lane has one
@@ -3266,18 +3228,53 @@ Big-number arithmetic (RSA, the curves' fields, Poly1305) runs on scalar integer
 A column of a product scan (section [2.2](#22-big-integers-as-limbs)) adds many 128-bit products into a three-limb
 accumulator, and every add must wait for the carry of the one before: a **carry chain**. Each `adcs` reads the flag the
 previous instruction wrote, so a column of n products is a chain of about n links even when all the multiplications can
-run at once. `RSAModulus.Column` splits the chain: consecutive products go to two accumulators (t and u), merged once per
-column, so each chain is half as long. That took 3–5% fewer cycles at 2048 bits and 8–10% at 4096, for 2–3% more
-instructions (M3 Ultra). Here is the compiled loop, four products an iteration; `x8`, `x9` are one accumulator, `x20`,
-`x19` the other, and `x7` the carries out of both:
+run at once. The remedy is to keep chains short.
+
+RSA's product is the largest example. It takes four limbs of a at a time, multiplies them by one limb, and sums the
+four 128-bit products in one chain of `adcs`, then adds that row into a window of four limbs in a second. Each chain
+is five links however long the number is. Here is one row of the 2048-bit product (32 limbs):
 
 ```asm
-; RSAModulus.multiply (one specialization), loop 2: Σ x[k]·y[−k], two products of four shown.
+; RSAModulus.multiply, 32 limbs, one row of a window. x24, x22, x23 and x8 hold four limbs of a; x13 is one
+; limb of b; x14 is the carry from the window before; x5, x21, x27 and x28 are the window's four limbs.
+; Notation: "umulh" gives the high 64 bits of a product and "mul" the low 64; "adds" adds and sets the carry
+; flag C; "adcs" adds two registers plus C and sets C again; "cinc … hs" adds 1 if C is set.
+  umulh x26, x24, x13        ; the four 128-bit products, high and low halves
+  mul   x27, x24, x13
+  umulh x28, x22, x13
+  mul   x30, x22, x13
+  umulh x1,  x23, x13
+  mul   x3,  x23, x13
+  ldr   x8,  [x8, #0x18]     ; the fourth limb of a
+  umulh x0,  x8, x13
+  mul   x8,  x8, x13
+  adds  x14, x27, x14        ; first chain: low half 0 + the incoming carry
+  adcs  x26, x30, x26        ; low half 1 + high half 0 + C
+  adcs  x3,  x3,  x28        ; low half 2 + high half 1 + C
+  ldp   x27, x28, [x19, #0x30]   ; load window limbs 2 and 3 (the registers are free again)
+  adcs  x8,  x8,  x1         ; low half 3 + high half 2 + C
+  cinc  x0,  x0,  hs         ; high half 3 + C: the row's fifth limb
+  adds  x1,  x5,  x14        ; second chain: add the row into the window
+  adcs  x5,  x21, x26
+  adcs  x3,  x27, x3
+  adcs  x8,  x28, x8
+  …                          ; the second row's products, which the compiler scheduled here
+  cinc  x14, x0,  hs         ; the carry out of the window: the fifth limb plus C
+```
+<!-- src: xcrun objdump -d of BytesCrypto.o (release, Xcode 27.3, Swift 6.4.4), RSAModulus.multiply specialized for 32 limbs, the window loop at 0xaae20, lines 0xaae38–0xaae98, the second row's mul/umulh at 0xaae84–0xaae94 elided; RSA.swift RSAModulus.row -->
+
+The window's four limbs stay in registers while the rows of a and of n land in it, so memory is touched only between
+windows ([§2.2](#22-big-integers-as-limbs)).
+
+Another way to shorten a chain is to use two accumulators: in a product scan (a form BytesCrypto's RSA does not use),
+consecutive products go to two sums (t and u), merged once per column, so each chain is half as long. Here are two
+products of such a loop; `x8`, `x9` are one accumulator, `x20`, `x19` the other, and `x7` the carries out of both:
+
+```asm
+; A product-scanning loop, Σ x[k]·y[−k], with two accumulators: two products of four shown.
 ; x8, x9 are one accumulator's low and middle limbs, x20, x19 the other's, x7 the limb above both
 ; (the carries out). Registers like x25 are reused for different values on different lines.
-; Notation: "adds" is add and set the carry flag C; "adcs" adds the two registers plus C and sets C again;
-; "hs" ("higher or same") is the condition "C is set". A multiplication's 128-bit product is two instructions:
-; "umulh" (the high 64 bits) and "mul" (the low 64 bits).
+; "hs" ("higher or same") is the condition "C is set".
   umulh x30, x27, x25      ; x30 = high 64 bits of x27 · x25: the high half of product k
   mul   x25, x27, x25      ; x25 = low 64 bits of the same product: the low half
   adds  x8, x25, x8        ; t₀ += low,  sets C
@@ -3289,15 +3286,15 @@ instructions (M3 Ultra). Here is the compiled loop, four products an iteration; 
   adcs  x19, x27, x19      ; u₁ += high + C
   adc   x7, x7, x25        ; top += both carries: x25 (the first chain's) plus C (this chain's)
 ```
-<!-- src: listings/rsa-multiply.txt, the first specialized static RSAModulus.multiply(_:_:_:_:_:into:), loop 2 (0xaa404–0xaa470, 28 instructions: 4 ldp, 4 mul, 4 umulh, 4 adds, 4 adcs, 2 cset, 2 adc), lines 0xaa40c–0xaa430; release object of BytesCrypto (Xcode 27.3, Swift 6.4.4); Bytes/Sources/BytesCrypto/RSA.swift RSAModulus.Column doc comment; Bytes/Benchmarks/RESULTS-rsa.md "v6 → v8, two carry chains" (3–5% fewer cycles at 2048 bits, 8–10% at 4096, 2–3% more instructions; M3 Ultra) -->
+<!-- src: a product-scanning form of RSAModulus.multiply compiled with Xcode 27.3, Swift 6.4.4 (kept for comparison; the current multiply adds four-limb rows); Bytes/Benchmarks/RESULTS-rsa.md "v6 → v8, two carry chains" (3–5% fewer cycles at 2048 bits, 8–10% at 4096; M3 Ultra) -->
 
 Poly1305 (section [4.5](#45-poly1305-the-field-2--5)) runs on these scalar instructions too, deliberately: in the
 stitched ChaCha20-Poly1305 loop its `mul`/`umulh`/`adds` chain uses the integer pipes while ChaCha20 fills the vector
 pipes (CRYPTO-OPTIMIZATION [§3.4](CRYPTO-OPTIMIZATION.md#34-poly1305-limbs-and-stitching-with-chacha20)).
 
 <!-- viz: cf-carry-chain -->
-One accumulator (`RSAModulus.multiply`'s remainder loop, one product an iteration): every product's `adds` waits for the
-previous product's.
+One accumulator (a product-scanning loop, one product an iteration, shown for comparison with the rows of four that
+BytesCrypto's RSA uses): every product's `adds` waits for the previous product's.
 
 ```asm
   umulh x26, x25, x24     ; x26 = high 64 bits of x25 · x24
@@ -3307,44 +3304,32 @@ previous product's.
   cinc  x7, x7, hs        ; top += C: x7 + 1 if the carry flag is set, else x7 unchanged
 ```
 
-Two accumulators (loop 2): products alternate between (`x8`, `x9`) and (`x20`, `x19`), two chains of half the length,
-merged once per column. In the figure's dependency model (`mul`, `umulh` 3 cycles; the adds 1, the scalar `add`
+Two accumulators: products alternate between (`x8`, `x9`) and (`x20`, `x19`), two chains of half the length,
+merged once per column. <!-- web -->In the figure's dependency model<!-- /web --><!-- book: In a simple dependency model --> (`mul`, `umulh` 3 cycles; the adds 1, the scalar `add`
 calibration; unlimited issue), a column of 16 products has its result ready at cycle 21 with one accumulator and 15 with
 two.
 
-A four-limb subtraction's borrows (probe `borrow.swift`, Swift 6.4.4 -O): through `UInt128`'s bit 127, 17 instructions,
+A four-limb subtraction's borrows (Swift 6.4.4 -O): through `UInt128`'s bit 127, 17 instructions,
 a middle limb `subs`, `ngc`, `adds`, `adc`, `asr`; through two `subtractingReportingOverflow` calls combined with `|`,
 `subs`, three `sbcs`, `cset`.
 <!-- /viz -->
 <!-- src: model results: probes/cf-c/figure-logic.mjs running viz/cf-c.js's program and dependency model (one accumulator: ready at 9, 13, 21 for 4, 8, 16 products; two: 9, 11, 15; every sum checked against BigInt); listings/rsa-multiply.txt loop 3 (0xaa4ac–0xaa4cc: ldr, ldr, umulh, mul, adds, adcs, cinc, subs, b.ne) and loop 2; probes/cf-c/borrow.swift and borrow.s (xcrun swiftc -O -parse-as-library -emit-assembly, Swift 6.4.4) -->
 
-**The recorded surprises.** Section 2 gives the arithmetic; how Swift compiles it decided much of the speed (LESSONS.md
-"Beating BoringSSL: what Swift can and can't reach", M1 Max):
+**Writing carries so the compiler keeps them.** Section 2 gives the arithmetic; how Swift compiles it decides much of the
+speed.
 
-- **"Borrows through UInt128's bit 127 compile badly"**: a subtract-with-borrow written as (a − b − borrow) >> 127 on
-  `UInt128` became five instructions a limb (`subs`, `ngc`, `adds`, `adc`, `asr`); two `subtractingReportingOverflow`
-  calls became one `sbcs`. P-256's ECDH lost 13% of its instructions to the first form alone. A probe for this document
-  reproduces both forms (the figure's third view). Additions through `UInt128` compile fine to `adcs`.
-- **"Interleaved carry chains make LLVM save the flags"**: there is one carry flag, and when two chains interleave, LLVM
-  may save and restore it (`mrs`/`msr NZCV`). Folding a chain into its neighbour removed the saves (−10% instructions) and
-  cost 3.5% of the cycles, because the rounds then waited on each other.
-- clang's `__builtin_addcll` in an `always_inline` C function did better than the `UInt128` Swift form: −12% cycles a
-  P-256 ECDH (`bytes_p256_multiply`, until 2026-12-12). The same intrinsics written through `Builtin` in Swift then
-  matched the C's instructions and took 4% fewer cycles (LESSONS.md, 2026-12-12).
-- **"Dedicated squares and fewer instructions can lose"**: P-256's square (10 products instead of 16) took fewer
-  instructions and more cycles, in Swift and in C; its doubling shifts form one serial chain.
-
-Where the C product ran (until 2026-12-12), it was inlined and fully unrolled: every specialized P-256 function
-contained it as straight-line code (`JacobianPoint.doubled` for P-256 is about 1,240 instructions with no loop and no
-call), and the −12% was measured with that code. What follows describes that C. The release object also held one
-standalone copy, `listings/p256-multiply-c.txt`,
-called (`bl _bytes_p256_multiply`) only from `P256Field`'s generic protocol witnesses for `*` and `squared`, the
-unspecialized path. That copy has its loops rolled (a row loop over a counter to `0x20`, a reduction loop, a carry loop)
-and its limbs in stack arrays, because the Release build compiles the header's code with `optsize` and LLVM doesn't
-fully unroll under `optsize`; the inlined copies take their callers' attributes and unroll. In the standalone copy each
-reduction round's m·p₃ appears as a `umulh` for the high half and a shift-and-subtract (`sub x16, x15, x15, lsl #32`)
-for the low half: the compiler's strength reduction of the source's one full-width multiply.
-<!-- src: LESSONS.md "Beating BoringSSL: what Swift can and can't reach (2026-11-28, later)" bullets as named (five instructions; 13%; −10% instructions, +3.5% cycles; __builtin_addcll −12% cycles an ECDH; dedicated squares); listings/README.md "bytes_p256_multiply: inlined and unrolled where it runs, rolled in its one out-of-line copy" (corrected 2026-11-29: JacobianPoint.doubled for P-256 about 1,240 straight-line instructions; the function's LLVM attributes alwaysinline … optsize); Tools/calls listings/BytesCrypto.o "JacobianPoint\.doubled" --callee bytes_p256 (no calls) and "P256Field" --callee bytes_p256_multiply (the witnesses for squared and *); listings/p256-multiply-c.txt (xcrun objdump --disassemble-symbols=_bytes_p256_multiply: L1 loop cmp x16, #0x20; L2; L3; stack arrays; umulh x15, x15, x12 and sub x16, x15, x15, lsl #32); Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h bytes_p256_multiply -->
+- A subtract-with-borrow written as (a − b − borrow) >> 127 on `UInt128` compiles to five instructions a limb (`subs`,
+  `ngc`, `adds`, `adc`, `asr`); two `subtractingReportingOverflow` calls compile to one `sbcs`. P-256's ECDH takes 13%
+  more instructions with the first form (the figure's third view).
+- There is one carry flag, and when two chains interleave, LLVM may save and restore it (`mrs`/`msr NZCV`). Writing each
+  chain whole, one after the other, avoids the saves. Folding a chain into its neighbour can remove them too (−10%
+  instructions in P-256's reduction) and still cost cycles (+3.5%), because the rounds then wait on each other.
+- Additions written through `UInt128` compile to longer chains than the overflow intrinsics. BytesCrypto's carries are
+  `Builtin`'s `uadd.with.overflow` and `usub.with.overflow`, as clang writes `__builtin_addcll`.
+- A dedicated square (10 products instead of 16) pays when its doubling is x + x by `adds`/`adcs`, one chain of
+  one-cycle additions; doubling by shifts makes a serial chain of `extr`s that costs more cycles than it saves.
+  P-256's field squares that way: 3.8% fewer instructions and 2.0% fewer cycles per ECDH than multiplying by itself.
+<!-- src: LESSONS.md "Beating BoringSSL: what Swift can and can't reach" and "Carry chains as clang writes them"; P256Field.swift squared doc comment and reduce comment -->
 
 Instructions are not cycles in this code. A carry chain is latency-bound, so removing instructions from it often changes
 nothing, and adding a few to split it can win (FOUNDATIONS [§5.1](FOUNDATIONS.md#51-instructions-cycles-and-time)). Judge
@@ -3355,24 +3340,24 @@ carry-chain changes by cycles.
 BytesCrypto has three builds (CRYPTO-OPTIMIZATION
 [§3.12](CRYPTO-OPTIMIZATION.md#312-the-portable-builds-bitsliced-aes-ghash-by-integer-products-renamed-rounds)). The
 optimized build uses the instructions above. The two portable builds, the `Portable` trait and the build with default
-traits off, compile the same Swift without them: `CBytesCrypto.h` defines nothing when `BYTES_PORTABLE` is set, and
-with default traits off the C target is not linked at all (`Package.swift`). Each replacement had to be constant time
+traits off, compile the same Swift without them: the C header defines nothing when `BYTES_PORTABLE` is set, and
+with default traits off the C target is not linked at all. Each replacement had to be constant time
 too, which rules out the fast table-driven code most textbooks show (section 9). The instructions are also a property of
 the target CPU the compiler is told to build for: Linux's arm64 baseline (`armv8-a`) has no AES, CRC, or dot-product
-instructions, which the Mac's `apple-m1` target has, so the header's feature guards left the wrappers out there until
-the build passed `-Xswiftc -target-cpu -Xswiftc apple-m1 -Xcc -mcpu=apple-m1`.
+instructions, which the Mac's `apple-m1` target has, so the header's feature guards leave the wrappers out there unless
+you pass `-Xswiftc -target-cpu -Xswiftc apple-m1 -Xcc -mcpu=apple-m1`.
 <!-- src: LESSONS.md "Swift on Linux in Apple's `container` (2026-12-13)" ("Linux's arm64 baseline (armv8-a) lacks CRC, AES, and DotProd, which arm64 macOS's `apple-m1` has"; the flags quoted; the failure was in `CBytesCRC`'s header, whose `__ARM_FEATURE_CRC32` guard is the same kind as `CBytesCrypto.h`'s `__ARM_FEATURE_AES`) -->
 
 - **AES without `aese`: bitslicing.** A table S-box indexes memory by a secret byte (section [3.2](#32-gf2-another-field-behind-subbytes-and-mixcolumns)).
   **Bitslicing** instead stores bit i of every byte in one word: four blocks' 64 bytes become eight 64-bit "planes", plane
   i holding bit i of all 64 bytes, and the S-box becomes a Boolean circuit of ANDs and XORs evaluated on all 64 bytes at
-  once. `AESBitsliced.swift` is BearSSL's `aes_ct64` (after Käsper and Schwabe) with Boyar and Peralta's 113-gate S-box
+  once. `AESBitsliced` is BearSSL's `aes_ct64` (after Käsper and Schwabe) with Boyar and Peralta's 113-gate S-box
   circuit. Every byte runs the same instructions, and nothing is indexed: constant time by construction.
 - **GHASH without `pmull`: integer products.** Carry-less multiplication from ordinary multiplication: keep only every
   fourth bit of each operand (masks `0x1111…`, `0x2222…`, `0x4444…`, `0x8888…`), so the carries of an integer multiply
   land in the three bits between and never reach the next counted bit, then mask them away
   (`FieldElement.multiplyByIntegerProducts`, BearSSL's `ghash_ctmul64`). Integer multiplication is constant time on the
-  CPUs this runs on (its doc comment).
+  CPUs this runs on.
 - **SHA without `sha256h`: renamed rounds.** The rounds unrolled in Swift with the state variables renamed instead of
   shifted (section [5.2](#52-sha-256-schedule-rounds-and-sha-512s-pairing)). Hashing has no secret-dependent indexing to
   begin with.
@@ -3380,13 +3365,13 @@ the build passed `-Xswiftc -target-cpu -Xswiftc apple-m1 -Xcc -mcpu=apple-m1`.
 
 | Instruction | Portable replacement | Optimized | Portable | M1 Max, 1 MB |
 |---|---|---:|---:|---|
-| `aese`, `aesmc` | bitsliced AES, four blocks a pass | 88 µs | 4.3 ms | AES-128-CTR: about 49× (arithmetic) |
+| `aese`, `aesmc` | bitsliced AES, four blocks a pass | 88 µs | 4.3 ms | AES-128-CTR: about 49x |
 | `aese`, `pmull` | bitsliced AES and integer-product GHASH | 177 µs | 5.7 ms | AES-128-GCM seal |
 | `sha256h` family | unrolled rounds | 476 µs | 3,131 µs | SHA-256 |
 <!-- src: Tools/bench-table CryptoComparison, baseline cmp-final-optimized (M1 Max, p50): AES-128-CTR 1 MB: Bytes 88 µs, AES-128-GCM seal 1 MB: Bytes 177 µs, SHA-256 1 MB: Bytes 476 µs; CryptoComparison/RESULTS.md "2026-11-28: phase 9, the portable builds" (baselines cmp-portable-noasm-aes2, -sha; M1 Max): AES-128-CTR 1 MB 4.3 ms, AES-128-GCM seal 1 MB 5.7 ms, SHA-256 1 MB 3,131 µs; 4.3 ms ÷ 88 µs = 48.9 is arithmetic on the two records (probes/cf-c/vectors.mjs) -->
 
 The portable AES rows are ahead of BoringSSL's own portable C build on the same machine (AES-128-CTR 4.3 against 5.7 ms,
-GCM seal 5.7 against 7.9 ms); portable SHA-256 is 1.08× behind it.
+GCM seal 5.7 against 7.9 ms); portable SHA-256 is 1.08x behind it.
 <!-- src: CryptoComparison/RESULTS.md "2026-11-28: phase 9, the portable builds" (M1 Max): AES-128-CTR 1 MB 4.3 ms vs BoringSSL NoAsm 5.7 ms; AES-128-GCM seal 1 MB 5.7 vs 7.9 ms; SHA-256 1 MB ratio 1.08 -->
 
 ### 8.8 Chains, throughput, and the vocabulary of FOUNDATIONS §1.2
@@ -3404,15 +3389,15 @@ independent chains it takes: latency × throughput (section 8.2). The table puts
 | SHA-1/256/512 | separate messages only | the state through every block | `sha256h` 4 × 0.5 = 2 | one message at a time |
 | HMAC, PBKDF2 | separate MACs only | each iteration's hash | as SHA | one chain; the keyed state reused |
 | scrypt | the p lanes | ROMix: Salsa20/8 after Salsa20/8 | one per lane | scalar Salsa20/8; lanes on cores |
-| EC field multiply | the products inside a multiplication | the reduction's carries | `mul` 3 × 2 = 6 | rows of independent products, carries in C |
-| RSA | products in a column | the column's carries | | two accumulators per column |
+| EC field multiply | the products inside a multiplication | the reduction's carries | `mul` 3 × 2 = 6 | rows of independent products, carries through `Builtin` |
+| RSA | the products in a row | each row's carry chains | | four-limb windows held in registers |
 <!-- src: rows from sections 8.2–8.6 and their sources; chains needed: arithmetic on Bytes/Benchmarks/RESULTS.md "What the cores can do" (M1 Max); Bytes/Sources/BytesCrypto/AES.swift counterModeBatches12, AESGCM.swift sealBatches, ChaCha20Poly1305.swift, Scrypt.swift, RSA.swift RSAModulus.Column; CRYPTO-OPTIMIZATION §3 for each -->
 
 The pattern repeats: where the algorithm has independent work, BytesCrypto keeps enough of it in flight to cover the
 latency (AES, GHASH, ChaCha20); where it has one chain, it keeps that chain short and puts it on whichever pipes are
-otherwise idle (Poly1305 beside ChaCha20, the GCM middle term in general registers); and where a single chain is all
-there is (SHA, scrypt's lane), only more messages or lanes would help, which the API offers as multi-core entry points
-(CRYPTO-OPTIMIZATION [§6.6](CRYPTO-OPTIMIZATION.md#66-tls-records-and-scrypt)).
+otherwise idle (Poly1305 beside ChaCha20); and where a single chain is all there is (SHA, scrypt's lane), only more
+messages or lanes would help, which the API offers as multi-core entry points (CRYPTO-OPTIMIZATION
+[§6.6](CRYPTO-OPTIMIZATION.md#66-tls-records-and-scrypt)).
 
 ## 9. Constant time
 
@@ -3421,8 +3406,8 @@ lines it leaves warm. A **timing attack** recovers a secret from how long operat
 clock: a network peer measuring responses, or another process on the same core. Code is **constant time** when nothing
 an attacker can observe about its timing depends on a secret: not the instructions it runs, not the memory addresses it
 touches, not the time any single instruction takes. This section says what can leak, the techniques that prevent it, what
-the CPU's Data Independent Timing mode adds, what BytesCrypto leaves variable time on purpose, and how the repository
-checks its claims, including what those checks cannot see. CRYPTO-OPTIMIZATION
+the CPU's Data Independent Timing mode adds, what BytesCrypto leaves variable time on purpose, and how we
+check its claims, including what those checks cannot see. CRYPTO-OPTIMIZATION
 [§4](CRYPTO-OPTIMIZATION.md#4-constant-time-in-practice) is the same material from the code's side.
 
 ### 9.1 What can leak
@@ -3448,24 +3433,24 @@ select(a, b, m) = (a & ~m) | (b & m)       m = 0: a;   m = all ones: b
 zeroMask(v)     = ((v | −v) >> 63) − 1      all ones exactly when v = 0
 ```
 
-`zeroMask` (`ECField.swift`) has no branch: v | −v has its top bit set exactly when v ≠ 0. `P256Field.select` (for
+`zeroMask` has no branch: v | −v has its top bit set exactly when v ≠ 0. `P256Field.select` (for
 P-256) and `Residue.select` (for P-384) apply a mask limb by limb, and `JacobianPoint.select` applies them to all three
 coordinates of a point. The conditional subtraction after a Montgomery product subtracts p, then keeps the old value or
 the difference by a mask built from the borrow (section [2.4](#24-constant-time-arithmetic-in-one-paragraph-forward-to-9)).
-A probe shows that writing the mask out is what matters, not the words chosen: Swift compiles `a & ~mask | b & mask` to
+Writing the mask out is what matters, not the words chosen: Swift compiles `a & ~mask | b & mask` to
 `bic`, `and`, `orr`, and an `if` with work on one side to `mul`, `cmp`, `csel` (no branch either, here); but the same
 four-limb borrow chain written with `o1 || o2` instead of `o1 | o2` compiles to **branches on the borrows**, nine
 conditional branches for four limbs, where the `|` form is `subs`, three `sbcs`, and a `cset`. The short-circuit `||`
 promises not to evaluate its right side, and the compiler kept the promise with branches. The figure runs both. Neither form is a promise: the compiler decides, and only the machine code says what
 it decided (section 9.5).
 
-The same trap appears in a form the probe doesn't show. BytesCrypto's `subtractWithBorrow` is two
-`subtractingReportingOverflow` calls ORed, one `sbcs` a limb where the differences are used. In `Residue.init(canonicalWords:)`,
-which compares a scalar with the curve's order (RFC 6979's nonce candidates, imported private keys: secrets), only the
-borrow out is kept, and LLVM turns that chain into a limb-by-limb comparison with an early `b.lo`, a branch on the value
-compared. So the comparison takes the borrow through bit 64 of a `UInt128`
-(`borrowOut`): bit 127, the same value, still leaves a branch on P-384's order, whose top three limbs are all ones, and bit 64
-leaves one test of the final borrow. A `nobranch` row of `Bytes/codegen-gates.tsv` asserts it ([§9.5](#95-how-this-repository-checks-it-and-what-the-checks-cannot-see)).
+The same trap appears in another form. BytesCrypto's `subtractWithBorrow` is two `subtractingReportingOverflow` calls
+ORed, one `sbcs` a limb where the differences are used. In `Residue.init(canonicalWords:)`, which compares a scalar with
+the curve's order (RFC 6979's nonce candidates, imported private keys: secrets), only the borrow out is kept, and LLVM
+turns that chain into a limb-by-limb comparison with an early `b.lo`, a branch on the value compared. So the comparison
+takes the borrow through bit 64 of a `UInt128` (`borrowOut`): bit 127, the same value, still leaves a branch on P-384's
+order, whose top three limbs are all ones, and bit 64 leaves one test of the final borrow. A check on the compiled code
+asserts it ([§9.5](#95-how-we-check-it-and-what-the-checks-cannot-see)).
 <!-- src: Bytes/Sources/BytesCrypto/ECField.swift borrowOut doc comment, Residue.init(canonicalWords:); LESSONS.md "A benchmark pass on the M3 Ultra" (Constant time); CryptoComparison/RESULTS.md "2026-12-05" ("A review found the borrow rewrite had put a secret-dependent `b.lo` into the scalar range check") -->
 <!-- src: Bytes/Sources/BytesCrypto/ECField.swift zeroMask ("`value | −value` has its top bit set exactly when value ≠ 0"), Residue.select; P256Field.swift select, reduceOnce; ECCurve.swift JacobianPoint.select; probes/cf-c/select.swift → select.s (selectByMask: bic, and, orr; selectByBranch: mul, cmp, csel) and probes/cf-c/borrow.swift → borrow.s (subtractReporting with ||: nine conditional branches, b.hs, tbnz, b.hs, cbz, tbnz, tbnz, b.lo, tbnz, cbz; subtractReportingOr with |: subs, sbcs ×3, cset), xcrun swiftc -O -parse-as-library -emit-assembly, Swift 6.4.4 -->
 
@@ -3508,9 +3493,9 @@ digits: for P-256, 52 windows, five doublings before every window but the top on
 window (52), after a table of 1P…16P that costs 8 doublings and 7 additions; in the lowest window, the case where the
 addition would have to be a doubling is computed and selected (P-384: 77 windows, the same pattern). The comb
 (`combMultiply`, P-256's generator) has 37 windows, no doublings between them, and 37 mixed additions, plus one doubling
-computed and selected in the last window: defensive, since a review's exhaustive check found that case unreachable for
-P-256 (the `multiplyGenerator` doc comment). The special cases of point addition (the accumulator still at the identity, a zero digit, the doubling case) are computed and
-selected by mask rather than branched on (`JacobianPoint.multiply`, `combMultiply` doc comments; section
+computed and selected in the last window: defensive, since an exhaustive check finds that case unreachable for
+P-256. The special cases of point addition (the accumulator still at the identity, a zero digit, the doubling case) are computed and
+selected by mask rather than branched on (section
 [6.3](#63-coordinates-affine-projective-jacobian)).
 
 **No secret-indexed tables anywhere.** The symmetric primitives are built to need none: ChaCha20 and Salsa20 are ARX;
@@ -3520,21 +3505,21 @@ appears only in the portable builds' key schedule and in a test differential.
 **Public data may branch.** Verification (ECDSA, RSA), parsing, and the bits of a public exponent are public: branching on
 them leaks nothing secret (section 9.4).
 
-**Secrets are wiped.** Memory that held a secret is cleared before it is released. A plain store of zeros to memory that is
-about to be freed or go out of scope is a **dead store**, which the optimizer may delete, so `secureZero` calls
-`memset_s` (C11, which may not be elided) on Darwin and `explicit_bzero` with glibc (`Secrets.swift`). It clears scrypt's
-own scratch buffer (a scratch buffer the caller passes is the caller's to clear), `SecretBytes`, `withRawRepresentation`'s stack buffer, and HMAC's padded key. Wiping one copy is only as good as
-the copies on the way: a key read from a file is also in the file's bytes and in PEM's decoded DER, and a `String` cannot
-be cleared at all (LESSONS.md **"Wiping one copy is only as good as the copies on the way"**; CRYPTO-OPTIMIZATION
-[§4.6](CRYPTO-OPTIMIZATION.md#46-wiping-secrets)). The same holds for a cache of derived keys: binding a cached array
-to a variable and clearing that shares the storage, so `secureZero` copies it, clears the copy, and the write-back frees
+**Secrets are wiped.** Memory that held a secret is cleared before it is released. A plain store of zeros to memory that
+is about to be freed or go out of scope is a **dead store**, which the optimizer may delete, so `secureZero` calls
+`memset_s` (C11, which may not be elided) on Darwin and `explicit_bzero` with glibc. It clears scrypt's own scratch
+buffer (a scratch buffer the caller passes is the caller's to clear), `SecretBytes`, `withRawRepresentation`'s stack
+buffer, and HMAC's padded key. Wiping one copy is only as good as the copies on the way: a key read from a file is also
+in the file's bytes and in PEM's decoded DER, and a `String` cannot be cleared at all (CRYPTO-OPTIMIZATION
+[§4.6](CRYPTO-OPTIMIZATION.md#46-wiping-secrets)). The same holds for a cache of derived keys: binding a cached array to
+a variable and clearing that shares the storage, so `secureZero` copies it, clears the copy, and the write-back frees
 the original uncleared; and removing an entry from an array leaves its bytes in the buffer's tail. BytesCrypto's
 `KeyDerivationCache` therefore wipes through the slot itself (an in-place access), reuses a dropped slot rather than
 shifting the others, and keeps no second copy for waiters.
 <!-- src: Bytes/Sources/BytesCrypto/KeyDerivationCache.swift (header: "wiped with the `wipe` given at `init`, in place"; slots "reused in place, never shifted"; waiters "look them up again"); LESSONS.md "Four small fixes, and the tests that had to fail first (2026-12-13)" (the bullet "Wiping a cached key in place takes care with copy-on-write and arrays"); Bytes/Sources/BytesCrypto/Secrets.swift secureZero (memset_s on Darwin, explicit_bzero with glibc or musl); LESSONS.md "Clear with memset_s/explicit_bzero, not a store" (scrypt's scratch, SecretBytes, withRawRepresentation's stack buffer) and "Wiping one copy…"; Bytes/Benchmarks/RESULTS.md "2026-11-28, latest" ("HMAC clears its padded key") -->
 
 <!-- viz: cf-ct -->
-Branch against mask: one four-limb subtraction with borrow, compiled by Swift 6.4.4 two ways (probe `borrow.swift`),
+Branch against mask: one four-limb subtraction with borrow, compiled by Swift 6.4.4 two ways,
 run on three inputs.
 
 | Secret (a − b) | With `o1 \|\| o2` | With `o1 \| o2` |
@@ -3571,32 +3556,27 @@ cryptography in the operating system, which CryptoKit uses, enables DIT internal
 <!-- src: Apple, "Writing ARM64 code for Apple platforms", section "Enable DIT for constant-time cryptographic operations", https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms (the quotations and API names above); Arm, AArch64 register DIT, https://developer.arm.com/documentation/ddi0601/latest/AArch64-Registers/DIT--Data-Independent-Timing -->
 
 **BytesCrypto.** `withDataIndependentTiming` (internal) does what Apple describes. It calls
-`timingsafe_enable_if_supported()` and `timingsafe_restore_if_supported(_:)` through two C wrappers in
-`CBytesCrypto.h` (`bytes_timingsafe_enable`, `bytes_timingsafe_restore`), because Swift's `Darwin` module doesn't export
+`timingsafe_enable_if_supported()` and `timingsafe_restore_if_supported(_:)` through two C wrappers
+(`bytes_timingsafe_enable`, `bytes_timingsafe_restore`), because Swift's `Darwin` module doesn't export
 them. So the CPU check, the speculation barrier after the write, and the per-thread nesting are Apple's: an inner scope's
-restore leaves an outer scope's DIT set. Bytes targets macOS and iOS 27, so the API is always there. The test
-`dataIndependentTimingIsSetAndNests` checks that DIT is set inside a scope, still set after a nested scope ends, and back
+restore leaves an outer scope's DIT set. Bytes targets macOS and iOS 27, so the API is always there. Our tests check that DIT is set inside a scope, still set after a nested scope ends, and back
 to its old state afterwards. The API cannot be used from async code; every caller is synchronous.
 
 `withDataIndependentTiming` wraps the operations that handle a private key or a nonce: ECDSA signing, deriving a public
 key from a private scalar, and ECDH. It does **not** wrap the AEADs, the hashes, or HMAC. An enable and restore cost about
-38 ns on the M1 Max (20 ns for the bare `msr` pair used before), noise on a signature of about 20 µs but 30–37% of an
-empty AEAD message; DIT around the symmetric ciphers is left as a decision for the user. On signing the cost is not
-measurable: a P-256 signature took 61,638–61,659 cycles before the change and 61,602–61,846 after (M1 Max, CryptoTiming,
-two runs each). DIT is per thread, so work that moves to other threads must set it there.
+38 ns on the M1 Max (20 ns for a bare `msr` pair): noise on a signature of about 20 µs, but 30–37% of an
+empty AEAD message, so if you want DIT around the symmetric ciphers, set it around a batch. DIT is per thread, so work
+that moves to other threads must set it there.
 
-`CBytesCrypto.h` keeps the bare register access (`bytes_dit_read`, an `mrs`, and `bytes_dit_write`, an `msr`), by the
-register's generic name `S3_3_C4_C2_5` so it assembles for any ARM64 target, only for reading the state
-(`DataIndependentTiming.isSet`, used by the tests) and for `CryptoTiming`'s `--dit` flag. Writing it traps on a CPU without FEAT_DIT, which is why `DataIndependentTiming.isAvailable` checks
-`hw.optional.arm.FEAT_DIT` first.
+BytesCrypto reads the register's state directly (an `mrs` of `S3_3_C4_C2_5`, the register's generic name, so it
+assembles for any ARM64 target). Writing it traps on a CPU without FEAT_DIT, which is why
+`DataIndependentTiming.isAvailable` checks `hw.optional.arm.FEAT_DIT` first.
 <!-- src: Bytes/Sources/BytesCrypto/DataIndependentTiming.swift (withDataIndependentTiming: bytes_timingsafe_enable / bytes_timingsafe_restore; "check the CPU, put a speculation barrier after the write, and nest"; "Not from async code"; statesInScopes); Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h "MARK: Data-independent timing" (#include <timingsafe.h>, the wrappers; "Swift's Darwin module doesn't export them"; "about 38 ns on an M1 Max, against 20 for the bare msr pair"; the bare register access kept for reading the state and CryptoTiming's --dit); Bytes/Tests/BytesCryptoTests/ECDSASigningTests.swift dataIndependentTimingIsSetAndNests; CryptoComparison/RESULTS.md "Round 2 in detail" (step 4: "An enable/restore pair costs 37.7 ns, against 20.2 ns for the old inline `msr` pair … 30–37% of a 0-byte AEAD"; the CryptoTiming table's row "p256-sign (DIT by timingsafe, 5,000 iterations, two runs each)" 61,638–61,659 → 61,602–61,846 cycles; Step 4; M1 Max, idle); call sites: ECDSASigning.swift (three), ECKeys.swift (key derivation, ECDH); the deployment targets: Bytes/Package.swift (`platforms`: `.macOS(.v27)`, `.iOS(.v27)`, …) -->
 
-Two lessons from setting it up. Set DIT around the whole computation that touches secrets, nonce generation and
-conversions included, and check the compiled code for secret arithmetic scheduled after the restore: when DIT was set by
-a bare `msr`, the volatile instruction ordered memory accesses, not register arithmetic (LESSONS.md **"DIT set around the
-computation, not part of it"**). And on
-Apple's cores it is nearly free (LESSONS.md **"PSTATE.DIT is nearly free on Apple's cores"**), so there is no
-performance reason to leave it off where it applies.
+Two rules follow if you set DIT yourself. Set it around the whole computation that touches secrets, nonce generation and
+conversions included, and check the compiled code for secret arithmetic scheduled after the restore: a bare `msr` is a
+volatile instruction that orders memory accesses, not register arithmetic. And on Apple's cores DIT itself is nearly
+free, so there is no performance reason to leave it off where it applies.
 
 ### 9.4 What is deliberately variable time
 
@@ -3605,11 +3585,11 @@ values, or values whose only secret is whether they are well formed:
 
 | Operation | Why variable time is safe |
 |---|---|
-| ECDSA verification, RSA verification (PKCS #1 v1.5 and PSS) | the key, signature, and message are public (`ECKeys.swift` header, `RSA.swift` header) |
+| ECDSA verification, RSA verification (PKCS #1 v1.5 and PSS) | the key, signature, and message are public |
 | Binary extended Euclid inversion (`invertedVariableTime`) | used where the value inverted is public, as in verification (section [6.5](#65-field-inversion-and-square-roots)) |
 | Building tables of a public point's multiples (`JacobianPoint.multiples`) | the point is public; the table is read later by scanning |
 | scrypt | ROMix's reads depend on the data by design (section [5.6](#56-scrypt)): a password's memory access pattern can leak; the price of memory-hardness |
-| Parsing a private key's range, comparing an embedded public key with the derived one | they only say whether a key is well formed (`ECKeys.swift` header) |
+| Parsing a private key's range, comparing an embedded public key with the derived one | they only say whether a key is well formed |
 | PEM's Base64, DER parsing | the encodings are parsed as public structure; no constant-time claim is made for decoding a private key's PEM or DER |
 | The point addition `+` and `adding(_:)` with branches on special cases | used for public points (verification, table building), not by the constant-time ladder |
 <!-- src: Bytes/Sources/BytesCrypto/ECKeys.swift header ("Parsing a private key checks its range with ordinary comparisons, and comparing an embedded public key with the derived one isn't constant-time either: both only say whether a key is well formed. Verification handles nothing secret and isn't constant-time."); RSA.swift header ("Variable time"); ECCurve.swift (multiples: "For making tables (variable-time)"; + and adding(_:) branch on h.zeroMask); ECField.swift invertedVariableTime; Scrypt.swift ROMix -->
@@ -3618,64 +3598,59 @@ For scrypt the trade is in its design: Argon2id's first half reads memory in an 
 ([RFC 9106](https://www.rfc-editor.org/rfc/rfc9106) §3.4.1.3), which is the remedy where that leak matters; BytesCrypto
 does not implement Argon2.
 
-### 9.5 How this repository checks it, and what the checks cannot see
+### 9.5 How we check it, and what the checks cannot see
 
-No single check proves code constant time. The repository combines three, each blind where another sees.
+No single check proves code constant time. We combine three, each blind where another sees.
 
-**By counts.** `Tools/ct-check` runs an operation many times with one secret, then with another, and compares the
-instructions retired. The driver is `Benchmarks/CryptoTiming`: it runs one operation (`p256-sign` with a given nonce,
-`p256-sign-key`, `p256-ecdh`, `p256-public-key`, the P-384 forms, and others) a thousand times by default after an
-unmeasured warm-up pass, and prints the instructions and cycles `proc_pid_rusage` reports for the process. Constant-time
-code retires the same instructions for every secret; a path of different length shows up as a difference. The counts
-carry noise, because the kernel's work for the process is included: about 170 instructions an operation between
-identical runs, 1,400 before a warm-up pass took the page faults and first-use costs (LESSONS.md **"Instruction counts
-from `proc_pid_rusage` include the kernel's work for the process"**). So `ct-check` takes each secret's **minimum** over
-repeats (noise only adds), measures the noise as the gap between a secret's two smallest runs, and calls a difference
-real only above max(tolerance, 3 × noise). It once used the widest spread as the noise, and one interrupted run hid a
-real 500-instruction difference behind it (LESSONS.md **"Noise as the widest spread lets one outlier hide the
-signal"**).
+**By counts.** A small program runs an operation (signing with a given nonce or key, ECDH, deriving a public key, and
+others) a thousand times with one secret, after an unmeasured warm-up pass, then with another, and compares the
+instructions and cycles `proc_pid_rusage` reports for the process. Constant-time code retires the same instructions for
+every secret; a path of different length shows up as a difference. The counts carry noise, because the kernel's work for
+the process is included: about 170 instructions an operation between identical runs, 1,400 without the warm-up pass that
+takes the page faults and first-use costs. So the check takes each secret's **minimum** over repeats (noise only adds),
+measures the noise as the gap between a secret's two smallest runs, and calls a difference real only above
+max(tolerance, 3 × noise). The widest spread is a bad measure of noise: one interrupted run can hide a real difference
+of hundreds of instructions behind it.
 <!-- src: Tools/README.md ct-check entry (minimum over repeats; noise the largest gap between a variant's two smallest runs; same within max(T, 3 × noise); exit 1 on differs); Bytes/Benchmarks/CryptoTiming/CryptoTiming.swift (operations, iterations default 1000, warm-up pass, proc_pid_rusage instructions and cycles); LESSONS.md "Signing, constant time by counts, and partial specialization" bullets as named (170 instructions, 1,400 before warm-up; the 500-instruction difference) -->
 
-The recorded run (M1 Max) used eight secrets from `CryptoTiming`'s menu: 1, 2, n − 1, n − 2, 2^(bits−1) − 1,
-2^(bits−1), and two random. P-256 and P-384 ECDH, signing with a given nonce, signing with RFC 6979's nonce per key, and
-key derivation all retired the same instructions across secrets: spreads of 92–221 instructions against noise of 55–315,
-per operation of 1.9–8.3 million instructions. A check that never fails proves nothing, so the run includes a **positive
-control**: ECDSA verification over different digests, variable time by design, differs by 3,459 instructions against noise
-63, and `ct-check` reports it as differing. Per-secret counts are not in the record.
+A run on the M1 Max used eight secrets: 1, 2, n − 1, n − 2, 2^(bits−1) − 1, 2^(bits−1), and two random. P-256 and P-384
+ECDH, signing with a given nonce, signing with RFC 6979's nonce per key, and key derivation all retired the same
+instructions across secrets: spreads of 92–221 instructions against noise of 55–315, per operation of 1.9–8.3 million
+instructions. A check that never fails proves nothing, so the run includes a **positive control**: ECDSA verification
+over different digests, variable time by design, differs by 3,459 instructions against noise 63, and the check reports
+it as differing.
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-28, latest: ECDSA signing, RSA-PSS, SHA-224, and constant time checked (M1 Max)" ("5 repeats, 8 secrets: 1, 2, n−1, n−2, 2^(bits−1)−1, 2^(bits−1), two random"; "spreads 92–221 instructions against noise of 55–315 per 1.9–8.3 M"; "the positive control … differs by 3,459 against noise 63"); Bytes/Benchmarks/CryptoTiming/CryptoTiming.swift secret menu (1, 2, n-1, n-2, low-ones, top, random:SEED, hex) -->
 
-**Statically.** `Tools/calls --branches` lists every conditional branch of a function in the compiled object with its
-direction (backward, a loop's, or forward). Each must test a public value (a loop counter, a bounds trap, the stack guard,
-a public exponent's bit) or it is a leak; the review traces each forward branch to its compare. The review lists for
-`JacobianPoint.multiply`, `multiplyGenerator`, `combSelect`, `constantTimeEquals`, and the AEADs' `open` forms are in
-`listings/branches.tsv`; the record's conclusion for the curves: `multiply`, the scalar inversion, and the signing step
-branch only on loop counters, the first window, bounds traps, the stack guard, the public exponent's bits, and the
-checks x(kG) ≥ n, r = 0, s = 0, which are public once the signature is. Reading these lists has its own trap:
-disassembler operands are not positional by kind, so in `tbz w0, #0x3, 0x38` the target is the last operand, not the
-second hex number (LESSONS.md **"Disassembler operands aren't positional by kind"**).
+**Statically.** Disassemble a function (`xcrun objdump -d`) and list every conditional branch with its direction
+(backward, a loop's, or forward). Each must test a public value (a loop counter, a bounds trap, the stack guard, a public
+exponent's bit) or it is a leak, so we trace each forward branch to its compare. For the curves, `multiply`, the scalar
+inversion, and the signing step branch only on loop counters, the first window, bounds traps, the stack guard, the public
+exponent's bits, and the checks x(kG) ≥ n, r = 0, s = 0, which are public once the signature is. Reading these lists has
+its own trap: disassembler operands are not positional by kind, so in `tbz w0, #0x3, 0x38` the target is the last
+operand, not the second hex number.
 <!-- src: Tools/README.md calls --branches; listings/branches.tsv (Tools/calls BytesCrypto.o PATTERN --branches); Bytes/Benchmarks/RESULTS.md "2026-11-28, latest" ("Statically (Tools/calls --branches, each forward branch traced to its compare): …"); LESSONS.md bullet as named -->
 
 **`constantTimeEquals`.** Comparing a tag with `==` on arrays stops at the first difference. `constantTimeEquals` is
 written without an early exit: it XORs the two inputs and ORs the differences together, then tests the result once. The
-standalone function in the release object (`listings/constant-time-equals.txt`) has no data-dependent branch: every
-conditional branch tests the length (`cmp x1, x3`, `cbz x1`, `cmp x1, #0x8`, `#0x40`) or a loop counter, the differences
-are ORed 64 bytes a pass in vectors, then 8, then 1, and the result is `tst w9, #0xff; cset w0, eq`. It is `@inlinable`,
-and its inlined copies inside the `open` functions were not inspected one by one.
+standalone function in a release build has no data-dependent branch: every conditional branch tests the length (`cmp x1,
+x3`, `cbz x1`, `cmp x1, #0x8`, `#0x40`) or a loop counter, the differences are ORed 64 bytes a pass in vectors, then 8,
+then 1, and the result is `tst w9, #0xff; cset w0, eq`. It is `@inlinable`, and its inlined copies inside the `open`
+functions were not inspected one by one.
 <!-- src: listings/constant-time-equals.txt (xcrun objdump --disassemble-symbols of $s11BytesCrypto18constantTimeEqualsySbs7RawSpanV_ADtF, release object of BytesCrypto, Xcode 27.3, Swift 6.4.4); listings/README.md "constantTimeEquals standalone" -->
 
-**Codegen as an aid.** `Bytes/codegen-gates.tsv` (`Tools/codegen-gates Bytes`; `CryptoComparison/codegen.txt` until
-2026-12-21) lists what the hot loops' machine code must hold, checked after each phase of work: the comb's scan must contain `cmeq.2d`, `and.16b`, `orr.16b` and no calls, and the hot functions must
-call none of `_checkIndex`, `swift_allocObject`, or `swift_once`. A `nobranch` line goes further than a required
-instruction: it fails if a function has a conditional branch of the listed kinds, and the scalar range check
+**Codegen as an aid.** A script disassembles the hot functions of a release build and checks what their machine code must
+hold: the comb's scan must contain `cmeq.2d`, `and.16b`, `orr.16b` and no calls, and the hot functions must call none of
+`_checkIndex`, `swift_allocObject`, or `swift_once`. A "no branch" rule goes further than a required instruction: it
+fails if a function has a conditional branch of the listed kinds, and the scalar range check
 `Residue.init(canonicalWords:)` carries one for `b.lo`, `b.hs`, and their kin. It guards against the compiler quietly
-changing what a review approved.
+changing what was checked by reading.
 
 | Check | What it sees | What it cannot see |
 |---|---|---|
-| `ct-check` (counts) | a secret-dependent loop or path of different length | branches of equal length; addresses; per-instruction timing; anything below its noise |
-| `calls --branches` (static) | every conditional branch, whatever the path lengths | memory addresses; instruction timing; code reached through calls it does not list |
+| instruction counts | a secret-dependent loop or path of different length | branches of equal length; addresses; per-instruction timing; anything below its noise |
+| branch listing (static) | every conditional branch, whatever the path lengths | memory addresses; instruction timing; code reached through calls it does not list |
 | `constantTimeEquals` listing | the standalone function's branches | its inlined copies |
-| `codegen-gates.tsv` | required instructions present, forbidden calls and branches absent | anything not listed |
+| codegen rules | required instructions present, forbidden calls and branches absent | anything not listed |
 | DIT | operand-dependent instruction timing, for the instructions it covers | branches, addresses, speculation |
 <!-- src: Tools/README.md (ct-check: "The exact check is static (Tools/calls --branches); this one catches a secret-dependent loop or path of different length"); LESSONS.md "Instruction counts from proc_pid_rusage…" ("Counts catch paths of different length; equal-length secret branches need the static list"); CryptoComparison/codegen.txt -->
 
@@ -3740,13 +3715,13 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
   ([§1.2](#12-confidentiality-block-ciphers-stream-ciphers-modes)).
 - **BlockMix**: scrypt's mixing of a 128·r-byte block: its 2r parts of 64 bytes chained through Salsa20/8, the outputs
   interleaved even ones first ([§5.6](#56-scrypt)).
-- **Cache effects, microarchitectural timing**: what none of the repository's constant-time checks sees: which cache
+- **Cache effects, microarchitectural timing**: what none of our constant-time checks sees: which cache
   lines a computation touches, and how long single instructions take beyond what DIT covers
-  ([§9.5](#95-how-this-repository-checks-it-and-what-the-checks-cannot-see)).
+  ([§9.5](#95-how-we-check-it-and-what-the-checks-cannot-see)).
 - **Carry, borrow**: the bit an addition of two limbs passes into the next limb's sum; the bit a subtraction takes from
   the next limb ([§2.2](#22-big-integers-as-limbs)).
 - **Carry chain**: additions that each wait for the carry of the one before, a dependency chain of one link per `adcs`;
-  splitting a column over two accumulators halves it ([§8.6](#86-integer-multiply-carries-and-flags)).
+  splitting one into two halves it ([§8.6](#86-integer-multiply-carries-and-flags)).
 - **Carry flag (C)**: the condition flag that `adds` sets and `adcs` reads; there is one, so the compiler may save and
   restore it when two carry chains interleave ([§8.6](#86-integer-multiply-carries-and-flags)).
 - **Carry-less multiplication**: long multiplication of polynomials over GF(2), with XOR in place of addition; `pmull`
@@ -3914,8 +3889,8 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
   both ends share, or a private key one party holds, with a matching public key anyone may hold
   ([§1.1](#11-primitives-keys-and-nonces)).
 - **Keystream, keystream block**: the pseudorandom bytes a stream cipher XORs with the data; the 64 bytes ChaCha20 makes
-  for one counter value
-  ([§1.2](#12-confidentiality-block-ciphers-stream-ciphers-modes), [§4.4](#44-chacha20-add-rotate-xor)).
+  for one counter value ([§1.2](#12-confidentiality-block-ciphers-stream-ciphers-modes),
+  [§4.4](#44-chacha20-add-rotate-xor)).
 - **KeyUpdate**: TLS 1.3's move to the next traffic secret (label "traffic upd"); a sealer made from a traffic secret
   sends one before the record limit ([§7.6](#76-tls-13-the-key-schedule-and-the-record-layer)).
 - **Labeled extract, labeled expand, suite_id**: HPKE's HKDF calls, with "HPKE-v1", the suite's identifier, and a label
@@ -3972,7 +3947,7 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
   two packed as 40·a + b ([§7.5](#75-der-pem-and-x509)).
 - **Operand scanning, CIOS**: multiplying limbs row by row, each row a·bᵢ added to the sum at offset i, two carry chains
   a row; coarsely integrated operand scanning, which interleaves each row of the product with a row of Montgomery
-  reduction ([§2.2](#22-big-integers-as-limbs)).
+  reduction and is how RSA and the scalars multiply ([§2.2](#22-big-integers-as-limbs)).
 - **Order**: of a group, its number of elements (on a curve, its points with ∞, n); of an element, the smallest k > 0
   with gᵏ = 1, or with k·P = ∞ for a point, which divides the group's order
   ([§2.1](#21-modular-arithmetic-groups-and-fields), [§6.1](#61-the-group-law)).
@@ -3994,14 +3969,14 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
 - **Poly1305, one-time key**: the polynomial MAC over the integers modulo 2¹³⁰ − 5, h ← (h + block)·r and tag
   (h + s) mod 2¹²⁸; its key (r, s), which may authenticate only one message, and which ChaCha20-Poly1305 takes from
   ChaCha20's block 0 ([§4.5](#45-poly1305-the-field-2--5)).
-- **Positive control**: a case known to differ, run with a check to show that the check can fail; for `ct-check`, ECDSA
-  verification over different digests ([§9.5](#95-how-this-repository-checks-it-and-what-the-checks-cannot-see)).
+- **Positive control**: a case known to differ, run with a check to show that the check can fail; for the instruction counts, ECDSA
+  verification over different digests ([§9.5](#95-how-we-check-it-and-what-the-checks-cannot-see)).
 - **Preimage, second-preimage, collision resistance**: nobody can find an input with a given digest; another input with
   a given input's digest; any two inputs with one digest ([§1.3](#13-integrity-hashes-macs-aead)).
 - **Primitive**: a function with a security promise stated against an attacker, such as a cipher, a hash, or a
   signature ([§1.1](#11-primitives-keys-and-nonces)).
 - **Product scanning**: multiplying limbs column by column, every product of result limb k added into a three-limb
-  accumulator, one carry chain; how BytesCrypto's RSA multiplies ([§2.2](#22-big-integers-as-limbs)).
+  accumulator, one carry chain ([§2.2](#22-big-integers-as-limbs)).
 - **R² mod n**: the per-modulus constant whose Montgomery product with a gives a's Montgomery form, REDC(a·R²) = a·R
   ([§2.3](#23-montgomery-form)).
 - **Record, inner plaintext, sequence number (TLS 1.3)**: the unit the record layer protects, up to 2¹⁴ bytes; the

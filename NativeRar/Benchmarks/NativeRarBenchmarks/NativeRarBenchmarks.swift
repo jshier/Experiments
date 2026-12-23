@@ -1,4 +1,5 @@
 import Benchmark
+import BytesBenchmarking
 import BytesTestSupport
 import Disk
 import Foundation
@@ -50,7 +51,7 @@ let benchmarks: @Sendable () -> Void = {
         metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident],
         warmupIterations: 0,
         scalingFactor: .one,
-        maxDuration: .seconds(5),
+        maxDuration: .seconds(3),
         maxIterations: 3
     )
 
@@ -63,7 +64,7 @@ let benchmarks: @Sendable () -> Void = {
         Benchmark(
             "Open-\(row)",
             configuration: .init(
-                maxDuration: .seconds(5),
+                maxDuration: .seconds(3),
                 maxIterations: 20,
                 thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 16])]
             )
@@ -89,7 +90,7 @@ let benchmarks: @Sendable () -> Void = {
             "Verify-\(row)",
             configuration: .init(
                 metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident, .throughput],
-                maxDuration: .seconds(5),
+                maxDuration: .seconds(3),
                 maxIterations: 2,
                 thresholds: row == "solid" ? [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 4])] : nil
             )
@@ -117,7 +118,7 @@ let benchmarks: @Sendable () -> Void = {
             "Extract-\(row)",
             configuration: .init(
                 metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
-                maxDuration: .seconds(5),
+                maxDuration: .seconds(3),
                 maxIterations: 2,
                 setup: { Corpora.removeOutput() },
                 teardown: { Corpora.removeOutput() }
@@ -151,7 +152,7 @@ let benchmarks: @Sendable () -> Void = {
             which == "all" ? "Extract-\(row)" : "Extract-subset-\(which)-\(row)",
             configuration: .init(
                 metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
-                maxDuration: .seconds(5),
+                maxDuration: .seconds(3),
                 maxIterations: 10,
                 setup: { Corpora.removeOutput() },
                 teardown: { Corpora.removeOutput() }
@@ -181,7 +182,7 @@ let benchmarks: @Sendable () -> Void = {
     for (row, name) in Corpora.rar4 {
         Benchmark(
             "Open-\(row)",
-            configuration: .init(maxDuration: .seconds(5), maxIterations: 20)
+            configuration: .init(maxDuration: .seconds(3), maxIterations: 20)
         ) { benchmark in
             let path = try Corpora.path(name)
             benchmark.startMeasurement()
@@ -197,7 +198,7 @@ let benchmarks: @Sendable () -> Void = {
                 "Verify-\(row)\(suffix)",
                 configuration: .init(
                     metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident, .syscalls],
-                    maxDuration: .seconds(5),
+                    maxDuration: .seconds(3),
                     maxIterations: 3
                 )
             ) { benchmark in
@@ -217,7 +218,7 @@ let benchmarks: @Sendable () -> Void = {
                 "Extract-\(row)\(suffix)",
                 configuration: .init(
                     metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
-                    maxDuration: .seconds(5),
+                    maxDuration: .seconds(3),
                     maxIterations: 2,
                     setup: { Corpora.removeOutput() },
                     teardown: { Corpora.removeOutput() }
@@ -251,7 +252,7 @@ let benchmarks: @Sendable () -> Void = {
     // vary between runs.
     Benchmark(
         "Allocations-Open-howfar",
-        configuration: .init(metrics: [.mallocCountTotal, .syscalls, .instructions], maxDuration: .seconds(5), maxIterations: 10, thresholds: Corpora.countTolerance)
+        configuration: .init(metrics: [.mallocCountTotal, .syscalls, .instructions], maxDuration: .seconds(3), maxIterations: 10, thresholds: Corpora.countTolerance)
     ) { benchmark in
         let path = try Corpora.path(Corpora.rar4[0].name)
         benchmark.startMeasurement()
@@ -263,7 +264,7 @@ let benchmarks: @Sendable () -> Void = {
     }
     Benchmark(
         "Allocations-Verify-howfar-1thread",
-        configuration: .init(metrics: [.mallocCountTotal, .syscalls, .instructions], maxDuration: .seconds(5), maxIterations: 3, thresholds: Corpora.countTolerance)
+        configuration: .init(metrics: [.mallocCountTotal, .syscalls, .instructions], maxDuration: .seconds(3), maxIterations: 3, thresholds: Corpora.countTolerance)
     ) { benchmark in
         let archive = try RarArchive(path: Corpora.path(Corpora.rar4[0].name))
         defer { archive.close() }
@@ -281,6 +282,7 @@ let benchmarks: @Sendable () -> Void = {
     // MARK: Contents
 
     contentsBenchmarks()
+    BenchmarkLimit.enforce()
 }
 
 /// The contents reads (`RarArchive.readContents`): one small file late in a solid stream (every file before it decoded
@@ -291,7 +293,7 @@ let contentsBenchmarks: @Sendable () -> Void = {
     for (row, last) in [("lastEntry", true), ("allEntries", false)] {
         Benchmark(
             "Contents-solid-\(row)",
-            configuration: .init(metrics: [.wallClock, .instructions, .mallocCountTotal], maxDuration: .seconds(5), maxIterations: 100)
+            configuration: .init(metrics: [.wallClock, .instructions, .mallocCountTotal], maxDuration: .seconds(3), maxIterations: 100)
         ) { benchmark in
             let archive = try RarArchive(path: FilePath(TestData.file(set: "rar-samples", name: "sharpcompress/Rar5.solid.rar").path(percentEncoded: false)))
             defer { archive.close() }

@@ -44,8 +44,10 @@ public enum MacEncodingFormat: Sendable, Hashable, CustomStringConvertible {
     /// banner, a `begin` line. A file named `.hqx`, `.uu`, or `.uue` whose head shows none of them is taken for that
     /// format, to be confirmed by opening it (its banner or `begin` line may come later).
     ///
+    /// - Parameter holdsArchive: Given the start of a data fork and its size, whether it's an archive's. A MacBinary I header that only
+    ///   nearly holds (``MacBinary``'s `looseContents`) is taken for one where this says so; without it, never.
     /// - Returns: `nil` if neither the bytes nor the extension says.
-    public init?(detecting head: RawSpan, fileSize: Int, pathExtension: String?) {
+    public init?(detecting head: RawSpan, fileSize: Int, pathExtension: String?, holdsArchive: (RawSpan, _ size: Int) -> Bool = { _, _ in false }) {
         if let (isDouble, _) = AppleSingle.kind(of: head) {
             self = isDouble ? .appleDouble : .appleSingle
         } else if StuffItSplit.fields(head) != nil {
@@ -56,6 +58,8 @@ public enum MacEncodingFormat: Sendable, Hashable, CustomStringConvertible {
             self = .binHex
         } else if let first = UUEncode.sections(in: head).first {
             self = first.isBase64 ? .base64 : .uuencode
+        } else if let size = MacBinary.looseContents(of: head, fileSize: fileSize), holdsArchive(head.extracting(128..<min(head.byteCount, 128 + size)), size) {
+            self = .macBinary(version: 1)
         } else {
             switch pathExtension?.lowercased() {
             case "hqx": self = .binHex
@@ -138,19 +142,24 @@ public final class MacEncodedFile: Sendable {
 
     /// Opens `path` and reads its headers.
     ///
+    /// - Parameter format: What ``MacEncodingFormat/init(detecting:fileSize:pathExtension:holdsArchive:)`` said it is, if the caller asked
+    ///   (it may know more of what's inside); `nil` to look here.
     /// - Throws: ``MacEncodingError/notRecognized`` for a file that isn't one of the formats; the format's errors for a
     ///   header that's cut short, malformed, or fails its CRC; ``MacEncodingError/disk(_:)`` if it can't be opened or
     ///   mapped.
-    public convenience init(path: FilePath) throws(MacEncodingError) {
-        try self.init(file: rethrowing(as: { MacEncodingError($0) }) { () throws(DiskError) in try MappedFile(path: path, access: .sequential) }, path: path)
+    public convenience init(path: FilePath, format: MacEncodingFormat? = nil) throws(MacEncodingError) {
+        try self.init(
+            file: rethrowing(as: { MacEncodingError($0) }) { () throws(DiskError) in try MappedFile(path: path, access: .sequential) }, path: path,
+            format: format
+        )
     }
 
-    /// ``init(path:)`` for a file the caller mapped (a split one's parts, joined), named `path`.
-    public init(file mapped: MappedFile, path: FilePath) throws(MacEncodingError) {
+    /// ``init(path:format:)`` for a file the caller mapped (a split one's parts, joined), named `path`.
+    public init(file mapped: MappedFile, path: FilePath, format known: MacEncodingFormat? = nil) throws(MacEncodingError) {
         let fallback = MacNames.fallback(archiveName: path.lastComponent?.string ?? "")
         let bytes = mapped.bytes
         let head = bytes.extracting(first: min(bytes.byteCount, MacEncodingFormat.detectionByteCount))
-        guard let detected = MacEncodingFormat(detecting: head, fileSize: bytes.byteCount, pathExtension: path.extension) else {
+        guard let detected = known ?? MacEncodingFormat(detecting: head, fileSize: bytes.byteCount, pathExtension: path.extension) else {
             throw .notRecognized
         }
         var format = detected

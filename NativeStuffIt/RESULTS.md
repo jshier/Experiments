@@ -3,6 +3,50 @@
 The plan and its progress: `Writeups/StuffIt-Plan-2026-12-12.md`. The codec's own numbers (method 13, memory to memory)
 are BytesCompression's (`BytesCompression/RESULTS.md`, "StuffIt method 13").
 
+## 2026-12-22: Compact Pro (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 20–130 from other agents: counts only)
+
+A fourth container beside classic, StuffIt 5, and StuffIt X (`CompactPro.swift`), and its decoder in BytesCompression
+(`CompactProDecoder`: LZ77 with Huffman codes, then `81 82` runs; or the runs alone). Written from The Unarchiver's wiki
+(CompactProSpecs, CompactProLzhAlgorithm, Rle8182Algorithm); no reader's source was read.
+
+**Real archives.** 185 distinct ones of 1990–1996: 178 from ftp.funet.fi/pub/mac (its `.cpt` and `.sea` files, all but two in MacBinary or
+BinHex) and 7 that the `stuffit-samples` set already had in BinHex (Macintosh Garden's icons). Every directory's CRC and every one of their
+1,559 files' CRC-32s hold (36.5 MB in the first 168 archives). Extracted beside `unar`: data and resource forks, Finder type, creator, and flags,
+and modification dates all the same. What differs is names `unar` takes for Japanese (two archives; the same with `-e macintosh`), and one
+file with no date, which `unar` dates 1904. 23 of them, and two files that aren't whole archives, are the `compactpro-samples` set.
+
+**As published.** Those counts are of the archives themselves, their wrappers cut off. Of the 183 files downloaded from ftp.funet.fi, `unwrap test` reads
+182 as they are; the other, `guysmaccontacts.sea`, is cut short, and says so. (Three hold no Compact Pro: `maz143.sea` and `macsampo` are
+DiskDoubler's, given as the files in their wrappers, and `survivalanalysis` is StuffIt's. One is there twice.) Ten of them are in MacBinary I files `unar` doesn't read: seven have bytes that aren't zero after the header's
+last field, and three have a data fork not padded to 128 bytes. NativeMacEncodings takes such a file for MacBinary only when its sizes end where it
+does, its name, type, and creator are text, and its data fork starts as an archive.
+
+**What the wiki leaves out, and what says so:**
+
+| | | Evidence |
+|---|---|---|
+| Each code's lengths follow a count of their bytes; those past it are 0 | The wiki has a header of 224 bytes | 1,559 files' CRCs |
+| A match's length is its symbol, 0–63 | Not said | The same |
+| The directory's CRC covers its count, its comment, and its entries | "of the header" | 185 archives |
+| Flag 8, on 11 files | Not said | They read as the others do |
+| An offset of 0 is 8,192 | Not said | The CRCs of files in 7 of the set's 23; `unar`, on a stream the tests write |
+| A match from before the start copies zeros | Not said | `unar`, likewise |
+| A run before any byte repeats 0 | Not said | `unar`, likewise |
+
+**What nothing proves.** Encryption and sets of volumes: no sample and no description. An encrypted file is refused by name; in a set, files wholly in the
+volume opened are given, and the others refused by name. A run of 1 (`81 82 01`) or a match
+of 0 bytes, which no real archive can have, since `unar` gets them wrong and every archive right: nothing here. A fork whose last byte is an 81 with nothing after it: an 81 here,
+an error in `unar`; no sample has one.
+
+**One CRC for two forks**, resource first. Extraction and `verify` run it across both (a failure is the file's: `verify` names its data
+fork, and the message says which of the two is damaged can't be told; `unwrap cat --no-verify` gives either). `readContents` gives a fork's bytes as they decode, then: both asked for, the resource fork's end says `.noChecksum` and the data
+fork's says whether both held; one alone, the other is decoded for its CRC only, the two CRCs are combined
+(`CRC32.combine`), and the end says so. A range that ends early, or `verifies: false`, decodes nothing else and claims nothing.
+
+**Counts** (`programming-thinkc405upd.sea`, 124 KB, 82 entries): open 237 K instructions, 5 mallocs; verify on one worker 4.69 M, 2 mallocs; extract 186 M,
+443 mallocs, 989 system calls. The rows that were there keep their mallocs. One 659 KB archive (`gcc137min.cpt`, 1.9 MB out) extracted by a small
+program around `extract(to:)`: 147 M instructions, `unar` 533 M. Times wait for a quiet machine.
+
 ## 2026-12-22: cold archives (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2–3)
 
 Whole `unwrap expand` runs from a fresh APFS clone (its own page cache: cold; read once first: warm), before and after interleaved, medians in ms (Disk's shared read-ahead, `Disk/RESULTS.md`, same date). A classic archive of one stored fork, 145.7 MB: expand

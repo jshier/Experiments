@@ -2,8 +2,8 @@ import Bytes
 import Disk
 import NativeAEA
 
-/// A plain XAR archive (`xar`'s, bsdtar's) behind ``ArchiveReading``: NativeAEA's `XARArchive`. A `.pkg` or `.mpkg`
-/// (a XAR archive of an installer's payloads, scripts, and signature) is recognized and not read.
+/// A plain XAR archive (`xar`'s, bsdtar's) behind ``ArchiveReading``: NativeAEA's `XARArchive`. Also a package's
+/// members, less its payloads (``CompositeReading``).
 struct XARReading: ArchiveReading {
     let archive: XARArchive
 
@@ -13,22 +13,28 @@ struct XARReading: ArchiveReading {
         archive.close()
     }
 
-    /// Opens the archive at `path`. An installer package (`.pkg`, `.mpkg`) is ``ArchiveError/unsupported(_:)``;
-    /// a member with an encoding without a decoder fails when it's extracted (the others are extracted).
+    /// Opens the archive at `path`. A member with an encoding without a decoder fails when it's extracted (the others are extracted).
     ///
     /// - Parameter file: The archive's mapping, for one joined from parts (`path` then only names it).
     static func open(_ path: FilePath, file: MappedFile? = nil) throws(ArchiveError) -> Archive.Reader {
         let name = path.lastComponent?.string ?? path.string
-        if let ext = path.extension?.lowercased(), ext == "pkg" || ext == "mpkg" {
-            throw .unsupported("“\(name)”, an installer package,")
-        }
         do throws(XARError) {
             if let file { return try .xar(XARArchive(file: file, path: path)) }
             return try .xar(XARArchive(path: path))
         } catch {
-            if case let .unsupportedVersion(version) = error { throw .unsupported("“\(name)”, a XAR archive of version \(version),") }
-            throw .xar(error)
+            throw ArchiveError(opening: error, named: name)
         }
+    }
+
+    /// What's outside this reader's checks: members whose checksums are all in styles it doesn't compute.
+    static func uncheckedMembers(of archive: XARArchive) -> String? {
+        uncheckedMembers(archive.uncheckedMembers)
+    }
+
+    static func uncheckedMembers(_ members: (count: Int, style: String)) -> String? {
+        let (count, style) = members
+        guard count > 0 else { return nil }
+        return "\(count == 1 ? "the checksum of 1 member isn't" : "the checksums of \(count) members aren't") of a kind this checks (\(style)): only decoded and measured"
     }
 
     /// Disk's report as the summary: members with their modes, attributes, flags, and times as the TOC gives them.

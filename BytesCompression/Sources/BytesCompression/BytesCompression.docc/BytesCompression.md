@@ -67,6 +67,12 @@ when made and not again.
 - ``LHADecoder``
 - ``LZHUFDecoder``
 - ``LArcDecoder``
+
+### ZIP's old methods
+
+- ``PKZIPCoding``
+- ``PKZIPDecoder``
+
 ### Cabinets
 
 - ``CabinetDecoder``
@@ -85,3 +91,7 @@ when made and not again.
 - ``StuffItHuffmanDecoder``
 - ``LZHUFDecoder``
 - ``StuffItMWDecoder``
+
+### Compact Pro
+
+- ``CompactProDecoder``

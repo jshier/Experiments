@@ -39,8 +39,12 @@ let package = Package(
         .library(name: "BytesReferenceCodecs", targets: ["BytesReferenceCodecs"]),
         // Test support: an encoder of LHA's streams (NativeLha's tests use it too).
         .library(name: "LHATestArchives", targets: ["LHATestArchives"]),
+        // Test support: an encoder of Compact Pro's streams and archives (NativeStuffIt's tests).
+        .library(name: "StuffItTestArchives", targets: ["StuffItTestArchives"]),
         // Test support: cabinets with any LZX, Quantum, MSZIP, or stored data (NativeCab's tests and benchmarks).
         .library(name: "CabinetTestArchives", targets: ["CabinetTestArchives"]),
+        // Test support: an encoder of PKZIP 1's streams (NativeZip's tests use it too).
+        .library(name: "PKZIPTestArchives", targets: ["PKZIPTestArchives"]),
     ],
     // Bytes' traits, each passed on to Bytes, so the three builds are Bytes' three (see `bench`):
     // - default: the C modules' NEON and CRC instructions (what Apple silicon gets);
@@ -77,6 +81,8 @@ let package = Package(
             ]
         ),
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
+        // `BenchmarkLimit`: five seconds a benchmark, setup included.
+        .package(path: "../BytesBenchmarking"),
     ],
     targets: [
         // DEFLATE (raw, zlib, gzip) and Brotli, compressing and decompressing; the other formats decoding (and
@@ -131,10 +137,11 @@ let package = Package(
             path: "Tests/RAR5TestArchives",
             swiftSettings: commonSettings
         ),
-        // Classic StuffIt archives' forks, for StuffIt's codecs' tests and benchmarks (NativeStuffIt has the archive layer).
+        // Classic StuffIt archives' forks, for StuffIt's codecs' tests and benchmarks (NativeStuffIt has the archive layer), and
+        // an encoder of Compact Pro's, which its tests use too.
         .target(
             name: "StuffItTestArchives",
-            dependencies: [.product(name: "Bytes", package: "Bytes")],
+            dependencies: ["LHATestArchives", .product(name: "Bytes", package: "Bytes")],
             path: "Tests/StuffItTestArchives",
             swiftSettings: commonSettings
         ),
@@ -154,11 +161,18 @@ let package = Package(
             path: "Tests/CabinetTestArchives",
             swiftSettings: commonSettings
         ),
+        // An encoder of the streams of ZIP's methods 1 through 6: NativeZip's tests too, so a product.
+        .target(
+            name: "PKZIPTestArchives",
+            dependencies: ["BytesCompression", "LHATestArchives", "CabinetTestArchives"],
+            path: "Tests/PKZIPTestArchives",
+            swiftSettings: commonSettings
+        ),
         .testTarget(
             name: "BytesCompressionTests",
             dependencies: [
                 "BytesCompression", "BytesCompressionAsync", "CLibDeflate", "CBrotli", "CZstd", "CLZMA", "CBZip2",
-                "BytesReferenceCodecs", "RAR5TestArchives", "StuffItTestArchives", "LHATestArchives", "CabinetTestArchives",
+                "BytesReferenceCodecs", "RAR5TestArchives", "StuffItTestArchives", "LHATestArchives", "CabinetTestArchives", "PKZIPTestArchives",
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
                 // Pipelines of codecs and TLS records (PipelineTests).
@@ -184,11 +198,12 @@ let package = Package(
                 "BytesReferenceCodecs",
                 "RAR5TestArchives",
                 "StuffItTestArchives",
-                "LHATestArchives", "CabinetTestArchives",
+                "LHATestArchives", "CabinetTestArchives", "PKZIPTestArchives",
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
                 .product(name: "BytesCrypto", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
+                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "Benchmarks/CompressionBenchmarks",

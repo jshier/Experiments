@@ -227,14 +227,14 @@ public struct LHATestEncoder {
 
     // MARK: Symbols
 
-    /// What `symbols` decode to, from a window of spaces.
-    public static func expand(_ symbols: [Symbol]) -> [UInt8] {
+    /// What `symbols` decode to, from a window of `before` (spaces, LHA's).
+    public static func expand(_ symbols: [Symbol], before: UInt8 = 0x20) -> [UInt8] {
         var output: [UInt8] = []
         for symbol in symbols {
             switch symbol {
             case let .literal(byte): output.append(byte)
             case let .match(length, distance):
-                for _ in 0..<length { output.append(distance > output.count ? 0x20 : output[output.count - distance]) }
+                for _ in 0..<length { output.append(distance > output.count ? before : output[output.count - distance]) }
             }
         }
         return output

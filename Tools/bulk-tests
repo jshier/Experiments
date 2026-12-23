@@ -1,0 +1,65 @@
+#!/bin/bash
+# bulk-tests — expands and verifies every archive TestData has a `tree.tsv` for, against what its reference tool made of it:
+# NativeArchives' ArchiveBulkTests, optimized, archives side by side. Never part of `swift test`: the package declares the target only
+# when BULK_TESTS is set, which this does.
+#
+# usage: Tools/bulk-tests [--filter REGEX] [--workers N] [--all] [--no-build]
+#
+#   --filter REGEX   only the tests matching REGEX (`expands`, `verifies`)
+#   --workers N      tests at once (default: a performance core each)
+#   --all            then every other package's own `.bulk` suites, one package at a time, each built in release where it always is
+#   --no-build       runs what was built last
+#
+# Built in NativeArchives/.build-bulk (about 3.5 minutes the first time, one after a change), apart from the fast tests' build. The archives
+# are the sets fetched: `Tools/test-data fetch bulk-trees` lists the large ones' trees. Output: failures, then one line a run. Exit: 0 when
+# everything passed; 1 when a test failed or nothing was built; 2 for bad usage or no archives.
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=SCRIPTDIR/lib/common.sh
+source "$here/lib/common.sh" || exit 2
+set +e
+filter="ArchiveBulkTests" all='' build=1
+workers=$(sysctl -n hw.perflevel0.logicalcpu 2> /dev/null || sysctl -n hw.ncpu)
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --filter) [[ $# -ge 2 ]] || { echo "bulk-tests: --filter takes a regex" >&2; exit 2; }; filter="ArchiveBulkTests.*$2"; shift 2 ;;
+        --workers) [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || { echo "bulk-tests: --workers takes a number" >&2; exit 2; }; workers=$2; shift 2 ;;
+        --all) all=1; shift ;;
+        --no-build) build=''; shift ;;
+        --help | -h) perl -ne 'next if /^#!/; last unless /^#/; s/^# ?//; print' "$0"; exit 0 ;;
+        *) echo "bulk-tests: unknown argument $1 (--help)" >&2; exit 2 ;;
+    esac
+done
+root="$(dirname "$here")"
+trees=("$root"/TestData/*/tree.tsv)
+[[ -f "${trees[0]}" ]] || { echo "bulk-tests: no TestData/*/tree.tsv: Tools/test-data fetch bulk-trees zip-legacy tar-sparse …" >&2; exit 2; }
+export BULK_TESTS=1
+failed=0
+
+# run PACKAGE FILTER SCRATCH: builds, then runs, printing failures and the summary.
+run() {
+    local package=$1 filter=$2 options=(-c release --scratch-path "$3") log started=$SECONDS
+    log="$(mktemp -t bulk-tests)" || return 1
+    cd "$root/$package" || return 1
+    if [[ -n "$build" ]] && ! swift build --build-tests "${options[@]}" > "$log" 2>&1; then
+        grep -E 'error:' "$log" | sort -u | head -20
+        echo "$package: the build failed ($log)"
+        return 1
+    fi
+    local built=$((SECONDS - started))
+    swift test --skip-build "${options[@]}" --parallel --num-workers "$workers" --filter "$filter" > "$log" 2>&1
+    local code=$?
+    grep -E '✘|error:' "$log" | head -40
+    echo "$package: $(grep -E 'Test run with' "$log" | tail -1 | sed 's/^[^T]*//') (built in $built s; $log)"
+    return $code
+}
+
+run NativeArchives "$filter" .build-bulk || failed=1
+if [[ -n "$all" ]]; then
+    for tests in "$root"/*/Tests; do
+        package="$(basename "$(dirname "$tests")")"
+        grep -rqlE '\.bulk' --include='*.swift' "$tests" || continue
+        run "$package" 'BulkTests|SampleTests' .build || failed=1
+    done
+fi
+exit $failed

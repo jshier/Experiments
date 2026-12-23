@@ -38,9 +38,9 @@ package struct ExtractionFootprint: Sendable {
     package static func of(_ archive: Archive, options: ArchiveOptions = .init()) async throws(ArchiveError) -> ExtractionFootprint? {
         let format = archive.format
         switch format {
-        case .zip, .sevenZip, .rar, .stuffIt, .lha, .cabinet, .xar, .compressedFile, .splitFile: break
+        case .zip, .sevenZip, .rar, .stuffIt, .lha, .cabinet, .tnef, .xar, .compressedFile, .splitFile: break
         case .macEncoded: if options.archiveUtility { return nil }
-        case .appleEncryptedArchive, .appleArchive, .xip, .tar, .cpio, .debianPackage, .rpm, .ar: return nil
+        case .appleEncryptedArchive, .appleArchive, .xip, .tar, .cpio, .debianPackage, .rpm, .ar, .installerPackage: return nil
         }
         let catalog = try await archive.catalog()
         var footprint = ExtractionFootprint()

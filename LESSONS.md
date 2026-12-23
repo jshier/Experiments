@@ -7,6 +7,9 @@ before working in it.
 
 Where to look:
 
+- The small formats' day (2026-12-22): LZW without back references, guess or compute, a `~Copyable` value moved whole: "ZIP's old methods…"; space a
+  slowly growing file keeps: "A file that grows slowly…"; finding main-thread file calls, TCA26 tasks by ID, `terminate` twice: "File system calls on
+  the main thread"; counts that follow timing, context switches, a shell in a measurement, a trait in an update: "Allocations that follow the clock…".
 - Vectorization, SIMD, NEON, shuffles, tables: "Vectorization on ARM64", "API design and code generation",
   "Apple's formats, curves…", "A second machine", "Masked tables, word loads, and narrowing", "Block loads, `cmeq`, and
   dense candidates", "Twelve AES chains…", "Patterns from registers…".
@@ -4308,4 +4311,103 @@ Numbers: `Disk/RESULTS.md`, "cold archives", and each format's.
   what it refused, found two wrong verdicts the suites had missed. `lsar -t` passes nearly anything, so `unar` alone means little; and check
   that each tool ran (`unrar` wasn't on PATH, which looked like "passes none").
 - **macOS's `tar` writes pax sparse entries** (`GNU.sparse.major=1`) for any file with holes, without being asked.
+- **APFS fills a file's holes when it flushes it**: those under 16 MiB whole, and up to 12 KiB beside each piece of larger ones.
+  `st_blocks` before an `fsync` says nothing. The kernel writes a page (16 KiB) whole, so a hole of 4 KiB lasts only if `F_PUNCHHOLE`
+  comes after the *last* write to its page: past the file's end it does nothing (and doesn't fail), growing a file rewrites the page
+  it ended in (set the size first), and a piece cut in two by a buffer's end needs the hole before it punched again. Five pieces of 16 KiB
+  with 1 MiB holes took 5,200 KB unpunched, and 80 KB punched. macOS's `tar` and GNU's don't punch. The offset and length must be whole
+  blocks; past the last bytes, go to the end of the block the file ends in. **Batch them** (64 writes, then their 64 punches: 30 µs a piece
+  against 74), or better, don't write around small holes at all: next section but one, "A hole costs least as zeros".
+- **Test what a file takes to the block, with holes smaller than a page**: a test allowing two blocks a piece, over holes of 48 KiB and
+  up, passed while one hole a chunk was lost (and 3,000 of 20,000 between pieces of 100 bytes).
+- **A size nothing backs overflows a sum**: until sparse files, every size in a tar had its bytes behind it. Two files of 8 EB trap
+  `+=`: count what's stored, or add saturating.
 - **A disk image can start like a compressed file** (ULFO: `bvx2`, ULMO: xz, UDBZ: bzip2): only `koly`, 512 bytes from the end, says what it is.
+
+## LLVM's remarks vanish when the object is already there (2026-12-22)
+
+- **`-save-optimization-record` without removing the old `.o` loses LLVM's half**: the first compile records `inline` and
+  `loop-vectorize`, the next ones only the SIL passes, because the compiler skips LLVM when the object already matches the code
+  (Swift 6.4.4, four runs in a row; with the object removed, every run has both). `Tools/remarks` writes to a fresh directory and
+  isn't affected; by hand, delete the object first.
+
+## ZIP's old methods: when to guess and when to compute (2026-12-22)
+
+`BytesCompression/RESULTS.md`, "ZIP's old methods".
+
+- **The same choice went opposite ways in one decoder.** Shrink's partial clear keeps or drops 8,000 strings by a flag no predictor can guess: without the
+  branch, all of decoding was 1.7 to 1.9 times as fast. Reduce's next byte is a follower or written out, mostly the first, and the byte before picks the next
+  lookup: *with* the branch, 15% fewer cycles, since a follower then waits only for its table entry. Ask how often the guess is right, and what the loop waits for.
+- **Maintenance work can outweigh the loop it serves**: the clear ran once in about 13,000 decoded bytes and took over half the time. A profile by loop shows it;
+  the symbol loop's own numbers don't.
+- **LZW without back references to the output**: keep each string's last 1–8 bytes and the code of what's before them, and write it from the end, 8 bytes a store.
+  Most strings take one load and one store, and no history is kept.
+- **A guess stored ahead removes a special case**: LZW's string that uses itself (`KwKwK`) needs no test if the next entry is written before it's known.
+- **`bench`'s context switches count the machine's other work**, in bursts: while other programs built, a loop of arithmetic had about 20 in
+  130 ms and up to 10 in 20 ms, all involuntary, and a row of a few milliseconds failed as often as one of 100. A thread that makes no system
+  call can't give itself up, so zero system calls says what the row is asked; read a failed one again with nothing else running.
+- **Encoders for tests are worth checking against the other tools too**: a Reduce encoder here wrote matches the format can't hold (V = 0 is a literal), which looked
+  like the decoder's fault until hwzip's archives all decoded.
+- **A method on a large `~Copyable` value can move all of it.** A client's inlined loop called a non-mutating method of an `inout` decoder, and the compiler copied its 7 KB for each call:
+  1,312 of a small entry's 1,796 instructions, in a `memmove` no source line shows. Make such helpers static and pass what they read. When a count moves by a few and no function's code
+  changed, step through one item in both builds and count by function (lldb, `StepInstruction`): what grew was the copy.
+- **Bounding the worst case can slow the usual one**: a clear by bitmaps and counts was 25 times as fast on a hostile stream and 60% slower on real ones, where thousands of strings change
+  between clears. Keep both, and choose by how much changed.
+- **"It ends where its input does" isn't a check**: a stream decoded by the wrong rule ended in the right byte 2% of the time at 40 bytes. Use the checksum.
+
+## A file that grows slowly keeps space it doesn't use (2026-12-22)
+
+- **APFS gives a file that grows over seconds more than it needs, and never takes it back**: 100,000 bytes written in 512-byte pieces
+  over about 1.5 seconds took 128 KiB, 64 files of 64; written within 0.1 s, or with the size set by `ftruncate` first, 100 KiB, always.
+  A flush part-way (`sync`) changes nothing.
+- **A test that fails in every full run and never alone is timing, not chance**: a full run stretches one file's writes over seconds. Three
+  C probes that finished each file in 50 ms showed nothing; the fourth took as long as the test did.
+
+## File system calls on the main thread (2026-12-22)
+
+- **An inserted dylib shows which thread touches files, Foundation's and AppKit's calls included**: interpose `open`, `stat`, `lstat`, `access`,
+  `getattrlist`, `readlink`, `pathconf`, `opendir`, log those where `pthread_main_np()` with `backtrace` and `dladdr`. In a test host
+  (`TEST_RUNNER_DYLD_INSERT_LIBRARIES`) keep Xcode's `libXCTestBundleInject.dylib` first in the list, or no tests load, and build with
+  `ENABLE_HARDENED_RUNTIME=NO`, or an ad-hoc signed one is dropped without a word.
+- **An `NSImage` looked up off the main thread opens its cached image when it's first drawn, on it.** `cgImage(forProposedRect:context:hints:)`
+  where it was looked up leaves nothing for the draw. It takes points, and the display's scale as a `.ctm` hint: given pixels, it picks another
+  size's artwork at the main screen's scale.
+- **A reducer that asks the disk judges the answer against the state it finds**, in the change that uses it: then the questions may overlap,
+  and two for one archive still open it once. Ask only about what's new: asking again about what's open lets one dead server stop everything.
+- **TCA26's `addTask(id:)` doesn't cancel the task before it** (its skill says it does; `StoreTaskID.attach` appends): cancel the ID first, then
+  `withStoreTaskCancellation(id:)`.
+- **A second `NSApp.terminate` while the first's reply is pending quits at once**, without asking the delegate; a quit Apple event waits.
+- **A test clock left to its default can spin the main actor** (a poll loop on an immediate clock): a `@MainActor` test then never comes back.
+
+## Allocations that follow the clock, and "noise" that wasn't (2026-12-22)
+
+`NativeAEA/RESULTS.md`, "one writer for one file".
+
+- **A row over its limit by a few, and over in the old code too, still has a cause.** Two agents called `CompressedFile-xz-32MiB` noise (81 against 74 ± 4). Alone
+  on the machine it read 79–82 every time: writers were started whenever none waited as a piece came, for a file whose pieces go in order.
+  Finding it lowered 28 limits, the SDK rows' by a third. Recordings of every allocation's stack from two runs of *one* program show what
+  timing decides.
+- **A new set of workers for each level of a tree costs more than the ordering it buys.** Order only what needs it: directories that stay open to
+  their owner can be finished in any order.
+- **A counter wrapped in a shell measures the shell**: `Tools/compare-runs` with `COMMAND; true` read 17 M instructions and 1.8 MB for every
+  command. Peak memory that never changes is the sign.
+- **SwiftPM and Xcode read a dependency's pinned manifest before updating it**, so a trait only the new version has stops the update: take the
+  trait out, update, put it back; for Xcode, resolve into an empty folder.
+
+## A hole costs least as zeros, punched later (2026-12-22)
+
+`Disk/RESULTS.md`, "sparse files written in stretches". 5,000 pieces of 4 KiB on APFS, best of five, C probes and then Disk's own.
+
+- **`pwrite` into a hole costs 15 µs, most of it allocating; into a file being written end to end, a twentieth of that.** So the holes between
+  small pieces are written too, as zeros, gathered with the pieces in one `pwritev` (no copying: the buffers point at the data and at one block of
+  zeros), and punched afterwards: 50 ms against 130 with a write and a punch in turn, and against 76 for the writes alone, which keep no hole. Above about 128 KiB
+  a hole's zeros cost more than the write they save.
+- **What a punch costs depends on how the file was written**: 7 µs each over a stretch without a gap, 26 µs when a few holes in it were left
+  out, and as much right behind each write. So fill the hole a stretch starts after too, and let the punches trail (16 MiB is as good as the end,
+  and bounds the space the zeros take).
+- **What didn't help**: reserving space (`F_PREALLOCATE`) before or after setting the size, punching the whole file first, marking it sparse, writing back to front, four
+  threads (the file's lock: 1.5 to 2 times slower), `F_NOCACHE`. A mapping with an asynchronous `msync` was as fast on small pieces, but it can't report a full disk.
+- **Space borrowed for a moment is taken from someone**: on a nearly full disk the sparse file that borrowed it could fall back, and the plain file written beside it
+  couldn't: "No space left on device" for data that fits (a reviewer's 64 MB image: 28 files of 38). A test of the borrower alone passed. Borrow only where there's
+  far more than everyone needs.
+- **`tar`'s time leaves out its bill**: its files take four times the space, and the flush after it writes all of it (118 ms more; 0.01 ms after ours).

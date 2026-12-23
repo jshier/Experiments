@@ -33,6 +33,8 @@ let package = Package(
         // `cabinet-pack`'s command line.
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.8.2"),
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
+        // `BenchmarkLimit`: five seconds a benchmark, setup included.
+        .package(path: "../BytesBenchmarking"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
         .package(path: "../Disk", traits: [.trait(name: "SyscallCounting", condition: .when(traits: ["SyscallCounting"]))]),
@@ -78,6 +80,7 @@ let package = Package(
                 .product(name: "CabinetTestArchives", package: "BytesCompression"),
                 .product(name: "BytesAsync", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
+                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "Benchmarks/NativeCabBenchmarks",

@@ -54,6 +54,9 @@ public struct AAEntryHeader: Sendable, Equatable {
     /// The header's size, magic included.
     public var byteCount = 0
     public var type: AAEntryType?
+    /// A sparse file in a tar: `data`'s count is its size, holes included, and ``blobByteCount`` the bytes stored for it. Not
+    /// an Apple Archive field.
+    public var isSparse = false
     public var path: AAHeaderRange?
     public var linkTarget: AAHeaderRange?
     public var uid: UInt32?
@@ -82,8 +85,14 @@ public struct AAEntryHeader: Sendable, Equatable {
     public var device: UInt64?
     /// Every blob's bytes, together: what follows the header before the next entry.
     public var blobByteCount = 0
+    /// Whether the file may go on past ``data``, its size known only at its end: a package's file over 8 GB, in members of 1 GiB
+    /// (``StreamFormat/segmentedCpio(memberSize:)``). Not an Apple Archive field.
+    public var mayContinue = false
 
     public init() {}
+
+    /// The bytes the archive stores of the file: its size, or a sparse one's without its holes.
+    var storedDataByteCount: Int { isSparse ? blobByteCount : data?.count ?? 0 }
 
     public static func ==(a: Self, b: Self) -> Bool {
         a.byteCount == b.byteCount && a.type == b.type && a.path == b.path && a.linkTarget == b.linkTarget
@@ -95,7 +104,7 @@ public struct AAEntryHeader: Sendable, Equatable {
             && a.extendedAttributes?.count == b.extendedAttributes?.count
             && a.accessControlList?.offset == b.accessControlList?.offset
             && a.accessControlList?.count == b.accessControlList?.count && a.device == b.device
-            && a.blobByteCount == b.blobByteCount
+            && a.blobByteCount == b.blobByteCount && a.mayContinue == b.mayContinue && a.isSparse == b.isSparse
     }
 }
 

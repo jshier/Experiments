@@ -75,6 +75,22 @@ enum StrictCodeRules: CodeRules {
     @inline(__always) static var outOfRange: HuffmanTable.OutOfRangeCodes { .invalid }
 }
 
+/// Whether `count` code lengths make a prefix code, complete or not: none past `maximumLength`, and no more codes than there's
+/// space for.
+@unsafe @inline(__always)
+func codeSpaceHolds(_ lengths: UnsafePointer<UInt8>, count: Int, maximumLength: Int) -> Bool {
+    // Unsafe: the lengths. Safe: the caller has `count` of them.
+    var space: UInt64 = 0
+    var longest: UInt8 = 0
+    for symbol in 0..<count {
+        let length = unsafe lengths[symbol]
+        longest = max(longest, length)
+        // Kraft's sum, in units of 2^-32 (a length of 0 is no code). A length past 31 wraps, and is refused anyway.
+        space &+= length == 0 ? 0 : 1 &<< UInt64(truncatingIfNeeded: 32 &- (length & 31))
+    }
+    return longest <= UInt8(truncatingIfNeeded: maximumLength) && space <= 1 &<< 32
+}
+
 /// One code's tables, at a fixed place in a decoder's workspace.
 ///
 /// Layout: the primary lookup (`1 << bits` entries), then Bytes' `HuffmanTable.CanonicalCode` with each symbol's entry
@@ -132,15 +148,7 @@ struct PairedCodeTable<Rules: CodeRules> {
     @inline(__always)
     func buildChecked(lengths: UnsafePointer<UInt8>, pairs: Bool = false, entry: (Int) -> CodeEntry) -> Bool {
         // Unsafe: the lengths. Safe: `symbolCount` of them (the caller's, as `build`'s).
-        var space: UInt64 = 0
-        var longest: UInt8 = 0
-        for symbol in 0..<symbolCount {
-            let length = unsafe lengths[symbol]
-            longest = max(longest, length)
-            // Kraft's sum, in units of 2^-32 (a length of 0 is no code). A length past 31 wraps, and is refused anyway.
-            space &+= length == 0 ? 0 : 1 &<< UInt64(truncatingIfNeeded: 32 &- (length & 31))
-        }
-        guard longest <= UInt8(truncatingIfNeeded: Rules.maximumLength), space <= 1 &<< 32 else { return false }
+        guard unsafe codeSpaceHolds(lengths, count: symbolCount, maximumLength: Rules.maximumLength) else { return false }
         unsafe build(lengths: lengths, pairs: pairs, entry: entry)
         return true
     }

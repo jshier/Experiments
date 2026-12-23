@@ -1,5 +1,6 @@
 import ArchiveCommandLine
 import ArgumentParser
+import ArgumentParserMacros
 import Disk
 import NativeAEA
 import NativeArchives
@@ -9,6 +10,7 @@ import NativeArchives
 // secrets and tuning have no short names.
 
 /// `-v` and `-q`.
+@DirectParsing
 struct Verbosity: ParsableArguments, Sendable {
     @Flag(name: .shortAndLong, help: "Print more: the archive's header, what was done, with timings.")
     var verbose = false
@@ -22,6 +24,7 @@ struct Verbosity: ParsableArguments, Sendable {
 }
 
 /// `--verify/--no-verify`.
+@DirectParsing
 struct Verification: ParsableArguments, Sendable {
     @Flag(inversion: .prefixedNo, help: "Check .aea segment MACs and checksums, and a .xip's signature (--no-verify skips them, as `xip --expand` does).")
     var verify = true
@@ -29,6 +32,7 @@ struct Verification: ParsableArguments, Sendable {
 
 /// Passwords, keys, and how a signature is trusted. An option reading secret material from a file ends in `-file`
 /// and takes `-` for standard input (one of them at most).
+@DirectParsing
 struct Credentials: ParsableArguments, Sendable {
     @Option(help: "The password (an encrypted ZIP, 7z, RAR, or StuffIt; an .aea of profile 5). Omit it to be asked.")
     var password: String?
@@ -88,6 +92,7 @@ enum ReadMode: String, ExpressibleByArgument, CaseIterable, Sendable {
 let maximumWorkers = 4096
 
 /// Tuning for reading: the decoders and their buffers.
+@DirectParsing
 struct ReadTuning: ParsableArguments, Sendable {
     // Unset, each format chooses from the system's description (`SystemResources`): the rules are in the help.
     @Option(help: "Streams decoded at once, a task each: the Apple formats' segments, compressed streams' blocks, RAR's streams, 7z's folders, ZIP's entries when verifying. Default: every core when nothing is written; writing, as many as the format, the volume, and the machine can keep busy.")
@@ -118,6 +123,7 @@ struct ReadTuning: ParsableArguments, Sendable {
 }
 
 /// Tuning for writing: the writers and the file system's width.
+@DirectParsing
 package struct WriteTuning: ParsableArguments, Sendable {
     package init() {}
 
@@ -146,6 +152,7 @@ package struct WriteTuning: ParsableArguments, Sendable {
 }
 
 /// How what's written is stored, for `expand` and `extract`.
+@DirectParsing
 struct Storage: ParsableArguments, Sendable {
     @Flag(inversion: .prefixedNo, help: "Copy the archive's quarantine attribute onto what's written (a .xip's contents get none, as `xip --expand` leaves them).")
     var quarantine = true
@@ -266,6 +273,7 @@ extension DiskCompressionMode: @retroactive ExpressibleByArgument {
 }
 
 /// `-i`: how selectors match names.
+@DirectParsing
 struct Matching: ParsableArguments, Sendable {
     @Flag(
         name: [.customShort("i"), .customLong("ignore-case")],

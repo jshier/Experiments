@@ -68,6 +68,9 @@ public struct ExtractionSettings: Sendable {
     public var strippedComponents = 0
     /// Where to count entries and bytes as they're written, for a client to poll.
     public var progress: ExtractionProgress?
+    /// Whether the extraction sets the progress's stage (``ExtractionProgress/Stage/extracting``, `.finishing`): off for one of several
+    /// extracted as one archive, whose caller sets it.
+    public var setsStage = true
     /// Measure time per kind of work (``ExtractionReport/phaseSeconds``, ``ExtractionReport/writerSeconds``).
     public var collectsTimings = false
     /// Tests' observer: called with the job's sequence number when a writer or the planner starts waiting for an
@@ -369,8 +372,7 @@ public enum Extraction {
     ///   their file system calls made by up to ``ExtractionSettings/fileSystemWidth`` file system lanes (on dispatch
     ///   threads).
     /// - After the writers: hard links, special files, symbolic links (last, so nothing is written through one),
-    ///   deferred metadata (extended attributes, ACLs, then mode, times, flags), and directories' metadata, deepest
-    ///   first.
+    ///   deferred metadata (extended attributes, ACLs, then mode, times, flags), and directories' metadata.
     ///
     /// Cancelling the task stops every part promptly: writers skip what's queued (releasing its contents), and the
     /// planner's next call throws. A file being written is removed; what was finished stays, and directories made keep
@@ -391,7 +393,7 @@ public enum Extraction {
         // The writers and file-system lanes worth starting (a format sized its source by the same rule).
         let settings = settings.scheduled(for: nil)
         let context = ExtractionContext(destination: destination, source: source, options: settings)
-        settings.progress?.setStage(.extracting)
+        if settings.setsStage { settings.progress?.setStage(.extracting) }
         var planner = Planner(context)
         var planFailure: PlanFailure?
         let writerBody: ChildTaskBody = { await writerTask(context) }
@@ -434,7 +436,7 @@ public enum Extraction {
         }
         if let planFailure { throw .plan(planFailure) }
         if let failure = context.stoppingFailure { throw ExtractionError(failure) }
-        settings.progress?.setStage(.finishing)
+        if settings.setsStage { settings.progress?.setStage(.finishing) }
         do throws(DiskError) {
             try await planner.finish()
         } catch {
@@ -542,7 +544,12 @@ final class WorkTimings: Sendable {
 
 /// One unit of work for a writer: a whole file, or a piece of a large file.
 struct WriteJob<Contents: Sendable>: Sendable {
-    enum Kind: Sendable { case file, piece }
+    enum Kind: Sendable {
+        case file, piece
+        /// A piece of a sparse file: stored bytes, which its map places (``Planner/beginSparseFile(_:map:nothing:metadata:attachments:hardLinked:tag:)``).
+        case sparsePiece
+    }
+
     var kind: Kind
     var contents: Contents
     /// The directory the file is made in (its parent, or the destination), and where its name starts in its path.
@@ -646,7 +653,7 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
     /// (``makeLargeFileTables()``): an extraction with none makes neither. Set once, before any job names a large file
     /// (the queue's lock orders it before a writer's read).
     private var largeFileTables: (slots: LargeFileTable, free: AsyncIndexPool)?
-    /// Every writer's path buffer, one allocation (``WriterCore/pathCapacity`` bytes a writer).
+    /// Every writer's path buffer, then every file system lane's, one allocation (``WriterCore/pathCapacity`` bytes each).
     let writerPaths: RawStorage
     /// Every writer's work, one closure for them all (`ChildTaskBody`), while the writers run: it holds the context, so
     /// `Extraction.run` sets it before the first and clears it after the last.
@@ -682,12 +689,13 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
         let writers = max(1, options.writers)
         queue = JobQueue(capacity: max(1, options.queueCapacity), pathBytes: options.queuePathBytes, consumers: writers)
         timings = options.collectsTimings ? WorkTimings() : nil
-        writerPaths = RawStorage(byteCount: writers * WriterCore.pathCapacity, alignment: RawStorage.small)
+        let lanes = max(1, options.fileSystemWidth)
+        writerPaths = RawStorage(byteCount: (writers + lanes) * WriterCore.pathCapacity, alignment: RawStorage.small)
         jobStates = options.duplicates == .keepLast ? JobStates(waiters: writers + 1, onWait: options.onJobWait) : nil
         offers = jobStates != nil ? PreparedOffers(writers: writers) : nil
-        lanes = FileSystemLanes(
-            count: max(1, options.fileSystemWidth), submitters: writers, destination: destination,
-            slots: options.volumeSlots ?? VolumeSlots.shared(for: destination.root)
+        self.lanes = FileSystemLanes(
+            count: lanes, submitters: writers, destination: destination,
+            slots: options.volumeSlots ?? VolumeSlots.shared(for: destination.root), paths: writerPaths, from: writers
         )
     }
 
@@ -764,10 +772,14 @@ final class LargeFileTable: @unchecked Sendable {
     private let slots: UnsafeMutablePointer<LargeFile?>
     private let count: Int
     private let writers: Int
+    /// Every slot's path, one allocation (``LargeFile/pathCapacity`` bytes each): how many slots are made follows how many files are
+    /// open at once.
+    private let paths: RawStorage
 
     init(count: Int, writers: Int) {
         self.count = count
         self.writers = writers
+        paths = RawStorage(byteCount: count * LargeFile.pathCapacity, alignment: RawStorage.small)
         // Unsafe: a raw allocation of `count` slots. Safe: owned by the table, freed in `deinit`.
         unsafe slots = .allocate(capacity: count)
         // Unsafe: initializes them. Safe: all `count` of the slots just allocated, to `nil`.
@@ -795,7 +807,7 @@ final class LargeFileTable: @unchecked Sendable {
         // Unsafe: reads a slot without a lock. Safe: within the slots (checked above); only the planner writes one,
         // and it's the caller, holding the index.
         if let slot = unsafe slots[index] { return slot }
-        let slot = LargeFile(writers: writers)
+        let slot = LargeFile(writers: writers, path: LargeFile.Path(paths, at: index * LargeFile.pathCapacity))
         // Unsafe: writes the slot. Safe: as above; no job names this index yet, so no writer reads it.
         unsafe slots[index] = slot
         return slot
@@ -806,7 +818,7 @@ final class LargeFileTable: @unchecked Sendable {
 final class LargeFile: @unchecked Sendable {
     // Unchecked: set by the planner before the file's first piece is queued; the turn state is in a `Mutex`.
     /// The NUL-terminated path, copied by the planner.
-    let path = RawStorage(byteCount: Int(PATH_MAX) + 1, alignment: RawStorage.small)
+    let path: Path
     var pathCount = 0
     var directory: Int32 = -1
     var leaf = 0
@@ -822,6 +834,18 @@ final class LargeFile: @unchecked Sendable {
     var tag = 0
     /// The file's sequence number in ``JobStates`` (-1: none): it ends when the file is finished or abandoned.
     var sequence = -1
+    // A sparse file's (its `size` is what's stored); set by the planner, then read and moved on by the job whose turn it is:
+    var map = SparseMap()
+    var cursor = SparseMap.Cursor()
+    /// ``Sys/holeBlockSize(_:)``.
+    var holeBlockSize = 0
+    /// Its size isn't set yet, and its pieces don't make it, or make it at a cost (APFS).
+    var needsSize = false
+    /// The first hole not punched yet (``SparseMap/hole(_:)``), and where the bytes written so far end in the file.
+    var nextHole = 0
+    var writtenEnd = 0
+    /// Whether small holes are written as zeros, then punched (``writeStretch(_:count:slots:)``): until a write that has them fails.
+    var fillsHoles = false
     /// The storage policy, or `nil` for a plain file.
     var policy: StoragePolicy?
     var chunkCount = 0
@@ -844,7 +868,25 @@ final class LargeFile: @unchecked Sendable {
 
     private let turn: Mutex<Turn>
 
-    init(writers: Int) {
+    /// Bytes for a path and its NUL.
+    static var pathCapacity: Int { Int(PATH_MAX) + 1 }
+
+    /// ``pathCapacity`` bytes of a storage the table's slots share, this file's alone.
+    @safe
+    struct Path {
+        private let storage: RawStorage
+        let base: UnsafeMutableRawPointer
+
+        init(_ storage: RawStorage, at offset: Int) {
+            self.storage = storage
+            // Unsafe: a pointer into the storage, kept. Safe: within it (the table's slots lie one after another), and `storage` is
+            // kept with it.
+            unsafe base = storage.base + offset
+        }
+    }
+
+    init(writers: Int, path: Path) {
+        self.path = path
         turn = Mutex(Turn(waiters: WaiterQueue(capacity: writers)))
     }
 

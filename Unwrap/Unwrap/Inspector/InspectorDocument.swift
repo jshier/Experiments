@@ -27,6 +27,8 @@ final class InspectorModel {
     private(set) var matchCount: Int?
     /// What's wrong with the archive itself (``Archive/problems``' first): what isn't shown may be in it.
     var problem: String?
+    /// The archive's file was opened, or couldn't be: a server it's on isn't still being waited for.
+    var hasAnswered = false
 
     nonisolated init() {}
 

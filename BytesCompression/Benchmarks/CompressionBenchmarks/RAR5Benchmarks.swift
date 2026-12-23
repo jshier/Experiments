@@ -112,7 +112,7 @@ enum RAR5Inputs {
             metrics: [.wallClock, .instructions, .throughput],
             warmupIterations: 0,
             scalingFactor: .one,
-            maxDuration: .seconds(5),
+            maxDuration: .seconds(3),
             maxIterations: 3
         )
     }
@@ -150,7 +150,7 @@ func registerRAR5AllocationBenchmarks() {
     let configuration = Benchmark.Configuration(
         metrics: [.mallocCountTotal, .syscalls, .contextSwitches],
         warmupIterations: 1,
-        maxDuration: .seconds(5),
+        maxDuration: .seconds(3),
         maxIterations: 5,
         thresholds: [.mallocCountTotal: zero, .syscalls: zero, .contextSwitches: zero]
     )

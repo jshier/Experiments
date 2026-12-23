@@ -1,5 +1,6 @@
 import Bytes
 import BytesCompressionAsync
+import Disk
 
 // A package (`.deb`, `.rpm`) walked into the sinks every stream format has: its parts' entries go through `PackageSink`,
 // which names them as the package does and keeps AppleDouble merging off (`._NAME` is a file in a package, as
@@ -152,6 +153,14 @@ struct PackageSink<Base: ArchiveSink & ~Copyable>: ArchiveSink, ~Copyable {
 
     nonisolated(nonsending) mutating func data(_ bytes: RawSpan, offset: Int, fileOffset: Int, buffer: Int, segment: Int) async throws(AEAError) {
         try await base.data(bytes, offset: offset, fileOffset: fileOffset, buffer: buffer, segment: segment)
+    }
+
+    nonisolated(nonsending) mutating func sparse(_ map: SparseMap) async throws(AEAError) {
+        try await base.sparse(map)
+    }
+
+    nonisolated(nonsending) mutating func sparseData(_ bytes: RawSpan, offset: Int, storedOffset: Int, buffer: Int, segment: Int) async throws(AEAError) {
+        try await base.sparseData(bytes, offset: offset, storedOffset: storedOffset, buffer: buffer, segment: segment)
     }
 
     mutating func metadata(_ blob: AAMetadataBlob, _ bytes: RawSpan, offset: Int) throws(AEAError) {

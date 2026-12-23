@@ -278,7 +278,7 @@ import Testing
     }
 
     /// A plain XAR archive (bsdtar's) through the archive layer: listed, verified, expanded as its tree; the same
-    /// archive named `.pkg` is an installer package, recognized and not read.
+    /// archive named `.pkg` is an installer package without a component: its members.
     @Test(.systemTools("bsdtar")) func xar() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeArchivesTests", resolvingSymbolicLinks: true)
         defer { directory.remove() }
@@ -302,8 +302,11 @@ import Testing
 
         let package = FilePath(directory.path("Installer.pkg").path(percentEncoded: false))
         try FileManager.default.copyItem(atPath: path.string, toPath: package.string)
-        let error = #expect(throws: ArchiveError.self) { _ = try Archive.open(package) }
-        #expect(error?.message == "“Installer.pkg”, an installer package, can’t be read.")
+        let opened = try Archive.open(package)
+        #expect(opened.format == .installerPackage)
+        #expect(try await Set(opened.catalog().map(\.path.description)) == Set(listed))
+        #expect(try await opened.verify().isEmpty)
+        opened.close()
     }
 
     /// A disk image whose first block starts like a compressed file is a disk image, neither that file (its first block
@@ -664,9 +667,45 @@ import Testing
         }
     }
 
+    /// Compact Pro archives as published, wrapped: one in a MacBinary I file whose data fork isn't padded (`appledraw51`), one whose
+    /// file is cut short; then a cut `.sea`, a damaged `.cpt`, and another program's `.cpt`, each said to be what it is.
+    @Test(.enabled(if: (try? TestData.file(set: "compactpro-samples", name: "da/appledraw51.cpt")) != nil, "run `Tools/test-data fetch compactpro-samples`"))
+    func compactProAsPublished() async throws {
+        func path(_ name: String) throws -> FilePath {
+            try FilePath(TestData.file(set: "compactpro-samples", name: name).path(percentEncoded: false))
+        }
+        let archive = try Archive.open(path("da/appledraw51.cpt"))
+        defer { archive.close() }
+        #expect(archive.format == .stuffIt)
+        let paths = try await archive.catalog().map(\.path.description)
+        #expect(paths.count > 20 && paths.allSatisfy { $0.hasPrefix("•Draw 5.1") }, "\(paths)")
+        #expect(try await archive.verify().isEmpty)
+
+        func message(_ path: FilePath) -> String {
+            do throws(ArchiveError) {
+                try Archive.open(path).close()
+                return "opened"
+            } catch { return error.message }
+        }
+        #expect(try message(path("demo/guysmaccontacts.sea")) == "Archive is truncated while reading the Compact Pro archive in its MacBinary file.")
+        let directory = try TemporaryDirectory(prefix: "NativeArchivesTests")
+        defer { directory.remove() }
+        func written(_ name: String, _ bytes: Data) throws -> FilePath {
+            try bytes.write(to: directory.path(name))
+            return FilePath(directory.path(name).path(percentEncoded: false))
+        }
+        let whole = try Data(contentsOf: TestData.file(set: "compactpro-samples", name: "games/life_v1_0.cpt"))
+        for name in ["cut.sea", "cut.cpt"] {
+            #expect(try message(written(name, whole.prefix(20_000))) == "Archive is truncated while reading the Compact Pro directory.", "\(name)")
+        }
+        var damaged = whole
+        damaged[damaged.count - 3] ^= 1
+        #expect(try message(written("damaged.cpt", damaged)) == "Invalid Compact Pro directory: the archive is damaged.")
+        #expect(try message(written("photo.cpt", Data("CPT9FILE".utf8) + Data(count: 500))) == "“photo.cpt” isn’t an archive or a compressed file.")
+    }
+
     /// A StuffIt archive in MacBinary, BinHex, or AppleSingle is read as the archive: the same entries and failures as
-    /// the archive alone (classic and StuffIt 5; StuffIt X too). A wrapped file that isn’t one this reads (Compact Pro) is the
-    /// wrapper’s.
+    /// the archive alone (classic and StuffIt 5; StuffIt X too). A wrapped file that isn’t one this reads is the wrapper’s.
     @Test(.enabled(if: (try? TestData.file(set: "stuffit-samples", name: "ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.sit")) != nil, "run `Tools/test-data fetch stuffit-samples`"))
     func stuffItWrapped() async throws {
         func open(_ name: String) throws -> Archive {
@@ -697,10 +736,14 @@ import Testing
         defer { bin.close() }
         let summary = try await bin.extract(to: FilePath(directory.path("out").path(percentEncoded: false)))
         #expect(bin.format == .stuffIt && summary.failures.isEmpty && summary.files > 0)
-        // Not StuffIt inside: the wrapper’s file; StuffIt X inside: the archive.
-        let compactPro = try open("archive.org-mg-icons/Dave_Aitken.hqx")
-        defer { compactPro.close() }
-        #expect(compactPro.format == .macEncoded(.binHex))
+        // Compact Pro inside, and StuffIt X: the archive.
+        for name in ["archive.org-mg-icons/Dave_Aitken.hqx", "funet-mac-arcers/cptexpand100.sea"] {
+            let compactPro = try open(name)
+            defer { compactPro.close() }
+            #expect(compactPro.format == .stuffIt, "\(name)")
+            let found = try await contents(compactPro)
+            #expect(found.paths.count > 1 && found.failures.isEmpty, "\(name): \(found)")
+        }
         let sitx = try open("ssokolow-stuffit-test-files/testfile.stuffit7_dlx.mac9.comment.sitx.as")
         defer { sitx.close() }
         #expect(sitx.format == .stuffIt)

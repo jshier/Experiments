@@ -31,6 +31,8 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
+        // `BenchmarkLimit`: five seconds a benchmark, setup included.
+        .package(path: "../BytesBenchmarking"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
         .package(path: "../Disk", traits: [.trait(name: "SyscallCounting", condition: .when(traits: ["SyscallCounting"]))]),
@@ -75,6 +77,7 @@ let package = Package(
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesCompression", package: "BytesCompression"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
+                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "Benchmarks/NativeRarBenchmarks",

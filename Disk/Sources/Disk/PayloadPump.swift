@@ -161,6 +161,40 @@ public final class PayloadPump: @unchecked Sendable {
         throw .truncated
     }
 
+    /// Reads `payload` for a content reader, synchronously: `piece` is given the bytes of `part` (a fork, or all of them)
+    /// that `window` wants, and every byte read goes into `checksum` where `updates`. Stops where the window is done.
+    ///
+    /// - Returns: How reading ended; `.continue` means the whole payload was read.
+    /// - Throws: ``PayloadError/size(expected:actual:)`` if the contents aren't `payload.size` bytes,
+    ///   ``PayloadError/cancelled``, and what ``begin(_:of:)`` and ``next(into:)`` throw.
+    @export(implementation)
+    public func give<Checksum: RunningChecksum>(
+        _ payload: Payload, of file: MappedFile, part: Range<Int>, into window: inout ContentWindow, checksum: inout Checksum,
+        updates: Bool, _ piece: (RawSpan) -> ContentFlow
+    ) throws(PayloadError) -> ContentWindow.Outcome {
+        try begin(payload, of: file)
+        var position = 0
+        var outcome = ContentWindow.Outcome.continue
+        while true {
+            if position > 0, Task.isCancelled { throw .cancelled }
+            // Unsafe: a chunk of the pump's, or of the mapping. Safe: read before the next call into the pump.
+            let chunk = try unsafe next()
+            let bytes = unsafe RawSpan(_unsafeBytes: chunk.bytes)
+            let start = position
+            position += bytes.byteCount
+            guard position <= payload.size else { throw .size(expected: payload.size, actual: position) }
+            if updates { checksum.update(bytes) }
+            let given = part.clamped(to: start..<position)
+            if outcome == .continue, !given.isEmpty || part.isEmpty && start == 0 {
+                outcome = window.give(bytes.extracting((given.lowerBound - start)..<(given.upperBound - start)), to: piece)
+            }
+            // The rest is still read for its checksum, which covers all of it.
+            if unsafe outcome != .continue || chunk.isLast { break }
+        }
+        if outcome == .continue, position != payload.size { throw .size(expected: payload.size, actual: position) }
+        return outcome
+    }
+
     /// Reads `payload`, giving `body` each piece of its contents in order, and returns their checksum (for the caller to
     /// compare: `body` has had every byte by then).
     ///

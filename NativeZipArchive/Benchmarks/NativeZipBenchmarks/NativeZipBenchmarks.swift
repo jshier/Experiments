@@ -1,5 +1,6 @@
 import Benchmark
 import Bytes
+import BytesBenchmarking
 import BytesReferenceCodecs
 
 // `TestData`, for the archive-coverage row.
@@ -320,6 +321,12 @@ let benchmarks: @Sendable () -> Void = {
         }
     }
 
+    // PKZIP 1's Implode (method 6), 21 MB of text by hwzip.
+    let imploded = TestData.directory(set: "zip-legacy").appending(path: "implode-8k-3-text-large.zip")
+    extractionBenchmark("Extract 21 MB text: Implode", archive: imploded, configuration: large) {
+        _ = try TestData.file(set: "zip-legacy", name: "implode-8k-3-text-large.zip")
+    }
+
     // Zstandard (method 93, the `zstd` command at level 3) against the DEFLATE rows above, on the same 32 MB.
     for (label, url) in [("text", Fixtures.zstdText), ("raster", Fixtures.zstdRaster)] {
         Benchmark("Zstd + CRC 32 MB \(label)", configuration: large) { benchmark in
@@ -361,7 +368,7 @@ let benchmarks: @Sendable () -> Void = {
     // volumes"): a fixed part of the macOS SDK, 6,649 items (5,933 files, 91 MB, 151 symbolic links, 22 levels), zipped
     // by `ditto -c -k --sequesterRsrc --keepParent` (AppleDouble under `__MACOSX`, merged) and by Info-ZIP's
     // `zip -r -y`. Removed after each sample.
-    let sdkShaped = Benchmark.Configuration(warmupIterations: 1, maxDuration: .seconds(5), maxIterations: 3)
+    let sdkShaped = Benchmark.Configuration(warmupIterations: 1, maxDuration: .seconds(3), maxIterations: 3)
     for (label, name) in [("ditto", "sdk-ditto.zip"), ("zip -ry", "sdk-zip-ry.zip")] {
         let url = TestData.directory(set: "sdk-shaped").appending(path: name)
         extractionBenchmark("Extract SDK-shaped: \(label)", archive: url, removesEachSample: true, configuration: sdkShaped) {
@@ -412,6 +419,7 @@ let benchmarks: @Sendable () -> Void = {
     let extracted: [(String, URL, Int, (@Sendable () throws -> Void)?)] = [
         ("one-file", Fixtures.largeText, 8, nil),
         ("2000-files", Fixtures.smallFiles, 8, nil),
+        ("imploded", imploded, 8, { _ = try TestData.file(set: "zip-legacy", name: "implode-8k-3-text-large.zip") }),
         ("sdk-ditto", TestData.directory(set: "sdk-shaped").appending(path: "sdk-ditto.zip"), 16, { _ = try TestData.file(set: "sdk-shaped", name: "sdk-ditto.zip") }),
     ]
     for (name, url, tolerance, setup) in extracted {
@@ -484,7 +492,7 @@ let benchmarks: @Sendable () -> Void = {
     // RESULTS.md's step15 jobs (measured there with hyperfine through `nunzip`): 20,000 files of 1–8 KB, and eight
     // archives of one 64 MB text file each, extracted together by one pool. Each sample extracts into its own directory;
     // the trees are removed in the teardown (deleting 20,000 files costs about as much as extracting them).
-    let whole = Benchmark.Configuration(metrics: extractionMetrics, warmupIterations: 0, maxDuration: .seconds(5), maxIterations: 3)
+    let whole = Benchmark.Configuration(metrics: extractionMetrics, warmupIterations: 0, maxDuration: .seconds(3), maxIterations: 3)
     // "quarantined": the archive's quarantine on everything extracted (what an app does; one `fsetxattr` more a file).
     for (suffix, progress, quarantined) in [("", false, false), (", progress", true, false), (", quarantined", false, true)] {
         Benchmark("Extract 20,000 small files\(suffix)", configuration: whole) { benchmark in
@@ -537,6 +545,7 @@ let benchmarks: @Sendable () -> Void = {
     } teardown: {
         Fixtures.removeOutput()
     }
+    BenchmarkLimit.enforce()
 }
 
 /// Finds an entry's payload byte range by parsing its local header (benchmark-only helper).

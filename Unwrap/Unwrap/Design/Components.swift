@@ -151,12 +151,26 @@ struct ArchiveIcon: View {
     let archive: URL
     var size: Size = .medium
 
+    /// Its icon is `nil` until it's looked up: its place is empty for those milliseconds.
+    @State private var model = ArchiveIconModel()
+    /// Times the app became active: the file may have been given another icon meanwhile, as in the Finder's Get Info.
+    @State private var activations = 0
+    @Environment(\.displayScale) private var displayScale
+
+    /// Looked up when the view appears, and again for another archive, another display's scale, or an activation.
+    private var lookup: ArchiveIconModel.Lookup {
+        ArchiveIconModel.Lookup(archive: archive, side: size.rawValue, scale: displayScale, turn: activations)
+    }
+
     var body: some View {
-        Image(nsImage: NSWorkspace.shared.icon(forFile: archive.path(percentEncoded: false)))
-            .resizable()
-            .frame(width: size.rawValue, height: size.rawValue)
-            // Decoration: the text beside it names the file.
-            .accessibilityHidden(true)
+        ZStack {
+            if let icon = model.icon { Image(decorative: icon, scale: displayScale).resizable() }
+        }
+        .frame(width: size.rawValue, height: size.rawValue)
+        .task(id: lookup) { await model.show(lookup) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in activations += 1 }
+        // Decoration: the text beside it names the file.
+        .accessibilityHidden(true)
     }
 }
 

@@ -9,6 +9,7 @@ public import NativeLha
 import NativeMacEncodings
 public import NativeRar
 public import NativeStuffIt
+public import NativeTNEF
 public import NativeZip
 
 /// How an archive is extracted: the same choices for every format, with ZIP's own in ``zip`` and the Apple formats'
@@ -61,6 +62,8 @@ public struct ArchiveOptions: Sendable {
     /// The archive's own problems (``Archive/problems``) are the caller's to report: an extraction neither throws them nor
     /// records them among its failures, so a thrown error is an entry's (or the archive's reading's). The expansion's.
     package var leavesProblems = false
+    /// For the reader of one part of an archive made of several: set by ``CompositeReading``.
+    var part: ArchivePart?
     /// How files are stored: as the archive asks (APFS compression for the Apple formats), or not.
     public var diskCompression = DiskCompressionMode.archived
     /// Restore owners and groups (as root).
@@ -134,6 +137,8 @@ public struct ArchiveSummary: Sendable {
     /// What's wrong with the archive itself (``Archive/problems``) though every entry it lists came out: only an expansion
     /// (``ArchiveExpansion``) says this, and publishes what it made. Extracting throws these or lists them in ``failures``.
     public var problems: [ArchiveFailure] = []
+    /// Whether some of those are about a part of the archive that was left out (``CompositeReading``).
+    var leavesPartsOut = false
     /// Entries dropped because an earlier one had their name (`duplicates` `.keepFirst`: Archive Utility's rule).
     public var duplicatesDropped = 0
     /// The archive's top-level names, as Archive Utility counts them to choose one item or a folder; `nil` where the
@@ -173,13 +178,16 @@ public struct ArchiveFailure: Sendable, CustomStringConvertible {
     public var error: ArchiveError
 
     public var description: String { path.isEmpty ? "\(error)" : "\(path): \(error)" }
+
+    /// The error's message, after the path of what it's about if that's within the archive.
+    public var message: String { path.isEmpty ? error.message : "\(path): \(error.message)" }
 }
 
 /// An archive opened and ready to extract, list, or verify, whatever its format: its directory or prologue read, its
 /// keys accepted. Close it when done with it (the Apple formats keep their file open).
 ///
 /// ```swift
-/// let archive = try Archive.open(path, credentials: credentials)     // .credential(request) if it needs one
+/// let archive = try await Archive.open(at: path, credentials: credentials)     // .credential(request) if it needs one
 /// defer { archive.close() }
 /// let summary = try await archive.extract(into: destination, options: options)
 /// ```
@@ -208,8 +216,12 @@ public struct Archive: Sendable {
         case lha(LhaArchive)
         /// A Microsoft cabinet, any of a set opened as the set, or the one in a Windows program.
         case cabinet(CabinetArchive)
+        /// A TNEF message, `winmail.dat`.
+        case tnef(TNEFArchive)
         /// A plain XAR archive (not a `.xip`, a `.pkg`, or a `.mpkg`).
         case xar(XARArchive)
+        /// An installer package (`.pkg`, `.mpkg`): a XAR archive of payloads, each an archive of its own.
+        case package(InstallerPackage, PartFailures)
         /// A Debian package. (RPM packages and `ar` archives are ``stream(_:)``s.)
         case debian(DebianPackage)
         /// A split file (`NAME.EXT.001`, …) holding none of the above: the file its parts make.
@@ -273,7 +285,9 @@ public struct Archive: Sendable {
         case let .stuffIt(archive, password): StuffItReading(archive: archive, password: password)
         case let .lha(archive): LhaReading(archive: archive)
         case let .cabinet(archive): CabReading(archive: archive)
+        case let .tnef(archive): TNEFReading(archive: archive)
         case let .xar(archive): XARReading(archive: archive)
+        case let .package(package, failures): Self.reading(package, failures)
         case let .splitFile(file): SplitFileReading(file: file)
         }
     }
@@ -322,7 +336,16 @@ public struct Archive: Sendable {
     /// - `.xip`: its signature checked against its certificate chain.
     ///
     /// Any volume of a set opens the set, and numbered parts (`NAME.EXT.001`, …) the file they make, whatever it is.
-    public static func open(_ path: FilePath, credentials: ArchiveCredentials = .init()) throws(ArchiveError) -> Archive {
+    ///
+    /// Never on the caller's actor (`@concurrent`): opening reads the file and those beside it, and can derive a key or check
+    /// a signature. The tools, whose main thread is theirs to wait on, use ``open(_:credentials:)``.
+    @concurrent
+    public static func open(at path: FilePath, credentials: ArchiveCredentials = .init()) async throws(ArchiveError) -> Archive {
+        try open(path, credentials: credentials)
+    }
+
+    /// ``open(at:credentials:)`` on the calling thread, which waits for the disk: `package`, so no app calls it on its main one.
+    package static func open(_ path: FilePath, credentials: ArchiveCredentials = .init()) throws(ArchiveError) -> Archive {
         try open(ArchiveSource(path), credentials: credentials)
     }
 
@@ -370,11 +393,14 @@ public struct Archive: Sendable {
             reader = try .splitFile(SplitFile(parts))
         // The formats read from one mapping: a split one's parts are joined for them.
         case .rar where source.parts != nil, .stuffIt where source.parts != nil, .xar where source.parts != nil, .macEncoded where source.parts != nil,
-             .lha where source.parts != nil, .cabinet where source.parts != nil:
+             .lha where source.parts != nil, .cabinet where source.parts != nil, .tnef where source.parts != nil:
             reader = try openJoined(source, format: format, credentials: credentials)
-        case .macEncoded:
-            let file = try rethrowing(as: { ArchiveError.macEncoding($0) }) { () throws(MacEncodingError) in
-                try MacEncodedFile(path: path)
+        case let .macEncoded(encoding):
+            let file: MacEncodedFile
+            do throws(MacEncodingError) {
+                file = try MacEncodedFile(path: path, format: encoding)
+            } catch {
+                throw StuffItReading.truncation(of: path, encoding, error) ?? .macEncoding(error)
             }
             // A StuffIt archive inside is read through; anything else (or one this can't read) is the wrapped file.
             let wrapped = try StuffItReading.openWrapped(in: file, path: path, credentials: credentials) ?? .macEncoded(file)
@@ -384,7 +410,9 @@ public struct Archive: Sendable {
         case .stuffIt: reader = try StuffItReading.open(path, credentials: credentials)
         case .lha: reader = try LhaReading.open(path)
         case .cabinet: reader = try CabReading.open(path)
+        case .tnef: reader = try TNEFReading.open(path)
         case .xar: reader = try XARReading.open(path)
+        case .installerPackage: reader = try openPackage(source)
         case .debianPackage:
             let file = try source.openFile()
             reader = try rethrowing(as: { ArchiveError(opening: $0) }) { () throws(AEAError) in try Reader.debian(DebianPackage(file: file, path: whole)) }
@@ -417,6 +445,7 @@ public struct Archive: Sendable {
         case .lha: return try LhaReading.open(path, file: file)
         // (Any other cabinets of its set are found beside it, by the name its parts make.)
         case .cabinet: return try CabReading.open(path, file: file)
+        case .tnef: return try TNEFReading.open(path, file: file)
         default:
             let encoded = try rethrowing(as: { ArchiveError.macEncoding($0) }) { () throws(MacEncodingError) in try MacEncodedFile(file: file, path: path) }
             return try StuffItReading.openWrapped(in: encoded, path: path, credentials: credentials) ?? .macEncoded(encoded)
@@ -439,7 +468,7 @@ public struct Archive: Sendable {
         let options = options.writing(at: destination.storage)
         guard let selection = options.selection else { return try await reading.extract(into: destination, options: options) }
         switch format {
-        case .zip, .sevenZip, .rar, .stuffIt, .xar, .appleEncryptedArchive, .appleArchive, .xip, .tar, .cpio, .debianPackage, .rpm, .ar, .lha, .cabinet:
+        case .zip, .sevenZip, .rar, .stuffIt, .xar, .installerPackage, .appleEncryptedArchive, .appleArchive, .xip, .tar, .cpio, .debianPackage, .rpm, .ar, .lha, .cabinet, .tnef:
             return try await reading.extract(into: destination, options: options)
         case .compressedFile, .macEncoded, .splitFile:
             // One item (a Mac encoding's resource fork goes with its file): all of it, or nothing.
@@ -493,7 +522,8 @@ public struct Archive: Sendable {
     /// Reads everything and checks it (CRCs, MACs, checksums), writing nothing.
     ///
     /// - Returns: The entries that failed: ZIP, 7z, RAR, StuffIt, LHA, cabinets, and XAR check every entry and report each
-    ///   failure (and ``problems``); the Apple formats and the Mac encodings stop at the first, thrown.
+    ///   failure (and ``problems``); the Apple formats (but for a tar's sparse files whose maps are wrong)
+    ///   and the Mac encodings stop at the first, thrown.
     /// - Throws: A cancellation (``ArchiveError/isCancellation``) if the task is cancelled before everything was
     ///   checked, whatever the format: the entries left unchecked are never reported as intact.
     @concurrent

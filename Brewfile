@@ -19,6 +19,7 @@ brew "container"   # Apple's Linux containers: Tools/linux (Swift on Linux arm64
 brew "sevenzip"    # 7zz: 7z, and every other format it reads
 brew "libarchive"  # a current bsdtar and bsdcpio (keg-only: /opt/homebrew/opt/libarchive/bin)
 brew "gnu-tar"     # gtar
+brew "tnef"        # winmail.dat: test-data's tnef-samples, and the comparison
 brew "unzip"       # Info-ZIP's current unzip (keg-only: /opt/homebrew/opt/unzip/bin)
 brew "pigz"        # parallel gzip
 brew "pbzip2"      # parallel bzip2

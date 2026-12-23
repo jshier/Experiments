@@ -194,6 +194,179 @@ import Testing
         #expect(extendedAttribute("com.example.tag", of: path) == kept([7], .extendedAttributes))
     }
 
+    /// A folder opened beneath a destination: made with its parents and quarantined as the rest, never through a link; and one nothing
+    /// was put in removed again, with only the parents made for it.
+    @Test func opensFoldersBeneath() throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        var options = DestinationOptions()
+        options.quarantine = Quarantine(value: Array("0081;673e3000;Safari;11111111-2222-3333-4444-555555555555".utf8))
+        let destination = try Destination(directory.filePath("out"), options: options)
+        defer { destination.close() }
+        #expect(mkdir(directory.path("out/there").path(percentEncoded: false), 0o755) == 0)
+        #expect(symlink("/tmp", directory.path("out/link").path(percentEncoded: false)) == 0)
+        try withPath("there/a/b") { path throws(DiskError) in
+            let folder = try destination.beneath(path)
+            let isQuarantined = extendedAttribute("com.apple.quarantine", of: directory.path("out/there/a/b").path(percentEncoded: false)) != nil
+            #expect(isQuarantined == TestDisk.current.has(.extendedAttributes))
+            #expect(extendedAttribute("com.apple.quarantine", of: directory.path("out/there").path(percentEncoded: false)) == nil)
+            try withPath("c") { inner throws(DiskError) in try folder.makeDirectory(inner) }
+            // It holds something: it stays.
+            destination.finish(folder, at: path, removingUnused: true)
+            #expect(stat(directory.path("out/there/a/b/c")) != nil)
+            #expect(rmdir(directory.path("out/there/a/b/c").path(percentEncoded: false)) == 0)
+            // There already: not this one's to remove.
+            try destination.finish(destination.beneath(path), at: path, removingUnused: true)
+            #expect(stat(directory.path("out/there/a/b")) != nil)
+        }
+        try withPath("there/x/y") { path throws(DiskError) in try destination.finish(destination.beneath(path), at: path, removingUnused: true) }
+        #expect(stat(directory.path("out/there/x")) == nil)
+        #expect(stat(directory.path("out/there")) != nil)
+        try withPath("link/z") { path throws(DiskError) in
+            #expect(throws: DiskError.self) { try destination.beneath(path).close() }
+        }
+        try withPath("link") { path throws(DiskError) in
+            #expect(throws: DiskError.self) { try destination.beneath(path).close() }
+        }
+    }
+
+    /// Directories are finished together but for those that end closed to their owner, which come after everything in them: every one,
+    /// at whatever depth and in whatever order the archive lists it, has its own mode, time, and attribute at the end.
+    @Test(arguments: [1, 6]) func finishesDirectoriesInsideClosedOnes(_ width: Int) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        var options = DestinationOptions()
+        options.permissions = .exact
+        let destination = try Destination(directory.filePath("out"), options: options)
+        defer { destination.close() }
+        // Closed ones at the top, in the middle, and at the bottom, one in another, among enough open ones for several workers.
+        var modes: [String: mode_t] = [:]
+        for top in 0..<6 {
+            modes["t\(top)"] = top % 3 == 0 ? 0o000 : 0o755
+            for middle in 0..<5 {
+                modes["t\(top)/m\(middle)"] = middle == 1 ? 0o600 : middle == 2 ? 0o555 : 0o711
+                for bottom in 0..<3 {
+                    modes["t\(top)/m\(middle)/b\(bottom)"] = bottom == 0 ? 0o000 : 0o700
+                }
+            }
+        }
+        let names = modes.keys.sorted()
+        var blob = ExtendedAttributeBlob()
+        blob.append(name: "com.example.tag", value: ([7] as [UInt8]).span.bytes)
+        var settings = ExtractionSettings()
+        settings.passWidth = width
+        let files = names.map { Array($0.utf8) }
+        try await Extraction.run(into: destination, source: ArraySource(files), settings: settings) { (planner: inout Planner<ArraySource>) async throws(DiskError) in
+            // The archive's order: a folder before or after what's in it.
+            for (index, name) in names.enumerated() {
+                let metadata = EntryMetadata(mode: UInt16(modes[name]!), times: EntryTimes(modification: Timestamp(seconds: 1_500_000_000 + Int64(index))))
+                if index % 2 == 0 { _ = try await planFile(&planner, name + "/file", index: index, size: files[index].count) }
+                try withPath(name) { path throws(DiskError) in
+                    let token = try planner.directory(path, metadata: metadata, attachments: index % 4 == 0)
+                    if index % 4 == 0 { try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token) }
+                }
+                if index % 2 != 0 { _ = try await planFile(&planner, name + "/file", index: index, size: files[index].count) }
+            }
+        }
+        // From the top, each opened once it's checked.
+        for (index, name) in names.enumerated() {
+            let url = directory.path("out/" + name), path = url.path(percentEncoded: false)
+            #expect(stat(url).map { $0.st_mode & 0o7777 } == modes[name], "\(name)")
+            #expect(try readItem(at: url, including: .modification).modification?.seconds == 1_500_000_000 + index, "\(name)")
+            _ = chmod(path, 0o755)
+            #expect((extendedAttribute("com.example.tag", of: path) != nil) == (index % 4 == 0 && kept([7], .extendedAttributes) != nil), "\(name)")
+            #expect(try readItem(at: directory.path("out/" + name + "/file")).contents == files[index])
+        }
+    }
+
+    /// Folders already there without their owner's permissions are lent them while a folder beneath is open, and get their modes back; one
+    /// whose mode was set meanwhile keeps it.
+    @Test func putsBackTheModesOfFoldersOnTheWayBeneath() throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        func mode(_ name: String) -> mode_t? { stat(directory.path("out/" + name)).map { $0.st_mode & 0o7777 } }
+        try withPath("a/b/c") { path throws(DiskError) in try destination.makeDirectory(path) }
+        for name in ["a/b/c", "a/b", "a"] {
+            #expect(chmod(directory.path("out/" + name).path(percentEncoded: false), 0o500) == 0)
+        }
+        try withPath("a/b/c") { path throws(DiskError) in
+            let folder = try destination.beneath(path)
+            try withPath("new") { inner throws(DiskError) in try folder.makeDirectory(inner) }
+            #expect(chmod(directory.path("out/a/b").path(percentEncoded: false), 0o755) == 0)
+            destination.finish(folder, at: path)
+        }
+        #expect(mode("a") == 0o500 && mode("a/b") == 0o755 && mode("a/b/c") == 0o500)
+        #expect(stat(directory.path("out/a/b/c/new")) != nil)
+        try withPath("a/b/c") { path throws(DiskError) in
+            let above = withPath("a/b") { destination.isSameFolder(path, $0) }, folded = withPath("A/b/C") { destination.isSameFolder(path, $0) }
+            #expect(!above && folded == !destination.isCaseSensitive)
+        }
+        for name in ["a", "a/b/c"] {
+            _ = chmod(directory.path("out/" + name).path(percentEncoded: false), 0o755)
+        }
+    }
+
+    /// A file's resource fork given by path, after its writer gave it its times (`ditto`'s and `pkgbuild`'s `._NAME`): writing the fork
+    /// changes the modification time, and the file's own is put back; for a hard-linked file given its fork under each name too.
+    @Test(.needs(.extendedAttributes), arguments: [mode_t(0o644), 0o444]) func forksByPathLeaveTheFilesTime(_ mode: mode_t) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        var options = DestinationOptions()
+        options.permissions = .exact
+        let destination = try Destination(directory.filePath("out"), options: options)
+        defer { destination.close() }
+        var blob = ExtendedAttributeBlob()
+        blob.append(name: "com.apple.ResourceFork", value: SampleBytes.random(300).span.bytes)
+        let time = Timestamp(seconds: 1_577_934_245)
+        let metadata = EntryMetadata(mode: UInt16(mode), times: EntryTimes(modification: time))
+        try await Extraction.run(into: destination, source: ArraySource([[1, 2], [3]])) { (planner: inout Planner<ArraySource>) async throws(DiskError) in
+            _ = try await planFile(&planner, "f", index: 0, size: 2, metadata: metadata)
+            _ = try await planFile(&planner, "linked", index: 1, size: 1, metadata: metadata)
+            try withPath("link") { link throws(DiskError) in
+                try withPath("linked") { target throws(DiskError) in try planner.hardLink(link, toPath: target) }
+            }
+            for name in ["f", "linked", "link"] {
+                try withPath(name) { path throws(DiskError) in
+                    try planner.addAttachments(attributes: blob.bytes.span.bytes, accessControlList: RawSpan(), toPath: path)
+                }
+            }
+        }
+        for name in ["f", "linked", "link"] {
+            let info = try #require(stat(directory.path("out/" + name)))
+            #expect(try readItem(at: directory.path("out/" + name), including: .modification).modification?.seconds == 1_577_934_245, "\(name)")
+            #expect(info.st_mode & 0o7777 == mode)
+            #expect(extendedAttribute("com.apple.ResourceFork", of: directory.path("out/" + name).path(percentEncoded: false))?.count == 300)
+        }
+    }
+
+    /// A folder's own attributes given by path (`._NAME`, in `ditto`'s cpio and `pkgbuild`'s payloads), with items in it: its link
+    /// count, which counts them, isn't other names' (it was refused as replaced).
+    @Test(arguments: [mode_t(0o755), 0o555])
+    func attachmentsByPathOnAFolderWithItems(_ mode: mode_t) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        var options = DestinationOptions()
+        options.permissions = .exact
+        let destination = try Destination(directory.filePath("out"), options: options)
+        defer { destination.close() }
+        var blob = ExtendedAttributeBlob()
+        blob.append(name: "com.example.tag", value: ([7] as [UInt8]).span.bytes)
+        try await Extraction.run(into: destination, source: ArraySource([[1], [2]])) { (planner: inout Planner<ArraySource>) throws(DiskError) in
+            try withPath("d") { path throws(DiskError) in _ = try planner.directory(path, metadata: EntryMetadata(mode: UInt16(mode))) }
+            try withPath("d/e") { path throws(DiskError) in _ = try planner.directory(path) }
+            _ = try await planFile(&planner, "d/f", index: 0, size: 1)
+            _ = try await planFile(&planner, "d/e/g", index: 1, size: 1)
+            try withPath("d") { path throws(DiskError) in
+                try planner.addAttachments(attributes: blob.bytes.span.bytes, accessControlList: RawSpan(), toPath: path)
+            }
+        }
+        #expect(stat(directory.path("out/d")).map { $0.st_mode & 0o7777 } == mode)
+        #expect(extendedAttribute("com.example.tag", of: directory.path("out/d").path(percentEncoded: false)) == kept([7], .extendedAttributes))
+        _ = chmod(directory.path("out/d").path(percentEncoded: false), 0o755)
+    }
+
     /// A directory the user already had, read-only (0o555), is lent its owner's permissions for an archive's files to
     /// go in: it stayed 0o755 for good. Its own mode is put back at the end (after a failure too), unless the archive
     /// lists it (then the listing's mode is set).

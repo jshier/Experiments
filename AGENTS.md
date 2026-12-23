@@ -20,17 +20,19 @@ Independent experiments, each its own SwiftPM package (no root package):
 | Project | What | Record |
 |---|---|---|
 | `Bytes` | Span-based binary reading/writing (bit and byte cursors, bit fields, records), SIMD scanning (`ByteLanes`, NEON via `CBytesNEON`), checksums, buffers; `BytesBase64`; `BytesAsync` (async pipelines and the waiting primitives Disk, NativeAEA, NativeZip share); `BytesMacros`; `BytesFoundation`; `BytesCrypto` (AEADs on ARM's AES/PMULL, hashes, KDFs, TLS 1.3, P-256/P-384, HPKE, RSA, DER/PEM/X.509) | `Benchmarks/RESULTS.md`, `RESULTS-*.md` |
-| `BytesCompression` | The codecs: DEFLATE/zlib/gzip, Brotli, Zstandard (and encoding at levels 1–4), LZMA/LZMA2/xz/lzip, bzip2, RAR, LHA, StuffIt's, Apple's LZFSE/LZVN/LZ4/LZBITMAP/LZRAVEN; containers' identifiers mapped to formats, `Compressor`, `ChunkedDecompressor`, `PBZ`; `BytesCompressionAsync` (`ParallelBlockDecoder`); `BytesReferenceCodecs` | `RESULTS.md`, `Benchmarks/RESULTS-*.md` |
+| `BytesCompression` | The codecs: DEFLATE/zlib/gzip, Brotli, Zstandard (and encoding at levels 1–4), LZMA/LZMA2/xz/lzip, bzip2, RAR, LHA, PKZIP 1's (Shrink, Reduce, Implode), StuffIt's, Apple's LZFSE/LZVN/LZ4/LZBITMAP/LZRAVEN; containers' identifiers mapped to formats, `Compressor`, `ChunkedDecompressor`, `PBZ`; `BytesCompressionAsync` (`ParallelBlockDecoder`); `BytesReferenceCodecs` | `RESULTS.md`, `Benchmarks/RESULTS-*.md` |
 | `MQTT` | MQTT 5 packets on Bytes | `Benchmarks/RESULTS.md` |
 | `SocketStream` | MQTT over sockets with a PR toolchain's I/O, compressed and TLS-encrypted through Bytes pipelines | `RESULTS.md` |
 | `NativeZipArchive` | ZIP extraction, every method and encryption in Swift, split sets (`.z01`, `.zip.001`); `ZipExtractor`; typed `throws(ZipError)` | `Benchmarks/RESULTS.md` |
-| `NativeAEA` | `.aea` (all six profiles), `.aar`, `.xip`, plain `.xar`, extracted as `aa extract`/`xip --expand`/`xar -x` do; tar, cpio, `ar`, Debian (`DebianPackage`) and RPM packages through its streaming layer (`StreamArchive`); `FORMAT.md`, `ARCHITECTURE.md` | `RESULTS.md`, `XIP-REPORT.md` |
+| `NativeAEA` | `.aea` (all six profiles), `.aar`, `.xip`, plain `.xar`, extracted as `aa extract`/`xip --expand`/`xar -x` do; tar, cpio, `ar`, Debian (`DebianPackage`) and RPM packages through its streaming layer (`StreamArchive`), sparse files in every tar form; installer packages (`InstallerPackage`: inspected and extracted as `pkgutil --expand-full` does, never installed); `FORMAT.md`, `ARCHITECTURE.md` | `RESULTS.md`, `XIP-REPORT.md` |
 | `Native7z` | 7z extraction (every coder 7-Zip writes, 7-Zip-zstd's Zstandard, Brotli and LZ4, AES, volumes), folders in parallel through Disk | `RESULTS.md` |
 | `NativeRar` | RAR 1.4–5 extraction (multi-volume sets in every naming, solid streams, links and file copies; RAR5 AES-256, RAR 2.9–4.x AES-128, RAR 2.0/1.5/1.3 ciphers, encrypted headers) on BytesCompression's `RAR5Decoder` and `RAR4Decoder` (1.5, 2.0 with audio, 2.9 LZ with the standard filters and PPMd), streams in parallel through Disk; references unrar and 7-Zip in `TestData/rar-references` | `RESULTS.md` |
 | `NativeMacEncodings` | MacBinary, BinHex, uuencode, AppleSingle/AppleDouble, StuffIt split files decoded through Disk; a wrapped file's data and resource forks for read-through | `RESULTS.md` |
-| `NativeStuffIt` | StuffIt: the classic container (StuffIt 1.5–4.5), StuffIt 5, StuffIt X, Windows and Mac self-extractors; every method but StuffIt X's Blend and preprocessing (BytesCompression's StuffIt decoders, method 6 and Darkhorse beyond unar), and classic and StuffIt 5 encryption; forks and Finder info through Disk, compared item by item with unar (`Writeups/StuffIt-Plan-2026-12-12.md`) | `RESULTS.md` |
+| `NativeStuffIt` | StuffIt: the classic container (StuffIt 1.5–4.5), StuffIt 5, StuffIt X, Windows and Mac self-extractors; Compact Pro (`.cpt`); every method but StuffIt X's Blend and preprocessing (BytesCompression's StuffIt decoders, method 6 and Darkhorse beyond unar), and classic and StuffIt 5 encryption; forks and Finder info through Disk, compared item by item with unar (`Writeups/StuffIt-Plan-2026-12-12.md`) | `RESULTS.md` |
 | `NativeCab` | Microsoft cabinets (`.cab`, and the one in an IExpress or self-extracting program): stored, MSZIP, LZX, Quantum (BytesCompression's `CabinetDecoder`), sets from any member with what's missing or damaged in `problems`; folders in parallel through BytesAsync's `SolidStreamTable` and Disk, compared item by item with cabextract | `RESULTS.md`, `ARCHITECTURE.md` |
 | `NativeLha` | LHA and LArc (`.lzh`, `.lha`, `.lzs`): header levels 0–3, lh0–lh1, lh4–lh7, lhx, LHARK, lzs, lz5 (lh2, lh3 and PMarc's refused by name), names in the archive's code page, MacBinary inside, self-extractors; each entry decoded on its own through Disk's `PayloadPump`, compared item by item with lhasa | `RESULTS.md`, `ARCHITECTURE.md` |
+| `NativeTNEF` | Outlook's `winmail.dat` (TNEF): attachments as files, embedded messages as folders, names from the MAPI properties in any code page; stored data written through Disk's `PayloadPump`, compared with `tnef` | `RESULTS.md`, `ARCHITECTURE.md` |
+| `BytesBenchmarking` | `BenchmarkLimit`: five seconds a benchmark, setup included; a package of its own so that only benchmark targets resolve package-benchmark | — |
 | `NativeArchives` | The archive layer over every format (`Archive`, `ArchiveExpansion`, credentials, errors) the tools and the app share; `nunzip`, `unwrap` (its command in the `UnwrapCommand` library, which the app embeds) | — |
 | `Disk` | Writing extracted trees (contained paths, staging, writers, `decmpfs`, metadata, quarantine, progress), `MappedFile`/`InputFile`/`OutputFile`, explicit `close()` | `RESULTS.md`, `ARCHITECTURE.md` |
 | `HTTPBytes` | HTTP/1.1, HTTP/2, HTTP/3 framing and fields, no allocations per message; benchmarks are their own package | `RESULTS.md`, `WRITEUP.md` |
@@ -217,6 +219,8 @@ One line each; the reference is `Tools/README.md`.
 | `cpu-probe`, `probe` | What a core can do (clock, instruction latency/throughput, widths, what stays in flight, mispredict penalty, memory); `probe all` per Mac, `summary` (headline figures) and `compare` across Macs (`Tools/probes/README.md`) |
 | `toolchain` | Non-Xcode toolchains: list, install, register, run with one |
 | `linux image\|swift\|shell\|cross\|exec\|sdk\|list\|prune` | Swift on Linux arm64 in Apple's `container`, swift.org's image for the compiler in use on the newest Ubuntu: `swift PKG build\|test\|run` in the full image, `cross` with the matching static Linux SDK on the Mac, `exec` a Linux program in the slim image; `list`/`prune` what Linux work leaves (images, builds, SDKs, containers) |
+| `bulk-tests [--filter RE] [--all]` | Every archive `TestData` has a `tree.tsv` for, expanded and verified against its reference tool's tree, in release, side by side (about a minute; never part of `swift test`); `--all` adds the packages' `.bulk` suites |
+| `tree-manifest [--label NAME] DIR` | A tree as lines of kind, size, SHA-256 or link target, and path: what `tree.tsv` holds |
 | `test-data`, `corpus` | `TestData/` sets (downloaded and pinned, or generated); the compression corpus in `~/Scratch/corpus.noindex` |
 
 ## Toolchains
@@ -351,6 +355,8 @@ without special cases. The decisions and their reasons: `BytesCompression/ARCHIT
 - **Two sets**: `swift test` (debug) is the fast set; `BULK_TESTS=1 swift test -c release` adds the bulk sweeps
   (`--filter BulkTests` for only those). Large inputs, corpora, and every size/capacity go in a `@Suite(.bulk) struct
   XxxBulkTests` sharing a static helper with the fast test; the fast form keeps every edge case.
+- **Whole archives are expanded in `Tools/bulk-tests` only** (NativeArchives' `ArchiveBulkTests`, a target the manifest declares when `BULK_TESTS`
+  is set): a new format's generator writes a `tree.tsv` beside its archives (`Tools/tree-manifest`), and nothing else is needed.
 - **Tests import modules plainly**: no `@testable`, no `@_spi`, no `-enable-testing`. What a test needs is `package`
   (or `public`, by the access rule above).
 - **BytesCrypto changes run the portable builds' suites too** (`swift test --traits Portable --scratch-path
@@ -395,6 +401,8 @@ without special cases. The decisions and their reasons: `BytesCompression/ARCHIT
   every process start): fixtures are made lazily in `setup:` (the `Lazy`/`register` pattern in
   `BytesCompression/Benchmarks/CompressionBenchmarks/Fixtures.swift`), results checked there. No data-derived names.
   Check registration with `time .build/release/TARGET --filter NOTHING`.
+- **The limit is enforced**: a suite's `benchmarks` closure ends with `BenchmarkLimit.enforce()` (the `BytesBenchmarking` package), which stops and names any
+  benchmark still running 5 s after its setup began, and refuses a `maxDuration` over 3 s. `BENCHMARK_NO_LIMIT=1` turns it off to profile one.
 - **Only the work inside `for _ in benchmark.scaledIterations`**: no clocks, fixture lookups, result checks, or lazy
   globals. Throughput from `.throughput` times work per iteration (SocketStream's transfers are the exception).
 - Iterations by the work: ~100 or 0.5–1 s up to a millisecond, 20 for 5–50 ms, 1–3 for archives and transfers. Don't

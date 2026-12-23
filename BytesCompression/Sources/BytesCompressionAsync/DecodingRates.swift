@@ -19,6 +19,7 @@ public extension DecompressionFormat {
         case .stuffIt, .ppmd7z: 0.05e9
         case .lha(.lh1, _): 0.2e9
         case .lha: 0.8e9
+        case .pkzip: 0.5e9
         }
     }
 }

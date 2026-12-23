@@ -1,39 +1,24 @@
 # From Swift to silicon: how your code runs on an Apple CPU
 
 Fast code is code the hardware can run without waiting. This document explains what that means on an Apple silicon
-core: how the core fetches, schedules, and retires instructions; why a value in a register costs nothing and a value in
-memory costs cycles; how one SIMD instruction works on sixteen bytes at once; how to read the ARM64 assembly the
-compiler produces; and how the Swift compiler turns ordinary Swift into that assembly. It ends with how to measure all
-of this without fooling yourself.
+core: how instructions are scheduled, why a value in memory costs more than one in a register, how one SIMD instruction
+works on sixteen bytes, how to read ARM64 assembly, how Swift becomes that assembly, and how to measure the result
+without fooling yourself.
 
-**Who it is for.** You have a computer science degree, you write Swift, and you know a processor's architecture in
-outline: it fetches and executes instructions, and it has caches. Everything past that outline is built up here from
-first principles, with pictures. Nothing assumes you have read assembly before.
-
-**Where it comes from.** Every example comes from the Bytes package and the projects built on it (binary parsing,
-compression, cryptography, archive extraction, HTTP), and every number from the measurements recorded in their
-`RESULTS` files, or from small probe programs compiled for this document. The companion document,
-[OPTIMIZATION.md](OPTIMIZATION.md), builds on this one: it covers the Bytes APIs, the techniques that came out of
-measuring each change, the codecs, concurrency, and the Swift features this code needs.
+**What Bytes is.** Bytes is our Swift package for reading and writing binary data, with SIMD scanning, checksums, and
+cryptography. The examples here come from it and from the projects built on it: compression, archive extraction, and
+HTTP.
 <!-- src: Bytes/OPTIMIZATION.md (2026-11-27) intro and Part I "Foundations"; split into this document 2026-11-27 -->
 
-**How to read it.** Each section introduces its terms in **bold** where it defines them; the [Glossary](#glossary) at
-the end collects them. Every number is followed by an HTML comment naming its source in the repository, invisible in
-rendered Markdown (the online page shows them on request). The online page draws the figures marked in the text as
-interactive diagrams you can step through; in the Markdown each figure has a text version, a table or a diagram, in its
-place.
+**How to read it.** Sections build on each other, and each defines its terms in **bold**; the [Glossary](#glossary)
+collects them. The companion document, [OPTIMIZATION.md](OPTIMIZATION.md), covers the Bytes APIs, the techniques that
+came out of measuring each change, the codecs, concurrency, and the Swift features this code needs.
 
-**The machines.** Unless a section says otherwise, numbers come from an Apple M3 Ultra (24 performance and 8 efficiency
-cores, about 4.05 GHz maximum performance-core clock) or an Apple M1 Max (8 performance and 2 efficiency cores, about
-3.23 GHz), and each number says which. Software: macOS 27.2 (27.2.1 on the M3 Ultra for the measurements of 2026-11-29 and earlier, 27.3 for the probe set of 2026-12-16), Xcode 27.3 with Swift 6.4.4, release builds.
-<!-- src: Tools/probes/results/M3-Ultra-2026-12-16/machine.tsv (macos 27.3 (26C62); xcode 27.3 (27C47); swift 6.4.4; clang 21.0.0; FEAT_SME 0) and insn-clock.tsv (median 4.055 GHz); sysctl on this machine, 2026-12-20: Apple M3 Ultra, hw.perflevel0.physicalcpu 24, hw.perflevel1.physicalcpu 8; Bytes/OPTIMIZATION.md (2026-11-27) "The machine and the measurements"; Bytes/Benchmarks/RESULTS.md machine table; Writeups/M1-Max-vs-M3-Ultra.md; Tools/probes/results/M3-Ultra-2026-11-29/machine.tsv (Mac15,14; macos 27.2.1 (26B131); xcode 27.3 (27C5035i); swift 6.4.4; Apple clang 21.0.0; FEAT_SME 0, FEAT_SME2 0) and insn-clock.tsv (median 4.050 GHz) -->
-
-**A note on the listings.** The repository's records describe machine code in prose but do not contain disassembly. The
-listings here were made for this document in two ways, and each says which: by running `objdump -d --no-show-raw-insn
---symbolize-operands` over object files built from the repository, or by compiling a small probe with Xcode's `swiftc
--O` (Swift 6.4.4) or `clang -O2` and disassembling it. What a probe shows is the compiler's output for that probe, not
-a number from the benchmarks.
-<!-- src: AGENTS.md "macOS and Homebrew tools" (objdump flags); listings produced from object files and probes in ~/Scratch/docs-split.noindex/probes -->
+**The machine.** Unless a section says otherwise, numbers come from an Apple M3 Ultra (24 performance and 8 efficiency
+cores, about 4.05 GHz maximum performance-core clock, 256 GB) or an Apple M1 Max (8 performance and 2 efficiency cores,
+about 3.23 GHz), and each number says which. Software: macOS 27.2 to 27.3, Xcode 27.3 with Swift 6.4.4, release builds.
+<!-- src: Tools/probes/results/M3-Ultra-2026-12-16/machine.tsv (macos 27.3 (26C62); xcode 27.3 (27C47); swift 6.4.4; clang 21.0.0; FEAT_SME 0) and insn-clock.tsv (median 4.055 GHz); Tools/machine 2026-12-22 (Apple M3 Ultra, 24P+8E, 256 GB); Bytes/OPTIMIZATION.md (2026-11-27) "The machine and the measurements"; Writeups/M1-Max-vs-M3-Ultra.md; Tools/probes/results/M3-Ultra-2026-11-29/machine.tsv (macos 27.2.1) -->
+<!-- src: listings: xcrun objdump -d --no-show-raw-insn --symbolize-operands over Bytes objects and over probes compiled with swiftc -O / clang -O2 (~/Scratch/docs-split.noindex/probes) -->
 
 ## Contents
 
@@ -87,7 +72,7 @@ a number from the benchmarks.
   - [5.2 package-benchmark and its process model](#52-package-benchmark-and-its-process-model)
   - [5.3 Allocation gates](#53-allocation-gates)
   - [5.4 Interleaved A/B runs](#54-interleaved-ab-runs)
-  - [5.5 The tools in `Tools/`, one example each](#55-the-tools-in-tools-one-example-each)
+  - [5.5 The tools behind the measurements, one example each](#55-the-tools-behind-the-measurements-one-example-each)
   - [5.6 The workflow in one pass](#56-the-workflow-in-one-pass)
   - [5.7 Two habits that paid for themselves](#57-two-habits-that-paid-for-themselves)
 - [Glossary](#glossary)
@@ -123,7 +108,7 @@ A CPU executes **instructions**: small steps such as "add these two registers" o
 does not run them one at a time. A **pipeline** breaks each instruction into stages (fetch, decode, execute, write
 back), so a new instruction can enter the first stage while earlier ones are in later stages. A **superscalar** core
 goes further: it can start several instructions in the same **cycle** (one tick of the core's clock). An M3 performance
-core can start about 8 instructions per cycle, provided they do not wait on each other, and a cycle at about 4 GHz is
+core can start 8 or more instructions per cycle, provided they do not wait on each other, and a cycle at about 4 GHz is
 about 0.25 ns.
 <!-- src: Bytes/OPTIMIZATION.md (old) §1 "Instructions are cheap; waiting is expensive" (about 8 per cycle; cycle ~0.25 ns at ~4 GHz) -->
 
@@ -145,7 +130,7 @@ decoded.
 Four instructions finish in seven cycles, and once the pipeline is full one instruction finishes every cycle. Shorter
 stages also let the clock run faster, because the clock period must cover the slowest stage. Real cores split the work
 into many more stages than four. Apple does not publish the depth, but the cost of a wrong branch guess (section 1.5, about
-13 to 15 cycles) is roughly the length of the path from fetch to the stage where a branch is resolved. A deep pipeline
+14 to 17 cycles) is roughly the length of the path from fetch to the stage where a branch is resolved. A deep pipeline
 pays for its clock speed there.
 <!-- src: general background (the textbook four-stage illustration; the cycle counts are arithmetic on the table). The mispredict cost is from section 1.5's sources -->
 
@@ -157,7 +142,7 @@ the second by letting them overtake each other.
 
 Inside the core, an instruction is split into smaller **micro-ops**, and some limits are counted in micro-ops rather than
 instructions. A table-lookup instruction that reads four table registers costs more micro-ops than one that reads a
-single register. On an M1 Max core, measured with `Tools/cpu-probe` (small test programs), a `tbl` ([section 2.4](#24-table-lookup-tbl-and-tbx)) with one or two table registers runs 4 per cycle, with
+single register. On an M1 Max core, measured with small test programs, a `tbl` ([section 2.4](#24-table-lookup-tbl-and-tbx)) with one or two table registers runs 4 per cycle, with
 three registers 2 per cycle, with four registers 1.3 per cycle, and a four-register `tbx` about 0.95 per cycle.
 <!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do: instruction and memory measurements (one P core)" table, re-measured 2026-11-21 (tbl 1-2 regs: 4/cycle; 3: 2.0; 4: 1.33; tbx 4: 0.92-0.97) -->
 
@@ -176,16 +161,16 @@ performance core, which the M1 Max also has, give the shape:
 | Renames in flight | about 623 |
 | Branches, loads, stores in flight | about 144, 130, 60 |
 
-The repository's probes agree with the four vector units: a vector `add`, `eor`, `zip1`, or `ext` runs 4 per cycle on both
+Our measurements agree with the four vector units: a vector `add`, `eor`, `zip1`, or `ext` runs 4 per cycle on both
 the M1 Max and the M3 Ultra, and a scalar `mul` runs 2 per cycle, consistent with only some of the six integer units
 being able to multiply.
 
-The M3 Ultra's own core has been measured the same way, by `Tools/probe core`. Its P core starts 9 instructions per
-cycle (a register `mov` or `nop`, which need no execution unit), runs 8 integer adds, 4 vector adds, about 3 loads
-(2.9) and 2 stores (2.0) per cycle, and 3.6 loads plus stores together. Its window holds about 670 instructions when
-they are free of execution units, 342 when each is an integer add (its integer rename registers) and 393 when each is
-a vector add (its vector rename registers), with 137 loads and 120 stores in flight at once. Those are the limits that
-decide how much independent work can overlap a cache miss.
+We measured the M3 Ultra's own core the same way. Its P core starts 9 instructions per cycle (a register `mov` or `nop`,
+which need no execution unit), runs 8 integer adds, 4 vector adds, about 3 loads (2.9) and 2 stores (2.0) per cycle, and
+3.6 loads plus stores together. Its window holds about 670 instructions when they are free of execution units, 342 when
+each is an integer add (its integer rename registers) and 393 when each is a vector add (its vector rename registers),
+with 137 loads and 120 stores in flight at once. Those are the limits that decide how much independent work can overlap
+a cache miss.
 <!-- src: Tools/probes/results/M3-Ultra-2026-12-16/core-units.tsv (mov x (register) 8.95 and nop 9.01 per cycle; add x (no chain) 7.96; add.16b 4.00; ldr x (L1) 2.92; str x (L1) 1.98; ldr x + str x 3.60), core-window.tsv (the instructions in flight when one miss is outstanding, by filler: nop above 2048, mov x 670, add x 342, add.16b 393, ldr x 137, str x 120) and summary.tsv ("9.0" dispatch, "670" window, "342", "393", "137", "120"); Tools/probes/README.md "Result sets" (2026-12-16: the first set with the `core` tables; the window "about 665 instructions" there is the mixed-filler row, 670 the register-move row). The filler rows are what one cache miss's window allows for each kind of instruction, so they are lower bounds on a structure's size -->
 
 <!-- src: Dougall Johnson, "Apple Silicon M1: Firestorm" https://dougallj.github.io/applecpu/firestorm.html ("pipeline width of eight instructions per cycle", "Uops per cycle: 8", "Taken branches per cycle: 1"; six integer units, four load/store units (units 7 and 8 stores or load/store, 9 and 10 loads only), four SIMD units; "coalesced retire queue" ~330, "rename retire queue" ~623; in flight branches ~144, loads ~130, stores ~60; fetched 2026-11-27; the page's own figures are measurements of an M1 and some carry its question marks). Bytes/Benchmarks/RESULTS.md "What the cores can do" (vector add 4 per cycle, scalar mul 2 per cycle); Tools/probes/results/M3-Ultra-2026-11-29/insn.tsv (add.16b 4.00, zip1 4.00, ext 4.00, mul x (scalar) 2.00 per cycle; the same in M3-Ultra-2026-11-20) and extra/cpu-probe-insn.tsv (eor, eor3, bcax, shl, uzp1, rev32, addp, cmhs, sri: 3.9–4.0 per cycle; umaxv 3 cycles at 4 per cycle; scalar mul 3 cycles at 2). The M3 Ultra's core is a newer design than the M1's; its own widths other than those probe rows are not measured here -->
@@ -221,10 +206,10 @@ reorder.
 
 <!-- viz: found-cpu-pipeline -->
 Eight instructions: three loads, each followed by a dependent `add`, and two independent `add`s. The core fetches and
-renames four a cycle (schematic), executes with the measured latencies, and retires in order. In the animated figure each
+renames four a cycle (schematic), executes with the measured latencies, and retires in order. <!-- web -->In the animated figure each
 instruction is a token that moves through fetch, rename, the scheduler, execute, done, and retire (a dashed arrow joins
 each load to the `add` that waits for it, and lights while the load executes); the toggles switch in-order issue and
-the first load's cache level. The cycle in which each instruction issues and retires:
+the first load's cache level.<!-- /web --> The cycle in which each instruction issues and retires:
 
 | Setting | Issue cycle of #0 to #7 | Retire cycle of #0 to #7 | All retired by |
 |---|---|---|---|
@@ -234,8 +219,8 @@ the first load's cache level. The cycle in which each instruction issues and ret
 | In order, first load goes to L2 | 2, 20, 20, 23, 23, 26, 26, 26 | 20, 21, 23, 24, 26, 27, 27, 27 | cycle 27 |
 
 Out of order, the other two loads and the independent adds all run during the first load's wait, and nothing retires
-early: retirement stays in program order, so the figure shows the instructions that finished sitting in the window
-until the oldest one is done.
+early: retirement stays in program order, <!-- web -->so the figure shows the instructions that finished sitting in the window
+until the oldest one is done.<!-- /web --><!-- book: so the instructions that finished sit in the window until the oldest one is done. -->
 <!-- /viz -->
 <!-- src: schematic simulation (probes: ~/Scratch/docs-split.noindex/probes/found-cpu/sim2.mjs); latencies: Bytes/Benchmarks/RESULTS.md "What the cores can do" (scalar add 1 cycle from the clock calibration, L1 load 3.0 cycles, L2 17.6 cycles). The width of 4 and the stage timing are illustrative -->
 
@@ -260,8 +245,8 @@ and a throughput of 4 per cycle can have 12 copies in flight at once, each at a 
 how a core finishes 4 a cycle of something that takes 3 cycles to produce. But only if the 12 are independent.
 
 Measuring throughput takes enough independent chains to cover the latency: at 4 per cycle and 3 cycles of latency, 12
-instructions must be in flight. The first probe used 8 chains, so every 3-cycle instruction read as 8 ÷ 3 = 2.7 per
-cycle, and `fmla` (4 cycles) as 2; with 16 chains, both run 4 per cycle. The same eight-chain probe on an M3 Ultra also read 2.7, and 4 per cycle with 16.
+instructions must be in flight. A test with only 8 chains reads every 3-cycle instruction as 8 ÷ 3 = 2.7 per cycle,
+and `fmla` (4 cycles) as 2; with 16 chains, both run 4 per cycle, on the M1 Max and the M3 Ultra alike.
 <!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do" (re-measurement note: 8 chains → 2.7; 16 chains → 4); "2026-11-20, M3 Ultra" (8 and 16 chains); Tools/probes/results/M3-Ultra-2026-11-29/insn.tsv (udot.4s: 2.66 at 8 chains, 3.99 at 16) -->
 
 Counting matches in a vector loop shows the same rule. Subtracting each block's compare result (all ones in a matching
@@ -272,16 +257,17 @@ four vector pipes bound it instead: 61 GB/s for two tests, 107 GB/s for one (the
 
 A **dependency chain** is a sequence of instructions where each needs the previous one's result. A chain runs at the
 speed of its links' latencies, however wide the core is. A loop's longest chain is its **critical path**. So two loops
-with the same instruction count can differ 2x in time. The first field-parsing benchmark in this project folded every
-field into `checksum = checksum * 31 + value`: 13 dependent multiplies per record, each waiting about 3 cycles for the
-last. That chain took longer than the parsing itself, so four different parsers all measured 19 µs; a plain sum showed
-the real differences, 10 to 17 µs.
+with the same instruction count can differ 2x in time. A field-parsing benchmark that folds every field into
+`checksum = checksum * 31 + value` has 13 dependent multiplies per record, each waiting about 3 cycles for the last.
+That chain takes longer than the parsing itself, so four different parsers all measure 19 µs; with a plain sum the real
+differences show, 10 to 17 µs.
 <!-- src: Bytes/OPTIMIZATION.md (old) §1 and §2 ("measure the code, not the benchmark": 13 dependent multiplies, 19 µs, then 10 to 17 µs) -->
 
 The figure puts numbers on the idea: 24 `udot` instructions (3 cycles of latency; four vector pipes) divided into 1 to 12
 chains. One chain finishes in 72 cycles, a third of an instruction per cycle, though the pipes could start 4. Four chains
 cover 4/3 per cycle, and twelve chains reach the pipes' limit in steady state (the 24-instruction run includes the ramp up
-and down, so it shows 3.0, not 4.0). The eight-chain row, 2.4 here and 2.67 in steady state, is the cap that made the first probe misread `udot` above.
+and down, so it shows 3.0, not 4.0). The eight-chain row, 2.4 here and 2.67 in steady state, is the cap that makes an
+eight-chain test misread `udot`.
 
 <!-- viz: found-cpu-chains -->
 24 `udot` instructions on a core with four vector pipes and 3-cycle latency, split into independent chains (greedy
@@ -301,10 +287,9 @@ A chain's rate is one instruction per 3 cycles, so `c` chains give `c ÷ 3` per 
 <!-- /viz -->
 <!-- src: schematic schedule (probes: ~/Scratch/docs-split.noindex/probes/found-cpu/sim.mjs) of udot with latency 3 and 4 per cycle, both measured: Bytes/Benchmarks/RESULTS.md "What the cores can do" (udot 3 cycles, 4 per cycle); the steady-state column is chains ÷ latency capped at the 4 pipes, the formula in Tools/probes/README.md "insn" ("C chains can show at most C / latency per cycle") -->
 
-**A chain in Swift, and what the compiler does with it.** The same shape in a small probe, compiled with Xcode 27.3's
-Swift 6.4.4 (`xcrun swiftc -O`, objdump of the object file; source in
-`~/Scratch/docs-split.noindex/probes/found-cpu/chains.swift`). This is the first assembly listing in the document, so its
-comments also explain the notation; [section 3](#3-reading-arm64-assembly) is the full primer.
+**A chain in Swift, and what the compiler does with it.** The same shape in a small function, compiled with Xcode
+27.3's Swift 6.4.4 (`xcrun swiftc -O`, then `xcrun objdump` on the object file). This is the first assembly listing in
+the document, so its comments also explain the notation; [section 3](#3-reading-arm64-assembly) is the full primer.
 
 ```swift
 @inline(never)
@@ -335,13 +320,14 @@ LLVM replaced `h * 31` with `(h << 5) - h`, folded the load in, and left a chain
 since each takes a cycle or more. A version with four accumulators, each over every fourth element, compiles to four such
 chains in one loop body of 19 instructions for 4 elements (against 5 for 1). Its chains still take two dependent instructions per
 element, but each chain now advances once per four elements, so the chain allows 2 cycles per 4 elements and the
-pipeline's width (19 instructions at up to 8 a cycle is at least 2.4 cycles) sets the pace. (This probe counts instructions; it was not timed. The two functions compute different hashes, so the comparison
-shows the shape of the dependency, not a drop-in change.)
+pipeline's width (19 instructions at up to 8 a cycle is at least 2.4 cycles) sets the pace. These are instruction
+counts, not timings, and the two functions compute different hashes: the comparison shows the shape of the dependency,
+not a drop-in change.
 <!-- src: probe, Xcode 27.3 Swift 6.4.4: ~/Scratch/docs-split.noindex/probes/found-cpu/chains.swift, `xcrun swiftc -O -parse-as-library -c`, `xcrun objdump -d --no-show-raw-insn --symbolize-operands` (oneChain's loop: ldr, sub, add lsl #5, subs, b.ne; fourChains: 4 sub/add pairs, 2 ldr and 1 ldp, 19 instructions in the loop body counting the index update and both exits); the scalar add chain at 1 cycle per instruction is the clock calibration in Bytes/Benchmarks/RESULTS.md "What the cores can do" -->
 
-The remedy is **independent chains**: give the core several unrelated pieces of work at once. The ChaCha20 cipher written
-with four blocks in flight was four dependent chains of quarter-rounds (the cipher's basic step), with the vector pipes
-half idle; with eight blocks in flight, sealing 1 MB went from 1.00 to 1.34 GB/s.
+The remedy is **independent chains**: give the core several unrelated pieces of work at once. The ChaCha20 cipher with
+four blocks in flight is four dependent chains of quarter-rounds (the cipher's basic step), with the vector pipes half
+idle; with eight blocks in flight, sealing 1 MB goes from 1.00 to 1.34 GB/s.
 <!-- src: Bytes/Benchmarks/RESULTS.md "ChaCha20-Poly1305 against CryptoKit" ("ChaCha20 eight blocks at a time ... 1.00 → 1.34"); Bytes/IMPROVEMENTS.md (same); AGENTS.md "Vector code needs independent chains" and old OPTIMIZATION.md §10 say +36%, which the recorded 1.00 → 1.34 GB/s doesn't match, so the GB/s are given -->
 
 A loop is **compute-bound** when the core's arithmetic units limit it, and **memory-bound** when memory delivery does.
@@ -393,7 +379,7 @@ Without renaming, the third waits for the load and the second add (name reuse), 
 
 Rename does a second job. When a `mov` only copies a register, the core can make the new name point at the same physical
 register and execute nothing. Johnson lists the moves the M1 eliminates this way (`mov x0, x1` between 64-bit registers,
-`mov v0.16b, v1.16b`, `movi v0.16b, #0`, `mov x0, #0`, and `nop`), and the repository saw the effect: a `bfi` (bit-field
+`mov v0.16b, v1.16b`, `movi v0.16b, #0`, `mov x0, #0`, and `nop`), and it shows in our measurements: a `bfi` (bit-field
 insert) that the compiler preceded with a `mov` added an instruction to LZBITMAP's loop and no cycles, because the move
 is eliminated at rename. That is why an instruction count can rise while a loop's time stays put (section 5).
 <!-- src: https://dougallj.github.io/applecpu/firestorm.html (eliminated: mov x0,#0; mov x0,x1 "usually, 64-bit only"; movi v0.16b,#0; mov v0.16b,v1.16b "usually"; nop; not mov w0,w1); LESSONS.md "`bfi` is destructive" (+1 instruction, no cycles: the move is eliminated at rename) -->
@@ -401,8 +387,8 @@ is eliminated at rename. That is why an instruction count can rise while a loop'
 #### Scarce registers
 
 Registers are scarce, so more work in a loop is not always free. ChaCha20's eight-block loop already uses all 32 vector
-registers. Replacing the rotate-by-8 with a one-instruction `tbl` byte shuffle needed a register for the shuffle's
-table, and the double round grew from 264 to 323 instructions in spills. That change was reverted.
+registers. Replacing the rotate-by-8 with a one-instruction `tbl` byte shuffle needs a register for the shuffle's
+table, and the double round grows from 264 to 323 instructions in spills, so we keep the longer rotate.
 <!-- src: AGENTS.md "Register pressure beats instruction choice" (264 to 323; reverted) -->
 
 The architectural count is the limit that matters to the compiler, because the program can only name 31 and 32 registers.
@@ -443,15 +429,14 @@ touches repeatedly, relative to those capacities. The table shows the cost of cr
 
 #### The latency ladder
 
-The same measurement on both machines, drawn below the animation with a bar for each step (the linear scale shows how small L1 is next to
-DRAM; the log scale shows each step):
+The same measurement on both machines, drawn below the animation with a bar for each step (the linear scale shows how small L1 is next to DRAM; the log scale shows each step):
 
 <!-- viz: found-cpu-latency -->
-Pointer-chase load-to-use latency, one pointer per 128-byte line in random order. In the animated figure a load leaves
-the core, asks L1, then (on each miss) L2, the larger shared levels, and DRAM, and the data travels back through the same
-levels; the working set you pick decides which level answers (64 KB: L1; 1 MB: L2; 8 to 64 MB: the larger shared levels;
-256 MB: DRAM). Because each load's address is the previous load's result, the next load starts only when the data is back,
-so the figure's badge is the cost of every pointer followed:
+Pointer-chase load-to-use latency, one pointer per 128-byte line in random order. <!-- web -->In the animated figure a load leaves
+the core, asks L1,<!-- /web --><!-- book: A load asks L1, --> then (on each miss) L2, the system-level cache, and DRAM, <!-- web -->and the data travels back through the same levels; the working set you pick
+decides which level answers<!-- /web --><!-- book: and the data travels back through the same levels; the size of the working set decides which level answers --> (64 KB: L1; 1 MB: L2; 8 to 64 MB: the far end of L2 and the system-level cache; 256 MB:
+DRAM). Because each load's address is the previous load's result, the next load starts only when the data is back,
+<!-- web -->so the figure's badge is the cost of every pointer followed:<!-- /web --><!-- book: so this is the cost of every pointer followed: -->
 
 | Working set | M1 Max | M3 Ultra |
 |---|---|---|
@@ -465,7 +450,8 @@ so the figure's badge is the cost of every pointer followed:
 <!-- /viz -->
 <!-- src: M1 Max: Bytes/Benchmarks/RESULTS.md "What the cores can do" memory table (64 KB in 16–128 KB: 0.93 ns, 3.0 cycles; 1 MB in 256 KB–2 MB: 5.5 ns, 17.6 cycles; 8 MB 8.9–10.0; 16 / 32 MB 40 / 70; 64 MB 115; 128–512 MB 122–125); M3 Ultra: Tools/probes/results/M3-Ultra-2026-11-29/mem-latency.tsv (64 KB 1.00 ns 3.9; 1024 KB 5.85 ns 23.7; 8192 KB 8.30 ns 33.5; 16384 KB 23.24 ns 93.6; 32768 KB 32.81 ns 133.0; 65536 KB 66.45 ns 268.7; 262144 KB 127.87 ns 517.0). The 11-20 set read 0.99 ns, 5.88, 8.25, 24.59, 40.84, 64.10, 127.02 (515.2 cycles): L1, L2, and DRAM rows are the same within noise; the 16–64 MB rows (system-level cache and page walks) move 10–20% from run to run (24 MB read 46.3 ns here against 30.7 on 11-20) -->
 
-The 16–64 MB rows of the M3 Ultra column are noisy: they are the system-level cache and page walks together, and the two reference sets differ by 10–20% there (16 MB 24.6 ns on 11-20; 32 MB 40.8).
+The 16–64 MB rows of the M3 Ultra column are noisy: they are the system-level cache and page walks together, and they
+move by 10–20% from run to run.
 
 A DRAM load on the M3 Ultra costs about 519 cycles, and the core can start up to 9 instructions in each of them: more than
 4,600 instruction slots, which is what the window and the prefetcher exist to fill. The pointer chase is the worst case
@@ -476,22 +462,22 @@ dependent walk (a linked list, a tree, a Huffman decode that reads the table ent
 ladder on every step; an independent scan pays it once and then streams.
 <!-- src: arithmetic on Bytes/Benchmarks/RESULTS.md "What the cores can do" (60.0 GB/s one thread; DRAM 122–125 ns): 60e9 × 123e-9 = 7.4 KB, ÷ 128 B = 58 lines (Little's law); Tools/probes/results/M3-Ultra-2026-11-29/mem-latency.tsv 517.0 cycles at 256 MB (515.2 on 11-20; 121–130 ns from 128 MB to 1 GB); M3-Ultra-2026-12-16/mem-latency.tsv 518.6 cycles at 256 MB (127.96 ns; 119–131 ns from 128 MB to 1 GB) and core-units.tsv (9.0 instructions per cycle, a register `mov`); 519 × 9 = 4,671 slots -->
 
-A pointer chase whose stored values look like pointers is not a fair latency probe on the M3: its data memory-dependent
+A pointer chase whose stored values look like pointers is not a fair latency test on the M3: its data memory-dependent
 prefetcher scans loaded lines for values that look like addresses and fetches their targets, so a chase over plain
-pointers overlapped its misses at any filler size until the probe stored the pointers XORed with a key. Latency over
+pointers overlapped its misses at any filler size until the test stored the pointers XORed with a key. Latency over
 a random cycle of lines (the ladder above) is not helped by it, because the prefetcher cannot run far enough ahead of
 a random chain to matter.
 <!-- src: LESSONS.md "Counting in vector lanes, and probing a core that prefetches pointers (2026-12-17)" (the M3's data memory-dependent prefetcher chases pointers it finds in memory; latency probes over random chains are unaffected); Tools/probes/README.md "`core`" (the pointer prefetcher item: misses overlapped at any filler count up to 4,096 until the pointers were stored XORed; mem's single latency chase isn't helped by it) -->
 
 A vector load is also a little slower than a scalar one. One third-party instruction-timing suite reads the M1's scalar
-load-to-use latency as three cycles and the vector one as five. The pointer-chase probe's numbers are for scalar loads.
+load-to-use latency as three cycles and the vector one as five. Our pointer-chase numbers are for scalar loads.
 <!-- src: https://github.com/ocxtal/insn_bench_aarch64/blob/master/optimization_notes_apple_m1.md ("The latency of load operations appears to be three cycles in the scalar and five in the SIMD/fp domain", fetched 2026-11-27) -->
 
 #### Pages and the TLB
 
 Programs address virtual memory, and the core translates each address to a physical one through a table walked in memory.
 A small cache of recent translations, the **TLB**, makes this free in the common case; Apple's pages are 16 KB. A working
-set larger than the TLB's reach adds a **page walk** to every miss. The probe's notes attribute the 16 and 32 MB rows above
+set larger than the TLB's reach adds a **page walk** to every miss. We attribute the 16 and 32 MB rows above
 to both the system-level cache and page walks, since its random order visits pages in no useful pattern.
 <!-- src: Tools/probes/results/M3-Ultra-2026-11-29/machine.tsv (hw.pagesize 16384; the same in M3-Ultra-2026-11-20); Bytes/Benchmarks/RESULTS.md "What the cores can do" (chase "random across 16 KB pages, so working sets beyond the TLBs' reach include page walks") -->
 
@@ -500,15 +486,15 @@ to both the system-level cache and page walks, since its random order visits pag
 The M3 Ultra's performance-core clusters have 16 MB of L2 shared by 6 cores; the M1 Max's have 12 MB.
 <!-- src: Writeups/M1-Max-vs-M3-Ultra.md "The machines" table, "P-cluster L2" row -->
 
-Sequential reads are fast because the hardware **prefetches**: it detects the pattern and loads lines before the
-program asks. On the M3 Ultra one core reads about 78 GB/s from memory (130 GB/s from L1), and all cores together about
-254 GB/s, reached at 16 to 20 threads and flat to 32; the 819 GB/s on the spec sheet is shared with the GPU and Neural Engine,
-and the CPU clusters' links cap at about 31% of it. One core writes about 124 GB/s to a large buffer, more than it reads
-from memory. On the same chip the pointer chase reads 1.0 ns (4 cycles) in L1, 3.7–9.4
-ns (15–36 cycles) in L2 (the low end just past L1's 128 KB), 23–66 ns for 16–64 MB, and 128 ns in DRAM.
+Sequential reads are fast because the hardware **prefetches**: it detects the pattern and loads lines before the program
+asks. On the M3 Ultra one core reads about 78 GB/s from memory (130 GB/s from L1), and all cores together about 254
+GB/s, reached at 16 to 20 threads and flat to 32; the 819 GB/s on the spec sheet is shared with the GPU and Neural
+Engine, and the CPU clusters' links cap at about 31% of it. One core writes about 124 GB/s to a large buffer, more than
+it reads from memory. On the same chip the pointer chase reads 1.0 ns (4 cycles) in L1, 3.7–9.4 ns (15–36 cycles) in L2
+(the low end just past L1's 128 KB), 23–66 ns for 16–64 MB, and 128 ns in DRAM.
 <!-- src: the 2026-12-16 set agrees within noise with every figure below: Tools/probes/results/M3-Ultra-2026-12-16/mem-threads.tsv (1 thread 78.4 GB/s, 16 threads 250.9, 28 254.3, 32 251.2), mem-bandwidth.tsv (read 131.2 GB/s at 32 KB, 79.3 at 256 MB; write 125.1 GB/s at 256 MB) and summary.tsv ("all cores read, memory 254 GB/s (28 threads)"); the 2026-11-29 set: Tools/probes/results/M3-Ultra-2026-11-29/mem-threads.tsv (1 thread 77.9 GB/s, 16 threads 252.9, 20 254.6, 24 254.3, 32 250.6 of 819 = 31%), mem-bandwidth.tsv (read 130.3 GB/s at 32 KB, 78.4 at 256 MB; write 123.9 at 32–256 MB, 124.4 at 256 MB from one thread in extra/cpu-probe-bandwidth.tsv), mem-latency.tsv (L1 1.00 ns, 3.9–4.0 cycles; L2 3.68 ns at 192 KB to 9.40 ns at 12 MB, 14.9–36.4 cycles; 16–64 MB 23.2–66.5 ns; 256 MB 127.9 ns); M3-Ultra-2026-11-20 read 78.5, 252.2 at 16 threads, 132.5 at 32 KB, 127.0 ns: the same within noise -->
 
-`Tools/cpu-probe bandwidth` shows what the caches add: with each thread reading its own 32 KB buffer, one core reads 168 GB/s and 24 threads together 3.6 TB/s (148 GB/s each, one L1 per core); with 1 MB each, 115 GB/s for one and 2.3 TB/s for 24 (95 each, from the L2s). Stores to a 256 MB buffer run 124 GB/s from one core and 241 GB/s from 32.
+A second test shows what the caches add: with each thread reading its own 32 KB buffer, one core reads 168 GB/s and 24 threads together 3.6 TB/s (148 GB/s each, one L1 per core); with 1 MB each, 115 GB/s for one and 2.3 TB/s for 24 (95 each, from the L2s). Stores to a 256 MB buffer run 124 GB/s from one core and 241 GB/s from 32.
 <!-- src: Tools/probes/results/M3-Ultra-2026-11-29/extra/cpu-probe-bandwidth.tsv (read, 32768 B per thread: 1 thread 167.9 GB/s, 24 threads 3557.6, 148.2 each; read, 1048576 B: 114.7, 2276.8, 94.9 each; store, 268435456 B: 1 thread 124.4, 32 threads 241.2); a different loop from the probe's mem-bandwidth read, which is why one core reads 130 GB/s from L1 there -->
 
 The M1 Max's table above is its own; the M3 Ultra's L1 is a cycle slower (4 cycles) at a faster clock.
@@ -529,7 +515,9 @@ Read bandwidth, each thread reading its own 256 MB buffer:
 | 16 | | 252.9 |
 | 32 | | 250.6 |
 
-One M1 Max core already reads half of what all ten can; the M3 Ultra's curve rises to about 16 to 20 threads (254.6 GB/s at 20) and then flattens. The 2 to 4 thread rows moved between the reference runs (140.4 and 213.7 GB/s on 11-20, 121.4 and 191.4 here; 6 threads read 188.6): they depend on where the scheduler puts the threads, so read the curve's shape, not those rows.
+One M1 Max core already reads half of what all ten can; the M3 Ultra's curve rises to about 16 to 20 threads (254.6
+GB/s at 20) and then flattens. The 2 to 4 thread rows depend on where the scheduler puts the threads and move between
+runs, so read the curve's shape, not those rows.
 <!-- /viz -->
 <!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do" bandwidth table (M1 Max read: 1 thread 60.0; 2 threads 111.5–112.2; 4 threads 117–118; 8 threads 120; 10 threads 125); Tools/probes/results/M3-Ultra-2026-11-29/mem-threads.tsv (1: 77.9; 2: 121.4; 4: 191.4; 6: 188.6; 8: 221.5; 10: 225.4; 12: 244.2; 16: 252.9; 20: 254.6; 32: 250.6; on 11-20: 78.5, 140.4, 213.7, 205.3 at 6, 229.8, 226.3, 252.2, 253.3) -->
 
@@ -540,9 +528,9 @@ fold already ran at the memory rate; a prefetch distance of 8 KB hurt.
 ### 1.5 Branches, prediction, and mispredicts
 
 A **branch** is an instruction that may change which instruction runs next (`if`, a loop's end, a bounds check). The
-core cannot wait to find out which way it goes, so it predicts and runs ahead (**branch prediction**). A wrong guess
-(a **mispredict**) throws away the work done on the wrong path, about 15 cycles (the M3 Ultra's P core measures 17.5). Predictable
-branches, such as a bounds check that always passes, are nearly free; unpredictable ones are not.
+core cannot wait to find out which way it goes, so it predicts and runs ahead (**branch prediction**). A wrong guess (a
+**mispredict**) throws away the work done on the wrong path, about 14 cycles on an M1 and 17.5 measured on an M3 Ultra's
+P core. Predictable branches, such as a bounds check that always passes, are nearly free; unpredictable ones are not.
 <!-- src: Bytes/OPTIMIZATION.md (old) §1 "Branches are guesses" (~15 cycles); Tools/probes/results/M3-Ultra-2026-12-16/core-mispredict.tsv (a `cbz` on random bytes, half zero: 10.75 cycles per branch against 2.00 for all zero, penalty 17.5 cycles per mispredict) -->
 
 #### Why the core must guess
@@ -554,13 +542,12 @@ frequent. So the core picks a direction, fetches along it, and executes those in
 right. Johnson's measurements show the M1 holds about 144 branches in flight, so it can be many guesses deep.
 
 A third-party measurement puts the M1's penalty at "probably 13 or 14 cycles": the time for a corrected fetch to travel
-the pipeline to the execute stage. With 15 cycles from the repository's earlier notes, call it 13 to 15. A core that can
-start 8 instructions a cycle forgoes up to 8 × 14 = 112 instruction slots per mispredict, and the discarded work on the
+the pipeline to the execute stage. A core that can start 8 instructions a cycle forgoes up to 8 × 14 = 112 instruction slots per mispredict, and the discarded work on the
 wrong path comes on top.
 <!-- src: https://github.com/ocxtal/insn_bench_aarch64/blob/master/optimization_notes_apple_m1.md ("The branch misprediction penalty is probably 13 or 14 cycles", fetched 2026-11-27); Bytes/OPTIMIZATION.md (old) §1 (~15 cycles); https://dougallj.github.io/applecpu/firestorm.html (branches in flight ~144); 8 × 14 is arithmetic -->
 
 <!-- viz: found-cpu-mispredict -->
-A mispredicted branch, in seven steps. In the animated figure each instruction is a token: the front end (fetch, decode,
+A mispredicted branch, in seven steps. <!-- web -->In the animated figure each instruction is a token: the front end<!-- /web --><!-- book: The front end --> (fetch, decode,
 rename) feeds the window, the window feeds the execute stage, and retirement is in program order.
 
 1. The window holds four older instructions. The front end reaches a branch whose condition is still being computed, and
@@ -578,14 +565,14 @@ A correct guess costs nothing: the work already in the window counts.
 
 #### How the predictor guesses
 
-Hardware predictors keep a history of recent outcomes and look up what happened the last time the history looked like this.
-The simplest is a small counter per branch (taken often means predict taken). Better ones index tables with the branch's
-address combined with a record of the last several branches' outcomes, so a pattern such as "taken, taken, not taken,
-repeat" is learned exactly. Apple does not publish its predictor, but one repository result shows how much it remembers:
-compressing the same 4–64 KB input over and over let the M1 learn the input's match outcomes. The repeated-body benchmark
-showed the encoder 7–16% behind libzstd at equal instruction counts; with a different body each call, both sides cost
-30% more cycles and the gap became −2.3 to +0.7%. The lesson is practical: a benchmark that repeats one small input measures the predictor's memory as
-much as the code.
+Hardware predictors keep a history of recent outcomes and look up what happened the last time the history looked like
+this. The simplest is a small counter per branch (taken often means predict taken). Better ones index tables with the
+branch's address combined with a record of the last several branches' outcomes, so a pattern such as "taken, taken, not
+taken, repeat" is learned exactly. Apple does not publish its predictor, but one measurement shows how much it
+remembers. Compressing the same 4–64 KB input over and over lets the M1 learn the input's match outcomes, and a
+benchmark built that way shows our encoder 7–16% behind libzstd at equal instruction counts. With a different body each
+call, both sides cost 30% more cycles and the gap becomes −2.3 to +0.7%. A benchmark that repeats one small input
+measures the predictor's memory as much as the code.
 <!-- src: general background (counters, history-indexed tables: Hennessy and Patterson); LESSONS.md "Compressing one input over and over lets the branch predictor learn it" (M1's predictor memorizes a 4–64 KB input's match outcomes; 7–16% behind libzstd at level 3 with instructions at parity; a different body each call cost both sides 30% more cycles) -->
 
 A loop's own branch is the easy case: taken 999 times and not taken once, it is right 999 times in 1,000 even if the
@@ -594,24 +581,24 @@ because the data is the entropy the compressor is removing.
 
 The measured example is the LZMA range decoder, the arithmetic decoder that turns LZMA's compressed bits back into
 symbols. LLVM (the optimizer and code generator inside the Swift compiler, [section 4.1](#41-the-pipeline-sil-then-llvm)) turned `one ? 1 : 0` (the next
-decoded bit) into a branch that mispredicted about half the literal bits. Taking the bit from the arithmetic borrow
-instead, `(UInt64(code) &- UInt64(bound)) >> 63`, removed the branch and cut cycles by 20%. The other branch in that
+decoded bit) into a branch that mispredicts about half the literal bits. Taking the bit from the arithmetic borrow
+instead, `(UInt64(code) &- UInt64(bound)) >> 63`, removes the branch and cuts cycles by 20%. The other branch in that
 loop, the normalization test, predicts well: every branchless form of it was 2–10% slower. Whether arithmetic beats a
 branch depends on how well the branch predicts.
 <!-- src: AGENTS.md "LZMA decoding (the decoder agent)" (one ? 1 : 0; borrow bit cut cycles 20%; normalization branchless forms 2–10% slower) -->
 
-The counters show it in cycles. The first LZMA decoder, built like the C reference, discarded 52% of its cycles to
-mispredictions (Compression's own decoder: 34%) and lost 32% of its cycles in the front end (against 8%), with 67% more
-branches per byte; after the borrow-bit and deferred-normalization changes, about 27% were discarded on one stream. In
-the Zstandard encoder's `dfast` strategy (level 3 on dickens), about 40% of cycles were discarded, and 70% of the
-mispredictions were in the match tests themselves; the fix made each test one compare with nothing to branch on before
-it. "Discarded" is the share of cycles spent on work that was thrown away, and `Tools/counters`
-reports it (section 5).
+The counters show it in cycles. An LZMA decoder built like the C reference discards 52% of its cycles to
+mispredictions (Apple's Compression framework: 34%) and loses 32% of its cycles in the front end (against 8%), with 67%
+more branches per byte; with the borrow bit and deferred normalization, about 27% are discarded on one stream. In the
+Zstandard encoder's `dfast` strategy (level 3 on the `dickens` test file), about 40% of cycles are discarded when the
+match tests branch, and 70% of the mispredictions are in those tests; the fix makes each test one compare with nothing
+to branch on before it. "Discarded" is the share of cycles spent on work that is thrown away, and the CPU Counters
+instrument in Instruments reports it (section 5).
 <!-- src: Bytes/Benchmarks/RESULTS.md (LZMA decoder table and paragraph: "52% of its cycles discarded (mispredictions) and 32% lost in the front end, against Compression's 34% and 8%, with 67% more branches per byte (13.5 against 8.1)"; "After step 7, seg0 was 27% discarded"); LESSONS.md "Branch mispredictions bound dfast" (dickens level 3: about 40% of cycles discarded, 70% of the mispredictions the match tests themselves); Tools/README.md "counters" (bottlenecks: useful / discarded / delivery / processing) -->
 
 A lookup written as control flow is the same trap. Base64's character lookup as a `switch` over ranges, or as an `if`
-chain (LLVM compiles the two identically), ran 2.4–6.3x slower than a table on random input, with 36–49% of its cycles
-discarded, at the same or fewer instructions; a patterned fixture made the same code 2–3x faster, so a branchy
+chain (LLVM compiles the two identically), runs 2.4–6.3x slower than a table on random input, with 36–49% of its cycles
+discarded, at the same or fewer instructions. Patterned input makes the same code 2–3x faster, so a branchy
 version has to be measured on input as random as the real data.
 <!-- src: LESSONS.md "Counting in vector lanes, and probing a core that prefetches pointers (2026-12-17)" ("A lookup written as control flow mispredicts on random data": 2.4–6.3x slower than a table, 36–49% of cycles discarded; patterned fixture 2–3x faster); FastSwiftExamples/RESULTS.md "Side experiment: the lookup as a `switch` or an `if` chain (2026-12-17)" -->
 
@@ -639,20 +626,21 @@ The M1 has room for about 60 stores in flight.
 
 Forwarding is not free. A third-party measurement of the M1 gives a store followed by a load of the same address a
 turnaround of "five or six cycles", against 3 for a load that hits L1. A chain carried through memory (store, reload,
-compute, store again) pays that on every link, on top of the arithmetic. Two Bytes cases show it. The bit writer reloaded
-the partly written byte from memory on every bit write, so consecutive writes waited on forwarding; it now keeps the
-byte in a register (`_partial` in `BytesWriter`). And LZRAVEN's literal decoder computed the next context from the whole
-stored byte, which made each literal's two symbols serial with the next literal's, with a forwarding on top, until the
-context came from the high nibble: mozilla went from 18.0 to 12.7 cycles per byte.
+compute, store again) pays that on every link, on top of the arithmetic. Two cases show it. A bit writer that reloads
+the partly written byte from memory on every bit write makes consecutive writes wait on forwarding, so `BytesWriter`
+keeps that byte in a register. And in our decoder for LZRAVEN (one of Apple's compression formats), computing the next
+literal's context from the whole stored byte makes each literal's two symbols serial with the next literal's, with a
+forwarding on top. Taking the context from the high nibble moves the `mozilla` test file from 18.0 to 12.7 cycles per
+byte.
 <!-- src: https://github.com/ocxtal/insn_bench_aarch64/blob/master/optimization_notes_apple_m1.md ("Turnaround latency for a load operation from the same address after a store ... looks like five or six cycles", fetched 2026-11-27, a third-party measurement of the M1); Dougall Johnson page (stores ~60 in flight); Bytes/Sources/Bytes/BytesWriter.swift `_partial` comment ("that reload made consecutive bit writes wait on store-to-load forwarding"); Bytes/Benchmarks/RESULTS.md "Fixes found while measuring (all in `BytesWriter`)" (bit writes reloaded the partly written byte); Bytes/Benchmarks/RESULTS-lzraven.md via Bytes/OPTIMIZATION.md (old) "Find what the load is waiting on" (18.0 to 12.7 cycles per byte, "with a store-to-load forwarding on top") -->
 
 Stores are also where the two machines differ most. On the M1 Max, copies of short-distance back-references (a
-decompressor copying bytes it wrote 1–7 positions earlier) are 1.6–1.85x slower than on the M3 at identical instruction counts, and plain stores are 1.85x slower (114
-against 62 GB/s). The cause of that gap is not known. The first guess was partial-width loads that cannot forward from
-recent stores, and it was not probed; a later change showed the guess blamed the wrong thing for the slow path itself: the
-old distance-2–7 copy took 3x the instructions of the distance-8 copy because it went through an out-of-line variable-width
-fill, and replacing it with one 16-byte load, two `tbl`s, and stores from registers (so no load waits on a store) cut those rows
-from 27.4–34.0 µs to 12.5–12.8 µs on the M1 Max. The machine-to-machine ratio was measured before that change.
+decompressor copying bytes it wrote 1–7 positions earlier) are 1.6–1.85x slower than on the M3 at identical instruction
+counts, and plain stores are 1.85x slower (62 against 114 GB/s). We don't know the cause of that gap. The shape of the
+copy matters more than the gap: a distance-2–7 copy through an out-of-line variable-width fill takes 3x the
+instructions of a distance-8 copy, while one 16-byte load, two `tbl`s, and stores from registers (so no load waits on a
+store) cut those rows from 27.4–34.0 µs to 12.5–12.8 µs on the M1 Max. The 1.85x ratio between the machines is for the
+slower path.
 <!-- src: Bytes/OPTIMIZATION.md (old) §15 "What did not help" (1.6–1.85x for the back-references); Bytes/Benchmarks/RESULTS.md "Not done" ("Raw SIMD stores run 62 GB/s on the M1 Max"; M1 Max side) and "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks row "Write: Raw SIMD store (reference), in cache (4 MB)" 36,639 ns (114 GB/s; was 113 on the M3 in that note), 114/62 = 1.85; forwarding "consistent with ... but no probe was run"); Writeups/M1-Max-vs-M3-Ultra.md "Short copies" ("A guess ... not probed"); correction: Bytes/Benchmarks/RESULTS.md "2026-11-27, later: short back-references from registers" (distances 2–7, 3–32 B: 27.4–34.0 µs → 12.5–12.8 µs, `copyShortMatch`), LESSONS.md "A short back-reference is a pattern, not a copy" ("The note blamed store forwarding; the instruction counts (3x a distance-8 copy) said the path") -->
 
 ### 1.7 Performance cores, efficiency cores, and clocks
@@ -664,10 +652,13 @@ counts are identical on both machines, one M1 Max core takes 1.31x as long as on
 instead: the parallel codecs are 2.4x apart.
 <!-- src: Writeups/M1-Max-vs-M3-Ultra.md "The short version" items 1-2 (1.31; clock 1.25; 4%; 2.4x for parallel codecs) -->
 
-E cores change how work should be split. On the M1 Max, the two E cores added 3–9% to the parallel DEFLATE encoder,
-whose workers take the next chunk from a queue. They cost the parallel decoder 20–35% while its segments were split
-evenly across lanes (parallel workers; the word also names a SIMD register's slots, [section 2.1](#21-what-simd-is)); since the decoder
-started taking segments from a queue too, they make it 7–12% faster. On the M3 Ultra every core (32 lanes) is now faster than the 24 performance cores alone (level 6 decoding of the Silesia mozilla file: 2.9 ms at 24 lanes, 2.5 ms at 32 in the 2026-12-16 probe set (3.0 and 2.5 on 2026-11-29); 3.0 and 2.8 ms on 2026-11-20, whose decode rows run 5–14% slower than the later sets' at most lane counts). Part II (["Static splits and efficiency cores"](OPTIMIZATION.md#static-splits-and-efficiency-cores)) has the measurements.
+E cores change how work should be split. On the M1 Max, the two E cores add 3–9% to our parallel DEFLATE encoder,
+whose workers take the next chunk from a queue. A decoder that splits its segments evenly across lanes (parallel
+workers; the word also names a SIMD register's slots, [section 2.1](#21-what-simd-is)) loses 20–35% with them; one that
+also takes segments from a queue gains 7–12%. On the M3 Ultra, all 32 cores are faster than the 24 performance cores
+alone: level 6 decoding of the `mozilla` file from the Silesia test corpus takes 2.9 ms at 24 lanes and 2.5 ms at 32.
+Part II (["Static splits and efficiency cores"](OPTIMIZATION.md#static-splits-and-efficiency-cores)) has the
+measurements.
 <!-- src: Tools/probes/results/M3-Ultra-2026-12-16/lanes.tsv (mozilla level 6 decode: 24 lanes 2.9 ms, 32 lanes 2.5; dickens level 6: 0.7 and 0.6); Tools/probes/results/M3-Ultra-2026-11-29/lanes.tsv (mozilla level 6 decode: 24 lanes 3.0 ms, 32 lanes 2.5; dickens level 6: 0.7 and 0.6) against M3-Ultra-2026-11-20/lanes.tsv (3.0, 2.8; 0.7, 0.7), segments.tsv identical in segment counts; Bytes/Benchmarks/RESULTS.md "Parallel lanes: the efficiency cores help both codecs now" (re-run 2026-11-21); "2026-11-20, parallel DEFLATE: no fallback at any lane count; joins overlap decoding" (32 lanes up to 23% less time than 24); AGENTS.md "Efficiency cores" lesson and "Speculation must fail locally" -->
 
 #### What differs between the two kinds
@@ -683,20 +674,21 @@ values:
 | L2 | 16 MB, shared by 6 cores | 4 MB, shared by 4 cores |
 
 The M1 Max's P cluster has 12 MB of L2. A job that is not split evenly, or a latency-bound thread, runs at the speed of the core it
-lands on. The slowest segment of a statically divided job sets its finish time, which is the reason the queue-fed decoder
-gained from the E cores where the evenly split one lost: a worker on an E core simply takes fewer chunks.
+lands on. The slowest segment of a statically divided job sets its finish time, which is why a queue-fed decoder gains
+from the E cores where an evenly split one loses: a worker on an E core takes fewer chunks.
 <!-- src: Tools/probes/results/M3-Ultra-2026-11-29/machine.tsv (hw.perflevel0/1 physicalcpu, l1dcachesize, l1icachesize, l2cachesize, cpusperl2; the same in M3-Ultra-2026-11-20); Writeups/M1-Max-vs-M3-Ultra.md "The machines" table (M1 Max L2 12 MB) -->
 
 #### Where a thread runs, and the clock
 
-macOS chooses the core type from the thread's **quality of service**. The repository's probes ask for
-`QOS_CLASS_USER_INTERACTIVE` so the scheduler places them on a P core. The opposite failure was found in the Nunarchiver
-app: with no frontmost window it ran at background priority on E cores only, and Xcode's `.xip` took over 83 s against 11 s
-for the command-line tool, until the work was started at `.userInitiated`.
+macOS chooses the core type from the thread's **quality of service**. To measure a P core, our test programs ask for
+`QOS_CLASS_USER_INTERACTIVE`. The opposite failure is easy to hit in an app. Unwrap, our archive utility, runs at
+background priority on E cores only when it has no frontmost window, unless the work is started at `.userInitiated`:
+without that, expanding Xcode's `.xip` takes over 83 s against 11 s for the command-line tool.
 
 The clock is not constant either. A P cluster's frequency depends on how many of its cores are busy: on the M3 Ultra under
-load the probe read the clock between 3.58 and 4.06 GHz from one instruction's measurement to the next, which is why the
-probes calibrate cycles next to every measurement and why timings taken while other work runs are unreliable (section 5). On an idle machine the calibration is steady: three before-and-after readings of a dependent add chain gave 4.04–4.05 GHz, and `Tools/cpu-probe freq` read 3.99–4.03.
+load it reads between 3.58 and 4.06 GHz from one instruction's measurement to the next. That is why our tests calibrate
+cycles next to every measurement, and why timings taken while other work runs are unreliable (section 5). On an idle
+machine the clock is steady: a dependent add chain reads 4.04–4.05 GHz, and a separate frequency test 3.99–4.03.
 <!-- src: Tools/probes/README.md "insn" (QOS_CLASS_USER_INTERACTIVE; "on the M3 Ultra under load it read 3.58 to 4.06 GHz between instructions"); Tools/probes/results/M3-Ultra-2026-11-29/insn-clock.tsv (before and after each run: 4.043/4.052, 4.050/4.041, 4.052/4.050, median 4.050) and extra/cpu-probe-freq.tsv (3.987) and cpu-probe-insn.tsv (# clock 4.028 GHz); LESSONS.md "A GUI app working with no frontmost window runs at background QoS" (83 s against 11 s, efficiency cores only, `.userInitiated`) -->
 
 ### 1.8 Putting it together: what limits a loop
@@ -704,7 +696,7 @@ probes calibrate cycles next to every measurement and why timings taken while ot
 Every mechanism above is a way a loop can be limited, and each leaves a different mark. A loop is limited by the first of
 these it reaches, and the fix for one does nothing for another:
 
-| Limit | Mechanism | A measured case in this repository | What helps |
+| Limit | Mechanism | A measured case | What helps |
 |---|---|---|---|
 | Execution units | Too many micro-ops for the pipes (sections 1.1, 1.2) | CRC-32's fold in cache: 16 `pmull` and 8 `eor3` per 128 bytes are 6 cycles at 4 a cycle, 68 GB/s at 3.21 GHz; it reaches 90% | Fewer micro-ops per byte |
 | Dependency chain | Latency, too few independent chains (1.2) | Adler-32's `udot` loop: bound at 3 cycles per 64 B by its 12 vector instructions and its accumulators' `udot` latency; ChaCha20 at 4 against 8 blocks in flight, 1.00 to 1.34 GB/s | More independent chains |
@@ -714,9 +706,9 @@ these it reaches, and the fix for one does nothing for another:
 | Mispredicts | A coin-flip branch (1.5) | LZMA's `one ? 1 : 0`: 52% of cycles discarded, cycles −20% from the borrow bit | Arithmetic or a mask instead of a branch |
 | Forwarding | A value stored, then reloaded on the chain (1.6) | The bit writer's partly written byte; LZRAVEN's literal context, 18.0 to 12.7 cycles per byte | Keep it in a register; compute from the part that is ready first |
 
-[Section 5](#5-measuring) shows how to tell which row a loop is on: `Tools/counters` splits cycles into useful, discarded
-(row 6), delivery (the front end), and processing (the back end), and `Tools/loops` and `Tools/mca` show the instructions
-and a lower bound on their time.
+[Section 5](#5-measuring) shows how to tell which row a loop is on. The CPU Counters instrument splits cycles into
+useful, discarded (row 6), delivery (the front end), and processing (the back end); disassembly shows the instructions,
+and `llvm-mca` estimates a lower bound on their time.
 <!-- src: Bytes/Benchmarks/RESULTS.md "CRC-32: nothing to gain, and the 2.4x was noise" (16 pmull and 8 eor3 per 128 bytes, 6 cycles, 68 GB/s at 3.21 GHz, reaches 90%; 57–62 GB/s from memory) and Writeups/M1-Max-vs-M3-Ultra.md "M1 Max-specific optimizations explored" (Adler-32 "bound at 3 cycles per 64 bytes by both its 12 vector instructions and its accumulators' udot latency"); AGENTS.md "Register pressure beats instruction choice" (264 to 323); Bytes/Benchmarks/RESULTS.md "2026-11-19, bzip2 decoding" (inverse-BWT walk split into 24 interleaved walks; a dependent load per byte); LZMA row as in section 1.5; Tools/README.md "counters" -->
 
 ## 2. SIMD and NEON
@@ -729,9 +721,7 @@ the lanes for each. [Section 2.1](#21-what-simd-is) explains what a vector regis
 handles the end of its input; 2.3 to 2.9 take the instruction families one at a time; [2.10](#210-reaching-these-from-swift)
 shows how Swift reaches them; [2.11](#211-the-families-side-by-side) puts them in one table.
 
-Every lane value in the figures was computed by a model that was compared, lane by lane, with the real instruction's
-result on Apple silicon (probe `probes/found-simd/lanes.c`, Xcode 27.3's clang, run on the machine this document was
-written on). Arm's reference for each instruction is linked where the instruction first appears; the index is
+Every lane value in the figures matches the real instruction's result on Apple silicon, lane by lane. Arm's reference for each instruction is linked where the instruction first appears; the index is
 [the A64 SIMD and floating-point instruction list](https://developer.arm.com/documentation/ddi0602/latest/SIMD-FP-Instructions).
 
 ### 2.1 What SIMD is
@@ -777,7 +767,7 @@ from memory; on this little-endian CPU a wide lane's value is its bytes read las
 Arm's reference: [ADD (vector)](https://developer.arm.com/documentation/ddi0602/latest/SIMD-FP-Instructions/ADD--vector---Add--vector--).
 <!-- src: ARM A64 instruction set architecture, ADD (vector) page; the assembler syntax difference is visible in every listing here (Apple's objdump: add.16b v0, v1, v2) -->
 
-The figure shows the same two registers added at all four widths. Switch between them and watch where the carries go:
+The figure shows the same two registers added at all four widths. <!-- web -->Switch between them and watch where the carries go:<!-- /web --><!-- book: Look at where the carries go: -->
 a sum that overflows its lane wraps, and the carry is dropped. The bytes `F0` and `20` wrap to `10` as byte lanes,
 but as the low bytes of the 16-bit lanes `7FF0` and `0120` they give `8110`.
 
@@ -828,13 +818,13 @@ program tells you. "Vectorized" has a precise, checkable meaning here: the hot l
 registers (`q`/`v`), and the **vector instructions** show up when counted at run time.
 <!-- src: Bytes/OPTIMIZATION.md (old) §1 "The compiler vectorizes for you, sometimes" (3–10x); AGENTS.md "Ground rules" ('vectorized' means Tools/loops says vector128 and counters show SIMD work) -->
 
-Here is a loop from a probe: adding one byte buffer into another, `a[i] = a[i] &+ b[i]`, compiled with `swiftc -O`.
+Here is a small loop that adds one byte buffer into another, `a[i] = a[i] &+ b[i]`, compiled with `swiftc -O`.
 Two forms of the same loop are shown (a third is described below); the compiler wrote all of them and picks one at run
 time. In the vector loop, look for the four `add.16b` instructions that do the work and the `ldp` and `stp` pairs
 around them.
 
 ```asm
-; probe: addInPlace(_ a: UnsafeMutablePointer<UInt8>, _ b: UnsafePointer<UInt8>, _ n: Int)   x0 = a, x1 = b, x2 = n
+; example: addInPlace(_ a: UnsafeMutablePointer<UInt8>, _ b: UnsafePointer<UInt8>, _ n: Int)   x0 = a, x1 = b, x2 = n
 ; In the vector loop x9 points 32 bytes into a, x10 points 32 bytes into b, and x11 counts the bytes still to do.
 ; Notation: add.16b means "sixteen 1-byte lanes at once". [x9, #-0x20] is the address x9 - 32 (a negative offset;
 ; x9 is not changed). [x10], #0x40 is post-increment: use x10, then add 64 to it. <L6> is a label (a name for an
@@ -875,8 +865,8 @@ made all of it.
 
 The compiler unrolled the vector loop to four vectors per iteration, which pays for two things. The four loads, adds, and
 stores are independent, so the core overlaps them instead of waiting on a chain ([section 1.2](#12-latency-throughput-and-dependency-chains)).
-And the loop's own bookkeeping, `subs` and `b.ne`, is paid once per 64 bytes instead of once per 16. Step through one
-iteration to see which register each line touches:
+And the loop's own bookkeeping, `subs` and `b.ne`, is paid once per 64 bytes instead of once per 16. <!-- web -->Step through one
+iteration to see which register each line touches:<!-- /web --><!-- book: One iteration, and the registers each line touches: -->
 
 <!-- viz: found-simd-addloop -->
 One iteration of the vector loop moves 64 bytes through eight registers:
@@ -890,15 +880,15 @@ One iteration of the vector loop moves 64 bytes through eight registers:
 | 11–12 | `subs`, `b.ne` | count down by 64; loop while bytes remain |
 <!-- /viz -->
 
-**Lane-by-lane code is the failure mode.** `Tools/loops` labels a loop `+lane-moves` when single lanes are moved into
-a vector one at a time (`mov.b v3[2], w12`, `ins`, `umov`): a shuffle built a lane at a time. [Part II](OPTIMIZATION.md#part-ii-techniques-by-problem) covers how to
-avoid it.
+**Lane-by-lane code is the failure mode.** When single lanes are moved into a vector one at a time (`mov.b v3[2], w12`,
+`ins`, `umov`), a shuffle is being built a lane at a time. [Part II](OPTIMIZATION.md#part-ii-techniques-by-problem)
+covers how to avoid it.
 <!-- src: AGENTS.md "Tools/loops" description (verdicts vector128, vector64, scalar, +lane-moves, +calls) -->
 
 #### A vector loop's layout: main loop, remainder, overlapping last load
 
 Every vector loop has to decide what to do when the input is not a multiple of the vector size. There are three
-answers, and the repository uses two.
+answers, and Bytes uses two.
 
 1. **A scalar or narrower epilogue.** The auto-vectorized loop above runs whole 64-byte blocks, then an 8-byte loop,
    then single bytes. It works for any operation, but the tail runs at scalar speed and adds branches.
@@ -914,8 +904,8 @@ byte a comma?"), an OR of match masks, or an equality test (XOR of the blocks, O
 in-place add above does not: the overlapped bytes would be added twice. ByteScan's doc comments state the rule: the
 test "may see some bytes more than once".
 
-This probe has the same shape as `containsByte(where:)` with a fixed test (compiled with Swift 6.4.4's `swiftc -O`; the
-probe source is `probes/found-simd/layout.swift`):
+This function has the same shape as `containsByte(where:)` with a fixed test (compiled with Swift 6.4.4's
+`swiftc -O`):
 
 ```swift
 @inline(never)
@@ -1001,25 +991,26 @@ Base64 reads 3-byte groups and writes 4-byte groups. The interleaving happens in
 code shaped as "groups in, groups out" gets these instructions from the vectorizer at no extra cost.
 <!-- src: Bytes/OPTIMIZATION.md (old) §13 glossary "Structure loads and stores (ld3, st4)"; Bytes/Benchmarks/RESULTS-base64.md "The ceiling: a C kernel with ld3 and st4" -->
 
-The family is `ld1`, `ld2`, `ld3`, `ld4` and the matching `st1` to `st4`: the digit is the number of registers and also the
-group size. `ld1` with several registers (`ld1 { v0.16b, v1.16b, v2.16b, v3.16b }, [x0]`) loads that many consecutive
-vectors with no deinterleaving, as `ldp q0, q1, [x0]` does for two. Arm's reference:
-[LD3 (multiple structures)](https://developer.arm.com/documentation/ddi0602/latest/SIMD-FP-Instructions/LD3--multiple-structures---Load-multiple-3-element-structures-to-three-registers-),
-[ST4 (multiple structures)](https://developer.arm.com/documentation/ddi0602/latest/SIMD-FP-Instructions/ST4--multiple-structures---Store-multiple-4-element-structures-from-four-registers-).
+The family is `ld1`, `ld2`, `ld3`, `ld4` and the matching `st1` to `st4`: the digit is the number of registers and also
+the group size. `ld1` with several registers (`ld1 { v0.16b, v1.16b, v2.16b, v3.16b }, [x0]`) loads that many
+consecutive vectors with no deinterleaving, as `ldp q0, q1, [x0]` does for two. Arm's reference: [LD3 (multiple
+structures)](https://developer.arm.com/documentation/ddi0602/latest/SIMD-FP-Instructions/LD3--multiple-structures---Load-multiple-3-element-structures-to-three-registers-),
+[ST4 (multiple
+structures)](https://developer.arm.com/documentation/ddi0602/latest/SIMD-FP-Instructions/ST4--multiple-structures---Store-multiple-4-element-structures-from-four-registers-).
 <!-- src: ARM A64 instruction set architecture, LD3 and ST4 (multiple structures) pages; the ld1 multi-register form per the same reference -->
 
 ```asm
-; probe (clang -O2): vld3q_u8 then vst4q_u8; x0 = the input pointer, x1 = the output pointer
+; example (clang -O2): vld3q_u8 then vst4q_u8; x0 = the input pointer, x1 = the output pointer
 ; Notation: ".16b" means sixteen 1-byte lanes; { v0, v1, v2 } is a list of registers one instruction fills or reads.
 ; load 48 bytes from [x0]: v0 = bytes 0,3,6.. v1 = bytes 1,4,7.. v2 = bytes 2,5,8..
 ld3.16b { v0, v1, v2 }, [x0]            ; deinterleaving load of 48 bytes into three registers
-mov.16b v3, v0                          ; (the probe's fourth register: a copy of v0)
+mov.16b v3, v0                          ; (this example's fourth register: a copy of v0)
 st4.16b { v0, v1, v2, v3 }, [x1]        ; store 64 bytes to [x1]: v0[0] v1[0] v2[0] v3[0] v0[1] v1[1] ...
 ```
 
 <!-- src: scratchpad probe c.c `ldst`, `clang -O2 -march=armv8.4-a+crypto+sha3`, disassembled with xcrun objdump -->
 
-Step through the figure for the full path of Base64's encoder: `ld3` splits sixteen 3-byte groups into three registers,
+<!-- web -->Step through the figure for the full path of Base64's encoder:<!-- /web --><!-- book: The figure gives the full path of Base64's encoder: --> `ld3` splits sixteen 3-byte groups into three registers,
 arithmetic turns them into four registers of 6-bit values (and then characters), and `st4` writes the four registers
 back interleaved.
 
@@ -1035,7 +1026,7 @@ st4:      memory = v22[0] v23[0] v24[0] v25[0] | v22[1] v23[1] v24[1] v25[1] | �
 ```
 <!-- /viz -->
 
-The same instructions appear in real code. The portable Base64 encoder in `BytesBase64` is written as plain Swift loops
+The same instructions appear in real code. The portable Base64 encoder in `BytesBase64` (Bytes' Base64 module) is written as plain Swift loops
 over typed spans of 3-byte and 4-byte groups (a span is a view of contiguous memory, in effect a pointer and a
 count; Part I, ["Borrowed memory: spans and `InlineArray`"](OPTIMIZATION.md#1-borrowed-memory-spans-and-inlinearray)), and LLVM turned it into this. The middle (the arithmetic
 that maps each 6-bit value to a character) is elided with `…`.
@@ -1059,16 +1050,17 @@ that maps each 6-bit value to a character) is elided with `…`.
   b.ne  <L8>                            ; if groups remain (result not zero), loop
 ```
 
-<!-- src: objdump of Bytes/.build/agent-tools/BytesBase64.o (built 2026-11-19), the loop at offsets db0–ee8 (the portable encode(_:into:alphabet:) kernel); constants 0x66/0x4c/0x42/0x41 = 128 − 26/52/62/63 per RESULTS-base64.md "How it got here" ("Arithmetic masks, (v + 128 - k) >> 7 ... add + cmlt per test") -->
+<!-- src: objdump of Bytes/.build/agent-tools/BytesBase64.o (release, Swift 6.4.4), the loop at offsets d80–eb8 (the portable encode(_:into:alphabet:) kernel); constants 0x66/0x4c/0x42/0x41 = 128 − 26/52/62/63 per RESULTS-base64.md "How it got here" ("Arithmetic masks, (v + 128 - k) >> 7 ... add + cmlt per test") -->
 
 No source line says `ld3` or `st4`, and no table lookup is in the loop. The loop is 79 instructions per 48 bytes in the
-object shown here (the record measured 77 with Swift 6.4.2), and they are mostly the arithmetic character mapping: an
-`add` and a `cmlt` per range test where a single `cmhi` would do.
-<!-- src: count of the listing's loop (0xdb0–0xee8, 79 instructions); Bytes/Benchmarks/RESULTS-base64.md "Toolchains" ("Portable groups (ld3, st4) | 77" with 6.4.2) and "How it got here" (add + cmlt per test where a single cmhi would do) -->
+object shown here, and they are mostly the arithmetic character mapping: an `add` and a `cmlt` per range test where a
+single `cmhi` would do.
+<!-- src: count of the listing's loop (0xdb0–0xee8, 79 instructions); current Bytes/.build release BytesBase64.o (2026-12-22): the same 79; RESULTS-base64.md "How it got here" (add + cmlt per test where a single cmhi would do) -->
 
 The structure loads are not always the fastest way to deinterleave. On the M3, `ld4` and `st3` did not beat shuffles built
 from `uzp` and `tbl`, and in the HTTP scanner the `ld4` load (2 cycles of load throughput for 64 bytes,
-against 1.33 for four plain loads, with longer latency; `Tools/cpu-probe` on the M3 Ultra measures 2.0 and 1.39 cycles for 64 bytes with a four-register `ld4` and a four-register `ld1`) cost 4–14% more cycles than packing the mask with ANDs and adds
+against 1.33 for four plain loads, with longer latency; on the M3 Ultra a four-register `ld4` measures 2.0 cycles for
+64 bytes and a four-register `ld1` 1.39) costs 4–14% more cycles than packing the mask with ANDs and adds
 despite 5% fewer instructions ([section 2.5](#25-rearranging-lanes-zip-uzp-ext) and [2.6](#26-comparing-and-reducing-cmeq-cmhs-umaxv)).
 <!-- src: Tools/probes/results/M3-Ultra-2026-11-29/extra/cpu-probe-insn.tsv (ld4 (64 B, no chain) 0.50 per cycle; ld1 x4 (64 B, no chain) 0.72 per cycle); AGENTS.md "On M3, NEON ld4/st3 didn't beat uzp and tbl shuffles"; Bytes/Sources/CBytesNEON/include/CBytesNEON.h bytes_movemask64 comment (HTTPBytes/RESULTS.md 2026-11-23: ld4 2 cycles of load throughput for 64 bytes against 1.33 for four plain loads; 4–14% more cycles despite 5% fewer instructions) -->
 
@@ -1088,9 +1080,9 @@ Arm's reference: [TBL](https://developer.arm.com/documentation/ddi0602/latest/SI
 The index is also data in a register, which is what makes `tbl` powerful: the permutation can be computed. With a
 constant index it is a fixed shuffle (picking every third byte of 48 deinterleaves them, as `ld3` does). With a
 computed index it is a lookup table with 16 lookups per instruction, as in Base64 (6-bit value in, character out) or a
-nibble classifier (4-bit value in, a class out). The figure uses the 64-byte Base64 alphabet as the table. Choose how
+nibble classifier (4-bit value in, a class out). The figure uses the 64-byte Base64 alphabet as the table. <!-- web -->Choose how
 many registers the table spans and whether out-of-range lanes give 0 (`tbl`) or keep a fallback (`tbx`), then step
-through the lanes:
+through the lanes:<!-- /web --><!-- book: Lane by lane: -->
 
 <!-- viz: found-simd-tbl -->
 Table: the Base64 alphabet `A–Z a–z 0–9 + /` (byte `i` of the table is the `i`th character). Index vector, lane 0 first:
@@ -1118,7 +1110,7 @@ Table: the Base64 alphabet `A–Z a–z 0–9 + /` (byte `i` of the table is the
 <!-- src: probes/found-simd/lanes.c, "fig tbl1…4" and "fig tbx4" lines (vqtbl1q_u8, vqtbl2q_u8, vqtbl3q_u8, vqtbl4q_u8, vqtbx4q_u8 run on Apple silicon) -->
 
 ```asm
-; probe (clang -O2): vqtbl4q_u8(table, idx), a lookup in a 64-byte table held in v0..v3; v4 holds the 16 indices
+; example (clang -O2): vqtbl4q_u8(table, idx), a lookup in a 64-byte table held in v0..v3; v4 holds the 16 indices
 ; Notation: ".16b" is sixteen 1-byte lanes; { v0, v1, v2, v3 } is the four registers read together as one 64-byte table.
 tbl.16b v0, { v0, v1, v2, v3 }, v4      ; v0[i] = table[v4[i]] for each of the 16 lanes (0 if v4[i] >= 64)
 ```
@@ -1139,10 +1131,11 @@ the caller. `lookup(in:keepingOutOfRange:)` is `tbx`: passing the result of a 64
 `tbx` (with the indices less 64) extends the table by 16 bytes, an 80-byte table in five registers.
 <!-- src: Bytes/Sources/Bytes/ByteLookup.swift ByteLanes.lookup(in:) doc comments (the Base64 example; "a 64-byte lookup, then this with the indices less 64, is an 80-byte table in five table registers"); Bytes/Sources/CBytesNEON/include/CBytesNEON.h bytes_table4 (vqtbl4q_u8) -->
 
-The records count a `tbl` or `tbx` on the M3 as one micro-op per table register, so a 4-register lookup is much more
+We count a `tbl` or `tbx` on the M3 as one micro-op per table register, so a 4-register lookup is much more
 expensive than a 1-register one (on the M1 Max, measured, a 4-register `tbl` takes 3 vector slots and a 4-register `tbx`
-4; [section 1.1](#11-instructions-pipelines-and-issue-width)). For this reason Base64's decoder went from a 128-byte table (a 64-byte `tbl` plus a 64-byte `tbx`) to an
-80-byte window (64 + 16 bytes), and gained 11% (69 to 61 micro-ops per block).
+4; [section 1.1](#11-instructions-pipelines-and-issue-width)). So Base64's decoder uses an 80-byte window (64 + 16
+bytes) rather than a 128-byte table (a 64-byte `tbl` plus a 64-byte `tbx`): 61 micro-ops a block against 69, and 11%
+faster.
 <!-- src: AGENTS.md "On M3, NEON ld4/st3 didn't beat uzp and tbl shuffles" (each tbl/tbx costs one per table register; 128-byte table, tbl + tbx on 64 each, to an 80-byte window, 69 to 61 micro-ops, +11%); Bytes/Benchmarks/RESULTS.md "What the cores can do" (4-register tbl three slots, tbx four) -->
 
 The measured costs on one M1 Max P core:
@@ -1158,14 +1151,16 @@ The measured costs on one M1 Max P core:
 
 <!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do: instruction and memory measurements (one P core)" table (re-run 2026-11-21) and the paragraph after it ("a multi-register tbl costs one vector slot per table register after the first (2 registers: 1; 3: 2; 4: 3), and a tbx one per register") -->
 
-The M3 Ultra's P core gives the same table: `tbl` with 1 or 2 registers and `tbx` with 1 run 4 per cycle at 2 cycles of latency, `tbl` with 3 registers 2.0 per cycle, `tbx` with 2 registers 2.0, `tbx` with 3 registers 1.2, and `tbx` with 4 registers 0.96–1.0. The 4-register `tbl` is bimodal there: a run reads either about 1.08 or about 1.3–1.39 per cycle (1.29–1.33 in three runs on 2026-11-29, 1.08 in the earlier set, 1.01 in a fourth), so quote it as a range and rerun it before reading much into one value.
+The M3 Ultra's P core gives the same table: `tbl` with 1 or 2 registers and `tbx` with 1 run 4 per cycle at 2 cycles of
+latency, `tbl` with 3 registers 2.0 per cycle, `tbx` with 2 registers 2.0, `tbx` with 3 registers 1.2, and `tbx` with 4
+registers 0.96–1.0. The 4-register `tbl` is bimodal there: a run reads either about 1.08 or about 1.3–1.39 per cycle,
+so treat it as a range.
 <!-- src: Tools/probes/results/M3-Ultra-2026-11-29/insn.tsv (tbl 4 regs 1.29 per cycle at 16 chains, 5.06 latency; tbl 3 regs 1.99 at 8 chains; tbx 4 regs 1.00 at 8 chains), extra/insn-tbl-rerun1.tsv (tbl 4 regs 1.30, tbl 3 regs 2.00), insn-tbl-rerun2.tsv (1.33, 1.98), insn-tbx-rerun1.tsv (tbx 2 regs 2.00, tbx 4 regs 1.00), cpu-probe-insn.tsv (tbl 4 regs 1.01 per cycle at 4.23 latency; tbx 3 regs 1.22; tbx 4 regs 0.96); M3-Ultra-2026-11-20/insn.tsv (tbl 4 regs 1.08, tbl 3 regs 1.59 at 8 chains and 2.05 at 16: a loaded run), Tools/probes/README.md "Result sets" (bimodal 1.08–1.39) -->
 
-A later change used the `tbl` rule directly. An out-of-range `tbl` lane is 0, so the Base64 decoder stores its window
-complemented (0 for the characters that are not in the alphabet). The first lookup is a 4-register `tbl` and one `mvn`
-restores the values, where a 4-register `tbx` also needed a vector of `0xFF` built for it: 4 vector slots against 5 per
-16 characters. At 1 KB and 16 KB of text the decoder took 11.6% and 5.6% less time, and at 1 MB 8.5% less (M1 Max,
-baselines `b64-old-1` and `b64-new-2`).
+The Base64 decoder also uses the rule that an out-of-range `tbl` lane is 0: it stores its window complemented (0 for
+the characters that are not in the alphabet). The first lookup is then a 4-register `tbl` and one `mvn` restores the
+values, where a 4-register `tbx` also needs a vector of `0xFF` built for it: 4 vector slots against 5 per 16
+characters. On the M1 Max that takes 11.6% less time at 1 KB of text, 5.6% less at 16 KB, and 8.5% less at 1 MB.
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-27, later: …" ("Base64's decoder keeps its window of values complemented…", table: 1 KB / 16 KB −11.6% / −5.6%, 1 MB / 64 MB −8.5% / −8.0%); LESSONS.md "Out-of-range lanes of tbl are 0, so store a table complemented" -->
 
 ### 2.5 Rearranging lanes: `zip`, `uzp`, `ext`
@@ -1181,7 +1176,7 @@ Arm's reference: [ZIP1](https://developer.arm.com/documentation/ddi0602/latest/S
 <!-- src: ARM A64 instruction set architecture, ZIP1/ZIP2, UZP1/UZP2, EXT pages -->
 
 ```asm
-; probes (clang -O2): three separate one-line functions, each with a in v0 and b in v1, the result written to v0
+; examples (clang -O2): three separate one-line functions, each with a in v0 and b in v1, the result written to v0
 ; Notation: ".16b" is sixteen 1-byte lanes; "a3" below means lane 3 of a. The destination is the first operand.
 zip1.16b v0, v0, v1                     ; v0 = a0 b0 a1 b1 ... a7 b7   (low halves of a and b interleaved)
 ext.16b  v0, v0, v1, #0x4               ; v0 = bytes 4..15 of a, then bytes 0..3 of b   (a window starting at byte 4)
@@ -1206,19 +1201,18 @@ Each result lane is the input lane named (`a3` is lane 3 of the first operand, `
 <!-- src: probes/found-simd/lanes.c zip1, zip2, uzp1, uzp2, ext4 lines (the lane model in viz/found-simd.js reproduces all five exactly: probes/found-simd/check-model.mjs) -->
 
 These are cheap: on an M1 Max, `zip1`, `uzp1`, `ext`, and one- or two-register `tbl` all run 4 per cycle with 2 cycles of
-latency. Replacing four 4-register `tbl`s with eight `zip`s made Base64 encoding 15% faster in the Swift encoder at
-1 MB (18.9 → 21.7 GB/s) and 12% faster in the C kernels of the same design (19.5 → 21.8 GB/s). An earlier 2.3x cut in
-instruction count had not helped, because the loop is bound by `tbl` throughput rather than by instruction count.
+latency. Interleaving with eight `zip`s instead of four 4-register `tbl`s makes Base64 encoding 15% faster in the Swift
+encoder at 1 MB (21.7 against 18.9 GB/s) and 12% faster in C kernels of the same design (21.8 against 19.5 GB/s).
+Cutting the instruction count 2.3x had not helped, because the loop is bound by `tbl` throughput.
 <!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do" table (zip1, uzp1, ext: 2 / 4); Bytes/Benchmarks/RESULTS-base64.md "How it got here" table (tbl-spans 18.9 → zip 21.7 GB/s at 1 MB) and "The ceiling" table (19.5 → 21.8, "gained 12%") -->
 
-Two rounds of zips make `st4`, and two rounds of `uzp`s make `ld4`. Bytes has both as `ByteLanes.interleave(_:_:_:_:)` and
-`ByteLanes.deinterleave(_:_:_:_:)`, Swift over `CBytesNEON`'s one-instruction wrappers (`bytes_zip1`, `bytes_zip2`,
-`bytes_zip1_pairs`, `bytes_zip2_pairs`, `bytes_uzp1`, `bytes_uzp2`; the whole sequence was once
-two C functions, `bytes_interleave4` and `bytes_deinterleave4`). For four vectors `a`, `b`, `c`, `d`, the first round
-zips bytes of `(a, b)` and `(c, d)`, and the
-second zips the 16-bit pairs of those results. The code takes care that LLVM does not merge each pair of zips into one
-shuffle of four vectors, which ARM64 can build only a lane at a time (measured: 1 `zip` and 14 inserts instead of 3 `zip`s
-per vector), by an empty `asm` statement between the rounds (`bytes_opaque4`).
+Two rounds of zips make `st4`, and two rounds of `uzp`s make `ld4`. Bytes has both as `ByteLanes.interleave(_:_:_:_:)`
+and `ByteLanes.deinterleave(_:_:_:_:)`, Swift over `CBytesNEON`'s one-instruction wrappers (`bytes_zip1`, `bytes_zip2`,
+`bytes_zip1_pairs`, `bytes_zip2_pairs`, `bytes_uzp1`, `bytes_uzp2`). For four vectors `a`, `b`, `c`, `d`, the first
+round zips bytes of `(a, b)` and `(c, d)`, and the second zips the 16-bit pairs of those results. The code takes care
+that LLVM does not merge each pair of zips into one shuffle of four vectors, which ARM64 can build only a lane at a time
+(measured: 1 `zip` and 14 inserts instead of 3 `zip`s per vector), by an empty `asm` statement between the rounds
+(`bytes_opaque4`).
 
 <!-- viz: found-simd-interleave4 -->
 ```
@@ -1249,10 +1243,10 @@ branch; a vector loop writes the comparison as data, where every lane carries it
 with the bitwise instructions (`and` for "both", `orr` for "either", `bsl` to select between two vectors by a mask). The
 branch is left for later, one decision per 16 bytes instead of one per byte. Where `cmeq` has no exact form, the other
 compares are `cmhi` (unsigned higher), `cmgt`, `cmlt`, and `cmtst`; Swift's `.<` on `SIMD16<UInt8>` compiled to `cmhi`
-with the operands swapped in the probe for [section 2.10](#210-reaching-these-from-swift).
+with the operands swapped in the functions behind the table in [section 2.10](#210-reaching-these-from-swift).
 
 ```asm
-; probe (clang -O2): vmaxvq_u8(v); the argument v arrives in v0
+; example (clang -O2): vmaxvq_u8(v); the argument v arrives in v0
 ; Notation: b0 is the low byte of v0 and s0 its low 32 bits; the same register under different widths. w0 is the low
 ; half of x0.
 umaxv.16b b0, v0                        ; b0 = the largest of the 16 byte lanes of v0
@@ -1262,11 +1256,11 @@ fmov    w0, s0                          ; copy it from the vector register to a 
 <!-- src: scratchpad probe c.c `maxv` -->
 
 The Swift standard library's `any(_:)`, applied to the mask a `SIMD16<UInt8>` comparison returns, should be this, and
-sometimes is: AGENTS.md records that on 6.4 `any()`/`all()` are inlined as `umaxv` in some loops and out-of-line calls
-elsewhere. A probe shows the call:
+sometimes is: on Swift 6.4, `any()`/`all()` are inlined as `umaxv` in some loops and are out-of-line calls elsewhere. A
+small function shows the call:
 
 ```asm
-; probe: func anyZero(_ v: SIMD16<UInt8>) -> Bool { any(v .== SIMD16(repeating: 0)) }   (Swift 6.4.4)
+; example: func anyZero(_ v: SIMD16<UInt8>) -> Bool { any(v .== SIMD16(repeating: 0)) }   (Swift 6.4.4)
 ; v arrives in v0. Notation: [sp, #-0x10]! is pre-index: sp is lowered by 16 first, then used as the address (the "!").
 ; [sp], #0x10 is post-index: use sp, then raise it by 16. x29 is the frame pointer, x30 the return address.
   stp   x29, x30, [sp, #-0x10]!         ; save x29 and x30 on the stack (the call below overwrites x30)
@@ -1282,7 +1276,7 @@ elsewhere. A probe shows the call:
 
 This is why Bytes' `ByteLanes` builds its tests from wrapping arithmetic and bitwise operations (Part I, ["Scanning and
 shuffles: `ByteLanes`, `ByteMatches`, `GroupShuffle`, `CBytesNEON`"](OPTIMIZATION.md#7-scanning-and-shuffles-bytelanes-bytematches-groupshuffle-cbytesneon)).
-`ByteMatches.any` ORs the two 64-bit halves of the mask as integers instead of reducing across lanes; the probe above
+`ByteMatches.any` ORs the two 64-bit halves of the mask as integers instead of reducing across lanes; the listing above
 ends with exactly that: `dup.2d`, `orr`, `fmov`, `cmp`, `cset`.
 <!-- src: Bytes/OPTIMIZATION.md (old) §8 "Which SIMD16 operations are safe on Swift 6.4"; Bytes/Sources/Bytes/ByteScan.swift ByteMatches.any ("the two halves ORed as 64-bit words, rather than a reduction across lanes"); the dup.2d/orr/fmov tail is in the containsComma listing in section 2.2 -->
 
@@ -1290,14 +1284,14 @@ ends with exactly that: `dup.2d`, `orr`, `fmov`, `cmp`, `cset`.
 
 Knowing that some lane matched is half the job: a scanner wants to know *which* lane. x86 has an instruction (`pmovmskb`) that
 gathers one bit per lane into a general-purpose register, where a bit scan finds the lane. NEON has no such instruction,
-so the repository builds it from smaller ones. `ByteMatches.nibbleMask` packs the mask to four bits per lane with four
+so Bytes builds it from smaller ones. `ByteMatches.nibbleMask` packs the mask to four bits per lane with four
 instructions: a compare against zero to spread each lane's high bit through the whole lane (`sshr` by 7, which LLVM
 writes `cmlt #0`), `shrn` to shift each pair of lanes right by 4 and narrow to bytes, `fmov` to a general-purpose
 register, and an `and` that keeps one bit per nibble. Lane `i` lands in bit `4i + 3`. `firstIndex` is then a trailing-zero
 count divided by 4.
 
 ```swift
-// Bytes/Sources/Bytes/ByteScan.swift, ByteMatches.nibbleMask (little-endian path)
+// ByteMatches.nibbleMask (little-endian path)
 let full = bitCast(bitCast(highBits, to: SIMD16<Int8>.self) &>> 7, to: SIMD16<UInt8>.self)
 let pairs = bitCast(full, to: SIMD8<UInt16>.self)
 let narrowed = (pairs &>> 4)._lowBytes
@@ -1307,7 +1301,7 @@ return bitCast(narrowed, to: UInt64.self) & 0x8888_8888_8888_8888
 ```
 
 ```asm
-; probe (clang -O2): the same four instructions, then the bit scan (ARM64 has no count-trailing-zeros: rbit, then clz)
+; example (clang -O2): the same four instructions, then the bit scan (ARM64 has no count-trailing-zeros: rbit, then clz)
 ; v0 holds the match mask on entry. Notation: ".16b" is sixteen byte lanes and ".8b" the eight lanes of the low half;
 ; d0 is the low 64 bits of v0; x8 and w8 are the same register, 64 and low 32 bits.
 cmlt.16b v0, v0, #0                     ; each lane becomes all ones if its high bit was set (it is negative), else 0
@@ -1327,7 +1321,7 @@ position within a byte (`1, 2, 4, …, 128`) and sums them with three rounds of 
 vector instructions for 64 lanes, against four `ByteMatches.bitmask`s' dozen scalar ones each.
 <!-- src: Bytes/Sources/Bytes/ByteBlock.swift `gather` and its comments (9 vector instructions for 64 lanes, against four ByteMatches.bitmask's dozen scalar ones each; `bytes_addp` over CBytesNEON.h; the C function `bytes_movemask64` this replaced) -->
 
-Step through the pipeline on a 16-byte line that has commas in lanes 3 and 9. The mask, the packed nibbles, and the final
+<!-- web -->Step through the pipeline on a 16-byte line<!-- /web --><!-- book: The figure follows the pipeline on a 16-byte line --> that has commas in lanes 3 and 9. The mask, the packed nibbles, and the final
 lane come from the real instructions.
 
 <!-- viz: found-simd-mask -->
@@ -1355,7 +1349,7 @@ Arm's reference: [XTN, XTN2](https://developer.arm.com/documentation/ddi0602/lat
 <!-- src: ARM A64 instruction set architecture, XTN/XTN2 and SHRN/SHRN2 pages -->
 
 ```asm
-; probes (clang -O2): two separate one-line functions, each taking eight 16-bit lanes in v0 and returning in v0
+; examples (clang -O2): two separate one-line functions, each taking eight 16-bit lanes in v0 and returning in v0
 ; Notation: the input has eight 16-bit lanes, and ".8b" is the eight byte lanes of the narrowed result (the low half).
 xtn.8b  v0, v0                          ; 8 x 16-bit lanes -> 8 bytes (the low byte of each lane)
 shrn.8b v0, v0, #0x4                    ; shift each 16-bit lane right by 4, then keep the low byte
@@ -1387,19 +1381,16 @@ from two vectors and adds each group's sum into a 32-bit lane: `acc[i] += a[4i]*
 Adler-32 needs exactly two sums, the sum of the bytes and the position-weighted sum, and they are a dot product against
 all-ones and a dot product against weights that count down (`128, 127, …, 1` for the 128-byte steps of the current loop,
 `64, …, 1` for a last odd 64-byte block). Moving Adler-32 onto `udot` made it 1.9x faster on the M1 Max (29.6 to
-56.9 GB/s at 1 MB, in a probe), within 10% of libdeflate's 62 GB/s, and on the M3 Ultra it cut the instructions for 1 MB from
-555 K to 271 K (−51%). A later change arranged the sums so that no `udot` waits on the previous step's, and the M3 Ultra
-now runs Adler-32 at 101 GB/s at 1 MB (107 GB/s in the 2026-12-16 probe set, within noise; 102–107 GB/s from 16 KB to 32 MB).
+56.9 GB/s at 1 MB, in a small test), within 10% of libdeflate's 62 GB/s, and on the M3 Ultra it halves the instructions
+for 1 MB, from 555 K to 271 K. The sums are also arranged so that no `udot` waits on the previous step's, and the M3
+Ultra runs Adler-32 at 107 GB/s at 1 MB (102–107 GB/s from 16 KB to 32 MB).
 <!-- src: Tools/probes/results/M3-Ultra-2026-12-16/checksums.tsv (Adler32 1 MB 107.0 GB/s; 16 KB 106.0; 256 KB 102.7; 4 MB 104.0; 32 MB 102.2), which replaces the 2026-11-29 set's 106.3 and 102.0–105.6 below; Tools/probes/results/M3-Ultra-2026-11-29/checksums.tsv (Adler32 1 MB 106.3 GB/s; 16 KB 105.6; 256 KB 102.0; 4 MB 102.1; 32 MB 102.5); Bytes/Sources/CBytesCRC/include/CBytesCRC.h bytes_crc_udot comment; Bytes/Sources/Bytes/Adler32.swift `_updateDotProduct` weights `w0`…`w7` (128, 127, …, 1; the last four, `w4` through `w7`, are 64, …, 1, the weights of a single 64-byte block; the header's `bytes_adler_weights` table was replaced by these `Byte16` literals); Bytes/Benchmarks/RESULTS.md "Adler-32 with UDOT: 2x faster" (29 → 55 GB/s in the table; probe re-run 2026-11-21: 29.6 → 56.9 GB/s at 1 MB, libdeflate 62.2); Bytes/Benchmarks/RESULTS.md "Cleanup and improvements (2026-11-19)" (baselines speed-after → p3-spot, M3 Ultra); "2026-11-20, Adler-32: past `udot`'s latency"; Tools/probes/results/M3-Ultra-2026-11-20/checksums.tsv (Adler32 1 MB 101.2 GB/s) -->
-
-(The weights in the earlier version of this text were `64, 63, …, 1`: the loop then added 64-byte blocks. The current loop takes
-128-byte steps with eight weight vectors; the arithmetic is the same.)
 
 Arm's reference: [UDOT (vector)](https://developer.arm.com/documentation/ddi0602/latest/SIMD-FP-Instructions/UDOT--vector---Dot-Product-unsigned-arithmetic--vector--).
 <!-- src: ARM A64 instruction set architecture, UDOT (vector) page -->
 
 ```asm
-; probe (clang -O2): vdotq_u32(acc, a, b); v0 = acc (four 32-bit lanes), v1 = a and v2 = b (sixteen bytes each)
+; example (clang -O2): vdotq_u32(acc, a, b); v0 = acc (four 32-bit lanes), v1 = a and v2 = b (sixteen bytes each)
 ; Notation: ".4s" means four 32-bit lanes: the accumulator's lanes. The byte inputs are read four at a time.
 ; for each of 4 lanes: v0[i] += v1[4i..4i+3] . v2[4i..4i+3]  (four byte-products summed)
 udot.4s v0, v1, v2                      ; dot product of byte groups, added into the 32-bit lanes of v0
@@ -1420,11 +1411,11 @@ bytes 1 to 16, and `v2` is `1 2 3 4` repeated; the result is what the instructio
 <!-- /viz -->
 <!-- src: probes/found-simd/lanes.c udot line (130 270 410 550 from acc 100 200 300 400, a = 1..16, b = 1 2 3 4 repeated) -->
 
-You do not always need to write `udot` yourself. This probe sums an array of bytes into a `UInt32`, and the compiler
+You do not always need to write `udot` yourself. This loop sums an array of bytes into a `UInt32`, and the compiler
 chose `udot` against a vector of ones.
 
 ```asm
-; probe: for b in s { total &+= UInt32(b) }     x0 = pointer, count in x1
+; example: for b in s { total &+= UInt32(b) }     x0 = pointer, count in x1
 ; In the loop x8 points 32 bytes into the data, x10 counts the bytes left, v1 = all-ones bytes, and v0, v2, v3, v4 are
 ; the accumulators (four 32-bit lanes each, ".4s"). Notation: [x8, #-0x20] is x8 - 32 (x8 unchanged); [x8], #0x40 is
 ; post-increment; <L3> is a label; b.ne reads the flags that subs set.
@@ -1490,11 +1481,11 @@ processing the bytes in between, multiply it by the constant `x^(8n) mod P` (pre
 of the accumulator need slightly different constants, because they are 64 bits apart) with `pmull` and `pmull2`, XOR
 the two 128-bit products, and XOR in the next 16 bytes of data. Bytes keeps the constants in `CRC32.fold1536` (192 bytes)
 and `CRC32.fold128` (16 bytes) and does one fold with `CarrylessFold.fold`, Swift on three one-instruction wrappers
-from `CBytesCRC.h` (the whole fold was once one C function, `bytes_crc_fold`, which that Swift replaced):
+from the `CBytesCRC` C target:
 
 ```swift
-// Bytes/Sources/Bytes/CarrylessFold.swift (abridged: the real function tests BYTES_HAS_EOR3, a constant, and writes
-// low ^ high ^ data, two eors, without FEAT_SHA3)
+// CarrylessFold (abridged: the real function tests a build-time constant and writes low ^ high ^ data,
+// two eors, where eor3 is not available)
 /// x.low × constants.low ⊕ x.high × constants.high ⊕ data, carry-less.
 public static func fold(_ x: SIMD16<UInt8>, _ data: SIMD16<UInt8>, _ constants: SIMD16<UInt8>) -> SIMD16<UInt8> {
     let low = bytes_crc_pmull_low(x, constants)       // pmull
@@ -1508,14 +1499,12 @@ public static func fold(_ x: SIMD16<UInt8>, _ data: SIMD16<UInt8>, _ constants: 
 Each accumulator is an independent chain: folding one never reads another, so the core can overlap as many as the code gives
 it. CRC-32 on Apple silicon keeps **twelve** 16-byte accumulators and folds 192 bytes per step. Twelve, because each fold is
 three vector operations (two `pmull` and one `eor3`) for 16 bytes, so a step is 36 operations on 4 vector pipes: 9 cycles
-for 192 bytes, about 21 bytes a cycle. Eight accumulators (128 bytes a step, 24 operations, 6 cycles) ran at 90% of the
-vector pipes' bound in cache (61 GB/s on the M1 Max), where libdeflate's twelve ran at 98%; twelve took Bytes' fold to about
-98% too: 1 MB took 16.04 µs instead of 18.17 µs (−11%, 65 GB/s), level with libdeflate's 16.0–16.3 µs. From memory the fold
-runs at the load rate, so the gain is for data already in cache. On the M3 Ultra the probe set of 2026-12-16 measured the fold at 85–86 GB/s from 256 KB to 32 MB, 1.1–1.2x the 73–77 GB/s of the set of 2026-11-20, taken before these changes to the fold; at 128 MB it is the memory rate, 77.2 GB/s (the 2026-11-29 set read 84–86 and 75.7).
+for 192 bytes, about 21 bytes a cycle. Eight accumulators (128 bytes a step, 24 operations, 6 cycles) run at 90% of the
+vector pipes' bound in cache (61 GB/s on the M1 Max), where twelve run at about 98%: 1 MB takes 16.04 µs instead of
+18.17 µs (−11%, 65 GB/s), level with libdeflate's 16.0–16.3 µs. From memory the fold runs at the load rate, so the gain
+is for data already in cache. On the M3 Ultra the fold runs at 85–86 GB/s from 256 KB to 32 MB, and at 128 MB at the
+memory rate, 77 GB/s.
 <!-- src: Tools/probes/results/M3-Ultra-2026-12-16/checksums.tsv (CRC32 256 KB 85.2, 1 MB 85.9, 4 MB 85.4, 8 MB 85.4, 32 MB 84.7, 128 MB 77.2 GB/s; 85.2/73.1 = 1.17, 84.7/77.0 = 1.10); the 2026-11-29 set: Tools/probes/results/M3-Ultra-2026-11-29/checksums.tsv (CRC32 256 KB 85.0, 1 MB 85.6, 4 MB 84.4, 8 MB 85.2, 32 MB 84.3, 128 MB 75.7 GB/s) against M3-Ultra-2026-11-20/checksums.tsv (73.1, 73.4, 75.1, 75.2, 77.0); Tools/probes/README.md "Result sets" (CRC commits since); Bytes/Sources/Bytes/CRC32.swift CRC32._fold ("Twelve accumulators, folded 192 bytes a step. (Eight, 128 bytes a step, ran at 90% of the vector pipes' bound in cache, 61 GB/s, where libdeflate's 12 ran at 98%.)"); Bytes/Benchmarks/RESULTS.md "2026-11-27, later" ("CRC-32's fold has 12 accumulators…: 1 MB 18.17 → 16.04 and 16.33 µs (−11%, level with libdeflate's 16.0–16.3)"; 1,048,576 B / 16.04 µs = 65 GB/s is arithmetic on that row); "CRC-32's pmull fold, looked at and not changed" (24 vector operations, 6 cycles on 4 pipes; the 2026-11-27 note: twelve took the fold from 90% to about 98% of the bound) and "**Not done:**" paragraph ("from memory the fold is at the load rate") -->
-
-(The earlier version of this text described eight accumulators and "58–62 GB/s on the M1 Max"; the code and its records
-changed on 2026-11-27.)
 
 <!-- viz: found-simd-crcfold -->
 ```
@@ -1527,10 +1516,9 @@ end      x = fold128(x0, x1);  x = fold128(x, x2);  …  x = fold128(x, x11)    
 ```
 <!-- /viz -->
 
-Here is the loop's machine code, from a C probe that includes the repository's own fold as it was then (`bytes_crc_fold`, now `CarrylessFold.fold`) and has `CRC32._fold`'s
-twelve accumulators (`probes/found-simd/crcfold.c`, `clang -O2 -march=armv8.4-a+crypto+sha3`; the Swift loop is the same
-algorithm, and its cursor reads are described below). Each accumulator costs `pmull`, `pmull2`, and `eor3`; the loads come two
-at a time with `ldp`:
+Here is the loop's machine code, from a C version of the same fold with the same twelve accumulators
+(`clang -O2 -march=armv8.4-a+crypto+sha3`). Each accumulator costs `pmull`, `pmull2`, and `eor3`; the loads come two at
+a time with `ldp`:
 
 ```asm
 ; x1 = input pointer, x2 = 192-byte steps left, v0 = the fold constants, v20 and v6 = two of the twelve accumulators
@@ -1552,49 +1540,19 @@ at a time with `ldp`:
 
 <!-- src: probes/found-simd/crcfold.c, `xcrun clang -O2 -march=armv8.4-a+crypto+sha3 -I Bytes/Sources/CBytesCRC/include -c`, disassembled with xcrun objdump; the loop is 45 instructions (24 pmull/pmull2, 12 eor3, 6 ldp, add, subs, b.ne) -->
 
-The Swift loop reads its input through a cursor, which adds checks to a loop like this one. In an earlier build of the
-package (the object built 2026-11-19, with eight accumulators and a cursor that checked every step) the start of an iteration
-looked like this:
-
-```asm
-; x1 = pointer to the cursor in memory, x8 = its byte offset, x9 = its base pointer, x10 and x12 = limits for the
-; checks, x13 = the address of the next input, x14 = that address after the null test. v7 and v5 = accumulators,
-; v16 and v17 = fold constants, v18 = scratch. Notation: b.gt and b.lo read the flags set by the cmp just above them;
-; [x1, #0x18] is the address x1 + 24; <L4> and <L5> are labels outside the listing.
-<L0>:                                   ; one iteration consumed 128 bytes (8 vectors)
-  cmp   x8, x12                         ; position vs. a limit: the cursor's overflow check
-  b.gt  <L4>                            ; past the limit (signed greater than): leave the loop
-  add   x8, x8, #0x80                   ; advance the byte offset by 128
-  cmp   x10, x8                         ; bounds check: is there enough input left?
-  b.lo  <L5>                            ; not enough (x10 lower than x8, unsigned): leave the loop
-  cmp   x9, #0x0                        ; is the base pointer null?
-  csel  x14, xzr, x13, eq               ; if so (flags say equal), x14 = 0 (xzr always reads as zero), else x13
-  str   x8, [x1, #0x18]                 ; store the cursor's new offset back to memory (it lives in memory here)
-  pmull.1q  v18, v7, v16                ; v18 = (low 64 bits of accumulator v7) x (low 64 bits of v16), carry-less
-  pmull2.1q v7, v7, v17                 ; v7  = (high 64 bits of v7) x (high 64 bits of constant v17)
-  ldp   q19, q20, [x14]                 ; load the next 32 bytes of input into v19, v20
-  eor3.16b v7, v18, v7, v19             ; v7 = v18 ^ v7 ^ v19: three-way XOR in ONE instruction: new accumulator
-  pmull.1q  v18, v5, v16                ; the same for the next accumulator, v5 ...
-  pmull2.1q v5, v5, v17                 ; ... its high-half product
-  eor3.16b  v5, v18, v5, v20            ; ... and its 16 input bytes (v20)
-  ...                                   ; six more accumulators; the whole iteration (0x49484 to the `b.hi` at 0x49520)
-                                        ; is 40 instructions for 128 bytes
-```
-
-<!-- src: objdump of Bytes/.build/agent-tools/Bytes.o (built 2026-11-19), CRC32._fold(_:_:) at 0x49484–0x494f4; constants are CRC32.fold1024 in Bytes/Sources/Bytes/CRC32.swift -->
-
-Read both as the shape of the algorithm: each accumulator's low and high halves are multiplied by two constants (`pmull`,
+Read it as the shape of the algorithm: each accumulator's low and high halves are multiplied by two constants (`pmull`,
 `pmull2`) that advance it, and the products are XOR-ed with new data (`eor3`). Independent accumulators give the core
-independent chains. The first few instructions of the older listing are the cursor's bounds and overflow checks: cheap tests
-that still take issue slots. The current code reads each 192-byte step as a fixed-size sub-cursor, so its twelve loads need no
-bounds checks of their own (`CRC32._fold`: "Each 192-byte step is read as a fixed-size sub-cursor").
-<!-- src: Bytes/OPTIMIZATION.md (old) §10 "CRC-32: 1.7–2.3x zlib" (accumulators, pmull/pmull2 constants); the annotation of the checks is the older listing's own text; Bytes/Sources/Bytes/CRC32.swift _fold doc comment ("Each 192-byte step is read as a fixed-size sub-cursor, so its twelve loads need no bounds checks of their own") -->
+independent chains. The Swift loop reads each 192-byte step as a fixed-size sub-cursor, so its twelve loads need no
+bounds checks of their own.
+<!-- src: Bytes/OPTIMIZATION.md (old) §10 "CRC-32: 1.7–2.3x zlib" (accumulators, pmull/pmull2 constants); Bytes/Sources/Bytes/CRC32.swift _fold doc comment ("Each 192-byte step is read as a fixed-size sub-cursor, so its twelve loads need no bounds checks of their own") -->
 
 **`crc32x`, `crc32b`: the CRC32 instructions.** These compute the CRC-32 (the IEEE polynomial) of 8 bytes, or 1 byte, in
-one instruction. Bytes uses these for inputs under 256 bytes and for the end of the buffer after folding; the other variant,
-`crc32c*` (Castagnoli polynomial), is not used in the sources. One `crc32x` has 3 cycles of latency and a throughput of
-1 a cycle on the M1 Max, and each depends on the previous one's result, so a run of them is a chain: at 8 bytes per
-3 cycles it loses to folding on long inputs, and wins on short ones where folding's setup and final combine do not pay.
+one instruction. Bytes uses them for inputs under 64 bytes, to reduce the folded accumulators, and for the end of the
+buffer. It doesn't use the Castagnoli variant, `crc32c*`. One `crc32x` has 3 cycles of latency and a throughput of 1 a
+cycle on the M1 Max, and each depends on the previous one's result, so a run of them is a chain: 8 bytes per 3 cycles.
+Folding beats that chain from surprisingly short inputs. From 64 to 255 bytes Bytes folds with four accumulators, 64
+bytes a step, which takes 26% less time than the chain at 64 bytes and 72% less at 255 (M3 Ultra).
+<!-- src: Bytes/Sources/Bytes/CRC32.swift shortFoldThreshold (64), foldThreshold (256), _foldShort; Bytes/Benchmarks/RESULTS.md "2026-12-20: small CRC-32..." (64 B 2,290 → 1,694 µs −26%; 255 B 9,273 → 2,595 µs −72%) -->
 <!-- src: Bytes/Sources/CBytesCRC/include/CBytesCRC.h bytes_crc32_u64 (__crc32d), bytes_crc32_u8 (__crc32b); Bytes/Sources/Bytes/CRC32.swift foldThreshold (256; "shorter ones take the CRC32 instructions 8 bytes at a time (one per 3 cycles, a dependency chain)") and _hardwareUpdate; grep of Bytes/Sources finds no crc32c; Bytes/Benchmarks/RESULTS.md "What the cores can do" (scalar crc32x: latency 3, throughput 1) -->
 
 ```asm
@@ -1624,7 +1582,7 @@ MixColumns), then an XOR with the last round key. Arm's reference: [AESE](https:
 <!-- src: Bytes/OPTIMIZATION.md (old) §10 (AES rounds); Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h bytes_aese / bytes_aesmc doc comments ("aese: AddRoundKey with key, then SubBytes and ShiftRows"); Bytes/Sources/BytesCrypto/AES.swift `aesRound` doc comment ("aese then aesmc: one full middle round but its key addition (which the next aese does). Apple's cores fuse the pair"; the header's `bytes_aes_round` was replaced by it); ARM A64 instruction set architecture, AESE and AESMC pages -->
 
 ```asm
-; probe (clang -O2 -march=armv8.4-a+crypto): vaesmcq_u8(vaeseq_u8(state, roundKey)); v0 = state, v1 = round key
+; example (clang -O2 -march=armv8.4-a+crypto): vaesmcq_u8(vaeseq_u8(state, roundKey)); v0 = state, v1 = round key
 ; Notation: ".16b" is sixteen 1-byte lanes: the 16 bytes of the AES state. The result stays in v0.
 aese.16b  v0, v1                        ; v0 = SubBytes(ShiftRows(v0 ^ round key v1))
 aesmc.16b v0, v0                        ; v0 = MixColumns(v0): together, one AES round for 16 bytes
@@ -1666,14 +1624,14 @@ not the units: one block's rounds advance one pair per 3 cycles, and the core ca
 <!-- /viz -->
 <!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do" (aese+aesmc pair: 3 cycles latency, 3.7–3.95 pairs per cycle; "Eight chains cap a 3-cycle instruction at 8/3 = 2.7 a cycle" in the M1-vs-M3 section's note); n ÷ 3 is arithmetic on that latency -->
 
-Bytes' counter mode used to keep eight blocks in flight, and each round of the eight waited 3 cycles for the last, so a group
-of 128 bytes took about 32 cycles, about 4 bytes a cycle or 12.8 GB/s at 3.2 GHz. The measured AES-128-CTR (12 GB/s) was at
-that bound. `counterModeBatches12` now keeps twelve blocks (192 bytes) in flight, with one straight-line loop per key size and
-counter layout so that the round keys and the twelve states stay in registers: AES-128-CTR at 1 MB went from 85 µs to 70 µs
-(−18%, 15.1 GB/s, against CommonCrypto's 78 µs) and AES-256-CTR from 120 µs to 90 µs (−25%). That is less than the 1.5x the
-round count alone suggested: besides the rounds, about 12.5 vector operations a block (the counter, the last round, the final
-XOR) take issue slots once the chains stop binding. The 8-block kernel remains for 128 to 191 byte remainders and for the
-little-endian counter's carry.
+With eight blocks in flight, each round of the eight waits 3 cycles for the last, so a group of 128 bytes takes about 32
+cycles: about 4 bytes a cycle, or 12.8 GB/s at 3.2 GHz, and AES-128-CTR written that way measures 12 GB/s, at that bound.
+Bytes' counter mode (`counterModeBatches12`) keeps twelve blocks (192 bytes) in flight, with one straight-line loop per
+key size and counter layout so that the round keys and the twelve states stay in registers. At 1 MB, AES-128-CTR takes
+70 µs against 85 µs for eight blocks (15.1 GB/s; CommonCrypto takes 78 µs), and AES-256-CTR 90 µs against 120 µs. The
+gain is less than the 1.5x the round count alone suggests: besides the rounds, about 12.5 vector operations a block (the
+counter, the last round, the final XOR) take issue slots once the chains stop binding. An 8-block loop handles
+remainders of 128 to 191 bytes and the little-endian counter's carry.
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-27: AES-CTR with 12 blocks in flight…" (table: AES-128-CTR 85 / 84 µs → 70 / 69 µs (−18%, 15.1 GB/s), CommonCrypto 78 µs; AES-256-CTR 120 → 90 µs (−25%); "about 12.5 vector µops a block besides the AES rounds"; "the 8-block kernel kept for 128–191-byte remainders and the little-endian counter's carry"); "What the cores can do" paragraph (8 blocks, 32 cycles, 4 bytes a cycle, 12.8 GB/s at 3.21 GHz, measured 12 GB/s; the 1.5x estimate); LESSONS.md "Twelve AES chains, a GCM loop that's busy not waiting…" (aese+aesmc fuse into one slot); Bytes/Sources/BytesCrypto/AES.swift counterModeBatches12 -->
 
 ChaCha20 is also built from independent blocks, and needs eight of them to fill the pipes.
@@ -1685,28 +1643,36 @@ Arm's reference: [SHA256H](https://developer.arm.com/documentation/ddi0602/lates
 Here is a real excerpt from Bytes' SHA-256 code, loading a 64-byte block and doing its first rounds:
 
 ```asm
-; x11 = a pointer into the message (the first load is at x11 - 0x70); the SHA-256 state is A-D in
-; v0 and E-H in v1; v2 holds the first four round constants K. Notation: ".4s" is four 32-bit lanes (four words),
-; ".16b" sixteen bytes; [x11, #-0x70] is the address x11 - 112 (a negative offset; x11 is unchanged).
-  ldur  q26, [x11, #-0x70]              ; load 16 bytes of the message block (ldur: a load at an unscaled offset)
+; x9 = a pointer 32 bytes into the current 64-byte block, x8 = blocks left; the SHA-256 state is A-D in v1 and E-H
+; in v0; v2 holds the first four round constants K. Notation: ".4s" is four 32-bit lanes (four words), ".16b"
+; sixteen bytes; [x9, #-0x20] is the address x9 - 32 (x9 unchanged), and [x9], #0x40 is post-increment (use x9, then
+; add 64 to it). <L0> and <L2> are labels.
+<L0>:                                   ; the block loop: 100 instructions per 64-byte block
+  cbz   x8, <L2>                        ; no block where one is expected: trap (a bounds check)
+  ldp   q26, q27, [x9, #-0x20]          ; load bytes 0..31 of the block
+  ldp   q28, q31, [x9], #0x40           ; load bytes 32..63; then x9 += 64 (the next block)
   rev32.16b v30, v26                    ; reverse the bytes in each 32-bit word: SHA-256 words are big-endian
-  ...                                   ; (three more loads and byte reversals: v28, v29, v27)
+  rev32.16b v29, v27                    ; the same for the other three vectors: the block's 16 words are now
+  rev32.16b v28, v28                    ; in v30, v29, v28 and v27
+  rev32.16b v27, v31
   add.4s v31, v30, v2                   ; add the round constants K[0..3] to the message words W[0..3]
-  mov.16b v8, v0                        ; copy state words A-D (v0); sha256h overwrites its first operand, and
+  mov.16b v8, v1                        ; copy state words A-D; sha256h overwrites its first operand, and
                                         ; sha256h2 still needs the old A-D
-  sha256h.4s  q8, q1, v31               ; 4 rounds: the new A-D, from A-D in q8, E-H in q1 and the words in v31
-  mov.16b v26, v1                       ; copy state words E-H
-  sha256h2.4s q26, q0, v31              ; the same 4 rounds: the new E-H (from the old A-D in q0)
-  sha256su0.4s v30, v28                 ; message schedule, step 1
-  sha256su1.4s v30, v29, v27            ; message schedule, step 2: produces W[16..19], used in rounds 16-19
+  sha256h.4s  q8, q0, v31               ; 4 rounds: the new A-D, from A-D in q8, E-H in q0 and the words in v31
+  mov.16b v26, v0                       ; copy state words E-H
+  sha256h2.4s q26, q1, v31              ; the same 4 rounds: the new E-H (from the old A-D in q1)
+  sha256su0.4s v30, v29                 ; message schedule, step 1
+  sha256su1.4s v30, v28, v27            ; message schedule, step 2: produces W[16..19], used in rounds 16-19
+  ...                                   ; (the other 60 rounds, the old state added back, and the loop branch)
 ```
 
-<!-- src: objdump of Bytes/.build/agent-tools/BytesCrypto.o (built 2026-11-19), specialized static SHA256.compressWithInstructions(_:blocks:), at 0x6fc94–0x6fcd0; ARM A64 instruction set architecture, SHA256H page -->
+<!-- src: objdump of the release BytesCrypto.o (Swift 6.4.4), specialized static SHA256.compressWithInstructions(_:blocks:): the start of its block loop, 100 instructions from <L0> to the closing b.ne; ARM A64 instruction set architecture, SHA256H page -->
 
 SHA-512 and SHA-384 use the matching `sha512h`/`sha512h2` (two rounds) and `sha512su0`/`sha512su1` (two schedule words):
-489 instructions a block, which took SHA-512 of 1 MB from 38 M to 4.01 M instructions (CryptoKit: 4.34 M). On the M1
-Max, `sha256h` and `sha512h` start at half an instruction per cycle, the slowest in the core's table.
-<!-- src: Bytes/Benchmarks/RESULTS.md "Crypto cleanup (2026-11-19)" (sha512h/sha512h2 two rounds, su0/su1 two schedule words; 489 instructions a block; 38 M → 4.01 M, 0.64 ms against CryptoKit's 0.64 ms); "What the cores can do" table (sha256h, sha512h: 0.5 per cycle) -->
+a block loop of 462 instructions for each 128-byte block, which took SHA-512 of 1 MB from 38 M instructions to
+about 4 M (CryptoKit: 4.34 M). On the M1 Max, `sha256h` and `sha512h` start at half an instruction per cycle, the
+slowest in the core's table.
+<!-- src: Bytes/Benchmarks/RESULTS.md "Crypto cleanup (2026-11-19)" (sha512h/sha512h2 two rounds, su0/su1 two schedule words; block loop now 462 instructions (release BytesCrypto.o); 38 M → 4.01 M, 0.64 ms against CryptoKit's 0.64 ms); "What the cores can do" table (sha256h, sha512h: 0.5 per cycle) -->
 
 ### 2.10 Reaching these from Swift
 
@@ -1721,8 +1687,8 @@ SIMD by hand, and reach instructions Swift cannot name"](OPTIMIZATION.md#4-write
 #### What Swift's SIMD types compile to
 
 The first half of the story is what Swift's own `SIMD16<UInt8>` and friends give you. A `SIMD16<UInt8>` is a standard-library
-struct over one LLVM vector, and many of its operators compile to exactly one instruction. The table is from a probe that
-wraps each operator in an `@inline(never)` function (Swift 6.4.4, `-O`; source `probes/found-simd/ops.swift`):
+struct over one LLVM vector, and many of its operators compile to exactly one instruction. The table is from a test that
+wraps each operator in an `@inline(never)` function (Swift 6.4.4, `-O`):
 
 | Swift on `SIMD16<UInt8>` | Compiles to | Cost |
 |---|---|---|
@@ -1738,7 +1704,7 @@ wraps each operator in an `@inline(never)` function (Swift 6.4.4, `-O`; source `
 
 <!-- src: probes/found-simd/ops.swift, `xcrun swiftc -O -parse-as-library -c`, Xcode 27.3 Swift 6.4.4, disassembled with xcrun objdump (opAdd… opSwizzle; the replacing(with:where:) function is 80 instructions from 0x48 to 0x184; opEqScalar is a 16-iteration loop of about 30 instructions); AGENTS.md "SIMD on Swift 6.4" (scalar-operand comparisons, pointwiseMin/Max, array-literal vectors compile badly); Bytes/Sources/Bytes/ByteScan.swift ByteLanes doc comment (two vectors compared are one instruction on 6.4, those against a scalar compile a lane at a time; SIMDMask.any() inlined in some loops) -->
 
-The rule that comes out of the table is the one the repository follows: use the operations that map one to one (add, subtract,
+The rule that comes out of the table is the one Bytes follows: use the operations that map one to one (add, subtract,
 bitwise, constant shifts, comparisons of two vectors) and splat a scalar into a vector (`SIMD16(repeating: byte)` is the
 `movi.16b v1, #0x2c` in the listing in section 2.2) before comparing. Everything that moves data between lanes by a computed
 rule, which is what `tbl` is for, has no Swift operator that compiles well, and that gap is the reason for the C targets.
@@ -1752,7 +1718,7 @@ attribute, which Swift's importer maps to a `SIMD` type, and a `static inline` f
 the instruction's name:
 
 ```c
-// Bytes/Sources/CBytesNEON/include/CBytesNEON.h
+// CBytesNEON.h
 typedef uint8_t bytes_u8x16 __attribute__((ext_vector_type(16)));   // imported into Swift as SIMD16<UInt8>
 
 #define BYTES_INLINE static inline __attribute__((always_inline))
@@ -1777,7 +1743,7 @@ composed in Swift by `CarrylessFold.fold`) and the AES, SHA, and `pmull` wrapper
 | Family | Instructions | Per lane | Used in Bytes for |
 |---|---|---|---|
 | Lane arithmetic | `add`, `sub`, `mul`, `usra`, shifts | lane `i` from lane `i` | Base64 character arithmetic, Adler-32's portable loop, masks |
-| Structure loads | `ld1`–`ld4`, `st1`–`st4` | deinterleave on load, interleave on store | Base64 encoder (auto-vectorized `ld3`/`st4`) |
+| Structure loads | `ld1`–`ld4`, `st1`–`st4` | deinterleave on load, interleave on store | Base64's portable encoder (auto-vectorized `ld3`/`st4`) |
 | Table lookup | `tbl`, `tbx` | lane `i` from the lane its index names | `ByteLanes.lookup(in:)`, Base64, `Byte3`/`Byte5`–`Byte7` unpacking |
 | Rearranging | `zip1`/`zip2`, `uzp1`/`uzp2`, `ext` | fixed lane permutations | interleaving and deinterleaving four vectors |
 | Compare and reduce | `cmeq`, `cmhi`, `umaxv`, `addv`, `addp` | masks, then one value | `ByteLanes`, `ByteMatches`, `ByteBlock.gather` |
@@ -1808,7 +1774,7 @@ core can start per cycle, latency how long a dependent chain takes per instructi
 <!-- /viz -->
 <!-- src: Bytes/Benchmarks/RESULTS.md "What the cores can do: instruction and memory measurements (one P core)" table (`Tools/cpu-probe insn`, re-run 2026-11-21: latency from one dependent chain of 32 copies, throughput from 16 independent chains, 3.209–3.221 GHz) -->
 
-The M3 Ultra's P core measures the same on every row it was probed for (4.02 GHz calibration, `umaxv` 3 cycles at 4 per cycle, `sri`, `shrn`, `addp`, `cmhs` 3.9–4.0 per cycle, `sha256h` and `sha512h` 0.5, `sha1c` 0.25), apart from the `tbl` rows described in [section 2.4](#24-table-lookup-tbl-and-tbx). Loads are the other group it adds: a 64-byte `ld4` (four registers, deinterleaved) retires 0.5 per cycle and `ld1` of four registers 0.72, against 4 per cycle for the vector arithmetic.
+The M3 Ultra's P core measures the same on every row we measured (4.02 GHz calibration, `umaxv` 3 cycles at 4 per cycle, `sri`, `shrn`, `addp`, `cmhs` 3.9–4.0 per cycle, `sha256h` and `sha512h` 0.5, `sha1c` 0.25), apart from the `tbl` rows described in [section 2.4](#24-table-lookup-tbl-and-tbx). Loads are the other group it adds: a 64-byte `ld4` (four registers, deinterleaved) retires 0.5 per cycle and `ld1` of four registers 0.72, against 4 per cycle for the vector arithmetic.
 <!-- src: Tools/probes/results/M3-Ultra-2026-11-29/extra/cpu-probe-insn.tsv (umaxv.16b 3.00 / 4.00; sri.16b 3.93; shrn.8b 4.00; addp.16b 4.02; cmhs.16b 4.03; sha256h 0.50; sha512h 0.50; sha1c 0.25; ld4 (64 B, no chain) 0.50 per cycle; ld1 x4 (64 B, no chain) 0.72) and insn.tsv (sha256h, sha512h 0.50); one run of each, so the load rows are indicative -->
 
 Two lessons repeat in this table. A multi-register `tbl` or `tbx` costs a slot per register, so the table's size is part of the
@@ -1816,10 +1782,11 @@ kernel's cost. And an instruction with 3 cycles of latency and a throughput of 4
 throughput: the same arithmetic that sizes CRC-32's twelve accumulators and AES's twelve blocks (and the reason one chain,
 however short, is slow).
 
-For further reading, Arm publishes the full instruction semantics in the
-[Arm Architecture Reference Manual for A-profile](https://developer.arm.com/documentation/ddi0487/latest) and the
-[A64 instruction set architecture](https://developer.arm.com/documentation/ddi0602/latest) (the per-instruction pages linked above), and
-the intrinsics' names in the [Neon intrinsics reference](https://developer.arm.com/architectures/instruction-sets/intrinsics/).
+For further reading, Arm publishes the full instruction semantics in the [Arm Architecture Reference Manual for
+A-profile](https://developer.arm.com/documentation/ddi0487/latest) and the [A64 instruction set
+architecture](https://developer.arm.com/documentation/ddi0602/latest) (the per-instruction pages linked above), and the
+intrinsics' names in the [Neon intrinsics
+reference](https://developer.arm.com/architectures/instruction-sets/intrinsics/).
 <!-- src: Arm Architecture Reference Manual for A-profile (ddi0487), Arm A64 Instruction Set Architecture (ddi0602), and the Arm Neon intrinsics reference: public documentation cited by URL -->
 
 ## 3. Reading ARM64 assembly
@@ -1828,10 +1795,9 @@ You do not need to write assembly to use it as a tool. Reading a loop's disassem
 whether it vectorized, whether anything is called that should not be, whether bounds checks remain, whether the cursor
 is in memory.
 
-This section teaches the reading from the machine up. Every listing is real compiler output: the Base64 and cursor
-listings come from the library's own builds, and the small ones come from probes compiled with `xcrun swiftc -O` (Xcode
-27.3, Swift 6.4.4) and disassembled with `xcrun objdump -d --no-show-raw-insn --symbolize-operands`. The probe sources
-are kept beside this document's working files.
+This section teaches the reading from the machine up. Every listing is real compiler output: the Base64 listings come
+from release builds of Bytes, and the small ones from short functions compiled with `xcrun swiftc -O` (Xcode 27.3,
+Swift 6.4.4). All are disassembled with `xcrun objdump -d --no-show-raw-insn --symbolize-operands`.
 <!-- src: probes/found-asm/probe.swift, probe2.swift, probe3.swift (swiftc -O, Swift 6.4.4); AGENTS.md "macOS and Homebrew tools" (objdump flags) -->
 
 ### What assembly is
@@ -1868,9 +1834,8 @@ flowchart LR
 Every listing in this document carries comments after a `;`. The lines at the top name what the code is and what the
 important registers hold, and each instruction has a comment saying what it does in that code. Where a listing uses
 notation you have not met yet (a suffix like `.16b`, a `!`, a `lsl #5`, a label such as `<L0>`), a comment near the top
-of that listing explains it once. On the web version of this document, hovering over an instruction (or tapping it on a
-touch screen) shows what that instruction does in general, with a link to Arm's reference page for it, so you can look
-up any mnemonic without leaving the page.
+of that listing explains it once. <!-- web -->Hovering over an instruction (or tapping it on a touch screen) shows what it does in
+general, with a link to Arm's reference page for it, so you can look up any mnemonic without leaving the page.<!-- /web -->
 
 Operand order is **destination first, then sources**: `add x0, x1, x2` means `x0 = x1 + x2`. Stores are the exception,
 because there the destination is memory: `str x0, [x1]` writes `x0` to the address in `x1`. An operand in square
@@ -1960,20 +1925,20 @@ figure to see which bytes it touches and what it does to the base register.
 
 <!-- src: addressing modes seen in the listings in this part (Base64 encode kernel, CRC fold, probes); Bytes/OPTIMIZATION.md (old) §2 ("[x17, #16] is the address x17 + 16"; `ldp w6, w7, [x16, #16]` loads two adjacent 4-byte fields) -->
 
-The probe `sumInts` (a sum over a pointer to `Int`) shows two of these at work in its scalar remainder loop:
+The function `sumInts` (a sum over a pointer to `Int`) shows two of these at work in its scalar remainder loop:
 `add x9, x0, x9, lsl #3` forms the start address with a scaled index, and `ldr x11, [x9], #0x8` loads an element and
 moves the pointer on in one instruction. Its vectorized loop loads 64 bytes per pass with two pair loads of 16-byte
 registers (`ldp q4, q5, [x8, #-0x20]` and `ldp q6, q7, [x8], #0x40`).
 <!-- src: probes/found-asm/probe.swift `sumInts`, swiftc -O 6.4.4 (loop labels L2 and L4 in the disassembly) -->
 
-Pair loads matter in this project: when a record's adjacent 4-byte fields are loaded, the compiler merges them into one
+Pair loads matter in Bytes: when a record's adjacent 4-byte fields are loaded, the compiler merges them into one
 `ldp w6, w7, [x16, #16]` (two fields from address `x16 + 16`).
 <!-- src: Bytes/OPTIMIZATION.md (old) §6 "Give the record a known size" -->
 
 Constants too large for an instruction are reached through the **constant pool**: `adrp x10, <page>` puts the address
 of a 4 KB page in `x10`, and a following `ldr q5, [x10, #offset]` (or an `add`) reaches the constant in that page. In
 an object file these two instructions carry the relocations `ARM64_RELOC_PAGE21` and `ARM64_RELOC_PAGEOFF12`; you can
-read them as "the address of this constant". The probe `sumBytes` loads four 16-byte index vectors this way before its
+read them as "the address of this constant". The function `sumBytes` loads four 16-byte index vectors this way before its
 vector loop.
 <!-- src: probes/found-asm/probe.swift `sumBytes` (adrp + ldr q5, [x10] with PAGE21/PAGEOFF12 relocations, objdump -dr) -->
 
@@ -1984,9 +1949,9 @@ vector loop.
 - `mov x8, #0x0` puts a constant in a register. (The assembler picks the encoding; a large constant such as
   `mov x0, #0x100000000` takes one instruction when its bits form a pattern the ISA can encode.)
 - `ubfx w0, w0, #7, #1`: **unsigned bit-field extract**, which takes 1 bit starting at bit 7 of `w0`. Shift-and-mask in one
-  instruction (the probe `(x >> 7) & 1` compiles to exactly this).
+  instruction (`(x >> 7) & 1` compiles to exactly this).
 - `bfi w0, w1, #12, #20`: **bit-field insert**, which puts the low 20 bits of `w1` into `w0` starting at bit 12. This is how
-  `(x & 0xFFF) | (y << 12)` compiles (probe: one instruction).
+  `(x & 0xFFF) | (y << 12)` compiles, to one instruction.
 - `rev w0, w8`: reverse the bytes of a 32-bit value (big-endian ↔ little-endian), one instruction.
 - `usra`, `ushr`, `shl`: vector shifts (`usra` shifts right and accumulates).
 <!-- src: scratchpad probes lowBits (bfi w0, w1, #12, #20), readBE32 (rev w0, w8), anyZero (ubfx w0, w0, #7, #1); bit-field semantics are the ISA's; re-run 2026-11-27 as probes/found-asm/probe.swift (lowBits: `bfi w0, w1, #12, #20`; anyZero: `ubfx w0, w0, #7, #1`) -->
@@ -2025,12 +1990,12 @@ difference away, and keeps the flags. The branch's condition code then asks a qu
   overflow check.**
 <!-- src: scratchpad probes (spanAt, overflow, wrap, sel, readBE32); the brk-as-trap reading is evident in the listings of Base64.encodeBlocks (L2: brk) and overflow(_:_:) -->
 
-A conditional select replaces a branch when both outcomes are cheap to compute. The probe `a > b ? a : b` compiles to
+A conditional select replaces a branch when both outcomes are cheap to compute. The expression `a > b ? a : b` compiles to
 two instructions and no branch (the processor never has to predict anything; [section 1.5](#15-branches-prediction-and-mispredicts)
 explains what a misprediction costs):
 
 ```asm
-; probe: func pick(_ a: Int, _ b: Int) -> Int { a > b ? a : b }     x0 = a, x1 = b, result in x0
+; example: func pick(_ a: Int, _ b: Int) -> Int { a > b ? a : b }     x0 = a, x1 = b, result in x0
 ; Notation: csel's last operand ("gt") is a condition code: it reads the flags that the cmp just above it set.
   cmp   x1, x0                          ; compare b with a: set the flags from b - a
   csel  x0, x1, x0, gt                  ; x0 = (b > a) ? b : a, the larger of the two (greater than, signed)
@@ -2039,10 +2004,10 @@ explains what a misprediction costs):
 
 <!-- src: probes/found-asm/probe.swift `pick` (swiftc -O 6.4.4): `cmp x1, x0; csel x0, x1, x0, gt; ret` -->
 
-Two probes show the difference between checking and not checking:
+Two small functions show the difference between checking and not checking:
 
 ```asm
-; probe: func overflow(_ a: Int, _ b: Int) -> Int { a + b }        ; plain +: traps on overflow
+; example: func overflow(_ a: Int, _ b: Int) -> Int { a + b }        ; plain +: traps on overflow
 ; x0 = a, x1 = b, result in x0. <L0> is a label (a name for an address); b.vs reads the flags that adds set.
   adds  x0, x0, x1                      ; x0 = a + b, and the "s" sets the flags (including overflow)
   b.vs  <L0>                            ; branch if the overflow flag is set...
@@ -2050,7 +2015,7 @@ Two probes show the difference between checking and not checking:
 <L0>:
   brk   #0x1                            ; ...to a trap: the program stops here
 
-; probe: func wrap(_ a: Int, _ b: Int) -> Int { a &+ b }           ; &+: wraps, never traps
+; example: func wrap(_ a: Int, _ b: Int) -> Int { a &+ b }           ; &+: wraps, never traps
   add   x0, x1, x0                      ; x0 = a + b: one instruction, no flags, no check
   ret                                   ; return the sum in x0
 ```
@@ -2096,12 +2061,13 @@ func lengthBeforeZero(_ p: UnsafePointer<UInt8>, _ n: Int) -> Int {
 
 <!-- src: probes/found-asm/probe2.swift `lengthBeforeZero`, swiftc -O 6.4.4, objdump -d --symbolize-operands; Tools/loops on probe2.o: "loop 1 0xc–0x1c 5 instructions scalar" -->
 
-Three things in the listing are worth noticing. The check `i < n` before the loop is the `cmp`/`b.lt` pair at the top; the
-loop itself tests `i != n` at the bottom, so each pass ends in one branch back. The load is a **register-offset** `ldrb`,
-which adds `x0` and `x8` inside the load. And LLVM did not vectorize this loop: `Tools/remarks` reports "Cannot vectorize
-potentially faulting early exit loop", because reading 16 bytes ahead could touch memory past the end of the buffer before
-the zero was found. Code that wants a vector scan here has to prove for itself that the wider loads stay in bounds, which is
-what [`ByteLanes` and `ByteMatches`](OPTIMIZATION.md#7-scanning-and-shuffles-bytelanes-bytematches-groupshuffle-cbytesneon) are built for.
+Three things in the listing are worth noticing. The check `i < n` before the loop is the `cmp`/`b.lt` pair at the top;
+the loop itself tests `i != n` at the bottom, so each pass ends in one branch back. The load is a **register-offset**
+`ldrb`, which adds `x0` and `x8` inside the load. And LLVM did not vectorize this loop: its vectorizer's remark reads
+"Cannot vectorize potentially faulting early exit loop", because reading 16 bytes ahead could touch memory past the end
+of the buffer before the zero was found. Code that wants a vector scan here has to prove for itself that the wider loads
+stay in bounds, which is what [`ByteLanes` and
+`ByteMatches`](OPTIMIZATION.md#7-scanning-and-shuffles-bytelanes-bytematches-groupshuffle-cbytesneon) are built for.
 <!-- src: Tools/remarks probes/found-asm/probe2.swift --function lengthBeforeZero: "1 Analysis loop-vectorize lengthBeforeZero(_:_:) probe2.swift:9 PotentiallyFaultingEarlyExitLoop loop not vectorized: Cannot vectorize potentially faulting early exit loop" -->
 
 The figure runs it by hand on the bytes `H`, `i`, `0` with `n = 8`: 17 instructions, and the loop body runs twice and a
@@ -2181,11 +2147,11 @@ standard, with Apple's additions):
 <!-- src: AArch64 procedure call standard, https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst ; Apple's deviations (x18 reserved, x29 frame pointer), https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms ; Swift's x20 (self/context), x21 (error), x22 (async context) registers are visible in probes/found-asm probe2.swift and probe3.swift listings (x20 as self in Counter.count.getter; x21 in firstByte/useFirstByte) -->
 
 The consequence: a value the caller needs after a call must live in a callee-saved register or on the stack, and the
-caller has to copy it there first. A probe shows all of it. `bumpTwice(c)` calls `bump(c)` twice, then reads `c.count`
+caller has to copy it there first. An example shows all of it. `bumpTwice(c)` calls `bump(c)` twice, then reads `c.count`
 (`bump` is marked `@inline(never)` so the calls stay visible):
 
 ```asm
-; x0 = c (the Counter)             probes/found-asm/probe2.swift: bumpTwice
+; x0 = c (the Counter)             function: bumpTwice
 ; Notation: [sp, #0x20] is the stack address sp + 32 (an offset; sp itself does not change). <bump> and
 ; <swift_beginAccess> are call targets named by the disassembler; bl writes the return address into x30.
   sub   sp, sp, #0x40                   ; prologue: make a 64-byte frame (the stack grows toward lower addresses)
@@ -2211,8 +2177,7 @@ caller has to copy it there first. A probe shows all of it. `bumpTwice(c)` calls
 <!-- src: probes/found-asm/probe2.swift `bumpTwice` and `bump`, swiftc -O 6.4.4 (callees named by objdump -dr relocations: _$s6probe24bumpyyAA7CounterCF twice, _swift_beginAccess) -->
 
 The call to `swift_beginAccess` is a Swift-specific cost: reading or writing a property of a class instance is checked
-for overlapping access at run time (**dynamic exclusivity enforcement**), and the check is a call unless the optimizer
-can prove it unnecessary. Step through the listing to see the frame, the link register, and the saved registers change.
+for overlapping access at run time (**dynamic exclusivity enforcement**), and the check is a call unless the optimizer can prove it unnecessary. <!-- web -->Step through the listing to see the frame, the link register, and the saved registers change.<!-- /web --><!-- book: The figure lists how the frame, the link register, and the saved registers change. -->
 
 <!-- viz: found-asm-call-frame -->
 The frame after the prologue, with `S` the caller's stack pointer and `R` the return address into the caller:
@@ -2229,7 +2194,7 @@ Registers: `x19` = c from the `mov` on; `x30` is overwritten by every `bl` and r
 `sp` returns to `S` before `ret`.
 <!-- /viz -->
 
-The same convention carries Swift's errors. In the probe `useFirstByte`, which calls a function that can throw, the caller
+The same convention carries Swift's errors. In `useFirstByte`, which calls a function that can throw, the caller
 clears `x21` before the call and tests it after; the callee puts the error object in `x21` on the throw path:
 
 ```asm
@@ -2252,20 +2217,19 @@ For Swift performance work, the callees worth spotting are the runtime's: `swift
 counting), `swift_allocObject` (a heap allocation), `swift_beginAccess` (dynamic exclusivity checking), `swift_once` (lazy
 global initialization), `swift_allocError` (boxing an error), and `swift_task_switch` (an executor check: whether an
 async function is already running where it must run; [Part III](OPTIMIZATION.md#part-iii-concurrency), ["Executor checks and real hops: `swift_task_switch`"](OPTIMIZATION.md#12-executor-checks-and-real-hops-swift_task_switch)).
-[Section 4](#4-how-swift-becomes-machine-code) shows probes that call several of them.
+[Section 4](#4-how-swift-becomes-machine-code) shows examples that call several of them.
 <!-- src: AGENTS.md "Workflow" step 4 and "Lessons" (retain/release, outlined destroy, swift_task_switch); scratchpad probe d.swift relocations -->
 
 ### 3.6 How to find the loop
 
-A loop is a set of blocks with a back edge to a header that dominates it: a backward branch alone isn't one (an error
-path joined from several places, a cold block laid out after the return, and a tail call all branch backward). With
-`--symbolize-operands`, `objdump` turns branch targets into `<L0>`, `<L1>` labels, which makes the shape readable by eye;
-`Tools/loops` builds the control-flow graph, finds the natural loops, and reports each loop's size, depth, instruction
-mix, and verdict. (Before 2026-11-24 it took any backward branch as a loop and over-counted: Bytes' Benchmarks/RESULTS.md,
-"The loops re-check".)
+A loop is a set of blocks with a back edge to a header that dominates it. A backward branch alone isn't one: an error
+path joined from several places, a cold block laid out after the return, and a tail call all branch backward. With
+`--symbolize-operands`, `objdump` turns branch targets into `<L0>`, `<L1>` labels, which makes the shape readable by eye:
+find a branch whose target label appears earlier, then check that the only way into the blocks between them is through
+that label.
 <!-- src: AGENTS.md "Tools/loops FILE|--target PKG TARGET PATTERN" description ("a branch back to an earlier <Ln> label in objdump --symbolize-operands output") -->
 
-Some terms the tool's output uses. A **basic block** is a run of instructions with one way in (at the top) and one way out
+Some terms help. A **basic block** is a run of instructions with one way in (at the top) and one way out
 (at the bottom, a branch or a return). The **control-flow graph** (CFG) draws blocks as nodes and branches as edges.
 A **back edge** is a branch to a block that has already run; the block it returns to is the loop's **header**, and the
 header **dominates** the loop when every path from the function's entry to the loop passes through it. In `objdump`
@@ -2285,18 +2249,14 @@ func sumBytes(_ p: UnsafePointer<UInt8>, _ n: Int) -> Int {
 }
 ```
 
-LLVM's loop vectorizer reports `vectorized loop (vectorization width: 16, interleaved count: 2)`, and `Tools/loops` finds
-three loops in the one function:
+LLVM's loop vectorizer reports `vectorized loop (vectorization width: 16, interleaved count: 2)` (the one-liners below
+show how to ask), and the disassembly has three loops:
 
-```
-sumBytes(_:_:)
-  loop 1  0xac–0x118  28 instructions  depth 0 (innermost)  vector128
-    8 tbl.16b, 8 uaddw.2d, 8 uaddw2.2d, 1 add, 1 b.ne, 1 ldp, 1 subs
-  loop 2  0x19c–0x1bc  9 instructions  depth 0 (innermost)  vector128
-    2 tbl.16b, 2 uaddw.2d, 2 uaddw2.2d, 1 adds, 1 b.ne, 1 ldr
-  loop 3  0x1e4–0x1f0  4 instructions  depth 0 (innermost)  scalar
-    1 add, 1 b.ne, 1 ldrb, 1 subs
-```
+| Loop | Addresses | Instructions | Contents |
+|---|---|---|---|
+| 1 | `0xac`–`0x118` | 28, vector | 8 `tbl.16b`, 8 `uaddw.2d`, 8 `uaddw2.2d`, `add`, `ldp`, `subs`, `b.ne` |
+| 2 | `0x19c`–`0x1bc` | 9, vector | 2 `tbl.16b`, 2 `uaddw.2d`, 2 `uaddw2.2d`, `ldr`, `adds`, `b.ne` |
+| 3 | `0x1e4`–`0x1f0` | 4, scalar | `ldrb`, `add`, `subs`, `b.ne` |
 
 <!-- src: probes/found-asm/probe.swift `sumBytes`; Tools/remarks probe.swift --function sumBytes ("Vectorized: vectorized loop (vectorization width: 16, interleaved count: 2)") and Tools/loops probe.o sumBytes (the three loops above), run 2026-11-27, Swift 6.4.4 -->
 
@@ -2342,8 +2302,8 @@ flowchart TD
 | 1000 | 32-byte loop 31 passes, 8-byte loop 1 pass | 955 |
 <!-- /viz -->
 
-The instruction counts in the table are computed by following the branches through the listing's blocks (the sizes are those
-`Tools/loops` and the addresses give); they are counts of instructions executed, not measurements of time.
+The counts in the table follow the branches through the blocks, whose sizes come from the instruction addresses. They
+are counts of instructions executed, not measurements of time.
 <!-- src: probes/found-asm/probe.swift `sumBytes` listing, block sizes from instruction addresses (A 2, B 4, small-n path 3, C 4, 32-byte setup 25, loop 28, lane sums 19+2, 8-byte setup 11, loop 9, lane sums 7, scalar setup 2, loop 4, epilogue 4); path model in viz/found-asm.js (found-asm-cfg) -->
 
 The one-liners:
@@ -2352,6 +2312,8 @@ The one-liners:
 objdump -d --no-show-raw-insn --symbolize-operands --disassemble-symbols=MANGLED FILE.o   # one function, loop labels
 objdump -dr FILE.o                                                                          # with relocations: callee names
 nm --defined-only FILE.o | xcrun swift-demangle --simplified                                # find a mangled symbol
+xcrun swiftc -O -S FILE.swift -o - | xcrun swift-demangle                                   # assembly, straight from source
+xcrun swiftc -O -c FILE.swift -save-optimization-record -save-optimization-record-passes loop-vectorize   # why or why not
 ```
 
 <!-- src: AGENTS.md "macOS tools" table (objdump flags, nm --defined-only, swift-demangle --simplified) -->
@@ -2361,7 +2323,7 @@ nm --defined-only FILE.o | xcrun swift-demangle --simplified                    
 Bytes' `BytesReader` checks that enough bytes remain, loads, and byte-swaps. The cursor's check is
 `span.byteCount &- offset >= n`, with wrapping arithmetic because the cursor knows it cannot overflow.
 <!-- src: Bytes/OPTIMIZATION.md (old) §6 "Tell the optimizer the invariant" -->
-A probe with the same shape (check, then an unaligned big-endian 32-bit load, returning `nil` when short):
+A function with the same shape (check, then an unaligned big-endian 32-bit load, returning `nil` when short):
 
 ```swift
 func readBE32(_ p: UnsafeRawBufferPointer, _ offset: Int) -> UInt32? {
@@ -2372,7 +2334,7 @@ func readBE32(_ p: UnsafeRawBufferPointer, _ offset: Int) -> UInt32? {
 
 ```asm
 ; x0 = base pointer, x1 = end pointer, x2 = offset     result: x0 = value, or 0x1_0000_0000 for nil
-; Notation: <L0> and <L1> are labels (names for addresses; <L1> is the trap the probe adds after this listing).
+; Notation: <L0> and <L1> are labels (names for addresses; <L1> is a trap the compiler adds after this listing).
 ; b.lt reads the flags set by the cmp just above it; csel's last operand ("eq") is a condition on the same flags.
 ; w8 is the low 32 bits of x8: loading into w8 gives a 4-byte value, and xzr always reads as zero.
   tbnz  x2, #0x3f, <L0>                 ; test bit 63 of the offset: if it is set, offset < 0 -> return nil
@@ -2396,8 +2358,8 @@ func readBE32(_ p: UnsafeRawBufferPointer, _ offset: Int) -> UInt32? {
 Read it as: seven instructions of check (`tbnz`, `sub`, `cmp`, `csel`, `sub`, `cmp`, `b.lt`) and a null test (`cbz`),
 one load, one byte swap. Everything in [Part I](OPTIMIZATION.md#part-i-the-bytes-toolkit-bottom-up) and [Part II](OPTIMIZATION.md#part-ii-techniques-by-problem) about cursors is about making sure this is all that is left.
 When many reads share a check (a fixed-size record), the checks fold into one, which is why a record read as its own
-cursor beats field-by-field reading: 200 K against 286 K instructions for 2,000 zip directory entries.
-<!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): BytesBenchmarks rows "Fields: Bytes, fixed-size records" 199,807 and "Fields: Bytes" 285,695 instructions; Bytes/Benchmarks/RESULTS.md 2026-11-17 "Results, t0 → final" ("Zip directory with @BinaryRecord vs field by field / ParserSpan | 285 / 461 K | 199 K"); Bytes/OPTIMIZATION.md (old) §6 "Give the record a known size" (301 K first measurement, 285 K latest, 199 K) -->
+cursor beats field-by-field reading: 143 K against 263 K instructions for 2,000 zip directory entries.
+<!-- src: BinaryParsingComparison/COMPARISON.md "Same work, only the library differs" (bpc-1206-final, M3 Ultra) -->
 
 This function is a leaf: no `bl`, no stack frame, no `sp` at all, which is why the whole read is eleven instructions and
 the function's only memory access is the load itself.
@@ -2460,7 +2422,7 @@ input bytes (16 three-byte groups) and writes 64 characters. Registers `v0`–`v
   brk   #0x1                            ; the trap for the count mismatch
 ```
 
-<!-- src: objdump of Bytes/.build/agent-tools/BytesBase64.o (built 2026-11-19), symbol Base64.encodeBlocks(_:into:table:) at 0x984–0xa40, re-run by the fact-checker: identical; loop is 32 instructions per 48-byte block per Bytes/Benchmarks/RESULTS-base64.md line 411 ("ARM64 blocks (tbl, zip): 32 instructions per 48 bytes") -->
+<!-- src: objdump of BytesBase64.o, checked identical against the 2026-12-22 release build, symbol Base64.encodeBlocks(_:into:table:) at 0x984–0xa40, re-run by the fact-checker: identical; loop is 32 instructions per 48-byte block per Bytes/Benchmarks/RESULTS-base64.md line 411 ("ARM64 blocks (tbl, zip): 32 instructions per 48 bytes") -->
 
 How to read a kernel like this one: first find the loop (`<L0>` to the `b.ne <L0>` at the bottom), then sort its
 instructions by what they touch. Here the loads are at the top (three 16-byte registers, 48 bytes), the stores are at
@@ -2478,13 +2440,11 @@ What to take from it:
   `tbl` or `tbx` as one micro-op per table register, the kernel is 7 `tbl` instructions and 25 micro-ops, with 10 other
   instructions for the fields.
   <!-- src: Bytes/Benchmarks/RESULTS-base64.md line 186 ("Deinterleave, compute, interleave (kept) | 32 | 7 tbl (25 micro-ops), 10 for the fields, interleave folded into 2 st2") -->
-- **It runs 32 instructions in about 9.5 cycles**, 3.4 instructions per cycle, at 20.4 GB/s at 1 MB (about 9 cycles at the
-  21.5 GB/s of the earlier `d2-final` run). The C kernel using `ld3`/`st4` directly reached 23.1 GB/s in that run, so the
-  Swift version was at 93% of it then and is at 88% of it against this run's rate.
+- **It runs 32 instructions in about 9 cycles**, 3.6 instructions per cycle, at 21.5 GB/s at 1 MB on an M3 Ultra. A C
+  kernel using `ld3`/`st4` directly reaches 23.1 GB/s in the same run, so the Swift version is at 93% of it.
   <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-20, M3 Ultra" (baseline m3-final): row "Encode 1 MB: Bytes (BytesReader → BytesWriter)" 205,695 ns and 2,799,615 instructions for 4 MiB (32.0 per 48-byte block; 48 B / 20.39 GB/s × 4.02 GHz = 9.5 cycles); Bytes/OPTIMIZATION.md (old) §10 "Base64: 0.86 → 21.4 GB/s" (23.1 GB/s; 93%); Bytes/Benchmarks/RESULTS-base64.md "Encoding" table (M3 Ultra, d2-final: 21.5 GB/s at 1 MB) -->
-- **Instruction count is not the limit.** In an earlier version of this kernel, reducing the instruction count 2.3x (by
-  removing bounds checks) did not change the speed, because the checks had run in spare slots beside the `tbl`s, which
-  were the bottleneck. [Section 5.1](#51-instructions-cycles-and-time) shows how to tell.
+- **Instruction count is not the limit.** Removing bounds checks from a kernel like this cuts its instruction count 2.3x
+  without changing its speed, because the checks run in spare slots beside the `tbl`s, which are the bottleneck. [Section 5.1](#51-instructions-cycles-and-time) shows how to tell.
   <!-- src: Bytes/OPTIMIZATION.md (old) §6 "Loop over typed spans" ("Instructions fell 2.3x; throughput didn't move") -->
 
 
@@ -2533,17 +2493,18 @@ flowchart LR
 | Type check | AST → typed AST | Overloads and generic arguments chosen, literals typed, `for` desugared into iterator calls | `-dump-ast` |
 | SILGen | typed AST → raw SIL | One SIL function per Swift function; every operation a call; every `var` a heap box | `-emit-silgen` |
 | Mandatory passes | raw SIL → canonical SIL | Definite initialization, exclusivity, ownership and lifetime checks, constant-folding diagnostics, `@_transparent` and `@inline(always)` inlining, boxes to stack slots | `-emit-sil -Onone` |
-| SIL optimizer | canonical → optimized SIL | Specialization, inlining, ARC removal, loop and bounds-check passes, ownership lowered to plain SSA | `-emit-sil -O`; `-Xllvm -sil-print-all`; `Tools/sil-trace` |
+| SIL optimizer | canonical → optimized SIL | Specialization, inlining, ARC removal, loop and bounds-check passes, ownership lowered to plain SSA | `-emit-sil -O`; `-Xllvm -sil-print-all` |
 | IRGen | SIL → LLVM IR | Types laid out, calling conventions applied, runtime calls inserted | `-emit-ir -Xfrontend -disable-llvm-optzns` |
-| LLVM optimizer | IR → IR | SROA, InstCombine, GVN, LICM, vectorizers, function merging | `-emit-ir`; `-save-optimization-record`; `Tools/remarks` |
-| Backend | IR → assembly | Instruction selection, scheduling, register allocation | `-S`; `Tools/loops`, `Tools/calls` |
+| LLVM optimizer | IR → IR | SROA, InstCombine, GVN, LICM, vectorizers, function merging | `-emit-ir`; `-save-optimization-record` |
+| Backend | IR → assembly | Instruction selection, scheduling, register allocation | `-S`; `xcrun objdump -d` |
 <!-- src: flags from Tools/README.md "Compiler flags worth knowing" (-emit-sil, -emit-ir, -S, -Xfrontend -disable-llvm-optzns, -save-optimization-record, -Xllvm -sil-print-function / -sil-print-all); -dump-parse, -dump-ast, -emit-silgen, -emit-sil -Onone run in the probe ~/Scratch/docs-split.noindex/probes/found-swift/ with Xcode 27.3's Swift 6.4.4; stage contents from SIL.md "SIL in the Swift Compiler" and the pass lists printed by -Xllvm -sil-print-pass-name -->
 
 #### The worked example
 
-Every listing below comes from one probe, compiled with `xcrun swiftc` from Xcode 27.3 (Swift 6.4.4, arm64 macOS, so
-LLVM's `apple-m1` target features). The probe sums the bytes of a `Span<UInt8>`, which is the shape of most loops in
-Bytes:
+Every listing below comes from one small program, compiled with `xcrun swiftc` from Xcode 27.3 (Swift 6.4.4, arm64
+macOS, so LLVM's `apple-m1` target features). Its module is called `Probe`, which shows up in the mangled names. It sums
+the bytes of a `Span<UInt8>`, which is the shape of most loops in Bytes, our library for reading and writing binary
+data:
 
 ```swift
 public func sum(_ s: Span<UInt8>) -> UInt32 {
@@ -2557,8 +2518,7 @@ public func sum(_ s: Span<UInt8>) -> UInt32 {
 <!-- src: probe ~/Scratch/docs-split.noindex/probes/found-swift/sum.swift (Xcode 27.3, Swift 6.4.4) -->
 
 `&+=` is the wrapping add (it never traps), so the loop has one source of checks: `s[i]` must be in range. The listings
-are trimmed (debug markers, unrelated lines) and annotated; the full outputs are in the probe directory. Step through the
-stages here, then read each one below.
+are trimmed (debug markers, unrelated lines) and annotated. <!-- web -->Step through the stages here, then read each one below.<!-- /web --><!-- book: The figure gives the stages in short; each is explained below. -->
 
 <!-- viz: found-swift-pipeline -->
 | Stage | The example at that point |
@@ -2641,9 +2601,9 @@ complete; the speed comes from the passes that follow.
 
 The next passes run at every optimization level, `-Onone` included, because the language requires them: they emit the
 diagnostics Swift promises, and they enable the optimizations that the diagnostics depend on. The list below is what
-Swift 6.4.4 ran on `sum` (from `-Xllvm -sil-print-pass-name`), grouped by purpose:
+Swift 6.4.4 runs on `sum` (from `-Xllvm -sil-print-pass-name`), grouped by purpose:
 
-| Purpose | Passes that ran on the probe | What they do |
+| Purpose | Passes that run on `sum` | What they do |
 |---|---|---|
 | Initialization and flow | `DefiniteInitialization`, `NoReturnFolding`, `DiagnoseUnreachable`, `DiagnoseInfiniteRecursion`, `EmitDFDiagnostics` | Reject a read of an uninitialized variable, a missing return, unreachable code, a function that only calls itself |
 | Memory access | `AccessEnforcementSelection`, `DiagnoseStaticExclusivity` | Choose static or dynamic enforcement for each access (the `[unknown]` markers in raw SIL became `[static]`), and report overlapping accesses the compiler can see |
@@ -2654,13 +2614,13 @@ Swift 6.4.4 ran on `sum` (from `-Xllvm -sil-print-pass-name`), grouped by purpos
 
 `@_transparent` functions, which the standard library uses for operators and literal initializers, are inlined here
 even at `-Onone`, because the compiler must see through them to diagnose dataflow errors
-([TransparentAttr.md](https://github.com/swiftlang/swift/blob/main/docs/TransparentAttr.md)). The probe shows it: `Int.init(_builtinIntegerLiteral:)` and `&+=` are
-`[transparent]` in the raw SIL, and gone as calls afterwards. `@inline(always)` ([section 4.2](#42-inlining-and-its-cost-model))
+([TransparentAttr.md](https://github.com/swiftlang/swift/blob/main/docs/TransparentAttr.md)). The example shows it:
+`Int.init(_builtinIntegerLiteral:)` and `&+=` are `[transparent]` in the raw SIL, and gone as calls afterwards. `@inline(always)` ([section 4.2](#42-inlining-and-its-cost-model))
 has its own mandatory pass, `InlineAlwaysInlining`, which is why it is a guarantee where `@inline(__always)` is
 a hint.
 <!-- src: probe sum.silgen.txt (the `sil [transparent] [serialized]` declarations of Int.init(_builtinIntegerLiteral:) and FixedWidthInteger.&+=) and the pass-name list (pass 49: InlineAlwaysInlining, in the mandatory stage); AGENTS.md "@inline(__always) is a hint; @inline(always) is a guarantee" -->
 
-The result is **canonical SIL**. The probe's canonical `sum` (`-emit-sil -Onone`), trimmed:
+The result is **canonical SIL**. The canonical `sum` (`-emit-sil -Onone`), trimmed:
 
 ```sil
   %2 = alloc_stack [var_decl] $UInt32, var, name "total"      // the box became a stack slot
@@ -2689,7 +2649,7 @@ and closures", and a SIL virtual call or generic code, lowered to LLVM, "looks l
 opaque calls" that LLVM can do nothing about
 ([OptimizerDesign.md](https://github.com/swiftlang/swift/blob/main/docs/OptimizerDesign.md)). Passes are **function
 passes** (see other functions, change one) or **module passes** (create functions or need a global view, like the
-generic specializer), run in a statically defined order grouped into stages. The stages that ran on the probe, in order:
+generic specializer), run in a statically defined order grouped into stages. The stages that run on `sum`, in order:
 `PrepareOptimizationPasses`, `EarlyModulePasses`, `HighLevel` (function passes with early loop optimizations, then module
 passes and stack promotion), `MidLevel`, `ClosureSpecialize`, `LowLevel`, `LateLoopOpt`. The passes in them, by
 purpose:
@@ -2706,10 +2666,10 @@ purpose:
 | Lowering | `OwnershipModelEliminator` (OSSA to plain SSA, in the `ClosureSpecialize` stage) |
 <!-- src: pass names from the probe: -Xllvm -sil-print-pass-name sum.swift (stages HighLevel,Function+EarlyLoopOpt; MidLevel,Function; ClosureSpecialize; LateLoopOpt); function vs module passes and "removes redundant reference counting operations…" from https://github.com/swiftlang/swift/blob/main/docs/OptimizerDesign.md -->
 
-With `-Xllvm -sil-print-all`, the trace prints a snapshot of `sum` after each pass that modified it. In the probe they
-include, in order: `GenericSpecializer`, `EarlyPerfInliner`, `EarlySROA`, `Mem2Reg`, `PerformanceConstantPropagation`,
+With `-Xllvm -sil-print-all`, the trace prints a snapshot of `sum` after each pass that modifies it. They include, in
+order: `GenericSpecializer`, `EarlyPerfInliner`, `EarlySROA`, `Mem2Reg`, `PerformanceConstantPropagation`,
 `SimplifyCFG`, `SILCombine`, `CSE`, `EarlyCodeMotion`, `LoopRotate`, `LoopInvariantCodeMotion`, `BoundsCheckOpts`, `DCE`,
-`PerfInliner`, and `OwnershipModelEliminator`. Four of them did the visible work for this function.
+`PerfInliner`, and `OwnershipModelEliminator`. Four of them do the visible work for this function.
 
 **Generic specialization** (`GenericSpecializer`) replaced each generic call with a call to a copy made for the concrete
 types. The names show it: `Span<>.count.getter` became `$ss4SpanVsRi_zrlE5countSivgs5UInt8V_Tg5`, and `next()` on
@@ -2747,8 +2707,8 @@ bb3(%29 : $Builtin.Int32, %30 : $Builtin.Int64):        // after BoundsCheckOpts
 ```
 <!-- src: probe sum.swift, `-Xllvm -sil-print-function=… -Xllvm -sil-print-all` (headers "after #…, stage HighLevel,Function+EarlyLoopOpt, pass 17: GenericSpecializer", "pass 26: EarlyPerfInliner", "pass 88: BoundsCheckOpts"); `@_semantics("fixed_storage.check_index")` read from Xcode 27.3's Swift.swiftinterface (Span._checkIndex) -->
 
-**Late inlining** (`PerfInliner` in the `MidLevel` stage) inlined `Span.count` last. That is the semantic-tag rule at
-work: the probe's `count` getter carries `_semantics "fixed_storage.get_count"` and stays a call until after
+**Late inlining** (`PerfInliner` in the `MidLevel` stage) inlines `Span.count` last. That is the semantic-tag rule at
+work: the `count` getter carries `_semantics "fixed_storage.get_count"` and stays a call until after
 `bcopts`. After the last stage the function has no calls at all (`-emit-sil -O`):
 
 ```sil
@@ -2812,10 +2772,10 @@ sees pointers, integers, and branches.
 
 #### Stage 6: LLVM's passes
 
-LLVM runs its general optimization pipeline on the IR, plus three passes Swift added
+LLVM runs its general optimization pipeline on the IR, plus three passes Swift adds
 (`SwiftARCOptPass`, `SwiftARCContractPass`, `SwiftMergeFunctionsPass`) for reference counting that survived to IR and for
-merging functions. The probe's pipeline for `sum` was 118 pass runs (`-Xllvm -opt-bisect-limit=-1` lists them). The ones
-that matter here, in the order they ran:
+merging functions. The pipeline for `sum` is 118 pass runs (`-Xllvm -opt-bisect-limit=-1` lists them). The ones that
+matter here, in the order they run:
 
 | Pass (run numbers) | What it does |
 |---|---|
@@ -2836,10 +2796,10 @@ that matter here, in the order they ran:
 
 Comparing the IR before and after shows the net effect on `sum`: the `llvm.expect` calls are consumed, the unused
 overflow flags and the `with.overflow` intrinsics are gone (plain `add`s), the one leftover check (`0 >= count`, in a
-block reached only when `count` is not 0) is folded away, and the loop is vectorized. I did not isolate which pass did
+block reached only when `count` is not 0) is folded away, and the loop is vectorized. We didn't isolate which pass does
 which of these.
 
-LLVM's vectorizer chose a width of 16 bytes and an interleave of 4, which the remark file confirms
+LLVM's vectorizer chooses a width of 16 bytes and an interleave of 4, which the remark file confirms
 (`vectorized loop (vectorization width: 16, interleaved count: 4)`). The vector loop of the optimized IR
 (`-emit-ir`), trimmed:
 
@@ -2871,7 +2831,7 @@ The accumulator trick is a vector of ones: `udot v0.4s, v5.16b, v1.16b` multipli
 into each 32-bit lane. The main loop in `-S`:
 
 ```asm
-; probe: sum(_:)    x0 = pointer, x1 = count; in the loop x8 = pointer, x10 = bytes left, v1 = sixteen 1s,
+; sum(_:)    x0 = pointer, x1 = count; in the loop x8 = pointer, x10 = bytes left, v1 = sixteen 1s,
 ; and v0, v2, v3, v4 are the accumulators (this is `-S` output, so immediates are written #8, not #0x8).
 ; Notation: ".4s" is four 32-bit lanes, ".16b" sixteen byte lanes, ".2d" two 64-bit lanes. Text in <angle brackets>
 ; is a label (a name for an address). [x8, #-32] is the address x8 - 32 (x8 unchanged); [x8], #64 is
@@ -2911,28 +2871,40 @@ time.
 
 #### Looking at each stage
 
-Two tools look at the stages. `Tools/swiftc-target` captures a package target's exact `swiftc` command so you can emit
-SIL (`-emit-sil`), IR (`-emit-ir`), or assembly (`-S`) with the real flags. `Tools/sil-trace` prints the SIL
-instructions matching a pattern (a `release_value`, `alloc_box`, `apply`) after every pass that changed them, finding the
-pass that introduces or fails to remove one; `-Xllvm -sil-disable-pass=NAME` confirms it by turning a pass off.
+You can ask `swiftc` for any stage of your own code. Use the same flags as your build (`swift build -v` prints the
+command), or the output describes a different program:
+
+```sh
+swiftc -O -wmo -emit-silgen File.swift                 # raw SIL
+swiftc -O -wmo -emit-sil File.swift                    # optimized SIL
+swiftc -O -wmo -emit-ir -Xfrontend -disable-llvm-optzns File.swift   # LLVM IR before LLVM's passes
+swiftc -O -wmo -emit-ir File.swift                     # LLVM IR after them
+swiftc -O -wmo -S File.swift                           # assembly
+```
+
+To find the pass that introduces or fails to remove something (a `release_value`, an `alloc_box`, an `apply`), print the
+function after every pass that changes it and search the output, then confirm your suspect by turning it off with
+`-Xllvm -sil-disable-pass=NAME`.
 <!-- src: AGENTS.md "Tools/swiftc-target", "Tools/sil-trace", "Compiler flags worth knowing" table -->
 
 The pass-by-pass listings in this section came from `-Xllvm -sil-print-function=MANGLED -Xllvm -sil-print-all` (SIL after
-every pass that changed the function), `-Xllvm -sil-print-pass-name` (every SIL pass that ran), and `-Xllvm
--opt-bisect-limit=-1` (every LLVM pass that ran). Optimization remarks for LLVM's passes come from
+every pass that changes the function), `-Xllvm -sil-print-pass-name` (every SIL pass that runs), and `-Xllvm
+-opt-bisect-limit=-1` (every LLVM pass that runs). Optimization remarks for LLVM's passes come from
 `-save-optimization-record=yaml`.
 <!-- src: Tools/README.md "Compiler flags worth knowing" (-Xllvm -sil-print-function=MANGLED -sil-print-all; -save-optimization-record); -sil-print-pass-name and -opt-bisect-limit=-1 run in the probe -->
 
 Swift's LLVM and Homebrew's `llvm` are different: Swift's is Apple's (or swiftlang's) fork linked into `swiftc`, and what it
-did is what ships. Homebrew's is newer upstream and has tools Swift lacks (`llvm-mca`, `opt`). Use the first to ask what
+does is what ships. Homebrew's is newer upstream and has tools Swift lacks (`llvm-mca`, `opt`). Use the first to ask what
 the compiler did, the second for experiments.
 <!-- src: AGENTS.md "Swift's LLVM vs Homebrew's" -->
 
 ### 4.2 Inlining and its cost model
 
-Inlining ([section 4.1](#41-the-pipeline-sil-then-llvm)) removes the call's overhead, but its larger benefit is that the optimizer then sees one
-function: it can keep values in registers across what was a call boundary, fold
-constants, and merge checks. **Outlining** is the reverse: moving code into a separate function.
+Inlining ([section 4.1](#41-the-pipeline-sil-then-llvm)) removes the call's overhead, but its larger benefit is that the
+optimizer then sees one function: it can keep values in registers across what was a call boundary, fold constants, and
+merge checks. **Outlining** is the reverse: moving code into a separate function. [Inside Swift's
+inliners](../Writeups/INLINERS.md) follows one call through both of Swift's inliners, with their cost models and every
+annotation; this section is the short version.
 <!-- src: Bytes/OPTIMIZATION.md (old) §13 glossary "Inlining" -->
 
 The worked example showed it twice. Until `Span.count` and `IndexingIterator.next()` were inlined, the loop was a chain
@@ -2940,36 +2912,38 @@ of calls the optimizer could not see through, and the bounds check was a call to
 `BoundsCheckOpts` could compare the loop's range against the check. Inlining is what lets the other passes work.
 
 Both Swift's SIL inliner and LLVM's inliner use a **cost model**: they inline when the estimated benefit exceeds the
-callee's estimated size. Both can decline. The SIL inliner declined an `@inline(__always)` match search into Brotli's parse
-loop once the loop grew ("Not profitable to inline … cost = 785", visible with `Tools/remarks --passes sil-inliner`), and
-LLVM then found it "too costly".
+callee's estimated size. Both can decline. In our Brotli encoder, the SIL inliner declines an `@inline(__always)` match
+search once the parse loop around it grows large ("Not profitable to inline … cost = 785", which
+`-Rpass-missed=sil-inliner` prints), and LLVM then finds it "too costly".
 <!-- src: AGENTS.md "@inline(__always) is a hint; @inline(always) is a guarantee" -->
 
-The SIL inliner runs twice on purpose: `EarlyPerfInliner` in the high-level stage takes small functions that expose
-simplifications, and `PerfInliner` in the mid-level stage runs after the data-structure passes, because inlining a
-function that carries a `@_semantics` tag hides it from them
-([OptimizerDesign.md](https://github.com/swiftlang/swift/blob/main/docs/OptimizerDesign.md), "Semantic Tags"). Then LLVM's
-own inliner runs once more on the IR.
+The SIL inliner runs three times. `EarlyPerfInliner`, in the high-level stage, leaves functions that carry a
+`@_semantics` tag alone, because inlining one hides it from the passes that understand it
+([OptimizerDesign.md](https://github.com/swiftlang/swift/blob/main/docs/OptimizerDesign.md), "Semantic Tags").
+`PerfInliner` runs twice more, in the mid-level and low-level stages, after those passes have had their turn. Then
+LLVM's own inliner runs on the IR.
 <!-- src: probe pass lists (EarlyPerfInliner pass 26 in HighLevel; PerfInliner pass 32 in MidLevel; InlinerPass run 17 in LLVM); OptimizerDesign.md "Semantic Tags" -->
 
 Swift has three levels of request:
 
 - `@inlinable` makes the function's body visible to other modules so they *can* inline and specialize it. It does not mean
-  "inline". (For generic code and stored properties Bytes uses `@export(implementation)` instead; see [section 4.3](#43-generics-specialization-and-metadata).)
-  A new `BytesWriter` initializer, only `@inlinable`, was called out of line from NativeZip's decode function
-  (789 → 891 instructions, the writer returned through memory).
+  "inline". (For generic code and stored properties Bytes uses `@export(implementation)` instead; see [section
+  4.3](#43-generics-specialization-and-metadata).) A `BytesWriter` initializer marked only `@inlinable` stays an
+  out-of-line call from the decode function of NativeZip, our ZIP extractor: 891 instructions per entry instead of 789,
+  with the writer returned through memory.
   <!-- src: AGENTS.md "`@inlinable` doesn't mean inlined" (789 → 891) -->
 - `@inline(__always)` is the older, underscored attribute: a strong hint without a guarantee. Anything a hot function
   calls once per entry, initializers included, should be `@inline(__always)`.
   <!-- src: AGENTS.md "`@inlinable` doesn't mean inlined" -->
-- `@inline(always)` (Swift Evolution proposal SE-0496, in Swift 6.3) is a guarantee. Adopting it, with the decoder split
-  into small functions that each hold their cursors as locals, was the largest of the changes that took the DEFLATE
-  decoder from 2x slower than zlib to faster. It also made Brotli's match search inline where `@inline(__always)` had
-  not (quality 5 ran 2–8% more instructions without it).
+- `@inline(always)` (Swift Evolution proposal SE-0496, in Swift 6.3) is a guarantee for every call the compiler can see
+  through (a call it can't devirtualize stays a call, with no diagnostic). Our DEFLATE decoder depends on it: splitting
+  it into small functions that each hold their cursors as locals, and inlining them with `@inline(always)`, is the
+  largest part of what separates a decoder half as fast as zlib from one that is faster. It also inlines Brotli's match
+  search where `@inline(__always)` is declined (quality 5 runs 2–8% more instructions without it).
   <!-- src: Bytes/OPTIMIZATION.md (old) §5 "2. A function that isn't inlined" (SE-0496, DEFLATE); AGENTS.md "@inline(__always) is a hint; @inline(always) is a guarantee" (quality 5, 2–8%) -->
 
 The difference between the last two is visible in the pipeline. `@inline(always)` has a mandatory pass of its own,
-`InlineAlwaysInlining`, which runs in the mandatory stage and cannot decline; `@inline(__always)` is a heuristic input to
+`InlineAlwaysInlining`, which runs in the mandatory stage and weighs nothing; `@inline(__always)` is a heuristic input to
 the performance inliners, which weigh it against the callee's cost, as the Brotli case shows.
 <!-- src: probe pass-name list (InlineAlwaysInlining, pass 49 of the Mandatory Diagnostic Passes stage, Swift 6.4.4); AGENTS.md "@inline(__always) is a hint; @inline(always) is a guarantee" -->
 
@@ -2995,7 +2969,7 @@ module
 ([OptimizationTips.rst](https://github.com/swiftlang/swift/blob/main/docs/OptimizationTips.rst), "Generics").
 <!-- src: https://github.com/swiftlang/swift/blob/main/docs/OptimizationTips.rst "Generics" and "Advice: Put generic declarations in the same module where they are used" -->
 
-A probe makes the three cases visible: one generic function, called with two element types, and the same function
+An example makes the three cases visible: one generic function, called with two element types, and the same function
 reached only through a public generic entry point.
 
 ```swift
@@ -3040,11 +3014,11 @@ copy is 512 bytes, the `UInt16` copy 432 bytes, and the generic fallback 204 byt
 Visibility across modules is a pipeline fact too. The `SerializeSILPass` stage of the high-level optimizer is where the
 bodies that other modules may inline and specialize (`@inlinable` functions) are written into the module's interface;
 a generic function without `@inlinable` keeps its body private, so a client module can only call the unspecialized
-entry point. The next probe is a public generic function over a protocol, `sumGeneric<R: Reader>`, not `@inlinable`,
+entry point. The next example is a public generic function over a protocol, `sumGeneric<R: Reader>`, not `@inlinable`,
 with a second function in the same module that calls it with a known type, so both forms are in one object file:
 
 ```asm
-; probe: sumGeneric<R: Reader>(_:_:)   the fallback: x2 = metadata for R, x3 = witness table for Reader
+; sumGeneric<R: Reader>(_:_:)   the fallback: x2 = metadata for R, x3 = witness table for Reader
 ; In the loop x0 = the current index, x23 = the running total, x22 = the count, x21 = the metadata for R (copied from
 ; x2), x19 = the witness table (copied from x3), and x24 = the address of byte(at:) taken from that table.
 ; Notation: <loop> is a label; b.ne reads the flags set by the cmp above it; "w0, uxtb" is the low byte of w0,
@@ -3059,7 +3033,7 @@ with a second function in the same module that calls it with a known type, so bo
   cmp   x22, x25                ; compare the count with the next index, setting the flags
   b.ne  <loop>                  ; 8 instructions and one indirect call per element
 
-; probe: the specialization for ArrayReader (suffix …AA05ArrayD0V_Tg5), called from the same-module caller
+; the specialization for ArrayReader (suffix …AA05ArrayD0V_Tg5), called from the same-module caller
   ...                           ; byte(at:) inlined, one bounds check before the loop (cmp x1, x8 ; b.hi trap),
 <main>: ldp q28, q29, [x8, #-0x10] ; then the same vectorized loop as the Span example: 32 bytes per iteration
 ```
@@ -3082,41 +3056,43 @@ Same source, same compiler: the difference is whether the optimizer could see th
 This is why Bytes' cursors are generic over a mode: `GenericBytesReader<Mode>` with `BitAddressable` and `ByteAligned`
 modes. After specialization, the byte-aligned mode's bit offset is the constant 0 and every test of it folds. An
 out-of-line helper on the cursor that is not constrained to one mode stays generic and takes type metadata at every call,
-so such helpers belong in the `BitAddressable`-constrained extensions. `Tools/calls … --callee metadata` finds the ones
-that slipped.
+so such helpers belong in the `BitAddressable`-constrained extensions. Searching the disassembly (`xcrun objdump -d -r`)
+for calls to type metadata accessors finds the ones that slip.
 <!-- src: AGENTS.md "Byte-only formats use AlignedBytesReader and AlignedBytesWriter" ("Out-of-line helpers on the cursors belong in the BitAddressable-constrained extensions, so they aren't generic. Check new ones with Tools/calls … --callee metadata"); Bytes/Benchmarks/RESULTS.md line 843, 850 -->
 
 **How a body reaches another module.** `@inlinable` writes the body into the module's interface, as above, and the
 library still compiles its own copy too. `@export(implementation)` (Swift 6.3; close to `@_alwaysEmitIntoClient`) gives
 clients the same body and the library no copy. For generic code that matters: the library's unspecialized generic copies
-survive `-dead_strip` in executables, and marking Bytes' generic declarations `@export(implementation)` took 9.6–20.3% of
-`__text` off each benchmark binary, with the same instruction counts (LEB128's read ran 8.7% fewer: an
-`@usableFromInline` helper had been a thunk to a copy made only because Bytes emitted the generic caller). On an
-internal stored property it replaces `@usableFromInline` and drops the accessors nothing uses. Bytes' rule is generic
-code and stored properties `@export(implementation)`, non-generic code `@inlinable`: on non-generic code that isn't
-inlined, `@export(implementation)` compiles one copy per client module, differently (Base64's 40 B rows moved ±0.6%).
-It also refuses what `@inlinable` allows (partially consuming a non-frozen `@usableFromInline` type), and on a type it
-does nothing. Inside an internal or `package` type, members keep `@inlinable` and `@usableFromInline`: a 6.5-dev
-compiler fails SIL verification on an `@export(implementation)` member of a non-public type under `-enable-testing`,
-which every debug build passes (swiftlang/swift#90225). `@export(interface)` is for public API only and changed nothing
-on helpers already out of line.
+survive `-dead_strip` in executables, and marking Bytes' generic declarations `@export(implementation)` rather than
+`@inlinable` takes 9.6–20.3% off the `__text` of each benchmark binary, with the same instruction counts (and LEB128's
+read runs 8.7% fewer: with `@inlinable`, an `@usableFromInline` helper is a thunk to a copy that exists only because the
+library emits the generic caller). On an internal stored property it replaces `@usableFromInline` and drops the
+accessors nothing uses. Bytes' rule is generic code and stored properties `@export(implementation)`, non-generic code
+`@inlinable`: on non-generic code that isn't inlined, `@export(implementation)` compiles one copy per client module,
+each a little differently (Base64 on 40-byte inputs moves ±0.6%). It also refuses what `@inlinable` allows (partially
+consuming a non-frozen `@usableFromInline` type), and on a type it does nothing. Inside an internal or `package` type,
+members keep `@inlinable` and `@usableFromInline`: a 6.5-dev compiler fails SIL verification on an
+`@export(implementation)` member of a non-public type under `-enable-testing`, which every debug build passes
+(swiftlang/swift#90225). `@export(interface)` is for public API only and changed nothing on helpers already out of line.
+So use `@export(implementation)` where the library's own copy is waste (generic code and stored properties of public
+types), and `@inlinable` where clients may as well call that copy.
 <!-- src: LESSONS.md "A benchmark pass on the M3 Ultra" (`@export` and cross-module optimization; "Not inside an internal or `package` type"; Swift 6.4.4); Bytes/Benchmarks/RESULTS.md (`__text` 2,854,096 → 2,471,144 B, 1,769,740 → 1,411,176, 3,887,784 → 3,512,800 for the `@export` step alone: 613 declarations, 78 of them then back to `@inlinable`/`@usableFromInline`); Bytes/Benchmarks/RESULTS.md (2026-12-05: LEB128 2.19 M → 1.99 M, −8.7%); AGENTS.md "Swift style" (`@export(implementation)`); SE-0497 (Implemented in Swift 6.3) -->
 
 **What reaches a client with no mark.** SwiftPM's release builds are whole-module and use the driver's default
 cross-module optimization, which carries small public and `@usableFromInline` bodies, the synthesized `==` of public
-enums, and small getters to clients unmarked. It is load-bearing: with it off (`-disable-cmo`), Bytes' `Bits` rows took
-+267%. A mark matters only for what it doesn't carry, generics and large bodies. Three bigger switches were measured and
-rejected: `-cross-module-optimization` (it breaks linking swift-argument-parser's conformance descriptor in
-package-benchmark's tool, and on library targets alone gave CRC-32 of 64 B −14%, which `@inlinable` wrappers over an
-`@usableFromInline` `_update` give without it); full LTO (Bytes' rows +50–200%, `__text` +7–9%); and one LLVM module per
-Swift module, where LLVM inlined Brotli's `decodeCommands` and `decodeCommandsFast` into `run` (+8% on Brotli decode). A
-hot callee that must stay out of line says `@inline(never)`: the file split isn't a promise.
+enums, and small getters to clients unmarked. It is load-bearing: with it off (`-disable-cmo`), Bytes' bit-reading
+benchmarks are 267% slower. A mark matters only for what it doesn't carry, generics and large bodies. Three bigger
+switches lose: `-cross-module-optimization` (it breaks linking swift-argument-parser's conformance descriptor in
+package-benchmark's tool, and on library targets alone its 14% gain on CRC-32 of 64 bytes is available from `@inlinable`
+wrappers over an `@usableFromInline` `_update`); full LTO (Bytes' benchmarks 50–200% slower, `__text` 7–9% larger); and
+one LLVM module per Swift module, where LLVM inlines two of Brotli's decode functions into their caller (8% slower
+decoding). A hot callee that must stay out of line says `@inline(never)`: the file split isn't a promise.
 <!-- src: LESSONS.md "A benchmark pass on the M3 Ultra" (Default CMO is load-bearing; Rejected); Bytes/Benchmarks/RESULTS.md (2026-12-05) -->
 
-Standard-library generics can also fail to inline: `SIMD8<UInt16>(truncatingIfNeeded:)` in LZBITMAP's decoder was
-inlined until the LZFSE and LZVN encoders in the same module also used SIMD conversions. Then it stayed a call (6 per
-16 groups), and decoding ran 12–15% more instructions with no change to the decoder's file. Bytes widens with a byte
-zip and narrows with `_lowBytes` instead.
+Standard-library generics can also fail to inline. `SIMD8<UInt16>(truncatingIfNeeded:)` in our LZBITMAP decoder is
+inlined while it is the module's only user; once the LZFSE and LZVN encoders in the same module use SIMD conversions
+too, it stays a call (6 per 16 groups), and decoding runs 12–15% more instructions with no change to the decoder. So
+Bytes widens with a byte zip and narrows with `_lowBytes` instead.
 <!-- src: AGENTS.md "Generic standard-library SIMD conversions are inlined only while they have few callers" -->
 
 **Existentials.** A value of type `any P` is an **existential**: a box holding a value of unknown type plus the witness
@@ -3124,12 +3100,12 @@ table for `P`. Calls through it are dynamic and the box may allocate. Bytes' cur
 buffer, no existential".
 <!-- src: Bytes/OPTIMIZATION.md (old) §3 "A small struct of plain values" (no class, no buffer, no existential) -->
 
-The probe's `sumExistential(_ r: any Reader, _ n: Int)` makes the box visible. In MemoryLayout terms an `any Reader` is
+A function `sumExistential(_ r: any Reader, _ n: Int)` makes the box visible. In MemoryLayout terms an `any Reader` is
 40 bytes: a three-word inline buffer for small values (larger values are boxed on the heap), the type's metadata, and
 the witness table. Each element costs a call to open the box and then the indirect call:
 
 ```asm
-; probe: sumExistential(_:_:)  x21 = the existential's address
+; sumExistential(_:_:)  x21 = the existential's address
 ; Notation: <loop> is a label; [x21, #0x18] is the address x21 + 24; ldp loads two registers from consecutive words.
 <loop>:
   ldp   x23, x24, [x21, #0x18]      ; x23 = type metadata, x24 = witness table (words 3 and 4 of the 40 bytes)
@@ -3150,18 +3126,18 @@ nothing at run time once specialized; `any P` costs a call per use.
 class's table of methods (its **vtable**) and calls it indirectly, which blocks inlining. The `Devirtualizer` pass turns
 the call into a direct one when it can prove which method runs; `final` (or a `private` method, or whole-module
 optimization seeing no subclass) gives it that proof
-([OptimizationTips.rst](https://github.com/swiftlang/swift/blob/main/docs/OptimizationTips.rst), "Reducing Dynamic Dispatch"). A probe with two
+([OptimizationTips.rst](https://github.com/swiftlang/swift/blob/main/docs/OptimizationTips.rst), "Reducing Dynamic Dispatch"). Take two
 identical classes, one `public` and open to subclassing and one `public final`:
 
 ```asm
-; probe: callOpen(_ o: Open) -> Int  { o.width() }       x0 = the object
+; callOpen(_ o: Open) -> Int  { o.width() }       x0 = the object
 ; Notation: [x8, #0x58] is the address x8 + 88 (an immediate offset); the result of a call comes back in x0.
   ldr   x8, [x0]              ; the object's first word: its class metadata
   ldr   x8, [x8, #0x58]       ; the vtable slot for width(): x8 now holds the method's address
   mov   x20, x0               ; self goes in x20 (Swift's context register)
   blr   x8                    ; indirect call (to the address in x8); the body stays opaque to the caller
 
-; probe: callClosed(_ c: Closed) -> Int  { c.width() }
+; callClosed(_ c: Closed) -> Int  { c.width() }
   mov   w0, #0x4              ; direct, inlined, folded to the constant 4 (w0 is the low half of x0, the result)
   ret                         ; return to the caller
 ```
@@ -3173,7 +3149,8 @@ A struct has no such table: its methods are always direct calls, which is one mo
 
 Classes (and closures that capture, and arrays' storage) are reference counted: copying a reference **retains** (adds one
 to its count) and dropping it **releases** (subtracts one, freeing at zero). These are runtime calls (`swift_retain`,
-`swift_release`) doing atomic updates, costly in any loop that makes them. SIL has passes that remove pairs. Seeing `swift_retain` or `swift_release` in a hot loop's `Tools/calls` output means one was not removed.
+`swift_release`) doing atomic updates, costly in any loop that makes them. SIL has passes that remove pairs. A
+`swift_retain` or `swift_release` in a hot loop's disassembly means one survived.
 <!-- src: AGENTS.md "Workflow" step 4 ("If something is called that shouldn't be (retain/release, outlined destroy, swift_task_switch, unspecialized generics): Tools/calls, then Tools/sil-trace"); mechanism is general background -->
 
 SILGen writes every copy of a reference as a `copy_value` (a retain) and every end of life as a `destroy_value` (a
@@ -3182,7 +3159,7 @@ retain and a release of the same object with nothing in between that can observe
 `RetainSinking`, `CopyPropagation`, and `SemanticARCOpts`, which remove or move them
 ([ARCOptimization.md](https://github.com/swiftlang/swift/blob/main/docs/SIL/ARCOptimization.md), "ARC Sequence
 Optimization"). A parameter passed `@guaranteed` is borrowed: the caller keeps the value alive for the call, so the
-callee needs no retain for it, and every function in the probes above takes its arguments that way
+callee needs no retain for it, and every function in the examples above takes its arguments that way
 ([Ownership.md](https://github.com/swiftlang/swift/blob/main/docs/SIL/Ownership.md)). Whatever survives SIL is
 lowered to `swift_retain` and `swift_release` calls, and Swift's LLVM passes (`SwiftARCOptPass`, `SwiftARCContractPass`)
 get a last go.
@@ -3191,7 +3168,7 @@ get a last go.
 Pairing retains and releases is sound only where nothing in between can observe the count, which is why a call to an
 unknown function between them (a closure, a witness-table call) keeps the pair alive.
 
-Three probes show the range, from everything removed to a retain that must stay (`arc2.swift`, compiled `-O`):
+Three functions show the range, from everything removed to a retain that must stay (compiled with `-O`):
 
 ```swift
 public final class Node { public let value: Int; public let next: Node?; … }
@@ -3232,7 +3209,7 @@ chain of objects, or values that hold no references. `sumArray` shows the other 
 | `keep` | `copy_value %0` | `strong_retain %41` | `swift_unknownObjectRetain` |
 <!-- /viz -->
 
-Two probes show runtime calls that even simple class code makes. The first reads a stored property of a `final class`
+Two examples show runtime calls that even simple class code makes. The first reads a stored property of a `final class`
 instance:
 
 ```swift
@@ -3241,7 +3218,7 @@ func second(_ n: Node) -> Int { n.next?.value ?? 0 }
 ```
 
 ```asm
-; probe: second(_:)    x0 = the Node
+; second(_:)    x0 = the Node
 ; Notation: [sp, #0x20] is the stack address sp + 32 (sp does not change); <L1> and <L2> are labels.
 ; The first four lines are the same frame setup as in the bumpTwice listing in section 3.5.
   sub   sp, sp, #0x40                   ; a stack frame, because the function makes a call...
@@ -3263,8 +3240,8 @@ func second(_ n: Node) -> Int { n.next?.value ?? 0 }
 <!-- src: scratchpad probe d.swift `second`; relocation names from xcrun objdump -dr d.o (swift_beginAccess) -->
 
 The call is **exclusivity enforcement**: Swift checks at run time that a class property is not read while being modified.
-The probe also shows the cost of a class property in a hot loop: a runtime call where a struct field would be a load.
-The second probe, which pushes an object into an array, calls `swift_unknownObjectRetain` (the array then holds a
+It also shows the cost of a class property in a hot loop: a runtime call where a struct field would be a load.
+The second example, which pushes an object into an array, calls `swift_unknownObjectRetain` (the array then holds a
 reference) and the array's append machinery.
 <!-- src: scratchpad probe d.swift `keep` (relocations: swift_unknownObjectRetain, specialized Array._appendElementAssumeUniqueAndCapacity) -->
 
@@ -3272,7 +3249,7 @@ Exclusivity enforcement is chosen per access. For a local variable the compiler 
 `[static]` and costs nothing (the `begin_access [modify] [static]` in the canonical SIL above, removed later by
 `AccessMarkerElimination`); for a class property it cannot, so the access is `[dynamic]` and calls `swift_beginAccess`;
 `AccessEnforcementOpts` merges or removes dynamic checks it can prove redundant
-([SILMemoryAccess.md](https://github.com/swiftlang/swift/blob/main/docs/SIL/SILMemoryAccess.md)). A last probe puts the
+([SILMemoryAccess.md](https://github.com/swiftlang/swift/blob/main/docs/SIL/SILMemoryAccess.md)). A last example puts the
 two side by side: the same loop over a `final class` cursor and a `struct` cursor passed `inout`. The class version calls
 `swift_beginAccess` twice before the loop (once for each property, the per-iteration checks having been merged) and
 keeps `position` in the object, storing it on every pass of its scalar tail (`str x10, [x19]`); the struct version has no
@@ -3280,8 +3257,8 @@ runtime call and stores `position` once, after the loop (`str x9, [x0, #0x8]`).
 <!-- src: probe arc.swift (sumClass, sumStruct), `xcrun objdump -dr` (Swift 6.4.4): sumClass has two `bl _swift_beginAccess` (x2 = 0 read of `bytes`, x2 = 1 modify of `position`) before the loop and `str x10, [x19]` in its scalar loop; sumStruct has none and `str x9, [x0, #0x8]` after the loop; https://github.com/swiftlang/swift/blob/main/docs/SIL/SILMemoryAccess.md -->
 
 The remedy is in the design. Bytes' cursors are structs of plain values (a `RawSpan`, the untyped span of bytes; a byte
-offset; a bit offset; a bit order: 40 bytes), and parsed values are views of the input, so there is nothing to retain. MQTT's views parse 8.6x
-faster than conventional parsing into `[UInt8]` and `String` on one core, and 18.6x on all cores, where the conventional
+offset; a bit offset; a bit order: 40 bytes), and parsed values are views of the input, so there is nothing to retain.
+The packet views in our MQTT 5 library parse 8.6x faster than conventional parsing into `[UInt8]` and `String` on one core, and 18.6x on all cores, where the conventional
 code's allocations contend for the allocator.
 <!-- src: Bytes/OPTIMIZATION.md (old) §3 "A small struct of plain values" (40 bytes); MQTT/Benchmarks/RESULTS.md 2026-11-19 "The views against the conventional code" (8.6x one core, 18.6x all cores on the M3; supersedes the older 5.5x / 11x) and "Interpretation" (the Current section attributes the poor scaling to the allocator) -->
 
@@ -3317,7 +3294,7 @@ public struct Tag   { public static let magic: UInt32 = 0x504B0102 }            
 ```
 
 ```asm
-; probe: Table.squares[i & 255]       x0 = i; x9 = the index (i & 255), computed in the omitted code
+; Table.squares[i & 255]       x0 = i; x9 = the index (i & 255), computed in the omitted code
 ; Notation: <L0>, <L1>, <L3> are labels; b.ne and b.hs read the flags set by the cmn or cmp just above them;
 ; "x9, lsl #3" shifts x9 left by 3 (times 8) before the add. The "..." at the start of one line stands for omitted code.
   adrp  x8, <the once-token page>       ; x8 = address of the "has it been initialized" token
@@ -3331,7 +3308,7 @@ public struct Tag   { public static let magic: UInt32 = 0x504B0102 }            
   add   x8, x8, x9, lsl #3              ; address = base + index*8
   ldr   x0, [x8, #0x20]                 ; load the element (the elements start 0x20 into the array object)
 
-; probe: Tag.magic
+; Tag.magic
 ; w0 is the low 32 bits of x0, the result register. lsl #16 shifts the constant left 16 bits first.
   mov   w0, #0x102                      ; 0x504B0102 as two instructions: the constant is in the code
   movk  w0, #0x504b, lsl #16            ; (move-keep: put 0x504B into the upper half-word)
@@ -3341,23 +3318,22 @@ public struct Tag   { public static let magic: UInt32 = 0x504B0102 }            
 <!-- src: scratchpad probe d.swift `square` and `magic` (relocation _swift_once in square) -->
 
 Only computed initializers are lazy: literal `static let` arrays and `InlineArray`s are statically initialized with no
-`swift_once` (check with `nm` for no once token, or `Tools/calls --callee swift_once`).
+`swift_once` (`nm` shows no once token, and `xcrun objdump -d -r` shows no call to `swift_once`).
 <!-- src: AGENTS.md "Literal `static let` arrays and `InlineArray`s are statically initialized" -->
 
-The probe's pass list has a SIL pass named `InitializeStaticGlobals` near the end of the mandatory stage, which is where
-a literal initializer can be turned into statically initialized data; the literal case in the probe produced no
-once-token. The lazy case stays a check because the initializer runs arbitrary code (here, a `map`), and Swift promises
+The pass list has a SIL pass named `InitializeStaticGlobals` near the end of the mandatory stage, which is where a
+literal initializer can be turned into statically initialized data; the literal case above produces no once-token. The lazy case stays a check because the initializer runs arbitrary code (here, a `map`), and Swift promises
 it runs once and on demand.
 <!-- src: probe pass-name list (pass 43: InitializeStaticGlobals in the Mandatory Diagnostic Passes stage, Swift 6.4.4); that it is the pass responsible is inferred from its name and the probe above (literal: no once-token) -->
 
-The cost shows in measured places. An initializer that the compile-time evaluator could not fold cost zip-record parsing
-41% more instructions, and a global read inside a measured loop made one benchmark bimodal (78 K and 104 K instructions
-per iteration). Removing a lazy global can also cost: CRC-32's tables, made literals, cost 64-byte checksums +10.7% until
-the inner update was moved out of line. Part II (["Technique 6: no lazy globals on the hot path"](OPTIMIZATION.md#technique-6-no-lazy-globals-on-the-hot-path) and ["No lazy globals
+The cost shows in measurements. An initializer that the compile-time evaluator can't fold costs zip-record parsing
+41% more instructions, and a lazy global read inside a measured loop makes a benchmark bimodal (78 K or 104 K
+instructions per iteration). Removing a lazy global can also cost: with CRC-32's tables written as literals, 64-byte
+checksums run 10.7% more instructions unless the inner update is kept out of line. Part II (["Technique 6: no lazy globals on the hot path"](OPTIMIZATION.md#technique-6-no-lazy-globals-on-the-hot-path) and ["No lazy globals
 inside a measured loop"](OPTIMIZATION.md#no-lazy-globals-inside-a-measured-loop)) has the details.
 <!-- src: Bytes/OPTIMIZATION.md (old) §11 "Write constants as literals" (41%); AGENTS.md "No lazy globals inside a measured loop" (78 K / 104 K); AGENTS.md "A table that becomes a compile-time constant can make LLVM rematerialize its address in the loop" (+10.7%) -->
 
-For a few tens of milliseconds after first use, libdispatch has not yet marked the token done (it stores a generation
+For a few tens of milliseconds after first use, libdispatch doesn't yet mark the token done (it stores a generation
 until a quiescent counter moves), so each check calls `swift_once` and then `dispatch_once_f`, about 36 instructions.
 That is why a lazy global in a measured loop looks like a regression that moves with load.
 <!-- src: Tools/README.md "No lazy globals inside a measured loop" (~36 instructions; tens of milliseconds) -->
@@ -3370,9 +3346,10 @@ blocks vectorization ([section 2.1](#21-what-simd-is)). And checks the optimizer
 <!-- src: Bytes/OPTIMIZATION.md (old) §6 intro -->
 
 In SIL a check is a `cond_fail` (trap if the condition holds) or a call like `Span._checkIndex`. The worked example showed
-a check's whole life: SILGen emitted it as a call, inlining turned part of it into `cond_fail`s, `BoundsCheckOpts` proved the
-index in range from the loop's own bounds, and LLVM folded the one test left. It folded because the loop ran `0..<s.count` over the same span. The same function with an index the loop does not
-control keeps its check, and then the check blocks the vectorizer. A probe, with a span of indices (`gather`):
+a check's whole life: SILGen emits it as a call, inlining turns part of it into `cond_fail`s, `BoundsCheckOpts` proves
+the index in range from the loop's own bounds, and LLVM folds the one test left. It folds because the loop runs
+`0..<s.count` over the same span. The same function with an index the loop does not control keeps its check, and then the
+check blocks the vectorizer. Here the index comes from a second span (`gather`):
 
 ```swift
 public func gather(_ s: Span<UInt8>, _ idx: Span<Int>) -> UInt32 {
@@ -3384,12 +3361,12 @@ public func gather(_ s: Span<UInt8>, _ idx: Span<Int>) -> UInt32 {
 
 LLVM's remark for that loop: `loop not vectorized: Cannot vectorize early exit loop with reductions or recurrences`.
 The check on `s[idx[i]]` can fail on any iteration, which makes the loop exit early, and an early-exit loop that also
-accumulates a total (a reduction) is not something the vectorizer handles. The first loop (`sumAll`) in the same file
+accumulates a total (a reduction) is not something the vectorizer handles. The loop of the worked example (`sumAll`)
 reports `vectorized loop (vectorization width: 16, interleaved count: 4)`.
 <!-- src: probe remarks.swift, `-save-optimization-record=yaml -save-optimization-record-path … -save-optimization-record-passes loop-vectorize` (Swift 6.4.4): sumAll Passed/Vectorized (VectorizationFactor 16, InterleaveCount 4); gather Analysis/RecurrencesInEarlyExitLoop "Cannot vectorize early exit loop with reductions or recurrences" -->
 
 `&+`, `&-`, `&*` are the **wrapping** operators: they never trap, and compile to the bare instruction (the `overflow` and
-`wrap` probe in [section 3.4](#34-compare-branch-and-select): `adds`+`b.vs`+`brk` against one `add`). Bytes' cursor arithmetic uses them where overflow is
+`wrap` example in [section 3.4](#34-compare-branch-and-select): `adds`+`b.vs`+`brk` against one `add`). Bytes' cursor arithmetic uses them where overflow is
 impossible by construction.
 <!-- src: scratchpad probe d.swift; Bytes/OPTIMIZATION.md (old) §6 ("with wrapping arithmetic (&-) because the cursor knows it can't overflow") -->
 
@@ -3402,18 +3379,18 @@ a `cond_fail "arithmetic overflow"` after every add.
 
 Wrapping is also how a check itself goes wrong. `count + overrun <= room` guards unchecked moves only while the sum cannot
 wrap: for a `count` near `Int.max` the signed sum wraps negative, passes `<= room`, and the moves behind the guard write
-past the buffer. That was a defect in `BytesWriter.copy(fromDistance:count:allowingOverrun:)`, and `offset + width <=
-limit` had the same shape in the bit fields and in `RawSpan.commonPrefixLength`. Two forms don't wrap: compare in
+past the buffer. `BytesWriter.copy(fromDistance:count:allowingOverrun:)` is a place where this matters, and `offset + width
+<= limit` has the same shape in bit fields and in `RawSpan.commonPrefixLength`. Two forms don't wrap: compare in
 unsigned (a negative count becomes a huge number and fails), or subtract on the side that cannot go negative (`room -
 count` with `room` known non-negative, the shape of the `subs` and `b.lo` in the `readBE32` listing below). Each costs
-something, so each is measured: the extra instruction per copy raised Brotli's decode by 0.8–2.1% instructions, millions
-of short copies.
+something, so each is measured: across Brotli decoding's millions of short copies, the extra instruction per copy adds
+0.8–2.1% to the instruction count.
 <!-- src: LESSONS.md "A benchmark pass on the M3 Ultra" (Bounds that wrapped); Bytes/Sources/Bytes/BytesWriter.swift (copy(fromDistance:count:allowingOverrun:) and its comment); Bytes/Benchmarks/RESULTS.md (+0.8–2.1%) -->
 
 An index of a plain `Array` shows both a sign test and a count compare:
 
 ```asm
-; probe: func spanAt(_ s: [UInt8], _ i: Int) -> UInt8 { s[i] }     x0 = array object, x1 = i
+; func spanAt(_ s: [UInt8], _ i: Int) -> UInt8 { s[i] }     x0 = array object, x1 = i
 ; Notation: <L0> and <L1> are labels (here each labels a trap); b.hs reads the flags set by the cmp above it.
 ; [x0, #0x10] is the address x0 + 16. w0 is the low 32 bits of x0 (the byte result, zero-extended).
   tbnz  x1, #0x3f, <L0>                 ; test bit 63 of i: if it is set, i < 0, so jump to the trap
@@ -3430,12 +3407,12 @@ An index of a plain `Array` shows both a sign test and a count compare:
 <!-- src: scratchpad probe a.swift `spanAt` -->
 
 (The first test is redundant with the unsigned compare; the compiler emitted both for the array subscript.) A `RawSpan`
-read at a byte offset has the same two ingredients, one compare for the range and the load itself. The probe
+read at a byte offset has the same two ingredients, one compare for the range and the load itself. The function
 `readBE32` (a big-endian `UInt32` at an offset of a `RawSpan`, the shape of a cursor's field read; compare the worked
 example of [section 3.7](#37-a-worked-example-a-cursor-read)) compiles to:
 
 ```asm
-; probe: readBE32(_ s: RawSpan, _ offset: Int) -> UInt32      x0 = pointer, x1 = count, x2 = offset
+; readBE32(_ s: RawSpan, _ offset: Int) -> UInt32      x0 = pointer, x1 = count, x2 = offset
 ; Notation: <trap> is a label; b.lo and b.lt read the flags set by the subs or cmp just above them; w8 is the low
 ; 32 bits of x8, so loading into w8 reads 4 bytes.
   subs  x8, x1, x2             ; x8 = count - offset, and set the flags from the result
@@ -3456,28 +3433,29 @@ Two compares guard one load and one byte swap, and `bigEndian` costs a single `r
 
 **`assume`, `likely`, `unlikely`.** Bytes has wrappers over compiler builtins: `assume(_:)` (internal) tells the optimizer a
 condition holds ("Unchecked: if `condition` is false, behavior is undefined"), and `likely`/`unlikely` (public, so the
-codecs in `BytesCompression` can use them) set a branch's weight. They are `@_transparent` wrappers over
+codecs in BytesCompression, our compression package, can use them) set a branch's weight. They are `@_transparent` wrappers over
 `Builtin.assume_Int1` and `Builtin.int_expect_Int1`, which reach LLVM as `llvm.assume` and `llvm.expect`; LLVM's
 `LowerExpectIntrinsicPass` turns the second into branch weights. `assume(_byteOffset <= span.byteCount)` lets LLVM merge field checks. But hints can hurt: the fourth assumption,
-`_byteOffset >= 0`, is true but was deliberately left out, because it alone stopped LLVM from vectorizing loops of single
-reads (14 against 113 GB/s). Without `likely`/`unlikely`, bit-field parsing took 14% more instructions (689 K → 787 K).
+`_byteOffset >= 0`, is true but deliberately left out, because it alone stops LLVM from vectorizing loops of single
+reads (14 GB/s against 113 GB/s). Without `likely`/`unlikely`, bit-field parsing takes 14% more instructions (787 K
+against 689 K).
 <!-- src: Bytes/Sources/Bytes/Builtins.swift (assume: `@unsafe @usableFromInline @_transparent func assume`, internal; likely/unlikely: `@_transparent public func`; docs); Bytes/OPTIMIZATION.md (old) §6 ("14 against 113 GB/s") and §11 "Measure hints" (689 K → 787 K); llvm.assume and llvm.expect seen in the probe IR (sum.irgen.ll); LowerExpectIntrinsicPass run 5 in the probe's LLVM pass list -->
 
 ### 4.7 `unsafe` and strict memory safety
 
-Bytes compiles most targets with Swift's **strict memory safety** (`.strictMemorySafety()` in `Package.swift`): the compiler
-flags every use of an unsafe construct (a raw pointer, an unchecked load) unless it is marked with the `unsafe`
-keyword. The project's rule is that every `unsafe` expression carries a comment saying why it is safe. This confines
+Bytes compiles most targets with Swift's **strict memory safety** (the `.strictMemorySafety()` build setting): the
+compiler flags every use of an unsafe construct (a raw pointer, an unchecked load) unless it is marked with the `unsafe`
+keyword. Our rule is that every `unsafe` expression carries a comment saying why it is safe. This confines
 unchecked code to a few functions, each behind the cursor's own check, instead of scattering it.
 <!-- src: Bytes/Package.swift lines 21 (strictSettings uses .strictMemorySafety()); AGENTS.md "Swift style here" ("every unsafe expression with a comment saying why it's safe"); Bytes/OPTIMIZATION.md (old) §6 ("the unchecked accesses stay, confined to a few functions") -->
 
 `unsafe` is a compile-time marker: it changes no machine code. What it changes is where the checks in the previous section
 stand. A safe accessor (`Span` subscript) carries a check that the optimizer must prove away or leave in place; an unsafe
-accessor (`unsafeLoadUnaligned`, a pointer load) carries none, and the author takes the proof on. The pairing that works
+accessor (`unsafeLoadUnaligned`, a pointer load) carries none, and whoever writes the access takes on the proof. The pairing that works
 in Bytes is one check at the boundary (the cursor's count compare) and unchecked loads behind it.
 
-Measured against the safe alternatives, checked cursor reads cost 24% more instructions for field parsing and 2–8x for
-odd widths, and stopped bulk loops from vectorizing; the standard library's span bounds check needs `offset >= 0`, which the cursor
+Checked cursor reads cost 24% more instructions than unchecked ones for field parsing and 2–8x for odd widths, and they
+stop bulk loops from vectorizing; the standard library's span bounds check needs `offset >= 0`, which the cursor
 deliberately does not assume, so it stays a second check.
 <!-- src: Bytes/OPTIMIZATION.md (old) §6 "When the standard library's safe accessors cost too much" -->
 
@@ -3485,7 +3463,7 @@ deliberately does not assume, so it stays a second check.
 
 A function that `throws` (untyped) can throw any error, so the error travels as an `any Error` box and creating one
 allocates (`swift_allocError`). **Typed throws** (`throws(BytesError)`) says exactly which error, so it can travel as a
-plain value. A probe shows the difference at the throw site:
+plain value. Two functions show the difference at the throw site:
 
 ```swift
 enum E: Error { case bad }
@@ -3501,30 +3479,31 @@ instructions (`tbnz`, `ret`).
 
 Two traps. A `do { } catch` around a typed-throws call boxes the error (`swift_allocError`) unless it is written
 `do throws(E) { }`. And an unannotated closure `{ x in … }` passed to a generic `throws(E)` parameter is inferred as
-`throws(any Error)` (Swift 6.4, without the `FullTypedThrows` feature). Such a closure was not inlined into Bytes' array
-builder: the writer went through memory, +3% instructions. Annotated `{ (x) throws(BytesError) in … }`, it was inlined.
+`throws(any Error)` (Swift 6.4, without the `FullTypedThrows` feature). Such a closure is not inlined into Bytes' array
+builder: the writer goes through memory, at 3% more instructions. Annotated `{ (x) throws(BytesError) in … }`, it is
+inlined.
 <!-- src: AGENTS.md "Typed throws: do { } catch ... boxes the error"; AGENTS.md "Closures passed to a generic throws(E) parameter" -->
 
 ### 4.9 Function merging, and benchmarks that lie
 
 LLVM merges functions whose code is identical, and in Swift's pipeline also functions that differ only in constants,
-which become a parameter of one `merged …` function. That is useful as a proof (two probes becoming one symbol shows an
-abstraction is free), and it is also a trap. When a benchmark compares two variants chosen by a constant `Bool`, LLVM
+which become a parameter of one `merged …` function. That is useful as a proof (two functions becoming one symbol shows
+an abstraction is free), and it is also a trap. When a benchmark compares two variants chosen by a constant `Bool`, LLVM
 can fold the two copies back into one `merged …` function taking the constant as a parameter, so both variants test it
-in the hot loop.
-Part II (["Function merging can undo a specialization"](OPTIMIZATION.md#function-merging-can-undo-a-specialization)) has the cases and how to check for them.
+in the hot loop. Part II (["Function merging can undo a
+specialization"](OPTIMIZATION.md#function-merging-can-undo-a-specialization)) has the cases and how to check for them.
 <!-- src: AGENTS.md "Old and new code in one benchmark run" paragraph; Bytes/OPTIMIZATION.md (old) §2 "Check a new API's code from another module" -->
 
-The merge pass is visible in the probe's pass list as `SwiftMergeFunctionsPass` (Swift's, which handles functions that
+The merge pass is visible in the LLVM pass list as `SwiftMergeFunctionsPass` (Swift's, which handles functions that
 differ in constants) followed by LLVM's `MergeFunctionsPass`
-([MergeFunctions](https://llvm.org/docs/MergeFunctions.html) describes the latter). To see it, the generic probe of
-[section 4.3](#43-generics-specialization-and-metadata) was compiled with the generic specializer switched off (`-Xllvm -sil-disable-pass=generic-specializer`, which
-overstates the cost of the fallback and is used here only to produce two near-identical functions). `totalBytes` and
+([MergeFunctions](https://llvm.org/docs/MergeFunctions.html) describes the latter). To see it, compile the generic
+example of [section 4.3](#43-generics-specialization-and-metadata) with the generic specializer switched off (`-Xllvm -sil-disable-pass=generic-specializer`, which
+overstates the cost of the fallback and serves here only to produce two near-identical functions). `totalBytes` and
 `totalWords` then differ only in three constants, the witness tables and the metadata of their element type, and the
 object file holds one body, `…totalBytes…Tm`, with each public function reduced to loading its constants and branching:
 
 ```asm
-; probe: totalBytes           ; probe: totalWords       (two functions side by side: left and right columns)
+; totalBytes           ; totalWords        (two functions side by side: left and right columns)
 ; "adrp/add" stands for two instructions: adrp puts the address of a 4 KB page in the register, and add puts the
 ; offset within the page on top, which together form the address of a constant. adrp/ldr is the same with a load.
 ; The first two rows put the addresses of two witness tables in x2 and x3, the third loads the element type's
@@ -3549,11 +3528,10 @@ vector form pays, and Swift has no loop pragma (a source annotation that would f
 <!-- src: Bytes/OPTIMIZATION.md (old) §7 table ("Two 64-bit lanes: LLVM's cost model ... Swift has no loop pragma"); AGENTS.md "Vectorize independent work, not a dependent chain" (SLP turns a scalar kernel's 16 loads or stores into vector ops with lane moves); AGENTS.md "Tools/remarks" (passes slp-vectorizer, licm) -->
 
 LLVM's documentation describes both, including what the loop vectorizer builds around the vector body: a scalar
-remainder (epilogue) loop for the iterations that do not fill a vector, with the epilogue itself vectorized at a
-smaller width when the trip count is small, and "partial unrolling" (the interleave count) to keep several
-independent accumulators going
-([Auto-Vectorization in LLVM](https://llvm.org/docs/Vectorizers.html)). The probe's `sum` shows all three at once, and
-the layout depends on the count:
+remainder (epilogue) loop for the iterations that do not fill a vector, with the epilogue itself vectorized at a smaller
+width when the trip count is small, and "partial unrolling" (the interleave count) to keep several independent
+accumulators going ([Auto-Vectorization in LLVM](https://llvm.org/docs/Vectorizers.html)). Our `sum` shows all three at
+once, and the layout depends on the count:
 
 <!-- viz: found-swift-vloop -->
 | Count `n` | Main loop (64 bytes, 8 instructions per iteration) | 8-byte epilogue (4 instructions per iteration) | Scalar tail (4 instructions per byte) | Loop-body instructions | Scalar loop alone |
@@ -3566,13 +3544,13 @@ the layout depends on the count:
 <!-- /viz -->
 <!-- src: probe sum.swift, sum.O.ll (vector.main.loop.iter.check: n < 64; n.vec = n & ~63; vec.epilog: n & 56, n & ~7; iter.check: n < 8) and sum.O.s (main loop: 2 ldp, 4 udot, subs, b.ne = 8 instructions; 8-byte loop: ldr d, udot.2s, adds, b.ne = 4; scalar loop: ldrb, add, subs, b.ne = 4); loop-body instruction counts computed from those loop bodies, excluding setup and the final reduction -->
 
-`Tools/remarks` asks Swift's LLVM why. Typical answers: "Cannot vectorize early exit loop" (usually a bounds-check trap),
+LLVM's optimization remarks say why (`-save-optimization-record=yaml -save-optimization-record-passes
+loop-vectorize`). Typical answers: "Cannot vectorize early exit loop" (usually a bounds-check trap),
 and "loop control flow is not understood" (branches in the body). The second is often caused by LLVM's **jump
 threading**, a pass that turns correlated `if`s into direct jumps between their outcomes.
 <!-- src: AGENTS.md "Tools/remarks" description -->
 
-Swift 6.4.4's LLVM words the first answer more precisely, and the exact text depends on the loop. Probes of two loops
-(`remarks.swift`, `-save-optimization-record-passes loop-vectorize`):
+Swift 6.4.4's LLVM words the first answer more precisely, and the exact text depends on the loop. For three loops:
 
 | Loop | Remark |
 |---|---|
@@ -3585,7 +3563,7 @@ LLVM's documentation lists "early exit vectorization" among the loop vectorizer'
 exit. The `hasZero` remark says why it still declines here: "potentially faulting" refers to the loads a vector loop
 would do past the point where the scalar loop exits, which could touch memory the program may not read.
 
-A probe of the early-exit case, `for b in s where b == 0 { return true }`:
+The early-exit case, `for b in s where b == 0 { return true }`, compiles to:
 
 ```asm
 ; x0 = pointer into the bytes, x9 = bytes remaining, w10 = the current byte, w8 = the answer so far
@@ -3612,7 +3590,7 @@ Bytes, is explicit SIMD that tests 16 bytes per step (Part I, ["Scanning and shu
 ### 4.11 Value types and memory layout
 
 Everything above depends on how Swift lays values out, because the layout decides what fits in a register, what must
-live in memory, and what a copy costs. The probe `layout.swift` prints `MemoryLayout` for the types this document keeps
+live in memory, and what a copy costs. The table gives `MemoryLayout` for the types this document keeps
 meeting (`size` is the bytes a value occupies, `stride` the distance between array elements, `alignment` the address
 multiple):
 
@@ -3660,8 +3638,7 @@ values").
 ### 4.12 Reading a symptom back to its stage
 
 When something is slow, the compiler's output usually names the stage that caused it. The table maps the
-symptoms the Tools find (`Tools/calls`, `Tools/loops`, `Tools/remarks`) to the stage where the cause was introduced and
-the section that explains the fix.
+symptoms you see in disassembly and remarks to the stage where the cause enters and the section that explains the fix.
 
 | Symptom in the machine code | Stage that left it | Usual cause | Where |
 |---|---|---|---|
@@ -3677,36 +3654,33 @@ the section that explains the fix.
 | The loop is scalar, no vector ops | Loop vectorizer declined | Early exit, per-lane address, dependence between iterations | [4.10](#410-the-two-vectorizers-and-their-remarks) |
 <!-- src: AGENTS.md "The workflow" step 4 and "Rules the lessons keep teaching" (inlining, hidden allocations, typed throws, no lazy globals); Tools/README.md "Compiler flags worth knowing"; stage attributions from the probes in this section -->
 
-The repository's workflow for these is: `Tools/calls` to find the call, `Tools/sil-trace` to find the pass that left
-it, `Tools/remarks` to ask the vectorizer, and `-Xllvm -sil-disable-pass=NAME` to confirm the pass by turning it off
+To work one of these back: find the call in the disassembly, print the SIL after every pass to find the one that leaves
+it, read the vectorizer's remarks for a scalar loop, and confirm a suspect pass with `-Xllvm -sil-disable-pass=NAME`
 ([section 5.6](#56-the-workflow-in-one-pass)).
 <!-- src: AGENTS.md "The workflow" steps 2–4; Tools/README.md "Compiler flags worth knowing" -->
 
 ### 4.13 Sources for this section
 
-The compiler's own documentation, in the order this section used it: the
-[SIL reference](https://github.com/swiftlang/swift/blob/main/docs/SIL/SIL.md) (stages, ownership SSA, types), the
-[SIL instruction reference](https://github.com/swiftlang/swift/blob/main/docs/SIL/Instructions.md),
-[Ownership SSA](https://github.com/swiftlang/swift/blob/main/docs/SIL/Ownership.md),
-[ARC optimization](https://github.com/swiftlang/swift/blob/main/docs/SIL/ARCOptimization.md),
-[SIL memory access](https://github.com/swiftlang/swift/blob/main/docs/SIL/SILMemoryAccess.md) (exclusivity),
-[Design of the Swift optimizer](https://github.com/swiftlang/swift/blob/main/docs/OptimizerDesign.md),
-[High-level SIL optimizations](https://github.com/swiftlang/swift/blob/main/docs/HighLevelSILOptimizations.rst) (`@_semantics`),
-[`@_transparent`](https://github.com/swiftlang/swift/blob/main/docs/TransparentAttr.md),
-[Type checker design](https://github.com/swiftlang/swift/blob/main/docs/TypeChecker.md), and
-[Writing high-performance Swift code](https://github.com/swiftlang/swift/blob/main/docs/OptimizationTips.rst). On the
-LLVM side: [Auto-Vectorization in LLVM](https://llvm.org/docs/Vectorizers.html), [the LLVM pass list](https://llvm.org/docs/Passes.html),
-[the code generator](https://llvm.org/docs/CodeGenerator.html), and
-[MergeFunctions](https://llvm.org/docs/MergeFunctions.html). The repository's own records are `LESSONS.md` (see its topic
-index for inlining, allocations, and codegen traps), `Tools/README.md` (the flags and tools), and `AGENTS.md` ("Rules the
-lessons keep teaching").
+The compiler's own documentation, in the order this section used it: the [SIL
+reference](https://github.com/swiftlang/swift/blob/main/docs/SIL/SIL.md) (stages, ownership SSA, types), the [SIL
+instruction reference](https://github.com/swiftlang/swift/blob/main/docs/SIL/Instructions.md), [Ownership
+SSA](https://github.com/swiftlang/swift/blob/main/docs/SIL/Ownership.md), [ARC
+optimization](https://github.com/swiftlang/swift/blob/main/docs/SIL/ARCOptimization.md), [SIL memory
+access](https://github.com/swiftlang/swift/blob/main/docs/SIL/SILMemoryAccess.md) (exclusivity), [Design of the Swift
+optimizer](https://github.com/swiftlang/swift/blob/main/docs/OptimizerDesign.md), [High-level SIL
+optimizations](https://github.com/swiftlang/swift/blob/main/docs/HighLevelSILOptimizations.rst) (`@_semantics`),
+[`@_transparent`](https://github.com/swiftlang/swift/blob/main/docs/TransparentAttr.md), [Type checker
+design](https://github.com/swiftlang/swift/blob/main/docs/TypeChecker.md), and [Writing high-performance Swift
+code](https://github.com/swiftlang/swift/blob/main/docs/OptimizationTips.rst). On the LLVM side: [Auto-Vectorization in
+LLVM](https://llvm.org/docs/Vectorizers.html), [the LLVM pass list](https://llvm.org/docs/Passes.html), [the code
+generator](https://llvm.org/docs/CodeGenerator.html), and [MergeFunctions](https://llvm.org/docs/MergeFunctions.html).
 <!-- src: URLs read 2026-11-27 (SIL.md, OptimizerDesign.md, OptimizationTips.rst, ARCOptimization.md, HighLevelSILOptimizations.rst, TransparentAttr.md, TypeChecker.md; llvm.org Vectorizers); Passes, CodeGenerator, MergeFunctions, Instructions, Ownership, SILMemoryAccess cited by title, not read in full -->
 
 ## 5. Measuring
 
 Every claim about speed in this document rests on a measurement, and the measurement habits matter as much as the
-techniques. The ground rules from the repository: *measure, don't assume* (every optimization claim gets a benchmark
-baseline before and after), and *check the machine code, not just the timing*.
+techniques. We follow two rules: *measure, don't assume* (every optimization claim gets a benchmark baseline before and
+after), and *check the machine code, not just the timing*.
 <!-- src: AGENTS.md "Ground rules" first two bullets -->
 
 The two halves of that rule answer different questions. The machine code (sections [3](#3-reading-arm64-assembly) and
@@ -3716,7 +3690,7 @@ with it, and what the whole program cost. A claim that "this loop is vectorized"
 
 ```mermaid
 flowchart LR
-  S["source change"] --> C["compiler output: Tools/loops, calls, remarks"]
+  S["source change"] --> C["compiler output: disassembly, SIL, remarks"]
   C --> I["instruction counts: deterministic"]
   I --> Y["cycles and counters: what the core did"]
   Y --> T["wall-clock time: what users feel"]
@@ -3724,13 +3698,13 @@ flowchart LR
 
 ### 5.1 Instructions, cycles, and time
 
-A **cycle** is one tick of the core's clock; at the 4.05 GHz the M3 Ultra's P core ran at in the probes' calibration (4.02 in the benchmark runs; its maximum
-is about 4.05) there are about four billion a second.<!-- src: Bytes/Benchmarks/RESULTS.md "Instructions" (the dependent-add calibration read 4.02 GHz, 3.90–4.05 in three runs) and the machine table ("P-core max clock ~4.05 GHz"); Tools/probes/results/M3-Ultra-2026-11-29/insn-clock.tsv (median 4.050 GHz; `Tools/cpu-probe freq` 3.99–4.03) -->
+A **cycle** is one tick of the core's clock; at about 4.05 GHz, the maximum of an M3 Ultra performance core, there are
+about four billion a second.<!-- src: Bytes/Benchmarks/RESULTS.md "Instructions" (the dependent-add calibration read 4.02 GHz, 3.90–4.05 in three runs) and the machine table ("P-core max clock ~4.05 GHz"); Tools/probes/results/M3-Ultra-2026-11-29/insn-clock.tsv (median 4.050 GHz; `Tools/cpu-probe freq` 3.99–4.03) -->
  An
 **instruction retired** is one instruction that finished and whose result became final; the core also runs instructions it
 later throws away (a mispredicted path), and those do not count. Modern cores keep hardware **performance counters** that
 count events such as cycles, instructions retired, branch mispredictions, and cache misses; Instruments' CPU Counters
-reads them, and so do the benchmark harness and `Tools/counters`. Three numbers follow from one run, and they are tied
+reads them (`xctrace` records them from the command line), and so does the benchmark harness. Three numbers follow from one run, and they are tied
 together:
 
 ```
@@ -3747,8 +3721,8 @@ was on the critical path.
 Three quantities, three roles:
 
 - **Time** is what users feel, but it drifts: single-core times move 5–10% between runs minutes apart, up to 10% between
-  days (unchanged controls such as Foundation's encoder move too), and transfers vary ±20%. Memory-bound runs were
-  worse: one switched between two levels about 20% apart (about 2,250 and 2,760 µs), unchanged code and `memset`
+  days (unchanged controls such as Foundation's encoder move too), and transfers vary ±20%. Memory-bound runs can be
+  worse: one of ours switches between two levels about 20% apart (about 2,250 and 2,760 µs), unchanged code and `memset`
   included.
   <!-- src: AGENTS.md "Compare times only within one interleaved run"; Bytes/OPTIMIZATION.md (old) §2 "Compare times only within one interleaved run" (2,250 and 2,760 µs) -->
 - **Instructions** are deterministic for single-threaded work: a run with far fewer iterations gives a p50 (the median)
@@ -3765,11 +3739,11 @@ The **p50** (the 50th percentile, the median) is the value half of the samples f
 why this document quotes it.
 
 Use instruction counts to judge a change and times to confirm it. On a second machine, keep both: an M1 Max core took
-1.31x as long as an M3 Ultra core over 773 benchmarks with *identical* instruction counts, which is how it was known that
-the same code ran on both.
+1.31x as long as an M3 Ultra core over 773 benchmarks with *identical* instruction counts, which is how we know that the
+same code runs on both.
 <!-- src: Writeups/M1-Max-vs-M3-Ultra.md "The short version" 1 and "How the comparison was made" -->
 
-Two sourced cases show instruction counts and cycles disagreeing, in both directions. For HTTP/1 request heads, the
+Two cases show instruction counts and cycles disagreeing, in both directions. For HTTP/1 request heads, the
 simpler scanner (A) runs fewer instructions per byte than the structural index (B) and more cycles, because its many short
 scans mispredict. For Base64's encoder, the three kernels differ in table lookups per 48 bytes, and throughput follows the
 lookups.
@@ -3790,26 +3764,24 @@ lookups.
 <!-- /viz -->
 <!-- src: HTTPBytes/RESULTS.md "2026-11-23: HTTP/1 head parsing", "The design, from three prototypes" table (A 168 ns/head, 2.62 instr/B, 0.93 cycles/B; B 112, 3.18, 0.62; picohttpparser 225, 7.81, 1.23; llhttp 220, 6.55, 1.20) and "A runs fewer instructions and more cycles: its many short scans (header lines are 15–40 bytes) mispredict"; Bytes/Benchmarks/RESULTS-base64.md "The ceiling: a C kernel with ld3 and st4" table (4 / 7 / 11 lookups; 23.1 / 21.8 / 19.5 GB/s) and bullet "The bottleneck is table lookups, not instructions" -->
 
-Even instruction counts can mislead. An unchanged 3-byte-run benchmark went 104 → 78 → 104 K instructions across three
-steps in code nobody touched. It was first attributed to code layout; the cause was a lazy global read inside the
-measured loop ([section 4.5](#45-lazy-globals-swift_once)). Identical code also differed by a constant of about 1.3 K per iteration between two builds
-of a harness. So a move under about 1% needs a second look before it is called a regression or a win.
+Even instruction counts can mislead. One of our benchmarks, on 3-byte runs, reads 104 K instructions in one build and
+78 K in the next with no change to its code. It looks like code layout, but the cause is a lazy global read inside the
+measured loop ([section 4.5](#45-lazy-globals-swift_once)). Identical code can also differ by a constant of about 1.3 K
+instructions per iteration between two builds of a harness. So a move under about 1% needs a second look before it is called a regression or a win.
 <!-- src: Bytes/OPTIMIZATION.md (old) §2 "Track every change across every package" (104 → 78 → 104 K, "layout"; under about 1% needs a second look); AGENTS.md "No lazy globals inside a measured loop" (Bytes' "Runs: … 3-byte" rows bimodal, 78 K and 104 K, from swift_once); AGENTS.md "Old and new code in one benchmark run" (~1.3 K) -->
 
 ### 5.2 package-benchmark and its process model
 
 Benchmarks use [ordo-one/package-benchmark](https://github.com/ordo-one/package-benchmark): `swift package
---disable-sandbox benchmark [--filter REGEX]`, `… baseline update NAME` to save a baseline, `… baseline compare A B` or
-`Tools/bench-table PKG A B` to compare. Saved baselines live in each package's `.benchmarkBaselines/`, allocation
-thresholds in `Thresholds/`. It reports wall-clock time, instructions, and `malloc` counts at percentiles (p0, p25, p50,
+--disable-sandbox benchmark [--filter REGEX]`, `… baseline update NAME` to save a baseline, and `… baseline compare A B` to compare two. It reports wall-clock time, instructions, and `malloc` counts at percentiles (p0, p25, p50,
 p75, p90, p99, p100); this document's numbers are p50.
 <!-- src: AGENTS.md "Repository" paragraph and "Benchmarks (ordo-one/package-benchmark)" first bullet; Tools/bench-table usage (--percentile p0 p25 p50 p75 p90 p99 p100, default p50) -->
 
-The framework's **process model** shapes how benchmarks must be written: it starts the benchmark executable once to list the
-benchmarks and again for *each* benchmark, and every start runs the whole `benchmarks` closure. That closure should only
-register. Fixtures (the input data a benchmark works on) are made lazily in a benchmark's `setup:` (which runs only in
-that benchmark's process, unmeasured).
-[Part II, section 13](OPTIMIZATION.md#13-measuring-honestly) gives what eager fixtures cost and the other rules for the measured loop.
+The framework's **process model** shapes how benchmarks must be written: it starts the benchmark executable once to list
+the benchmarks and again for *each* benchmark, and every start runs the whole `benchmarks` closure. That closure should
+only register. Fixtures (the input data a benchmark works on) are made lazily in a benchmark's `setup:` (which runs only
+in that benchmark's process, unmeasured). [Part II, section 13](OPTIMIZATION.md#13-measuring-honestly) gives what eager
+fixtures cost and the other rules for the measured loop.
 <!-- src: AGENTS.md "A benchmark costs a few seconds at most" bullet (process model) -->
 
 ```mermaid
@@ -3828,9 +3800,9 @@ sequenceDiagram
   end
 ```
 
-The cost of getting this wrong is large and sourced: a fixture built in the closure is built on every start. Base64's eager
-fixtures cost 3 s per start, 340 s a suite against 53 s once they were lazy. CompressionBenchmarks spent 20 s per start
-(RSA key generation and every codec's checks) over 830 starts: 5.6 hours against 6.6 minutes lazy.
+The cost of getting this wrong is large: a fixture built in the closure is built on every start. With eager fixtures, our
+Base64 suite pays 3 s per start, 340 s in all against 53 s with lazy ones. Our compression suite would pay 20 s per start
+(RSA key generation and every codec's checks) over 830 starts: 5.6 hours against 6.6 minutes.
 
 <!-- viz: found-asm-process-model -->
 | Suite | Eager fixtures in the closure | Lazy, in `setup:` |
@@ -3842,50 +3814,49 @@ fixtures cost 3 s per start, 340 s a suite against 53 s once they were lazy. Com
 
 Two practical rules: every plugin invocation costs about 25 s of build, so batch filters into one invocation, and
 `--filter` must match the whole benchmark name. And it prints "Build complete!" for its own tool, then builds the benchmark
-targets: an edit made after that line broke a queued baseline's build, so queue every "before" baseline before the first
-edit, and do not touch a package (or what it depends on) until the first result table prints.
+targets, so an edit made after that line can break a queued baseline's build: save every "before" baseline before the
+first edit, and don't touch a package (or what it depends on) until the first result table prints.
 <!-- src: AGENTS.md "Benchmarks" bullets "Every plugin invocation costs about 25 s", "--filter must match the whole benchmark name"; "One implementation each" lesson "package-benchmark prints 'Build complete!' for its tool, then builds the benchmark targets" -->
 
 ### 5.3 Allocation gates
 
 A workload that should not allocate gets a benchmark counting only `malloc` calls against a **threshold** file at 0: a
-**gate** that fails if anything allocates. To find a source when one fails: `Tools/calls … --callee
-'swift_allocObject|swift_slowAlloc|malloc'` statically, `Tools/runtime-count --break swift_allocObject` dynamically, and
-`Tools/allocations` for responsible callers. The malloc interposer (the framework's replacement `malloc` that counts
+**gate** that fails if anything allocates. To find a source when one fails, look for calls to `swift_allocObject`,
+`swift_slowAlloc`, and `malloc` in the disassembly, count them at run time with lldb breakpoints, and ask Instruments'
+Allocations for the callers. The malloc interposer (the framework's replacement `malloc` that counts
 calls) costs about 10% on large transfers and biases comparisons with libraries that allocate per call ([Part II](OPTIMIZATION.md#malloc-counting-biases-comparisons-with-libraries)), so allocation and timing benchmarks are kept separate. It also traps on thread exit, so benchmarks that start threads cannot
 count mallocs; count them in single-threaded ones.
 <!-- src: AGENTS.md "Allocations: package-benchmark's malloc counter with a Thresholds/ file at 0 is the gate"; "The malloc interposer costs ~10%" bullet; "package-benchmark's malloc interposer traps on thread exit"; Bytes/Benchmarks/RESULTS.md "Benchmark coverage pass (2026-11-19)" ("the timed configurations no longer count mallocs (the interposer biased comparisons with libraries that allocate per call") -->
 
 ```mermaid
 flowchart TD
-  G["a zero-malloc gate fails"] --> S["static: Tools/calls --callee 'swift_allocObject|swift_slowAlloc|malloc'"]
-  S -->|"nothing found, or unclear"| D["dynamic: Tools/runtime-count --break swift_allocObject"]
-  D --> A["who allocates: Tools/allocations"]
-  A -->|"freed again, so no caller listed"| H["Tools/allocations --history: malloc stack logging"]
+  G["a zero-malloc gate fails"] --> S["static: objdump -d -r, calls to swift_allocObject, swift_slowAlloc, malloc"]
+  S -->|"nothing found, or unclear"| D["dynamic: lldb breakpoints that count"]
+  D --> A["who allocates: Instruments' Allocations"]
+  A -->|"freed again, so no caller listed"| H["malloc stack logging and malloc_history"]
 ```
 
 Instruments' Allocations is not always enough to find a source, and the reason is worth knowing. Its export lists only the
 allocations *still live* at the end of the recording, and the callers of allocations made before it attached read
-"<Call stack limit reached>". Anything allocated and freed again, such as a heap box per item or a temporary array,
-shows up only in the counts by size class, never with a caller. Two methods find those. LLDB breakpoints on
-`swift_slowAlloc`, `malloc`, `malloc_type_malloc`, `calloc`, and `realloc`, each running `bt 14; continue`, on the
-`-debuggable` release binary, then grouped by the first stack frame in the program's own code (an allocation through
-`swift_slowAlloc` stops twice, so a `malloc` stop whose caller is `swift_slowAlloc` is dropped). Or **`Tools/allocations
---history`**, which runs the program under LLDB with **malloc stack logging in full mode** (`MallocStackLoggingNoCompact`:
-every event recorded with its stack, where the default lite mode keeps only live allocations), stops at `exit`, dumps the
-events with `malloc_history -allEvents`, and groups every allocation by the innermost frame of the program's own image.
-Full mode changes what it measures: libobjc then gives each autorelease pool push a fresh 4 KiB page, and Swift
+`<Call stack limit reached>`. Anything allocated and freed again, such as a heap box per item or a temporary array,
+shows up only in the counts by size class, never with a caller. Two methods find those. One is lldb breakpoints on
+`swift_slowAlloc`, `malloc`, `malloc_type_malloc`, `calloc`, and `realloc`, each running `bt 14` and continuing, with the
+stops grouped by the first stack frame in your own code (an allocation through `swift_slowAlloc` stops twice, so drop a
+`malloc` stop whose caller is `swift_slowAlloc`). The other is **malloc stack logging in full mode**: run the program
+under lldb with `MallocStackLoggingNoCompact=1` (every event is recorded with its stack, where the lite mode keeps only
+live allocations), stop it at `exit`, dump the events with `malloc_history PID -allEvents`, and group them by the
+innermost frame of your own image. Full mode changes what it measures: libobjc then gives each autorelease pool push a fresh 4 KiB page, and Swift
 Concurrency pushes a pool per job on Darwin, so those pages, which a normal run does not allocate, are left out and
-counted separately. Use full mode to find *where* allocations come from, and a benchmark's malloc counter or a
-breakpoint count to say *how many* there are.
-The first use traced a whole NativeAEA extraction (30,363 entries, 189 segments, about 40 s under the debugger): 7,364
-heap allocations in the process, none per file, and the two that grew with the data were both found this way ([Part II](OPTIMIZATION.md#technique-9-a-var-pointer-borrowed-by-spans-is-heap-boxed)).
-<!-- src: Tools/allocations --help (Instruments' export lists live allocations only; "<Call stack limit reached>"; --history, MallocStackLoggingNoCompact, malloc_history -allEvents, autorelease pool pages left out); NativeAEA/RESULTS.md "2026-11-22, evening: allocations in an extraction, traced" "Method" and "What it found" (the breakpoint list and `bt 14; continue`; 189 segments, 30,363 entries, "about 40 s under the debugger"; "7,364 heap allocations in the whole process … none per file") -->
+left out of the count. Use full mode to find *where* allocations come from, and a benchmark's malloc counter or a
+breakpoint count to say *how many* there are. Traced this way, a whole extraction by NativeAEA, our Apple Archive
+extractor (30,363 entries in 189 segments, about 40 s under the debugger), makes 7,364 heap allocations, none per file,
+and the two that grow with the data show up with their callers ([Part
+II](OPTIMIZATION.md#technique-9-a-var-pointer-borrowed-by-spans-is-heap-boxed)).
+<!-- src: Tools/allocations --help (Instruments' export lists live allocations only; `<Call stack limit reached>`; --history, MallocStackLoggingNoCompact, malloc_history -allEvents, autorelease pool pages left out); NativeAEA/RESULTS.md "2026-11-22, evening: allocations in an extraction, traced" "Method" and "What it found" (the breakpoint list and `bt 14; continue`; 189 segments, 30,363 entries, "about 40 s under the debugger"; "7,364 heap allocations in the whole process … none per file") -->
 
-**`Tools/untracked`** is the other process-level trap this repository met. A session started from a downloaded terminal
-is tracked by the kernel, which then owns `com.apple.provenance` on everything the session creates, so a test that
-restores that attribute never reads back its own value; `Tools/untracked -- COMMAND` runs the command as a `launchctl`
-job outside the tracked process tree.
+There is a second process-level trap. A session started from a downloaded terminal is tracked by the kernel, which then
+owns `com.apple.provenance` on everything the session creates, so a test that restores that attribute never reads back
+its own value. Running the command as a `launchd` job (`launchctl submit`) puts it outside the tracked process tree.
 <!-- src: AGENTS.md "Tools/untracked"; NativeZipArchive/Benchmarks/RESULTS.md "2026-11-21 (later)" parenthetical (2026-11-22) ("in a session macOS tracks, the kernel puts it on everything made, references included") -->
 
 ### 5.4 Interleaved A/B runs
@@ -3893,178 +3864,135 @@ job outside the tracked process tree.
 Time drifts between runs, so two timings taken minutes apart cannot be compared. An **interleaved A/B run** alternates the old
 and the new build, so both see the same machine state, and compares them round by round.
 
-To verify a timing change: extract the old code (`git archive <commit> Pkg Bytes … | tar -x -C "$SCRATCH/old"`), build
-both, and alternate old and new runs (`baseline update ab-old-1`, `ab-new-1`, `ab-old-2`, …), then compare round by round.
-A regression that showed in both rounds of one comparison vanished in three more alternating runs. For parallel changes,
-compare old and new in one process. One `concurrentPerform` per call, with workers taking the next chunk, was 8–22%
-faster than two rounds of one chunk per lane (parallel worker) and 22–41% faster than four, measured interleaved; across
+To verify a timing change, extract the old code beside the new (`git archive OLD_COMMIT | tar -x -C old`), build both,
+and alternate old and new runs (`baseline update ab-old-1`, `ab-new-1`, `ab-old-2`, …), then compare round by round. A
+regression that shows in both rounds of one comparison can vanish in three more alternating runs. For parallel changes,
+compare old and new in one process. Interleaved, one `concurrentPerform` per call with workers taking the next chunk is
+8–22% faster than two rounds of one chunk per lane (parallel worker) and 22–41% faster than four, while across separate
 benchmark runs those rows swing 10–30%.
 <!-- src: AGENTS.md "Compare times only within one interleaved run" and "Parallel compression: avoid rounds"; Bytes/OPTIMIZATION.md (old) §2 (regression vanished in three more alternating runs) -->
 
 ```mermaid
 flowchart LR
-  O1["old-1"] --> N1["new-1"] --> O2["old-2"] --> N2["new-2"] --> C["compare round by round: Tools/bench-table"]
+  O1["old-1"] --> N1["new-1"] --> O2["old-2"] --> N2["new-2"] --> C["compare round by round: baseline compare"]
 ```
 
-Sharing a function misleads too. When a new path and its reference sat in one function behind a run-time flag, changing
-the new path moved the reference's register allocation, and the unchanged reference went 70 → 102 K instructions. So
-variants compared in one run each get their own `@inline(never)` function over a shared `@inline(__always)` body.
+Sharing a function misleads too. With a new path and its reference in one function behind a run-time flag, a change to
+the new path moves the reference's register allocation: in one case the unchanged reference went from 70 K to 102 K
+instructions. So variants compared in one run each get their own `@inline(never)` function over a shared
+`@inline(__always)` body.
 <!-- src: AGENTS.md "Old and new code in one benchmark run" (70 → 102 K) -->
 
-### 5.5 The tools in `Tools/`, one example each
+### 5.5 The tools behind the measurements, one example each
 
-All tools share conventions: `--help` prints usage; results on stdout, tab-separated where tabular (pipe to `column -t -s
-$'\t'`); notes on stderr; exit 0 success, 1 a check failed, 2 bad usage or missing dependency. Xcode tools are found with
-`xcrun`, so `TOOLCHAINS=<bundle id>` switches the toolchain for every tool. `Tools/doctor` reports the machine's CPU,
-toolchains, and tools.
-<!-- src: AGENTS.md "Start here" -->
+All of these ship with Xcode or come from Homebrew. `xcrun` finds the ones in the selected toolchain, and
+`TOOLCHAINS=<bundle id>` switches it. We wrap most of them in scripts that find the loops in a function, list its calls,
+or compare runs; the commands underneath are what you need.
 
 ```mermaid
 flowchart TD
-  Q1["is it compiled the way I think?"] --> ST["static: loops, remarks, calls, sil-trace, swiftc-target, mca, bn"]
-  Q2["what did the program do?"] --> DY["dynamic: counters, profile, sample-top, runtime-count, tasks, allocations"]
-  Q3["did it change?"] --> CMP["bench-table, slim-baselines"]
-  Q4["what can this machine do?"] --> MC["cpu-probe, probe, socket-ceiling"]
+  Q1["is it compiled the way I think?"] --> ST["static: objdump, swiftc -emit-sil/-emit-ir/-S, remarks, llvm-mca"]
+  Q2["what did the program do?"] --> DY["dynamic: xctrace, sample, lldb, malloc_history"]
+  Q3["did it change?"] --> CMP["package-benchmark baselines"]
 ```
 
 **Static: what the compiler produced.**
 
-- **`Tools/loops`** finds each loop in matching functions, with its size, depth, mix, and a verdict (`vector128`,
-  `vector64`, `scalar`, `+lane-moves`, `+calls`). With `--require`/`--forbid` it is an assertion:
-  `Tools/loops --target Bytes BytesBase64 encodeBlocks --require tbl,zip --forbid mov.b,ins` fails (exit 1) if the
-  Base64 kernel lost its `tbl`/`zip` or grew lane inserts. PATTERN is a regex on demangled names without parameter types:
-  anchor it or overloads match too.
-  <!-- src: AGENTS.md "Tools/loops" description and its two examples; RESULTS-base64.md line 15 -->
-- **`Tools/remarks`** shows Swift's own LLVM optimization remarks: loops vectorized (with width) or not, and why;
-  `--passes` selects others (`sil-inliner`, `sil-generic-specializer`, `inline`, `slp-vectorizer`, `licm`). Example:
-  `Tools/remarks --target Bytes BytesBase64 --function encode`; on a single file,
-  `Tools/remarks Probe.swift --function sumBytes` printed `Vectorized … vectorization width: 16, interleaved count: 2`
-  for [section 3.6](#36-how-to-find-the-loop)'s probe.
-  <!-- src: AGENTS.md "Tools/remarks"; Tools/remarks --help (examples); probes/found-asm/probe.swift sumBytes remark -->
-- **`Tools/calls`** lists static call sites per caller and callee (demangled), from relocations in objects: *"is
-  `swift_retain` still called from the hot function?"* (`Tools/calls --target Bytes BytesBase64 encodeBlocks --callee
-  'swift_retain|swift_release'`, exit 1 when nothing matches, which is the answer you want); `--callee 'SIMD.init'` finds the
-  vector-literal trap.
-  <!-- src: AGENTS.md "Tools/calls"; AGENTS.md "Constant vectors" lesson (Check new kernels with Tools/calls … --callee 'SIMD.init'); Tools/README.md "Tools/calls" (exit 1 when nothing matches) -->
-- **`Tools/sil-trace`** and **`Tools/swiftc-target`** ([section 4.1](#41-the-pipeline-sil-then-llvm)). Examples:
-  `Tools/sil-trace Client.swift 'spans4' 'release_value|destroy' -- -I . -enable-experimental-feature Lifetimes` prints each
-  optimizer pass after which a matching release changed; `Tools/swiftc-target Bytes BytesBase64 -- -emit-ir -o /abs/x.ll`
-  runs the target's exact `swiftc` command with your flags added.
-  <!-- src: Tools/sil-trace --help (example); Tools/README.md "Tools/swiftc-target" (`-emit-sil -o /abs/x.sil`, `-emit-ir -o /abs/x.ll`, `-S -o /abs/x.s`) -->
-- **`Tools/mca`** runs `llvm-mca` (LLVM's static throughput model) on a loop for a throughput bound. Treat it as a lower
-  bound only: LLVM's Apple models derive from Cyclone, an early Apple core (every `tbl` is one micro-op whatever its
-  table count). It predicted 7.7 cycles per 48 bytes for two Base64 kernels measured at 9.1 and 8.4. Example:
-  `Tools/mca --target Bytes BytesBase64 encodeBlocks`.
-  <!-- src: AGENTS.md "Tools/mca"; Tools/mca --help (usage and the 7.7 / 9.1 / 8.4 caveat) -->
-- **`Tools/bn`** drives the MCP server built into Binary Ninja (a disassembler) for intermediate-language (IL) views of
-  loops, with NEON shown as intrinsics (`vqtbl3q_s8`, `vzip1q_s8`). It complements the scripts and needs the app
-  running. Example: `Tools/bn loop-il FILE PATTERN --level llil`.
-  <!-- src: AGENTS.md "Tools/bn" and "Binary Ninja MCP" assessment; Tools/README.md "Tools/bn" (loop-il FILE PATTERN [--level llil|mlil|lifted|hlil]) -->
+- **`xcrun objdump`** disassembles a built object or executable, and `-r` adds the relocations that name each call's
+  target. That answers *"is `swift_retain` still called from the hot function?"*. Read the loop itself too: a vectorized
+  one works on `v` or `q` registers, and lane inserts (`ins`, `mov.b`) inside it are a sign of a poor one.
+  Example: `xcrun objdump -d -r --no-show-raw-insn --symbolize-operands File.o | xcrun swift-demangle`.
+- **`swiftc -emit-sil`, `-emit-ir`, `-S`** print each stage ([section 4.1](#41-the-pipeline-sil-then-llvm)). Example:
+  `swiftc -O -wmo -emit-sil File.swift -o File.sil`.
+- **SIL optimization remarks** say what the SIL inliner and specializer did, as compiler notes. Example:
+  `swiftc -O -wmo -c File.swift -Rpass=sil-inliner -Rpass-missed=sil-inliner`.
+- **Optimization records** carry LLVM's remarks, which never reach the console: loops vectorized (and how wide) or not,
+  and why. Example: `swiftc -O -wmo -c File.swift -save-optimization-record=yaml -save-optimization-record-passes
+  loop-vectorize -save-optimization-record-path File.opt.yaml`. Delete the object file first: when it already matches the
+  code, the compiler skips LLVM and the record is empty.
+- **`llvm-mca`** (from Homebrew's `llvm`) estimates a loop's throughput from its assembly, which you copy into a file of
+  its own. Treat the answer as a lower bound only: LLVM's Apple models derive from Cyclone, an early Apple core (every
+  `tbl` is one micro-op whatever its table count). It predicts 7.7 cycles per 48 bytes for two Base64 kernels that measure
+  9.1 and 8.4. Example: `$(brew --prefix llvm)/bin/llvm-mca -mtriple=arm64-apple-macos -mcpu=apple-m3 loop.s`.
+  <!-- src: Tools/mca --help (the 7.7 / 9.1 / 8.4 caveat); Tools/mca (mtriple, mcpu) -->
 
 **Dynamic: what the program did.**
 
-- **`Tools/counters`** uses Instruments' CPU Counters through `xctrace` (no `sudo`). The default `bottlenecks` mode gives
-  the share of cycles useful, discarded, front-end-delivery-limited, and back-end-processing-limited;
-  `simd_fp_unit_instructions` counts SIMD work, the run-time proof of vectorization: Base64's driver executed 18.5 G SIMD
-  ops, its scalar variant 0. Example: `Tools/counters --mode simd_fp_unit_instructions -- .build/release/PROGRAM ARGS`.
-  <!-- src: AGENTS.md "Tools/counters"; Bytes/OPTIMIZATION.md (old) §2 point 4 (18.5 billion; zero); Tools/counters --help (usage) -->
-- **`Tools/profile`** is a Time Profiler run symbolicated from a dSYM (the debug-symbol bundle `dsymutil` makes), so
-  leaf frames include *inlined* functions: in
-  Base64, the interleave (then the C function `bytes_interleave4`, now `ByteLanes.interleave`) took 39% inside
-  `encodeBlocks`. **`Tools/sample-top`** uses macOS `sample` for per-thread
-  stacks of a live process. Examples: `Tools/profile --top 12 -- .build/release/PROGRAM ARGS`;
-  `Tools/sample-top --seconds 5 -- PROGRAM`.
-  <!-- src: AGENTS.md "Tools/profile", "Tools/sample-top"; Tools/profile --help (usage); Tools/README.md "Tools/sample-top [--seconds N] [--delay N] -- PROGRAM" -->
-- **`Tools/runtime-count`** uses LLDB breakpoints that count and continue (`swift_task_switch`, `swift_allocObject`,
-  `malloc`, `swift_retain`); each hit costs tens of µs and perturbs timing, so run two workload sizes to separate
-  per-iteration from fixed counts. `--who swift_task_switch=x0` tallies which async function switched. In NativeAEA,
-  marking internal async functions `nonisolated(nonsending)` (which keeps an async function on its caller's executor;
-  [Part III](OPTIMIZATION.md#part-iii-concurrency)) took checks from 21,374 to 1,467–1,481 for 1,001 files (the two records differ).
-  Example: `Tools/runtime-count --who swift_task_switch=x0 -- ./server --requests 100`.
-  <!-- src: AGENTS.md "Tools/runtime-count" and "Threads to structured concurrency" bullet 1; Tools/runtime-count --help (examples) -->
-- **`Tools/tasks`** uses Instruments' Swift Concurrency template: per task, its runs, threads, thread and actor switches
-  (real hops), continuation waits, and the wait from runnable to running. It records moves but not executor checks, so
-  pair it with `Tools/runtime-count`. Example: `Tools/tasks --top 10 -- PROGRAM ARGS`.
-  <!-- src: AGENTS.md "Tools/tasks"; Tools/README.md "Tools/tasks [--top N] [--keep F.trace] [--time-limit T] [--timeout S] -- PROGRAM ARGS" -->
-- **`Tools/syscalls`** uses Instruments' System Trace (no `sudo`, and nothing attaches, so no `get-task-allow`) to name
-  the system calls behind package-benchmark's `.syscalls` count and who makes them: one row per call, most frequent
-  first, with `--callers N` for the calling functions. It found the parallel encoders' waiting workers spinning on
-  `sched_yield`: 1,600–1,900 system calls per encode at 32 lanes, 35–60 once a worker parks on a semaphore after 16 spins (wall
-  time unchanged). Example: `Tools/syscalls --callers 3 -- PROGRAM ARGS`.
-  <!-- src: Tools/README.md "Tools/syscalls"; BytesCompression/RESULTS.md (2026-12-05: 1,600–1,900 → 35–60, nearly all sched_yield; "The time didn't change: the yields were the cost of waiting, not its cause"); LESSONS.md "Parking workers" -->
-- **`Tools/allocations`** uses Instruments' Allocations (counts by size class, then by responsible caller) when a malloc
-  threshold fails. It sees only allocations still live at the end; `--history` runs the program under LLDB with malloc
-  stack logging in full mode to find the ones freed again ([section 5.3](#53-allocation-gates)). Example:
-  `Tools/allocations --history -- PROGRAM ARGS`.
-  <!-- src: AGENTS.md "Tools/allocations"; Tools/allocations --help -->
-- **`Tools/bench-table`** puts baselines side by side with change, units normalized (counts unscaled, times in µs).
-  Example: `Tools/bench-table Bytes --metric 'Throughput|Instructions' --filter '^Encode.*Bytes \(' v1 tbl zip final`.
-  <!-- src: AGENTS.md "Tools/bench-table"; Tools/bench-table --help (example) -->
-- **`Tools/socket-ceiling`** measures the kernel's local-socket throughput with blocking C sockets on plain threads, the
-  ceiling for networking benchmarks (SocketStream's transfers reach most of it). Example: `Tools/socket-ceiling --pairs 2
-  --unix`.
-  <!-- src: AGENTS.md "Tools/socket-ceiling"; Tools/README.md "Tools/socket-ceiling [--pairs N] [--bytes SIZE] [--write SIZE] [--buffer SIZE] [--unix] [--runs N]" -->
-- **`Tools/cpu-probe`** measures what one core can do, in C and inline assembly: the clock, instruction latency and
-  throughput in cycles, load-to-use latency by working set, and read/store bandwidth by thread count. The M1 Max numbers
-  in this document ([section 1](#1-how-a-modern-cpu-runs-your-code)) come from it. Example: `Tools/cpu-probe insn tbl`
-  (the latency and throughput of `tbl`). Its sibling `Tools/probe all` measures the same on any Apple silicon Mac so
-  machines compare row by row.
-  <!-- src: AGENTS.md "Tools/cpu-probe"; Tools/README.md "Tools/cpu-probe freq | insn [NAME...] | latency | bandwidth" and "Tools/probe machine|insn|mem|bytes|all|compare|steps" -->
+- **CPU Counters** (through `xctrace`, no `sudo`) gives the share of cycles that are useful, discarded, or limited by the
+  front end or the back end, and can count SIMD instructions, the run-time proof of vectorization: our Base64 driver
+  executes 18.5 billion, its scalar variant none. Choose the counting mode in the template's recording options. Example:
+  `xcrun xctrace record --template 'CPU Counters' --launch -- ./program`.
+  <!-- src: Bytes/OPTIMIZATION.md (old) §2 point 4 (18.5 billion; zero) -->
+- **Time Profiler** samples stacks. Give it a dSYM (`dsymutil program`) and its leaf frames include *inlined* functions:
+  in our Base64 encoder, that shows an interleaving step taking 39% inside one kernel. Example:
+  `xcrun xctrace record --template 'Time Profiler' --launch -- ./program`, then `xcrun xctrace export` or Instruments.
+  <!-- src: AGENTS.md "Tools/profile" -->
+- **`sample`** prints the call trees of a live process, per thread. Example: `sample PID 5`.
+- **lldb breakpoints that count** answer how often something happens (`swift_task_switch`, `swift_allocObject`, `malloc`,
+  `swift_retain`). Set `breakpoint set --name swift_allocObject --auto-continue true`, run, and read the hit count from
+  `breakpoint list`. Each hit costs tens of microseconds and perturbs timing, so run two workload sizes to separate
+  per-iteration counts from fixed ones. In NativeAEA, marking internal async functions `nonisolated(nonsending)` (which
+  keeps an async function on its caller's executor; [Part III](OPTIMIZATION.md#part-iii-concurrency)) takes task switches
+  for 1,001 files from 21,374 to under 1,500.
+  <!-- src: AGENTS.md "Tools/runtime-count" and "Threads to structured concurrency" bullet 1 (21,374 → 1,467–1,481) -->
+- **The Swift Concurrency template** shows each task's runs, its thread and actor switches, and its waits. It records
+  moves but not executor checks, so pair it with a breakpoint count. Example: `xcrun xctrace record --template 'Swift
+  Concurrency' --launch -- ./program`.
+- **System Trace** (no `sudo`) names every system call and who makes it. It shows our parallel encoders' waiting workers
+  spinning on `sched_yield` if they never sleep: 1,600–1,900 system calls per encode at 32 lanes, against 35–60 when a
+  worker parks on a semaphore after 16 spins, at the same wall time. Example: `xcrun xctrace record --template 'System
+  Trace' --launch -- ./program`.
+  <!-- src: BytesCompression/RESULTS.md (2026-12-05); LESSONS.md "Parking workers" -->
+- **Allocations** counts by size class and by responsible caller when a malloc threshold fails. It lists callers only
+  for allocations still live at the end; malloc stack logging finds the ones freed again ([section
+  5.3](#53-allocation-gates)). Example: `xcrun xctrace record --template 'Allocations' --launch -- ./program`.
 
-**Housekeeping.** `Tools/slim-baselines` shrinks saved baselines about 9x without changing what they report (the
-repository's 421 baselines went from 4.4 GB to 477 MB) and runs after every `baseline update`; `Tools/debuggable PROGRAM`
-prints a copy signed for attaching; `Tools/job` runs a long command that can be waited for reliably; `Tools/disk-space`
-reports the space a large write can use, where `df` misleads on APFS.
-<!-- src: Tools/README.md "Tools/slim-baselines" (421: 4.4 GB → 477 MB), "Tools/debuggable", "Tools/job", "Tools/disk-space" -->
-
-Anything that attaches to a process (Instruments' Allocations, `lldb`, `sample`) needs the target signed with the
-`com.apple.security.get-task-allow` entitlement; the tools that launch programs run a copy, `PROGRAM-debuggable`, signed
-that way. Attaching also needs an authorization the first time, which shows a prompt the user may not see. When a tool
-hangs or fails to attach, the prompt is the first suspect.
-<!-- src: AGENTS.md "Programs you launch get get-task-allow; prompts need the user" -->
+Anything that attaches to a process (Instruments' Allocations, lldb, `sample`) needs the target signed with the
+`com.apple.security.get-task-allow` entitlement, so sign a copy of a release binary that way. Attaching also needs an
+authorization the first time, which shows a prompt you may not see. When a tool hangs or fails to attach, suspect the
+prompt first.
+<!-- src: AGENTS.md "Attaching needs get-task-allow, and prompts need the user" -->
 
 ### 5.6 The workflow in one pass
 
-The repository's own recipe, which this document follows throughout:
-
 1. Benchmark the package; save a baseline.
-2. Find the hot loop's machine code with `Tools/loops`.
-3. If it did not vectorize, ask the compiler why (`Tools/remarks`).
-4. If something is called that should not be (retain/release, outlined destroy, `swift_task_switch`, unspecialized
-   generics), find it with `Tools/calls`, and the pass that left it with `Tools/sil-trace`.
-5. Estimate the loop's throughput bound with `Tools/mca`; measure what the CPU did with `Tools/counters`; find time per
-   function with `Tools/profile`.
-6. Count runtime events (hops, allocations) with `Tools/runtime-count`; explain allocations with `Tools/allocations`.
-7. Re-benchmark, save a new baseline, `Tools/bench-table PKG old new`, and record it.
+2. Disassemble the hot function and find its loop.
+3. If it isn't vectorized, ask the compiler why (the optimization record).
+4. If something is called that shouldn't be (retain/release, outlined destroy, `swift_task_switch`, unspecialized
+   generics), print the SIL after each pass and find the one that leaves it.
+5. Estimate the loop's throughput bound with `llvm-mca`; measure what the CPU does with CPU Counters; find time per
+   function with Time Profiler.
+6. Count runtime events (hops, allocations) with lldb breakpoints; explain allocations with Allocations.
+7. Benchmark again, save a new baseline, compare the two, and write the result down.
 <!-- src: AGENTS.md "The workflow" -->
 
 ```mermaid
 flowchart TD
-  B["1. benchmark, save a baseline"] --> L["2. Tools/loops: find the hot loop"]
+  B["1. benchmark, save a baseline"] --> L["2. disassemble: find the hot loop"]
   L --> V{"vectorized?"}
-  V -->|"no"| R["3. Tools/remarks: why not"]
+  V -->|"no"| R["3. optimization record: why not"]
   V -->|"yes"| K{"calls that should not be there?"}
   R --> K
-  K -->|"yes"| C["4. Tools/calls, then Tools/sil-trace"]
-  K -->|"no"| M["5. Tools/mca, counters, profile"]
+  K -->|"yes"| C["4. SIL after each pass"]
+  K -->|"no"| M["5. llvm-mca, CPU Counters, Time Profiler"]
   C --> M
-  M --> E["6. Tools/runtime-count, allocations"]
-  E --> A["7. re-benchmark, bench-table, record"]
+  M --> E["6. lldb counts, Allocations"]
+  E --> A["7. benchmark again, compare, record"]
 ```
 
 ### 5.7 Two habits that paid for themselves
 
 **Check a new API's code from another module.** Clients see only what is inlinable or exported with implementation (or
-what default cross-module optimization carries), so the proof that an abstraction is
-free is a throwaway package depending on the library, with `@inline(never)` probe functions beside hand-written
-equivalents, compiled and disassembled. LLVM merges identical functions, so "the two probes became one symbol" is the check.
-Named bit fields passed it; a `BitPattern` literal passed it only after both its initializers got `@inline(__always)`
-(otherwise a run-time parse of the pattern string per call).
+what default cross-module optimization carries), so the proof that an abstraction is free is a throwaway package that
+depends on the library, with `@inline(never)` functions that use it beside hand-written equivalents, compiled and
+disassembled. LLVM merges identical functions, so "the two functions became one symbol" is the check. Our named bit
+fields pass it; a `BitPattern` literal passes it only with `@inline(__always)` on both its initializers (otherwise each
+call parses the pattern string at run time).
 <!-- src: AGENTS.md "Check a new API's codegen from another module" -->
 
-**Track every change across every package.** Bytes' clients each keep a benchmark baseline. A change that helped the
-library's own benchmarks moved a client by 10%, and one move of code between modules cost 1.3–1.7% on small Brotli streams
-where nothing else changed. Neither shows up if only the edited code is benchmarked. [Part II](OPTIMIZATION.md#13-measuring-honestly) returns
+**Track every change across every package.** Each of Bytes' clients keeps a benchmark baseline. A change that helps the
+library's own benchmarks can move a client by 10%, and moving code between modules can cost 1.3–1.7% on small Brotli
+streams where nothing else changes. Neither shows up if you benchmark only the code you edit. [Part II](OPTIMIZATION.md#13-measuring-honestly) returns
 to this.
 <!-- src: Bytes/OPTIMIZATION.md (old) §2 "Track every change across every package" -->
 
@@ -4160,7 +4088,7 @@ the codecs, and concurrency are in [OPTIMIZATION.md's glossary](OPTIMIZATION.md#
 - **Ownership SSA**: SIL's form in which every value has one owner and the compiler checks copies and destroys.
 - **p50**: the median of a benchmark's samples.
 - **Performance counters**: the core's hardware counters of cycles, instructions retired, branches, and cache events,
-  read by `Tools/counters`.
+  read by Instruments' CPU Counters.
 - **Pipeline, superscalar**: overlapping the stages of successive instructions; starting several instructions per cycle.
 - **Prefetching**: loading cache lines before they are asked for, when the hardware detects a pattern, or on request
   (`prfm`).

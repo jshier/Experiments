@@ -1,5 +1,6 @@
 import Benchmark
 import BytesAsync
+import BytesBenchmarking
 import BytesTestSupport
 import Disk
 import Foundation
@@ -159,7 +160,7 @@ let benchmarks: @Sendable () -> Void = {
         configuration: .init(
             metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
             warmupIterations: 1,
-            maxDuration: .seconds(5),
+            maxDuration: .seconds(3),
             maxIterations: 3,
             // One run's samples span 5 on an M3 Ultra (2026-12-21; the p90 read 2,890–2,955 across runs on 2026-12-11).
             thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 16])],
@@ -305,4 +306,5 @@ let benchmarks: @Sendable () -> Void = {
             }
         }
     }
+    BenchmarkLimit.enforce()
 }

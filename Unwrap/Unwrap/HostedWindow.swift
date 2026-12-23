@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 
 /// A SwiftUI view in an AppKit window the app delegate makes and closes as the store's state says (Unwrap/DESIGN.md,
@@ -9,6 +10,7 @@ final class HostedWindow: NSObject, NSWindowDelegate {
     let window: NSWindow
     private let closeRequested: () -> Void
     private let becameVisible: (() -> Void)?
+    private var representing: Task<Void, Never>?
 
     /// - Parameter becameVisible: Called when the window comes into view: shown on its own, or its tab selected (each
     ///   time; a tab behind others isn't in view).
@@ -48,7 +50,18 @@ final class HostedWindow: NSObject, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
+    /// Shows `file`'s icon and path in the title bar once `isReady`, or never if the window closes first.
+    func represent(_ file: URL, once isReady: @escaping @MainActor @Sendable () -> Bool) {
+        representing = Task { [weak window] in
+            for await isReady in Observations({ isReady() }) where isReady {
+                window?.representedURL = file
+                return
+            }
+        }
+    }
+
     func close() {
+        representing?.cancel()
         window.delegate = nil
         window.close()
     }

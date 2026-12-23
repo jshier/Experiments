@@ -31,6 +31,9 @@ public enum StuffItCoding: Sendable, Hashable {
     /// StuffIt X's compression 6: Iron (BWT or ST4 with a range coder and adaptive bit weights). A data element's
     /// stream, as Cyanide's.
     case iron
+    /// Compact Pro's, whose archives NativeStuffIt reads with StuffIt's (``CompactProDecoder``): LZ77 with Huffman codes, then
+    /// runs, or runs alone. They need the fork's size, which is exact: past it they throw ``BytesError/mismatch``.
+    case compactPro(CompactProDecoder.Coding)
 
     /// The coding of classic and StuffIt 5 method `method` (a classic header's low four bits), `nil` for stored (0)
     /// and methods without a decoder here.
@@ -62,6 +65,7 @@ public enum StuffItCoding: Sendable, Hashable {
         case .cyanide: StuffItCyanideDecoder.maximumUnitByteCount
         case .darkhorse: StuffItDarkhorseDecoder.maximumUnitByteCount
         case .iron: StuffItIronDecoder.maximumUnitByteCount
+        case .compactPro: CompactProDecoder.maximumUnitByteCount
         }
     }
 }
@@ -81,6 +85,7 @@ struct StuffItDecoders: ~Copyable {
     var cyanide: StuffItCyanideDecoder?
     var darkhorse: StuffItDarkhorseDecoder?
     var iron: StuffItIronDecoder?
+    var compactPro: CompactProDecoder?
     /// The block sorters' block limit (Arsenic's largest is 2^24 bytes, 5 bytes of memory each; Cyanide's and Iron's
     /// are taken up to the same).
     let maximumBlockSize: Int
@@ -133,6 +138,9 @@ struct StuffItDecoders: ~Copyable {
         case .iron:
             if iron == nil { iron = StuffItIronDecoder(maximumBlockSize: maximumBlockSize) }
             iron!.reset(decodedSize: decodedSize)
+        case let .compactPro(coding):
+            if compactPro == nil { compactPro = CompactProDecoder() }
+            compactPro!.reset(coding, decodedSize: size)
         }
     }
 
@@ -151,6 +159,7 @@ struct StuffItDecoders: ~Copyable {
         case .cyanide: switch cyanide { case let .some(d): d.isFinished; case .none: false }
         case .darkhorse: switch darkhorse { case let .some(d): d.isFinished; case .none: false }
         case .iron: switch iron { case let .some(d): d.isFinished; case .none: false }
+        case .compactPro: switch compactPro { case let .some(d): d.isFinished; case .none: false }
         }
     }
 
@@ -168,6 +177,7 @@ struct StuffItDecoders: ~Copyable {
         case .cyanide: try cyanide!.decompress(input, into: &output)
         case .darkhorse: try darkhorse!.decompress(input, into: &output)
         case .iron: try iron!.decompress(input, into: &output)
+        case .compactPro: try compactPro!.decompress(input, into: &output)
         }
     }
 
@@ -185,6 +195,7 @@ struct StuffItDecoders: ~Copyable {
         case .cyanide: try cyanide!.transform(input, into: &output, flush: flush)
         case .darkhorse: try darkhorse!.transform(input, into: &output, flush: flush)
         case .iron: try iron!.transform(input, into: &output, flush: flush)
+        case .compactPro: try compactPro!.transform(input, into: &output, flush: flush)
         }
     }
 }

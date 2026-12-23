@@ -1146,7 +1146,7 @@ struct LinkPlan {
             if data == item.index, given.contains(data) { return }
             if names[data]?.contains(where: { $0.index == item.index }) == true { return }
             names[data, default: []].append(item)
-            expectedBytes = expectedBytes &+ (catalog[data].size ?? 0)
+            expectedBytes = expectedBytes.addingSaturating(catalog[data].size ?? 0)
             itemCount += 1
         }
         // Folders whose subtree was given: their entries are given under their own names, so once is enough (many links

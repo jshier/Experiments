@@ -214,6 +214,63 @@
 		</dict>
 		<dict>
 			<key>UTTypeIdentifier</key>
+			<string>com.jonshier.unwrap.compactpro-archive</string>
+			<key>UTTypeDescription</key>
+			<string>Compact Pro Archive</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>cpt</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.jonshier.unwrap.tnef-archive</string>
+			<key>UTTypeDescription</key>
+			<string>Outlook Attachments</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.archive</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.mime-type</key>
+				<array>
+					<string>application/ms-tnef</string>
+				</array>
+				<key>public.filename-extension</key>
+				<array>
+					<string>tnef</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.jonshier.unwrap.dat-file</string>
+			<key>UTTypeDescription</key>
+			<string>Data File</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>dat</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
 			<string>com.jonshier.unwrap.split-archive</string>
 			<key>UTTypeDescription</key>
 			<string>Split Archive</string>
@@ -490,6 +547,56 @@
 		</dict>
 		<dict>
 			<key>CFBundleTypeName</key>
+			<string>Compact Pro Archive</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>$(UNWRAP_HANDLER_RANK)</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.jonshier.unwrap.compactpro-archive</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Outlook Attachments</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>$(UNWRAP_HANDLER_RANK)</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.jonshier.unwrap.tnef-archive</string>
+			</array>
+		</dict>
+		<!-- winmail.dat: a file type can't name a whole file name, so any .dat file, offered only under Open With. -->
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Data File</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.jonshier.unwrap.dat-file</string>
+			</array>
+		</dict>
+		<!-- Installer opens packages; Unwrap shows what's in them (Archiver's archivesOpened inspects them). -->
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Installer Package</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.apple.installer-package-archive</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
 			<string>Split Archive</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
@@ -543,13 +650,17 @@
 				<string>com.apple.binhex-archive</string>
 				<string>com.apple.bom-compressed-cpio</string>
 				<string>com.apple.encrypted-archive</string>
+				<string>com.apple.installer-package-archive</string>
 				<string>com.apple.lzfse-archive</string>
 				<string>com.apple.macbinary-archive</string>
 				<string>com.apple.xar-archive</string>
 				<string>com.apple.xip-archive</string>
 				<string>com.facebook.zstandard-archive</string>
+				<string>com.jonshier.unwrap.compactpro-archive</string>
+				<string>com.jonshier.unwrap.dat-file</string>
 				<string>com.jonshier.unwrap.lha-archive</string>
 				<string>com.jonshier.unwrap.split-archive</string>
+				<string>com.jonshier.unwrap.tnef-archive</string>
 				<string>com.microsoft.cab</string>
 				<string>com.rarlab.rar-archive</string>
 				<string>com.redhat.rpm-archive</string>
@@ -592,13 +703,17 @@
 				<string>com.apple.binhex-archive</string>
 				<string>com.apple.bom-compressed-cpio</string>
 				<string>com.apple.encrypted-archive</string>
+				<string>com.apple.installer-package-archive</string>
 				<string>com.apple.lzfse-archive</string>
 				<string>com.apple.macbinary-archive</string>
 				<string>com.apple.xar-archive</string>
 				<string>com.apple.xip-archive</string>
 				<string>com.facebook.zstandard-archive</string>
+				<string>com.jonshier.unwrap.compactpro-archive</string>
+				<string>com.jonshier.unwrap.dat-file</string>
 				<string>com.jonshier.unwrap.lha-archive</string>
 				<string>com.jonshier.unwrap.split-archive</string>
+				<string>com.jonshier.unwrap.tnef-archive</string>
 				<string>com.microsoft.cab</string>
 				<string>com.rarlab.rar-archive</string>
 				<string>com.redhat.rpm-archive</string>

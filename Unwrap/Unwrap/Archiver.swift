@@ -3,11 +3,14 @@ import ComposableArchitecture
 import Disk
 import Foundation
 import NativeArchives
-import System
 
 /// The app: archives being expanded, the progress window, and failures to report.
 ///
-/// - Opening archives adds an ``Expansion`` per archive; each starts on mount and they run concurrently.
+/// - Opening archives queues an ``OpenRequest``: telling whether one is open already asks the disk, which waits off the
+///   main actor (``ArchiveIdentifier``). Only the new archives are asked about, and what's answered is opened in one change
+///   of the state, against what's open then: an archive opened twice in quick succession is still opened once. Requests
+///   keep their order, but one whose disk (a server) takes over ``turnDelay`` lets those behind it go ahead.
+/// - Each archive then gets an ``Expansion``, which starts on mount; they run concurrently.
 /// - The progress window appears only once something has been expanding for ``windowDelay`` (Archive Utility shows
 ///   nothing for quick expansions) and closes when the last one ends.
 /// - While it's visible, ``pollInterval`` ticks of the clock read each expansion's counters from the expander. Nothing
@@ -28,6 +31,8 @@ import System
         /// The window a plain launch shows: expand or inspect an archive.
         public var isLaunchWindowVisible = false
         public var isProgressWindowVisible = false
+        /// Archives to open, not yet known to be new ones: each request is being looked at, or waits its turn.
+        public var openRequests: [OpenRequest] = []
 
         public init(
             alerts: [FailureAlert] = [], expansions: [Expansion.State] = [], inspectors: [Inspector.State] = [],
@@ -43,8 +48,10 @@ import System
         /// A row is asking for a password or key: its window needs the keyboard.
         public var isAwaitingCredential: Bool { expansions.contains { $0.credentialRequest != nil } }
 
-        /// Nothing running, nothing to report, and no window someone is using: the app may quit.
-        public var isIdle: Bool { expansions.isEmpty && alerts.isEmpty && inspectors.isEmpty && !isLaunchWindowVisible }
+        /// Nothing running or about to, nothing to report, and no window someone is using: the app may quit.
+        public var isIdle: Bool {
+            openRequests.isEmpty && expansions.isEmpty && alerts.isEmpty && inspectors.isEmpty && !isLaunchWindowVisible
+        }
     }
 
     public enum Action {
@@ -77,12 +84,19 @@ import System
     public static let windowDelay = Duration.milliseconds(500)
     /// How often the window reads progress.
     public static let pollInterval = Duration.milliseconds(250)
+    /// How long an answered request waits for those before it.
+    public static let turnDelay = Duration.milliseconds(250)
 
     @FeatureEnvironment(\.archiveExpander) var archiveExpander
+    @FeatureEnvironment(\.archiveIdentifier) var archiveIdentifier
     @FeatureEnvironment(\.archiveInspector) var archiveInspector
     @FeatureEnvironment(\.continuousClock) var clock
     @FeatureEnvironment(\.uuid) var uuid
     @FeatureEnvironment(\.workspace) var workspace
+    /// What tells each archive open now from others (``ArchiveIdentifier``), as answered when it was opened.
+    @FeatureState var identities: [URL: String] = [:]
+    /// The last request's number.
+    @FeatureState var lastOpenRequest = 0
 
     public init() {}
 
@@ -101,7 +115,14 @@ import System
                 open(archives, as: action, in: &state)
 
             case let .archivesOpened(archives):
-                open(archives, as: workspace.openAction, in: &state)
+                // An installer package is looked into, whatever the setting says: a double-click that expanded one beside itself would
+                // surprise someone who meant to install it. The menu and the services do as they say.
+                let action = workspace.openAction
+                guard action == .expand else { return open(archives, as: action, in: &state) }
+                let packages = archives.filter { ["pkg", "mpkg"].contains($0.pathExtension.lowercased()) }
+                let others = archives.filter { !packages.contains($0) }
+                if !packages.isEmpty { open(packages, as: .inspect, in: &state) }
+                if !others.isEmpty { open(others, as: action, in: &state) }
 
             case let .chooseArchivesButtonTapped(action), let .chooseArchivesMenuItemSelected(action):
                 store.addTask {
@@ -150,6 +171,7 @@ import System
                 // own trigger: nothing is sent on a row's behalf.
                 state.inspectors = []
                 state.isLaunchWindowVisible = false
+                state.openRequests = []
                 store.addTask {
                     for expansion in store.expansions {
                         try expansion.cancel()
@@ -187,15 +209,51 @@ import System
         }
     }
 
+    /// Expands or inspects each archive, once it's known which are open already.
+    private func open(_ archives: [URL], as action: OpenAction, in state: inout State) {
+        lastOpenRequest += 1
+        let request = OpenRequest(id: lastOpenRequest, archives: archives, action: action)
+        state.openRequests.append(request)
+        // User-initiated, as what it opens: the person is waiting for it.
+        store.addTask(priority: .userInitiated) {
+            try await answer(request)
+        }
+    }
+
+    /// Asks about `request`'s archives, and opens them in turn, or without waiting for it after ``turnDelay``. (Quitting
+    /// drops requests: then there's nothing to open.)
+    private func answer(_ request: OpenRequest) async throws {
+        let identities = await archiveIdentifier.identities(of: request.archives)
+        try store.modify { state in
+            guard let index = state.openRequests.firstIndex(where: { $0.id == request.id }) else { return }
+            state.openRequests[index].identities = identities
+            while state.openRequests.first?.identities != nil {
+                open(state.openRequests.removeFirst(), in: &state)
+            }
+        }
+        guard store.openRequests.contains(where: { $0.id == request.id }) else { return }
+        try await clock.sleep(for: Self.turnDelay)
+        try store.modify { state in
+            guard let index = state.openRequests.firstIndex(where: { $0.id == request.id }) else { return }
+            open(state.openRequests.remove(at: index), in: &state)
+        }
+    }
+
     /// Expands or inspects each archive. Any volume of a set stands for the whole set: another volume of one
     /// already expanding (or opened with it) is the same archive, and so is one already inspected (its window comes
     /// forward instead, by the app delegate's observation of the inspectors).
-    private func open(_ archives: [URL], as action: OpenAction, in state: inout State) {
-        for archive in archives {
+    private func open(_ request: OpenRequest, in state: inout State) {
+        defer {
+            let opened = Set(state.expansions.map(\.archive) + state.inspectors.map(\.archive))
+            identities = identities.filter { opened.contains($0.key) }
+        }
+        for archive in request.archives {
+            let identity = request.identities?[archive]
             func isSame(_ other: URL) -> Bool {
-                other == archive || ArchiveVolumeSet.isSame(FilePath(other.path(percentEncoded: false)), FilePath(archive.path(percentEncoded: false)))
+                other == archive || identity != nil && identities[other] == identity
             }
-            switch action {
+            defer { if identities[archive] == nil { identities[archive] = identity } }
+            switch request.action {
             case .expand:
                 guard !state.expansions.contains(where: { $0.selection == nil && isSame($0.archive) }) else { continue }
                 state.expansions.append(Expansion.State(id: uuid(), archive: archive))
@@ -244,6 +302,21 @@ import System
                 state.expansions[index].byteSamples = ExtractionProgress.Rate.recording(reading.bytes, in: state.expansions[index].byteSamples)
             }
         }
+    }
+}
+
+/// Archives asked for together, for one action.
+public struct OpenRequest: Equatable, Identifiable, Sendable {
+    public let id: Int
+    public let archives: [URL]
+    public let action: OpenAction
+    /// What tells its archives from others, once that's answered.
+    public var identities: [URL: String]?
+
+    public init(id: Int, archives: [URL], action: OpenAction) {
+        self.id = id
+        self.archives = archives
+        self.action = action
     }
 }
 

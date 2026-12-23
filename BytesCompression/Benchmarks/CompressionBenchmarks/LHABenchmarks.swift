@@ -83,7 +83,7 @@ enum LHAInputs {
 /// At most 5 s each: 70–110 ms an iteration for Silesia, 1–5 ms for the samples.
 func registerLHABenchmarks() {
     let configuration = { (iterations: Int) in
-        Benchmark.Configuration(metrics: [.wallClock, .instructions, .throughput], maxDuration: .seconds(4), maxIterations: iterations)
+        Benchmark.Configuration(metrics: [.wallClock, .instructions, .throughput], maxDuration: .seconds(3), maxIterations: iterations)
     }
     for input in LHAInputs.large where LHAInputs.exists(LHAInputs.largeFile(input.name)) {
         let fixture = Lazy { LHAFixture(LHAInputs.largeFile(input.name)) }
@@ -103,7 +103,7 @@ func registerLHABenchmarks() {
 func registerLHAAllocationBenchmarks() {
     let zero = BenchmarkThresholds(absolute: [.p0: 0, .p50: 0, .p90: 0, .p100: 0])
     let configuration = Benchmark.Configuration(
-        metrics: [.mallocCountTotal, .syscalls, .contextSwitches], warmupIterations: 1, maxDuration: .seconds(5), maxIterations: 5,
+        metrics: [.mallocCountTotal, .syscalls, .contextSwitches], warmupIterations: 1, maxDuration: .seconds(3), maxIterations: 5,
         thresholds: [.mallocCountTotal: zero, .syscalls: zero, .contextSwitches: zero]
     )
     for input in LHAInputs.samples where LHAInputs.exists(LHAInputs.sample(input.name)) {

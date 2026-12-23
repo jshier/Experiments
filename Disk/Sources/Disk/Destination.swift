@@ -99,6 +99,10 @@ public final class Destination: Sendable {
     /// Where it is (as given).
     public let path: FilePath
     public let options: DestinationOptions
+    /// What ``beneath(_:)`` did to reach this folder: how many folders it made (itself, then those above it), and the modes of those
+    /// that were there and that it lent their owner's permissions, by their paths' lengths.
+    private let foldersMade: Int
+    private let foldersLent: [(end: Int, mode: mode_t)]
     /// What the volume couldn't hold (``shortfalls``), one counter per ``VolumeShortfalls/Kind``: shared with
     /// destinations reopened from this one, so a caller sees what a client extracted into its directory.
     let shortfallCounters: RelaxedCounters
@@ -166,6 +170,8 @@ public final class Destination: Sendable {
         #endif
         self.path = path
         self.options = options
+        foldersMade = 0
+        foldersLent = []
         umask = Umask.current
         isRoot = geteuid() == 0
         openBeneath = options.resolvesBeneath ? O_RESOLVE_BENEATH : 0
@@ -191,7 +197,9 @@ public final class Destination: Sendable {
     }
 
     /// A copy of `original` on a descriptor of its own, with other options; see ``reopened(with:)``.
-    private init(reopening original: Destination, root: Int32, options: DestinationOptions) {
+    private init(reopening original: Destination, root: Int32, options: DestinationOptions, foldersMade: Int = 0, foldersLent: [(end: Int, mode: mode_t)] = []) {
+        self.foldersMade = foldersMade
+        self.foldersLent = foldersLent
         rootSlot = DescriptorSlot(OwnedDescriptor(adopting: root, kind: .reopenedDestination))
         stagingParent = DescriptorSlot(empty: .stagingParent)
         stagingName = nil
@@ -224,6 +232,98 @@ public final class Destination: Sendable {
         let duplicate = Sys.duplicate(root)
         guard duplicate >= 0 else { throw .system("dup", path: path.string, code: errno) }
         return Destination(reopening: self, root: duplicate, options: options)
+    }
+
+    /// The folder at `path` beneath this destination, made if it isn't there (with its parents), as a destination with the same
+    /// options: where one part of an archive made of several goes, each an extraction of its own (a package's payloads).
+    ///
+    /// The folder is opened beneath this one, following no link along `path`. Like a reopened destination's (``reopened(with:)``),
+    /// its shortfalls count here, and it owns no staging directory.
+    ///
+    /// End its use with ``finish(_:at:removingUnused:)``: a folder that was there without its owner's permissions is lent them here, for
+    /// what goes in it, until then.
+    ///
+    /// - Throws: ``DiskError/system(_:path:_:)`` if it can't be made or opened (`ENOTDIR` or `ELOOP`: a file or a link is there).
+    public func beneath(_ path: EntryPath) throws(DiskError) -> Destination {
+        guard !path.isRoot else { return try reopened(with: options) }
+        let bytes = path.bytes
+        var foldersMade = 0
+        var foldersLent: [(end: Int, mode: mode_t)] = []
+        var opened = false
+        defer { if !opened { restore(foldersLent, along: path) } }
+        for end in 1...bytes.byteCount where end == bytes.byteCount || bytes.byte(at: end) == 0x2F {
+            let folder = try EntryPath(validating: bytes.extracting(0..<end))
+            // Unsafe: `CString.with` hands the body a pointer, which goes to `makeDirectory` and into a `PathRef`. Safe: its
+            // NUL-terminated copy of the folder's path, valid inside the body, which keeps nothing.
+            let outcome = try unsafe CString.with(folder.bytes) { name throws(DiskError) in
+                try unsafe makeDirectory(root, name, mode: 0o755, path: PathRef(cString: name))
+            }
+            // Made here: finished as an extraction finishes a folder no entry describes (the quarantine).
+            switch outcome {
+            case .made:
+                foldersMade += 1
+                try finishDirectory(folder, metadata: EntryMetadata())
+            case let .lent(mode): foldersLent.append((end, mode))
+            case .existed: break
+            }
+        }
+        let descriptor = unsafe CString.with(bytes) { name in
+            // Unsafe: `name` to `openat`. Safe: `CString.with`'s NUL-terminated copy of the path, valid inside the body.
+            unsafe Sys.openat(root, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC | openBeneath)
+        }
+        guard descriptor >= 0 else { throw .system("open", path: path.description, code: errno) }
+        opened = true
+        return Destination(reopening: self, root: descriptor, options: options, foldersMade: foldersMade, foldersLent: foldersLent)
+    }
+
+    /// Closes `folder`, the destination ``beneath(_:)`` made of `path`, and puts back the modes of folders it lent permissions to (one
+    /// given another mode since keeps that).
+    ///
+    /// - Parameter removingUnused: Remove the folders it made that hold nothing: an extraction into it found nothing to extract.
+    ///   Folders that were there, or that hold anything, stay.
+    public func finish(_ folder: Destination, at path: EntryPath, removingUnused: Bool = false) {
+        folder.close()
+        defer { restore(folder.foldersLent, along: path) }
+        guard removingUnused else { return }
+        let bytes = path.bytes
+        var end = bytes.byteCount
+        for _ in 0..<folder.foldersMade {
+            let removed = unsafe CString.with(bytes.extracting(0..<end)) { name in
+                // Unsafe: `name` to `unlinkat`. Safe: `CString.with`'s NUL-terminated copy of the path, valid inside the body.
+                unsafe Sys.unlinkat(root, name, AT_REMOVEDIR | AT_SYMLINK_NOFOLLOW_ANY | atBeneath) == 0
+            }
+            guard removed else { return }
+            while end > 0, bytes.byte(at: end - 1) != 0x2F { end -= 1 }
+            end = max(0, end - 1)
+        }
+    }
+
+    /// Puts back the modes lent to folders along `path`, the deepest first.
+    private func restore(_ lent: [(end: Int, mode: mode_t)], along path: EntryPath) {
+        for (end, mode) in lent.reversed() {
+            // Unsafe: `name` to `fstatat` (which fills a local) and `fchmodat`. Safe: `CString.with`'s NUL-terminated copy of the
+            // folder's path, valid inside the body.
+            unsafe CString.with(path.bytes.extracting(0..<end)) { name in
+                var info = stat()
+                guard unsafe Sys.fstatat(root, name, &info, AT_SYMLINK_NOFOLLOW_ANY | atBeneath) == 0, info.st_mode & S_IFMT == S_IFDIR,
+                      info.st_mode & 0o7777 == mode | 0o700 else { return }
+                _ = unsafe Sys.fchmodat(root, name, mode, AT_SYMLINK_NOFOLLOW_ANY | atBeneath)
+                Sys.countOther()
+            }
+        }
+    }
+
+    /// Whether `first` and `second` are one folder beneath this destination, as the volume compares names (its case, its
+    /// normalization): `false` when either isn't there.
+    public func isSameFolder(_ first: EntryPath, _ second: EntryPath) -> Bool {
+        func identity(_ path: EntryPath) -> (device: dev_t, inode: ino_t)? {
+            var info = stat()
+            // Unsafe: `name` to `fstatat`, which fills `info`. Safe: `CString.with`'s NUL-terminated copy, valid inside the body.
+            let result = unsafe CString.with(path.bytes) { unsafe Sys.fstatat(root, $0, &info, AT_SYMLINK_NOFOLLOW_ANY | atBeneath) }
+            return result == 0 && info.st_mode & S_IFMT == S_IFDIR ? (info.st_dev, info.st_ino) : nil
+        }
+        guard let first = identity(first), let second = identity(second) else { return false }
+        return first == second
     }
 
     /// What this destination (and those reopened from it) made differently, or didn't make, because the volume can't

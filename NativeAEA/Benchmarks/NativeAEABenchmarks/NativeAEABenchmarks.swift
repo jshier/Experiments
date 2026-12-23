@@ -1,5 +1,6 @@
 import Benchmark
 import BytesAsync
+import BytesBenchmarking
 import BytesCompression
 import BytesTestSupport
 import Disk
@@ -295,7 +296,7 @@ let benchmarks: @Sendable () -> Void = {
             configuration: .init(
                 metrics: threadedMetrics,
                 warmupIterations: 0,
-                maxDuration: .seconds(5),
+                maxDuration: .seconds(3),
                 maxIterations: fixture.isReal ? 1 : 3,
                 setup: { fixture.warmPageCache() },
                 teardown: { fixture.close() }
@@ -320,7 +321,7 @@ let benchmarks: @Sendable () -> Void = {
                 configuration: .init(
                     metrics: threadedMetrics,
                     warmupIterations: 0,
-                    maxDuration: .seconds(5),
+                    maxDuration: .seconds(3),
                     maxIterations: fixture.isReal ? 1 : 2,
                     setup: {
                         Fixtures.removeOutput()
@@ -562,6 +563,73 @@ let benchmarks: @Sendable () -> Void = {
         }
     }
 
+    // The tar walk alone: headers read, nothing made.
+    Benchmark(
+        "StreamArchive-verify-tar-4000files",
+        configuration: .init(
+            metrics: [.wallClock, .instructions, .mallocCountTotal],
+            warmupIterations: 1,
+            maxDuration: .seconds(1),
+            maxIterations: 50,
+            // A malloc per entry is far past this; the counts vary by a few.
+            thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 6])],
+            setup: { _ = try StreamFixtures.file(.tar, files: 4_000) }
+        )
+    ) { (benchmark: Benchmark) async throws in
+        let archive = try StreamArchive(path: StreamFixtures.file(.tar, files: 4_000))
+        defer { archive.close() }
+        let options = AEAReadOptions(resources: CountedCores.eightAndTwo.resources)
+        benchmark.startMeasurement()
+        for _ in benchmark.scaledIterations {
+            try await blackHole(archive.verify(options: options))
+        }
+    }
+
+    // Sparse files (the tar-sparse set): a tree of them, one of 5,000 pieces; and one file of 65,536 pieces, whose mallocs
+    // aren't its pieces'. Read whole too: its holes made as zeros.
+    for (row, name) in [("tree", "pax10.tar"), ("pieces", "hostile/pax10-many-pieces.tar"), ("pieces-gnu", "hostile/gnu-many-pieces.tar")] {
+        for reads in [false, true] {
+            Benchmark(
+                "SparseTar-\(reads ? "read" : "extract")-\(row)",
+                configuration: .init(
+                    metrics: [.wallClock, .instructions, .mallocCountTotal, .syscalls],
+                    warmupIterations: 1,
+                    maxDuration: .seconds(1),
+                    maxIterations: 5,
+                    // A malloc a piece is far past this; the counts vary by a few.
+                    thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 6])],
+                    setup: {
+                        _ = try TestData.file(set: "tar-sparse", name: name) // Says which fetch to run.
+                        Fixtures.removeOutput()
+                    },
+                    teardown: { Fixtures.removeOutput() }
+                )
+            ) { (benchmark: Benchmark) async throws in
+                let archive = try StreamArchive(path: FilePath(TestData.file(set: "tar-sparse", name: name).path))
+                defer { archive.close() }
+                let options = AEAExtractionOptions(resources: CountedCores.eightAndTwo.resources)
+                benchmark.startMeasurement()
+                for _ in benchmark.scaledIterations {
+                    if reads {
+                        var count = 0
+                        _ = try await archive.readContents(
+                            options: options.read, selecting: { _, _ in .read }, begin: { _ in .continue },
+                            piece: { bytes in
+                                count += bytes.byteCount
+                                return .continue
+                            }, end: { _, _ in .continue }
+                        )
+                        blackHole(count)
+                    } else {
+                        let destination = try Destination(FilePath(Fixtures.output.appending(path: "sparse-\(UUID().uuidString)").path))
+                        defer { destination.close() }
+                        try await blackHole(archive.extract(into: destination, options: options))
+                    }
+                }
+            }
+        }
+    }
+
     // XAR (bsdtar's, gzip): the same trees. Extraction, as the tar and cpio rows; opening alone (the TOC decoded, checked,
     // and read into the catalog), whose mallocs are the catalog's growth, not one per member.
     for files in [1_000, 4_000] {
@@ -672,7 +740,7 @@ let benchmarks: @Sendable () -> Void = {
             configuration: .init(
                 metrics: threadedMetrics,
                 warmupIterations: 1,
-                maxDuration: .seconds(5),
+                maxDuration: .seconds(3),
                 maxIterations: 3,
                 // The counts vary by up to a few dozen between processes (tens of thousands: the archives' extended
                 // attributes, every item's `com.apple.provenance`, cost mallocs each); one more per entry (6,649, 9–24%)
@@ -708,6 +776,7 @@ let benchmarks: @Sendable () -> Void = {
             }
         }
     }
+    BenchmarkLimit.enforce()
 }
 
 /// The sdk-shaped set's archives NativeAEA reads: each row's name (no dots: the thresholds' file names) and its file.

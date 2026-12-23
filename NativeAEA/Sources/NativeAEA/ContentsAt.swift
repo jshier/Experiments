@@ -241,14 +241,15 @@ enum LocatedReads {
     /// known yet).
     ///
     /// - Throws: ``AEAError/invalidArchive(_:)`` for a location that can't be one of the stream's.
-    static func validate(_ location: StreamEntryLocation, streamSize: Int?) throws(AEAError) {
+    /// `mayContinue`: a data size of -1 is a file's whose size its walk doesn't say (``AAEntryHeader/mayContinue``).
+    static func validate(_ location: StreamEntryLocation, streamSize: Int?, mayContinue: Bool = false) throws(AEAError) {
         guard location.headerOffset >= 0 else {
             throw AEAError.invalidArchive(
                 "a location without its header's offset: a cpio hard link's name whose data another name carries (read that name)"
             )
         }
         let (end, overflow) = location.dataOffset.addingReportingOverflow(location.dataSize)
-        guard location.dataOffset > location.headerOffset, location.dataSize >= 0, !overflow, end <= streamSize ?? .max else {
+        guard location.dataOffset > location.headerOffset, location.dataSize >= (mayContinue ? -1 : 0), !overflow, end <= streamSize ?? .max else {
             throw AEAError.invalidArchive(
                 "no entry's data at offset \(location.dataOffset) (\(location.dataSize) bytes, its header at \(location.headerOffset))"
             )
@@ -400,7 +401,7 @@ final class WalkedLocations {
         var byHeader: [Int: StreamEntryLocation] = [:]
         byHeader.reserveCapacity(locations.count)
         for location in locations {
-            try LocatedReads.validate(location, streamSize: nil)
+            try LocatedReads.validate(location, streamSize: nil, mayContinue: true)
             if let other = byHeader[location.headerOffset], other != location {
                 throw AEAError.invalidArchive("two locations with the header at offset \(location.headerOffset)")
             }
@@ -570,7 +571,7 @@ enum PlainLocations {
     nonisolated(nonsending) static func read(
         _ locations: some Collection<StreamEntryLocation>, file: InputFile, stream: Range<Int>, format: StreamFormat, options: AEAReadOptions,
         counter: ContentReadCounter?, range: Range<Int>?, verifies: Bool,
-        begin: LocatedFeed.Begin, piece: LocatedFeed.Piece, end: LocatedFeed.End
+        begin: LocatedFeed.Begin, piece: LocatedFeed.Piece, end: LocatedFeed.End, damaged: DamagedEntries? = nil
     ) async throws(AEAError) -> Bool {
         let ordered = LocatedReads.ordered(locations)
         for location in ordered {
@@ -587,7 +588,7 @@ enum PlainLocations {
             let walked = try WalkedLocations(CollectionOfOne(location), base: location.headerOffset)
             let walkStopped = try await ContentWalk.read(
                 source, format: format, assurance: .none, counter: counter, decide: { header, _ in walked.decide(header) }, range: range,
-                verifies: verifies, begin: { walked.begin($0, begin) }, piece: piece, end: { walked.end($0, $1, end) }
+                verifies: verifies, begin: { walked.begin($0, begin) }, piece: piece, end: { walked.end($0, $1, end) }, damaged: damaged, damagedBase: location.headerOffset
             )
             if try walked.finish(walkStopped: walkStopped) { return true }
         }
@@ -701,10 +702,17 @@ public extension StreamArchive {
         let locations = Array(locations)
         // An `ar` member's long name is in a table its walk must pass, and a stripped RPM payload's hard links count
         // down from its start: those are walked again from the beginning.
-        if compression == nil, kind != .ar, rpm == nil {
+        let goesOn = locations.contains { $0.dataSize < 0 }
+        if let blocks, !goesOn {
+            return try await PBZLocations.read(
+                locations, file: file, stream: self.range, compression: blocks.compression, blockSize: blocks.blockSize, format: .cpio,
+                assurance: .blocks, options: options, counter: counter, range: range, verifies: verifies, begin: begin, piece: piece, end: end
+            )
+        }
+        if compression == nil, blocks == nil, kind != .ar, rpm == nil, !goesOn {
             return try await PlainLocations.read(
                 locations, file: file, stream: self.range, format: streamFormat, options: options, counter: counter, range: range, verifies: verifies,
-                begin: begin, piece: piece, end: end
+                begin: begin, piece: piece, end: end, damaged: damaged
             )
         }
         let walked = try WalkedLocations(locations)

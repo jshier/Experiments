@@ -6,6 +6,7 @@ public import NativeLha
 public import NativeMacEncodings
 public import NativeRar
 public import NativeStuffIt
+public import NativeTNEF
 public import NativeZip
 
 /// Why an archive couldn't be opened, read, or extracted: each package's error as it threw it (composed, not
@@ -24,7 +25,7 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
     /// A system call on the archive file itself failed (it can't be opened or read): the call, the file, the `errno`,
     /// named by the file's name in the message.
     case archiveFile(call: String, path: FilePath, code: Int32)
-    /// A format recognized and not read (an installer package, `.pkg` or `.mpkg`; RAR 1.4, RAR 1.5–4.x, or a RAR format newer
+    /// A format recognized and not read (an installer package that's a folder; RAR 1.4, RAR 1.5–4.x, or a RAR format newer
     /// than RAR5), or an encryption that can't be asked for (an encrypted RAR): what it is.
     case unsupported(String)
     /// NativeZip's.
@@ -43,6 +44,8 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
     case lha(LhaError)
     /// NativeCab's.
     case cabinet(CabinetError)
+    /// NativeTNEF's.
+    case tnef(TNEFError)
     /// NativeAEA's, for plain XAR archives.
     case xar(XARError)
     /// Disk's: opening the archive file, making, publishing, or discarding the destination.
@@ -71,6 +74,7 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
         case let .stuffIt(error): error.isCancellation
         case let .lha(error): error.isCancellation
         case let .cabinet(error): error.isCancellation
+        case let .tnef(error): error.isCancellation
         case let .xar(error): error.isCancellation
         case .missingVolume, .shortVolume, .credential, .unrecognizedFormat, .archiveFile, .unsupported, .disk, .option, .notWritable, .entryNotFound, .invalidRequest: false
         }
@@ -81,7 +85,7 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
     var isFormatError: Bool {
         if isCancellation || diskError != nil { return false }
         return switch self {
-        case .zip, .appleArchive, .macEncoding, .sevenZip, .rar, .stuffIt, .xar, .lha, .cabinet: true
+        case .zip, .appleArchive, .macEncoding, .sevenZip, .rar, .stuffIt, .xar, .lha, .cabinet, .tnef: true
         default: false
         }
     }
@@ -91,7 +95,7 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
         switch self {
         case let .appleArchive(error): error.isTruncation
         case .xar(.truncated), .macEncoding(.truncated), .stuffIt(.truncated), .stuffIt(.decoding(.insufficientData, _)),
-             .rar(.truncated), .rar(.decoding(.insufficientData, _)), .lha(.truncated), .cabinet(.truncated): true
+             .rar(.truncated), .rar(.decoding(.insufficientData, _)), .lha(.truncated), .cabinet(.truncated), .tnef(.truncated): true
         default: false
         }
     }
@@ -99,7 +103,7 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
     /// Disk's error, whichever package passed it on.
     public var diskError: DiskError? {
         switch self {
-        case let .disk(error), let .zip(.disk(error)), let .appleArchive(.disk(error)), let .macEncoding(.disk(error)), let .sevenZip(.disk(error)), let .rar(.disk(error)), let .stuffIt(.disk(error)), let .lha(.disk(error)), let .cabinet(.disk(error)), let .xar(.disk(error)): error
+        case let .disk(error), let .zip(.disk(error)), let .appleArchive(.disk(error)), let .macEncoding(.disk(error)), let .sevenZip(.disk(error)), let .rar(.disk(error)), let .stuffIt(.disk(error)), let .lha(.disk(error)), let .cabinet(.disk(error)), let .tnef(.disk(error)), let .xar(.disk(error)): error
         default: nil
         }
     }
@@ -148,6 +152,7 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
         case let .stuffIt(error): error.description
         case let .lha(error): error.description
         case let .cabinet(error): error.description
+        case let .tnef(error): error.description
         case let .xar(error): error.description
         case let .disk(error): error.description
         case .cancelled: "cancelled"
@@ -175,6 +180,15 @@ public enum ArchiveError: Error, Sendable, CustomStringConvertible {
 }
 
 extension ArchiveError {
+    /// What opening the XAR archive `name` (or a package, which is one) failed with: another version is unsupported, not damaged.
+    init(opening error: XARError, named name: String) {
+        if case let .unsupportedVersion(version) = error {
+            self = .unsupported("“\(name)”, a XAR archive of version \(version),")
+        } else {
+            self = .xar(error)
+        }
+    }
+
     /// What opening a package or an `ar` archive failed with: a form that isn't read is unsupported, not damaged.
     init(opening error: AEAError) {
         if case let .unsupportedArchive(what) = error { self = .unsupported(what) } else { self = .appleArchive(error) }

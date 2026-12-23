@@ -1,36 +1,27 @@
 # Every core, no waiting: Swift concurrency on a Mac, and how Bytes uses it
 
-A Mac Studio has 32 cores, and an archive of Xcode is ten gigabytes of work that can be split many ways. Keeping every
-core busy takes more than starting tasks. The tasks must not wait on one another, the memory they hold must stay
-bounded, results must come out in order, the file system must not be crowded, and the threads must run at the
-priority the user asked for. This document explains how the machinery underneath works: threads and the scheduler,
-Dispatch, Swift's tasks, executors, structured concurrency, and priority. It then shows how the BytesAsync primitives
-and the parallel codecs, archive readers, and Disk writers built on them use that machinery, and what each choice
-measured.
+A Mac Studio has 32 cores, and an archive of Xcode is ten gigabytes of work. Keeping every core busy takes more than
+starting tasks: they must not wait on one another, their memory must stay bounded, results must come out in order, the
+file system must not be crowded, and the threads must run at the priority the user asked for. This document explains the
+machinery underneath, from threads to task priority, and how our code uses it.
 
-**Who it is for.** You write Swift and have used `async`/`await`, tasks, and actors, but not necessarily thought about
-what runs them. Everything past that is built up here: what a thread is to the kernel, what a job and a continuation
-are, why the cooperative pool has one thread per core, and what a task's priority does to its threads.
-
-**Where it comes from.** Every example comes from the Bytes package (`BytesAsync`), BytesCompression's
-`BytesCompressionAsync`, Disk, and the archive packages and Unwrap app on top of them. Every number comes from the
-measurements in their `RESULTS` files and `LESSONS.md`, or from small probe programs written for this document. The
-companion documents cover the layers around this one: [FOUNDATIONS.md](FOUNDATIONS.md) explains the CPU,
-[OPTIMIZATION.md](OPTIMIZATION.md) the Bytes APIs and codecs (its section on `BytesAsync` is the API reference for
-the primitives here), and [APFS.md](../Disk/APFS.md) the file system that Disk's writers feed.
+**What Bytes is.** Bytes is our Swift library for reading and writing binary data. Its `BytesAsync` module holds the
+waiting, work-sharing, and budgeting primitives described here, and BytesCompression (the codecs), Disk (writing
+extracted files), the archive readers, and the Unwrap app for macOS are built on them.
 
 **How to read it.** [Part I](#part-i-how-concurrent-work-runs-on-a-mac) is about the system: how cores, threads,
 Dispatch, tasks, executors, structured concurrency, and priority work, and how to see what they are doing.
 [Part II](#part-ii-how-bytes-keeps-every-core-busy) is about the code: how BytesAsync waits without allocating, hands
 out work, budgets memory, and keeps order, and how the codecs, Disk, and the archive readers build on it. Each term is
-in **bold** where it is defined, and the [Glossary](#glossary) collects them. Every number is followed by an HTML
-comment naming its source, which rendered Markdown hides and the online page shows on request. The online page draws
-the figures as interactive diagrams; in the Markdown, each figure has a text version in its place.
+in **bold** where it is defined, and the [Glossary](#glossary) collects them.
+[FOUNDATIONS.md](FOUNDATIONS.md) explains the CPU, [OPTIMIZATION.md](OPTIMIZATION.md) the Bytes APIs and codecs, and
+[APFS.md](../Disk/APFS.md) the file system.
 
-**The machines.** Unless a section says otherwise, numbers come from an Apple M3 Ultra (24 performance and 8 efficiency
-cores) running macOS 27.2.1 or 27.3 (rows say which), with Xcode 27.3 (Swift 6.4.4) and release builds. A few come from an Apple M1 Max (8
-performance and 2 efficiency cores), and those say so. Many timings were taken while other work ran; counts of
-allocations, task switches, and instructions are the firm numbers.
+**The machine.** Unless a section says otherwise, numbers come from an Apple M3 Ultra (24 performance and 8 efficiency
+cores, 256 GB) running macOS 27.2 or 27.3, with Xcode 27.3 (Swift 6.4.4) and release builds. A few come from an Apple
+M1 Max (8 performance and 2 efficiency cores), and those say so. Many timings were taken while other work ran; counts
+of allocations, task switches, and instructions are the firm numbers.
+
 <!-- src: sysctl on 2026-12-20: machdep.cpu.brand_string "Apple M3 Ultra", hw.perflevel0.physicalcpu 24, hw.perflevel1.physicalcpu 8, sw_vers 27.3 (rows from 2026-12-18 are macOS 27.3, older rows 27.2.1); Bytes/FOUNDATIONS.md "The machines"; AGENTS.md "Parallel agents" ("Timings aren't trustworthy while other agents build: judge by instruction and allocation counts") -->
 
 ## Contents
@@ -52,6 +43,7 @@ allocations, task switches, and instructions are the firm numbers.
   - [6. Priority in practice](#6-priority-in-practice)
   - [7. Case studies](#7-case-studies)
   - [8. Testing concurrent code](#8-testing-concurrent-code)
+
 - [Glossary](#glossary)
 
 ## Part I. How concurrent work runs on a Mac
@@ -64,11 +56,10 @@ queues of blocks, what a Swift task is and how the runtime runs it on those thre
 fails to travel) from a task down to a core. It ends with what goes wrong and how to see it. Part II shows how BytesAsync
 and the archive packages use all of this.
 
-Everything here was checked on the machine this repository's numbers come from unless a line says otherwise: an Apple
-M3 Ultra (24 performance and 8 efficiency cores), macOS 27.2.1, Xcode's Swift 6.4.4. Small probe programs, kept in
-`~/Scratch/docs-conc-disk.noindex/conc-a/probes/` with their output beside them, confirm each mechanism that no
-`RESULTS` file measured. The probes ran while other work was using the machine (a load average of 4 to 40), so they
-show mechanisms and ratios, not benchmark-quality times.
+Where a mechanism has no benchmark behind it, a small probe program confirms it on the same M3 Ultra. The probes ran
+while other work was using the machine (a load average of 4 to 40), so they show mechanisms and ratios, not
+benchmark-quality times.
+
 <!-- src: sysctl -n machdep.cpu.brand_string hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu on 2026-12-12 (Apple M3 Ultra, 24, 8); sw_vers (27.2.1); Bytes/FOUNDATIONS.md "The machines" (Swift 6.4.4); probes: ~/Scratch/docs-conc-disk.noindex/conc-a/probes/*.swift and out-*.txt -->
 
 ### 1. Cores, threads, and the scheduler
@@ -98,10 +89,11 @@ each core, picks the next runnable thread when the current one blocks, uses up i
 important one.
 <!-- src: general background: XNU's thread and scheduler design (osfmk/kern/thread.c, sched_prim.c); Apple, "Kernel Programming Guide: Mach Overview" (archived) -->
 
-Three properties of a thread explain most of the behaviour in this document.
+Three properties of a thread explain most of the behaviour described here.
 
-- **It has a stack that the kernel allocates.** Threads created by the cooperative pool have 512 KiB stacks, as NativeAEA
-  noted when sizing its largest on-stack values (the main thread's is larger, 8 MiB by default).
+- **It has a stack that the kernel allocates.** Threads of the cooperative pool have 512 KiB stacks, which bounds what
+  you can put on one (the main thread's is larger, 8 MiB by default).
+
   <!-- src: NativeAEA/ARCHITECTURE.md §9 "Stacks: cooperative threads have 512 KiB (the old threads had 1 MiB)"; ~/Scratch/docs-conc-disk.noindex/conc-a/probes/out-pool.txt line 3 (`stack=524 KiB` in `pthread_get_stacksize_np`, about 512 KiB as the kernel rounds it); the 8 MiB main stack is the default `ulimit -s` and is not measured here -->
 - **It has a priority**, a number the scheduler compares (section 1.3).
 - **A switch between threads costs something real** (section 1.5), so the cheapest concurrency is the kind that does not
@@ -166,16 +158,18 @@ started from this shell, running at user-initiated, still has its threads at pri
 an app's user-initiated threads sit at 37; started by launchd, the same tool is held at 20, utility's priority, for
 every class above utility. So the priority a class buys is capped by how the process was started, and the app's 37 is
 not a tool's to have. The QoS class itself still changes for the tool, and with it everything else the class steers
-(which cores, and how the work is weighed against other processes'). This document did not find which policy applies
-the cap; the table measures its effect in three launch contexts, and Terminal.app was not tried.
+(which cores, and how the work is weighed against other processes'). We don't know which policy applies
+the cap; the table shows its effect in three launch contexts.
+
 <!-- src: ~/Scratch/docs-conc-disk.noindex/conc-a/probes/out-qos-ps-cli.txt vs out-qos-ps-app.txt; LESSONS.md "A child task can't be raised above its parent…" (2026-12-11): "The priority a QoS class buys depends on how the process was started"; which policy applies the cap is not established -->
 
 **Utility and above all use every core; background is confined.** With 8 threads, all classes but background got 8 cores'
 worth of CPU time at the same iteration rate, so they ran on P cores. Background got 5.1 cores' worth with a third of the
 iterations: its threads ran on E cores (slower cores) and were throttled besides. With 2 threads the picture is the same:
-1.4 cores' worth, 44% of the iterations. This is the mechanism behind the repository's cautionary tale: a GUI app doing
-its work with no frontmost window ran every thread at priority 4 on the efficiency cores, and Xcode's `.xip` took
-minutes where the command-line tool took 10 seconds.
+1.4 cores' worth, 44% of the iterations. This is why it matters: a GUI app doing its work with no frontmost window runs
+every thread at priority 4 on the efficiency cores, and expanding Xcode's `.xip` then takes minutes where the
+command-line tool takes 10 seconds.
+
 <!-- src: ~/Scratch/docs-conc-disk.noindex/conc-a/probes/cores.swift outputs (see above); Bytes/OPTIMIZATION.md "The Disk package and the Nunarchiver app" bullet on App Nap ("every thread at priority 4, on the efficiency cores only: Xcode's `.xip` took minutes where `nunarchiver` took 10 s"); LESSONS.md "A GUI app working with no frontmost window runs at background QoS" ("Xcode's xip in Nunarchiver was past 83 s against the CLI's 11") -->
 
 **QoS is advice to the scheduler about both priority and cores.** The class sets the base priority (which decides who
@@ -201,8 +195,8 @@ real code, a Dispatch queue hop around 64 KiB level-1 DEFLATE calls cost 7% more
 switches are not expensive in absolute terms; they are expensive against the work between them when that work is small.
 <!-- src: ~/Scratch/docs-conc-disk.noindex/conc-a/probes/pingpong.swift, out-pingpong.txt (this run: 5.01 µs pipe round trip, 3.57 µs semaphore, 0.83 ns call; the earlier run: 3.96, 3.25, 0.84; load average 4 to 40 while measured; "about two thousand" is 1.7 µs ÷ 0.83 ns); Bytes/OPTIMIZATION.md Part III §4.2 (+7% for a Dispatch queue hop around 64 KiB level-1 DEFLATE calls: LESSONS.md "Offload synchronous work with a `@concurrent` function") -->
 
-That sets the design rule the rest of this document keeps meeting: move work between threads rarely, in units far larger
-than a hand-off, and keep the number of runnable threads near the number of cores that can run them.
+That sets the design rule we keep meeting: move work between threads rarely, in units far larger than a hand-off, and
+keep the number of runnable threads near the number of cores that can run them.
 
 #### 1.6 A pool as wide as the machine is not as fast per job
 
@@ -273,7 +267,8 @@ a serial queue's block must run even if every core is busy (it may be the one th
 that has work and is not already running one gets its own thread. 100 serial queues each blocked in a slow call used 100
 threads in the probe. This is **thread explosion**: blocking calls inside blocks on many queues, each of which the
 system answers with another thread, until the process has hundreds of threads, each with a stack, all contending for 32
-cores, with no limit but the kernel's. The usual advice (Apple's, and this repository's) is therefore not to block in
+cores, with no limit but the kernel's. The usual advice (Apple's, and ours) is therefore not to block in
+
 Dispatch blocks except on the few queues made for it, to give each independent serial queue a reason to exist, and to
 keep CPU-bound parallel loops on a width the machine can run.
 <!-- src: ~/Scratch/docs-conc-disk.noindex/conc-a/probes/out-pool.txt line 8 (100 serial queues: 100 distinct threads); general background: Apple, WWDC 2015 "Building Responsive and Efficient Apps with GCD" and WWDC 2017 "Modernizing Grand Central Dispatch Usage" (thread explosion, serial queues as overcommit) -->
@@ -338,15 +333,18 @@ Without the block B (only a continuation waiting): A stays at priority 20 the wh
 
 The lesson is in what does not override. A task that awaits a continuation which a Dispatch block will resume is a waiter
 Dispatch cannot see (no `sync`, no queued block), so a user-initiated task waiting on a utility queue gives the queue
-nothing; the repository's fix was the explicit `.enforceQoS` no-op above.
+nothing. The fix is the explicit `.enforceQoS` no-op above.
+
 <!-- src: LESSONS.md "A child task can't be raised…": "A waiter can't lift a Dispatch queue through a continuation: work on a serial `.utility` queue that a user-initiated task awaits runs at thread priority 20" -->
 
 #### 2.6 Dispatch as a way to leave the cooperative pool
 
 Dispatch's global queues and the Swift cooperative pool (section 4.1) are different sets of threads with different
 rules, and that is a tool: a job on a global queue starts at once even when every cooperative thread is busy, because
-the kernel makes another thread for it. NativeAEA's file-system writers moved to Dispatch's threads for this reason
-(extraction 7.97 to 7.57 s), and Disk's lanes are such threads. The probe in section 7.1 shows the contrast directly.
+the kernel makes another thread for it. Disk's file system writes run on Dispatch's threads for this reason (on
+NativeAEA, our `.aea` and `.xip` extractor, that took an extraction from 7.97 to 7.57 s). The probe in section 7.1
+shows the contrast directly.
+
 <!-- src: LESSONS.md "Against xaea, second pass: lanes off the pool…" ("Jobs on threads outside the pool … start at once: compressed extraction 7.97 → 7.57 s"); ~/Scratch/docs-conc-disk.noindex/conc-a/probes/out-blocked.txt -->
 
 ### 3. Tasks, jobs, and suspension
@@ -366,7 +364,9 @@ Three ideas carry the rest.
    thread running it and vanish when it returns. An `async` function's locals that must survive a suspension live in an
    **async frame**, memory the runtime takes from the task's own **task allocator**, a bump allocator that works like a
    stack (frames are pushed in call order and popped in reverse) but is private to the task. A call from one async
-   function to another pushes a new frame in the same allocator, with no `malloc` per call. This is why a task can leave
+   function to another pushes a new frame in the same allocator, with no `malloc` per call: the allocator takes memory
+   in slabs ([Part II, section 3.8](#38-one-slab-for-a-tasks-async-frames)). This is why a task can leave
+
    a thread entirely, with its call stack intact, and be resumed on a different thread.
 2. **An `await` that suspends cuts the function into pieces.** The compiler splits each `async` function at every
    suspension point into **partial functions**: the code before the `await`, and the code after it (the **resume
@@ -377,9 +377,10 @@ Three ideas carry the rest.
    suspends is one job; a task with ten suspensions is eleven.
 <!-- src: general background: swift/docs/ABI/CallingConvention (async context, partial functions) and swift/include/swift/ABI/Task.h (`Job`, `AsyncTask`, the task allocator "stack"); Bytes/OPTIMIZATION.md Part III §1.1 ("Each piece of a task between two suspension points is a **job**") -->
 
-The task's cost is therefore an allocation at creation (the task object, with its first frame) plus whatever its closure
-captured, and nothing per call after that, and it is why the repository measures
-`swift_allocObject` in async code: an extra allocation per wait or per hop is the unit of waste (section 7.4).
+The task's cost is therefore an allocation at creation (the task object, with a first slab of frames), whatever its
+closure captured, and a slab each time its calls first go deeper than the memory it holds. That is why we count
+allocations in async code: an extra one per wait or per hop is the unit of waste (section 7.4).
+
 <!-- src: general background (`swift_task_create` allocates the task and its initial frame); no allocation count is given because none was measured here; LESSONS.md "A CheckedContinuation allocates per wait" -->
 
 #### 3.2 What happens at an `await`
@@ -445,7 +446,8 @@ and no `swift_allocObject` appears in the wait paths.
 A short excerpt of the pattern shows how little is in it: the check, the store, and the resume outside the lock.
 
 ```swift
-// Bytes/Sources/BytesAsync/Waiting.swift (the doc comment's example; trimmed)
+// BytesAsync: the pattern every wait follows (trimmed)
+
 await wait(in: state) { state, continuation in
     if state.available > 0 { state.available -= 1; return () }   // free after all: no suspension
     state.waiters.append(continuation.take()!)                    // stored under the same lock that checked
@@ -458,11 +460,11 @@ Part II covers the waiting primitives built on it.
 
 #### 3.4 Where task creation costs show up
 
-Creating a task is a runtime call that allocates the task, copies its closure's captures, and enqueues the first job. The
-costs the repository saw are about structure, not about any single number: "a thread per extraction" cost a one-file
-extraction 40% (141 to 145 µs against 100 to 104 µs) when a task or thread was made per extraction, so small extractions
-run their first jobs on the caller; and every hop (section 4.4) is a pair of enqueues and a thread wake. A design that
-creates a task per small item, or hands each item to another executor, pays these per item.
+Creating a task is a runtime call that allocates the task, copies its closure's captures, and enqueues the first job.
+The costs that show are about structure, not about any single number. Making a thread per extraction costs a one-file
+extraction 40% (141 to 145 µs against 100 to 104 µs), so small extractions run their first jobs on the caller; and every
+hop (section 4.4) is a pair of enqueues and a thread wake. A design that creates a task per small item, or hands each
+item to another executor, pays these per item.
 <!-- src: LESSONS.md "Against xaea, second pass" ("A thread per extraction costs a small extraction 40% (141–145 against 100–104 µs for one file): drain on dispatch's threads and run the first few jobs on the caller (101–107 µs)"); Bytes/OPTIMIZATION.md Part III §1.2 (a hop enqueues a job and the thread goes back to the pool) -->
 
 ### 4. Executors and isolation
@@ -495,7 +497,7 @@ for is done, but a pool thread must be free to run its continuation.
 
 <!-- viz: conc-a-pool -->
 A schematic pool of 4 threads (the real one has 32 on the M3 Ultra) and a queue of jobs. CPU-bound jobs return the thread
-when they finish; a blocking job (`usleep`, a synchronous file call) holds it. The text version:
+when they finish; a blocking job (`usleep`, a synchronous file call) holds it. <!-- web -->The text version:<!-- /web --><!-- book: Step by step: -->
 
 | Moment | Thread 1 | Thread 2 | Thread 3 | Thread 4 | Queue |
 |---|---|---|---|---|---|
@@ -564,7 +566,8 @@ executor (or the task's preferred executor, section 4.5). Bytes enables the upco
 The probe ran all of them from one caller on the main actor and printed the thread each ran on:
 
 <!-- viz: conc-a-hops -->
-| Step | The call | Thread | Queue | Moves |
+| Step | The call | Where its body ran | Queue | Moves |
+
 |---|---|---|---|---|
 | 1 | the caller, on the main actor | main thread | `com.apple.main-thread` | |
 | 2 | `await plain()` (nonisolated, SE-0338 rules) | a pool thread | `com.apple.root.default-qos.cooperative` | hop off |
@@ -572,14 +575,16 @@ The probe ran all of them from one caller on the main actor and printed the thre
 | 4 | `await staysPut()` (`nonisolated(nonsending)`) | main thread | `com.apple.main-thread` | none |
 | 5 | `await actor.bump()` (an ordinary actor) | a pool thread | `…cooperative` | hop off |
 | 6 | back in the caller | main thread | `com.apple.main-thread` | hop on |
-| 7 | `await withCheckedContinuation` resumed by a block on a private queue | the block on its own thread | `probe.resumer` | |
-| 8 | after the continuation | main thread | `com.apple.main-thread` | hop on |
+| 7 | `await withCheckedContinuation`: its closure submits a block to a private queue, which calls `resume` | the block, on that queue's thread | `probe.resumer` | the caller suspends |
+| 8 | the caller, resumed | main thread | `com.apple.main-thread` | hop on |
+
 <!-- /viz -->
 <!-- src: ~/Scratch/docs-conc-disk.noindex/conc-a/probes/hops.swift (`mainActorSteps`), out-hops.txt lines 1-8 (thread ids: main 92960761; the pool's 92960861; `plain`, `offMain`, and `actor.bump` on 92960861 with queue `com.apple.root.default-qos.cooperative`, `staysPut` on 92960761 `com.apple.main-thread`); the file does not enable `NonisolatedNonsendingByDefault`, so `plain()` has the SE-0338 behaviour -->
 
-The costs the repository measured say that the check is cheap and the hop is not, and that most `swift_task_switch` calls
-in well-structured code are checks. In SocketStream's transfers, 85 `swift_task_switch` calls (plain `nonisolated async`)
-became 55 (`nonisolated(nonsending)`) for 20,000 packets, with no hop in either. NativeAEA's extraction of a
+The check is cheap and the hop is not, and most `swift_task_switch` calls in well-structured code are checks. In
+SocketStream (our MQTT transport over sockets), 85 `swift_task_switch` calls with plain `nonisolated async`
+functions became 55 with `nonisolated(nonsending)` for 20,000 packets, with no hop in either. NativeAEA's extraction of a
+
 1,001-file archive went from 21,374 `swift_task_switch` calls to 1,481 when its internal async functions were marked
 `nonisolated(nonsending)` and its public ones `@concurrent`, about one check per real suspension instead of about four per
 entry.
@@ -593,7 +598,8 @@ scopes a preference to a block, and `group.addTask(executorPreference:)` or `Tas
 new task. It never overrides actor isolation: a main-actor function still runs on the main thread.
 <!-- src: Bytes/OPTIMIZATION.md Part III §1.7 (SE-0417; `group.addTask(executorPreference:)`); MacOSX.sdk _Concurrency.swiftinterface (`withTaskExecutorPreference`, `Task.immediate(…executorPreference:)`, `Task.detached(…executorPreference:)`) -->
 
-The repository's test trait `.ownThreads` shows three limits of the preference that cost debugging time:
+Our test trait `.ownThreads` (section 8 of Part II) runs a test on threads of its own, and it shows three limits of the
+preference:
 
 - **Unstructured `Task { }` does not inherit it.** It needs `Task(executorPreference:)` spelled out.
 - **`Task.sleep` wakes through the global pool whatever the preference.** Under a pool-filling test run, a 5 ms sleep on
@@ -687,7 +693,7 @@ default's.
 `Task.isCancelled` or `try Task.checkCancellation()`, or be woken by a **cancellation handler**
 (`withTaskCancellationHandler(operation:onCancel:)`). The `onCancel` closure runs synchronously, on the thread that
 cancels, concurrently with the operation, so it may use only what is safe to touch from another thread (a lock, an
-atomic). The repository's rule is one handler per operation, around the whole task group, that closes the pools and
+atomic). We install one handler per operation, around the whole task group, that closes the pools and
 queues so that every waiter wakes, rather than one handler per `await`.
 <!-- src: Bytes/OPTIMIZATION.md Part III §1.5 ("`withTaskCancellationHandler` runs a closure, synchronously, in whoever cancels. NativeAEA uses one handler per operation, around its whole task group"); NativeAEA/ARCHITECTURE.md §11 "Cancellation has one handler per operation" -->
 
@@ -698,8 +704,8 @@ the jobs hold.
 
 #### 5.5 Choosing between a task group, `concurrentPerform`, and Dispatch
 
-The three ways this repository runs work in parallel differ in what they do to the pool and to the caller, and the choice
-follows from those effects, not from taste.
+The three ways we run work in parallel differ in what they do to the pool and to the caller, and the choice follows
+from those effects.
 
 | | Task group workers | `DispatchQueue.concurrentPerform` | Dispatch global queue or own threads |
 |---|---|---|---|
@@ -717,8 +723,8 @@ cost: the group's workers suspend instead of blocking, which is what lets them s
 #### 5.6 What an `AsyncSequence` chain pulls, and what its source is told
 
 Cancellation (5.4) is one way a source learns that its consumer is gone. The other is the consumer simply returning,
-and the two behave differently. A standalone experiment (`AsyncSequenceLaziness`, no dependencies beyond the SDK, Xcode
-27.3 on the M3 Ultra) took the chain from a common anecdote, `source.compactMap(\.property).first(where: { _ in true })`,
+and the two behave differently. A standalone experiment (no dependencies beyond the SDK, Xcode 27.3 on the M3 Ultra)
+takes the chain from a common anecdote, `source.compactMap(\.property).first(where: { _ in true })`,
 over nine kinds of source: custom sequences, `AsyncStream` and `AsyncThrowingStream` (prebuilt, produced by a task, and
 `unfolding`), Combine's `.values`, and `FileHandle.bytes.lines` over a pipe.
 
@@ -750,12 +756,13 @@ of its iterator is released before the source ended, a `Task.immediate` cancels 
 synchronously on the releasing thread, so the source is told inside the `deinit`. With a plain `Task` instead, 8 to 11 of
 24 scenarios failed, depending on the run. Its costs: one more `next()` whose element is discarded, an `AsyncStream` that
 ends for every consumer, and a run inline on the releasing thread (a source blocking 0.5 s an element made a main-actor
-`break` take 0.505 s). An adversarial review also found that offering it on every sequence raced a source's shared
-state with the consumer (ThreadSanitizer reported it, and updates were lost), so it is offered only where that last call
-is safe: sequences with a `Sendable` iterator, and the two stream types.
+`break` take 0.505 s). Offered on every sequence, it would also race a source's shared state with the consumer
+(ThreadSanitizer reports it, and updates are lost), so it is offered only where that last call is safe: sequences with
+a `Sendable` iterator, and the two stream types.
 
-The lesson for code in this repository is the one the primitives above already follow: a producer that must stop when its
-consumer does needs the consumer's *cancellation*, or an explicit `close()`, not the consumer's return.
+The lesson is the one our own primitives follow: a producer that must stop when its consumer does needs the consumer's
+*cancellation*, or an explicit `close()`, not the consumer's return.
+
 <!-- src: AsyncSequenceLaziness/RESULTS.md ("1. The chain stops at the first match, whatever the source" (34 scenarios, 9 sources); "2. What the source is told when the consumer stops, and `.lazy`": "All 30 plain scenarios", the table, "Returning isn't terminating, for `AsyncStream`", "`Task.immediate` is what makes it synchronous" (8 to 11 of the 24 `.lazy` rows failed with a plain `Task`), "Review (2026-12-17)" (0.505 s against 0.0001 s; the race found and fixed)); the closing sentence is this document's conclusion, not a measurement -->
 
 ### 6. Priority, from a task to a thread
@@ -805,10 +812,9 @@ A task's priority is set when it is created, from where it is created:
 
 #### 6.3 A child task cannot run above its parent
 
-The explicit form on a child sounds like it should raise the child. It does not, and this repository was bitten by it.
-BytesAsync's `withPriority(.userInitiated)` was built on `group.addTask(priority: .userInitiated)`; the tools' `async main` task
-is medium, so the decoders and writers that the child started ran at default QoS for every release. The probe, with a
-`.medium` caller:
+The explicit form on a child sounds like it should raise the child. It does not, and the mistake is quiet: a helper
+built on `group.addTask(priority: .userInitiated)`, called from a command-line tool's `.medium` main task, runs every
+decoder and writer it starts at default QoS. The probe, with a `.medium` caller:
 
 <!-- viz: conc-a-priority -->
 | Form | `Task.currentPriority` | `Task.basePriority` | Thread QoS |
@@ -847,7 +853,8 @@ its cancellation, task-locals, and executor preference stay the caller's. This i
 BytesAsync's `withPriority` is exactly that:
 
 ```swift
-// Bytes/Sources/BytesAsync/Offloading.swift (trimmed)
+// BytesAsync (trimmed)
+
 public nonisolated(nonsending) func withPriority<T, E: Error>(
     _ priority: TaskPriority, operation: nonisolated(nonsending) () async throws(E) -> T
 ) async throws(E) -> T {
@@ -903,7 +910,8 @@ flowchart TB
     Q -. "Dispatch override by a queued waiter, `.enforceQoS`" .-> S
 ```
 
-The dotted edges are where the repository's investigations found priority changing: at task creation (a child capped at its
+The dotted edges are where priority can change: at task creation (a child capped at its
+
 parent, section 6.3), by escalation after the fact (section 6.4), and in Dispatch (section 2.5). Everything else on the path
 is a lookup: the job's priority picks the queue, the queue's name is the thread's QoS, the QoS and the process decide the
 scheduling priority, and the QoS decides the kind of core.
@@ -931,15 +939,17 @@ synchronous file read, a `usleep`, a lock held by a task that is itself waiting 
 With 31 blockers the sleeper found the 32nd thread and ran at once. With 32 it waited for the first blockers to finish;
 with 64 it waited two rounds. A Dispatch global-queue block started within microseconds in every row, because the kernel's
 workqueue makes another thread for work outside the cooperative pool (section 2.6). Task.sleep's *wake-up* is also a job
-for the pool, so a sleep started by a task that is not blocked still ends late when the pool is full: the repository
-measured a 5 ms `Task.sleep` taking 73.5 s while a test run held every pool thread.
+for the pool, so a sleep started by a task that is not blocked still ends late when the pool is full: we measured a
+5 ms `Task.sleep` taking 73.5 s while a test run held every pool thread.
+
 <!-- src: ~/Scratch/docs-conc-disk.noindex/conc-a/probes/out-blocked.txt; LESSONS.md "Async tests behind a full run's backlog (2026-12-11)" ("under the hog, 5 ms took 73.5 s on the test's own threads, and so did a `DispatchQueue.global()` `asyncAfter`; a continuation resumed from a private serial queue's `asyncAfter` took 6 ms") -->
 
 Starvation also appears in production-shaped code. NativeAEA's 32 CPU-bound decoders hold every pool thread for about
-100 ms per 16 MiB xz block, so a just-resumed writer waited up to 250 ms for a thread (median 25 µs). The repository
-tried decoders that yield, decoders one priority lower, and neither; in the steady state the decoders were suspended on a
-full buffer pool, so they did not hold their threads. Where the cost was real, in the file-system writers (blocking
-syscalls fed from the pool), the fix was to run them on threads outside the pool: extraction 7.97 to 7.57 s.
+100 ms per 16 MiB xz block, so a just-resumed writer can wait up to 250 ms for a thread (median 25 µs). Decoders that
+yield, decoders one priority lower, and decoders left alone measure the same, because in the steady state they are
+suspended on a full buffer pool and hold no thread. The cost is real in the file-system writers (blocking system calls
+fed from the pool), and there the fix is to run them on threads outside the pool: extraction 7.97 to 7.57 s.
+
 <!-- src: NativeAEA/ARCHITECTURE.md §9 ("the writers' first wakes waited up to 250 ms (median 25 µs)"; the three remedies); Bytes/OPTIMIZATION.md Part III §3.3; LESSONS.md "Against xaea, second pass" ("compressed extraction 7.97 → 7.57 s"); Disk/RESULTS.md "2026-12-05: file system lanes" -->
 
 The checklist that follows: do not block pool threads on things that are not CPU work; put blocking work on Dispatch or
@@ -950,9 +960,10 @@ pool that is full of CPU-bound jobs often is not the bottleneck (the NativeAEA d
 
 The opposite failure belongs to Dispatch: it grows to cover blocked threads. 200 blocking blocks on a global queue became about
 160 threads, and 100 serial queues made 100. Each thread is a stack and a kernel structure, and the scheduler now has to
-choose among all those that wake together. The numbers that bound it in this repository are chosen by what the system
-does, not by the core count: file-system work is limited to 5 lanes (6 before the 2026-12-05 sweep), because APFS creation
-peaks at about 4 to 8 threads, and system time grows with every lane (15.9 s at 4, 36.1 s at 12 for the same extraction).
+choose among all those that wake together. We bound file-system work by what the system does, not by the core count:
+at most 5 lanes, because APFS creation peaks at about 4 to 8 threads, and system time grows with every lane (15.9 s at
+4, 36.1 s at 12 for the same extraction).
+
 <!-- src: ~/Scratch/docs-conc-disk.noindex/conc-a/probes/out-pool.txt lines 6-8; Disk/RESULTS.md "2026-12-05: file system lanes" (width 6 → 5); LESSONS.md "Against xaea, second pass" ("system time grows with every lane: 15.9 s at 4, 36.1 s at 12, plain"); AGENTS.md "File systems: APFS creation peaks around 4–8 threads" -->
 
 #### 7.3 Priority inversion
@@ -961,8 +972,9 @@ A **priority inversion** is a high-priority piece of work waiting for something 
 low-priority one cannot run because medium-priority work has the cores. The cases met here:
 
 - **A task awaiting a lower-priority task**: the runtime escalates the awaited task (section 6.4).
-- **A task awaiting a Dispatch queue through a continuation**: nothing escalates (section 2.5); the repository's `Removal.wait()`
+- **A task awaiting a Dispatch queue through a continuation**: nothing escalates (section 2.5); Disk's `Removal.wait()`
   adds the override by hand.
+
 - **A lock held by a descheduled lower-priority thread**: `Mutex` (Synchronization) is built on the kernel's priority
   donating lock (`os_unfair_lock`), which lends the waiter's priority to the holder, so a waiter on a `Mutex` is a
   waiter the kernel can see, where a waiter on a continuation is not.
@@ -976,30 +988,32 @@ priority yourself.
 
 Every suspension that waits on a continuation allocates, unless it is the noncopyable kind. A `CheckedContinuation`'s canary
 costs an allocation per wait, and a hand-rolled completion handler or a `Task` per item adds its own. The way to find them
-is `Tools/runtime-count --break swift_allocObject -- PROGRAM` (counts, perturbs timing, run two sizes to separate per-item
-from fixed counts) or `Tools/allocations` for the callers, and statically `Tools/calls --target PKG TARGET PATTERN --callee
-swift_allocObject`; a benchmark with a zero-malloc threshold keeps it from returning. Section 3.3 gave the continuation
-kinds; Part II shows the primitives built to allocate nothing per wait.
+is an lldb breakpoint on `swift_allocObject` whose hit count you read at two workload sizes (to separate per-item from
+fixed counts), Instruments' Allocations template for the callers, and statically the calls to `swift_allocObject` in
+`xcrun objdump -d` output; a benchmark with a zero-malloc threshold keeps it from returning. Section 3.3 gave the
+continuation kinds; Part II shows the primitives built to allocate nothing per wait.
+
 <!-- src: Tools/README.md "Tools/runtime-count" and "Tools/allocations" entries; AGENTS.md "Hidden allocations" and "Allocations per item"; LESSONS.md "A CheckedContinuation allocates per wait" and "Allocations, concurrency, and codegen" -->
 
 #### 7.5 How to see it
 
-The tools, in the order a question usually needs them. Their full options are in `Tools/README.md`.
+The tools, in the order a question usually needs them.
 
-- **Did a task actually move between threads or actors?** `Tools/tasks [--forest] -- PROGRAM ARGS` records Instruments'
-  Swift Concurrency template: per task, the threads it ran on, thread and actor switches (real hops), continuation
-  waits, and the wait from runnable to running. `--forest` adds the structured task tree.
-- **How many `swift_task_switch` checks ran, and who made them?** `Tools/runtime-count --break
-  swift_task_switch@libswift_Concurrency.dylib --who swift_task_switch=x0 -- PROGRAM ARGS` counts the checks (hops
-  and checks alike) and the async function that made each. It perturbs timing; run two workload sizes.
-- **Is the pool full, and is a thread waiting for work or for something else?** `sample PID` (or `Tools/sample-top`)
-  gives per-thread stacks with queue names: `com.apple.root.user-initiated-qos.cooperative` is a pool thread at that
-  class; threads in `__workq_kernreturn` are parked; threads in `read`, `usleep`, or `psynch_mutexwait` hold their
-  slot while blocked.
-- **Where is the time going, with inlined frames?** `Tools/profile` runs Time Profiler symbolicated from a dSYM;
-  `--hangs` finds an app's main-thread stalls.
-- **Which system calls, and who called them?** `Tools/syscalls` runs System Trace: every system call, with count and
-  time, per thread and caller.
+- **Did a task actually move between threads or actors?** Instruments' Swift Concurrency template
+  (`xctrace record --template 'Swift Concurrency' --launch -- PROGRAM ARGS`) shows, per task, the threads it ran on,
+  thread and actor switches (real hops), continuation waits, the wait from runnable to running, and the structured task
+  tree.
+- **How many `swift_task_switch` checks ran, and who made them?** An lldb breakpoint on `swift_task_switch` in
+  `libswift_Concurrency.dylib` counts checks and hops alike, and its backtrace names the async function that made each.
+  It perturbs timing; run two workload sizes.
+- **Is the pool full, and is a thread waiting for work or for something else?** `sample PID` gives per-thread stacks
+  with queue names: `com.apple.root.user-initiated-qos.cooperative` is a pool thread at that class; threads in
+  `__workq_kernreturn` are parked; threads in `read`, `usleep`, or `psynch_mutexwait` hold their slot while blocked.
+- **Where is the time going, with inlined frames?** Time Profiler, with the program's dSYM; Instruments also marks an
+  app's main-thread hangs.
+- **Which system calls, and who called them?** Instruments' System Trace shows every system call, with count and time,
+  per thread.
+
 - **What priority are my threads?** `ps -M -p PID` shows each thread's current scheduling priority; see the warning
   below.
 
@@ -1009,32 +1023,34 @@ right (the probe's spinning threads read 46, 37, 31, 20, 4 as requested). Use `p
 `sample`'s queue names for "what did this thread last work for".
 <!-- src: Tools/README.md "Tools/tasks", "Tools/runtime-count", "Tools/syscalls", "Tools/profile" entries; LESSONS.md "A child task can't be raised…" ("`ps -M` priorities lie about pools: parked workqueue threads (in `__workq_kernreturn`) keep the priority of their last work. `sample`'s per-thread queue names say what ran where"); ~/Scratch/docs-conc-disk.noindex/conc-a/probes/out-qos-ps-app.txt (running threads read as requested) -->
 
-Three habits from the repository's own investigations:
+Three habits:
 
 1. **Count checks and moves separately.** A breakpoint count of `swift_task_switch` cannot tell a check (nothing moved) from a hop;
    the Swift Concurrency instrument can. SocketStream's 55 to 113 `swift_task_switch` calls per transfer were all checks.
-   Before 2026-11-24 `Tools/tasks` merged every pool thread into one and read zero switches, so conclusions drawn from
-   older recordings need rechecking.
-   <!-- src: Tools/README.md "Tools/tasks" ("Before 2026-11-24 it merged every pool thread into one, so its thread and switch counts read 1 and 0"); SocketStream/RESULTS.md "Measured with Instruments" -->
+   <!-- src: SocketStream/RESULTS.md "Measured with Instruments" -->
+
 2. **To tell a hang from starvation, let the deadline pass without acting**, record whether the awaited signal still comes, and
    `sample` the process. Threads idle in waits with work queued elsewhere is starvation; threads idle with nothing queued is a
    lost wake-up. Where a wait must have an upper bound, add a hook or a gate, and let the time limit's cancellation be the rescue.
    <!-- src: LESSONS.md "Async tests behind a full run's backlog (2026-12-11)" (last bullet and the watchdog bullet) -->
 3. **Reproduce starvation on purpose.** A temporary test that blocks more cooperative threads than the pool has (`usleep` in
-   48 child tasks) for longer than the limit makes every async test in flight fail, every run; that is how the cause of
-   the full-run failures was separated from CPU load (48 `yes` processes changed nothing; pool occupancy did).
+   48 child tasks) for longer than the time limit makes every async test in flight fail, every run. This separates pool
+   occupancy from CPU load: 48 `yes` processes change nothing.
+
    <!-- src: LESSONS.md "Async tests behind a full run's backlog (2026-12-11)" second bullet -->
 
 #### 7.6 A summary of the failure modes
 
 | Symptom | Likely cause | First check |
 |---|---|---|
-| Tasks resume late though the awaited work finished | the pool is full of jobs that hold their threads | `sample`: pool threads inside synchronous work; `Tools/tasks` runnable-to-running wait |
+| Tasks resume late though the awaited work finished | the pool is full of jobs that hold their threads | `sample`: pool threads inside synchronous work; Swift Concurrency instrument's runnable-to-running wait |
+
 | Process has hundreds of threads | blocking work on Dispatch queues, many serial queues | `sample`/Activity Monitor thread count; section 2.3 |
 | Work runs at priority 31 when 37 was expected (in an app) | a child task with an explicit priority under a medium parent | `Task.currentPriority` against `basePriority`; section 6.3 |
 | A whole app is minutes slower than the tool | App Nap: background QoS on every thread | `ps -M -p PID` shows priority 4 |
-| `swift_task_switch` counts are high | `nonisolated async` hopping through the generic executor, or many checks | `Tools/runtime-count --who`, then `Tools/tasks` for real hops |
-| `swift_allocObject` per item | per-wait continuations, a task per item, closure contexts | `Tools/runtime-count --break swift_allocObject`, `Tools/calls` |
+| `swift_task_switch` counts are high | `nonisolated async` hopping through the generic executor, or many checks | an lldb breakpoint count, then the Swift Concurrency instrument for real hops |
+| `swift_allocObject` per item | per-wait continuations, a task per item, closure contexts | an lldb breakpoint count, then the Allocations instrument |
+
 | A `.userInitiated` waiter's work still runs slow | waiting through a continuation on a lower-QoS Dispatch queue | the `.enforceQoS` no-op (section 2.5) |
 
 ## Part II. How Bytes keeps every core busy
@@ -1043,12 +1059,13 @@ Part I explained how Swift concurrency runs: a pool of threads, tasks that suspe
 child tasks, priorities that become thread QoS. This part is about using that machinery well on one kind of job:
 decoding, checking, and writing a great deal of data on 32 cores, where the interesting resources are not threads but
 memory, the file system's kernel locks, and the order in which results must come out. The code is `BytesAsync` (the
-waiting, handing-out, and budgeting primitives), `BytesCompressionAsync` (the parallel block engines), `Disk` (the
-write side), and the archive packages and the Unwrap app on top of them.
+waiting, handing-out, and budgeting primitives), `BytesCompressionAsync` (the parallel codecs and block engines), `Disk`
+(the write side), the archive readers (NativeZip for ZIP, Native7z, NativeRar, NativeAEA for Apple's `.aea`, `.aar`,
+and `.xip`, and others), and the Unwrap app and its `unwrap` command on top of them.
 
-Nothing here is a general recommendation. Every rule is something a measurement taught: a count of mallocs per
-thousand jobs, a `swift_task_switch` count, seconds for Xcode's 10 GB archives. Where a rule has a cost (an
-`@unchecked Sendable` class, a closure-free job node that is harder to read), the cost is named next to it.
+Nothing here is a general recommendation. Every rule rests on a measurement: a count of mallocs per thousand jobs, a
+`swift_task_switch` count, seconds for Xcode's 10 GB archives. Where a rule has a cost (an `@unchecked Sendable`
+class, a closure-free job node that is harder to read), we name the cost next to it.
 
 **What the other part covers.** Part I's sections (["1. Cores, threads, and the scheduler"](#1-cores-threads-and-the-scheduler), "2. Dispatch and the
 kernel's thread pool", ["3. Tasks, jobs, and suspension"](#3-tasks-jobs-and-suspension), ["4. Executors and isolation"](#4-executors-and-isolation), ["5. Structured concurrency"](#5-structured-concurrency),
@@ -1059,10 +1076,11 @@ piece has the shape it has.
 
 ### 1. The rules
 
-Six rules recur in every package. Each one is here with the measurement that taught it, and the later sections show
-the code that follows it.
+Six rules recur in every package. Each one is here with the measurement behind it, and the later sections show the code
+that follows it.
 
-| Rule | What it replaces | What it measured |
+| Rule | What it replaces | What it measures |
+
 |---|---|---|
 | Size workers by the work | `min(workers, count)` | one 32 KB file started 24 writers: 233 mallocs, 50 after; Native7z verify 113 to 36 |
 | No closure per item | an escaping closure per job | 2,004 mallocs per 1,000 jobs, about 5 with a reused node |
@@ -1076,19 +1094,18 @@ the code that follows it.
 #### 1.1 Size workers by the work
 
 A worker is a child task. A child task is not free: the task itself is allocated, its async frames take more slabs
-once they overflow the first (one or two a task in the parallel codecs), and it keeps whatever state it needs (a
-decoder's window, a writer's buffers). The first rule of this code is that the number of workers follows the amount of
-work, not the number of cores.
-<!-- src: BytesCompression/RESULTS.md ("task frames overflowing their first slab (1–2 a task)") -->
+once they overflow the first (section 3.8), and it keeps whatever state it needs (a decoder's window, a writer's
+buffers). So the number of workers follows the amount of work, not the number of cores.
+<!-- src: LESSONS.md "One slab for a task's async frames (2026-12-21)" -->
 
-
-The obvious version is `min(workers, count)`, a bound by items. It is too loose where items are many but each is
-small: a verification of five megabytes still started 22 workers. The rule is a bound from the work itself, entries
-plus mebibytes, and an extraction that knows its expected work (`ExtractionSettings.expectedWork`, set by every format's
+The obvious version is `min(workers, count)`, a bound by items. It is too loose where items are many but each is small:
+a verification of five megabytes still started 22 workers. The rule is a bound from the work itself, entries plus
+mebibytes, and an extraction that knows its expected work (`ExtractionSettings.expectedWork`, set by every format's
 driver) starts no more writers than that:
 
 ```swift
-// Disk/Extraction.swift usefulWriters (trimmed)
+// Disk: usefulWriters (trimmed)
+
 let writers = max(1, settings.writers)
 guard let work = settings.expectedWork else { return writers }
 return min(writers, max(1, work.entries.addingSaturating(work.bytes >> 20)))
@@ -1111,8 +1128,8 @@ nothing.
 #### 1.2 No closure per item, and values in reused nodes
 
 A job handed from one task to a thread, or queued in a bounded queue, is naturally an escaping closure. A closure that
-captures values costs a heap context for the captures, and in practice more. Disk's file system lanes (section 5) were
-first written that way, and counting the mallocs for 1,000 jobs showed where they go:
+captures values costs a heap context for the captures, and in practice more. Counting the mallocs for 1,000 jobs of
+Disk's file system lanes (section 5) shows where they go:
 
 | Way to hand over a job | Mallocs per 1,000 jobs |
 |---|---:|
@@ -1129,11 +1146,14 @@ when the free list is empty, which happens once per task that waits on a lane at
 The shape that gets there is worth reading once, because it is the template for every hot hand-off here:
 
 ```swift
-// Disk/Lanes.swift (trimmed)
+// Disk: FileSystemLanes.run (trimmed)
+
 nonisolated(nonsending) func run<Values: Sendable, R: Sendable>(
     _ values: Values, _ body: @escaping @Sendable (Values, inout WriterCore) throws(DiskError) -> R
 ) async throws(DiskError) -> R {
-    let job = state.withLock { state in /* pop a node from the free list */ } ?? LaneJob.make()
+    if let scratch = takeInline() { /* an extraction's first jobs run on the caller */ … }
+    let job = state.withLock { state in /* pop a node from the free list */ } ?? makeJob()
+
     unsafe job.values.initializeMemory(as: LaneCall<Values, R>.self, to: LaneCall(values: values, body: body))
     await unsafe withUnsafeContinuation { continuation in
         unsafe job.continuation = continuation
@@ -1152,13 +1172,15 @@ result and gives it back. Each step has exactly one owner, and the lanes' lock a
 hand-overs, which is why the class can be `@unchecked Sendable` with that argument written beside it.
 <!-- src: Disk/Sources/Disk/Lanes.swift run(_:_:), LaneJob (valueCapacity 160, resultCapacity 64), its ownership comment; Disk/RESULTS.md "2026-12-11 malloc round" ("224 bytes: 160 for the call, 64 for the result") -->
 
-Measured over a whole extraction: Disk's 20,000-file rows went from about 4,300–6,400 mallocs to about 100–600, and
-ZIP's 20,000-file extraction from 4,583 to 705 (with the other changes of that round).
+Measured over a whole extraction, reused nodes take Disk's 20,000-file rows from about 4,300–6,400 mallocs to about
+100–600, and, with worker counts sized by the work, ZIP's 20,000-file extraction from 4,583 to 705.
+
 <!-- src: LESSONS.md "Mallocs and system calls toward zero" ("Disk's 20,000-file rows went ~4,300–6,400 → ~100–600 mallocs"); NativeZipArchive/Benchmarks/RESULTS.md "2026-12-11 malloc round" table row "Extract 20,000 small files" (4,583 → 705) -->
 
 A related trap lives in generic code: a closure literal in a generic context that names a generic type captures the
-type's metadata, and so allocates even though it captures no values. Check new hot code with `Tools/calls … --callee
-swift_allocObject`.
+type's metadata, and so allocates even though it captures no values. Look for calls to `swift_allocObject` in the
+disassembly of new hot code.
+
 <!-- src: LESSONS.md "Mallocs and system calls toward zero" ("A closure literal in a generic context that names a generic type captures its metadata and allocates"); AGENTS.md "Hidden allocations" -->
 
 #### 1.3 Waits that don't allocate
@@ -1178,8 +1200,9 @@ A `withTaskCancellationHandler` around every `await` would be correct and slow, 
 waits here need: wake every waiter at once, whatever it waits on. Each extraction or verification installs one handler
 at its top, whose `onCancel` closes the pools, queues, and budgets the tasks wait on (`close()` resumes every waiter
 with a "closed" answer). Section 2 explains why the waits themselves are not cancellable one at a time, and section 3
-why the workers keep claiming after cancellation.
-<!-- src: LESSONS.md "Threads to structured concurrency" ("One `withTaskCancellationHandler` per operation that closes the pools and queues (every waiter wakes) beats a handler per await"); Bytes/Sources/BytesAsync/AsyncQueue.swift doc comment ("call it from the operation's one cancellation handler") -->
+why why the workers keep claiming after cancellation.
+<!-- src: LESSONS.md "Threads to structured concurrency" ("One `withTaskCancellationHandler`
+ per operation that closes the pools and queues (every waiter wakes) beats a handler per await"); Bytes/Sources/BytesAsync/AsyncQueue.swift doc comment ("call it from the operation's one cancellation handler") -->
 
 #### 1.5 Internal async functions don't switch executors
 
@@ -1219,8 +1242,8 @@ The first is cooperative work, the second is blocking work, and only the second 
 ### 2. Waiting without allocating
 
 Every limit in the pipeline is a wait: for a free decoder buffer, for a job, for room in a queue, for one of six file
-system permits, for the previous file's turn. The shape of every such wait is the same, and it is in
-`Bytes/Sources/BytesAsync/Waiting.swift`. This section builds it up from the simplest wrong version.
+system permits, for the previous file's turn. The shape of every such wait is the same, and BytesAsync writes it once.
+This section builds it up from the simplest wrong version.
 
 #### 2.1 The protocol, and why each step is there
 
@@ -1243,7 +1266,7 @@ func acquire() async {
 }
 ```
 
-Three things are wrong with it for this code, and they are the three rules of `Waiting.swift`'s header.
+Three things are wrong with it for this code, and each gives a rule.
 
 1. **A fast path that doesn't suspend.** This `acquire` suspends and allocates a continuation checker even when a
    permit is free, which is almost always. The version in BytesAsync takes the permit under the lock and returns
@@ -1260,7 +1283,8 @@ The slow path is one function, `wait(in:_:)`, and it is the only place in BytesA
 lock:
 
 ```swift
-// Bytes/Sources/BytesAsync/Waiting.swift (trimmed)
+// BytesAsync (trimmed)
+
 public nonisolated(nonsending) func wait<Value, State: ~Copyable>(
     in mutex: borrowing Mutex<State>, _ decide: (inout sending State, inout Continuation<Value, Never>?) -> Value?
 ) async -> Value {
@@ -1283,7 +1307,8 @@ value to resume with now. Both mistakes, doing neither and doing both, trap here
 later as a hung task or a double resume. The limiter's slow path is then small:
 
 ```swift
-// Bytes/Sources/BytesAsync/AsyncLimits.swift, AsyncLimiter (trimmed)
+// BytesAsync: AsyncLimiter (trimmed)
+
 public nonisolated(nonsending) func acquire() async {
     let now = state.withLock { state in
         guard state.available > 0 else { return false }
@@ -1333,22 +1358,22 @@ a resume happens:
 The standard library's `Continuation<Value, Never>` is noncopyable. `resume` consumes it, so a second resume does not
 compile, and one that is dropped without a resume traps ("Continuation was deinitialized without being resumed"). Both
 checks are in every build, release included, and nothing is allocated per wait. That is the exact combination the
-earlier designs could not offer: `CheckedContinuation` checks but allocates its checker per wait; `UnsafeContinuation`
-does not allocate but a lost resume hangs its task. BytesAsync had its own wrapper, a checked continuation in debug
-builds and an unchecked one in release; the standard library's replaced it.
+other two kinds cannot offer: `CheckedContinuation` checks but allocates its checker per wait; `UnsafeContinuation`
+does not allocate but a lost resume hangs its task.
+
 <!-- src: Bytes/Sources/BytesAsync/Waiting.swift header comment ("'Exactly once' is checked in every build …"); LESSONS.md "Threads to structured concurrency" ("`UnsafeContinuation` in release builds for waits that happen per file") records the earlier design; Bytes/OPTIMIZATION.md "11. Async: `BytesAsync`" ("Until 2026-11-25 BytesAsync had its own `Continuation<T>`") -->
 
-The unchecked form is still used where the pairing is local and provable. Two places in this repository call
-`withUnsafeContinuation`: `perform(on:)` (a Dispatch block resumes it after the work returns) and Disk's lane jobs (a
-lane resumes it after the job's call has run). Each carries an `unsafe` expression with a comment saying why it is
-safe: resumed exactly once, by the block or lane that runs the work, which runs every job submitted.
+The unchecked form still has a place where the pairing is local and provable. `perform(on:)` uses
+`withUnsafeContinuation` (a Dispatch block resumes it after the work returns), and so do Disk's lane jobs (a lane
+resumes it after the job's call has run). Each carries an `unsafe` expression with a comment saying why it is safe:
+resumed exactly once, by the block or lane that runs the work, which runs every job submitted.
+
 <!-- src: Bytes/Sources/BytesAsync/Offloading.swift perform(on:_:) ("Unsafe: an unchecked continuation (a checked one allocates its checker per call). Safe: resumed exactly once, by the block, after `work` returns."); Disk/Sources/Disk/Lanes.swift run(_:_:) -->
 
-Two compiler traps shaped how the code is written, and both are in the header comment. Leave a noncopyable optional by
-unwrapping it (`if let x = consume y { x.resume() }`), not by chaining a consuming call through a field. And do not
-`take()` a doubly optional continuation in an async function: Swift 6.4 reported a "copy of noncopyable typed value" for
-the first form and crashed in IRGen on the second. The code returns a small `~Copyable` enum from the lock and
-`switch`es on it instead.
+Two compiler traps shape how the code is written. Leave a noncopyable optional by unwrapping it (`if let x = consume y {
+x.resume() }`), not by chaining a consuming call through a field. And do not `take()` a doubly optional continuation in
+an async function: Swift 6.4 reported a "copy of noncopyable typed value" for the first form and crashed in IRGen on the
+second. The code returns a small `~Copyable` enum from the lock and `switch`es on it instead.
 <!-- src: Bytes/Sources/BytesAsync/Waiting.swift header comment (bullet 4) -->
 
 #### 2.3 The queue of waiters
@@ -1395,10 +1420,10 @@ one wake-up per file.
 <!-- src: Bytes/Sources/BytesAsync/AsyncLimits.swift, AsyncQueue.swift doc comments; Disk/Sources/Disk/JobQueue.swift JobQueue doc comment ("A producer waiting for room is woken at a low-water mark …"); Bytes/Benchmarks/RESULTS.md "2026-11-21, the waiting primitives and `RawStorage`" ("Not moved: Disk's write queue") -->
 
 Because every type is `@frozen` or keeps `@usableFromInline` state with `@inlinable` methods, each client compiles its
-own specialized copy: `Tools/calls --target Disk Disk '.*' --callee 'BytesAsync|swift_getGenericMetadata' --sum` finds
-`specialized WaiterQueue.append` and `AsyncLimiter.acquire()` inside Disk and no call into BytesAsync's unspecialized
-generics. When the primitives moved from Disk, NativeAEA, and NativeZip into BytesAsync, the clients' mallocs and file
-system calls were identical in every row.
+own specialized copy: the disassembly of Disk holds `specialized WaiterQueue.append` and `AsyncLimiter.acquire()`, and
+no call into BytesAsync's unspecialized generics. Sharing the primitives costs a client nothing: its mallocs and file
+system calls are the same as with private copies.
+
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-21, the waiting primitives and `RawStorage`, from Disk, NativeAEA, and NativeZip" ("How they stay free across modules"; "mallocs and file-system calls identical in every row") -->
 
 #### 2.5 Cancellation: waits that aren't cancellable one at a time
@@ -1421,18 +1446,35 @@ The `.cancelled` an extraction reports to its caller is that: the operation stop
 said so. Section 3 shows the other half: why the loop that hands out work must keep claiming after cancellation.
 <!-- src: Bytes/Sources/BytesAsync/AsyncLimits.swift AsyncLimiter doc comment ("Waits aren't cancellable: a holder always releases"); AsyncByteBudgets.swift, AsyncSegmentBufferPool.swift doc comments ("Waits aren't cancellable … ``close()``"); AsyncQueue.swift `close()`; AGENTS.md "Shared designs" ("verification throws `.cancelled` …") -->
 
+#### 2.6 Waiters that depend on each other
+
+Some waits are not for a counted resource but for other participants. `unwrap extract -d DIR` runs several archives
+together, and each must wait for the earlier ones whose paths it may meet. The obvious coordinator re-checks, at every
+event (an archive says its paths, starts, or ends), every waiter against every earlier archive by intersecting their
+path sets under the lock. With eight archives it costs nothing. With 200 disjoint ZIPs of 500 entries each it was two
+thirds of the samples, 44 G more instructions, and a wall time of 6–14 s against 2.4 s for running them in turn,
+because disjoint archives (the common case) never stop the scan early.
+
+The fix is to do the work once per archive: look its paths up in an index of the paths already announced, record each
+pair that meets as the later archive's set of blockers, and remove an archive from those sets when it ends. A waiter's
+check is then two comparisons, and the whole run matches the instruction count of running in one pass. A readiness
+check runs per event per waiter, so make it constant time with state updated incrementally, and measure it with
+hundreds of participants, not the handful a test uses.
+<!-- src: LESSONS.md "Coordinators that re-check every waiter against every peer (2026-12-19)" -->
+
 ### 3. Handing out work
 
 The shape that repeats across NativeZip's decoders, Native7z's folders, NativeRar's streams, and BytesCompression's
 block engines: items numbered `0..<count`, a handful of workers, each keeping state (a decoder with its window, a
-buffer) across the items it takes. `forEachClaimed` in `WorkerLoops.swift` is that loop, written once.
+buffer) across the items it takes. BytesAsync's `forEachClaimed` is that loop, written once.
 
 #### 3.1 A shared counter
 
 The mechanism is one atomic integer. A worker claims the next item by adding one and looking at the old value:
 
 ```swift
-// Bytes/Sources/BytesAsync/Counting.swift (Atomic<Int>.claim)
+// BytesAsync: Atomic<Int>.claim
+
 public func claim(below limit: Int) -> Int? {
     let index = wrappingAdd(1, ordering: .relaxed).oldValue
     return index < limit ? index : nil
@@ -1445,7 +1487,11 @@ structure with its own ordering. The effect is dynamic load balancing at the pri
 that finishes early takes the next item, with no queue, no lock, and no per-item allocation, which is exactly what
 uneven items (a 4 GB file beside a hundred small ones) need. A static split would hand one worker the 4 GB file and
 another worker the hundred files, and let the rest idle.
-<!-- src: Bytes/Sources/BytesAsync/Counting.swift Atomic<Int>.claim(below:) and RelaxedCounter doc comment ("Relaxed ordering makes no promise about other memory …"); Bytes/OPTIMIZATION.md "11. Async: `BytesAsync`" "Counting, time, and priority" -->
+
+The same module has the counter as a type to share between tasks (`RelaxedCounter`, and `RelaxedCounters` for any
+number of them in one allocation) and `MonotonicClock`, a nanosecond clock for timing intervals that does not jump with
+the wall clock.
+<!-- src: Bytes/Sources/BytesAsync/Counting.swift Atomic<Int>.claim(below:), RelaxedCounter, RelaxedCounters, MonotonicClock doc comments; Bytes/OPTIMIZATION.md "11. Async: `BytesAsync`" "Counting, time, and priority" -->
 
 <!-- viz: conc-b-claims -->
 Eight items of different sizes (in tenths of a second of work) and three workers claiming from one counter. The
@@ -1468,25 +1514,27 @@ The function starts up to `workers` child tasks, each looping `claim`, `body`, `
 `count`:
 
 ```swift
-// Bytes/Sources/BytesAsync/WorkerLoops.swift _forEachClaimed (trimmed)
+// BytesAsync: forEachClaimed (trimmed)
 let claims = _Claims<Result>(collecting: collects ? width : 0)     // the counter and the results: one allocation
 await withTaskCancellationHandler {
     try? await withThrowingDiscardingTaskGroup { group in
+        let worker: ChildTaskBody = {                              // one closure for every worker
+            guard var index = claims.next.claim(below: count) else { return }     // state only at the first claim
+            var state = makeState()
+            while true {
+                await body(index, &state)
+                guard let next = claims.next.claim(below: count) else { break }
+                index = next
+            }
+            …
+        }
         for _ in 0..<width {
             guard claims.next.load(ordering: .relaxed) < count else { break }     // no worker once all are claimed
-            group.addTask {
-                guard var index = claims.next.claim(below: count) else { return } // state only at the first claim
-                var state = makeState()
-                while true {
-                    await body(index, &state)
-                    guard let next = claims.next.claim(below: count) else { break }
-                    index = next
-                }
-                ...
-            }
+            group.addTask(operation: worker)
         }
     }
 } onCancel: { onCancel() }
+
 ```
 
 Several details here are measured decisions.
@@ -1498,10 +1546,18 @@ Several details here are measured decisions.
   (section 4), a later item's body waits for an earlier item's turn, and waiting on a worker that has not started
   would hang. Claiming only once running keeps the invariant "items start in the order they are claimed".
 - **The loop checks before `addTask`** whether items remain: earlier workers often run through them faster than later
-  tasks start, and a task-group child is four mallocs. A worker that starts just before the last claim makes no state
+  tasks start, and a task-group child is three mallocs. A worker that starts just before the last claim makes no state
   and no result.
-- **A throwing discarding group**, though nothing throws. The non-throwing `withDiscardingTaskGroup` measured ten more
-  mallocs per call in NativeZip's "Verify 2,000 small files" than the throwing form, whose `any Error` is never made.
+- **One closure for every worker.** A closure literal written inside `addTask` is allocated for every task, whatever it
+  captures, because a task's operation carries its isolation. `ChildTaskBody` is the type of such an operation, so it
+  can be made once before the loop; what differs between workers, each takes from a counter as it runs. That saves one
+  malloc per worker after the first, in `forEachClaimed`, Disk's writers, and the block decoders.
+  <!-- src: Disk/RESULTS.md "2026-12-22: one closure for every worker"; BytesCompression/RESULTS.md "2026-12-22: one closure for every decoder task"; Bytes/Sources/BytesAsync/WorkerLoops.swift ChildTaskBody doc comment -->
+
+- **A throwing discarding group**, though nothing throws. The non-throwing `withDiscardingTaskGroup` boxes each child's
+  closure once more, ten mallocs a call in NativeZip's "Verify 2,000 small files"; the throwing form's `any Error` is
+  never made.
+
 - **`body` is `@concurrent`**, so it runs on the global concurrent executor where the workers are, even from the inline
   path: the caller's actor is not held while a decoder runs.
 <!-- src: Bytes/Sources/BytesAsync/WorkerLoops.swift doc comments and `_forEachClaimed` (the comments in the listing are the source's); LESSONS.md "Mallocs and system calls toward zero" ("Workers claim only once they run (`forEachClaimed`) …"); the 10-malloc measure is in WorkerLoops.swift's comment, citing NativeZipArchive's `Verify 2,000 small files`, 2026-11-23 -->
@@ -1511,14 +1567,15 @@ to add. Workers append to a `Mutex`-guarded array that was reserved once, so col
 not per item.
 
 Claiming in order is not always the right order to *work* in. Disk's post passes (hard links, symbolic links, metadata,
-directories) once moved from strided loops to `forEachClaimed` as a cleanup, and Xcode's hard-link pass went from 3.2 to
-6.2 s with the same instructions and CPU time. The `.xip` lists its links in archive order: two in three name the same
-file as the link before, and the next file's links go into the same few folders, so workers claiming neighbouring items
-all contend for one file and one directory. The fix keeps the shared counter and permutes what it hands out: claim `k`
-of `workers × stride` slots is item `(k % workers) * stride + k / workers`, so the workers start `stride` items apart
-and stay apart (slots past the last item do nothing, and every slot is still claimed after cancellation). The pass
-took 3.2 s spread and 2.8 s at six workers (the cores of one cluster). A shared primitive swapped in for a hand-written
-loop changes the order the work happens in, so time the callers, not only the instruction counts.
+directories) run after the writers, and a `.xip` lists its hard links in archive order: two in three name the same file
+as the link before, and the next file's links go into the same few folders. Workers claiming neighbouring items
+therefore all contend for one file and one directory, and Xcode's hard-link pass takes 6.2 s. Disk keeps the shared
+counter and permutes what it hands out: claim `k` of `workers × stride` slots is item `(k % workers) * stride + k /
+workers`, so the workers start `stride` items apart and stay apart (slots past the last item do nothing, and every slot
+is still claimed after cancellation). Spread this way the pass takes 3.2 s, and 2.8 s at six workers (the cores of one
+cluster), with the same instructions and CPU time. The order of claims is part of a loop's performance, so time the
+callers, not only the instruction counts.
+
 <!-- src: Disk/Sources/Disk/PostPasses.swift `inLanes` doc comment and body; Disk/RESULTS.md "2026-12-18: the passes' claims spread, and a width of their own" ("claimed in order (3169fe2) 6,153 / 5,875 ms … spread claims 3,177 / 3,263 ms … width 6 2.8 s"); LESSONS.md "Claim order in file system passes, and a width per phase (2026-12-18)" ("3.2 → 6.2 s"; "CPU time and instructions were unchanged here; only the wall time moved") -->
 
 #### 3.3 Cancellation doesn't stop the claims
@@ -1579,17 +1636,19 @@ only, and work that waits where cancellation cannot reach installs its own handl
 
 #### 3.6 How many workers
 
-There is no single number, and the table shows why. The count is the smallest of three bounds: what the machine can
-use, what the work can use, and what memory allows.
+There is no single number, and the table shows why. The count is the smallest of several bounds: what the machine can
+use, what the work can use, what memory allows, and what the file system takes.
 
 | Bound | What sets it | Example |
 |---|---|---|
-| cores | the cooperative pool has one thread per core; the decoders are CPU-bound | decoders: up to 32 for Xcode's archives |
+| cores | the cooperative pool has one thread per core; the decoders are CPU-bound | at most one decoder per core |
+| the consumer | decoders help only until together they outrun whatever takes their output in order | a checksum over a whole stream, or one file being written |
+
 | the work | entries plus mebibytes; items with data | one file starts one writer (section 1.1) |
 | memory | each decoder owns a window or a 16 MiB read buffer; the budgets of section 4 | a worker takes a ticket for its window before it decodes |
-| the file system | APFS creation peaks at about 4 to 8 threads, and the kernel's per-lane cost grows | at most 5 lanes for Disk's writers (section 5) |
+| the file system | APFS creation peaks at about 4 to 8 threads, and the kernel's per-lane cost grows | a quarter of the performance cores, from 2 to 5 lanes (section 5) |
 
-The tables of this document that decide the last row are in section 5. What the first row implies is a point Part I
+The measurements behind the last row are in section 5. What the first row implies is a point Part I
 (["1. Cores, threads, and the scheduler"](#1-cores-threads-and-the-scheduler)) makes in general: CPU-bound workers beyond the number of cores add memory and
 scheduling cost, not speed, and efficiency cores take work from the same queue. Work that is claimed from a shared
 counter benefits from the eight efficiency cores on the M3 Ultra; work divided statically loses to the slow core that
@@ -1597,12 +1656,99 @@ receives its share. The DEFLATE decoder with one even segment per lane lost 20�
 reason, and gained 7–12% once it took segments from a queue.
 <!-- src: LESSONS.md "A second machine (M1 Max, 2026-11-19)" ("Efficiency cores: queue-fed workers gain from them (the DEFLATE encoder 3–9%, the decoder 7–12% once it took segments from a queue); statically split work loses (… 20–35%)"); NativeAEA/ARCHITECTURE.md §9 (59 tasks in a xip extraction: 32 decoders, 24 writers, 1 producer, the walker, 1 content checker); Disk/RESULTS.md "2026-12-05: file system lanes …" (width sweep) -->
 
+**The consumer's rate sets the decoder count.** When output is consumed in order, the useful number of decoders is the
+consumer's rate over one core's decoding rate. LZ4 with a content checksum runs no faster past 4–6 decoders, and
+Zstandard written to one file none past 6–8, while both use all 32 when nothing is in order. BytesAsync holds that rule
+in one place, so no codec or archive reader counts cores for itself. `SystemResources` describes a machine: its
+**core levels** (kind, count, cores per L2 cluster, and speed relative to the fastest), its memory, and, when known, the
+write rate of the destination volume. `SystemResources.current` reads this Mac; a test or a benchmark can describe any
+other (a `CoreLevel` for each kind of core, and `Storage` for the volume). It says what the machine is, never how busy it
+is. A `DecodedOutput` says where the decoded bytes go:
+
+```swift
+// BytesAsync: how many decoders can keep busy
+let decoders = resources.decoders(decodingAt: rate, into: .oneFile)   // .memory, .files, or .oneFile
+let checked = resources.decoders(decodingAt: rate, consumedInOrderAt: checksumRate)
+```
+
+- **`.memory`** (verify, list): nothing is in order, so every core.
+- **`.oneFile`**: writes go one at a time, so enough decoders to outrun one stream of writes, plus a fifth.
+- **`.files`**: several files are written at once and small ones arrive in bursts, so twice what one write stream takes.
+- A slow disk lowers the count further. An efficiency core counts as 0.4 of a performance core (on an M3 Ultra its 8
+  add what 3.1 to 3.5 performance cores do), and a count is turned into cores, fastest first, with `cores(matching:)`.
+
+Both rates in such a ratio scale with the core, so it carries from an M1 to an Ultra; a disk's rate does not, which is
+why it is measured. Every archive reader's options start from `init(resources:)`, and what you set by hand wins. The
+same value answers memory questions: it caps the archive decoders' dictionaries and waiting chunks at a sixteenth of
+memory. More decoders than a memory budget runs at once is slower, not idle: 7z folders with 64 MiB dictionaries in 1
+GiB took 1,026 ms with 24 workers and 1,109 ms with 32, because the efficiency cores held their share of the budget
+longest.
+<!-- src: Bytes/Sources/BytesAsync/SystemResources.swift and DecodingResources.swift; LESSONS.md "Decoder counts from what takes the output (2026-12-21)"; Disk/Sources/Disk/Progress.swift fileSystemWidth(on:) -->
+
+#### 3.7 `checkEach`: the verification loop
+
+Verifying an archive is the same loop in every format: decode each item, compare its checksum, collect the failures.
+`checkEach` writes it once. A format supplies an `ItemChecker`: how many items there are, each item's decoded size, the
+state a worker keeps between items, and how to check one.
+
+```swift
+// BytesAsync (trimmed)
+public protocol ItemChecker<Failure>: Sendable {
+    associatedtype State: ~Copyable
+    associatedtype Failure: Error
+    var itemCount: Int { get }
+    func size(of item: Int) -> UInt64?                    // orders the items and sizes the workers
+    func makeState() -> State
+    nonisolated(nonsending) func check(_ item: Int, with state: inout State) async -> ItemCheck<Failure>
+}
+
+@concurrent public func checkEach<Checker: ItemChecker>(
+    _ checker: Checker, workers: Int
+) async -> [ItemFailure<Checker.Failure>]?
+```
+
+It checks the largest items first, so a big one does not start last; starts no more workers than there are items with
+bytes, plus one for each MiB; runs on the calling task when one worker is enough; and keeps going past a failed item.
+`ItemCheck` is `intact`, `failed`, or `stopped`, and the whole call returns `nil` if the task was cancelled before every
+item was checked, so that an item nobody looked at never reads as intact. It is a protocol rather than a set of closures
+because each escaping closure is an allocation, and a failure is returned rather than thrown because a typed `throws`
+requirement is called through the protocol's witness table. The ZIP, XAR, StuffIt, and LHA readers verify with it.
+
+One cost is worth knowing when you write such a conformance. Reading `entries[item]` inside `check`, where `self` is a
+large struct, can copy the entry and retain what it refers to. On 2,000 small files and 17 workers that was 17% more CPU
+time for the same instructions, because every worker writes the same reference count. An `@inline(never)` method that
+takes the array and the index avoids it.
+<!-- src: Bytes/Sources/BytesAsync/WorkerLoops.swift ItemChecker, ItemCheck, ItemFailure, checkEach doc comments and body; LESSONS.md "A shared verification loop, and what a generic one costs its workers (2026-12-22)" -->
+
+#### 3.8 One slab for a task's async frames
+
+A task's async frames come from its own allocator: a first slab of a few hundred bytes inside the task, then further
+slabs of 1 KiB, or of the frame's size where that is larger, each a `malloc`. A task a few calls deep in functions with
+large frames takes five to ten of them. The allocator keeps a slab that empties and reuses it, so one large slab taken
+before the first deep call is the only one. `await reserveTaskStack()`, called first in a child task, reserves 8 KiB:
+
+```swift
+group.addTask {
+    await reserveTaskStack()          // one slab, before the first deep call
+    await decodeUnits(…)              // the large frames fit in it
+}
+```
+
+The parallel stream decoders and Disk's writers do this. On the parallel stream sources, reserving the slab, together
+with shrinking one very large frame and merging a few allocations, took Zstandard's 8 MiB row from 117 mallocs per
+decode to 92, with the same instructions. It is not free where the frames already
+
+fit: in the block decoders' tasks it added a malloc each, so count before and after. Two related traps: an optional
+large struct held across an `await` costs its full size even when it is `nil`, and a frame made before the reservation
+takes a slab anyway.
+<!-- src: Bytes/Sources/BytesAsync/TaskStack.swift; BytesCompression/RESULTS.md "2026-12-21: parallel streams, one slab per task"; LESSONS.md "One slab for a task's async frames (2026-12-21)" -->
+
 ### 4. Memory as the limit
 
-On 32 cores, the number of decoders is never what runs out first. Memory does. An LZMA2 or RAR5 decoder with a 64 MiB
-window, 32 of them at once, is 2 GiB before any output exists; a 16 MiB read buffer per decoder is another 512 MiB.
-The parallel engines therefore treat memory as the resource tasks wait for, and the question is not how many tasks to
-run but how to grant memory so that the work always makes progress.
+On 32 cores , the number of decoders is never what runs out first. Memory does. An LZMA2 or RAR5 decoder with a 64 MiB
+window, 32 of them at once, is 2 GiB before any output exists; a 16 MiB read buffer per decoder is another 512 MiB. The
+parallel engines therefore treat memory as the resource tasks wait for, and the question is not how many tasks to run
+but how to grant memory so that the work always makes progress.
 
 #### 4.1 The deadlock a plain semaphore invites
 
@@ -1621,7 +1767,8 @@ room: the earliest ticket not yet granted always goes first, so work that is con
 progress however the requests arrive. A worker uses it for each stream it claims:
 
 ```swift
-// Bytes/Sources/BytesAsync/AsyncByteBudgets.swift doc comment: a worker, for each stream it claims (in increasing order)
+// A worker, for each stream it claims (in increasing order)
+
 guard stream.needsWindow else { budget.pass(stream.index); continue }
 guard await budget.acquire(stream.index, bytes: stream.window) else { return }   // closed
 defer { budget.release(stream.window) }
@@ -1633,7 +1780,8 @@ window is slow but never impossible. The state is a few integers, two sets (pass
 `WaiterQueue` of waiters, all under one `Mutex`:
 
 ```swift
-// Bytes/Sources/BytesAsync/AsyncByteBudgets.swift (trimmed): grants the ticket whose turn it is
+// BytesAsync (trimmed): grants the ticket whose turn it is
+
 static func wake(_ state: borrowing Mutex<Self>) {
     while true {
         let woken: Continuation<Bool, Never>? = state.withLock { state in
@@ -1690,12 +1838,13 @@ Four design points are worth naming.
 
 A stream decoded into fixed-size buffers while another task writes those buffers out has a different shape: the output
 is bigger than memory should be, and the decoder reuses buffers as the consumer finishes with them. NativeRar's solid
-streams and Native7z's folders and LZMA2 blocks decode with an `AsyncSegmentBufferPool`, whose header comment says it
-precisely: fixed-size buffers that numbered segments, decoded in parallel and consumed in order, **reserve** in segment
-order and cycle, so memory is bounded and the earliest segment not yet consumed always holds its buffers.
+streams and Native7z's folders and LZMA2 blocks decode with an `AsyncSegmentBufferPool`: fixed-size buffers that
+numbered segments, decoded in parallel and consumed in order, **reserve** in segment order and cycle, so memory is
+bounded and the earliest segment not yet consumed always holds its buffers.
 
 ```swift
-// Bytes/Sources/BytesAsync/AsyncSegmentBufferPool.swift doc comment: a worker, for each segment it claims (in order)
+// A worker, for each segment it claims (in order)
+
 guard await pool.reserve(segment, count: min(chunks, pool.maximumReservation)) else { return }   // closed
 defer { pool.finish(segment) }
 for chunk in 0..<chunks {
@@ -1738,13 +1887,12 @@ memory policy:
 | verify, list (nothing holds) | 3 × decoders, within `min(memory / 8, 100 MiB a core)` | 2,075 MiB `test` on the `.aea`, 2,223 MiB for the `.xip` (4 × was 3,003 and 2,741 MiB) |
 
 The deeper window for readers is worth its memory because nothing else holds buffers there: the decoders can run ahead.
-Extraction keeps a short window because its writers hold the buffers it would run ahead into, and `cat` keeps
-2 × decoders because it stops early. Where the archive is unencrypted and on an internal volume, the decoders read a
-mapping of it (Disk's `InputFile.mappingCanFault` is one `fstatfs`), each segment asked for whole with
-`madvise(MADV_WILLNEED)` first, so no decoder keeps a read buffer; that took 190 MiB off an extraction at the speed of
-positioned reads. The memory is also given
-back: each decoder's 16 MiB read buffer stays resident at the largest segment it has seen unless it calls
-`madvise(MADV_FREE_REUSABLE)` past a 2 MiB floor after each segment (and `MADV_FREE_REUSE` before): Xcode's xip
+Extraction keeps a short window because its writers hold the buffers it would run ahead into, and `cat` keeps 2 ×
+decoders because it stops early. Where the archive is unencrypted and on an internal volume, the decoders read a mapping
+of it (Disk's `InputFile.mappingCanFault` is one `fstatfs`), each segment asked for whole with `madvise(MADV_WILLNEED)`
+first, so no decoder keeps a read buffer; that took 190 MiB off an extraction at the speed of positioned reads. The
+memory is also given back: each decoder's 16 MiB read buffer stays resident at the largest segment it has seen unless it
+calls `madvise(MADV_FREE_REUSABLE)` past a 2 MiB floor after each segment (and `MADV_FREE_REUSE` before): Xcode's xip
 extraction went from 1,398 MB to 1,228 MB and the `.aea` from 1,597 MB to 1,363 MB, with system time unchanged.
 <!-- src: NativeAEA/RESULTS.md "2026-12-19 peak memory: mapped segments by default, a window of three times the decoders" (table: `test` 3,003 → 2,587 mapped → 2,075 MiB at 3×; `extract` 1,464–1,477 → 1,255–1,258 MiB; `.xip` 2,739 → 2,228 MiB at 3× and "No slower, 0.5 GiB less"; the `MADV_WILLNEED` paragraph); NativeAEA/ARCHITECTURE.md §5 lines "Count: `decoders + extraBuffers + held + walk`" and "`extraBuffers` by reader"; the earlier sizing, NativeAEA/RESULTS.md "2026-12-05 (later)" ("Readers get a deeper window and a budget by memory": peak 1.94 → 2.99 GB, extraction keeps 8 extra buffers and 1.4–1.5 GB; budget `min(memory / 8, 100 MiB a core)` (3.1 GiB here)); "2026-11-19 (concurrency)" ("Read buffers give their pages back": xip 1398 → 1228 MB, aea 1597 → 1363 MB); LESSONS.md "Threads to structured concurrency" (MADV_FREE_REUSABLE) -->
 
@@ -1757,11 +1905,12 @@ keeps it live. Holding more than declared hangs an indexed stream.
 #### 4.5 Lending a buffer across an `await`
 
 The buffers above are class-owned and reached by index. A parallel stage called with a caller's own span is different:
-the span is borrowed from the caller, is not `Sendable`, and cannot cross to another executor. `Lending.swift` is the
-bridge: the caller **lends** the span for exactly as long as the call, and awaits the work before returning:
+the span is borrowed from the caller, is not `Sendable`, and cannot cross to another executor. The bridge is
+**lending**: the caller lends the span for exactly as long as the call, and awaits the work before returning:
 
 ```swift
-// Bytes/Sources/BytesAsync/Lending.swift (trimmed)
+// BytesAsync (trimmed)
+
 public extension RawSpan {
     @export(implementation)
     nonisolated(nonsending) func withLentBytesAsync<R, E: Error>(
@@ -1785,6 +1934,37 @@ no copy, and why the lending forms have names of their own: a closure that names
 and an `async` method of one name ambiguous in Swift 6.4, even when the closure never suspends.
 <!-- src: Bytes/Sources/BytesAsync/Lending.swift (listing and doc comments); Bytes/Sources/BytesAsync/AsyncByteTransform.swift header comment; Bytes/OPTIMIZATION.md "11. Async: `BytesAsync`" ("The stage and the buffers reach the other executor through lending") -->
 
+#### 4.6 A stream of files: `SolidStreamTable`
+
+A **solid stream** holds many files compressed together, so it can only be decoded from start to end: a cabinet's
+folder is one. One worker can decode it while others write its files, if something records which decoded chunks exist
+and which files still need each one. `SolidStreamTable` is that record, over an `AsyncSegmentBufferPool`. A file is a
+byte range of the stream; the worker calls `decode`, and each file's writer waits for the chunks its range overlaps:
+
+```swift
+// The worker: its segment's turn, its buffers, its memory, then a chunk at a time
+await table.decode(within: budget, bytes: window, stopped: .cancelled) { output throws(ArchiveError) in
+    try decoder.read(into: &output)
+}
+// A file's writer, for each chunk its range overlaps
+switch await table.wait(for: chunk, file: file) {
+case let .buffer(buffer): write(table.bytes(of: file, in: chunk, buffer)); table.release(file, through: chunk)
+case let .failed(error): throw error
+}
+// Whatever became of the file, once
+table.releaseAll(file)
+```
+
+`wait` answers with a `SolidStreamTable.Chunk`: the buffer that holds the chunk, or why the stream broke.
+
+A chunk's buffer goes back to the pool when the last file that overlaps it has released it, so memory is bounded by the
+stream's reservation whatever its size. If the stream breaks partway, the files that end before the break are whole and
+the rest get the error. Once every file is done, the worker stops decoding. Progress needs writers to take files in the
+table's order and tables in their segments' order, so the first unfinished file never waits behind chunks held for
+later ones. `passes(of:chunkSize:reservation:maximumPasses:)` handles archives that place files over one another: files
+that fit in one reservation share a pass, and a larger overlapping file waits for another pass over the stream.
+<!-- src: Bytes/Sources/BytesAsync/SolidStreamTable.swift doc comments and members; used by NativeCab/Sources/NativeCab/Extraction.swift and Disk/Sources/Disk/SolidStreams.swift -->
+
 ### 5. Off the cooperative pool
 
 Part I (["2. Dispatch and the kernel's thread pool"](#2-dispatch-and-the-kernels-thread-pool) and ["4. Executors and isolation"](#4-executors-and-isolation)) covers the two places work can run:
@@ -1797,9 +1977,10 @@ BytesAsync has two ways to move synchronous work off the calling task's executor
 cost-versus-isolation trade.
 
 ```swift
-// Bytes/Sources/BytesAsync/Offloading.swift
+// BytesAsync
 @concurrent
-func perform<T: Sendable>(_ work: @Sendable () -> T) async -> T { work() }
+func perform
+<T: Sendable>(_ work: @Sendable () -> T) async -> T { work() }
 
 public nonisolated(nonsending) func perform<T: Sendable>(on queue: DispatchQueue, _ work: @escaping @Sendable () -> T) async -> T {
     await unsafe withUnsafeContinuation { continuation in
@@ -1822,12 +2003,27 @@ cooperative thread for long (a compressor at a high level that runs for seconds)
 Neither can stop a synchronous stage midway: cancellation is seen between calls, by the caller's loop.
 <!-- src: Bytes/Sources/BytesAsync/Offloading.swift header comment and listings; LESSONS.md "Bytes cleanup (2026-11-19, later)" ("Offload synchronous work with a `@concurrent` function taking a non-escaping `@Sendable` closure … DEFLATE level 1 in 64 KiB calls: same time as in place, a Dispatch queue hop +7%") -->
 
-An example of `@concurrent` placement from the app. A service method called from the main actor, written
-`nonisolated async`, ran on the main actor: with `NonisolatedNonsendingByDefault`, a plain `nonisolated async`
-function runs on its caller's executor, so its bookkeeping ran on the main thread while its child task did the work. At
-launch the main thread is busy, and each expansion's end waited about 46 ms; the tell was several independent tasks all
-finishing within the same millisecond. `@concurrent` on methods that should never wait for the caller's actor fixed it.
+An example of where `@concurrent` matters, from the app. With `NonisolatedNonsendingByDefault`, a service method
+written `nonisolated async` and called from the main actor runs on the main actor, so its bookkeeping stays on the main
+thread while its child task does the work. At launch the main thread is busy, and each expansion's end then waits about
+46 ms; the tell is several independent tasks all finishing within the same millisecond. Mark methods that should never
+wait for the caller's actor `@concurrent`.
+
 <!-- src: LESSONS.md "The app against its command-line tool: launch, the main actor, cold headers (2026-12-10)" ("`nonisolated async` runs on the main actor when called from it … each expansion's end waited ~46 ms … several independent tasks all finishing within the same millisecond … `@concurrent`") -->
+
+**Pipeline stages** can make the same choice. `AsyncByteTransform` is Bytes' `ByteTransform` (a stage that
+turns input bytes into output bytes, such as a compressor) with an `async` call, and three adapters make one from any
+synchronous stage:
+
+| Adapter | Type | Where each call runs |
+|---|---|---|
+| `synchronously()` | `SynchronousTransform` | in place, without suspending, to compose with `async` stages |
+| `concurrently()` | `ConcurrentTransform` | in a `@concurrent` function: never on the caller's actor |
+| `offloaded(to:)` | `OffloadedTransform` | on a Dispatch queue: no cooperative thread is held |
+
+The requirement is `nonisolated(nonsending)`, since it borrows the caller's spans; the adapters that move the work lend
+the memory (section 4.5) and await it. `transform(_:appending:flush:)` drives a stage over an array that grows as needed.
+<!-- src: Bytes/Sources/BytesAsync/AsyncByteTransform.swift -->
 
 #### 5.2 The parallel codecs: `concurrentPerform`, queues, and task groups
 
@@ -1845,7 +2041,15 @@ later than the first, and for a single chunk (a message at a time) it cost 5 mal
 (its closure box, block copies, and libdispatch's continuations), so the encoder compresses that one chunk on the
 calling thread. The workers of the multi-chunk forms claim chunks from a shared atomic (`Atomic<Int>.claim(below:)`,
 section 3.1).
-<!-- src: Bytes/OPTIMIZATION.md "11. Async: `BytesAsync`" ("The parallel codecs, asynchronously" table and "The task group was up to 10% faster than `concurrentPerform` in the harness and 0–7% faster in the benchmarks"); BytesCompression/Sources/BytesCompression/ParallelDeflate.swift comment near line 404 ("`concurrentPerform` for it cost 5 mallocs and about 3 system calls a round"); Bytes/Sources/BytesAsync/Counting.swift `claim` doc comment (the `concurrentPerform` example) -->
+
+The compressors deliver chunks to the caller's buffer in order, so a worker whose output slot is still full has to
+wait. It parks on a semaphore at once, without spinning or yielding first, and the delivery that frees its slot records
+that under the lock but signals after releasing it, so the woken worker finds the lock free. Parking at once costs far
+fewer system calls than yielding when there are many lanes (level 1 DEFLATE on 32 lanes: 85 against 258, at the same
+2.6 ms per call).
+<!-- src: BytesCompression/RESULTS.md "2026-12-20: scheduler: signal after unlock, encoder copy, parking at once" (row "deflate 1 samba 32 lanes, sync": syscalls 258/85, wall 2.63/2.62 ms) -->
+<!-- src: Bytes/OPTIMIZATION.md "11. Async: `BytesAsync`" ("The parallel codecs, asynchronously" table
+ and "The task group was up to 10% faster than `concurrentPerform` in the harness and 0–7% faster in the benchmarks"); BytesCompression/Sources/BytesCompression/ParallelDeflate.swift comment near line 404 ("`concurrentPerform` for it cost 5 mallocs and about 3 system calls a round"); Bytes/Sources/BytesAsync/Counting.swift `claim` doc comment (the `concurrentPerform` example) -->
 
 The cancellation shape is the same everywhere: a handler sets a stop flag (an `Atomic<Bool>` read with relaxed
 ordering when a worker claims its next chunk), workers take no more chunks, those in flight finish (a chunk cannot stop
@@ -1891,12 +2095,20 @@ waits for the result:
 - **A lane starts while fewer than `fileSystemWidth` run and the container has a slot free**, and ends when the queue is
   empty. Every running lane holds one slot of a process-wide pool per APFS container (`VolumeSlots`), shared by every
   extraction on the volume: past 64 jobs a lane hands its slot to an older extraction that waits, never a younger one.
-  An extraction makes no threads of its own: dispatch's are reused. Dispatch's pool grows while its threads block in the
+  An extraction makes no threads of its own: Dispatch's are reused. Dispatch's pool grows while its threads block in the
   kernel, which is exactly what lanes do.
+- **The pool is why several expansions at once do not collapse.** A lone Xcode archive leaves two thirds of the cores
+  and most of its lanes idle, yet a second beside it on the same volume gains nothing, because APFS contends inside the
+  kernel where the process cannot see it. Four Xcode archives together took 64.3 s without a shared pool and 44.7 s with
+  it (38.9 s one after another), so the app also runs archives with many files in turn, and only those with few large
+  files together.
+  <!-- src: LESSONS.md "Many expansions at once: what the process can and can't see (2026-12-19)" -->
+
 - **Each lane has a `WriterCore`** (its path buffer, from which work names files), kept for the next lane when it ends.
 - **The first few jobs run on the caller** (`inlineJobs`, 4): a one-file extraction costs no hop to a lane and back.
-  A thread per extraction made one file 40% slower (141–145 µs against 100–104 µs); lanes through dispatch with the
-  first four jobs inline took 101–107 µs (and 119–130 µs through a lane with no inline jobs).
+  A thread per extraction makes one file 40% slower (141–145 µs against 100–104 µs); lanes through Dispatch with the
+  first four jobs inline take 101–107 µs (and 119–130 µs through a lane with no inline jobs).
+
 - **Nothing is allocated per job** (section 1.2). A lane is started with `dispatch_async_f` (Swift's
   Dispatch marks it unavailable, so the code declares it with `@_extern(c, "dispatch_async_f")` and calls it directly,
   no symbol lookup), with the lanes object as its context, so no block is copied.
@@ -1905,7 +2117,7 @@ waits for the result:
   user-initiated QoS (section 6).
 <!-- src: Disk/Sources/Disk/Lanes.swift FileSystemLanes doc comment, `submit`, `drain`, `startLane`, `dispatchAsyncF`, `inlineJobs`, `currentQualityOfService`, `handOverJobs`; Disk/Sources/Disk/VolumeSlots.swift; Disk/RESULTS.md "2026-12-05: file system lanes …" ("a thread of the extraction's own made a one-file extraction 40% slower"; 141–145 against 100–104 µs; 101–107 µs); the 119–130 µs figure is Disk/Sources/Disk/Lanes.swift's `inlineJobs` comment ("3,000 one-file extractions, release") -->
 
-Results, Xcode 27.3 beta 2's `.aea` through `nunarchive`, medians of five interleaved rounds on this machine:
+Results, Xcode 27.3 beta 2's `.aea` through the `unwrap` command, medians of five interleaved rounds on this machine:
 
 | Extraction | Permits on pool threads | Lanes, width 6 | Lanes, width 5 (default) |
 |---|---|---|---|
@@ -1950,10 +2162,11 @@ Lanes:
 <!-- /viz -->
 <!-- src: Disk/RESULTS.md "2026-12-05: file system lanes, prepared files, quarantine at creation" (both tables and the System calls line); LESSONS.md "Against xaea, second pass" ("system time grows with every lane: 15.9 s at 4, 36.1 s at 12, plain" — a different run from the Disk table's 15.8 s at 4); the schematic is illustrative -->
 
-A fair question is why not a dedicated thread per lane, blocked on a semaphore. It was measured: 2% faster on the
-compressed rows (7.44 s against 7.60 s; 8.34 against 8.52 s quarantined; plain equal), and 40% slower for a one-file
-extraction. Dispatch's lanes were kept. Persistent parked lanes, which would trade Dispatch's four system calls per
-job for semaphore traps, were not adopted either.
+A fair question is why not a dedicated thread per lane, blocked on a semaphore. It is 2% faster on the compressed rows
+(7.44 s against 7.60 s; 8.34 against 8.52 s quarantined; plain equal) and 40% slower for a one-file extraction, so we
+use Dispatch's threads. Persistent parked lanes would trade Dispatch's four system calls per job for semaphore traps,
+which is no gain either.
+
 <!-- src: Disk/RESULTS.md "2026-12-05: file system lanes …" ("Dedicated threads (blocked on a semaphore) measured 2% faster on the compressed rows (7.44 against 7.60 s, 8.34 against 8.52 s quarantined; plain equal) but cost a one-file extraction 40%"); Disk/RESULTS.md "2026-12-11 malloc round" ("Persistent parked lanes not adopted (they trade Dispatch's 4 syscalls per job for semaphore traps)") -->
 
 #### 5.5 The write queue, and what stays on the pool
@@ -1973,8 +2186,8 @@ most of its time suspended; the kernel's time is spent by lanes.
 ### 6. Priority in practice
 
 Part I (["6. Priority, from a task to a thread"](#6-priority-from-a-task-to-a-thread)) explains how a task's priority becomes a thread's QoS, what escalation
-is, and that a child inherits its parent's priority. This section is what that meant for a tool and an app that have to
-be fast for a user who is waiting, and it contains the one design in BytesAsync that was wrong and was replaced.
+is, and that a child inherits its parent's priority. This section is what that means for a tool and an app that have to
+be fast for a user who is waiting.
 
 #### 6.1 What is wrong by default
 
@@ -1982,11 +2195,12 @@ Two launch contexts start work at the wrong priority.
 
 - **A command-line tool's main task is not user-initiated.** An `async` `main` runs at the default priority
   (priority 21, `.medium`), not `.userInitiated` (25). Child tasks inherit it, so the decoders and writers of a
-  tool run at default QoS. The threads this repository's old thread-based pipeline made were user-initiated, so the
-  structured version was quietly slower until this was noticed.
+  tool run at default QoS. Threads you create yourself can be given user-initiated QoS, so a task-based pipeline that
+  replaces a thread-based one can be quietly slower.
 - **A GUI app in the background runs everything at background QoS.** An expansion started by a document open, before
-  the app has a window or is frontmost, otherwise ran its writers at background QoS: every thread at priority 4, on the
-  efficiency cores. Xcode's `.xip` took minutes instead of ten seconds.
+  the app has a window or is frontmost, runs its writers at background QoS unless something raises it: every thread at
+  priority 4, on the efficiency cores. Xcode's `.xip` then takes minutes instead of ten seconds.
+
 <!-- src: LESSONS.md "Threads to structured concurrency" ("An async main task runs at priority 21, not user-initiated"); Bytes/Sources/BytesAsync/Offloading.swift `withPriority` doc comment ("a command-line tool's main task (which runs at the default priority, not user-initiated) or a GUI app that may be in the background (where its work would run at background QoS, on the efficiency cores)"); Unwrap/Unwrap/LiveArchiveExpander.swift comment ("every thread at priority 4 on the efficiency cores (Xcode's xip: minutes instead of 10 s)"); the priority numbers 21 and 25 are the raw values the probe printed (probes/priority-output.txt) -->
 
 #### 6.2 `withPriority`: escalate the calling task
@@ -1994,8 +2208,9 @@ Two launch contexts start work at the wrong priority.
 `withPriority(_:operation:)` runs `operation` at the given priority or higher:
 
 ```swift
-// Bytes/Sources/BytesAsync/Offloading.swift
-public nonisolated(nonsending) func withPriority<T, E: Error>(
+// BytesAsync
+public nonisolated(nonsending) func withPriority
+<T, E: Error>(
     _ priority: TaskPriority, operation: nonisolated(nonsending) () async throws(E) -> T
 ) async throws(E) -> T {
     if Task.currentPriority < priority {
@@ -2016,9 +2231,9 @@ preference, its typed error passes through, and nothing is allocated. Escalation
 
 #### 6.3 Why not a child task, or an unstructured task
 
-The first version of `withPriority` started a child in a task group (`addTask(priority: .userInitiated)`), which reads
-like the obvious structured way. It does not work. A child task cannot be raised above its parent. A probe compiled for
-this document reproduces it, with a task at `.medium` standing for a tool's main task (Xcode's Swift 6.4.4):
+The obvious structured way to write `withPriority` is a child in a task group (`addTask(priority: .userInitiated)`). It
+does not work, because a child task cannot be raised above its parent. A probe shows it, with a task at `.medium`
+standing for a tool's main task (Swift 6.4.4):
 
 | Task | `currentPriority` | `basePriority` | Thread QoS (`qos_class_self`) |
 |---|---:|---:|---|
@@ -2031,21 +2246,22 @@ this document reproduces it, with a task at `.medium` standing for a tool's main
 
 `TaskPriority`'s raw values are QoS classes' (21 is `.medium`, default QoS; 25 is `.userInitiated`). The group child
 reports a base priority of 25 and runs at 21, on a default-QoS thread. `sample` names the queue each thread works for,
-and a user-initiated task's pool threads read `com.apple.root.user-initiated-qos.cooperative`. The tool's decoders and
-writers ran this way, at default QoS, while `withPriority` was built on a task group; the app's ran at user-initiated.
+and a user-initiated task's pool threads read `com.apple.root.user-initiated-qos.cooperative`. Decoders and writers
+started by such a child run at default QoS whatever its argument says.
+
 (The scheduling priorities differ less than the classes: an app's user-initiated threads sit at 37, but a tool started
-from a shell stays at 31 for every class above utility, as Part I's
-["1.4 QoS classes and the priorities they map to"](#14-qos-classes-and-the-priorities-they-map-to) measured.)
+from a shell stays at 31 for every class above utility, as Part I's ["1.4 QoS classes and the priorities they map
+to"](#14-qos-classes-and-the-priorities-they-map-to) measured.)
 <!-- src: ~/Scratch/docs-conc-disk.noindex/conc-b/probes/priority.swift and priority-output.txt (the table's rows are that program's output; the thread QoS of the parent and of the unstructured task is the main thread's userInteractive 33 because the task's first job ran there; raw values: TaskPriority.medium 21, .userInitiated 25); LESSONS.md "A child task can't be raised above its parent …" ("`group.addTask(priority: .userInitiated)` under a `.medium` task runs at `.medium` … threads run at default QoS (priority 31, not 37)") -->
 
 An unstructured `Task(priority:)` does run at its priority, but it loses the caller's task executor preference (the
-`.ownThreads` tests of section 8 would have left their threads for the shared pool) and its cancellation has to be
-forwarded by hand. Escalating the calling task keeps everything of the caller and changes only the priority. A test
-fails for each wrong form: `raisesPriority` for the task group, `priorityKeepsExecutorPreference` for the unstructured
-task, and `neverLowersPriority` checks that a caller above the priority keeps its own.
+`.ownThreads` tests of section 8 would leave their threads for the shared pool) and its cancellation has to be
+forwarded by hand. Escalating the calling task keeps everything of the caller and changes only the priority. Our tests
+fail for each wrong form, and check that a caller above the requested priority keeps its own.
+
 <!-- src: Unwrap/RESULTS.md "2026-12-11, final: the tool against the app, priority, and the Xcode 27.3 RC" ("The concurrency review" bullets; the new tests' names); LESSONS.md "A child task can't be raised …" ("An unstructured `Task(priority:)` does run at its priority, but drops the caller's task executor preference … and needs cancellation forwarded") -->
 
-Two further traps from the same investigation, both about reading priority from the wrong place:
+Two further traps, both about reading priority from the wrong place:
 
 - **A waiter does not lift a thread's QoS.** A `.utility` task awaited by a `.medium` one reports `currentPriority`
   medium, but `qos_class_self()` stays utility: it reports the class requested, not the override. Test `currentPriority`
@@ -2055,60 +2271,56 @@ Two further traps from the same investigation, both about reading priority from 
 
 #### 6.4 The tools' main task, and the app
 
-The command-line tool does not need `withPriority`, because it owns its main task. `unwrap`'s command starts its work in a
-task of its own:
+A command-line tool does not need `withPriority`, because it owns its main task. Our tools start their work in a task of
+its own:
 
 ```swift
-// NativeArchives/Sources/UnwrapCommand/Unwrap.swift run() (trimmed)
-let work = Task(priority: .userInitiated) { () async -> Int32 in
-    var status: Int32 = 0
-    for path in command.archives {
-        if Task.isCancelled { break }
-        if await !command.process(FilePath(path)) { status = 1 }
-    }
-    return status
-}
-Interrupts.onInterrupt { work.cancel() }          // Ctrl-C cancels it; a second exits at once
-let status = await work.value
-if ArchiveExpansion.hasPendingRemovals { await ArchiveExpansion.waitForRemovals() }
+// The command-line tools' shared runner (trimmed)
+let task = Task(priority: .userInitiated, operation: work)
+onInterrupt { task.cancel() }                     // Ctrl-C cancels it; a second exits at once
+let status = await task.value
+await cleanup()
 ```
 
 Its children (decoders, writers, lanes) inherit `.userInitiated`. Ctrl-C forwards to the one task. The app cannot own
 its callers: an expansion can be started from any context, so `LiveArchiveExpander` wraps the work in
 `withPriority(.userInitiated)`, which covers a caller already at user-initiated priority (no change) and one in the
 background (raised).
-<!-- src: NativeArchives/Sources/UnwrapCommand/Unwrap.swift `run()`; Unwrap/Unwrap/LiveArchiveExpander.swift lines 79–82 -->
+<!-- src: NativeArchives/Sources/ArchiveCommandLine/CommandLine.swift run(_:then:); Unwrap/Unwrap/LiveArchiveExpander.swift -->
 
 <!-- viz: conc-b-priority -->
 Xcode 27.3 RC's `.aea`, tool against app, on the M3 Ultra (load average 7–15, times good to about 5%):
 
 | Build | Seconds | Thread priority of decoders and writers |
 |---|---:|---|
-| `unwrap`, `withPriority` as a group child | 11.2–11.7 | 31 (default QoS) |
+| `unwrap`, work in a group child given a priority | 11.2–11.7 | 31 (default QoS) |
+
 | `unwrap`, work in `Task(priority: .userInitiated)` | 10.9–11.0 | 37 (user-initiated) |
 | the app, every setting at its defaults | 10.33–10.81 | 37 |
 | the app, with its saved "don't quarantine" choice | 9.4–10.0 | 37 |
 <!-- /viz -->
 <!-- src: Unwrap/RESULTS.md "2026-12-11, final: the tool against the app, priority, and the Xcode 27.3 RC" (11.2–11.7 against 9.4–10.0 s; "Worth ~0.3 s on the `.aea` (10.9–11.0 s)"; "the app takes 1.2–1.5 s longer: 10.33–10.81 s" with every setting at its default; priority 31 against 37); LESSONS.md "A child task can't be raised …" -->
 
-The honest reading of that table is that the priority was worth about 0.3 s of the roughly 1.6 s gap between the tool and
-the app; most of the rest was the comparison itself (the app's saved "don't add quarantine" choice skipped the quarantine
-on 167,552 items). With both at their defaults the tool still takes about 0.7 s longer, for the same CPU time, and that
-residue is unexplained.
+The priority is worth about 0.3 s of the roughly 1.6 s gap between the slowest tool row and the fastest app row; most of
+the rest is the comparison itself (the app's saved "don't add quarantine" choice skips the quarantine on 167,552
+items). With both at their defaults the tool still takes about 0.7 s longer, for the same CPU time, and we don't know
+why.
+
 <!-- src: LESSONS.md "A child task can't be raised …" ("Raising the priority was worth ~0.3 s of the tool's ~1.6 s gap on the `.aea` … With both at their defaults the tool still takes ~0.7 s (6%) longer on both Xcode archives, for the same CPU time"); Unwrap/RESULTS.md "2026-12-11, final" ("What's left … Unexplained; left") -->
 
 #### 6.5 A queue a waiter cannot lift
 
-The last case is Dispatch, where Part I (["6. Priority, from a task to a thread"](#6-priority-from-a-task-to-a-thread)) says priority propagation has its own
-rules. Disk removes failed or abandoned staging trees on a serial `.utility` queue, because it is blocking file system
-work that should stay off the cooperative pool and out of the way. When a user waits for it (a full volume's failure
-reported after its removal, a quit, Ctrl-C), a `.utility` queue means a removal at thread priority 20, behind any
-launch sweep, and awaiting it through a continuation does not help: **a waiter cannot lift a Dispatch queue through a
-continuation**. A block submitted behind it at the waiter's QoS, with `.enforceQoS`, does raise the queue, the running
-block included:
+The last case is Dispatch, where Part I (["6. Priority, from a task to a thread"](#6-priority-from-a-task-to-a-thread))
+says priority propagation has its own rules. Disk removes failed or abandoned staging trees (the temporary folders an
+extraction is written into) on a serial `.utility` queue , because it is blocking file system work that should stay off
+the cooperative pool and out of the way. When a user waits for it (a full volume's failure reported after its removal, a
+quit, Ctrl-C), a `.utility` queue means a removal at thread priority 20, behind any launch sweep, and awaiting it
+through a continuation does not help: **a waiter cannot lift a Dispatch queue through a continuation**. A block
+submitted behind it at the waiter's QoS, with `.enforceQoS`, does raise the queue, the running block included:
 
 ```swift
-// Disk/Sources/Disk/Staging.swift Removal.wait() (trimmed)
+// Disk: Removal.wait() (trimmed)
+
 let qos = DispatchQoS(qosClass: FileSystemLanes.currentQualityOfService, relativePriority: 0)
 let aboveUtility = switch qos.qosClass { case .default, .userInitiated, .userInteractive: true; default: false }
 if aboveUtility {
@@ -2131,7 +2343,7 @@ below that background), so the threads a lane runs on match the task that starte
 #### 7.1 Xcode's `.xip` and `.aea`, end to end
 
 Xcode's releases are the stress test for everything above: a 2.05 GB `.xip` that expands to 10.35 GB in 167,193 items,
-and a 10.43 GB `.aea` of 167,552 items. The pipeline, as the tasks of one extraction:
+and a 10.43 GB `.aea` (Apple's encrypted archive) of 167,552 items. The pipeline, as the tasks of one extraction:
 
 1. **Open** (the caller, synchronous, under 10 ms): header, table of contents, signature chain, keys.
 2. **Decode** (up to 32 decoder tasks, plus a producer): blocks claimed in order, decoded into 16 MiB pool buffers,
@@ -2157,30 +2369,32 @@ lanes     |         ================ openat / pwrite / fsetattrlist / close ====
 links     |                                                                                  ###|
 ```
 
-In the figure, blocks flow from the archive through the decoders into 16 MiB buffers, the walker parses them in place and
+<!-- web -->In the figure, blocks flow from the archive<!-- /web --><!-- book: Blocks flow from the archive --> through the decoders into 16 MiB buffers, the walker parses them in place and
 sends a job per file to the writers, the writers submit to the lanes (five at most), and buffers flow back to the pool as
 writers finish their files; hard and symbolic links and directories come after the writers.
 
 Who waits on whom: the walker waits for a decoded block; decoders wait for a free pool buffer; buffers return when
-writers have finished their files; writers wait for the lanes. In the XIP report's measured breakdown of a 9.87 s
-extraction, the walk took 6.58 s, 5.36 s of it waiting for decoded blocks held by writers, and later hard links took
-2.59 s. The bound is the file system.
+writers have finished their files; writers wait for the lanes. In a breakdown of a 9.87 s `.xip` extraction with
+writers on pool threads, the walk took 6.58 s, 5.36 s of it waiting for decoded blocks held by writers, and the hard
+links after it took 2.59 s. The bound is the file system.
+
 <!-- /viz -->
 <!-- src: NativeAEA/XIP-REPORT.md "Where the time goes now, and what didn't help" (9.87 s extraction; walk 6.58 s, 5.36 s waiting; hard links 2.59 s, 26,062 `linkat`s); that report predates the lanes; the diagram is a schematic -->
 
 The measurements are as follows, on this machine, interleaved, warm cache:
 
-| Xcode 27.3 beta 2 `.aea` | xaea (Apple's tool) | Pool-thread writers | Lanes, now |
+| Xcode 27.3 beta 2 `.aea` | xaea (another `.aea` tool) | Pool-thread writers | Lanes |
+
 |---|---|---|---|
 | Extract, APFS-compressed | 9.87 s | 7.97 s | **7.50 s** |
 | Extract, plain | 5.21 s | 5.30 s | **5.03 s** |
 | Verify, MACs and checksums | 2.71 s | 2.04 s | **1.87 s** |
 
-And through the app and the tool, Xcode 27.3 RC, M3 Ultra, macOS 27.3 (2026-12-19): the `.xip` expands in 10.09 and 10.28 s
-in the app and 11.32 s in the `unwrap` tool (`xip --expand`: 47.5 s; Archive Utility, measured 2026-12-11 on macOS
-27.2.1, 55.56–56.44 s), the `.aea` in 8.40 and 8.86 s in the app and 8.71 s in the tool (Archive Utility
-74.18–74.38 s).
-<!-- src: NativeAEA/RESULTS.md "2026-12-05 (later): faster than xaea everywhere; lanes, the tail, MAC-only verification" (table: xaea 9.87, 5.21, 2.71; before 7.97, 5.30, 2.04; now 7.50, 5.03, 1.87); Unwrap/RESULTS.md "2026-12-19, night: performance pass against 1.2.1, and late opens" (tool `.xip` 11.32 ± 0.75 s, `.aea` 8.71 ± 0.45 s; app `.aea` 8.86 and 8.40 s, `.xip` 10.28 and 10.09 s); Unwrap/COMPARISONS.md "2026-12-19" (`xip --expand` 47.5 s); Unwrap/RESULTS.md "2026-12-11, final" (Archive Utility .xip 55.56–56.44 s, .aea 74.18–74.38 s) -->
+Through the app and the tool, Xcode 27.3 RC on the M3 Ultra: the `.xip` expands in 9.87 s in the app and 10.99 s in the
+`unwrap` tool (`xip --expand`: 49.6 s; Archive Utility, on macOS 27.2.1: 53.8–54.0 s), the `.aea` in 8.05 s in the app and
+8.55 s in the tool (Archive Utility: 72.2–73.1 s).
+
+<!-- src: NativeAEA/RESULTS.md "2026-12-05 (later): faster than xaea everywhere; lanes, the tail, MAC-only verification" (table: xaea 9.87, 5.21, 2.71; before 7.97, 5.30, 2.04; now 7.50, 5.03, 1.87); Unwrap/RESULTS.md "2026-12-22: 1.4.0's app" (.xip 9.87, .aea 8.05); Unwrap/COMPARISONS.md "2026-12-22" (unwrap 10.990, 8.546; xip 49.638); Unwrap/RESULTS.md "2026-12-13: 1.2.0 against 1.1.2" (Archive Utility 53.76–53.98, 72.16–73.05) -->
 
 The pipeline's parts map to the sections of this part one to one: the decoders are section 3's claimed workers under
 section 4's pool, the writers wait on section 2's queue and lanes, one handler closes it all, and priority is section 6.
@@ -2189,9 +2403,9 @@ own.
 
 #### 7.2 NativeAEA: from threads to structured concurrency
 
-NativeAEA's first pipeline was threads: `NSCondition`s, `DispatchGroup`s, `DispatchSemaphore`s, `concurrentPerform`
-loops, and `Task.detached`. It was converted to one task tree per operation, and that conversion produced most of the
-rules of section 1. The comparison, interleaved on an idle machine, three rounds, medians:
+The alternative to NativeAEA's design is a pipeline of threads: `NSCondition`s, `DispatchGroup`s,
+`DispatchSemaphore`s, `concurrentPerform` loops, and `Task.detached`. One task tree per operation does the same work.
+The two, interleaved on an idle machine, three rounds, medians:
 
 | Archive and mode | Wall, threads → tasks | Instructions (G) | Peak footprint (MB) |
 |---|---|---|---|
@@ -2200,20 +2414,21 @@ rules of section 1. The comparison, interleaved on an idle machine, three rounds
 | aea, verify | 2.67 → 2.74 s | 484.8 → 484.8 | 1095 → 1077 |
 | aea, extract | 9.39 → 9.64 s | 1021.1 → 1023.2 | 1627 → 1359 |
 
-The time and the instruction counts are the same; what moved is memory (190 to 270 MB less, from the read buffers
+The time and the instruction counts are the same. What moves is memory (190 to 270 MB less, from the read buffers
 giving their pages back and encoders made on first use) and structure: every operation is one task tree with one
-cancellation handler; cancelling the caller throws `AEAError.cancelled` with every pool buffer released. Three results
-were not what had been expected:
+cancellation handler, and cancelling the caller throws `AEAError.cancelled` with every pool buffer released. Three
+results are worth knowing:
 
-- The pipeline ran as tasks with **no starvation** (32 CPU-bound decoders beside the walker): yielding and priorities
-  measured no different (section 1.6).
-- `nonisolated(nonsending)` on every internal function took 21,374 `swift_task_switch` calls to 1,481 (section 1.5).
-- Decoding segment 0 inline to look for a `pbz` stream cost 0.15 s on every `.aea` (31 decoders idle meanwhile): the
-  decoders start at once, and the consumer's `prepare()` looks at segment 0 when it is published.
+- The pipeline runs as tasks with **no starvation** (32 CPU-bound decoders beside the walker): yielding and priorities
+  measure no different (section 1.6).
+- `nonisolated(nonsending)` on every internal function takes 21,374 `swift_task_switch` calls to 1,481 (section 1.5).
+- Decoding segment 0 inline to look for a `pbz` stream costs 0.15 s on every `.aea` (31 decoders idle meanwhile), so
+  the decoders start at once, and the consumer's `prepare()` looks at segment 0 when it is published.
 
-The pool of threads had one thing tasks needed to relearn: stacks. Cooperative threads have 512 KiB where the old threads
-had 1 MiB, so the decoders' and writers' large state is in allocated storage (codecs, read buffers, scratch), and the
-largest stack values are path buffers of `PATH_MAX`.
+Tasks do change one thing: stacks. Cooperative threads have 512 KiB where a thread of your own can have 1 MiB or more,
+so the decoders' and writers' large state is in allocated storage (codecs, read buffers, scratch), and the largest
+stack values are path buffers of `PATH_MAX`.
+
 <!-- src: NativeAEA/RESULTS.md "2026-11-19 (concurrency): structured Swift concurrency, and 190–270 MB less memory" (table, bullets, "Decoding segment 0 inline to look for `pbz` cost 0.15 s"); NativeAEA/ARCHITECTURE.md §9 ("Stacks: cooperative threads have 512 KiB (the old threads had 1 MiB)") -->
 
 #### 7.3 NativeZip, Native7z, NativeRar: worker pools of different shapes
@@ -2234,16 +2449,17 @@ by the work: 22 workers became `1 + MiB`, about 6, for 5 MB.
 <!-- src: PACKAGES.md / AGENTS.md Repository table ("Native7z … folders in parallel through Disk"); Bytes/Sources/BytesAsync/AsyncSegmentBufferPool.swift doc comment ("Native7z's folders and LZMA2 blocks"); Native7z/RESULTS.md (line "Verify-copy and lzma2-nonsolid: 22 workers → 1 + their MiB, about 6, for 5 MB") -->
 
 **NativeRar: one thread per stream.** RAR5 volumes' solid streams are serial, so the parallelism is across streams, each
-claimed by a worker with its decoder, through the same budgets. Against unrar's own multithreaded test mode, on VTK's
-solid archive unrar took 1.11 s and NativeRar 0.86 s; on a flac archive 0.62 s against 0.42 s (M3 Ultra).
+claimed by a worker with its decoder, through the same budgets. Against unrar's own multithreaded test mode, on a solid
+archive of VTK's sources unrar takes 1.11 s and NativeRar 0.86 s; on an archive of flac files 0.62 s against 0.42 s
+(M3 Ultra).
+
 <!-- src: LESSONS.md "RAR5 multithreading: measured, reviewed, and declined (2026-12-10)" ("unrar's multithreaded `t` took 1.11 s on VTK and 0.62 s on DEF CON flac; NativeRar took 0.86 s and 0.42 s (one thread per stream, streams in parallel)"); AGENTS.md Repository table (NativeRar) -->
 
 #### 7.4 RAR5 multithreading, measured and declined
 
-A single large solid RAR5 stream is the case where the structure above does not apply, and the investigation of how to
-parallelize it is a short lesson in measuring before designing. The idea was to split decoding into two phases: parse
-blocks into match sequences (parallelizable), then apply them to the window (serial). A probe on VTK's blocks measured
-the two before anything else was built:
+A single large solid RAR5 stream is the case where the structure above does not apply, and it is a short lesson in
+measuring before designing. The idea is to split decoding into two phases: parse blocks into match sequences
+(parallelizable), then apply them to the window (serial). A probe on the VTK archive's blocks measures the two:
 
 | Phase | Time |
 |---|---|
@@ -2252,23 +2468,23 @@ the two before anything else was built:
 | the existing fused decoder, both at once | 0.86 s |
 
 The serial part is slow because matches reach 1 to 32 MB back, and a window that size is cache misses that the fused
-loop hides behind Huffman work. The first estimate (1.6 to 2 times faster) left out what the real second phase also
-does (copying out, border checks, filters); with them the best case was about 1.3 times for about 55% more CPU. And
-exact speculation turned out to be a second decoder: the review found six exactness rules a token design must follow
-before it matches the fused loop on crafted input, and a real bug in the fused loop itself. It was declined. One finding
-that survived: for a single large BLAKE2sp-hashed file, the hash (1.29 s for 1.7 GB, 4-lane NEON) is the serial path
-worth overlapping; the CRC-32 (hardware) took 0.025 s.
+loop hides behind Huffman work. Counting what the second phase also does (copying out, border checks, filters), the
+best case is about 1.3 times faster for about 55% more CPU, well short of the 1.6 to 2 times the two phases alone
+suggest. And exact speculation is a second decoder: a token design must follow six exactness rules before it matches
+the fused loop on crafted input. So NativeRar decodes one stream on one thread. What is worth overlapping for a single
+large BLAKE2sp-hashed file is the hash (1.29 s for 1.7 GB, 4-lane NEON); the CRC-32 (hardware) takes 0.025 s.
+
 <!-- src: LESSONS.md "RAR5 multithreading: measured, reviewed, and declined (2026-12-10)" (all numbers in the table and the paragraph: A 0.76 s, B 0.56–0.6 s, fused 0.86 s, ~1.3× for ~55% more CPU, six exactness rules, a real bug in the fused loop, CRC-32 0.025 s for 1.7 GB, BLAKE2sp 1.29 s); the table's third row is the same lesson's "Against the fused decoder's 0.86 s" -->
 
-The rule it adds to section 1 is a measuring one: split the work before designing, time each part, and compare with the
+The rule it adds to section 1 is about measuring: split the work before designing, time each part, and compare with the
 reference tool's own parallel mode before building one.
 
 #### 7.5 SocketStream: a transport with no hops
 
-SocketStream moves MQTT over sockets with a toolchain's own I/O, compressed and encrypted through Bytes pipelines. It is the
-opposite end from the archive pipelines: few tasks, a lot of tiny suspensions. The question was whether the I/O path hopped
-between executors. Counted with LLDB breakpoints and then recorded with Instruments' Swift Concurrency template, on one
-64-byte-packet connection of 20,000 packets:
+SocketStream moves MQTT over sockets with an experimental toolchain's socket I/O, compressed and encrypted through Bytes
+pipelines. It is the opposite end from the archive pipelines: few tasks, a lot of tiny suspensions. The question is
+whether the I/O path hops between executors. Counted with lldb breakpoints and recorded with Instruments' Swift
+Concurrency template, on one 64-byte-packet connection of 20,000 packets:
 
 | What | Count |
 |---|---|
@@ -2278,18 +2494,17 @@ between executors. Counted with LLDB breakpoints and then recorded with Instrume
 | jobs run by the executors | 14–16 |
 | thread switches recorded by Instruments | 6 (all from `main` setting up) |
 
-There were no hops to remove: each sender and receiver task ran on exactly one thread, and a suspended read or write is
-resumed on the event loop's thread directly. What `nonsending` removed were checks that found nothing to do. Suspensions
-follow socket waits, not packets: continuation waits grew from 50 to 167 for four times the packets, each one a socket
-that was not ready, with 4 to 8 µs from becoming runnable to running. 64-byte packets on one connection went from 13.6 to
-14.6 million per second with the scans, the checker, and `nonisolated(nonsending)` together (not measured apart: the
-scans were most of it).
+There are no hops to remove: each sender and receiver task runs on exactly one thread, and a suspended read or write is
+resumed on the event loop's thread directly. What `nonisolated(nonsending)` removes are checks that find nothing to do.
+Suspensions follow socket waits, not packets: continuation waits grow from 50 to 167 for four times the packets, each
+one a socket that was not ready, with 4 to 8 µs from becoming runnable to running.
+
 <!-- src: SocketStream/RESULTS.md "Concurrency: no hops, and no executor checks on the I/O path" (the table and bullets) and "Measured with Instruments (2026-11-09)" (table: 1 connection, 20,000 packets: tasks 5, runs 62, thread switches 6, continuation waits 50, wait before running median 7.9 µs, p90 12.2; 80,000: 167 waits; "From being made runnable to running takes a median of 4–8 µs"); "13.6 to 14.6 M packets/s" -->
 
 ### 8. Testing concurrent code
 
-Concurrent code is where tests that pass alone fail in a full run. Three rules in `AGENTS.md` come from the same class
-of failure, and each has a mechanism behind it.
+Concurrent code is where tests that pass alone fail in a full run. Three of our testing rules come from that class of
+failure, and each has a mechanism behind it.
 
 #### 8.1 No real-time delays
 
@@ -2297,14 +2512,17 @@ Tests run as fast as they can: no sleeps, wall-clock deadlines, or "wait a bit a
 under way when the later one waits" does not sleep 20 ms and hope: the library says when a wait begins. Disk's
 `ExtractionSettings.onJobWait`, `ParallelBlockDecoder.observer`, and `ParallelStreamSource.observer` are `package`
 closures, nil by default, called under the lock after the waiter registers, a signal only. A test waits on a gate the
-hook opens. This also proved the old sleeps had been racing a wait: removing the hook call made the gated test hang.
+hook opens. Removing the hook call makes such a test hang, which shows that a sleep in its place would be racing the
+wait.
+
 <!-- src: LESSONS.md "Mallocs and system calls toward zero" ("Tests without delays": `onJobWait`, `observer`, "Removing the call made the gated test hang, proving the old 20 ms delays raced a wait"); AGENTS.md "Tests" -->
 
 A gate needs a release for every path the later entry can take, including being dropped by the planner. A test-side wait
 must honour cancellation, or a missing signal outlives the time limit. And a wall-clock watchdog is a timing assumption:
-Disk's 3 s "rescue" fired when the replacement got its turn 3.1 to 8.3 s late in a full run (20 s late under a 20 s
-hog). The fix was to open the gate on the code's own ordering signal and let the time limit's cancellation be the only
-rescue, so a regression fails by the limit instead of hanging the run.
+a 3 s "rescue" in one of Disk's tests fired when the work it guarded got its turn 3.1 to 8.3 s late in a full run (20 s
+late under a 20 s hog). Open the gate on the code's own ordering signal instead, and let the time limit's cancellation
+be the only rescue, so a regression fails by the limit instead of hanging the run.
+
 <!-- src: LESSONS.md "Async tests behind a full run's backlog (2026-12-11)" ("A watchdog with a wall-clock deadline is a timing assumption: Disk's 3 s "rescue" … fired when the replacement got its turn 3.1–8.3 s late in a full run, 20 s late under a 20 s hog"); "Mallocs and system calls toward zero" (a test-side wait must honour cancellation) -->
 
 #### 8.2 Why a full run's backlog breaks time limits
@@ -2312,10 +2530,10 @@ rescue, so a regression fails by the limit instead of hanging the run.
 A full debug run fills the cooperative pool for minutes: all of about 24 threads (the pool is one per core) run
 synchronous test bodies, which keep their threads. The pool is first in, first out per priority, so an async test that
 started, suspended, and is due to resume waits behind that backlog. `.timeLimit`'s timer runs the whole time (a
-`Task.sleep` racing the body in a group), fires, and cancels the body, which then fails its expectations. A test that took
-2 s alone failed with "Time limit was exceeded: 60 s" in the full run; CPU load from other processes (48 `yes` processes)
-changed nothing, and pool occupancy did. A temporary pool hog (48 child tasks in `usleep` for longer than the limit)
-reproduced it on purpose: every async test in flight failed, every run.
+`Task.sleep` racing the body in a group), fires, and cancels the body, which then fails its expectations. A test that takes
+2 s alone can fail with "Time limit was exceeded: 60 s" in the full run. CPU load from other processes (48 `yes`
+processes) changes nothing; pool occupancy does, and the pool hog of section 7.5 reproduces it every run.
+
 <!-- src: LESSONS.md "Async tests behind a full run's backlog (2026-12-11)" (first and second bullets: "sample'd at 67 s", "2 s alone, "Time limit was exceeded: 60 s" in the run", "CPU load from other processes (48 `yes`) changed nothing; pool occupancy did", "a pool hog … `usleep` in 48 child tasks") -->
 
 This is Part I's ["7. What goes wrong, and how to see it"](#7-what-goes-wrong-and-how-to-see-it) at the scale of a test suite: the symptom (a time limit that
@@ -2330,7 +2548,8 @@ BytesTesting's `.ownThreads(timeLimit:)` trait runs each test case under `withTa
 on them:
 
 ```swift
-// Bytes/Sources/BytesTesting/OwnThreads.swift header comment
+// BytesTesting
+
 @Test(.ownThreads(timeLimit: .minutes(1))) func stopWakesAWaitingConsumer() async throws { … }
 ```
 
@@ -2339,22 +2558,25 @@ What this keeps on the test's threads: child tasks (task groups, `async let`), c
 `Task(executorPreference: OwnThreads.executor)`), and `Task.sleep`, which wakes through a job on the global pool whatever
 the preference (Swift 6.4 has no scheduling task executor). Under the hog, a 5 ms sleep on the test's own threads took
 73.5 s, and so did a `DispatchQueue.global()` `asyncAfter`; a continuation resumed from a private serial queue's
-`asyncAfter` took 6 ms. `OwnThreads.sleep(for:)` is that last form, and the trait's time limit uses it. The first
-version of the trait used `Task.sleep` and still failed 22 tests.
+`asyncAfter` took 6 ms. `OwnThreads.sleep(for:)` is that last form, and the trait's time limit uses it: a limit built
+on `Task.sleep` still fails tests under the backlog.
 
 A second overload takes a `Duration` (`.ownThreads(timeLimit: .seconds(5))`), a limit finer than `.timeLimit`'s
 minutes, for tests that finish in milliseconds: a hang fails in seconds rather than holding a run for a minute.
 
-The trait has one limit stated in its own comment: the timer runs on the threads it watches, so a test that blocks all of
-them at once is not stopped by its limit. Give a test more threads than it blocks.
+The trait has one limitation: the timer runs on the threads it watches, so a test that blocks all of them at once is not
+stopped by its limit. Give a test more threads than it blocks.
+
 <!-- src: Bytes/Sources/BytesTesting/OwnThreads.swift header comment and `ownThreads(_:timeLimit: Duration)`; LESSONS.md "Async tests behind a full run's backlog" (Task.sleep bullet: "5 ms took 73.5 s … a continuation resumed from a private serial queue's `asyncAfter` took 6 ms … failed 22 tests") -->
 
 This is also why `withPriority` escalates the calling task rather than starting a new one (6.3): an unstructured task
 would have dropped the executor preference and moved a test's work back onto the pool whose backlog the trait avoids.
 
 Two related rules. Replacing sleeps with signals moves async tests into the backlog, so add `.ownThreads(timeLimit:)` in
-the same change; and do not replace "wait a bit" with "loop until it throws", which ran 30 s under the backlog. A race
-against a thread's `usleep` keeps delay 0 in the regular set and moves the rest to the bulk set.
+the same change; and do not replace "wait a bit" with "loop until it throws", which can run 30 s under the backlog. A
+test that races against a thread's `usleep` keeps delay 0 in the regular set and moves the other delays to the opt-in
+sweeps.
+
 <!-- src: LESSONS.md "Mallocs and system calls toward zero" ("Replacing sleeps with signals moves async tests into the full run's backlog: add `.ownThreads(timeLimit:)` in the same change … it ran 30 s under the backlog") ; AGENTS.md "Tests" -->
 
 ## Glossary
@@ -2369,6 +2591,9 @@ Each term is bold where the text first defines it; this list collects them alpha
 - **block**: a closure submitted to a Dispatch queue.
 - **cancellation**: a cooperative flag on a task and its children that code must check or be woken by a handler.
 - **check (executor)**: a `swift_task_switch` that finds the task already on the right executor and returns.
+- **core level**: cores of one kind, as `SystemResources` describes them: how many, how many share an L2 cache, and how
+  fast they are relative to the fastest.
+
 - **concurrentPerform**: Dispatch's parallel `for`: runs iterations on up to one thread per core and blocks the caller until all finish.
 - **context switch**: the kernel taking a core from one thread and giving it to another; its cost is the switch plus the cold caches the next thread finds.
 - **continuation**: the object a task suspends on when what it waits for is not another async function; `resume` makes the task runnable.
@@ -2404,6 +2629,9 @@ Each term is bold where the text first defines it; this list collects them alpha
 - **scheduling priority**: the integer (0 to 127) the scheduler compares; timeshare threads carry a QoS-derived base minus a usage penalty.
 - **serial executor**: an executor that runs one job at a time, in order; an actor's executor.
 - **serial queue**: a Dispatch queue that runs one block at a time, in submission order.
+- **slab**: a piece of memory a task's allocator takes with `malloc` and carves async frames from.
+- **solid stream**: many files compressed as one stream, which can only be decoded from start to end.
+
 - **structured concurrency**: tasks whose lifetime nests in the scope that made them, so the parent can wait for, cancel, and hear from its children (SE-0304).
 - **swift_task_switch**: the runtime call at an async function's entry and after calls that might change executor; a check when nothing moves, a hop when the task moves.
 - **task**: the runtime's heap record of one asynchronous computation: priority, status, task-locals, and its async frames; not a thread.

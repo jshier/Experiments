@@ -1,4 +1,5 @@
 import Benchmark
+import BytesBenchmarking
 import BytesTestSupport
 import Disk
 import Foundation
@@ -118,4 +119,5 @@ let benchmarks: @Sendable () -> Void = {
             precondition(summary.failures.isEmpty, "\(summary.failures)")
         }
     }
+    BenchmarkLimit.enforce()
 }

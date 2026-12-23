@@ -73,6 +73,8 @@ final class FileSystemLanes: @unchecked Sendable {
         var running = 0
         /// The cores of lanes that ended, for the next ones (linked through `nextIdle`).
         var idleCores: WriterScratch?
+        /// Cores made.
+        var cores = 0
         /// Jobs left to run on the caller instead (``inlineJobs``).
         var inlineLeft = FileSystemLanes.inlineJobs
         var closed = false
@@ -115,6 +117,9 @@ final class FileSystemLanes: @unchecked Sendable {
     let count: Int
     /// The tasks expected to wait on a lane at once: a node's storage for each comes in one allocation.
     private let submitters: Int
+    /// Where the first `count` cores' path buffers are: the extraction's writers' come before them.
+    private let paths: RawStorage
+    private let firstPath: Int
     /// The container's slots, one per lane running, shared with every extraction there.
     let slots: VolumeSlots
     /// When these lanes were made among the container's extractions: an older extraction is offered slots first.
@@ -122,7 +127,10 @@ final class FileSystemLanes: @unchecked Sendable {
 
     /// Lanes for files in `destination`, at most `count` running at once, each holding one of `slots`.
     /// `submitters` tasks wait on them at once (more may: their nodes' storage is allocated apart).
-    init(count: Int, submitters: Int, destination: Destination, slots: VolumeSlots) {
+    /// `paths` has room for `count` path buffers (``WriterCore/pathCapacity`` bytes each) after its first `firstPath`.
+    init(count: Int, submitters: Int, destination: Destination, slots: VolumeSlots, paths: RawStorage, from firstPath: Int) {
+        self.paths = paths
+        self.firstPath = firstPath
         // No wider than the pool: lanes past it would queue the extraction behind itself, handing its slots over to
         // itself every ``handOverJobs`` jobs.
         self.count = max(1, min(count, slots.width))
@@ -348,7 +356,17 @@ final class FileSystemLanes: @unchecked Sendable {
     /// A lane's core, when no idle one is left: out of line, the rare path (once per lane running at once).
     @inline(never)
     private func makeCore() -> WriterScratch {
-        WriterScratch(WriterCore(destination, stagingCapacity: 1))
+        let index = state.withLock { state -> Int in
+            state.cores += 1
+            return state.cores - 1
+        }
+        // (More than `count` when jobs run on their callers beside the lanes: with a path buffer of their own.)
+        guard index < count else { return WriterScratch(WriterCore(destination, stagingCapacity: 1)) }
+        // Unsafe: a path buffer's pointer to the core's initializer, which keeps it. Safe: `pathCapacity` bytes within `paths` (at most
+        // `count` after the first `firstPath`: `init`), this core's alone (its index is taken once), and the core keeps `paths`.
+        return unsafe WriterScratch(WriterCore(
+            destination, stagingCapacity: 1, path: paths.base + (firstPath + index) * WriterCore.pathCapacity, in: paths
+        ))
     }
 
     /// Nothing is submitted after this (the lanes running end once the queue is empty).

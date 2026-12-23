@@ -63,6 +63,10 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     private var largeBridge = Bridge<Source.Contents>()
     /// Bytes of the bridge's pieces that have no job.
     private var largeBridgedBytes = 0
+    /// ``Sys/holeBlockSize(_:)`` for the destination, asked at the first sparse file; -1 before.
+    private var holeBlockSize = -1
+    /// Its pieces' jobs: a sparse file's are of their own kind.
+    private var largeKind = WriteJob<Source.Contents>.Kind.piece
 
     // Duplicates.
     let policy: DuplicatePolicy
@@ -181,7 +185,8 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         var accessControlList = 0..<0
         var tag: Int
         /// Only attachments, for an entry planned earlier without them (``addAttachments(attributes:accessControlList:toPath:tag:)``):
-        /// its mode, times, and flags are left as its writer set them.
+        /// its mode, times, and flags are left as its writer set them. (`metadata` holds only the file's own modification time, to put
+        /// back once a resource fork is written, which changes it.)
         var attachmentsOnly = false
         /// Its entry was dropped or replaced: not applied.
         var struck = false
@@ -1349,6 +1354,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             // Checked as its entry is: what its writer made (if it recorded that), with the names linked to it.
             if claims[found].kind == .file || claims[found].kind == .largeFile {
                 record.file = claims[found].start
+                record.metadata.times.modification = claims[found].modification
                 record.forked = claims[found].flags & Claim.forked != 0
                 if claims[found].deferred >= 0 { record.identity = deferred[Int(claims[found].deferred)].identity }
             }
@@ -1387,6 +1393,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             }
             guard found >= 0, claims[found].kind == .file || claims[found].kind == .largeFile else { continue }
             deferred[index].file = claims[found].start
+            deferred[index].metadata.times.modification = claims[found].modification
             deferred[index].forked = claims[found].flags & Claim.forked != 0
             if claims[found].deferred >= 0 { deferred[index].identity = deferred[Int(claims[found].deferred)].identity }
         }
@@ -1810,16 +1817,18 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         // Unsafe: a C string from `leaf` bytes into the slot's path. Safe: the path copied above, NUL-terminated;
         // `leaf` is where its last component starts (`parent`), before the NUL; bytes are `CChar`-compatible.
         let name = unsafe state.path.base.advanced(by: resolved.leaf).assumingMemoryBound(to: CChar.self)
+        // Something was there, and is kept (``ExistingItemPolicy/skip``).
+        var isKept = false
         do throws(DiskError) {
             // Unsafe: `name` to `createFile`. Safe: NUL-terminated, in the slot's storage, which lives as long as the
             // extraction and isn't changed during the call; `createFile` doesn't keep it.
             let descriptor = try unsafe destination.createFile(resolved.directory, name, mode: destination.creationMode(state.mode), path: state.pathRef)
-            guard descriptor >= 0 else { throw .exists(currentPath) }
-            if identity >= 0 {
+            isKept = descriptor < 0
+            if !isKept, identity >= 0 {
                 var info = stat()
                 if Sys.fstat(descriptor, &info) == 0 { context.identities.record(identity, info) }
             }
-            state.file.adopt(OwnedDescriptor(adopting: descriptor, kind: .largeFile))
+            if !isKept { state.file.adopt(OwnedDescriptor(adopting: descriptor, kind: .largeFile)) }
         } catch {
             context.freeLargeFiles.release(index)
             if deferredIndex >= 0 { deferred[deferredIndex].struck = true }
@@ -1840,12 +1849,72 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             claim.modification = metadata.times.modification
             if replacing >= 0 { claims[replacing] = claim } else { claims.insert(claim) }
         }
+        if isKept {
+            // As a writer leaves a small file it skips: planned (its links link what's there), not made, done. Its pieces go nowhere.
+            context.counters.count(.skipped, bytes: 0)
+            progress?.add(entries: 1, bytes: bytes)
+            if state.sequence >= 0 { context.jobStates?.finish(state.sequence, made: false) }
+            context.freeLargeFiles.release(index)
+            return LargeFileToken(slot: -1, size: size, isCompressed: false, entry: token)
+        }
         largeFile = index
         largePiece = 0
         largeNext = 0
         largeBridge = Bridge()
         largeBridgedBytes = 0
+        largeKind = .piece
         return LargeFileToken(slot: index, size: size, isCompressed: state.policy != nil, entry: token)
+    }
+
+    /// Opens a sparse file: its pieces (``piece(_:of:at:count:isLast:)``) are the bytes stored, one after another whatever holes are
+    /// between them in the file (offsets and ``LargeFileToken``'s size count stored bytes), and `map` says where they go. A hole
+    /// reads as zeros and takes no space on a volume that keeps them. Written plain. A file with nothing stored is all planned here.
+    ///
+    /// The report and the progress count the bytes stored, not the size, which only the archive's word may stand behind: one the
+    /// volume refuses fails the file.
+    ///
+    /// - Parameters:
+    ///   - map: Its pieces, ended (``SparseMap/end(at:)``): copied.
+    ///   - nothing: Contents that hold nothing (releasing them does nothing), for the job of a file with nothing stored.
+    public mutating func beginSparseFile(
+        _ entry: EntryPath, map: SparseMap, nothing: Source.Contents, metadata: EntryMetadata = .init(), attachments: Bool = false,
+        hardLinked: Bool = false, tag: Int = 0
+    ) async throws(DiskError) -> LargeFileToken where Source: PieceSource {
+        let file = try await beginLargeFile(
+            entry, size: map.storedByteCount, metadata: metadata, storage: .plain, first: RawSpan(), minimumPieceSize: 0, attachments: attachments,
+            hardLinked: hardLinked, tag: tag
+        )
+        guard file.slot >= 0 else {
+            context.source.release(nothing)
+            return file
+        }
+        let state = context.largeFiles[file.slot]
+        if holeBlockSize < 0 { holeBlockSize = Sys.holeBlockSize(state.descriptor) }
+        state.map.copy(map)
+        state.cursor = SparseMap.Cursor()
+        state.holeBlockSize = holeBlockSize
+        // On APFS even without a hole: a file that grows while its pieces come slowly, seconds from first to last, is given more
+        // space than it needs, for good (128 KiB for 100,000 bytes); one whose size is set first isn't.
+        state.needsSize = holeBlockSize > 0 || map.size > map.storedByteCount
+        state.nextHole = 0
+        state.writtenEnd = 0
+        // Asked for each: the zeros a file holds until they're punched (LargeFile.punchLag) are space other files can't have meanwhile,
+        // and one that finds none has nothing to fall back on.
+        state.fillsHoles = holeBlockSize > 0 && Sys.freeByteCount(state.descriptor) >= LargeFile.fillingFreeByteCount
+        largeKind = .sparsePiece
+        guard map.storedByteCount == 0 else {
+            context.source.release(nothing)
+            return file
+        }
+        // The last job is the only one: it takes over the planner's hold on the file.
+        var job = WriteJob<Source.Contents>(kind: .sparsePiece, contents: nothing)
+        job.largeFile = file.slot
+        job.tag = tag
+        largeFile = -1
+        // Unsafe: a raw buffer to `push`. Safe: empty (`nil`, 0 bytes: the job carries no path), so nothing is read
+        // through it.
+        _ = unsafe await context.queue.push(job, path: unsafe UnsafeRawBufferPointer(start: nil, count: 0))
+        return file
     }
 
     /// Opens a file whose size isn't known until its last piece (a single compressed stream's output): pieces come in
@@ -1875,6 +1944,8 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         guard file.slot >= 0, file.slot == largeFile, !context.isStopped else {
             context.source.release(contents)
             try checkStopped()
+            // A streamed file that isn't written (kept, dropped): its size wasn't known when it was counted done.
+            if file.slot < 0, file.size == LargeFileToken.unknownSize { progress?.add(entries: 0, bytes: count) }
             return
         }
         let state = context.largeFiles[file.slot]
@@ -1903,7 +1974,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             largeBridgedBytes += count
             return
         }
-        var job = WriteJob<Source.Contents>(kind: .piece, contents: contents)
+        var job = WriteJob<Source.Contents>(kind: largeKind, contents: contents)
         job.largeFile = file.slot
         job.piece = largePiece
         job.fileOffset = fileOffset

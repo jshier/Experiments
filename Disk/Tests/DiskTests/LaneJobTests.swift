@@ -43,10 +43,10 @@ import Testing
     }
 
     /// Every kind of lane job, one after another through one node (one writer, one lane) or several (more writers than
-    /// lanes): created files (a descriptor back), batches of a fork (nothing back), a fork that pays or doesn't (a
+    /// lanes, whose first jobs run beside the lane with more cores than lanes): created files (a descriptor back), batches of a fork (nothing back), a fork that pays or doesn't (a
     /// `Bool`), prepared batches, streamed writes, and a large file's pieces in their turns. Each job's values and
     /// result are copied in and out of a node the last job used with other types: the files must come out whole.
-    @Test(arguments: [(1, 1), (8, 2)])
+    @Test(arguments: [(1, 1), (8, 2), (8, 1)])
     func nodesCarryEveryKindOfJob(_ writers: Int, _ width: Int) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }

@@ -220,6 +220,14 @@ enum Sys {
         return unsafe Glibc.pwrite(descriptor, bytes, count, off_t(offset))
     }
 
+    /// Never called: holes are filled and punched on APFS alone (``holeBlockSize(_:)`` is 0).
+    @inline(__always)
+    static func pwritev(_ descriptor: Int32, _ buffers: UnsafePointer<iovec>, _ count: Int, _ offset: Int) -> Int {
+        if enterSyscall(.pwritev) { return -1 }
+        // Unsafe: `buffers` to `pwritev`. Safe: the caller's `count` buffers, each readable bytes, read only during the call.
+        return unsafe Glibc.pwritev(descriptor, buffers, Int32(count), off_t(offset))
+    }
+
     @inline(__always)
     static func pread(_ descriptor: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int, _ offset: Int) -> Int {
         if enterSyscall(.pread) { return -1 }
@@ -367,6 +375,15 @@ enum Sys {
         if enterSyscall(.ftruncate) { return -1 }
         return Glibc.ftruncate(descriptor, off_t(size))
     }
+
+    /// Never called: ``holeBlockSize(_:)`` is 0.
+    static func punchHole(_ descriptor: Int32, _ hole: Range<Int>, blockSize: Int) {}
+
+    /// 0: Linux's file systems keep the holes files are written with, so none is punched.
+    static func holeBlockSize(_ descriptor: Int32) -> Int { 0 }
+
+    /// Never called: as above.
+    static func freeByteCount(_ descriptor: Int32) -> Int { 0 }
 
     @inline(__always)
     static func fstat(_ descriptor: Int32, _ info: inout stat) -> Int32 {

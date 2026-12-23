@@ -34,6 +34,18 @@ struct StuffItContentSource: ContentSource {
     func write(_ contents: Contents, to output: inout FileOutput) async throws(EntryError<StuffItError>) {
         let slot = readers.slot(writer: output.writerIndex)
         do throws(StuffItError) {
+            // Compact Pro checks a file's forks together.
+            if archive.format == .compactPro {
+                return try await slot.value.decodeFile(resourceFork: contents.resourceFork, dataFork: contents.dataFork, in: archive) {
+                    (kind: StuffItFork.Kind, piece: RawSpan) throws(StuffItError) in
+                    try await rethrowingAsync(as: StuffItError.disk) { () throws(DiskError) in
+                        switch kind {
+                        case .resource: try await output.writeResourceFork(piece)
+                        case .data: try await output.write(piece)
+                        }
+                    }
+                }
+            }
             // The resource fork first, as the archive stores it (Disk takes the forks in either order).
             if let fork = contents.resourceFork {
                 try await decode(fork, with: &slot.value) { (piece: RawSpan) throws(StuffItError) in

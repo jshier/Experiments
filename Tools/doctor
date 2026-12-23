@@ -150,6 +150,8 @@ if path="$(command -v openssl)"; then row generators openssl ok "$path ($(openss
 else row generators openssl error "no openssl — nativeaea-synthetic and archive-coverage make keys with it"; fi
 required generators aa aa "macOS's /usr/bin/aa (Apple Archive) — archive-coverage, nativeaea-synthetic"
 required generators aea aea "macOS's /usr/bin/aea — archive-coverage, nativeaea-synthetic"
+required generators gtar gtar "brew install gnu-tar — tar-sparse, and compare-cli's small set"
+required generators tnef tnef "brew install tnef — tnef-samples, and compare-cli's small set"
 
 # Homebrew
 if have brew; then

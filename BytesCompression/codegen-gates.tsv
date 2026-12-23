@@ -36,3 +36,13 @@ BytesCompression	LZXDecoder\.swapWords\(	vector128,rev16.16b	bl	LZX frames' word
 BytesCompression	LZXDecoder\.restoreCalls\(	vector128,cmeq	-	LZX E8 translation: a 16-byte scan for the opcode bytes
 BytesCompression	QuantumDecoder\.decodeFrame\(	vector128,ldr,str	-	Quantum match copies: 16-byte moves (the model search, cmhi and addv, is in the outer loop, which a require can't check)
 BytesCompression	QuantumDecoder\.decodeFrame\(	-	blr	Quantum symbol loop: no indirect calls
+BytesCompression	CompactProDecoder\.decodeSymbols\(	vector128,ldr,str	-	Compact Pro match copies: 16-byte moves
+BytesCompression	CompactProDecoder\.decodeSymbols\(	-	blr	Compact Pro symbol loop: no indirect calls
+BytesCompression	PKZIPDecoder\.explodeCoded\(	vector128,ldr,str	-	ZIP Implode match copies: 16-byte moves
+BytesCompression	PKZIPDecoder\.explodeCoded\(	-	blr	ZIP Implode symbol loop, with a literal code: no indirect calls
+BytesCompression	PKZIPDecoder\.explodePlain\(	-	blr	ZIP Implode symbol loop, without one: no indirect calls
+BytesCompression	PKZIPDecoder\.expandFast\(	vector128,ldr,str	-	ZIP Reduce match copies: 16-byte moves
+BytesCompression	PKZIPDecoder\.expandFast\(	-	blr	ZIP Reduce symbol loop: no indirect calls
+BytesCompression	PKZIPDecoder\.unshrinkFast\(	-	blr,bl	ZIP Shrink code loop: no calls (scalar: a store for each 8 bytes of a string, each found through the one before)
+BytesCompression	PKZIPDecoder\.(explode|expand|unshrink)[A-Z]	none	swift_	ZIP's old methods' loops: no runtime calls (retains, allocations, exclusivity)
+BytesCompression	CompactProDecoder\.decodeSymbols\(	none	^(?!.*(LZCopy\.repeating|longCode|longOffset|_refillSlowly))	Compact Pro symbol loop: no direct calls but four: a match over 16 bytes from under 16 back (LZCopy.repeating, as LHA's and LZX's loops have it), codes past the lookups, and the input's last bytes

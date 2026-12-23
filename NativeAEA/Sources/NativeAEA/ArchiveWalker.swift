@@ -1,5 +1,6 @@
 import Bytes
 import BytesCompressionAsync
+import Disk
 
 /// Receives an Apple Archive stream's entries as the walker finds them, in order.
 ///
@@ -14,6 +15,15 @@ protocol ArchiveSink: ~Copyable {
     /// A piece of the current entry's file contents, at `fileOffset` in the file: `bytes`, `offset` bytes from buffer
     /// `buffer`'s segment base.
     nonisolated(nonsending) mutating func data(_ bytes: RawSpan, offset: Int, fileOffset: Int, buffer: Int, segment: Int) async throws(AEAError)
+    /// The current entry's map: a sparse file (``AAEntryHeader/isSparse``), given before any of its data and after its blobs. A
+    /// sink that keeps it past ``endEntry()`` has the walker allocate the next one.
+    nonisolated(nonsending) mutating func sparse(_ map: SparseMap) async throws(AEAError)
+    /// A piece of a sparse file's stored bytes, `storedOffset` bytes into them (the map says where they go), as
+    /// ``data(_:offset:fileOffset:buffer:segment:)`` gives an ordinary file's: that's never called for one.
+    nonisolated(nonsending) mutating func sparseData(_ bytes: RawSpan, offset: Int, storedOffset: Int, buffer: Int, segment: Int) async throws(AEAError)
+    /// An entry whose data can't be read, though what follows it can (a sparse file whose map is wrong): called instead of
+    /// ``entry(_:header:buffer:)``, once its data has gone by, then ``endEntry()``. By default it ends the walk, thrown.
+    nonisolated(nonsending) mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) async throws(AEAError)
     /// A piece of one of the current entry's metadata blobs, `offset` bytes into it.
     mutating func metadata(_ blob: AAMetadataBlob, _ bytes: RawSpan, offset: Int) throws(AEAError)
     /// The current entry's blobs are complete.
@@ -40,6 +50,9 @@ extension ArchiveSink where Self: ~Copyable {
     var maximumAppleDoubleByteCount: Int { maximumMetadataByteCount }
     @inline(__always) mutating func entryStarts(at offset: Int) {}
     var isWalkComplete: Bool { false }
+    nonisolated(nonsending) mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) async throws(AEAError) {
+        throw problem
+    }
 }
 
 /// The blobs an entry may carry besides its contents.

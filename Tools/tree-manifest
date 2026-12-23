@@ -1,0 +1,65 @@
+#!/usr/bin/perl
+# tree-manifest — what a directory holds, one line an item, for comparing an extraction with a reference tool's.
+#
+# usage: Tools/tree-manifest [--label NAME] DIR
+#
+#   --label NAME   puts NAME and a tab before every line: the archive's name, where one file lists several trees (`tree.tsv`
+#                  in a TestData set, which NativeArchives' ArchiveBulkTests reads)
+#
+# Output, tab-separated, sorted by path's bytes: kind (f file, d directory, l symbolic link, o other), size (0 but for files), SHA-256 of a
+# file's bytes or a link's target, then the path below DIR, last since it may hold anything but a newline or a tab (those two and a
+# backslash are written \n, \t, \\). DIR itself isn't listed. Modes, dates, and attributes aren't here: the formats' own tests check them.
+#
+# Exit: 0; 1 when something can't be read; 2 for bad usage.
+use strict;
+use warnings;
+use Digest::SHA;
+
+sub usage { print STDERR "usage: tree-manifest [--label NAME] DIR\n"; exit 2 }
+my $label = '';
+while (@ARGV && $ARGV[0] =~ /^--/) {
+    my $option = shift;
+    if ($option eq '--label' && @ARGV) { $label = shift() . "\t" }
+    elsif ($option eq '--help') { open my $self, '<', $0; while (<$self>) { last unless /^#/; next if /^#!/; s/^# ?//; print } exit 0 }
+    else { usage() }
+}
+usage() unless @ARGV == 1 && -d $ARGV[0];
+my ($root) = @ARGV;
+my $failed = 0;
+my @lines;
+
+sub walk {
+    my ($below) = @_;
+    my $directory = $below eq '' ? $root : "$root/$below";
+    opendir(my $handle, $directory) or do { print STDERR "tree-manifest: $directory: $!\n"; $failed = 1; return };
+    my @names = grep { $_ ne '.' && $_ ne '..' } readdir $handle;
+    closedir $handle;
+    for my $name (@names) {
+        my $path = $below eq '' ? $name : "$below/$name";
+        my $full = "$root/$path";
+        my @line;
+        if (-l $full) { @line = ('l', 0, escaped(readlink $full)) }
+        elsif (-d _) { @line = ('d', 0, '-') }
+        elsif (-f _) {
+            my $size = -s _;
+            my $digest = eval { Digest::SHA->new(256)->addfile($full, 'b')->hexdigest };
+            if (!defined $digest) { print STDERR "tree-manifest: $full: can't be read\n"; $failed = 1; $digest = '?' }
+            @line = ('f', $size, $digest);
+        }
+        else { @line = ('o', 0, '-') }
+        push @lines, [$path, join("\t", @line)];
+        walk($path) if $line[0] eq 'd';
+    }
+}
+
+sub escaped {
+    my ($text) = @_;
+    $text =~ s/\\/\\\\/g;
+    $text =~ s/\n/\\n/g;
+    $text =~ s/\t/\\t/g;
+    return $text;
+}
+
+walk('');
+print $label, $_->[1], "\t", escaped($_->[0]), "\n" for sort { $a->[0] cmp $b->[0] } @lines;
+exit $failed;

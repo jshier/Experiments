@@ -1,8 +1,9 @@
+import Bytes
 import Disk
 import NativeMacEncodings
 import NativeStuffIt
 
-/// StuffIt behind ``ArchiveReading``: NativeStuffIt's archive (the classic, StuffIt 5, and StuffIt X containers).
+/// StuffIt behind ``ArchiveReading``: NativeStuffIt's archive (the classic, StuffIt 5, StuffIt X, and Compact Pro containers).
 struct StuffItReading: ArchiveReading {
     let archive: StuffItArchive
     /// The password it was opened with, if it has encrypted forks.
@@ -30,12 +31,19 @@ struct StuffItReading: ArchiveReading {
             }
         } catch {
             if case let .unsupportedFormat(format) = error { throw .unsupported("“\(name)”, a \(format) archive,") }
+            // Another program's `.cpt` (Corel Photo-Paint's) is no archive at all. (One joined from parts may be damaged: its error says so.)
+            if file == nil, error == .notAStuffItArchive, path.extension?.lowercased() == "cpt" { throw .unrecognizedFormat(name) }
             throw .stuffIt(error)
         }
         return try .stuffIt(archive, password: password(for: archive, credentials: credentials))
     }
 
-    /// A StuffIt archive wrapped in a Mac encoding (`.sit.hqx`, `.sit.bin`, `.sea.bin`, an AppleSingle `.sit`), opened
+    /// Whether a Mac-encoded file's data fork, starting with `head` and `size` bytes long, could be an archive this reads.
+    static func mayHoldArchive(_ head: RawSpan, size: Int) -> Bool {
+        StuffItArchive.hasMagic(head) || StuffItArchive.mayBeCompactPro(head, size: size)
+    }
+
+    /// A StuffIt archive wrapped in a Mac encoding (`.sit.hqx`, `.cpt.hqx`, `.sit.bin`, `.sea.bin`, an AppleSingle `.sit`), opened
     /// as the archive, as StuffIt Expander reads one: MacBinary's and AppleSingle's in place, BinHex's decoded into an
     /// unlinked temporary file. `nil` when the wrapped file isn't an archive this reads (damaged headers, a format this
     /// refuses, anything else): the wrapper is extracted instead, giving the file inside.
@@ -43,8 +51,8 @@ struct StuffItReading: ArchiveReading {
     /// - Throws: ``ArchiveError/cancelled`` if cancelled while BinHex decodes; ``ArchiveError/macEncoding(_:)`` when
     ///   the temporary file can't be written or mapped (no space): the wrapper would fail the same way.
     static func openWrapped(in file: MacEncodedFile, path: FilePath, credentials: ArchiveCredentials) throws(ArchiveError) -> Archive.Reader? {
-        // StuffIt 5's signature is the longest: 80 bytes.
-        guard let prefix = try? file.dataForkPrefix(100), StuffItArchive.hasMagic(prefix.span.bytes) else { return nil }
+        // StuffIt 5's signature is the longest: 80 bytes. Compact Pro's is in the archive's directory: tried once decoded, below.
+        guard let prefix = try? file.dataForkPrefix(100), mayHoldArchive(prefix.span.bytes, size: file.files.first?.dataForkSize ?? .max) else { return nil }
         let wrapped: MacEncodedFile.WrappedFile?
         do throws(MacEncodingError) {
             wrapped = try file.dataForkMapping()
@@ -65,6 +73,14 @@ struct StuffItReading: ArchiveReading {
         else { return nil }
         file.close()
         return try .stuffIt(archive, password: password(for: archive, credentials: credentials))
+    }
+
+    /// What to say of a MacBinary file cut short, `error`, whose data fork starts as a Compact Pro archive: that's what the user has.
+    static func truncation(of path: FilePath, _ encoding: MacEncodingFormat, _ error: MacEncodingError) -> ArchiveError? {
+        guard case .truncated = error, case .macBinary = encoding, let file = try? MappedFile(path: path),
+              let size = try? file.bytes.read(Byte4.self, .bigEndian, at: 83), file.count > 136,
+              StuffItArchive.mayBeCompactPro(file.bytes.extracting(128...), size: Int(size)) else { return nil }
+        return .stuffIt(.truncated("the Compact Pro archive in its MacBinary file"))
     }
 
     /// The password an archive with encrypted forks needs, checked before anything is extracted: StuffIt 5's hash, or

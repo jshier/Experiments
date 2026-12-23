@@ -1,0 +1,3 @@
+# Machine-code gates for NativeTNEF (Tools/codegen-gates NativeTNEF): the attribute walks allocate nothing. The sums are
+# Bytes' byteSum, gated there.
+NativeTNEF	(AttributeWalker|PropertyWalker)\.next\(	none	swift_allocObject|swift_once|malloc	Walking attributes and properties: no allocation an attribute

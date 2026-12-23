@@ -1,5 +1,6 @@
 import ArchiveCommandLine
 import ArgumentParser
+import ArgumentParserMacros
 import Bytes
 import BytesAsync
 import Disk
@@ -13,6 +14,7 @@ private let UTIME_OMIT = (1 << 30) - 2
 #endif
 
 @main
+@DirectParsing
 struct NUnzip: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "nunzip",

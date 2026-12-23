@@ -945,6 +945,12 @@ Script gotchas met on this machine:
   work; the bare `Suite/` form, not a regex with `\.`), and a client package's suites that use it; run the full set
   once at the end. Time one suite alone with the same filter (parallel runs report every test's time from the run's
   start). In a zsh loop over names, split the list with `${=names}`.
+- **Whole archives: `Tools/bulk-tests`** (2026-12-22). NativeArchives' `ArchiveBulkTests` expands and verifies every archive listed in a
+  `TestData/*/tree.tsv`, side by side, and compares names, kinds, sizes, SHA-256s, and link targets with the reference tool's tree. The manifest
+  declares the target only when `BULK_TESTS` is set (SwiftPM otherwise builds and runs every test target), and the tool builds it in release in
+  `NativeArchives/.build-bulk`: 5 minutes the first time beside other work, 1.5 after a change, then about a minute for 175 archives and 25 GB with 8 workers. `--filter`, `--workers`, `--no-build`, `--all`
+  (`--help`). A generator adds its archives by appending `Tools/tree-manifest --label ARCHIVE DIR` to its set's `tree.tsv`; the older sets' large archives
+  are in the set `bulk-trees`. It refuses a debug build, exits 2 when no set has trees, and a new format needs no test code.
 - **Where a new expensive test goes:** large inputs, corpora, every capacity/size/vector, thousands of mutations go in a
   `@Suite(.bulk) struct XxxBulkTests` (the trait is Bytes' `BytesTesting` product, which every package uses) sharing
   a static helper with the fast test.
@@ -1006,6 +1012,10 @@ Script gotchas met on this machine:
     saves 10–15%): for a large tree, extract each sample into its own directory and remove them once in
     `teardown`, with no `chmod -R` unless removal fails. (For 2,000 small files, deleting after each sample,
     unmeasured, was faster than deferring.)
+  - **`BenchmarkLimit.enforce()`** (the `BytesBenchmarking` package), last in a suite's `benchmarks` closure, holds every benchmark to 5 seconds from its
+    setup to its teardown: `maxDuration` bounds only the measured loop. It's an `alarm`, so counts don't move; one that rings ends the process, naming the
+    benchmark on the error stream kept from before `--no-progress` silences it, and the run fails. A `maxDuration` over 3 s stops at registration. `BENCHMARK_NO_LIMIT=1` turns it off
+    for profiling. `Tools/tests/run benchmark-limit` proves it on a benchmark that never leaves its setup.
   - What one run can't tell: file-system benchmarks vary 20–40% between samples (their instruction counts include
     the kernel's), all-core and transfer times ±20% or more on a loaded machine, and instruction counts under about
     100 K per iteration ±10% between processes. Judge by the larger single-threaded counts.

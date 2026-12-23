@@ -114,6 +114,8 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
+        // `BenchmarkLimit`: five seconds a benchmark, setup included.
+        .package(path: "../BytesBenchmarking"),
         // CryptoTiming's options (benchmark already depends on it).
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.8.2"),
         // Through 604 (Swift 6.4's), as TCA26, swift-case-paths, and swift-macro-testing allow it.
@@ -218,6 +220,7 @@ let package = Package(
                 "Bytes",
                 "BytesAsync",
                 "BytesTestSupport",
+                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "Benchmarks/BytesBenchmarks",
@@ -233,6 +236,7 @@ let package = Package(
                 "Bytes",
                 "BytesCrypto",
                 "BytesTestSupport",
+                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "Benchmarks/CryptoBenchmarks",
@@ -266,6 +270,7 @@ let package = Package(
                 "Bytes",
                 "BytesBase64",
                 "BytesTestSupport",
+                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "Benchmarks/Base64Benchmarks",

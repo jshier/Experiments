@@ -1,5 +1,6 @@
 import ArchiveCommandLine
 import ArgumentParser
+import ArgumentParserMacros
 import Foundation
 
 /// One unarchiver for every format `NativeArchives` reads: ZIP, 7z, RAR, StuffIt, LHA, cabinets, Apple Archive (`.aar`), Apple
@@ -9,10 +10,11 @@ import Foundation
 ///
 /// A library, so the package's `unwrap` executable and the copy the Unwrap app embeds (its own Xcode target) run the
 /// same command: each is an `@main` type whose async `main()` calls ``main()``.
+@DirectParsing
 public struct Unwrap: AsyncParsableCommand, Sendable { // Sendable: implicit only for internal types; `run` captures it
     public static let configuration = CommandConfiguration(
         commandName: "unwrap",
-        abstract: "Expand, extract, list, read, and verify archives: ZIP, 7z, RAR, StuffIt (.sit, .sea, .sitx), LHA (.lzh, .lha), cabinets (.cab), Apple Archive (.aar), Apple Encrypted Archive (.aea), xip (.xip), XAR (.xar), Debian and RPM packages (.deb, .rpm), ar (.a), tar, cpio, compressed files (.gz, .bz2, .xz, .zst, .lzma, .lz, .br), and MacBinary, BinHex, uuencode, and AppleSingle.",
+        abstract: "Expand, extract, list, read, and verify archives: ZIP, 7z, RAR, StuffIt (.sit, .sea, .sitx), Compact Pro (.cpt), LHA (.lzh, .lha), cabinets (.cab), TNEF (winmail.dat), Apple Archive (.aar), Apple Encrypted Archive (.aea), xip (.xip), XAR (.xar), installer packages (.pkg, .mpkg: inspected and extracted, never installed), Debian and RPM packages (.deb, .rpm), ar (.a), tar, cpio, compressed files (.gz, .bz2, .xz, .zst, .lzma, .lz, .br), and MacBinary, BinHex, uuencode, and AppleSingle.",
         discussion: """
         `unwrap ARCHIVE…` expands each archive beside itself, as Archive Utility does. Options go after the \
         subcommand's name (`unwrap list -l X.zip`); to expand a file named like a subcommand, `unwrap expand list`. \

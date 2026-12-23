@@ -72,25 +72,9 @@ public extension LhaArchive {
         }
         var window = ContentWindow(range: range, size: fork.count)
         guard window.wantsBytes else { return end(item.entry, item.fork, .partialRange) == .stop }
-        try rethrowing(as: { LhaError($0) }) { () throws(PayloadError) in try pump.begin(record.payloadToRead!, of: file) }
         var crc = CRC16ARC()
-        var position = 0
-        var outcome = ContentWindow.Outcome.continue
-        while true {
-            if position > 0, Task.isCancelled { throw .cancelled }
-            // Unsafe: a chunk of the pump's, or of the mapping. Safe: read before the next call into the pump.
-            let chunk = try unsafe rethrowing(as: { LhaError($0) }) { () throws(PayloadError) in try unsafe pump.next() }
-            let bytes = unsafe RawSpan(_unsafeBytes: chunk.bytes)
-            let start = position
-            position += bytes.byteCount
-            guard position <= record.size else { throw .sizeMismatch("", expected: record.size, actual: position) }
-            if verifies { crc.update(bytes) }
-            let part = fork.clamped(to: start..<position)
-            if outcome == .continue, !part.isEmpty || fork.isEmpty && start == 0 {
-                outcome = window.give(bytes.extracting((part.lowerBound - start)..<(part.upperBound - start)), to: piece)
-            }
-            // The rest of a Mac file is still read for its CRC, which covers all of it.
-            if unsafe outcome != .continue || chunk.isLast { break }
+        let outcome = try rethrowing(as: { LhaError($0) }) { () throws(PayloadError) in
+            try pump.give(record.payloadToRead!, of: file, part: fork, into: &window, checksum: &crc, updates: verifies, piece)
         }
         switch outcome {
         case .stop: return true
@@ -98,7 +82,6 @@ public extension LhaArchive {
         case .rangeEnd: return end(item.entry, item.fork, .partialRange) == .stop
         case .continue: break
         }
-        guard position == record.size else { throw .sizeMismatch("", expected: record.size, actual: position) }
         let check: Check = if range != nil, window.given < fork.count {
             .partialRange
         } else if !verifies {

@@ -846,8 +846,11 @@ struct Writer<Source: ContentSource>: ~Copyable {
                 case .piece:
                     await makePrepared()
                     await writePiece(job)
+                case .sparsePiece:
+                    await makePrepared()
+                    await writeSparsePiece(job)
                 }
-            } else if job.kind == .piece {
+            } else if job.kind != .file {
                 await makePrepared()
                 // Mark the file failed, so later pieces don't wait for this one's turn.
                 context.largeFiles[job.largeFile].failTurns()
@@ -1064,6 +1067,50 @@ struct Writer<Source: ContentSource>: ~Copyable {
             state.fail(error) { context.fail(.disk($0), path: state.pathRef.string, tag: state.tag) }
         }
         slot?.add(entries: 0, bytes: job.count + job.bridgedBytes)
+        await pieceDone(job.largeFile)
+    }
+
+    /// Writes a sparse file's next stored bytes where its map puts them, in their turn, with the holes before them; the last
+    /// ends the file at its size.
+    private nonisolated(nonsending) mutating func writeSparsePiece(_ job: WriteJob<Source.Contents>) async {
+        let state = context.largeFiles[job.largeFile]
+        do throws(DiskError) {
+            if await state.waitForTurn(job.piece) != nil {
+                var written = false
+                defer {
+                    // As for a plain piece: a failure fails the file first, so the next piece sees that rather than its turn.
+                    if !written { state.failTurns() }
+                    state.passTurn(forkOffset: nil)
+                }
+                if job.count > 0 {
+                    // Unsafe: the address of the piece's bytes, lent to the lanes' jobs. Safe: `job.count` bytes
+                    // (`pieceBase` checked) that the job holds until `run` releases them, after this returns.
+                    let lent = try unsafe Lent(UnsafeRawPointer(Self.pieceBase(context.source, job.contents, count: job.count)))
+                    var done = 0
+                    while done < job.count, !context.isStopped {
+                        // Unsafe (both): the lent bytes in the job's values. Safe: as above.
+                        done += try await unsafe context.lanes.run((state, lent, done, job.count - done, context.lanes.slots)) { values, _ throws(DiskError) in
+                            let (state, lent, start, count, slots) = unsafe values
+                            // Unsafe: an address in the piece. Safe: `start` is within it, with `count` bytes after.
+                            return try unsafe state.writeRuns(lent.value + start, count: count, slots: slots)
+                        }
+                        if let end = state.punchEnd {
+                            while !context.isStopped, try await context.lanes.run((state, end), { values, _ throws(DiskError) in
+                                values.0.punchHoles(through: values.1, limit: LargeFile.punchesPerJob)
+                            }) {}
+                        }
+                    }
+                }
+                if job.fileOffset + job.count == state.size, state.needsEnd {
+                    while !context.isStopped, try await context.lanes.run(state, { state, _ throws(DiskError) in try state.endSparse() }) {}
+                }
+                written = true
+            }
+        } catch {
+            let context = context
+            state.fail(error) { context.fail(.disk($0), path: state.pathRef.string, tag: state.tag) }
+        }
+        slot?.add(entries: 0, bytes: job.count)
         await pieceDone(job.largeFile)
     }
 
@@ -1417,7 +1464,175 @@ struct Writer<Source: ContentSource>: ~Copyable {
         // A later entry at the same item, waiting for this file, goes on.
         if state.sequence >= 0 { context.jobStates?.finish(state.sequence, made: ok) }
         timings?.add(.largeFileFinish, since: started)
+        // A sparse file's map can be large: not kept for the slot's next file.
+        state.map.removeAll()
         context.freeLargeFiles.release(index)
+    }
+}
+
+/// (Not the writer's: a lane's job body captures nothing, and naming the writer would capture its source's metadata, a malloc a
+/// job.)
+// A sparse file on APFS, which keeps a hole under 16 MiB only if it's punched once the bytes behind it are written.
+//
+// A small hole costs least as zeros in one large write with the pieces around it, punched well after: a write of its own allocates space for
+// each piece (15 us, for 4 KiB), and punching a file just written as one stretch takes a third of the time of punching between
+// writes (measured 2026-12-22, Disk/RESULTS.md: 5,000 pieces of 4 KiB in 50 ms, against 130 with a write and a punch in turn).
+extension LargeFile {
+    /// The space free on the volume from which small holes are written as zeros: far more than every open file's zeros take at once
+    /// (each up to twice ``punchLag``), so they never make another file's write find the disk full.
+    static var fillingFreeByteCount: Int { 4 << 30 }
+}
+
+private extension LargeFile {
+    /// The largest hole written as zeros: above it, writing them takes longer than the write saved.
+    static var largestFilledHole: Int { 128 << 10 }
+    /// How far the punches stay behind the writes, and how much is let past that before the next ones: what a file's zeros take on the
+    /// disk meanwhile is twice this, and a stretch.
+    static var punchLag: Int { 16 << 20 }
+    /// What one lane job writes, about (a hole's zeros more at most), and the most holes one punches: between two jobs, a stopped
+    /// extraction stops.
+    static var jobByteCount: Int { 4 << 20 }
+    static var punchesPerJob: Int { 1_024 }
+    /// The most calls one job writes in: pieces alone, or stretches between large holes.
+    static var writesPerJob: Int { 64 }
+    /// What the kernel flushes at once (4 KiB on Intel, where this is only more than enough): a page written after a hole in it is punched
+    /// fills the hole again.
+    static var pageSize: Int { 16 << 10 }
+
+    /// Writes some of a sparse file's next `count` stored bytes, at `data`: in stretches, each the pieces up to a large hole with the small
+    /// ones between them as zeros, or a piece at a time where holes aren't filled. In the turn of the piece they're of.
+    ///
+    /// The size is set first on APFS, not by the writes: growing a file writes the page it ended in.
+    ///
+    /// - Returns: The stored bytes written.
+    @unsafe
+    func writeRuns(_ data: UnsafeRawPointer, count: Int, slots: VolumeSlots?) throws(DiskError) -> Int {
+        if needsSize, holeBlockSize > 0 { try setSize() }
+        if fillsHoles {
+            // Unsafe: the caller's bytes. Safe: `count` of them, as here.
+            let (done, failed) = unsafe writeStretches(data, count: count, slots: slots)
+            guard failed else { return done }
+            // The disk is full, or something else is wrong: what the call wrote goes, with every zero before it, and the pieces alone
+            // say what (or fit). From here on the file's holes aren't filled.
+            fillsHoles = false
+            Sys.punchHole(descriptor, writtenEnd..<map.size, blockSize: holeBlockSize)
+            while punchHoles(through: writtenEnd & ~(Self.pageSize - 1), limit: Self.punchesPerJob) {}
+            if done > 0 { return done }
+        }
+        var done = 0, writes = 0
+        while done < count, writes < Self.writesPerJob {
+            let run = cursor.next(count - done, in: map)
+            // Unsafe: an address in the caller's bytes, to `writeMeasured`. Safe: `done` is under `count`, and the run is no
+            // longer than what's left.
+            try unsafe FileIO.writeMeasured(descriptor, data + done, count: run.count, at: run.offset, path: pathRef, slots: slots)
+            done += run.count
+            writtenEnd = run.offset + run.count
+            writes += 1
+        }
+        return done
+    }
+
+    /// Writes stretches, each in one call with its holes as zeros, up to a job's: the stored bytes written, and whether a call failed or
+    /// fell short (the caller writes what it had again, to the same places).
+    @unsafe
+    private func writeStretches(_ data: UnsafeRawPointer, count: Int, slots: VolumeSlots?) -> (done: Int, failed: Bool) {
+        // Unsafe: a null buffer, to fill the array with. Safe: never passed on: only the first `used` are, each set below.
+        var buffers = unsafe InlineArray<1_024, iovec>(repeating: iovec(iov_base: nil, iov_len: 0))
+        let zeros = InlineArray<16_384, UInt8>(repeating: 0)
+        // Locals: read and moved on once a piece, and a file may have a hundred thousand.
+        let map = map
+        var cursor = cursor, taken = 0, done = 0, written = 0, writes = 0
+        // Unsafe: the zeros' address, and those of the caller's bytes, in the buffers of calls made here. Safe: `zeros` outlives the
+        // calls, which only read (`iovec` has no pointer to constant bytes).
+        return zeros.span.withUnsafeBytes { zeros in
+            let zero = unsafe UnsafeMutableRawPointer(mutating: zeros.baseAddress!)
+            while done < count, written < Self.jobByteCount, writes < Self.writesPerJob {
+                var used = 0, length = 0, start = 0
+                while taken < count, written + length < Self.jobByteCount {
+                    var next = cursor
+                    let run = next.next(min(count - taken, Self.jobByteCount - written - length), in: map)
+                    // The hole before a stretch is filled as those in it: a small one left out makes every punch after it slower.
+                    if run.hole.count <= Self.largestFilledHole {
+                        // Room for the hole's zeros and the piece.
+                        guard unsafe used + run.hole.count / zeros.count + 2 <= buffers.count else { break }
+                        if used == 0 { start = run.hole.isEmpty ? run.offset : run.hole.lowerBound }
+                        var left = run.hole.count
+                        while left > 0 {
+                            let part = min(left, zeros.count)
+                            unsafe buffers[used] = unsafe iovec(iov_base: zero, iov_len: part)
+                            used += 1
+                            left -= part
+                        }
+                        length += run.hole.count
+                    } else if used == 0 {
+                        start = run.offset
+                    } else {
+                        break
+                    }
+                    unsafe buffers[used] = unsafe iovec(iov_base: UnsafeMutableRawPointer(mutating: data + taken), iov_len: run.count)
+                    used += 1
+                    length += run.count
+                    taken += run.count
+                    cursor = next
+                }
+                let measured = length >= WriteRateMeter.smallestWrite ? slots : nil
+                measured?.writeRate.withLock { $0.begin(at: MonotonicClock.now) }
+                // Unsafe: the buffers to `pwritev`. Safe: `used` set above, valid for the call.
+                let result = unsafe buffers.span.withUnsafeBufferPointer { unsafe Sys.pwritev(descriptor, $0.baseAddress!, used, start) }
+                measured?.writeRate.withLock { $0.end(max(0, result), at: MonotonicClock.now) }
+                guard result == length else { return (done, true) }
+                self.cursor = cursor
+                writtenEnd = start + length
+                done = taken
+                written += length
+                writes += 1
+            }
+            return (done, false)
+        }
+    }
+
+    /// Where the next punches go up to, once the writes are far enough past the first hole left (one at least ends before): `nil` before.
+    var punchEnd: Int? {
+        guard holeBlockSize > 0, nextHole < map.holeCount else { return nil }
+        let first = map.hole(nextHole).upperBound
+        if fillsHoles { return writtenEnd - first > 2 * Self.punchLag ? writtenEnd - Self.punchLag : nil }
+        // Without zeros in the way there's nothing to wait for but the page the next piece may start in.
+        let end = writtenEnd & ~(Self.pageSize - 1)
+        return first <= end ? end : nil
+    }
+
+    /// Punches the next holes that end by `end`, at most `limit`: whether there are more.
+    func punchHoles(through end: Int, limit: Int) -> Bool {
+        var left = limit
+        while nextHole < map.holeCount {
+            let hole = map.hole(nextHole)
+            guard hole.upperBound <= end else { return false }
+            guard left > 0 else { return true }
+            // The last one to the end of its block, which the file ends in: a hole's too.
+            let isLast = nextHole == map.holeCount - 1
+            let upperBound = isLast ? hole.upperBound.addingSaturating(max(holeBlockSize, 1) - 1) : hole.upperBound
+            if !hole.isEmpty { Sys.punchHole(descriptor, hole.lowerBound..<upperBound, blockSize: holeBlockSize) }
+            nextHole += 1
+            left -= 1
+        }
+        return false
+    }
+
+    /// Whether the file, every byte of it written, has its size to set or holes to punch.
+    var needsEnd: Bool { needsSize || holeBlockSize > 0 && nextHole < map.holeCount }
+
+    /// Ends a file whose bytes are all written: its size, if they don't make it, and the holes left, some of them: whether there are more.
+    func endSparse() throws(DiskError) -> Bool {
+        if needsSize { try setSize() }
+        guard holeBlockSize > 0 else { return false }
+        return punchHoles(through: map.size, limit: Self.punchesPerJob)
+    }
+
+    /// (Elsewhere than on APFS the size is set last: a volume without holes writes zeros to reach it, and would write them where the
+    /// pieces go too.)
+    private func setSize() throws(DiskError) {
+        guard Sys.ftruncate(descriptor, map.size) == 0 else { throw .system("ftruncate", path: pathRef.string, code: errno) }
+        needsSize = false
     }
 }
 

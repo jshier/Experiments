@@ -47,7 +47,7 @@ public enum ArchiveExpansion {
         return try await expand(opened, progress: progress, options: options, copiesQuarantine: copiesQuarantine, admission: admission)
     }
 
-    /// Expands an archive the caller opened (with keys ``Archive/open(_:credentials:)`` doesn't take: a key from a
+    /// Expands an archive the caller opened (with keys ``Archive/open(at:credentials:)`` doesn't take: a key from a
     /// server, a signature check left out), next to itself; closes it.
     @concurrent
     package static func expand(
@@ -101,7 +101,7 @@ public enum ArchiveExpansion {
         extraction.leavesProblems = true
         do throws(ArchiveError) {
             var summary = try await opened.extract(into: staging, options: extraction)
-            summary.problems = opened.problems
+            summary.problems = opened.problems + summary.problems
             opened.close()
             // Nothing came out of a damaged archive: nothing to publish.
             if summary.entries == 0, let problem = summary.problems.first { throw problem.error }
@@ -168,10 +168,10 @@ public enum ArchiveExpansion {
     public static func warning(for summary: ArchiveSummary) -> String? {
         var sentences: [String] = []
         if let first = summary.problems.first {
-            sentences.append(ArchiveError.sentence(first.error.message))
+            sentences.append(ArchiveError.sentence(first.message))
             let more = summary.problems.count - 1
             if more > 0 { sentences.append(more == 1 ? "There is 1 more problem." : "There are \(more) more problems.") }
-            sentences.append("Everything it lists was expanded.")
+            sentences.append(summary.leavesPartsOut ? "Everything else was expanded." : "Everything it lists was expanded.")
         }
         if let shortfalls = warning(for: summary.shortfalls) { sentences.append(shortfalls) }
         return sentences.isEmpty ? nil : sentences.joined(separator: " ")

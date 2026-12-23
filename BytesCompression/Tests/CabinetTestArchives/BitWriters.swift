@@ -25,10 +25,10 @@ struct LZXBits {
 
 /// Canonical Huffman codes for the test encoders: their own, so an error in the package's builder can't hide one in its
 /// decoder.
-enum TestHuffman {
+package enum TestHuffman {
     /// Code lengths of at most `limit` for `frequencies` (0: no code). One used symbol gets a second one's company, as
     /// LZX needs at least two.
-    static func lengths(_ frequencies: [Int], limit: Int) -> [Int] {
+    package static func lengths(_ frequencies: [Int], limit: Int) -> [Int] {
         var frequencies = frequencies
         let used = frequencies.indices.filter { frequencies[$0] > 0 }
         if used.isEmpty { return frequencies.map { _ in 0 } }
@@ -67,7 +67,7 @@ enum TestHuffman {
     }
 
     /// Each symbol's code (canonical, most significant bit first).
-    static func codes(_ lengths: [Int]) -> [Int] {
+    package static func codes(_ lengths: [Int]) -> [Int] {
         var codes = [Int](repeating: 0, count: lengths.count)
         var code = 0
         for length in 1...16 {

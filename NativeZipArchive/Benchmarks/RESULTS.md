@@ -5,6 +5,32 @@ Each step is saved as a named baseline in `.benchmarkBaselines/` and can be re-c
 `../Tools/bench-table . --metric 'Time \(wall clock\)|Instructions|Malloc' <a> <b>`.
 The 2026-11-19 section below compares this machine's numbers with an M1 Max's (baseline `m1max`).
 
+## 2026-12-22: Shrink, Reduce, and Implode (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, under load: counts are the firm numbers)
+
+Methods 1 through 6 are read, by BytesCompression's `PKZIPDecoder` (its `RESULTS.md` has the decoders' numbers and what the formats turned out to be). Here only the
+entry's flags go to the mapping now (`DecompressionFormat(zipMethod:uncompressedSize:flags:)`: Implode's window and codes; LZMA's end marker as before), so
+extracting, listing, reading, verifying, ZipCrypto, and split archives are the paths every other method takes. `Method.isSupported` asks without a size or flags.
+
+| Row | Instructions | CPU | Time | Mallocs |
+|---|---:|---:|---:|---:|
+| Extract 21 MB text: Implode (one file, 3 codes) | 230 M | 46 ms | 43 ms | 56 |
+
+The new threshold is `Allocations-Extract-imploded`, 56 mallocs (a deflated file of 32 MB: 69); the other eight are as they were, and pass.
+
+An Implode entry whose window and literal code flags differ may be PKZIP 1.01's or 1.02's, with other lengths. Decoded in one call (unencrypted, up to 1 MiB, in one file), it's there
+whole before any of it is handed out, so its CRC-32 is checked first, and if it's wrong, or decoding fails, the other lengths are tried and taken if they give it. That's one more CRC-32 for
+such an entry when it's good, and nothing for any other. Otherwise a 1.01 entry fails as damaged, as it does in `unzip`, 7-Zip, and `unar` whatever its size.
+
+**Every stored entry moved the whole decoder**: `contents(of:using:)`, inlined in its caller, copied 7,057 bytes to call `ZipDecoder.checksum`, a method that only read one flag. It cost 1,312
+of an entry's 1,796 instructions, and 30 more once the decoder had PKZIP's in it, which is how it was found (by stepping through one entry in both builds). Static now, given the flag.
+
+| 2,000 files of 88 bytes, instructions an entry | Before these methods | With them | Now |
+|---|---:|---:|---:|
+| Stored | 1,796 | 1,826 | 475 |
+| DEFLATE | 3,886 | 3,892 | 3,878 |
+
+DEFLATE's are the mapping's common case, now inlined.
+
 ## 2026-12-22: `checkEach`, and names in code page 932 (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; baselines `check-each-before` → `check-each-after`)
 
 Verification's loop is BytesAsync's `checkEach`, shared with LHA, StuffIt, and XAR. Interleaved, three rounds each:

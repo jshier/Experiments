@@ -1,5 +1,7 @@
 import AppKit
 import ComposableArchitecture
+import Disk
+import IssueReporting
 import SwiftUI
 
 /// Unwrap: Archive Utility's job on the repository's native expanders.
@@ -9,6 +11,13 @@ import SwiftUI
 @main
 struct UnwrapApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
+    #if DEBUG
+    init() {
+        // A file system call on the main thread: a runtime warning in Xcode, a failure in the test that made it.
+        MainThreadCalls.report { reportIssue("\($0): a file system call on the main thread") }
+    }
+    #endif
 
     var body: some Scene {
         Settings {

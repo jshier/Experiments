@@ -1,4 +1,5 @@
 import Benchmark
+import BytesBenchmarking
 import NativeArchives
 
 // The archive layer's catalog, selection, and links over 170 K synthetic names shaped like Xcode.app's (`XcodeNames`,
@@ -95,7 +96,7 @@ let benchmarks: @Sendable () -> Void = {
     let zeroMallocs: [BenchmarkMetric: BenchmarkThresholds] = [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 0])]
     func configuration(iterations: Int, zero: Bool = false) -> Benchmark.Configuration {
         .init(
-            metrics: metrics, timeUnits: .microseconds, warmupIterations: 1, scalingFactor: .one, maxDuration: .seconds(5),
+            metrics: metrics, timeUnits: .microseconds, warmupIterations: 1, scalingFactor: .one, maxDuration: .seconds(3),
             maxIterations: iterations, thresholds: zero ? zeroMallocs : nil
         )
     }
@@ -121,7 +122,7 @@ let benchmarks: @Sendable () -> Void = {
     register(
         "Tree build 170K",
         configuration: .init(
-            metrics: metrics, timeUnits: .microseconds, warmupIterations: 1, scalingFactor: .one, maxDuration: .seconds(5), maxIterations: 20,
+            metrics: metrics, timeUnits: .microseconds, warmupIterations: 1, scalingFactor: .one, maxDuration: .seconds(3), maxIterations: 20,
             thresholds: logMallocs
         ),
         catalog, check: { $1.accountedEntries == $0.count && $1.entryCount == $0.count }
@@ -130,7 +131,7 @@ let benchmarks: @Sendable () -> Void = {
     register(
         "Tree append 170K in 1,024-row batches",
         configuration: .init(
-            metrics: metrics, timeUnits: .microseconds, warmupIterations: 1, scalingFactor: .one, maxDuration: .seconds(5), maxIterations: 20,
+            metrics: metrics, timeUnits: .microseconds, warmupIterations: 1, scalingFactor: .one, maxDuration: .seconds(3), maxIterations: 20,
             thresholds: logMallocs
         ),
         batches, check: { $1.accountedEntries == catalog.value.count && $1.entryCount == catalog.value.count }
@@ -175,6 +176,8 @@ let benchmarks: @Sendable () -> Void = {
     match("Match glob **/*.json", expected: nil) { EntrySelection(["**/*.json"]) }
     match("Match glob 100 mixed", expected: nil) { EntrySelection(mixedGlobs) }
 
+    packageBenchmarks()
+
     // Links: building a resolver (its name index), and resolving paths through a symbolic link.
     let links = Lazy { LinkFixture(names.value) }
     register("LinkResolver init 170K", configuration: configuration(iterations: 20), links) { LinkResolver($0.catalog) }
@@ -182,6 +185,7 @@ let benchmarks: @Sendable () -> Void = {
     register("LinkResolver resolve 10K", configuration: configuration(iterations: 20, zero: true), resolver, check: { $1 == $0.1.count }) {
         resolveAll($0.0, $0.1)
     }
+    BenchmarkLimit.enforce()
 }
 
 /// 100 globs (the glob benchmarks' mix): 30 extensions anywhere, 30 deep literal prefixes, 20 per-framework, 20

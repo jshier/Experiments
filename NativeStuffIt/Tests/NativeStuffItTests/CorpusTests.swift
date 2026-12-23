@@ -301,6 +301,38 @@ enum StuffItManifests {
     }
 }
 
+/// Records each difference between an extraction here and unar's of the archive `name`, leaving out the paths `refused` here: an
+/// item's data, resource fork, Finder type, creator, and flags, and modification time (but for `undated`'s, which have none).
+///
+/// - Returns: The items compared.
+func compareTrees(_ ours: URL, with theirs: URL, name: String, refused: Set<String> = [], undated: Set<String> = []) throws -> Int {
+    var compared = 0
+    let mine = try readTree(ours, including: [.contents, .attributes, .modification])
+    let reference = try readTree(theirs, including: [.contents, .attributes, .modification]).filter { !refused.contains($0.key) }
+    if Set(mine.keys) != Set(reference.keys) {
+        Issue.record("\(name): paths only here \(Set(mine.keys).subtracting(reference.keys).sorted()), only unar's \(Set(reference.keys).subtracting(mine.keys).sorted())")
+    }
+    for (path, item) in mine {
+        guard let other = reference[path] else { continue }
+        if item.contents != other.contents { Issue.record("\(name): \(path): data differs") }
+        if item.attributes?["com.apple.ResourceFork"] != other.attributes?["com.apple.ResourceFork"] {
+            Issue.record("\(name): \(path): resource fork differs")
+        }
+        let finder = item.attributes?["com.apple.FinderInfo"].map { Array($0.prefix(10)) }
+        let otherFinder = other.attributes?["com.apple.FinderInfo"].map { Array($0.prefix(10)) }
+        if finder != otherFinder { Issue.record("\(name): \(path): Finder info \(String(describing: finder)) vs unar's \(String(describing: otherFinder))") }
+        // Local times both, unar's with today's offset from UTC, these with the date's: an hour apart at most (since
+        // 1970: before, the zone's history differs more, Local Mean Time in 1904). A stored 0 is no date here (the
+        // time left as made) and 1904 for unar.
+        if !undated.contains(path), let time = item.modification?.seconds, let other = other.modification?.seconds, time > 0, other > 0,
+           ![0, 3600].contains(abs(time - other)) {
+            Issue.record("\(name): \(path): modified \(time) vs unar's \(other)")
+        }
+        compared += 1
+    }
+    return compared
+}
+
 /// Every sample this reads extracted by this package and by `unar` (XADMaster 1.10.x, which every sample here was checked
 /// with), item by item: the same paths, data, resource forks, Finder type, creator, and flags, and modification times (an hour apart at most:
 /// unar applies today's offset from UTC, this the date's). Entries this package
@@ -343,29 +375,7 @@ struct UnarComparisonTests {
             } catch {
                 continue
             }
-            let mine = try readTree(ours, including: [.contents, .attributes, .modification])
-            let reference = try readTree(theirs, including: [.contents, .attributes, .modification]).filter { !refused.contains($0.key) }
-            if Set(mine.keys) != Set(reference.keys) {
-                Issue.record("\(name): paths only here \(Set(mine.keys).subtracting(reference.keys).sorted()), only unar's \(Set(reference.keys).subtracting(mine.keys).sorted())")
-            }
-            for (path, item) in mine {
-                guard let other = reference[path] else { continue }
-                if item.contents != other.contents { Issue.record("\(name): \(path): data differs") }
-                if item.attributes?["com.apple.ResourceFork"] != other.attributes?["com.apple.ResourceFork"] {
-                    Issue.record("\(name): \(path): resource fork differs")
-                }
-                let finder = item.attributes?["com.apple.FinderInfo"].map { Array($0.prefix(10)) }
-                let otherFinder = other.attributes?["com.apple.FinderInfo"].map { Array($0.prefix(10)) }
-                if finder != otherFinder { Issue.record("\(name): \(path): Finder info \(String(describing: finder)) vs unar's \(String(describing: otherFinder))") }
-                // Local times both, unar's with today's offset from UTC, these with the date's: an hour apart at most (since
-                // 1970: before, the zone's history differs more, Local Mean Time in 1904). A stored 0 is no date here (the
-                // time left as made) and 1904 for unar.
-                if let time = item.modification?.seconds, let other = other.modification?.seconds, time > 0, other > 0,
-                   ![0, 3600].contains(abs(time - other)) {
-                    Issue.record("\(name): \(path): modified \(time) vs unar's \(other)")
-                }
-                compared += 1
-            }
+            compared += try compareTrees(ours, with: theirs, name: name, refused: refused)
         }
         print("compared \(compared) items with unar")
         #expect(compared > 500)

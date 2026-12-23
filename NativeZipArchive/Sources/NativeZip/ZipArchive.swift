@@ -147,7 +147,8 @@ enum ZipAttributes {
 enum ZipFlags {
     /// Bit 0: the entry is encrypted.
     static var encrypted: BitFlag { BitFlag(bit: 0) }
-    /// Bit 1, for LZMA entries: the stream ends with an end marker.
+    /// Bit 1, for LZMA entries: the stream ends with an end marker. (Implode's bits 1 and 2 are
+    /// `PKZIPCoding`'s to read.)
     static var lzmaEndMarker: BitFlag { BitFlag(bit: 1) }
     /// Bit 3: a data descriptor follows the payload (and the traditional cipher's check byte is the time's high byte).
     static var dataDescriptor: BitFlag { BitFlag(bit: 3) }
@@ -177,7 +178,7 @@ enum ExtraField: UInt16 {
 
 /// A zip archive, memory-mapped and indexed by its central directory.
 ///
-/// Reads stored, deflated, Deflate64, bzip2, LZMA, and xz entries, ZIP64, traditional and WinZip AES
+/// Reads stored, shrunk, reduced, imploded, deflated, Deflate64, bzip2, LZMA, and xz entries, ZIP64, traditional and WinZip AES
 /// encryption, and archives with data before them (self-extracting archives). It's `Sendable`: the mapping is
 /// immutable, so entries can be read from several tasks at once.
 ///
@@ -189,6 +190,12 @@ public struct ZipArchive: Sendable {
     public enum Method {
         /// Method 0: no compression.
         public static let stored: UInt16 = 0
+        /// Method 1: PKZIP 1's Shrink (LZW).
+        public static let shrunk: UInt16 = 1
+        /// Methods 2 through 5: its Reduce, at levels 1 through 4.
+        public static let reduced: ClosedRange<UInt16> = 2...5
+        /// Method 6: its Implode.
+        public static let imploded: UInt16 = 6
         /// Method 8: raw DEFLATE (RFC 1951).
         public static let deflated: UInt16 = 8
         /// Method 9: Deflate64 ("enhanced deflating"): a 64 KB window and matches up to 65,538 bytes.
@@ -206,7 +213,7 @@ public struct ZipArchive: Sendable {
         public static let aes: UInt16 = 99
 
         /// Whether entries with `method` can be decompressed: stored, LZMA (its format is read from the payload), and
-        /// every method BytesCompression maps to a format (`DecompressionFormat(zipMethod:uncompressedSize:)`).
+        /// every method BytesCompression maps to a format (`DecompressionFormat(zipMethod:uncompressedSize:flags:)`).
         public static func isSupported(_ method: UInt16) -> Bool {
             method == stored || method == lzma || DecompressionFormat(zipMethod: method, uncompressedSize: nil) != nil
         }
@@ -215,9 +222,9 @@ public struct ZipArchive: Sendable {
         public static func name(_ method: UInt16) -> String {
             switch method {
             case stored: "Stored"
-            case 1: "Shrunk"
-            case 2...5: "Reduced"
-            case 6: "Imploded"
+            case shrunk: "Shrunk"
+            case reduced: "Reduced"
+            case imploded: "Imploded"
             case deflated: "Deflated"
             case deflate64: "Deflate64"
             case bzip2: "BZip2"
@@ -1019,7 +1026,7 @@ public extension ZipArchive {
             guard written == entry.uncompressedSize else {
                 throw .sizeMismatch(entry.path, expected: entry.uncompressedSize, actual: written)
             }
-            crc = decoder.checksum(of: range, in: file)
+            crc = ZipDecoder.checksum(of: range, in: file, readsWhole: decoder.readsWhole)
             try body(file.bytes.extracting(range))
         } else {
             try decoder.decode(of: file, range, entry: entry, password: password) { chunk throws(ZipError) in
@@ -1096,7 +1103,7 @@ public extension ZipArchive {
             var position = range.lowerBound
             while position < range.upperBound {
                 let run = volumes!.parts.run(at: position..<range.upperBound)
-                crc = decoder.checksum(of: run.range, in: run.file, continuing: crc)
+                crc = ZipDecoder.checksum(of: run.range, in: run.file, readsWhole: decoder.readsWhole, continuing: crc)
                 do throws(Failure) { try body(run.bytes) } catch { throw .body(error) }
                 position += run.range.count
             }
@@ -1107,7 +1114,7 @@ public extension ZipArchive {
             guard written == entry.uncompressedSize else {
                 throw .zip(.sizeMismatch(entry.path, expected: entry.uncompressedSize, actual: written))
             }
-            crc = decoder.checksum(of: range, in: file)
+            crc = ZipDecoder.checksum(of: range, in: file, readsWhole: decoder.readsWhole)
             do throws(Failure) { try body(payload) } catch { throw .body(error) }
         } else {
             do throws(ZipError) {

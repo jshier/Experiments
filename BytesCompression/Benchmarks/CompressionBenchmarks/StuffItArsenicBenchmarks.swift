@@ -82,7 +82,7 @@ func registerStuffItArsenicBenchmarks() {
     }
     guard StuffItArsenicFixture.available else { return }
     let configuration = Benchmark.Configuration(
-        metrics: [.wallClock, .instructions, .throughput], maxDuration: .seconds(5), maxIterations: 20
+        metrics: [.wallClock, .instructions, .throughput], maxDuration: .seconds(3), maxIterations: 20
     )
     register("StuffIt Arsenic decode (4 forks, 2.95 MB)", configuration: configuration, fixture, check: { $1 == $0.decodedSize }) { f in
         f.decode()
@@ -100,7 +100,7 @@ func registerStuffItArsenicAllocationBenchmarks() {
     let configuration = Benchmark.Configuration(
         metrics: [.mallocCountTotal, .syscalls, .contextSwitches],
         warmupIterations: 1,
-        maxDuration: .seconds(5),
+        maxDuration: .seconds(3),
         maxIterations: 5,
         thresholds: [.mallocCountTotal: zero, .syscalls: zero, .contextSwitches: zero]
     )

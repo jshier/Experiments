@@ -1,7 +1,8 @@
 # Archive formats still to support (2026-12-22)
 
-**Revised the same afternoon**, after 1.4.0. Items 2 to 6 of the morning's list (below, kept for its findings) were built that day.
-This is the list now.
+**Revised twice that day.** Items 2 to 6 of the morning's list (below, kept for its findings) went into 1.4.0; the six small ones the
+afternoon added or left (sparse tars, `.pkg` and `.mpkg`, 7z's and RAR's self-extractors, `winmail.dat`, Compact Pro, ZIP's Shrink, Reduce, and
+Implode) were built that evening (`Small-Formats-Plan-2026-12-22.md`). This is the list now.
 
 ## What's left, in priority order
 
@@ -10,16 +11,10 @@ Checked by making one of each and running `unwrap test`, by `7zz i` and Archive 
 
 | # | Format | Why here | What's missing | Size |
 |--:|---|---|---|---|
-| 1 | Sparse files in tar | **macOS's own `tar` writes them** for any file with holes (VM, simulator, and Docker disks), and one refuses the whole archive | pax `GNU.sparse` 0.0, 0.1, 1.0; GNU's type `S`; holes left as holes on disk | Small |
-| 2 | `.pkg`, `.mpkg` | The most common Mac file we recognize and refuse; every decoder exists | Component discovery, four payload forms ("Findings" below) | Small |
-| 3 | `.zipx` with PPMd (98) | The last method current tools write in ZIPs that we lack | PPMd variant I | Medium |
-| 4 | StuffIt X's preprocessors | 11 of the 74 `.sitx` samples need them, and `unar` reads those | English, M68k, x86; no specification, and `unar` is LGPL (not a source) | Large |
-| 5 | 7z and RAR self-extractors | 7z's `.exe`; RAR's Linux ones | Finding the archive in the program (`PortableExecutable` has the PE half) | Small |
-| 6 | `winmail.dat` (TNEF) | Outlook's attachments, which Mail shows as one useless file; BetterZip opens it | A small tagged container; attachments are stored | Small |
-| 7 | Compact Pro (`.cpt`) | Classic Mac, beside StuffIt; `unar` and Keka read it | Container, RLE, LZH | Small |
-| 8 | ZIP Shrink, Reduce, Implode (1–6) | PKZIP 1.x's archives | Three small decoders | Small |
-| 9 | ARJ, Zoo, ARC; LHA's lh2, lh3, PMarc | DOS and CP/M; 10 of our LHA samples | Containers, small decoders | Medium |
-| 10 | `.msi` | Usually cabinets in a compound file; Keka reads it | The compound file and its tables | Medium |
+| 1 | `.zipx` with PPMd (98) | The last method current tools write in ZIPs that we lack | PPMd variant I | Medium |
+| 2 | StuffIt X's preprocessors | 11 of the 74 `.sitx` samples need them, and `unar` reads those | English, M68k, x86; no specification, and `unar` is LGPL (not a source) | Large |
+| 3 | ARJ, Zoo, ARC; LHA's lh2, lh3, PMarc | DOS and CP/M; 10 of our LHA samples | Containers, small decoders | Medium |
+| 4 | `.msi` | Usually cabinets in a compound file; Keka reads it | The compound file and its tables | Medium |
 
 **Needs samples or reverse engineering**: StuffIt X's encryption and method 7 (`StuffIt-Plan-2026-12-12.md`); RAR 1.3's compression. **No other
 user found**: 7z's LZ5, Lizard, and Brotli with large windows.
@@ -27,8 +22,8 @@ user found**: 7z's LZ5, Lizard, and Brotli with large windows.
 **The user's call**: `.iso`. Images have been out of scope, and macOS mounts it, but The Unarchiver, Keka, BetterZip, and 7-Zip all extract
 it. `.dmg` stays out: macOS mounts every kind.
 
-**Two wrong answers the sweep found**, both fixed after 1.4.0: sparse and multi-volume tars were called invalid (they're valid; now
-"unsupported"), and a disk image whose first block starts like an LZFSE, xz, or bzip2 file was taken for one (16 KB of an LZFSE image
+**Two wrong answers the sweep found**, both fixed after 1.4.0: sparse and multi-volume tars were called invalid (they're valid; sparse ones
+are read now, multi-volume ones "unsupported"), and a disk image whose first block starts like an LZFSE, xz, or bzip2 file was taken for one (16 KB of an LZFSE image
 came out as if whole; an xz one was called damaged). Of the archives `unwrap` calls damaged, `unrar` 7.30 passes no RAR but those of RAR
 1.3 (named unsupported), and what `7zz` or `unar` still pass is malformed by its own project's tests (libarchive's, Go's, unrar's).
 One difference stands: a RAR5 archive cut exactly before its end block is "All OK" to `unrar`, and has a warning from us.
@@ -43,14 +38,12 @@ macOS 27.3.1. Demand is judgement, not measurement: no usage numbers were found.
 
 | # | Format | What's missing | Size | Compare with |
 |--:|---|---|---|---|
-| 1 | `.pkg`, `.mpkg` | Component discovery and payload expansion; every decoder exists | Small | `pkgutil --expand-full` |
 | 2 | Split sets: `.z01`…`.zip`, `.7z.001`, StuffIt's | One reader over several files; set detection beyond RAR's names | Medium | `7zz`, `unar` |
 | 3 | 7z with Zstandard, Brotli, LZ4 coders | Mapping coders to decoders we have (named in errors today) | Small | 7-Zip-zstd |
 | 4 | `.deb`, `.rpm` | The `ar` container; RPM's header; RPM's own cpio variant | Small | `7zz`, `unar`, `bsdtar` |
 | 5 | `.cab` | Container, MSZIP's 32 KB blocks over DEFLATE, new LZX and Quantum decoders | Medium | `7zz`, `unar`, `bsdtar` |
 | 6 | `.lzh`, `.lha` | Container (header levels 0–3), the static Huffman methods (`-lh4-` to `-lh7-`) | Medium | `7zz`, `unar`, `bsdtar` |
 | 7 | `.zipx` PPMd (98) | PPMd variant I; we have H (7z, RAR) and G (StuffIt X) | Medium | `7zz` |
-| 8 | Compact Pro (`.cpt`) | Container, RLE and LZH | Small | `unar` |
 | 9 | ZIP Shrink, Reduce, Implode (1–6) | Three small 1990s decoders | Small | `unar`, `7zz` |
 | 10 | ARJ, Zoo, ARC | Containers; ARJ and Zoo share most of LHA's decoder, so after 6 | Medium | `7zz` (ARJ), `unar` |
 

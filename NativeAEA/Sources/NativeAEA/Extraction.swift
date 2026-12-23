@@ -122,10 +122,12 @@ public struct AEAExtractionOptions: Sendable {
     public var disk: ExtractionSettings
     /// How files are stored: compressed as the archive asks, or not.
     public var diskCompression = DiskCompressionMode.archived
-    /// Replace existing files and links (otherwise an existing one is an error). Existing directories are reused.
-    public var overwrite = false
+    /// What happens to an entry where a file or link already is. Existing directories are reused.
+    public var existingItems = ExistingItemPolicy.fail
     /// Restore the archived owner and group (root only).
     public var restoresOwnership = false
+    /// Keep setuid, setgid, and sticky bits. On by default, as `aa extract` keeps them; `pkgutil` clears all three from a package's.
+    public var keepsSpecialBits = true
     /// Create entries relative to their parent directory's descriptor (each directory opened once) instead of by path
     /// from the destination (Disk's `DirectoryResolution.descriptors`). Off by default: it measured 3% slower on Xcode
     /// (an `open` per directory on the walker's critical path).
@@ -155,6 +157,10 @@ public struct AEAExtractionOptions: Sendable {
     /// ``AEAStatistics/failures``, or thrown once everything else is extracted when the first failure stops the
     /// extraction), and the walk fails (``AEAError/invalidArchive(_:)``) once the paths of those not held take as much.
     public var maximumMetadataByteCount = 256 << 20
+    /// For an archive that's one of several extracted as one (a package's payloads), the bytes its caller put in the progress's
+    /// totals for it (``StreamArchive/estimatedByteCount``): its exact totals then take their place, the others' staying.
+    /// `nil` (the default): the progress is this extraction's alone, its totals set.
+    public var countedBytes: Int?
     /// Which entries to extract (`nil`: every entry), asked once per entry, in the walk's order, on the walking task
     /// (Disk's `EntryFilter`). An entry it refuses isn't planned or counted: its data is decoded (the stream has no
     /// index) and passed over, and its `._NAME` AppleDouble attributes go with it. A selected hard link whose file was
@@ -192,10 +198,10 @@ public struct AEAExtractionOptions: Sendable {
     /// Disk's settings for the destination: Apple's extractors' (`aa extract`, `xip --expand`).
     func destination(quarantine: Quarantine?, quarantinesDestination: Bool) -> DestinationOptions {
         var options = DestinationOptions()
-        options.existingItems = overwrite ? .replace : .fail
+        options.existingItems = existingItems
         // The archived mode exactly, special bits included, as `aa extract` restores it.
         options.permissions = .exact
-        options.keepsSpecialBits = true
+        options.keepsSpecialBits = keepsSpecialBits
         options.restoresOwnership = restoresOwnership
         // Devices as root (`aa extract` makes them); otherwise skipped and counted.
         options.allowsDevices = true
@@ -285,6 +291,8 @@ public enum StreamFormat: Sendable {
     case xipCpio
     /// cpio (odc, newc, crc): a `.cpio` or `.cpgz`.
     case cpio
+    /// cpio whose files over 8 GB are in members of `memberSize` bytes: a package's `LargeSegmentedPayload`.
+    case segmentedCpio(memberSize: Int)
     /// tar (v7, ustar, pax, GNU): a `.tar` or a compressed tar.
     case tar
     /// `ar` (BSD and GNU long names): a `.a` or `.ar`, a `.deb`'s container.
@@ -297,6 +305,14 @@ public enum StreamFormat: Sendable {
 }
 
 extension StreamFormat {
+    var isXIP: Bool { if case .xipCpio = self { true } else { false } }
+    var isTar: Bool {
+        switch self {
+        case .tar, .splitTar: true
+        default: false
+        }
+    }
+
     /// Walks `source`'s entries into `sink` with this format's walker.
     nonisolated(nonsending) func walk<Sink: ArchiveSink & ~Copyable>(
         _ source: some ChunkSource, into sink: inout Sink, files: RPMHeader? = nil
@@ -305,6 +321,7 @@ extension StreamFormat {
         case .appleArchive: try await ArchiveWalker.walk(source, into: &sink)
         case .xipCpio: try await CpioWalker.walk(source, into: &sink, policy: .xip)
         case .cpio: try await CpioWalker.walk(source, into: &sink, policy: .archive)
+        case let .segmentedCpio(size): try await CpioWalker.walk(source, into: &sink, policy: .segmented(memberSize: size))
         case .tar: try await TarWalker.walk(source, into: &sink)
         case .ar: try await ArWalker.walk(source, into: &sink)
         case .rpm:
@@ -364,7 +381,7 @@ public enum Extractor {
         expectedBytes: Int, reader: any RewalkableArchive?, package: PackageWalk?
     ) async throws(AEAError) -> AEAStatistics {
         let started = MonotonicClock.now
-        options.disk.progress?.setExpected(entries: 0, bytes: max(0, expectedBytes))
+        if options.countedBytes == nil { options.disk.progress?.setExpected(entries: 0, bytes: max(0, expectedBytes)) }
         let outcome: Result<AEAStatistics, AEAError> = await source.withDecoding { _ in
             do throws(AEAError) {
                 return try await .success(walkAndExtract(source, format: format, into: target, options: options, reader: reader, package: package))
@@ -395,7 +412,7 @@ public enum Extractor {
         // tar's attachments by path came to the late files from the first walk (``ExtractionSink/applyHeldAttachments()``).
         var sink = LateFileSink(
             planner, files: files, late: late, lateControl: lateControl, options: options, diskCompression: compression,
-            attachesByPath: format != .tar && format != .splitTar
+            attachesByPath: !format.isTar
         )
         // A `.deb`'s control archive too, when a refused file is in it (its entries' offsets marked).
         var controlFailure: AEAError?
@@ -457,8 +474,8 @@ public enum Extractor {
                 (planner: inout Planner<SegmentContents>) async throws(AEAError) in
                 // The sink holds the planner while the walk runs, and hands it back after.
                 var sink = ExtractionSink(
-                    planner, pool: pool, options: options, keepsDirectoryTimes: format != .xipCpio || options.restoresXIPDirectoryTimes,
-                    linksByPath: format == .tar || format == .splitTar
+                    planner, pool: pool, options: options, keepsDirectoryTimes: !format.isXIP || options.restoresXIPDirectoryTimes,
+                    linksByPath: format.isTar
                 )
                 var failure: AEAError?
                 do throws(AEAError) {
@@ -538,6 +555,7 @@ public enum Extractor {
 /// Files' contents as Disk's writers get them: ranges of decoded segment buffers, each held by a reference the job
 /// owns (the walker retains a buffer for each job that names it; the writer releases it once written).
 ///
+/// A sparse tar file is pieces too, whatever its size (``Contents`` with no buffer for one that's all a hole).
 /// A whole file is one range; a small file across a segment boundary is two, written as two `FileOutput.write`s
 /// (Disk gathers them in the writer's staging buffer); a large file is a piece per segment (Disk's `PieceSource`),
 /// compressed in place over its own consumed bytes, which no one else reads.
@@ -644,6 +662,8 @@ struct FilterState {
     struct Refused {
         var headerOffset: Int
         var size: Int
+        /// The bytes stored of it: its size, or a sparse file's without its holes.
+        var storedByteCount: Int
     }
 
     /// A file made after the walk, in a second walk: a refused file's entry (data, metadata, blobs, a `._NAME` given by
@@ -654,9 +674,12 @@ struct FilterState {
         var tag: Int
         /// The file's other selected names, linked to it.
         var links: [(path: [UInt8], tag: Int)] = []
-        /// The links' own blobs (merged into their entries): added to the file, as to the inode the links share.
+        /// The links' own blobs (merged into their entries): added to the file, as to the inode the links share. The ACL is the
+        /// first link's that has one, for a file without its own; or one given by the file's path, which replaces its own, as
+        /// attachments by path do.
         var extendedAttributes: [UInt8] = []
         var accessControlList: [UInt8] = []
+        var replacesAccessControlList = false
     }
 
     let filter: any EntryFilter
@@ -767,9 +790,12 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
     private let mode: DiskCompressionMode
     private let restoresOwnership: Bool
     private let restoresDestinationMetadata: Bool
+    private let stopsOnFirstFailure: Bool
     /// Whether directories get their archived times (not a `.xip`'s, unless asked).
     private let keepsDirectoryTimes: Bool
     private let progress: ExtractionProgress?
+    /// ``AEAExtractionOptions/countedBytes``.
+    private let countedBytes: Int?
     /// Files up to this size are written whole even when they cross a segment boundary (they span two at most).
     private var smallSpanLimit: Int
     /// The segments' size: every piece of a large file but the first and last is a whole segment.
@@ -815,6 +841,11 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
     /// The exact totals, known once the walk ends: entries to make, bytes to write (saturating: sizes are the
     /// archive's claims).
     private var planned = ExpectedWork()
+    /// The last piece so far of a file that may go on past its entry's size (``AAEntryHeader/mayContinue``), and where it goes: planned
+    /// once the next piece comes, or the entry ends and it's the last (its reference held; its buffer is the one the walk is in).
+    private var lastPiece: (contents: SegmentContents.Contents, fileOffset: Int)?
+    /// What such files hold more than their entries say.
+    private var continuedBytes = 0
     /// What a filtered extraction keeps (``AEAExtractionOptions/filter``); `nil` without a filter.
     private var filtering: FilterState?
 
@@ -831,8 +862,10 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
         mode = options.diskCompression
         restoresOwnership = options.restoresOwnership
         restoresDestinationMetadata = options.restoresDestinationMetadata
+        stopsOnFirstFailure = options.disk.stopsOnFirstFailure
         self.keepsDirectoryTimes = keepsDirectoryTimes
         progress = options.disk.progress
+        countedBytes = options.countedBytes
         segmentSize = pool.blockCapacity
         maximumMetadataByteCount = options.maximumMetadataByteCount
         // A batch of chunks (1 MiB, Disk's staging buffer), or a segment if that's smaller.
@@ -869,8 +902,14 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
     /// totals if the walk got to the end, and hands the planner back.
     consuming func finish(walked: Bool) -> Planner<SegmentContents> {
         if let pending { holder.release(pending) }
+        if let lastPiece { holder.release(lastPiece.contents) }
         if walked, let progress {
-            progress.setExpected(entries: planned.entries, bytes: planned.bytes)
+            let bytes = planned.bytes.addingSaturating(continuedBytes)
+            if let countedBytes {
+                progress.addExpected(entries: planned.entries, bytes: bytes - countedBytes)
+            } else {
+                progress.setExpected(entries: planned.entries, bytes: bytes)
+            }
         }
         return planner
     }
@@ -945,7 +984,8 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
             case .regularFile:
                 let size = entry.data?.count ?? 0
                 statistics.files += 1
-                statistics.fileBytes += size
+                // (Saturating: a sparse file's size is only the archive's word.)
+                statistics.fileBytes = statistics.fileBytes.addingSaturating(size)
                 diskCompression.count(entry.diskCompression)
                 if let id = entry.hardLinkCluster {
                     statistics.hardLinks += 1
@@ -963,7 +1003,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                 storage = mode.storage(entry.diskCompression)
                 attachments = hasBlobs
                 acceptsBlobs = hasBlobs
-                planned.addEntry(fileBytes: UInt64(size))
+                planned.addEntry(fileBytes: UInt64(entry.storedDataByteCount))
             case .directory:
                 statistics.directories += 1
                 // The destination itself: left as it is (as before Disk; `aa extract` compares the same) unless asked.
@@ -995,6 +1035,47 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                 statistics.otherEntries += 1
                 statistics.skippedEntries += 1
             }
+        }
+    }
+
+    /// Nothing is planned for it: the walk's failure, thrown if the first stops the extraction, else kept.
+    nonisolated(nonsending) mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) async throws(AEAError) {
+        // Taken as an entry of a kind that's passed over: a filter is asked about it, and it gets its number.
+        var passed = entry
+        passed.type = .metadata
+        passed.data = nil
+        let counted = statistics
+        try await self.entry(passed, header: header, buffer: buffer)
+        guard !skipContents else { return }
+        skipContents = true
+        if stopsOnFirstFailure { throw problem }
+        statistics.otherEntries = counted.otherEntries
+        statistics.skippedEntries = counted.skippedEntries
+        statistics.damagedEntries.append(DamagedEntry(entry, header: header, problem))
+    }
+
+    /// A sparse file, whatever its size, is planned as a large file is, and never compressed: opened now, as its first bytes may
+    /// be a hole, or all of them.
+    nonisolated(nonsending) mutating func sparse(_ map: SparseMap) async throws(AEAError) {
+        guard !skipContents else { return }
+        let pathStorage = path
+        try await rethrowingAsync(as: { AEAError($0) }) { () async throws(DiskError) in
+            let file = try await planner.beginSparseFile(
+                EntryPath(validating: pathStorage.span.bytes.extracting(0..<pathCount)), map: map, nothing: SegmentContents.Contents(),
+                metadata: metadata, attachments: attachments, hardLinked: cluster != nil, tag: tag
+            )
+            largeFile = file
+            token = file.entry
+        }
+    }
+
+    nonisolated(nonsending) mutating func sparseData(_ bytes: RawSpan, offset: Int, storedOffset: Int, buffer: Int, segment: Int) async throws(AEAError) {
+        guard let largeFile, !skipContents else { return }
+        pool.retain(buffer)
+        let count = bytes.byteCount
+        let contents = SegmentContents.Contents(buffer: named(buffer), offset: offset, count: count)
+        try await rethrowingAsync(as: { AEAError($0) }) { () async throws(DiskError) in
+            try await planner.piece(contents, of: largeFile, at: storedOffset, count: count)
         }
     }
 
@@ -1036,13 +1117,13 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
             return
         }
         try await rethrowingAsync(as: { AEAError($0) }) { () async throws(DiskError) in
-            if fileOffset == 0, count == size {
+            if fileOffset == 0, count == size, !entry.mayContinue {
                 // The whole file in one buffer: one job.
                 pool.retain(buffer)
                 try await planFile(size: size, contents: SegmentContents.Contents(buffer: named(buffer), offset: offset, count: count))
                 return
             }
-            if fileOffset == 0, size <= smallSpanLimit {
+            if fileOffset == 0, size <= smallSpanLimit, !entry.mayContinue {
                 // A small file across a segment boundary: one job with two ranges, queued with the second.
                 pool.retain(buffer)
                 pending = SegmentContents.Contents(buffer: named(buffer), offset: offset, count: count)
@@ -1051,7 +1132,10 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
             if fileOffset == 0 {
                 // A large file: opened now, written a piece per segment as they arrive (pieces compress in parallel).
                 let pathStorage = path
-                let file = try await planner.beginLargeFile(
+                let file = entry.mayContinue ? try await planner.beginStreamedFile(
+                    EntryPath(validating: pathStorage.span.bytes.extracting(0..<pathCount)), metadata: metadata, attachments: attachments,
+                    hardLinked: cluster != nil, tag: tag
+                ) : try await planner.beginLargeFile(
                     EntryPath(validating: pathStorage.span.bytes.extracting(0..<pathCount)), size: size, metadata: metadata, storage: storage,
                     first: bytes, // This piece, in the walker's buffer, for the call.
                     minimumPieceSize: segmentSize, attachments: attachments, hardLinked: cluster != nil, tag: tag
@@ -1062,7 +1146,14 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
             }
             guard let largeFile else { return }
             pool.retain(buffer)
-            try await planner.piece(SegmentContents.Contents(buffer: named(buffer), offset: offset, count: count), of: largeFile, at: fileOffset, count: count)
+            let contents = SegmentContents.Contents(buffer: named(buffer), offset: offset, count: count)
+            if entry.mayContinue {
+                let earlier = lastPiece
+                lastPiece = (contents, fileOffset)
+                if let earlier { try await planner.piece(earlier.contents, of: largeFile, at: earlier.fileOffset, count: earlier.contents.count) }
+                return
+            }
+            try await planner.piece(contents, of: largeFile, at: fileOffset, count: count)
         }
     }
 
@@ -1149,7 +1240,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                 }
             } else if headerOffset >= 0 {
                 // A file's entry (empty or not), walked again if a selected link needs it.
-                let refused = FilterState.Refused(headerOffset: headerOffset, size: size)
+                let refused = FilterState.Refused(headerOffset: headerOffset, size: size, storedByteCount: entry.storedDataByteCount)
                 if let id = entry.hardLinkCluster {
                     if filtering!.refusedClusters[id] == nil { filtering!.refusedClusters[id] = refused }
                 } else if filtering!.linksByPath {
@@ -1212,8 +1303,8 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
             if filtering!.linksByPath { filtering!.latePaths[FilterState.normalized(name)] = filtering!.lateFiles.count }
             filtering!.lateFiles.append(FilterState.LateFile(refused: refused, path: [UInt8](copying: name), tag: tag))
             statistics.files += 1
-            statistics.fileBytes += refused.size
-            planned.addEntry(fileBytes: UInt64(refused.size))
+            statistics.fileBytes = statistics.fileBytes.addingSaturating(refused.size)
+            planned.addEntry(fileBytes: UInt64(refused.storedByteCount))
         }
         return .late
     }
@@ -1253,7 +1344,10 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                 }
             } else if let late = lateFile(refusedAt: item.path) {
                 filtering!.lateFiles[late].extendedAttributes.append(contentsOf: item.attributes)
-                filtering!.lateFiles[late].accessControlList.append(contentsOf: item.accessControlList)
+                if !item.accessControlList.isEmpty {
+                    filtering!.lateFiles[late].accessControlList = item.accessControlList
+                    filtering!.lateFiles[late].replacesAccessControlList = true
+                }
             }
         }
         var lost = Set<Int>()
@@ -1310,9 +1404,16 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
 
     nonisolated(nonsending) mutating func endEntry() async throws(AEAError) {
         try await rethrowingAsync(as: { AEAError($0) }) { () async throws(DiskError) in
-            if entry.type == .regularFile, !skipContents, (entry.data?.count ?? 0) == 0 {
+            if entry.type == .regularFile, !skipContents, (entry.data?.count ?? 0) == 0, !entry.isSparse {
                 // An empty file: no data callbacks came.
                 try await planFile(size: 0, contents: SegmentContents.Contents())
+            }
+            if let last = lastPiece, let largeFile {
+                lastPiece = nil
+                let more = last.fileOffset + last.contents.count - (entry.data?.count ?? 0)
+                statistics.fileBytes += more
+                continuedBytes = continuedBytes.addingSaturating(more)
+                try await planner.piece(last.contents, of: largeFile, at: last.fileOffset, count: last.contents.count, isLast: true)
             }
             if filtering != nil, filtering!.currentLate >= 0 {
                 // A selected hard link made after the walk: its own blobs go to its file.
@@ -1320,7 +1421,8 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                 filtering!.currentLate = -1
                 if acceptsBlobs, !blobs.isEmpty, !filtering!.currentIsDuplicate {
                     filtering!.lateFiles[late].extendedAttributes.append(contentsOf: blobs[extendedAttributes])
-                    filtering!.lateFiles[late].accessControlList.append(contentsOf: blobs[accessControlList])
+                    // An ACL is the whole of one: two lists together would give the file each entry twice.
+                    if filtering!.lateFiles[late].accessControlList.isEmpty { filtering!.lateFiles[late].accessControlList = Array(blobs[accessControlList]) }
                 }
                 return
             }
@@ -1359,6 +1461,7 @@ struct LateFileSink: ArchiveSink, ~Copyable {
     private var metadata = EntryMetadata()
     private var storage = Storage.plain
     private var largeFile: LargeFileToken?
+    private var isSparse = false
     private var pending: SegmentContents.Contents?
     private var token = EntryToken.none
     private var blobs: [UInt8] = []
@@ -1443,6 +1546,37 @@ struct LateFileSink: ArchiveSink, ~Copyable {
         if blobs.capacity > 1 << 20 { blobs = [] } else { blobs.removeAll(keepingCapacity: true) }
         blobs.reserveCapacity((entry.extendedAttributes?.count ?? 0) + (entry.accessControlList?.count ?? 0))
         byPath[FilterState.normalized(header.extracting(range.offset..<(range.offset + range.count)))] = index
+        isSparse = entry.isSparse
+    }
+
+    /// None is made here: the first walk said it.
+    nonisolated(nonsending) mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) async throws(AEAError) {
+        nextHeaderOffset = -1
+        current = -1
+    }
+
+    /// As the first walk plans one (``ExtractionSink``).
+    nonisolated(nonsending) mutating func sparse(_ map: SparseMap) async throws(AEAError) {
+        guard current >= 0 else { return }
+        let file = files[current]
+        try await rethrowingAsync(as: { AEAError($0) }) { () async throws(DiskError) in
+            let large = try await planner.beginSparseFile(
+                EntryPath(validating: file.path.span.bytes), map: map, nothing: SegmentContents.Contents(), metadata: metadata, attachments: true,
+                hardLinked: !file.links.isEmpty, tag: file.tag
+            )
+            largeFile = large
+            token = large.entry
+        }
+    }
+
+    nonisolated(nonsending) mutating func sparseData(_ bytes: RawSpan, offset: Int, storedOffset: Int, buffer: Int, segment: Int) async throws(AEAError) {
+        guard current >= 0, let pool, let largeFile else { return }
+        pool.retain(buffer)
+        let count = bytes.byteCount
+        let contents = SegmentContents.Contents(buffer: named(buffer), offset: offset, count: count)
+        try await rethrowingAsync(as: { AEAError($0) }) { () async throws(DiskError) in
+            try await planner.piece(contents, of: largeFile, at: storedOffset, count: count)
+        }
     }
 
     /// Queues the current file (with attachments: its blobs, its links', or a `._NAME` after it, which only the rest of
@@ -1539,12 +1673,16 @@ struct LateFileSink: ArchiveSink, ~Copyable {
         let index = current
         let file = files[index]
         try await rethrowingAsync(as: { AEAError($0) }) { () async throws(DiskError) in
-            if file.refused.size == 0 { try await planFile(size: 0, contents: SegmentContents.Contents()) }
+            if file.refused.size == 0, !isSparse { try await planFile(size: 0, contents: SegmentContents.Contents()) }
             guard token != .none else { return }
             if !extendedAttributes.isEmpty { try planner.addExtendedAttributes(blobs.span.bytes.extracting(extendedAttributes), to: token) }
-            if !accessControlList.isEmpty { try planner.addAccessControlList(blobs.span.bytes.extracting(accessControlList), to: token) }
             if !file.extendedAttributes.isEmpty { try planner.addExtendedAttributes(file.extendedAttributes.span.bytes, to: token) }
-            if !file.accessControlList.isEmpty { try planner.addAccessControlList(file.accessControlList.span.bytes, to: token) }
+            // One ACL: a second would be added to it (``Planner/addAccessControlList(_:to:)`` takes one in parts).
+            if !accessControlList.isEmpty, !file.replacesAccessControlList {
+                try planner.addAccessControlList(blobs.span.bytes.extracting(accessControlList), to: token)
+            } else if !file.accessControlList.isEmpty {
+                try planner.addAccessControlList(file.accessControlList.span.bytes, to: token)
+            }
             for link in file.links {
                 try planner.hardLink(EntryPath(validating: link.path.span.bytes), to: token, tag: link.tag)
             }

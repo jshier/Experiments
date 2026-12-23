@@ -10,6 +10,43 @@ swift package --disable-sandbox benchmark baseline update NAME --no-progress
 ../Tools/slim-baselines . && ../Tools/bench-table . selection-before selection-after
 ```
 
+## 2026-12-22: installer packages (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; other agents building, so instructions, one run each, not times)
+
+`unwrap extract -d` against `pkgutil --expand-full`, release build, warm:
+
+| Package | Stored | Items | `unwrap` | `pkgutil` |
+|---|--:|--:|--:|--:|
+| Xcode's CoreTypes | 313 MB | 564 | **5,736 M** | 9,460 M |
+| Xcode's XcodeSystemResources | 170 MB | 3,499 | **13,959 M** | 15,898 M |
+| Xcode's MobileDevice | 16 MB | 195 | **634 M** | 1,034 M |
+| Xcode's MobileDeviceDevelopment | 180 KB | 31 | 102 M | **95 M** |
+| 100 components of 4 files and 2 scripts | 163 KB | 1,302 | **1,654 M** | 14,030 M |
+| one component of the same files | | 1,304 | **1,493 M** | 2,275 M |
+
+Not ahead on the smallest: a launch of `unwrap` alone is about 60 M (`Unwrap/RESULTS.md`).
+
+**What a component costs.** The same 1,300 items as one component and as 100 (200 payloads and scripts, each an extraction of its own), three runs each: 1,503–1,618 M
+instructions against 1,607–1,632 M (3% apart), 6.5–7.2 MB of peak footprint against 7.6–12.1 MB. The instructions are the files' (APFS): a part's own set-up is about 0.3 M
+and 88 mallocs (`Package-product-100`). Parts take turns, about 0.4 ms each of wall under load; running small ones side by side would give up one part's memory at a time: not done.
+
+**Compared item by item** with `pkgutil --expand-full`: Xcode's four packages, and 15 of `TestData/installer-packages` in `InstallerPackageArchiveTests` (every form `pkgbuild`
+writes, products of 1, 3, and 100, links, attributes, scripts only, empty): names, kinds, modes, sizes, contents, links, attributes, and flags are equal, and so are the times of
+everything `pkgutil` doesn't leave at the time it ran. Differences, kept:
+
+- Folders in a payload and symbolic links have the times they were packaged with, where `pkgutil` leaves some at the time it ran.
+- No `com.apple.PackageKit.PayloadEncoding` attribute on components.
+- **A hard-linked file over 8 GB is extracted; `pkgutil` leaves it out** (both names, and exits 0).
+- A payload the XAR archive compresses too (`xar -c` without `--compression none`) is refused by name; `pkgutil` fails on it too, with folders made.
+
+setuid, setgid, and sticky bits are cleared unless `--special-bits` asks, as `pkgutil` clears each of the three, on files and folders.
+
+**`LargeSegmentedPayload`** is a cpio (gzip or `pbz`, as `Payload`) in which a file over 8 GB is cut into members of exactly 1 GiB under one name, the last with the rest, its
+attributes' `._NAME` after them. Each member has an inode of its own, or a hard-linked file's one. Nothing marks them but the name repeated after a full member (a file of exactly
+1 GiB is one full member). A file under 8 GB is one member whatever its size (1.5 GB seen). Listing doesn't know a joined file's size until it's read, and shows none.
+
+Found on the way, both in Disk and both in 1.4.0, for `ditto`'s `.cpgz` as well: a folder's own attributes given by path (`._NAME`) were refused, its link count (every folder has
+more than one) taken for other names; and a file given its resource fork by path lost its own modification time, since writing the fork changes it.
+
 ## 2026-12-22: split sets and 7z's added coders, whole programs (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; `Tools/compare-runs`, 5–9 rounds, under load: cycles are the figure to read)
 
 `unwrap extract` against 7-Zip 26.06, 7-Zip-zstd 26.05-v1.5.7-R1, unar 1.10.7, and py7zr 1.0.0, each a process. "One" is

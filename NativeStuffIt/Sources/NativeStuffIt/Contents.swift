@@ -26,7 +26,8 @@ extension StuffItArchive {
     /// - `.checked` or `.failed(…)` (``StuffItError/crcMismatch(_:expected:actual:)``, or
     ///   ``StuffItError/decoding(_:_:)`` for a size that isn't the header's or Arsenic's own checksum) once decoded to
     ///   its end: against its CRC-16, or for a StuffIt X fork that ends its stream the stream's CRC-32; `.noChecksum`
-    ///   for a StuffIt X fork before its stream's end (as extraction, it isn't checked); `.disabled` when `verifies`
+    ///   for a StuffIt X fork before its stream's end (as extraction, it isn't checked) and a Compact Pro resource fork read with its
+    ///   file's data fork, whose check then covers both (read alone, either is checked by decoding the other after it); `.disabled` when `verifies`
     ///   is `false` (but for Arsenic's own checksum failing: the decoder checks it whatever `verifies` says, so its
     ///   `.failed` is reported anyway, as extraction throws it);
     /// - `.partialRange` when `range` ended before the fork did, or a stored fork was read from past its start;
@@ -98,7 +99,9 @@ extension StuffItArchive {
             cursor += 1
             if cursor > 1, selected[cursor - 2].isSame(as: item) { continue }
             if Task.isCancelled { throw .cancelled }
-            if try reader.read(item, begin: begin, piece: piece, end: end) { return true }
+            // Compact Pro: a resource fork right before its file's data fork is checked with it.
+            let isFirstOfTwo = item.kind == .resource && cursor < selected.count && selected[cursor].entry == item.entry && selected[cursor].kind == .data
+            if try reader.read(item, isFirstOfTwo: isFirstOfTwo, begin: begin, piece: piece, end: end) { return true }
         }
         return false
     }
@@ -138,6 +141,8 @@ private struct ContentReader: ~Copyable {
     let verifies: Bool
     let password: [UInt8]?
     var reader = ForkReader()
+    /// A Compact Pro file's entry and its resource fork's CRC-32, once that's been decoded whole: for its data fork's check.
+    var resourceFork: (entry: Int, crc: UInt32)?
 
     init(archive: StuffItArchive, range: Range<Int>?, verifies: Bool, password: [UInt8]?) {
         self.archive = archive
@@ -157,9 +162,10 @@ private struct ContentReader: ~Copyable {
     /// A fork outside StuffIt X streams, or one without bytes: refused before `begin` if it can't be read, else its
     /// start, its pieces, its end.
     ///
+    /// - Parameter isFirstOfTwo: The file's data fork is read next: a Compact Pro resource fork leaves the check to it.
     /// - Returns: `true` if a body answered `.stop`.
     mutating func read(
-        _ item: SelectedFork,
+        _ item: SelectedFork, isFirstOfTwo: Bool,
         begin: (Int, StuffItFork.Kind) -> ContentFlow,
         piece: (RawSpan) -> ContentFlow,
         end: (Int, StuffItFork.Kind, Check) -> ContentFlow
@@ -174,19 +180,25 @@ private struct ContentReader: ~Copyable {
             // As extraction refuses it: encrypted without the password, a method without a decoder.
             let cipher = try StuffItExtractor.checkedCipher(fork, in: archive, password: password)
             if fork.size == 0 {
-                // The CRC-16 of no bytes is 0. StuffIt X's and Arsenic's aren't CRC-16s.
-                let matched: Bool? = fork.stream >= 0 || fork.method == .arsenic ? nil : fork.crc == 0
+                // The CRC-16 of no bytes is 0, and so is Compact Pro's CRC-32 of two empty forks (of one, the other fork's says more).
+                // StuffIt X's and Arsenic's aren't of the fork.
+                let expected: UInt32? = if archive.format == .compactPro {
+                    archive.records[item.entry].resourceFork == nil ? fork.fileCRC : nil
+                } else {
+                    fork.stream >= 0 || fork.method == .arsenic ? nil : UInt32(fork.crc)
+                }
+                let matched = expected.map { $0 == 0 }
                 return ContentFlow.giveEntryWithoutBytes(
                     begin: { begin(item.entry, item.kind) },
                     check: {
                         Check.wholeEntry(verifies: verifies, matched: matched) {
-                            .crcMismatch(archive.entries.path(of: item.entry), expected: UInt32(fork.crc), actual: 0)
+                            .crcMismatch(archive.entries.path(of: item.entry), expected: expected ?? 0, actual: 0)
                         }
                     },
                     end: { end(item.entry, item.kind, $0) }
                 )
             }
-            return try read(fork, of: item, cipher: cipher, begin: begin, piece: piece, end: end)
+            return try read(fork, of: item, isFirstOfTwo: isFirstOfTwo, cipher: cipher, begin: begin, piece: piece, end: end)
         } catch {
             if case .cancelled = error { throw error }
             throw error.named(archive.entries.path(of: item.entry))
@@ -196,7 +208,7 @@ private struct ContentReader: ~Copyable {
     /// A classic or StuffIt 5 fork with bytes, a decoded buffer at a time by the ``ForkReader``'s steps (errors
     /// unnamed). `cipher` is an encrypted fork's, derived once by the check before.
     mutating func read(
-        _ fork: StuffItFork, of item: SelectedFork, cipher: ForkCipher?,
+        _ fork: StuffItFork, of item: SelectedFork, isFirstOfTwo: Bool, cipher: ForkCipher?,
         begin: (Int, StuffItFork.Kind) -> ContentFlow,
         piece: (RawSpan) -> ContentFlow,
         end: (Int, StuffItFork.Kind, Check) -> ContentFlow
@@ -220,7 +232,7 @@ private struct ContentReader: ~Copyable {
         if fork.method == .stored {
             guard (fork.isEncrypted ? plainCount : fork.packedSize) == fork.size else { throw .invalidHeader("sizes of stored ''") }
         } else {
-            guard let known = DecompressionFormat.stuffIt(method: fork.method.number, decodedSize: fork.size) else {
+            guard let known = fork.decompression else {
                 throw .unsupportedMethod(fork.method, "")
             }
             format = known
@@ -233,7 +245,9 @@ private struct ContentReader: ~Copyable {
         var window = ContentWindow(range: range, size: fork.size)
         guard window.wantsBytes else { return end(item.entry, item.kind, .partialRange) == .stop }
         // Arsenic's stream checks its own CRC-32 (`.checksumMismatch`); its header's CRC-16 isn't one.
-        let checksums = verifies && fork.method != .arsenic
+        let isCompactPro = archive.format == .compactPro
+        let checksums = verifies && fork.method != .arsenic && !isCompactPro
+        var fileCRC = CRC32()
         var crc = CRC16ARC()
         var outcome = ContentWindow.Outcome.continue
         var failure: StuffItError?
@@ -287,6 +301,7 @@ private struct ContentReader: ~Copyable {
                         // Unsafe: a view of the bytes just decoded. Safe: `count` bytes initialized; the view ends with the call.
                         let chunk = unsafe buffer.bytes.extracting(..<step.count)
                         if checksums { crc.update(chunk) }
+                        if isCompactPro, verifies { fileCRC.update(chunk) }
                         outcome = window.give(chunk, to: piece)
                     }
                     if step.ends { break }
@@ -314,10 +329,14 @@ private struct ContentReader: ~Copyable {
             failure = error
         }
         let decoded = window.decoded, verifies = verifies
+        // Compact Pro's one CRC for both forks: the other is decoded for it if it hasn't been and won't be.
+        let shared: Check? = isCompactPro && verifies && outcome == .continue
+            ? try sharedCheck(of: item, fork, crc: fileCRC.value, isFirstOfTwo: isFirstOfTwo) : nil
         let check = Check.ending(outcome) {
             // Arsenic's own checksum, which its decoder checks anyway: the bytes are known wrong, verifying or not.
             if let failure { return .failed(failure) }
             guard verifies else { return .disabled }
+            if let shared { return shared }
             if decoded != fork.size { return .failed(.decoding(.mismatch, "")) }
             if sought { return .partialRange }
             return .wholeEntry(verifies: true, matched: fork.method == .arsenic || crc.value == fork.crc) {
@@ -326,6 +345,40 @@ private struct ContentReader: ~Copyable {
         }
         guard let check else { return true }
         return end(item.entry, item.kind, named(check, entry: item.entry)) == .stop
+    }
+
+    /// The check of a Compact Pro fork decoded whole, whose bytes' CRC-32 is `crc`: with its file's other fork's, by the CRC the two
+    /// share; `.noChecksum` for a resource fork whose data fork is read next, and checked with it.
+    ///
+    /// - Throws: ``StuffItError/cancelled``. (The other fork failing to decode is this one's failed check:
+    ///   ``StuffItError/otherForkUnreadable(_:)``.)
+    private mutating func sharedCheck(of item: SelectedFork, _ fork: StuffItFork, crc: UInt32, isFirstOfTwo: Bool) throws(StuffItError) -> Check {
+        let record = archive.records[item.entry]
+        if item.kind == .resource {
+            resourceFork = (item.entry, crc)
+            if isFirstOfTwo { return .noChecksum }
+        }
+        let resourceCRC: UInt32, dataCRC: UInt32
+        do throws(StuffItError) {
+            if item.kind == .resource {
+                resourceCRC = crc
+                dataCRC = try record.dataFork.map { fork throws(StuffItError) in try reader.checksum(of: fork, in: archive) } ?? 0
+            } else {
+                dataCRC = crc
+                resourceCRC = if let resourceFork, resourceFork.entry == item.entry {
+                    resourceFork.crc
+                } else {
+                    try record.resourceFork.map { fork throws(StuffItError) in try reader.checksum(of: fork, in: archive) } ?? 0
+                }
+            }
+        } catch {
+            if error == .cancelled { throw error }
+            return .failed(.otherForkUnreadable(""))
+        }
+        let actual = CRC32.combine(resourceCRC, dataCRC, secondLength: record.dataFork?.size ?? 0)
+        return .wholeEntry(verifies: true, matched: actual == fork.fileCRC) {
+            ForkReader.mismatch(resourceFork: record.resourceFork, dataFork: record.dataFork, expected: fork.fileCRC, actual: actual)
+        }
     }
 
     // MARK: StuffIt X

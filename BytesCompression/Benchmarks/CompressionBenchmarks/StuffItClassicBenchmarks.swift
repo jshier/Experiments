@@ -130,7 +130,7 @@ enum StuffItClassicInputs {
 func registerStuffItClassicBenchmarks() {
     guard StuffItClassicInputs.available else { return }
     let configuration = { (iterations: Int) in
-        Benchmark.Configuration(metrics: [.wallClock, .instructions, .throughput], maxDuration: .seconds(5), maxIterations: iterations)
+        Benchmark.Configuration(metrics: [.wallClock, .instructions, .throughput], maxDuration: .seconds(3), maxIterations: iterations)
     }
     let compress = Lazy { () -> StuffItClassicFixture<LZWDecoder> in
         let fixture = StuffItClassicInputs.compressFixture()!
@@ -183,7 +183,7 @@ func registerStuffItClassicAllocationBenchmarks() {
     let configuration = Benchmark.Configuration(
         metrics: [.mallocCountTotal, .syscalls, .contextSwitches],
         warmupIterations: 1,
-        maxDuration: .seconds(5),
+        maxDuration: .seconds(3),
         maxIterations: 5,
         thresholds: [.mallocCountTotal: zero, .syscalls: zero, .contextSwitches: zero]
     )

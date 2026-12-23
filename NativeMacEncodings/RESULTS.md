@@ -5,6 +5,17 @@ Disk: MacBinary I–III, BinHex 4.0, uuencode and `uuencode -m`'s Base64, AppleS
 27.2, Swift 6.4.4 (Xcode 27.3), 2026-11-27. **Other agents were building throughout: wall times here are provisional;
 instructions and malloc counts are the measurements.**
 
+## 2026-12-22: MacBinary I that only nearly is
+
+Transfer programs of about 1992 wrote version I headers with bytes that aren't zero after the last field (memory they didn't clear), or didn't pad
+the data fork. `unar` and Apple's tool refuse them, and so did this. `MacEncodingFormat(detecting:…holdsArchive:)` now takes one where the caller says
+the data fork starts as an archive (NativeArchives: StuffIt's signatures, or a Compact Pro header whose directory would be inside it) and
+everything else holds: the bytes every version has as 0, a name without control characters, a printable type and creator, and sizes that end where the
+file does (or past it, for a file cut short). A caller that doesn't say gets the strict checks alone.
+
+Over 79,056 files (TestData, /usr/share, /usr/lib, /usr/bin, CoreServices, the system's fonts), 69 more are taken, all of them archives from
+ftp.funet.fi that then verify: 68 of `stuffit-samples` and `da/appledraw51.cpt`. No other file passed even without looking inside.
+
 ## What Archive Utility does (measured)
 
 Archive Utility doesn't decode these itself. Its binary names `/usr/bin/macbinary`, `/usr/bin/binhex`,

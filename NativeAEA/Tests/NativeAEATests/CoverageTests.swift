@@ -159,7 +159,7 @@ enum Coverage {
         }
         for overwrite in [false, true] {
             var options = AEAExtractionOptions()
-            options.overwrite = overwrite
+            options.existingItems = overwrite ? .replace : .fail
             options.disk.duplicates = policy
             options.disk.stopsOnFirstFailure = false
             let destination = directory.path("out-\(policy)-\(overwrite)")

@@ -90,6 +90,29 @@ enum MacBinary {
         return needed <= fileSize ? 1 : nil
     }
 
+    /// The data fork's size in a file whose header is MacBinary I's but for what some transfer programs of its time left out: bytes from 99
+    /// on that aren't zero (memory they didn't clear), or a data fork not padded before the resource fork. As ``version(of:fileSize:)``'s
+    /// checks are the only ones version I has, everything else must hold, and more: a name without control characters, a
+    /// printable type and creator, and forks that end where the file does (or past it, for a file cut short). Not enough alone:
+    /// the caller looks at what's in the fork.
+    static func looseContents(of head: RawSpan, fileSize: Int) -> Int? {
+        guard head.byteCount >= 136, let fields = try? head.read(Fields.self, at: 0), fields.dataLength > 0 else { return nil }
+        for offset in 2..<(2 + fields.nameLength) where head.byte(at: offset) < 0x20 || head.byte(at: offset) == 0x7F {
+            return nil
+        }
+        for offset in 65..<73 where head.byte(at: offset) < 0x20 || head.byte(at: offset) == 0x7F {
+            return nil
+        }
+        let end = 128 + padded(fields.dataLength) + fields.resourceLength
+        let isWhole = (end...(end + 127)).contains(fileSize) || isUnpadded(fields, fileSize: fileSize)
+        return isWhole || fileSize < 128 + fields.dataLength + fields.resourceLength ? fields.dataLength : nil
+    }
+
+    /// Whether version I's resource fork comes right after its data fork: the file ends where it then does.
+    static func isUnpadded(_ fields: Fields, fileSize: Int) -> Bool {
+        fields.dataLength % 128 != 0 && fields.resourceLength > 0 && fileSize == 128 + fields.dataLength + fields.resourceLength
+    }
+
     /// `count` rounded up to a multiple of 128.
     static func padded(_ count: Int) -> Int {
         (count + 127) & ~127
@@ -102,12 +125,19 @@ enum MacBinary {
     ///   for a header ``version(of:fileSize:)`` didn't recognize.
     static func header(_ input: RawSpan, version: Int) throws(MacEncodingError) -> Header {
         var reader = AlignedBytesReader(input)
-        guard let fields = try? reader.read(Fields.self) else { throw .notRecognized }
+        guard var fields = try? reader.read(Fields.self) else { throw .notRecognized }
+        // Version I's header ends before the later versions' fields, where some programs left anything.
+        if version == 1 {
+            fields.flagsLow = 0
+            fields.extendedFlags = 0
+            fields.script = 0
+        }
         let finderInfo = finderInfo(fields)
         let secondary = version >= 2 ? fields.secondaryHeaderLength : 0
         let dataStart = 128 + padded(secondary)
         let dataLength = fields.dataLength, resourceLength = fields.resourceLength
-        let resourceStart = dataStart + padded(dataLength)
+        let isUnpadded = version == 1 && isUnpadded(fields, fileSize: input.byteCount)
+        let resourceStart = dataStart + (isUnpadded ? dataLength : padded(dataLength))
         guard dataStart + dataLength <= input.byteCount else { throw .truncated("MacBinary data fork") }
         guard resourceLength == 0 || resourceStart + resourceLength <= input.byteCount else { throw .truncated("MacBinary resource fork") }
         let name = fields.name

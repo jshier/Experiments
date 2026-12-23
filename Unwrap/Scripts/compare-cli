@@ -2,7 +2,7 @@
 # compare-cli — `unwrap` against an older `unwrap` and each format's usual tool, on the same archives: the
 # measurements behind COMPARISONS.md (and the README's tables). Run through `mise run compare` (Unwrap/mise.toml) or directly.
 #
-# usage: Scripts/compare-cli [--old UNWRAP|none] [--new UNWRAP] [--runs N] [--count-rounds N] [--filter RE] [--out DIR]
+# usage: Scripts/compare-cli [--old UNWRAP|none] [--new UNWRAP] [--runs N] [--budget SECONDS] [--filter RE] [--out DIR]
 #                            [--threshold PCT] [--cold] [SET...]
 #        Scripts/compare-cli --list
 #        Scripts/compare-cli --summary DIR          (summary.md again from DIR/results.tsv)
@@ -15,7 +15,7 @@
 #   sdk       the SDK tree (6,649 items, 91 MB) as zip (ditto and Info-ZIP), 7z, aar, cpgz, tar and every tar codec
 #   xar       the same tree as a plain XAR (gzip), made once with `xar -cf` from sdk.tar (cached beside the runs)
 #   big       big.7z (4.8 GB out; extracted and verified), a solid RAR5 (VTK, 1.8 GB), a 7-volume RAR5 set (sg2, 2.66 GB)
-#   rar4      RAR 2.9 archives: howfar (29,210 items), MITgcm, S3 (PPMd), code4bench (6.86 GB out); 5 runs
+#   rar4      RAR 2.9 archives: howfar (29,210 items), MITgcm, S3 (PPMd), code4bench (6.86 GB out)
 #   stuffit   StuffIt X, StuffIt 5 and classic StuffIt samples
 #   packages  Debian and RPM packages: golang, linux-headers, perl-modules, git-core
 #   cabinets  Microsoft cabinets: 89 MB as LZX and MSZIP, 10,000 small files, eight folders, a DirectX one (LZX)
@@ -24,30 +24,34 @@
 #             by 7-Zip-zstd (Zstandard, Brotli, LZ4) of it; made once beside the runs
 #             (packages, cabinets, lha, split: formats new in 1.4.0, so no old rows, and a row of `unwrap extract` with one
 #             decoder and one writer, for the tools that use one thread)
+#   small     the six small formats: sparse tars, installer packages, self-extractors, winmail.dat, Compact Pro, and
+#             ZIP's old methods, archives over 1 MB and a tiny one of each, against the tools that read them (a tool
+#             that can't read an archive has no row; rows as packages' are: new, new on one thread, then the others)
 #   xcode     Xcode's newest release-candidate .xip and .aea in ~/Scratch (10 GB written each; local only); 3 runs
 #
-# Each section times its commands with hyperfine: one warm-up run (none for xcode), then N runs (10 unless the set
-# says otherwise, or --runs), each into a fresh folder made by hyperfine's untimed --prepare: `unwrap` expands an APFS
-# clone of the archive beside itself (the app's mode), the other tools extract into an empty folder. hyperfine runs
-# twice, half the runs each, the commands in opposite orders (it runs one command's runs together, so a drift in the
+# Each section times its commands with hyperfine. Every command runs once first, to warm up; then as often as its budget allows (--budget,
+# 3 seconds of its own time), unwrap 4 to 10 times, another tool 2 to 10, twice that for commands under 0.1 s (xcode: 3 runs, the
+# first counted, and one of another tool; --runs N: exactly N): each into a fresh folder made by hyperfine's untimed --prepare: `unwrap` expands an APFS
+# clone of the archive beside itself (the app's mode), the other tools extract into an empty folder. It goes
+# round twice, half the runs each, the commands in opposite orders (one command's runs are together, so a drift in the
 # machine's state would otherwise land on the commands that run last), and the runs are pooled. The archive is in the page
 # cache whenever a tool starts: `unwrap`'s clone is read once first (until 2026-12-22 it wasn't, so `unwrap` alone read from
-# the disk, up to 70 ms for 30 MB). --cold instead gives every tool a fresh clone that isn't (not sg2's volumes). Then Tools/compare-runs runs
-# every command --count-rounds times (default 3, xcode 1; 0 skips it), interleaved, for what time can't say:
-# instructions, cycles and peak memory (minimums; the commands end in `exec`, so the counts are the tool's own, except
-# a pipeline's: bash's, as for `zstd -dc | bsdtar`). Trees are deleted between sections.
+# the disk, up to 70 ms for 30 MB). --cold instead gives every tool a fresh clone that isn't (not sg2's volumes). hyperfine 2
+# also counts each run's instructions, cycles, and peak memory (minimums; a single program runs without a shell, so they are its own; a
+# pipeline, `zstd -dc | bsdtar`, has only its peak memory). Trees are deleted between sections.
 #
 # Writes to DIR (default ~/Scratch/unwrap-compare.noindex/YYYY-MM-DD-HHMM): info.txt (machine, macOS, load, the two
 # unwraps with their versions and SHA-256, every reference tool's version), results.tsv (section, name, runs, then
-# hyperfine's mean, σ, median, min, max and mean user+system seconds, then compare-runs' instructions, cycles and peak
+# hyperfine's mean, σ, median, min, max and mean user+system seconds, then the fewest instructions and cycles and the peak
 # memory), json/ (hyperfine's own exports), log.txt (everything printed), and summary.md: old against new per section
 # with the change in mean time and instructions, rows marked where new is slower by more than --threshold percent
 # (default 5) and by more than old's σ, or runs more than 3% more instructions (parallel runs' counts move 1-4% between rounds); then new against the other tools. A
 # section whose command fails is reported in log.txt and summary.md and the run goes on. Exit 1 if any section failed.
 #
-# Needs: hyperfine, jq, Tools/compare-runs, TestData's sdk-shaped, sdk-compressed, native7z-formats, rar-corpora,
+# Needs: hyperfine 2, jq, TestData's sdk-shaped, sdk-compressed, native7z-formats, rar-corpora,
 # rar-references and stuffit-samples sets (Tools/test-data), linux-packages-real, cabinet-samples, cabinet-large, lha-large
-# and native7z-zstd for the newer formats, and the reference tools 7zz, unar, bsdtar, zstd, brotli, xz, xar, ditto, unzip,
+# and native7z-zstd for the newer formats, tar-sparse, installer-packages, self-extractors, tnef-samples, zip-legacy
+# and compactpro-samples for small, and the reference tools gtar, tnef, pkgutil, 7zz, unar, bsdtar, zstd, brotli, xz, xar, ditto, unzip,
 # aa, xip, dpkg-deb, rpm2cpio, cabextract, lha, zip (Brewfile). An older unwrap that can't read a set's format fails that
 # section.
 set -uo pipefail
@@ -56,10 +60,9 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 UNWRAP_DIR=$(dirname "$here")
 EXP=$(dirname "$UNWRAP_DIR")
 T="$EXP/TestData"
-CR="$EXP/Tools/compare-runs"
 UNRAR="$T/rar-references/unrar"
 SEVENZ_RAR="$T/rar-references/7zz" # 7-Zip with its RAR codecs: Homebrew's 7zz refuses RAR 1.5-4.x methods
-ALL_SETS="sdk xar big rar4 stuffit packages cabinets lha split"
+ALL_SETS="sdk xar big rar4 stuffit packages cabinets lha split small"
 LIBARCHIVE=/opt/homebrew/opt/libarchive/bin # The current bsdtar: macOS's is older
 
 die() { echo "compare-cli: $*" >&2; exit 2; }
@@ -116,7 +119,7 @@ summary() {
 }
 
 # ---------------------------------------------------------------------------------------------------------- options
-cold="" old="" new="" runs="" count_rounds="" out="" threshold=5 sets=() old_given=0 summarize="" filter=""
+cold="" old="" new="" runs="" budget=3 out="" threshold=5 sets=() old_given=0 summarize="" filter=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help) usage 0 ;;
@@ -125,7 +128,7 @@ while [ $# -gt 0 ]; do
         --old) [ $# -ge 2 ] || die "--old takes a path or none"; old=$2; old_given=1; shift ;;
         --new) [ $# -ge 2 ] || die "--new takes a path"; new=$2; shift ;;
         --runs) [ $# -ge 2 ] || die "--runs takes a number"; runs=$2; shift ;;
-        --count-rounds) [ $# -ge 2 ] || die "--count-rounds takes a number"; count_rounds=$2; shift ;;
+        --budget) [ $# -ge 2 ] || die "--budget takes seconds"; budget=$2; shift ;;
         --out) [ $# -ge 2 ] || die "--out takes a directory"; out=$2; shift ;;
         --threshold) [ $# -ge 2 ] || die "--threshold takes a percentage"; threshold=$2; shift ;;
         --cold) cold=1 ;;
@@ -142,9 +145,9 @@ for s in "${sets[@]}"; do
     case " $ALL_SETS xcode " in *" $s "*) ;; *) die "unknown set $s (--list)" ;; esac
 done
 [ -z "$runs" ] || [[ "$runs" =~ ^[1-9][0-9]*$ ]] || die "--runs takes a positive number"
-[ -z "$count_rounds" ] || [[ "$count_rounds" =~ ^[0-9]+$ ]] || die "--count-rounds takes a number"
+[[ "$budget" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "--budget takes seconds"
 for tool in hyperfine jq perl; do command -v "$tool" > /dev/null || die "needs $tool (brew bundle)"; done
-[ -x "$CR" ] || die "no $CR"
+[[ "$(hyperfine --version)" =~ \ ([2-9]|[1-9][0-9])\. ]] || die "needs hyperfine 2 (its counts of each run)"
 
 # The new unwrap: the `mise run build --release` product's helper, unless given.
 [ -n "$new" ] || new="$UNWRAP_DIR/.build/DerivedData-Release/Build/Products/Release/Unwrap.app/Contents/Helpers/unwrap"
@@ -190,7 +193,7 @@ first_line() { grep -m1 -v '^[[:space:]]*$' <<< "$("$@" 2>&1)" || true; }
     echo "free space: $("$EXP/Tools/disk-space" 2> /dev/null | tr '\n' ' ')"
     echo "new: $new, version $(version_of "$new"), sha256 $(shasum -a 256 "$new" | cut -d' ' -f1)"
     [ "$old" = none ] || echo "old: $old, version $(version_of "$old"), sha256 $(shasum -a 256 "$old" | cut -d' ' -f1)"
-    echo "sets: ${sets[*]}; runs: ${runs:-per set}; count rounds: ${count_rounds:-per set}"
+    echo "sets: ${sets[*]}; runs: ${runs:-by a budget of $budget s a command}"
     echo "hyperfine: $(first_line hyperfine --version)"
     echo "7zz: $(first_line 7zz | sed 's/ *:.*//')"
     echo "7zz (RAR, TestData): $(first_line "$SEVENZ_RAR" | sed 's/ *:.*//')"
@@ -206,6 +209,9 @@ first_line() { grep -m1 -v '^[[:space:]]*$' <<< "$("$@" 2>&1)" || true; }
     echo "rpm: $(first_line rpm --version)"
     echo "cabextract: $(first_line cabextract --version)"
     echo "lha: $(first_line lha --version)"
+    echo "gtar: $(first_line gtar --version)"
+    echo "tnef: $(first_line tnef --version)"
+    echo "unzip: $(first_line unzip -v)"
 } > "$out/info.txt"
 tee -a "$log" < "$out/info.txt"
 
@@ -260,11 +266,14 @@ fail() {
     printf '%s\t!failed\n' "$1" >> "$results"
     failures=$((failures + 1))
 }
-# section TITLE RUNS WARMUP COUNT_ROUNDS COMMAND...: hyperfine's times, compare-runs' counts, one results.tsv row each
+# section TITLE RUNS WARMUP COMMAND...: hyperfine's times and counts, one results.tsv row each. Each command first runs once, which warms up what
+# it reads and says how long it takes; then as often as --budget seconds allow, from 4 times (2 for another tool's: it's no
+# regression check) to RUNS, twice RUNS under 0.1 s. WARMUP 0: that first run counts, there are RUNS in all, and one
+# of another tool.
 section() {
-    local title=$1 n=${runs:-$2} warmup=$3 rounds=${count_rounds:-$4} json names=() prepares=() hc=() cr=() spec name files cmd dir slug i=0
+    local title=$1 n=$2 warmup=$3 json names=() prepares=() hc=() counts=() spec name files cmd dir slug i=0 seconds least most pass order w
     [ -z "$filter" ] || [[ "$title" =~ $filter ]] || return 0
-    shift 4
+    shift 3
     echo "== $title (load: $(uptime | sed 's/.*load averages: //'))" | tee -a "$log"
     json="$out/json/$(echo "$title" | tr -c 'A-Za-z0-9.\n' '-').json"
     for spec in "$@"; do
@@ -275,61 +284,78 @@ section() {
         names+=("$name")
         prepares+=("chmod -R u+w \"$dir\" 2> /dev/null; rm -rf \"$dir\"; mkdir -p \"$dir\"$(clones "$files" "$dir")")
         hc+=("${cmd//@D/$dir}")
-        cr+=("$name=d=\$(mktemp -d \"$TREES/c$slug.XXXXXX\")$(clones "$files" "\$d") && ${cmd//@D/\$d}")
+    done
+    # timed INDEX RUNS FILE: hyperfine on one command: without a shell where it's one program (`exec …`), as only then hyperfine counts
+    # instructions and cycles. (The names here have no single quotes.)
+    timed() {
+        local command=${hc[$1]} shell=(--shell bash) prepare=${prepares[$1]}
+        if [[ $command == "exec "* && $command != *[\|\;]* && $command != *"&&"* ]]; then
+            command=${command#exec } shell=(-N) prepare="bash -c '$prepare'"
+        fi
+        hyperfine --style basic "${shell[@]}" --warmup 0 --runs "$2" --export-json "$3" --command-name "${names[$1]}" --prepare "$prepare" "$command" >> "$log" 2>&1
+    }
+    clean
+    for i in $(seq 0 $((${#names[@]} - 1))); do
+        if ! timed "$i" 1 "$json.first.$i"; then
+            clean
+            fail "$title" "hyperfine failed: ${names[$i]}"
+            return
+        fi
+        seconds=$(jq '.results[0].measurements[0].time_wall_clock.value' "$json.first.$i")
+        case "${names[$i]}" in old | new) least=4 ;; *) least=2 ;; esac
+        most=$n
+        # (Another tool once, where a run takes minutes.)
+        if [ "$warmup" = 0 ]; then case "${names[$i]}" in old | new) least=$((n - 1)) most=$((n - 1)) ;; *) least=0 most=0 ;; esac; fi
+        [ -z "$runs" ] || least=$runs most=$runs
+        counts+=("$(awk -v s="$seconds" -v b="$budget" -v l="$least" -v m="$most" 'BEGIN { if (l < m && s < 0.1) m *= 2; c = int(b / s); if (c < l) c = l; if (c > m) c = m; print c }')")
     done
     # Two passes, the commands in opposite orders, half the runs each: hyperfine runs one command's runs together, so a
     # drift in the machine's state during a pass would otherwise land on the commands that run last.
-    local pass order args half=$(((n + 1) / 2)) w=$warmup
     for pass in 1 2; do
-        if [ $pass = 1 ]; then order=$(seq 0 $((${#names[@]} - 1))); else order=$(seq $((${#names[@]} - 1)) -1 0); w=0; fi
-        args=()
-        for i in $order; do args+=("--command-name=${names[$i]}" "--prepare=${prepares[$i]}"); done
-        for i in $order; do args+=("${hc[$i]}"); done
-        clean
-        if ! hyperfine --style basic --shell bash --warmup "$w" --runs "$half" --export-json "$json.$pass" "${args[@]}" >> "$log" 2>&1; then
-            clean
-            fail "$title" "hyperfine failed"
-            return
-        fi
+        if [ $pass = 1 ]; then order=$(seq 0 $((${#names[@]} - 1))); else order=$(seq $((${#names[@]} - 1)) -1 0); fi
+        for i in $order; do
+            if [ $pass = 1 ]; then w=$(((counts[i] + 1) / 2)); else w=$((counts[i] / 2)); fi
+            [ "$w" -gt 0 ] || continue
+            if ! timed "$i" "$w" "$json.$pass.$i"; then
+                clean
+                fail "$title" "hyperfine failed: ${names[$i]}"
+                return
+            fi
+        done
     done
-    jq -s '{results: ([.[].results[]] | group_by(.name) | map({name: .[0].name, measurements: [.[].measurements[]]}))}' \
-        "$json.1" "$json.2" > "$json" && rm "$json.1" "$json.2"
-    local counts=""
-    if [ "$rounds" -gt 0 ]; then
-        clean
-        if ! counts=$("$CR" --rounds "$rounds" "${cr[@]}" 2>> "$log"); then
-            clean
-            fail "$title" "compare-runs failed"
-            return
-        fi
-        echo "$counts" >> "$log"
-    fi
     clean
-    # hyperfine's rows joined with compare-runs' by name (compare-runs: name rounds wall-min wall-max cpu instr cycles mem)
-    jq -r --arg title "$title" --arg counts "$counts" --argjson order "$(printf '%s\n' "${names[@]}" | jq -R . | jq -s -c .)" '
-        ($counts | split("\n") | map(select(length > 0) | split("\t") | {key: .[0], value: .[5:8]}) | from_entries) as $c
-        | def mean: add / length;
-          def sd: mean as $m | if length > 1 then (map((. - $m) * (. - $m)) | add / (length - 1) | sqrt) else 0 end;
-          def median: sort | if length % 2 == 1 then .[length / 2 | floor] else (.[length / 2 - 1] + .[length / 2]) / 2 end;
-        # Both passes pooled per command, in the order given (hyperfine 2 measurements: wall clock and CPU per run)
+    local parts=()
+    for i in $(seq 0 $((${#names[@]} - 1))); do
+        for pass in $([ "$warmup" = 0 ] && echo first) 1 2; do [ ! -f "$json.$pass.$i" ] || parts+=("$json.$pass.$i"); done
+    done
+    jq -s '{results: ([.[].results[]] | group_by(.name) | map({name: .[0].name, measurements: [.[].measurements[]]}))}' "${parts[@]}" > "$json" &&
+        rm -f "$json".first.* "$json".1.* "$json".2.*
+    # hyperfine 2's measurements of each run: wall clock, CPU, instructions, cycles, peak memory
+    jq -r --arg title "$title" --argjson order "$(printf '%s\n' "${names[@]}" | jq -R . | jq -s -c .)" '
+        def mean: add / length;
+        def sd: mean as $m | if length > 1 then (map((. - $m) * (. - $m)) | add / (length - 1) | sqrt) else 0 end;
+        def median: sort | if length % 2 == 1 then .[length / 2 | floor] else (.[length / 2 - 1] + .[length / 2]) / 2 end;
+        def round3: if . >= 100 then round elif . >= 10 then (. * 10 | round / 10) else (. * 100 | round / 100) end;
+        def count: if type != "number" then "" elif . >= 1e9 then "\(. / 1e9 | round3) G" else "\(. / 1e6 | round3) M" end;
         [.results[] | {key: .name, value: .}] | from_entries as $by
         | $order[] | $by[.] | select(. != null) | .name as $name
         | [.measurements[].time_wall_clock.value] as $t | [.measurements[].time_cpu.value] as $u
         | [$title, $name, ($t | length), ($t | mean), ($t | sd), ($t | median), ($t | min), ($t | max), ($u | mean)]
-          + ($c[$name] // ["", "", ""])
+          + [([.measurements[].instructions.value] | min | count), ([.measurements[].cpu_cycles.value] | min | count),
+             "\([.measurements[].memory_peak_resident.value] | max / 1048576 | round3) MiB"]
         | map(if type == "number" then (. * 10000 | round / 10000 | tostring) else tostring end) | @tsv' "$json" \
         | tee -a "$log" >> "$results"
 }
-# row RUNS WARMUP COUNT_ROUNDS TITLE ARCHIVE [COMMAND…]: old (unless --old none) and new on ARCHIVE, then the others
+# row RUNS WARMUP TITLE ARCHIVE [COMMAND…]: old (unless --old none) and new on ARCHIVE, then the others
 row() {
-    local n=$1 w=$2 c=$3 title=$4 archive=$5 cmds=() line
-    shift 5
+    local n=$1 w=$2 title=$3 archive=$4 cmds=() line
+    shift 4
     [ "$old" = none ] || cmds+=("$(unwrap_cmd old "$old" "$archive")")
     cmds+=("$(unwrap_cmd new "$new" "$archive")")
     while IFS= read -r line; do [ -z "$line" ] || cmds+=("$line"); done < <(on_clones "$archive" "$archive" "$@")
-    section "$title" "$n" "$w" "$c" "${cmds[@]}"
+    section "$title" "$n" "$w" "${cmds[@]}"
 }
-sdk_row() { row 10 1 3 "$@"; }
+sdk_row() { row 10 1 "$@"; }
 need() { local f; for f in "$@"; do [ -e "$f" ] || { echo "!! missing $f (Tools/test-data): skipped" | tee -a "$log"; return 1; }; done; }
 
 S="$T/sdk-shaped" C="$T/sdk-compressed"
@@ -382,7 +408,7 @@ run_big() {
         # Verifying (`-t`, `7zz t`): decoding and CRCs only, nothing written, read from the archive in place.
         [ "$old" = none ] || cmds+=("$(tool old "exec \"$old\" $(verify_verb "$old") \"$b\"")")
         cmds+=("$(tool new "exec \"$new\" $(verify_verb "$new") \"$b\"")" "$(tool 7zz "exec 7zz t \"$b\"")")
-        section "big.7z, verify" 10 1 3 "${cmds[@]}"
+        section "big.7z, verify" 10 1 "${cmds[@]}"
         cmds=()
     fi
     if need "$r" "$UNRAR"; then
@@ -394,7 +420,7 @@ run_big() {
         cmds+=("$(unwrap_cmd new "$new" "$v"/sg2.part0[1-7].rar)"
             "$(tool unrar "exec \"$UNRAR\" x -idq -y \"$v/sg2.part01.rar\" \"@D/\"")"
             "$(tool unar "exec unar -q -f -o \"@D\" \"$v/sg2.part01.rar\"")")
-        section "sg2 RAR5, 7 volumes" 10 1 3 "${cmds[@]}"
+        section "sg2 RAR5, 7 volumes" 10 1 "${cmds[@]}"
     fi
 }
 run_rar4() {
@@ -403,7 +429,7 @@ run_rar4() {
     for r in "$T/rar-corpora/zenodo-rar4-howfar/howfar.rar" "$T/rar-corpora/zenodo-rar4/MITgcm_c67k.rar" \
         "$T/rar-corpora/zenodo-rar4-ppmd/S3.rar" "$T/rar-corpora/zenodo-rar4/code4bench.rar"; do
         need "$r" || continue
-        row 5 1 3 "RAR 2.9 $(basename "$r")" "$r" "$(tool unrar "exec \"$UNRAR\" x -idq -y \"$r\" \"@D/\"")" \
+        row 10 1 "RAR 2.9 $(basename "$r")" "$r" "$(tool unrar "exec \"$UNRAR\" x -idq -y \"$r\" \"@D/\"")" \
             "$(tool 7zz "exec \"$SEVENZ_RAR\" x -y -o\"@D\" \"$r\"")" "$(tool unar "exec unar -q -f -o \"@D\" \"$r\"")"
     done
 }
@@ -425,7 +451,7 @@ fresh_row() {
     cmds=("$(unwrap_cmd new "$new" "${files[@]}")")
     while IFS= read -r line; do cmds+=("$line"); done < <(on_clones "$archive" "$(IFS='|'; echo "${files[*]}")" \
         "$(tool "new, one thread" "exec \"$new\" extract --existing replace --decoders 1 --writers 1 --file-system-width 1 -d \"@D/out\" \"$archive\"")" "$@")
-    section "$title" 10 1 3 "${cmds[@]}"
+    section "$title" 10 1 "${cmds[@]}"
 }
 run_packages() {
     local p="$T/linux-packages-real-downloads" a
@@ -483,6 +509,48 @@ run_split() {
             "$(tool "7zz-zstd, one thread" "exec \"$zstd7z\" x -y -mmt1 -snld20 -o\"@D\" \"$a\"")"
     done
 }
+# Each row names only the tools that read its archive (the sets' readers.tsv): 7zz takes only GNU's sparse maps, no tool
+# reads Reduce, unar fails on large Shrink, and 7zz on a .pkg unpacks the XAR alone, not the payloads.
+run_small() {
+    local d a tools
+    d="$T/tar-sparse"
+    for a in "$d/gnu.tar" "$d/pax10.tar" "$d/hostile/pax10-ok.tar"; do
+        need "$a" || continue
+        tools=("$(tool gtar "exec gtar -xf \"$a\" -C \"@D\"")" "$(tool bsdtar "exec $LIBARCHIVE/bsdtar -xf \"$a\" -C \"@D\"")")
+        [[ $a != */gnu.tar ]] || tools+=("$(tool 7zz "exec 7zz x -y -o\"@D\" \"$a\"")")
+        fresh_row "tar sparse $(basename "$a" .tar)" "$a" "${tools[@]}"
+    done
+    d="$T/installer-packages"
+    for a in "$d/gzip.pkg" "$d/latest-12.pkg" "$d/product-3.pkg" "$d/links.pkg"; do
+        need "$a" && fresh_row "pkg $(basename "$a" .pkg)" "$a" "$(tool pkgutil "exec pkgutil --expand-full \"$a\" \"@D/out\"")" \
+            "$(tool "7zz (XAR only)" "exec 7zz x -y -o\"@D\" \"$a\"")"
+    done
+    d="$T/self-extractors"
+    for a in "$d/7z2606-x64.exe" "$d/elf-7z" "$d/macho-7z"; do
+        need "$a" && fresh_row "sfx $(basename "$a")" "$a" "$(tool 7zz "exec 7zz x -y -o\"@D\" \"$a\"")"
+    done
+    for a in "$d/elf-rar5" "$d/rar5-linux.sfx"; do
+        need "$a" && fresh_row "sfx $(basename "$a")" "$a" "$(tool unrar "exec \"$UNRAR\" x -idq -y \"$a\" \"@D/\"")" \
+            "$(tool unar "exec unar -q -f -o \"@D\" \"$a\"")"
+    done
+    d="$T/tnef-samples"
+    for a in "$d/big.dat" "$d/many.dat" "$d/one.dat"; do
+        need "$a" && fresh_row "tnef $(basename "$a" .dat)" "$a" "$(tool tnef "exec tnef -f \"$a\" -C \"@D\"")"
+    done
+    for a in "$T/compactpro-samples/qt/robsmovie.cpt" "$T/compactpro-samples/sysext/dvorak.cpt"; do
+        need "$a" && fresh_row "cpt $(basename "$a" .cpt)" "$a" "$(tool unar "exec unar -q -f -o \"@D\" \"$a\"")"
+    done
+    d="$T/zip-legacy"
+    for a in "$d/implode-8k-3-text-large.zip" "$d/implode-8k-3-binary-large.zip" "$d/implode-8k-3-text-small.zip"; do
+        need "$a" && fresh_row "zip $(basename "$a" .zip)" "$a" "$(tool unzip "exec unzip -q \"$a\" -d \"@D\"")" \
+            "$(tool 7zz "exec 7zz x -y -o\"@D\" \"$a\"")" "$(tool unar "exec unar -q -f -o \"@D\" \"$a\"")"
+    done
+    a="$d/shrink-text-large.zip"
+    need "$a" && fresh_row "zip shrink-text-large" "$a" "$(tool unzip "exec unzip -q \"$a\" -d \"@D\"")" \
+        "$(tool 7zz "exec 7zz x -y -o\"@D\" \"$a\"")"
+    a="$d/reduce4-text-large.zip"
+    need "$a" && fresh_row "zip reduce4-text-large" "$a"
+}
 run_xcode() {
     local xip aea
     # The newest release candidate of each kind in ~/Scratch (names sort by version).
@@ -490,8 +558,8 @@ run_xcode() {
     aea=$(find "$HOME/Scratch" -maxdepth 1 -name 'Xcode_*_Release_Candidate.aea' | sort -V | tail -1)
     [ -n "$xip$aea" ] || { echo "!! no Xcode release candidate in ~/Scratch: xcode skipped" | tee -a "$log"; return; }
     "$EXP/Tools/disk-space" --check 40 "$HOME/Scratch" > /dev/null 2>&1 || { echo "!! under 40 GB free: xcode skipped" | tee -a "$log"; return; }
-    if [ -n "$xip" ]; then row 3 0 1 "$(basename "$xip")" "$xip" "$(tool xip "cd \"@D\" && exec xip --expand \"$xip\"")"; fi
-    if [ -n "$aea" ]; then row 3 0 1 "$(basename "$aea")" "$aea"; fi
+    if [ -n "$xip" ]; then row 3 0 "$(basename "$xip")" "$xip" "$(tool xip "cd \"@D\" && exec xip --expand \"$xip\"")"; fi
+    if [ -n "$aea" ]; then row 3 0 "$(basename "$aea")" "$aea"; fi
 }
 
 for s in "${sets[@]}"; do

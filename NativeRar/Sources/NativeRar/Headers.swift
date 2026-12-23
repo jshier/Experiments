@@ -61,8 +61,9 @@ enum Signature {
         if let format = format(at: 0, in: bytes, count: count) { return (format, 0) }
         let limit = min(count, maximumSFXSize)
         var offset = 1
-        while offset < limit {
-            if bytes.byte(at: offset) == 0x52, let format = format(at: offset, in: bytes, count: limit - offset) {
+        while offset < limit, let found = bytes.extracting(offset..<limit).firstByteOffset(where: { $0.matching(0x52) }) {
+            offset += found
+            if let format = format(at: offset, in: bytes, count: limit - offset) {
                 if format == .rar14, offset + 4 <= 0x40000, min(count, 0x40000) > 31, !hasRSFX(bytes) {
                     offset += 1
                     continue

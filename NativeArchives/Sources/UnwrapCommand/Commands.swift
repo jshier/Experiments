@@ -1,5 +1,6 @@
 import ArchiveCommandLine
 import ArgumentParser
+import ArgumentParserMacros
 import Bytes
 import Disk
 import Foundation
@@ -18,6 +19,7 @@ private let superCommandName = "unwrap"
 
 package extension Unwrap {
     /// `unwrap [expand] ARCHIVE…`: beside each archive, as Archive Utility expands it.
+    @DirectParsing
     struct Expand: AsyncParsableCommand, Sendable {
         package static let configuration = CommandConfiguration(
             commandName: "expand",
@@ -105,7 +107,7 @@ package extension Unwrap {
                 run.report(result.summary, duplicates: .keepFirst)
                 // Everything listed came out, but the archive itself is damaged: said, and not a clean run.
                 for problem in result.summary.problems {
-                    Console.error("unwrap: \(name): \(problem.error.message)")
+                    Console.error("unwrap: \(name): \(problem.message)")
                 }
                 return result.summary.problems.isEmpty
             }
@@ -113,6 +115,7 @@ package extension Unwrap {
     }
 
     /// `unwrap extract -d DIR ARCHIVE… [-- SELECTOR…]`: into a directory, as `aa extract -d` does.
+    @DirectParsing
     struct Extract: AsyncParsableCommand, Sendable {
         package static let configuration = CommandConfiguration(
             commandName: "extract",
@@ -240,6 +243,7 @@ package extension Unwrap {
     }
 
     /// `unwrap list [-l] ARCHIVE… [-- SELECTOR…]`.
+    @DirectParsing
     struct List: AsyncParsableCommand, Sendable {
         package static let configuration = CommandConfiguration(
             commandName: "list",
@@ -284,6 +288,7 @@ package extension Unwrap {
 
     /// `unwrap cat ARCHIVE… [-r RANGE] [-a] [--paths-from FILE] [--exec CMD] [-- SELECTOR…]`: declared; the main
     /// session wires it to NativeArchives' contents API.
+    @DirectParsing
     struct Cat: AsyncParsableCommand, Sendable {
         package static let configuration = CommandConfiguration(
             commandName: "cat",
@@ -351,6 +356,7 @@ package extension Unwrap {
     }
 
     /// `unwrap test [--authenticate] ARCHIVE… [-- SELECTOR…]`.
+    @DirectParsing
     struct Test: AsyncParsableCommand, Sendable {
         package static let configuration = CommandConfiguration(
             commandName: "test",
@@ -407,6 +413,7 @@ package extension Unwrap {
                 if case let .stream(stream) = archive.reader, stream.isPayloadUnvouched {
                     Console.error("unwrap: \(name): no digest covers the package's payload: it was only decoded and parsed")
                 }
+                if let unchecked = archive.uncheckedMembers { Console.error("unwrap: \(name): \(unchecked)") }
                 for failure in failures {
                     Console.error("unwrap: \(name): \(failure)")
                 }
@@ -432,6 +439,7 @@ package extension Unwrap {
     }
 
     /// `unwrap info ARCHIVE…`.
+    @DirectParsing
     struct Info: AsyncParsableCommand, Sendable {
         package static let configuration = CommandConfiguration(
             commandName: "info",
@@ -470,6 +478,7 @@ package extension Unwrap {
     }
 
     /// `unwrap decrypt ARCHIVE [-o FILE] [-r RANGE]`: an `.aea`'s contents, whatever they are.
+    @DirectParsing
     struct Decrypt: AsyncParsableCommand, Sendable {
         package static let configuration = CommandConfiguration(
             commandName: "decrypt",

@@ -14,6 +14,7 @@ import Unwrap
     .ownThreads(timeLimit: .seconds(5)),
     .transformEnvironment {
         $0.archiveExpander = ScriptedExpander()
+        $0.archiveIdentifier = NamedArchiveIdentifier()
         $0.archiveInspector = ScriptedInspector()
         $0.continuousClock = ControlledClock()
         $0.uuid = .incrementing

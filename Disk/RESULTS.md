@@ -13,6 +13,89 @@ swift package --traits SyscallCounting --scratch-path .build-syscalls --disable-
 Tools/bench-table Disk --metric 'wall|Disk syscalls|Malloc' syscalls disk-1
 ```
 
+## 2026-12-22, late: sparse files written in stretches (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+A sparse file's pieces with the holes up to 128 KiB between them go in one `pwritev` of up to 4 MiB, the holes as zeros, and are punched 16 to 32 MiB
+behind it (`Writer.swift`). Before, a `pwrite` a piece, 64 at a time, then their punches. Every hole is still kept to the block.
+
+| | Before | Now | `/usr/bin/tar` |
+|---|--:|--:|--:|
+| `tar-sparse/gnu.tar`, whole process, median of 16, in turn | 131 ms, 1.16 G | **74 ms, 0.96 G** | 154 ms, 1.76 G |
+| `tar-sparse/bsdtar.tar` (pax 1.0) | 130 ms, 1.18 G | **71 ms, 0.95 G** | 142 ms, 1.57 G |
+| `SparseTar-extract-tree`: system calls, mallocs | 11 K, 158 | 5.5 K, 153 | |
+| `SparseTar-extract-pieces` (100,000 one-byte pieces) | 1.26 G, 106 K calls, 88–97 ms | **156 M, 1.4 K calls, 10 ms** | (2.84 G, 260–450 ms, loaded) |
+| `SparseTar-extract-pieces-gnu` | 1.29 G, 106 K calls | **185 M, 1.4 K calls, 10 ms** | |
+
+(Load 5 for the first two rows, another agent's builds. Quiet, `Unwrap/COMPARISONS.md`: **71 and 68 ms against `tar`'s 96 and 98**; before the change the tree took 117–123 against 115–118.)
+What's left of the tree is 5,000 punches at about 8 µs, which `tar` doesn't make: its tree takes the space of the holes too.
+
+Designs over other layouts, a C program, median of 5, its own time and then `fsync`'s:
+
+| Layout | A write and its punch | Now | No hole kept (`tar`'s way) |
+|---|--:|--:|--:|
+| 4 KiB every 20 KiB, 5,000 | 132 + 0.5 ms | 53 + 0.0 | 85 + 118 |
+| 4–64 KiB, holes 4–64 KiB, 2,000 | 71 + 17 | 25 + 0.8 | 54 + 106 |
+| 4 KiB–1 MiB, holes 4 KiB–4 MiB, 1,000 (a disk image) | 65 + 44 | 63 + 45 | 20 + 103 |
+| clusters of 100 4 KiB pieces, 2 MiB apart, 5,000 | 141 + 0.2 | 112 + 0.2 | 82 + 96 |
+
+With mostly large holes, a tool that keeps none still returns first, and its files then take three times the space (595 MB for 184).
+
+## 2026-12-22: allocations that followed the disk's timing (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 8–47)
+
+Every allocation of NativeAEA's rows recorded by stack (`--allocation-stacks`). What varied from run to run, and what it is now:
+
+| Allocated when | Now |
+|---|---|
+| A level of directories started its workers: up to 6 tasks a level, 21 levels in an SDK, 3 mallocs a task, each until every directory was claimed | One set of workers for every directory but those that end closed to their owner (`leavesTheWayOpen`) |
+| A lane ran with none idle: its core, and a path buffer for it | The first `fileSystemWidth` cores' path buffers are in the writers' allocation |
+| A large file opened with every slot in use: the slot, and a path buffer | One allocation of paths for every slot |
+
+`SDK-tar-gz` 702 → 454 mallocs, `SDK-aar` 739 → 486, `SDK-cpgz` 712 → 455 (`-8P2E`: 500 → 297, 541 → 333, 501 → 292). Instructions within 1.1% either way, wall −9.8% to
++1.1% (five runs each, alternated). Left, and still timing's: dispatch's own record for a lane started (3–7), the cores and slots themselves.
+
+## 2026-12-22: holes that stay holes (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 15–50)
+
+What a file takes on APFS after `fsync` (before it, every row says 80 KB), five pieces of 16 KiB each with a hole behind it, by how
+the hole is left (a C probe):
+
+| Way | 4 KiB holes | 16 KiB | 64 KiB | 1 MiB | 16 MiB |
+|---|---:|---:|---:|---:|---:|
+| `pwrite` past it | 100 KB | 160 | 400 | 5,200 | 80 |
+| `F_PUNCHHOLE` before the bytes behind it are written (past the file's end) | 100 | 160 | 400 | 5,200 | 80 |
+| The size set first, then one punch over the whole file, then the writes | 100 | 160 | 400 | 5,200 | 80 |
+| The size set first, each hole punched before the write behind it | 92 | 80 | 80 | 80 | 80 |
+| **Each hole punched after the write behind it** | **80** | 80 | 80 | 80 | 80 |
+
+And how long the pieces take (5,000 of 4 KiB; 1,000 of 64 KiB in the last column), each number the second of two runs under load:
+
+| Way | 4 KiB apart | 64 KiB apart | 64 KiB, 64 KiB apart |
+|---|---:|---:|---:|
+| Writes alone | 25 µs a piece (40,000 KB) | 23 (106,624) | 13 (96,768) |
+| A punch after each write | 74 (30,000) | 58 (20,000) | 26 (64,000) |
+| **64 writes, then their 64 punches** | **30 (20,000)** | 51 (20,000) | 24 (64,000) |
+| Every write, then every punch | 33 (20,000) | 93 (20,000) | 20 (64,000) |
+
+So `LargeFile.writeRuns` writes 64 pieces and then punches their holes, in one lane's job.
+
+That alone lost some: a page (16 KiB) is flushed whole, so a later write to a page fills the holes in it. Blocks after `fsync`, of the 20,000
+that hold data (`unwrap extract`, a review's archives), before and after the size was set first and the holes in a page written twice
+were punched again:
+
+| Archive | Before | After |
+|---|---:|---:|
+| 4 KiB pieces, 4 KiB apart | 20,078 (21,279 once, under load) | 20,000 |
+| 100-byte pieces | 22,996 | 20,000 |
+| One piece of 512 bytes, 64 KiB file | 3 | 1 |
+
+Holes of 16 MiB and more are punched too: 20 pieces with 20 MiB to 1 TiB between them take 80 blocks unpunched and 20 punched, whole
+or only at their edges, for 160–220 µs each. A job of its own for every piece and every
+hole, the first version, took 9.7 G instructions and 660 ms for 100,000 pieces of a byte; a job for each 64 takes 2.3 G and 180
+(`NativeAEA/RESULTS.md`, same date). Its body called a static function of the generic `Writer`, which captured the source's metadata:
+a malloc a job, gone with the function on `LargeFile`.
+
+Calls: a `pwrite` a piece, an `fcntl` a hole (one or two more where a chunk's end falls in a page), an `fstatfs` an extraction,
+an `ftruncate` a file (`SparseFileTests.callsPerPiece`). APFS's largest file is 2^55 - 1 bytes; `ftruncate` past it is `EFBIG`.
+
 ## 2026-12-22: cold archives, one read-ahead for every mapped reader (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2–3)
 
 Every format read from a mapping got about 500 MB/s from a cold archive, a page fault at a time, where the disk gives 6 GB/s.

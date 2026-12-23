@@ -419,11 +419,12 @@ public final class ExpansionAdmission: Sendable {
     package static func estimate(for archive: Archive, options: ArchiveOptions) -> Int {
         let decoding = switch archive.format {
         // AEA's extraction buffer budget.
-        case .appleEncryptedArchive, .appleArchive, .xip: options.read.bufferBudget ?? options.read.defaultBufferBudget
+        case .appleEncryptedArchive, .appleArchive, .xip, .installerPackage: options.read.bufferBudget ?? options.read.defaultBufferBudget
         // Their decoded chunks, and the dictionary budgets of the stream workers and of the writers.
         case .sevenZip, .rar: options.resources.decodedChunkMemory + 2 * options.resources.dictionaryMemory
         // Two chunks and a decoder's tables a writer, inside what's counted for writers below; nothing else.
         case .lha: 0
+        case .tnef: 0
         default: 256 << 20
         }
         return decoding + max(1, options.disk.writers) * (8 << 20)

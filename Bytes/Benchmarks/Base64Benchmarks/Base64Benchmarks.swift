@@ -1,6 +1,7 @@
 import Benchmark
 import Bytes
 import BytesBase64
+import BytesBenchmarking
 import BytesTestSupport
 import Foundation
 
@@ -367,6 +368,7 @@ func registerBenchmarks() {
             decodeLinesWithBytes(fixture)
         }
     }, setup: { _ = lined.value })
+    BenchmarkLimit.enforce()
 }
 
 // MARK: - Lines and URL-safe

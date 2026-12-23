@@ -391,7 +391,7 @@ struct ArchiveRun: Sendable {
     static func reportProblems(of archive: Archive) -> Bool {
         let problems = archive.problems, name = archive.path.lastComponent?.string ?? archive.path.string
         for problem in problems {
-            Console.error("unwrap: \(name): \(problem.error.message)")
+            Console.error("unwrap: \(name): \(problem.message)")
         }
         return problems.isEmpty
     }
@@ -447,6 +447,9 @@ struct ArchiveRun: Sendable {
             let entries = archive.entries
             // Sizes as stated, as large as a damaged header likes.
             emit("LHA, \(entries.count) entries, \(entries.reduce(0) { $0.addingSaturating($1.size).addingSaturating($1.resourceForkSize) }) bytes")
+        case let .tnef(archive):
+            let entries = archive.entries
+            emit("TNEF, \(entries.count) entries, \(entries.reduce(0) { $0 + $1.size }) bytes")
         case let .cabinet(archive):
             let cabinets = archive.cabinetCount
             emit("cabinet, \(archive.entries.count) entries in \(archive.folderCount) folders\(cabinets > 1 ? ", \(cabinets) cabinets" : "")")
@@ -455,6 +458,15 @@ struct ArchiveRun: Sendable {
         case let .xar(archive):
             let entries = archive.entries
             emit("XAR, \(entries.count) entries, \(entries.reduce(0) { $0 + $1.size }) bytes")
+        case let .package(package, _):
+            let payloads = package.payloads.map { payload in
+                let form = switch payload.archive {
+                case let .success(archive): archive.formDescription
+                case let .failure(error): error.description
+                }
+                return "\n    \(String(decoding: payload.folder, as: UTF8.self)): \(form)"
+            }
+            emit("installer package, \(package.payloads.count) payloads and scripts\(payloads.joined())")
         }
     }
 }

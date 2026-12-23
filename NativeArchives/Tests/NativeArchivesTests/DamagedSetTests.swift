@@ -76,6 +76,7 @@ import Testing
             Subject(name: "five.rar", source: .sample(set: "rar-samples", rar + "5_multiple_files.rar"), other: .sample(set: "rar-samples", rar + "5_stored_manyfiles.rar")),
             Subject(name: "four.rar", source: .sample(set: "rar-samples", rar + "_unicode.rar"), other: .sample(set: "rar-samples", rar + "_windows.rar")),
             Subject(name: "icons.sit", source: .sample(set: "stuffit-samples", "archive.org-mg-icons/mac_os_hd_icons.sit"), other: .sample(set: "stuffit-samples", "archive.org-mg-icons/IconExchanger5.0.sit")),
+            Subject(name: "icons.cpt", source: .sample(set: "compactpro-archives", "util-digsimramcircuit.cpt"), other: .sample(set: "compactpro-archives", "afterdark-crabs10.cpt")),
             Subject(name: "text.hqx", source: .sample(set: "mac-encodings", "binhex.hqx"), other: .sample(set: "mac-encodings", "binhex-cr.hqx")),
             Subject(name: "text.bin", source: .sample(set: "mac-encodings", "macbinary2.bin"), other: .sample(set: "mac-encodings", "macbinary-slash.bin"), hasChecksums: false),
             Subject(name: "package.deb", source: .package),
@@ -83,6 +84,9 @@ import Testing
             Subject(name: "library.a", source: .sample(set: "linux-packages", "gnu.a"), other: .sample(set: "linux-packages", "bsd.a"), hasChecksums: false, showsEnd: false),
             Subject(name: "files.lzh", source: .sample(set: "lha-samples", "test/archives/lha_unix114i/h2_lh5.lzh"), other: .sample(set: "lha-samples", "test/archives/lha_unix114i/h0_lh0.lzh")),
             Subject(name: "audio.cab", source: .sample(set: "cabinet-samples", "Feb2010_X3DAudio_x86.cab"), other: .sample(set: "cabinet-samples", "NOV2007_X3DAudio_x86.cab")),
+            // TNEF's sum of bytes can't see bytes moved, as two parts swapped within an attachment move them.
+            Subject(name: "files.dat", source: .sample(set: "tnef-samples", "long-and-short.dat"), other: .sample(set: "tnef-samples", "one.dat"), hasChecksums: false, showsEnd: false),
+            Subject(name: "installer.pkg", source: .sample(set: "installer-packages", "twins.pkg"), other: .sample(set: "installer-packages", "attributes.pkg")),
             Subject(name: "film.mkv", source: .unknown, other: .unknown, hasChecksums: false, showsEnd: false),
         ]
         return subjects
@@ -234,7 +238,7 @@ import Testing
     }
 
     /// Every byte of small archives' headers changed, in a set: found, or every file still there and matching its checksum.
-    static let checked: [String] = ["fill.zip", "fill.7z", "fill.tar", "fill.tar.gz", "fill.aea", "five.rar", "four.rar", "icons.sit", "text.hqx", "files.lzh"]
+    static let checked: [String] = ["fill.zip", "fill.7z", "fill.tar", "fill.tar.gz", "fill.aea", "five.rar", "four.rar", "icons.sit", "icons.cpt", "text.hqx", "files.lzh", "files.dat"]
 
     static func changeBytes(_ subject: Subject, step: Int) async throws {
         let directory = try TemporaryDirectory()

@@ -3,10 +3,10 @@ package import Disk
 /// One format's extraction, listing, and verification behind ``Archive``: each format's adapter (`ZipReading`,
 /// `RarReading`, …) holds its reader and maps its options, results, and errors to the archive layer's. ``Archive``'s
 /// ``Archive/reading`` is the one switch over its ``Archive/Reader``; opening stays a switch on ``ArchiveFormat``
-/// (``Archive/open(_:credentials:)``), since it takes credentials and makes the reader.
+/// (``Archive/open(at:credentials:)``), since it takes credentials and makes the reader.
 ///
 /// A new format adds its ``Archive/Reader`` case, its arm in ``Archive/reading``, an adapter, its arm in
-/// ``Archive/open(_:credentials:)``, its ``ArchiveFormat``, and its ``ArchiveError`` case.
+/// ``Archive/open(at:credentials:)``, its ``ArchiveFormat``, and its ``ArchiveError`` case.
 package protocol ArchiveReading: Sendable {
     /// The format, as detected (a tar or cpio inside a compressed file is that archive).
     var format: ArchiveFormat { get }

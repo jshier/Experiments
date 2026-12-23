@@ -59,7 +59,7 @@ public enum MacNames {
     }
 
     /// Cuts the component appended from `start` to ``maximumByteCount`` and removes it if it's empty, `.`, or `..`.
-    static func finishComponent(from start: Int, in utf8: inout [UInt8]) -> Bool {
+    public static func finishComponent(from start: Int, in utf8: inout [UInt8]) -> Bool {
         // Cut to `maximumByteCount` at a character's first byte (not a continuation byte, 10xxxxxx).
         if utf8.count - start > maximumByteCount {
             var end = start + maximumByteCount

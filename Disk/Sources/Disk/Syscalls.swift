@@ -19,7 +19,7 @@ import Synchronization
 public enum SyscallKind: Int, CaseIterable, Sendable {
     case openat, close, pwrite, mkdirat, fsetxattr, fsetattrlist, setattrlistat, fchflags
     case symlinkat, linkat, unlinkat, mkfifoat, mknodat, fstatat, fstat, fgetxattr, fremovexattr, setxattr, aclSet
-    case renameat, pread, read, fcopyfile, ftruncate, other
+    case renameat, pread, read, fcopyfile, ftruncate, punchHole, pwritev, other
 }
 
 #if DISK_SYSCALL_COUNTING
@@ -31,6 +31,7 @@ enum SyscallCounters {
 
 @inline(__always)
 func countSyscall(_ kind: SyscallKind) {
+    MainThreadCalls.note(kind)
     #if DISK_SYSCALL_COUNTING
     SyscallCounters.shared.add(at: kind.rawValue)
     #endif
@@ -239,6 +240,14 @@ enum Sys {
         return unsafe Darwin.pwrite(descriptor, bytes, count, off_t(offset))
     }
 
+    /// Writes the `count` buffers one after another at `offset`: the bytes written, or -1.
+    @inline(__always)
+    static func pwritev(_ descriptor: Int32, _ buffers: UnsafePointer<iovec>, _ count: Int, _ offset: Int) -> Int {
+        if enterSyscall(.pwritev) { return -1 }
+        // Unsafe: `buffers` to `pwritev`. Safe: the caller's `count` buffers, each readable bytes, read only during the call.
+        return unsafe Darwin.pwritev(descriptor, buffers, Int32(count), off_t(offset))
+    }
+
     @inline(__always)
     static func pread(_ descriptor: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int, _ offset: Int) -> Int {
         if enterSyscall(.pread) { return -1 }
@@ -351,6 +360,45 @@ enum Sys {
     static func ftruncate(_ descriptor: Int32, _ size: Int) -> Int32 {
         if enterSyscall(.ftruncate) { return -1 }
         return Darwin.ftruncate(descriptor, off_t(size))
+    }
+
+    /// Leaves the whole blocks of `hole`, never written, without storage (`F_PUNCHHOLE`): once the bytes behind it are
+    /// written, or the file's size is set past it. Nothing where that's not needed: a hole with no whole block, or a
+    /// `blockSize` of 0 (``holeBlockSize(_:)``). (APFS keeps one of 16 MiB or more by itself, but for up to 12 KiB beside
+    /// each piece: punched whole, for no more than a small one takes.) A hole that can't be punched takes space, and reads
+    /// the same.
+    static func punchHole(_ descriptor: Int32, _ hole: Range<Int>, blockSize: Int) {
+        guard blockSize > 0, hole.count >= blockSize else { return }
+        let mask = blockSize - 1
+        // (Rounding up can't overflow: a block fits after the start.)
+        let start = (hole.lowerBound + mask) & ~mask, end = hole.upperBound & ~mask
+        guard start < end, !enterSyscall(.punchHole) else { return }
+        var range = fpunchhole_t(fp_flags: 0, reserved: 0, fp_offset: off_t(start), fp_length: off_t(end - start))
+        // Unsafe: a pointer to `range` to `fcntl`. Safe: a local, read during the call.
+        _ = unsafe Darwin.fcntl(descriptor, F_PUNCHHOLE, &range)
+    }
+
+    /// The bytes free on the volume holding `descriptor`: 0 where that can't be asked.
+    static func freeByteCount(_ descriptor: Int32) -> Int {
+        if enterSyscall(.other) { return 0 }
+        var info = statfs()
+        // Unsafe: a pointer to `info` to `fstatfs`. Safe: the call writes one `statfs` into the local.
+        guard unsafe Darwin.fstatfs(descriptor, &info) == 0 else { return 0 }
+        let (bytes, overflowed) = info.f_bavail.multipliedReportingOverflow(by: UInt64(info.f_bsize))
+        return overflowed ? .max : Int(clamping: bytes)
+    }
+
+    /// The block size holes are punched in on the volume holding `descriptor`, or 0 where punching does nothing: APFS
+    /// alone gives storage to the holes files are written with, when it flushes them.
+    static func holeBlockSize(_ descriptor: Int32) -> Int {
+        if enterSyscall(.other) { return 0 }
+        var info = statfs()
+        // Unsafe: a pointer to `info` to `fstatfs`. Safe: the call writes one `statfs` into the local.
+        guard unsafe Darwin.fstatfs(descriptor, &info) == 0 else { return 0 }
+        // Unsafe: the name's bytes, read inside the closure. Safe: the local's own.
+        let isAPFS = withUnsafeBytes(of: info.f_fstypename) { unsafe $0.starts(with: "apfs\0".utf8) }
+        let size = Int(info.f_bsize)
+        return isAPFS && size > 0 && size & (size - 1) == 0 ? size : 0
     }
 
     @inline(__always)

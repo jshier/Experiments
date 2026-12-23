@@ -1,5 +1,6 @@
 import Benchmark
 import Bytes
+import BytesBenchmarking
 import BytesCompression
 import BytesReferenceCodecs
 import BytesTestSupport
@@ -7,6 +8,8 @@ import BytesTestSupport
 // Every fixture is made by the setup of a benchmark that uses it, not while registering: see Fixtures.swift.
 let benchmarks: @Sendable () -> Void = {
     Benchmark.defaultConfiguration = Fixtures.defaultConfiguration
+    registerPKZIPBenchmarks()
+    registerPKZIPAllocationBenchmarks()
     registerChecksumBenchmarks()
     registerInflateBenchmarks()
     registerGzipMemberBenchmarks()
@@ -32,6 +35,7 @@ let benchmarks: @Sendable () -> Void = {
     registerStuffItClassicAllocationBenchmarks()
     registerLHABenchmarks()
     registerLHAAllocationBenchmarks()
+    registerCompactProBenchmarks()
     registerStuffItBrimstoneBenchmarks()
     registerStuffItBrimstoneAllocationBenchmarks()
     registerStuffItXBWTBenchmarks()
@@ -65,6 +69,7 @@ let benchmarks: @Sendable () -> Void = {
     registerSmallInputBenchmarks()
     registerStreamSourceBenchmarks()
     registerStreamSourceAllocationBenchmarks()
+    BenchmarkLimit.enforce()
 }
 
 // MARK: - Brotli compression

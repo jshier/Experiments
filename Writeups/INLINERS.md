@@ -1,38 +1,24 @@
 # Inside Swift's inliners: how two Bytes reads become one `rev` instruction
 
-Bytes' `reader.read(UInt32.self)` is a public generic method that, with everything it calls, is fifteen Swift functions
-in Bytes and the standard library. Compiled into a client with `-O`, two of those reads come out as two bounds checks,
-one load pair, and one byte reverse. This document follows that call through every stage of the Swift compiler, then
-explains how its two inliners decide, what each inlining and export annotation changes, and what going wrong looked
-like in this repository.
+Bytes' `reader.read(UInt32.self)` is one generic method that, with everything it calls, is fifteen Swift functions in
+Bytes and the standard library. Compiled into a client with `-O`, two of those reads come out as two bounds checks, one
+load pair, and one byte reverse. We follow that call through every stage of the compiler, then explain how its two
+inliners decide, what each inlining and export annotation changes, and what going wrong looks like.
 <!-- src: ~/Scratch/inliner-report.noindex/Probe (Client.swift), rebuilt 2026-12-20 with Xcode 27.3's Swift 6.4.4 (notes/INLINERS-update-scratch/client.s: chunkHeader is 12 instructions on the success path and the throw paths); the call tree is section 1.3 -->
 
-**Who it is for.** You write Swift and have a computer science degree, but you have not read a compiler's output. The
-only background assumed is what a function call costs and what a compiler is. Terms are built up where they first
-appear, and the [Glossary](#glossary) collects them. The CPU side (registers, pipelines, reading ARM64 assembly) is in
-[FOUNDATIONS.md](../Bytes/FOUNDATIONS.md), whose [section 4](../Bytes/FOUNDATIONS.md#41-the-pipeline-sil-then-llvm) is
-a shorter tour of the same compiler; this document is the deep version of its
-[inlining section](../Bytes/FOUNDATIONS.md#42-inlining-and-its-cost-model).
+**What Bytes is.** Bytes is our Swift library for reading and writing binary data: cursors over a span of bytes that read
+integers, bit fields, and records with a bounds check and no copy.
 
-**Where it comes from.** The example is a small probe package that depends on Bytes the way any client would (`Client`),
-beside two probes that isolate the annotations (`Layers`, `LayersClient`) and the cost models (`Decisions`). Every
-listing of SIL, LLVM IR, and assembly, every cost and benefit, and every count of calls and instructions comes from
-that probe. The cases in [section 9](#9-when-inlining-goes-wrong-cases-from-bytes) come from the repository's own
-measurements, recorded in `LESSONS.md` and the `RESULTS` files. Statements about what the compiler does with a
-function come from its source, `swiftlang/swift` and its LLVM at `main`, December 2026. Each number is followed by an
-HTML comment naming its source, invisible in rendered Markdown (the online page shows them on request). The online page
-draws the figures marked in the text as interactive diagrams; in the Markdown each has a text version in its place.
-<!-- src: ~/Scratch/inliner-report.noindex/Probe/Sources (Client, Layers, LayersClient, Decisions) -->
+**How to read it.** Sections 1–4 follow one call from source to assembly; sections 5–8 explain the annotations and the two
+cost models; sections 9 and 10 are cases and commands for your own code. [Swift to
+Silicon](../Bytes/FOUNDATIONS.md#41-the-pipeline-sil-then-llvm) is a shorter tour of the same compiler and covers the CPU
+side; terms are in the [Glossary](#glossary).
 
-**The machine and the compiler.** The probe was built for the first version of this document on 2026-12-09 and rebuilt
-on 2026-12-20, once, against the current Bytes source, on an Apple M3 Ultra (24 performance and 8 efficiency cores)
-with Xcode 27.3's `swiftc`, Swift 6.4.4 (swiftlang-6.4.4.3.6), target `arm64-apple-macosx27.3.0`, SwiftPM's release
-configuration (whole-module, default cross-module optimization on). The assembly, the matrix of annotations, and every
-optimization remark came out the same as in the first build, so each listing below is that compiler's output.
-Two things differ from the first version and are marked where they appear: Bytes' `Load.rawBytes` now covers widths 9
-to 15 (section 1.2), and the repository's rules about forced inlining gained the `-Onone` and debug-build findings
-(sections 5.5 and 9).
-<!-- src: sysctl -n machdep.cpu.brand_string hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu (Apple M3 Ultra, 24, 8) on 2026-12-20; xcrun swift --version (Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6), Target: arm64-apple-macosx27.3.0); notes/INLINERS-update-scratch/client.s, rem/d.yaml, lc.s (identical to ~/Scratch/inliner-report.noindex/client.sil, rpass/) -->
+**The machine.** Every listing, cost, and count comes from small test packages built in SwiftPM's release configuration
+(whole-module, default cross-module optimization on) on an Apple M3 Ultra (24 performance and 8 efficiency cores) with
+Xcode 27.3's Swift 6.4.4 (swiftlang-6.4.4.3.6), target `arm64-apple-macosx27.3.0`. Statements about how the compiler
+decides come from the source of `swiftlang/swift` and its LLVM on their main branches.
+<!-- src: sysctl -n machdep.cpu.brand_string hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu (Apple M3 Ultra, 24, 8) on 2026-12-20; xcrun swift --version; notes/INLINERS-update-scratch/client.s, rem/d.yaml, lc.s; packages in ~/Scratch/inliner-report.noindex/Probe/Sources (Client, Layers, LayersClient, Decisions) -->
 
 ## Contents
 
@@ -70,7 +56,7 @@ to 15 (section 1.2), and the repository's rules about forced inlining gained the
 
 ### 1.1 The client
 
-The probe is a client module that parses the first eight bytes of a PNG chunk: a big-endian length and a four-byte
+Our example is a client module that parses the first eight bytes of a PNG chunk: a big-endian length and a four-byte
 type. It depends on Bytes through its public API.
 
 ```swift
@@ -87,7 +73,7 @@ public func chunkHeader(_ bytes: RawSpan) throws(BytesError) -> ChunkHeader {
 
 The result, at `-O`, is the listing below: the success path in order, with the three throw paths left out (they follow
 the `ret` in the object file). No call survives on this path, and the three lines that do the reading are the ones
-that matter. Hover an instruction on the online page for what it does.
+that matter.
 
 ```asm
 chunkHeader:                 ; x0 = address of the 8 bytes, x1 = how many bytes there are
@@ -116,10 +102,10 @@ why one `rev x0, x8` can finish the job. The first word ends up in the register'
 
 `BigEndianBytesReader` is `GenericBytesReader<BigEndianBytes>`, a `~Copyable`, `~Escapable` struct holding a `RawSpan`
 and an offset. Its `read` is generic twice over: over the cursor's mode (which fixes the byte order) and over the
-integer type. Here is the part of Bytes it runs, as written today:
+integer type. Here is the part of Bytes it runs:
 
 ```swift
-// Bytes/ByteOrderedCursors.swift
+// The cursor's read and peek
 @export(implementation) @inline(__always)
 mutating func read<I: FixedWidthInteger & ConvertibleFromBytes>(_ type: I.Type) throws(BytesError) -> I {
     let value = try peek(I.self)
@@ -135,7 +121,7 @@ func peek<I: FixedWidthInteger & ConvertibleFromBytes>(_ type: I.Type) throws(By
     return switch Mode.byteOrder { case .bigEndian: I(bigEndian: raw); case .littleEndian: I(littleEndian: raw) }
 }
 
-// Bytes/BytesReader.swift: an internal enum, visible to inlined code
+// An internal enum, visible to inlined code
 @usableFromInline @unsafe enum Load {
     @unsafe @inlinable @inline(__always)
     static func native<I: FixedWidthInteger & ConvertibleFromBytes>(_: I.Type, from span: RawSpan, at offset: Int) -> I {
@@ -145,15 +131,14 @@ func peek<I: FixedWidthInteger & ConvertibleFromBytes>(_ type: I.Type) throws(By
 ```
 <!-- src: Bytes/Sources/Bytes/ByteOrderedCursors.swift (`peek`, `read`, trimmed of comments), Bytes/Sources/Bytes/BytesReader.swift (`Load`, `native`; `_assumeInvariant`), Bytes/Sources/Bytes/Builtins.swift (`likely`, `assume`), read 2026-12-20 -->
 
-`Load.rawBytes` (in `ByteRepresentable.swift`, not shown) switches on `MemoryLayout<R>.size`: sizes 1, 2, 4, 8, and 16
-call `native` and reinterpret the integer with `bitCast`; sizes 9 to 15 are two overlapping 64-bit loads joined in a
-`UInt128`; the remaining odd widths load directly. The switch costs nothing at run time once the size is a constant,
-and it only becomes one after the generic parameter is replaced by `UInt32`. (The 9 to 15 case is new since the first
-version of this document; it does not run for the example.) Below Bytes, the standard library supplies
-`RawSpan.byteCount`, `unsafeLoadUnaligned`, `UnsafeRawPointer.loadUnaligned`, `bitCast`, `init(bigEndian:)`, and
-`byteSwapped`, and at the bottom three builtins: `Builtin.loadRaw`, `Builtin.int_bswap_Int32`, and the two hints
-`Builtin.assume_Int1` and `Builtin.int_expect_Int1`. **Builtins** are the compiler's own primitives; each becomes an
-LLVM instruction or intrinsic.
+`Load.rawBytes` (not shown) switches on `MemoryLayout<R>.size`: sizes 1, 2, 4, 8, and 16 call `native` and reinterpret
+the integer with `bitCast`; sizes 9 to 15 are two overlapping 64-bit loads joined in a `UInt128`; the remaining odd
+widths load directly. The switch costs nothing at run time once the size is a constant, and it only becomes one after
+the generic parameter is replaced by `UInt32`. Below Bytes, the standard library supplies `RawSpan.byteCount`,
+`unsafeLoadUnaligned`, `UnsafeRawPointer.loadUnaligned`, `bitCast`, `init(bigEndian:)`, and `byteSwapped`, and at the
+bottom three builtins: `Builtin.loadRaw`, `Builtin.int_bswap_Int32`, and the two hints `Builtin.assume_Int1` and
+`Builtin.int_expect_Int1`. **Builtins** are the compiler's own primitives; each becomes an LLVM instruction or
+intrinsic.
 <!-- src: Bytes/Sources/Bytes/ByteRepresentable.swift (`Load.rawBytes`: cases 1, 2, 4, 8, 16, 9...15, default); ~/Scratch/inliner-report.noindex/client.sil -->
 
 Every function on that list carries an annotation that makes its body visible to the client: without one, the client
@@ -162,9 +147,8 @@ could only call it. [Section 5](#5-the-annotations-who-can-see-a-body-and-who-mu
 is `@export(implementation) @inline(__always)`, the internal enum `Load` and its members are
 `@usableFromInline`/`@inlinable`, not `@export(implementation)`. A 6.5-development compiler fails SIL verification on an
 `@export(implementation)` member of an internal or `package` type under `-enable-testing`, which every debug SwiftPM
-build passes (swiftlang/swift#90225, fixed upstream after that toolchain), so the repository's rule is
-`@export(implementation)` for generic code and stored properties of public types, and `@inlinable`/`@usableFromInline`
-inside internal and `package` types.
+build passes (swiftlang/swift#90225, fixed upstream), so our rule is `@export(implementation)` for generic code and
+stored properties of public types, and `@inlinable`/`@usableFromInline` inside internal and `package` types.
 <!-- src: LESSONS.md "A benchmark pass on the M3 Ultra: `@export`, CMO, bounds that wrapped, parking workers (2026-12-05)" ("Not inside an internal or `package` type"); AGENTS.md "Swift style" -->
 
 ### 1.3 The call tree
@@ -209,7 +193,7 @@ see that a call is generic or that an argument is a closure, which LLVM can't; L
 machine operations, which SIL can only estimate.
 
 <!-- viz: inl-pipeline -->
-Stations in the order a file passes through them at `-O`, with the places a body gets inlined marked. The figure sends `chunkHeader(_:)` through them as a token carrying its calls left on the success path and on the throw paths (4 and 0 after SILGen, 2 and 4 after the early inliner, 1 and 4 after CSE, 0 and 4 after the performance inliner, 0 and 6 after IRGen, 0 and 5 in the object file), with callee bodies flowing in from the swiftmodules at the early and performance inliners.
+Stations in the order a file passes through them at `-O`, with the places a body gets inlined marked. <!-- web -->The figure sends `chunkHeader(_:)` through them as a token carrying its calls left on the success path<!-- /web --><!-- book: `chunkHeader(_:)` goes through them with its calls falling on the success path --> and on the throw paths (4 and 0 after SILGen, 2 and 4 after the early inliner, 1 and 4 after CSE, 0 and 4 after the performance inliner, 0 and 6 after IRGen, 0 and 5 in the object file), with callee bodies flowing in from the swiftmodules at the early and performance inliners.
 
 | Half | Station | What happens | Inlining here |
 |---|---|---|---|
@@ -255,8 +239,8 @@ and inlined in turn.
 ## 3. Stage by stage: calls disappear in the SIL inliners
 
 The figure counts the calls left in `chunkHeader(_:)` after each stage, split into calls on the success path and calls
-on the throw paths. The SIL counts come from `Tools/sil-trace`, which prints the function after every pass that
-changed it; IR and assembly come from `-emit-ir` and `objdump`.
+on the throw paths. The SIL counts come from printing the function after every pass that
+changed it (`-Xllvm -sil-print-all`); IR and assembly come from `-emit-ir` and `xcrun objdump`.
 
 <!-- viz: inl-stages -->
 Calls left in `chunkHeader(_:)` after each stage.
@@ -309,7 +293,7 @@ Bytes itself was compiled: `likely(_:)` and `assume(_:)` are `@_transparent`, so
 library's `byteSwapped`.
 
 ```swift
-// Bytes/Builtins.swift
+// Bytes' compiler hints
 @_transparent
 public func likely(_ condition: Bool) -> Bool {
     Bool(Builtin.int_expect_Int1(condition._value, true._value))
@@ -543,13 +527,14 @@ it means one copy per client module. `@export(interface)` is the opposite (forme
 symbol only, never the body, which also keeps cross-module optimization away. `@export` can't be combined with
 `@inlinable` or `@usableFromInline`.
 
-Three limits turned up in Bytes, each from a compiler error or a measurement. `@export(implementation)` refuses what
-`@inlinable` allows: partially consuming a stored property of a non-frozen `@usableFromInline` type inside it is an
-error ("cannot partially consume … within a function annotated `@_alwaysEmitIntoClient`"), so four of `AsyncQueue`'s
-members stayed `@inlinable`; on a type declaration it is a silent no-op. An `@export(interface)` declaration can't be
-combined with `@usableFromInline`, and an internal or `package` one can't be called from `@inlinable` code: it is for
-public API only. And the internal-type crash from [section 1.2](#12-what-bytes-runs) applies to every
-`@export(implementation)` member of a non-public type.
+So prefer `@export(implementation)` where the library's own copy is waste (generic code, and stored properties that
+inlined code reads), and `@inlinable` where a client may as well call that copy. Three limits apply.
+`@export(implementation)` refuses what `@inlinable` allows: partially consuming a stored property of a non-frozen
+`@usableFromInline` type inside it is an error ("cannot partially consume … within a function annotated
+`@_alwaysEmitIntoClient`"), so some members of Bytes' `AsyncQueue` stay `@inlinable`; on a type declaration it is a
+silent no-op. An `@export(interface)` declaration can't be combined with `@usableFromInline`, and an internal or
+`package` one can't be called from `@inlinable` code: it is for public API only. And the internal-type crash from
+[section 1.2](#12-what-bytes-runs) applies to every `@export(implementation)` member of a non-public type.
 <!-- src: LESSONS.md "A benchmark pass on the M3 Ultra: `@export`, CMO, bounds that wrapped, parking workers (2026-12-05)" (the three bullets under "`@export` and cross-module optimization"); swiftlang/swift#90225 -->
 
 `@_transparent` implies `@inlinable` on a public function, and adds the mandatory inlining. Its inlined code takes the
@@ -568,8 +553,8 @@ functions they call public. Neither applies to a module built with library evolu
 where only annotated bodies cross.
 
 In Bytes, default CMO is load-bearing. Turning it off (`-disable-cmo`, the driver flag; `-Xfrontend -disable-cmo` is
-overridden) made the bit-reading rows 267% slower: small public bodies, small getters, and the synthesized `==` of a
-public enum (`BitOrder`, called 14 times in a hot loop) no longer crossed the module boundary. A mark matters only for
+overridden) makes its bit-reading benchmarks 267% slower: small public bodies, small getters, and the synthesized `==`
+of a public enum (`BitOrder`, called 14 times in a hot loop) no longer cross the module boundary. A mark matters only for
 what CMO doesn't carry: generics and large bodies.
 <!-- src: swiftlang/swift lib/SILOptimizer/IPO/CrossModuleOptimization.cpp and lib/Frontend (main, December 2026); LESSONS.md "A benchmark pass on the M3 Ultra: `@export`, CMO, bounds that wrapped, parking workers (2026-12-05)" ("Default CMO is load-bearing": Bits rows +267%); Bytes/Benchmarks/RESULTS.md "2026-12-05, M3 Ultra: a benchmark pass, `@export`, and bounds that wrapped" -->
 
@@ -592,26 +577,23 @@ failures". A call the SIL inliner declined reaches LLVM as an ordinary call, wei
 
 Debug builds run the mandatory pipeline and nothing else, so only two things inline at `-Onone`: `@_transparent`, and
 `@inline(always)`. `@inline(__always)` is a hint for the performance inliner, which doesn't run, and leaves a call.
-That matters because a debug build's cost is where tests run. Bytes' `ByteGroup.init(integerLiteral:)`, called per
-element in tests, is now `@inline(always)`: a probe showed that a generic body inlined into a concrete caller is concrete
-there (a generic `a &+ b` became a plain add), where the unspecialized one calls through metadata at every element.
-It can't reach the standard library's iterators: a `for … in` over a range at `-Onone` calls libswiftCore's unspecialized
-`IndexingIterator.next()` for each element, which fetched tuple type metadata every time (88 ns an element against 14
-for a `while` loop). Hot loops in code that tests run in debug are `while` loops, and a test builds its bodies once.
+That matters because tests run debug builds. Bytes' `ByteGroup.init(integerLiteral:)`, which tests call per element, is
+`@inline(always)`: a generic body inlined into a concrete caller is concrete there (a generic `a &+ b` becomes a plain
+add), where the unspecialized one calls through metadata at every element. No attribute of yours reaches the standard
+library's iterators: a `for … in` over a range at `-Onone` calls libswiftCore's unspecialized
+`IndexingIterator.next()` for each element, which fetches tuple type metadata every time (88 ns an element against 14
+for a `while` loop). So hot loops in code that tests run in debug are `while` loops.
 
-One more debug-build trap comes from inlined bodies: SwiftPM did not always recompile a client after a body-only change
-to an inlined function in another module (an `@inline(always)` body in Bytes, then an `@export(implementation)
-@inline(__always)` one under the Swift Build backend, whose log doesn't say whether the client was rebuilt), so a test
-ran the old body, passing with the fix reverted. After changing an inlinable body, touch the clients' files before
-believing a test or a measurement.
+One more debug-build trap comes from inlined bodies: SwiftPM doesn't always recompile a client after a change to nothing
+but the body of an inlined function in another module, so a test can run the old body and pass with your fix reverted.
+After changing an inlinable body, touch the clients' files before believing a test or a measurement.
 <!-- src: LESSONS.md "Debug test time is `for … in` over ranges (2026-12-11)" (88 ns against 14 for a `while` loop at one thread; `@inline(__always)` leaves a call at -Onone, `@inline(always)` inlines it; the generic `a &+ b` probe); "A benchmark pass on the M3 Ultra: `@export`, CMO, bounds that wrapped, parking workers (2026-12-05)" (SwiftPM debug builds didn't recompile a test file; again 2026-12-06); "A child task can't be raised above its parent, and other priority traps (2026-12-11)" (SwiftPM didn't recompile a client after a body-only change to an `@export(implementation)` function) -->
 
 ## 6. Across a module boundary, measured
 
-To see each annotation on its own, the probe has a library module, `Layers`, with one small body, `x.byteSwapped &+ 1`,
-under each annotation, and a client module that calls each one with a `UInt32` from its own `@inline(never)` function.
-Built with SwiftPM in release (whole-module, default CMO on), Swift 6.4.4 on Xcode 27.3 (the table is the same on the
-2026-12-09 build):
+To see each annotation on its own, take a library module, `Layers`, with one small body, `x.byteSwapped &+ 1`, under each
+annotation, and a client module that calls each one with a `UInt32` from its own `@inline(never)` function. Built with
+SwiftPM in release (whole-module, default CMO on):
 
 <!-- viz: inl-matrix -->
 | Library function | In `Layers.o` | In the client | Client instructions |
@@ -636,19 +618,16 @@ Four things stand out.
 - **`@export(implementation)` is the only one with no generic copy in the library.** Each of the others left an exported
   generic symbol marked `[no dead strip]`, so it survives into every executable that links the library; behind them is
   a 99-instruction unspecialized body (LLVM merged the identical ones). That copy is what a caller gets when it can't
-  specialize: five calls through witness tables and two runtime lookups for one `byteSwapped &+ 1`. In Bytes this
-  copy was the cost: moving 613 generic declarations to `@export(implementation)` took 9.6 to 20.3% off the `__text` of
-  each benchmark binary (BytesBenchmarks 2,854,096 to 2,471,144 bytes, Base64Benchmarks 1,769,740 to 1,411,176,
-  CompressionBenchmarks 3,887,784 to 3,512,800) with every row's instruction count equal, except one read that got
-  8.7% faster. After 78 of those declarations, members of internal and `package` types, went back to `@inlinable`
-  (section 1.2), 535 stayed.
+  specialize: five calls through witness tables and two runtime lookups for one `byteSwapped &+ 1`. In Bytes this copy is
+  a real cost: marking its generic declarations `@export(implementation)` takes 9.6–20.3% off the `__text` of each
+  benchmark binary ([section 9](#9-when-inlining-goes-wrong-cases-from-bytes)).
 - **`@export(interface)` turns that copy into the only option.** The client passed `UInt32`'s type metadata and witness
   table and called the generic body.
 - **Four callers compiled to the same code, and LLVM merged them.** `callInlinableGeneric`,
   `callExportImplementationGeneric`, `callTransparentGeneric`, and `callPlainGeneric` are each a single `b
   callPlainSmall`: identical bodies are folded by **function merging**. A benchmark of one of them runs the other's
-  code, which is harmless here and misleading when two variants are being compared
-  ([FOUNDATIONS.md, section 4.9](../Bytes/FOUNDATIONS.md#49-function-merging-and-benchmarks-that-lie)).
+  code, which is harmless here and misleading when two variants are being compared ([Swift to Silicon, section
+  4.9](../Bytes/FOUNDATIONS.md#49-function-merging-and-benchmarks-that-lie)).
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-12-05, M3 Ultra: a benchmark pass, `@export`, and bounds that wrapped" (`__text` of BytesBenchmarks 2,854,096 → 2,471,144 B (−13.4%), Base64Benchmarks 1,769,740 → 1,411,176 (−20.3%), CompressionBenchmarks 3,887,784 → 3,512,800 (−9.6%); 613 declarations, 78 went back; LEB128's read −8.7% instructions); LESSONS.md "A benchmark pass on the M3 Ultra: `@export`, CMO, bounds that wrapped, parking workers (2026-12-05)"; the 99-instruction body and the merged callers: ~/Scratch/inliner-report.noindex/Probe (Layers.o, LayersClient.o) -->
 
 ## 7. How the SIL inliner decides: cost against benefit
@@ -692,7 +671,7 @@ constant arguments are always inlined, since the result folds to a constant.
 
 ### The decisions, from the optimization record
 
-The probe's `Decisions` module has a 30-instruction mixer `mix`, a `select(kind, x)` that switches over six cases, and a
+A third test module, `Decisions`, has a 30-instruction mixer `mix`, a `select(kind, x)` that switches over six cases, and a
 `big` function of mixer rounds in a loop. Each bar is the callee's cost; the tick is the call's benefit. Inlined calls
 are drawn in the accent colour; declined ones in the neutral colour.
 
@@ -733,10 +712,9 @@ SimplifyCFG before its own callers are considered, so every decision weighs a ca
 ### The threshold
 
 Clang's `-O2` uses a threshold of 225 and `-O3` 250. Swift sets LLVM's inliner threshold to 50, LLVM's own value for
-optimizing for size. On Swift's main branch the pipeline is LLVM's `O2` pipeline with that threshold; before August
-2026 it was the `Os` pipeline, which used 50 too. Swift 6.4.4's remarks show the same 50. With `-Osize`, every function
-is `minsize` and the threshold drops to 5. A threshold starts as that base, plus two bonuses that are withdrawn if not
-earned:
+optimizing for size. On Swift's main branch the pipeline is LLVM's `O2` pipeline with that threshold, and Swift 6.4.4's
+remarks show the same 50. With `-Osize`, every function is `minsize` and the threshold drops to 5. A threshold starts as
+that base, plus two bonuses that are withdrawn if not earned:
 
 | Part | Value | Kept when |
 |---|---:|---|
@@ -756,7 +734,7 @@ caller's stack slots that SROA can split are free. The call is inlined if **cost
 early as soon as the cost reaches the threshold.
 
 <!-- viz: inl-llvmcost -->
-LLVM's remarks for the same probe. The first row's cost is negative.
+LLVM's remarks for the same module. The first row's cost is negative.
 
 | Call | Cost | Threshold | Decision |
 |---|---:|---:|---|
@@ -785,166 +763,161 @@ where the call-site chain says the call came from `mix`, itself inlined into `bi
 **The large bonus.** The 15,000 for the last call to an internal function is why function boundaries inside one LLVM
 module are weak: a private helper with one caller is inlined whatever its size. Swift splits a module into several LLVM
 modules when it compiles in parallel, and a call across them can't be inlined. Building each Swift module as one LLVM
-module (`-num-threads 0`) let LLVM inline two Brotli decode functions into their caller and cost 8%
+module (`-num-threads 0`) lets LLVM inline two Brotli decode functions into their caller, at a cost of 8%
 ([section 9](#9-when-inlining-goes-wrong-cases-from-bytes)).
 <!-- src: LESSONS.md "A benchmark pass on the M3 Ultra: `@export`, CMO, bounds that wrapped, parking workers (2026-12-05)" ("Rejected": one LLVM module per Swift module made LLVM inline `BrotliStream.decodeCommands` and `decodeCommandsFast` into `run`, +8% on Brotli decode) -->
 
 ## 9. When inlining goes wrong: cases from Bytes
 
-Each of these was measured in this repository and is recorded in `LESSONS.md` with its numbers. They are the reason for
-the rules at the end of this section. Every number here is from an M3 Ultra, Xcode's Swift 6.4.4, unless the entry says
-otherwise.
+Each case here is measured, on an M3 Ultra with Xcode's Swift 6.4.4. Together they explain the rules at the end of the
+section.
 
 ### `@inline(__always)` declined in a grown loop
 
-Brotli's encoder calls its match search from the parse loop. As the loop grew, the SIL inliner stopped inlining the
-`@inline(__always)` search: its remark read "Not profitable to inline … cost = 785". LLVM then found it too costly as
-well. Quality 5 ran 2 to 8% more instructions. Marking the search `@inline(always)` inlined it again, because that
-annotation isn't weighed at all. The fix has its own price: at quality 9, `@inline(always)` puts a second whole copy of
-the bucket search in the lazy-matching step (+3.8% and +5.0% instructions on two inputs), so that call site keeps its
-own out-of-line wrapper.
-<!-- src: LESSONS.md "Compression and crypto" (the "`@inline(__always)` is a hint; `@inline(always)` is a guarantee" bullet: cost = 785, q5 2–8% more instructions); Bytes/Benchmarks/RESULTS.md "Quality 5 and 9: `@inline(always)`, and a lazy-matching bug" (q9 +3.8% (Main.js) and +5.0% (dickens) instructions against final-1) -->
+Our Brotli encoder calls its match search from the parse loop. Once the loop grows large, the SIL inliner stops inlining
+the `@inline(__always)` search: its remark reads "Not profitable to inline … cost = 785", and LLVM then finds it too
+costly as well. Quality 5 runs 2–8% more instructions. `@inline(always)` inlines it, because that annotation isn't weighed
+at all. It has its own price: at quality 9 it puts a second whole copy of the bucket search in the lazy-matching step
+(3.8% and 5.0% more instructions on two inputs), so that call site goes through an out-of-line wrapper.
+<!-- src: LESSONS.md "Compression and crypto" (cost = 785, q5 2–8%); Bytes/Benchmarks/RESULTS.md "Quality 5 and 9: `@inline(always)`, and a lazy-matching bug" -->
 
-### A loop that outgrew the caller limit
+### A loop that outgrows the caller limit
 
-HTTPBytes' header parser forced its helpers inline. The parse loop got large enough that the inliner stopped inlining
-*ordinary* functions into it, including `RawSpan.byteCount`, a two-instruction getter called three times per field.
-Each call clobbered the vector registers the loop kept its lookup tables in. Moving a once-per-head scan out of the loop
-brought the getter back inline: 16% faster on short fields. After forcing inlining, grep the hot function's
-disassembly for `bl` to trivial getters.
-<!-- src: LESSONS.md "HTTP/1 heads against cursed-http (2026-11-23)" ("A loop of `@inline(always)` code can outgrow the inliner's caller limit": −16% on short fields) -->
+An HTTP/1 header parser forces its helpers inline. The parse loop then gets large enough that the inliner stops inlining
+*ordinary* functions into it, including `RawSpan.byteCount`, a two-instruction getter called three times per field. Each
+call clobbers the vector registers that hold the loop's lookup tables. Moving a once-per-head scan out of the loop brings
+the getter back inline, and short fields parse 16% faster. After forcing inlining, look in the hot function's disassembly
+for `bl` to trivial getters.
+<!-- src: LESSONS.md "HTTP/1 heads against cursed-http (2026-11-23)" (−16% on short fields) -->
 
-A variant of the same trap: a function of many forced-inline calls still calls its trivial callees. A `newc` header
-parser with 13 `read(_:asciiHexDigits:)` calls, each `@inline(always)`, kept `RawSpan.byteCount`, `extracting`, and the
-reader's initializer as calls, so the per-field bounds checks didn't fold.
-<!-- src: LESSONS.md "The record macros' expansions (2026-11-28)" ("A function of many forced-inline calls still calls its trivial callees") -->
+A variant of the same trap: a function of many forced-inline calls still calls its trivial callees. A `newc` (cpio)
+header parser with 13 `@inline(always)` field reads keeps `RawSpan.byteCount`, `extracting`, and the reader's initializer
+as calls, so the per-field bounds checks don't fold.
+<!-- src: LESSONS.md "The record macros' expansions (2026-11-28)" -->
 
 ### `@inlinable` isn't inlined
 
-A new `BytesWriter` initializer, marked only `@inlinable`, stayed an out-of-line call from NativeZip's decode function,
-and the writer came back through memory: 789 to 891 instructions per entry. `@inlinable` makes inlining possible; the
-cost model still decides. Anything a hot function calls once per entry, initializers included, is `@inline(__always)` in
-Bytes.
-<!-- src: LESSONS.md "Allocations, concurrency, and codegen" ("`@inlinable` doesn't mean inlined": 789 → 891 instructions per entry); AGENTS.md "Rules the lessons keep teaching" ("Inlining") -->
+A `BytesWriter` initializer marked only `@inlinable` stays an out-of-line call from our ZIP extractor's decode function,
+and the writer comes back through memory: 891 instructions per entry instead of 789. `@inlinable` makes inlining
+possible; the cost model still decides. So in Bytes, anything a hot function calls once per entry, initializers included,
+is `@inline(__always)`.
+<!-- src: LESSONS.md "Allocations, concurrency, and codegen" (789 → 891) -->
 
 ### Forcing a callee can push its caller over
 
-With `@BinaryRecord`'s generated initializer `@inline(always)`, Bytes' generic `read(_:)` wrapper around it, only
-`@inline(__always)`, stayed a call: the callee's size now counted against the wrapper. Making the wrapper
-`@inline(always)` too fixed it. Check the call site, not the callee. The generated initializer itself needs the same:
-`init(parsing:)` for a 17-field record, left a call, returned the record through memory and took 297 K instructions
-against 199 K for the hand-written parser, equal once forced.
-<!-- src: LESSONS.md "The record macros' expansions (2026-11-28)" ("Forcing a callee inline can push its caller over the hint"); "API design and code generation (2026-11-17)" ("Generated code needs `@inline(__always)`": 297 K against 199 K) -->
+`@BinaryRecord`, Bytes' macro for fixed-layout records, generates an initializer. With that initializer
+`@inline(always)`, the generic `read(_:)` wrapper around it, only `@inline(__always)`, stays a call, because the callee's
+size now counts against the wrapper. Making the wrapper `@inline(always)` too fixes it: check the call site, not the
+callee. The generated initializer needs the same force. Left a call, the initializer of a 17-field record returns the
+record through memory and takes about 1.5x the instructions of a hand-written parser; forced, the two are equal.
+<!-- src: LESSONS.md "The record macros' expansions (2026-11-28)"; "API design and code generation (2026-11-17)" (297 K against 199 K) -->
 
 ### An out-of-line getter on a throw path blocks the success path
 
-A public, non-`@inlinable` `static var` used as an error constant is a call at every throw site. With typed throws'
-availability check and `swift_willThrowTypedImpl` (the calls in [section 3.4](#34-the-early-inliner-everything-but-the-semantic-calls))
-it pushed a three-line slice past the inliner: 44 to 48 instructions. Making the constants `@inlinable` and dropping
-preconditions the guard had already proven cut the zip parser 34 to 54% in instructions. A related finding: an error
-that carries its location makes every throw site its own block, which blocks merging and raises register pressure; a
-one-byte error enum merges the throw paths, and the location can come from the cursor.
-<!-- src: LESSONS.md "Bytes against swift-binary-parsing `main`: why a library's reads don't inline (2026-12-06)" ("An out-of-line getter on a throw path blocks inlining of the success path", "An error that carries its location makes every throw site its own block"); BinaryParsingComparison/RESULTS.md -->
+A public `static var` used as an error constant, without `@inlinable`, is a call at every throw site. Together with typed
+throws' availability check and `swift_willThrowTypedImpl` (the calls in [section
+3.4](#34-the-early-inliner-everything-but-the-semantic-calls)), it can push a three-line slicing method past the inliner:
+44 instructions become 48. With the constants `@inlinable`, and without preconditions the guard already proves, a zip
+record parser runs 34–54% fewer instructions. A related effect: an error that carries its source location makes every
+throw site its own block, which prevents merging them and raises register pressure. A one-byte error enum lets the throw
+paths merge, and the location can come from the cursor.
+<!-- src: LESSONS.md "Bytes against swift-binary-parsing `main`: why a library's reads don't inline (2026-12-06)"; BinaryParsingComparison/RESULTS.md -->
 
 ### A function past the inliner's budget keeps its helpers as calls
 
-P-256's ladder, with point doubling and addition inlined into it, had 5,383 calls to `specialized
-InlineArray<>._checkIndex` and ran 2.4 times the instructions it had two days before. Nothing in its source changed but
-access levels (`internal` to `package`), which moved the inliner's decisions. Point operations kept out of line, each
-small enough to fold its checks, brought it back. Check hot functions with `Tools/calls --callee _checkIndex`, and
-compare instruction counts against old baselines after any sweeping change, even an access-level one.
-<!-- src: LESSONS.md "BytesCrypto against BoringSSL, and a regression nobody saw (2026-11-28, last)" ("A function past the inliner's budget keeps `InlineArray`'s index checks as calls") -->
+In our P-256 code, point doubling and addition inlined into the scalar-multiplication ladder leave it with 5,383 calls to
+`InlineArray`'s index check, at 2.4 times the instructions. The source of the arithmetic can be identical in the fast and
+the slow build: a change of access level (`internal` to `package`) is enough to move the inliner's decisions. Point
+operations kept out of line, each small enough to fold its checks, avoid it. Compare instruction counts against a saved
+baseline after any sweeping change, even to access levels.
+<!-- src: LESSONS.md "BytesCrypto against BoringSSL, and a regression nobody saw (2026-11-28, last)" -->
 
-### A shared generic conversion inlined only while it had few callers
+### A shared generic conversion inlined only while it has few callers
 
-`SIMD8<UInt16>(truncatingIfNeeded:)` was inlined into the LZBITMAP decoder until the LZFSE and LZVN encoders, in the same
-module, started using it too. Same function, same call site; more callers in the module changed the decision. Bytes
-now narrows with its own `_lowBytes` (one `xtn`) instead.
-<!-- src: LESSONS.md "Apple's formats, curves, and running five agents at once (2026-11-18)" ("Generic standard-library SIMD conversions are inlined only while they have few callers": 12–15% more instructions); Bytes/Sources/Bytes/Builtins.swift (`_lowBytes`) -->
+`SIMD8<UInt16>(truncatingIfNeeded:)` is inlined into our LZBITMAP decoder while the decoder is its only user in the
+module. Once the LZFSE and LZVN encoders in the same module use it too, it stays a call: same function, same call site,
+12–15% more instructions. More callers in the module change the decision, so Bytes narrows with its own `_lowBytes` (one
+`xtn`).
+<!-- src: LESSONS.md "Apple's formats, curves, and running five agents at once (2026-11-18)"; Bytes/Sources/Bytes/Builtins.swift (`_lowBytes`) -->
 
 ### The library's generic copies
 
-Moving 613 generic declarations in Bytes from `@inlinable` to `@export(implementation)` took 9.6 to 20.3% off the
-`__text` of every benchmark binary, with the same instruction counts, except one read that got 8.7% faster: an
-internal helper had been a thunk to a signature-optimized copy that existed only because Bytes emitted the generic
-caller. On non-generic code that isn't inlined, the same change makes each client compile its own copy, so non-generic
-API stays `@inlinable`. Bytes now has 685 `@export(implementation)` annotations and none of `@export(interface)`.
-<!-- src: Bytes/Benchmarks/RESULTS.md "2026-12-05, M3 Ultra: a benchmark pass, `@export`, and bounds that wrapped"; LESSONS.md "A benchmark pass on the M3 Ultra: `@export`, CMO, bounds that wrapped, parking workers (2026-12-05)"; count: grep -rho "@export(implementation)" Bytes/Sources | wc -l on 2026-12-20 (685), grep for "@export(interface)" (0) -->
+Marking Bytes' generic declarations `@export(implementation)` instead of `@inlinable` takes 9.6–20.3% off the `__text` of
+every benchmark binary, with the same instruction counts, except one read that runs 8.7% fewer: with `@inlinable`, an
+internal helper is a thunk to a signature-optimized copy that exists only because the library emits the generic caller. On
+non-generic code that isn't inlined, `@export(implementation)` makes each client compile its own copy, so non-generic API
+stays `@inlinable`. Bytes has 684 `@export(implementation)` annotations and no `@export(interface)`.
+<!-- src: Bytes/Benchmarks/RESULTS.md "2026-12-05, M3 Ultra: a benchmark pass, `@export`, and bounds that wrapped"; count: git grep -ho "@export(implementation)" 903ac2a -- Bytes/Sources | wc -l (684), "@export(interface)" (0) -->
 
 ### Default CMO is load-bearing; more isn't better
 
-Turning off default cross-module optimization (`-disable-cmo`) made the bit-reading rows 267% slower: small getters and
-the synthesized `==` of a public enum, called 14 times in a hot loop, stopped crossing the module boundary. Going the
-other way, full LTO made Bytes rows 50 to 200% slower and binaries 7 to 9% larger, and one LLVM module per Swift module
-let LLVM inline two Brotli decode functions into their caller, costing 8%. The aggressive `-cross-module-optimization`
-broke linking in package-benchmark's own tool, and on library targets alone took CRC-32 of 64 bytes 14% off, which
-`@inlinable` wrappers over an `@usableFromInline` `_update` give without it. A hot callee that must stay out of line
-says `@inline(never)`; the file split isn't a promise.
-<!-- src: LESSONS.md "A benchmark pass on the M3 Ultra: `@export`, CMO, bounds that wrapped, parking workers (2026-12-05)" ("Default CMO is load-bearing": Bits rows +267%; "Rejected": LTO Bytes rows +50-200%, `__text` +7-9%; one LLVM module per Swift module +8% on Brotli decode; cross-module-optimization CRC-32 of 64 B −14%) -->
+Turning off default cross-module optimization (`-disable-cmo`) makes Bytes' bit-reading benchmarks 267% slower: small
+getters and the synthesized `==` of a public enum, called 14 times in a hot loop, stop crossing the module boundary. Going
+the other way, full LTO makes Bytes' benchmarks 50–200% slower and binaries 7–9% larger, and one LLVM module per Swift
+module lets LLVM inline two Brotli decode functions into their caller, at a cost of 8%. The aggressive
+`-cross-module-optimization` breaks linking in package-benchmark's own tool; on library targets alone it takes 14% off
+CRC-32 of 64 bytes, which `@inlinable` wrappers over an `@usableFromInline` `_update` give without it. A hot callee that
+must stay out of line says `@inline(never)`: putting it in another file isn't a promise.
+<!-- src: LESSONS.md "A benchmark pass on the M3 Ultra: `@export`, CMO, bounds that wrapped, parking workers (2026-12-05)" -->
 
 ### Inlining a rare path grows every caller
 
-A back-reference copy inlined into DEFLATE's decode loop grew the loop 15% and cost 12 to 14% on text, where it never
-runs. As a static function taking values, called out of line, it kept its gain on pixel runs (-38%) at no cost
-elsewhere.
-<!-- src: LESSONS.md "Allocations, concurrency, and codegen" (the back-reference bullet: loop +15%, text +12–14%, pixel runs −38%) -->
+A back-reference copy inlined into our DEFLATE decode loop grows the loop by 15% and costs 12–14% on text, where the copy
+never runs. As a static function taking values, called out of line, it keeps its gain on pixel runs (38% faster) at no
+cost elsewhere.
+<!-- src: LESSONS.md "Allocations, concurrency, and codegen" (loop +15%, text +12–14%, pixel runs −38%) -->
 
-### What these led to
+### What these lead to
 
-**The rules.** Public generic API: `@export(implementation) @inline(__always)` where it is a thin layer. Non-generic
-public API: `@inlinable`. Generic code and stored properties inside a public type: `@export(implementation)`; inside an
-internal or `package` type: `@inlinable` or `@usableFromInline` (swiftlang/swift#90225). Anything a hot function calls
-once per entry, initializers included: `@inline(__always)`. A hint that was declined in a grown loop: `@inline(always)`,
-and the wrappers around it. Rare paths: out of line, as static functions taking values. After any of these, check the
-call site, and compare instruction counts against the old baselines.
+**The rules.** Public generic API that is a thin layer: `@export(implementation) @inline(__always)`. Non-generic public
+API: `@inlinable`. Generic code, and stored properties that inlined code reads, in a public type:
+`@export(implementation)`; in an internal or `package` type: `@inlinable` or `@usableFromInline` (swiftlang/swift#90225).
+Anything a hot function calls once per entry, initializers included: `@inline(__always)`. A hint that is declined in a
+grown loop: `@inline(always)`, on the wrappers around it too. Rare paths: out of line, as static functions taking values.
+After any of these, check the call site, and compare instruction counts against a saved baseline.
 <!-- src: AGENTS.md "Swift style" and "Rules the lessons keep teaching" ("Inlining", "Hot state in locals") -->
 
 ## 10. Checking your own code
 
-The commands used for this document, all from this repository's `Tools/`:
+Every listing and count in this document comes from commands you can run on your own code. Use your build's flags
+(`swift build -c release -v` prints the `swiftc` command), or the output describes a different program.
 
 ```sh
-# Which calls survive in a compiled function (exit 1 when none match)
-Tools/calls --target Probe Client 'chunkHeader' --callee 'read|peek|byteCount'
+# SIL, LLVM IR before and after LLVM, and assembly
+swiftc -O -wmo -emit-sil File.swift -o File.sil
+swiftc -O -wmo -emit-ir -Xfrontend -disable-llvm-optzns File.swift -o File.unopt.ll
+swiftc -O -wmo -emit-ir File.swift -o File.ll
+swiftc -O -wmo -S File.swift -o File.s
 
-# Calls left after each SIL pass, for one function
-Tools/sil-trace --target Probe Client 'chunkHeader' 'apply|try_apply|function_ref'
+# Which calls survive in a compiled object, with their targets
+xcrun objdump -d -r --no-show-raw-insn --symbolize-operands File.o | xcrun swift-demangle
 
-# Both inliners' decisions with their costs, plus the specializer
-Tools/remarks --target Probe Decisions --passes 'inline|sil-inliner|sil-generic-specializer'
+# The SIL inliner's and specializer's decisions, as compiler notes
+swiftc -O -wmo -c File.swift -Rpass=sil-inliner -Rpass-missed=sil-inliner
 
-# Was the loop vectorized, and how wide
-Tools/remarks --target Probe Client --function sumWords
-
-# SIL, IR before and after LLVM, assembly, with the target's exact flags
-Tools/swiftc-target Probe Client -- -emit-sil -o /abs/client.sil
-Tools/swiftc-target Probe Client -- -emit-ir -Xfrontend -disable-llvm-optzns -o /abs/client.unopt.ll
-Tools/swiftc-target Probe Client -- -emit-ir -o /abs/client.ll
+# Both inliners' remarks, with costs, in one file; loop-vectorize for the vectorizer's
+swiftc -O -wmo -c File.swift -save-optimization-record=yaml \
+    -save-optimization-record-passes 'sil-inliner|inline' -save-optimization-record-path File.opt.yaml
 ```
-<!-- src: Tools/README.md (`Tools/remarks`: "`--passes` picks others: `sil-inliner`, `sil-generic-specializer`, `inline`, `slp-vectorizer`, `licm`"), AGENTS.md "Tools" table (`calls`, `sil-trace`, `remarks`, `swiftc-target`, `loops`, `codegen-gates`) -->
+<!-- src: swiftc --help (-Rpass, -Rpass-missed, -save-optimization-record*); Tools/README.md "Compiler flags worth knowing" -->
 
-Two more tools keep a result from rotting. `Tools/loops --require vector128` (or `--forbid`) asserts what a hot loop
-compiled to, and `Tools/codegen-gates PKG` runs a package's whole list of such assertions (`codegen-gates.tsv`: target,
-pattern, required and forbidden operations, reason) on a release build, so an access-level change that moves the
-inliner's decisions fails a gate instead of showing up months later in a benchmark. And `Tools/calls` names the calls
-left in a function, and exits 1 when none match: that exit status is how "no `swift_retain`" and "no `bl` to a getter"
-are checked.
-<!-- src: AGENTS.md "Tools" table (`loops`, `codegen-gates`, `calls`), "Ground rules" ("Check the machine code, not just the timing") -->
+Delete the object file before you ask again. When it already matches the code, the compiler skips LLVM, and the record
+comes back with the SIL inliner's remarks and none of LLVM's.
+<!-- src: probe, four runs in a row with and without removing the object: `inline` remarks only when it was absent (Swift 6.4.4) -->
 
-Without the tools:
+LLVM's remarks never reach the console: IRGen's diagnostic handler swallows them, so `-Xllvm -pass-remarks` prints
+nothing, and the optimization record is the way to read them. For the SIL side, `-Xllvm -sil-print-function=NAME -Xllvm
+-sil-print-all` prints a function's SIL after every pass that changes it, and `-Xllvm -sil-print-inlining-callee` prints
+each callee as it is inlined.
 
-- `-Rpass=sil-inliner -Rpass-missed=sil-inliner` prints the SIL inliner's remarks as compiler notes (the pattern is a
-  regular expression over SIL pass names).
-- LLVM's remarks never reach the console: IRGen's diagnostic handler swallows them, so `-Xllvm -pass-remarks` prints
-  nothing. `-save-optimization-record=yaml -save-optimization-record-passes 'sil-inliner|inline'` writes both inliners'
-  remarks to one file.
-- `-Xllvm -sil-print-function=NAME -Xllvm -sil-print-all` prints a function's SIL after every pass;
-  `-Xllvm -sil-print-inlining-callee` prints each callee as it is inlined.
+To keep a result from rotting, turn what you checked into a test. A script that disassembles the hot function and fails
+if a `bl` to a getter or to `swift_retain` appears, or if the loop loses its vector instructions, catches an inliner
+decision that an unrelated change moves, long before a benchmark does.
 
 ## Glossary
 
-Each term is bold where the text first defines it, or defined here. CPU terms are in
-[FOUNDATIONS.md's glossary](../Bytes/FOUNDATIONS.md#glossary).
+Each term is bold where the text first defines it, or defined here. CPU terms are in [Swift to Silicon's
+glossary](../Bytes/FOUNDATIONS.md#glossary).
 
 - **ABI**: the binary contract between compiled modules: symbol names, calling conventions, type layouts. An `@inlinable` body becomes part of it, since clients keep inlined copies.
 - **always-inliner**: LLVM's pass that inlines every call to a function marked `alwaysinline`, before and regardless of the cost model.
@@ -981,8 +954,8 @@ Each term is bold where the text first defines it, or defined here. CPU terms ar
 
 ## Further reading
 
-- [Swift to Silicon](../Bytes/FOUNDATIONS.md): the companion document: CPU pipelines, NEON, reading ARM64 assembly, and a shorter tour of the compiler.
-- [Fast Swift for Binary Data](../Bytes/OPTIMIZATION.md#5-inlining-and-specialization): the Bytes API and the techniques that came out of measuring it; its section 5 is the repository's inlining practice.
+- [Swift to Silicon](../Bytes/FOUNDATIONS.md): the companion document, on CPU pipelines, NEON, reading ARM64 assembly, and a shorter tour of the compiler.
+- [Fast Swift for Binary Data](../Bytes/OPTIMIZATION.md#5-inlining-and-specialization): the Bytes API and the techniques that came out of measuring it; its section 5 is our inlining practice.
 - [Writing High-Performance Swift Code](https://github.com/swiftlang/swift/blob/main/docs/OptimizationTips.rst): the Swift project's optimization tips: whole-module optimization, generics, inlining.
 - [Design of the Swift optimizer](https://github.com/swiftlang/swift/blob/main/docs/OptimizerDesign.md): how the SIL pass manager, analyses, and invalidation work.
 - [SIL reference](https://github.com/swiftlang/swift/blob/main/docs/SIL/SIL.md): the language this document's SIL listings are written in.

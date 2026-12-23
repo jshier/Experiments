@@ -83,9 +83,9 @@ enum ClassicWriter {
 
 /// Opens `bytes` written to a temporary file.
 @discardableResult
-func withArchive<T>(_ bytes: [UInt8], _ body: (StuffItArchive) async throws -> T) async throws -> T {
+func withArchive<T>(_ bytes: [UInt8], named name: String = "test.sit", _ body: (StuffItArchive) async throws -> T) async throws -> T {
     let directory = try TemporaryDirectory()
-    let url = directory.url.appending(path: "test.sit")
+    let url = directory.url.appending(path: name)
     try Data(bytes).write(to: url)
     let archive = try StuffItArchive(path: FilePath(url.path(percentEncoded: false)))
     defer { archive.close() }

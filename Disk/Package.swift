@@ -48,6 +48,8 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
+        // `BenchmarkLimit`: five seconds a benchmark, setup included.
+        .package(path: "../BytesBenchmarking"),
         // `FilePath`, `FileDescriptor`, `Errno` on Linux, whose toolchain has no `System` (Apple's, on macOS).
         .package(url: "https://github.com/apple/swift-system", from: "1.6.0"),
         .package(path: "../Bytes"),
@@ -110,6 +112,7 @@ let package = Package(
                 "Disk",
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
+                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "Benchmarks/DiskBenchmarks",

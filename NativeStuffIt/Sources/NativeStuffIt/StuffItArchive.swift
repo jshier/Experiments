@@ -21,7 +21,7 @@ import Glibc
 /// `.sit`, Mac `.sea`, Windows `.exe`), and StuffIt X's (`.sitx`). Every method StuffIt wrote but StuffIt X's Blend and
 /// its preprocessing filters (M68k, English, and the rest) decodes; others throw ``StuffItError/unsupportedMethod(_:_:)`` when read. Encrypted
 /// classic and StuffIt 5 forks decode with the password (classic ones also need the archive file's resource fork);
-/// StuffIt X's encryption throws ``StuffItError/encrypted(_:)``.
+/// StuffIt X's encryption and Compact Pro's throw ``StuffItError/encrypted(_:)``.
 public struct StuffItArchive: Sendable {
     /// The archive's path.
     public let path: FilePath
@@ -51,6 +51,18 @@ public struct StuffItArchive: Sendable {
     /// ``StuffItArchive``).
     public static func hasMagic(_ bytes: RawSpan) -> Bool {
         Classic.hasMagic(bytes) || StuffIt5.hasMagic(bytes) || StuffItX.hasMagic(bytes)
+    }
+
+    /// Whether `bytes`, a whole file, are a Compact Pro archive. It has no signature but its first byte, 1: its directory, at its end,
+    /// is what says so, by its CRC-32. (``hasMagic(_:)``, which a file's first bytes are enough for, doesn't recognize one.)
+    public static func isCompactPro(_ bytes: RawSpan) -> Bool {
+        CompactPro.isArchive(bytes)
+    }
+
+    /// Whether a file of `size` bytes starting with `prefix` (8 bytes or more) could be a Compact Pro archive, so that reading all of
+    /// it is worth it (``isCompactPro(_:)``): one file in thousands is by accident.
+    public static func mayBeCompactPro(_ prefix: RawSpan, size: Int) -> Bool {
+        CompactPro.isPlausible(prefix, size: size)
     }
 
     /// Opens the archive at `path`: maps it and reads its headers. A Windows self-extractor (`.exe`) is read from the
@@ -125,6 +137,19 @@ public struct StuffItArchive: Sendable {
             streams = listing.streams
             namesAreUTF8 = Self.namesAreUTF8(records, in: listing.catalog.span.bytes)
             return
+        } else if head.byteCount > 0, head.byte(at: 0) == CompactPro.marker {
+            format = .compactPro
+            let directory: CompactPro.Directory
+            do throws(StuffItError) {
+                directory = try CompactPro.directory(bytes, base: range.lowerBound)
+            } catch {
+                // With so little a signature, a directory that isn't there says it's something else, unless its name says it is one.
+                guard let name = path.extension?.lowercased(), name == "cpt" || name == "sea" else { throw .notAStuffItArchive }
+                throw head.byteCount > 1 && head.byte(at: 1) > 1 ? CompactPro.mayBeSetMember(head.byte(at: 1), error) : error
+            }
+            var records = try CompactPro.catalog(bytes, directory, base: range.lowerBound)
+            try Record.checkDepth(&records)
+            self.records = records
         } else {
             if let format = Self.otherFormat(head) { throw .unsupportedFormat(format) }
             throw .notAStuffItArchive
@@ -170,6 +195,8 @@ public struct StuffItArchive: Sendable {
         switch format {
         case .classic: (try? file.bytes.read(Classic.ArchiveHeader.self, at: range.lowerBound)).map { Int($0.totalSize) }
         case .stuffIt5: (try? file.bytes.read(StuffIt5.ArchiveHeader.self, at: range.lowerBound)).map { Int($0.totalSize) }
+        // Its directory is the last thing in it.
+        case .compactPro: (try? CompactPro.directory(file.bytes.extracting(..<range.upperBound), base: range.lowerBound)).map { $0.entries.upperBound - range.lowerBound }
         default: nil
         }
     }
@@ -195,12 +222,13 @@ public struct StuffItArchive: Sendable {
         case .stuffIt5:
             guard let passwordHash else { return nil }
             return Self.stuffIt5Key(bytes, matching: passwordHash) != nil
-        case .stuffItX:
+        case .stuffItX, .compactPro:
             return nil
         }
     }
 
-    /// A fork's decoded bytes, checked against its CRC-16.
+    /// A fork's decoded bytes, checked against its CRC-16 (Compact Pro's: against the CRC-32 it shares with the file's other fork, which is
+    /// decoded too).
     ///
     /// - Parameters:
     ///   - entry: A file of this archive.
@@ -209,7 +237,8 @@ public struct StuffItArchive: Sendable {
     /// - Returns: The bytes; empty for a fork the entry doesn't have.
     /// - Throws: ``StuffItError/unsupportedMethod(_:_:)``, ``StuffItError/encrypted(_:)``,
     ///   ``StuffItError/passwordRequired(_:)``, ``StuffItError/incorrectPassword(_:)``, ``StuffItError/truncated(_:)``,
-    ///   ``StuffItError/decoding(_:_:)``, ``StuffItError/crcMismatch(_:expected:actual:)``.
+    ///   ``StuffItError/decoding(_:_:)``, ``StuffItError/crcMismatch(_:expected:actual:)``,
+    ///   ``StuffItError/sharedCRCMismatch(_:expected:actual:)``, ``StuffItError/otherVolume(_:)``.
     public func contents(of entry: StuffItEntry, fork: StuffItFork.Kind = .data, password: String? = nil) async throws(StuffItError) -> [UInt8] {
         guard let stored = fork == .data ? entry.dataFork : entry.resourceFork else { return [] }
         // A reader for this call: a decoder and its buffer (extraction and `verify()` keep one per writer or run).
@@ -217,6 +246,18 @@ public struct StuffItArchive: Sendable {
         var bytes: [UInt8] = []
         // The header's size, believed up to 16 MiB: past it the array grows as the fork decodes.
         bytes.reserveCapacity(min(stored.size, 1 << 24))
+        if format == .compactPro {
+            // Both forks, for the CRC they share.
+            do throws(StuffItError) {
+                try await reader.decodeFile(resourceFork: entry.resourceFork, dataFork: entry.dataFork, in: self) { (kind, piece: RawSpan) throws(StuffItError) in
+                    // Unsafe: the piece's bytes, copied. Safe: read during the call.
+                    if kind == fork { piece.withUnsafeBytes { unsafe bytes.append(contentsOf: $0) } }
+                }
+            } catch {
+                throw error.named(entry.path)
+            }
+            return bytes
+        }
         try await reader.decode(stored, of: entry.path, in: self, password: password.map(Self.passwordBytes)) { (piece: RawSpan) throws(StuffItError) in
             // Unsafe: the piece's bytes, copied. Safe: read during the call.
             piece.withUnsafeBytes { unsafe bytes.append(contentsOf: $0) }
@@ -224,7 +265,7 @@ public struct StuffItArchive: Sendable {
         return bytes
     }
 
-    /// Decodes every fork and checks its CRC-16, on every core by default, largest forks first; StuffIt X's one after
+    /// Decodes every fork and checks its CRC (as ``contents(of:fork:password:)``), on every core by default, largest forks first; StuffIt X's one after
     /// another, in their streams' order (a solid stream decodes once, going on from the last fork).
     ///
     /// - Parameters:
@@ -267,7 +308,8 @@ public struct StuffItArchive: Sendable {
     }
 }
 
-/// An archive's forks as `checkEach` checks them, two items an entry: its resource fork, then its data fork.
+/// An archive's forks as `checkEach` checks them, two items an entry: its resource fork, then its data fork. (Compact Pro's two have one
+/// check, so one of them is the file's: the data fork, or the resource fork of a file whose data fork is empty.)
 private struct ForkChecks: ItemChecker {
     let archive: StuffItArchive
     let password: [UInt8]?
@@ -278,16 +320,32 @@ private struct ForkChecks: ItemChecker {
     func fork(_ item: Int) -> StuffItFork? {
         // Its fields where they are: a copy of the archive (`entries`) retains what every worker shares.
         guard !archive.records[item / 2].isDirectory else { return nil }
+        if archive.format == .compactPro, let resourceFork = archive.records[item / 2].resourceFork {
+            let hasData = archive.records[item / 2].dataFork.map { $0.size > 0 } ?? false
+            return (item % 2 == 1) != hasData ? nil : hasData ? archive.records[item / 2].dataFork : resourceFork
+        }
         return item % 2 == 0 ? archive.records[item / 2].resourceFork : archive.records[item / 2].dataFork
     }
 
-    func size(of item: Int) -> UInt64? { fork(item).map { UInt64($0.size) } }
+    func size(of item: Int) -> UInt64? {
+        guard let fork = fork(item) else { return nil }
+        // Compact Pro: both forks'.
+        guard archive.format == .compactPro, item % 2 == 1 else { return UInt64(fork.size) }
+        return UInt64(fork.size + (archive.records[item / 2].resourceFork?.size ?? 0))
+    }
 
     func makeState() -> ForkReader { ForkReader(readsWhole: true) }
 
     nonisolated(nonsending) func check(_ item: Int, with reader: inout ForkReader) async -> ItemCheck<StuffItError> {
         do throws(StuffItError) {
             guard let fork = fork(item) else { return .intact }
+            if archive.format == .compactPro {
+                let resourceFork = archive.records[item / 2].resourceFork, dataFork = archive.records[item / 2].dataFork
+                try await reader.decodeFile(resourceFork: resourceFork, dataFork: dataFork, in: archive) { (_, _: RawSpan) throws(StuffItError) in
+                    if Task.isCancelled { throw .cancelled }
+                }
+                return .intact
+            }
             try await reader.decode(fork, of: "", in: archive, password: password) { (_: RawSpan) throws(StuffItError) in
                 if Task.isCancelled { throw .cancelled }
             }
@@ -302,7 +360,7 @@ private struct ForkChecks: ItemChecker {
 public struct StuffItFailure: Error, Sendable, Hashable, CustomStringConvertible {
     /// The entry's path.
     public let path: String
-    /// Which fork.
+    /// Which fork (for a Compact Pro file, whose forks share a check, its data fork, or its resource fork if that's all it has).
     public let fork: StuffItFork.Kind
     /// Why.
     public let error: StuffItError
@@ -340,12 +398,15 @@ public enum StuffItFormat: Sendable, Hashable, CustomStringConvertible {
     case stuffIt5
     /// StuffIt X's `.sitx` (`StuffIt!`, StuffIt 7 through 2011).
     case stuffItX
+    /// Compact Pro's `.cpt`, and its self-extracting `.sea`: another program's, whose archives hold what StuffIt's do.
+    case compactPro
 
     public var description: String {
         switch self {
         case .classic: "StuffIt"
         case .stuffIt5: "StuffIt 5"
         case .stuffItX: "StuffIt X"
+        case .compactPro: "Compact Pro"
         }
     }
 }

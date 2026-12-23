@@ -83,3 +83,15 @@ public final class TestVolume: Sendable {
         _ = try? ExternalTool.run("/usr/bin/hdiutil", ["detach", "-quiet", "-force", url.path(percentEncoded: false)])
     }
 }
+
+/// The space the file at `path` takes once it's flushed, in bytes, or `nil` if it can't be opened. APFS gives storage to
+/// holes as it flushes a file, so the space means nothing before.
+public func flushedByteCount(ofFileAt path: String) -> Int? {
+    // Unsafe, here and below: the path as a C string and a local `stat`, valid for each call.
+    let descriptor = path.withCString { unsafe open($0, O_RDONLY | O_CLOEXEC) }
+    guard descriptor >= 0 else { return nil }
+    defer { close(descriptor) }
+    var info = stat()
+    guard fsync(descriptor) == 0, unsafe fstat(descriptor, &info) == 0 else { return nil }
+    return Int(info.st_blocks) * 512
+}

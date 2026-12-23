@@ -41,7 +41,7 @@ it (`ContainerFormats.swift`):
 
 | Container | Identifier | Mapping |
 |---|---|---|
-| ZIP | method (APPNOTE 4.4.5) | `DecompressionFormat(zipMethod:uncompressedSize:)`: 8 DEFLATE, 9 Deflate64, 12 bzip2, 93 Zstandard, 95 xz. Method 14's properties are in the payload: `LZMAProperties(zipHeader:)` reads ZIP's 9-byte LZMA header (APPNOTE 5.8.8), `.zipLZMA(_:uncompressedSize:hasEndMarker:)` makes the format (end marker: no size, the stream must end with its marker). |
+| ZIP | method (APPNOTE 4.4.5) | `DecompressionFormat(zipMethod:uncompressedSize:flags:)`: 1–6 PKZIP 1's Shrink, Reduce, and Implode (which need the size, and Implode the flags; without them the answer is only whether the method is read), 8 DEFLATE, 9 Deflate64, 12 bzip2, 93 Zstandard, 95 xz. Method 14's properties are in the payload: `LZMAProperties(zipHeader:)` reads ZIP's 9-byte LZMA header (APPNOTE 5.8.8), `.zipLZMA(_:uncompressedSize:hasEndMarker:)` makes the format (end marker: no size, the stream must end with its marker). |
 | AEA | root header's compression byte | `AppleArchiveCompression` (the letters `-` `4` `b` `e` `f` `m` `x` `z`), `DecompressionFormat(aeaSegment:)`: LZ4 as raw blocks, LZMA as an xz stream, zlib with its wrapper. |
 | `pbz` / pbzx | the header's fourth byte | the same letters, `DecompressionFormat(pbzBlock:)`: LZ4 as Compression's `bv41` frames. |
 | APFS `decmpfs` | type (`AFT`) | Disk's `DiskCodec` (a file-system format, so it stays in Disk): `.decompressionFormat`, `.compressionFormat`. |

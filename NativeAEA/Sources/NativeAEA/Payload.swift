@@ -189,20 +189,14 @@ public final class AppleArchiveFile: Sendable {
 
     /// The decoded contents as a chunk source (not yet running).
     public func source(_ options: AEAReadOptions, heldBeyondDecoding held: Int) -> FileBlocks {
-        let stage = ArchiveFileStage(file: file)
-        let walk = ExtractionSink.walkBuffers(held: held, blockCapacity: blockSize)
-        // The walker reads the blocks: they carry its headers.
-        let carry = AppleArchive.headerCarryCapacity
-        guard let compression else {
-            return FileBlocks(
-                stage: stage, slices: blockSize, file: 0..<size, extraBuffers: options.resolvedExtraBuffers(held: held, decoders: 1),
-                heldBuffers: held, consumerBuffers: walk, carryCapacity: carry, budget: options.resolvedBufferBudget(held: held)
-            )
+        if let compression {
+            return PBZStream(compression: compression, blockSize: blockSize).source(file: file, range: 0..<size, options: options, heldBeyondDecoding: held)
         }
-        let decoders = options.decoders(for: DecompressionFormat(pbzBlock: compression), into: held > 0 ? .files : .memory)
+        // The walker reads the slices: they carry its headers.
         return FileBlocks(
-            stage: stage, pbz: compression, blockSize: blockSize, file: 0..<size, decoders: decoders,
-            extraBuffers: options.resolvedExtraBuffers(held: held, decoders: decoders), heldBuffers: held, consumerBuffers: walk, carryCapacity: carry, budget: options.resolvedBufferBudget(held: held)
+            stage: ArchiveFileStage(file: file), slices: blockSize, file: 0..<size, extraBuffers: options.resolvedExtraBuffers(held: held, decoders: 1),
+            heldBuffers: held, consumerBuffers: ExtractionSink.walkBuffers(held: held, blockCapacity: blockSize),
+            carryCapacity: AppleArchive.headerCarryCapacity, budget: options.resolvedBufferBudget(held: held)
         )
     }
 

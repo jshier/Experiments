@@ -42,8 +42,8 @@ public struct StuffItFork: Sendable, Hashable {
     /// The compressed size in the archive (for a StuffIt X fork, its share of its stream's, as unar estimates it).
     public let packedSize: Int
     public let method: StuffItMethod
-    /// The CRC-16/ARC of the decoded bytes, as stored: 0 for StuffIt X's (its streams carry a CRC-32 each), and not
-    /// checked for Arsenic's (its stream carries a CRC-32 of its own).
+    /// The CRC-16/ARC of the decoded bytes, as stored: 0 for StuffIt X's (its streams carry a CRC-32 each) and Compact Pro's (a
+    /// CRC-32 for a file's two forks together), and not checked for Arsenic's (its stream carries a CRC-32 of its own).
     public let crc: UInt16
     /// Encrypted (classic: method bit 0x80; StuffIt 5: a key; StuffIt X: an encryption algorithm on its stream).
     public let isEncrypted: Bool
@@ -52,6 +52,10 @@ public struct StuffItFork: Sendable, Hashable {
     var offset: Int
     /// A StuffIt X fork's stream (an index into the archive's streams), or -1.
     var stream: Int32 = -1
+    /// A Compact Pro fork's file's CRC-32: of its resource fork then its data fork.
+    package var fileCRC: UInt32 = 0
+    /// A Compact Pro fork with bytes in another volume of its set.
+    var isElsewhere = false
     /// An encrypted fork's key in the mapping (classic: the packed fork's last 16 bytes; StuffIt 5: 5 bytes in its
     /// header), or -1; its length.
     var keyOffset = -1

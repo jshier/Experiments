@@ -403,6 +403,20 @@ Both walkers (`ArchiveWalker.walk`, `CpioWalker.walk`) are the same loop over ch
      listing takes any size): what an extraction holds until the entry ends, refused before any of it is read.
    - **cpio:** `Cpio.parseHeader` reads the 76-byte octal header. The name, and a symbolic link's target, are kept
      contiguous with it. `entryHeader` converts it to an `AAEntryHeader`.
+   - **tar:** `TarWalker`, a 512-byte `TarHeader` at a time; pax records, GNU's long names, and AppleDouble entries are gathered for
+     the entry after them. **Sparse files** (`TarSparse.swift`: GNU's type `S` and pax's 0.0, 0.1, and 1.0) have one map whatever the
+     form, checked before the sink hears of the entry: pieces in order, inside the file's size, adding up to the bytes stored. It's
+     stricter than `tar`, which takes pieces that overlap or don't add up. A map that's wrong (or of more than 2,097,152 pieces) is its
+     entry's problem: its stored size is known, so the walk passes over its bytes and then gives the sink `damagedEntry(…)` in place of
+     the entry. A listing and a verification keep it in `AEAStatistics.damagedEntries`, a contents read ends it `.failed` and keeps it in
+     `StreamArchive.damagedEntries` (NativeArchives' `problems`), an extraction throws it or, going on after a failure, keeps it. GNU's extra blocks and 1.0's map come at the start of the
+     body, so the entry is held (`held`) until they've gone by. The sink then gets the map (`sparse(_:)`, Disk's `SparseMap`) and
+     the stored bytes a chunk at a time (`sparseData(…)`) instead of `data`, so `data`, and every ordinary file, is as it was. `AAEntryHeader.isSparse` says so at the entry: `data`'s count is
+     the file's size (which nothing backs: sums of it saturate), `blobByteCount` the bytes stored (what the progress counts).
+     An extraction hands both to Disk, a job a chunk; a listing ignores them; a contents read puts the bytes in their places
+     and gives a hole as zeros from one buffer, only where the range wants them, and stops when it's cancelled.
+   - An entry whose size or map is in the records before its header is **located by the first of those**
+     (`StreamEntryLocation.headerOffset`), so a read by location walks them again.
 4. Call `await sink.entry(…)` with a pointer to the header in the buffer. Then, for each piece of the entry's blobs in
    this chunk, call `await sink.data(pointer, count:, fileOffset:, buffer:, segment:)` for contents, or
    `sink.metadata(…)` for extended attributes and ACLs. Call `await sink.endEntry()` when the entry's blobs are

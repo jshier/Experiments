@@ -119,24 +119,16 @@ import Testing
         }
     }
 
-    /// Valid archives this doesn't read say so: calling them invalid would say they're damaged. (macOS's `tar` writes the pax
-    /// form for any file with holes.)
-    @Test func sparseFilesAreUnsupportedNotInvalid() async throws {
+    /// A valid archive this doesn't read says so: calling it invalid would say it's damaged.
+    @Test func multiVolumeArchivesAreUnsupportedNotInvalid() async throws {
         let directory = try TemporaryDirectory(prefix: "TarEdgeTests")
         defer { directory.remove() }
-        let archives = [
-            "pax": Self.pax([("GNU.sparse.major", Array("1".utf8))]) + Self.entry("GNUSparseFile.0/a", Array("data".utf8)) + Self.end,
-            "gnu": Self.header("a", type: "S") + Self.end,
-            "multivolume": Self.header("a", type: "M") + Self.end,
-        ]
-        for (name, bytes) in archives {
-            let opened = try Self.archive(bytes, "\(name).tar", in: directory)
-            defer { opened.close() }
-            let error = await #expect(throws: AEAError.self) { try await opened.verify() }
-            guard case .unsupportedArchive = error else {
-                Issue.record("\(name): \(String(describing: error))")
-                continue
-            }
+        let opened = try Self.archive(Self.header("a", type: "M") + Self.end, in: directory)
+        defer { opened.close() }
+        let error = await #expect(throws: AEAError.self) { try await opened.verify() }
+        guard case .unsupportedArchive = error else {
+            Issue.record("\(String(describing: error))")
+            return
         }
     }
 

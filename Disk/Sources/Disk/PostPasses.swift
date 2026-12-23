@@ -441,7 +441,10 @@ extension Planner {
                         made = false
                     }
                 }
-                replaced = replaced || Int(info.st_nlink) > allowedNames[index]
+                // A folder's link count is its subfolders' (APFS: its items'), and it has no other names: one given attachments by
+                // path is itself. One where a file was planned isn't.
+                let isDirectory = info.st_mode & S_IFMT == S_IFDIR
+                replaced = replaced || (isDirectory ? !entry.attachmentsOnly || entry.file >= 0 : Int(info.st_nlink) > allowedNames[index])
                 guard made, !replaced else {
                     if let lentRead { Self.restoreMode(descriptor, lentRead) }
                     // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated, in the arena; read at once, into the error.
@@ -454,8 +457,9 @@ extension Planner {
                 var lent = entry.attachmentsOnly ? try unsafe Self.lendWriting(descriptor, info, lentRead: lentRead, path: PathRef(cString: path)) : nil
                 // A resource fork set on a compressed file decompresses it (the kernel's doing): counted as it ends up.
                 let compressedBefore = info.st_flags & UInt32(UF_COMPRESSED) != 0
-                let forkDecompresses = compressedBefore && !entry.extendedAttributes.isEmpty
+                let setsFork = (compressedBefore || entry.attachmentsOnly) && !entry.extendedAttributes.isEmpty
                     && EntryAttributes.setsResourceFork(arena.span(entry.extendedAttributes))
+                let forkDecompresses = compressedBefore && setsFork
                 let wasInline = forkDecompresses && Self.isInline(descriptor)
                 // Its stored bytes as the writer counted them, for the progress if the kernel decompresses it: two
                 // calls, for such a file only.
@@ -493,6 +497,17 @@ extension Planner {
                         context.options.progress?.slot(0).addStored(Int(info.st_size) - storedBefore)
                         // The flags put back mustn't claim a compression the file no longer has.
                         if let flags = lent?.flags { lent?.flags = flags & ~UInt32(UF_COMPRESSED) }
+                    }
+                }
+                if entry.attachmentsOnly, setsFork, !isDirectory, let modification = entry.metadata.times.modification {
+                    // Writing the fork changed the file's modification time: its own put back. (The one planned, not the one found:
+                    // its other names' attachments may be going on beside these.)
+                    var times = AttributeList(times: EntryTimes(modification: modification), owner: nil, mode: nil, flags: nil)
+                    if times.apply(descriptor) != 0 {
+                        let code = errno
+                        if let lent { _ = Self.restoreWriting(descriptor, lent) }
+                        // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated, in the arena; read at once, into the error.
+                        throw .system("setattrlist", path: unsafe PathRef(cString: path), code: code)
                     }
                 }
                 if let lent, !Self.restoreWriting(descriptor, lent) {
@@ -641,26 +656,33 @@ extension Planner {
 
     // MARK: Directories
 
-    /// Directories' quarantine, attachments, mode, times, owner, and flags: deepest first (a parent's mode may stop
-    /// opening what's in it), each depth's in parallel.
+    /// Directories' quarantine, attachments, mode, times, owner, and flags, in parallel: those that end closed to their owner after
+    /// everything in them, which couldn't be opened then.
     private func directoryPass(_ arena: SharedArena, width: Int) async throws(DiskError) {
         guard fixes.count > 0 else { return }
         // Indices sorted, not the records: filtering and sorting these records runs unspecialized and boxes them (about
         // 17 mallocs a directory).
         let fixes = fixes
-        var sorted: [Int] = []
-        sorted.reserveCapacity(fixes.count)
-        for index in 0..<fixes.count where !fixes[index].struck {
-            sorted.append(index)
-        }
-        sorted.sort { fixes[$0].depth > fixes[$1].depth }
-        let deepestFirst = sorted
         let context = context
         let deferred = deferred, destination = destination
+        // Those that leave the way open first, in any order and together: nearly every one. The others deepest first, a level at a time,
+        // each after everything beneath it. (A level at a time for all of them started workers for each: a third of an SDK's
+        // allocations.)
+        var order: [Int] = []
+        order.reserveCapacity(fixes.count)
+        for index in 0..<fixes.count where !fixes[index].struck && Self.leavesTheWayOpen(fixes[index], deferred, destination) {
+            order.append(index)
+        }
+        let open = order.count
+        for index in 0..<fixes.count where !fixes[index].struck && !Self.leavesTheWayOpen(fixes[index], deferred, destination) {
+            order.append(index)
+        }
+        if order.count - open > 1 { order[open...].sort { fixes[$0].depth > fixes[$1].depth } }
+        let deepestFirst = order
         var start = 0
         while start < deepestFirst.count {
-            var end = start
-            while end < deepestFirst.count, fixes[deepestFirst[end]].depth == fixes[deepestFirst[start]].depth {
+            var end = start < open ? open : start
+            while start >= open, end < deepestFirst.count, fixes[deepestFirst[end]].depth == fixes[deepestFirst[start]].depth {
                 end += 1
             }
             // Deep trees have many levels of a few directories: those run here, without tasks.
@@ -682,6 +704,16 @@ extension Planner {
             }
             start = end
         }
+    }
+
+    /// Whether finishing a directory changes nothing for the directories in it: they can still be reached through it, and finishing them
+    /// afterwards leaves its times as they are. Not one whose mode or ACL may close it to its owner, nor any where an item's
+    /// attributes are a file beside it (`._NAME`, on a volume without them), which changes its folder.
+    private static func leavesTheWayOpen(_ fix: DirectoryFix, _ deferred: [DeferredEntry], _ destination: Destination) -> Bool {
+        guard destination.hasNativeExtendedAttributes, fix.restoresMode == nil else { return false }
+        if fix.quarantineOnly { return true }
+        if fix.deferred >= 0, !deferred[fix.deferred].accessControlList.isEmpty { return false }
+        return destination.finalMode(fix.metadata.mode, default: 0o755) & 0o100 != 0
     }
 
     /// Puts back the mode of a directory that was there before the extraction (open as `descriptor`, or at `path`).

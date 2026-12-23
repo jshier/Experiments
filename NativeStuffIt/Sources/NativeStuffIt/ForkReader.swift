@@ -104,7 +104,7 @@ import Disk
             }
             produced = fork.size
         } else {
-            guard let format = DecompressionFormat.stuffIt(method: fork.method.number, decodedSize: fork.size) else {
+            guard let format = fork.decompression else {
                 throw .unsupportedMethod(fork.method, path)
             }
             try rethrowing(as: { StuffItError.decoding($0, path) }) { () throws(BytesError) in try decompressor.reset(for: format) }
@@ -127,6 +127,89 @@ import Disk
         guard fork.method == .arsenic || crc.value == fork.crc else {
             throw .crcMismatch(path, expected: UInt32(fork.crc), actual: UInt32(crc.value))
         }
+    }
+
+    /// Decodes a Compact Pro file's forks from the archive's bytes, the resource fork first, handing `body` each piece in order, then checks
+    /// the one CRC-32 the two have.
+    ///
+    /// - Parameters:
+    ///   - resourceFork: Its resource fork, if it has one.
+    ///   - dataFork: Its data fork.
+    ///   - body: Takes each piece (at most ``pieceSize`` bytes) and which fork it's of.
+    /// - Throws: As ``decode(_:of:in:password:_:)``, naming no entry.
+    nonisolated(nonsending) mutating func decodeFile(
+        resourceFork: StuffItFork?, dataFork: StuffItFork?, in archive: StuffItArchive,
+        _ body: (StuffItFork.Kind, RawSpan) async throws(StuffItError) -> Void
+    ) async throws(StuffItError) {
+        resume = nil
+        let file = archive.file
+        var crc = CRC32()
+        var kind = StuffItFork.Kind.resource
+        while true {
+            if let fork = kind == .resource ? resourceFork : dataFork {
+                if fork.isEncrypted { throw .encrypted("") }
+                if fork.isElsewhere { throw .otherVolume("") }
+                var pass = try startPass(fork, in: archive)
+                let input = file.bytes.extracting(fork.offset..<(fork.offset + fork.packedSize))
+                while let count = try step(&pass, fork, input, of: file) {
+                    // Unsafe: a view of the bytes just decoded. Safe: `count` bytes initialized; the view ends with the call.
+                    let piece = unsafe buffer.bytes.extracting(..<count)
+                    crc.update(piece)
+                    try await body(kind, piece)
+                }
+            }
+            if kind == .data { break }
+            kind = .data
+        }
+        guard let expected = (dataFork ?? resourceFork)?.fileCRC, crc.value != expected else { return }
+        throw Self.mismatch(resourceFork: resourceFork, dataFork: dataFork, expected: expected, actual: crc.value)
+    }
+
+    /// The error of a Compact Pro file whose CRC doesn't match: which of two forks is damaged can't be told.
+    static func mismatch(resourceFork: StuffItFork?, dataFork: StuffItFork?, expected: UInt32, actual: UInt32) -> StuffItError {
+        resourceFork != nil && (dataFork?.size ?? 0) > 0
+            ? .sharedCRCMismatch("", expected: expected, actual: actual) : .crcMismatch("", expected: expected, actual: actual)
+    }
+
+    /// The CRC-32 of a Compact Pro fork's bytes, decoded for nothing else.
+    mutating func checksum(of fork: StuffItFork, in archive: StuffItArchive) throws(StuffItError) -> UInt32 {
+        if fork.isElsewhere { throw .otherVolume("") }
+        let file = archive.file
+        var crc = CRC32()
+        var pass = try startPass(fork, in: archive)
+        let input = file.bytes.extracting(fork.offset..<(fork.offset + fork.packedSize))
+        while let count = try step(&pass, fork, input, of: file) {
+            if Task.isCancelled { throw .cancelled }
+            // Unsafe: a view of the bytes just decoded. Safe: `count` bytes initialized; the view ends with the call.
+            crc.update(unsafe buffer.bytes.extracting(..<count))
+        }
+        return crc.value
+    }
+
+    /// Where the decoding of a Compact Pro fork is.
+    struct Pass {
+        var consumed = 0
+        var hasEnded = false
+    }
+
+    /// Starts a Compact Pro fork's decoder.
+    mutating func startPass(_ fork: StuffItFork, in archive: StuffItArchive) throws(StuffItError) -> Pass {
+        guard fork.offset + fork.packedSize <= archive.range.upperBound else { throw .truncated("the data of ''") }
+        guard let format = fork.decompression else { throw .unsupportedMethod(fork.method, "") }
+        try rethrowing(as: { StuffItError.decoding($0, "") }) { () throws(BytesError) in try decompressor.reset(for: format) }
+        return Pass()
+    }
+
+    /// Decodes more of a Compact Pro fork into ``buffer``: how much, or `nil` at its end. (Its size is its decoder's to check.)
+    @inline(always)
+    mutating func step(_ pass: inout Pass, _ fork: StuffItFork, _ input: RawSpan, of file: MappedFile) throws(StuffItError) -> Int? {
+        while !pass.hasEnded {
+            readAhead.advance(file, from: fork.offset + pass.consumed, to: fork.offset + fork.packedSize)
+            let step = try decodeStep(input, consumed: &pass.consumed, path: "")
+            pass.hasEnded = step.ends
+            if step.count > 0 { return step.count }
+        }
+        return nil
     }
 
     /// An encrypted fork: `input` deciphered a piece at a time into `plain` (the first `plainCount` bytes are the fork's
@@ -153,7 +236,7 @@ import Disk
             }
             return
         }
-        guard let format = DecompressionFormat.stuffIt(method: fork.method.number, decodedSize: fork.size) else {
+        guard let format = fork.decompression else {
             throw .unsupportedMethod(fork.method, path)
         }
         try rethrowing(as: { StuffItError.decoding($0, path) }) { () throws(BytesError) in try decompressor.reset(for: format) }

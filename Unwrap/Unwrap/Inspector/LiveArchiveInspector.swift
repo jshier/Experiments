@@ -38,6 +38,11 @@ public final class LiveArchiveInspector: ArchiveInspector {
         existingDocument(id)?.model.problem
     }
 
+    /// Whether document `id`'s archive has been opened, or failed to open, for tests.
+    @MainActor public func hasAnswered(_ id: UUID) -> Bool {
+        existingDocument(id)?.model.hasAnswered ?? false
+    }
+
     /// The node at `path` in document `id` (an archive path as stored), for tests choosing what to extract.
     public func node(in id: UUID, at path: String) -> Int32? {
         existingDocument(id)?.node(at: path)
@@ -79,8 +84,9 @@ public final class LiveArchiveInspector: ArchiveInspector {
         let path = FilePath(archive.path(percentEncoded: false))
         let opened: Archive
         do throws(ArchiveError) {
-            opened = try Archive.open(path, credentials: credentials)
+            opened = try await Archive.open(at: path, credentials: credentials)
         } catch {
+            await MainActor.run { document.model.hasAnswered = true }
             if case let .credential(request) = error { return .needsCredential(request) }
             Self.log.error("Inspecting \(archive.lastPathComponent, privacy: .public) failed: \(error.message, privacy: .public)")
             return .failed(error.message)
@@ -88,7 +94,10 @@ public final class LiveArchiveInspector: ArchiveInspector {
         defer { opened.close() }
         // Said beside the entries: a set's missing volume, a header that hides what follows it.
         let problem = opened.problems.first?.error.message
-        await MainActor.run { document.model.problem = problem }
+        await MainActor.run {
+            document.model.problem = problem
+            document.model.hasAnswered = true
+        }
         let walks = opened.knownEntryCount == nil
         // Not cancellable: a window closed meanwhile waits for the read ahead (its read then ends at once).
         if walks { await Self.walks.acquire() }

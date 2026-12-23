@@ -343,6 +343,13 @@ public struct ArchiveCatalog: @unchecked Sendable, RandomAccessCollection {
         if let cluster = source.hardLinkClusters[index] { hardLinkClusters[kinds.count - 1] = cluster }
     }
 
+    /// Changes every item's location, in order (``CompositeReading``'s, which say whose each is).
+    mutating func changeLocations(_ body: (inout ArchiveItem.Location) -> Void) {
+        for index in locations.indices {
+            body(&locations[index])
+        }
+    }
+
     /// Room for `count` more entries.
     mutating func reserveCapacity(_ count: Int) {
         unsafe nameBases.reserveCapacity(count)
@@ -923,6 +930,8 @@ public struct ContentOptions: Sendable {
     public var feed: CatalogFeed?
     /// The archive read: the id catalogs made during the read carry, so items given are equal to the catalog's.
     var archiveID: UInt64 = 0
+    /// Where a catalog walk that fails leaves what it recorded, for ``CompositeReading``, whose other parts go on.
+    var interrupted: InterruptedCatalog?
     /// What the catalog a walk builds publishes to (set by ``Archive/catalog(options:)`` from ``feed``, only there).
     var feeder: CatalogFeeder?
 
@@ -930,6 +939,11 @@ public struct ContentOptions: Sendable {
     public init(resources: SystemResources = .current) {
         self.resources = resources
     }
+}
+
+/// The entries a catalog walk recorded before it failed. `@unchecked Sendable`: written by the walk, read once it has thrown.
+final class InterruptedCatalog: @unchecked Sendable {
+    var catalog = ArchiveCatalog()
 }
 
 /// What a read found.
@@ -1079,7 +1093,7 @@ enum IndexedContentRead {
         var expectedBytes = 0
         for index in selected.indices {
             byLocation[catalog.locations[index]] = index
-            expectedBytes &+= catalog[index].size ?? 0
+            expectedBytes = expectedBytes.addingSaturating(catalog[index].size ?? 0)
         }
         options.progress?.setExpected(entries: selected.indices.count, bytes: expectedBytes)
         let progress = options.progress?.slot(0)

@@ -58,6 +58,38 @@ final class RecordingFilter: EntryFilter, @unchecked Sendable {
 /// Filtered extraction of the stream formats (``AEAExtractionOptions/filter``): the full extraction restricted to the
 /// selected entries and the folders above them, hard links whose file was refused made from it.
 @Suite(.diskLifetimes) struct StreamFilterTests {
+    /// A file's ACL comes once when it's made for a selected hard link, the file refused: one link selected or two, each with
+    /// the ACL in its own `._NAME` too, as macOS's `tar` writes it.
+    @Test(.needs(.accessControlLists), .systemTools("tar")) func aSelectedLinksACLComesOnce() async throws {
+        let directory = try TemporaryDirectory(prefix: "StreamFilterTests")
+        defer { directory.remove() }
+        let source = directory.path("source")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try Data("acl".utf8).write(to: source.appending(path: "h"))
+        for name in ["h2", "h3"] {
+            try FileManager.default.linkItem(at: source.appending(path: "h"), to: source.appending(path: name))
+        }
+        try ExternalTool.run("/bin/chmod", ["+a", "group:staff deny delete", source.appending(path: "h").path])
+        let file = directory.path("acl.tar")
+        try ExternalTool.run(ExternalTool.systemTool("tar")!, ["-cf", file.path, "h", "h2", "h3"], in: source)
+        let expected = try readItem(at: source.appending(path: "h"), including: .accessControlList).accessControlList
+        #expect(expected != nil)
+        let archive = try StreamArchive(path: FilePath(file.path(percentEncoded: false)))
+        defer { archive.close() }
+        for names in [["h2"], ["h2", "h3"], ["h", "h2"]] {
+            var options = AEAExtractionOptions()
+            options.filter = RecordingFilter { path, _, _ in names.contains(path) }
+            let out = directory.path("out-\(names.joined())")
+            let destination = try Destination(FilePath(out.path(percentEncoded: false)))
+            defer { destination.close() }
+            try await archive.extract(into: destination, options: options)
+            for name in names {
+                let actual = try readItem(at: out.appending(path: name), including: .accessControlList).accessControlList
+                #expect(actual == expected, "\(name) of \(names)")
+            }
+        }
+    }
+
     static let parts: TreeParts = [.contents, .attributes, .hardLinks]
 
     /// Runs `extract` whole, with a filter selecting everything (which records the order), with one refusing the

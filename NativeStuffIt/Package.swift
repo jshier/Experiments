@@ -17,7 +17,7 @@ let testSettings: [SwiftSetting] = [
 ]
 
 // StuffIt archives (Writeups/StuffIt-Plan-2026-12-12.md): the classic container (StuffIt 1.5–4.5) and its methods,
-// then StuffIt 5, self-extractors, and StuffIt X. The codecs are BytesCompression's, reached through `Decompressor`.
+// then StuffIt 5, self-extractors, and StuffIt X; and Compact Pro's container, which holds what they do. The codecs are BytesCompression's, reached through `Decompressor`.
 // All Swift.
 let package = Package(
     name: "NativeStuffIt",
@@ -32,6 +32,8 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
+        // `BenchmarkLimit`: five seconds a benchmark, setup included.
+        .package(path: "../BytesBenchmarking"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
         .package(path: "../Disk", traits: [.trait(name: "SyscallCounting", condition: .when(traits: ["SyscallCounting"]))]),
@@ -64,6 +66,8 @@ let package = Package(
                 .product(name: "DiskTestSupport", package: "Disk"),
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesCompression", package: "BytesCompression"),
+                // Compact Pro archives and streams written for the tests.
+                .product(name: "StuffItTestArchives", package: "BytesCompression"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesTesting", package: "Bytes"),
             ],
@@ -75,6 +79,7 @@ let package = Package(
                 "NativeStuffIt",
                 .product(name: "Disk", package: "Disk"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
+                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "Benchmarks/NativeStuffItBenchmarks",

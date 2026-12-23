@@ -23,11 +23,14 @@ import Glibc
 /// compatibility decomposition (NFKD), HFS+'s ignorable characters removed, and the result's UTF-8 hashed the same way, so an ASCII name hashes alike either way. Invalid UTF-8 is
 /// hashed as it is (capitals lowered). The hash is `Hasher`'s (SipHash, keyed per process): a crafted pair can't be
 /// precomputed, and equal hashes are only candidates.
-package enum NameFold {
+/// Public for formats that number names which would collide: hashes compare as the generous fold does.
+public enum NameFold {
     /// What folding non-ASCII names reuses: one mutable string, and its folded bytes (each grows to the longest name).
     /// Made on the first non-ASCII name; the planner's alone.
     @safe
-    final class Scratch {
+    public final class Scratch {
+        public init() {}
+
         var bytes: [UInt8] = []
         #if canImport(Darwin)
         var string: CFMutableString?
@@ -54,7 +57,7 @@ package enum NameFold {
 
     /// The fold's hash of `bytes`.
     @inline(__always)
-    static func hash(_ bytes: RawSpan, scratch: inout Scratch?) -> UInt64 {
+    public static func hash(_ bytes: RawSpan, scratch: inout Scratch?) -> UInt64 {
         if bytes.isASCII { return hashLowered(bytes) }
         return hashUnicode(bytes, scratch: &scratch)
     }

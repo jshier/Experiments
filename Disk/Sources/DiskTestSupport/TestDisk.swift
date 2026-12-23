@@ -80,6 +80,12 @@ public struct TestDisk: Sendable, CustomStringConvertible {
         if unsafe lstat(probe.path("NAME").path(percentEncoded: false), &info) == 0 { found.insert(.caseInsensitiveNames) }
         if unsafe link(file, probe.path("second").path(percentEncoded: false)) == 0 { found.insert(.hardLinks) }
         if TestVolume.isSupported { found.insert(.diskImages) }
+        // A hole of 20 MiB: APFS gives storage to smaller ones as it flushes.
+        let holes = probe.path("holes")
+        try Data([1]).write(to: holes)
+        if unsafe truncate(holes.path(percentEncoded: false), 20 << 20) == 0, let taken = flushedByteCount(ofFileAt: holes.path(percentEncoded: false)), taken < 1 << 20 {
+            found.insert(.sparseFiles)
+        }
         #if canImport(Darwin)
         let value: [UInt8] = [1]
         if unsafe setxattr(file, "com.example.probe", value, value.count, 0, XATTR_NOFOLLOW) == 0 { found.insert(.extendedAttributes) }

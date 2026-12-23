@@ -18,6 +18,8 @@ internal import Synchronization
 /// A set of volumes (`NAME.7z.001`, `NAME.7z.002`, …: `7zz a -v100m`) opens from any of its files, as the one archive the
 /// volumes make end to end: each is mapped and read in place too.
 ///
+/// A self-extractor (7-Zip's `.exe`, or a program for Linux or the Mac) opens as the archive in it (``isSelfExtractor(_:)``).
+///
 /// Encryption: an archive whose header is encrypted (`7zz a -mhe=on -p…`) needs the password to open at all
 /// (``SevenZipError/passwordRequired(_:)`` without one, ``SevenZipError/incorrectPassword(_:)`` with a wrong one: the
 /// header fails to decode or its CRC). One whose data alone is encrypted opens and lists without it: ``needsPassword``
@@ -69,6 +71,12 @@ public struct SevenZipArchive: Sendable {
             storage = try ArchiveStorage.open(MappedParts(file), password: password)
             volumeSet = nil
         } catch {
+            // A program with the archive after it.
+            if error == .notA7zArchive, let start = SelfExtractor.archiveStart(file.bytes) {
+                storage = try ArchiveStorage.open(MappedParts([.init(file: file, range: start..<file.count)]), password: password)
+                volumeSet = nil
+                return
+            }
             // Not all of an archive: a volume of a set, if it's named as one.
             guard error == .notA7zArchive || error == .truncated("the header") || error == .truncated("the signature header"),
                   let set = try Self.volumes(of: path, isStart: error != .notA7zArchive) else { throw error }

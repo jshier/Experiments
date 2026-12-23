@@ -169,8 +169,10 @@ struct XARText: Sendable {
 
 /// A checksum element: its style, and its digest (decoded from hex) in the arena.
 struct XARChecksumRef: Sendable {
-    /// `nil`: no checksum, or a style this doesn't compute (not checked, as `xip`'s reader leaves them).
+    /// `nil`: no checksum, or a style this doesn't compute (not checked, as `xip`'s reader leaves them: ``unknownStyle``).
     var kind: XARDigest.Kind?
+    /// The style, when it's one this doesn't compute.
+    var unknownStyle = XARText()
     var digest = XARText()
 }
 
@@ -471,7 +473,13 @@ extension XARCatalog {
                     } else if `is`("archived-checksum") || `is`("extracted-checksum") {
                         element = `is`("archived-checksum") ? .archivedChecksum : .extractedChecksum
                         let kind = token.style.flatMap { XARDigest.Kind(style: xml.extracting($0)) }
-                        let reference = XARChecksumRef(kind: kind, digest: XARText(start: Int32(catalog.arena.count), count: 0))
+                        var unknownStyle = XARText()
+                        if kind == nil, let style = token.style {
+                            unknownStyle = XARText(start: Int32(catalog.arena.count), count: Int32(style.count))
+                            catalog.arena.append(copying: xml.extracting(style))
+                            try checkBudget(catalog)
+                        }
+                        let reference = XARChecksumRef(kind: kind, unknownStyle: unknownStyle, digest: XARText(start: Int32(catalog.arena.count), count: 0))
                         let archived = element == .archivedChecksum
                         catalog.modifyData(parent == .data, members: members, attribute: attribute) { data in
                             if archived { data.archived = reference } else { data.extracted = reference }

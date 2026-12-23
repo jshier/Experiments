@@ -81,8 +81,13 @@
 #                         self-extractors, and BinHex, MacBinary, AppleSingle wrappers, from GitHub projects at pinned
 #                         commits, archive.org, and ftp.funet.fi; listed in Tools/test-data-generators/stuffit-samples/
 #                         downloads.txt (its header names the sources and passwords). NativeStuffIt's tests.
+#   compactpro-samples    25 real Compact Pro archives (about 2 MB) of 1990 to 1996 from ftp.funet.fi, in MacBinary or BinHex; listed
+#                         in Tools/test-data-generators/compactpro-samples/downloads.txt, which says why each. NativeArchives' tests.
 #   stuffit-reference-sources  XADMaster 1.10.8's source (MacPaw/XADMaster at v1.10.8, LGPL-2.1), kept packed: the
 #                         format knowledge NativeStuffIt is written from, and StuffIt13Tables.swift's generator's input.
+#   hwzip-source          hwzip 2.4 (public domain), its source zip, which zip-legacy builds.
+#   tnef-poi              Apache POI's six test-data/hmef winmail.dat files (Apache 2.0, at e922c8c).
+#   7zip-installer        7-Zip 26.06's Windows installer (a 7z self-extractor; only ever read), for self-extractors.
 # Repository snapshots are `*.unpack.tar.gz` files: unpacked (top directory stripped) into a staging directory beside
 # the set's, with the set's downloaded files, then swapped in for the set's directory. Its `.unpacked` marker holds the
 # tarballs' SHA-256s and a manifest of every file (SHA-256) and link: a set whose files no longer match (one deleted or
@@ -193,6 +198,9 @@
 #                         times, sizes, SHA-256), checked against 7-Zip: NativeCab's bulk tests and benchmarks (98 MB; fetched
 #                         only by name; needs cabinet-packages and Homebrew's cabextract and sevenzip;
 #                         Tools/test-data-generators/cabinet-samples/make-samples.sh; about 10 s).
+#   bulk-trees            What the large archives of the sets above and below expand to, by each format's reference tool: the
+#                         `tree.tsv` Tools/bulk-tests compares with (Tools/tree-manifest's lines). About a minute, 15 GB for that long.
+#                         Fetched by name.
 #   cabinet-large         Large cabinets for comparing whole programs: 89 MB of Silesia as LZX, MSZIP, and Quantum, 10,000 small files,
 #                         and eight folders (98 MB; fetched only by name; needs Tools/corpus fetch and Homebrew's cabextract and
 #                         sevenzip; written by NativeCab's cabinet-pack; Tools/test-data-generators/cabinet-samples/make-large.sh;
@@ -200,7 +208,28 @@
 #   stuffit-manifests     `lsar -j` under TZ=UTC for every stuffit-samples file lsar reads as StuffIt (classic, 5, X),
 #                         one PATH.json each: NativeStuffIt's listing tests without lsar (needs stuffit-samples and
 #                         Homebrew's unar; Tools/test-data-generators/stuffit-samples/make-manifests.sh; about 10 s).
+#   compactpro-archives   The compactpro-samples archives without their wrappers, each with its `lsar -j` under TZ=UTC beside it:
+#                         NativeStuffIt's and BytesCompression's tests (needs compactpro-samples and Homebrew's unar; Tools/
+#                         test-data-generators/compactpro-samples/make-archives.sh; about 5 s).
 #
+#   zip-legacy            ZIP archives of Shrink, each Reduce level, and Implode (both windows, two and three trees),
+#                         written by hwzip's compressors: text and binary at 4 KB, 1 MB, 20 MB, an empty and a one-byte
+#                         file, with originals, what unzip, 7zz, unar, and bsdtar read (none reads Reduce), and tree.tsv
+#                         (needs hwzip-source; Tools/test-data-generators/zip-legacy/make-zips.sh; about 30 s).
+#   tar-sparse            gtar's GNU, pax 0.0, 0.1, and 1.0 sparse tars and bsdtar's, gzip and zstd ones, files over 8 GB
+#                         that are nearly all hole, and hostile maps, with the trees' manifests and tree.tsv (needs
+#                         Homebrew's gnu-tar, sevenzip, zstd; Tools/test-data-generators/tar-sparse/make-tar.sh; 2 min).
+#   installer-packages    pkgbuild's and productbuild's packages in every payload form, with what `pkgutil --expand-full`
+#                         makes of each (Tools/test-data-generators/installer-packages/make-packages.sh; about 15 s).
+#   installer-packages-large
+#                         A package with a file over 8 GB of zeros (LargeSegmentedPayload; fetched only by name; needs
+#                         25 GB free while it runs; Tools/test-data-generators/installer-packages/make-large.sh).
+#   tnef-samples          POI's winmail.dat files and generated ones (names in several code pages and UTF-16, an embedded
+#                         message, wrong checksums, 2,000 attachments, one of 50 MB), with what tnef extracts from each
+#                         (needs tnef-poi and Homebrew's tnef; Tools/test-data-generators/tnef-samples/make-tnef.sh).
+#   self-extractors       7-Zip's installer, and 7z and RAR archives after small ELF and Mach-O programs, with what 7zz
+#                         and unar extract (needs 7zip-installer and rar-samples-downloads;
+#                         Tools/test-data-generators/self-extractors/make-sfx.sh).
 # To add a set: add lines to DOWNLOADS (set, URL, SHA-256, file name: a path inside the set, `sub/dir/name` too, the rest
 # of the line, so it may hold spaces; no `.`, `..`, or empty parts, no tab, no leading `/`; a set of many files can keep
 # its lines in a file of its own named in DOWNLOAD_LISTS) or a line to GENERATED (set, generator
@@ -332,6 +361,14 @@ h2o https://github.com/h2o/h2o/archive/d3e43fcf00c3e6b17826b95d2d362d646185918a.
 rar-reference-sources https://www.rarlab.com/rar/unrarsrc-7.3.2.tar.gz f61a1160d6e2ebbda2ad353c8e82f62ab4312f97fde23c6c2c982d25e0014f99 unrarsrc-7.3.2.tar.gz
 rar-reference-sources https://github.com/ip7z/7zip/archive/d3296e39e1f1f92c7b41c0c3848e65640428d42d.tar.gz adef737a73a2668d26c0733e496e1600662af2a8779e084e6475a0162e012576 7zip-26.06.tar.gz
 stuffit-reference-sources https://github.com/MacPaw/XADMaster/archive/refs/tags/v1.10.8.tar.gz 652953d7988b3c33f4f52b61c357afd1a7c2fc170e5e6e2219f4432b0c4cd39f XADMaster-1.10.8.tar.gz
+hwzip-source https://www.hanshq.net/files/hwzip/hwzip-2.4.zip 5a3fecfaf362972673d40ca0611622cfa94170c70029fbd8c9aa64a9e7d387ac hwzip-2.4.zip
+tnef-poi https://raw.githubusercontent.com/apache/poi/e922c8c0e7a3bdeec1344823a08af716d9ef9fce/test-data/hmef/bug52400-winmail-simple.dat 76535c57553e1de5e1818a873d55b16923909ff2d0970cbeff3d2c9d156788b0 bug52400-winmail-simple.dat
+tnef-poi https://raw.githubusercontent.com/apache/poi/e922c8c0e7a3bdeec1344823a08af716d9ef9fce/test-data/hmef/bug52400-winmail-with-attachments.dat 9e883063273f21855f1812fbd90f28e6719abe03ad3b8e11ea4d361b1ac6d9eb bug52400-winmail-with-attachments.dat
+tnef-poi https://raw.githubusercontent.com/apache/poi/e922c8c0e7a3bdeec1344823a08af716d9ef9fce/test-data/hmef/bug63955-winmail.dat 2d73e3ab0b2f622a7b603484d284e92acec2f17b56a0e8085e116741371285e3 bug63955-winmail.dat
+tnef-poi https://raw.githubusercontent.com/apache/poi/e922c8c0e7a3bdeec1344823a08af716d9ef9fce/test-data/hmef/quick-winmail.dat 628a17f328eeda3712175f0e6199aca69658889cd5a9f7723c078e7920799c9f quick-winmail.dat
+tnef-poi https://raw.githubusercontent.com/apache/poi/e922c8c0e7a3bdeec1344823a08af716d9ef9fce/test-data/hmef/winmail-sample1.dat 058fea7a0e60c0c163cbab6e32322ad2d20b04aaefb63e2e2ee363f9690fcd20 winmail-sample1.dat
+tnef-poi https://raw.githubusercontent.com/apache/poi/e922c8c0e7a3bdeec1344823a08af716d9ef9fce/test-data/hmef/oom.tnef 2e0c13e3bac2c7923dfe7f8a9e87761917a7a3dec9308591296da08ebfec9736 oom.tnef
+7zip-installer https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe 9b697f65ecc2d9b0152f5ee96d72dde522a7827690349d9307935dacf40f42ec 7z2606-x64.exe
 cabinet-packages https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe 053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b directx_Jun2010_redist.exe
 rar-corpora https://media.defcon.org/DEF%20CON%2033/DEF%20CON%2033%20OST%20-%20flac.rar d0b864d8759b998daa1aaf3c7c73bb1dd2d1a54ac9cb0d12fe82691d941c39bd defcon33/DEF CON 33 OST - flac.rar
 rar-corpora https://media.defcon.org/DEF%20CON%2033/DEF%20CON%2033%20OST%20-%20opus%20320k.rar ee08c0264c82397a2c7c2dd91d7a28a6ccb991f56099782ff7448f4970841afa defcon33/DEF CON 33 OST - opus 320k.rar
@@ -369,13 +406,14 @@ lha-unix-source https://github.com/jca02266/lha/archive/a1df017f297c4092dfab1dea
 DOWNLOAD_LISTS="
 Tools/test-data-generators/rar-samples/downloads.txt
 Tools/test-data-generators/stuffit-samples/downloads.txt
+Tools/test-data-generators/compactpro-samples/downloads.txt
 "
 for list in $DOWNLOAD_LISTS; do
     [[ -f "$EXPERIMENTS_DIR/$list" ]] || die "the download list $list isn't there"
     DOWNLOADS="$DOWNLOADS$(perl -ne 'print unless /^\s*(#|$)/' "$EXPERIMENTS_DIR/$list")"$'\n'
 done
 # Sets a `fetch` naming no set leaves out (space-separated): large downloads, fetched only by name.
-ON_REQUEST="rar-corpora native7z-large lha-unix-source lha-large cabinet-packages cabinet-samples cabinet-large"
+ON_REQUEST="rar-corpora native7z-large lha-unix-source lha-large cabinet-packages cabinet-samples cabinet-large installer-packages-large bulk-trees"
 GENERATED="
 swift-help-lz4 BinaryParsingComparison/TestDataGenerators/make-swift-help-lz4.sh - lz4
 nativezip-formats NativeZipArchive/Tests/NativeZipTests/Fixtures/formats/make-fixtures.sh - python3,xz,zstd,macos
@@ -402,10 +440,18 @@ sdk-compressed NativeArchives/Fixtures/sdk-compressed/make-sdk-compressed.sh sdk
 swift-crypto-boring CryptoComparison/TestDataGenerators/make-swift-crypto-boring.sh swift-crypto -
 rar-references Tools/test-data-generators/rar-references/make-references.sh rar-reference-sources clang,sdk,macos
 rar-samples Tools/test-data-generators/rar-samples/make-samples.sh rar-samples-downloads,rar-references perl,macos
+zip-legacy Tools/test-data-generators/zip-legacy/make-zips.sh,Tools/tree-manifest hwzip-source clang,7zz,unar,macos
+tar-sparse Tools/test-data-generators/tar-sparse/make-tar.sh,Disk/Fixtures/archive-coverage/manifest.py,Tools/tree-manifest - gtar,7zz,zstd,python3,macos
+installer-packages Tools/test-data-generators/installer-packages/make-packages.sh,Disk/Fixtures/archive-coverage/manifest.py,Tools/tree-manifest - python3,macos
+installer-packages-large Tools/test-data-generators/installer-packages/make-large.sh,Disk/Fixtures/archive-coverage/manifest.py,Tools/tree-manifest - python3,macos
+tnef-samples Tools/test-data-generators/tnef-samples/make-tnef.sh,Tools/tree-manifest tnef-poi tnef,perl,macos
+self-extractors Tools/test-data-generators/self-extractors/make-sfx.sh,Tools/tree-manifest 7zip-installer,rar-samples-downloads 7zz,unar,clang,perl,macos
 stuffit-manifests Tools/test-data-generators/stuffit-samples/make-manifests.sh stuffit-samples unar
+compactpro-archives Tools/test-data-generators/compactpro-samples/make-archives.sh compactpro-samples unar
 lha-manifests Tools/test-data-generators/lha-samples/make-manifests.sh lha-samples -
 lha-large Tools/test-data-generators/lha-samples/make-large.sh lha-unix-source -
 cabinet-samples Tools/test-data-generators/cabinet-samples/make-samples.sh cabinet-packages cabextract,7zz
+bulk-trees Tools/test-data-generators/bulk-trees/make-trees.pl,Tools/tree-manifest rar-corpora,rar-references,native7z-formats,native7z-large,sdk-shaped,sdk-compressed,lha-large,cabinet-large,linux-packages-real-downloads perl,7zz,cabextract,dpkg-deb,rpm2cpio,macos
 cabinet-large Tools/test-data-generators/cabinet-samples/make-large.sh,NativeCab/Fixtures/CabinetPack/CabinetPack.swift,BytesCompression/Tests/CabinetTestArchives/BitWriters.swift,BytesCompression/Tests/CabinetTestArchives/LZXTestStream.swift,BytesCompression/Tests/CabinetTestArchives/QuantumTestStream.swift,BytesCompression/Tests/CabinetTestArchives/TestCabinet.swift,BytesCompression/Tests/CabinetTestArchives/LargeCabinets.swift - swift,cabextract,7zz
 "
 STAMP=".generator"
@@ -1137,7 +1183,8 @@ fetch_set() {
             fi
         else
             note "Downloading $set/$file"
-            if ! curl -fsSL --retry 3 -o "$partial" "$url"; then
+            # (macOS 27.3's curl exits 0 with --retry for a file:// URL it can't open: nothing written is a failure too.)
+            if ! curl -fsSL --retry 3 -o "$partial" "$url" || [[ ! -e "$partial" ]]; then
                 rm -f "$partial"; note "error: download of $url failed"; failed=1; continue
             fi
         fi

@@ -18,6 +18,7 @@ import Unwrap
     .ownThreads(timeLimit: .seconds(5)),
     .transformEnvironment {
         $0.archiveExpander = ScriptedExpander()
+        $0.archiveIdentifier = NamedArchiveIdentifier()
         $0.continuousClock = TestClock<Duration>()
         $0.uuid = .incrementing
         $0.workspace = MockWorkspace(revealsExpandedItems: true)
@@ -439,6 +440,46 @@ struct ArchiverTests {
         await Self.stop(store)
     }
 
+    /// An installer package double-clicked is inspected though the setting says expand; the archive with it is expanded.
+    @Test func `installer packages open in the inspector`() async {
+        let package = URL(filePath: "/archives/Tools.pkg")
+        let store = await TestStoreActor(initialState: Archiver.State()) {
+            Archiver()
+        }
+        await store.send(.archivesOpened([package, Self.zip])) {
+            $0.inspectors = [Inspector.State.DebugSnapshot(id: UUID(1), archive: package)]
+            $0.expansions = [Expansion.State.DebugSnapshot(id: UUID(2), archive: Self.zip)]
+        }
+        #expect(await expander.waitForStart(of: Self.zip))
+        await store.send(.quitRequested) {
+            $0.inspectors = []
+            $0.expansions[0].isCancelling = true
+        }
+        await store.receive(\.expansions, timeout: .seconds(5)) {
+            $0.expansions = []
+        }
+        await store.dismount()
+    }
+
+    /// With the setting on Inspect, a package is an archive like the others: one request, its order kept.
+    @Test(.transformEnvironment {
+        $0.archiveIdentifier = HeldArchiveIdentifier()
+        $0.workspace = MockWorkspace(revealsExpandedItems: false, openAction: .inspect)
+    })
+    func `a package among inspected archives keeps its place`() async {
+        let archives = [Self.zip, URL(filePath: "/archives/Tools.pkg"), Self.xip]
+        let store = await TestStoreActor(initialState: Archiver.State()) {
+            Archiver()
+        }
+        await store.send(.archivesOpened(archives)) {
+            $0.openRequests = [OpenRequest(id: 1, archives: archives, action: .inspect)]
+        }
+        await store.send(.quitRequested) {
+            $0.openRequests = []
+        }
+        await store.dismount()
+    }
+
     /// Stops the one expansion running, as quitting does, and ends the store.
     private static func stop(_ store: TestStoreActor<Archiver>) async {
         await store.send(.quitRequested) {
@@ -679,6 +720,7 @@ struct ArchiverTests {
     .ownThreads(timeLimit: .seconds(5)),
     .transformEnvironment {
         $0.archiveExpander = ScriptedExpander()
+        $0.archiveIdentifier = NamedArchiveIdentifier()
         $0.continuousClock = TestClock<Duration>()
         $0.uuid = .incrementing
         $0.workspace = MockWorkspace(revealsExpandedItems: false)

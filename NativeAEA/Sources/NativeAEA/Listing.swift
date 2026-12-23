@@ -9,7 +9,7 @@ public struct AAEntry: Sendable {
     public var header: AAEntryHeader
     public var path: String
     public var linkTarget: String?
-    /// The file's size.
+    /// The file's size (a sparse one's with its holes).
     public var size: Int { header.data?.count ?? 0 }
 }
 
@@ -131,8 +131,18 @@ public struct AEAReadOptions: Sendable {
     package var decodeCounter: ContentReadCounter?
 }
 
+/// An entry whose data can't be read, though the entries around it can: a sparse tar file whose map is wrong.
+public struct DamagedEntry: Sendable {
+    /// Its path, as the archive stores it.
+    public var path: String
+    public var error: AEAError
+}
+
 /// What a pass over an archive did.
 public struct AEAStatistics: Sendable {
+    /// Entries passed over for what's wrong with them, which stopped nothing: a listing's and a verification's always (the
+    /// archive isn't intact), an extraction's when it goes on after a failure (the first is thrown otherwise).
+    public var damagedEntries: [DamagedEntry] = []
     public var entries = 0
     public var files = 0
     public var directories = 0
@@ -287,6 +297,13 @@ public enum Lister {
     }
 }
 
+extension DamagedEntry {
+    init(_ entry: AAEntryHeader, header: RawSpan, _ error: AEAError) {
+        let path = entry.path.map { String(decoding: header.extracting($0.offset..<($0.offset + $0.count)), as: UTF8.self) }
+        self.init(path: path ?? "", error: error)
+    }
+}
+
 struct ListingSink: ArchiveSink, ~Copyable {
     /// Called with each entry; `nil` when only verifying (no ``AAEntry`` or strings are made).
     let body: ((AAEntry) -> Void)?
@@ -304,7 +321,8 @@ struct ListingSink: ArchiveSink, ~Copyable {
         switch entry.type {
         case .regularFile:
             statistics.files += 1
-            statistics.fileBytes += entry.data?.count ?? 0
+            // (Saturating: a sparse file's size is only the archive's word.)
+            statistics.fileBytes = statistics.fileBytes.addingSaturating(entry.data?.count ?? 0)
             diskCompression.count(entry.diskCompression)
         case .directory: statistics.directories += 1
         case .symbolicLink: statistics.symbolicLinks += 1
@@ -319,6 +337,13 @@ struct ListingSink: ArchiveSink, ~Copyable {
     }
 
     nonisolated(nonsending) mutating func data(_ bytes: RawSpan, offset: Int, fileOffset: Int, buffer: Int, segment: Int) async throws(AEAError) {}
+    nonisolated(nonsending) mutating func damagedEntry(_ entry: AAEntryHeader, header: RawSpan, buffer: Int, _ problem: AEAError) async throws(AEAError) {
+        try await self.entry(entry, header: header, buffer: buffer)
+        statistics.damagedEntries.append(DamagedEntry(entry, header: header, problem))
+    }
+
+    nonisolated(nonsending) mutating func sparse(_ map: SparseMap) async throws(AEAError) {}
+    nonisolated(nonsending) mutating func sparseData(_ bytes: RawSpan, offset: Int, storedOffset: Int, buffer: Int, segment: Int) async throws(AEAError) {}
     mutating func metadata(_ blob: AAMetadataBlob, _ bytes: RawSpan, offset: Int) throws(AEAError) {}
     nonisolated(nonsending) mutating func endEntry() async throws(AEAError) {}
     mutating func attachments(attributes: RawSpan, accessControlList: RawSpan, toPath path: RawSpan) throws(AEAError) {}

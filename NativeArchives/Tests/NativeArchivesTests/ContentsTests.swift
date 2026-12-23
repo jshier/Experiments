@@ -195,7 +195,7 @@ import Testing
         ("rar-samples", "libarchive-test/test_read_format_rar5_multiple_files_solid.rar", nil),
         ("mac-encodings", "macbinary2.bin", nil), ("mac-encodings", "binhex.hqx", nil), ("mac-encodings", "applesingle2.as", nil),
         ("mac-encodings", "sample.uu", nil),
-        ("stuffit-samples", "archive.org-mg-icons/dilbert_icons.sit", nil), ("stuffit-samples", "archive.org-misc/BirdFluWAVE.sitx", nil),
+        ("stuffit-samples", "archive.org-mg-icons/dilbert_icons.sit", nil), ("stuffit-samples", "archive.org-misc/BirdFluWAVE.sitx", nil), ("compactpro-archives", "arcers-suntar2.0b12.cpt", nil),
         ("lha-samples", "test/archives/lha_unix114i/h1_subdir.lzh", nil), ("lha-samples", "test/archives/maclha_224/l1_lh5.lzh", nil),
         ("lha-samples", "test/archives/lha213/sfx.exe", nil), ("lha-samples", "test/archives/morphos_lha_2717/h2_subdir.lzh", nil),
         ("archive-coverage", "tree-raw.aar", nil), ("archive-coverage", "tree-lzfse-1m.aar", nil),

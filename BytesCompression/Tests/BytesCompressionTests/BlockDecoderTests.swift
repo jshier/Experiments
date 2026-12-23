@@ -223,7 +223,7 @@ func drain<Source: OrderedBlockSource>(_ source: Source) async throws(Source.Fai
         #expect(DecompressionFormat(zipMethod: 12, uncompressedSize: 5) == .bzip2)
         #expect(DecompressionFormat(zipMethod: 93, uncompressedSize: 5) == .zstd(sizeHint: 5))
         #expect(DecompressionFormat(zipMethod: 95, uncompressedSize: 5) == .xz(sizeHint: 5))
-        for method: UInt16 in [0, 1, 6, 14, 98, 99] {
+        for method: UInt16 in [0, 7, 10, 14, 98, 99] {
             #expect(DecompressionFormat(zipMethod: method, uncompressedSize: 5) == nil)
         }
 

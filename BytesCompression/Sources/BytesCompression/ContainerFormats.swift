@@ -57,15 +57,32 @@ public extension DecompressionFormat {
         }
     }
 
-    /// The format of a ZIP entry's payload compressed with `method` (APPNOTE 4.4.5): 8 DEFLATE, 9 Deflate64, 12 bzip2,
-    /// 93 Zstandard, 95 xz. `nil` for any other: stored (0), methods without a decoder here, and LZMA (14), whose
+    /// The format of a ZIP entry's payload compressed with `method` (APPNOTE 4.4.5): 1 through 6 PKZIP 1's Shrink,
+    /// Reduce, and Implode, 8 DEFLATE, 9 Deflate64, 12 bzip2, 93 Zstandard, 95 xz. `nil` for any other: stored (0),
+    /// methods without a decoder here, and LZMA (14), whose
     /// properties are in the payload's first bytes (``LZMAProperties/init(zipHeader:)``, then
     /// ``zipLZMA(_:uncompressedSize:hasEndMarker:)``).
     ///
-    /// - Parameter uncompressedSize: The entry's recorded size, if it fits an `Int`: an xz entry's window is no larger.
-    init?(zipMethod method: UInt16, uncompressedSize: Int?) {
+    /// - Parameters:
+    ///   - uncompressedSize: The entry's recorded size, if it fits an `Int`: an xz entry's window is no larger, and methods 1
+    ///     through 6 can't be decoded without it.
+    ///   - flags: The entry's general-purpose bit flags: bits 1 and 2 are Implode's window and literal code.
+    @inlinable @inline(__always)
+    init?(zipMethod method: UInt16, uncompressedSize: Int?, flags: UInt16 = 0) {
+        // Nearly every entry's, where it's asked: no call.
+        if method == 8 {
+            self = .deflate(.raw)
+        } else {
+            self.init(rarerZIPMethod: method, uncompressedSize: uncompressedSize, flags: flags)
+        }
+    }
+
+    /// ``init(zipMethod:uncompressedSize:flags:)`` for the methods but DEFLATE.
+    @usableFromInline
+    internal init?(rarerZIPMethod method: UInt16, uncompressedSize: Int?, flags: UInt16) {
         switch method {
-        case 8: self = .deflate(.raw)
+        // (A list: matching a range calls into the standard library.)
+        case 1, 2, 3, 4, 5, 6: self = .pkzip(PKZIPCoding(zipMethod: method, flags: flags)!, decodedSize: uncompressedSize)
         case 9: self = .deflate64
         case 12: self = .bzip2
         case 93: self = .zstd(sizeHint: uncompressedSize)

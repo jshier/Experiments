@@ -26,6 +26,8 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
+        // `BenchmarkLimit`: five seconds a benchmark, setup included.
+        .package(path: "../BytesBenchmarking"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
         // Writing the tree: files, directories, links, metadata, in parallel (and its call counts, with the trait).
@@ -66,6 +68,7 @@ let package = Package(
                 .product(name: "BytesTesting", package: "Bytes"),
                 .product(name: "BytesCompression", package: "BytesCompression"),
                 .product(name: "BytesReferenceCodecs", package: "BytesCompression"),
+                .product(name: "PKZIPTestArchives", package: "BytesCompression"),
             ],
             // Archives and vectors the tests load from their own directory (#filePath).
             exclude: ["Fixtures"],
@@ -85,6 +88,7 @@ let package = Package(
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 // Compression's one-shot DEFLATE decoder, the reference row.
                 .product(name: "BytesReferenceCodecs", package: "BytesCompression"),
+                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "Benchmarks/NativeZipBenchmarks",

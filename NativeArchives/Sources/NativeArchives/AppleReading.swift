@@ -9,6 +9,8 @@ protocol AppleArchiveFormat: Sendable {
     @concurrent func forEachEntry(options: AEAReadOptions, _ body: @escaping (AAEntry) -> Void) async throws(AEAError) -> AEAStatistics
     @concurrent func verify(options: AEAReadOptions) async throws(AEAError) -> AEAStatistics
     func close()
+    /// Entries a walk went past, for what's wrong with them (a tar's sparse files).
+    var damagedEntries: [DamagedEntry] { get }
     /// A walk giving each entry's header to `decide`, and the entries it reads to the bodies.
     func readContents(
         options: AEAReadOptions, selecting decide: (_ entry: StreamEntryHeader, _ names: RawSpan) -> EntryDecision,
@@ -21,6 +23,14 @@ protocol AppleArchiveFormat: Sendable {
         begin: (StreamEntryLocation) -> ContentFlow, piece: (RawSpan) -> ContentFlow,
         end: (StreamEntryLocation, ContentCheck<AEAError>) -> ContentFlow
     ) async throws(AEAError) -> Bool
+}
+
+extension AppleArchiveFormat {
+    var damagedEntries: [DamagedEntry] { [] }
+}
+
+extension ArchiveFailure {
+    init(_ damaged: DamagedEntry) { self.init(path: damaged.path, error: ArchiveError(opening: damaged.error)) }
 }
 
 extension AEAArchive: AppleArchiveFormat {}
@@ -45,6 +55,9 @@ struct AppleReading<Format: AppleArchiveFormat>: ArchiveReading {
     let archive: Format
     let format: ArchiveFormat
 
+    /// The entries listing or reading the archive went past, once it has.
+    var problems: [ArchiveFailure] { archive.damagedEntries.map(ArchiveFailure.init) }
+
     func close() {
         archive.close()
     }
@@ -52,17 +65,23 @@ struct AppleReading<Format: AppleArchiveFormat>: ArchiveReading {
     @concurrent func extract(into destination: Destination, options: ArchiveOptions) async throws(ArchiveError) -> ArchiveSummary {
         var aea = options.aea
         // A selection: the walk asks the filter per entry (a catalog would be a second walk, a second decode).
-        let filter = options.selection.map(SelectionFilter.init)
+        let filter = options.part?.filter ?? options.selection.map(SelectionFilter.init)
         aea.filter = filter
+        // One of several archives extracted as one.
+        if let part = options.part {
+            aea.countedBytes = part.countedBytes
+            aea.restoresDestinationMetadata = part.describesFolder
+            // (A package's setuid files, as `pkgutil` leaves them; the other Apple formats keep the bits, as `aa extract` does.)
+            aea.keepsSpecialBits = options.keepsSpecialBits
+        }
         var summary = try await appleSummary { () async throws(AEAError) in try await archive.extract(into: destination, options: aea) }
-        summary.unmatched = filter?.unmatched ?? []
+        summary.unmatched = options.part == nil ? filter?.unmatched ?? [] : []
         return summary
     }
 
-    /// The first failure is thrown.
+    /// The entries the walk could go past are returned (a tar's sparse files); any other failure ends it, thrown.
     @concurrent func verify(options: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure] {
-        _ = try await appleSummary { () async throws(AEAError) in try await archive.verify(options: options.read) }
-        return []
+        try await appleSummary { () async throws(AEAError) in try await archive.verify(options: options.read) }.failures
     }
 }
 
@@ -73,7 +92,7 @@ extension ArchiveOptions {
         aea.read = read
         aea.disk = disk
         aea.diskCompression = diskCompression
-        aea.overwrite = existingItems == .replace
+        aea.existingItems = existingItems
         aea.restoresOwnership = restoresOwnership
         aea.restoresDestinationMetadata = archiveUtility
         aea.restoresXIPDirectoryTimes = archiveUtility
@@ -104,7 +123,7 @@ private func appleSummary(_ body: () async throws(AEAError) -> AEAStatistics) as
         switch failure.error {
         case let .disk(error): ArchiveFailure(path: failure.path, error: .disk(error))
         }
-    }
+    } + statistics.damagedEntries.map(ArchiveFailure.init)
     summary.seconds = statistics.seconds
     summary.phaseSeconds = statistics.phaseSeconds
     return summary
@@ -212,6 +231,7 @@ extension AppleReading {
                 begin: { _ in .skipEntry }, piece: { _ in .skipEntry }, end: { _, _ in .continue }
             )
         } catch {
+            options.interrupted?.catalog = catalog
             throw Self.wrap(error)
         }
         return catalog

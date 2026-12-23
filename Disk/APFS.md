@@ -1,38 +1,30 @@
 # From archive to disk: how files reach APFS, and how Disk writes them fast
 
-Expanding an archive of a hundred thousand files is mostly file-system work. Every file costs a handful of system calls
-for its name, its bytes, its times and attributes, and its close, and the volume does that work one transaction at a
-time. Decoding the bytes is often the cheap part. This document explains what the kernel and APFS do with each of those
-calls, and how the Disk package arranges its calls so the file system is never left waiting and never asked for more
-than it can give. With those calls arranged that way, Unwrap expands Xcode in 11 to 12 seconds, where Archive Utility
-takes 56 to 74.
-<!-- src: Unwrap/RESULTS.md "2026-12-11, final: the tool against the app, priority, and the Xcode 27.3 RC" (app 10.33–11.31 s, `unwrap` 11.01–12.05 s; Archive Utility 55.56–74.38 s) -->
+Expanding an archive of a hundred thousand files is mostly file-system work. Every file costs a handful of system calls,
+and the volume does that work one transaction at a time, while decoding the bytes is often the cheap part. This explains
+what the kernel and APFS do with each call, and how we arrange the calls so that the file system is never left waiting
+and never asked for more than it can give. Arranged that way, Unwrap expands Xcode in 9 to 11 seconds, where Archive
+Utility takes 54 to 73.
+<!-- src: Unwrap/RESULTS.md "2026-12-22: 1.4.0's app" (`open -W`, launch to quit: `.xip` 11.31, `.aea` 9.34, M3 Ultra, macOS 27.3.1); "2026-12-13: 1.2.0 against 1.1.2" (Archive Utility 53.76–73.05 s, macOS 27.2.1) -->
 
-**Who it is for.** You write Swift for macOS and know what a file, a directory, and a system call are. Everything past
-that is built up here from first principles: the page cache, APFS's trees and copy-on-write, extended attributes,
-transparent compression, and free space. No kernel programming is assumed.
-
-**Where it comes from.** Every example comes from the Disk package (`Disk/Sources/Disk/`) and the archive formats built
-on it (NativeAEA, NativeZipArchive, Native7z, NativeRar, NativeArchives, and the Unwrap app). Every number comes from
-the measurements recorded in their `RESULTS` files and `LESSONS.md`, or from small probe programs written for this
-document. Two companion documents cover the layers beneath this one:
-[FOUNDATIONS.md](../Bytes/FOUNDATIONS.md) explains the CPU, and [OPTIMIZATION.md](../Bytes/OPTIMIZATION.md) the Bytes
-APIs and codecs. [CONCURRENCY.md](../Bytes/CONCURRENCY.md) covers the Swift concurrency that Disk's writers run on.
+**What Disk is.** Disk is our Swift package that writes an extracted tree to a volume: path containment, staging,
+writers, APFS compression, metadata, and progress. The archive formats built on it (NativeAEA for Apple's archives, the
+ZIP, 7z, RAR, StuffIt, cabinet, and LHA readers) and Unwrap, our macOS archive app with its `unwrap` command-line tool,
+supply the entries and the bytes.
 
 **How to read it.** [Part I](#part-i-how-a-file-reaches-the-disk) is about the system: what happens between a `write`
-call and the drive, how APFS stores a file, why creating files stops scaling at a few threads, what metadata a file
-carries, how transparent compression works, and what "free space" means. [Part II](#part-ii-how-disk-writes-a-tree)
-is about the Disk package: how it keeps every path inside its destination, stages and publishes a tree, writes one
-file, limits the calls that reach the kernel, sets metadata, handles a full volume, and what all of that measured. Each
-term is in **bold** where it is defined, and the [Glossary](#glossary) collects them. Every number is followed by an
-HTML comment naming its source, which rendered Markdown hides and the online page shows on request. The online page
-draws the figures as interactive diagrams; in the Markdown, each figure has a text version in its place.
+call and the drive, how APFS stores a file, and what creating files costs. [Part II](#part-ii-how-disk-writes-a-tree) is
+about Disk. Terms are in **bold** where defined and collected in the [Glossary](#glossary);
+[Swift to Silicon](../Bytes/FOUNDATIONS.md) covers the CPU, [the Bytes guide](../Bytes/OPTIMIZATION.md) the codecs,
+and [the concurrency guide](../Bytes/CONCURRENCY.md) the Swift concurrency that Disk's writers run on.
 
-**The machines.** Unless a section says otherwise, numbers come from an Apple M3 Ultra (24 performance and 8 efficiency
-cores) running macOS 27.2 or 27.2.1, with Xcode 27.3 (Swift 6.4.4) and release builds. A few come from an Apple M1 Max
-(8 performance and 2 efficiency cores), and those say so. File-system timings vary 20 to 40% between runs, and many
-were taken while other work ran. Counts of system calls, instructions, and allocations are the firm numbers.
-<!-- src: Disk/RESULTS.md header ("M3 Ultra (24 performance and 8 efficiency cores), macOS 27.2 … instruction, call, and allocation counts are the firm numbers"); AGENTS.md "Benchmarks" ("File-system rows vary 20–40%"); sysctl hw.perflevel0.physicalcpu 24, hw.perflevel1.physicalcpu 8 -->
+**The machine.** Unless a section says otherwise, numbers come from an Apple M3 Ultra (24 performance and 8 efficiency
+cores) running macOS 27.2 to 27.3.1, with Xcode 27.3 (Swift 6.4.4) and release builds. A few come from an Apple M1 Max
+(8 performance and 2 efficiency cores), and those say so. File-system timings vary 20 to 40% between runs, so counts of
+system calls, instructions, and allocations are the firm numbers. Where a section says "the probe", it means a small C
+program that measures one effect, run on an internal SSD with an 82% full APFS volume and other work going on: it shows
+the shape of the effect, not a benchmark's precision.
+<!-- src: Disk/RESULTS.md headers (M3 Ultra; "instruction, call, and allocation counts are the firm numbers"); AGENTS.md "Benchmarks" ("File-system rows vary 20–40%"); probes in ~/Scratch/docs-conc-disk.noindex/disk-a/probes (load 5 to 9, volume 82% full) -->
 
 ## Contents
 
@@ -60,20 +52,12 @@ were taken while other work ran. Counts of system calls, instructions, and alloc
 Extracting an archive is mostly a conversation with the file system: for each of a hundred thousand files, a program
 asks the kernel to create a name, put bytes under it, stamp it with times, modes, and attributes, and close it. The
 decoding that produces those bytes is often the cheap part. This part explains what the other side of that conversation
-does, from first principles: what a system call is and what it costs, where written bytes go and when they are really
+does: what a system call is and what it costs, where written bytes go and when they are really
 on the drive, how APFS (the Apple File System) stores names, data, and metadata, why creating many files stops scaling
 at a few threads, what extended attributes, flags, and quarantine are, how transparent compression stores a file, and
-what "free space" means on a volume. [Part II](#part-ii-how-disk-writes-a-tree) then shows how the
-Disk package turns these facts into a fast and safe extractor; every term it leans on is defined here, in **bold**,
-where it first appears.
+what "free space" means on a volume. [Part II](#part-ii-how-disk-writes-a-tree) then shows how Disk turns these facts
+into a fast and safe extractor.
 
-**Where the numbers come from.** Numbers in this part are either recorded in the repository's `RESULTS.md` files and
-`LESSONS.md`, or measured by small C probes written for this document (`Disk/APFS.md`'s probe directory:
-`~/Scratch/docs-conc-disk.noindex/disk-a/probes`, each source named where its numbers appear). Probes ran on an Apple
-M3 Ultra (24 performance and 8 efficiency cores) with macOS 27.2.1 on its internal SSD, an APFS volume 82% full, with
-other work running (load average 5 to 9): they show the shape of each effect, not a benchmark's precision. Where a
-number comes from the M1 Max (8 performance and 2 efficiency cores), it says so.
-<!-- src: sysctl -n machdep.cpu.brand_string hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu (Apple M3 Ultra, 24, 8) on 2026-12-12; df -h /System/Volumes/Data (82%); uptime during the probes (5.37, 9.02) -->
 
 ### 1. From `write` to the drive
 
@@ -103,10 +87,10 @@ can start about 8 a cycle). A real file-system call does real work on top of tha
 <!-- src: probe ~/Scratch/docs-conc-disk.noindex/disk-a/probes/sys.c, two runs, M3 Ultra, load 5 to 9 (getpid 77 and 85 ns; pwrite 985 and 1,079 ns; open+close 8,762 and 11,372 ns; stat 849 and 787 ns); the last row is probes/creates.c, one thread, 40,000 files in 2.020 s = 50 µs each (1 thread, shared 0) -->
 
 So the cost of file work is in the calls, and the useful way to count it is calls per file. Disk's table of what each
-kind of entry costs is the key to its design: a plain file with a time and mode takes four calls (`openat`, `pwrite`,
-`fsetattrlist`, `close`), an APFS-compressed one with a resource fork five or six, and every extended attribute adds
-one more. The instruction counts tell the same story from the other side: a package benchmark of small files
-retires roughly a million instructions per file, almost all of them the kernel's.
+kind of entry costs is what its design follows from: a plain file with a time and mode takes four calls (`openat`,
+`pwrite`, `fsetattrlist`, `close`), an APFS-compressed one with a resource fork five or six, and every extended
+attribute adds one more. The instruction counts tell the same story from the other side: a package benchmark of small
+files retires roughly a million instructions per file, almost all of them the kernel's.
 <!-- src: Disk/RESULTS.md "2026-11-20: the package" / "Calls per entry" (plain file with times 4; compressed inline 4-5, fork 5-6; +1 quarantine); Disk/RESULTS.md "2026-11-20: the package" / "Path checks" ("per-entry instructions here are dominated by the kernel's ~1 M") -->
 
 Two more words used throughout. A **file descriptor** (**fd**) is the small integer `open` returns: an index into the
@@ -123,9 +107,9 @@ A path such as `Xcode.app/Contents/MacOS/Xcode` is not looked up by the file sys
 file system layer** (**VFS**) splits it into components and walks it one component at a time from the root (or, for the
 `*at` calls such as `openat`, from a directory descriptor). Each step asks: in the directory I am in, what is the name
 `Contents`? The kernel keeps a **name cache** of recent answers, so repeated lookups of a path cost a hash lookup, not a
-file-system call. That is why Disk found that opening each parent directory once and creating files relative to it
-(`openat(parent, name)`) was no faster than passing the full path: the name cache already makes the walk cheap, and
-opening the directory is one more call.
+file-system call. That is why opening each parent directory and creating files relative to it (`openat(parent, name)`)
+is no faster than passing the full path: the name cache already makes the walk cheap, and opening the directory is one
+more call.
 <!-- src: LESSONS.md "Apple Encrypted Archives and the LZMA decoder (2026-11-18)" ("Creating entries relative to an open parent wasn't faster than paths from the destination (3% slower: the name cache makes lookups cheap, and opening each directory is one more call)"); NativeAEA/RESULTS.md "What didn't work" (8.28 to 8.40 s against 7.98 to 8.17 s) -->
 
 The result of a lookup is a **vnode**: the kernel's in-memory object for one file, directory, or link, whatever file
@@ -139,8 +123,8 @@ file.
 
 A **mount** attaches a file system's volume to a directory of the tree. On this machine `/` is a sealed, read-only
 system volume, and your files live on a separate Data volume mounted at `/System/Volumes/Data`, both in one APFS
-container (2.1). Paths such as `~/Scratch` resolve through a firmlink into the Data volume. Every `statfs`, free-space,
-and flag question below is asked of the volume the path is on.
+container (2.1). Paths under your home directory resolve through a firmlink into the Data volume. Every `statfs`,
+free-space, and flag question below is asked of the volume the path is on.
 <!-- src: mount | grep " / " (/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)); diskutil info / (APFS Container: disk3); Tools/disk-space output (path default /System/Volumes/Data) -->
 
 #### 1.3 What `write` does: the unified buffer cache
@@ -164,9 +148,8 @@ This is why a `write` is fast, and why the speed of "writing a file" is mostly t
 
 <!-- src: probe ~/Scratch/docs-conc-disk.noindex/disk-a/probes/wpath.c, two runs, M3 Ultra, load 5 to 9 (write loop 0.243 s, 0.178 s; close 5.1 ms and 0.2 ms; 48 and 44 µs a file) -->
 
-Disk's own measurement of a gigabyte written from memory agrees: about 6.9 GB/s ("into the page cache"), whether it is one
-8 MiB `pwrite` at a time or a single call, and the choice between them changed nothing because the limit was the copy
-into the cache. (The probes above ran on a busy machine, and the rates differ; the 6.9 GB/s figure is Disk's, from its RESULTS file, whose header names an M3 Ultra.)
+A gigabyte written from memory on a quieter machine goes at about 6.9 GB/s into the page cache, whether as 8 MiB
+`pwrite`s or as a single call: the choice between them changes nothing, because the limit is the copy into the cache.
 <!-- src: Disk/RESULTS.md "2026-11-20: the package" / "macOS APIs for large files" ("All bound by the same rate (about 6.9 GB/s at p50, into the page cache)"; one `pwrite` 118 / 156 ms; the section names no machine, the file's header an M3 Ultra) -->
 
 One consequence is that writes to **one file** do not go faster with more threads: the kernel serializes them on the
@@ -182,7 +165,7 @@ new blocks: 2.3) and hands them to the storage driver. Several things trigger it
 threshold, the pages age, memory is needed for something else, the file system's own transaction timer fires, or the
 program asks (`fsync`, below). The program that wrote the data usually sees none of it: its `write`s returned long ago.
 
-The picture below shows the layers a write passes, and the three moments that can be called "done". Step through it.
+The picture below shows the layers a write passes, and the three moments that can be called "done". <!-- web -->Step through it.<!-- /web -->
 
 <!-- viz: disk-a-write-path -->
 Layers and moments (a text version of the figure; each row is a layer, each column a step):
@@ -218,17 +201,16 @@ Three guarantees, then, and they are different:
 There is a middle option, `F_BARRIERFSYNC`: it issues a barrier, so that writes made before it reach the drive's
 persistent media before writes made after it, without waiting for the flush. It orders durability without paying for it
 immediately; a database that needs ordering and not instant durability can use it. An extractor needs neither:
-if the machine loses power halfway through unpacking an archive, the user unpacks it again, and a complete tree appears
-only by being **renamed** into place (3.4), which is atomic with respect to what a reader can see, not durable. Disk
-records exactly this decision: "extraction needs no `fsync`; `F_BARRIERFSYNC` is a barrier for durability ordering, not
-speed".
+if the machine loses power halfway through unpacking an archive, you unpack it again, and a complete tree appears only
+by being **renamed** into place (3.4), which is atomic with respect to what a reader can see, not durable. So Disk never
+calls `fsync`: `F_BARRIERFSYNC` orders writes for durability and buys no speed.
 <!-- src: Disk/RESULTS.md "2026-11-20: the package" / "macOS APIs for large files" ("`F_SETSIZE` needs root and doesn't zero; `F_PUNCHHOLE`/`F_BARRIERFSYNC` don't apply (no holes; extraction needs no `fsync`: `F_BARRIERFSYNC` is a barrier for durability ordering, not speed)"); fcntl.h (F_BARRIERFSYNC 85) -->
 
-A measured oddity worth knowing: in the probe, the `fsync` of a 512 MiB file that had just been written returned in
-2 to 5 ms, far less than the drive could absorb 512 MiB in. The likely explanation, consistent with how the kernel's
+One measurement is worth knowing: in the probe, the `fsync` of a 512 MiB file that had just been written returned in 2
+to 5 ms, far less than the drive could absorb 512 MiB in. The likely explanation, consistent with how the kernel's
 cluster layer pushes pages as they fill, is that write-back began while the write loop was still running, so little was
-left to flush. This document did not trace the pageout path to confirm it: the cost of `fsync` depends on what is still
-dirty, not only on how much was written.
+left to flush. We have not traced the pageout path to confirm it, but it follows that the cost of `fsync` depends on
+what is still dirty, not only on how much was written.
 
 #### 1.5 Why a tool "finishes" with most of its data still in memory
 
@@ -251,7 +233,7 @@ against 46 ms through the original, because the clone's pages are its own and ar
 
 When the answer to "how long did that take?" matters, say which of the three moments you mean. Disk's benchmarks measure
 step 2 to 3 of the figure (the calls returning), plus the kernel's work done on the program's behalf in those calls,
-which is what `time -l` and `Tools/syscalls` see (section 7).
+which is what `time -l` and a System Trace see (section 7).
 
 #### 1.6 Reading, in short
 
@@ -261,8 +243,8 @@ access and fetches in advance). `mmap` maps cache pages directly into the progra
 file is a memory load that faults when the page is not resident, with no `read` syscall at all; Disk reads archives
 through a mapping (`MappedFile`) and asks for cold files' pages ahead of itself (`F_RDADVISE`: `MappedFile.willNeed`). The one
 sharp edge of mapping is that a file shrinking under a mapping makes the access fault (`SIGBUS`): exFAT and FAT do it,
-APFS and HFS+ return the original bytes, which is why Disk's reader checks the file's size and device instead of
-trusting the mapping.
+APFS and HFS+ return the original bytes, which is why Disk's `MappedFile` maps a private copy of a file on other volumes
+(Part II, 4.1).
 <!-- src: Disk/RESULTS.md "2026-12-22: cold archives"; LESSONS.md "A truncated mapping faults on FAT and exFAT, not on APFS or HFS+" (SIGBUS on 675 of 676 pages of an exFAT image; original bytes on APFS, cold pages too) -->
 
 ### 2. Inside APFS
@@ -272,7 +254,7 @@ TV, and Apple Watch boots from. Its design goals, from Apple's introduction at W
 explains: copy-on-write metadata (no journal), space sharing between volumes, snapshots and clones, and a
 file-system structure whose operations scale to millions of files on flash. The authoritative reference is Apple's
 *Apple File System Reference* (the on-disk format); what follows is that format at the level a program needs, with the
-numbers this repository measured.
+numbers we measured.
 <!-- src: Apple, "Apple File System Reference" (https://developer.apple.com/support/downloads/Apple-File-System-Reference.pdf), the structure names below (nx_superblock_phys_t, omap_phys_t, j_inode_val_t, j_drec_hashed_key_t, j_file_extent_val_t, j_xattr_val_t, and the object types); WWDC 2016 session 701 "Introducing Apple File System" -->
 
 #### 2.1 Containers and volumes
@@ -280,7 +262,7 @@ numbers this repository measured.
 An APFS **container** is a region of a drive (a partition) that holds one or more **volumes**. The container owns the
 blocks; the volumes do not have a fixed size. Each volume takes space from the container's pool as files are created
 and gives it back when they are deleted, so two volumes in a container share free space and neither needs resizing. On
-this Mac the container holds the System volume (13.8 GB), Preboot, Recovery, VM, and the large Data volume, together
+the M3 Ultra the container holds the System volume (13.8 GB), Preboot, Recovery, VM, and the large Data volume, together
 using 1.6 TB of the 2.0 TB container, with 371.8 GB not allocated to any volume.
 <!-- src: diskutil apfs list on this M3 Ultra, 2026-12-12 (Capacity Ceiling 1995218165760 B; Capacity In Use By Volumes 1623444271104 B (81.4% used); Capacity Not Allocated 371773894656 B (371.8 GB); System volume disk3s1 Capacity Consumed 13761527808 B) -->
 
@@ -329,7 +311,7 @@ mount finds the newest checkpoint whose blocks all verify. Nothing is replayed, 
 <!-- src: Apple File System Reference ("Container Checkpoint Area"; nx_superblock_phys_t; "transactions"); mount | grep " / " on this Mac ("apfs, sealed, local, read-only, journaled"); WWDC 2016 session 701 (crash protection by copy-on-write metadata) -->
 
 The figure shows one insert, such as the new directory entry a `create` makes, in a three-level tree with an object map.
-Step through it. Copy-on-write rewrites the leaf, then the object map's entries that point at it, and finally the
+<!-- web -->Step through it.<!-- /web --> Copy-on-write rewrites the leaf, then the object map's entries that point at it, and finally the
 checkpoint that names the object map's new root; the leaf's parent and the rest of the file-system tree do not move,
 because they name the leaf by its virtual id.
 
@@ -397,8 +379,8 @@ Several things in that table explain behavior seen later:
   records and says "this name in this directory is file id 42". The inode knows only its parent id. Two names for one
   file (a **hard link**) are two directory entries with the same file id and a link count of 2 in the inode. Creating a
   hard link is one record insert; deleting a name removes one entry and decrements the count, and the inode and data go
-  when the count reaches zero and nothing holds the file open. APFS spent about 280 µs of kernel CPU on every `linkat`
-  in the xip measurements, more than a create's share: Xcode's 26,000 later names cost 2.6 s on 6 threads.
+  when the count reaches zero and nothing holds the file open. APFS spends about 280 µs of kernel CPU on every `linkat`,
+  more than on a create: Xcode's 26,000 later names cost 2.6 s on 6 threads.
 - **Extended attributes are records, not file contents.** A resource fork or a quarantine attribute lives in the fs-tree
   next to the inode: setting one is a metadata insert (a file-system call and a tree update), not a write to the file.
   That is why each extra attribute costs a syscall (section 4) and why the same file can have a hundred bytes of data and
@@ -460,7 +442,7 @@ file's bytes in pieces must write each piece at its offset (`pwrite`), and a pie
 <!-- src: probe: dd if=/dev/zero of=sparse bs=1 count=0 seek=1073741824; 5 bytes at offset 536870912; stat -f 'size=%z blocks512=%b' -> size 1073741824, blocks512 32; du -h -> 16K (commands in the session, reproduced in probes/f.noindex); /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/sys/fcntl.h (F_PUNCHHOLE 99 "Deallocate a range of the file"); Disk/RESULTS.md "macOS APIs for large files" ("`F_PUNCHHOLE` ... don't apply (no holes)") -->
 
 The distinction between **size** (`st_size`, the logical length, what `ls -l` shows) and **allocated blocks**
-(`st_blocks`, in 512-byte units, what `du` shows) is everywhere in this document: sparse files, clones, and compressed
+(`st_blocks`, in 512-byte units, what `du` shows) matters throughout: sparse files, clones, and compressed
 files all have sizes that differ from the space they use. Comparing extraction results by `st_blocks` is fragile: the
 block counts of freshly extracted compressed files vary run to run, so compare contents and sizes.
 <!-- src: LESSONS.md "Threads to structured concurrency (2026-11-19)" ("`stat`'s block counts of freshly extracted `decmpfs` files vary run to run: compare contents and sizes" -->
@@ -524,7 +506,7 @@ System Trace of 1,500 small-file creations from one thread, `open` averaged 33 �
 `close` 6.5 µs (under the tracer, so each is inflated; the ratio is the point): the create is the call that costs.
 <!-- src: probe ~/Scratch/docs-conc-disk.noindex/disk-a/probes/creates.c under `Tools/syscalls --summary` (1 thread, 1,500 files: open 1,507 calls, 49,525 µs total, 32.9 µs avg; write 1,500 calls, 7.2 µs avg; sys_close 1,514 calls, 6.5 µs avg); the transaction and parent-update steps are from Apple File System Reference ("Inodes": nchildren, mod_time, change_time) and are not traced here -->
 
-Disk's measurements of whole extractions say the same at scale. Across all writers of an Xcode extraction (167,000
+Measurements of whole extractions say the same at scale. Across all writers of an Xcode extraction (167,000
 entries, 30,000 directories), the file-system calls took 33 s of thread time (summed across threads): `open` 11 to 20 s,
 the `com.apple.decmpfs` attribute 10 to 18 s, the resource forks 6 to 10 s, and `fchflags` 4 to 6 s, against 11 s of
 actually compressing the data. The kernel, not the codec, is where the time goes.
@@ -568,20 +550,19 @@ Two facts tell where the contention is, and where it is not:
   against 31,381 in a shared directory in the probe, so a directory per thread is no escape; the noise at 16 is
   large). A per-directory lock would have vanished with a directory per thread, so the shared resource is
   volume-wide: the allocator, the transaction, the trees.
-- **It is not the core count.** The M3 Ultra has 24 performance cores and still peaked near 4 threads (NativeZip's
-  measurements, on the M1 Max, found 4 to 8 best). Disk's rule was "performance cores divided by 4, from 2 to 6",
-  which gave 6 on the M3 Ultra and agreed with the optima measured for both archive formats it was tested with (ZIP and
-  `.aea`). Since lanes run only the calls themselves, the sweep was repeated and the limit is now 5: from 2 to 5.
+- **It is not the core count.** The M3 Ultra has 24 performance cores and still peaks near 4 threads in this probe, and
+  ZIP extraction on the M1 Max is best at 4 to 8. Disk's limit is a quarter of the performance cores, from 2 to 5 (Part
+  II, 5.3).
 <!-- src: Disk/Sources/Disk/Progress.swift (`DiskDefaults.fileSystemWidth`: `min(5, max(2, performanceCores / 4))`); Disk/RESULTS.md "| Extraction | Before | Lanes, width 6 | Lanes, width 5 (the default now) |" -->
 
 
-This document did not identify the lock or locks involved; the evidence is the shape of the curves and the CPU time
-that grows with the thread count. What is certain is the consequence: **a program writing many files must keep the
-number of threads inside file-system calls small, and do its CPU work (decompressing, hashing, compressing) outside
-that limit.** Disk does this with **lanes**: a limiter around only the calls that touch the file system, wide enough
-to peak and no wider, while up to 24 writers decode and compress outside it. Extracting Xcode went from 11.4 s with
-12 writers doing everything to 9.0 s with 24 writers and at most 6 in the kernel. [Part II](#part-ii-how-disk-writes-a-tree)
-describes the lanes.
+We have not identified the lock or locks involved; the evidence is the shape of the curves and the CPU time that grows
+with the thread count. What is certain is the consequence: **a program writing many files must keep the number of
+threads inside file-system calls small, and do its CPU work (decompressing, hashing, compressing) outside that limit.**
+Disk does this with **lanes**: a limiter around only the calls that touch the file system, wide enough to peak and no
+wider, while up to 24 writers decode and compress outside it. Extracting Xcode takes 11.4 s with 12 writers doing
+everything, and 9.0 s with 24 writers and at most 6 in the kernel. [Part II](#part-ii-how-disk-writes-a-tree) describes
+the lanes.
 <!-- src: Disk/RESULTS.md "Writers and the file-system width" ("Chosen: writers = performance cores (24 here), width = performance cores / 4, from 2 to 6 (6 here) (`DiskDefaults`). Past the peak, CPU time grows faster than wall time falls: contention in APFS."; "Both agree with NativeAEA on Xcode ... and NativeZip (4-8 best, 12+ slower)"); LESSONS.md "Compression and crypto" ("APFS creation contends beyond about 8 writers (12 or more got slower, 24 took 3x as long)"); NativeAEA/RESULTS.md (11.36 s with 12 writers doing everything; 9.0 to 9.4 with compression outside a file system semaphore) -->
 
 Parallelism is not wasted on the kernel side of a program: it is wasted past a point. Scaling the threads in
@@ -590,17 +571,17 @@ creation stops scaling barely moves between a 10-core laptop and a 32-core deskt
 
 #### 3.3 What changes the cost of a create
 
-A few measured details, for what they rule out:
+A few measured details show what else matters, and what doesn't:
 
 - **Path depth** costs about 20%: 12-component paths created 35,464 files a second at 4 threads against 42,921 for
   shallow ones, because each component is a lookup (the name cache makes the lookups cheap but not free).
-  Creating relative to an open parent was no faster in the pipeline (1.2), so deep trees cost what they cost.
-- **Each extra call per file costs about what it costs everywhere else**: the quarantine attribute (one `fsetxattr`) cost
-  13 to 17% of an extraction's time (one more call on every entry); a separate `fchmod`, `fchflags`, and `fsetattrlist`
-  against one `fsetattrlist` for all three cost 8% of time and 14% of instructions over 2,000 files (single thread).
+  Creating relative to an open parent is no faster in a whole extraction (1.2), so deep trees cost what they cost.
+- **Each extra call per file costs about what it costs everywhere else**: the quarantine attribute (one `fsetxattr`)
+  costs 13 to 17% of an extraction's time, and separate `fchmod`, `fchflags`, and `fsetattrlist` calls cost 8% more time
+  and 14% more instructions than one `fsetattrlist` over 2,000 files on one thread.
 - **Hard links are expensive** (about 280 µs of kernel CPU each, 2.4): the largest serial phase of extracting Xcode.
 - **`O_RESOLVE_BENEATH`**, the flag that makes the kernel refuse a path that escapes a directory, costs nothing
-  measurable (the build with and without it ran the same 21 G instructions).
+  measurable (with and without it, an extraction runs the same 21 G instructions).
 
 <!-- src: NativeAEA/RESULTS.md "The file system is the limit" ("Paths 12 components deep cost about 20% (35,464 files a second at 4 threads against 42,921)"); Disk/RESULTS.md "Options, interleaved (`ab-1`, `ab-2`: wall ms, round 1 / round 2, 20,000 small files)" (O_RESOLVE_BENEATH 508 / 486 ms vs 489 / 489 ms; 21 G instructions; quarantine "costs 13-17%"); Disk/RESULTS.md "Calls per entry" ("The raw-call probe (single thread, 2,000 files, mode + flags + times): `fchmod` + `fchflags` + `fsetattrlist` 173 ms (p0), 12,000 process syscalls, 2.48 G instructions; one `fsetattrlist` 159 ms (-8%), 8,005 syscalls, 2.14 G (-14%)") -->
 
@@ -622,7 +603,7 @@ That makes the staging pattern possible, and Disk uses it: extract into a hidden
 `NAME` sees either nothing (before) or the finished tree (after); a crash leaves only a staging directory, which a later
 run recognizes by its name (this Mac, a process that has ended) and removes. The call is `renameatx_np` with
 `RENAME_EXCL`, which fails with `EEXIST` rather than replacing an existing item, so publishing never overwrites
-something the user has there (the Finder's `NAME 2` behavior: Disk tries `NAME 2`, `NAME 3`, and so on).
+something you already have there (the Finder's `NAME 2` behavior: Disk tries `NAME 2`, `NAME 3`, and so on).
 <!-- src: Disk/ARCHITECTURE.md "2. Paths and the destination" ("`Destination.staging(for:)` makes `.NAME.partial-HOST.PID.START.RANDOM` beside the final name ... `sweepAbandoned(in:)` takes only what an ended process of this Mac left; `publish(as:uniquing:)` renames it into place with `RENAME_EXCL` (`NAME 2`, `NAME 3` when taken, as the Finder names them"); Disk/Sources/Disk/Destination.swift ("Renames ... without replacing anything: `renameatx_np` with RENAME_EXCL"); Apple File System Reference (rename as a transaction) -->
 
 Three limits: `rename` works only **within one volume** (`EXDEV` across volumes: a move across volumes is a copy then a
@@ -729,7 +710,7 @@ matter here, from `<sys/stat.h>`:
 | `UF_HIDDEN` | 0x8000 | A hint that Finder should not show it |
 | `SF_IMMUTABLE`, `SF_APPEND`, `SF_NOUNLINK`, `SF_RESTRICTED` | 0x20000, 0x40000, 0x100000, 0x80000 | Root-only: as the `UF_` ones, or (`SF_RESTRICTED`) writing requires an entitlement |
 
-`/bin/ls` on this Mac has flags `0x80020`: `SF_RESTRICTED | UF_COMPRESSED`. `ls -lO` prints `restricted,compressed`.
+`/bin/ls` on macOS 27 has flags `0x80020`: `SF_RESTRICTED | UF_COMPRESSED`. `ls -lO` prints `restricted,compressed`.
 <!-- src: /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/sys/stat.h (UF_NODUMP 0x1, UF_IMMUTABLE 0x2, UF_APPEND 0x4, UF_OPAQUE 0x8, UF_COMPRESSED 0x20, UF_TRACKED 0x40, UF_DATAVAULT 0x80, UF_HIDDEN 0x8000, SF_IMMUTABLE 0x20000, SF_APPEND 0x40000, SF_RESTRICTED 0x80000, SF_NOUNLINK 0x100000); probe: `ls -lO /bin/ls` -> "restricted,compressed"; stat -f %Xf /bin/ls -> 80020 -->
 
 Flags interact with everything else, which is why Disk sets them last and in one call. An immutable file cannot have its
@@ -797,18 +778,19 @@ archive in the app).
 **`com.apple.provenance`** is a newer attribute that the *kernel* owns: any file created by a process descended from a
 quarantined app (a terminal installed by Homebrew Cask, for example) carries it, and neither `xattr -d` nor `setxattr`
 can remove or restore it: calls silently do nothing. Tests that compare extended attributes must ignore it, and
-a "clean" reference extraction needs a process outside the tracked tree (`Tools/untracked` runs a command as a launchd job
-for this). `tar` made on a Mac stores it on every entry; Disk's readers leave it out.
+a "clean" reference extraction needs a process outside the tracked tree (a `launchd` job, for example, as `launchctl
+submit` starts one). `tar` made on a Mac stores it on every entry; Disk's readers leave it out.
 <!-- src: LESSONS.md "Every zip method in Swift (2026-11-22, M1 Max)" ("A quarantined terminal app makes every file this session creates carry `com.apple.provenance`") and "tar and cpio (2026-11-27)" ("macOS `tar` puts `com.apple.provenance` on every entry"); Tools/README.md "Tools/untracked" ("in a tracked process ... the kernel owns `com.apple.provenance` on what it creates, so a restored value never reads back") -->
 
 #### 4.7 Spotlight, `.noindex`, and what the volume can hold
 
 **Spotlight** indexes the contents and metadata of files on a volume, in the background, as they appear. A program that
 creates 100,000 files starts a flood of work for `mds` and its workers. The tree being extracted is exactly what is new
-and unknown to the index, so the indexer competes with the extractor for CPU and for the file system, and its work
-loads the machine long after the extractor has finished. The convention that stops it: **a directory whose name ends
-in `.noindex` is not indexed** (so is a folder added in Spotlight's privacy list). Benchmark and scratch output goes in a
-`*.noindex` directory (every probe here wrote under one); Xcode's own `Intermediates.noindex` and `Build/Products` follow it.
+and unknown to the index, so the indexer competes with the extractor for CPU and for the file system, and its work loads
+the machine long after the extractor has finished. The convention that stops it: **a directory whose name ends in
+`.noindex` is not indexed** (so is a folder added in Spotlight's privacy list). Benchmark and scratch output goes in a
+`*.noindex` directory (every probe here writes under one); Xcode's own `Intermediates.noindex` and `Build/Products`
+follow it.
 <!-- src: LESSONS.md "Compression and crypto" ("Put benchmark output in a `*.noindex` directory: Spotlight indexing what you extract loads the machine."); LESSONS.md "Rules the lessons keep teaching" and AGENTS.md ("benchmark output goes in a `*.noindex` directory"); the `.noindex` convention is Apple's (the mds behavior is general background) -->
 
 Not every volume can hold everything above. The question is asked of the volume, by `getattrlist` with the volume
@@ -854,21 +836,20 @@ The whole attribute may be at most 3,802 bytes (`MAX_DECMPFS_XATTR_SIZE`). Apple
 inline only when the attribute, header included, is at most **3,584** bytes.
 <!-- src: xnu bsd/sys/decmpfs.h (decmpfs_disk_header: compression_magic, compression_type, uncompressed_size (little-endian, packed); DECMPFS_MAGIC 0x636d7066 /* cmpf */; MAX_DECMPFS_XATTR_SIZE 3802; DECMPFS_XATTR_NAME "com.apple.decmpfs"); Disk/Sources/Disk/Decmpfs.swift (header comment: "fpmc" (the magic 'cmpf', little-endian) | type u32 | uncompressed size u64 | [inline data]"); NativeAEA/FORMAT.md section 3 ("Inline (type 13) when the attribute, header included, is at most 3,584 bytes: 88,006 files") -->
 
-In the probe, `/System/Applications/Calculator.app/Contents/MacOS/Calculator` (a system file, flags `0x80020`) has a
-16-byte attribute with magic `0x636d7066`, type 8, and uncompressed size 3,464,848: no inline data, so the content is
-in a resource fork of 1,408,990 bytes, and `st_blocks` says 2,752 512-byte blocks, 1,409,024 bytes: the fork's size
-rounded to 4 KiB blocks.
+The executable of macOS's Calculator (a system file, flags `0x80020`) has a 16-byte attribute with magic `0x636d7066`,
+type 8, and uncompressed size 3,464,848: no inline data, so the content is in a resource fork of 1,408,990 bytes, and
+`st_blocks` says 2,752 512-byte blocks, 1,409,024 bytes: the fork's size rounded to 4 KiB blocks.
 <!-- src: probe probes/decmpfs.c on /System/Applications/Calculator.app/Contents/MacOS/Calculator (st_size 3464848, st_blocks 2752, st_flags 0x80020, decmpfs attr 16 bytes, magic 0x636d7066 type 8 uncompressed_size 3464848, resource fork 1408990 bytes) -->
 
 #### 5.2 Compression types
 
 The type says which codec compressed the data and whether the compressed data is in the attribute (odd types) or the
-resource fork (even types). The types this repository reads and writes, in `Disk/Sources/Disk/Decmpfs.swift`:
+resource fork (even types). Disk reads and writes these:
 
 | Codec | Inline (attribute) | Resource fork | Notes |
 |---|---|---|---|
 | zlib (DEFLATE in a zlib wrapper) | 3 | 4 | The original codec, from Mac OS X 10.6; the fork in the Resource Manager's layout (5.3) |
-| LZVN | 7 | 8 | Apple's fast LZ-family codec; what the OS installer and `xip --expand` write for system files (the probe's files are type 8) |
+| LZVN | 7 | 8 | Apple's fast LZ-family codec; what the OS installer and `xip --expand` write for system files (the system files we looked at are type 8) |
 | LZFSE | 11 | 12 | Apple's entropy-coded codec, in the Compression framework |
 | LZBITMAP | 13 | 14 | A newer, very fast codec; what `aa extract` writes for Xcode's archives (`AFT` field 14) |
 
@@ -876,14 +857,14 @@ resource fork (even types). The types this repository reads and writes, in `Disk
 
 Which macOS **writes** depends on the tool: the OS installer and `xip --expand` use LZVN (type 8), `aa extract` uses LZBITMAP
 (types 13 and 14, with a small file inline as 13), and `ditto --hfsCompression` and third-party tools such as `afsctool`
-choose theirs (zlib's type 4 layout in this repository is afsctool's). Which macOS **reads**: the kernel's decmpfs
-reads all four codecs, inline and fork, and this repository's tests write every form and read it back through the kernel.
+choose theirs (the zlib type 4 layout Disk writes is afsctool's). Which macOS **reads**: the kernel's decmpfs reads all
+four codecs, inline and fork, and our tests write every form and read it back through the kernel.
 The xnu header leaves the type space open ("additional types defined in AppleFSCompression project": `CMP_MAX 255`) and
 reserves 0x80000001 and 0x80000002 for **dataless** files, ones whose data is not local (iCloud, or a File Provider's
 placeholders), where the header's size field also holds a count of children for a package.
 <!-- src: xnu bsd/sys/decmpfs.h (enum CMP_Type1 = 1, "additional types defined in AppleFSCompression project", CMP_MAX = 255; DATALESS_CMPFS_TYPE 0x80000001, DATALESS_PKG_CMPFS_TYPE 0x80000002; DECMPFS_PKG_CHLD_COUNT); Disk/ARCHITECTURE.md "4. APFS compression" (policies and the codecs each matches); Disk/RESULTS.md "2026-11-20: the package" / "Kernel semantics checked first" (zlib type 4 "Yes, with afsctool's layout"); Disk/RESULTS.md "APFS compression" ("`DecmpfsTests.compressesAsAaExtractDoes`... `followsXipExpandsRules`"); LESSONS.md "The archive-coverage set (2026-11-24)" ("`ditto --hfsCompression` on one volume clones rather than compresses: make compressed fixtures with `aa extract -afsc CODEC -afsc-all`") -->
 
-LZ4 is not among them: Apple's LZ4 is a very fast codec (1,026 to 1,284 MB/s a core in Disk's measurement) with no decmpfs
+LZ4 is not among them: Apple's LZ4 is a very fast codec (1,026 to 1,284 MB/s a core as we measured it) with no decmpfs
 type, so a file cannot be stored LZ4-compressed on the volume.
 <!-- src: NativeAEA/RESULTS.md "What didn't work" ("LZFSE for the disk: ... (LZ4: 1,026-1,284, but no `decmpfs` type)") -->
 
@@ -892,12 +873,12 @@ type, so a file cannot be stored LZ4-compressed on the volume.
 A file's data is split into **chunks** of 64 KiB of *uncompressed* data; each chunk is compressed on its own, so the kernel
 can decompress any chunk without reading the others (random access: a read near the end of a large file touches only
 its chunk). The fork starts with a **chunk table**: for the Apple codecs (types 8, 12, 14), `chunks + 1` little-endian 32-bit
-offsets from the start of the fork, the last being the end, then the chunks. The probe's Calculator has 53 chunks
+offsets from the start of the fork, the last being the end, then the chunks. Calculator's executable has 53 chunks
 (3,464,848 / 65,536, rounded up): the first offset is 216 = 4 × (53 + 1), the table's own size, and chunk 0 runs from offset
 216 to 21,704, a 21,488-byte result for 65,536 bytes.
 
 <!-- viz: disk-a-decmpfs -->
-A compressed file's layout (a text version of the figure; sizes are the probe's Calculator, type 8):
+A compressed file's layout (a text version of the figure; sizes are Calculator's executable, type 8):
 
 ```text
 data fork            : empty (no extents)               st_size 3,464,848   UF_COMPRESSED set
@@ -919,8 +900,8 @@ most one byte larger than the data. zlib's type 4 uses a different container (be
 **zlib's fork (type 4)** is the old Resource Manager's container, as `afsctool` writes it: a 256-byte resource header
 (big-endian: data offset 0x100, map offset M, data length M − 0x100, map length 50), the resource's length at offset
 0x100, the chunk count and then little-endian (offset, size) pairs at 0x104, the chunks, and a 50-byte **resource map** at
-M. The kernel refuses a fork without the map (`open` fails `EINVAL`), a requirement an early probe here took for "type 4
-is unsupported".
+M. The kernel refuses a fork without the map (`open` fails `EINVAL`), which is easy to mistake for type 4 being
+unsupported.
 <!-- src: Disk/ARCHITECTURE.md "4. APFS compression" ("zlib's (type 4) is the Resource Manager's, as afsctool writes it: a 256-byte resource header (big-endian: data offset 0x100, map offset M, data length M - 0x100, map length 50), the resource's length (M - 0x104) at 0x100, the chunk count and little-endian (offset, size) pairs at 0x104, the chunks, and a 50-byte resource map at M (the kernel refuses a fork without it: `EINVAL`)"); LESSONS.md "APFS compression's codecs, chosen (2026-12-05)" ("zlib's resource-fork form (type 4) works with afsctool's Resource Manager layout; the resource map at its end is required") -->
 
 The fork's offsets are 32-bit, so a file can be stored compressed only while its fork fits: with the Apple codecs' table, at
@@ -929,7 +910,7 @@ most 65,531 chunks and about 4 GiB less 320 KiB. Larger files are written plain.
 
 #### 5.4 How a compressed file is written
 
-Writing a compressed file is not `write`. Disk's order, from `Disk/ARCHITECTURE.md` section 3, and the reason for each step:
+Writing a compressed file is not `write`. This is Disk's order, and the reason for each step:
 
 1. `openat(O_CREAT | O_EXCL, mode | 0600)`: create an empty file, owner-writable (4.1: attributes check the mode).
 2. `fsetxattr("com.apple.ResourceFork", chunks, position)`: the compressed chunks, written at their positions
@@ -962,7 +943,7 @@ A program reads a compressed file with ordinary `read` or `mmap`. APFS sees `UF_
 and calls the decmpfs layer, which reads the chunk table, decompresses the chunks that cover the request into cache pages,
 and returns them. The decompressed bytes are what the **page cache** (1.3) holds: a second read of the same range is a
 cache hit like any other, and costs nothing extra. The decompression runs in the kernel, so a reader of compressed files spends system time on it, not user time (inferred
-from where the code runs; not measured here).
+from where the code runs; we have not measured it).
 
 Writing to a compressed file (or truncating it, or setting its resource fork) **decompresses it first**: the kernel
 rewrites the file as plain data and clears the flag, and APFS does the rest. This is why a compressed file is
@@ -971,20 +952,20 @@ rewrites the file as plain data and clears the flag, and APFS does the rest. Thi
 
 #### 5.6 What it saves, and what it costs
 
-**Space.** Xcode 27.2's `.xip` holds 126,205 regular files. Apple stores 88,006 of them inline (type 13) and 37,881 in resource forks
-(type 14), those 37,881 holding 9.45 GB of data in 3.12 GB of fork. The probe's Calculator uses 1.41 MB of its 3.46 MB. Small
-files gain most from being inline: they cost no extent, no block of their own beyond the attribute, which rides in the fs-tree
-with the inode.
+**Space.** Xcode 27.2's `.xip` holds 126,205 regular files. Apple stores 88,006 of them inline (type 13) and 37,881 in
+resource forks (type 14), those 37,881 holding 9.45 GB of data in 3.12 GB of fork. Calculator's executable uses 1.41 MB
+of its 3.46 MB. Small files gain most from being inline: they cost no extent, no block of their own beyond the
+attribute, which rides in the fs-tree with the inode.
 
 **Time to write.** A compressed extraction costs more calls (one or two more per file), CPU for the encoder, and the same
 kernel contention as any create. On 2,000 files of 1 to 64 KB: plain 92 ms, LZBITMAP 125 ms, LZFSE 111 ms, LZVN 122 ms, zlib inline
-104 ms; on an Xcode-like tree of 5,000 files, plain 239 ms and LZBITMAP 350 ms (Disk's RESULTS file; its header names an M3 Ultra, and this section's own heading does not say). The encoder is not the
-limit: LZBITMAP compresses at 385 MB/s a core and LZFSE's 27% more CPU cost 0.2 s of Xcode's extraction, while zlib at
-level 9 (1.7x zlib 6's CPU) cost 3 s for no space.
+104 ms; on an Xcode-like tree of 5,000 files, plain 239 ms and LZBITMAP 350 ms. The encoder is not the limit: LZBITMAP
+compresses at 385 MB/s a core and LZFSE's 27% more CPU costs 0.2 s of Xcode's extraction, while zlib at level 9 (1.7x
+zlib 6's CPU) costs 3 s for no space.
 
-**Time to read.** Decoding is in the kernel and differs by codec: zlib decodes at about a quarter of LZBITMAP's speed per core
-(reading Xcode back took 5.1 s against 3.2 s), so Disk offers zlib as the smallest, not the default. LZVN and LZBITMAP exist
-because a read of a system binary at every launch should be cheap.
+**Time to read.** Decoding is in the kernel and differs by codec: zlib decodes at about a quarter of LZBITMAP's speed
+per core (reading Xcode back takes 5.1 s against 3.2 s), so Disk offers zlib as the smallest, not the default. LZVN and
+LZBITMAP exist because a read of a system binary at every launch should be cheap.
 
 Copying a compressed file keeps it compressed only if the copy carries the attribute, the fork, and the flag: `clonefile`
 does, and so does `fcopyfile` with `COPYFILE_DATA | COPYFILE_XATTR` on APFS and HFS+ (onto exFAT it decompresses). A copy
@@ -1008,9 +989,8 @@ space that is *occupied but reclaimable*:
   to check before a large background write.
 
 On this machine: the Data volume's container is 1,995.2 GB; free now 372.4 GB; available 424.3 GB (so 51.9 GB is
-purgeable); opportunistic 370.5 GB. `df -h` shows 347 GiB and 82% in use. Another day this
-repository's `df` said a volume was 98% full (17.7 GB free) while Finder said 274.8 GB available, because most of the
-difference was purgeable.
+purgeable); opportunistic 370.5 GB. `df -h` shows 347 GiB and 82% in use. The gap can be far wider: `df` once called
+this volume 98% full (17.7 GB free) while Finder said 274.8 GB was available, most of the difference being purgeable.
 
 <!-- viz: disk-a-space -->
 The same machine's volume as bars (a text version of the figure; GB):
@@ -1024,9 +1004,11 @@ The same machine's volume as bars (a text version of the figure; GB):
 <!-- /viz -->
 <!-- src: Tools/disk-space run on this M3 Ultra, 2026-12-12 ("/System/Volumes/Data total 1995.2 GB free now 372.4 GB available 424.3 GB opportunistic 370.5 GB read-only no"); df -h /System/Volumes/Data ("1.8Ti 1.5Ti 347Gi 82%"); Tools/README.md "Tools/disk-space" (free now (statfs, what df shows), available (free plus purgeable space the system frees on demand: Finder's figure), opportunistic (what background work may take without purging)); LESSONS.md "The second cleanup pass (2026-11-22, late)" ("on 2026-11-24 it said 98% full (17.7 GB) while Finder, and macOS's 'available for important use', said 274.8 GB. Judge whether a large write fits by the available figure"); 424.3 - 372.4 = 51.9 is arithmetic on those lines -->
 
-`Tools/disk-space --check GB` is the rule in the repository: check **available**, not `df`, before a large write; and
-`Tools/disk-space` also reports `read-only yes|no`, because the sealed system volume reports free space it will not give.
-Only APFS has purgeable space; on exFAT, FAT, and HFS+, available equals free.
+So before a large write, check the **available** figure, not `df`, and check that the volume is writable: the sealed
+system volume reports free space it will not give. Foundation gives the figures as the URL resource values
+`volumeAvailableCapacityKey`, `volumeAvailableCapacityForImportantUsageKey`, and
+`volumeAvailableCapacityForOpportunisticUsageKey`. Only APFS has purgeable space; on exFAT, FAT, and HFS+, available
+equals free.
 <!-- src: Tools/README.md "Tools/disk-space" ("`--check GB` exits 1 when less than GB is available or the volume is read-only ... Only APFS has purgeable space: on exFAT, FAT, and HFS+ volumes both 'available' figures are the free space") -->
 
 #### 6.2 Why "free" is not exact in APFS
@@ -1036,8 +1018,8 @@ cloned ten times uses a gigabyte, 2.7); sparse files use fewer blocks than their
 blocks, not their size (5.6); snapshots keep blocks of deleted files (2.8); and the volumes in a container share one pool
 (2.1), so another volume's growth shrinks this one's free space with no change to anything on it. An extractor
 that wants to "check there is room" has no exact answer in advance: the archive's uncompressed size is an upper bound, and
-compression, clones, and sharing make the real number lower. Disk therefore refuses nothing in advance ("no reference tool
-does"), and reports the failure when the write fails.
+compression, clones, and sharing make the real number lower. Disk therefore refuses nothing in advance, as no reference
+tool does, and reports the failure when the write fails.
 
 #### 6.3 At `ENOSPC`
 
@@ -1059,16 +1041,15 @@ removes its staging directory (3.5).
 #### 6.4 Why a nearly full volume slows kernel-heavy work
 
 When free space is scarce, allocation takes more work: the space manager has fewer large free runs to choose from, finds
-smaller ones, and the file system may purge or reclaim to make room. The same extraction takes more kernel time. Measured in
-this repository: at 98% full, every 32 MB extraction read **5% more instructions** (kernel allocation), and a parallel row
-ran **3 to 5 times slower**, which looked like a regression in the change under test; an interleaved control showed it in
-both trees, and freeing 20 GB removed it. Before believing a file-system benchmark row, check `Tools/disk-space`, and remove
-scratch trees (copies of the repository with `.build` directories are 2 to 5 GB each) when they are merged.
+smaller ones, and the file system may purge or reclaim to make room. The same extraction takes more kernel time: at 98%
+full, every 32 MB extraction runs **5% more instructions** (kernel allocation), and a parallel one runs **3 to 5 times
+slower**, which looks like a regression in whatever change you are testing. Freeing 20 GB removes it. So check free
+space before believing a file-system benchmark, and run old and new builds interleaved.
 <!-- src: LESSONS.md "The second cleanup pass (2026-11-22, late)" ("A nearly full volume inflates kernel-heavy rows. At 98% full, every 32 MB extraction read +5% instructions (kernel allocation) and a parallel row ran 3-5x slower, ... freeing 20 GB removed it. Check `Tools/disk-space` before believing a file-system row, and remove scratch trees ... when they're merged"); the mechanism (fewer large free runs) is general background on allocators, not measured here -->
 
 ### 7. Seeing file-system work
 
-Every claim in this part came from one of a few tools. They share the rule that the cheapest evidence is a **count**: calls
+A few tools show all of this. They share the rule that the cheapest evidence is a **count**: calls
 and instructions are stable between runs, and wall times drift 5 to 10% (file-system rows 20 to 40%).
 
 **`time -l`: system time and instructions.** `/usr/bin/time -l COMMAND` reports user and system CPU time, peak memory,
@@ -1078,12 +1059,11 @@ instructions retired. A program that spends its time in system calls shows a sys
 (it is a sum over threads), and instructions per file in the hundreds of thousands, not hundreds.
 <!-- src: probe: `/usr/bin/time -l probes/creates ./trun.noindex 4 10000 0` -> "2.95 real 0.04 user 4.39 sys; 24075476632 instructions retired; 9450506504 cycles elapsed; 20319 involuntary context switches" (M3 Ultra, load 5 to 9); Tools/README.md (compare-runs: "wall, CPU, instructions, cycles, peak memory per process") -->
 
-**`Tools/syscalls`: which calls, how long.** System Trace through `xctrace`, **without sudo**: one row per system call by
-name, with count, total time, minimum, average, and maximum (`--summary`, which reads Instruments' own summary and is faster
-on big recordings), per thread (`--threads`), and the callers (`--callers N`, without `--summary`). It reports the process it
-launched only (`--all-processes` for the system). It records every call without dropping any, at about 28 µs of recording
-cost per call, so a program making millions of calls runs tens of times longer: read the counts, not the total time.
-Run on the probe creating 1,500 files from one thread, it printed (excerpt):
+**System Trace: which calls, how long.** Instruments' System Trace records every system call of a process, **without
+sudo**: `xcrun xctrace record --template 'System Trace' --output calls.trace --launch -- PROGRAM ARGS`, then open the
+trace in Instruments or export it with `xcrun xctrace export`. It drops no calls, at about 28 µs of recording cost per
+call, so a program making millions of calls runs tens of times longer: read the counts, not the total time. Summarized
+by call name, the probe creating 1,500 files from one thread gives (excerpt):
 
 ```text
 syscall     count   total µs   min µs   avg µs   max µs
@@ -1093,26 +1073,22 @@ write        1500     10819.1      5.3      7.2     97.8
 mkdir           3       124.6     32.0     41.5     58.3
 ```
 
-The `open` row is the create (3.1). Disk's own counters (the `SyscallCounting` trait wraps each call it makes by kind) give
-exact per-entry numbers (4 for a plain file, 5 or 6 for a compressed one), whereas package-benchmark's `.syscalls` counts the
-process's total, including the runtime's waits and allocator calls: 113,000 for 20,000 small files against Disk's 80,000.
+The `open` row is the create (3.1). Disk also counts its own calls by kind, through the one wrapper they all go through,
+which gives exact per-entry numbers (4 for a plain file, 5 or 6 for a compressed one). package-benchmark's `.syscalls`
+counts the process's total instead, including the runtime's waits and allocator calls: 113,000 for 20,000 small files
+against Disk's 80,000.
 <!-- src: probe probes/creates.c under `Tools/syscalls --summary -- probes/creates ./srun.noindex 1 1500 0` (output above, first four rows verbatim); Tools/README.md "Tools/syscalls" ("package-benchmark's `.syscalls` counts them; this names them", "No events are dropped", "Recording costs about 28 µs of wall clock per call", `--summary` "Counts match the export exactly ... faster"); Disk/Sources/Disk/Syscalls.swift (SyscallKind and the DISK_SYSCALL_COUNTING trait: "These counters are exactly Disk's calls, by kind"); Disk/RESULTS.md "Calls per entry" ("113,000 for 20,000 small files against Disk's 80,000") -->
 
-**`Tools/disk-space`: the three numbers.** Run it (`Tools/disk-space [--check GB] [PATH]`) before extracting or generating
-anything large, and before believing a file-system benchmark (6.4). Six tab-separated fields: the path, total, free now,
-available, opportunistic, read-only yes or no.
 
-**Instruments' own tools.** The System Trace template `Tools/syscalls` runs also records thread scheduling and virtual-memory
-events; `Tools/profile` (Time Profiler) shows where the *kernel* time goes when kernel frames are symbolicated; `Tools/counters`
-reads CPU counters. They cannot overlap: only one sampling recording at a time (the second fails with "could not lock kperf").
+**Instruments' other templates.** System Trace also records thread scheduling and virtual-memory events; Time Profiler
+shows where the *kernel* time goes when kernel frames are symbolicated; CPU Counters reads the hardware counters. Only
+one such recording can run at a time (a second fails with "could not lock kperf").
 
-**What this repository avoids, and why: `fs_usage`, `dtrace`, `powermetrics`.** These trace every file-system call or
-system-wide activity, and they need **root**. A program under investigation here is run as an ordinary user, and `sudo` is the
-user's call, never an automated agent's; `Tools/syscalls` gets what `fs_usage` shows (the calls) without it, and
-`Tools/profile` and `Tools/counters` get what `dtrace` would for CPU work.
+**`fs_usage` and `dtrace`** also trace file-system calls, system-wide, but both need root. System Trace shows the calls
+of one program without it.
 <!-- src: AGENTS.md "macOS and Homebrew tools" ("DTrace, `fs_usage`, `powermetrics` need sudo: avoid.") and "Attaching needs `get-task-allow`, and prompts need the user" ("`sudo` (powermetrics, dtrace, `fs_usage`)... the user's call"); Tools/README.md "Tools/syscalls" ("Instruments' System Trace, no sudo, no `get-task-allow`"); AGENTS.md ("Sampling recordings (Time Profiler, CPU Counters, System Trace, Swift Concurrency) can't overlap, even across agents: the second records nothing ('could not lock kperf')") -->
 
-**Keep the measurement honest.** A few habits learned the hard way, each with the number behind it:
+**Keep the measurement honest.** A few habits, each with the number behind it:
 
 - **Output in a `*.noindex` directory** (4.7), or Spotlight indexes what you write and loads the machine.
 - **A cold start differs from a warm one.** A benchmark's second iteration reads from the page cache (1.5); a clone's cache pages
@@ -1130,24 +1106,16 @@ makes safe.
 
 ## Part II. How Disk writes a tree
 
-Part I explained what the file system does with each call: a write lands in the page cache and reaches the drive later,
-a file is a few records in a B-tree, creating one costs a transaction, and APFS gets slower, not faster, when too many
-threads create files at once. Part II is the other side: what a program does about it. The Disk package is that
-program's library. It takes a stream of entries from any archive reader (a name, a mode, some bytes, some metadata), and
-puts the tree on an APFS volume as fast as the file system allows, without ever writing outside the folder it was given,
-without showing a half-made result, and with the same bytes, attributes, and compression the system's own tools would
-have made.
+Part I explains what the file system does with each call: a write lands in the page cache and reaches the drive later, a
+file is a few records in a B-tree, creating one costs a transaction, and APFS gets slower, not faster, when too many
+threads create files at once. Part II is the other side: what a program does about it. Disk is that program's library.
+It takes a stream of entries from any archive reader (a name, a mode, some bytes, some metadata), and puts the tree on
+an APFS volume as fast as the file system allows, without ever writing outside the folder it was given, without showing
+a half-made result, and with the same bytes, attributes, and compression the system's own tools would have made.
 
-Every section here is a design choice, why it was made, the code that carries it, and what it measured. The measurements
-come from the machine named in each row: an Apple M3 Ultra (24 performance and 8 efficiency cores) on macOS 27.2.1 or
-27.3 (each row says which) with Swift 6.4.4 (Xcode 27.3), or, where a row says so, an Apple M1 Max (8 performance and 2
-efficiency cores). Times are indicative where the source says they were taken under load; counts of system calls and
-allocations are exact.
-<!-- src: sysctl on the M3 Ultra this was updated on, 2026-12-20 (machdep.cpu.brand_string "Apple M3 Ultra", hw.perflevel0.physicalcpu 24, hw.perflevel1.physicalcpu 8, sw_vers 27.3); Disk/RESULTS.md headers (27.2.1 rows to 2026-12-11, 27.3 rows from 2026-12-18); Disk/RESULTS.md header ("M3 Ultra (24 performance and 8 efficiency cores), macOS 27.2 … Every time below was taken under load … instruction, call, and allocation counts are the firm numbers") -->
-
-The sections that follow refer to Part I by its titles: ["1. From `write` to the drive"](#1-from-write-to-the-drive), ["2. Inside APFS"](#2-inside-apfs), "3. Making
-many files", ["4. Metadata"](#4-metadata), ["5. Transparent compression"](#5-transparent-compression), ["6. Space"](#6-space), and ["7. Seeing file-system work"](#7-seeing-file-system-work). All Swift
-excerpts are from `Disk/Sources/Disk/` unless the text names another file.
+Every section here is a design choice, why we make it, the code that carries it, and what it measures. Swift listings
+are excerpts of Disk, trimmed with `…`, unless the text says otherwise.
+<!-- src: Disk/RESULTS.md headers (M3 Ultra; 27.2.1 to 27.3.1 rows); "instruction, call, and allocation counts are the firm numbers" -->
 
 ### 1. The shape of an extraction
 
@@ -1180,9 +1148,9 @@ The parts, in the order a file meets them:
   name, makes the file's parents, and queues a **job**. It never touches the file's contents.
 - The **queue** (`JobQueue`) holds jobs and their path bytes in two rings. It is the back-pressure: when it is full the
   planner suspends, which stops the archive reader, which bounds memory.
-- A **writer** is a child task, one per performance core by default. It takes a job, asks the client's `ContentSource`
-  for the bytes (decoding happens there, on the writer), compresses them if the file is to be APFS-compressed, and then
-  hands the file system calls to a lane.
+- A **writer** is a child task, at most one per performance core by default, started as the files need it. It takes a
+  job, asks the client's `ContentSource` for the bytes (decoding happens there, on the writer), compresses them if the
+  file is to be APFS-compressed, and then hands the file system calls to a lane.
 - A **file system lane** (`FileSystemLanes`) is a thread that does nothing but file system calls. There are at most
   `fileSystemWidth` of them, five on this machine, and each one holds a slot of its container's pool, which every
   extraction on the same volume shares. This is the limit Part I's measurements called for; section 5 explains how it
@@ -1215,81 +1183,95 @@ the next job; when the queue is drained the passes run:
 Everything above is one function. Its body is short enough to quote, trimmed:
 
 ```swift
-// Extraction.swift: Extraction.run (trimmed)
+// Extraction.run (trimmed)
 @concurrent
 public static func run<Source: ContentSource, PlanFailure: Error>(
     into destination: Destination, source: Source, settings: ExtractionSettings = .init(),
     _ plan: (inout Planner<Source>) async throws(PlanFailure) -> Void
 ) async throws(ExtractionError<PlanFailure, Source.Failure>) -> ExtractionReport<Source.Failure> {
-    let settings = settings.scheduled(for: nil)   // writers sized by the work (`usefulWriters`), width within them
+    …
+    let settings = settings.scheduled(for: nil)        // the writers and lanes worth starting
     let context = ExtractionContext(destination: destination, source: source, options: settings)
     settings.progress?.setStage(.extracting)
     var planner = Planner(context)
-    let writers = max(1, settings.writers)
-    let writersDone = AsyncLatch(count: writers)
+    var planFailure: PlanFailure?
+    let writerBody: ChildTaskBody = { await writerTask(context) }   // one closure for every writer
+    context.writerBody = writerBody
     await withTaskCancellationHandler {
-        await withDiscardingTaskGroup { group in
-            for index in 0..<writers {
-                group.addTask {
-                    var writer = Writer(context, index: index)
-                    await writer.run()
-                    writersDone.arrive()
-                }
-            }
-            try await plan(&planner)          // the client's walk, on the calling task
+        try? await withThrowingDiscardingTaskGroup { group in
+            group.addTask(operation: writerBody)       // the first writer, which starts the others
+            do throws(PlanFailure) {
+                try await plan(&planner)               // the client's walk, on the calling task
+            } catch { … }
+            …
             context.queue.close()
-            await writersDone.wait()
-            context.lanes.close()
         }
-    } onCancel: { context.fail(.disk(.cancelled), path: "", tag: -1, stopping: true) }
+        …
+        context.lanes.close()
+    } onCancel: {
+        context.fail(.disk(.cancelled), path: "", tag: -1, stopping: true)
+    }
     …
     settings.progress?.setStage(.finishing)
-    try await planner.finish()               // the post passes
+    do throws(DiskError) { try await planner.finish() }   // the post passes
+    …
 ```
 
 Four decisions are visible in it.
 
 **The plan is a closure, run on the caller.** The client does not hand Disk a list of entries; it hands a closure that
-receives the `Planner` and walks its own archive, calling it as it goes. That means no list of a hundred and sixty
-thousand entries is ever built (Xcode's archives have about 167,000 items), the archive reader's own parsing overlaps
-the writers, and a plan that throws its own error type gets it back untouched (`ExtractionError.plan`).
+receives the `Planner` and walks its own archive, calling it as it goes. No list of a hundred and sixty thousand entries
+is ever built (Xcode's archives have about 167,000 items), the archive reader's own parsing overlaps the writers, and a
+plan that throws its own error type gets it back untouched (`ExtractionError.plan`).
 
 **The run is `@concurrent`, everything inside is `nonisolated(nonsending)`.** The entry point leaves whatever executor
-the caller is on, once. Inside, every `await` stays on the thread it was on unless it genuinely suspends. This is the
-rule the concurrency chapters explain at length; its payoff here is that there are no executor hops between a writer and
-its lane (`nonisolated(nonsending)` is explained in the Swift Concurrency document).
+the caller is on, once. Inside, every `await` stays on the thread it was on unless it genuinely suspends, so there are
+no executor hops between a writer and its lane ([the concurrency guide](../Bytes/CONCURRENCY.md) explains
+`nonisolated(nonsending)`).
 
 **One cancellation handler.** A single `withTaskCancellationHandler` around the group is the operation's only handler.
 It fails the shared context with `.cancelled`; the planner throws at its next call, and the writers keep taking jobs but
 skip the work, so every job's contents are released exactly once and the planner's pending pushes land. A file being
 written is removed; finished files stay.
 
-**Writers are sized by the work.** `usefulWriters` starts no more writers than the work can use: one per expected entry
-and per MiB of expected bytes, at least one. A client that knows its totals from the headers sets
-`settings.expectedWork`. Before this, one 32 KB file started 24 writers and paid 233 allocations for their tasks and
-state; now it starts one and pays 50.
+**Writers start as files need them.** The group starts one writer. A writer that takes a job while no other is waiting
+for the next one starts a writer for each job still queued, and at least one, up to `settings.writers`, before it works
+on its own job. So a job never waits behind busy writers while another could start (a source's write may wait for a
+later file's), and a stream of a few large pieces starts a few writers rather than 24. Starting several at once keeps
+the tree of writers shallow: a chain, each starting the next, took 12.6 ms to start 24 writers on a busy pool against
+0.5. All writers run one closure made before the first, because a closure written inside `addTask` is boxed, an
+allocation, for every task. A client that knows its totals from the headers sets `settings.expectedWork`, which caps the
+writers at one per expected entry and per MiB of expected bytes: one 32 KB file costs 50 allocations that way, against
+233 with 24 writers started outright.
+<!-- src: Disk/Sources/Disk/Extraction.swift `run`, `writerTask`, `runWriter`, `usefulWriters`; Disk/ARCHITECTURE.md §5 ("Writers start as files need them", "one cancellation handler"); Disk/RESULTS.md "2026-12-21: fewer allocations per writer" (12.6 against 0.5 ms; gzip 8 MiB 182 → 75 mallocs), "2026-12-22: one closure for every worker", "2026-12-11 malloc round" (233 → 50) -->
 <!-- src: Disk/Sources/Disk/Extraction.swift `run` and `usefulWriters`; Disk/RESULTS.md "2026-12-11 malloc round …" ("Writers by the work": "one 32 KB file no longer starts 24 writers: 233 → 50 mallocs"; table row "One file: 32 KB | 233 | 50"); Disk/ARCHITECTURE.md §5 ("Cancellation", "one cancellation handler") ; Unwrap/RESULTS.md ("167,526 items" for the Xcode RC `.xip`) -->
 
 #### 1.3 `ExtractionSettings`
 
-The knobs are in one struct, and the format extractors embed it rather than copying its fields:
+The knobs are in one struct, and the format extractors embed it rather than copying its fields. Its initializer,
+`ExtractionSettings(resources:)`, takes a description of the machine (`SystemResources`: cores by level, memory), by
+default this one's, and the defaults that depend on the machine come from it; what you set by hand wins.
 
 | Setting | Default | What it controls |
 |---|---|---|
 | `writers` | performance cores (24 here) | Writer tasks: CPU parallelism for decoding and compressing |
 | `fileSystemWidth` | `min(5, max(2, P/4))` (5 here) | Lanes: threads in file system calls at once beside the writers |
-| `passWidth` | the cores of one L2 cluster (`hw.perflevel0.cpusperl2`: 6 here), at least 2 | Workers of the post passes (links, metadata, directories), which run with the machine to themselves |
-| `expectedWork` | `nil` (all writers) | Entries and bytes the headers announce, to size the writers |
+| `passWidth` | the cores of one L2 cluster (6 here), at least 2 | Workers of the post passes (links, metadata, directories), which run with the machine to themselves |
+| `expectedWork` | `nil` (all writers) | Entries and bytes the headers announce, to cap the writers |
 | `stopsOnFirstFailure` | `true` | Stop at the first failing entry, or record failures and go on |
 | `duplicates` | `.keepLast` | What to do when two entries are one item on the volume (section 2) |
+| `strippedComponents` | 0 | Leading path components to drop, as `tar --strip-components` does |
 | `progress` | `nil` | An `ExtractionProgress` the client polls |
-| `queueCapacity`, `queuePathBytes` | 16,384 jobs, 4 MiB | Back-pressure (`package`: tuned by tests and measurement) |
+| `collectsTimings` | `false` | Time each kind of writer work, for the report |
+| `queueCapacity`, `queuePathBytes` | 16,384 jobs, 4 MiB | Back-pressure |
 | `preparedFiles`, `preparedBytes` | 16 files, 512 KiB | Small files made together in one lane job (section 5) |
 | `stagingCapacity` | 1 MiB | The largest file gathered from several writes before it is written |
 
+The last three rows are `package`, not `public`: no client sets them.
+
 Only `writers`, `fileSystemWidth`, `passWidth`, `expectedWork`, `stopsOnFirstFailure`, `duplicates`, and `progress` are
 `public`. The rest are `package`: no client sets them, and the access rule here follows usage, not stability.
-<!-- src: Disk/Sources/Disk/Extraction.swift `ExtractionSettings` (every default and its access level; `passWidth`, `scheduled(for:)`); Disk/Sources/Disk/Progress.swift `DiskDefaults` (`passWidth`, `performanceClusterCores`); Disk/RESULTS.md "2026-12-18: the passes' claims spread, and a width of their own"; AGENTS.md "Ground rules" ("Access control follows usage, not API stability") -->
+<!-- src: Disk/Sources/Disk/Extraction.swift `ExtractionSettings` (defaults, access levels, `init(resources:)`, `strippedComponents`); Disk/Sources/Disk/Progress.swift `DiskDefaults`; Disk/RESULTS.md "2026-12-18: the passes' claims spread, and a width of their own" -->
 
 #### 1.4 How a format plugs in
 
@@ -1297,7 +1279,7 @@ A format adds two things: the planning walk and a `ContentSource`. The source is
 the file system, and the client, which owns the bytes:
 
 ```swift
-// Sources.swift: ContentSource (trimmed)
+// ContentSource (trimmed)
 public protocol ContentSource: Sendable {
     associatedtype Contents: Sendable        // a small value the queue carries: buffer index, range, an entry
     associatedtype Failure: Error = Never
@@ -1316,14 +1298,34 @@ a writer and never holds a lane. And `release` is called exactly once per file w
 failed, cancelled), so a client's buffer pool never leaks a buffer on the error path: the tests check that count.
 
 When the bytes are already in memory (a mapped archive, a decoded buffer), `FileOutput.write(_:)` writes them from where
-they are: no copy. When a source produces a file in several pieces, the writer gathers them in its own 1 MiB staging
-buffer (files up to `stagingCapacity`) or streams each piece as it comes (larger or unknown sizes).
+they are: no copy. `FileOutput.writeResourceFork(_:)` does the same for a classic Mac file's second fork. When a source
+produces a file in several pieces, the writer gathers them in its own 1 MiB staging buffer (files up to
+`stagingCapacity`) or streams each piece as it comes (larger or unknown sizes).
 
 A source that decodes needs a decoder and a buffer per writer, and it needs them without locks. `WriterLocal<Value>` is
 that: a fixed table of one slot per writer, each made on its writer's first use and reached through the output's
 `writerIndex`. A writer's jobs run one at a time, so a slot is never used by two jobs at once, and each writer writes
-only its own index, so making a slot takes no lock. RAR's, 7z's, and ZIP's sources each relied on that guarantee, and it
-is written down once, there.
+only its own index, so making a slot takes no lock.
+
+Two more helpers cover the two shapes compressed archives come in. In formats whose entries are compressed **each on its
+own** (LHA, for one), a source keeps a `PayloadPump` per writer and describes each entry as a **payload** (`Payload`): a range of the
+mapped archive, its compression format (`nil` if stored), and its stated size. The pump decodes it a piece at a time,
+checksums each piece, and hands it to a closure, and it decodes contents of 4 MiB and over in a child task, so that
+decoding overlaps the writing. The stated size is never believed for memory: it must simply match at the end.
+
+```swift
+// A source's write(_:to:), with a pump per writer
+let pump = pumps.slot(for: output).value
+let crc = try await pump.pump(payload, of: file, checksum: CRC16ARC.self, failure: { .source(.payload($0)) }) { piece in
+    try await EntryError.fromDisk { () throws(DiskError) in try await output.write(piece) }
+}
+guard crc == expected else { throw … }     // after the last write: a throw removes the file
+```
+
+In a format with a **solid stream** (one compressed stream holding many files), one task decodes the stream into
+BytesAsync's `SolidStreamTable`, and each writer takes its file's chunks from the table with `output.write(file, of:
+table, checking: …)`, which waits for each chunk, writes it, and gives it back.
+<!-- src: Disk/Sources/Disk/PayloadPump.swift (doc comments and `pump` signature; `defaultOverlapThreshold` 4 << 20); Disk/Sources/Disk/SolidStreams.swift `write(_:of:checking:)`; Disk/Sources/Disk/ExtractionHelpers.swift `WriterLocal`; Disk/ARCHITECTURE.md §5 "Entries compressed one by one" -->
 
 The rest of the shared shape is deliberately small, so a new format changes nothing else:
 
@@ -1341,7 +1343,20 @@ The rest of the shared shape is deliberately small, so a new format changes noth
   are made as the planner makes any missing folder.
 - Above the formats, NativeArchives reaches each one through a `package` adapter (`ArchiveReading`, one file per
   format); `ArchiveOptions.disk` wins over the format's own. A new format adds an adapter and one `Archive.Reader` case,
-  and then the `nunzip` and `unwrap` tools and the Unwrap app need nothing of their own.
+  and then our `nunzip` and `unwrap` tools and the Unwrap app need nothing of their own.
+
+**What else a client uses.** The rest of the public surface is what an entry and its destination can say:
+
+| You want to | Reach for |
+|---|---|
+| Describe an entry | `EntryMetadata` (mode, `Owner`, `EntryTimes`, flags), passed to `planner.file`, `directory`, `symbolicLink`, `specialFile` |
+| Plan links and copies | `planner.hardLink`, `fileCopy`, `reserveSymbolicLink` with `fillSymbolicLink` (a target known only later) |
+| Plan a large file in pieces | `planner.beginLargeFile`, `beginStreamedFile`, `piece`, with a `PieceSource` |
+| Carry Mac metadata | `ExtendedAttributeBlob`, `AccessControlListBlob`, `AppleDouble`, `FinderInfo` |
+| Choose how the destination behaves | `DestinationOptions`: `existingItems`, `permissions`, `symbolicLinks`, `quarantine`, `directoryResolution` |
+| Read the outcome | `ExtractionReport` (counts, `failures`, `shortfalls`, timings), `ExtractionError`, `DiskError` |
+| Ask about a volume | `VolumeTraits` (case sensitivity, compression, extended attributes), `Destination.existingItem(at:)` |
+<!-- src: Disk/Sources/Disk/Planner.swift (public functions), Metadata.swift, Destination.swift (`DestinationOptions`), Extraction.swift (`ExtractionReport`, `ExtractionError`), VolumeTraits.swift -->
 <!-- src: Disk/Sources/Disk/EntrySubset.swift and EntryFilter.swift (doc comments); Disk/Sources/Disk/Sources.swift `ContentSource`; Disk/Sources/Disk/ExtractionHelpers.swift (`WriterLocal`, `ExpectedWork`, `Extraction.run(…mappingDisk:)`); NativeZipArchive/Sources/NativeZip/ZipArchive+Extraction.swift lines 375–386 (`settings.fileSystemWidth = max(1, min(disk.fileSystemWidth, settings.writers))`, `Extraction.run(… mappingDisk: ZipError.init)`); Native7z/Sources/Native7z/Extraction.swift line 582; NativeRar/Sources/NativeRar/Planning.swift line 67; AGENTS.md "Shared designs" ("Extractors share one shape") -->
 
 #### 1.5 Progress as polled counters
@@ -1351,7 +1366,7 @@ calls a callback or posts an update. Disk does the opposite. **`ExtractionProgre
 increment and a client reads whenever it wants:
 
 ```swift
-// Progress.swift: one worker's counters (trimmed)
+// ExtractionProgress: one worker's counters (trimmed)
 struct Counters: ~Copyable {
     let entries = Atomic<Int>(0)
     let bytes = Atomic<Int>(0)
@@ -1362,23 +1377,24 @@ struct Counters: ~Copyable {
 }
 ```
 
-There is one such slot per writer, padded to 128 bytes, the cache line size on Apple silicon (the `FOUNDATIONS.md`
-section on the memory hierarchy explains why two counters on one line make two cores fight over it). A writer adds to
-its own slot with a relaxed atomic add, one `ldadd` instruction per entry; a checked `add` would compile to a
-compare-and-swap loop. The client's reader sums the slots. Nothing is published, so nothing is queued, locked, or
-delivered to a thread that must be woken.
+There are 64 such slots, and writer `i` uses slot `i` modulo 64, each padded to 128 bytes, the cache line size on Apple
+silicon ([Swift to Silicon](../Bytes/FOUNDATIONS.md) explains why two counters on one line make two cores fight
+over it). A writer adds to its own slot with a relaxed atomic add, one `ldadd` instruction per entry; a checked `add`
+would compile to a compare-and-swap loop. The client's reader sums the slots. Nothing is published, so nothing is
+queued, locked, or delivered to a thread that must be woken.
 
 The cost is not measurable: for 2,000 small files on one writer, the instruction counts were 1.912 G and 1.966 G without
 progress and 1.939 G and 1.907 G with it, in two interleaved rounds, which is the spread between identical runs.
 
-Two details come from the app. First, a bar by bytes is full before the work is done: Xcode's `.xip` spends about a
-third of its time on hard links and directories, which write no bytes. The Unwrap app counts each entry as 64 KiB beside
-the bytes, so the bar keeps moving through the links. Second, progress also reports what compression saved live
-(`storedBytes`, `codecs`), counted once per file when its stored form is final, so a client can show it. The
-repository's rule is to poll counters and never to use Foundation's `Progress`; the measurement above is why that costs
-nothing. The same object carries a **stage** (`preparing`, `waiting`, `extracting`, `finishing`, `publishing`,
-`discarding`, `done`), set with one store: `waiting` is an expansion held back while other expansions take what the
-machine or the destination's volume has (section 5.7).
+Two details shape what a client reads. First, a bar by bytes is full before the work is done: Xcode's `.xip` spends
+about a third of its time on hard links and directories, which write no bytes. So `ExtractionProgress.read()` counts
+each entry as 64 KiB beside the bytes, gives a fraction that never goes back, and keeps the bar moving through the
+links; `readings(every:)` delivers those readings as an `AsyncStream`, and `ExtractionProgress.Rate` turns successive
+byte counts into bytes a second. Second, a reading also reports what compression saves as it goes (`storedBytes`,
+`codecs`), counted once per file when its stored form is final. We poll counters rather than use Foundation's
+`Progress`, which is why progress costs nothing measurable. The same object carries a **stage** (`preparing`, `waiting`,
+`extracting`, `finishing`, `publishing`, `discarding`, `done`), set with one store: `waiting` is an expansion held back
+while other expansions take what the machine or the destination's volume has (section 5.7).
 <!-- src: Disk/Sources/Disk/Progress.swift `ExtractionProgress.Counters` (the five atomics, `InlineArray<11, Int>` padding to 128 bytes); Disk/RESULTS.md "2026-11-20: the package" §"Progress (`ExtractionProgress`)" ("without 1.912 G / 1.966 G instructions … with 1.939 G / 1.907 G"); Disk/ARCHITECTURE.md §5 "Progress" ("one wrapping add per entry (one `ldadd`; a checked `add` is a compare-and-swap loop)"); LESSONS.md "Matching Archive Utility (2026-11-21, later)" ("A progress bar by bytes is full before the work is (a `.xip`'s hard links and directory passes: 3.4 s of Xcode's 10.2 …) each entry counts as 64 KiB beside the bytes"); NativeAEA/XIP-REPORT.md ("Later hard-link names: 2.59 s") -->
 
 #### 1.6 Failures, and what a stop leaves behind
@@ -1388,7 +1404,9 @@ next call throws it, and `run` throws `.disk(error)`. Turned off, each failing e
 `ExtractionReport.failures` with the client's `tag`, and the rest goes on. A file that fails partway is removed; a file
 is finished (its attributes set, `close` called) only after the source's `write(_:to:)` returns, so a source can still
 fail a file after its last write (NativeZip checks an entry's CRC-32 then), and the file is removed or, if it was only
-prepared and not yet made, forgotten.
+prepared and not yet made, forgotten. A source that needs memory it cannot take while other files are being written
+can throw `DiskError.deferred`: nothing is recorded as a failure, and the planner queues the file again later
+(`requeueDeferred`).
 <!-- src: Disk/ARCHITECTURE.md §5 "The client's side", "Failures" -->
 
 ### 2. Paths that can't escape
@@ -1418,7 +1436,7 @@ The flags are the rest of the defence. macOS 27's kernel gives most path-taking 
 A file is therefore created like this:
 
 ```swift
-// Destination.swift: createFile (trimmed)
+// Destination: createFile (trimmed)
 let flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW_ANY | openBeneath
 var descriptor = unsafe Sys.openat(directory, name, flags, mode)
 ```
@@ -1429,8 +1447,7 @@ to read and surprising to write through. Together a path either names an item in
 failure is a specific error code: `ELOOP` and `ENOTCAPABLE` become `DiskError.escapesDestination`, so a caller can tell
 an attack from a failure.
 
-These semantics were checked with C probes before anything was built on them, because the man pages do not say all of
-this:
+The man pages do not say all of this, so we check these semantics with small C programs:
 
 | Question | Answer on macOS 27.2 |
 |---|---|
@@ -1459,7 +1476,8 @@ where a directory should go is an error, or, with `.replace`, is unlinked and re
 For the strict case, `DirectoryResolution.descriptors` opens each directory and makes its contents relative to it, one
 component per call, which closes the window completely at the price of an `open` and a descriptor per directory. The
 default `.paths` relies on the table. Measured on 20,000 small files in 200 directories the two were indistinguishable
-(512 and 479 ms against 508 and 486 ms in two interleaved rounds); on Xcode's 30,000 directories NativeAEA measured +3%.
+(512 and 479 ms against 508 and 486 ms in two interleaved rounds); on Xcode's 30,000 directories the strict case costs
+3%.
 
 Making the parents is itself tuned. The planner tries `mkdirat` of the whole path first and recurses to the parent only
 on `ENOENT`. Where everything but the leaf exists (nearly every file of nearly every extraction), that is one call where
@@ -1622,9 +1640,9 @@ Two refinements keep the rename honest.
 #### 3.3 Archive Utility's rules
 
 What Finder shows after double-clicking an archive is a convention, and Disk copies it exactly, because users compare.
-The rules were found by running Archive Utility on a test tree and diffing the result item by item through one manifest
+We take the rules from running Archive Utility on a test tree and comparing the result item by item through one manifest
 (path, type, mode, flags, owner, size, mtime to the nanosecond, link target, SHA-256, every extended attribute raw, the
-ACL as text). What the comparison found:
+ACL as text):
 
 - **One top-level item is moved out** under its own name; several (or a `__MACOSX` beside one) go in a folder named
   after the archive without its extension. Taken names get ` 2`, ` 3` before the extension.
@@ -1643,8 +1661,7 @@ the folder even when only one item came out (a dropped duplicate, a failed entry
 
 One deliberate difference: Archive Utility restores a `.xip`'s directory times *before* it writes the files, so only
 directories holding nothing but directories keep them (1,877 of Xcode's 30,068). Disk restores all of them and says so.
-That is the rule on copying a tool's output: it can be an accident of its pass order, and the right behaviour is to
-decide whether to copy it.
+A tool's output can be an accident of its pass order, and each such case is a decision about whether to copy it.
 <!-- src: Disk/RESULTS.md "2026-11-21 (later): publishing as Archive Utility does, measured against it" §"The comparison" (manifest fields; "What Archive Utility does, as measured" bullets; "28,191 directory times differ, on purpose") and §"`Destination.publishUnwrapped(as:)`"; Disk/ARCHITECTURE.md §2 `publishUnwrapped` paragraph; LESSONS.md "Matching Archive Utility (2026-11-21, later)" ("A tool's output can be an accident of its pass order: decide whether to copy it") -->
 
 #### 3.4 Discarding a failed tree
@@ -1704,31 +1721,45 @@ Sections 1 to 3 arranged *which* thread does what. This section is what one thre
 
 #### 4.1 The files Disk reads and writes outside a destination
 
-Three small types handle the files a client names itself (the path is the caller's, links are followed as `open` follows
-them, and the containment rules of section 2 do not apply):
+A few types handle the files a client names itself (the path is the caller's, links are followed as `open` follows them,
+and the containment rules of section 2 do not apply):
 
 - **`InputFile`** reads an archive's headers and blocks with positioned reads (`pread`): no file position is kept, so
-  several tasks can read one file at once. It is read whole for small files (keys, passwords).
+  several tasks can read one file at once. It can also read a small file whole (keys, passwords), or map itself.
 - **`MappedFile`** is a read-only `mmap` of an archive (`MAP_PRIVATE`), its bytes at a stable address for the object's
   life. `bytes` is a `RawSpan` borrowing the mapping; `buffer(_:)` is a checked range for work that outlives a borrow (a
   decode loop across `await`s).
 - **`OutputFile`** is one file created at a path (`O_EXCL`, or truncated when replacing), written with positioned writes
   and closed with `close()`, which reports `close`'s error.
+- **`PortableExecutable`** reads a Windows program's section table and resources, to find the archive inside a
+  self-extractor: `overlayStart` (what follows the last section) and `rawDataResource(named:)`.
+
+**Split archives.** `NumberedParts` is the naming rule for `NAME.001`, `NAME.002`, and so on: it finds the set, one
+`stat` a part, and reports a part that cannot be asked about rather than stopping short in silence. `MappedParts` then
+reads several mappings as one range, in place where a range lies in one part and copied only where it crosses, for the
+readers of mappings; `InputFile(parts:)` does the same for readers that use `pread`, opening parts as they are read so
+that a set of thousands fits under the descriptor limit. A single file pays one `nil` check.
+<!-- src: Disk/Sources/Disk/InputFile.swift, Files.swift, PortableExecutable.swift, NumberedParts.swift, MappedParts.swift; Disk/ARCHITECTURE.md §2 "Outside a destination" and §10 "Split files" -->
 
 Mapping an archive is where the volume matters. On APFS and HFS+ a mapped file that someone else truncates keeps its
-bytes, cold pages too. On FAT and exFAT a read past the new end raises `SIGBUS` (675 of 676 pages, in a probe on an
-exFAT image). So `MappedFile.init(path:)` maps the file itself on APFS and HFS+ and, elsewhere, maps a private copy made
-with `fcopyfile` into an unlinked temporary file on the internal volume. From a cold exFAT image the copy and its first
-pass took 94 ms for 256 MB against 137 ms of page faults on the file; cached, 131 against 12. Cloning would cost nothing
-to make but has its own page cache (1.5 s against 46 ms for a cached gigabyte), and FAT has none.
+bytes, cold pages too. On FAT and exFAT a read past the new end raises `SIGBUS` (675 of 676 pages, on an exFAT image).
+So `MappedFile.init(path:)` maps the file itself on APFS and HFS+ and, elsewhere, maps a private copy made with
+`fcopyfile` into an unlinked temporary file on the internal volume. From a cold exFAT image the copy and its first pass
+take 94 ms for 256 MB against 137 ms of page faults on the file; cached, 131 against 12. A clone would cost nothing to
+make but has its own page cache (1.5 s against 46 ms for a cached gigabyte), and FAT has none. A reader that can use
+positioned reads instead asks `InputFile.mappingCanFault`, which is stricter: it also counts external disks and disk
+images, where removing the media under a mapping faults.
 
 **Read-ahead.** A reader of a cold mapping stalls on page faults as it goes: about 500 MB/s, whatever the drive gives.
-`MappedFile.willNeed` asks the kernel to read a range in: with `fcntl(F_RDADVISE)` on the file's descriptor, which starts the
-reads and returns (5 ms for 146 MB), rather than `madvise(MADV_WILLNEED)`, which on macOS returns only once they're nearly
-done (53 ms). All readers of a mapping share one read-ahead (`readAhead(at:within:)`): the file in stretches of 16 MiB, a
-reader entering one asking for it and the next, with three more, unless another did. Its rule is a pure function (`AskedStretches.step`), so
-it is tested apart from the advice. A stored ZIP of 146 MB went from 258 to 45 ms cold; warm runs are unchanged.
-<!-- src: Disk/ARCHITECTURE.md §2 "Outside a destination" (`MappedFile`, `OutputFile`, SIGBUS "675 of 676 pages", "94 ms for 256 MB against 137 ms … cached, 131 against 12", "1.5 s against 46 ms", ReadAhead "32 MiB ahead … 1.6 s → 1.05–1.35 s cold"); Disk/Sources/Disk/InputFile.swift doc comment; Disk/Sources/Disk/Files.swift `readAhead(at:within:)`; Disk/RESULTS.md 2026-12-22 "Cold archives" -->
+`MappedFile.willNeed` asks the kernel to read a range in, with `fcntl(F_RDADVISE)` on the file's descriptor, which
+starts the reads and returns (5 ms for 146 MB), rather than `madvise(MADV_WILLNEED)`, which on macOS returns only once
+they are nearly done (53 ms). All readers of a mapping share one read-ahead (`readAhead(at:within:)`, or a `ReadAhead`
+value for a sequential reader): the file is cut into stretches of 16 MiB, and a reader entering one asks for it, the
+next, and three more, unless another reader already has. So 16 to 80 MiB are on the way wherever anyone reads, at one
+call for each 64 MiB of archive, however many readers there are. The rule is a pure function, tested apart from the
+advice. Expanding a stored ZIP of one 146 MB entry from a cold cache takes 0.04 s with it and 0.26 s without; warm runs
+are unchanged.
+<!-- src: Disk/ARCHITECTURE.md §2 "Outside a destination" (SIGBUS, 94/137, 131/12, 1.5 s/46 ms, mappingCanFault, stretches of 16 MiB); Disk/Sources/Disk/Files.swift `willNeed`, `readAhead(at:within:)`; Disk/RESULTS.md "2026-12-22: cold archives"; Unwrap/COMPARISONS.md "2026-12-22" (stored ZIP, one 146 MB entry: 0.263 → 0.040 s) -->
 
 #### 4.2 How bytes are written
 
@@ -1743,7 +1774,7 @@ A file's data takes one of three routes, chosen by how the source delivers it:
 Every write is a loop that retries short writes and `EINTR`:
 
 ```swift
-// Decmpfs.swift: FileIO.writeFully
+// FileIO.writeFully
 static func writeFully(_ descriptor: Int32, _ bytes: UnsafeRawPointer, count: Int, at offset: Int, path: PathRef) throws(DiskError) {
     var done = 0
     while done < count {
@@ -1760,7 +1791,7 @@ static func writeFully(_ descriptor: Int32, _ bytes: UnsafeRawPointer, count: In
 It is `pwrite`, with an offset, not `write`: the file position is never used, so a file's pieces can be written from
 different threads in any order without a shared cursor.
 
-**Which write size?** The question was measured, with a 1 GB file from memory and every method that might be faster:
+**Which write size?** We measure a 1 GB file written from memory by every method that might be faster:
 
 | Method | Wall (ms), best / median | Instructions | Process syscalls |
 |---|---|---|---|
@@ -1773,21 +1804,21 @@ different threads in any order without a shared cursor.
 
 All the `pwrite` variants are bound by the same rate, about 6.9 GB/s into the page cache. `pwrite` is therefore the
 choice (whole, or as the source streams it). `F_NOCACHE` saves 38% of the CPU at no gain in time but leaves the file out
-of the page cache, so the client that opens the file next pays the read; it was not adopted. `F_PREALLOCATE`,
-DispatchIO, and mapping were not adopted either. `fsync` is never called: extraction needs no durability barrier, and
+of the page cache, so whoever opens the file next pays the read, and Disk does not use it. `F_PREALLOCATE`, DispatchIO,
+and mapping gain nothing either. `fsync` is never called: extraction needs no durability barrier, and
 `F_BARRIERFSYNC` orders writes for durability rather than making them faster. (Part I's ["1. From `write` to the drive"](#1-from-write-to-the-drive)
 explains where a `write` that returned has put its data.)
 <!-- src: Disk/RESULTS.md "2026-11-20: the package" §"macOS APIs for large files (probes: one 1 GB file from memory, p0 / p50 of 3)" (table and the two paragraphs after it: "About 6.9 GB/s at p50", "`F_NOCACHE` saves 38% of the CPU", "extraction needs no `fsync`"); Disk/ARCHITECTURE.md §5 "The client's side" (the three routes; "a batch of 16 chunks per call") -->
 
 **One file's writes are serial.** APFS serializes writes to one file: two threads writing different ranges of one file
-queue at its lock, and when they extend it out of order the cost is worse. A probe of a 1 GiB file in 1 MiB `pwrite`s
-measured 236 ms on one thread, 323 on four, and 331 on eight when the pieces were written in any order; with the pieces
-taking turns in order, 235, 246, and 253. Large files are therefore written in pieces that take turns (`PieceSource`,
+queue at its lock, and when they extend it out of order the cost is worse. A 1 GiB file in 1 MiB `pwrite`s takes 236 ms
+on one thread, 323 on four, and 331 on eight when the pieces are written in any order; with the pieces taking turns in
+order, 235, 246, and 253. Large files are therefore written in pieces that take turns (`PieceSource`,
 `Planner.beginLargeFile`): plain pieces are `pwrite`s in order, a `Mutex` plus continuations passing the turn, while
-*compression* of the pieces, which does not touch the file, runs in parallel on every writer. Through `nunarchive -d`, a
-1.06 GB output from a 716 MB `.zst` went from 275 ± 40 ms to 197 ± 7.5 ms (against `pzstd -dc > file`'s 242 ± 5), and
-a 1 GB file in a tar from 266 ± 69 to 162 ± 5 (one writer: 160 ± 4). Different files still write in parallel; only
-one file's pieces take turns.
+*compression* of the pieces, which does not touch the file, runs in parallel on every writer. Through our extraction
+tool on an M1 Max, a 1.06 GB output from a 716 MB `.zst` takes 197 ± 7.5 ms with the pieces in turn against 275 ± 40 ms
+with them racing (`pzstd -dc > file`: 242 ± 5), and a 1 GB file in a tar 162 ± 5 against 266 ± 69 (one writer: 160 ± 4).
+Different files still write in parallel; only one file's pieces take turns.
 <!-- src: Disk/RESULTS.md "2026-11-27, later: a large file's plain pieces in order (M1 Max, idle)" (probe table 236/234/234/235, 323/270/377/246, 331/264/321/253; "Through `nunarchive -d`" table: 275 ± 40 → 197 ± 7.5, `pzstd` 242 ± 5; 266 ± 69 → 162 ± 5; "APFS serializes one file's writes … cost 40%"); Disk/ARCHITECTURE.md §5 "Large files in pieces". The probe and table are M1 Max, idle -->
 
 #### 4.3 Explicit `close()`
@@ -1840,14 +1871,14 @@ two levels. A *whole file* is compressed by its writer, on the writer's own thre
 *before* it takes a lane; the lane then sees only `openat`, an `fsetxattr` of the finished fork, an `fsetattrlist`, and
 `close`. A *large file* is cut into pieces, and each piece's chunks compress in parallel across writers, in place over
 the piece's own consumed input, and then take their turn at the fork. A large compressed file written whole is
-compressed by one writer: a 1 GB LZBITMAP file took 2.6 s (16,384 chunks at about 400 MB/s), which is why a client with
-a large file in memory should plan it in pieces, as NativeAEA's large files already are.
+compressed by one writer: a 1 GB LZBITMAP file takes 2.6 s (16,384 chunks at about 400 MB/s), so plan a large file you
+hold in memory in pieces, as NativeAEA does.
 
 **Which codec, and why.** Disk can write four: LZBITMAP, LZFSE, LZVN, and zlib, all of them BytesCompression's own
-encoders in Swift (LZBITMAP, LZFSE, and LZVN byte for byte Compression's). The codec choice is not "the best ratio". It
-was ranked by the *whole extraction*, because on 24 cores the extraction is bound by the file system, and CPU saved on
-the encoder is time not saved. First a 10-second sweep of the encoders on a 1/16 sample of Xcode's files (8,000 files,
-692 MB), each 64 KiB chunk alone, then the finalists on the whole archive:
+encoders in Swift (LZBITMAP, LZFSE, and LZVN byte for byte as Apple's Compression framework writes them). The choice is
+not "the best ratio". We rank codecs by the *whole extraction*, because on 24 cores the extraction is bound by the file
+system, and CPU saved on the encoder is not necessarily time saved. The first four columns are encoders on a 1/16 sample
+of Xcode's files (8,000 files, 692 MB), each 64 KiB chunk alone; the last two are the whole archive:
 
 | Setting | Saved | Encode CPU | Decode per core | Xcode 27.3 beta 2 `.aea`: extract | Space |
 |---|---:|---:|---:|---:|---:|
@@ -1867,9 +1898,9 @@ smaller than the archive's own LZVN forks (9.30 against 9.57 s, 3.90 against 4.0
 
 The rules `aa` and `xip` follow are encoded as `StoragePolicy` values: `.appleArchive` (LZBITMAP, inline allowed, fork
 under 93%), `.xipExpand` (LZVN forks only, skipping files of 16 KiB or less and PNGs, a fork whose 4 KiB blocks are at
-most 4/5 of the file's), and so on. They are tested byte for byte: `compressesAsAaExtractDoes` writes 60-odd files (20 B
-to 300 KB, text and random, short last chunks) with `aa extract` and with Disk, and every LZBITMAP file's stored
-attribute and fork equal `aa`'s.
+most 4/5 of the file's), and so on. They are tested byte for byte: a test writes 60-odd files (20 B to 300 KB, text and
+random, short last chunks) with `aa extract` and with Disk, and every LZBITMAP file's stored attribute and fork equal
+`aa`'s.
 <!-- src: Disk/ARCHITECTURE.md §4 "APFS compression" (forms, 93% and 4/5 rules, 32-bit limit "about 4 GiB less 320 KiB", `StoragePolicy` table) and §5 "Large files in pieces"; Disk/RESULTS.md "2026-11-20: the package" §"macOS APIs for large files" ("A large compressed file written whole is compressed by one writer: 1 GB of LZBITMAP 2.6 s (16,384 chunks at about 400 MB/s)") and §"APFS compression" (`compressesAsAaExtractDoes`); NativeAEA/RESULTS.md "2026-12-05 (later still): choosing how extracted files are stored" (both tables; "LZVN is beaten on both counts"; "zlib 7–9 save 0.1–0.2 points more than 6 for 1.2–2.3x its CPU"; "On 24 cores the extraction is bound by the file system, so LZFSE's extra CPU costs 0.2–0.5 s for 0.26–0.28 GB; zlib 6 saves another 0.05–0.08 GB for 0.9 s and reads back 40% slower than LZFSE"; "9.30 against 9.57 s, 3.90 against 4.04 GB"); LESSONS.md "APFS compression's codecs, chosen (2026-12-05)" ("Rank codecs by the whole extraction, not the encoder") -->
 
 Disk's decoders also run the other way: `ForkUnpacker` reads a fork back through its table when a streamed file turns
@@ -1887,12 +1918,12 @@ starves the other.
 
 #### 5.1 Why a limit on a thread pool isn't enough
 
-The first design was the obvious one: writers are tasks on Swift's cooperative pool, and a counting permit limited how
-many were inside a file system call at once. It worked, and then the review of the `.aea` extraction against xaea found
-the file system idle for stretches while the cores were busy. The cause is in how the cooperative pool works (the Swift
-Concurrency document covers it): the pool has one thread per core, and the *decoders* are tasks on that same pool. When
-a writer was handed a permit, it was resumed, which means it needed a pool thread, and with every core busy decoding
-there was none to give. The permit sat in a suspended writer and the file system waited for a decoder to finish.
+The obvious design keeps writers as tasks on Swift's cooperative pool and lets a counting permit limit how many are
+inside a file system call at once. It works, but leaves the file system idle for stretches while the cores are busy. The
+cause is how the cooperative pool works ([the concurrency guide](../Bytes/CONCURRENCY.md) covers it): the pool has one
+thread per core, and the *decoders* are tasks on that same pool. A writer handed a permit is resumed, which means it
+needs a pool thread, and with every core busy decoding there is none to give. The permit sits in a suspended writer and
+the file system waits for a decoder to finish.
 
 The fix is to take the file system calls off the pool altogether. File system calls block their thread in the kernel
 (they are not `async`); they belong on threads that nothing else needs. **`FileSystemLanes`** runs a writer's calls as
@@ -1918,7 +1949,7 @@ the same idea with four writers and a gate in front of two lanes: A and B take t
 <!-- /viz -->
 <!-- src: schematic of the design in Disk/ARCHITECTURE.md §5 "File system lanes" (the pool-starvation problem and the lanes' fix); the cells are an illustration, not a trace -->
 
-What the lanes bought, on Xcode 27.3 beta 2's `.aea` through `nunarchive`, interleaved, medians of 5 rounds, M3 Ultra:
+What lanes buy over permits, on Xcode 27.3 beta 2's `.aea`, interleaved, medians of 5 rounds, M3 Ultra:
 
 | Extraction | With permits | Lanes, width 6 | Lanes, width 5 (the default) |
 |---|---|---|---|
@@ -1926,9 +1957,9 @@ What the lanes bought, on Xcode 27.3 beta 2's `.aea` through `nunarchive`, inter
 | Plain | 5.30 s, 20.9 s | 5.15 s, 21.1 s | **5.03 s**, 18.1 s |
 | Quarantined | 9.22 s, 40.8 s | 8.61 s, 37.5 s | **8.50 s**, 31.9 s |
 
-System calls fell from 1.04 million to 0.68 million (1.30 to 0.88 million quarantined), and the extracted manifests were
-byte-identical. Against xaea (Apple's own extractor for `.aea`), the compressed extraction went from 9.87 s to 7.50 s,
-24% faster, and plain from 5.21 s to 5.03 s.
+System calls are 0.68 million against 1.04 million (0.88 against 1.30 million quarantined), and the extracted trees are
+byte-identical. Against xaea, another extractor for `.aea`, the compressed extraction takes 7.50 s against 9.87 s, and
+the plain one 5.03 s against 5.21 s.
 <!-- src: Disk/RESULTS.md "2026-12-05: file system lanes, prepared files, quarantine at creation (M3 Ultra, idle)" (first table; "System calls 1.04 M → 0.68 M (1.30 M → 0.88 M quarantined). Manifests byte-identical"); NativeAEA/RESULTS.md "2026-12-05 (later): faster than xaea everywhere" table (xaea 9.87 s / 5.21 s; now 7.50 s / 5.03 s; "24% faster", "3% faster") -->
 
 #### 5.2 A lane costs nothing to start, and no allocation per job
@@ -1936,25 +1967,26 @@ byte-identical. Against xaea (Apple's own extractor for `.aea`), the compressed 
 Two measurements shaped the implementation.
 
 *Threads of the extraction's own are too slow to start.* Dedicated lane threads (each blocked on a semaphore between
-jobs) measured 2% faster on the compressed rows (7.44 against 7.60 s, 8.34 against 8.52 s quarantined; plain equal), but
-they cost a one-file extraction 40% (141 to 145 µs against 100 to 104), because making a thread is dear next to making
-one file. Dispatch's threads are reused, and the first four jobs of an extraction run on the *calling* thread
-(`inlineJobs`): a one-file extraction then costs 101 to 107 µs, what it cost before there were lanes. Dispatch it is.
+jobs) are 2% faster on large compressed extractions (7.44 against 7.60 s, 8.34 against 8.52 s quarantined; plain equal),
+but cost a one-file extraction 40% (141 to 145 µs against 100 to 104), because making a thread is dear next to making
+one file. So lanes use Dispatch's threads, which are reused, and the first four jobs of an extraction run on the
+*calling* thread: a one-file extraction then costs 101 to 107 µs, the same as with no lanes at all.
 
-*A closure per job allocates.* A job queued as an escaping closure cost its context, the wrapper that resumes the
+*A closure per job allocates.* A job queued as an escaping closure costs its context, the wrapper that resumes the
 submitter, a reabstraction box in a generic queue, and a `_Block_copy` per `DispatchQueue.async`: 2,004 allocations per
-1,000 jobs. `withoutActuallyEscaping` with an async body was worse (3,015). Disk's lane jobs carry their values in a
+1,000 jobs. `withoutActuallyEscaping` with an async body is worse (3,015). Disk's lane jobs carry their values in a
 reused `LaneJob` node (224 bytes: 160 for the call, 64 for the result) from a free list under the lanes' `Mutex`, call
 through a capture-free body (`any LaneCallable.Type`), and the submitter waits on an `UnsafeContinuation`. A lane is
 started with `dispatch_async_f`, which Swift marks unavailable and the code declares with `@_extern(c, "dispatch_async_f")`
 (a direct C call, no symbol lookup), so no block is copied either. (On Linux, where a `DispatchQueue` is a Swift object
 and not the C queue, a lane start is a block of two allocations; a job still allocates nothing.)
-That is about 5 allocations per thousand jobs instead of 2,004, and `Tools/calls --callee
-'swift_allocObject|_Block_copy|swift_task_create'` finds nothing on `run`, `submit`, `drain`, or `perform`. Dispatch's
-four system calls per job remain; persistent parked lanes would trade them for semaphore traps and were not adopted.
+That is about 5 allocations per thousand jobs instead of 2,004, and a disassembly of the functions that run, submit,
+drain, and perform a job shows no call to `swift_allocObject`, `_Block_copy`, or `swift_task_create` (`xcrun objdump -d`
+on the binary is enough to check). Dispatch's four system calls per job remain; persistent parked lanes would trade them
+for semaphore traps.
 
-Disk's 20,000-small-file rows went from about 4,300 to 6,400 allocations to about 100 to 600 with this and the writer
-sizing in section 1.
+With this and the writer sizing in section 1, extracting 20,000 small files takes about 100 to 600 allocations in all,
+against 4,300 to 6,400 with a closure per job and writers started outright.
 <!-- src: Disk/RESULTS.md "2026-12-05" bullet "`FileSystemLanes`" ("Dedicated threads … 2% faster … 7.44 against 7.60 s, 8.34 against 8.52 s … cost a one-file extraction 40% (141–145 against 100–104 µs); dispatch lanes with the first 4 jobs run on the caller: 101–107 µs. Kept: dispatch") and "2026-12-11 malloc round" bullet "Lane jobs without allocations" (224 bytes: 160 + 64; `dispatch_async_f` was found with `dlsym` then, and is declared with `@_extern(c)` now: Disk/Sources/Disk/Lanes.swift `dispatchAsyncF`; "Persistent parked lanes not adopted (they trade Dispatch's 4 syscalls per job for semaphore traps)"); LESSONS.md "Mallocs and system calls toward zero" ("per 1,000 jobs 2,004 mallocs; `withoutActuallyEscaping` with an async body 3,015 …; ~5 … ~2"; "Disk's 20,000-file rows went ~4,300–6,400 → ~100–600 mallocs"); Disk/Sources/Disk/Lanes.swift (doc comment of `FileSystemLanes`) -->
 
 A lane job's rules follow from where it runs: it never waits for anything but the file system, and nothing is submitted
@@ -1963,10 +1995,10 @@ task-locals a lane's thread does not have.
 
 #### 5.3 The width, and the measurements behind it
 
-The width is `min(5, max(2, P/4))` where P is the performance-core count: 5 on the M3 Ultra's 24, 2 on an M1 Max's 8. It
-was measured twice, because the lanes changed the answer.
+The width is `min(5, max(2, P/4))` where P is the performance-core count: 5 on the M3 Ultra's 24, 2 on an M1 Max's 8.
+Two sets of measurements show where it comes from, and lanes change the answer.
 
-First, with permits (before the lanes), on 20,000 files of 1 to 8 KB, 24 writers, M3 Ultra:
+With a permit around each call instead of lanes, on 20,000 files of 1 to 8 KB, 24 writers, M3 Ultra:
 
 | Width | 1 | 2 | 4 | 6 | 8 | 12 | 16 |
 |---|---|---|---|---|---|---|---|
@@ -1974,12 +2006,11 @@ First, with permits (before the lanes), on 20,000 files of 1 to 8 KB, 24 writers
 | CPU (s) | 1.55 | 1.76 | 2.07 | 2.83 | 3.57 | 4.62 | 5.47 |
 
 and for an Xcode-like tree (5,000 files, 510 MB, LZBITMAP: compression is the CPU work): 518, 372, **337**, 362, 375 ms
-at widths 2, 4, 6, 8, 12, against 2.24, 2.59, 2.95, 3.53, 4.19 s of CPU. On the real Xcode, NativeAEA measured 11.2 s at
-width 4, 9.9 at 6, 10.5 at 8, 11.3 at 12. In every case the same shape: wall time falls to a peak, and past the peak CPU
+at widths 2, 4, 6, 8, 12, against 2.24, 2.59, 2.95, 3.53, 4.19 s of CPU. The real Xcode takes 11.2 s at width 4, 9.9 at
+6, 10.5 at 8, and 11.3 at 12. In every case the same shape: wall time falls to a peak, and past the peak CPU
 time grows faster than wall time falls, which is contention inside APFS.
 
-Second, with lanes, the best width moved down. System time grows with every lane, and the lanes' threads do nothing
-else:
+With lanes, the best width is lower. System time grows with every lane, and the lanes' threads do nothing else:
 
 <!-- viz: disk-b-width -->
 Xcode 27.3 beta 2 `.aea`, M3 Ultra, idle, interleaved. Wall seconds, with system CPU seconds in parentheses:
@@ -2002,7 +2033,7 @@ seconds of system time (plain 18.0 s at 5, 21.1 at 6, 26.5 at 8; compressed 26.8
 the performance-core count (a quarter, clamped to 2 through 5), which is a guess for other machines: only the M3 Ultra's
 24 cores were measured here, so `fileSystemWidth` is a setting.
 
-The earlier tables explain the other half: writers are not limited by the width. With the width at 6, writers of 1, 2,
+The permit tables show the other half: writers are not limited by the width. With the width at 6, writers of 1, 2,
 4, 8, 16, 24, 32 took 1,555, 890, 479, 520, 485, 499, and 493 ms for 20,000 small files: small files need no more than
 four writers in the kernel, and "more writers than the width only help when there is CPU work" (decoding, compressing).
 That is the point of the separation.
@@ -2025,14 +2056,13 @@ MiB) is compressed *on the writer* and copied, with its path, into the writer's 
 then made together in one lane job (create, write, attributes, close each). The writer makes them when it holds as many
 as it keeps, when the queue has no job ready, and before any job that isn't prepared (which might wait).
 
-A bigger batch was tried and rejected on measurement: prepared batches of 64 files saved about 3,000 of 84,000 system
-calls on the 20,000-file rows, but single-writer extraction was 8 to 10% slower in two loaded runs. The defaults stay at
-16 files and 512 KiB.
+Bigger batches don't pay: batches of 64 files save about 3,000 of 84,000 system calls on 20,000 files, but make
+single-writer extraction 8 to 10% slower. So the defaults are 16 files and 512 KiB.
 
-Batching has a trap that a review found: **whoever batches work must let a waiter take the batch.** A writer holds a
+Batching has a trap: **whoever batches work must let a waiter take the batch.** A writer holds a
 prepared file while its source writes another (which may wait for anything). If the *planner* is waiting for that held
-file (a replacement of the same name) while the writer's source is waiting on the planner, nothing can run: a deadlock
-(12 of 12 runs with one writer). So, while a prepared file's source writes, the files held are *offered*
+file (a replacement of the same name) while the writer's source is waiting on the planner, nothing can run: with one
+writer, a certain deadlock. So, while a prepared file's source writes, the files held are *offered*
 (`PreparedOffers`): a waiter sets the waited bit on the job (section 2.4), then looks at the offers, and takes the batch
 and makes it on a lane itself. A writer offers only if none of its files has the bit set, under the offers' lock, so one
 of the two always sees the other.
@@ -2045,50 +2075,56 @@ of the two always sees the other.
 and nothing is allocated per job; the job ring itself is allocated uninitialized so its pages are touched only as far as
 jobs fill it (16,384 slots initialized cost 8 M instructions).
 
-The cleverness is in the wake-up. A planner waiting for room is not woken by every `pop`; it is woken at a **low-water
-mark**, once the queue is down to half its jobs and half its path bytes (an empty queue always is), and it then refills
-the queue in one run. For 20,000 small files that is 1 wait instead of about 2,000 (1,990 to 1 in the 24-writer row),
-and a 64-job queue behaves like the default one.
+The part that matters is the wake-up. A planner waiting for room is not woken by every `pop`; it is woken at a
+**low-water mark**, once the queue is down to half its jobs and half its path bytes (an empty queue always is), and it
+then refills the queue in one run. For 20,000 small files that is 1 wait instead of about 2,000 (1,990 to 1 in the
+24-writer row), and a 64-job queue behaves like the default one.
 <!-- src: Disk/ARCHITECTURE.md §5 "The queue (`JobQueue`)" ("a ring of jobs plus a ring of path bytes … woken at a low-water mark … 1 wait instead of about 2,000"); Disk/RESULTS.md "2026-11-20 (follow-ups)" §4 (initializing 16,384 slots "was the 8 M instructions") and §5 (table "24 writers (default queue, 16,384 jobs) | 1,990 → 1") as cited by Bytes/OPTIMIZATION.md lines 8093–8099 -->
 
 #### 5.6 Priority
 
 Everything here assumes the threads run at the priority the user expects. A GUI app doing work with no frontmost window
-runs it at background QoS (App Nap): every thread at priority 4 on the efficiency cores. Xcode's `.xip` took more than
-83 s in an early build of the app against the command-line tool's 11. The app therefore starts the work at
+runs it at background QoS (App Nap): every thread at priority 4 on the efficiency cores. An app that does nothing about
+it takes more than 83 s for Xcode's `.xip` against the command-line tool's 11. The app therefore starts the work at
 `.userInitiated` and holds `ProcessInfo.beginActivity` while it runs. Lanes inherit it: each starts at the quality of
 service of the task that submitted the job. A task group's child cannot be raised above its parent, so `withPriority`
-escalates the *calling* task instead (SE-0462); that was worth about 0.3 s of the tool's 1.6 s gap to the app on the RC
-`.aea`.
+escalates the *calling* task instead (SE-0462), which is worth about 0.3 s on Xcode's `.aea`.
 <!-- src: LESSONS.md "The Disk package and the Nunarchiver app (2026-11-20)" (first bullet: "Xcode's xip in Nunarchiver was past 83 s against the CLI's 11 … `ProcessInfo.beginActivity`") and "A child task can't be raised above its parent, and other priority traps" (SE-0462 escalation; "Raising the priority was worth ~0.3 s of the tool's ~1.6 s gap"); Disk/Sources/Disk/Lanes.swift doc comment ("at the quality of service of the task that started it") -->
 
 #### 5.7 One pool of slots per container
 
-Everything above is one extraction. The Unwrap app opens several archives at once, and its lanes made a new problem:
-each extraction's five lanes are the file system's best width, so two extractions on one volume are ten threads
-creating files. Nothing in the process shows the contention, because it is inside APFS. A lone Xcode archive leaves
-two thirds of the cores and most of its lanes idle and its lane queue barely backs up, yet a second one beside it on
-the same volume gained nothing (two together took as long as two in turn), and four together took 1.65 times as long as
-in turn.
+Everything above is one extraction. Unwrap expands several archives at once, and lanes alone don't cover that: each
+extraction's five lanes are the file system's best width, so two extractions on one volume are ten threads creating
+files. Nothing in the process shows the contention, because it is inside APFS. A lone Xcode archive leaves two thirds of
+the cores and most of its lanes idle and its lane queue barely backs up, yet a second one beside it on the same volume
+gains nothing (two together take as long as two in turn), and four together take 1.65 times as long as in turn.
 
 Disk's answer is **`VolumeSlots`**: every running lane holds one slot of a process-wide pool, one pool per APFS
-container (`/` and the Data volume share a container; other file systems are keyed by `fsid`), `max(fileSystemWidth,
-passWidth)` wide. A lone extraction runs as before, because its own width is below the pool's. Several share the slots,
-and the pool is fair by age: a released slot goes to the oldest waiting extraction, and a lane that has run 64 jobs
-hands its slot over only to an *older* extraction that waits (queuing its own lanes behind it first), never a younger
-one, so an extraction started later runs in the slots earlier ones leave and does not slow them. The pool's lock
-nests inside the lanes' lock, and a failed acquire and joining the queue are one step, so a release cannot slip between
-them. It also keeps **backlog time**, how long jobs on the container waited for a lane, which the layer above reads to
-decide whether another archive can start; that policy is NativeArchives', and Disk only reports the time.
+container (`/` and the Data volume share a container; other file systems are keyed by `fsid`), `max(fileSystemWidth + 1,
+passWidth)` wide (the extra one leaves a small archive a slot beside a large one). A lone extraction runs as before,
+because its own width is below the pool's. Several share the slots, and the pool is fair by age: a released slot goes to
+the oldest waiting extraction, and a lane that has run 64 jobs hands its slot over only to an *older* extraction that
+waits (queuing its own lanes behind it first), never a younger one, so an extraction started later runs in the slots
+earlier ones leave and does not slow them. The pool's lock nests inside the lanes' lock, and a failed acquire and
+joining the queue are one step, so a release cannot slip between them. It also keeps **backlog time**, how long jobs on
+the container waited for a lane, which the layer above reads to decide whether another archive can start; that policy is
+NativeArchives', and Disk only reports the time.
 
-What it measured (M3 Ultra, macOS 27.3): four Xcode archives together went from 64.3 to 44.7 s with the pool alone,
-against 38.9 s in turn. A lone extraction pays for the pool with one `fstatfs` and 2.5% more instructions on a one-file
-extraction (162 to 174 µs, inside that row's noise of 10%), and the 20,000 small files row went from 508 to 464 ms.
-<!-- src: Disk/Sources/Disk/VolumeSlots.swift (type doc comment; `shared(for:)`); Disk/Sources/Disk/Lanes.swift `submit`, `drain`, `handOverJobs`, `slotOffered`; Disk/ARCHITECTURE.md "Slots shared across extractions (`VolumeSlots`)"; Disk/RESULTS.md "2026-12-19, later: `VolumeSlots`" (table: one file 162 → 174 µs, +2.5% instructions, 17 → 18 syscalls; 20,000 files 508 → 464 ms); LESSONS.md "Many expansions at once: what the process can and can't see (2026-12-19)" ("a second one beside it … gains nothing (2 together = 2 in turn) and four together took 1.65× in turn"; "cut the four from 64.3 to 44.7 s … in turn matched (40.1 s against 38.9 s)") -->
+On the M3 Ultra, four Xcode archives together take 44.7 s with the pool against 64.3 s without it, and 38.9 s in turn. A
+lone extraction pays for the pool with one `fstatfs` and 2.5% more instructions on a one-file extraction (162 to 174 µs,
+inside that measurement's 10% noise), and 20,000 small files go from 508 to 464 ms.
+<!-- src: Disk/Sources/Disk/VolumeSlots.swift (type doc comment; `shared(for:)`); Disk/Sources/Disk/Lanes.swift `submit`, `drain`; Disk/ARCHITECTURE.md "Slots shared across extractions (`VolumeSlots`)" (width `max(fileSystemWidth + 1, passWidth)`); Disk/RESULTS.md "2026-12-19, later: `VolumeSlots`"; LESSONS.md "Many expansions at once: what the process can and can't see (2026-12-19)" -->
 
-The 44.7 s figure is the slot pool alone; running many-file archives in turn, with the first result at a quarter of the
-time, matched the sequential total (40.1 s against 38.9 s), so the app admits archives by what they are (entries) and
-their stage, and lets archives of few large files run together.
+The slot pool is only part of the answer. Running many-file archives in turn costs about the same in total (40.1 s
+against 38.9 s) and delivers the first result at a quarter of the time, so the app admits archives by what they hold
+(their entry counts) and by their stage, and lets archives of a few large files run together.
+
+The pool also learns how fast its container is, from the writes extractions make anyway: it times the writes of 1 MiB
+and more, takes bytes over the time at least one was in flight for each GiB, and keeps the better of the last two rates.
+`Destination.storage` offers the figure to whoever chooses how many decoders to run, since the useful number is the rate
+of the disk over one core's decoding rate. Nothing is written just to measure, so a process's first GiB to a volume goes
+without.
+<!-- src: Disk/Sources/Disk/WriteRate.swift (`WriteRateMeter`, `Destination.storage`); Disk/ARCHITECTURE.md §7 ("A container's speed is found from the writes extractions make"); LESSONS.md "Decoder counts from what takes the output (2026-12-21)" -->
 
 ### 6. Metadata after the data
 
@@ -2109,11 +2145,11 @@ For one file, the sequence is:
 | Close | `close` | |
 
 The one `fsetattrlist` exists because of a trap in the flags. `fchflags(UF_COMPRESSED)` sets the modification time to
-now, and locking flags (`UF_IMMUTABLE`) stop later calls, so earlier code set flags, then times, then locking flags. A
-probe found that a single `fsetattrlist` with `ATTR_CMN_MODTIME | ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS` keeps the times
-given, with `UF_COMPRESSED` and with `UF_IMMUTABLE`. A compressed file with times therefore costs `openat`, fork,
-header, attributes, `close`; a plain file with times, `openat`, `pwrite`, attributes, `close`. The call is skipped when
-nothing differs from what `open` made.
+now, and locking flags (`UF_IMMUTABLE`) stop later calls, so with separate calls the order would have to be flags, then
+times, then locking flags. A single `fsetattrlist` with `ATTR_CMN_MODTIME | ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS` keeps
+the times given, with `UF_COMPRESSED` and with `UF_IMMUTABLE`. A compressed file with times therefore costs `openat`,
+fork, header, attributes, `close`; a plain file with times, `openat`, `pwrite`, attributes, `close`. The call is skipped
+when nothing differs from what `open` made.
 
 One special case: when flags are all there is to set (every file of Xcode's `.aea`: compressed, no times, mode change,
 or owner), `fchflags` is used instead: 62,000 kernel instructions less than `fsetattrlist` with only `ATTR_CMN_FLAGS`,
@@ -2134,13 +2170,13 @@ The system calls of one file, by design, counted through Disk's own wrapper:
 | + quarantine | +1 | `fsetxattr` |
 | Three extended attributes | 10 | writer: `openat`, `pwrite`, `close`; after: `openat`, 3 `fsetxattr`, `fstat`, `fsetattrlist`, `close` |
 | Hard link | 1 | `linkat` |
-| NativeAEA's earlier writer, compressed | 6 to 8 | `open`, fork, header, [quarantine], `fchflags`, `fsetattrlist`, [`fchmod`], `close` |
+| A writer with separate calls, compressed | 6 to 8 | `open`, fork, header, [quarantine], `fchflags`, `fsetattrlist`, [`fchmod`], `close` |
 <!-- /viz -->
 <!-- src: Disk/RESULTS.md "2026-11-20: the package" §"Calls per entry (`Disk syscalls`, exact, from the `syscalls` baseline)" (table; "Against NativeAEA's writer … 6–8"; "raw-call probe … 173 ms (p0), 12,000 process syscalls, 2.48 G instructions; one `fsetattrlist` 159 ms (−8%), 8,005 syscalls, 2.14 G (−14%)") ; Disk/ARCHITECTURE.md §3 "Metadata, in order" (the table, `fchflags` "62,000 kernel instructions less", "keeps the times given") ; counts of calls, not times -->
 
 The per-file counts are the right metric for this work: a small file costs about a million instructions, almost all of
 them the kernel's (the next section's tables say so), and Part I's ["7. Seeing file-system work"](#7-seeing-file-system-work) shows how to count them
-(`Tools/syscalls`).
+(a System Trace).
 
 #### 6.2 Deferred metadata
 
@@ -2148,15 +2184,15 @@ Some metadata cannot be set while the writer holds the file, and some must not b
 ACL (`attachments: true`) and hard-link targets with locking flags are written owner-writable with only `UF_COMPRESSED`
 set. A pass after the writers applies the blobs, then the rest in one call, so their times are set *after* the flags and
 the xattrs that would otherwise change them. That pass reopens each file by path and checks it is the file its writer
-made (section 2.5). Three details came from bugs:
+made (section 2.5). Three details matter:
 
 - `fsetxattr` on a file whose mode denies the owner write fails, so files are created owner-writable and given their
   archive mode in the final call. A mode-0200 file still takes `fsetxattr` through an `O_WRONLY` descriptor; mode 0000
   needs read lent by path.
 - A resource fork among a compressed file's attributes makes the kernel decompress the file, as section 4.4 said.
 - `com.apple.decmpfs` is invisible to `fgetxattr` unless `XATTR_SHOWCOMPRESSION` is set, and an inline file's value is
-  longer than its 16-byte header: reading the header into 16 bytes worked from the kernel's cache and failed with
-  `ERANGE` about once in 300 runs. The fix reads the whole value on `ERANGE`.
+  longer than its 16-byte header: reading the header into 16 bytes works from the kernel's cache and fails with `ERANGE`
+  about once in 300 runs, so Disk reads the whole value on `ERANGE`.
 
 Owners are set only as root and when asked, `SF_` flags only as root, setuid, setgid, and sticky stripped unless kept,
 and devices refused unless allowed: a tool run by a user never makes a file that user could not have made.
@@ -2170,15 +2206,14 @@ does the same: `Quarantine(copyingFrom: archivePath)` reads the archive's value 
 each file gets it with one `fsetxattr` on the open descriptor. The extraction's value wins over one the archive itself
 carries.
 
-The design lesson is *where*. A quarantine written in the writers is one call on a file already open. A quarantine
-applied in a separate walk afterward (the first version) doubled an 8,060-entry archive's time in the app. And for
-directories, which the planner makes, a call by name would have to be resolved through a path that something could have
-renamed. So a directory the planner makes is quarantined right away with one `setxattr` on
-`/.vol/DEVICE/INODE/relative/path` and `XATTR_NOFOLLOW_ANY`: the destination is named by its device and inode (taken
-with `fstat` when the planner starts), the rest by the entry's checked path, so no link is followed and a rename of the
-destination changes nothing. 4.3 million attempts to redirect it with a concurrent rename landed none elsewhere. The
-first such call that fails (a volume without `/.vol`, a refused attribute) turns it off, and the directories' own pass
-is the fallback.
+What matters is *where* it is written. In the writers it is one call on a file already open. In a separate walk
+afterwards it doubles an 8,060-entry archive's time in the app. And for directories, which the planner makes, a call by
+name would have to be resolved through a path that something could have renamed. So a directory the planner makes is
+quarantined right away with one `setxattr` on `/.vol/DEVICE/INODE/relative/path` and `XATTR_NOFOLLOW_ANY`: the
+destination is named by its device and inode (taken with `fstat` when the planner starts), the rest by the entry's
+checked path, so no link is followed and a rename of the destination changes nothing. 4.3 million attempts to redirect
+it with a concurrent rename landed none elsewhere. The first such call that fails (a volume without `/.vol`, a refused
+attribute) turns it off, and the directories' own pass is the fallback.
 
 What it costs: the quarantine is one more call per entry, and measured 13 to 17% (NativeAEA: 15% on Xcode): 568 and 576
 ms against 508 and 486 ms for 20,000 small files, and 8.50 against 7.50 s on Xcode's compressed `.aea`. It is on only
@@ -2210,7 +2245,7 @@ read, write, and search bits (0700) for the entries that go in it, and gets its 
 failure too.
 
 A directory that needs only attributes costs one `setattrlistat(root, "path/", FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY |
-…)` instead of `openat`, `fsetattrlist`, and `close`. The trailing `/` came from a review: `FSOPT_NOFOLLOW_ANY |
+…)` instead of `openat`, `fsetattrlist`, and `close`. The trailing `/` matters: `FSOPT_NOFOLLOW_ANY |
 FSOPT_RESOLVE_BENEATH` accept any non-link, including a hard link to a file outside the destination swapped in at a
 directory's name, and the slash makes the call resolve only a directory.
 
@@ -2269,27 +2304,26 @@ it is also `EINVAL`, which on those volumes also means "a name I can't hold". `V
 failure: a write's `EINVAL` is a full volume when the free bytes are below what the call needed, and a create's when the
 name is valid UTF-8 and less than a cluster is free. This was measured on `hdiutil` images: a 256 KB exFAT volume
 refused the next write with 32 KiB still shown free, and an 8 MB one answered `ENOSPC`. An overfilled exFAT volume even
-reports `f_bavail` 0xFFFFFFFD (a count past the volume's size), which `VolumeSpace` reads as no space; that was the
-cause of an occasional test failure.
+reports `f_bavail` 0xFFFFFFFD (a count past the volume's size), which `VolumeSpace` reads as no space.
 
 **Why Disk does not check first.** The tempting design is to compare the archive's total size to the free space and
 refuse up front. Disk does not, for two reasons.
 
 *The numbers lie in both directions.* Part I's ["6. Space"](#6-space) explains purgeable space and APFS's accounting. `df` and
-`statfs`'s `f_bavail` count only blocks free *now*, not the purgeable space the system frees on demand. On 2026-11-24 a
-volume reported 98% full (17.7 GB free) by `df` while Finder, and the "available for important usage" capacity, said
-274.8 GB. Judge whether a large write fits by the *available* figure; "free now" is what the kernel sees at once. And on
+`statfs`'s `f_bavail` count only blocks free *now*, not the purgeable space the system frees on demand: one volume here
+read 98% full (17.7 GB free) by `df` while Finder, and the "available for important usage" capacity, said 274.8 GB.
+Judge whether a large write fits by the *available* figure; "free now" is what the kernel sees at once. And on
 disk images, "important usage" capacity reads 0. No reference tool checks first, either.
 
 *The stored size is unknowable in advance.* With APFS compression the bytes written are not the bytes in the archive;
-and the archive's claimed sizes are not trustworthy (the repository's rule is to believe a header's size only as far as
-the input can expand). The only honest answer is to try, and to fail well.
+and the archive's claimed sizes are not trustworthy (we believe a header's size only as far as the input can expand).
+The only honest answer is to try, and to fail well.
 
 So the extraction runs, and when a call returns `ENOSPC` the file that failed is removed, every writer stops (the first
 failure stops everything), and the error reads `isVolumeFull` through every format's own error type
 (`ArchiveError.isVolumeFull` finds Disk's error whichever package noticed it), described as "the volume is full": the
-same words for a ZIP, a 7z, and an Apple archive. A failure in a *large file's pieces* is reported as itself, once: the
-pieces behind it used to report "an earlier piece failed" first, and a full volume was named in 1 of 150 runs.
+same words for a ZIP, a 7z, and an Apple archive. A failure in a *large file's pieces* is reported as itself, once,
+rather than as "an earlier piece failed" by the pieces waiting behind it.
 
 #### 7.3 What is removed, and who waits
 
@@ -2304,7 +2338,7 @@ And on a full volume, the removal matters twice. The extraction freed nothing un
 it reports the failure and lets the user try again, *waits* for it:
 
 ```swift
-// NativeArchives/ArchiveExpansion.swift (trimmed)
+// ArchiveExpansion, in NativeArchives (trimmed)
 if let removal = staging.discard() {
     keep(removal)
     if error.isVolumeFull { await removal.wait() }
@@ -2316,30 +2350,28 @@ person waits for at thread priority 20 behind an earlier sweep would feel like a
 tree is renamed aside and the caller reports at once.
 <!-- src: Disk/Sources/Disk/DiskError.swift `isVolumeFull`, `VolumeSpace` (doc comments: "measured on `hdiutil` images: a 256 KB exFAT volume refused the next write with 32 KiB still shown free, an 8 MB one answered `ENOSPC`"; "`f_bavail` 0xFFFFFFFD"); Disk/ARCHITECTURE.md §2 bullet "A full volume" ("Nothing is refused before writing: no reference tool does, and "important usage" capacity reads 0 on disk images") and §5 "Cancellation"; LESSONS.md (2026-11-24 entry in the 2026-11-24 section: "A nearly full volume inflates kernel-heavy rows … `df` … said 98% full (17.7 GB) while Finder, and macOS's "available for important use", said 274.8 GB. Judge whether a large write fits by the available figure"); NativeArchives/Sources/NativeArchives/ArchiveError.swift (`isVolumeFull`, description "the volume is full") and ArchiveExpansion.swift lines ~98–108 (the `if error.isVolumeFull { await removal.wait() }` excerpt); Disk/RESULTS.md "2026-12-05" bullet "Fixed in passing" ("a large file's failing piece is reported as itself, once … a full volume was named in 1 of 150 runs") -->
 
-A nearly full volume also confuses the *measurements*, which is worth one line because it fooled this repository once:
-at 98% full, every 32 MB extraction read +5% instructions (the kernel's allocation) and a parallel row ran 3 to 5 times
-slower, which looked like a regression of the change under test. `Tools/disk-space` reports the available figure, and
-file-system benchmarks check it first.
+A nearly full volume also confuses *measurements*, as Part I's 6.4 shows: at 98% full, a parallel extraction runs 3 to 5
+times slower, which looks like a regression in whatever you are testing.
 <!-- src: LESSONS.md "A nearly full volume inflates kernel-heavy rows" (the bullet in the 2026-11-24 section, line ~844); AGENTS.md "File systems" ("A nearly full volume inflates kernel-heavy rows (`Tools/disk-space`)") -->
 
 ### 8. What it measured
 
-Every design above was kept or dropped by a number. This section collects the numbers that say how well the whole works:
-per file, as the tree grows, against the tools it replaces, and on the largest tree anyone extracts, Xcode.
+Every design above stands or falls on a number. This section collects the numbers that say how well the whole works: per
+file, as the tree grows, against the tools it replaces, and on a very large tree, Xcode.
 
 #### 8.1 Per file: system calls and allocations
 
 The per-file floor is the system calls of section 6.1: three or four for a plain file, five or six for a compressed one,
-one for a hard link. They are counted through one wrapper (`Sys`, with the `SyscallCounting` trait), so a regression per
+one for a hard link. Disk makes them all through one wrapper, which a test build counts by kind, so a regression per
 entry shows at once. What the calls cost is the kernel's: for 2,000 small files, a file is about 960,000 instructions,
 almost all of them the kernel's, which is why an `ldadd` per file for progress was lost in the noise and why every
 change here is judged by call counts and allocation counts, with time measured only on a quiet machine.
 
-Allocations were the other floor. The scheduler itself should allocate per extraction, not per file, and `FileWriter`
-(one file, rewritten 1,000 times) has a zero-allocation threshold. The 2026-12-11 round brought the whole extraction
-down to that shape:
+Allocations are the other floor. The scheduler should allocate per extraction, not per file, and writing one file again
+and again (1,000 rewrites) allocates nothing. The table shows the whole extraction with the naive forms (a closure per
+lane job, every writer started) and without them:
 
-| Row | Mallocs before | Mallocs after |
+| Extraction | Mallocs, naive | Mallocs, as built |
 |---|---:|---:|
 | One file, 32 KB | 233 | 50 |
 | Single writer, 2,000 small files | 696 | 68 |
@@ -2350,20 +2382,26 @@ down to that shape:
 | Large file, 1 GB, LZBITMAP | 6,383 | 217 |
 
 The single-writer 20,000-file row allocates 85 times for 20,000 files: 0.004 per file, and its allocations are the
-extraction's own setup (the context, the queue rings, the writer's scratch, the task group). The changes that got there
-were each small and each found by tracing: lane jobs in reused nodes (section 5.2), writers sized by the work (section
-1.2), `contains(where:)` on a key path unspecialized across a module (a malloc per entry: 4,195 for 2,000 hard links,
-fixed with an index loop), a name fold that copied every name into a `CFString`, and the planner woken at a low-water
-mark. System calls did not change in that round, except that one file went from 31 to 17 calls.
+extraction's own setup (the context, the queue rings, the writer's scratch, the task group). The changes that get there
+are each small and each found by tracing: lane jobs in reused nodes (section 5.2), writers sized by the work (section
+1.2), an index loop instead of `contains(where:)` on a key path (unspecialized across a module, that is a malloc per
+entry: 4,195 for 2,000 hard links), a name fold that reuses one `CFString` rather than copying every name into a new
+one, and the planner woken at a low-water mark. System calls stay the same, except that one file takes 17 calls rather
+than 31.
+
+A writer also has a fixed cost, and it matters when there are 24 of them. Its async frames take memory in slabs of
+1 KiB; reserving them in one go (8 KiB, once) makes that 2 allocations instead of 7 or 8, a lane's job nodes share one
+block, and prepared files reuse one arena.
+<!-- src: Disk/RESULTS.md "2026-12-21: fewer allocations per writer" (table: slabs 7–8 → 2, arenas 4 → 2, job nodes 2 → 1) -->
 <!-- src: Disk/RESULTS.md "2026-12-11 malloc round …" (table "sweep-after mallocs | round-after mallocs", rows as listed; "Syscalls didn't change (Dispatch's 4 per job remain) except One file 31 → 17"); "2026-11-28, allocations and system calls" (the `contains(where: \.toLink)` finding, "4,195 → 177", the name fold); "2026-11-20: the package" §"Allocations" (FileWriter 0 mallocs) and §"Path checks" ("per-entry instructions here are dominated by the kernel's ~1 M") and §"Progress" ("~960,000 instructions a file, almost all the kernel's"); 85/20,000 = 0.00425 is arithmetic on the table row -->
 
 #### 8.2 As the tree grows: creation scaling
 
-Part I's ["3. Making many files"](#3-making-many-files) showed the file system's curve. Disk's curve on the same hardware, 20,000 files of 1 to
-8 KB with 24 writers, goes from 1,491 ms at width 1 to 499 ms at width 6, a factor of 3.0 (about 40,000 files a second),
-and then rises again (618 ms at 12, 612 at 16) as the extra threads contend. Writers do not show the same curve: with
-the width fixed, 4 writers took 479 ms and 32 took 493, because small files need nothing from the cores. The Xcode-like
-tree (5,000 files, 510 MB, LZBITMAP) runs in 337 ms at width 6.
+Part I's ["3. Making many files"](#3-making-many-files) shows the file system's curve. Disk's curve on the same
+hardware, 20,000 files of 1 to 8 KB with 24 writers, goes from 1,491 ms at width 1 to 499 ms at width 6, a factor of 3.0
+(about 40,000 files a second), and then rises again (618 ms at 12, 612 at 16) as the extra threads contend. Writers do
+not show the same curve: with the width fixed, 4 writers took 479 ms and 32 took 493, because small files need nothing
+from the cores. The Xcode-like tree (5,000 files, 510 MB, LZBITMAP) runs in 337 ms at width 6.
 
 Put the two sweeps side by side and the design is visible: the *width* has a peak, which the lanes hold the file system
 at; the *writers* have none, so CPU work scales to the cores. On the real Xcode, the width decides how long the file
@@ -2384,49 +2422,49 @@ Two sweeps of the same 20,000-file extraction, M3 Ultra, wall ms (lower is bette
 
 #### 8.3 Against the system's own tools
 
-The comparison that matters to users is against what ships with the Mac. Each row is the same archive expanded into a
-fresh folder, mean of 10 runs (hyperfine; 3 for the Xcode archive), M3 Ultra, macOS 27.3, load 3 to 8 over the runs. The
-SDK tree is 6,649 items and 91 MB. `unwrap` is the tool that embeds Disk, run as the app runs it (`unwrap ARCHIVE`:
-beside the archive, through a staging folder renamed into place).
+The comparison that matters to you is against what ships with the Mac and the usual tool for each format. Each row is
+the same archive expanded into a fresh folder, mean of 10 runs (hyperfine; 3 for the Xcode archive), M3 Ultra, macOS
+27.3.1, on a quiet machine. The SDK tree is 6,649 items and 91 MB. `unwrap` is our command-line tool, run as the app
+runs it (`unwrap ARCHIVE`: beside the archive, through a staging folder renamed into place). The times are Unwrap
+1.4.0's.
 
 | Archive | `unwrap` | Others |
 |---|---:|---|
-| SDK tree, zip | 0.19 s | `ditto -x -k` 1.63 s, `unzip` 1.07 s |
-| SDK, 7z (LZMA2) | 0.25 s | `7zz x` 0.76 s |
-| SDK, aar | 0.17 s | `aa extract` 1.06 s (13.6 s of CPU) |
-| SDK, tar.gz / tar.bz2 / tar.xz | 0.17 / 0.17 / 0.22 s | `bsdtar -xf` 1.60 / 2.52 / 1.94 s |
-| big.7z (4.8 GB out) | 0.80 s | `7zz` 1.01 s |
-| VTK RAR5, solid (1.78 GB out) | 1.02 s | `unrar x` 1.26 s, `unar` 3.84 s |
-| sg2 RAR5, 7 volumes (2.66 GB out) | 1.21 s | `unrar x` 7.49 s, `unar` 11.74 s |
-| Xcode 27.3 RC `.xip` | 11.21 s | `xip --expand` 48.94 s |
-<!-- src: Unwrap/COMPARISONS.md "2026-12-18: the passes spread and split 7z verification, against 1.2.1 and every other tool" (the README's tables: SDK zip `zip -ry` 0.19 against `ditto -x -k` 1.63 and `unzip` 1.07; 7z 0.25 against 0.76; aar 0.17 against `aa extract` 1.06, 13.6 s CPU; tar.gz/bz2/xz 0.17/0.17/0.22 against 1.60/2.52/1.94; big.7z 0.80 against 1.01; VTK 1.02 against 1.26 and 3.84; sg2 1.21 against 7.49 and 11.74; `.xip` 11.21 against 48.94). The 2026-12-19 run's other-tool SDK rows were slower under `fseventsd` and Spotlight load, and COMPARISONS.md calls the 2026-12-18 ratios the steadier ones -->
+| SDK tree, zip | 0.18 s | `ditto -x -k` 1.64 s, `unzip` 1.07 s |
+| SDK, 7z (LZMA2) | 0.25 s | `7zz x` 0.78 s |
+| SDK, aar | 0.17 s | `aa extract` 1.03 s |
+| SDK, tar.gz / tar.bz2 / tar.xz | 0.17 / 0.18 / 0.22 s | `bsdtar -xf` 1.64 / 2.66 / 1.96 s |
+| big.7z (4.8 GB out) | 0.95 s | `7zz` 1.27 s |
+| VTK RAR5, solid (1.78 GB out) | 1.00 s | `unrar x` 1.29 s, `unar` 4.01 s |
+| sg2 RAR5, 7 volumes (2.66 GB out) | 0.46 s | `unrar x` 7.56 s, `unar` 12.12 s |
+| Xcode 27.3 RC `.xip` | 10.99 s | `xip --expand` 49.64 s |
+<!-- src: Unwrap/COMPARISONS.md "2026-12-22: 1.4.0, against 1.3.2 and every other tool" (the two tables: SDK zip `zip -ry` 0.176, `ditto` 1.639, `unzip` 1.072; 7z 0.251/0.775; aar 0.167/1.032; tar.gz/bz2/xz 0.174/0.176/0.224 vs 1.641/2.660/1.962; big.7z 0.950/1.274; VTK 1.000/1.288/4.006; sg2 0.455/7.559/12.120; `.xip` 10.990/49.638) -->
 
-The speed is parallelism and faster decoders, not less work: in the 2026-12-11 measurement, zip's CPU was 1.03 s
-against `ditto`'s 1.54, and 7z's 1.02 s against `7zz`'s 0.75. Staging costs something on small trees: against extracting
-in place (`-d`), the SDK rows took 0 to 0.08 s longer, the price of a staging directory and a rename.
-<!-- src: ~/Scratch/unwrap-readme.noindex/final-sdk-big.txt (compare-runs' CPU column: unwrap 1.030 s, ditto 1.540 s; unwrap 1.020 s, 7zz 0.750 s, 2026-12-11); Unwrap/RESULTS.md "2026-12-11, final" ("Against the `-d .` tables: the SDK rows take 0–0.08 s longer") -->
+The speed is parallelism and faster decoders, not less work: in an earlier measurement of CPU time, zip took 1.03 s
+against `ditto`'s 1.54, and 7z 1.02 s against `7zz`'s 0.75. Staging costs something on small trees: against extracting
+in place (`-d`), the SDK rows take up to 0.08 s longer, the price of a staging directory and a rename.
+<!-- src: ~/Scratch/unwrap-readme.noindex/final-sdk-big.txt (compare-runs' CPU column: unwrap 1.030 s, ditto 1.540 s; unwrap 1.020 s, 7zz 0.750 s); Unwrap/RESULTS.md "2026-12-11, final" ("Against the `-d .` tables: the SDK rows take 0–0.08 s longer") -->
 
 **Archive Utility on Xcode's RC archives**, interleaved, each run on its own clone, macOS 27.2.1, with the app set to
 every default:
 
 | Archive | Archive Utility | Unwrap (`open -W`) | Unwrap's own log | Ratio |
 |---|---:|---:|---:|---:|
-| `.xip` (167,526 items, 9.57 GB) | 55.56 to 56.44 s | 12.89 to 13.02 s | 11.43 to 11.55 s | 4.3x |
-| `.aea` (167,552 items, 10.43 GB) | 74.18 to 74.38 s | 11.95 to 12.34 s | 10.59 to 11.04 s | 6.2x |
+| `.xip` (167,526 items, 9.57 GB) | 53.76 to 53.98 s | 11.49 to 11.63 s | 9.84 s | 4.7x |
+| `.aea` (167,552 items, 10.43 GB) | 72.16 to 73.05 s | 9.42 to 9.82 s | 8.11 s | 7.7x |
 
-Disk's gain is that it uses the cores. (Archive Utility's `.aea` is 28% faster on macOS 27.2.1 than the 103 s measured
-in November on 27.2.)
-<!-- src: Unwrap/RESULTS.md "2026-12-11, final: the tool against the app, priority, and the Xcode 27.3 RC" (the Archive Utility table: 55.56–56.44, 74.18–74.38, 12.89–13.02, 11.95–12.34, 11.43–11.55, 10.59–11.04 s; 4.3×, 6.2×; "the `.aea` is ~28% faster on 27.2.1") -->
+Unwrap's gain is that it uses the cores.
+<!-- src: Unwrap/RESULTS.md "2026-12-13: 1.2.0 against 1.1.2", "Archive Utility on the RC archives" (53.76–53.98, 72.16–73.05; `open -W` 11.49–11.63, 9.42–9.82; log 9.84, 8.11; 4.7×, 7.7×) -->
 
 **Against `xip --expand` and unxip** (Xcode 27.2 RC `.xip`, 2.05 GB in and 10.35 GB out, 167,193 items, M3 Ultra, idle,
-three rounds, before the lanes, at width 6):
+three rounds, with a permit per file system call at width 6 rather than lanes):
 
 | Tool | Wall | User + system CPU | Cores busy | Peak memory | Output |
 |---|---:|---:|---:|---:|---|
 | `xip --expand` (Apple) | 47.79 s | 148 + 38 s | 3.9 | 1.44 GB | LZVN forks, 3.67 GiB |
 | `unxip` | 21.59 s | 126 + 73 s | 9.2 | 5.05 GB | LZFSE forks, 3.38 GiB, no file times |
 | `unxip -c` | 18.67 s | 58 + 67 s | 6.7 | 4.02 GB | plain, 9.08 GiB |
-| Disk (`nunarchiver -d`) | **9.92 s** | 111 + 36 s | 14.9 | 1.45 GB | identical to Apple's |
+| Disk (`unwrap -d`) | **9.92 s** | 111 + 36 s | 14.9 | 1.45 GB | identical to Apple's |
 | Disk, LZFSE | 9.31 s | 91 + 37 s | 13.7 | 1.46 GB | LZFSE forks, Apple's choice of files |
 | Disk, no compression | 8.03 s | 46 + 34 s | 9.9 | 1.43 GB | plain |
 
@@ -2446,28 +2484,32 @@ writes from the decoded blocks in place. Compared like for like (the same codec,
 | Plain | 5.21 s, 57.2 + 21.6 s, 4.45 GB | **5.03 s**, 54.0 + 18.1 s, 1.55 GB |
 | Quarantined | does not write it | 8.50 s, 79.4 + 31.9 s |
 
-Every extraction's manifest (every attribute, data hashes) is byte-identical to the build before the pass.
+Lanes change no output: every extraction's manifest (every attribute, data hashes) is byte-identical without them.
 <!-- src: NativeAEA/RESULTS.md "2026-12-05 (later): faster than xaea everywhere; lanes, the tail, MAC-only verification" (table rows Extract APFS-compressed / plain / quarantined; "Every extraction's manifest … is byte-identical") -->
 
 #### 8.4 Xcode, end to end
 
 Xcode's archives are the stress case: about 167,000 items (about 30,000 of them directories), 10 GB written, about
-26,000 hard links, and 27,035 files that compress under Apple's rules. The current numbers, on the
-release candidate of Xcode 27.3 with the 1.3 build (the app: two alternated runs of the app's own logged time;
-`unwrap`: the whole process, mean of 4), M3 Ultra, macOS 27.3, load 2 to 10; Archive Utility is the 2026-12-11 run on
-macOS 27.2.1, the only one made:
+26,000 hard links, and 27,035 files that compress under Apple's rules. The numbers below are for the release candidate
+of Xcode 27.3 on the M3 Ultra: `unwrap` and `xip --expand` from one run on macOS 27.3.1 (whole process, mean of 3), the
+app by its own log (minimum of 3, archive not in the page cache) on the same system, and Archive Utility from an earlier
+run on macOS 27.2.1.
 
 <!-- viz: disk-b-xcode -->
 Xcode 27.3 RC, seconds (lower is better):
 
 | Archive | Archive Utility | `xip --expand` | `unwrap` | Unwrap app |
 |---|---:|---:|---:|---:|
-| `.xip` (167,526 items, 9.57 GB) | 55.56 to 56.44 | 47.5 | 11.32 | 10.09 to 10.28 |
-| `.aea` (167,552 items, 10.43 GB) | 74.18 to 74.38 | | 8.71 | 8.40 to 8.86 |
+| `.xip` (167,526 items, 9.57 GB) | 53.76 to 53.98 | 49.64 | 10.99 | 9.87 |
+| `.aea` (167,552 items, 10.43 GB) | 72.16 to 73.05 | | 8.55 | 8.05 |
 <!-- /viz -->
-<!-- src: Unwrap/RESULTS.md "2026-12-19, night: performance pass against 1.2.1, and late opens" (tool: `.xip` 11.32 ± 0.75 s, `.aea` 8.71 ± 0.45 s; app, alternated: `.aea` 8.86 and 8.40 s, `.xip` 10.28 and 10.09 s; `.xip` 26,164 links from Disk/RESULTS.md 2026-12-18); Unwrap/COMPARISONS.md "2026-12-19" (`xip --expand` 47.5 s); Unwrap/RESULTS.md "2026-12-11, final" (Archive Utility table, 27.2.1). Archive Utility runs were `open -W` launch to quit -->
+<!-- src: Unwrap/COMPARISONS.md "2026-12-22" (`unwrap` 1.4.0: `.xip` 10.990 ± 1.008, `.aea` 8.546 ± 0.772; `xip --expand` 49.638); Unwrap/RESULTS.md "2026-12-22: 1.4.0's app" (notarized 1.4.0, `mise run bench --rounds 3`, cold, minimum of three: `.xip` 9.87 (`open -W` 11.31), `.aea` 8.05 (9.34)); "2026-12-13: 1.2.0 against 1.1.2" (Archive Utility table, 27.2.1, `open -W` launch to quit) -->
 
-Where does a 10 second extraction spend its time? From a verbose run on the 27.2 RC, 9.87 s (before the lanes):
+From launch to quit, which is how Archive Utility is timed, the app takes 11.31 s for the `.xip` and 9.34 s for the
+`.aea`.
+
+Where does a 10 second extraction spend its time? A verbose run on the 27.2 RC `.xip`, 9.87 s, with a permit per call at
+width 6 rather than lanes:
 
 - **The walk: 6.58 s.** 5.36 s of it waiting for decoded blocks. Decoding alone takes 2.1 s; the blocks are held by
   writers until their files are written, so the writers, at the file system's best width, are the bound.
@@ -2482,24 +2524,23 @@ doing everything else together**, which is the design working. The file system i
 width, and everything else (decoding, compressing, the next file's path check) hides behind it. With compression off,
 the extraction takes 8.0 s, so encoding Apple's LZVN forks adds 1.9 s of wall time over the file system work.
 
-Alternatives measured and rejected, all no better than the default:
+No alternative does better than that configuration:
 
 | Change | Xcode 27.2 wall | Notes |
 |---|---:|---|
 | File system width 4 | 11.2 s | writers starve |
-| **Width 6 (permit default then)** | **9.8 to 10.1 s** | |
+| **Width 6** | **9.8 to 10.1 s** | |
 | Width 8 | 10.45 s | APFS contention |
 | Width 12 | 11.2 to 11.4 s | |
 | 32 or 64 extra decoded blocks | 9.8 to 10.0 s | shorter walk wait, same total |
-| `--hard-link-threads 4` (links during the writes) | 10.9 to 11.2 s | +11% time, +30% system time |
+| Hard links made during the writes, on 4 threads | 10.9 to 11.2 s | +11% time, +30% system time |
 
 What is left is APFS itself: creation, its per-link cost, and compressed-file metadata.
 <!-- src: NativeAEA/XIP-REPORT.md "Where the time goes now, and what didn't help" (from `nunarchiver -v` 9.87 s: every bullet and the alternatives table; "With compression off, nunarchiver takes 8.0 s, so encoding Apple's LZVN forks adds 1.9 s"); the 30,068 directories from Disk/RESULTS.md "2026-11-21 (later)" §"The comparison" -->
 
-Two honest caveats. The app and the tool still differ by about 0.7 s (6%) on both Xcode archives for the same CPU time,
-which is unexplained (not the launch context, not the exit, not opening). And the permit-era timings above and the
-lane-era ones in section 5 are different builds; the lanes took the `.aea` from 7.97 to 7.50 s and the quarantined run
-from 9.22 to 8.50 s.
+These timings and the lane timings of section 5 come from different configurations, so compare each table only within
+itself: at section 5's measurement, lanes take the `.aea` from 7.97 to 7.50 s and the quarantined run from 9.22 to 8.50
+s.
 <!-- src: Unwrap/RESULTS.md "2026-12-11, final" §"What's left" ("the tool takes ~0.7 s longer on both archives, for the same CPU time … Unexplained; left"); Disk/RESULTS.md "2026-12-05" first table -->
 
 #### 8.5 What the measurements add up to
@@ -2508,10 +2549,10 @@ Reading Part II back as a chain of numbers: the file system takes five threads (
 it creates about 40,000 files a second there, so a 160,000-item archive is at best a few seconds of file system work;
 each file's calls are as few as the semantics allow (section 6.1: four for a plain file, one `fsetattrlist` for all its
 metadata), each call is kernel work that no design can shorten, and the rest of the machine's 24 performance cores
-decode and compress behind it. The two extractions of Xcode 27.3's release candidate take 8 to 11 seconds where Archive
-Utility takes 56 to 74. The design's claim is not that it is fast at file creation, which belongs to APFS, but that
-nothing it does costs the file system a moment it could have been working, and that is checked, each time, by counting
-calls and instructions instead of trusting the clock.
+decode and compress behind it. The two archives of Xcode 27.3's release candidate expand in 9 to 11 seconds, launch to
+quit, where Archive Utility takes 54 to 73. The design's claim is not that it is fast at file creation, which belongs to
+APFS, but that nothing it does costs the file system a moment it could have been working, and that is checked, each
+time, by counting calls and instructions instead of trusting the clock.
 <!-- src: arithmetic on Disk/RESULTS.md "Writers and the file-system width" (499 ms for 20,000 files: about 40,000 a second) and Unwrap/RESULTS.md "2026-12-11, final" (167,526 items; 10 to 12 s for `unwrap` and the app, Archive Utility 55.56 to 74.38 s); "a few seconds" is 167,000 / 40,000 and counts every item as a file, so it is an order of magnitude, not a measurement -->
 
 ## Glossary
@@ -2567,6 +2608,8 @@ primitives in [CONCURRENCY.md's glossary](../Bytes/CONCURRENCY.md#glossary).
 - **object (APFS)**: a block or blocks with a header naming type, id, transaction, and a checksum.
 - **object map (omap)**: a B-tree from (virtual object id, transaction) to a physical block, so rewriting a node does not rewrite its parent.
 - **opportunistic (space)**: what background work may take without causing purging.
+- **payload (`Payload`, `PayloadPump`)**: one entry's compressed (or stored) run of a mapped archive, decoded a piece at
+  a time on its own.
 - **page cache (unified buffer cache, UBC)**: file data held in memory as virtual-memory pages, shared by `read`, `write`, and `mmap`.
 - **planner**: the part of an extraction that runs on the caller's task: it checks each entry's path, claims its name, makes parents, and queues a job per file, never touching contents.
 - **post passes**: the work after the writers drain the queue, in dependency order: file copies, hard links, special files, symbolic links, deferred metadata, directories deepest first.
@@ -2577,10 +2620,13 @@ primitives in [CONCURRENCY.md's glossary](../Bytes/CONCURRENCY.md#glossary).
 - **purgeable (space)**: space in use now that the system will release on demand (caches, local snapshots, evictable iCloud files).
 - **quarantine (`com.apple.quarantine`)**: the attribute marking a file as downloaded, which Gatekeeper checks.
 - **queue (`JobQueue`)**: two rings, one of jobs and one of path bytes, between the planner and the writers; it is the back-pressure that bounds memory, and wakes a waiting planner at a low-water mark.
-- **read-ahead**: fetching the next part of a file before it is asked for, once access looks sequential.
+- **read-ahead**: fetching the next part of a file before it is asked for: the kernel does it for sequential `read`s,
+  and Disk asks for it on a mapping.
 - **reference count (extents)**: how many files own a shared block; a block is freed at zero.
 - **resource fork**: a file's second fork, on APFS the large extended attribute `com.apple.ResourceFork`, written at a position.
 - **resource map**: the 50-byte trailer of a zlib (type 4) `decmpfs` fork that the kernel requires.
+- **solid stream**: one compressed stream holding many files, decoded once and shared out to writers through a
+  `SolidStreamTable`.
 - **snapshot**: a read-only, frozen view of a volume made by keeping a reference to its tree; it holds the blocks it uses.
 - **sparse file**: a file with holes: its size exceeds its allocated blocks.
 - **staging directory**: a hidden `.NAME.partial-HOST.PID.START.RANDOM` directory beside the final name in which an extraction happens, renamed into place when complete.
@@ -2595,7 +2641,10 @@ primitives in [CONCURRENCY.md's glossary](../Bytes/CONCURRENCY.md#glossary).
 - **vnode**: the kernel's in-memory object for one file, directory, or link, whatever volume holds it.
 - **volume (APFS)**: a file system inside a container, taking and returning blocks from the container's shared pool.
 - **volume capabilities**: what a volume can hold (`VOL_CAP_FMT_*`, `VOL_CAP_INT_*`: sparse files, `decmpfs`, extended attributes, case sensitivity).
+- **volume slots (`VolumeSlots`)**: one pool per APFS container of the lanes that may run at once, shared by every
+  extraction writing to it, oldest first.
 - **`VolumeShortfalls`**: counters of what the destination volume could not hold (quarantine, hard links, special files, flags): facts to report, not failures.
 - **write-back**: the kernel's later, background writing of dirty pages to the drive.
-- **writer**: a child task (one per performance core by default) that takes jobs, decodes through the client's `ContentSource`, compresses, and hands file system calls to a lane.
+- **writer**: a child task (at most one per performance core by default, started as files need it) that takes jobs,
+  decodes through the client's `ContentSource`, compresses, and hands file system calls to a lane.
 - **`WriterLocal`**: a fixed table of one slot per writer, made on that writer's first use, for decoders and buffers needing no lock.

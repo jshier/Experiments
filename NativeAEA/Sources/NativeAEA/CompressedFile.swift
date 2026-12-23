@@ -260,9 +260,10 @@ public final class CompressedFile: Sendable {
         let progress = options.disk.progress
         progress?.setExpected(entries: 1, bytes: inputSize)
         var settings = options.scheduling(for: pool)
-        // One file written plain: a writer only hands its piece to a file system lane and waits, so more writers than
-        // lanes do nothing but wait (and how many started followed the disk's stalls, ~5 mallocs each).
-        settings.writers = min(settings.writers, max(1, settings.fileSystemWidth))
+        // One file written plain: a writer hands its piece to a file system lane and waits, and the pieces go in order, so a second
+        // writer would only wait for its turn. (Up to a writer a lane started, one whenever none waited as a piece came: how many
+        // followed the disk's stalls, 3 mallocs each and the queues they waited in.)
+        settings.writers = 1
         let nameBytes = Array(name.utf8)
         var decoded = 0
         let report: ExtractionReport<Never>

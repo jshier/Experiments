@@ -25,6 +25,15 @@ public final class StreamArchive: Sendable {
     private let streamStart: Int
     /// An RPM package's headers: `nil` for every other archive.
     let rpm: RPMPackageInfo?
+    /// The `pbz` stream around a package's payload (``compression`` is `nil` then: its blocks aren't one compressed stream).
+    let blocks: PBZStream?
+    /// For a payload whose files over 8 GB are cut into members, those members' size.
+    private let memberSize: Int?
+    /// The checksum the container gives the archive's stored bytes, checked beside their decoding.
+    let checksum: RangeChecksum?
+    let damaged = DamagedEntries()
+    /// The entries whose data can't be read (``DamagedEntry``) that reads and listings of the contents have met so far.
+    public var damagedEntries: [DamagedEntry] { damaged.all }
     /// Whether ``close()`` closes the file (not for a `.deb`'s parts, which share the package's).
     private let ownsFile: Bool
 
@@ -106,6 +115,9 @@ public final class StreamArchive: Sendable {
         ownsFile = true
         self.path = path
         size = file.count
+        blocks = nil
+        memberSize = nil
+        checksum = nil
     }
 
     /// A part of a package: the archive at `range` of the package's open file, of a `kind` the container names.
@@ -121,6 +133,44 @@ public final class StreamArchive: Sendable {
         rpm = nil
         size = file.count
         self.blockSize = blockSize
+        blocks = nil
+        memberSize = nil
+        checksum = nil
+    }
+
+    /// An installer package's payload or scripts at `range` of the package's open file: a cpio, plain, compressed, or in `pbz`
+    /// blocks, by its first bytes.
+    ///
+    /// - Throws: ``AEAError/invalidArchive(_:)`` for bytes that start none of these.
+    ///
+    /// - Parameter memberSize: For a `LargeSegmentedPayload`, the size of the members a large file is cut into.
+    init(payload file: InputFile, path: FilePath, range: Range<Int>, checksum: RangeChecksum?, memberSize: Int?) throws(AEAError) {
+        self.memberSize = memberSize
+        let head = try AEAArchive.read(file, at: range.lowerBound, count: min(range.count, PBZ.headerSize))
+        blocks = try PBZStream(head.span.bytes)
+        (compression, streamStart) = blocks == nil ? try Self.compression(of: file, range: range, extension: nil) : (nil, range.lowerBound)
+        self.file = file
+        ownsFile = false
+        self.path = path
+        self.range = range
+        kind = .cpio
+        rpm = nil
+        size = file.count
+        blockSize = blocks?.blockSize ?? Self.defaultBlockSize
+        self.checksum = checksum
+    }
+
+    /// What it is, for `info`: a cpio, how it's compressed, and its stored size.
+    public var formDescription: String {
+        let form = blocks.map { "in \($0.compression) blocks of \($0.blockSize) bytes" } ?? compression.map { "compressed: \($0)" } ?? "uncompressed"
+        return "\(kind) \(form), \(range.count) bytes"
+    }
+
+    /// The bytes its files are taken to hold until its walk says (``AEAExtractionOptions/countedBytes``): an RPM's as its header
+    /// says, else the stream's size, three times it when it's compressed.
+    public var estimatedByteCount: Int {
+        if let installed = rpm?.installedSize { return installed }
+        return compression == nil && blocks == nil ? range.count : range.count.multipliedReportingOverflow(by: 3).partialValue
     }
 
     /// The compression of the stream at `range` of `file`, and where it starts: none for bytes that are a tar or cpio
@@ -161,7 +211,7 @@ public final class StreamArchive: Sendable {
         switch kind {
         // A split file's last parts may be missing: its tar must end as one does.
         case .tar: file.isSplit ? .splitTar : .tar
-        case .cpio: rpm?.isStripped == true ? .rpm : .cpio
+        case .cpio: rpm?.isStripped == true ? .rpm : memberSize.map { .segmentedCpio(memberSize: $0) } ?? .cpio
         case .ar: .ar
         }
     }
@@ -173,6 +223,7 @@ public final class StreamArchive: Sendable {
 
     /// The archive's bytes as blocks (not yet running): the file's slices, or its stream decoded.
     func source(_ options: AEAReadOptions, heldBeyondDecoding held: Int) -> any ChunkSource {
+        if let blocks { return blocks.source(file: file, range: range, options: options, heldBeyondDecoding: held) }
         let stage = ArchiveFileStage(file: file)
         let walk = ExtractionSink.walkBuffers(held: held, blockCapacity: blockSize)
         let carry = AppleArchive.headerCarryCapacity
@@ -196,10 +247,21 @@ public final class StreamArchive: Sendable {
     @concurrent @discardableResult
     public func extract(into destination: Destination, options: AEAExtractionOptions = .init()) async throws(AEAError) -> AEAStatistics {
         let target = try Extractor.reopen(destination, options: options)
-        let expected = if let installed = rpm?.installedSize { installed } else { compression == nil ? range.count : 3 * range.count }
-        return try await Extractor.extract(
+        // Of a selection, only when asked, as a `.xip`'s (``AEAExtractionOptions/authenticatesContent``).
+        guard let checksum, options.read.verifyChecksums, options.filter == nil || options.authenticatesContent else {
+            return try await extract(into: target, options)
+        }
+        // If the extraction throws, leaving the scope cancels the check (and waits for it).
+        async let mismatch = checksum.check(file, range)
+        let statistics = try await extract(into: target, options)
+        if let failure = await mismatch { throw failure }
+        return statistics
+    }
+
+    private nonisolated(nonsending) func extract(into target: Destination, _ options: AEAExtractionOptions) async throws(AEAError) -> AEAStatistics {
+        try await Extractor.extract(
             source(options.read, heldBeyondDecoding: options.heldBuffers), format: streamFormat, into: target, options: options,
-            expectedBytes: expected, reader: self, package: package
+            expectedBytes: estimatedByteCount, reader: self, package: package
         )
     }
 
@@ -214,7 +276,13 @@ public final class StreamArchive: Sendable {
     @concurrent @discardableResult
     public func verify(options: AEAReadOptions = .init()) async throws(AEAError) -> AEAStatistics {
         guard let rpm else {
-            return try await Lister.list(source(options, heldBeyondDecoding: 0), format: streamFormat, package: nil, nil)
+            guard let checksum, options.verifyChecksums else {
+                return try await Lister.list(source(options, heldBeyondDecoding: 0), format: streamFormat, package: nil, nil)
+            }
+            async let mismatch = checksum.check(file, range)
+            let statistics = try await Lister.list(source(options, heldBeyondDecoding: 0), format: streamFormat, package: nil, nil)
+            if let failure = await mismatch { throw failure }
+            return statistics
         }
         try rpm.checkDigestsAreWellFormed()
         try rpm.checkHeader()

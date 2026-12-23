@@ -128,6 +128,7 @@ extension Archive {
         case let .compressedFile(file): file.format.isSelfChecking ? nil : parts?.shortVolume
         // Its table of contents, at the start, says where its last member ends.
         case let .xar(xar): parts.flatMap { xar.end > $0.count ? $0.endedEarly : xar.end == $0.count ? nil : $0.shortVolume }
+        case let .package(package, _): parts.flatMap { package.end > $0.count ? $0.endedEarly : package.end == $0.count ? nil : $0.shortVolume }
         case let .debian(package): package.compression.map(\.isSelfChecking) ?? false ? nil : parts?.shortVolume
         case let .lha(lha):
             // Its headers' chain ends at a byte that says so, the last one.
@@ -142,6 +143,8 @@ extension Archive {
             }
         case let .cabinet(cabinet):
             parts.flatMap { $0.problem(statedSize: cabinet.statedByteCount, size: cabinet.byteCount) { .cabinet(.invalidHeader($0)) } }
+        // Nothing ends the stream: what's cut inside an attribute is the reader's to say.
+        case let .tnef(archive): archive.damage == nil ? parts?.shortVolume : nil
         case .appleArchive, .splitFile, .macEncoded: parts?.shortVolume
         }
         return problem.map { [ArchiveFailure(path: "", error: $0)] } ?? []
@@ -156,6 +159,7 @@ extension Archive {
         switch reader {
         case .splitFile: return "a split file has no checksum: \(unshown), or any is damaged"
         case .appleArchive where parts != nil: return unshown
+        case .tnef where parts != nil: return unshown
         case let .compressedFile(file) where parts != nil && file.format == .lzw: return unshown
         case let .stream(stream) where parts != nil && stream.kind == .ar: return unshown
         case let .rar(rar) where (parts != nil || rar.volumePaths.count > 1) && !rar.isEndMarked && !rar.isEndMissing: return unshown

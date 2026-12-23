@@ -25,12 +25,12 @@ import Testing
         #expect(kept(1, .hardLinks) == (disk.has(.hardLinks) ? 1 : nil))
         #if canImport(Darwin)
         if traits.fileSystemName == "apfs" {
-            let missing = Set<TestCapability>([.extendedAttributes, .fileFlags, .creationTimes, .accessControlLists, .fileCompression, .hardLinks, .symbolicLinkModes])
+            let missing = Set<TestCapability>([.extendedAttributes, .fileFlags, .creationTimes, .accessControlLists, .fileCompression, .hardLinks, .symbolicLinkModes, .sparseFiles])
                 .subtracting(disk.capabilities)
             #expect(missing.isEmpty, "\(disk)")
         }
         #else
-        #expect(disk.capabilities.subtracting([.hardLinks, .caseInsensitiveNames]).isEmpty, "\(disk)")
+        #expect(disk.capabilities.subtracting([.hardLinks, .caseInsensitiveNames, .sparseFiles]).isEmpty, "\(disk)")
         #endif
     }
 }

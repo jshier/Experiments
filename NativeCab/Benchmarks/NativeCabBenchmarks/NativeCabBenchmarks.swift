@@ -1,5 +1,6 @@
 import Benchmark
 import BytesAsync
+import BytesBenchmarking
 import BytesTestSupport
 import CabinetTestArchives
 import Disk
@@ -113,4 +114,5 @@ let benchmarks: @Sendable () -> Void = {
             }
         }
     }
+    BenchmarkLimit.enforce()
 }

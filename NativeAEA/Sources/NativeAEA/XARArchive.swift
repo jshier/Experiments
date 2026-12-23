@@ -23,7 +23,7 @@ public struct XARArchive: Sendable {
     let file: MappedFile
     /// Where the heap starts: past the header and the compressed TOC. Members' offsets are the heap's.
     let heapStart: Int
-    let catalog: XARCatalog
+    var catalog: XARCatalog
     /// The TOC's limit: also the most bytes of failures listed (paths deep in a small TOC add up).
     let maximumByteCount: Int
 
@@ -129,6 +129,28 @@ public struct XARArchive: Sendable {
             walker.move(to: index, in: catalog)
             try body(XAREntry(catalog: catalog, index: index, path: String(decoding: walker.path, as: UTF8.self)))
         }
+    }
+
+    /// Calls `body` with each member's path, in the TOC's order: ``forEachEntry(_:)`` without making entries or strings.
+    public func forEachPath(_ body: (RawSpan) -> Void) {
+        var walker = XARPathWalker()
+        for index in catalog.records.indices {
+            walker.move(to: index, in: catalog)
+            body(walker.path.span.bytes)
+        }
+    }
+
+    /// How many members have checksums, all in styles this doesn't compute, so nothing checked but their sizes and what their compression
+    /// checks; and the first such style.
+    public var uncheckedMembers: (count: Int, style: String) {
+        let catalog = catalog
+        var count = 0, style = ""
+        for record in catalog.records {
+            guard let data = record.data, data.archived.kind == nil, data.extracted.kind == nil, let unknown = [data.archived, data.extracted].first(where: { $0.unknownStyle.count > 0 }) else { continue }
+            if count == 0 { style = String(decoding: catalog.text(unknown.unknownStyle), as: UTF8.self) }
+            count += 1
+        }
+        return (count, style)
     }
 
     /// A member's decoded data (a hard link's original's), checked against its checksums and size.

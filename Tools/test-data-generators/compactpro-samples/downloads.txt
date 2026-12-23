@@ -1,0 +1,32 @@
+# DOWNLOADS lines (set, URL, SHA-256, file) of the compactpro-samples set, read by Tools/test-data (DOWNLOAD_LISTS): Compact Pro
+# archives of 1990 to 1996 as ftp.funet.fi/pub/mac has them, for NativeStuffIt and BytesCompression: in MacBinary (whatever their
+# names say), BinHex, or (life_v1_0) bare. 25 of the 183 its folders held on 2026-12-22, chosen for what they have:
+#   - self-extractors (.sea, thinkc405upd with 82 entries in folders, 3d_windows of 1996), whose data forks are archives alone;
+#   - forks of several blocks (compact-pro-134, compatcheck11, robsmovie, mackermitn2a), runs alone, and an unknown flag, 8 (digsim28);
+#   - comments (compact-pro-134, digsimramcircuit), names lsar takes for Japanese (appledraw51, lpr-12);
+#   - what must be refused: an archive cut short (guysmaccontacts), DiskDoubler's self-extractor (maz143).
+compactpro-samples https://ftp.funet.fi/pub/mac/arcers/compact-pro-134.bin 82898a6200a2d35bfa004e70892268c7c133be7f6e581c4617d5fc364ffb9cbe arcers/compact-pro-134.bin
+compactpro-samples https://ftp.funet.fi/pub/mac/arcers/cptexpand100.sea c34d8b03ab63aa33857ce73f19a9de719f129064d6618a37eb014e10b0502b28 arcers/cptexpand100.sea
+compactpro-samples https://ftp.funet.fi/pub/mac/arcers/sittocpt110.cpt acc8214b4bcdf5b21818e300b4a15f1ec3978267d016d586ef0d153f2c3d19bc arcers/sittocpt110.cpt
+compactpro-samples https://ftp.funet.fi/pub/mac/arcers/suntar2.0b12.cpt.hqx c884c1a76269cab6f8960eb216d5742b67841a212b20ac95f0670aaa52412f72 arcers/suntar2.0b12.cpt.hqx
+compactpro-samples https://ftp.funet.fi/pub/mac/afterdark/crabs10.cpt 9bf7ab029de7ca33d4f2085e3d32267d1a145f4fbef60c90dde71e225ba32344 afterdark/crabs10.cpt
+compactpro-samples https://ftp.funet.fi/pub/mac/appl/clock.sea 6a7d3d4009638597bbb48021f914cb7cafadda39a3f25e81f8bf02adc3222644 appl/clock.sea
+compactpro-samples https://ftp.funet.fi/pub/mac/comm/zkandisys70.sea a5d67bece18fa302a651a2968e87219755f756f490f49dfc1445f290ba8774dd comm/zkandisys70.sea
+compactpro-samples https://ftp.funet.fi/pub/mac/comm/mackermitn2a.sea 02746a01386d2dcd24580a89ea87cadc49aef2e6fc78e12e4ffb49880fa0fc56 comm/mackermitn2a.sea
+compactpro-samples https://ftp.funet.fi/pub/mac/da/appledraw51.cpt 70ae6b677233144d2cef680f5b6d4540407ef81c13b204c52e9a3f4c7ab68501 da/appledraw51.cpt
+compactpro-samples https://ftp.funet.fi/pub/mac/demo/guysmaccontacts.sea cd9c56d6bba082c446fac737f0e644664657f5b158f94f910fda7c1a2b91dbab demo/guysmaccontacts.sea
+compactpro-samples https://ftp.funet.fi/pub/mac/diskutil/mountimage12b2.cpt 0d17315471922400555ae29d203854ea74c0b87fcd97a9daa9d5d0d83b15f545 diskutil/mountimage12b2.cpt
+compactpro-samples https://ftp.funet.fi/pub/mac/doc/compatcheck11.cpt ed8f0e1c64979a50b6d7d5a4a8762553473a0d786888a941f0abedfd3b2a46ca doc/compatcheck11.cpt
+compactpro-samples https://ftp.funet.fi/pub/mac/extension/3d_windows.sea.bin 20b67325eac7d8e3943af5c1c1034a86b513d1f717b1dbb348c7ad8f4111ddf5 extension/3d_windows.sea.bin
+compactpro-samples https://ftp.funet.fi/pub/mac/fkey/gotofkey14.cpt 3bff0923dea9e99d926c94ac0ea68885d2d52b26c3986704e88e61882de2beb3 fkey/gotofkey14.cpt
+compactpro-samples https://ftp.funet.fi/pub/mac/fonts/hamburg.cpt 97e3ec3e511d06adcc37d1f31ec9ffc31bee94458c4de97f8daf21f3c65f2ec8 fonts/hamburg.cpt
+compactpro-samples https://ftp.funet.fi/pub/mac/games/life_v1_0.cpt a142d55e1153054d207a7dc6792c01ebf1d287cd0c125a2169af8cb45f6c4574 games/life_v1_0.cpt
+compactpro-samples https://ftp.funet.fi/pub/mac/init/keyahead.cpt 1402154140ce179ca859e6ec9a45c00c2cb0f636406dddcfc87b61ddd605fb1d init/keyahead.cpt
+compactpro-samples https://ftp.funet.fi/pub/mac/init/maz143.sea 578265d5e965b48277f940cff989b88ac4a44047d486201519277d2104e03ed4 init/maz143.sea
+compactpro-samples https://ftp.funet.fi/pub/mac/printer/lpr-12.cpt e28e82211eef53fb777e48e2b772eb1999fc6a55536e0ceaeb1b41bbb20d31b0 printer/lpr-12.cpt
+compactpro-samples https://ftp.funet.fi/pub/mac/programming/thinkc405upd.sea 0db18e7625a3899607f80016c004f29341c40b88091ab715a9c70e796643a957 programming/thinkc405upd.sea
+compactpro-samples https://ftp.funet.fi/pub/mac/qt/robsmovie.cpt 1dc73fbe6e0bcd75dca3abfec028dcd10e3589f12edada9176237db7f50df04a qt/robsmovie.cpt
+compactpro-samples https://ftp.funet.fi/pub/mac/sound/soundextractor10.cpt 07f4b4b87302654f9ac425ff80c1bc7dfc057f85b0e5b589f16c935e77aadcaf sound/soundextractor10.cpt
+compactpro-samples https://ftp.funet.fi/pub/mac/sysext/dvorak.cpt cdb8e6794fc2a81d9eb5235fe6b0949ab13970b5eff3a423f2a678a838cd9672 sysext/dvorak.cpt
+compactpro-samples https://ftp.funet.fi/pub/mac/util/digsim28.cpt 0eb5a0c4dc05b1bde09a87de80c59022697356a274769763f13ec82c91b869ef util/digsim28.cpt
+compactpro-samples https://ftp.funet.fi/pub/mac/util/digsimramcircuit.cpt 499174402a8c35433bf8247664257909a02c488a2b6284635868fa96156b96c4 util/digsimramcircuit.cpt

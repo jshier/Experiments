@@ -30,15 +30,18 @@ let package = Package(
     ],
     dependencies: [
         // The fork's local `unwrap` branch, through a mirror: upstream's main and every improvement not merged there yet
-        // (ARCHITECTURE.md, "The argument-parser branch").
-        .package(url: "https://github.com/apple/swift-argument-parser", branch: "unwrap"),
+        // (ARCHITECTURE.md, "The argument-parser branch"). `Macros`: `@DirectParsing`, on every command and option group.
+        .package(url: "https://github.com/apple/swift-argument-parser", branch: "unwrap", traits: ["Macros"]),
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
+        // `BenchmarkLimit`: five seconds a benchmark, setup included.
+        .package(path: "../BytesBenchmarking"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
         .package(path: "../Disk"),
         .package(path: "../Native7z"),
         .package(path: "../NativeAEA"),
         .package(path: "../NativeLha"),
+        .package(path: "../NativeTNEF"),
         .package(path: "../NativeCab"),
         .package(path: "../NativeMacEncodings"),
         .package(path: "../NativeRar"),
@@ -55,6 +58,7 @@ let package = Package(
                 .product(name: "Disk", package: "Disk"),
                 .product(name: "NativeAEA", package: "NativeAEA"),
                 .product(name: "NativeLha", package: "NativeLha"),
+                .product(name: "NativeTNEF", package: "NativeTNEF"),
                 .product(name: "NativeCab", package: "NativeCab"),
                 .product(name: "NativeMacEncodings", package: "NativeMacEncodings"),
                 .product(name: "Native7z", package: "Native7z"),
@@ -83,6 +87,7 @@ let package = Package(
                 .product(name: "Disk", package: "Disk"),
                 .product(name: "NativeAEA", package: "NativeAEA"),
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                .product(name: "ArgumentParserMacros", package: "swift-argument-parser"),
             ],
             swiftSettings: strictSettings
         ),
@@ -100,6 +105,7 @@ let package = Package(
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                .product(name: "ArgumentParserMacros", package: "swift-argument-parser"),
             ],
             swiftSettings: strictSettings
         ),
@@ -135,6 +141,9 @@ let package = Package(
                 "NativeArchives",
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
+                // The packages' destinations.
+                .product(name: "Disk", package: "Disk"),
+                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "Benchmarks/NativeArchivesBenchmarks",
@@ -157,6 +166,29 @@ let package = Package(
         ),
     ]
 )
+
+// Whole archives expanded and compared with their reference tools' trees: only for Tools/bulk-tests, which sets this and builds in release, in a
+// build folder of its own. (Declared always, `swift test` would build and run it.)
+if Context.environment["BULK_TESTS"] != nil {
+    package.targets.append(
+        .testTarget(
+            name: "ArchiveBulkTests",
+            dependencies: [
+                "NativeArchives",
+                .product(name: "Bytes", package: "Bytes"),
+                .product(name: "BytesAsync", package: "Bytes"),
+                .product(name: "BytesCrypto", package: "Bytes"),
+                .product(name: "BytesTestSupport", package: "Bytes"),
+                .product(name: "BytesTesting", package: "Bytes"),
+                .product(name: "Disk", package: "Disk"),
+                .product(name: "DiskTestSupport", package: "Disk"),
+                .product(name: "DiskTesting", package: "Disk"),
+            ],
+            path: "BulkTests/ArchiveBulkTests",
+            swiftSettings: testSettings
+        )
+    )
+}
 
 #if os(Linux)
 // It reads macOS's per-process footprint.

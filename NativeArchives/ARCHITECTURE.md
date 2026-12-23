@@ -11,7 +11,7 @@ the decisions behind it (made 2026-11-27 to 2026-12-19) and the inspection featu
 - **Inside, a closed enum of readers** (`Archive.Reader`), not a public protocol: a fixed set, `Sendable`, no
   existential at the API. Behaviour sits behind it in a `package` protocol, **`ArchiveReading`**, with one adapter
   file per format (`ZipReading`, `RarReading`, `SevenZipReading`, `StuffItReading`, `XARReading`,
-  `MacEncodedReading`, `AppleReading`, `SplitFileReading`); `Archive.reading` is the only switch over the enum, and opening stays a switch
+  `MacEncodedReading`, `AppleReading`, `SplitFileReading`; `CompositeReading` for an archive made of others); `Archive.reading` is the only switch over the enum, and opening stays a switch
   on `ArchiveFormat` (it takes credentials and makes the reader). A new format adds its `Reader` case, its arm in
   `reading`, its adapter, its `open` arm, its `ArchiveFormat`, and its `ArchiveError` case; the CLIs and the app then
   need nothing of their own. The existential call is once per archive operation (not measured).
@@ -22,7 +22,7 @@ the decisions behind it (made 2026-11-27 to 2026-12-19) and the inspection featu
   anything else is `splitFile`, the file the parts make. A later part that's a whole archive beside another
   (`backup.tar.gz.002`) is opened as itself, as `7zz` opens it: a format whose entries start as its archives do (tar, cpio,
   ZIP) only when the first ends as a whole one does.
-- **A set is one archive**: `ArchiveVolumeSet` groups files by name (`isSame`, `unique`: the app's list, the CLI's
+- **A set is one archive**: `ArchiveVolumeSet` groups files by name (`identities(of:)`: the app's list; `unique`: the CLI's
   arguments), `Archive.volumePaths` lists its files, and the strictest quarantine among them is the expansion's. A `.zip` by
   itself is no set until its end record, or a `.z01` given with it, says so: opening one asks nothing more of the disk.
 - **A set that isn't whole says so in every use**, naming the file, through `SetReading` (around a set's adapter) and
@@ -32,6 +32,28 @@ the decisions behind it (made 2026-11-27 to 2026-12-19) and the inspection featu
   compression's checksums, by reading to the end (so `info` reads such a set, and only a set). For the rest, a part before
   the last shorter than another. Where nothing would show it (a joined file, an Apple Archive, `.Z`, RAR 2.x), `test` says
   that. `DamagedSetTests` is the table: each part missing, extra, swapped, short, foreign, and header bytes changed.
+- **An archive made of archives is a `CompositeReading`** (2026-12-22): parts, each a folder and the reader of what's in it. An
+  installer package is the first (`PackageReading.swift`): the XAR archive's own members at the top, then each component's
+  `Payload` and `Scripts` as the cpio it is, in the layout `pkgutil --expand-full` gives. An `.msi`'s cabinets, or an archive in an
+  archive, would be parts too.
+  - **Each part is an extraction of its own**, into its folder opened beneath the one destination (Disk's
+    `Destination.beneath(_:)`: no link followed, the same quarantine and shortfall counts). Every component numbers its files from
+    inode 0, so one walk over two would link one component's file to the other's; the catalog's hard-link clusters carry the part's
+    number for the same reason.
+  - **One part at a time, each on every core**, so memory is one part's. 100 tiny components take 3% more
+    instructions than one component of the same files (`RESULTS.md`): not worth running parts side by side.
+  - **Two parts for one place** (`App.pkg` and `app.pkg`, on a volume that takes them for one; a folder in another part's): the later
+    is left out by name and the rest extracted. Folded names say which may meet, and the volume whether they do
+    (`Destination.isSameFolder`).
+  - **Damage stays in its part**: one that can't be opened, or whose walk fails, is a problem of the archive (`PartFailures` keeps what
+    listing found), and the others are listed, read, and extracted.
+  - **One progress**: every part's estimate is in the totals before the first starts, and each part's exact totals replace its own
+    (`AEAExtractionOptions.countedBytes`); the stage is the composite's to set (`ExtractionSettings.setsStage`).
+  - **One selection**, matched against names in the whole: a stream part's filter is the whole's, given the part's folder
+    (`SelectionFilter.folder`), and a part no exact selector can reach isn't read. Stripped components come off the folder first.
+  - A reader used as a part honours `ArchiveOptions.part`; `AppleReading` does. Its catalog's locations get the part's number above
+    bit 48, taken off again before its reader sees them. A read by selection lists only the parts it may match, and the whole when a
+    link or an unmatched selector needs it.
 - **`ArchiveOptions.disk` wins** over a format's own Disk settings; summaries come from
   `ArchiveSummary.init(report:failures:)`, phase timings with them.
 - **`ArchiveExpansion`** is Archive Utility's flow, shared by the app and `unwrap expand`: detect, open, stage beside
@@ -146,7 +168,13 @@ explicit `expand`, is refused with both hints, whether or not the file exists.
 | `ascii-snake-case` | #1025 | Option names from property names by bytes |
 | `post-terminator-positional-validation` | no PR yet | A `.postTerminator` array beside another positional array |
 
+| (on `unwrap` itself, from `performance`) | no PR yet | `@DirectParsing`; arguments made once and only for the subcommand run; help, default values, and completions made when shown |
+
 (`parse-performance` is the first three's older, combined form: not merged.)
+
+- **Every command and option group has `@DirectParsing`** (`ArgumentParserMacros`, behind the package's `Macros` trait, which `Package.swift`
+  turns on): the code that finds and sets a type's properties is generated, instead of reflecting an instance and decoding another. A new
+  command or group gets it too; without it one is only slower. It needs a structure with the synthesized `init(from:)`.
 
 - **A SwiftPM mirror sends every request for apple/swift-argument-parser to the fork**, package-benchmark's included. Two
   locations for one package are a warning SwiftPM says will be an error, by path or by URL; a mirror leaves one. `Package.swift`
@@ -156,11 +184,16 @@ explicit `expand`, is refused with both hints, whether or not the file exists.
   `Unwrap.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/configuration/mirrors.json`.
 - **`Package.resolved` pins the commit**, here and in the app's project, whatever the fork has checked out: a release's
   parser is the one it names. Uncommitted changes in the fork aren't built.
+- **Updating across a change of the fork's traits**: SwiftPM and Xcode both read the *pinned* version's manifest before they update, and
+  refuse a trait it doesn't have. Here: take `traits:` out, `swift package update`, put it back. The same, with
+  `--scratch-path DIR resolve`, for each other build folder in use (`.build-bulk`, `.build-linux/TAG`). The app: resolve into an empty folder
+  (`xcodebuild -resolvePackageDependencies -clonedSourcePackagesDirPath`) with its `Package.resolved` moved away.
 - **To update it**: in the fork, `git switch unwrap`, `git merge` the changed branch (or `main`, once upstream's is in the
   fork), keep both sides of `CHANGELOG.md`, `swift test`; then `swift package update swift-argument-parser` here, and the same
   revision in the app's `Package.resolved`; then the suites here and Unwrap's.
 - When upstream ships all of it, go back to `from:` and unset the mirrors.
-- **What it saves** (Unwrap/RESULTS.md, 2026-12-22): 1.7–2.0 M of a launch's 62 M instructions, 5.6 M for a refused command line.
+- **What it saves** (Unwrap/RESULTS.md, 2026-12-22): 1.7–2.0 M of a launch's 62 M instructions, 5.6 M for a refused command line; with
+  `@DirectParsing` and the rest of `performance`, another 5.5–8.4 M, and 18 M for a refused one.
 
 ## 4. Reading contents
 

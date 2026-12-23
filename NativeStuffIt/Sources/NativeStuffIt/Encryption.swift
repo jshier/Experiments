@@ -341,7 +341,7 @@ extension StuffItArchive {
                 key[5 + index] = entryKey[index]
             }
             return .rc4(RC4(key: key.span))
-        case .stuffItX:
+        case .stuffItX, .compactPro:
             throw .encrypted(path)
         }
     }

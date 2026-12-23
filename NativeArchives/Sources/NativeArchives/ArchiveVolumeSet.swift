@@ -1,4 +1,5 @@
 public import Disk
+import Dispatch
 import NativeRar
 import NativeZip
 #if canImport(Darwin)
@@ -23,7 +24,7 @@ public struct ArchiveVolumeSet: Hashable, Sendable {
     /// By the name, but for two that could be either: `NAME.z01` is ZIP's unless `NAME.rar` is there and `NAME.zip` isn't,
     /// or `NAME.zip` is a whole archive, and a later numbered part that's a whole archive itself, beside another, is no
     /// set's.
-    public init?(of path: FilePath) {
+    package init?(of path: FilePath) {
         guard let fileName = path.lastComponent?.string else { return nil }
         let folder = path.removingLastComponent()
         if let candidates = ZipArchive.lastVolumeNames(ofFileNamed: fileName) {
@@ -50,14 +51,28 @@ public struct ArchiveVolumeSet: Hashable, Sendable {
     }
 
     /// Whether the files at `first` and `second` are one archive: the same file, or volumes of one set.
-    public static func isSame(_ first: FilePath, _ second: FilePath) -> Bool {
-        if first == second { return true }
+    package static func isSame(_ first: FilePath, _ second: FilePath) -> Bool {
+        first == second || archiveIdentity(first) == archiveIdentity(second)
+    }
+
+    /// What tells each of `paths`' archives from the others: equal for the same file, however its folder is written, and for
+    /// volumes of one set. In `paths`' order.
+    ///
+    /// It looks at the files' folders, and for some names at the files, on a thread that's neither the caller's nor one of
+    /// Swift concurrency's: a server that doesn't answer holds it for as long as it likes.
+    public static func identities(of paths: [FilePath]) async -> [String] {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async { continuation.resume(returning: paths.map(archiveIdentity)) }
+        }
+    }
+
+    private static func archiveIdentity(_ path: FilePath) -> String {
         // A `.zip` beside a `.z01`: the set's key is the `.zip`'s own.
-        return (ArchiveVolumeSet(of: first)?.key ?? identity(first)) == (ArchiveVolumeSet(of: second)?.key ?? identity(second))
+        ArchiveVolumeSet(of: path)?.key ?? identity(path)
     }
 
     /// `paths` with only the first of each archive's files, in order.
-    public static func unique(_ paths: [FilePath]) -> [FilePath] {
+    package static func unique(_ paths: [FilePath]) -> [FilePath] {
         guard paths.count > 1 else { return paths }
         var seen: Set<String> = []
         // A set's key, or a file's own path: a `.zip`'s is its set's key. A file given twice is the caller's choice.
@@ -70,8 +85,9 @@ public struct ArchiveVolumeSet: Hashable, Sendable {
     }
 
     private static func exists(_ path: FilePath) -> Bool {
+        MainThreadCalls.note("access")
         // Unsafe: the path's C string, to `access`. Safe: valid for the call.
-        unsafe path.withPlatformString { unsafe access($0, F_OK) } == 0
+        return unsafe path.withPlatformString { unsafe access($0, F_OK) } == 0
     }
 
     /// The file `path` names, whatever way its folder is written: the folder's device and inode, and the name, lowercased
@@ -79,6 +95,7 @@ public struct ArchiveVolumeSet: Hashable, Sendable {
     private static func identity(_ path: FilePath) -> String {
         guard let name = path.lastComponent?.string else { return path.string }
         let folder = path.removingLastComponent()
+        MainThreadCalls.note("stat")
         var info = stat()
         // Unsafe: the folder's C string, to `pathconf` or `access`, and to `stat` with the local it fills. Safe: valid for
         // the calls.

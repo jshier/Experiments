@@ -1,4 +1,5 @@
 import BytesTesting
+import BytesTestSupport
 import ComposableArchitecture
 import ComposableArchitectureTestSupport
 import Foundation
@@ -132,6 +133,50 @@ struct CommandLineSettingsTests {
         #expect(installer.performed.isEmpty)
         await store.dismount()
     }
+}
+
+/// A status read that waits for the disk while another is asked for: the one asked for last is the one shown.
+@Suite(
+    .ownThreads(timeLimit: .seconds(5)),
+    .transformEnvironment {
+        $0.commandLineInstaller = SlowInstaller()
+    }
+)
+struct CommandLineStatusOrderTests {
+    @FeatureEnvironment(\.commandLineInstaller, as: SlowInstaller.self) var installer
+
+    /// Read again as the app becomes active, or by an install as it ends.
+    @Test(arguments: [false, true]) func `an older status doesn't replace a newer one`(byInstalling: Bool) async {
+        let store = await TestStoreActor(initialState: CommandLineSettings.State()) {
+            CommandLineSettings()
+        }
+        let read = await store.send(.paneAppeared)
+        await store.send(byInstalling ? .installButtonTapped : .applicationBecameActive) {
+            $0.toolState = .installed
+        }
+        installer.release()
+        await read?.value
+        #expect(await store.run { $0.state.toolState } == .installed)
+        await store.dismount()
+    }
+}
+
+/// An installer whose first status is what it was before installing, and comes when the test releases it.
+final class SlowInstaller: CommandLineInstaller {
+    private let script = Watched((reads: 0, isReleased: false))
+
+    func release() {
+        script.update { $0.isReleased = true }
+    }
+
+    func status() async -> CommandLineStatus? {
+        guard script.update({ $0.reads += 1; return $0.reads }) == 1 else { return CommandLineSettingsTests.installed }
+        await script.until { $0.isReleased }
+        return CommandLineSettingsTests.notInstalled
+    }
+
+    func perform(_ action: CommandLineTool.Action) async throws(CommandLineTool.Failure) {}
+    func performAsAdministrator(_ action: CommandLineTool.Action) async throws(CommandLineTool.Failure) {}
 }
 
 /// An installer that answers what the test sets, and records what it was asked to do.

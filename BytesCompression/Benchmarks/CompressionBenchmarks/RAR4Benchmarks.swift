@@ -108,7 +108,7 @@ func registerRAR4Benchmarks() {
     let configuration = Benchmark.Configuration(
         metrics: [.mallocCountTotal, .syscalls, .contextSwitches],
         warmupIterations: 1,
-        maxDuration: .seconds(5),
+        maxDuration: .seconds(3),
         maxIterations: 3,
         thresholds: [.mallocCountTotal: zero, .syscalls: zero, .contextSwitches: zero]
     )

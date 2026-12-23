@@ -1,10 +1,11 @@
 import Benchmark
+import BytesBenchmarking
 import BytesTestSupport
 import Disk
 import Foundation
 import NativeStuffIt
 
-/// The samples (`TestData/stuffit-samples`, `Tools/test-data fetch stuffit-samples`) and where extractions go.
+/// The samples (`Tools/test-data fetch stuffit-samples compactpro-archives`) and where extractions go.
 enum Samples {
     /// 490 KB: 19 entries, most of the bytes in a few method-13 forks (an application's resource fork).
     static let application = "StuffItReader/OrgPlus1.0.sit"
@@ -13,10 +14,13 @@ enum Samples {
     /// 860 KB: StuffIt X, 54 entries, 33 files' forks in one solid Iron stream (2.58 MB): read once, not once per fork.
     static let solid = "archive.org-macgarden-sitx/iGlasses.sitx"
 
+    /// 124 KB: Compact Pro, 82 entries in folders (small text files, some with both forks). In a set of its own.
+    static let compactPro = "programming-thinkc405upd.sea"
+
     static let output = URL(fileURLWithPath: NSTemporaryDirectory()).appending(path: "NativeStuffItBenchmarks.noindex")
 
     static func path(_ name: String) throws -> FilePath {
-        try FilePath(TestData.file(set: "stuffit-samples", name: name).path(percentEncoded: false))
+        try FilePath(TestData.file(set: name == compactPro ? "compactpro-archives" : "stuffit-samples", name: name).path(percentEncoded: false))
     }
 
     static func removeOutput() {
@@ -36,7 +40,7 @@ let benchmarks: @Sendable () -> Void = {
         maxDuration: .seconds(1),
         maxIterations: 100
     )
-    let rows = [("application", Samples.application), ("icons", Samples.icons), ("solid", Samples.solid)]
+    let rows = [("application", Samples.application), ("icons", Samples.icons), ("solid", Samples.solid), ("compactpro", Samples.compactPro)]
 
     // MARK: Opening
 
@@ -135,4 +139,5 @@ let benchmarks: @Sendable () -> Void = {
             precondition(given > 0, "nothing read")
         }
     }
+    BenchmarkLimit.enforce()
 }

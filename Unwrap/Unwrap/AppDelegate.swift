@@ -17,8 +17,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         CommandLineSettings()
     }
 
-    /// The archive types Unwrap expands (Info.plist's document types: the system's, and those it imports).
-    static let archiveTypes: [UTType] = [
+    /// The archive types Unwrap expands (Info.plist's document types: the system's, and those it imports). Made by its first
+    /// reader, off the main actor (``LiveWorkspace``): each is looked up in Launch Services' database.
+    nonisolated static let archiveTypes: [UTType] = [
         .zip,
         UTType("com.apple.encrypted-archive"),
         UTType("com.apple.archive"),
@@ -51,6 +52,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UTType(importedAs: "org.debian.deb-archive"),
         UTType(importedAs: "com.redhat.rpm-archive"),
         UTType(importedAs: "com.jonshier.unwrap.split-archive"),
+        UTType(importedAs: "com.jonshier.unwrap.compactpro-archive"),
+        UTType(importedAs: "com.jonshier.unwrap.tnef-archive"),
+        UTType(importedAs: "com.jonshier.unwrap.dat-file"),
+        UTType("com.apple.installer-package-archive"),
         UTType("public.ar-archive"),
     ].compactMap(\.self)
 
@@ -63,6 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Whether archives were opened at launch: then the app quits when they're done, as Archive Utility does.
     private var launchedWithArchives = false
     private var isLaunching = true
+    private lazy var quitting = QuitSequence(store: store, cleanUp: Self.cleanUp)
 
     func application(_ sender: NSApplication, open urls: [URL]) {
         if isLaunching { launchedWithArchives = true }
@@ -115,7 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // activates only to ask for something (`comeForward()`).
         NSApp.setActivationPolicy(.regular)
         // What an earlier run left where it was expanding (it crashed, was force quit, or quit without waiting).
-        SweepJournal.shared.sweepLeftovers()
+        Task(priority: .utility) { await SweepJournal.shared.sweepLeftovers() }
         observe()
         if !launchedWithArchives {
             store.send(.launchWindowRequested)
@@ -148,22 +154,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Quitting mid-expansion cancels every expansion, then waits for what they staged to be removed (Disk removes a
     /// discarded staging directory in the background; quitting earlier would leave it hidden until a later expansion
-    /// in that folder sweeps it).
+    /// in that folder sweeps it). Later even with nothing to stop: pruning the journal changes its file, which isn't for
+    /// this thread.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !store.expansions.isEmpty || !store.inspectors.isEmpty || LiveArchiveExpander.hasPendingRemovals else {
-            SweepJournal.shared.prune()
-            return .terminateNow
-        }
-        store.send(.quitRequested)
-        Task { [store] in
-            for await isDone in Observations({ store.expansions.isEmpty }) where isDone {
-                await LiveArchiveExpander.waitForRemovals()
-                SweepJournal.shared.prune()
-                NSApp.reply(toApplicationShouldTerminate: true)
-                return
-            }
-        }
+        quitting.begin { NSApp.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
+    }
+
+    /// Quitting's last step, off the main actor.
+    private static func cleanUp() async {
+        await LiveArchiveExpander.waitForRemovals()
+        await SweepJournal.shared.prune()
     }
 
     /// Shows or closes the launch window as the store says.
@@ -212,7 +213,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // Reading waits for this: of archives opened together, the tab in front reads first, the rest when shown.
                 becameVisible: { [child] in child.send(.windowBecameVisible) }
             ) { [child] in child.send(.closeButtonTapped) }
-            window.window.representedURL = child.archive
+            // AppKit looks at the file as it takes this: not before reading it was answered, off the main actor.
+            window.represent(child.archive) { [model = document.model] in model.hasAnswered }
             inspectorWindows[id] = window
             if let lastTab {
                 lastTab.addTabbedWindow(window.window, ordered: .above)
@@ -231,7 +233,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // function pointer: here the constant `SIG_IGN`, so the dispatch source below is the only handler.)
         signal(SIGTERM, SIG_IGN)
         let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        termination.setEventHandler { Self.requestTermination() }
+        termination.setEventHandler { [weak self] in self?.requestTermination() }
         termination.resume()
         terminationSource = termination
 
@@ -276,7 +278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard isIdle, self?.launchedWithArchives == true else { continue }
                 // A moment for a reveal in the Finder to land, and for more archives opened on the heels of these.
                 try? await Task.sleep(for: .seconds(1))
-                if store.isIdle { Self.requestTermination() }
+                if store.isIdle { self?.requestTermination() }
             }
         })
     }
@@ -284,9 +286,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Quits from a run loop block. `terminate` called on the main queue (from a task or a dispatch source) waits for
     /// `applicationShouldTerminate`'s reply in a nested run loop that doesn't drain the main queue, so the main actor,
     /// and the expansions' cleanup with it, never ran again: a `SIGTERM` mid-expansion hung the app.
-    private static func requestTermination() {
-        RunLoop.main.perform(inModes: [.common]) {
-            MainActor.assumeIsolated { NSApp.terminate(nil) }
+    private func requestTermination() {
+        RunLoop.main.perform(inModes: [.common]) { [quitting] in
+            MainActor.assumeIsolated { quitting.request { NSApp.terminate(nil) } }
         }
     }
 

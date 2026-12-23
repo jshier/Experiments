@@ -1,6 +1,8 @@
 import AppKit
+import Disk
 import Foundation
 import NativeAEA
+import UniformTypeIdentifiers
 
 /// What the Settings window chose for expansions, read as each one starts (``LiveArchiveExpander``).
 public struct ExpansionSettings: Equatable, Sendable {
@@ -57,16 +59,24 @@ struct LiveWorkspace: Workspace {
         )
     }
 
+    /// Off the main actor (AppKit takes this call on any thread): it looks the file up and asks the Finder.
+    @concurrent
     func reveal(_ url: URL) async {
-        await MainActor.run {
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-        }
+        MainThreadCalls.note("revealing an item")
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    /// The panel's types, looked up in Launch Services' database off the main actor.
+    @concurrent
+    private static func archiveTypes() async -> [UTType] {
+        AppDelegate.archiveTypes
     }
 
     /// The open panel, titled for `action`, for the archive types Unwrap reads; the app comes forward for it.
     @MainActor
     func chooseArchives(for action: OpenAction) async -> [URL] {
         AppDelegate.comeForward()
+        let types = await Self.archiveTypes()
         let panel = NSOpenPanel()
         switch action {
         case .expand:
@@ -78,7 +88,7 @@ struct LiveWorkspace: Workspace {
         }
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        panel.allowedContentTypes = AppDelegate.archiveTypes
+        panel.allowedContentTypes = types
         return await withCheckedContinuation { continuation in
             panel.begin { response in
                 continuation.resume(returning: response == .OK ? panel.urls : [])

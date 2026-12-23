@@ -1,6 +1,8 @@
 import Benchmark
 import Bytes
+import BytesBenchmarking
 import BytesTestSupport
+import Foundation
 
 // Fixtures are `Lazy` values (BytesTestSupport), made by the setup of a benchmark that uses them: package-benchmark
 // runs each benchmark in a process of its own, and every process (and the one that lists them) runs the whole
@@ -50,6 +52,7 @@ let benchmarks: @Sendable () -> Void = {
     registerBandwidthBenchmarks()
     registerWriteBenchmarks()
     registerCRCBenchmarks()
+    registerByteSumBenchmarks()
     registerRunsAndCopiesBenchmarks()
     registerBuildersAndSectionsBenchmarks()
     registerASCIIBenchmarks()
@@ -177,4 +180,10 @@ let benchmarks: @Sendable () -> Void = {
     ] + runsAndCopiesWorkloads().map { workload in
         (workload.name, { blackHole(workload.run()) })
     })
+
+    // The limit's own check (Tools/tests/benchmark-limit.sh): one that never gets past its setup.
+    if ProcessInfo.processInfo.environment["BENCHMARK_LIMIT_CHECK"] != nil {
+        Benchmark("LimitCheck") { _ in } setup: { while true { pause() } }
+    }
+    BenchmarkLimit.enforce()
 }

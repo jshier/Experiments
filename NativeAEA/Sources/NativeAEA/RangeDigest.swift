@@ -2,6 +2,25 @@ import Bytes
 import BytesCrypto
 import Disk
 
+/// A checksum its container states for a range of a file, in a style known only when it's read (a XAR table of contents'): checked
+/// by ``check(_:of:)`` beside what decodes the range.
+struct RangeChecksum: Sendable {
+    let kind: XARDigest.Kind
+    let digest: [UInt8]
+    /// What the checksum covers, for the failure.
+    let what: String
+
+    /// Hashes `range` of `file`: `nil` if it matches, the failure otherwise (``RangeDigestCheck/run()``).
+    func check(_ file: InputFile, _ range: Range<Int>) async -> AEAError? {
+        switch kind {
+        case .sha1: await RangeDigestCheck<SHA1>(file: file, range: range, expected: digest, what: what).run()
+        case .sha256: await RangeDigestCheck<SHA256>(file: file, range: range, expected: digest, what: what).run()
+        case .sha512: await RangeDigestCheck<SHA512>(file: file, range: range, expected: digest, what: what).run()
+        case .md5: await RangeDigestCheck<MD5>(file: file, range: range, expected: digest, what: what).run()
+        }
+    }
+}
+
 /// The digest of a range of a file compared with the one its container states (a `.xip`'s content, an RPM's payload):
 /// positioned reads of up to 4 MiB into one buffer, made once, run as a child task beside the decoding.
 struct RangeDigestCheck<Hash: HashFunction>: Sendable {

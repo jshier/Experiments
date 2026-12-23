@@ -1,7 +1,10 @@
+import Disk
 import Foundation
 
 /// The `unwrap` command the app embeds (`Contents/Helpers/unwrap`), installed as a symbolic link in a directory on the
 /// `PATH`, as Settings' Command Line tab does: the link leads into the app, so the command updates with it.
+///
+/// Its calls wait for the disk: ``LiveCommandLineInstaller`` makes them off the main actor.
 ///
 /// Installing changes only a link: nothing there, or a link to another copy of Unwrap's tool (the app moved, another
 /// build), which it replaces. Anything else at the link's path (another program named `unwrap`) is left alone.
@@ -30,6 +33,7 @@ public struct CommandLineTool: Sendable {
 
     /// The tool in `bundle`, linked from `directory`; `nil` when the bundle has none.
     public static func embedded(in bundle: Bundle = .main, directory: URL = defaultDirectory) -> CommandLineTool? {
+        MainThreadCalls.note("looking for the command")
         let tool = bundle.bundleURL.appending(path: bundlePath, directoryHint: .notDirectory)
         guard FileManager.default.isExecutableFile(atPath: tool.path(percentEncoded: false)) else { return nil }
         return CommandLineTool(tool: tool, directory: directory)
@@ -73,6 +77,7 @@ public struct CommandLineTool: Sendable {
 
     /// The state, and the link's destination as written (`nil` when the path isn't a link), from one read.
     private func inspect() -> (state: State, destination: String?) {
+        MainThreadCalls.note("looking at the command's link")
         let files = FileManager.default
         guard let destination = try? files.destinationOfSymbolicLink(atPath: link.path(percentEncoded: false)) else {
             // `attributesOfItem` doesn't follow a link: anything there that isn't a link.
@@ -228,6 +233,7 @@ public struct CommandLineTool: Sendable {
 
     /// Runs ``administratorScript(_:privileged:)`` through `osascript` (a process of its own: the prompt doesn't block
     /// the app's main thread, which `NSAppleScript` wants). Throws ``Failure/cancelled`` when the prompt is cancelled.
+    @concurrent
     public func runAsAdministrator(_ action: Action, privileged: Bool = true) async throws(Failure) {
         guard !isTranslocated || action == .uninstall else { throw .translocated }
         guard let script = administratorScript(action, privileged: privileged) else {

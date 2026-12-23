@@ -91,6 +91,53 @@ Utility's Xcode times there are still 1.2's, from macOS 27.2.1.
 New here: file types for `.cab`, `.lzh`/`.lha`/`.lzs`, `.deb`, `.rpm`, `.zipx`, and a split set's first part (`.001`, `.z01`; as an alternate, like
 `.a`); an archive's own problems shown in the inspector and as an expansion's warning.
 
+## 2026-12-23: 1.5.0's app (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, quiet)
+
+`mise run bench --rounds 3` on the Release build, the expansion alone as the app logs it, archives read from the disk, the fastest of three: an SDK tree in 0.15–0.26 s in
+every format, big.7z 0.74, sg2's seven volumes 0.75, howfar.rar 1.21, code4bench.rar 2.64; a sparse tar 0.06, a 52 MB `winmail.dat` 0.013. Xcode 27.3's release candidates, the faster of two:
+`.xip` 10.2 s and `.aea` 9.0 s (12.1 and 10.5 until the app quits). The tool against 1.4.0 on the `.xip`, eight runs each in both orders: 10.65 s against 10.75 (medians), 1,387 G
+instructions each. The comparison with every other tool is in `COMPARISONS.md`.
+
+## 2026-12-22, night: what a launch costs, by stage, and a folder check that started CarbonCore
+
+Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3–10: instructions and page faults, the fewest of 21 launches.
+
+`ArchiveFormat.isFolder` asked Foundation (`URL.resourceValues`) whether a `.pkg` is a folder, and a process's first such question starts CoreServices and
+CarbonCore, which lists every mounted volume. It's `lstat` now: 3.2 M instructions, 52 faults, and 35 system calls fewer for each `.pkg`.
+
+| M instructions / faults | Before | Now | `pkgutil` |
+|---|--:|--:|--:|
+| extract `scripts-only.pkg` (3.6 KB) | 64.6 / 846 | 61.4 / 795 | 54.2 / 343 |
+| extract `links.pkg` (7 KB) | 78.5 / 865 | 75.3 / 806 | 83.1 / 384 |
+
+Where the 61.4 M go: a C program that returns takes 8.3; linking what `unwrap` links, 22.5; binding its 1,543 imported symbols, 45.6 (libswiftCore's 1,024 are 11.7 M,
+libSystem's 166 are 8.1); `main` at 46.5; parsing 2.2; opening 2.2; extracting four files and two folders 8.9; ending 0.1.
+
+**What's left is Foundation, 10 to 14 M and about 1.5 ms**, and only if it leaves entirely: argument-parser imports it (`LocalizedError`, `JSONEncoder`), and so do the
+progress rows' localized byte counts and lists, for which no other system formatter gives the same text. With the parser as it is, taking it out of our own
+modules saves 1.5–1.8 M: not done. No linker option helps (`-dead_strip_dylibs`, `-delay_framework`, stripping, 16 KB signature pages).
+
+## 2026-12-22, evening: `unwrap` and `nunzip` with argument-parser's `@DirectParsing`
+
+Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4–5. The same sources built twice: on the fork's `unwrap` branch at 1f4b386, and at
+c8db78e with `@DirectParsing` on every command and option group. 25 launches each, in turn, `/usr/bin/time -l`; millions of instructions, the
+minimum (a 4 KB ZIP where one is named).
+
+| Command | Before | After | |
+|---|--:|--:|--:|
+| `unwrap --version` | 60.2 | 53.4 | −11% |
+| `unwrap list X.zip` | 60.8 | 55.3 | −9% |
+| `unwrap test X.zip` | 198.6 | 193.0 | −3% |
+| `unwrap extract -d DIR X.zip` | 220.6 | 212.2 | −4% |
+| `unwrap list --nope X.zip` (refused) | 72.8 | 54.8 | −25% |
+| `unwrap extract --help` | 77.3 | 55.6 | −28% |
+| `unwrap --generate-completion-script zsh` | 138.0 | 63.1 | −54% |
+| `nunzip -l X.zip` | 56.8 | 53.5 | −6% |
+| `nunzip --help` | 59.3 | 53.0 | −11% |
+
+Output, errors, and exit status of 67 command lines (every help screen, refusals, completion scripts, `--experimental-dump-help`) are the same, byte for
+byte. The program is 0.5% larger. Not timed on a quiet machine, nor against other tools: the full comparison comes with the next release.
+
 ## 2026-12-22, after 1.4.0: `unwrap` on the argument-parser branch
 
 Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4. The same sources on argument-parser 1.8.2 and on the fork's
