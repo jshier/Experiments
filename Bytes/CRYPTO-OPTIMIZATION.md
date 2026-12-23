@@ -117,7 +117,7 @@ every API follows. The general mechanism of package traits and builds is [OPTIMI
 | Protocols | `HPKE`, `TLSCipherSuite`, `TLSKeySchedule`, `TLSTrafficKeys`, `TLSRecordProtection`, `TLSRecordSealer`, `TLSRecordOpener` | hybrid public-key encryption; TLS 1.3 record stages |
 | Encodings | `X509Certificate` and its parts, `ASN1ObjectIdentifier`, `X509Time`, `PEM` | certificates parsed in place, PEM |
 | Secrets | `SecretBytes`, `secureZero(_:)`, `constantTimeEquals(_:_:)`, `PasswordEncoding` | wiping, comparison, password forms |
-<!-- src: public declarations in Bytes/Sources/BytesCrypto at 903ac2a -->
+<!-- src: public declarations in Bytes/Sources/BytesCrypto at b066da7 -->
 
 Inside the module, the parts build on each other like this (one arrow for each use; the multi-core forms use the two
 AEADs and AES):
@@ -1220,7 +1220,7 @@ There is no competitor row: no other library in the comparison has a TLS 1.3 rec
 | `TLSRecordOpener.maximumUnitByteCount`, `minimumOutputCapacity` | static vars | 16,645 and 16,624 bytes: a whole record, and its body |
 | `TLSRecordOpener.reset()`, `reset(sequence:)`, `transform(_:into:flush:)` | methods | the conformance; a sequence set for a replay |
 
-<!-- src: TLS.swift and TLSRecord.swift public declarations at 903ac2a; 16,645 = 5 + 2¹⁴ + 256 and 16,624 = 2¹⁴ + 256 − 16 (TLSRecord.headerSize, maximumEncrypted, tagSize) -->
+<!-- src: TLS.swift and TLSRecord.swift public declarations at b066da7; 16,645 = 5 + 2¹⁴ + 256 and 16,624 = 2¹⁴ + 256 − 16 (TLSRecord.headerSize, maximumEncrypted, tagSize) -->
 
 ### 2.9 Encodings and certificates
 

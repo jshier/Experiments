@@ -10773,7 +10773,7 @@ checks folded away (`ld3` and `st4` for Base64).
 <!-- src: MQTT/Benchmarks/RESULTS.md "The views against the conventional code" (8.6x one core, 18.6x all cores) and (3–4 allocations per packet); LESSONS.md "Vectorization on ARM64" first bullet -->
 The price is that lifetime annotations are still experimental: each package turns on `Lifetimes`, the attribute is
 spelled `@_lifetime`, and a few dozen lines override a lifetime by hand (`_overrideLifetime`, section 3.4).
-<!-- src: Bytes/Package.swift `.enableExperimentalFeature("Lifetimes")`; git grep _overrideLifetime at 903ac2a: 33 lines, 19 files -->
+<!-- src: Bytes/Package.swift `.enableExperimentalFeature("Lifetimes")`; git grep _overrideLifetime at b066da7: 33 lines, 19 files -->
 
 #### 2.2 Noncopyable types and leases
 
@@ -11052,7 +11052,7 @@ public func bytes(_ range: Range<Int>) -> RawSpan {
 **Cost.** A few dozen lines use `_overrideLifetime`, and the missing "span held by a class" shapes NativeZip's decoder
 and content source, Disk's storage, NativeAEA's pool regions, and HTTPBytes' decoded-field views. Every package also
 enables the experimental `Lifetimes` feature, so each use of `@_lifetime` is a source-breaking risk.
-<!-- src: git grep _overrideLifetime at 903ac2a (33 lines, 19 files); Writeups/Library-Survey-2026-11-23.md row 4 -->
+<!-- src: git grep _overrideLifetime at b066da7 (33 lines, 19 files); Writeups/Library-Survey-2026-11-23.md row 4 -->
 
 **Proposal.** "Compile-time lifetime dependency annotations" ([swift-evolution PR
 3145](https://github.com/swiftlang/swift-evolution/pull/3145)) would spell `@lifetime` without the underscore. It is an

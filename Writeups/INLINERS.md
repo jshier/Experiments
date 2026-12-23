@@ -847,7 +847,7 @@ every benchmark binary, with the same instruction counts, except one read that r
 internal helper is a thunk to a signature-optimized copy that exists only because the library emits the generic caller. On
 non-generic code that isn't inlined, `@export(implementation)` makes each client compile its own copy, so non-generic API
 stays `@inlinable`. Bytes has 684 `@export(implementation)` annotations and no `@export(interface)`.
-<!-- src: Bytes/Benchmarks/RESULTS.md "2026-12-05, M3 Ultra: a benchmark pass, `@export`, and bounds that wrapped"; count: git grep -ho "@export(implementation)" 903ac2a -- Bytes/Sources | wc -l (684), "@export(interface)" (0) -->
+<!-- src: Bytes/Benchmarks/RESULTS.md "2026-12-05, M3 Ultra: a benchmark pass, `@export`, and bounds that wrapped"; count: git grep -ho "@export(implementation)" b066da7 -- Bytes/Sources | wc -l (684), "@export(interface)" (0) -->
 
 ### Default CMO is load-bearing; more isn't better
 
