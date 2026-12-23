@@ -1,0 +1,69 @@
+import Foundation
+
+enum Transport: String { case http1 = "HTTP1", tls = "TLS", http2 = "HTTP2", http3 = "HTTP3" }
+
+/// A request the libraries make and what must come back. The servers are `../servers`', in processes of their own: what's
+/// counted here is the clients'.
+struct Exchange: Sendable {
+    enum Body { case none, small, large, medium }
+
+    var name: String
+    var transport = Transport.http1
+    var port: Int
+    var path: String
+    var body = Body.none
+    /// The response body's size, decoded.
+    var expected: Int
+    var decodes = false
+    /// Whether the response's body is taken as it comes, rather than whole.
+    var isLarge = false
+    /// Requests an iteration makes, and how many at a time.
+    var count = 1
+    var width = 1
+
+    var url: String { "\(transport == .http1 ? "http://127.0.0.1" : "https://localhost"):\(port)\(path)" }
+    /// An iteration makes all of its requests.
+    var fullName: String { "\(transport.rawValue) \(name)\(count == 1 ? "" : " ×\(count)")" }
+
+    var bytes: [UInt8]? {
+        switch body {
+        case .none: nil
+        case .small: Self.small
+        case .medium: Self.medium
+        case .large: Self.large
+        }
+    }
+
+    static let directory = NSHomeDirectory() + "/Scratch/swurl.noindex/nginx", roots = directory + "/ca/ca.pem"
+    private static let small = [UInt8](repeating: 0x61, count: 1 << 10), medium = [UInt8](repeating: 0x61, count: 20 << 20)
+    private static let large = [UInt8](repeating: 0x61, count: 100 << 20)
+    private static let hundred = 100 << 20
+
+    static let all: [Exchange] = [
+        // On a kept connection.
+        Exchange(name: "GET 13 B", port: 18081, path: "/small", expected: 13, count: 1000),
+        Exchange(name: "GET 2 KB of JSON", port: 18081, path: "/api", expected: 2055, count: 1000),
+        Exchange(name: "POST 1 KB", port: 18082, path: "/", body: .small, expected: 5, count: 1000),
+        // (Few: a closed connection's port rests for a while.)
+        Exchange(name: "GET 13 B, new connections", port: 18486, path: "/small", expected: 13, count: 100),
+        Exchange(name: "GET 13 B, 16 at a time", port: 18081, path: "/small", expected: 13, count: 1600, width: 16),
+        Exchange(name: "GET 100 MB", port: 18081, path: "/100m.txt", expected: hundred, isLarge: true),
+        Exchange(name: "GET 100 MB, chunked", port: 18081, path: "/chunked/100m.txt", expected: hundred, isLarge: true),
+        Exchange(name: "GET 100 MB, gzip", port: 18081, path: "/gz/100m.txt", expected: hundred, decodes: true, isLarge: true),
+        Exchange(name: "POST 100 MB", port: 18082, path: "/", body: .large, expected: 10),
+
+        Exchange(name: "GET 13 B", transport: .tls, port: 18485, path: "/small", expected: 13, count: 1000),
+        Exchange(name: "GET 13 B, new connections", transport: .tls, port: 18487, path: "/small", expected: 13, count: 100),
+        Exchange(name: "GET 100 MB", transport: .tls, port: 18485, path: "/100m.txt", expected: hundred, isLarge: true),
+        Exchange(name: "POST 100 MB", transport: .tls, port: 18485, path: "/sink", body: .large, expected: 10),
+
+        Exchange(name: "GET 13 B", transport: .http2, port: 18483, path: "/small", expected: 13, count: 1000),
+        Exchange(name: "GET 13 B, 16 at a time", transport: .http2, port: 18483, path: "/small", expected: 13, count: 1600, width: 16),
+        Exchange(name: "GET 100 MB", transport: .http2, port: 18483, path: "/100m.txt", expected: hundred, isLarge: true),
+        Exchange(name: "POST 20 MB", transport: .http2, port: 18483, path: "/keep", body: .medium, expected: 9),
+
+        Exchange(name: "GET 13 B", transport: .http3, port: 18483, path: "/small", expected: 13, count: 1000),
+        Exchange(name: "GET 100 MB", transport: .http3, port: 18483, path: "/100m.txt", expected: hundred, isLarge: true),
+        Exchange(name: "POST 20 MB", transport: .http3, port: 18483, path: "/keep", body: .medium, expected: 9),
+    ]
+}

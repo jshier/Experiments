@@ -1,0 +1,119 @@
+#!/bin/bash
+# servers — the nginx (brew's) that `compare` and the library benchmarks measure against, on the loopback interface.
+#
+# usage: ./servers start [--log] | stop | log
+#
+# start: makes what it serves in ~/Scratch/swurl.noindex/nginx (files, a root and a server certificate) and starts it, or
+#        gives a running one this configuration. Prints "started" when it wasn't running: whoever started it stops it.
+#        --log keeps a line for each request: port, protocol, status, bytes received (head and body), body bytes sent, path.
+# log:   prints those lines, and empties the log.
+#
+#   18081  HTTP/1.1, and HTTP/2 unasked     18483  TLS: HTTP/1.1, HTTP/2, HTTP/3 (UDP)
+#   18485  TLS, HTTP/1.1 only               18484  TLS 1.2, HTTP/1.1 only
+#   18082  HTTP/1.1, uploads only: reads a body whole and answers with its length (`Tests/Servers/Sink`)
+#   18486  a connection for each request    18487  the same with TLS, a full handshake each time
+#
+# Paths: /small (13 bytes), /api (2 KB of JSON under a dozen fields), /1g, /100m.txt, /chunked/100m.txt, /gz/100m.txt
+# (compressed), /sink (an upload, passed on to 18082 as it comes), /keep (the same once nginx has it whole).
+set -euo pipefail
+cd "$(dirname "$0")"
+root="$(cd .. && pwd)"
+work="$HOME/Scratch/swurl.noindex/nginx"
+
+running() { [[ -f "$work/nginx.pid" ]] && kill -0 "$(cat "$work/nginx.pid")" 2> /dev/null; }
+sink_running() { [[ -f "$work/sink.pid" ]] && kill -0 "$(cat "$work/sink.pid")" 2> /dev/null; }
+stop_sink() { ! sink_running || kill "$(cat "$work/sink.pid")"; rm -f "$work/sink.pid"; }
+
+case "${1:-}" in
+    start) ;;
+    stop) ! running || nginx -c "$work/nginx.conf" -s stop; stop_sink; exit 0 ;;
+    log) sleep 0.05; cat "$work/logs/requests.log"; : > "$work/logs/requests.log"; exit 0 ;;
+    -h|--help) sed -n '2,20s/^# \{0,1\}//p' "$0"; exit 0 ;;
+    *) sed -n '4s/^# //p' "$0" >&2; exit 2 ;;
+esac
+command -v nginx > /dev/null || { echo "servers: needs nginx: brew install nginx" >&2; exit 2; }
+log=off
+[[ "${2:-}" != --log ]] || log="$work/logs/requests.log line"
+
+mkdir -p "$work/www" "$work/logs" "$work/tmp"
+[[ -f "$work/www/small" ]] || printf 'hello, world\n' > "$work/www/small"
+[[ -s "$work/www/1g" ]] || head -c 1073741824 /dev/urandom > "$work/www/1g"
+[[ -s "$work/www/100m.txt" ]] || { cat "$root"/*.md "$root"/*/RESULTS.md > "$work/text"; for _ in {1..200}; do cat "$work/text" 2> /dev/null || break; done; } | head -c 104857600 > "$work/www/100m.txt" || true
+[[ -f "$work/www/100m.txt.gz" ]] || gzip -9 -k "$work/www/100m.txt"
+[[ -s "$work/20m" ]] || head -c 20971520 "$work/www/100m.txt" > "$work/20m"
+[[ -s "$work/www/api" ]] || {
+    printf '{"items":['
+    for item in {1..20}; do
+        [[ $item == 1 ]] || printf ','
+        printf '{"id":%d,"name":"Item number %d","price":%d.99,"tags":["one","two"],"available":true,"url":"/items/%d"}' "$item" "$item" "$item" "$item"
+    done
+    printf ']}'
+} > "$work/www/api"
+# A root and a server certificate of its own.
+if [[ ! -f "$work/ca/server.pem" ]]; then
+    mkdir -p "$work/ca"
+    (
+        cd "$work/ca"
+        openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+        openssl req -x509 -new -key ca.key -sha256 -days 365 -subj "/CN=swurl test root" \
+            -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" -out ca.pem
+        openssl ecparam -name prime256v1 -genkey -noout -out server.key
+        openssl req -new -key server.key -subj "/CN=localhost" -out server.csr
+        printf "%s\n" "subjectAltName=DNS:localhost,DNS:*.swurl.test,IP:127.0.0.1" "basicConstraints=critical,CA:FALSE" \
+            "keyUsage=critical,digitalSignature" "extendedKeyUsage=serverAuth" > server.ext
+        openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 300 -sha256 -extfile server.ext -out server.pem
+    ) 2> /dev/null
+fi
+# What every server has.
+cat > "$work/paths.conf" <<CONF
+root $work/www;
+location /sink { proxy_request_buffering off; proxy_http_version 1.1; proxy_pass http://127.0.0.1:18082/; }
+location /keep { client_body_buffer_size 32m; proxy_http_version 1.1; proxy_pass http://127.0.0.1:18082/; }
+location /chunked/ { alias $work/www/; ssi on; ssi_types *; }
+location /gz/ { alias $work/www/; gzip_static always; gunzip off; }
+location = /api {
+  default_type application/json; add_header Cache-Control "private, max-age=0, must-revalidate"; add_header Vary "Accept-Encoding, Origin";
+  add_header X-Request-Id 7f3c2a90-5b1e-4f0e-9d7a-2b8c1f6e4d53; add_header Strict-Transport-Security "max-age=31536000; includeSubDomains";
+  add_header X-Content-Type-Options nosniff; add_header Access-Control-Allow-Origin "https://example.com";
+}
+CONF
+certificate="ssl_certificate $work/ca/server.pem; ssl_certificate_key $work/ca/server.key;"
+cat > "$work/nginx.conf" <<CONF
+worker_processes 4; pid $work/nginx.pid; error_log $work/logs/error.log crit;
+events { worker_connections 1024; }
+http {
+  log_format line '\$server_port \$server_protocol \$status \$request_length \$body_bytes_sent \$request_uri';
+  access_log $log; sendfile on; tcp_nopush on; keepalive_requests 1000000; client_max_body_size 0;
+  client_body_temp_path $work/tmp; proxy_temp_path $work/tmp; fastcgi_temp_path $work/tmp; uwsgi_temp_path $work/tmp; scgi_temp_path $work/tmp;
+  server { listen 127.0.0.1:18081 backlog=1024; http2 on; include $work/paths.conf; }
+  server {
+    listen 127.0.0.1:18483 ssl; listen 127.0.0.1:18483 quic reuseport; http2 on; http3 on; quic_gso off; http3_stream_buffer_size 1m;
+    ssl_protocols TLSv1.2 TLSv1.3; $certificate include $work/paths.conf;
+  }
+  server { listen 127.0.0.1:18484 ssl; ssl_protocols TLSv1.2; $certificate include $work/paths.conf; }
+  server { listen 127.0.0.1:18485 ssl; ssl_protocols TLSv1.3; $certificate include $work/paths.conf; }
+  server { listen 127.0.0.1:18486 backlog=1024; keepalive_timeout 0; include $work/paths.conf; }
+  server {
+    listen 127.0.0.1:18487 ssl backlog=1024; keepalive_timeout 0; ssl_protocols TLSv1.3; ssl_session_tickets off; ssl_session_cache off;
+    $certificate include $work/paths.conf;
+  }
+}
+CONF
+# (The binary is made again when its source is newer.)
+sources=(Benchmarks/Benchmarks/SwurlBenchmarks/Server.swift Tests/Servers/Sink/main.swift)
+if [[ ! -x "$work/sink" || "${sources[0]}" -nt "$work/sink" || "${sources[1]}" -nt "$work/sink" ]]; then
+    stop_sink
+    swiftc -O -swift-version 6 "${sources[@]}" -o "$work/sink"
+fi
+if running; then
+    nginx -c "$work/nginx.conf" -s reload
+    sleep 1
+else
+    nginx -c "$work/nginx.conf"
+    echo started
+fi
+if ! sink_running; then
+    "$work/sink" 18082 > /dev/null 2>&1 &
+    echo $! > "$work/sink.pid"
+    until nc -z 127.0.0.1 18082 2> /dev/null; do sink_running; done
+fi

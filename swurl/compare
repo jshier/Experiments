@@ -1,132 +1,193 @@
 #!/bin/bash
-# compare — swurl against curl as whole programs, on local servers: instructions, cycles, time, and memory for each
-# (Tools/compare-runs), interleaved.
+# compare — swurl against curl, wget, xh, and nscurl as whole programs, on local servers: instructions, cycles, time, and memory
+# for each (Tools/compare-runs), interleaved.
 #
-# usage: ./compare [--rounds N] [ROW...]
+# usage: ./compare [--check] [--rounds N] [--tools "NAME..."] [ROW...]
 #
 # Rows: small (a 13-byte GET), many (100 GETs on one connection), file (1 GB to a file), null (1 GB to /dev/null), pipe (1 GB
-# through a pipe), chunked (100 MB in small chunks), gzip (100 MB compressed), upload (1 GB from a file), post (20 MB of -d
-# data); the same with TLS 1.3 and a verified certificate: tls-small, tls-many, tls-null, tls-file,
-# tls-upload; with HTTP/2: h2-small, h2-many, h2-null, h2-file, h2-upload (20 MB); and with HTTP/3, beside brew's curl only: h3-small, h3-many,
-# h3-null, h3-file, h3-upload (20 MB). Default: all.
+# into a pipe), chunked (100 MB in small chunks), gzip (100 MB of text, decoded to a file), upload (1 GB from a file), post
+# (20 MB from a file as a POST); over TLS 1.3: tls-small, tls-many, tls-null, tls-file, tls-upload; over HTTP/2: h2-small,
+# h2-many, h2-null, h2-file, h2-upload (20 MB); over HTTP/3: h3-small, h3-many, h3-null, h3-file, h3-upload (20 MB). Default: all.
 #
-# Starts nginx (brew's) on 127.0.0.1:18081 with files it makes in ~/Scratch/swurl.noindex/nginx, and stops it if it started it.
-# References: /usr/bin/curl, and brew's curl. Build swurl first: mise run build.
+# --check: instead of timing, runs each command once and checks what it wrote against the file, how much of an upload arrived,
+# and which protocol the server saw. (nscurl exits 0 even for a command line it refuses.) Exit 1 if any is wrong.
+#
+# Tools: swurl, curl (macOS's), brew (brew's curl), wget and xh (brew's), nscurl (macOS's, on URLSession); those not installed are
+# left out, and so is a tool from the rows it can't do: wget has HTTP/1.1 only, brew's xh no HTTP/3, macOS's curl no HTTP/3, and xh and
+# nscurl take one URL. nscurl can't be given a root certificate, so it alone doesn't check the server's (-k). xh saves with -d,
+# without which it holds the whole body in memory, except compressed ones, which -d doesn't ask for.
+#
+# The servers are ./servers', stopped at the end if they weren't running. Build swurl first: mise run build.
 set -euo pipefail
 cd "$(dirname "$0")"
 root="$(cd .. && pwd)"
 work="$HOME/Scratch/swurl.noindex/nginx"
 swurl="${SWURL:-$PWD/.build/release/swurl}"
-curls=("curl=/usr/bin/curl" "brew=/opt/homebrew/opt/curl/bin/curl")
-base=http://127.0.0.1:18081
-secure=https://localhost:18483
-ca="-s --http1.1 --cacert $work/ca/ca.pem"
-h2="-s --http2 --cacert $work/ca/ca.pem"
-h3="-s --http3-only --cacert $work/ca/ca.pem"
-rounds=5
-if [[ "${1:-}" == --rounds ]]; then rounds="$2"; shift 2; fi
-if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then sed -n '2,16s/^# \{0,1\}//p' "$0"; exit 0; fi
+plain=http://127.0.0.1:18081 sink=http://127.0.0.1:18082 tls=https://localhost:18485 secure=https://localhost:18483
+ca="$work/ca/ca.pem"
+rounds=5 check='' tools="swurl curl brew wget xh nscurl"
+while [[ "${1:-}" == -* ]]; do
+    case "$1" in
+        --rounds) rounds="$2"; shift 2 ;;
+        --tools) tools="$2"; shift 2 ;;
+        --check) check=1; shift ;;
+        -h|--help) sed -n '2,23s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        *) echo "compare: unknown option $1" >&2; exit 2 ;;
+    esac
+done
 rows=("$@")
 [[ ${#rows[@]} -gt 0 ]] || rows=(small many file null pipe chunked gzip upload post tls-small tls-many tls-null tls-file tls-upload h2-small h2-many h2-null h2-file h2-upload h3-small h3-many h3-null h3-file h3-upload)
 [[ -x "$swurl" ]] || { echo "compare: build it first: mise run build" >&2; exit 2; }
 
-mkdir -p "$work/www" "$work/logs" "$work/tmp"
-[[ -f "$work/www/small" ]] || printf 'hello, world\n' > "$work/www/small"
-[[ -s "$work/www/1g" ]] || head -c 1073741824 /dev/urandom > "$work/www/1g"
-[[ -s "$work/www/100m.txt" ]] || { cat "$root"/*.md "$root"/*/RESULTS.md > "$work/text"; for _ in {1..200}; do cat "$work/text" 2> /dev/null || break; done; } | head -c 104857600 > "$work/www/100m.txt" || true
-[[ -f "$work/www/100m.txt.gz" ]] || gzip -9 -k "$work/www/100m.txt"
-[[ -s "$work/20m" ]] || head -c 20971520 "$work/www/100m.txt" > "$work/20m"
-# A root and a server certificate of its own.
-if [[ ! -f "$work/ca/server.pem" ]]; then
-    mkdir -p "$work/ca"
-    (
-        cd "$work/ca"
-        openssl ecparam -name prime256v1 -genkey -noout -out ca.key
-        openssl req -x509 -new -key ca.key -sha256 -days 365 -subj "/CN=swurl test root" \
-            -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" -out ca.pem
-        openssl ecparam -name prime256v1 -genkey -noout -out server.key
-        openssl req -new -key server.key -subj "/CN=localhost" -out server.csr
-        printf "%s\n" "subjectAltName=DNS:localhost,DNS:*.swurl.test,IP:127.0.0.1" "basicConstraints=critical,CA:FALSE" \
-            "keyUsage=critical,digitalSignature" "extendedKeyUsage=serverAuth" > server.ext
-        openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 300 -sha256 -extfile server.ext -out server.pem
-    ) 2> /dev/null
-fi
-cat > "$work/nginx.conf" <<CONF
-worker_processes 4; pid $work/nginx.pid; error_log $work/logs/error.log crit;
-events { worker_connections 1024; }
-http {
-  access_log off; sendfile on; tcp_nopush on; keepalive_requests 1000000; client_max_body_size 0;
-  client_body_temp_path $work/tmp; proxy_temp_path $work/tmp; fastcgi_temp_path $work/tmp; uwsgi_temp_path $work/tmp; scgi_temp_path $work/tmp;
-  server {
-    listen 127.0.0.1:18081 backlog=1024; http2 on; root $work/www;
-    # A body read and dropped (proxied to the server below, which answers 200).
-    location /sink { proxy_request_buffering off; proxy_http_version 1.1; proxy_pass http://127.0.0.1:18082/; }
-    # Without a length: chunked.
-    location /chunked/ { alias $work/www/; ssi on; ssi_types *; }
-    location /gz/ { alias $work/www/; gzip_static always; gunzip off; }
-  }
-  # The same with TLS, by certificates made here (ca/ca.pem is their root).
-  server {
-    listen 127.0.0.1:18483 ssl; listen 127.0.0.1:18483 quic reuseport; http2 on; http3 on; quic_gso off; http3_stream_buffer_size 1m; ssl_protocols TLSv1.2 TLSv1.3; ssl_certificate $work/ca/server.pem; ssl_certificate_key $work/ca/server.key;
-    root $work/www; location /sink { proxy_request_buffering off; proxy_http_version 1.1; proxy_pass http://127.0.0.1:18082/; }
-    # A body read whole before anything answers: over HTTP/2 and HTTP/3 an early answer ends the upload.
-    location /keep { client_body_buffer_size 32m; proxy_http_version 1.1; proxy_pass http://127.0.0.1:18082/; }
-  }
-  server { listen 127.0.0.1:18484 ssl; ssl_protocols TLSv1.2; ssl_certificate $work/ca/server.pem; ssl_certificate_key $work/ca/server.key; root $work/www; }
-  server { listen 127.0.0.1:18082; location / { client_body_buffer_size 1m; client_body_in_file_only off; return 200 "ok"; } }
-}
-CONF
-started=
-if ! { [[ -f "$work/nginx.pid" ]] && kill -0 "$(cat "$work/nginx.pid")" 2> /dev/null; }; then
-    nginx -c "$work/nginx.conf"
-    started=1
-else
-    nginx -c "$work/nginx.conf" -s reload
-    sleep 1
-fi
-trap '[[ -z "$started" ]] || nginx -c "$work/nginx.conf" -s stop' EXIT
-
+started="$(./servers start ${check:+--log})"
 out="$(mktemp -d "$work/tmp/out.XXXXXX")"
-run() { # ROW ARGS [CURL]: CURL is the only one beside swurl
-    local row="$1" args="$2" commands=() name
-    commands=("swurl-$row=$swurl ${args//OUT/$out/swurl}")
-    for entry in "${curls[@]}"; do
-        name="${entry%%=*}"
-        [[ -z "${3:-}" || "$3" == "$name" ]] || continue
-        [[ -x "${entry#*=}" ]] && commands+=("$name-$row=${entry#*=} ${args//OUT/$out/$name}")
-    done
-    "$root/Tools/compare-runs" --rounds "$rounds" "${commands[@]}" 2> /dev/null
-    rm -f "$out"/swurl "$out"/curl "$out"/brew
+trap '[[ -z "$started" ]] || ./servers stop; rm -f "$out"/{body,stdout}; rmdir "$out"' EXIT
+
+path() {
+    case "$1" in
+        swurl) echo "$swurl" ;;
+        curl) echo /usr/bin/curl ;;
+        brew) echo /opt/homebrew/opt/curl/bin/curl ;;
+        nscurl) echo /usr/bin/nscurl ;;
+        *) echo "/opt/homebrew/bin/$1" ;;
+    esac
 }
-many="$(for _ in {1..100}; do printf '%s/small ' "$base"; done)"
+
+# command TOOL ROW: the command line, or nothing if the tool can't do the row.
+command_line() {
+    local tool="$1" protocol='' kind="$2" base="$plain" flags='' upload="$sink/"
+    case "$kind" in
+        tls-*) protocol=tls base="$tls" upload="$tls/sink" ;;
+        h2-*) protocol=h2 base="$secure" upload="$secure/keep" ;;
+        h3-*) protocol=h3 base="$secure" upload="$secure/keep" ;;
+    esac
+    kind="${kind#*-}"
+    local body="$work/www/1g"
+    [[ "$protocol" != h[23] ]] || body="$work/20m"
+    local many
+    many="$(for _ in {1..100}; do printf '%s/small ' "$base"; done)"
+    case "$tool" in
+        swurl|curl|brew)
+            case "$protocol" in
+                tls) flags="--http1.1 --cacert $ca" ;;
+                h2) flags="--http2 --cacert $ca" ;;
+                h3) [[ "$tool" != curl ]] || return 0; flags="--http3-only --cacert $ca" ;;
+            esac
+            case "$kind" in
+                small) flags+=" $base/small" ;;
+                many) flags+=" $many" ;;
+                file) flags+=" -o $out/body $base/1g" ;;
+                null) flags+=" -o /dev/null $base/1g" ;;
+                pipe) flags+=" $base/1g" ;;
+                chunked) flags+=" -o /dev/null $base/chunked/100m.txt" ;;
+                gzip) flags+=" --compressed -o $out/body $base/gz/100m.txt" ;;
+                upload) flags+=" -T $body $upload" ;;
+                post) flags+=" -H Expect: --data-binary @$work/20m $upload" ;;
+            esac
+            flags="-s $flags" ;;
+        wget)
+            [[ "$protocol" != h[23] ]] || return 0
+            case "$kind" in
+                small) flags="-O - $base/small" ;;
+                many) flags="-O - $many" ;;
+                file) flags="-O $out/body $base/1g" ;;
+                null) flags="-O /dev/null $base/1g" ;;
+                pipe) flags="-O - $base/1g" ;;
+                chunked) flags="-O /dev/null $base/chunked/100m.txt" ;;
+                gzip) flags="--compression=gzip -O $out/body $base/gz/100m.txt" ;;
+                upload) flags="-O - --method=PUT --body-file=$body $upload" ;;
+                post) flags="-O - --post-file=$work/20m $upload" ;;
+            esac
+            flags="--no-config --no-hsts -q --ca-certificate=$ca $flags" ;;
+        xh)
+            [[ "$protocol" != h3 && "$kind" != many ]] || return 0
+            case "$kind" in
+                small) flags="-b $base/small" ;;
+                file) flags="-q -d -o $out/body $base/1g" ;;
+                null) flags="-q -d -o /dev/null $base/1g" ;;
+                pipe) flags="-b -S $base/1g" ;;
+                chunked) flags="-q -d -o /dev/null $base/chunked/100m.txt" ;;
+                gzip) flags="-b -o $out/body $base/gz/100m.txt" ;;
+                upload) flags="-b PUT $upload @$body" ;;
+                post) flags="-b POST $upload @$work/20m" ;;
+            esac
+            [[ "$protocol" != h2 ]] || flags="--http-version 2 $flags"
+            flags="-I --verify $ca $flags" ;;
+        nscurl)
+            [[ "$kind" != many ]] || return 0
+            case "$kind" in
+                small) flags="$base/small" ;;
+                file) flags="-o $out/body $base/1g" ;;
+                null) flags="-o /dev/null $base/1g" ;;
+                pipe) flags="$base/1g" ;;
+                chunked) flags="-o /dev/null $base/chunked/100m.txt" ;;
+                gzip) flags="-o $out/body $base/gz/100m.txt" ;;
+                upload) flags="-T $body $upload" ;;
+                post) flags="--post -T $work/20m $upload" ;;
+            esac
+            [[ "$protocol" != h3 ]] || flags="--http3-prior-knowledge $flags"
+            [[ -z "$protocol" ]] || flags="-k $flags" ;;
+    esac
+    local line
+    line="$(path "$tool") $flags"
+    # (A pipe with a reader of its own; the tool stays the process measured.)
+    [[ "$kind" != pipe || -n "$check" ]] || line="exec $line > >(exec cat > /dev/null)"
+    echo "$line"
+}
+
+# What the server saw and what came out, for one command.
+check_one() {
+    local tool="$1" row="$2" line="$3" kind="${2#*-}" requests=1 protocol=HTTP/1.1 problems='' seen size
+    case "$row" in h2-*) protocol=HTTP/2.0 ;; h3-*) protocol=HTTP/3.0 ;; esac
+    rm -f "$out/body"
+    : > "$work/logs/requests.log"
+    /bin/bash -c "$line" > "$out/stdout" 2>&1 || problems+=" exit code $?;"
+    size="$(stat -f %z "$out/stdout")"
+    case "$kind" in
+        small) [[ "$size" == 13 ]] || problems+=" $size bytes out;" ;;
+        many) requests=100; [[ "$size" == 1300 ]] || problems+=" $size bytes out;" ;;
+        file) cmp -s "$out/body" "$work/www/1g" || problems+=" the file differs;" ;;
+        gzip) cmp -s "$out/body" "$work/www/100m.txt" || problems+=" the file differs;" ;;
+        pipe) cmp -s "$out/stdout" "$work/www/1g" || problems+=" the output differs;" ;;
+        upload|post)
+            local expected=20971520
+            [[ "$row" != upload && "$row" != tls-upload ]] || expected=1073741824
+            [[ "$(cat "$out/stdout")" == "$expected" ]] || problems+=" the server got $(head -c 100 "$out/stdout");" ;;
+    esac
+    seen="$(./servers log)"
+    # (Port 18082 keeps no log.)
+    if [[ "$row" != upload && "$row" != post ]]; then
+        [[ "$(grep -c " $protocol 200 " <<< "$seen")" == "$requests" ]] || problems+=" seen: $(head -3 <<< "$seen");"
+        case "$kind" in
+            null) grep -q " 1073741824 /1g" <<< "$seen" || problems+=" seen: $seen;" ;;
+            chunked) [[ "$(cut -d' ' -f5 <<< "$seen")" -ge 104857600 ]] || problems+=" seen: $seen;" ;;
+        esac
+    fi
+    printf '%s\t%s\t%s\n' "$row" "$tool" "${problems:-ok}"
+    [[ -z "$problems" ]]
+}
+
+failed=
 for row in "${rows[@]}"; do
     case "$row" in
-        small) rounds_kept=$rounds; rounds=$((rounds * 5)); run small "-s $base/small"; rounds=$rounds_kept ;;
-        many) run many "-s $many" ;;
-        file) run file "-s -o OUT $base/1g" ;;
-        null) run null "-s -o /dev/null $base/1g" ;;
-        pipe) run pipe "-s $base/1g" ;;
-        chunked) run chunked "-s -o /dev/null $base/chunked/100m.txt" ;;
-        gzip) run gzip "-s --compressed -o OUT $base/gz/100m.txt" ;;
-        upload) run upload "-s -T $work/www/1g $base/sink" ;;
-        post) run post "-s -H Expect: --data-binary @$work/20m $base/sink" ;;
-        h2-small) rounds_kept=$rounds; rounds=$((rounds * 5)); run h2-small "$h2 $secure/small"; rounds=$rounds_kept ;;
-        h2-many) run h2-many "$h2 ${many//$base/$secure}" ;;
-        h2-null) run h2-null "$h2 -o /dev/null $secure/1g" ;;
-        h2-file) run h2-file "$h2 -o OUT $secure/1g" ;;
-        h2-upload) run h2-upload "$h2 -T $work/20m $secure/keep" ;;
-        # (macOS's curl has no HTTP/3.)
-        h3-small) rounds_kept=$rounds; rounds=$((rounds * 5)); run h3-small "$h3 $secure/small" brew; rounds=$rounds_kept ;;
-        h3-many) run h3-many "$h3 ${many//$base/$secure}" brew ;;
-        h3-null) run h3-null "$h3 -o /dev/null $secure/1g" brew ;;
-        h3-file) run h3-file "$h3 -o OUT $secure/1g" brew ;;
-        h3-upload) run h3-upload "$h3 -T $work/20m $secure/keep" brew ;;
-        tls-small) rounds_kept=$rounds; rounds=$((rounds * 5)); run tls-small "$ca $secure/small"; rounds=$rounds_kept ;;
-        tls-many) run tls-many "$ca ${many//$base/$secure}" ;;
-        tls-null) run tls-null "$ca -o /dev/null $secure/1g" ;;
-        tls-file) run tls-file "$ca -o OUT $secure/1g" ;;
-        tls-upload) run tls-upload "$ca -T $work/www/1g $secure/sink" ;;
+        small|many|file|null|pipe|chunked|gzip|upload|post|tls-small|tls-many|tls-null|tls-file|tls-upload|h[23]-small|h[23]-many|h[23]-null|h[23]-file|h[23]-upload) ;;
         *) echo "compare: no row '$row'" >&2; exit 2 ;;
     esac
+    commands=()
+    for tool in $tools; do
+        [[ -x "$(path "$tool")" ]] || continue
+        line="$(command_line "$tool" "$row")"
+        [[ -n "$line" ]] || continue
+        if [[ -n "$check" ]]; then
+            check_one "$tool" "$row" "$line" || failed=1
+        else
+            commands+=("$tool-$row=$line")
+        fi
+    done
+    [[ -z "$check" ]] || continue
+    # (The small ones vary more, and take no time.)
+    count=$rounds
+    [[ "$row" != *small ]] || count=$((rounds * 5))
+    "$root/Tools/compare-runs" --rounds "$count" "${commands[@]}" 2> /dev/null
 done
-rmdir "$out"
+[[ -z "$failed" ]]

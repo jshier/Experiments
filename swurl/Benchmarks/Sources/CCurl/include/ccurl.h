@@ -1,11 +1,24 @@
 #pragma once
 #include <stddef.h>
 
-// A libcurl easy handle that keeps its connection from one request to the next and counts the bytes it receives.
+// A libcurl easy handle that keeps its connection from one request to the next and counts the bytes it receives. The library is
+// macOS's, or another given by its path: brew's has the same symbols, so only one of them can be linked.
 typedef struct ccurl ccurl;
-ccurl *ccurl_make(void);
-void ccurl_free(ccurl *handle);
-// Requests `url`; the body's size, or -1 on failure. With `accepts`, asks for compression and decompresses. With `body`,
-// POSTs it.
-long ccurl_get(ccurl *handle, const char *url, int accepts, const void *body, size_t body_size);
-const char *ccurl_version(void);
+
+typedef struct {
+    const char *library;    // NULL for macOS's
+    const char *url;
+    const char *roots;      // a PEM file, or NULL
+    long version;           // CURL_HTTP_VERSION_…
+    int accepts;            // asks for compression, and decompresses
+    const void *body;       // to POST, or NULL; kept by the caller
+    size_t body_size;
+} ccurl_options;
+
+// NULL if the library can't be loaded.
+ccurl *ccurl_make(const ccurl_options *options);
+// Makes the request: the size of the response's body, or -1 on failure.
+long ccurl_run(ccurl *handle);
+// The last response's: 200, and 2, 3, 30 (HTTP/3) and so on, as CURL_HTTP_VERSION_…
+long ccurl_status(ccurl *handle);
+long ccurl_http_version(ccurl *handle);

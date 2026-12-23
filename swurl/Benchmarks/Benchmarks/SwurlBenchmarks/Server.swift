@@ -2,26 +2,32 @@ import Darwin
 
 /// A server for the benchmarks, in the process: a thread for each connection, answering by path from bytes made beforehand.
 /// `/small` is 13 bytes, `/bytes/N` N of them with a length, `/chunked/N` the same in 4 KiB chunks; a POST's body is read and
-/// `/small` answered. No HTTP library: it finds a head's end and a length, which is all its own clients need.
+/// `/small` answered, or with `countsBodies` how many bytes the body had. No HTTP library: it finds a head's end and a length, which
+/// is all its own clients need. (`../servers` compiles this file too, as where uploads go.)
 final class Server: Sendable {
     let port: UInt16
     /// By path, as bytes: a request is answered without allocating, so that what a benchmark counts is its client's.
     private let responses: [(path: [UInt8], response: [UInt8])]
+    private let countsBodies: Bool
 
-    init(_ paths: [String]) {
+    init(_ paths: [String], port: UInt16 = 0, countsBodies: Bool = false) {
+        self.countsBodies = countsBodies
         responses = paths.map { (Array($0.utf8), Self.response($0)) }
         let listener = socket(AF_INET, SOCK_STREAM, 0)
+        var on: Int32 = 1
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &on, 4)
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)
         address.sin_addr.s_addr = UInt32(0x7F00_0001).bigEndian
+        address.sin_port = port.bigEndian
         var length = socklen_t(MemoryLayout<sockaddr_in>.size)
         withUnsafeMutablePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                precondition(bind(listener, $0, length) == 0 && listen(listener, 16) == 0 && getsockname(listener, $0, &length) == 0)
+                precondition(bind(listener, $0, length) == 0 && listen(listener, 128) == 0 && getsockname(listener, $0, &length) == 0)
             }
         }
-        port = UInt16(bigEndian: address.sin_port)
+        self.port = UInt16(bigEndian: address.sin_port)
         Self.start { [self] in
             while case let connection = accept(listener, nil, nil), connection >= 0 { Self.start { self.serve(connection) } }
         }
@@ -60,14 +66,16 @@ final class Server: Sendable {
                 filled += count
             }
             var remaining = 0
-            if let length = Self.find("ontent-Length: ", in: buffer, headEnd) {
-                var index = length + 15
+            // (Some clients write their fields' names in lowercase.)
+            if let length = Self.find("ength: ", in: buffer, headEnd) {
+                var index = length + 7
                 while buffer[index] &- 0x30 < 10 {
                     remaining = remaining * 10 + Int(buffer[index] - 0x30)
                     index += 1
                 }
             }
             if Self.find("xpect: 100-continue", in: buffer, headEnd) != nil { _ = "HTTP/1.1 100 Continue\r\n\r\n".withCString { send(connection, $0, 25, 0) } }
+            let bodyByteCount = remaining, isCounted = countsBodies && buffer[0] == UInt8(ascii: "P")
             remaining -= filled - headEnd
             // A GET's path starts after its method; everything else is `/small`.
             var chosen = 0
@@ -81,6 +89,11 @@ final class Server: Sendable {
                 remaining -= count
             }
             filled = 0
+            if isCounted {
+                let count = "\(bodyByteCount)\n", answer = "HTTP/1.1 200 OK\r\nContent-Length: \(count.utf8.count)\r\nContent-Type: text/plain\r\n\r\n\(count)"
+                guard answer.withCString({ send(connection, $0, answer.utf8.count, 0) }) == answer.utf8.count else { return }
+                continue
+            }
             var sent = 0
             while sent < responses[chosen].response.count {
                 let count = responses[chosen].response.withUnsafeBytes { send(connection, $0.baseAddress! + sent, $0.count - sent, 0) }

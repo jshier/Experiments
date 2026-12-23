@@ -4467,3 +4467,11 @@ Numbers: `swurl/RESULTS.md`. Design: `swurl/ARCHITECTURE.md`. Plan and review: `
   stranger's connection ID, and a single datagram ended the handshake.
 - **Reviews by someone who didn't write it found what the authors' tests couldn't**, five times out of five that night (HTTP/1.1, TLS 1.3, HTTP/2, HTTP/3,
   QUIC); TLS 1.2's found only small things. Each reviewer built a hostile peer rather than reading alone.
+- **Closed connections slow the next `connect`.** The kernel keeps each for 30 seconds (TIME_WAIT), and a loopback `connect` went from 44 µs with none to
+  185 µs after two thousand, in bare C. Benchmarks that open connections, run one after another, make the last look worst: swurl seemed to take 450–690 µs a request, and took
+  110 with the others' gone (`swurl/fresh-connections` waits for that). A row with much time and little CPU time is waiting: ask for what.
+- **A server that answers an upload early measures each client's manners.** curl, wget, and nscurl went on sending to an nginx that had answered; hyper (xh) gave up with an
+  error. Upload to something that reads it all and answers with the count (`swurl/Tests/Servers/Sink`).
+- **`Tools/compare-runs` sends output to a file**, so a "pipe" row needs its own: `exec TOOL … > >(exec cat > /dev/null)` keeps the tool the process measured.
+- **Give the other libraries their best API**: a delegate that counts, not URLSession's `data(from:)`, which gathers the body; AsyncHTTPClient on NIO's sockets as well as its
+  default on macOS, Network.framework (100 MB in 14 ms and 172).

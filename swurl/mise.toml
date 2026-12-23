@@ -29,11 +29,23 @@ swift test --skip-build --parallel
 '''
 
 [tasks.compare]
-description = "Time the release program against curl, as whole programs"
+description = "Time the release program against curl, wget, xh, and nscurl, as whole programs"
 depends = ["build"]
 run = "./compare"
 
 [tasks.bench]
 description = "Check the benchmarks' thresholds"
 dir = "{{config_root}}/Benchmarks"
-run = "swift package --disable-sandbox benchmark thresholds check"
+run = "swift package --disable-sandbox benchmark thresholds check --target SwurlBenchmarks"
+
+[tasks.libraries]
+description = "Measure swurl against libcurl, URLSession, and AsyncHTTPClient in one process, then those with a connection for each request: `mise run libraries [NAME [ARGS]]`, NAME the baseline to save"
+dir = "{{config_root}}/Benchmarks"
+run = '''
+#!/bin/bash
+set -euo pipefail
+started=$(../servers start)
+trap '[[ -z "$started" ]] || ../servers stop' EXIT
+swift package --disable-sandbox benchmark baseline update "${1:-current}" --no-progress --target LibraryBenchmarks --skip '.*new connections.*' "${@:2}"
+../fresh-connections
+'''

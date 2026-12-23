@@ -1,0 +1,19 @@
+#!/bin/bash
+# fresh-connections — the library benchmarks that make a connection for each request, one library at a time.
+#
+# usage: ./fresh-connections [ROUNDS]     (default 2: the libraries in order, then reversed)
+#
+# The kernel keeps a closed connection for 30 seconds, and `connect` slows as they gather (44 µs with none, 185 µs after two
+# thousand), so in a run of all of them whoever comes last loses. Here each waits until the others' are gone. Prints, for each
+# round and library, the median of 5 times 100 requests. Start ./servers first.
+set -euo pipefail
+cd "$(dirname "$0")/Benchmarks"
+libraries=("swurl" "libcurl" "libcurl \\(brew\\)" "URLSession" "AsyncHTTPClient" "AsyncHTTPClient \\(POSIX\\)")
+for ((round = 1; round <= ${1:-2}; round++)); do
+    for ((index = 0; index < ${#libraries[@]}; index++)); do
+        library="${libraries[$((round % 2 ? index : ${#libraries[@]} - 1 - index))]}"
+        while [[ "$(netstat -anp tcp | grep -c TIME_WAIT || true)" -gt 50 ]]; do sleep 1; done
+        swift package --disable-sandbox benchmark --target LibraryBenchmarks --no-progress --filter "(HTTP1|TLS) GET 13 B, new connections .*: $library" 2> /dev/null \
+            | awk -F '│' -v round="$round" '/new connections/ { name = $0 } /^│ (Time|Instr)/ { gsub(/ +/, " "); print round "\t" name "\t" $2 "\t" $5 }'
+    done
+done

@@ -1,67 +1,171 @@
 # swurl: results
 
-`mise run compare` makes the first table, `mise run bench` checks the gates. How it's built: [ARCHITECTURE.md](ARCHITECTURE.md).
+`mise run compare` makes the first tables, `mise run libraries` the second, and `mise run bench` checks the gates. How it's built: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## 2026-12-23: whole programs against curl
+## 2026-12-23: whole programs against curl, wget, xh, and nscurl
 
-Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5–8. swurl by `mise run build`, macOS's curl (`/usr/bin/curl`), and brew's (8.24.0, OpenSSL,
-ngtcp2), against nginx on the loopback interface; `./compare --rounds 5`, the programs taking turns. Each figure is the least of 5 rounds (25 for the small ones):
-wall time, CPU time, and instructions. The files are random bytes, but for `chunked` and `gzip` (100 MB of text) and `post`.
+Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2–4. swurl by `mise run build`; macOS's curl and brew's (8.24.0, OpenSSL, ngtcp2);
+wget 1.25.0; xh 0.26.3 (Rust's reqwest, rustls); nscurl, macOS's own, on URLSession. `./compare --rounds 5` against nginx on the loopback interface, the programs
+taking turns; uploads go to a small server that reads them whole and answers with their size. Each figure is the least of 5 rounds (25 for 13 bytes).
+`./compare --check` ran every command first: what it wrote compared with the file, its upload's size as the server counted it, and the protocol the server saw.
 
-| | swurl | macOS's curl | brew's curl |
-|---|--:|--:|--:|
-| **HTTP/1.1** | | | |
-| GET, 13 bytes | **54.4 M** | 56.5 M | 119 M |
-| 100 GETs, one connection | 0.01 s, **70.8 M** | 0.02 s, 96.4 M | 0.02 s, 155 M |
-| 1 GB to a file | **0.17 s**, 0.14 s, 1.08 G | 0.33 s, 0.28 s, 2.89 G | 0.30 s, 0.27 s, 2.9 G |
-| 1 GB to `/dev/null` | 0.16 s, **0.07 s**, 0.46 G | **0.15 s**, 0.11 s, 0.91 G | 0.16 s, 0.11 s, 0.93 G |
-| 1 GB through a pipe | **0.16 s**, 0.14 s, 1.0 G | 0.29 s, 0.28 s, 2.95 G | 0.30 s, 0.29 s, 3.02 G |
-| 100 MB in small chunks | 0.07 s, 0.02 s, **0.16–0.27 G** | 0.06 s, 0.02 s, 0.31 G | 0.07 s, 0.03 s, 0.35 G |
-| 100 MB of gzip, decoded | **0.12 s**, 0.11 s, 1.05 G | 0.20 s, 0.19 s, 1.86 G | 0.21 s, 0.20 s, 1.93 G |
-| 1 GB uploaded | **0.17 s**, 0.15 s, 1.39 G | 0.27 s, 0.26 s, 2.16 G | 0.28 s, 0.28 s, 2.22 G |
-| 20 MB of `--data-binary` | 0.01 s, **75 M** | 0.01 s, 152 M | 0.02 s, 214 M |
-| **TLS 1.3, the certificate checked** | | | |
-| GET, 13 bytes | **57.6 M** | 64.4 M | 131 M |
-| 100 GETs | 0.01 s, **75.2 M** | 0.02 s, 108 M | 0.02 s, 168 M |
-| 1 GB to `/dev/null` | **0.59 s**, 0.42 s, 4.6 G | 2.32 s, 2.31 s, 26.4 G | 0.64 s, 0.53 s, 5.6 G |
-| 1 GB to a file | **0.55 s**, 0.52 s, 6.4 G | 2.70 s, 2.67 s, 29.8 G | 0.64 s, 0.62 s, 8.0 G |
-| 1 GB uploaded | **0.45 s**, 0.44 s, 5.1 G | 3.17 s, 3.16 s, 28.4 G | 0.66 s, 0.65 s, 6.7 G |
-| **HTTP/2** | | | |
-| GET, 13 bytes | **57.8 M** | 64.6 M | 132 M |
-| 100 GETs | 0.01 s, **76.9 M** | 0.02 s, 114 M | 0.02 s, 175 M |
-| 1 GB to `/dev/null` | **0.63 s**, 0.45 s, 4.9 G | 2.41 s, 2.40 s, 27.3 G | 0.69 s, 0.59 s, 6.2 G |
-| 1 GB to a file | **0.63 s**, 0.58 s, 6.8 G | 2.88 s, 2.85 s, 32.3 G | 0.86 s, 0.84 s, 10.2 G |
-| 20 MB uploaded | **0.01 s**, 150 M | 0.08 s, 651 M | 0.03 s, 286 M |
-| **HTTP/3** | | (has none) | |
-| GET, 13 bytes | **58.9 M** | | 135 M |
-| 100 GETs | 0.01 s, **83.9 M** | | 0.02 s, 176 M |
-| 1 GB to `/dev/null` | **1.04 s**, 0.69 s, 7.1 G | | 1.20 s, 0.84 s, 8.6 G |
-| 1 GB to a file | **1.15 s**, 0.95 s, 9.2 G | | 1.22 s, 1.04 s, 12.5 G |
-| 20 MB uploaded | **0.03 s**, 205 M | | 0.07 s, 612 M |
+Wall time and CPU time, in seconds:
 
-swurl peaks at 2.3–4.4 MiB, the curls at 2.8–4.8 MiB, and at 44 MiB with `--data-binary`, which they read whole.
+| | swurl | macOS's curl | brew's curl | wget | xh | nscurl |
+|---|--:|--:|--:|--:|--:|--:|
+| **HTTP/1.1** | | | | | | |
+| 1 GB to a file | **0.17**, 0.14 | 0.32, 0.28 | 0.30, 0.28 | 0.19, 0.17 | **0.17**, 0.21 | 0.20, 0.33 |
+| 1 GB to `/dev/null` | **0.15**, 0.07 | 0.17, 0.12 | 0.17, 0.12 | 0.16, 0.09 | 0.17, 0.17 | 0.18, 0.26 |
+| 1 GB into a pipe | 0.19, 0.12 | 0.21, 0.16 | 0.22, 0.16 | **0.16**, 0.13 | 0.19, 0.20 | 0.22, 0.15 |
+| 100 MB in small chunks | **0.07**, 0.03 | **0.07**, 0.04 | **0.07**, 0.04 | **0.07**, 0.03 | **0.07**, 0.05 | 0.08, 0.12 |
+| 100 MB of gzip, decoded | **0.12**, 0.11 | 0.19, 0.18 | 0.19, 0.18 | **0.12**, 0.11 | 0.32, 0.32 | 0.13, 0.12 |
+| 1 GB uploaded | 0.16, 0.15 | 0.52, 0.33 | 0.28, 0.28 | 0.56, 0.55 | 1.22, 1.66 | **0.15**, 0.19 |
+| 20 MB as a POST | **0.00**, 0.00 | 0.02, 0.01 | 0.02, 0.01 | 0.02, 0.01 | 0.03, 0.02 | 0.02, 0.01 |
+| **TLS 1.3** | | | | | | |
+| 1 GB to `/dev/null` | **0.61**, 0.43 | 2.34, 2.33 | 0.64, 0.53 | 0.64, 0.57 | 0.66, 0.71 | 0.68, 0.86 |
+| 1 GB to a file | **0.57**, 0.55 | 2.69, 2.68 | 0.64, 0.62 | **0.57**, 0.55 | 0.61, 0.77 | 0.62, 0.87 |
+| 1 GB uploaded | **0.48**, 0.39 | 3.52, 3.32 | 0.68, 0.66 | 0.87, 0.86 | 1.25, 1.75 | 0.51, 0.38 |
+| **HTTP/2** | | | | | | |
+| 1 GB to `/dev/null` | **0.65**, 0.46 | 2.42, 2.41 | 0.69, 0.58 | – | 0.70, 1.01 | 0.70, 0.84 |
+| 1 GB to a file | **0.60**, 0.58 | 2.89, 2.86 | 0.85, 0.83 | – | 0.73, 1.19 | 0.68, 0.89 |
+| 20 MB uploaded | **0.02**, 0.00 | 0.08, 0.06 | 0.03, 0.02 | – | 0.05, 0.05 | 0.03, 0.02 |
+| **HTTP/3** | | | | | | |
+| 1 GB to `/dev/null` | **1.15**, 0.77 | – | 1.21, 0.85 | – | – | 1.23, 1.56 |
+| 1 GB to a file | **1.15**, 0.94 | – | 1.24, 1.07 | – | – | 1.20, 1.72 |
+| 20 MB uploaded | **0.04**, 0.01 | – | 0.08, 0.05 | – | – | 0.05, 0.02 |
 
-- **The small rows include about 12 M instructions of the shell that starts each program.** Without it a small GET is 42.1 M against 44.2 M ("Launching", below): nearly all of it is
-  the launch, so that's the only thing left to win there.
-- **`chunked` has no single number**: the same program took 157 M to 248 M, by how many reads the timing cut the transfer into. The curls' vary less, being slower than the
-  server.
-- **1 GB to nowhere takes as long as nginx does**: every client waits for it. swurl uses 0.07 s of CPU for it.
-- **HTTP/3 uploads were behind** (0.11 s against 0.09 s) until QUIC looked for larger datagrams. On the loopback interface swurl allows itself 9,216 bytes, which ngtcp2
-  doesn't. With 1,452, as on a real network, both send 15,080 datagrams, and swurl takes 0.06–0.07 s of system time to curl's 0.04 s: its `send` calls cost more,
-  spread out where ngtcp2's come in bursts. That's the one place where curl is clearly ahead.
+Instructions:
+
+| | swurl | macOS's curl | brew's curl | wget | xh | nscurl |
+|---|--:|--:|--:|--:|--:|--:|
+| **HTTP/1.1** | | | | | | |
+| GET, 13 bytes | **54.4 M** | 56.4 M | 119 M | 92.2 M | 70.2 M | 126 M |
+| 100 GETs, one connection | **71 M** | 96.6 M | 155 M | 118 M | – | – |
+| 1 GB to a file | **1.07 G** | 3.03 G | 3.11 G | 1.51 G | 1.66 G | 2.12 G |
+| 1 GB to `/dev/null` | **468 M** | 912 M | 927 M | 681 M | 1.04 G | 1.79 G |
+| 1 GB into a pipe | **747 M** | 1.08 G | 1.15 G | 857 M | 1.2 G | 902 M |
+| 100 MB in small chunks | **260 M** | 309 M | 361 M | 348 M | 375 M | 901 M |
+| 100 MB of gzip, decoded | **1.04 G** | 1.87 G | 1.93 G | 1.39 G | 3.09 G | 1.4 G |
+| 1 GB uploaded | 1.43 G | 2.46 G | 2.22 G | 4.41 G | 8.26 G | **1.32 G** |
+| 20 MB as a POST | **75.9 M** | 163 M | 218 M | 168 M | 226 M | 157 M |
+| **TLS 1.3** | | | | | | |
+| GET, 13 bytes | **57.6 M** | 64.4 M | 131 M | 181 M | 440 M | 147 M |
+| 100 GETs, one connection | **74.9 M** | 108 M | 168 M | 208 M | – | – |
+| 1 GB to `/dev/null` | **4.68 G** | 26.4 G | 5.64 G | 6.35 G | 6.92 G | 8.53 G |
+| 1 GB to a file | **6.45 G** | 30 G | 8.34 G | 7.43 G | 8.14 G | 9.42 G |
+| 1 GB uploaded | **4.16 G** | 28.7 G | 6.68 G | 8.25 G | 11.1 G | 5 G |
+| **HTTP/2** | | | | | | |
+| GET, 13 bytes | **57.9 M** | 64.7 M | 132 M | – | 440 M | 147 M |
+| 100 GETs, one connection | **77.1 M** | 114 M | 175 M | – | – | – |
+| 1 GB to `/dev/null` | **4.93 G** | 27.3 G | 6.13 G | – | 9.33 G | 8.96 G |
+| 1 GB to a file | **6.82 G** | 32.7 G | 10.8 G | – | 12.5 G | 10.3 G |
+| 20 MB uploaded | **151 M** | 651 M | 288 M | – | 690 M | 299 M |
+| **HTTP/3** | | | | | | |
+| GET, 13 bytes | **58.9 M** | – | 135 M | – | – | 187 M |
+| 100 GETs, one connection | **84 M** | – | 176 M | – | – | – |
+| 1 GB to `/dev/null` | **7.25 G** | – | 8.6 G | – | – | 14.2 G |
+| 1 GB to a file | **9.29 G** | – | 13 G | – | – | 16.4 G |
+| 20 MB uploaded | **205 M** | – | 613 M | – | – | 374 M |
+
+Peak memory: swurl 2.3–4.4 MiB; the curls 2.9–4.7, and 44 with `--data-binary`, which they read whole; wget 2.6–5.0; xh 3.9–7.9, and 108 with gzip; nscurl 4.8–39,
+and 73 with gzip.
+
+- **A dash is what a tool can't do**: wget has HTTP/1.1 only, brew's xh is built without HTTP/3, as macOS's curl is, and xh and nscurl take one URL.
+- **Where swurl isn't first**: wget is faster into a pipe (0.16 s to 0.19, though with 15% more instructions), and level with it to a file with TLS and with gzip. nscurl uploads
+  without TLS as fast, with 8% fewer instructions. xh is level to a file.
+- **nscurl does less with TLS**: it can't be given a root certificate, so it runs with `-k` and leaves the server's unchecked. All the others check it. (Its exit code
+  says little: it's 0 for a command line it refuses.)
+- **xh saves with `-d`** here. With `-o` alone it holds the whole body in memory (1.0 GiB for 1 GB), which compressed bodies still need. Its small requests with TLS cost 440 M
+  instructions, 380 M more than swurl's.
+- **The 13-byte rows include about 12 M instructions of the shell that starts each program** ("Launching", below): without it swurl takes 42 M, macOS's curl 44 M.
+- **`chunked` has no single number**: swurl took 157 M to 260 M in different runs, by how many reads the timing cut the transfer into.
+- **1 GB to nowhere takes as long as nginx does**: every client waits for it.
+- **HTTP/3 uploads** gain from larger datagrams here: on the loopback interface swurl allows itself 9,216 bytes, which ngtcp2 doesn't. With 1,452, as on a real network, both send 15,080
+  datagrams for 20 MB, and swurl takes 0.06–0.07 s of system time to curl's 0.04 s: its `send` calls cost more, spread out where ngtcp2's come in bursts.
 - **macOS's curl is slow with TLS** because its LibreSSL is; brew's, on OpenSSL, is the one to beat.
-- **Look at `%{size_upload}`**: the first `post` row compared two uploads of an empty file, and over HTTP/2 and HTTP/3 a server that answers early ends the upload (`/keep` in
-  `compare` reads it all first).
+- **Two rows of the table before this one were wrong.** "1 GB through a pipe" went to a file (`Tools/compare-runs` keeps a program's output in one); it's a pipe now. And uploads
+  went to an nginx that answered without reading them: curl and swurl sent everything all the same, but with the server that reads it all macOS's curl takes 0.52 s, not 0.27 s.
 
-In one process, on a kept connection, a GET allocates nothing (gated: `Allocations:GET_small`, `GET_100_MB`, `GET_100_MB_chunked`, `Response`, `Request_head`); the server's work is in these
-figures (baselines `second`, `merged`):
+## 2026-12-23: in one process, against libcurl, URLSession, and AsyncHTTPClient
 
-| | swurl | libcurl | URLSession |
-|---|--:|--:|--:|
-| GET, 13 bytes | 18–21 µs, 0 mallocs | 65 µs, 39 | 184–205 µs, 400 |
-| GET 100 MB | 14–16 ms, 0 mallocs | 15–18 ms, 43 | 23–24 ms, 12,000 |
-| GET 100 MB in chunks | 16 ms, 0 mallocs | 19–20 ms, 44 | 72–73 ms, 596,000 |
-| POST 100 MB | 15–20 ms, 1 malloc | 44 ms, 44 | |
+The same machine, load 3–4. `mise run libraries` (`Benchmarks/Benchmarks/LibraryBenchmarks`, baselines `libraries-1`, `libraries-2`, and `libraries-mallocs`): the same servers, so the server's
+work isn't in these figures. libcurl is macOS's (LibreSSL) and brew's 8.24.0 (OpenSSL); AsyncHTTPClient is 1.37.1, as it comes on macOS (Network.framework) and on NIO's own sockets
+with BoringSSL, as on Linux. Everyone checks the certificate, and before each benchmark the protocol and the size of what came are checked. Large bodies are counted as
+they arrive, never gathered: for URLSession that takes a delegate.
+
+Milliseconds, the medians of two runs, the lowest in bold; ×1000 makes a row's milliseconds microseconds a request:
+
+| | swurl | libcurl (macOS) | libcurl (brew) | URLSession | AsyncHTTPClient | … on NIO's sockets |
+|---|--:|--:|--:|--:|--:|--:|
+| **HTTP/1.1** | | | | | | |
+| GET 13 B ×1000 | **38** | 81 | 68–69 | 199–208 | 89–90 | 74 |
+| GET 2 KB of JSON ×1000 | **41–42** | 84–85 | 72 | 208–212 | 93–94 | 80 |
+| POST 1 KB ×1000 | **23** | 62 | 53–54 | 232–235 | 82 | 61–62 |
+| GET 13 B, 16 at a time ×1600 | **31** | 32–35 | 32–33 | 141–147 | 43 | 34 |
+| GET 100 MB | 14–15 | **13–14** | **13–18** | 14–17 | 172–173 | 14–17 |
+| GET 100 MB, chunked | 79–80 | **77–78** | 80 | 81–82 | 179 | 79–82 |
+| GET 100 MB, gzip | 100–103 | 139–145 | 139 | **98–99** | 391–392 | 255–267 |
+| POST 100 MB | 16 | 44–45 | 22–24 | **13** | 18 | 15 |
+| GET 13 B, new connections ×100 | **11** | 14 | 13 | 50 | 31–32 | 17–18 |
+| **TLS 1.3** | | | | | | |
+| GET 13 B ×1000 | **40–41** | 87 | 68 | 207–215 | 102–103 | 75–76 |
+| GET 100 MB | **60–61** | 228–230 | 62 | 64–67 | 177–178 | **60** |
+| POST 100 MB | **46–49** | 334–338 | 60 | 47–48 | 49–52 | 59–60 |
+| GET 13 B, new connections ×100 | **45–47** | 78–79 | 83–89 | 250–268 | 199–228 | 88–91 |
+| **HTTP/2** | | | | | | |
+| GET 13 B ×1000 | **43** | 102–105 | 82–84 | 215–228 | 117 | 91 |
+| GET 13 B, 16 at a time ×1600 | **30–33** | 45–50 | 33–35 | 113–115 | 50 | 44–45 |
+| GET 100 MB | 64 | 226–234 | 65–66 | 68–70 | 262–265 | **63–64** |
+| POST 20 MB | 12 | 71–72 | 18 | 14 | **11–12** | **11–12** |
+| **HTTP/3** | | | | | | |
+| GET 13 B ×1000 | **49** | – | 84–85 | 239–257 | – | – |
+| GET 100 MB | **94** | – | 98–99 | 97–100 | – | – |
+| POST 20 MB | 33 | – | 64–65 | **30** | – | – |
+
+CPU time in milliseconds, of all the process's threads, and mallocs:
+
+| | swurl | libcurl (macOS) | libcurl (brew) | URLSession | AsyncHTTPClient | … on NIO's sockets |
+|---|--:|--:|--:|--:|--:|--:|
+| **HTTP/1.1** | | | | | | |
+| GET 13 B ×1000 | 8.4 · 0 | 25 · 40,000 | 20 · 32,000 | 203 · 409,000 | 95 · 118,000 | 53 · 59,000 |
+| GET 2 KB of JSON ×1000 | 9.4 · 0 | 27 · 47,000 | 21 · 39,000 | 203 · 435,000 | 96 · 127,000 | 56 · 68,000 |
+| POST 1 KB ×1000 | 9.2 · 0 | 22 · 32,000 | 20 · 25,000 | 258 · 523,000 | 110 · 147,000 | 60 · 65,000 |
+| GET 13 B, 16 at a time ×1600 | 15 · 19 | 64 · 64,000 | 46 · 51,000 | 303 · 802,000 | 257 · 191,000 | 204 · 96,000 |
+| GET 100 MB | 7.4 · 0 | 8.1 · 40 | 8.3 · 32 | 22 · 19,000 | 240 · 205,000 | 13 · 1,342 |
+| GET 100 MB, chunked | 25 · 0 | 42 · 40 | 41 · 32 | 122 · 204,000 | 249 · 212,000 | 57 · 6,715 |
+| GET 100 MB, gzip | 103 · 0 | 145 · 48 | 139 · 39 | 98 · 1,041 | 413 · 127,000 | 255 · 5,846 |
+| POST 100 MB | 16 · 1 | 26 · 35 | 22 · 28 | 15 · 3,621 | 18 · 204 | 15 · 68 |
+| **TLS 1.3** | | | | | | |
+| GET 13 B ×1000 | 9.7 · 0 | 30 · 55,000 | 22 · 36,000 | 210 · 400,000 | 103 · 129,000 | 55 · 65,000 |
+| GET 100 MB | 44 · 0 | 228 · 38,000 | 51 · 6,437 | 83 · 87,000 | 257 · 249,000 | 70 · 15,000 |
+| POST 100 MB | 31 · 1 | 319 · 58,000 | 59 · 19,000 | 32 · 6,467 | 32 · 4,195 | 27 · 6,479 |
+| **HTTP/2** | | | | | | |
+| GET 13 B ×1000 | 12 · 1,000 | 37 · 86,000 | 30 · 68,000 | 216 · 398,000 | 121 · 165,000 | 69 · 100,000 |
+| GET 13 B, 16 at a time ×1600 | 21 · 1,619 | 381 · 138,000 | 64 · 109,000 | 226 · 616,000 | 173 · 220,000 | 106 · 151,000 |
+| GET 100 MB | 46 · 1 | 226 · 48,000 | 54 · 8,147 | 86 · 115,000 | 359 · 373,000 | 73 · 41,000 |
+| POST 20 MB | 7.7 · 1 | 64 · 14,000 | 14 · 4,864 | 11 · 9,487 | 8.2 · 1,135 | 5.0 · 1,418 |
+| **HTTP/3** | | | | | | |
+| GET 13 B ×1000 | 19 · 4,001 | – | 35 · 59,000 | 239 · 481,000 | – | – |
+| GET 100 MB | 62 · 8 | – | 67 · 60 | 125 · 174,000 | – | – |
+| POST 20 MB | 17 · 6 | – | 46 · 59 | 15 · 11,000 | – | – |
+
+- **Small requests are where swurl is furthest ahead**: 38 to 49 µs on a kept connection by every protocol, against 68 to 85 for the better libcurl, 74 to 91 for AsyncHTTPClient's
+  better half, and 200 to 257 for URLSession. Most of what's left is nginx and the two switches between processes: swurl's own CPU time is 8 to 19 µs.
+- **Large downloads are ties** in time between swurl, brew's libcurl, URLSession, and NIO's sockets: the server sets the pace. swurl uses the least CPU time for all of them but gzip,
+  where URLSession is level with it.
+- **Where swurl is behind: uploads from memory.** 100 MB of plain POST takes it 16 ms, URLSession 13 and NIO 15; 20 MB over HTTP/3 33 ms to URLSession's 30; and over HTTP/2, level in time,
+  it takes 7.7 ms of CPU time to NIO's 5.0. With TLS it's level with URLSession, and NIO uses less CPU time (27 ms to 31).
+- **Several at a time**: swurl and libcurl, whose calls block, use 16 threads and 16 connections, over HTTP/2 too; URLSession and AsyncHTTPClient use 16 tasks,
+  which over HTTP/2 can share a connection. swurl can't put several requests on one HTTP/2 connection.
+- **AsyncHTTPClient's default is its slow half here**: on Network.framework 100 MB comes in 200,000 allocations and takes 172 ms, where NIO's sockets take 14 to 17.
+- **swurl allocates once a request over HTTP/2 and four times over HTTP/3**, never over HTTP/1.1 (gated: `Allocations:GET_small`, `GET_100_MB`, `GET_100_MB_chunked`, `Response`, `Request_head`,
+  against a server in the same process).
+- **A connection for each request has to be measured apart** (`./fresh-connections`): the kernel keeps closed ones for 30 seconds, and `connect` slows as they gather, from 44 µs with none
+  to 185 µs after two thousand, in bare C too. In the two baselines whoever ran last, swurl, seemed to take 450 to 690 µs; with the others' gone, everyone's two rounds agree.
+- **In chunks nginx sets the pace** (about 80 ms to make them), so everyone ties; the CPU time tells them apart, 25 ms to URLSession's 122. Against a server in the same process with
+  its chunks made beforehand, swurl took 16 ms and URLSession 72.
+- **What changed since the comparison before this one**: URLSession counts large bodies in a delegate, where `data(from:)` gathered them; brew's libcurl is beside macOS's; and the server is a
+  process of its own, which costs every small request two switches.
 
 ## 2026-12-23: Launching
 

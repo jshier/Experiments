@@ -1,57 +1,15 @@
 @unsafe @preconcurrency import Benchmark
 import Bytes
 import BytesBenchmarking
-import CCurl
-import Foundation
 import HTTPBytes
 import SwurlCore
-
-/// Counts a response's body.
-struct Counter: ~Copyable, ResponseHandler, TransferObserver {
-    var byteCount = 0
-    mutating func receiveField(_: HTTPFieldView) {}
-    mutating func receiveHead(_: ResponseHead, bytes _: RawSpan) throws(TransferError) -> BodyDisposition { .deliver }
-    mutating func receiveBody(_ bytes: RawSpan) throws(TransferError) { byteCount &+= bytes.byteCount }
-    mutating func receiveTrailer(_: HTTPFieldView) throws(TransferError) {}
-    mutating func flush() throws(TransferError) {}
-}
-
-/// A client and the request it repeats.
-final class Requester {
-    var client = Client()
-    let url: HTTPURL
-    var options = TransferOptions()
-
-    init(_ path: String, post body: [UInt8]? = nil) {
-        url = try! HTTPURL(parsing: Array("http://127.0.0.1:\(Fixtures.server.port)\(path)".utf8).span.bytes)
-        options.request.userAgent = Array("bench".utf8)
-        if let body {
-            options.request.kind = .post
-            options.request.body = .bytes(body)
-        }
-    }
-
-    func run() -> Int {
-        var counter = Counter(), info = TransferInfo()
-        try! client.perform(url, options, handler: &counter, info: &info)
-        return counter.byteCount
-    }
-}
+import SwurlRequester
 
 /// What the benchmarks share, each made the first time a setup asks for it.
 enum Fixtures {
     static let megabytes = 100
     static let large = "/bytes/\(megabytes << 20)", chunked = "/chunked/\(megabytes << 20)"
     static let server = Server(["/small", large, chunked])
-    static let upload = [UInt8](repeating: 0x61, count: megabytes << 20)
-    static let session: URLSession = {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpMaximumConnectionsPerHost = 1
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.connectionProxyDictionary = [:]
-        return URLSession(configuration: configuration)
-    }()
-
     static func url(_ path: String) -> String { "http://127.0.0.1:\(server.port)\(path)" }
 
     /// Real responses' shape: 12 fields, 460 bytes, then a short body.
@@ -87,64 +45,6 @@ let benchmarks: @Sendable () -> Void = {
         warmupIterations: 1, maxDuration: .seconds(2), maxIterations: 20
     )
 
-    // MARK: One connection, small responses
-
-    let small: [(String, @Sendable () -> () -> Int)] = [
-        ("swurl", { let requester = Requester("/small"); return { requester.run() } }),
-        ("libcurl", { let handle = ccurl_make()!, url = Fixtures.url("/small"); return { ccurl_get(handle, url, 0, nil, 0) } }),
-    ]
-    for (name, make) in small {
-        let request = Lazy<() -> Int>()
-        Benchmark("GET small ×1000: \(name)", configuration: .init(scalingFactor: .kilo)) { benchmark in
-            for _ in benchmark.scaledIterations { blackHole(request.value()) }
-        } setup: {
-            request.make(make)
-            precondition(request.value() == 13)
-        }
-    }
-    Benchmark("GET small ×1000: URLSession", configuration: .init(scalingFactor: .kilo, maxIterations: 5)) { benchmark in
-        let session = Fixtures.session, url = URL(string: Fixtures.url("/small"))!
-        for _ in benchmark.scaledIterations { await blackHole(try! session.data(from: url)) }
-    }
-
-    // MARK: Large bodies
-
-    for (what, path) in [("GET 100 MB", Fixtures.large), ("GET 100 MB chunked", Fixtures.chunked)] {
-        let requester = Lazy<Requester>(), handle = Lazy<OpaquePointer>()
-        Benchmark("\(what): swurl") { benchmark in
-            for _ in benchmark.scaledIterations { blackHole(requester.value.run()) }
-        } setup: {
-            requester.make { Requester(path) }
-            precondition(requester.value.run() == Fixtures.megabytes << 20)
-        }
-        Benchmark("\(what): libcurl") { benchmark in
-            for _ in benchmark.scaledIterations { blackHole(ccurl_get(handle.value, Fixtures.url(path), 0, nil, 0)) }
-        } setup: {
-            handle.make { ccurl_make() }
-            precondition(ccurl_get(handle.value, Fixtures.url(path), 0, nil, 0) == Fixtures.megabytes << 20)
-        }
-        Benchmark("\(what): URLSession", configuration: .init(maxIterations: 5)) { benchmark in
-            for _ in benchmark.scaledIterations { await blackHole(try! Fixtures.session.data(from: URL(string: Fixtures.url(path))!)) }
-        }
-    }
-
-    do {
-        let requester = Lazy<Requester>(), handle = Lazy<OpaquePointer>()
-        Benchmark("POST 100 MB: swurl") { benchmark in
-            for _ in benchmark.scaledIterations { blackHole(requester.value.run()) }
-        } setup: {
-            requester.make { Requester("/post", post: Fixtures.upload) }
-            precondition(requester.value.run() == 13)
-        }
-        Benchmark("POST 100 MB: libcurl") { benchmark in
-            for _ in benchmark.scaledIterations {
-                Fixtures.upload.withUnsafeBytes { blackHole(ccurl_get(handle.value, Fixtures.url("/post"), 0, $0.baseAddress, $0.count)) }
-            }
-        } setup: {
-            handle.make { ccurl_make() }
-        }
-    }
-
     // MARK: The engine alone
 
     let engine = Benchmark.Configuration(
@@ -178,7 +78,7 @@ let benchmarks: @Sendable () -> Void = {
         )) { benchmark in
             for _ in benchmark.scaledIterations { blackHole(requester.value.run()) }
         } setup: {
-            requester.make { Requester(path) }
+            requester.make { Requester(Fixtures.url(path)) }
             precondition(requester.value.run() == count)
         }
     }
