@@ -201,7 +201,7 @@ enum Conformance {
         case .none:
             break
         case let .length(length):
-            while message.headByteCount + length > limit {
+            while length > limit - message.headByteCount {
                 guard more() else { return .partial(.body) }
             }
             message.body = Array(input[message.headByteCount..<message.headByteCount + length])

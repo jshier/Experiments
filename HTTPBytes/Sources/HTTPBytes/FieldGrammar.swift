@@ -408,3 +408,10 @@ public extension HTTPToken {
         return true
     }
 }
+
+public extension HTTPToken {
+    /// `bytes` without the spaces and tabs around them, as a field's value is read (RFC 9110 §5.5).
+    @inlinable
+    @_lifetime(copy bytes)
+    static func trimmed(_ bytes: RawSpan) -> RawSpan { FieldGrammar.trimmed(bytes) }
+}

@@ -1,0 +1,83 @@
+import Testing
+
+/// HTTP/2 servers that misbehave, written frame by frame. (The client's preface ends as a head does, so ``ScriptedServer`` can wait for it.) What's
+/// expected is what curl 8.24.0 does, unless a case says otherwise.
+struct HTTP2Script: Sendable, CustomTestStringConvertible {
+    var testDescription: String
+    var arguments: String
+    var connections: [[ScriptedServer.Step]]
+    var exitCode: Int32
+    var output: String
+
+    init(_ name: String, _ arguments: String, _ connections: [[ScriptedServer.Step]], exits exitCode: Int32, _ output: String = "") {
+        testDescription = name
+        self.arguments = arguments
+        self.connections = connections
+        self.exitCode = exitCode
+        self.output = output
+    }
+
+    // MARK: Frames
+
+    private static func frame(_ type: UInt8, _ flags: UInt8, _ stream: UInt32, _ payload: [UInt8] = []) -> [UInt8] {
+        [UInt8(payload.count >> 16), UInt8(payload.count >> 8 & 0xFF), UInt8(payload.count & 0xFF), type, flags]
+            + [UInt8(stream >> 24), UInt8(stream >> 16 & 0xFF), UInt8(stream >> 8 & 0xFF), UInt8(stream & 0xFF)] + payload
+    }
+
+    private static let settings = frame(4, 0, 0)
+
+    /// HEADERS: a status, and fields as literals.
+    private static func head(_ stream: UInt32, _ status: Int = 200, _ fields: [(String, String)] = [], ends: Bool = false) -> [UInt8] {
+        func literal(_ text: String) -> [UInt8] { [UInt8(text.utf8.count)] + Array(text.utf8) }
+        var block: [UInt8] = [0x08] + literal("\(status)") // `:status`, the static table's 8th, with another value.
+        for (name, value) in fields { block += [0] + literal(name) + literal(value) }
+        return frame(1, ends ? 5 : 4, stream, block)
+    }
+
+    private static func data(_ stream: UInt32, _ text: String, ends: Bool = true) -> [UInt8] { frame(0, ends ? 1 : 0, stream, Array(text.utf8)) }
+    private static func reset(_ stream: UInt32, _ code: UInt8) -> [UInt8] { frame(3, 0, stream, [0, 0, 0, code]) }
+    private static func goaway(last stream: UInt8, _ code: UInt8 = 0) -> [UInt8] { frame(7, 0, 0, [0, 0, 0, stream, 0, 0, 0, code]) }
+
+    /// Answers the preface, and whatever came with it.
+    private static func answer(_ frames: [UInt8]..., then steps: [ScriptedServer.Step] = [.waitForClose]) -> [ScriptedServer.Step] {
+        [.readHead, .send(settings + frames.flatMap(\.self))] + steps
+    }
+
+    // MARK: Cases
+
+    static let large = "-T large"
+    static let cases: [HTTP2Script] = [
+        HTTP2Script("a response", "", [answer(head(1), data(1, "ok"))], exits: 0, "ok"),
+        HTTP2Script("shown with its head", "-i", [answer(head(1, 200, [("a", "b")]), data(1, "ok"))], exits: 0, "HTTP/2 200 \r\na: b\r\n\r\nok"),
+        HTTP2Script("an interim head", "-i", [answer(head(1, 103), head(1), data(1, "ok"))], exits: 0, "HTTP/2 103 \r\n\r\nHTTP/2 200 \r\n\r\nok"),
+        HTTP2Script("a length announced, and nothing sent", "", [answer(head(1, 200, [("content-length", "100")], ends: true))], exits: 92),
+        HTTP2Script("less than announced", "", [answer(head(1, 200, [("content-length", "100")]), data(1, "ok"))], exits: 92, "ok"),
+        HTTP2Script("no body, as announced", "", [answer(head(1, 200, [("content-length", "0")], ends: true))], exits: 0),
+        HTTP2Script("closed in the middle", "", [answer(head(1), data(1, "ok", ends: false), then: [.close])], exits: 18, "ok"),
+        HTTP2Script("reset in the middle", "", [answer(head(1), data(1, "ok", ends: false), reset(1, 2))], exits: 92, "ok"),
+        // curl writes it out as it is, a line of its own.
+        HTTP2Script("a line end in a field", "-i", [answer(head(1, 200, [("a", "b\r\nc: d")]), data(1, "ok"))], exits: 92),
+        HTTP2Script("trouble after the response", "", [answer(head(1), data(1, "ok"), frame(7, 0, 0, [0]))], exits: 0, "ok"),
+        HTTP2Script("trouble before the response", "", [answer(frame(7, 0, 0, [0]))], exits: 16),
+        // (curl: 16.)
+        HTTP2Script("an upload answered early, and dropped", large, [answer(head(1, 200, ends: true), then: [.close])], exits: 18),
+        HTTP2Script("an upload answered early, and not wanted", large, [answer(head(1, 200, ends: true), reset(1, 0))], exits: 0),
+        HTTP2Script("an upload refused", large, [answer(head(1, 413), data(1, "no"))], exits: 0, "no"),
+        HTTP2Script("a refused stream, asked again", "-d a", [answer(reset(1, 7), then: [.waitForClose]), answer(head(1), data(1, "ok"))], exits: 0, "ok"),
+        HTTP2Script("a stream the server never saw, asked again", "-d a", [answer(goaway(last: 0)), answer(head(1), data(1, "ok"))], exits: 0, "ok"),
+        HTTP2Script("Expect refused: the answer is shown", "-H Expect:100-continue -d a", [answer(head(1, 417), data(1, "no"))], exits: 0, "no"),
+        HTTP2Script("trailers", "-i", [answer(head(1), data(1, "ok", ends: false), frame(1, 5, 1, [0, 1, 0x74, 1, 0x31]))], exits: 0, "HTTP/2 200 \r\n\r\nokt: 1\r\n"),
+        HTTP2Script("--max-filesize", "--max-filesize 1", [answer(head(1), data(1, "ok"))], exits: 63, "o"),
+        HTTP2Script("not HTTP/2", "", [[.readHead, .send(Array("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".utf8)), .close]], exits: 16),
+    ]
+}
+
+@Suite struct HTTP2ScriptTests {
+    @Test(arguments: HTTP2Script.cases) func outcome(_ script: HTTP2Script) throws {
+        let parity = Parity(script.testDescription, "-s --http2-prior-knowledge \(script.arguments) {0}/", script.connections,
+                            files: ["large": [UInt8](repeating: 0x61, count: 3_000_000)])
+        let outcome = try parity.run(#require(ParityPrograms.swurl), timeout: 10000)
+        #expect(outcome.exitCode == script.exitCode)
+        #expect(String(decoding: outcome.output, as: UTF8.self) == script.output)
+    }
+}

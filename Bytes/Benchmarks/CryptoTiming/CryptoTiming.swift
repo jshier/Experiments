@@ -25,6 +25,9 @@ struct CryptoTiming: ParsableCommand {
         case p256ECDH = "p256-ecdh", p384ECDH = "p384-ecdh"
         /// A private key made from d (the secret): its public key dG.
         case p256PublicKey = "p256-public-key", p384PublicKey = "p384-public-key"
+        /// X25519 with the private key the secret (any 32 bytes are one), the peer's key fixed; and a private key made from
+        /// the secret, with its public key.
+        case x25519, x25519PublicKey = "x25519-public-key"
         /// The positive control: ECDSA verification of a digest (the "secret"), which is variable-time by design (it
         /// handles public values): `Tools/ct-check` must report it as differing.
         case p256VerifyControl = "p256-verify-control"
@@ -122,7 +125,7 @@ struct CryptoTiming: ParsableCommand {
             switch self {
             case .gcmSealKey, .gcmOpenKey, .gcm192SealKey, .gcm192OpenKey, .gcm256SealKey, .gcm256OpenKey, .chachaSealKey,
                  .chachaOpenKey, .poly1305Key, .hmacKey, .hkdfKey, .scryptKey, .blake2sKey, .blake2spKey, .aesKey, .ctrKey,
-                 .tlsKeySchedule, .tlsKeySchedule384, .tagCompare: true
+                 .tlsKeySchedule, .tlsKeySchedule384, .tagCompare, .x25519, .x25519PublicKey: true
             default: false
             }
         }
@@ -233,6 +236,16 @@ struct CryptoTiming: ParsableCommand {
             let key = try P384.PrivateKey(rawRepresentation: value.span.bytes)
             for _ in 0..<iterations {
                 sink ^= key.sharedSecret(with: fixed384.publicKey)[0]
+            }
+        case .x25519:
+            let key = try X25519.PrivateKey(rawRepresentation: value.span.bytes)
+            let peer = try X25519.PrivateKey(rawRepresentation: digest.span.bytes).publicKey
+            for _ in 0..<iterations {
+                sink ^= try key.sharedSecret(with: peer)[0]
+            }
+        case .x25519PublicKey:
+            for _ in 0..<iterations {
+                sink ^= try X25519.PrivateKey(rawRepresentation: value.span.bytes).publicKey.rawBytes[0]
             }
         case .p256PublicKey:
             for _ in 0..<iterations {

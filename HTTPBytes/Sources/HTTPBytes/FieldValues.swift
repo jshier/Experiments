@@ -73,10 +73,41 @@ public enum HTTPToken {
         return bytes.extracting(0..<end)
     }
 
-    /// `bytes` as a non-negative decimal number (1 to 18 digits, so it can't overflow), or `nil`.
+    /// `bytes` as a non-negative decimal number (digits only), or `nil`: for one past `Int.max` too.
     @inlinable
     public static func decimal(_ bytes: RawSpan) -> Int? {
-        guard bytes.byteCount <= 18 else { return nil }
-        return try? Int(asciiDigits: bytes)
+        // 18 digits can't overflow; the 19 of the largest numbers can.
+        guard bytes.byteCount > 18 else { return try? Int(asciiDigits: bytes) }
+        return largeDecimal(bytes)
+    }
+
+    @usableFromInline
+    static func largeDecimal(_ bytes: RawSpan) -> Int? {
+        var value = 0
+        for offset in 0..<bytes.byteCount {
+            let digit = bytes.byte(at: offset) &- 0x30
+            guard digit < 10 else { return nil }
+            let (product, overflow) = value.multipliedReportingOverflow(by: 10)
+            let (sum, carry) = product.addingReportingOverflow(Int(digit))
+            guard !overflow, !carry else { return nil }
+            value = sum
+        }
+        return value
+    }
+
+    /// A `Content-Length` field's value: a number, or a list of one number repeated (RFC 9110 §8.6, which lets a recipient
+    /// take that for the number); `nil` for anything else, an empty list included (ignoring one would leave a message framed
+    /// differently here than by an intermediary).
+    public static func contentLength(_ value: RawSpan) -> Int? {
+        var length: Int?
+        var isValid = true
+        HTTPList.forEachElement(of: value) { element in
+            guard let next = decimal(element), length == nil || length == next else {
+                isValid = false
+                return
+            }
+            length = next
+        }
+        return isValid ? length : nil
     }
 }

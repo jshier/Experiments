@@ -122,7 +122,7 @@ public struct HPACKEncoder: ~Copyable {
                     let strategy = fields.flags(at: index) & HTTPFieldStore.neverIndexed != 0 ? .disable : indexing
                     let known = field.knownName
                     let written: Bool
-                    if let known, removesConnectionSpecificFields, Self.isConnectionSpecific(known, value: field.value) { continue }
+                    if let known, removesConnectionSpecificFields, isConnectionSpecificField(known, value: field.value) { continue }
                     // A known name's bytes are replaced by its lowercase ones if it's written as a literal (`spelling`).
                     if known == nil, field.name.containsByte(where: Self.uppercaseLetters) {
                         written = encodeFieldLowercasing(field.name, field.value, strategy, &cursor)
@@ -140,18 +140,6 @@ public struct HPACKEncoder: ~Copyable {
             }
         }
         if ok < 0 { throw .outputTooSmall }
-    }
-
-    /// Whether a field is connection-specific (RFC 9113 §8.2.2): left out of a block encoded from a store.
-    @inlinable @inline(__always)
-    static func isConnectionSpecific(_ name: HTTPFieldName, value: RawSpan) -> Bool {
-        // By index: `HTTPFieldName`'s derived `==`, from another module, can be a call per comparison.
-        switch name.index {
-        case HTTPFieldName.connection.index, HTTPFieldName.keepAlive.index, HTTPFieldName.proxyConnection.index,
-             HTTPFieldName.transferEncoding.index, HTTPFieldName.upgrade.index: true
-        case HTTPFieldName.te.index: !HTTPToken.equalsIgnoringCase(value, "trailers")
-        default: false
-        }
     }
 
     /// Lanes that are ASCII uppercase letters.

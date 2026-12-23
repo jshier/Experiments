@@ -1,0 +1,287 @@
+internal import Bytes
+internal import Darwin
+internal import HTTP1
+
+/// A request on its way out when it can't leave in one call: its head, then a body that's too large to be sure the socket
+/// takes it whole, a file, a form with files in it, or something read as it comes.
+///
+/// It never blocks: whoever drives it waits for the socket to be writable *or readable*, since a server may answer before it has
+/// read everything (an error, or an echo of what it has read so far, which would otherwise fill both ends).
+struct Upload: ~Copyable {
+    enum Step {
+        /// Sent something; more may go at once.
+        case progress
+        /// The socket is full.
+        case blocked
+        /// Nothing to send until ``sourceDescriptor`` has more: then ``readSource()``.
+        case needsSource
+        case done
+    }
+
+    private let body: RequestBody
+    private let isChunked: Bool
+    /// The next part of the body: parts are a form's segments; anything else is one.
+    private var part = 0
+    /// The next byte of the part.
+    private var position = 0
+    /// The form's file being sent, or -1.
+    private var partDescriptor: Int32 = -1
+    /// Bytes ready to go: the head at first, then what was read from a source.
+    private var staged: ByteBuffer
+    private var isStreamEnded = false
+    /// Whether any of the body was taken from a source that can't be read again.
+    private(set) var consumedStream = false
+    /// Body bytes sent, or staged to be (framing aside).
+    private(set) var bodyByteCount = 0
+
+    private static let readByteCount = 64 << 10
+    /// Room for a chunk's framing: 16 digits, two CR LFs.
+    private static let chunkOverhead = 24
+
+    init(head: RawSpan, body: RequestBody, isChunked: Bool) {
+        self.body = body
+        self.isChunked = isChunked
+        staged = ByteBuffer(capacity: Swift.max(head.byteCount, 1))
+        staged.append(copying: head)
+    }
+
+    deinit { if partDescriptor >= 0 { close(partDescriptor) } }
+
+    /// What comes next of the body.
+    private enum Source {
+        /// Bytes in memory, from an offset.
+        case bytes([UInt8], Range<Int>)
+        /// A file's bytes from an offset, that many.
+        case file(Int32, offset: Int, count: Int)
+        /// Whatever a descriptor gives.
+        case stream(Int32)
+        case end
+    }
+
+    /// The part being sent, less what has gone. Opens a form's files as they come.
+    private mutating func source() throws(SocketFailure) -> Source {
+        switch body {
+        case .none: return .end
+        case let .bytes(bytes): return position < bytes.count ? .bytes(bytes, position..<bytes.count) : .end
+        case let .file(descriptor, offset, count):
+            return position < count ? .file(descriptor, offset: offset &+ position, count: count &- position) : .end
+        case let .stream(descriptor): return isStreamEnded ? .end : .stream(descriptor)
+        case let .multipart(form):
+            while part < form.segments.count {
+                switch form.segments[part] {
+                case let .bytes(range):
+                    if position < range.count { return .bytes(form.bytes, range.lowerBound &+ position..<range.upperBound) }
+                case let .file(path, count):
+                    if position < count { return try .file(openPart(path), offset: position, count: count &- position) }
+                case let .standardInput(offset, count):
+                    if position < count { return .file(STDIN_FILENO, offset: offset &+ position, count: count &- position) }
+                case let .stream(path):
+                    if !isStreamEnded { return try .stream(path == [UInt8(ascii: "-")] ? STDIN_FILENO : openPart(path)) }
+                }
+                part &+= 1
+                position = 0
+                isStreamEnded = false
+                if partDescriptor >= 0 { close(partDescriptor) }
+                partDescriptor = -1
+            }
+            // A form without segments is its bytes.
+            return form.segments.isEmpty && position < form.bytes.count ? .bytes(form.bytes, position..<form.bytes.count) : .end
+        }
+    }
+
+    private mutating func openPart(_ path: [UInt8]) throws(SocketFailure) -> Int32 {
+        if partDescriptor < 0 {
+            partDescriptor = SystemFile.open(path, O_RDONLY)
+            guard partDescriptor >= 0 else { throw .source(errno) }
+        }
+        return partDescriptor
+    }
+
+    // MARK: Sending
+
+    /// Sends the head, or what's left of it.
+    mutating func sendHead(on connection: Connection) throws(SocketFailure) -> Step {
+        guard !staged.isEmpty else { return .done }
+        let count = try connection.sendAvailable(staged.unread, RawSpan())
+        guard count >= 0 else { return try Self.failed() }
+        staged.consume(count)
+        return staged.isEmpty ? .done : .progress
+    }
+
+    /// Sends some more: what's staged, with a chunk or a stretch of the body after it.
+    mutating func send(on connection: Connection) throws(SocketFailure) -> Step {
+        let source = try source()
+        if isChunked {
+            // Framed, a stretch at a time.
+            if staged.isEmpty {
+                switch source {
+                case let .bytes(bytes, range):
+                    stageChunk(bytes.span.bytes.extracting(range.lowerBound..<Swift.min(range.upperBound, range.lowerBound &+ Self.readByteCount)))
+                case .file, .stream: return .needsSource
+                case .end:
+                    guard !hasStagedEnd else { return try Self.finished(on: connection) }
+                    stageEnd()
+                }
+            }
+            return try sendStaged(on: connection)
+        }
+        switch source {
+        case let .bytes(bytes, range):
+            let headCount = staged.unreadByteCount
+            let count = try connection.sendAvailable(staged.unread, bytes.span.bytes.extracting(range))
+            guard count >= 0 else { return try Self.failed() }
+            let fromHead = Swift.min(count, headCount)
+            staged.consume(fromHead)
+            advance(count &- fromHead)
+            return .progress
+        case let .file(descriptor, offset, count):
+            guard staged.isEmpty else { return try sendStaged(on: connection) }
+            // TLS seals what it's given: the file is read.
+            guard connection.tls == nil else { return .needsSource }
+            // The length is always what's left, never 0: that means "to the file's end", which a growing file moves.
+            let sent = connection.sendFile(descriptor, from: offset, count: count)
+            guard sent >= 0 else { return try Self.failed() }
+            // Shorter than when its size was announced: nothing can end the request properly.
+            guard sent > 0 else { throw .source(0) }
+            advance(sent)
+            return .progress
+        case .stream: return staged.isEmpty ? .needsSource : try sendStaged(on: connection)
+        case .end: return staged.isEmpty ? try Self.finished(on: connection) : try sendStaged(on: connection)
+        }
+    }
+
+    private mutating func advance(_ count: Int) {
+        position &+= count
+        bodyByteCount &+= count
+    }
+
+    private mutating func sendStaged(on connection: Connection) throws(SocketFailure) -> Step {
+        let step = try sendHead(on: connection)
+        return step == .done ? .progress : step
+    }
+
+    /// Everything has been handed over; what TLS sealed may still wait for the socket.
+    private static func finished(on connection: Connection) throws(SocketFailure) -> Step {
+        connection.pushSealed() ? .done : try failed()
+    }
+
+    private static func failed() throws(SocketFailure) -> Step {
+        guard errno == EAGAIN || errno == EINTR || errno == ENOBUFS else { throw .system(errno) }
+        return .blocked
+    }
+
+    // MARK: Reading sources
+
+    /// The descriptor to wait for after ``Step/needsSource``, or -1. (A file is always ready.)
+    var sourceDescriptor: Int32 {
+        switch body {
+        case let .stream(descriptor), let .file(descriptor, _, _): descriptor
+        case .multipart: partDescriptor >= 0 ? partDescriptor : STDIN_FILENO
+        default: -1
+        }
+    }
+
+    /// Reads the source once (it has something, or has ended) and stages that, as a chunk if the body is chunked.
+    mutating func readSource() throws(SocketFailure) {
+        let descriptor: Int32, limit: Int, fileOffset: Int
+        switch try source() {
+        case let .file(file, offset, count): (descriptor, limit, fileOffset) = (file, Swift.min(count, Self.readByteCount), offset)
+        case let .stream(stream): (descriptor, limit, fileOffset) = (stream, Self.readByteCount, -1)
+        case .bytes, .end: return
+        }
+        var count = 0
+        let bytes = unsafe [UInt8](unsafeUninitializedCapacity: Self.readByteCount) { buffer, initialized in
+            // Unsafe: reads into the array's new storage. Safe: at most its capacity, and only what was read is counted.
+            repeat {
+                count = unsafe fileOffset >= 0 ? pread(descriptor, buffer.baseAddress!, limit, off_t(fileOffset)) : read(descriptor, buffer.baseAddress!, limit)
+            } while count < 0 && errno == EINTR
+            initialized = Swift.max(count, 0)
+        }
+        // A descriptor shared with a program that made it non-blocking: nothing yet.
+        if count < 0, errno == EAGAIN { return }
+        guard count >= 0 else { throw .source(errno) }
+        if fileOffset < 0 { consumedStream = true }
+        guard count > 0 else {
+            // A file must have what it had.
+            guard fileOffset < 0 else { throw .source(0) }
+            isStreamEnded = true
+            return
+        }
+        if isChunked {
+            stageChunk(bytes.span.bytes)
+        } else {
+            staged.reserveCapacity(Self.readByteCount)
+            staged.append(copying: bytes.span.bytes)
+            advance(count)
+        }
+    }
+
+    private var hasStagedEnd = false
+
+    private mutating func stageEnd() {
+        hasStagedEnd = true
+        frame(RawSpan(), .finish)
+    }
+
+    private mutating func stageChunk(_ bytes: RawSpan) {
+        frame(bytes, .none)
+        advance(bytes.byteCount)
+    }
+
+    private mutating func frame(_ bytes: RawSpan, _ flush: TransformFlush) {
+        staged.reserveCapacity(bytes.byteCount &+ Self.chunkOverhead)
+        var chunker = HTTP1Chunker()
+        staged.fill { output in _ = chunker.transform(bytes, into: &output, flush: flush) }
+    }
+}
+
+// MARK: - For protocols that frame it themselves
+
+extension Upload {
+    enum Taken { case bytes, waits, end }
+
+    /// Whether the whole body has been taken. (A stream says so only when it has been read to its end.)
+    var isAtEnd: Bool {
+        mutating get throws(SocketFailure) { if case .end = try source() { true } else { false } }
+    }
+
+    /// Copies the body's next bytes, as many as fit, into `buffer`.
+    ///
+    /// - Parameter isReady: Whether a stream has something to read, or has ended; if not, it's to be waited for.
+    mutating func take(into buffer: inout ByteBuffer, isReady: Bool) throws(SocketFailure) -> Taken {
+        let descriptor: Int32, limit: Int, fileOffset: Int
+        switch try source() {
+        case let .bytes(bytes, range):
+            let count = Swift.min(range.count, buffer.availableCapacity)
+            buffer.append(copying: bytes.span.bytes.extracting(range.lowerBound..<range.lowerBound &+ count))
+            advance(count)
+            return .bytes
+        case let .file(file, offset, count): (descriptor, limit, fileOffset) = (file, count, offset)
+        case let .stream(stream):
+            guard isReady else { return .waits }
+            (descriptor, limit, fileOffset) = (stream, .max, -1)
+        case .end: return .end
+        }
+        var count = 0
+        buffer.withFreeCapacity { span, written in
+            span.withUnsafeMutableBytes { room in
+                let size = Swift.min(room.count, limit)
+                // Unsafe: reads into the buffer's free space. Safe: at most its size, and only what was read is counted.
+                repeat {
+                    count = unsafe fileOffset >= 0 ? pread(descriptor, room.baseAddress!, size, off_t(fileOffset)) : read(descriptor, room.baseAddress!, size)
+                } while count < 0 && errno == EINTR
+            }
+            written = Swift.max(count, 0)
+        }
+        if count < 0, errno == EAGAIN { return .waits }
+        guard count >= 0 else { throw .source(errno) }
+        if fileOffset < 0 { consumedStream = true }
+        guard count > 0 else {
+            guard fileOffset < 0 else { throw .source(0) }
+            isStreamEnded = true
+            return try take(into: &buffer, isReady: false)
+        }
+        advance(count)
+        return .bytes
+    }
+}

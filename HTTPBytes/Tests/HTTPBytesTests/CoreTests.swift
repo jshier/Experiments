@@ -100,14 +100,14 @@ func text(_ span: RawSpan) -> String {
         }
     }
 
-    /// `HTTPToken.decimal` against the loop it replaced: 1 through 18 digits, nothing else.
+    /// `HTTPToken.decimal` against the standard library: digits up to `Int.max`, nothing else.
     @Test func decimals() {
         func reference(_ text: String) -> Int? {
-            guard !text.isEmpty, text.utf8.count <= 18, text.utf8.allSatisfy({ $0 &- 0x30 < 10 }) else { return nil }
-            return text.utf8.reduce(0) { $0 * 10 + Int($1 - 0x30) }
+            guard text.utf8.allSatisfy({ $0 &- 0x30 < 10 }) else { return nil }
+            return Int(text)
         }
         var generator = SplitMix64(seed: 18)
-        var cases = ["", "0", "00", "007", "123456789012345678", "999999999999999999", "1234567890123456789", "12a", "-1", "+1", " 1", "1 "]
+        var cases = ["", "0", "00", "007", "123456789012345678", "999999999999999999", "1234567890123456789", "9223372036854775807", "9223372036854775808", "99999999999999999999", "12a", "-1", "+1", " 1", "1 "]
         for length in 1...20 {
             cases.append(String((0..<length).map { _ in Character(UnicodeScalar(0x30 + UInt8(generator.next() % 10))) }))
         }

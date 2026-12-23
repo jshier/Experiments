@@ -51,6 +51,105 @@ public enum HTTPPercentEncoding {
         }
         return bytes.byteCount &- 2 &* escapes
     }
+
+    /// Writes `bytes` with each well-formed `%XX` decoded and any other `%` left as it is: what curl and browsers do with
+    /// a URL's host and user information, where ``decode(_:to:)`` refuses the text.
+    ///
+    /// - Throws: ``BytesError/insufficientCapacity``. The decoded text is never longer than `bytes`.
+    @inlinable
+    public static func decodeLeniently(_ bytes: RawSpan, to writer: inout AlignedBytesWriter) throws(BytesError) {
+        var position = 0
+        let count = bytes.byteCount
+        while position < count {
+            guard let percent = bytes.firstByteOffset(where: { $0.matching(0x25) }, from: position) else {
+                return try writer.write(bytes.extracting(position..<count))
+            }
+            if percent > position { try writer.write(bytes.extracting(position..<percent)) }
+            if let byte = escapedByte(bytes, at: percent) {
+                try writer.write(byte)
+                position = percent &+ 3
+            } else {
+                try writer.write(0x25 as UInt8)
+                position = percent &+ 1
+            }
+        }
+    }
+
+    /// The byte the escape at `percent` (a `%`'s offset) stands for, or `nil` if two hexadecimal digits don't follow.
+    @inlinable @inline(__always)
+    static func escapedByte(_ bytes: RawSpan, at percent: Int) -> UInt8? {
+        guard percent &+ 2 < bytes.byteCount else { return nil }
+        let high = hexValue(bytes.byte(at: percent &+ 1)), low = hexValue(bytes.byte(at: percent &+ 2))
+        return high | low < 16 ? high &<< 4 | low : nil
+    }
+
+    // MARK: Normalizing
+
+    /// Lanes that ``normalize(_:spacesAsPlus:to:)`` may change: space, controls, DEL, bytes above it, and `%`.
+    @inlinable @inline(__always)
+    static func mayNeedNormalizing(_ lanes: ByteLanes) -> ByteMatches {
+        lanes.matching(in: 0x00...0x20) | lanes.matching(in: 0x7F...0xFF) | lanes.matching(0x25)
+    }
+
+    /// Writes part of a URL as it can be sent: spaces, controls, and bytes above 0x7E percent-encoded, escapes' digits in
+    /// uppercase, and everything else, malformed escapes included, as it is. (An already encoded URL isn't encoded
+    /// again, so normalizing twice changes nothing.)
+    ///
+    /// - Parameters:
+    ///   - bytes: A path, query, or fragment, or part of one.
+    ///   - spacesAsPlus: Whether a space becomes `+`, as in a query, rather than `%20`.
+    ///   - writer: Needs ``normalizedByteCount(_:spacesAsPlus:)`` bytes of room.
+    /// - Throws: ``BytesError/insufficientCapacity``.
+    public static func normalize(_ bytes: RawSpan, spacesAsPlus: Bool = false, to writer: inout AlignedBytesWriter) throws(BytesError) {
+        var position = 0
+        let count = bytes.byteCount
+        while position < count {
+            guard let found = bytes.firstByteOffset(where: mayNeedNormalizing, from: position) else {
+                return try writer.write(bytes.extracting(position..<count))
+            }
+            if found > position { try writer.write(bytes.extracting(position..<found)) }
+            position = found &+ 1
+            let byte = bytes.byte(at: found)
+            if byte == 0x25 {
+                try writer.write(byte)
+                if escapedByte(bytes, at: found) != nil {
+                    try writer.write(bytes.byte(at: found &+ 1).asciiUppercased)
+                    try writer.write(bytes.byte(at: found &+ 2).asciiUppercased)
+                    position = found &+ 3
+                }
+            } else if byte == 0x20, spacesAsPlus {
+                try writer.write(0x2B as UInt8)
+            } else {
+                try writer.write(0x25 as UInt8)
+                try writer.write(byte, asciiHexDigits: 2, uppercase: true)
+            }
+        }
+    }
+
+    /// How many bytes ``normalize(_:spacesAsPlus:to:)`` writes for `bytes`.
+    public static func normalizedByteCount(_ bytes: RawSpan, spacesAsPlus: Bool = false) -> Int {
+        var position = 0, count = bytes.byteCount
+        while position < bytes.byteCount, let found = bytes.firstByteOffset(where: mayNeedNormalizing, from: position) {
+            let byte = bytes.byte(at: found)
+            if byte != 0x25, !(byte == 0x20 && spacesAsPlus) { count &+= 2 }
+            position = found &+ 1
+        }
+        return count
+    }
+
+    /// Whether ``normalize(_:spacesAsPlus:to:)`` would write `bytes` as they are.
+    public static func isNormalized(_ bytes: RawSpan) -> Bool {
+        var position = 0
+        while position < bytes.byteCount, let found = bytes.firstByteOffset(where: mayNeedNormalizing, from: position) {
+            guard bytes.byte(at: found) == 0x25 else { return false }
+            position = found &+ 1
+            guard escapedByte(bytes, at: found) != nil else { continue }
+            let high = bytes.byte(at: found &+ 1), low = bytes.byte(at: found &+ 2)
+            guard high == high.asciiUppercased, low == low.asciiUppercased else { return false }
+            position = found &+ 3
+        }
+        return true
+    }
 }
 
 /// A request target's parts (RFC 9112 §3.2, RFC 3986 §3), split by its form without decoding or validating anything

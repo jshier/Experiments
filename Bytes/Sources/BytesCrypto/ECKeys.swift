@@ -55,7 +55,7 @@ func inlineBytes<let count: Int>(_ write: (inout MutableRawSpan) -> Void) -> Inl
 
 /// The first `count` bytes of `bytes` (a multiple of 8) from `generator`, a 64-bit draw for every 8 bytes.
 @inline(__always)
-func randomFill<let size: Int, G: RandomNumberGenerator>(
+package func randomFill<let size: Int, G: RandomNumberGenerator>(
     _ bytes: inout InlineArray<size, UInt8>, count: Int, using generator: inout G
 ) {
     precondition(count % 8 == 0 && count <= size)

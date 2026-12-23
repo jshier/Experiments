@@ -72,6 +72,11 @@ public struct HTTPFieldStore: Sendable {
     @inlinable
     public var isEmpty: Bool { entries.isEmpty }
 
+    /// The bytes of the names and values together (what a head or field block holding them needs room for, besides each
+    /// field's framing).
+    @inlinable
+    public var byteCount: Int { bytes.count }
+
     /// Removes every field, keeping the memory by default (for the next message).
     @inlinable
     public mutating func removeAll(keepingCapacity: Bool = true) {

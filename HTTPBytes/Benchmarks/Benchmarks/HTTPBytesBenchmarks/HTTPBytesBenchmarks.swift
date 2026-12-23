@@ -436,6 +436,8 @@ let benchmarks: @Sendable () -> Void = {
     }
 
     registerHPACKBenchmarks()
+    registerHTTP2ClientBenchmarks()
+    registerHTTP3ClientBenchmarks()
     registerQPACKBenchmarks()
     registerStructuredFieldBenchmarks()
     registerPayloadBenchmarks()

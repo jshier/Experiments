@@ -57,7 +57,7 @@ package enum TLSContentType: UInt8, Sendable {
 }
 
 /// A TLS alert (RFC 8446, 6): the reason a connection ends, as an error. The raw value is its wire description.
-package enum TLSAlert: UInt8, Error, Sendable {
+public enum TLSAlert: UInt8, Error, Sendable {
     case closeNotify = 0
     case unexpectedMessage = 10
     case badRecordMAC = 20
@@ -78,6 +78,7 @@ package enum TLSAlert: UInt8, Error, Sendable {
     case internalError = 80
     case inappropriateFallback = 86
     case userCanceled = 90
+    case noRenegotiation = 100
     case missingExtension = 109
     case unsupportedExtension = 110
     case unrecognizedName = 112
@@ -87,20 +88,20 @@ package enum TLSAlert: UInt8, Error, Sendable {
     case noApplicationProtocol = 120
 
     /// Whether the alert ends the connection as an error. All do but `closeNotify` and `userCanceled`, which
-    /// TLS 1.3 sends at warning level.
-    package var isFatal: Bool { self != .closeNotify && self != .userCanceled }
+    /// TLS 1.3 sends at warning level, and TLS 1.2's `noRenegotiation`.
+    public var isFatal: Bool { self != .closeNotify && self != .userCanceled && self != .noRenegotiation }
 }
 
 // MARK: - Secrets
 
 /// A secret of the key schedule: as long as the suite's hash (32 or 48 bytes), and the suite it belongs to.
-package struct TLSSecret: Sendable {
+public struct TLSSecret: Sendable {
     /// The cipher suite whose hash made it.
-    package let suite: TLSCipherSuite
+    public let suite: TLSCipherSuite
     var storage: InlineArray<48, UInt8>
 
     /// The secret's bytes.
-    package var bytes: RawSpan {
+    public var bytes: RawSpan {
         @_lifetime(borrow self) get { storage.span.bytes.extracting(first: suite.hashByteCount) }
     }
 

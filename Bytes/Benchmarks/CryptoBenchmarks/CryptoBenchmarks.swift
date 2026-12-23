@@ -26,6 +26,8 @@ let benchmarks: @Sendable () -> Void = {
     registerSigningAndHashBenchmarks()
     registerSigningAndHashAllocationBenchmarks()
     registerCryptoAllocationBenchmarks()
+    registerTLSClientBenchmarks()
+    registerQUICClientBenchmarks()
     BenchmarkLimit.enforce()
 }
 

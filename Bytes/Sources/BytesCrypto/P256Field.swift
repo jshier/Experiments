@@ -109,20 +109,8 @@ package struct P256Field: ModularArithmetic {
     /// conditional subtraction; constant time.
     @inline(__always)
     package static func *(a: Self, b: Self) -> Self {
-        // Row 0.
-        let (h0, z0) = a.w0.multipliedFullWidth(by: b.w0)
-        let (h1, l1) = a.w1.multipliedFullWidth(by: b.w0)
-        let (h2, l2) = a.w2.multipliedFullWidth(by: b.w0)
-        let (h3, l3) = a.w3.multipliedFullWidth(by: b.w0)
-        var c: UInt64 = 0
-        var z1 = adc(l1, h0, &c), z2 = adc(l2, h1, &c), z3 = adc(l3, h2, &c)
-        var z4 = h3 &+ c
-        var z5: UInt64 = 0, z6: UInt64 = 0, z7: UInt64 = 0
-        // Rows 1–3, each summed in one chain and added at its offset in another.
-        row(a, b.w1, &z1, &z2, &z3, &z4, &z5)
-        row(a, b.w2, &z2, &z3, &z4, &z5, &z6)
-        row(a, b.w3, &z3, &z4, &z5, &z6, &z7)
-        return reduce(z0, z1, z2, z3, z4, z5, z6, z7)
+        let z = WideProduct.multiply(a.w0, a.w1, a.w2, a.w3, b.w0, b.w1, b.w2, b.w3)
+        return reduce(z.0, z.1, z.2, z.3, z.4, z.5, z.6, z.7)
     }
 
     /// z·R⁻¹ mod p for the 512-bit z = z₀…z₇ below p·R.
@@ -156,24 +144,6 @@ package struct P256Field: ModularArithmetic {
         return reduceOnce(z4, z5, z6, z7, top: z8)
     }
 
-    /// Adds a·bᵢ to the five words s₀…s₄ (s₄'s carry out is 0: the product so far fits).
-    @inline(__always)
-    static func row(_ a: Self, _ bi: UInt64, _ s0: inout UInt64, _ s1: inout UInt64, _ s2: inout UInt64, _ s3: inout UInt64, _ s4: inout UInt64) {
-        let (g0, k0) = a.w0.multipliedFullWidth(by: bi)
-        let (g1, k1) = a.w1.multipliedFullWidth(by: bi)
-        let (g2, k2) = a.w2.multipliedFullWidth(by: bi)
-        let (g3, k3) = a.w3.multipliedFullWidth(by: bi)
-        var rc: UInt64 = 0
-        let r1 = adc(k1, g0, &rc), r2 = adc(k2, g1, &rc), r3 = adc(k3, g2, &rc)
-        let r4 = g3 &+ rc
-        var cc: UInt64 = 0
-        s0 = adc(s0, k0, &cc)
-        s1 = adc(s1, r1, &cc)
-        s2 = adc(s2, r2, &cc)
-        s3 = adc(s3, r3, &cc)
-        s4 = adc(s4, r4, &cc)
-    }
-
     /// One reduction round for the limb m (cleared): s₁ += m·2³² (two words, into s₁ and s₂), s₃…s₄ += m·p₃; the
     /// carry out of s₄.
     @inline(__always)
@@ -198,55 +168,11 @@ package struct P256Field: ModularArithmetic {
     /// instructions an ECDH and 215 K cycles, against 537 K and 164 K.)
     package var squared: Self { @inline(__always) get { Self.square(self) } }
 
-    /// a²R⁻¹ mod p, BoringSSL's dedicated square: the six cross products in three chains, doubled by `adds`/`adcs`
-    /// (x + x, not shifts), the diagonal's squares added in one chain, then `reduce`.
+    /// a²R⁻¹ mod p: `WideProduct.square`, then `reduce`.
     @inline(__always)
     static func square(_ a: Self) -> Self {
-        let (h01, l01) = a.w0.multipliedFullWidth(by: a.w1)
-        let (h02, l02) = a.w0.multipliedFullWidth(by: a.w2)
-        let (h03, l03) = a.w0.multipliedFullWidth(by: a.w3)
-        let (h12, l12) = a.w1.multipliedFullWidth(by: a.w2)
-        let (h13, l13) = a.w1.multipliedFullWidth(by: a.w3)
-        let (h23, l23) = a.w2.multipliedFullWidth(by: a.w3)
-        // a₀'s row at offset 1.
-        var c: UInt64 = 0
-        var z2 = adc(h01, l02, &c), z3 = adc(h02, l03, &c)
-        var z4 = h03 &+ c
-        // a₁'s row (a₁a₂, a₁a₃) at offset 3, summed, then added.
-        c = 0
-        let w4 = adc(h12, l13, &c)
-        let w5 = h13 &+ c
-        c = 0
-        z3 = adc(z3, l12, &c)
-        z4 = adc(z4, w4, &c)
-        var z5 = w5 &+ c
-        // a₂a₃ at offset 5.
-        c = 0
-        z5 = adc(z5, l23, &c)
-        var z6 = h23 &+ c
-        // Doubled.
-        c = 0
-        var z1 = adc(l01, l01, &c)
-        z2 = adc(z2, z2, &c)
-        z3 = adc(z3, z3, &c)
-        z4 = adc(z4, z4, &c)
-        z5 = adc(z5, z5, &c)
-        z6 = adc(z6, z6, &c)
-        var z7 = c
-        // The squares on the diagonal.
-        let (s0h, z0) = a.w0.multipliedFullWidth(by: a.w0)
-        let (s1h, s1l) = a.w1.multipliedFullWidth(by: a.w1)
-        let (s2h, s2l) = a.w2.multipliedFullWidth(by: a.w2)
-        let (s3h, s3l) = a.w3.multipliedFullWidth(by: a.w3)
-        c = 0
-        z1 = adc(z1, s0h, &c)
-        z2 = adc(z2, s1l, &c)
-        z3 = adc(z3, s1h, &c)
-        z4 = adc(z4, s2l, &c)
-        z5 = adc(z5, s2h, &c)
-        z6 = adc(z6, s3l, &c)
-        z7 = adc(z7, s3h, &c)
-        return reduce(z0, z1, z2, z3, z4, z5, z6, z7)
+        let z = WideProduct.square(a.w0, a.w1, a.w2, a.w3)
+        return reduce(z.0, z.1, z.2, z.3, z.4, z.5, z.6, z.7)
     }
 
     package var zeroMask: UInt64 { @inline(__always) get { BytesCrypto.zeroMask(w0 | w1 | w2 | w3) } }

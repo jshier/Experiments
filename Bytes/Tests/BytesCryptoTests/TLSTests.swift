@@ -8,50 +8,6 @@ import Testing
 // traffic keys, and each protected record the trace sends, sealed and opened), then the record layer's rules:
 // alerts, padding, malformed records, and key updates, for all three suites.
 
-/// RFC 8448's text (from the repository's TestData/rfc8448, made by `Tools/test-data fetch rfc8448`), and its values
-/// by heading and field.
-struct RFC8448 {
-    let lines: [Substring]
-
-    init() throws {
-        let text = try String(contentsOf: TestData.file(set: "rfc8448", name: "rfc8448.txt"), encoding: .utf8)
-        lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-    }
-
-    /// The bytes of `field` (as in `secret (32 octets):`) after the `occurrence`th line containing `heading`. Hex
-    /// continues on the next lines; page breaks in between are skipped.
-    func value(_ heading: String, _ field: String, occurrence: Int = 1) -> [UInt8] {
-        var index = 0
-        var found = 0
-        while index < lines.count {
-            if lines[index].contains(heading) {
-                found += 1
-                if found == occurrence { break }
-            }
-            index += 1
-        }
-        precondition(index < lines.count, "No \(heading) #\(occurrence)")
-        while !lines[index].drop(while: { $0 == " " }).hasPrefix(field + " (") {
-            index += 1
-        }
-        let line = lines[index]
-        let open = line.firstIndex(of: "(")!, close = line.firstIndex(of: ")")!
-        let count = Int(line[line.index(after: open)..<close].split(separator: " ")[0])!
-        var bytes: [UInt8] = []
-        var rest = line[line.index(line.firstIndex(of: ":")!, offsetBy: 1)...]
-        while bytes.count < count {
-            let tokens = rest.split(separator: " ")
-            if !tokens.isEmpty, tokens.allSatisfy({ $0.count == 2 && UInt8($0, radix: 16) != nil }) {
-                bytes += tokens.map { UInt8($0, radix: 16)! }
-            }
-            index += 1
-            rest = lines[index]
-        }
-        precondition(bytes.count == count, "\(heading) \(field): \(bytes.count) of \(count) bytes")
-        return bytes
-    }
-}
-
 extension TLSSecret {
     var array: [UInt8] { Array(unsafeUninitializedCapacity: bytes.byteCount) { buffer, count in
         for index in 0..<bytes.byteCount {

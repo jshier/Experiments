@@ -230,6 +230,12 @@
 #   self-extractors       7-Zip's installer, and 7z and RAR archives after small ELF and Mach-O programs, with what 7zz
 #                         and unar extract (needs 7zip-installer and rar-samples-downloads;
 #                         Tools/test-data-generators/self-extractors/make-sfx.sh).
+#   tls-certificates      Certificate chains made with OpenSSL, about a hundred, one per rule of a TLS client's validation, with
+#                         OpenSSL's verdict on each, for BytesTLS's CertificateVerifier
+#                         (Tools/test-data-generators/tls-certificates/make-certificates.sh).
+#   tls-chains            The chains a few real servers send, the roots in /etc/ssl/cert.pem, and OpenSSL's verdicts at the time
+#                         (fetched only by name, see ON_REQUEST: it connects to each server;
+#                         Tools/test-data-generators/tls-certificates/fetch-chains.sh).
 # To add a set: add lines to DOWNLOADS (set, URL, SHA-256, file name: a path inside the set, `sub/dir/name` too, the rest
 # of the line, so it may hold spaces; no `.`, `..`, or empty parts, no tab, no leading `/`; a set of many files can keep
 # its lines in a file of its own named in DOWNLOAD_LISTS) or a line to GENERATED (set, generator
@@ -413,7 +419,7 @@ for list in $DOWNLOAD_LISTS; do
     DOWNLOADS="$DOWNLOADS$(perl -ne 'print unless /^\s*(#|$)/' "$EXPERIMENTS_DIR/$list")"$'\n'
 done
 # Sets a `fetch` naming no set leaves out (space-separated): large downloads, fetched only by name.
-ON_REQUEST="rar-corpora native7z-large lha-unix-source lha-large cabinet-packages cabinet-samples cabinet-large installer-packages-large bulk-trees"
+ON_REQUEST="rar-corpora native7z-large lha-unix-source lha-large cabinet-packages cabinet-samples cabinet-large installer-packages-large bulk-trees tls-chains"
 GENERATED="
 swift-help-lz4 BinaryParsingComparison/TestDataGenerators/make-swift-help-lz4.sh - lz4
 nativezip-formats NativeZipArchive/Tests/NativeZipTests/Fixtures/formats/make-fixtures.sh - python3,xz,zstd,macos
@@ -453,6 +459,8 @@ lha-large Tools/test-data-generators/lha-samples/make-large.sh lha-unix-source -
 cabinet-samples Tools/test-data-generators/cabinet-samples/make-samples.sh cabinet-packages cabextract,7zz
 bulk-trees Tools/test-data-generators/bulk-trees/make-trees.pl,Tools/tree-manifest rar-corpora,rar-references,native7z-formats,native7z-large,sdk-shaped,sdk-compressed,lha-large,cabinet-large,linux-packages-real-downloads perl,7zz,cabextract,dpkg-deb,rpm2cpio,macos
 cabinet-large Tools/test-data-generators/cabinet-samples/make-large.sh,NativeCab/Fixtures/CabinetPack/CabinetPack.swift,BytesCompression/Tests/CabinetTestArchives/BitWriters.swift,BytesCompression/Tests/CabinetTestArchives/LZXTestStream.swift,BytesCompression/Tests/CabinetTestArchives/QuantumTestStream.swift,BytesCompression/Tests/CabinetTestArchives/TestCabinet.swift,BytesCompression/Tests/CabinetTestArchives/LargeCabinets.swift - swift,cabextract,7zz
+tls-certificates Tools/test-data-generators/tls-certificates/make-certificates.sh - openssl
+tls-chains Tools/test-data-generators/tls-certificates/fetch-chains.sh - openssl
 "
 STAMP=".generator"
 MARKER=".unpacked"

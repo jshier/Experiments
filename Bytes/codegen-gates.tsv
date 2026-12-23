@@ -42,6 +42,9 @@ BytesCrypto	RSAModulus\.toMontgomery\(	umulh,adcs,sbcs	bl,brk	RSA's long divisio
 BytesCrypto	P256Scalar\.inverted\.getter	umulh,adcs	mrs,msr,bl	P-256 order inversion: the CIOS product's carry chains in registers, no saved flags (#16)	\[sp
 BytesCrypto	P256Scalar\.inverted\.getter	-	mrs,msr,bl	P-256 order inversion: no saved flags or calls in any loop; the window loops read the table through a span (passed by value it was copied, a memcpy per step) (#16)
 BytesCrypto	P256Field\.inverted\.getter	umulh,adcs	mrs,msr,bl	P-256 field inversion: the dedicated square's carry chains in registers, no saved flags (#13b)	\[sp
+BytesCrypto	X25519\.multiply(Base)?\(	umulh,adcs	mrs,msr,bl	X25519's ladder step (885 instructions; 813 for a public key): straight-line carry chains, no calls, no saved flags; its five points don't fit in registers, so stack operands are allowed (2026-12-23)
+BytesCrypto	X25519\.multiply(Base)?\(	nobranch	b\.(eq|lo|hs|hi|ls|lt|ge|gt|le)|cbz|cbnz|tbz|tbnz	X25519's ladder: its only conditional branches are the bit counter's and the stack guard's, both b.ne (2026-12-23)
+BytesCrypto	Curve25519Field\.inverted\.getter	umulh,adcs	mrs,msr,bl	Curve25519 field inversion: squarings in registers, no saved flags (2026-12-23)	\[sp
 Bytes	RawSpan\.firstByteOffset\(of:from:\)	vector128	bl,blr	Substring search: first and last bytes filtered 16 at a time, candidates checked by byte(at:) inline
 Bytes	static _ASCIIDigits\.checkedValue\(of:\)	ldrb	bl,blr	Decimal fields: digits loaded by byte(at:) inline, no calls
 Bytes	static _ASCIIDigits\.octalField\(	ldrb	bl,blr	Octal fields (tar, ar): byte(at:) inline, no calls

@@ -519,6 +519,8 @@ public extension ASN1ObjectIdentifier {
     @inlinable static var subjectAlternativeName: Self { Self(known: [0x55, 0x1D, 0x11]) }
     /// `2.5.29.19`, basicConstraints.
     @inlinable static var basicConstraints: Self { Self(known: [0x55, 0x1D, 0x13]) }
+    /// `2.5.29.30`, nameConstraints.
+    package static var nameConstraints: Self { Self(known: [0x55, 0x1D, 0x1E]) }
     /// `2.5.29.32`, certificatePolicies.
     @inlinable static var certificatePolicies: Self { Self(known: [0x55, 0x1D, 0x20]) }
     /// `2.5.29.35`, authorityKeyIdentifier.

@@ -1,0 +1,39 @@
+# swurl's actions. `mise run test` starts Firewalk (github:Alamofire/Firewalk) for the live tests, as Alamofire's does.
+
+# `-internalize-at-link`: without it the compiler marks every public function as used, the linker keeps them all, and what they import is
+# bound at every launch (RESULTS.md, "Launching"). For every module, the parser's too, which no manifest of ours could give it.
+[tasks.build]
+description = "Build the release program"
+run = "swift build -c release --product swurl -Xswiftc -Xfrontend -Xswiftc -internalize-at-link"
+
+[tasks.test]
+description = "Run the tests, with a Firewalk of their own, and a Caddy (brew) in front of it for HTTP/3"
+run = '''
+#!/bin/bash
+set -euo pipefail
+swift build --build-tests
+# Ports nobody else is likely to have, below those the system hands out.
+port=$((20000 + RANDOM % 20000))
+export SWURL_FIREWALK_PORT=$port SWURL_FIREWALK_TLS_PORT=$((port + 1)) SWURL_HTTP3_PORT=$((port + 3))
+firewalk --port $port --tls-port $((port + 1)) --expired-tls-port $((port + 2)) > /dev/null 2>&1 &
+servers=$!
+data=$(mktemp -d)
+trap 'kill $servers; rm -r "${data:?}"' EXIT
+if command -v caddy > /dev/null; then
+    SWURL_CADDY_DATA="$data" HOME="$data" caddy run --adapter caddyfile --config Tests/Servers/Caddyfile > /dev/null 2>&1 &
+    servers="$servers $!"
+    until nc -z 127.0.0.1 $SWURL_HTTP3_PORT 2> /dev/null; do kill -0 $!; done
+fi
+until nc -z 127.0.0.1 $port 2> /dev/null && nc -z 127.0.0.1 $((port + 1)) 2> /dev/null; do kill -0 ${servers%% *}; done
+swift test --skip-build --parallel
+'''
+
+[tasks.compare]
+description = "Time the release program against curl, as whole programs"
+depends = ["build"]
+run = "./compare"
+
+[tasks.bench]
+description = "Check the benchmarks' thresholds"
+dir = "{{config_root}}/Benchmarks"
+run = "swift package --disable-sandbox benchmark thresholds check"

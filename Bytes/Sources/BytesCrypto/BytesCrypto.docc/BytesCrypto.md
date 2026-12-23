@@ -53,9 +53,10 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 
 - ``P256``
 - ``P384``
+- ``X25519``
 - ``RSA``
 
-### TLS 1.3
+### TLS
 
 - ``TLSCipherSuite``
 - ``TLSKeySchedule``
@@ -63,6 +64,9 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 - ``TLSRecordProtection``
 - ``TLSRecordSealer``
 - ``TLSRecordOpener``
+- ``TLSSecret``
+- ``TLSAlert``
+- ``TLS12CipherSuite``
 
 ### Certificates and encodings
 

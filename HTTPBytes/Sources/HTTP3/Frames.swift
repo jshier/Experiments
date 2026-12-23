@@ -278,6 +278,13 @@ public struct HTTP3FrameParser: Sendable {
         if message == MessageState.head { message = MessageState.body }
     }
 
+    /// Takes a frame's header, for a caller that takes its payload itself, at any size and cut: checks the type, and moves the
+    /// stream's state as if the frame had been handed out. Not to be mixed with ``next(in:consumed:)`` on one stream.
+    package mutating func begin(_ type: HTTP3FrameType) throws(HTTP3Error) {
+        message = try check(type)
+        if type == .settings { sawSettings = true }
+    }
+
     /// The next frame in `bytes` (the stream's unconsumed bytes), or the next part of a DATA frame's or unknown frame's
     /// payload.
     ///

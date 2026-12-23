@@ -145,7 +145,7 @@ public struct HTTPSetCookie: ~Escapable {
         if let maxAge {
             try Self.attribute("; Max-Age=", to: &writer)
             if maxAge <= 0 { try FieldGrammar.write(0x30, to: &writer) } else {
-                do throws(BytesError) { try HTTPContentRange.writeNumber(maxAge, to: &writer) } catch { throw .outputTooSmall }
+                do throws(BytesError) { try FieldGrammar.writeNumber(maxAge, to: &writer) } catch { throw .outputTooSmall }
             }
         }
         if let domain {
@@ -181,5 +181,191 @@ public struct HTTPSetCookie: ~Escapable {
     @inlinable
     static func attribute(_ text: StaticString, to writer: inout AlignedBytesWriter) throws(HTTPFieldValueError) {
         try FieldGrammar.write(text.bytes, to: &writer)
+    }
+}
+
+// MARK: - Reading Set-Cookie
+
+public extension HTTPSetCookie {
+    /// Reads a `Set-Cookie` field's value as user agents do (RFC 6265bis §5.6), leniently: names and values keep every
+    /// byte but controls, unknown attributes are skipped, and an attribute with a value that can't be used is as if it
+    /// weren't there. Of an attribute given twice, the last usable one counts.
+    ///
+    /// `nil` for what a user agent ignores as a whole: no `=` or no name before the first `;`, a control character
+    /// anywhere (a tab only inside a name or value: around them it's space), or a name and value of more than 4,096 bytes
+    /// together. The value, `Domain`, and `Path` are as sent, quotes included. Whether the server may set the cookie is
+    /// for the caller to decide.
+    @_lifetime(copy value)
+    init?(parsing value: RawSpan) {
+        // The name and value, then the attributes.
+        guard let (pairEnd, equals) = Self.pair(in: value, from: 0), let equals else { return nil }
+        let name = FieldGrammar.trimmed(value.extracting(0..<equals))
+        let text = FieldGrammar.trimmed(value.extracting(equals &+ 1..<pairEnd))
+        guard name.byteCount > 0, name.byteCount &+ text.byteCount <= 4096, !Self.hasControl(name), !Self.hasControl(text) else {
+            return nil
+        }
+        self.init(name: name, value: text)
+        var position = pairEnd &+ 1
+        while position < value.byteCount {
+            guard let (end, equals) = Self.pair(in: value, from: position) else { break }
+            let attribute = FieldGrammar.trimmed(value.extracting(position..<(equals ?? end)))
+            let text = FieldGrammar.trimmed(value.extracting(min((equals ?? end) &+ 1, end)..<end))
+            position = end &+ 1
+            guard !Self.hasControl(attribute), !Self.hasControl(text) else { return nil }
+            // By length first: most attributes are told apart by it.
+            switch attribute.byteCount {
+            case 4:
+                // A path that isn't absolute (inside its quotes, if any) is ignored.
+                let first = text.byteCount > 1 && text.byte(at: 0) == 0x22 ? 1 : 0
+                if text.byteCount > first, text.byte(at: first) == 0x2F, HTTPToken.equalsIgnoringCase(attribute, "path") { path = text }
+            case 6:
+                if HTTPToken.equalsIgnoringCase(attribute, "secure") {
+                    isSecure = true
+                } else if text.byteCount > 0, HTTPToken.equalsIgnoringCase(attribute, "domain") {
+                    domain = text
+                }
+            case 7:
+                if HTTPToken.equalsIgnoringCase(attribute, "max-age") {
+                    if let seconds = Self.seconds(text) { maxAge = seconds }
+                } else if HTTPToken.equalsIgnoringCase(attribute, "expires"), let date = HTTPDate(parsingCookieDate: text) {
+                    expires = date
+                }
+            case 8:
+                if HTTPToken.equalsIgnoringCase(attribute, "httponly") {
+                    isHTTPOnly = true
+                } else if HTTPToken.equalsIgnoringCase(attribute, "samesite") {
+                    if HTTPToken.equalsIgnoringCase(text, "strict") { sameSite = .strict }
+                    if HTTPToken.equalsIgnoringCase(text, "lax") { sameSite = .lax }
+                    if HTTPToken.equalsIgnoringCase(text, "none") { sameSite = SameSite.none }
+                }
+            case 11:
+                if HTTPToken.equalsIgnoringCase(attribute, "partitioned") { isPartitioned = true }
+            default: break
+            }
+        }
+    }
+}
+
+extension HTTPSetCookie {
+    /// Where the pair at `start` ends (its `;` or the value's end), and its first `=`, if any.
+    private static func pair(in value: RawSpan, from start: Int) -> (end: Int, equals: Int?)? {
+        guard start < value.byteCount else { return nil }
+        var equals: Int?
+        var position = start
+        while position < value.byteCount {
+            let byte = value.byte(at: position)
+            if byte == 0x3B { break }
+            if byte == 0x3D, equals == nil { equals = position }
+            position &+= 1
+        }
+        return (position, equals)
+    }
+
+    private static func hasControl(_ bytes: RawSpan) -> Bool {
+        for offset in 0..<bytes.byteCount where bytes.byte(at: offset) < 0x20 || bytes.byte(at: offset) == 0x7F {
+            return true
+        }
+        return false
+    }
+
+    /// `Max-Age`'s number, saturated: digits, after `-` perhaps, in quotes perhaps, and nothing else.
+    private static func seconds(_ text: RawSpan) -> Int? {
+        var position = 0, end = text.byteCount
+        if end > 0, text.byte(at: 0) == 0x22 {
+            position = 1
+            if end > 1, text.byte(at: end &- 1) == 0x22 { end &-= 1 }
+        }
+        let isNegative = position < end && text.byte(at: position) == 0x2D
+        if isNegative { position &+= 1 }
+        guard position < end else { return nil }
+        var seconds = 0
+        while position < end {
+            let digit = text.byte(at: position) &- 0x30
+            guard digit <= 9 else { return nil }
+            let (product, overflowed) = seconds.multipliedReportingOverflow(by: 10)
+            let (sum, carried) = product.addingReportingOverflow(Int(digit))
+            seconds = overflowed || carried ? Int.max : sum
+            position &+= 1
+        }
+        return isNegative ? -seconds : seconds
+    }
+}
+
+public extension HTTPDate {
+    /// Reads the date of a cookie's `Expires` by RFC 6265bis §5.1.1, which takes far more than the formats of
+    /// ``init(parsing:)``: a time (`h:m:s`), a day, a month's name, and a year (two digits: 1970–2069), in any order and
+    /// between any separators; everything else, day names and time zones included, is skipped.
+    ///
+    /// `nil` when one of the four is missing or there's no such date (or it's before 1601).
+    init?(parsingCookieDate value: RawSpan) {
+        // What servers write.
+        if let seconds = Self.imfFixdate(value) {
+            self.init(secondsSince1970: seconds)
+            return
+        }
+        var time: (Int, Int, Int)?
+        var day: Int?, month: Int?, year: Int?
+        var position = 0
+        while position < value.byteCount {
+            if Self.isCookieDateDelimiter(value.byte(at: position)) {
+                position &+= 1
+                continue
+            }
+            let start = position
+            while position < value.byteCount, !Self.isCookieDateDelimiter(value.byte(at: position)) {
+                position &+= 1
+            }
+            let token = value.extracting(start..<position)
+            if time == nil, let found = Self.cookieTime(token) {
+                time = found
+                continue
+            }
+            let (number, digits) = Self.leadingNumber(token, from: 0)
+            if day == nil, digits == 1 || digits == 2 {
+                day = number
+            } else if month == nil, token.byteCount >= 3, let found = Self.cookieMonth(token) {
+                month = found
+            } else if year == nil, digits >= 2, digits <= 4 {
+                year = number < 70 ? number &+ 2000 : number < 100 ? number &+ 1900 : number
+            }
+        }
+        guard let time, let day, let month, let year, year >= 1601 else { return nil }
+        self.init(year: year, month: month, day: day, hour: time.0, minute: time.1, second: time.2)
+    }
+
+    private static func isCookieDateDelimiter(_ byte: UInt8) -> Bool {
+        byte == 0x09 || byte >= 0x20 && byte <= 0x2F || byte >= 0x3B && byte <= 0x40 || byte >= 0x5B && byte <= 0x60
+            || byte >= 0x7B && byte <= 0x7E
+    }
+
+    /// The digits at `start`, up to five of them (more than any field has), and how many.
+    private static func leadingNumber(_ token: RawSpan, from start: Int) -> (value: Int, digits: Int) {
+        var value = 0, digits = 0
+        while start &+ digits < token.byteCount, digits < 5, case let digit = token.byte(at: start &+ digits) &- 0x30, digit <= 9 {
+            value = value &* 10 &+ Int(digit)
+            digits &+= 1
+        }
+        return (value, digits)
+    }
+
+    /// `h:m:s`, one or two digits each; what follows after a byte that isn't a digit is ignored.
+    private static func cookieTime(_ token: RawSpan) -> (Int, Int, Int)? {
+        let hour = leadingNumber(token, from: 0)
+        guard hour.digits == 1 || hour.digits == 2, hour.digits < token.byteCount, token.byte(at: hour.digits) == 0x3A else { return nil }
+        let minuteStart = hour.digits &+ 1
+        let minute = leadingNumber(token, from: minuteStart)
+        let minuteEnd = minuteStart &+ minute.digits
+        guard minute.digits == 1 || minute.digits == 2, minuteEnd < token.byteCount, token.byte(at: minuteEnd) == 0x3A else { return nil }
+        let second = leadingNumber(token, from: minuteEnd &+ 1)
+        guard second.digits == 1 || second.digits == 2 else { return nil }
+        return (hour.value, minute.value, second.value)
+    }
+
+    /// The month a token of at least three bytes begins with, in any case.
+    private static func cookieMonth(_ token: RawSpan) -> Int? {
+        // Capitalized, as `month(_:)` takes them; bytes that aren't letters match nothing either way.
+        let letters = UInt32(token.byte(at: 0) & ~0x20) | UInt32(token.byte(at: 1) | 0x20) &<< 8 | UInt32(token.byte(at: 2) | 0x20) &<< 16
+        let month = Self.month(letters)
+        return month == 0 ? nil : month
     }
 }

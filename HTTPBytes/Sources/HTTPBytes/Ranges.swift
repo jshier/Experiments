@@ -1,6 +1,19 @@
 public import Bytes
 
 extension FieldGrammar {
+    /// Writes `value`, which isn't negative, in decimal.
+    @inlinable
+    static func writeNumber(_ value: Int, to writer: inout AlignedBytesWriter) throws(BytesError) {
+        var divisor = 1
+        while divisor <= value / 10 {
+            divisor &*= 10
+        }
+        repeat {
+            try writer.write(UInt8(truncatingIfNeeded: 0x30 &+ value / divisor % 10))
+            divisor /= 10
+        } while divisor > 0
+    }
+
     /// The decimal number of the digits from `start` (saturating at `Int.max`), and the offset after them; `nil` if
     /// there's no digit there.
     @inlinable
@@ -204,25 +217,13 @@ public struct HTTPContentRange: Sendable, Hashable {
         precondition((range?.lowerBound ?? 0) >= 0 && (completeLength ?? 0) >= 0, "a content range with negative numbers")
         try writer.write("bytes ")
         if let range {
-            try Self.writeNumber(range.lowerBound, to: &writer)
+            try FieldGrammar.writeNumber(range.lowerBound, to: &writer)
             try writer.write("-")
-            try Self.writeNumber(range.upperBound, to: &writer)
+            try FieldGrammar.writeNumber(range.upperBound, to: &writer)
         } else {
             try writer.write("*")
         }
         try writer.write("/")
-        if let completeLength { try Self.writeNumber(completeLength, to: &writer) } else { try writer.write("*") }
-    }
-
-    @inlinable
-    static func writeNumber(_ value: Int, to writer: inout AlignedBytesWriter) throws(BytesError) {
-        var divisor = 1
-        while divisor <= value / 10 {
-            divisor &*= 10
-        }
-        repeat {
-            try writer.write(UInt8(truncatingIfNeeded: 0x30 &+ value / divisor % 10))
-            divisor /= 10
-        } while divisor > 0
+        if let completeLength { try FieldGrammar.writeNumber(completeLength, to: &writer) } else { try writer.write("*") }
     }
 }

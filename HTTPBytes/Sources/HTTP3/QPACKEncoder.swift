@@ -211,13 +211,7 @@ public struct QPACKEncoder: ~Copyable {
                         var written = reservePrefix(&lines)
                         if written {
                             for position in 0..<fields.count {
-                                let field = fields.field(at: position)
-                                let strategy = fields.flags(at: position) & HTTPFieldStore.neverIndexed != 0 ? .disable : indexing
-                                let ok = field.knownName == nil && FieldNameLowercasing.hasUppercase(field.name)
-                                    ? encodeFieldLowercasing(field.name, field.value, strategy, &lines, &encoderStream, &state)
-                                    // One call site: the field encoder is inlined once.
-                                    : encodeField(field.name, field.value, field.knownName, strategy, &lines, &encoderStream, &state)
-                                guard ok else {
+                                guard encodeField(at: position, of: fields, indexing: indexing, &lines, &encoderStream, &state) else {
                                     written = false
                                     break
                                 }
@@ -234,7 +228,63 @@ public struct QPACKEncoder: ~Copyable {
         if ok < 0 { throw .outputTooSmall }
     }
 
+    /// Encodes a request's field section as ``encode(_:stream:indexing:into:instructions:)`` does: the pseudo-header fields
+    /// (RFC 9114 §4.3.1), those that are empty left out, then `fields` without the connection-specific ones (§4.2).
+    ///
+    /// - Throws: As ``encode(_:stream:indexing:into:instructions:)``.
+    package mutating func encodeRequest(method: RawSpan, scheme: RawSpan, authority: RawSpan, path: RawSpan, fields: borrowing HTTPFieldStore,
+                                        stream: UInt64, into section: inout OutputRawSpan, instructions: inout OutputRawSpan) throws(QPACKError) {
+        let ok = unsafe section.withUnsafeMutableBytes { sectionTarget, sectionInitialized in
+            unsafe instructions.withUnsafeMutableBytes { instructionTarget, instructionsInitialized in
+                unsafe withFreeBytes(sectionTarget, from: sectionInitialized) { sectionBase, sectionCapacity in
+                    unsafe withFreeBytes(instructionTarget, from: instructionsInitialized) { instructionBase, instructionCapacity in
+                        // Unsafe: as in `encode(_:stream:indexing:into:instructions:)`.
+                        var lines = unsafe FieldEncoderOutput(sectionBase, sectionCapacity)
+                        var encoderStream = unsafe FieldEncoderOutput(instructionBase, instructionCapacity)
+                        var state = beginSection(tableAnnounced: writePendingCapacity(&encoderStream))
+                        var written = reservePrefix(&lines)
+                            && encodePseudo(.pseudoMethod, method, &lines, &encoderStream, &state)
+                            && encodePseudo(.pseudoScheme, scheme, &lines, &encoderStream, &state)
+                            && encodePseudo(.pseudoAuthority, authority, &lines, &encoderStream, &state)
+                            && encodePseudo(.pseudoPath, path, &lines, &encoderStream, &state)
+                        var position = 0
+                        while written, position < fields.count {
+                            let field = fields.field(at: position)
+                            if field.knownName.map({ isConnectionSpecificField($0, value: field.value) }) != true {
+                                written = encodeField(at: position, of: fields, indexing: .automatic, &lines, &encoderStream, &state)
+                            }
+                            position &+= 1
+                        }
+                        instructionsInitialized &+= encoderStream.count
+                        guard written, endSection(state, stream: stream, &lines) else { return -1 }
+                        sectionInitialized &+= lines.count
+                        return 0
+                    }
+                }
+            }
+        }
+        if ok < 0 { throw .outputTooSmall }
+    }
+
     // MARK: - The work, by pointer
+
+    private mutating func encodePseudo(_ name: HTTPFieldName, _ value: RawSpan, _ lines: inout FieldEncoderOutput,
+                                       _ encoderStream: inout FieldEncoderOutput, _ state: inout QPACKSectionState) -> Bool {
+        value.byteCount == 0 || encodeField(name.lowercaseBytes, value, name, .automatic, &lines, &encoderStream, &state)
+    }
+
+    /// Encodes a store's field, with a name of HTTP/1's spelling lowercased.
+    @inlinable @inline(__always)
+    mutating func encodeField(at position: Int, of fields: borrowing HTTPFieldStore, indexing: HTTPFieldIndexingStrategy,
+                              _ lines: inout FieldEncoderOutput, _ encoderStream: inout FieldEncoderOutput,
+                              _ state: inout QPACKSectionState) -> Bool {
+        let field = fields.field(at: position)
+        let strategy = fields.flags(at: position) & HTTPFieldStore.neverIndexed != 0 ? .disable : indexing
+        return field.knownName == nil && FieldNameLowercasing.hasUppercase(field.name)
+            ? encodeFieldLowercasing(field.name, field.value, strategy, &lines, &encoderStream, &state)
+            // One call site: the field encoder is inlined once.
+            : encodeField(field.name, field.value, field.knownName, strategy, &lines, &encoderStream, &state)
+    }
 
     /// Writes a pending Set Dynamic Table Capacity.
     @inlinable @inline(__always)

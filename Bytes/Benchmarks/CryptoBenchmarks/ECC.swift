@@ -86,6 +86,32 @@ struct P256Fixture {
     }
 }
 
+/// X25519 keys from CryptoKit, parsed by Bytes: a key agreement.
+struct X25519Fixture {
+    let mine = try! CryptoKit.Curve25519.KeyAgreement.PrivateKey(rawRepresentation: ECCFixtures.p256Scalar("x25519 mine"))
+    let theirs = try! CryptoKit.Curve25519.KeyAgreement.PrivateKey(rawRepresentation: ECCFixtures.p256Scalar("x25519 theirs")).publicKey
+    let scalar: [UInt8]
+    let scalarData: Data
+    let peerBytes: [UInt8]
+    let peerData: Data
+    let privateKey: X25519.PrivateKey
+
+    init() {
+        // Locals: a span of `self.scalar` can't be taken before every property is set.
+        let scalar = Array(mine.rawRepresentation), peerBytes = Array(theirs.rawRepresentation)
+        self.scalar = scalar
+        self.peerBytes = peerBytes
+        scalarData = mine.rawRepresentation
+        peerData = theirs.rawRepresentation
+        let key = try! X25519.PrivateKey(rawRepresentation: scalar.span.bytes)
+        privateKey = key
+        precondition(key.publicKey.rawRepresentation == Array(mine.publicKey.rawRepresentation))
+        let peer = try! X25519.PublicKey(rawRepresentation: peerBytes.span.bytes)
+        let secret = try! key.sharedSecret(with: peer)
+        precondition((0..<32).map { secret[$0] } == (try! mine.sharedSecretFromKeyAgreement(with: theirs)).withUnsafeBytes { Array($0) })
+    }
+}
+
 /// P-384 keys from CryptoKit, parsed by Bytes: a signature to verify, and a key agreement.
 struct P384Fixture {
     let message = eccMessage
@@ -143,6 +169,20 @@ func registerECCBenchmarks() {
     }
     register("ECDH P-256: CryptoKit", p256) { f in
         try! f.mine.sharedSecretFromKeyAgreement(with: f.theirs)
+    }
+    // X25519, the peer's key parsed each time (32 bytes copied); and a private key's public key.
+    let x25519 = Lazy { X25519Fixture() }
+    register("ECDH X25519: Bytes", x25519) { f in
+        try! f.privateKey.sharedSecret(with: X25519.PublicKey(rawRepresentation: f.peerBytes.span.bytes))
+    }
+    register("ECDH X25519: CryptoKit", x25519) { f in
+        try! f.mine.sharedSecretFromKeyAgreement(with: CryptoKit.Curve25519.KeyAgreement.PublicKey(rawRepresentation: f.peerData))
+    }
+    register("Public key X25519: Bytes", x25519) { f in
+        try! X25519.PrivateKey(rawRepresentation: f.scalar.span.bytes).publicKey
+    }
+    register("Public key X25519: CryptoKit", x25519) { f in
+        try! CryptoKit.Curve25519.KeyAgreement.PrivateKey(rawRepresentation: f.scalarData).publicKey
     }
     register("HPKE open P-256 AES-256-GCM 32 B: Bytes", p256) { f in
         hpkeOpen(f.privateKey, f.enc, f.sealed, f.empty)
@@ -243,6 +283,13 @@ func registerECCAllocationBenchmarks() {
         // The peer's key parsed each time, as a protocol receives it.
         let peer = try! BytesCrypto.P256.PublicKey(x963Representation: f.peerPoint.span.bytes)
         return f.private256.sharedSecret(with: peer)
+    }
+    // A handshake's share: a key made and the secret with the peer's bytes. (Not `PrivateKey()`, whose random bytes are a
+    // system call every so often.)
+    let x25519 = Lazy { X25519Fixture() }
+    register("Allocations:ECDH_X25519", configuration: configuration, x25519) { f in
+        let key = try! X25519.PrivateKey(rawRepresentation: f.scalar.span.bytes)
+        return try! key.sharedSecret(with: X25519.PublicKey(rawRepresentation: f.peerBytes.span.bytes))
     }
     register("Allocations:ECDH_P384", configuration: configuration, fixture) { f in
         f.private384.sharedSecret(with: f.peer384)

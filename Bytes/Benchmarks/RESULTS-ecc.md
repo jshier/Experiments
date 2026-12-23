@@ -124,3 +124,39 @@ v2, v3, v10 and v5's P-256 square were reverted. Kept: v4, v6, v7, v8, v9, and t
   fails to compile): wrap with array-taking helpers. Nested `#require` inside `#require` doesn't compile either.
 - **Fast iteration on crypto tests:** `swift test -c release -Xswiftc -enable-testing` keeps `@testable` working;
   EC arithmetic in debug builds is several hundred times slower (Wycheproof's ECC files: 0.6 s against 260 s).
+
+## X25519 (2026-12-23)
+
+Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4. Baseline `x25519` (p50; one operation, the peer's 32 bytes
+parsed each time), other work running beside it. Cycles from a probe that ran both in one process.
+
+| Operation | Bytes µs | CryptoKit µs | Bytes instr. | CryptoKit instr. | Bytes cycles | CryptoKit cycles |
+|---|---|---|---|---|---|---|
+| X25519 shared secret | 19 | 29 | 247 K | 460 K | 66 K | 99 K |
+| X25519 public key from a private one | 17 | 29 | 229 K | 462 K | 59 K | |
+| P-256 ECDH, the same run | 37 | 92 | 489 K | 1,828 K | | |
+
+No mallocs or system calls (`Allocations:ECDH_X25519`: a key from its bytes, then the secret with a peer's bytes).
+
+- **Four 64-bit limbs, not five of 51 bits**: 65.7 K cycles and 243.8 K instructions a secret against 75.5 K and 325 K, the same
+  ladder over both in one probe. A product is 16 `mul`/`umulh` pairs and 4 for the fold, against 25.
+- **Carries dropped by a bound**: a product folds everything from bit 255 up, so it's below 2²⁵⁵ + 2²⁴, and the sum of two such
+  values needs no second carry chain, only 38 added to its lowest limb (`Curve25519Field`'s "tight" and "loose").
+- **No conditional swap**: swapping the two points only changes the sign of a difference that's squared, so the scalar's bit
+  chooses which point is doubled (67.5 K → 65.7 K cycles).
+- **Order within a step**: the two cross products first, then the doubling's squares; the squares first was 68.4 K cycles, the
+  whole addition first 71.4 K.
+- A step is 885 instructions and about 227 cycles, 330 of them multiplications: 165 cycles if the two multipliers were never
+  idle. The inversion (Fermat, 254 squarings, each waiting for the last) is 7.8 K cycles, 12%.
+- The 512-bit product and square moved from `P256Field` to `WideProduct`, which both fields use: P-256's instruction counts are
+  unchanged (ECDH 485.8 K, a public key 128.1 K, a signature 184.9 K before and after).
+- Not done: public keys by a comb on the Edwards form (P-256's comb makes one in 32 K cycles, the ladder here takes 59 K), and an
+  inversion by divsteps.
+
+Correct: RFC 7748's vectors (5.2 with 1 and 1,000 iterations, 6.1), all 518 of Wycheproof's (31 give an all-zero secret, refused
+with `BytesError.invalidValue`), 1,000 random key pairs against CryptoKit, and the field at its limbs' extremes against schoolbook
+arithmetic. The Portable and no-C builds ran the fast set (one Wycheproof vector of each class, one iteration, 8 random pairs).
+
+Constant time (`Tools/ct-check --gates`, seven keys): 245,064 instructions a secret and 226,413 a public key, spread 10 and 6 against
+noise of 14 and 19, the same. The ladder's only conditional branches are its bit counter's and the stack guard's (a `nobranch` row
+of `codegen-gates.tsv`), and no load depends on a secret (`Tools/calls --loads`).

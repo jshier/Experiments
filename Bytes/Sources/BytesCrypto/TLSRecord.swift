@@ -227,6 +227,9 @@ public struct TLSRecordSealer: ~Copyable, Sendable {
     /// The record protection: its next record's sequence number (``TLSRecordProtection/sequence``).
     public var recordProtection: TLSRecordProtection { protection }
 
+    /// Whether sealed records (an alert, a KeyUpdate, or data the output had no room for) wait for the next `transform`.
+    package var hasSealedRecords: Bool { !sealed.isEmpty }
+
     /// Updates the keys now, sending a KeyUpdate (with `requested` asking the peer to update theirs too): as a
     /// response to the peer's request (``TLSRecordOpener/peerRequestedKeyUpdate``).
     ///

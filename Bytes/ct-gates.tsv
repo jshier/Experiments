@@ -22,6 +22,10 @@ p384-sign	1,2,n-1,n-2,low-ones,top,random:1	200
 p384-sign-key	1,2,n-1,n-2,low-ones,top,random:1	200
 p384-ecdh	1,2,n-1,n-2,low-ones,top,random:1	200
 p384-public-key	1,2,n-1,n-2,low-ones,top,random:1	200
+# X25519's private key: any 32 bytes (little-endian, so `top` is bit 7 of the first byte), five of their bits fixed by the
+# clamping.
+x25519	1,2,low-ones,top,random:1,random:2,random:3	1500
+x25519-public-key	1,2,low-ones,top,random:1,random:2,random:3	1500
 # The AEADs keyed with the secret (key and nonce). GCM's tolerance: the Portable build's open has a per-process mode
 # 11.7 instructions apart in 119.8 K (CryptoComparison/RESULTS.md, 2026-12-21, wave 0).
 gcm-seal-key	1,2,low-ones,top,random:1,random:2,random:3	30000	20

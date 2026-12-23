@@ -1,0 +1,550 @@
+import Bytes
+import Darwin
+import HTTPBytes
+import SwurlCore
+
+/// Where one URL's response goes, and everything shown on the way: `-o`, `-O`, `-J`, `-i`, `-D`, `-v`, and the progress meter.
+///
+/// Body bytes are written from where they were received. What one read brought (a head shown with `-i` and the body after it,
+/// or many chunks) is collected and leaves in one `writev`.
+@safe
+struct Output: ~Copyable, ResponseHandler, TransferObserver {
+    /// Where the body goes.
+    enum Destination {
+        case standardOutput
+        /// `/dev/null`: nothing is written at all.
+        case nothing
+        /// A file, made when there's something to put in it.
+        case file([UInt8])
+    }
+
+    struct Settings {
+        var showsHeaders = false
+        var isVerbose = false
+        /// `-f`.
+        var failsOnError = false
+        /// `-C`: the file is added to, and the server must answer with the rest.
+        var resumeOffset = 0
+        /// `-J`: the server may name the file.
+        var takesServerName = false
+        var createsDirectories = false
+        /// `--no-clobber` (`false`), `--clobber`, or neither.
+        var clobbers: Bool?
+        var directory: [UInt8] = []
+        /// `-D`'s descriptor, or -1.
+        var headerDescriptor: Int32 = -1
+        /// Whether the body goes to a terminal, unasked (`-o -` asks).
+        var guardsTerminal = false
+        /// Header names in bold.
+        var stylesHeaders = false
+        var showsMeter = false
+        var showsBar = false
+        var keepsLastModified = false
+        /// `--compressed`: a body is decoded, and so checked, wherever it goes.
+        var decodes = false
+        /// `--max-filesize`.
+        var limitsSize = false
+    }
+
+    let settings: Settings
+    let messages: Messages
+    private(set) var destination: Destination
+    /// The open file, or -1.
+    private var descriptor: Int32 = -1
+    /// Bytes written to the output, headers shown in it included.
+    private(set) var writtenByteCount = 0
+    /// Body bytes among them.
+    private(set) var bodyByteCount = 0
+    /// The last response's `Last-Modified`, for `-R`.
+    private(set) var lastModified: HTTPDate?
+    private var status = 0
+    /// The next field starts another head.
+    private var isHeadDone = false
+    /// The file is named by the server (`-J`).
+    private var isServerNamed = false
+    private var serverName: [UInt8]?
+    /// The name the last `Location` ends with, which `-J` takes when nothing better comes.
+    private var locationName: [UInt8]?
+    /// Where the bytes of a `Content-Range` start, and the whole's size.
+    private var rangeStart: Int?, rangeTotal: Int?
+    /// `Retry-After` in seconds, or 0.
+    private(set) var retryAfter = 0
+    private var hasLocation = false
+    private var retryDate: HTTPDate?
+
+    // MARK: Collected writes
+
+    private static let vectorCapacity = 64
+    private var vectors: InlineArray<64, iovec>
+    private var vectorCount = 0
+    private var vectorByteCount = 0
+    /// Small pieces, copied here one after the other; made when there are some.
+    private var small: RawStorage?
+    private var smallCount = 0
+    private static let smallByteCount = 512, smallCapacity = 16 << 10
+
+    // MARK: What's shown
+
+    private var meter: ProgressMeter?
+    private var bar: ProgressBar?
+    /// `-v` has announced the body's direction (`{ [N bytes data]`) since the last header line.
+    private var hasShownBody = false
+
+    init(_ destination: Destination, _ settings: Settings, _ messages: Messages) {
+        self.destination = destination
+        self.settings = settings
+        self.messages = messages
+        unsafe vectors = InlineArray(repeating: iovec())
+    }
+
+    deinit { if descriptor > STDERR_FILENO { close(descriptor) } }
+
+    // MARK: Receiving
+
+    /// Forgets the last response's fields, once another's come: a redirect's `Content-Range` says nothing about the next answer.
+    private mutating func beginHead() {
+        guard isHeadDone else { return }
+        isHeadDone = false
+        rangeStart = nil
+        rangeTotal = nil
+        retryAfter = 0
+        retryDate = nil
+        lastModified = nil
+    }
+
+    mutating func receiveField(_ field: HTTPFieldView) {
+        beginHead()
+        guard let name = field.knownName else { return }
+        switch name {
+        case .contentDisposition where settings.takesServerName:
+            if serverName == nil { serverName = Self.fileName(inDisposition: field.value) }
+        case .location where settings.takesServerName:
+            locationName = Self.fileName(inLocation: field.value)
+        case .lastModified where settings.keepsLastModified: lastModified = try? HTTPDate(parsing: field.value)
+        case .retryAfter:
+            retryAfter = HTTPToken.decimal(field.value) ?? 0
+            retryDate = retryAfter == 0 ? try? HTTPDate(parsing: field.value) : nil
+        case .contentRange:
+            guard let range = try? HTTPContentRange(parsing: field.value) else { return }
+            rangeStart = range.range?.lowerBound
+            rangeTotal = range.completeLength
+        default: break
+        }
+    }
+
+    mutating func receiveHead(_ head: ResponseHead, bytes: RawSpan) throws(TransferError) -> BodyDisposition {
+        beginHead()
+        isHeadDone = true
+        status = head.status.code
+        hasShownBody = false
+        if settings.isVerbose {
+            if head.isFollowed, head.contentLength != 0 {
+                let end = bytes.byteCount &- (bytes.byteCount > 1 && bytes.byte(at: bytes.byteCount &- 2) == 0x0D ? 2 : 1)
+                showLines(bytes.extracting(first: end), prefix: "< ")
+                note("Ignoring the response-body")
+                showLines(bytes.extracting(droppingFirst: end), prefix: "< ")
+            } else {
+                showLines(bytes, prefix: "< ")
+            }
+        }
+        try dump([UInt8](copying: bytes))
+        if settings.takesServerName, status / 100 == 2 || status / 100 == 3, case .file = destination, descriptor < 0, let name = serverName ?? locationName {
+            isServerNamed = true
+            destination = .file(settings.directory + name)
+        }
+        if settings.showsHeaders, !isDiscarding {
+            if settings.stylesHeaders { try writeStyled(bytes) } else { try collect(bytes) }
+        }
+        guard head.status.kind != .informational else { return .deliver }
+        if settings.failsOnError, status >= 400, !(settings.resumeOffset > 0 && status == 416) {
+            try flush()
+            throw TransferError(.httpError, "The requested URL returned error: \(status)")
+        }
+        if settings.resumeOffset > 0, !head.isFollowed {
+            // What comes is appended, so it must be what follows what's there: an error page isn't, nor another range.
+            if status == 416 {
+                guard rangeTotal == nil || rangeTotal == settings.resumeOffset else {
+                    throw TransferError(.rangeError, "Cannot resume: remote file size differs from offset")
+                }
+                return .discard
+            }
+            guard status == 206, rangeStart == settings.resumeOffset else {
+                // The whole document, no longer than what's there: nothing is missing.
+                if head.contentLength == settings.resumeOffset { return .stop }
+                throw TransferError(.rangeError, "HTTP server does not seem to support byte ranges. Cannot resume.")
+            }
+        }
+        // (A limit on the size holds for what goes nowhere, too, and only what's delivered is held to it.)
+        return isDiscarding && !settings.limitsSize ? .discard : .deliver
+    }
+
+    /// `-D`.
+    private func dump(_ head: @autoclosure () -> [UInt8]) throws(TransferError) {
+        guard settings.headerDescriptor >= 0, !writeAll(settings.headerDescriptor, head()) else { return }
+        throw TransferError(.writeError, "Failed writing received data to disk/application", systemError: errno)
+    }
+
+    private var isDiscarding: Bool { if case .nothing = destination { !settings.isVerbose && !settings.decodes } else { false } }
+
+    mutating func receiveBody(_ bytes: RawSpan) throws(TransferError) {
+        if settings.isVerbose, !hasShownBody {
+            hasShownBody = true
+            messages.print("{ [\(bytes.byteCount) bytes data]\n")
+        }
+        if settings.guardsTerminal, writtenByteCount &+ vectorByteCount < 2000, bytes.containsByte(where: { $0.matching(0) }) {
+            messages.warning("Binary output can mess up your terminal. Use \"--output -\" to tell swurl to output it to your terminal anyway, or consider \"--output <FILE>\" to save to a file.")
+            throw TransferError(.writeError, "client returned ERROR on write of \(bytes.byteCount) bytes")
+        }
+        bodyByteCount &+= bytes.byteCount
+        if case .nothing = destination { return }
+        try collect(bytes)
+    }
+
+    mutating func receiveTrailer(_ field: HTTPFieldView) throws(TransferError) {
+        guard settings.showsHeaders || settings.isVerbose || settings.headerDescriptor >= 0 else { return }
+        var line = [UInt8](copying: field.name)
+        line.append(": ")
+        line.append(copying: field.value)
+        line.append("\r\n")
+        if settings.isVerbose { showLines(line.span.bytes, prefix: "< ") }
+        try dump(line)
+        if settings.showsHeaders, !isDiscarding {
+            try collect(line.span.bytes)
+            // The line is this call's.
+            try flush()
+        }
+    }
+
+    // MARK: Writing
+
+    /// Notes `bytes` for the next ``flush()``, which comes before their memory is used again.
+    private mutating func collect(_ bytes: RawSpan) throws(TransferError) {
+        guard bytes.byteCount > 0 else { return }
+        // Room for one more first: a flush gives up everything collected, the copies below among it.
+        if vectorCount == Self.vectorCapacity || smallCount &+ Self.smallByteCount > Self.smallCapacity { try flush() }
+        var bytes = bytes
+        // Many small pieces (tiny chunks) go together as copies: a vector each would be a system call for every 64 of them.
+        if bytes.byteCount < Self.smallByteCount, vectorCount > 0 || smallCount > 0 {
+            if small == nil { small = RawStorage(byteCount: Self.smallCapacity) }
+            let offset = smallCount, count = bytes.byteCount
+            // Unsafe: copies into the gathering buffer. Safe: there's room (checked above), and nothing else has these
+            // bytes: the vectors' are all before `offset`.
+            bytes.withUnsafeBytes { unsafe small!.pointer(offset).copyMemory(from: $0.baseAddress!, byteCount: count) }
+            smallCount &+= count
+            // Unsafe: a span whose memory is `small`'s. Safe: it's used below, and `small` stays.
+            bytes = unsafe RawSpan(_unsafeStart: small!.pointer(offset), byteCount: count)
+        }
+        // Unsafe: keeps the span's address past this call. Safe: `ResponseHandler` promises that the memory stays as it is until
+        // `flush()`, which drops the address; `small`'s stays too.
+        let isJoined = bytes.withUnsafeBytes { piece in
+            guard vectorCount > 0, unsafe vectors[vectorCount &- 1].iov_base + vectors[vectorCount &- 1].iov_len == UnsafeMutableRawPointer(mutating: piece.baseAddress!)
+            else { return false }
+            unsafe vectors[vectorCount &- 1].iov_len &+= piece.count
+            return true
+        }
+        vectorByteCount &+= bytes.byteCount
+        guard !isJoined else { return }
+        bytes.withUnsafeBytes { unsafe vectors[vectorCount] = iovec(iov_base: UnsafeMutableRawPointer(mutating: $0.baseAddress), iov_len: $0.count) }
+        vectorCount &+= 1
+    }
+
+    mutating func flush() throws(TransferError) {
+        guard vectorCount > 0 else { return }
+        if descriptor < 0 { try open() }
+        var first = 0, left = vectorByteCount
+        defer {
+            vectorCount = 0
+            vectorByteCount = 0
+            smallCount = 0
+        }
+        while left > 0 {
+            let descriptor = descriptor, count = vectorCount
+            var span = unsafe vectors.mutableSpan
+            // Unsafe: `writev` reads the vectors from `first` on, and what they point to. Safe: they're the ones collected,
+            // `count` in all, whose memory is still there (see `collect`).
+            let written = span.withUnsafeMutableBufferPointer { vectors in
+                unsafe count &- first == 1 ? write(descriptor, vectors[first].iov_base, vectors[first].iov_len)
+                    : writev(descriptor, vectors.baseAddress! + first, Int32(count &- first))
+            }
+            if written < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN {
+                    var entry = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
+                    // Unsafe: one entry. Safe: its count is 1.
+                    _ = unsafe poll(&entry, 1, -1)
+                    continue
+                }
+                throw TransferError(.writeError, "Failure writing output to destination, passed \(left) returned 0", systemError: errno)
+            }
+            writtenByteCount &+= written
+            left &-= written
+            // Past what was written, for a pipe that took some of it.
+            var done = written
+            while done > 0, first < count {
+                let length = unsafe vectors[first].iov_len
+                if done < length {
+                    unsafe vectors[first].iov_base += done
+                    unsafe vectors[first].iov_len = length &- done
+                    break
+                }
+                done &-= length
+                first &+= 1
+            }
+        }
+    }
+
+    /// Opens the destination.
+    private mutating func open() throws(TransferError) {
+        guard case let .file(path) = destination else {
+            descriptor = STDOUT_FILENO
+            return
+        }
+        if settings.createsDirectories, !createDirectories(of: path) {
+            messages.error("Failed to create directory for '\(String(decoding: path, as: UTF8.self))': \(errorText(errno))")
+            throw TransferError(.writeError, "client returned ERROR on write of \(vectorByteCount) bytes")
+        }
+        // A server's choice of name never replaces a file, unless the user said so.
+        if settings.resumeOffset > 0 {
+            descriptor = openFile(path, O_WRONLY | O_CREAT | O_APPEND)
+        } else if settings.clobbers == false || isServerNamed && settings.clobbers != true {
+            descriptor = openFile(path, O_WRONLY | O_CREAT | O_EXCL)
+            var number = 1
+            while descriptor < 0, errno == EEXIST, settings.clobbers == false, number < 100 {
+                let numbered = Self.numbered(path, number)
+                descriptor = openFile(numbered, O_WRONLY | O_CREAT | O_EXCL)
+                if descriptor >= 0 { destination = .file(numbered) }
+                number += 1
+            }
+        } else {
+            descriptor = openFile(path, O_WRONLY | O_CREAT | O_TRUNC)
+        }
+        guard descriptor >= 0 else {
+            messages.warning("Failed to open the file \(String(decoding: path, as: UTF8.self)): \(errorText(errno))")
+            throw TransferError(.writeError, "client returned ERROR on write of \(vectorByteCount) bytes")
+        }
+    }
+
+    // MARK: Ends
+
+    /// The file's name, for `%{filename_effective}`.
+    var fileName: [UInt8]? { if case let .file(path) = destination { path } else { nil } }
+
+    /// After a transfer that went well: an empty file for an empty body, and the server's date.
+    mutating func succeed() throws(TransferError) {
+        if case let .file(path) = destination {
+            if descriptor < 0 { try open() }
+            if let lastModified {
+                let time = timeval(tv_sec: Int(lastModified.secondsSince1970), tv_usec: 0)
+                var times = (time, time)
+                let descriptor = descriptor
+                // Unsafe: two times next to each other, as `futimes` takes them. Safe: a pair is that array.
+                let failed = withUnsafeBytes(of: &times) { unsafe futimes(descriptor, $0.baseAddress!.assumingMemoryBound(to: timeval.self)) } != 0
+                if failed { messages.warning("Failed to set filetime \(lastModified.secondsSince1970) on '\(String(decoding: path, as: UTF8.self))': \(errorText(errno))") }
+            }
+            // What a network file system couldn't keep is told only now.
+            let open = descriptor
+            descriptor = -1
+            guard close(open) == 0 || errno == EINTR else { throw TransferError(.writeError, "Failed writing received data to disk/application", systemError: errno) }
+        }
+    }
+
+    /// `--remove-on-error`.
+    func removeFile() {
+        guard case let .file(path) = destination, descriptor >= 0 else { return }
+        _ = unsafe withPath(path) { unsafe unlink($0) }
+        messages.note("Removed output file: \(String(decoding: path, as: UTF8.self))")
+    }
+
+    /// Before another try: what this one wrote to a file goes.
+    mutating func startOver() {
+        guard case .file = destination, descriptor >= 0, writtenByteCount > 0 else { return }
+        var information = stat()
+        // Unsafe: `fstat` fills the structure. Safe: it's one of its own.
+        guard unsafe fstat(descriptor, &information) == 0, information.st_mode & S_IFMT == S_IFREG else { return }
+        messages.note("Throwing away \(writtenByteCount) bytes")
+        _ = ftruncate(descriptor, off_t(settings.resumeOffset))
+        lseek(descriptor, 0, SEEK_END)
+        writtenByteCount = 0
+        bodyByteCount = 0
+    }
+
+    /// How long the server asked to be left alone, in seconds.
+    func retryDelay(unixTime: Int) -> Int {
+        if let retryDate { return Swift.max(0, Int(retryDate.secondsSince1970) - unixTime) }
+        return retryAfter
+    }
+
+    // MARK: Headers
+
+    /// The file name in a `Content-Disposition`, as curl finds it: real headers often aren't the grammar's (no type, blanks in
+    /// a bare name, a quote that doesn't close), so this looks for `filename=` among what `;` separates. `filename*` isn't
+    /// looked at.
+    static func fileName(inDisposition value: RawSpan) -> [UInt8]? {
+        let count = value.byteCount
+        var position = 0
+        while true {
+            while position < count, (value.byte(at: position) | 0x20) &- 0x61 >= 26 { position += 1 }
+            guard position + 9 < count else { return nil }
+            guard value.extracting(position..<position + 9).bytesEqual(("filename=" as StaticString).bytes) else {
+                while position < count, value.byte(at: position) != UInt8(ascii: ";") { position += 1 }
+                continue
+            }
+            position += 9
+            var end = UInt8(ascii: ";")
+            if case let quote = value.byte(at: position), quote == UInt8(ascii: "\"") || quote == UInt8(ascii: "'") {
+                end = quote
+                position += 1
+            }
+            let rest = [UInt8](copying: value.extracting(droppingFirst: position))
+            return lastComponent(rest.prefix { $0 != end })
+        }
+    }
+
+    /// The file name a `Location` ends with.
+    static func fileName(inLocation value: RawSpan) -> [UInt8]? {
+        lastComponent([UInt8](copying: value).prefix { $0 != UInt8(ascii: "?") && $0 != UInt8(ascii: "#") })
+    }
+
+    /// What follows the last separator, of either kind, so that a server's name can't leave the folder; `nil` for what no file
+    /// is called.
+    private static func lastComponent(_ path: ArraySlice<UInt8>) -> [UInt8]? {
+        let start = path.lastIndex { $0 == UInt8(ascii: "/") || $0 == UInt8(ascii: "\\") }.map { $0 + 1 } ?? path.startIndex
+        let name = Array(path[start...])
+        guard !name.isEmpty, name != [0x2E], name != [0x2E, 0x2E], !name.contains(0) else { return nil }
+        return name
+    }
+
+    /// `path` with a number in it: before the extension, or at the end without one.
+    static func numbered(_ path: [UInt8], _ number: Int) -> [UInt8] {
+        let base = path.lastIndex(of: UInt8(ascii: "/")).map { $0 + 1 } ?? 0
+        var numbered: [UInt8]
+        if let dot = path.lastIndex(of: UInt8(ascii: ".")), dot > base, dot + 1 < path.count {
+            numbered = Array(path[..<dot])
+            numbered.append("-")
+            numbered.appendDecimal(number)
+            numbered.append(contentsOf: path[dot...])
+        } else {
+            numbered = path
+            numbered.append(".")
+            numbered.appendDecimal(number)
+        }
+        return numbered
+    }
+
+    /// Writes a head with its fields' names in bold.
+    private mutating func writeStyled(_ bytes: RawSpan) throws(TransferError) {
+        var styled: [UInt8] = []
+        styled.reserveCapacity(bytes.byteCount * 2)
+        forEachLine(bytes) { line in
+            if let colon = line.firstByteOffset(where: { $0.matching(0x3A) }) {
+                styled.append("\u{1B}[1m")
+                styled.append(copying: line.extracting(first: colon))
+                styled.append("\u{1B}[0m")
+                styled.append(copying: line.extracting(droppingFirst: colon))
+            } else {
+                styled.append(copying: line)
+            }
+        }
+        try collect(styled.span.bytes)
+        try flush()
+    }
+
+    private func forEachLine(_ bytes: RawSpan, _ body: (RawSpan) -> Void) {
+        var start = 0
+        while start < bytes.byteCount {
+            let end = bytes.firstByteOffset(where: { $0.matching(0x0A) }, from: start).map { $0 &+ 1 } ?? bytes.byteCount
+            body(bytes.extracting(start..<end))
+            start = end
+        }
+    }
+
+    private func showLines(_ bytes: RawSpan, prefix: StaticString) {
+        var text: [UInt8] = []
+        text.reserveCapacity(bytes.byteCount * 2)
+        forEachLine(bytes) { line in
+            text.append(prefix)
+            text.append(copying: line)
+        }
+        writeAll(messages.descriptor, text)
+    }
+}
+
+// MARK: - The transfer as it goes
+
+extension Output {
+    func note(_ text: String) { if settings.isVerbose { messages.print("* \(text)\n") } }
+
+    mutating func willConnect(to host: RawSpan, port: UInt16) {
+        note("  Trying \(String(decoding: [UInt8](copying: host), as: UTF8.self)):\(port)...")
+    }
+
+    mutating func didConnect(_ info: TransferInfo, isReused: Bool) {
+        startProgress(info.started)
+        guard settings.isVerbose else { return }
+        note(isReused ? "Reusing existing connection"
+            : "Established connection to \(info.remoteAddress) port \(info.remotePort) from \(info.localAddress) port \(info.localPort)")
+    }
+
+    mutating func didOpenTunnel(_ head: RawSpan) {
+        if settings.isVerbose { showLines(head, prefix: "< ") }
+        if settings.headerDescriptor >= 0 { writeAll(settings.headerDescriptor, [UInt8](copying: head)) }
+        // Copied: the head is the caller's for the call only.
+        if settings.showsHeaders, !isDiscarding {
+            try? collect(head)
+            try? flush()
+        }
+    }
+
+    mutating func didSecure(_ summary: String) { note(summary) }
+
+    mutating func willSend(_ head: RawSpan) {
+        hasShownBody = false
+        if settings.isVerbose { showLines(head, prefix: "> ") }
+    }
+
+    mutating func didSend(_ info: TransferInfo) {
+        guard settings.isVerbose else { return }
+        if info.uploaded > 0 { messages.print("} [\(info.uploaded) bytes data]\n") }
+        note("Request completely sent off")
+    }
+
+    mutating func willFollow(_ url: borrowing HTTPURL) {
+        guard settings.isVerbose else { return }
+        note("Issue another request to this URL: '\(String(decoding: [UInt8](copying: url.bytes), as: UTF8.self))'")
+    }
+
+    mutating func didFinish(_: TransferInfo, keepsConnection: Bool) {
+        note(keepsConnection ? "Connection left intact" : "Closing connection")
+    }
+
+    /// Readies the meter once there's a connection, or a second has passed: a refused one shows none.
+    private mutating func startProgress(_ start: UInt64) {
+        guard meter == nil, bar == nil else { return }
+        if settings.showsBar { bar = ProgressBar(resumeOffset: settings.resumeOffset) }
+        if settings.showsMeter { meter = ProgressMeter(started: start, resumeOffset: settings.resumeOffset) }
+    }
+
+    mutating func progress(_ info: TransferInfo) throws(TransferError) {
+        guard settings.showsMeter || settings.showsBar else { return }
+        startProgress(info.started)
+        let time = now()
+        if meter?.update(downloaded: info.downloaded, uploaded: info.uploaded, expectedDownload: info.expectedDownload,
+                         expectedUpload: info.expectedUpload, now: time) == true { writeAll(messages.descriptor, meter!.output) }
+        if bar?.update(downloaded: info.downloaded, uploaded: info.uploaded, expectedDownload: info.expectedDownload,
+                       expectedUpload: info.expectedUpload, now: time) == true { writeAll(messages.descriptor, bar!.output) }
+    }
+
+    /// The last line, the totals.
+    mutating func endProgress(_ info: TransferInfo) {
+        if meter != nil {
+            meter!.finish(downloaded: info.downloaded, uploaded: info.uploaded, expectedDownload: info.expectedDownload,
+                          expectedUpload: info.expectedUpload, now: now())
+            writeAll(messages.descriptor, meter!.output)
+        }
+        if bar != nil {
+            _ = bar!.update(downloaded: info.downloaded, uploaded: info.uploaded, expectedDownload: info.expectedDownload,
+                            expectedUpload: info.expectedUpload, now: now())
+            if bar!.finish() { writeAll(messages.descriptor, bar!.output) }
+        }
+    }
+}

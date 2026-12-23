@@ -37,6 +37,8 @@ public struct HTTP1Framing: Sendable {
     @usableFromInline var chunkedNotLast = false
     /// Whether a coding other than `chunked` was named.
     @usableFromInline var hasOtherCodings = false
+    /// Whether a coding other than `chunked` and `identity` was named.
+    @usableFromInline var hasUnknownCodings = false
     /// Whether a `Transfer-Encoding` field named no coding (`1#transfer-coding`, RFC 9112 §6.1: at least one).
     @usableFromInline var hasEmptyTransferEncoding = false
     /// How many `Host` fields there were.
@@ -78,19 +80,10 @@ public struct HTTP1Framing: Sendable {
 
     @usableFromInline
     mutating func observeContentLength(_ value: RawSpan) throws(HTTP1Error) {
-        var failed = false
-        var elements = 0
-        HTTPList.forEachElement(of: value) { element in
-            elements &+= 1
-            guard let length = HTTPToken.decimal(element), contentLength == nil || contentLength == length else {
-                failed = true
-                return
-            }
-            contentLength = length
+        guard let length = HTTPToken.contentLength(value), contentLength == nil || contentLength == length else {
+            throw .invalidContentLength
         }
-        // A field with no number (`Content-Length: ,`) is invalid: ignoring it would let a request carry
-        // `Transfer-Encoding` beside a `Content-Length` an intermediary might read differently.
-        if failed || elements == 0 { throw .invalidContentLength }
+        contentLength = length
     }
 
     @usableFromInline
@@ -108,6 +101,7 @@ public struct HTTP1Framing: Sendable {
             } else {
                 endsInChunked = false
                 hasOtherCodings = true
+                if !HTTPToken.equalsIgnoringCase(name, "identity") { hasUnknownCodings = true }
             }
         }
     }
@@ -120,6 +114,9 @@ public struct HTTP1Framing: Sendable {
             else if HTTPToken.equalsIgnoringCase(option, "upgrade") { requestsUpgrade = true }
         }
     }
+
+    /// Goes on as if no `Content-Length` had been given: for a client that reads a response whose length it can't use.
+    public mutating func forgetContentLength() { contentLength = nil }
 
     /// Whether the client waits for 100 (Continue) before sending the body (RFC 9110 §10.1.1): `Expect: 100-continue`
     /// in an HTTP/1.1 request; a server must ignore it in HTTP/1.0.
@@ -165,6 +162,25 @@ public struct HTTP1Framing: Sendable {
             // A field with no codings: framing a recipient can't interpret (llhttp rejects it too).
             guard !hasEmptyTransferEncoding else { throw .invalidTransferEncoding }
             return version == .http1_1 && endsInChunked && !chunkedNotLast ? .chunked : .untilClose
+        }
+        if let contentLength { return .length(contentLength) }
+        return .untilClose
+    }
+
+    /// A response's body length as a client reads it that shows or keeps the body, rather than forwarding the message: what
+    /// curl does. Unlike ``responseBody(status:version:requestMethod:)``, `chunked` is decoded in an HTTP/1.0 response too (servers
+    /// send it, and its framing would otherwise end up in the body), a repeated `chunked` is one, `identity` is no coding, and a
+    /// coding nobody asked for is an error, not a body given as it is.
+    ///
+    /// - Throws: ``HTTP1Error/unsupportedTransferCoding`` for a coding other than `chunked` and `identity`.
+    public func clientResponseBody(status: HTTPStatus, requestMethod: HTTPMethod) throws(HTTP1Error) -> HTTP1BodyLength {
+        if requestMethod == .head || status.kind == .informational || status == .noContent || status == .notModified {
+            return .none
+        }
+        if requestMethod == .connect, status.kind == .successful { return .none }
+        if hasTransferEncoding {
+            guard !hasUnknownCodings else { throw .unsupportedTransferCoding }
+            return endsInChunked ? .chunked : .untilClose
         }
         if let contentLength { return .length(contentLength) }
         return .untilClose

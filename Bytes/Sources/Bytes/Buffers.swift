@@ -537,6 +537,18 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
         _end &+= count
     }
 
+    /// The unread bytes, to change where they are: a protocol's rewriting of what it received (HTTP/1's folded fields, a mask).
+    ///
+    /// - Parameter body: Receives a mutable span over them.
+    /// - Returns: What `body` returns.
+    @export(implementation)
+    public mutating func withMutableUnread<R: ~Copyable, E: Error>(_ body: (inout MutableRawSpan) throws(E) -> R) throws(E) -> R {
+        // Unsafe: a mutable span over the unread bytes. Safe: `_start ..< _end` is within the allocation and initialized, and
+        // `self` is held `inout` for the call, so nothing else sees them meanwhile.
+        var span = unsafe MutableRawSpan(_unsafeBytes: UnsafeMutableRawBufferPointer(rebasing: _storage[_start..<_end]))
+        return try body(&span)
+    }
+
     /// Drops the first `byteCount` unread bytes, which were used. Once none remain, the next fill starts at
     /// the front, with nothing to move.
     ///

@@ -19,6 +19,57 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2026-12-23: a QUIC v1 client transport (`BytesQUIC`; Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, other agents building)
+
+In memory, datagrams of 1,452 bytes (`CryptoBenchmarks`, `QUIC client …`):
+
+| | Receive | Send |
+|---|--:|--:|
+| AES-128-GCM | 5.4 GB/s | 3.4 GB/s |
+| ChaCha20-Poly1305 | 1.16 GB/s | 0.95 GB/s |
+
+No mallocs and no system calls for packets (gated: `Allocations:QUIC_client_packets`). Received bytes are decrypted where they are and copied once, into
+the stream's ring; written ones are copied once and stay until acknowledged.
+
+Over loopback the kernel is nearly all of it: 1 GB over HTTP/3 takes swurl 0.9 s of user time and 3.4 s of system time, one `recv` for each of 800,000
+datagrams (macOS has no public call that takes several). So what counts is how many datagrams there are. **Path MTU discovery** (RFC 8899) took a
+20 MB upload from 18,401 sends to 15,080 (curl's ngtcp2: 15,070), system time from 0.11 s to 0.06 s; with the 9,216 bytes that macOS's loopback
+interface takes, about 2,360 sends and 0.01 s. It begins only when 32 KB are left to send, so a small request never pays for a probe.
+
+Not there: 0-RTT, migration, ECN marking, pacing, CUBIC (it's NewReno), the use of NEW_TOKEN, and looking for larger sizes again after a fallback.
+
+## 2026-12-23: TLS 1.2 in the TLS client (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, other agents building)
+
+| Row | Time | Instructions | Mallocs |
+|---|---|---|---|
+| TLS 1.2 handshake, X25519, P-256 certificate | 91 µs | 1,231 K | 22 |
+| TLS 1.2 connection, receive 4 MB (AES-128-GCM, 64 KB at a time) | 536 µs | 11 M | 0 |
+| TLS 1.2 connection, send 4 MB | 602 µs | 11 M | 0 |
+
+TLS 1.3, before and after, built side by side: the P-256 handshake 1,248 → 1,252 K instructions, the RSA one 902 → 908 K (a ClientHello that
+offers both versions is longer), 22 mallocs both times; receiving, sending, and the record layer's rows unchanged at 11 M (AES) and 33 M (ChaCha20).
+Gates: `Allocations:TLS12_client_records` (0 mallocs, 0 system calls), `Allocations:TLS12_client_handshake` (22 mallocs).
+
+Against OpenSSL 4.1.1's `s_server` on loopback, handshakes and data: every suite; X25519, P-256, and P-384 with P-256, P-384, and RSA-2048
+certificates; PKCS #1 and either ECDSA hash on either curve; no extended master secret; a client certificate asked for; both versions (1.3
+chosen). 20 MB each way with AES-128, AES-256, and ChaCha20, and 100 MB down from nginx, the same by SHA-256.
+
+## 2026-12-23: a TLS 1.3 client (`BytesTLS`; baseline `tls-client`; Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, other agents building)
+
+| Row | Time | Instructions | Mallocs |
+|---|---|---|---|
+| Client handshake, X25519, P-256 certificate | 93 µs | 1,252 K | 22 |
+| Client handshake, X25519, RSA-2048 certificate | 65 µs | 901 K | |
+| Connection, receive 4 MB (AES-128-GCM, 64 KB at a time) | 525 µs | 11.0 M | 0 |
+| The record layer alone, open 4 MB | 524 µs | 11.0 M | |
+| Connection, send 4 MB | 609 µs | 11.0 M | 0 |
+| The record layer alone, seal 4 MB, 1 lane | 608 µs | 11.0 M | |
+
+A handshake is both key shares (X25519 and P-256), the shared secret, the key schedule, the certificate parsed and
+CertificateVerify checked (no chain: that is `CertificateVerifier`'s), both Finished, over records, against a recorded server.
+Records through the connection cost what the record layer costs alone. Gates: `Allocations:TLS_client_records` (0 mallocs, 0
+system calls), `Allocations:TLS_client_handshake` (22 mallocs).
+
 ## 2026-12-22: CRC-16/ARC folded, code pages 932 and 1252 (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, under load)
 
 A byte at a time, CRC-16/ARC ran at about 400 MB/s, longer than LHA's decoder takes for the bytes it checks. It folds with `pmull` from 64 bytes now

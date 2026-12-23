@@ -1,0 +1,183 @@
+public import Bytes
+
+// X25519 (RFC 7748): Diffie–Hellman on Curve25519's u coordinates, by the Montgomery ladder.
+//
+// Constant time in the private key: 255 equal steps, a bit's effect a mask that chooses which point is doubled, field
+// arithmetic without branches (Curve25519Field.swift), and an inversion with a fixed chain. `Tools/ct-check` counts the
+// same instructions for every key (Bytes/ct-gates.tsv).
+
+/// X25519 (RFC 7748): the key agreement TLS 1.3, HPKE, and SSH use most.
+///
+/// ```swift
+/// let privateKey = X25519.PrivateKey()
+/// send(privateKey.publicKey.rawBytes)                                     // 32 bytes
+/// let peer = try X25519.PublicKey(rawRepresentation: received)
+/// let secret = try privateKey.sharedSecret(with: peer)                    // InlineArray<32, UInt8>
+/// ```
+///
+/// Everything here allocates nothing except the array forms, and is constant-time in the private key.
+public enum X25519 {
+    /// A public key: a u coordinate, 32 bytes. Any 32 bytes are one (RFC 7748, 5): what's wrong with a key shows in
+    /// ``PrivateKey/sharedSecret(with:)``.
+    public struct PublicKey: Sendable, Equatable {
+        /// The bytes as four little-endian words, as received: the top bit, and values of p or more, kept.
+        let words: InlineArray<4, UInt64>
+
+        init(words: InlineArray<4, UInt64>) {
+            self.words = words
+        }
+
+        /// A key from its 32 bytes, little-endian (RFC 7748's encoding, and CryptoKit's `rawRepresentation`).
+        ///
+        /// - Parameter rawRepresentation: 32 bytes.
+        /// - Throws: ``BytesError/invalidValue`` for another length.
+        public init(rawRepresentation: RawSpan) throws(BytesError) {
+            guard rawRepresentation.byteCount == 32 else { throw .invalidValue }
+            words = X25519.words(rawRepresentation)
+        }
+
+        /// The key's 32 bytes, as they were given.
+        public var rawRepresentation: [UInt8] {
+            let bytes = rawBytes
+            return [UInt8](copying: bytes.span.bytes)
+        }
+
+        /// ``rawRepresentation`` without allocating.
+        public var rawBytes: InlineArray<32, UInt8> { X25519.bytes(words) }
+
+        /// Whether two keys are the same bytes (public values: not constant-time).
+        public static func ==(a: Self, b: Self) -> Bool {
+            (a.words[0] ^ b.words[0]) | (a.words[1] ^ b.words[1]) | (a.words[2] ^ b.words[2]) | (a.words[3] ^ b.words[3]) == 0
+        }
+    }
+
+    /// A private key: 32 random bytes, with its public key.
+    public struct PrivateKey: Sendable {
+        /// The bytes as four little-endian words, as given: RFC 7748's clamping is the ladder's.
+        let words: InlineArray<4, UInt64>
+        /// The public key.
+        public let publicKey: PublicKey
+
+        /// A random key from the system's secure generator.
+        public init() {
+            var generator = SystemRandomNumberGenerator()
+            var bytes = InlineArray<32, UInt8>(repeating: 0)
+            defer {
+                var span = bytes.mutableSpan
+                var raw = MutableRawSpan(mutating: &span)
+                secureZero(&raw)
+            }
+            randomFill(&bytes, count: 32, using: &generator)
+            self.init(words: X25519.words(bytes.span.bytes))
+        }
+
+        /// A key from its 32 bytes (CryptoKit's `rawRepresentation`). Any 32 bytes are a key: RFC 7748 fixes five of
+        /// the bits when it's used.
+        ///
+        /// - Parameter rawRepresentation: 32 bytes.
+        /// - Throws: ``BytesError/invalidValue`` for another length.
+        public init(rawRepresentation: RawSpan) throws(BytesError) {
+            guard rawRepresentation.byteCount == 32 else { throw .invalidValue }
+            self.init(words: X25519.words(rawRepresentation))
+        }
+
+        init(words: InlineArray<4, UInt64>) {
+            self.words = words
+            publicKey = PublicKey(words: withDataIndependentTiming { X25519.multiplyBase(by: words) })
+        }
+
+        /// The key's 32 bytes, as they were given.
+        public var rawRepresentation: [UInt8] { withRawRepresentation { [UInt8](copying: $0) } }
+
+        /// Calls `body` with ``rawRepresentation``'s bytes in a buffer cleared afterwards: the key without a copy in an
+        /// array that outlives its use. Keep it in ``SecretBytes`` to hold it for long.
+        ///
+        /// - Parameter body: What reads the key (32 bytes); the span is valid only during the call.
+        /// - Returns: What `body` returns.
+        /// - Throws: What `body` throws.
+        public func withRawRepresentation<R, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
+            var bytes = X25519.bytes(words)
+            var span = bytes.mutableSpan
+            var raw = MutableRawSpan(mutating: &span)
+            defer { secureZero(&raw) }
+            return try body(raw.bytes)
+        }
+
+        /// X25519 (RFC 7748, 6.1): the secret shared with the owner of `publicKey`. Constant-time in the private key.
+        /// Allocates nothing.
+        ///
+        /// - Parameter publicKey: The other party's key.
+        /// - Returns: The shared secret: 32 bytes. Derive keys from it (HKDF); don't use it as one.
+        /// - Throws: ``BytesError/invalidValue`` if the secret is all zeros: the peer's key is a point of small order,
+        ///   which gives the same secret whatever the private key (RFC 7748, 6.1; RFC 8446, 7.4.2 requires the check).
+        public func sharedSecret(with publicKey: PublicKey) throws(BytesError) -> InlineArray<32, UInt8> {
+            let secret = withDataIndependentTiming { X25519.multiply(publicKey.words, by: words) }
+            guard zeroMask(secret[0] | secret[1] | secret[2] | secret[3]) == 0 else { throw .invalidValue }
+            return X25519.bytes(secret)
+        }
+    }
+
+    /// 32 bytes as four little-endian words.
+    @inline(__always)
+    static func words(_ bytes: RawSpan) -> InlineArray<4, UInt64> {
+        [UInt64(littleEndian: bytes.load(fromByteOffset: 0, as: UInt64.self)), UInt64(littleEndian: bytes.load(fromByteOffset: 8, as: UInt64.self)),
+         UInt64(littleEndian: bytes.load(fromByteOffset: 16, as: UInt64.self)), UInt64(littleEndian: bytes.load(fromByteOffset: 24, as: UInt64.self))]
+    }
+
+    /// Four words as 32 little-endian bytes.
+    @inline(__always)
+    static func bytes(_ words: InlineArray<4, UInt64>) -> InlineArray<32, UInt8> {
+        inlineBytes { output in
+            for index in 0..<4 {
+                output.storeBytes(of: words[index].littleEndian, toByteOffset: 8 &* index, as: UInt64.self)
+            }
+        }
+    }
+
+    /// X25519(scalar, u): the scalar clamped, u's top bit ignored.
+    @inline(never)
+    static func multiply(_ u: InlineArray<4, UInt64>, by scalar: InlineArray<4, UInt64>) -> InlineArray<4, UInt64> {
+        var u = u
+        u[3] &= .max &>> 1
+        let base = Curve25519Field(words: u)
+        return ladder(scalar, base) { base * $0 }
+    }
+
+    /// X25519(scalar, 9): a public key. The ladder's product by u is by 9: 8 multiplications instead of 40 a step.
+    @inline(never)
+    static func multiplyBase(by scalar: InlineArray<4, UInt64>) -> InlineArray<4, UInt64> {
+        ladder(scalar, Curve25519Field(9, 0, 0, 0)) { Curve25519Field.zero.adding($0, times: 9) }
+    }
+
+    /// RFC 7748's ladder (section 5) from u, `timesU` multiplying by it.
+    ///
+    /// The two points aren't swapped: a step's sum, (x₂ + z₂)(x₃ − z₃) ± (x₂ − z₂)(x₃ + z₃), only changes sign when they
+    /// are, before it's squared, so the bit just chooses which point is doubled (3% fewer cycles than swapping).
+    /// After a step x₂:z₂ is the doubled one and x₃:z₃ the sum, so which of the scalar's two multiples x₂:z₂ holds is that
+    /// step's bit; the last bits are 0 (the clamping), so it ends with the scalar's own.
+    @inline(__always)
+    static func ladder(
+        _ scalar: InlineArray<4, UInt64>, _ u: Curve25519Field, timesU: (Curve25519Field) -> Curve25519Field
+    ) -> InlineArray<4, UInt64> {
+        var k = scalar
+        k[0] &= ~7
+        k[3] = k[3] & (.max &>> 1) | 1 &<< 62
+        var x2 = Curve25519Field.one, z2 = Curve25519Field.zero, x3 = u, z3 = Curve25519Field.one
+        var previous: UInt64 = 0
+        for index in (0..<255).reversed() {
+            let bit = (k[index &>> 6] &>> UInt64(index & 63)) & 1
+            let other = 0 &- (previous ^ bit)
+            previous = bit
+            let a = x2 + z2, b = x2 - z2, c = x3 + z3, d = x3 - z3
+            let da = d * a, cb = c * b
+            let aa = Curve25519Field.select(a, c, mask: other).squared
+            let bb = Curve25519Field.select(b, d, mask: other).squared
+            let e = aa - bb
+            x3 = (da + cb).squared
+            z3 = timesU((da - cb).squared)
+            x2 = aa * bb
+            z2 = e * aa.adding(e, times: 121_665)
+        }
+        return (x2 * z2.inverted).canonicalWords
+    }
+}

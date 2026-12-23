@@ -1,0 +1,132 @@
+#!/bin/bash
+# compare — swurl against curl as whole programs, on local servers: instructions, cycles, time, and memory for each
+# (Tools/compare-runs), interleaved.
+#
+# usage: ./compare [--rounds N] [ROW...]
+#
+# Rows: small (a 13-byte GET), many (100 GETs on one connection), file (1 GB to a file), null (1 GB to /dev/null), pipe (1 GB
+# through a pipe), chunked (100 MB in small chunks), gzip (100 MB compressed), upload (1 GB from a file), post (20 MB of -d
+# data); the same with TLS 1.3 and a verified certificate: tls-small, tls-many, tls-null, tls-file,
+# tls-upload; with HTTP/2: h2-small, h2-many, h2-null, h2-file, h2-upload (20 MB); and with HTTP/3, beside brew's curl only: h3-small, h3-many,
+# h3-null, h3-file, h3-upload (20 MB). Default: all.
+#
+# Starts nginx (brew's) on 127.0.0.1:18081 with files it makes in ~/Scratch/swurl.noindex/nginx, and stops it if it started it.
+# References: /usr/bin/curl, and brew's curl. Build swurl first: mise run build.
+set -euo pipefail
+cd "$(dirname "$0")"
+root="$(cd .. && pwd)"
+work="$HOME/Scratch/swurl.noindex/nginx"
+swurl="${SWURL:-$PWD/.build/release/swurl}"
+curls=("curl=/usr/bin/curl" "brew=/opt/homebrew/opt/curl/bin/curl")
+base=http://127.0.0.1:18081
+secure=https://localhost:18483
+ca="-s --http1.1 --cacert $work/ca/ca.pem"
+h2="-s --http2 --cacert $work/ca/ca.pem"
+h3="-s --http3-only --cacert $work/ca/ca.pem"
+rounds=5
+if [[ "${1:-}" == --rounds ]]; then rounds="$2"; shift 2; fi
+if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then sed -n '2,16s/^# \{0,1\}//p' "$0"; exit 0; fi
+rows=("$@")
+[[ ${#rows[@]} -gt 0 ]] || rows=(small many file null pipe chunked gzip upload post tls-small tls-many tls-null tls-file tls-upload h2-small h2-many h2-null h2-file h2-upload h3-small h3-many h3-null h3-file h3-upload)
+[[ -x "$swurl" ]] || { echo "compare: build it first: mise run build" >&2; exit 2; }
+
+mkdir -p "$work/www" "$work/logs" "$work/tmp"
+[[ -f "$work/www/small" ]] || printf 'hello, world\n' > "$work/www/small"
+[[ -s "$work/www/1g" ]] || head -c 1073741824 /dev/urandom > "$work/www/1g"
+[[ -s "$work/www/100m.txt" ]] || { cat "$root"/*.md "$root"/*/RESULTS.md > "$work/text"; for _ in {1..200}; do cat "$work/text" 2> /dev/null || break; done; } | head -c 104857600 > "$work/www/100m.txt" || true
+[[ -f "$work/www/100m.txt.gz" ]] || gzip -9 -k "$work/www/100m.txt"
+[[ -s "$work/20m" ]] || head -c 20971520 "$work/www/100m.txt" > "$work/20m"
+# A root and a server certificate of its own.
+if [[ ! -f "$work/ca/server.pem" ]]; then
+    mkdir -p "$work/ca"
+    (
+        cd "$work/ca"
+        openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+        openssl req -x509 -new -key ca.key -sha256 -days 365 -subj "/CN=swurl test root" \
+            -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" -out ca.pem
+        openssl ecparam -name prime256v1 -genkey -noout -out server.key
+        openssl req -new -key server.key -subj "/CN=localhost" -out server.csr
+        printf "%s\n" "subjectAltName=DNS:localhost,DNS:*.swurl.test,IP:127.0.0.1" "basicConstraints=critical,CA:FALSE" \
+            "keyUsage=critical,digitalSignature" "extendedKeyUsage=serverAuth" > server.ext
+        openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 300 -sha256 -extfile server.ext -out server.pem
+    ) 2> /dev/null
+fi
+cat > "$work/nginx.conf" <<CONF
+worker_processes 4; pid $work/nginx.pid; error_log $work/logs/error.log crit;
+events { worker_connections 1024; }
+http {
+  access_log off; sendfile on; tcp_nopush on; keepalive_requests 1000000; client_max_body_size 0;
+  client_body_temp_path $work/tmp; proxy_temp_path $work/tmp; fastcgi_temp_path $work/tmp; uwsgi_temp_path $work/tmp; scgi_temp_path $work/tmp;
+  server {
+    listen 127.0.0.1:18081 backlog=1024; http2 on; root $work/www;
+    # A body read and dropped (proxied to the server below, which answers 200).
+    location /sink { proxy_request_buffering off; proxy_http_version 1.1; proxy_pass http://127.0.0.1:18082/; }
+    # Without a length: chunked.
+    location /chunked/ { alias $work/www/; ssi on; ssi_types *; }
+    location /gz/ { alias $work/www/; gzip_static always; gunzip off; }
+  }
+  # The same with TLS, by certificates made here (ca/ca.pem is their root).
+  server {
+    listen 127.0.0.1:18483 ssl; listen 127.0.0.1:18483 quic reuseport; http2 on; http3 on; quic_gso off; http3_stream_buffer_size 1m; ssl_protocols TLSv1.2 TLSv1.3; ssl_certificate $work/ca/server.pem; ssl_certificate_key $work/ca/server.key;
+    root $work/www; location /sink { proxy_request_buffering off; proxy_http_version 1.1; proxy_pass http://127.0.0.1:18082/; }
+    # A body read whole before anything answers: over HTTP/2 and HTTP/3 an early answer ends the upload.
+    location /keep { client_body_buffer_size 32m; proxy_http_version 1.1; proxy_pass http://127.0.0.1:18082/; }
+  }
+  server { listen 127.0.0.1:18484 ssl; ssl_protocols TLSv1.2; ssl_certificate $work/ca/server.pem; ssl_certificate_key $work/ca/server.key; root $work/www; }
+  server { listen 127.0.0.1:18082; location / { client_body_buffer_size 1m; client_body_in_file_only off; return 200 "ok"; } }
+}
+CONF
+started=
+if ! { [[ -f "$work/nginx.pid" ]] && kill -0 "$(cat "$work/nginx.pid")" 2> /dev/null; }; then
+    nginx -c "$work/nginx.conf"
+    started=1
+else
+    nginx -c "$work/nginx.conf" -s reload
+    sleep 1
+fi
+trap '[[ -z "$started" ]] || nginx -c "$work/nginx.conf" -s stop' EXIT
+
+out="$(mktemp -d "$work/tmp/out.XXXXXX")"
+run() { # ROW ARGS [CURL]: CURL is the only one beside swurl
+    local row="$1" args="$2" commands=() name
+    commands=("swurl-$row=$swurl ${args//OUT/$out/swurl}")
+    for entry in "${curls[@]}"; do
+        name="${entry%%=*}"
+        [[ -z "${3:-}" || "$3" == "$name" ]] || continue
+        [[ -x "${entry#*=}" ]] && commands+=("$name-$row=${entry#*=} ${args//OUT/$out/$name}")
+    done
+    "$root/Tools/compare-runs" --rounds "$rounds" "${commands[@]}" 2> /dev/null
+    rm -f "$out"/swurl "$out"/curl "$out"/brew
+}
+many="$(for _ in {1..100}; do printf '%s/small ' "$base"; done)"
+for row in "${rows[@]}"; do
+    case "$row" in
+        small) rounds_kept=$rounds; rounds=$((rounds * 5)); run small "-s $base/small"; rounds=$rounds_kept ;;
+        many) run many "-s $many" ;;
+        file) run file "-s -o OUT $base/1g" ;;
+        null) run null "-s -o /dev/null $base/1g" ;;
+        pipe) run pipe "-s $base/1g" ;;
+        chunked) run chunked "-s -o /dev/null $base/chunked/100m.txt" ;;
+        gzip) run gzip "-s --compressed -o OUT $base/gz/100m.txt" ;;
+        upload) run upload "-s -T $work/www/1g $base/sink" ;;
+        post) run post "-s -H Expect: --data-binary @$work/20m $base/sink" ;;
+        h2-small) rounds_kept=$rounds; rounds=$((rounds * 5)); run h2-small "$h2 $secure/small"; rounds=$rounds_kept ;;
+        h2-many) run h2-many "$h2 ${many//$base/$secure}" ;;
+        h2-null) run h2-null "$h2 -o /dev/null $secure/1g" ;;
+        h2-file) run h2-file "$h2 -o OUT $secure/1g" ;;
+        h2-upload) run h2-upload "$h2 -T $work/20m $secure/keep" ;;
+        # (macOS's curl has no HTTP/3.)
+        h3-small) rounds_kept=$rounds; rounds=$((rounds * 5)); run h3-small "$h3 $secure/small" brew; rounds=$rounds_kept ;;
+        h3-many) run h3-many "$h3 ${many//$base/$secure}" brew ;;
+        h3-null) run h3-null "$h3 -o /dev/null $secure/1g" brew ;;
+        h3-file) run h3-file "$h3 -o OUT $secure/1g" brew ;;
+        h3-upload) run h3-upload "$h3 -T $work/20m $secure/keep" brew ;;
+        tls-small) rounds_kept=$rounds; rounds=$((rounds * 5)); run tls-small "$ca $secure/small"; rounds=$rounds_kept ;;
+        tls-many) run tls-many "$ca ${many//$base/$secure}" ;;
+        tls-null) run tls-null "$ca -o /dev/null $secure/1g" ;;
+        tls-file) run tls-file "$ca -o OUT $secure/1g" ;;
+        tls-upload) run tls-upload "$ca -T $work/www/1g $secure/sink" ;;
+        *) echo "compare: no row '$row'" >&2; exit 2 ;;
+    esac
+done
+rmdir "$out"

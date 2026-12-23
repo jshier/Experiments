@@ -1,0 +1,506 @@
+import Bytes
+public import HTTPBytes
+
+/// A client's side of an HTTP/3 connection (RFC 9114), without I/O or QUIC: bytes received on streams go in and events come
+/// out, requests go in and bytes to write on streams come out. It keeps the requests' states, QPACK's tables, and the
+/// protocol's rules; whoever drives it has the transport, the clock, and the bodies.
+///
+/// ```swift
+/// // The handshake is complete: three streams of the connection's own, whose first bytes wait to be written.
+/// var connection = HTTP3ClientConnection(control: quic.open(.sending), encoder: quic.open(.sending), decoder: quic.open(.sending))
+/// let request = quic.open(.bothWays)
+/// try connection.openStream(request, method: get, scheme: https, authority: host, path: path, fields: fields, endStream: true)
+///
+/// while let segment = connection.nextSegment {           // whenever anything was queued
+///     let count = quic.write(segment.bytes, then: body.first(segment.bodyByteCount), to: segment.stream)
+///     if count == segment.byteCount, segment.endsStream { quic.finish(segment.stream) }
+///     connection.didSend(count, on: segment.stream)
+/// }
+///
+/// loop: while true {                                      // for each stream with something new, or unblocked
+///     var consumed = 0
+///     let bytes = quic.unread(stream)
+///     switch try connection.next(in: bytes, isFinished: quic.hasEnd(stream, after: bytes), on: stream, consumed: &consumed) {
+///     case .head(_, let status): …
+///     case .field(_, let field): …
+///     case .data(_, let bytes): …
+///     case .end: …
+///     case .reset(let stream, let reset): quic.cancel(stream, reset.code)
+///     case .needsMore: quic.consume(consumed, stream); break loop
+///     …
+///     }
+///     quic.consume(consumed, stream)
+/// }
+/// ```
+///
+/// **Receiving.** ``next(in:isFinished:on:consumed:)`` takes one stream's unread bytes, however few and wherever they're cut, and
+/// says how many it's done with: all of them, once it gives ``HTTP3ClientEvent/needsMore``, unless the stream waits for QPACK's
+/// table. A DATA frame's payload is handed out as it arrives; field sections are copied once and decoded from the copy. The
+/// events don't depend on how the bytes were cut, only `data`'s slices do. A stream that's **blocked** (its fields refer to
+/// entries the server's encoder stream hasn't brought yet) leaves its bytes where they are, so the transport's flow control
+/// holds the server back, until ``HTTP3ClientEvent/unblocked(_:)`` names it.
+///
+/// **Sending.** Each stream's bytes wait on their own: ``nextSegment`` gives them, bytes of the connection's own and the caller's
+/// body bytes, never copied here. A stream the transport had no room on is passed over until ``didBecomeWritable(_:)``. The first
+/// requests needn't wait for the server's settings, and no request ever waits for the server to receive QPACK's table.
+///
+/// **Errors.** What's wrong with one response is a ``HTTP3ClientEvent/reset(_:_:)`` event with the code to reset its stream with,
+/// and the connection goes on. What's wrong with the connection is thrown: close the transport with the code. Then every call
+/// throws it again, and the open requests are lost.
+///
+/// **Memory** is allocated when the connection is made, and grows to the largest field sections and the most requests it has had
+/// at once: nothing per frame, nor per request after the first few.
+public struct HTTP3ClientConnection: ~Copyable {
+    /// What waits to be written on a stream.
+    struct Output: ~Copyable {
+        var id: UInt64
+        /// The connection's own.
+        var bytes: ByteBuffer
+        /// The caller's, after them.
+        var bodyByteCount = 0
+        /// Whether the stream's end comes then.
+        var hasEnd = false
+        /// Whether the transport took less than there was.
+        var isFull = false
+
+        init(id: UInt64, capacity: Int) {
+            self.id = id
+            bytes = ByteBuffer(capacity: capacity)
+        }
+
+        var isEmpty: Bool { bytes.isEmpty && bodyByteCount == 0 && !hasEnd }
+        var isReady: Bool { !isEmpty && !isFull }
+
+        var segment: HTTP3OutputSegment {
+            @_lifetime(borrow self) get {
+                HTTP3OutputSegment(stream: HTTP3StreamID(id), bytes: bytes.unread, bodyByteCount: bodyByteCount, endsStream: hasEnd)
+            }
+        }
+
+        /// Where `bytes` are: until the next change to them.
+        var address: UnsafeRawBufferPointer {
+            // Unsafe: an address that outlives its span. Safe as its only user, `nextSegment`, says.
+            bytes.unread.withUnsafeBytes { unsafe $0 }
+        }
+
+        mutating func didSend(_ byteCount: Int) -> Int {
+            let own = Swift.min(byteCount, bytes.unreadByteCount)
+            let body = byteCount &- own
+            precondition(byteCount >= 0 && body <= bodyByteCount, "sent more than there was")
+            bytes.consume(own)
+            bodyByteCount &-= body
+            if bytes.isEmpty, bodyByteCount == 0 { hasEnd = false } else { isFull = true }
+            return body
+        }
+
+        mutating func removeAll() {
+            bytes.removeAll()
+            bodyByteCount = 0
+            hasEnd = false
+            isFull = false
+        }
+    }
+
+    /// Where in a request stream's received bytes ``next(in:isFinished:on:consumed:)`` is.
+    enum Phase {
+        /// Between frames, or in a frame's type and length.
+        case header
+        case data
+        /// In a frame of a type this client doesn't know.
+        case unknown
+        /// In a HEADERS frame.
+        case fields
+        /// At the end of one that waits for QPACK's table.
+        case blocked
+    }
+
+    /// A request, open until its response has ended and its own end was written. The memory stays for the next one.
+    ///
+    /// (`package` only for its metadata's symbol: a client that destroys a connection refers to it, through the generic array.)
+    package struct Stream: ~Copyable {
+        /// `Self.none` when there's no request here.
+        var id: UInt64
+        var parser = HTTP3FrameParser(streamKind: .request, role: .client)
+        var phase = Phase.header
+        var header = HTTP3PartialHeader()
+        /// What's left of the frame.
+        var remaining = 0
+        /// What's left of the response's `content-length`, or -1 without one.
+        var remainingContent = -1
+        var interimCount = 0
+        var isHead = false
+        var isConnect = false
+        /// Whether the request's end was asked for.
+        var hasSentEnd = false
+        var hasFinalHead = false
+        var hasReceivedEnd = false
+        /// The field section that's arriving, or waits.
+        var section: ByteBuffer
+        var output: Output
+
+        static let none = UInt64.max
+
+        init(id: UInt64) {
+            self.id = id
+            section = ByteBuffer(capacity: 1_024)
+            output = Output(id: id, capacity: 512)
+        }
+
+        /// For another request.
+        mutating func reuse(id: UInt64) {
+            self.id = id
+            parser = HTTP3FrameParser(streamKind: .request, role: .client)
+            phase = .header
+            header = HTTP3PartialHeader()
+            remaining = 0
+            remainingContent = -1
+            interimCount = 0
+            hasFinalHead = false
+            hasReceivedEnd = false
+            output.id = id
+        }
+    }
+
+    /// A unidirectional stream of the server's.
+    struct PeerStream {
+        enum Kind {
+            /// Its type hasn't arrived.
+            case unidentified
+            case control
+            case encoder
+            case decoder
+            /// The transport was asked to stop it.
+            case unwanted
+        }
+
+        let id: UInt64
+        var kind = Kind.unidentified
+        /// Its type, or the control stream's frame header.
+        var header = HTTP3PartialHeader()
+    }
+
+    /// An event's parts, before they become views.
+    enum Step {
+        case proceed
+        case needsMore
+        case data(Range<Int>)
+        case end
+        case reset(HTTP3StreamID, HTTP3StreamReset)
+        case unblocked(HTTP3StreamID)
+        case stopReceiving(HTTP3ErrorCode)
+        case goingAway(HTTP3StreamID)
+    }
+
+    /// The largest frame on the control stream: SETTINGS of a thousand entries.
+    static let maximumControlFrameSize = 16 << 10
+    /// The most streams of the server's remembered as unwanted, or not yet identified.
+    static let maximumPeerStreamCount = 32
+
+    public let options: HTTP3ClientOptions
+    /// The settings the server has sent.
+    public internal(set) var peerSettings = HTTP3Settings()
+    /// Whether the server's SETTINGS have arrived. Requests needn't wait for them.
+    public internal(set) var hasPeerSettings = false
+    /// Why the connection failed, if it did: a connection error.
+    public internal(set) var failure: HTTP3Error?
+    /// The requests open: those with a response still to end, or a request still to be written.
+    public internal(set) var streamCount = 0
+
+    var decoder: QPACKDecoder
+    var encoder: QPACKEncoder
+    var streams = UniqueArray<Stream>()
+    /// Where the last stream asked for was: usually the next one too.
+    var lastSlot = 0
+
+    var peerStreams: [PeerStream] = []
+    var controlParser = HTTP3FrameParser(streamKind: .control, role: .client)
+    /// The control stream's frame at hand: its type while its payload arrives, what's left of that, and what has come.
+    var controlType: HTTP3FrameType?
+    var controlRemaining = 0
+    var controlPayload = ByteBuffer(capacity: 256)
+    /// Instructions of the server's cut short: its encoder's, and its decoder's.
+    var encoderInstructions: ByteBuffer
+    var decoderInstructions = ByteBuffer(capacity: 64)
+
+    /// The field section being decoded, of the stream in `sectionSlot`; whether there is one.
+    var section = ByteBuffer(capacity: 1_024)
+    var sectionSlot = 0
+    var isDecoding = false
+    var response = HTTPResponseSection(isTrailers: false)
+
+    /// The first stream the server won't process, from GOAWAY.
+    var firstRefusedStream: UInt64?
+    /// Whether requests on it or later ones are still to be reported.
+    var hasRefusedStreams = false
+    /// Whether this end sent GOAWAY.
+    var isClosing = false
+    var idleFrameCount = 0
+
+    var control: Output
+    var encoderOutput: Output
+    var decoderOutput: Output
+
+    /// A connection over a transport whose handshake is complete, with its settings waiting to be written (RFC 9114 §6.2.1): open a
+    /// request before writing, and it goes along with them.
+    ///
+    /// - Parameters:
+    ///   - control: A unidirectional stream opened in the transport, for the control stream.
+    ///   - encoder: Another, for QPACK's encoder stream.
+    ///   - decoder: Another, for its decoder stream.
+    public init(control: HTTP3StreamID, encoder: HTTP3StreamID, decoder: HTTP3StreamID, options: HTTP3ClientOptions = HTTP3ClientOptions()) {
+        precondition([control, encoder, decoder].allSatisfy { $0.rawValue & 3 == 2 } && control != encoder && encoder != decoder && control != decoder,
+                     "the connection's own streams are three unidirectional ones the client opened")
+        self.options = options
+        self.decoder = QPACKDecoder(maximumTableCapacity: options.tableCapacity, maximumBlockedStreams: options.maximumBlockedStreams,
+                                    maximumFieldSectionSize: options.maximumFieldSectionSize)
+        self.encoder = QPACKEncoder(maximumTableCapacity: options.encoderTableCapacity)
+        // An instruction is at most about four times the table's capacity (a Huffman-coded insertion's strings).
+        encoderInstructions = ByteBuffer(capacity: 4 * options.tableCapacity + 128)
+        self.control = Output(id: control.rawValue, capacity: 64)
+        encoderOutput = Output(id: encoder.rawValue, capacity: 64)
+        decoderOutput = Output(id: decoder.rawValue, capacity: 256)
+        streams.reserveCapacity(4)
+        peerStreams.reserveCapacity(4)
+        Self.append(to: &self.control.bytes) { writer throws(BytesError) in
+            try writer.write(HTTP3UnidirectionalStreamType.control.rawValue, as: .quic)
+            try HTTP3FrameWriter.writeSettings([
+                (.qpackMaxTableCapacity, UInt64(options.tableCapacity)),
+                (.maxFieldSectionSize, UInt64(options.maximumFieldSectionSize)),
+                (.qpackBlockedStreams, UInt64(options.maximumBlockedStreams)),
+            ], to: &writer)
+        }
+        Self.append(to: &encoderOutput.bytes) { writer throws(BytesError) in
+            try writer.write(HTTP3UnidirectionalStreamType.qpackEncoder.rawValue, as: .quic)
+        }
+        Self.append(to: &decoderOutput.bytes) { writer throws(BytesError) in
+            try writer.write(HTTP3UnidirectionalStreamType.qpackDecoder.rawValue, as: .quic)
+        }
+    }
+
+    /// Whether the connection takes no more requests: GOAWAY came or went, or it failed.
+    public var isClosingOrFailed: Bool { failure != nil || isClosing || firstRefusedStream != nil }
+
+    // MARK: - Requests
+
+    /// Queues a request's head on a stream: validated, encoded, and framed.
+    ///
+    /// - Parameters:
+    ///   - stream: A bidirectional stream just opened in the transport (which knows how many the server allows).
+    ///   - scheme: Empty for CONNECT, as is `path` (RFC 9114 §4.4).
+    ///   - authority: The host, and the port unless it's the scheme's: no userinfo. Empty only for a scheme other than `http`
+    ///     and `https`.
+    ///   - path: The path and query, starting with `/`; or `*`, for OPTIONS.
+    ///   - fields: The other fields. HTTP/1's names are lowercased, and connection-specific fields left out.
+    ///   - endStream: Whether that's the whole request. If not, its body follows: ``sendData(byteCount:endStream:on:)``.
+    /// - Throws: ``HTTP3OpenStreamError``: nothing was queued, so the request can go elsewhere, and the transport's stream is
+    ///   unused: reset it with H3_REQUEST_CANCELLED.
+    public mutating func openStream(_ stream: HTTP3StreamID, method: RawSpan, scheme: RawSpan, authority: RawSpan, path: RawSpan,
+                                    fields: borrowing HTTPFieldStore, endStream: Bool) throws(HTTP3OpenStreamError) {
+        precondition(stream.isRequest, "a request goes on a bidirectional stream the client opened")
+        guard !isClosingOrFailed else { throw .connectionClosing }
+        let isConnect = method.bytesEqual(("CONNECT" as StaticString).bytes)
+        guard HTTPRequestRules.isValid(method: method, scheme: scheme, authority: authority, path: path, isConnect: isConnect),
+              authority.byteCount > 0 || !HTTPToken.equalsIgnoringCase(scheme, "https") && !HTTPToken.equalsIgnoringCase(scheme, "http") else {
+            throw .invalidRequest
+        }
+        if let index = HTTPRequestRules.firstInvalidField(in: fields) { throw .invalidField(at: index) }
+        let byteCount = method.byteCount + scheme.byteCount + authority.byteCount + path.byteCount + fields.byteCount
+        // The four pseudo-header fields' names are 29 bytes.
+        if let limit = peerSettings.maxFieldSectionSize, UInt64(byteCount + 29 + 32 * (fields.count + 4)) > limit { throw .fieldSectionTooLarge }
+
+        precondition(slot(of: stream.rawValue) == nil, "a stream carries one request")
+        let slot = takeSlot(for: stream.rawValue)
+        streams[slot].isHead = method.bytesEqual(("HEAD" as StaticString).bytes)
+        streams[slot].isConnect = isConnect
+        streams[slot].hasSentEnd = endStream
+        // No string is written longer than it is, and no integer in more than six bytes, three to a field; and the prefix.
+        let bound = byteCount + 18 * (fields.count + 4) + 20
+        Self.appendHeaders(to: &streams[slot].output.bytes, instructions: &encoderOutput.bytes, encoder: &encoder, bound: bound) {
+            encoder, section, instructions throws(QPACKError) in
+            try encoder.encodeRequest(method: method, scheme: scheme, authority: authority, path: path, fields: fields, stream: stream.rawValue,
+                                      into: &section, instructions: &instructions)
+        }
+        streams[slot].output.hasEnd = endStream
+    }
+
+    /// Frames a request's next body bytes, without taking them: they're written from the caller's memory, where the stream's
+    /// ``nextSegment``s have room for them, and must stay there until ``didSend(_:on:)`` has counted them or the stream is over.
+    ///
+    /// - Parameters:
+    ///   - byteCount: How many bytes there are to send, past those framed already.
+    ///   - endStream: Whether they're the last. With no bytes, ends the request.
+    /// - Returns: How many were framed: all of them, and the end, if asked for; or 0 while bytes framed before still wait. `nil`:
+    ///   the stream takes no more (it was reset, stopped, cancelled, or ended).
+    public mutating func sendData(byteCount: Int, endStream: Bool, on stream: HTTP3StreamID) -> Int? {
+        precondition(byteCount >= 0, "sending a negative number of bytes")
+        guard failure == nil, let slot = slot(of: stream.rawValue), !streams[slot].hasSentEnd else { return nil }
+        guard byteCount > 0 else {
+            // Nothing to frame: the end goes after whatever waits.
+            if endStream { setSentEnd(at: slot) }
+            return 0
+        }
+        guard streams[slot].output.bodyByteCount == 0 else { return 0 }
+        Self.append(to: &streams[slot].output.bytes) { writer throws(BytesError) in
+            try HTTP3FrameWriter.writeHeader(.data, length: byteCount, to: &writer)
+        }
+        streams[slot].output.bodyByteCount = byteCount
+        // No credit of 16 here: a server that opens its window a byte at a time makes work, not progress.
+        idleFrameCount = Swift.max(0, idleFrameCount &- byteCount &>> 6)
+        if endStream { setSentEnd(at: slot) }
+        return byteCount
+    }
+
+    private mutating func setSentEnd(at slot: Int) {
+        streams[slot].hasSentEnd = true
+        streams[slot].output.hasEnd = true
+    }
+
+    /// Gives a request up: nothing more comes for it, and nothing more is written. Reset its stream in the transport, both ways,
+    /// with H3_REQUEST_CANCELLED (or H3_NO_ERROR, when the response has ended and the rest of the request isn't wanted). Nothing to
+    /// do for one that's over.
+    public mutating func cancel(_ stream: HTTP3StreamID) {
+        guard failure == nil, let slot = slot(of: stream.rawValue) else { return }
+        forget(at: slot)
+    }
+
+    /// Queues GOAWAY, before closing the transport with H3_NO_ERROR: no new requests (those open go on, if it stays).
+    public mutating func close() {
+        guard failure == nil, !isClosing else { return }
+        isClosing = true
+        // No push was accepted (RFC 9114 §5.2).
+        Self.append(to: &control.bytes) { writer throws(BytesError) in try HTTP3FrameWriter.write(.goaway, integer: 0, to: &writer) }
+    }
+
+    // MARK: - Output
+
+    /// Whether there is a ``nextSegment``.
+    public var hasOutput: Bool { nextSegment != nil }
+
+    /// What to write next, if anything waits on a stream that isn't full: the connection's own streams' first. Write as much of it
+    /// as the transport takes, then ``didSend(_:on:)``.
+    public var nextSegment: HTTP3OutputSegment? {
+        @_lifetime(borrow self) get {
+            if failure != nil { return nil }
+            if control.isReady { return control.segment }
+            if encoderOutput.isReady { return encoderOutput.segment }
+            if decoderOutput.isReady { return decoderOutput.segment }
+            for slot in streams.indices where streams[slot].output.isReady {
+                let output = (id: streams[slot].output.id, bodyByteCount: streams[slot].output.bodyByteCount, hasEnd: streams[slot].output.hasEnd)
+                // Unsafe: a span made again from its address, with a lifetime set by hand, since a borrow of an array's element
+                // can't be returned. Safe: the bytes are in the stream's own buffer, which only a mutation of the connection
+                // changes or frees, and the borrow excludes one.
+                let bytes = unsafe _overrideLifetime(RawSpan(_unsafeBytes: streams[slot].output.address), borrowing: self)
+                return HTTP3OutputSegment(stream: HTTP3StreamID(output.id), bytes: bytes, bodyByteCount: output.bodyByteCount, endsStream: output.hasEnd)
+            }
+            return nil
+        }
+    }
+
+    /// Counts `byteCount` bytes of the stream's segment as written: its own first, then the caller's. If that's all of them,
+    /// the stream's end is taken as given, too, if it was due; if not, the stream is full: it's passed over until
+    /// ``didBecomeWritable(_:)``.
+    ///
+    /// - Returns: How many of them were the caller's.
+    @discardableResult
+    public mutating func didSend(_ byteCount: Int, on stream: HTTP3StreamID) -> Int {
+        let id = stream.rawValue
+        if let slot = slot(of: id) {
+            let body = streams[slot].output.didSend(byteCount)
+            removeIfDone(at: slot)
+            return body
+        }
+        if id == control.id { return control.didSend(byteCount) }
+        if id == encoderOutput.id { return encoderOutput.didSend(byteCount) }
+        guard id == decoderOutput.id else { return 0 }
+        _ = decoderOutput.didSend(byteCount)
+        // What has gathered since.
+        if decoderOutput.bytes.isEmpty { writeDecoderInstructions() }
+        return 0
+    }
+
+    /// Says that the transport has room again on a stream that was full.
+    public mutating func didBecomeWritable(_ stream: HTTP3StreamID) {
+        let id = stream.rawValue
+        if let slot = slot(of: id) {
+            streams[slot].output.isFull = false
+        } else if id == control.id {
+            control.isFull = false
+        } else if id == encoderOutput.id {
+            encoderOutput.isFull = false
+        } else if id == decoderOutput.id {
+            decoderOutput.isFull = false
+        }
+    }
+
+    // MARK: - Input
+
+    /// The next event of `stream`, any the server sends on, from `bytes`, its unread bytes. Call it until it gives
+    /// ``HTTP3ClientEvent/needsMore``, each time with the bytes past those consumed, before turning to another stream.
+    ///
+    /// - Parameters:
+    ///   - isFinished: Whether the stream ends after `bytes`. (There may be none: an end that comes alone is told by itself.)
+    ///   - consumed: Set to how many bytes are done with, once the event has been used (its views may be of them). Also for
+    ///     ``HTTP3ClientEvent/needsMore``. On a stream that was cancelled or reset, all of them.
+    /// - Throws: A connection error (``HTTP3Error/connection(_:)``, never a stream's), again at every later call: close the
+    ///   transport with its code.
+    @_lifetime(copy bytes, &self)
+    public mutating func next(in bytes: RawSpan, isFinished: Bool, on stream: HTTP3StreamID, consumed: inout Int) throws(HTTP3Error) -> HTTP3ClientEvent {
+        consumed = 0
+        if let failure { throw failure }
+        while true {
+            if isDecoding {
+                let stream = HTTP3StreamID(streams[sectionSlot].id)
+                switch try fieldStep() {
+                case let .field(field): return .field(stream, field)
+                case let .head(status): return .head(stream, status)
+                case let .headEnd(head): return .headEnd(stream, head)
+                case .trailers: return .trailers(stream)
+                case let .reset(reset): return .reset(stream, reset)
+                case .proceed: continue
+                }
+            }
+            let step: Step
+            do throws(HTTP3Error) { step = try advance(bytes, isFinished: isFinished, stream.rawValue, &consumed) } catch { throw fail(error) }
+            switch step {
+            case .proceed: continue
+            case .needsMore: return .needsMore
+            case let .data(range): return .data(stream, bytes.extracting(range))
+            case .end: return .end(stream)
+            case let .reset(stream, reset): return .reset(stream, reset)
+            case let .unblocked(stream): return .unblocked(stream)
+            case let .stopReceiving(code): return .stopReceiving(stream, code)
+            case let .goingAway(first): return .goingAway(firstRefused: first)
+            }
+        }
+    }
+
+    /// Says that the server reset a stream: whatever arrived on it and wasn't read is gone.
+    ///
+    /// - Returns: The end of the request on it, as a ``HTTP3ClientEvent/reset(_:_:)`` would tell it; `nil` if none is open there, or
+    ///   its response was complete.
+    /// - Throws: As ``next(in:isFinished:on:consumed:)``, H3_CLOSED_CRITICAL_STREAM for a stream the connection can't do without.
+    public mutating func didReset(_ stream: HTTP3StreamID, code: HTTP3ErrorCode) throws(HTTP3Error) -> HTTP3StreamReset? {
+        if let failure { throw failure }
+        guard let slot = slot(of: stream.rawValue) else {
+            do throws(HTTP3Error) { try peerStreamEnded(stream.rawValue) } catch { throw fail(error) }
+            return nil
+        }
+        guard !streams[slot].hasReceivedEnd else { return nil }
+        forget(at: slot)
+        return HTTP3StreamReset(cause: .peer, code: code)
+    }
+
+    /// Says that the server asked to stop sending on a stream, whose sending side the transport has reset. A response may still come
+    /// (RFC 9114 §4.1), but no more of the request is wanted.
+    ///
+    /// - Throws: H3_CLOSED_CRITICAL_STREAM if it's one of the connection's own.
+    public mutating func didStopSending(_ stream: HTTP3StreamID) throws(HTTP3Error) {
+        if let failure { throw failure }
+        let id = stream.rawValue
+        if id == control.id || id == encoderOutput.id || id == decoderOutput.id { throw fail(.connection(.closedCriticalStream)) }
+        guard let slot = slot(of: id) else { return }
+        streams[slot].hasSentEnd = true
+        streams[slot].output.removeAll()
+        removeIfDone(at: slot)
+    }
+}

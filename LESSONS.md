@@ -7,6 +7,8 @@ before working in it.
 
 Where to look:
 
+- An HTTP client (comparing with curl by a table, state that outlives a response, deadlines against a busy peer, compiler hangs around
+  `~Copyable`, Foundation linked unasked): "swurl: curl in Swift in a night (2026-12-23)".
 - The small formats' day (2026-12-22): LZW without back references, guess or compute, a `~Copyable` value moved whole: "ZIP's old methods…"; space a
   slowly growing file keeps: "A file that grows slowly…"; finding main-thread file calls, TCA26 tasks by ID, `terminate` twice: "File system calls on
   the main thread"; counts that follow timing, context switches, a shell in a measurement, a trait in an update: "Allocations that follow the clock…".
@@ -4411,3 +4413,57 @@ Numbers: `Disk/RESULTS.md`, "cold archives", and each format's.
   couldn't: "No space left on device" for data that fits (a reviewer's 64 MB image: 28 files of 38). A test of the borrower alone passed. Borrow only where there's
   far more than everyone needs.
 - **`tar`'s time leaves out its bill**: its files take four times the space, and the flush after it writes all of it (118 ms more; 0.01 ms after ours).
+
+## swurl: curl in Swift in a night (2026-12-23)
+
+Numbers: `swurl/RESULTS.md`. Design: `swurl/ARCHITECTURE.md`. Plan and review: `Writeups/Swurl-Plan-2026-12-23.md`.
+
+- **A table of command lines run through the original and the copy finds what reading its source doesn't.** About 720 lines through curl
+  and swurl against one scripted server, comparing requests, output, messages, files, connections, and exit codes, take three
+  seconds. The first run found 90 differences in code written with curl's source open. Exceptions carry a reason and fail when
+  they no longer differ, so the list can't rot.
+- **An adversarial review finds what the table can't**: 20 more in the same code, four of them wrong data with exit code 0 (a second
+  `-T -` sent empty, one response's decoded bytes at the start of the next, a `Content-Range` from a redirect vouching for the
+  whole document, secrets sent on because of a blank before a colon). All were state that outlived the thing it described. Ask of every stored
+  property: what resets it, and does that happen on the throwing path?
+- **Deadlines checked only when a call would block don't hold against a peer that never lets it block.** Look at the clock after
+  every receive too, and count messages that carry nothing (records, frames), which loop below the level that looks.
+- **A `~Copyable` structure around large values can hang the compiler** (Swift 6.4.4, the move checker counting sub-elements: over two
+  minutes for one file, SIL stage, no diagnostics). It happened to a structure holding 85 property wrappers and to one holding a
+  parser and options, when a method grew. `sample` on the frontend names `TypeSubElementCount`; a `final class` compiles in
+  seconds.
+- **Reading a getter through a class's `~Copyable` optional consumes it** ("cannot consume noncopyable stored property"): keep the
+  value non-optional in a class of its own and make the reference optional. Spans of a class's properties don't outlive the
+  access: pass the properties to a static function that borrows them.
+- **SwiftPM links Foundation into every program**, imported or not: 24.2 M instructions and 3.2 ms for a bare one, 12.1 M and 1.1 ms with
+  `-Xlinker -dead_strip_dylibs`. argument-parser imports it, which costs its users about 12.7 M of 36 M (90 options).
+- **Launching is binding**: every import the program keeps costs instructions at each start. swiftc marks every public function as used
+  (`.no_dead_strip`), so the linker keeps whole modules and what they import; `-Xfrontend -internalize-at-link` on every module lets it
+  drop them (1,027 imports to 934, 10.0 MB to 7.3 MB, −1.1 M instructions of 45.7 M in swurl).
+- **argument-parser's `EnumerableFlag` describes its default through `Mirror` at every launch** (−0.9 M without it), and `` can
+  put off making only plain definitions: `allowingJoined:`, `inversion:`, and a second long name each prevent it (−1.05 M).
+- **`sendfile` can raise `SIGPIPE`**: `MSG_NOSIGNAL` covers `send` and `sendmsg` on macOS, `sendfile` needs `SO_NOSIGPIPE`.
+  Its length counts the header iovecs, and 0 means "to the end of the file".
+- **`"\r\n"` is one `Character`**: splitting a `String` at `"\n"` passes over every CR LF. Split its UTF-8 or scalars.
+- **Check that a transfer happened before timing it**: nginx's `return 200` answers `Expect: 100-continue` at once, so a row that uploaded
+  20 MB uploaded nothing, in both programs. Print `%{size_upload}`.
+  The row "fixed" by dropping `Expect` still uploaded nothing: its fixture was a file of 0 bytes, which `[[ -f ]]` takes for made. Test with
+  `-s`, and believe no row whose instructions don't fit its bytes. Over HTTP/2 and HTTP/3 a server that answers before the body is in
+  ends the upload, so time those against one that reads it all first.
+- **A pipeline that ignores its reader's end never ends**: `while :; do cat …; done || true | head -c N`.
+- **"Written" isn't "sent" when the transport lives in the process.** QUIC's send buffer empties only while the program runs its loop: an upload answered
+  early looked finished, the program ended, and up to 1 MiB was never sent, with exit code 0. TCP hides this, since the kernel goes on. Wait for
+  the acknowledgement (`isDelivered`) before calling an upload done.
+- **A scripted server must act on every datagram, not after draining its socket**, or its "early" answer comes last: the regression test for that defect passed
+  with the fix taken out. Take each fix out once and see its test fail.
+- **A test suite that finishes in a millisecond tested nothing**: a scripted edit had emptied the check's body, and all 17 cases passed. Look at the
+  duration, not only the check mark.
+- **A response that takes longer than QUIC's idle timeout needs pings** (at half of it, while a request is open); TCP clients never notice.
+- **A mutation test that doesn't crash hasn't shown there's no over-read.** An empty QUIC frame far past a gap made the receive ring copy 8 MB from a
+  16 KB allocation; millions of mutated packets had passed over it, since the bytes read were mapped. Run fuzzing suites once under
+  `--sanitize=address` (its own `--scratch-path`), and put the precondition next to the `unsafe` whose comment claims it: "`kept` bytes are the ring's"
+  was true only as long as every caller was right.
+- **State taken from a packet before it authenticates must be undone on every way out**, not only on "forged": one that was too short to check kept a
+  stranger's connection ID, and a single datagram ended the handshake.
+- **Reviews by someone who didn't write it found what the authors' tests couldn't**, five times out of five that night (HTTP/1.1, TLS 1.3, HTTP/2, HTTP/3,
+  QUIC); TLS 1.2's found only small things. Each reviewer built a hostile peer rather than reading alone.

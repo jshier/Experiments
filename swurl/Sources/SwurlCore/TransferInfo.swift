@@ -1,0 +1,83 @@
+internal import Darwin
+public import HTTPBytes
+
+/// Nanoseconds on the clock transfers are timed by: monotonic, stopped while the machine sleeps, read without a system
+/// call.
+@inline(__always)
+public func now() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+
+/// What a transfer did, for `--write-out`, the progress meter, and `--retry`. Times are ``now()`` values, 0 for what didn't
+/// happen; counts cover the last request unless they say otherwise.
+public struct TransferInfo: Sendable {
+    // MARK: Times
+
+    /// The transfer's start, redirects included.
+    public var started: UInt64 = 0
+    /// The last request's start: what comes before it was spent on redirects.
+    public var requestStarted: UInt64 = 0
+    /// The name was resolved.
+    public var resolved: UInt64 = 0
+    /// The connection was made.
+    public var connected: UInt64 = 0
+    /// The TLS handshake ended.
+    public var secured: UInt64 = 0
+    /// The request was about to be sent.
+    public var readyToSend: UInt64 = 0
+    /// The request, body included, was sent.
+    public var sent: UInt64 = 0
+    /// The response's first byte came.
+    public var firstByte: UInt64 = 0
+    /// The transfer ended.
+    public var ended: UInt64 = 0
+
+    // MARK: Counts
+
+    /// Body bytes received, as sent (before content decoding).
+    public var downloaded = 0
+    /// Body bytes sent.
+    public var uploaded = 0
+    /// The body's size as announced, or -1.
+    public var expectedDownload = -1
+    /// The body's size to send, or -1.
+    public var expectedUpload = -1
+    /// Bytes of every head received, redirects and interim responses included.
+    public var headerByteCount = 0
+    /// Bytes of every request head sent.
+    public var requestByteCount = 0
+    /// Fields in the last response's head.
+    public var headerCount = 0
+    /// Connections made.
+    public var connectionCount = 0
+    /// Redirects followed.
+    public var redirectCount = 0
+    /// Attempts after the first (`--retry`).
+    public var retryCount = 0
+
+    // MARK: The last response
+
+    /// Its status code, or 0 without one.
+    public var status = 0
+    /// A proxy's answer to `CONNECT`, or 0.
+    public var connectStatus = 0
+    /// Its version, or `nil` without one.
+    public var version: HTTPVersion?
+    /// Its `Content-Type`'s bytes, empty without one.
+    public var contentType: [UInt8] = []
+    /// Where it would have redirected to, when redirects aren't followed or the limit was reached: an absolute URL.
+    public var redirectURL: [UInt8] = []
+    /// The URL last requested.
+    public var effectiveURL: [UInt8] = []
+    /// The method last used.
+    public var method: [UInt8] = []
+    /// Its fields' names and values as received, `name: value` lines with CR LF, kept only when asked for
+    /// (`%{header_json}`, `%header{…}`).
+    public var headerLines: [UInt8] = []
+
+    // MARK: The connection
+
+    /// The addresses of both ends as text, empty without a connection.
+    public var remoteAddress = "", localAddress = ""
+    public var remotePort = 0, localPort = 0
+
+    public init() {}
+}

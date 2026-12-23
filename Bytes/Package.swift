@@ -80,6 +80,8 @@ let package = Package(
         .library(name: "Bytes", targets: ["Bytes"]),
         // (BytesCompression is a package of its own, ../BytesCompression, since 2026-11-23.)
         .library(name: "BytesCrypto", targets: ["BytesCrypto"]),
+        .library(name: "BytesTLS", targets: ["BytesTLS"]),
+        .library(name: "BytesQUIC", targets: ["BytesQUIC"]),
         .library(name: "BytesAsync", targets: ["BytesAsync"]),
         .library(name: "BytesMacros", targets: ["BytesMacros"]),
         .library(name: "BytesFoundation", targets: ["BytesFoundation"]),
@@ -87,6 +89,8 @@ let package = Package(
         // Test and benchmark support (above).
         .library(name: "BytesTestSupport", targets: ["BytesTestSupport"]),
         .library(name: "BytesTesting", targets: ["BytesTesting"]),
+        // `ScriptedQUICServer`, for clients' tests.
+        .library(name: "BytesQUICTestSupport", targets: ["BytesQUICTestSupport"]),
     ],
     // Three builds, for measuring each (see Benchmarks/RESULTS.md):
     // - default: the C modules' NEON and CRC instructions (what Apple silicon gets);
@@ -184,7 +188,7 @@ let package = Package(
             swiftSettings: strictSettings + portableSwiftSettings
         ),
         // Cryptography on spans, every primitive in Swift: AEADs (AES-GCM, ChaCha20-Poly1305), AES-CTR and CBC
-        // decryption, hashes (SHA-1/2, BLAKE2, MD5), HMAC, KDFs (PBKDF2, HKDF, scrypt), TLS 1.3's key schedule and
+        // decryption, hashes (SHA-1/2, BLAKE2, MD5), HMAC, KDFs (PBKDF2, HKDF, scrypt), TLS 1.3's and 1.2's key schedules and
         // record layer, P-256/P-384 ECDSA and ECDH, HPKE, RSA verification, DER/PEM/X.509. With `HardwareCrypto`, ARM's
         // AES, SHA, and PMULL instructions through CBytesCrypto's one-instruction wrappers; without it (and under
         // `Portable`), constant-time portable Swift (bitsliced AES, GHASH by integer products).
@@ -212,6 +216,47 @@ let package = Package(
             // Not strict memory safety: CryptoKit, the reference, takes `Data`.
             swiftSettings: commonSettings + portableSwiftSettings
         ),
+        // A TLS client (1.3, and 1.2 with forward secrecy and AEADs) without I/O: the handshake as messages per encryption
+        // level (what QUIC needs too), the same over records, and certificate validation. Here for BytesCrypto's `package` key
+        // schedule and record protection.
+        .target(
+            name: "BytesTLS",
+            // BytesBase64 for trust stores' PEM.
+            dependencies: ["Bytes", "BytesBase64", "BytesCrypto"],
+            swiftSettings: strictSettings + portableSwiftSettings
+        ),
+        // TLS 1.3 and 1.2 servers in memory, for BytesTLS's tests and benchmarks: not a library, no product.
+        .target(
+            name: "BytesTLSTestSupport",
+            dependencies: ["Bytes", "BytesCrypto", "BytesTLS", "BytesTestSupport"],
+            // Not strict memory safety: it signs with Security's RSA.
+            swiftSettings: commonSettings + portableSwiftSettings
+        ),
+        .testTarget(
+            name: "BytesTLSTests",
+            dependencies: ["Bytes", "BytesCrypto", "BytesTLS", "BytesTLSTestSupport", "BytesTestSupport", "BytesTesting"],
+            swiftSettings: commonSettings + portableSwiftSettings
+        ),
+        // A QUIC version 1 client transport without I/O (RFC 9000, 9001, 9002): datagrams in and out, streams, loss recovery.
+        // Here for BytesCrypto's `package` packet protection.
+        .target(
+            name: "BytesQUIC",
+            dependencies: ["Bytes", "BytesCrypto", "BytesTLS"],
+            swiftSettings: strictSettings + portableSwiftSettings
+        ),
+        // A small QUIC server in memory, for BytesQUIC's tests and benchmarks, and one on a socket that follows a script, for its clients'.
+        .target(
+            name: "BytesQUICTestSupport",
+            dependencies: ["Bytes", "BytesCrypto", "BytesTLS", "BytesQUIC", "BytesTLSTestSupport", "BytesTestSupport"],
+            swiftSettings: commonSettings + portableSwiftSettings
+        ),
+        .testTarget(
+            name: "BytesQUICTests",
+            dependencies: [
+                "Bytes", "BytesCrypto", "BytesTLS", "BytesQUIC", "BytesQUICTestSupport", "BytesTLSTestSupport", "BytesTestSupport", "BytesTesting",
+            ],
+            swiftSettings: commonSettings + portableSwiftSettings
+        ),
         // (The codecs' tests and benchmarks, and the reference libraries they compare with, moved with BytesCompression
         // to ../BytesCompression.)
         .executableTarget(
@@ -235,6 +280,10 @@ let package = Package(
             dependencies: [
                 "Bytes",
                 "BytesCrypto",
+                "BytesTLS",
+                "BytesQUIC",
+                "BytesQUICTestSupport",
+                "BytesTLSTestSupport",
                 "BytesTestSupport",
                 .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),

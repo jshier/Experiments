@@ -6,6 +6,67 @@ M1 Max (8 performance and 2 efficiency cores), macOS 27.2, Swift 6.4 (Xcode 27.3
 HTTP/3 traffic as HTTP/1 heads: 401 requests, 580 B average; 383 responses, 953 B average). References: picohttpparser
 (dd573d8) and llhttp (release 9.4.4), built -O3 with NDEBUG from `Tools/test-data fetch picohttpparser llhttp`.
 
+## 2026-12-23: an HTTP/3 client connection (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, under load)
+
+`HTTP3ClientConnection` (HTTP3): requests and responses by stream, the control stream, QPACK's two streams and blocked responses,
+GOAWAY, and RFC 9114's rules for a client, without I/O or QUIC. It shares HTTP/2's request rules (`HTTPRequestRules`) and the
+tracking of a response's fields (`HTTPResponseSection`), both in HTTPBytes now. In memory (`HTTP3ClientBenchmarks.swift`, p50s; one
+connection kept over all iterations; HTTP/2's rows from the same run):
+
+| Row | Per iteration | Each | Time | Mallocs | HTTP/2 |
+|---|---:|---:|---:|---:|---:|
+| 1,000 exchanges (GET, five fields and 13 bytes back) | 7.20 M instructions | 7,200 an exchange | 318 µs | 0 | 6.37 M, 279 µs |
+| The same, two of four fields from QPACK's table, each section acknowledged | 7.36 M | 7,360 | 337 µs | 0 | |
+| 16 MB received in 1,008 DATA frames | 412 K | 409 a frame | 16 µs | 0 | 424 K, 18 µs |
+| 16 MB framed in 1,008 DATA frames, each queued and written on its own | 1.14 M | 1,130 a frame | 52 µs | 0 | 608 K, 28 µs (16 at a time) |
+
+The zeros are gated (`Thresholds/`: `Allocations:HTTP3_client_*`). A driver frames a body in larger pieces (HTTP/3 sets no limit on a DATA
+frame), so the last row's cost is per piece, not per 16 KiB. Sharing the rules took HTTP/2's exchange from 6.85 M to 6.37 M; its
+frame rows went up 3% (411 → 424 K, 591 → 608 K).
+
+**Copies.** A field section is copied once, into its stream's buffer, so a stream may be cut anywhere (a transport's ring wraps, a
+packet ends) and nothing must arrive whole. DATA is handed out where it is. Request bodies are never copied here.
+
+**No request waits for QPACK's table**: the encoder is told the server allows no blocked streams whatever its settings say, so a field
+goes into the table and is referred to once the server has acknowledged it.
+
+**Limits** (`HTTP3ClientOptions`): field section 300 KiB, and HEADERS of twice that; 100 blocked responses; 16 KiB of QPACK
+acknowledgments unsent; 10,000 frames or streams that carry nothing without progress between them; 100 interim responses; 16 KiB for a
+control frame; 32 streams of the server's unidentified at once. Field sections and interim responses past theirs reset their stream, the
+rest end the connection.
+
+## 2026-12-23: an HTTP/2 client connection (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, under load)
+
+`HTTP2ClientConnection` (HTTP2): streams, both directions' flow control, HPACK, SETTINGS, PING, GOAWAY, and RFC 9113's rules
+for a client, without I/O. In memory (`HTTP2ClientBenchmarks.swift`, p50s; one connection kept over all iterations):
+
+| Row | Per iteration | Each | Time | Mallocs |
+|---|---:|---:|---:|---:|
+| 1,000 exchanges (GET, five fields and 13 bytes back) | 6.85 M instructions | 6,850 an exchange | 305 µs | 0 |
+| 16 MB received in 1,008 DATA frames | 411 K | 408 a frame | 18 µs | 0 |
+| 16 MB framed in 1,008 DATA frames | 591 K | 586 a frame | 28 µs | 0 |
+
+The zeros are gated (`Thresholds/`: `Allocations:HTTP2_client_*`).
+
+On a socket: a synchronous driver (`~/Scratch/swurl.noindex/h2`, 256 KiB receive buffer, body discarded) against nghttpd 1.72.0 on
+loopback without TLS, and curl 8.24.0 (`--http2-prior-knowledge -o /dev/null`) in the same minute. The machine was busy, so read the
+instructions, which are the whole process's, kernel included:
+
+| | Driver | curl |
+|---|---:|---:|
+| 1 GiB down | 889 M instructions, 0.38 s | 1,870 M, 0.42 s |
+| 100 MiB up (curl reads it from a file first) | 285 M, 0.08 s | 879 M, 0.14 s |
+| 20,000 small GETs on one connection | 1,172 M, 0.48 s | 9,734 M, 1.95 s |
+
+**Windows.** The same download with stream and connection windows of 1 and 1 MiB, 8 and 16, 32 and 64, and 2 GiB: 2,049, 257, 65, and
+2 sends (updates go out at half a window), and 0.38–0.49 s for all of them, no order that lasted from one round to the next. The windows
+hold no memory here (nothing is buffered), so the default is 32 MiB and 64 MiB: updates that cost nothing and still bound what a
+server may send unasked. Against nginx 1 GiB took 0.36 s, against Caddy 0.84 s.
+
+**Limits** (`HTTP2ClientOptions`): header list 300 KiB; a field block of 64 fragments or twice the list limit; 16 KiB of replies unsent;
+10,000 frames that carry nothing without progress between them; 100 interim responses; data on a stream given up only within the window
+it had. All but the header list and the interim responses, which reset their stream, end the connection.
+
 ## 2026-12-21: the zero-allocation gates have thresholds (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
 
 The `Allocations:` rows declared zero as their tolerance, but no threshold file was ever recorded, so nothing was checked

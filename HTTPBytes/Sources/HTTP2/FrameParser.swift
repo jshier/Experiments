@@ -228,6 +228,32 @@ public struct HTTP2FrameParser: Sendable {
         }
     }
 
+    /// The start of the next frame, if it's DATA: for a receiver that takes a frame's payload as it arrives, in pieces,
+    /// rather than whole from ``next(in:consumed:)``. The frame's checks are the same, all made here (they need only its
+    /// first bytes).
+    ///
+    /// After ``HTTP2DataFrameStart/begun(_:)``, `consumed` covers the header and the pad length: the content follows, then
+    /// the padding, the caller's to count off before the next call.
+    public mutating func beginData(in bytes: RawSpan, consumed: inout Int) throws(HTTP2Error) -> HTTP2DataFrameStart {
+        consumed = 0
+        var reader = BigEndianBytesReader(bytes)
+        guard let (length, type, flags, stream) = try? reader.ifComplete(Self.header) else { return .needsMore }
+        guard type == .data else { return .otherFrame }
+        guard length <= maximumFrameSize else { throw .connection(.frameSizeError) }
+        guard continuing == 0, stream != 0 else { throw .connection(.protocolError) }
+        var padding = 0, contentByteCount = length
+        if flags.contains(.padded) {
+            guard length > 0 else { throw .connection(.frameSizeError) }
+            guard let byte = try? reader.read(UInt8.self) else { return .needsMore }
+            padding = Int(byte)
+            contentByteCount = length &- 1 &- padding
+            guard contentByteCount >= 0 else { throw .connection(.protocolError) }
+        }
+        consumed = reader.byteOffset
+        return .begun(HTTP2DataFrame(stream: HTTP2StreamID(uncheckedRawValue: stream), contentByteCount: contentByteCount,
+                                     paddingByteCount: padding, endStream: flags.contains(.endStream), flowControlledByteCount: length))
+    }
+
     /// A frame header's fields: the payload's length (24 bits), the type, the flags, then R and the 31-bit stream
     /// identifier.
     @inlinable @inline(__always)
@@ -286,6 +312,30 @@ public struct HTTP2FrameParser: Sendable {
     }
 }
 
+/// What ``HTTP2FrameParser/beginData(in:consumed:)`` found.
+@frozen
+public enum HTTP2DataFrameStart: Sendable, Hashable {
+    /// A DATA frame, its payload yet to be read.
+    case begun(HTTP2DataFrame)
+    /// Another frame, for ``HTTP2FrameParser/next(in:consumed:)``; nothing was consumed.
+    case otherFrame
+    /// The bytes end before that can be said.
+    case needsMore
+}
+
+/// A DATA frame's header.
+@frozen
+public struct HTTP2DataFrame: Sendable, Hashable {
+    public let stream: HTTP2StreamID
+    /// The payload's bytes without padding.
+    public let contentByteCount: Int
+    /// The padding after them.
+    public let paddingByteCount: Int
+    public let endStream: Bool
+    /// What counts against flow-control windows: the whole payload.
+    public let flowControlledByteCount: Int
+}
+
 /// HTTP/2 frames to bytes: each function writes one frame, header and payload, in network byte order.
 public enum HTTP2FrameWriter {
     /// A frame header: the payload's length, type, flags, and stream.
@@ -330,10 +380,14 @@ public enum HTTP2FrameWriter {
     @inlinable
     public static func writeSettings(_ settings: [(HTTP2SettingID, UInt32)], to writer: inout BigEndianBytesWriter) throws(BytesError) {
         try writeHeader(length: settings.count &* 6, type: .settings, flags: [], stream: .connection, to: &writer)
-        for (id, value) in settings {
-            try writer.write(id.rawValue)
-            try writer.write(value)
-        }
+        for (id, value) in settings { try writeSetting(id, value, to: &writer) }
+    }
+
+    /// One entry of a SETTINGS frame, after a header saying how many there are (6 bytes each): settings without an array.
+    @inlinable
+    public static func writeSetting(_ id: HTTP2SettingID, _ value: UInt32, to writer: inout BigEndianBytesWriter) throws(BytesError) {
+        try writer.write(id.rawValue)
+        try writer.write(value)
     }
 
     /// A SETTINGS acknowledgment.
