@@ -17,6 +17,7 @@ package enum TLSHandshakeType: UInt8, Sendable, CaseIterable {
     case certificateRequest = 13
     case serverHelloDone = 14
     case certificateVerify = 15
+    case certificateStatus = 22
     case clientKeyExchange = 16
     case finished = 20
     case keyUpdate = 24
@@ -27,14 +28,18 @@ package enum TLSHandshakeType: UInt8, Sendable, CaseIterable {
 /// The extensions this client sends, reads, or refuses for where they appear.
 package enum TLSExtensionType {
     package static var serverName: UInt16 { 0 }
+    package static var statusRequest: UInt16 { 5 }
     package static var supportedGroups: UInt16 { 10 }
     package static var ecPointFormats: UInt16 { 11 }
     package static var signatureAlgorithms: UInt16 { 13 }
     package static var applicationLayerProtocolNegotiation: UInt16 { 16 }
     package static var extendedMasterSecret: UInt16 { 23 }
+    package static var sessionTicket: UInt16 { 35 } // TLS 1.2's.
     package static var preSharedKey: UInt16 { 41 }
+    package static var earlyData: UInt16 { 42 }
     package static var supportedVersions: UInt16 { 43 }
     package static var cookie: UInt16 { 44 }
+    package static var pskKeyExchangeModes: UInt16 { 45 }
     package static var keyShare: UInt16 { 51 }
     package static var quicTransportParameters: UInt16 { 57 }
     package static var renegotiationInfo: UInt16 { 0xFF01 }
@@ -49,25 +54,54 @@ package enum TLSExtensionType {
     }
 }
 
-/// The key exchange groups offered (RFC 8446, 4.2.7).
-package enum TLSNamedGroup: UInt16, Sendable, CaseIterable {
+/// The key exchange groups there are (RFC 8446, 4.2.7), most wanted first.
+public enum TLSNamedGroup: UInt16, Sendable, CaseIterable {
+    /// ML-KEM-768 with X25519 (draft-ietf-tls-ecdhe-mlkem): a key, and a secret, of both, ML-KEM's part first. TLS 1.3 only.
+    case x25519MLKEM768 = 0x11EC
     case x25519 = 0x001D
     case secp256r1 = 0x0017
     case secp384r1 = 0x0018
+    case secp521r1 = 0x0019
 }
 
-/// The signature schemes offered (RFC 8446, 4.2.3), most wanted first.
-package enum TLSSignatureScheme: UInt16, Sendable, CaseIterable {
+/// The signature schemes there are (RFC 8446, 4.2.3), most wanted first.
+public enum TLSSignatureScheme: UInt16, Sendable, CaseIterable {
+    /// ECDSA, each curve with its hash. (TLS 1.2 has any curve with any of the hashes.)
     case ecdsaP256SHA256 = 0x0403
+    /// RSASSA-PSS by a key of any use.
     case rsaPSSSHA256 = 0x0804
     case ecdsaP384SHA384 = 0x0503
     case rsaPSSSHA384 = 0x0805
     case rsaPSSSHA512 = 0x0806
-    // For the signatures inside certificates, and TLS 1.2's ServerKeyExchange: RFC 8446 forbids PKCS #1 v1.5 in
-    // CertificateVerify.
+    case ed25519 = 0x0807
+    case ecdsaP521SHA512 = 0x0603
+    /// The same by a key that signs only with PSS (`id-RSASSA-PSS`).
+    case rsaPSSKeySHA256 = 0x0809
+    case rsaPSSKeySHA384 = 0x080A
+    case rsaPSSKeySHA512 = 0x080B
+    /// PKCS #1 v1.5, for the signatures inside certificates, and TLS 1.2's ServerKeyExchange: RFC 8446 forbids it in CertificateVerify.
     case rsaPKCS1SHA256 = 0x0401
     case rsaPKCS1SHA384 = 0x0501
     case rsaPKCS1SHA512 = 0x0601
+
+    /// The hash it signs with. (Ed25519 has its own inside it: SHA-512, over more than the message.)
+    var digestAlgorithm: RSA.DigestAlgorithm {
+        switch self {
+        case .ecdsaP256SHA256, .rsaPSSSHA256, .rsaPSSKeySHA256, .rsaPKCS1SHA256: .sha256
+        case .ecdsaP384SHA384, .rsaPSSSHA384, .rsaPSSKeySHA384, .rsaPKCS1SHA384: .sha384
+        case .ecdsaP521SHA512, .rsaPSSSHA512, .rsaPSSKeySHA512, .rsaPKCS1SHA512, .ed25519: .sha512
+        }
+    }
+
+    /// The kind of RSA key it's for: one that signs only with PSS has its own schemes.
+    var rsaKeyAlgorithm: ASN1ObjectIdentifier {
+        switch self {
+        case .rsaPSSKeySHA256, .rsaPSSKeySHA384, .rsaPSSKeySHA512: .rsassaPSS
+        default: .rsaEncryption
+        }
+    }
+
+    var isPKCS1: Bool { self == .rsaPKCS1SHA256 || self == .rsaPKCS1SHA384 || self == .rsaPKCS1SHA512 }
 }
 
 /// A cursor over a message's body: every read past its end is `decode_error`.
@@ -112,6 +146,18 @@ package struct TLSMessageReader: ~Copyable, ~Escapable {
     /// Fails unless everything was read.
     package func expectEnd() throws(TLSAlert) {
         guard reader.isAtEnd else { throw .decodeError }
+    }
+}
+
+extension TLSMessageReader {
+    /// `CertificateStatus` (RFC 6066, 8): an OCSP response, the only kind there is.
+    @_lifetime(copy self)
+    mutating func certificateStatus() throws(TLSAlert) -> RawSpan {
+        guard try uint8() == 1 else { throw .illegalParameter }
+        let response = try vector(Byte3.self)
+        guard !response.isEmpty else { throw .decodeError }
+        try expectEnd()
+        return response
     }
 }
 

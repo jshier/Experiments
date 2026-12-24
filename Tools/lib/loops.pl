@@ -985,6 +985,31 @@ sub analyze {
             $lane++ if $base =~ /^(mov|ins|umov|smov)$/ && $o =~ /\bv\d+(\.\w+)?\[\d+\]/ && $o =~ /\b[wx]\d+\b/;
             $calls++ if $base =~ /^(bl|blr|blraa|blrab|blraaz|blrabz)$/;
         }
+        # Pairs Apple's cores run as one operation, apart: a product XORed into a sum by anything but the next instruction,
+        # an `eor` that overwrites the product's register (`unfused-pmull`: that XOR), and an `aesmc` that isn't right after
+        # the `aese` of its register (`unfused-aese`). A first product, nothing yet to add it to, is neither. And blocks
+        # encrypted one after another where the core could overlap them: an `aese` on the register the one before it in
+        # the loop had (`chained-aese`). Twice through, counting the second time: a product may be used in the next
+        # iteration.
+        my (%product, $aese);
+        for my $pass (0, 1) { for my $i (@indexes) {
+            my ($m, $o) = ($insns[$i]{mnemonic}, $insns[$i]{operands});
+            my $base = $m =~ s/\..*//r;
+            my ($to, @from) = $o =~ /\b[vqd](\d+)\b/g;
+            next unless defined $to;
+            my $after = $i > 0 ? $insns[$i - 1] : undef;
+            my ($after_to) = $after ? $after->{operands} =~ /\b[vqd](\d+)\b/ : ();
+            my $follows = sub { my $op = shift; $after && $after->{mnemonic} =~ $op && defined $after_to && $after_to == $to };
+            if ($pass) {
+                $mix{'unfused-pmull'}++ if $base =~ /^eor3?$/ && grep({ $product{$_} } @from) && !($base eq 'eor' && $follows->(qr/^pmull/));
+                $mix{'unfused-aese'}++ if $base eq 'aesmc' && !$follows->(qr/^aese/);
+                $mix{'chained-aese'}++ if $base eq 'aese' && defined $aese && $aese == $to;
+            }
+            $aese = $to if $base eq 'aese';
+            next if $base =~ /^st/;
+            $product{$to} = $base =~ /^pmull/ || $base eq 'mov' && @from == 1 && $product{$from[0]};
+            $product{$from[0]} = 0 if $base =~ /^ldn?p$/ && @from;
+        } }
         # The instructions whose operands match FORBID_OPERAND (relocations and comments aren't operands).
         my @operand_hits = defined $forbid_operand ? grep { $_->{operands} =~ $forbid_operand } @insns[@indexes] : ();
         my $verdict = $v128 ? 'vector128' : $v64 ? 'vector64' : 'scalar';
@@ -1009,7 +1034,8 @@ sub analyze {
             # An op names a mnemonic, optionally without its numeric or lane suffix: `zip` matches `zip1.16b`, `tbl`
             # matches `tbl.16b`, `ld3.16b` only itself, and `bl` matches `bl` but not `tbl` or `blr`.
             # The verdicts are ops too: `vector128` (a q-register load prints as plain `ldr`), `vector64`, `scalar`.
-            my @mnemonics = map { $_->{mnemonic} } @insns[@indexes];
+            # So are the pairs apart, above: `unfused-pmull`, `unfused-aese`, `chained-aese`.
+            my @mnemonics = keys %mix;
             my %verdicts = (vector128 => !!$v128, vector64 => !$v128 && !!$v64, scalar => !$v128 && !$v64);
             my $present = sub {
                 my $op = shift;

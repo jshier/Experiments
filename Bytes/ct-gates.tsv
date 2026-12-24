@@ -22,10 +22,21 @@ p384-sign	1,2,n-1,n-2,low-ones,top,random:1	200
 p384-sign-key	1,2,n-1,n-2,low-ones,top,random:1	200
 p384-ecdh	1,2,n-1,n-2,low-ones,top,random:1	200
 p384-public-key	1,2,n-1,n-2,low-ones,top,random:1	200
+p521-sign	1,2,n-1,n-2,low-ones,top,random:1	40
+p521-ecdh	1,2,n-1,n-2,low-ones,top,random:1	40
+p521-public-key	1,2,n-1,n-2,low-ones,top,random:1	40
 # X25519's private key: any 32 bytes (little-endian, so `top` is bit 7 of the first byte), five of their bits fixed by the
 # clamping.
 x25519	1,2,low-ones,top,random:1,random:2,random:3	1500
 x25519-public-key	1,2,low-ones,top,random:1,random:2,random:3	1500
+# Ed25519 signing: the private key (a seed: any 32 bytes), the message fixed.
+ed25519-sign	1,2,low-ones,top,random:1,random:2,random:3	3000
+# ML-KEM-768: the noise seed (the matrix's fixed: it's public), the message, the private key's seed, and the ciphertext, of which
+# 00…00 leaves a valid one and the others make one that's rejected implicitly.
+mlkem768-generate	1,2,low-ones,top,random:1,random:2,random:3	5000
+mlkem768-encapsulate	1,2,low-ones,top,random:1,random:2,random:3	5000
+mlkem768-decapsulate	1,2,low-ones,top,random:1,random:2,random:3	9000
+mlkem768-decapsulate-ciphertext	0000000000000000000000000000000000000000000000000000000000000000,1,2,low-ones,top,random:1,random:2	9000
 # The AEADs keyed with the secret (key and nonce). GCM's tolerance: the Portable build's open has a per-process mode
 # 11.7 instructions apart in 119.8 K (CryptoComparison/RESULTS.md, 2026-12-21, wave 0).
 gcm-seal-key	1,2,low-ones,top,random:1,random:2,random:3	30000	20
@@ -46,6 +57,11 @@ gcm256-seal-1mb	1,2,low-ones,top,random:1,random:2,random:3	10	5000
 gcm256-open-1mb	1,2,low-ones,top,random:1,random:2,random:3	10	5000
 chacha-seal-key	1,2,low-ones,top,random:1,random:2,random:3	20000
 chacha-open-key	1,2,low-ones,top,random:1,random:2,random:3	20000
+# Short messages' own paths (0, 16, 64, 200 bytes sealed and opened under the secret), and QUIC's header protection keys.
+gcm-short-key	1,2,low-ones,top,random:1,random:2,random:3	30000	20
+chacha-short-key	1,2,low-ones,top,random:1,random:2,random:3	20000
+quic-mask-aes-key	1,2,low-ones,top,random:1,random:2,random:3	200000
+quic-mask-chacha-key	1,2,low-ones,top,random:1,random:2,random:3	200000
 poly1305-key	1,2,low-ones,top,random:1,random:2,random:3	100000
 # AES: the key schedule, CTR and CBC keyed with the secret, CBC decrypting secret data.
 aes-key	1,2,low-ones,top,random:1,random:2,random:3	200000
@@ -72,3 +88,10 @@ blake2sp-key	1,2,low-ones,top,random:1,random:2,random:3	10000
 md5-1mb	1,2,low-ones,top,random:1,random:2,random:3	20	2000
 # The tag compare: equal (all zeros), different in the last byte (1, 2), the first (top), or everywhere.
 tag-compare	00000000000000000000000000000000,1,2,low-ones,top,random:1,random:2	2000000
+sha3-key	1,2,low-ones,top,random:1,random:2,random:3	20000
+ed25519-public-key	1,2,low-ones,top,random:1,random:2,random:3	3000
+# RSA signing: the digest varies, and the key with the secret's last bit (two fixed keys of each size: RSATimingKeys.swift).
+# The tolerance is for the fault check: s^e is verification's variable-time code on the signature, a public value, whose
+# final subtractions vary (up to 1,250 instructions at 2048 bits; without the check, the least counts agree within 135).
+rsa2048-sign	1,2,low-ones,top,random:1	20	2500
+rsa4096-sign	1,2,low-ones,top,random:1	4	5000

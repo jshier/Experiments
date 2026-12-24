@@ -1,0 +1,119 @@
+import Bytes
+package import BytesCrypto
+
+// Early data (0-RTT; RFC 8446, 2.3, 4.2.10, and 8): what goes out with a ClientHello that offers a ticket, by the ticket's key alone. Over records here; QUIC has
+// packets of its own for it, and takes only the key (RFC 9001, 4.6).
+//
+// Nothing about it is as safe as the rest. Whoever recorded it can send it again, to this server or another one with its keys, and whoever learns the ticket's
+// key reads it. So it's for requests that do no harm when they're made twice, and only when the caller says so.
+
+/// The early data one ClientHello offers.
+struct TLSEarlyData {
+    /// Gone once the end of it is sent, or the handshake has failed.
+    private(set) var secret: TLSSecret?
+    /// What the server must go on with to take it: the ticket's.
+    let suite: TLSCipherSuite, applicationProtocol: [UInt8]?
+    let maximumByteCount: Int
+    /// The ticket's, over QUIC.
+    let quicTransportParameters: [UInt8]?
+    /// Whether the server's EncryptedExtensions said that it takes it.
+    var isAccepted = false
+
+    /// The message that ends it.
+    static var end: InlineArray<4, UInt8> { [TLSHandshakeType.endOfEarlyData.rawValue, 0, 0, 0] }
+
+    mutating func forgetSecret() {
+        secret?.clear()
+        secret = nil
+    }
+
+    /// - Parameter clientHello: The first one, its binder in place.
+    init?(_ configuration: TLSClientConfiguration, _ clientHello: [UInt8]) {
+        guard configuration.earlyDataByteCount > 0, let ticket = configuration.usableTicketOffer?.ticket else { return nil }
+        suite = ticket.cipherSuite
+        applicationProtocol = ticket.applicationProtocol
+        maximumByteCount = configuration.earlyDataByteCount
+        quicTransportParameters = ticket.quicTransportParameters
+        var transcript = TLSTranscript(suite: suite)
+        transcript.add(clientHello.span.bytes)
+        let hash = transcript.hash, suite = suite
+        secret = ticket.key.withBytes { TLSKeySchedule(suite: suite, preSharedKey: $0) }.secret("c e traffic", transcriptHash: hash.bytes)
+    }
+}
+
+extension TLSClientConfiguration {
+    /// The early data that may go with the ticket offered; 0 for none. The server must choose the same suite and application protocol again
+    /// (RFC 8446, 4.2.10): both have to be offered. Over QUIC a limit only says that there may be some: its own flow control counts it (RFC 9001, 4.6.1).
+    var earlyDataByteCount: Int {
+        guard offersEarlyData, let ticket = usableTicketOffer?.ticket, cipherSuites.contains(ticket.cipherSuite),
+              ticket.applicationProtocol.map(applicationProtocols.contains) ?? applicationProtocols.isEmpty else { return 0 }
+        return Int(min(ticket.maximumEarlyDataByteCount, 1 << 30))
+    }
+}
+
+package extension TLSClientHandshake {
+    /// What protects QUIC's 0-RTT packets, until they're refused or the handshake is over; nil if none are offered.
+    var earlySecret: TLSSecret? { isEarlyDataRefused ? nil : earlyData?.secret }
+    /// The server's transport parameters on the connection the ticket is from: what 0-RTT packets have to go by.
+    var rememberedTransportParameters: [UInt8]? { earlyData?.quicTransportParameters }
+    /// Whether the server took the early data. To be believed only once the handshake is complete.
+    var isEarlyDataAccepted: Bool { earlyData?.isAccepted ?? false }
+
+    /// EncryptedExtensions' early_data: nothing in it, and only as an answer to a ClientHello that offered some with the ticket the server took.
+    internal mutating func acceptEarlyData(_ contents: RawSpan) throws(TLSAlert) {
+        guard contents.isEmpty else { throw .decodeError }
+        guard isResumed, let suite = earlyData?.suite, suite == cipherSuite else { throw .illegalParameter }
+        earlyData!.isAccepted = true
+    }
+}
+
+public extension TLSClientConnection {
+    /// How much ``sendEarlyData(_:)`` takes: 0 unless ``TLSClientConfiguration/offersEarlyData`` is set, the ticket offered allows some, and neither early
+    /// data nor an answer from the server has been there yet.
+    var earlyDataCapacity: Int {
+        guard failure == nil, !isWriteClosed, handshake.version == nil, sentEarlyDataByteCount == 0, let earlyData = handshake.earlyData else { return 0 }
+        return earlyData.maximumByteCount
+    }
+
+    /// Sends `data` along with the ClientHello, before the server has said anything: ``write(_:into:)`` writes both. Only for what may happen twice: anyone can
+    /// send it to the server again.
+    ///
+    /// The server may leave it aside. Once ``status`` is `.connected`, ``isEarlyDataAccepted`` says whether it did: then the same is to be sent again, as any
+    /// other data, if ``applicationProtocol`` is still the one it's written for (``earlyApplicationProtocol``).
+    ///
+    /// - Parameter data: All of it: there's one call.
+    /// - Returns: `false`, and nothing is sent, if it's empty or more than ``earlyDataCapacity``.
+    mutating func sendEarlyData(_ data: RawSpan) -> Bool {
+        guard !data.isEmpty, data.byteCount <= earlyDataCapacity, let secret = handshake.earlyData?.secret else { return false }
+        // RFC 8446, D.4: before the first record that's protected.
+        queueChangeCipherSpec()
+        var protection = TLSRecordProtection(secret: secret), offset = 0
+        while offset < data.byteCount {
+            let end = min(offset &+ TLSRecord.maximumPlaintext, data.byteCount)
+            queueSealed(data.extracting(offset..<end), .applicationData, &protection)
+            offset = end
+        }
+        earlyProtection = protection
+        sentEarlyDataByteCount = data.byteCount
+        return true
+    }
+
+    /// Whether the server took the early data. To be believed only once ``status`` is `.connected`.
+    var isEarlyDataAccepted: Bool { handshake.earlyData?.isAccepted ?? false }
+
+    /// The application protocol that early data is written for: the ticket's.
+    var earlyApplicationProtocol: [UInt8]? { handshake.earlyData?.applicationProtocol }
+}
+
+extension TLSClientConnection {
+    /// Queues EndOfEarlyData, the last under the early data's key, if the server took it.
+    mutating func endEarlyData() {
+        if isEarlyDataAccepted, let secret = handshake.earlyData?.secret {
+            var protection = earlyProtection ?? TLSRecordProtection(secret: secret)
+            let end = TLSEarlyData.end
+            queueSealed(end.span.bytes, .handshake, &protection)
+        }
+        earlyProtection = nil
+        handshake.earlyData?.forgetSecret()
+    }
+}

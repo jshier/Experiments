@@ -34,6 +34,7 @@ public enum TransferErrorCode: Int32, Sendable {
     case rangeError = 33
     case tlsConnectError = 35
     case badDownloadResume = 36
+    case abortedByCallback = 42
     case badArgument = 43
     case interfaceFailed = 45
     case tooManyRedirects = 47
@@ -41,13 +42,20 @@ public enum TransferErrorCode: Int32, Sendable {
     case gotNothing = 52
     case sendError = 55
     case receiveError = 56
+    case certificateProblem = 58
+    case badCipher = 59
     case peerVerificationFailed = 60
     case badContentEncoding = 61
     case fileSizeExceeded = 63
     case rewindFailed = 65
     case caCertificateFile = 77
+    case loginDenied = 67
+    case revocationListFile = 82
+    case pinnedKeyMismatch = 90
+    case badCertificateStatus = 91
     case http2Stream = 92
     case http3 = 95
     case quicConnect = 96
+    case proxy = 97
     case tooLarge = 100
 }

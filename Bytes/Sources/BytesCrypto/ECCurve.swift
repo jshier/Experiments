@@ -121,10 +121,37 @@ package enum P384OrderModulus: MontgomeryModulus {
 
 // MARK: - Curves
 
+/// A curve's field: modular arithmetic and halving, which the doubling uses (8Y⁴ as (2Y)⁴ / 2).
+protocol CurveField: ModularArithmetic {
+    /// self / 2: constant-time.
+    var halved: Self { get }
+}
+
+extension Residue: CurveField {
+    /// self / 2: m added where self is odd (an odd modulus makes the sum even), then shifted right with the carry
+    /// as the top bit. Constant time: the parity selects by mask.
+    var halved: Self {
+        @inline(__always) get {
+            let mask = 0 &- (words[0] & 1)
+            var sum = words
+            var carry: UInt64 = 0
+            for index in 0..<limbs {
+                (sum[index], carry) = addWithCarry(words[index], M.modulus[index] & mask, carry)
+            }
+            var result = sum
+            for index in 0..<limbs {
+                let above = index &+ 1 < limbs ? sum[index &+ 1] : carry
+                result[index] = sum[index] &>> 1 | above &<< 63
+            }
+            return Self(montgomeryWords: result)
+        }
+    }
+}
+
 /// A short Weierstrass curve with a = −3 and prime order: what the point arithmetic needs to know of one.
 protocol PrimeCurve: Sendable {
     /// Integers mod p.
-    associatedtype Field: ModularArithmetic
+    associatedtype Field: CurveField
     /// Integers mod n.
     associatedtype Scalar: ModularArithmetic
     /// ECDSA's hash for the curve: SHA-256 for P-256, SHA-384 for P-384.
@@ -326,7 +353,9 @@ struct JacobianPoint<C: PrimeCurve>: Sendable {
     /// −P.
     var negated: Self { @inline(__always) get { Self(x: x, y: y.negated, z: z) } }
 
-    /// 2P: "dbl-2001-b" for a = −3 (3 multiplications, 5 squarings). A prime-order curve has no point with y = 0,
+    /// 2P for a = −3, in BoringSSL's operations (4 multiplications, 4 squarings, ten additions, subtractions, and
+    /// halvings): dbl-2001-b (3M + 5S) spent 16, and was 6% slower a doubling (390 against 367 cycles in a probe;
+    /// the products are as fast alone, the additions between them are what cost). A prime-order curve has no point with y = 0,
     /// and the identity's Z stays 0, so there is no special case.
     ///
     /// Out of line, as ``addingDistinct(_:)``: inlined into ``multiply(_:by:)``'s ladder, the field arithmetic's
@@ -334,20 +363,27 @@ struct JacobianPoint<C: PrimeCurve>: Sendable {
     /// 2.4× the instructions it had.
     var doubled: Self {
         @inline(never) get {
+            // The products in independent pairs, next to each other in program order, so that two dependency chains are
+            // in flight: 367 → 335 cycles a doubling in a probe, the instructions the same (2026-12-24). 8Y⁴ =
+            // (4Y²)² / 2; Z₃ = 2YZ.
+            let twoY = y.doubled
             let delta = z.squared
-            let gamma = y.squared
-            let beta = x * gamma
+            let fourGamma = twoY.squared
             let product = (x - delta) * (x + delta)
+            let fourBeta = x * fourGamma
             let alpha = product.doubled + product
-            let fourBeta = beta.doubled.doubled
-            let x3 = alpha.squared - fourBeta.doubled
-            let z3 = (y + z).squared - gamma - delta
-            let y3 = alpha * (fourBeta - x3) - gamma.squared.doubled.doubled.doubled
+            let z3 = twoY * z
+            let alphaSquared = alpha.squared
+            let x3 = alphaSquared - fourBeta.doubled
+            let alphaTerm = alpha * (fourBeta - x3)
+            let sixteenY4 = fourGamma.squared
+            let y3 = alphaTerm - sixteenY4.halved
             return Self(x: x3, y: y3, z: z3)
         }
     }
 
-    /// P + Q for P ≠ ±Q, neither the identity: "add-2007-bl" without its special cases, so without branches.
+    /// P + Q for P ≠ ±Q, neither the identity: "add-1998-cmo-2" (12M + 4S, seven additions and subtractions) without
+    /// its special cases, so without branches. add-2007-bl (11M + 5S) spent 13 additions and was 8% slower.
     /// (The result is garbage with Z = 0 otherwise.) Out of line: see ``doubled``.
     @inline(__always)
     func addingDistinct(_ q: Self) -> Self { addingReportingDoubling(q).sum }
@@ -356,20 +392,27 @@ struct JacobianPoint<C: PrimeCurve>: Sendable {
     /// and 2P is wanted (P = −Q gives Z = 0: the identity, correctly). Without branches.
     @inline(never)
     func addingReportingDoubling(_ q: Self) -> (sum: Self, doubling: UInt64) {
+        // In independent pairs, as in ``doubled``: 608 → 566 cycles in a probe.
         let z1z1 = z.squared
         let z2z2 = q.z.squared
         let u1 = x * z2z2
         let u2 = q.x * z1z1
-        let s1 = y * q.z * z2z2
-        let s2 = q.y * z * z1z1
+        let t1 = q.z * z2z2
+        let t2 = z * z1z1
+        let s1 = y * t1
+        let s2 = q.y * t2
         let h = u2 - u1
-        let r = (s2 - s1).doubled
-        let i = h.doubled.squared
-        let j = h * i
-        let v = u1 * i
-        let x3 = r.squared - j - v.doubled
-        let y3 = r * (v - x3) - (s1 * j).doubled
-        let z3 = ((z + q.z).squared - z1z1 - z2z2) * h
+        let r = s2 - s1
+        let z1z2 = z * q.z
+        let hh = h.squared
+        let hhh = h * hh
+        let v = u1 * hh
+        let z3 = z1z2 * h
+        let rr = r.squared
+        let x3 = rr - hhh - v.doubled
+        let rTerm = r * (v - x3)
+        let s1hhh = s1 * hhh
+        let y3 = rTerm - s1hhh
         return (Self(x: x3, y: y3, z: z3), h.zeroMask & r.zeroMask)
     }
 
@@ -416,6 +459,8 @@ struct JacobianPoint<C: PrimeCurve>: Sendable {
             let sign = ~((bits &>> 5) &- 1)
             var digit = (64 &- bits &- 1) & sign | bits & ~sign
             digit = (digit &>> 1) &+ (digit & 1)
+            // (A NEON scan of the table, as `combSelect`'s, made no difference: 479.4 K instructions an ECDH against
+            // 478.4 K, cycles within the noise, 2026-12-23.)
             var entry = Self.identity
             for index in 1...16 {
                 entry = select(entry, table[index], mask: zeroMask(UInt64(index) ^ digit))
@@ -458,7 +503,8 @@ struct JacobianPoint<C: PrimeCurve>: Sendable {
         return AffinePoint(x: x * inverseSquared, y: y * inverseSquared * inverse)
     }
 
-    /// P + Q: "add-2007-bl" (11 multiplications, 5 squarings), doubling when P = Q.
+    /// P + Q: "add-1998-cmo-2" (12M + 4S) with its products in independent pairs, as in ``addingReportingDoubling(_:)``,
+    /// doubling when P = Q.
     static func +(p: Self, q: Self) -> Self {
         if p.isIdentity { return q }
         if q.isIdentity { return p }
@@ -466,41 +512,49 @@ struct JacobianPoint<C: PrimeCurve>: Sendable {
         let z2z2 = q.z.squared
         let u1 = p.x * z2z2
         let u2 = q.x * z1z1
-        let s1 = p.y * q.z * z2z2
-        let s2 = q.y * p.z * z1z1
+        let t1 = q.z * z2z2
+        let t2 = p.z * z1z1
+        let s1 = p.y * t1
+        let s2 = q.y * t2
         let h = u2 - u1
-        let r = (s2 - s1).doubled
+        let r = s2 - s1
         if h.zeroMask != 0 {
             return r.zeroMask != 0 ? p.doubled : .identity
         }
-        let i = h.doubled.squared
-        let j = h * i
-        let v = u1 * i
-        let x3 = r.squared - j - v.doubled
-        let y3 = r * (v - x3) - (s1 * j).doubled
-        let z3 = ((p.z + q.z).squared - z1z1 - z2z2) * h
-        return Self(x: x3, y: y3, z: z3)
+        let z1z2 = p.z * q.z
+        let hh = h.squared
+        let hhh = h * hh
+        let v = u1 * hh
+        let z3 = z1z2 * h
+        let rr = r.squared
+        let x3 = rr - hhh - v.doubled
+        let rTerm = r * (v - x3)
+        let s1hhh = s1 * hhh
+        return Self(x: x3, y: rTerm - s1hhh, z: z3)
     }
 
-    /// P + Q with Q affine: "madd-2007-bl" (7 multiplications, 4 squarings), doubling when P = Q.
+    /// P + Q with Q affine: ``addingAffine(x:y:)``'s formula (8M + 3S, products in independent pairs), doubling when
+    /// P = Q. Verification's additions: madd-2007-bl (7M + 4S) cost more cycles.
     func adding(_ q: AffinePoint<C>) -> Self {
         if isIdentity { return Self(q) }
         let z1z1 = z.squared
         let u2 = q.x * z1z1
-        let s2 = q.y * z * z1z1
+        let t2 = z * z1z1
         let h = u2 - x
-        let r = (s2 - y).doubled
+        let s2 = q.y * t2
+        let r = s2 - y
         if h.zeroMask != 0 {
             return r.zeroMask != 0 ? doubled : .identity
         }
         let hh = h.squared
-        let i = hh.doubled.doubled
-        let j = h * i
-        let v = x * i
-        let x3 = r.squared - j - v.doubled
-        let y3 = r * (v - x3) - (y * j).doubled
-        let z3 = (z + h).squared - z1z1 - hh
-        return Self(x: x3, y: y3, z: z3)
+        let z3 = z * h
+        let hhh = h * hh
+        let v = x * hh
+        let rr = r.squared
+        let x3 = rr - hhh - v.doubled
+        let rTerm = r * (v - x3)
+        let yhhh = y * hhh
+        return Self(x: x3, y: rTerm - yhhh, z: z3)
     }
 
     /// P, (1 + step)P, (1 + 2·step)P, … (`count` of them) in affine coordinates, with one inversion for all
@@ -642,23 +696,28 @@ extension JacobianPoint {
         }
     }
 
-    /// P + (x, y) with the second point affine: "madd-2007-bl" (7 multiplications, 4 squarings) without branches, and
+    /// P + (x, y) with the second point affine: add-1998-cmo-2 with Z₂ = 1 (8 multiplications, 3 squarings, seven additions and
+    /// subtractions; madd-2007-bl's 7M + 4S spent 14) without branches, and
     /// all ones where the points are equal (the formula's result is then wrong: the caller doubles instead). For P the
     /// identity the result is garbage; for opposite points it's the identity (Z = 0).
     @inline(never)
     func addingAffine(x x2: C.Field, y y2: C.Field) -> (Self, doubling: UInt64) {
+        // In independent pairs, as in ``doubled``.
         let z1z1 = z.squared
         let u2 = x2 * z1z1
-        let s2 = y2 * z * z1z1
+        let t2 = z * z1z1
         let h = u2 - x
-        let r = (s2 - y).doubled
+        let s2 = y2 * t2
         let hh = h.squared
-        let i = hh.doubled.doubled
-        let j = h * i
-        let v = x * i
-        let x3 = r.squared - j - v.doubled
-        let y3 = r * (v - x3) - (y * j).doubled
-        let z3 = (z + h).squared - z1z1 - hh
+        let r = s2 - y
+        let hhh = h * hh
+        let v = x * hh
+        let z3 = z * h
+        let rr = r.squared
+        let x3 = rr - hhh - v.doubled
+        let rTerm = r * (v - x3)
+        let yhhh = y * hhh
+        let y3 = rTerm - yhhh
         return (Self(x: x3, y: y3, z: z3), h.zeroMask & r.zeroMask)
     }
 }

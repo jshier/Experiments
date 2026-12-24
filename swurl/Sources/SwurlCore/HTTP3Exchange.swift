@@ -11,13 +11,17 @@ final class HTTP3State {
     var connection: HTTP3ClientConnection
     var fields = HTTPFieldStore()
     /// The request body's next bytes, which frames are written from.
-    var body = ByteBuffer(capacity: 1)
+    var body = UploadWindow()
     /// Everything of the current response has arrived, read or not.
     var isFinished = false
     /// The server wants no more of the current request's body, and why.
     var stopCode: HTTP3ErrorCode?
+    /// Whether the server's settings are where the next connection finds them.
+    var hasNotedSettings = false
+    /// What ``isReadyForAnotherStream`` reads events with, which are none of a response's: it's kept because one has memory.
+    private var nobodysReader = ResponseReader()
 
-    /// - Precondition: The session's handshake is complete.
+    /// - Precondition: The session's handshake is complete, or it takes early data.
     init?(_ session: QUICSession) {
         // (A server that allows fewer than three isn't an HTTP/3 one: RFC 9114 §6.2.)
         guard let control = session.quic.openStream(bidirectional: false), let encoder = session.quic.openStream(bidirectional: false),
@@ -29,11 +33,12 @@ final class HTTP3State {
 
     /// Whether another request can be made on it, once what has come since the last one is dealt with.
     var isReadyForAnotherStream: Bool {
-        var reader = ResponseReader(), nobody = NoResponse(), info = TransferInfo()
+        var nobody = NoResponse(), info = TransferInfo()
         do {
-            _ = try session.step(until: .none, waits: false)
+            // (Not when a datagram has just come, and nothing after it: what comes now, or a moment after this look, the request finds.)
+            if !session.isUpToDate { _ = try session.step(until: .none, waits: false) }
             // (No stream has that number: a client's are multiples of 4.)
-            try readEvents(QUICStreamID(rawValue: .max), &reader, handler: &nobody, info: &info)
+            try readEvents(QUICStreamID(rawValue: .max), &nobodysReader, handler: &nobody, info: &info)
         } catch { return false }
         return !connection.isClosingOrFailed && session.quic.availableStreamCount() > 0
     }
@@ -55,7 +60,7 @@ final class HTTP3State {
     }
 
     private static func writeSegment(
-        _ http3: borrowing HTTP3ClientConnection, _ body: borrowing ByteBuffer, to quic: inout QUICClientConnection
+        _ http3: borrowing HTTP3ClientConnection, _ body: borrowing UploadWindow, to quic: inout QUICClientConnection
     ) -> (stream: HTTP3StreamID, written: Int, isEnd: Bool)? {
         guard let segment = http3.nextSegment else { return nil }
         let id = QUICStreamID(rawValue: segment.stream.rawValue)
@@ -70,6 +75,8 @@ final class HTTP3State {
     func readEvents(
         _ stream: QUICStreamID, _ reader: inout ResponseReader, handler: inout some ResponseHandler & ~Copyable, info: inout TransferInfo
     ) throws(Client.ExchangeFailure) {
+        // (However it ends: a server may close the connection with its first answer.)
+        defer { noteSettings() }
         do throws(HTTP3Failure) {
             while let event = session.quic.nextEvent() {
                 switch event {
@@ -210,7 +217,7 @@ private struct NoResponse: ~Copyable, ResponseHandler {
 extension Client {
     /// Makes the request whose head is written in `head` on a stream of its own, and reads its response.
     func runHTTP3(
-        _ state: HTTP3State, _ url: borrowing HTTPURL, _ kind: RequestKind, _ body: RequestBody, _ options: TransferOptions, deadline: Deadline,
+        _ state: HTTP3State, _ connection: Connection, _ url: borrowing HTTPURL, _ kind: RequestKind, _ body: RequestBody, _ options: TransferOptions, deadline: Deadline,
         handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
     ) throws(ExchangeFailure) {
         var isUploading = true
@@ -225,12 +232,14 @@ extension Client {
             state.session.quic.cancel(stream, code: HTTP3ErrorCode.requestCancelled.rawValue)
             throw error
         }
-        if isUploading {
-            state.body.removeAll()
-            state.body.reserveCapacity(HTTP2State.bodyByteCount)
+        // (What came with the handshake's end is looked at before the socket is: there may be all of the answer, and nobody there any more.)
+        var mayHaveAnswer = connection.isDeferred
+        if mayHaveAnswer { try secureDeferredHTTP3(state, connection, options, deadline: deadline, handler: &handler, info: &info) }
+        var upload = Upload(head: RawSpan(), body: body, isChunked: false, observer: options.sentBody)
+        defer {
+            consumedStream = upload.consumedStream
+            state.body.release()
         }
-        var upload = Upload(head: RawSpan(), body: body, isChunked: false)
-        defer { consumedStream = upload.consumedStream }
         /// The body bytes in `state.body` that are in frames already.
         var framed = 0
         let hasBody = isUploading
@@ -288,15 +297,19 @@ extension Client {
                 // With room for more of the body, only a look at what has come.
                 let hasMore = isUploading && !waitsForSource && framed == 0
                 let limit = options.reportsProgress ? deadline.earlier(Deadline(after: 1_000_000_000, from: now())) : deadline
-                do {
-                    if try state.session.step(until: limit, source: waitsForSource ? upload.sourceDescriptor : -1, waits: !hasMore) { isSourceReady = true }
-                } catch { throw .socket(error, canResend: isIdempotent) }
+                // (A body that doesn't say how long it is may be any.)
+                let expected = info.expectedDownload < 0 ? info.downloaded > 0 ? .max : 0 : info.expectedDownload &- info.downloaded
+                if mayHaveAnswer { mayHaveAnswer = false } else {
+                    do {
+                        if try state.session.step(until: limit, source: waitsForSource ? upload.sourceDescriptor : -1, waits: !hasMore, expecting: expected) { isSourceReady = true }
+                    } catch { throw .socket(error, canResend: isIdempotent) }
+                }
                 do { try state.readEvents(stream, &reader, handler: &handler, info: &info) } catch {
                     // The server may have acted on it: only what can be done twice is asked again.
                     if case let .lost(reason) = error, !isIdempotent { throw .transfer(reason) }
                     throw error
                 }
-                if options.reportsProgress { do { try handler.progress(info) } catch { throw .transfer(error) } }
+                if options.reportsProgress { try watch(info, deadline, session: state.session, handler: &handler) }
                 // (Whatever is still to come: the answer, or the rest of the body's way.)
                 if !deadline.isNone, now() >= deadline.time, !reader.isDone || hasBody && !state.session.quic.isDelivered(stream) {
                     throw .socket(.timedOut, canResend: false)
@@ -330,7 +343,7 @@ extension Client {
         }
     }
 
-    private func openStream(_ state: HTTP3State, _ stream: QUICStreamID, _ url: borrowing HTTPURL, endStream: Bool) throws(ExchangeFailure) {
+    func openStream(_ state: HTTP3State, _ stream: QUICStreamID, _ url: borrowing HTTPURL, endStream: Bool) throws(ExchangeFailure) {
         // (A copy of the reference, whose memory the spans below borrow.)
         let head = head
         let text = head.span.bytes, parts = try StreamedRequestHead(text, fields: &state.fields)
@@ -350,49 +363,126 @@ extension Client {
 // MARK: - A connection
 
 extension Client {
-    /// How long a server that says nothing at all is waited for when there's another address, or TCP, to turn to: a round trip to the
-    /// other side of the world. Its first answer comes after one; wrongly given up, it costs HTTP/2 in place of HTTP/3.
-    private static let silenceLimit: UInt64 = 300_000_000
+    /// QUIC's handshake under way with one address.
+    final class QUICAttempt {
+        let session: QUICSession
+        /// Until the attempt wins.
+        private var connection: Connection?
 
-    /// A QUIC connection to one of `addresses`, tried in turn, and HTTP/3 on it.
-    ///
-    /// - Parameter hasAlternative: Whether something else will be tried if this fails.
-    func connectHTTP3(
-        to addresses: [SocketAddress], for route: Route, _ options: TransferOptions, hasAlternative: Bool, deadline: Deadline
-    ) throws(HTTP3ConnectFailure) -> Connection {
-        var last = HTTP3ConnectFailure.system(ECONNREFUSED)
-        // Silence is waited for once if TCP comes next, whatever the number of addresses, and never for more than half the time there is.
-        let started = now()
-        let patience = deadline.isNone ? Self.silenceLimit : Swift.min(Self.silenceLimit, (Swift.max(deadline.time, started) &- started) / 2)
-        for (index, address) in addresses.enumerated() {
-            let isLast = index == addresses.count &- 1 && !hasAlternative
-            let silenceEnds = isLast ? Deadline.none : Deadline(time: (hasAlternative ? started : now()) &+ patience)
-            if hasAlternative, index > 0, now() >= silenceEnds.time { break }
-            guard let descriptor = QUICSession.open(address) else {
-                last = .system(errno)
-                continue
-            }
+        init?(_ address: SocketAddress, _ route: Route, _ configuration: TLSClientConfiguration, _ options: TransferOptions, _ sessions: @autoclosure () -> SessionStore) {
+            guard let descriptor = QUICSession.open(address, from: route.localEnd, options.connection) else { return nil }
             // (Its end closes the socket.)
             let connection = Connection(descriptor: descriptor, isNonblocking: true, route: route)
-            do throws(HTTP3ConnectFailure) {
-                let session = QUICSession(descriptor: descriptor, isLoopback: address.isLoopback, TLSClientConfiguration(
-                    serverName: String(decoding: route.securedName ?? [], as: UTF8.self), applicationProtocols: [[UInt8]("h3".utf8)]
-                ))
-                try handshake(session, route, options, until: deadline, silenceEnds: silenceEnds)
-                guard let state = HTTP3State(session) else { throw .transfer(TransferError(.quicConnect, "QUIC: the server allows no streams")) }
-                connection.http3 = state
-                return connection
-            } catch {
-                last = error
-                // A server that's there and isn't trusted, or time that has run out, isn't a reason to ask another.
-                switch error {
-                case .untrusted: throw error
-                case .timedOut where !deadline.isNone && now() >= deadline.time: throw error
-                default: continue
+            self.connection = connection
+            var configuration = configuration
+            connection.prepareToResume(&configuration, options.tls, sessions())
+            connection.sessionKeeper?.origin = SessionOrigin(address)
+            session = QUICSession(descriptor: descriptor, isLoopback: address.isLoopback, configuration, keeping: connection.sessionKeeper)
+        }
+
+        /// A server that has answered is told that it's not wanted.
+        deinit { if connection != nil, session.quic.hasReceivedPacket { session.finish() } }
+
+        /// The connection with HTTP/3 on it, once the handshake is complete.
+        func win() throws(HTTP3ConnectFailure) -> Connection {
+            guard let connection, let state = HTTP3State(session) else {
+                throw .transfer(TransferError(.quicConnect, "QUIC: the server allows no streams"))
+            }
+            connection.http3 = state
+            self.connection = nil
+            return connection
+        }
+    }
+
+    func quicConfiguration(for route: Route, _ options: TransferOptions) throws(TransferError) -> TLSClientConfiguration {
+        var configuration = TLSClientConfiguration(serverName: String(decoding: route.securedName ?? [], as: UTF8.self), applicationProtocols: [[UInt8]("h3".utf8)], minimumVersion: .tls1_3)
+        try options.tls.choices.apply(to: &configuration)
+        configuration.identity = try identity(options.tls)
+        configuration.requestsCertificateStatus = options.tls.asksStatus
+        return configuration
+    }
+
+    /// A connection to one of `addresses` with HTTP/3 on it, or, if `plain` is given and TCP wins ``ProtocolRace``, a TCP connection for that route,
+    /// with nothing on it yet.
+    func connectHTTP3(
+        to addresses: [SocketAddress], for route: Route, orByTCP plain: Route?, _ options: TransferOptions, deadline: Deadline
+    ) throws(HTTP3ConnectFailure) -> Connection {
+        let configuration: TLSClientConfiguration
+        do { configuration = try quicConfiguration(for: route, options) } catch { throw .transfer(error) }
+        var waiting = ConnectionRace.interleaved(addresses)[...]
+        var race = ProtocolRace(addressCount: waiting.count, hasTCP: plain != nil, happyEyeballsDelay: options.connection.happyEyeballsDelay,
+                                at: now(), deadline: deadline.time)
+        var attempts: [QUICAttempt] = [], tcp = ConnectionRace(to: addresses, options: options.connection)
+        var isConnecting = false, last = HTTP3ConnectFailure.system(ECONNREFUSED)
+        /// Why TCP failed: the reason to tell, if there is one.
+        var plainFailure: HTTP3ConnectFailure?
+        while true {
+            let time = now(), wake: UInt64
+            if time >= deadline.time { throw .timedOut }
+            switch race.next(at: time) {
+            case .startQUIC:
+                guard let address = waiting.popFirst(), let attempt = QUICAttempt(address, route, configuration, options, sessions) else {
+                    last = .system(errno)
+                    race.didFailQUIC(at: time)
+                    continue
+                }
+                attempts.append(attempt)
+                continue
+            case .startTCP:
+                isConnecting = true
+                continue
+            case .useTCP:
+                guard let plain else { preconditionFailure("TCP won without having been asked") }
+                return tcp.takeConnection(for: plain, deadline: deadline)
+            case .giveUp: throw plainFailure ?? last
+            case let .wait(until): wake = until
+            }
+
+            // QUIC first: what comes at the same time as TCP's connection counts.
+            var hasNews = false
+            for index in attempts.indices.reversed() {
+                do {
+                    if try advance(attempts[index].session, route, options) { return try attempts[index].win() }
+                } catch {
+                    // A server that's there and isn't trusted isn't a reason to ask another.
+                    if case .untrusted = error { throw error }
+                    last = error
+                    attempts.remove(at: index)
+                    race.didFailQUIC(at: now())
+                    hasNews = true
                 }
             }
+            if let heard = attempts.compactMap(\.session.firstHeard).min() { race.didHear(at: heard) }
+            // (Nothing new is started while a server answers.)
+            let isAnswering = race.isAnswering(at: time)
+            if isConnecting, !tcp.isConnected, !isAnswering {
+                do { try tcp.advance(at: time) } catch {
+                    plainFailure = if case let .system(code) = error { .system(code) } else { .timedOut }
+                    race.didFailTCP()
+                    (isConnecting, hasNews) = (false, true)
+                }
+            }
+            if isConnecting, tcp.isConnected || tcp.isOver {
+                if tcp.isConnected {
+                    race.didConnectTCP()
+                } else {
+                    plainFailure = .system(tcp.lastError)
+                    race.didFailTCP()
+                }
+                (isConnecting, hasNews) = (false, true)
+            }
+            guard !hasNews else { continue }
+
+            var entries = attempts.map { pollfd(fd: $0.session.descriptor, events: $0.session.pollEvents, revents: 0) }
+            entries += tcp.attempts.map { pollfd(fd: $0, events: Int16(POLLOUT), revents: 0) }
+            var limit = Swift.min(wake, deadline.time)
+            for attempt in attempts { limit = Swift.min(limit, attempt.session.isQuiet ? attempt.session.wakeTime : 0) }
+            if isConnecting, !isAnswering { limit = Swift.min(limit, tcp.wakeTime) }
+            // Unsafe: `poll` reads and writes the entries. Safe: it's given their count.
+            let ready = entries.withUnsafeMutableBufferPointer { unsafe poll($0.baseAddress, nfds_t($0.count), Deadline(time: limit).pollTimeout) }
+            if ready < 0, errno != EINTR { throw .system(errno) }
+            if ready > 0 { tcp.take(entries.dropFirst(attempts.count)) }
         }
-        throw last
     }
 
     enum HTTP3ConnectFailure: Error {
@@ -402,46 +492,53 @@ extension Client {
         case transfer(TransferError)
     }
 
-    private func handshake(_ session: QUICSession, _ route: Route, _ options: TransferOptions, until deadline: Deadline, silenceEnds: Deadline) throws(HTTP3ConnectFailure) {
-        while true {
-            do { _ = try session.step(until: session.quic.hasReceivedPacket ? deadline : deadline.earlier(silenceEnds)) } catch {
+    /// Goes on with a handshake as far as it goes without waiting, or for a few rounds: a server that always has more to say mustn't keep
+    /// the caller from its clock. (Then the session isn't quiet.)
+    ///
+    /// - Parameter state: What's on it already, if there's early data.
+    /// - Returns: Whether it's complete.
+    func advance(_ session: QUICSession, _ route: Route, _ options: TransferOptions, _ state: HTTP3State? = nil) throws(HTTP3ConnectFailure) -> Bool {
+        for _ in 0..<8 {
+            do { _ = try session.step(until: .none, waits: false) } catch {
                 if case let .system(code) = error { throw .system(code) }
                 throw .timedOut
             }
             while let event = session.quic.nextEvent() {
                 switch event {
                 case .certificateDecision:
-                    if options.tls.verifies {
-                        do throws(Connection.CertificateRefusal) { try verify(session.quic.certificateChain, host: route.securedName ?? [], options.tls) } catch {
-                            session.quic.rejectCertificate(error.alert, now: now())
-                            try? session.sendDatagrams()
-                            throw .untrusted(error.reason)
-                        }
+                    do throws(Connection.CertificateRefusal) {
+                        try verify(session.quic.certificateChain, status: session.quic.certificateStatus, host: route.securedName ?? [], options.tls)
+                    } catch {
+                        session.quic.rejectCertificate(error.alert, now: now())
+                        try? session.sendDatagrams()
+                        throw .untrusted(error.reason)
                     }
                     session.quic.acceptCertificate(now: now())
-                case .established: return
-                case .closed: throw .transfer(session.quic.error?.transferError() ?? TransferError(.quicConnect, "QUIC connection closed"))
+                case .established: return true
+                case let .streamWritable(id): state?.connection.didBecomeWritable(HTTP3StreamID(id.rawValue))
+                case .closed: throw .transfer(session.quic.error?.transferError(isConnecting: true) ?? TransferError(.quicConnect, "QUIC connection closed"))
                 default: break
                 }
             }
-            let time = now()
-            if time >= (session.quic.hasReceivedPacket ? deadline : deadline.earlier(silenceEnds)).time { throw .timedOut }
+            if session.isQuiet { break }
         }
+        return false
     }
 }
 
-private extension QUICConnectionError {
+extension QUICConnectionError {
     /// The server's words, or anyone's who can send a first packet, without what a terminal would act on.
-    static func shown(_ reason: [UInt8]) -> String {
+    private static func shown(_ reason: [UInt8]) -> String {
         String(decoding: reason.prefix(200).map { (0x20..<0x7F).contains($0) ? $0 : UInt8(ascii: "?") }, as: UTF8.self)
     }
 
-    func transferError() -> TransferError {
+    /// - Parameter isConnecting: Whether the handshake was still under way. A server refuses a client's certificate after it, for one.
+    func transferError(isConnecting: Bool = false) -> TransferError {
         switch self {
         case let .protocolError(code): TransferError(.quicConnect, "QUIC: the server broke the protocol: \(code)")
         case let .tls(error): error.connectError()
         case let .peerClosed(code, reason):
-            TransferError(.quicConnect, "QUIC: the server closed the connection: \(code)\(reason.isEmpty ? "" : ": " + Self.shown(reason))")
+            TransferError(isConnecting ? .quicConnect : .receiveError, "QUIC: the server closed the connection: \(code)\(reason.isEmpty ? "" : ": " + Self.shown(reason))")
         case let .peerApplicationClosed(code, _): TransferError(.http3, "HTTP/3: the server closed the connection: \(HTTP3ErrorCode(rawValue: code))")
         case .versionNegotiation: TransferError(.quicConnect, "QUIC: the server doesn't speak version 1")
         case .idleTimeout: TransferError(.receiveError, "QUIC: the server went silent")
@@ -451,7 +548,7 @@ private extension QUICConnectionError {
     }
 }
 
-private extension HTTP3StreamReset {
+extension HTTP3StreamReset {
     func transferError(_ stream: QUICStreamID) -> TransferError {
         switch cause {
         case .peer, .goingAway: TransferError(.http3, "HTTP/3 stream \(stream.rawValue) reset by server (\(code))")

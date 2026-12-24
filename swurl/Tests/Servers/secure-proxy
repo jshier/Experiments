@@ -1,0 +1,25 @@
+#!/bin/bash
+# An `https` proxy for the live tests (`mise run test`), and a server of DNS over HTTPS: brew's nginx, whose CONNECT leads anywhere, with a certificate
+# made for it.
+# Usage: secure-proxy DIRECTORY PORT. The directory gets everything it writes, the root to trust as `root.pem`.
+set -euo pipefail
+cd "$1"
+mkdir -p temporary
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout key.pem -days 2 -subj "/CN=swurl test proxy" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -out root.pem 2> /dev/null
+# A name (the question's, by a pointer), type A, class IN, a minute, 4 bytes.
+printf '\0\0\201\200\0\0\0\001\0\0\0\0\001a\0\0\001\0\001\0\0\0\074\0\004\177\0\0\001' > dns
+cat > nginx.conf <<CONF
+daemon off; worker_processes 1; pid $1/nginx.pid; error_log /dev/null;
+events { worker_connections 256; }
+http {
+  access_log off; client_body_temp_path $1/temporary; proxy_temp_path $1/temporary; fastcgi_temp_path $1/temporary;
+  uwsgi_temp_path $1/temporary; scgi_temp_path $1/temporary;
+  server { listen 127.0.0.1:$2 ssl; ssl_certificate $1/root.pem; ssl_certificate_key $1/key.pem; 
+    location / { tunnel_pass; }
+    # DNS over HTTPS: whatever is asked, the answer is 127.0.0.1. (nginx answers a POST with a file only this way.)
+    location = /dns { default_type application/dns-message; alias $1/dns; error_page 405 =200 \$uri; }
+  }
+}
+CONF
+exec nginx -e /dev/null -c "$1/nginx.conf"

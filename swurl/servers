@@ -14,7 +14,7 @@
 #   18486  a connection for each request    18487  the same with TLS, a full handshake each time
 #
 # Paths: /small (13 bytes), /api (2 KB of JSON under a dozen fields), /1g, /100m.txt, /chunked/100m.txt, /gz/100m.txt
-# (compressed), /sink (an upload, passed on to 18082 as it comes), /keep (the same once nginx has it whole).
+# (compressed), /10k, /100k, /500k, /fields (13 bytes under thirty fields), /sink (an upload, passed on to 18082 as it comes), /keep (the same once nginx has it whole).
 set -euo pipefail
 cd "$(dirname "$0")"
 root="$(cd .. && pwd)"
@@ -40,6 +40,7 @@ mkdir -p "$work/www" "$work/logs" "$work/tmp"
 [[ -s "$work/www/1g" ]] || head -c 1073741824 /dev/urandom > "$work/www/1g"
 [[ -s "$work/www/100m.txt" ]] || { cat "$root"/*.md "$root"/*/RESULTS.md > "$work/text"; for _ in {1..200}; do cat "$work/text" 2> /dev/null || break; done; } | head -c 104857600 > "$work/www/100m.txt" || true
 [[ -f "$work/www/100m.txt.gz" ]] || gzip -9 -k "$work/www/100m.txt"
+for size in 10 100 500; do [[ -s "$work/www/${size}k" ]] || head -c $((size * 1024)) "$work/www/100m.txt" > "$work/www/${size}k"; done
 [[ -s "$work/20m" ]] || head -c 20971520 "$work/www/100m.txt" > "$work/20m"
 [[ -s "$work/www/api" ]] || {
     printf '{"items":['
@@ -49,6 +50,7 @@ mkdir -p "$work/www" "$work/logs" "$work/tmp"
     done
     printf ']}'
 } > "$work/www/api"
+for size in 10k 100k 500k; do [[ -s "$work/www/$size" ]] || head -c "$((${size%k} * 1024))" "$work/www/100m.txt" > "$work/www/$size"; done
 # A root and a server certificate of its own.
 if [[ ! -f "$work/ca/server.pem" ]]; then
     mkdir -p "$work/ca"
@@ -64,13 +66,17 @@ if [[ ! -f "$work/ca/server.pem" ]]; then
         openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 300 -sha256 -extfile server.ext -out server.pem
     ) 2> /dev/null
 fi
+# Thirty fields, two of which are never the same twice.
+fields="add_header X-Request-Id \$request_id; add_header Set-Cookie \"session=\$request_id; Path=/; Secure; HttpOnly\";"
+for index in {1..28}; do fields="$fields add_header X-Field-Number-$index \"a value of some length, number $index, as servers send them\";"; done
 # What every server has.
 cat > "$work/paths.conf" <<CONF
 root $work/www;
 location /sink { proxy_request_buffering off; proxy_http_version 1.1; proxy_pass http://127.0.0.1:18082/; }
-location /keep { client_body_buffer_size 32m; proxy_http_version 1.1; proxy_pass http://127.0.0.1:18082/; }
+location /keep { client_body_buffer_size 32m; proxy_http_version 1.1; proxy_set_header Connection ""; proxy_pass http://kept/; }
 location /chunked/ { alias $work/www/; ssi on; ssi_types *; }
 location /gz/ { alias $work/www/; gzip_static always; gunzip off; }
+location = /fields { alias $work/www/small; $fields }
 location = /api {
   default_type application/json; add_header Cache-Control "private, max-age=0, must-revalidate"; add_header Vary "Accept-Encoding, Origin";
   add_header X-Request-Id 7f3c2a90-5b1e-4f0e-9d7a-2b8c1f6e4d53; add_header Strict-Transport-Security "max-age=31536000; includeSubDomains";
@@ -79,12 +85,14 @@ location = /api {
 CONF
 certificate="ssl_certificate $work/ca/server.pem; ssl_certificate_key $work/ca/server.key;"
 cat > "$work/nginx.conf" <<CONF
-worker_processes 4; pid $work/nginx.pid; error_log $work/logs/error.log crit;
-events { worker_connections 1024; }
+worker_processes 4; worker_rlimit_nofile 20000; pid $work/nginx.pid; error_log $work/logs/error.log crit;
+events { worker_connections 16384; }
 http {
   log_format line '\$server_port \$server_protocol \$status \$request_length \$body_bytes_sent \$request_uri';
   access_log $log; sendfile on; tcp_nopush on; keepalive_requests 1000000; client_max_body_size 0;
   client_body_temp_path $work/tmp; proxy_temp_path $work/tmp; fastcgi_temp_path $work/tmp; uwsgi_temp_path $work/tmp; scgi_temp_path $work/tmp;
+  # Connections to the sink are kept: one for each request would run the Mac out of ports.
+  upstream kept { server 127.0.0.1:18082; keepalive 32; keepalive_requests 1000000; }
   server { listen 127.0.0.1:18081 backlog=1024; http2 on; include $work/paths.conf; }
   server {
     listen 127.0.0.1:18483 ssl; listen 127.0.0.1:18483 quic reuseport; http2 on; http3 on; quic_gso off; http3_stream_buffer_size 1m;
@@ -97,6 +105,7 @@ http {
     listen 127.0.0.1:18487 ssl backlog=1024; keepalive_timeout 0; ssl_protocols TLSv1.3; ssl_session_tickets off; ssl_session_cache off;
     $certificate include $work/paths.conf;
   }
+  server { listen 127.0.0.1:18488 ssl backlog=1024; http2 on; keepalive_requests 1; ssl_protocols TLSv1.3; ssl_session_tickets off; ssl_session_cache off; $certificate include $work/paths.conf; }
 }
 CONF
 # (The binary is made again when its source is newer.)

@@ -2,6 +2,452 @@
 
 `mise run compare` makes the first tables, `mise run libraries` the second, and `mise run bench` checks the gates. How it's built: [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## 2026-12-24: TLS downloads in batches, and less work a request
+
+**Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1 (26C91), Swift 6.4.4, the release program before and after in turn, against `./servers`' nginx on the loopback interface. Least instructions and cycles of 5 runs (`-Z` × 8: 15), median wall time, largest peak memory. The wall time varies by 20% and more.
+
+| Case | M instructions | M cycles | Wall, ms | Peak, MiB |
+|---|--:|--:|--:|--:|
+| 1 GB, HTTP/1.1 with TLS | 4,058 → 3,031 | 1,510 → **671** | 970 → 860 | 2.7 → 3.2 |
+| 1 GB, HTTP/2 | 4,317 → 3,157 | 1,605 → **704** | 1,070 → 970 | 2.8 → 3.3 |
+| 100 MB, HTTP/2 | 481 → 362 | 184 → **92** | 120 → 100 | 2.8 → 3.3 |
+| 100 MB in chunks, HTTP/1.1 with TLS | 469 → 354 | 163 → **85** | 130 → 120 | 2.6 → 3.2 |
+| `-Z`, 8 × 100 MB, HTTP/2 | 3,467 → 2,533 | 1,078 → **543** | 760 → 670 | 2.9 → 3.3 |
+| `-Z`, 8 × 100 MB, HTTP/1.1 with TLS | 2,641 → 2,367 | 677 → **530** | 470 → 410 | 4.3 → 8.1 |
+| 100 × 500 KB, HTTP/2 | 263 → 232 | 84 → **65** | 50 → 50 | 2.8 → 2.8 |
+| 1,000 × 13 bytes, HTTP/1.1 without TLS | 133 → 131 | 59 → 57 | 60 → 60 | 2.4 → 2.4 |
+| 1,000 × 13 bytes, HTTP/2 | 160 → 155 | 69 → 69 | 60 → 60 | 2.7 → 2.7 |
+| 1,000 × 13 bytes under thirty fields, HTTP/2 | 226 → 205 | 87 → 83 | 70 → 70 | 2.7 → 2.8 |
+| 1,000 × 13 bytes, HTTP/3 | 165 → 159 | 93 → 97 | 190 → 190 | 3.1 → 3.1 |
+| `-Z`, 1,000 × 13 bytes, HTTP/3 | 140 → 130 | 49 → 44 | 30 → 30 | 5.1 → 5.1 |
+| `-Z`, 1,000 × 1 KB up, HTTP/2 | 148 → 140 | 55 → 53 | 30 → 30 | 3.1 → 3.1 |
+| 300 requests with `-c`, no cookies | 774 → **90** | 226 → **37** | 80 → 20 | 2.4 → 2.4 |
+| 300 requests with `-c`, another cookie each time | 809 → 812 | 236 → 239 | 100 → 100 | 3.0 → 3.0 |
+| 300 requests with `--hsts` | 798 → **108** | 233 → **48** | 90 → 30 | 2.8 → 2.7 |
+
+**On links slower than loopback** the gain is larger: there the client woke for nearly every segment. HTTP/2 through a relay that paces the server's bytes, a second's worth (400 and 1,200 MB/s with waits half as long as they are now; 1 GB at the latter):
+
+| Speed | M cycles | Context switches | Wall, s |
+|---|--:|--:|--:|
+| 3 MB/s | 86 → 84 | 2,080 → 2,080 | 1.01 → 1.01 |
+| 12 MB/s (100 Mbit/s) | 159 → **108** | 8,304 → 3,867 | 1.01 → 1.01 |
+| 40 MB/s | 236 → **78** | 11,248 → 8 | 1.01 → 1.01 |
+| 110 MB/s (1 Gbit/s) | 315 → **129** | 10,908 → 5 | 1.01 → 1.01 |
+| 400 MB/s | 1,326 → **331** | 28,769 → 7 | 1.13 → 1.01 |
+| 1,200 MB/s | 2,880 → **810** | 57,415 → 6 | 2.26 → 1.71 |
+
+- **What did it**: a wait for what comes in a millisecond (`ReceiveBatching`), and 256 KB buffers for downloads over 1 MB. The larger buffer alone gains almost nothing.
+- **Heads as text only for who shows them** and references that aren't weak: 3 to 9% of the instructions of small requests over HTTP/2 and HTTP/3. HTTP/1.1's are text anyway.
+- **Certificates checked side by side** (`-Z`, 600 new connections, 9 runs, median): 0.44 → 0.25 s on one server, 0.67 → 0.54 s on another, with a wide spread (0.10 to 0.89 s). To 16 hosts on the internet at once a handshake took 41 ms before and after.
+- **Memory**: an HTTP/1.1 connection with a large download has 0.5 MB, until it's idle.
+
+## 2026-12-24: HTTP/3, one request at a time and many
+
+**Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1 (26C91), Swift 6.4.4, `LibraryBenchmarks` against `./servers`' nginx while other work ran: judge by instructions. CPU time in ms, M instructions.
+
+| One at a time | swurl before | swurl | libcurl (brew) | URLSession |
+|---|--:|--:|--:|--:|
+| 1,000 × 13 bytes | 20.2, 146 | **12.8, 93** | 33.3, 218 | 327, 1,919 |
+| 1,000 × 2 KB | 22.5, 172 | **21.3, 152** | 43.6, 269 | 434, 2,089 |
+| 1,000 × 10 KB | 32.1, 215 | **26.7, 190** | 53.6, 304 | 610, 2,094 |
+| 200 × 100 KB | 15.6, 126 | **11.5, 106** | 22.7, 156 | 115, 554 |
+| 100 × 500 KB | 33.3, 250 | **20.5, 200** | 38.4, 296 | 114, 578 |
+| 100 MB down | 57.0, 478 | **39.3, 380** | 65.6, 559 | 117, 899 |
+| 20 MB up | 15.5, 122 | **12.9, 110** | 68.9, 482 | 25.3, 181 |
+| 100 new connections | 58.9, 328 | **62.4, 331** | 149, 1,039 | |
+
+Wall time, least: 100 MB down 106 ms (before 110; curl 112, URLSession 113); 20 MB up 60 (66; 387, 145). (The first row has `StaysInPlace`, below; the others were measured before it.)
+
+| Many at a time | swurl's loop | swurl's threads | libcurl (brew, multi) | URLSession |
+|---|--:|--:|--:|--:|
+| 1,600 × 13 bytes, 16 at once | **7.8, 86** | 44, 150 | 46, 239 | 541, 2,580 |
+| 2,000 × 13 bytes, 100 at once | **9.5, 117** | 69, 200 | 26, 296 | 471, 3,114 |
+| 1,600 × 2 KB, 16 at once | **12.7, 120** | 40, 175 | 41, 304 | 451, 2,747 |
+| 2,000 × 2 KB, 100 at once | **14.8, 156** | 75, 291 | 53, 574 | 492, 3,412 |
+| 1,600 × 10 KB, 16 at once | **15.1, 154** | 51, 248 | 44, 410 | 404, 2,596 |
+| 2,000 × 10 KB, 100 at once | **19.8, 203** | 81, 375 | 36, 412 | 500, 3,280 |
+| 320 × 100 KB, 16 at once | **12.9, 131** | 22, 150 | 21, 228 | 107, 709 |
+| 160 × 500 KB, 16 at once | **25.7, 300** | 31, 307 | 51, 516 | 115, 823 |
+| 1,600 × 1 KB up | **21.8, 145** | 69, 240 | 52, 406 | 609, 3,265 |
+| 320 × 100 KB up | **19.6, 184** | 45, 215 | 118, 1,105 | 151, 941 |
+
+- **Over distance** (a relay with delay and a queue), 20 MB up, seconds before / now / curl: 100 ms 3.2 / 1.5 / 9.8; 40 ms 1.7 / 0.8 / 5.0; 40 ms at 100 Mbit/s 3.9 / 2.1 / 6.7; 100 ms at 200 Mbit/s
+  3.4 / 1.9 / 10.6. With 0.1–1% of packets lost it varies too much to rank.
+- **What did it**: batches of datagrams (100 MB took 45,773 `recvfrom`, now 2,260 `recvmsg_x`); fewer acknowledgements; connections that aren't copied to be asked something (`StaysInPlace`: 13 bytes 148 → 93 M
+  instructions, and 30% of `-Z`'s profile); waking for a batch rather than a datagram (500 KB × 160: `kevent` 14,089 → 1,207).
+- **Rejected**: opening packets straight into the stream's ring, ending slow start early, large batches from the start.
+
+## 2026-12-24: what the options cost each transfer
+
+The whole program, 5,000 requests of 13 bytes to `./servers`' nginx, M instructions (Apple M1 Max, the least of three; about 55 of each number is the launch).
+
+| | before | options shared | and read once | per request, launch left out |
+|---|--:|--:|--:|--:|
+| HTTP/1.1 | 633 | 583 | **459** | 116 K → 81 K |
+| HTTP/2 | 748 | 691 | **575** | 139 K → 104 K |
+| HTTP/3 | 771 | 712 | **600** | 143 K → 109 K |
+| HTTP/1.1, `-Z` | 689 | 600 | **486** | 127 K → 86 K |
+| HTTP/2, `-Z` | 904 | 857 | **535** | 170 K → 96 K |
+| HTTP/3, `-Z` | 654 | 569 | **448** | 120 K → 79 K |
+
+- **`TransferOptions` was copied five times a transfer**, some 40 arrays and references in over 1 KB, retained and released each time. `@Shared` keeps its large parts in objects that copies share until one is changed;
+  comparing two connections' TLS options is mostly comparing two addresses.
+- **An `@Option` is slow to read**: a call through argument-parser's generic code, and here and there a copy of all 3.5 KB of the command line. `Session.Manners` reads what each transfer needs once.
+- **`-Z` listed and sorted every stream after each read** of an HTTP/2 connection, to pace those held to a speed. It does so only when some are.
+- Now `send` and `recv` take most of the time.
+
+## 2026-12-24: thousands of URLs in a file of options
+
+`-K FILE` with a `url` line, or `url` and `output` lines, for each request of 13 bytes over HTTP/1.1; M instructions, the whole program (Apple M1 Max, the least of three).
+
+| | before | now | curl (brew) |
+|---|--:|--:|--:|
+| 1,000 URLs | 917 | **185** | 417 |
+| 2,000 URLs | 3,192 | **313** | 722 |
+| 1,000 URLs, each with `output` | 2,226 | **199** | 562 |
+| 2,000 URLs, each with `output` | 8,368 | **338** | 1,011 |
+| 2,000 URLs, `-Z` | 3,197 | **332** | 481 |
+
+It was quadratic: for every value of a repeated option argument-parser copies the set of the places of those before it. `Arguments.lists(_:)` keeps URLs, `-o`, and `-T` from the parser. (Other
+options that repeat, `-H` and `-d`, still go through it.) About 55 of each number is the launch, higher on this Mac than with the parser's own branch: its stand-in here defines every option each time.
+
+## 2026-12-24: in one process, after the night's work
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 9. `LibraryBenchmarks` against nginx on this Mac: medians, CPU time (user and system, all threads) and wall time in ms for the whole of a
+row's requests. For "at a time" rows the better by CPU of a client's two ways (swurl: threads or one loop; libcurl: threads or `curl_multi`), and of AsyncHTTPClient's two transports (it's POSIX's in nearly every row).
+
+| | swurl | libcurl (brew) | URLSession | AsyncHTTPClient |
+|---|--:|--:|--:|--:|
+| HTTP/1.1 GET 13 B ×1,000 | **9.5, 49.6** | 22.0, 82.2 | 230, 264 | 63.8, 102 |
+| HTTP/1.1 GET 2 KB of JSON ×1,000 | **9.6, 50.3** | 24.7, 84.0 | 238, 283 | 66.4, 105 |
+| HTTP/1.1 POST 1 KB ×1,000 | **10.4, 27.1** | 21.4, 56.1 | 309, 307 | 73.0, 87.5 |
+| HTTP/1.1 GET 13 B, new connections ×100 | **5.4, 15.0** | 7.8, 21.8 | 58.4, 70.7 | 15.3, 23.8 |
+| HTTP/1.1 GET 13 B, 16 at a time ×1,600 | **20.9, 26.1** | 25.9, 53.1 | 364, 174 | 144, 32.0 |
+| HTTP/1.1 GET 100 MB | **6.8, 13.6** | 7.4, 13.1 | 22.8, 20.9 | 14.8, 18.0 |
+| HTTP/1.1 GET 100 MB, chunked | **21.7, 83.2** | 23.7, 73.0 | 110, 101 | 36.5, 80.7 |
+| HTTP/1.1 GET 100 MB, gzip | **130, 130** | 183, 184 | 138, 139 | 312, 312 |
+| HTTP/1.1 POST 100 MB | **16.9, 17.1** | 22.5, 23.2 | 18.5, 15.4 | 17.1, 17.2 |
+| HTTP/1.1, TLS, GET 13 B ×1,000 | **9.9, 48.6** | 26.2, 85.4 | 244, 294 | 65.7, 107 |
+| HTTP/1.1, TLS, GET 13 B, new connections ×100 | **25.4, 62.1** | 69.8, 128 | 214, 351 | 66.8, 133 |
+| HTTP/1.1, TLS, GET 100 MB | **33.2, 66.3** | 46.4, 68.4 | 74.8, 67.8 | 63.5, 65.0 |
+| HTTP/1.1, TLS, POST 100 MB | **20.3, 50.2** | 83.1, 84.2 | 47.7, 64.5 | 30.3, 66.4 |
+| HTTP/2 GET 13 B ×1,000 | **11.9, 52.0** | 34.5, 97.6 | 241, 282 | 85.8, 124 |
+| HTTP/2 GET 13 B, new connections ×100 | **32.6, 75.0** | 76.3, 141 |  |  |
+| HTTP/2 GET 2 KB of JSON ×1,000 | **13.8, 62.1** | 38.0, 111 | 259, 341 | 99.7, 148 |
+| HTTP/2 GET 10 KB ×1,000 | **15.3, 61.3** | 37.1, 104 | 253, 303 | 114, 152 |
+| HTTP/2 GET 100 KB ×200 | **8.5, 25.9** | 14.3, 36.0 | 59.1, 80.2 | 40.8, 57.3 |
+| HTTP/2 GET 500 KB ×100 | **18.5, 39.6** | 26.8, 45.6 | 62.2, 70.1 | 56.0, 60.0 |
+| HTTP/2 POST 1 KB ×200 | **5.2, 17.0** | 9.9, 25.1 | 71.8, 78.0 | 24.9, 34.1 |
+| HTTP/2 GET 13 B, 16 at a time ×1,600 | **19.8, 36.6** | 32.8, 33.3 | 291, 156 | 137, 56.5 |
+| HTTP/2 GET 13 B, 100 at a time ×2,000 | **24.6, 42.9** | 39.5, 39.8 | 343, 195 | 159, 68.3 |
+| HTTP/2 GET 2 KB of JSON, 16 at a time ×1,600 | **22.9, 36.9** | 36.1, 36.2 | 312, 159 | 141, 64.4 |
+| HTTP/2 GET 2 KB of JSON, 100 at a time ×2,000 | **27.4, 46.0** | 44.3, 44.6 | 392, 207 | 168, 76.5 |
+| HTTP/2 GET 10 KB, 16 at a time ×1,600 | **23.4, 38.9** | 38.2, 39.5 | 308, 166 | 147, 69.9 |
+| HTTP/2 GET 100 KB, 16 at a time ×320 | **15.7, 31.0** | 25.8, 30.5 | 87.3, 46.1 | 58.9, 38.1 |
+| HTTP/2 GET 500 KB, 16 at a time ×160 | **32.2, 60.9** | 43.8, 52.6 | 103, 72.5 | 80.6, 63.5 |
+| HTTP/2 GET 13 B under 30 fields ×1,000 | **17.9, 63.0** | 52.4, 119 | 332, 420 | 106, 144 |
+| HTTP/2 GET 13 B under 30 fields, 16 at a time ×1,600 | **29.6, 39.5** | 51.2, 52.1 | 429, 249 | 162, 93.1 |
+| HTTP/2 POST 1 KB, 16 at a time ×1,600 | **19.6, 35.1** | 47.0, 47.6 | 430, 209 | 177, 102 |
+| HTTP/2 POST 100 KB, 16 at a time ×320 | **12.1, 20.1** | 32.1, 33.6 | 110, 61.0 | 46.3, 32.2 |
+| HTTP/2 GET 13 B, new connections by the server's doing ×100 | **34.7, 104** | 85.3, 187 | 255, 406 | 84.1, 194 |
+| HTTP/2 GET 100 MB | **37.8, 73.4** | 51.5, 71.8 | 96.3, 86.0 | 78.2, 76.3 |
+| HTTP/2 POST 20 MB | **4.7, 9.0** | 17.7, 21.3 | 13.4, 15.2 | 5.9, 12.9 |
+| HTTP/3 GET 13 B ×1,000 | **26.3, 404** | 76.7, 634 | 445, 1001 |  |
+| HTTP/3 GET 13 B, new connections ×100 | **110, 912** | 190, 1079 |  |  |
+| HTTP/3 GET 2 KB of JSON ×1,000 | **29.9, 429** | 80.2, 650 | 461, 977 |  |
+| HTTP/3 GET 10 KB ×1,000 | **47.7, 737** | 85.2, 715 | 560, 1157 |  |
+| HTTP/3 GET 100 KB ×200 | **22.0, 250** | 22.5, 192 | 110, 275 |  |
+| HTTP/3 GET 500 KB ×100 | **20.4, 85.8** | 34.1, 173 | 99.9, 219 |  |
+| HTTP/3 POST 1 KB ×200 | **8.3, 57.5** | 14.0, 62.1 | 123, 271 |  |
+| HTTP/3 GET 13 B, 16 at a time ×1,600 | **7.7, 66.7** | 53.5, 225 | 454, 255 |  |
+| HTTP/3 GET 13 B, 100 at a time ×2,000 | **9.7, 48.1** | 160, 505 | 545, 526 |  |
+| HTTP/3 GET 2 KB of JSON, 16 at a time ×1,600 | **12.0, 105** | 37.9, 370 | 485, 393 |  |
+| HTTP/3 GET 2 KB of JSON, 100 at a time ×2,000 | **13.9, 51.6** | 53.2, 122 | 555, 458 |  |
+| HTTP/3 GET 10 KB, 16 at a time ×1,600 | **19.9, 108** | 38.7, 604 | 512, 551 |  |
+| HTTP/3 GET 10 KB, 100 at a time ×2,000 | **19.1, 66.1** | 110, 442 | 571, 649 |  |
+| HTTP/3 GET 100 KB, 16 at a time ×320 | **14.1, 66.0** | 21.7, 95.1 | 127, 157 |  |
+| HTTP/3 GET 500 KB, 16 at a time ×160 | **27.3, 83.5** | 46.1, 71.1 | 143, 270 |  |
+| HTTP/3 POST 1 KB, 16 at a time ×1,600 | **30.9, 660** | 72.2, 747 | 638, 360 |  |
+| HTTP/3 POST 100 KB, 16 at a time ×320 | **34.6, 774** | 128, 4106 | 170, 855 |  |
+| HTTP/3 GET 100 MB | **33.3, 169** | 58.7, 354 | 95.9, 192 |  |
+| HTTP/3 POST 20 MB | **10.9, 507** | 80.2, 3968 | 21.8, 502 |  |
+
+**CPU**: swurl's is the least in every row; a tie for 100 MB up over HTTP/1.1, where nothing is encrypted, and for 100 KB over HTTP/3 in this run (0.98; 0.26 to 0.78 in three others). **Wall time**: the least or level
+where swurl isn't waiting for nginx. HTTP/3 rows of short requests vary by a factor of two in every client from run to run: what they measure on loopback is how soon macOS wakes the other process, five or six times for
+100 KB. (Checked with a trace of every packet: no window is ever full, and neither waiting for bursts nor not waiting changes it.) Small HTTP/3 uploads take 0.44 ms each at any width, for curl too: one connection's worth of
+nginx's proxying; URLSession opens two.
+
+As whole programs, in turn with curl, two of the rows behind are ahead (medians, wall time in ms): 100 MB in chunks 88 to 95; 500 KB 16 at a time over HTTP/3, 160 of them, 338 to 415, and 592 to 1278 for 600.
+
+## 2026-12-24: whole programs over many cases
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, other work running (load 7 to 20). `swurl` and brew's curl 8.24.0 in turn against nginx on this Mac (four workers), medians of 5 runs (TLS uploads: 9), ms with the
+program's launch. "CPU" is user and system time as `time -p` tells it, to 10 ms.
+
+| | wall: swurl | curl | CPU: swurl | curl |
+|---|---:|---:|---:|---:|
+| **HTTP/1.1**, 100 MB | 30 | 30 | 10 | 20 |
+| 4 × 100 MB, `-Z` | 80 | 90 | 40 | 60 |
+| 2,000 × 13 bytes | 120 | 270 | 20 | 120 |
+| the same, `-Z` | 40 | 110 | 40 | 80 |
+| 200 × 500 KB, `-Z` | 30 | 40 | 20 | 30 |
+| 100 MB up | 40 | 60 | 10 | 30 |
+| **HTTP/1.1, TLS**, 100 MB | 90 | 100 | 50 | 80 |
+| 4 × 100 MB, `-Z` (least) | 295 (114) | 259 (178) | 170 (100) | 210 (160) |
+| 2,000 × 13 bytes | 120 | 290 | 20 | 130 |
+| the same, `-Z` | 40 | 160 | 50 | 110 |
+| 200 × 500 KB, `-Z` | 50 | 100 | 50 | 80 |
+| 100 MB up | 78 | 114 | 30 | 100 |
+| 20 × 10 MB up, `-Z` | 138 | 210 | 70 | 190 |
+| **HTTP/2**, 100 MB | 90 | 100 | 50 | 70 |
+| 4 × 100 MB, `-Z` | 340 | 340 | 190 | 260 |
+| 2,000 × 13 bytes | 130 | 310 | 30 | 150 |
+| the same, `-Z` | 60 | 80 | 30 | 70 |
+| 200 × 500 KB, `-Z` | 110 | 110 | 60 | 100 |
+| 100 MB up | 161 | 180 | 50 | 110 |
+| 20 × 10 MB up, `-Z` | 156 | 244 | 90 | 230 |
+| **HTTP/3**, 100 MB | 270 | 290 | 80 | 170 |
+| 4 × 100 MB, `-Z` | 540 | 620 | 180 | 350 |
+| 2,000 × 13 bytes | 990 | 1,990 | 70 | 330 |
+| the same, `-Z` | 60 | 230 | 10 | 90 |
+| 200 × 500 KB, `-Z` | 350 | 350 | 80 | 210 |
+| 100 MB up | 980 | 6,110 | 70 | 880 |
+| 20 × 10 MB up, `-Z` | 1,950 | 13,420 | 350 | 1,610 |
+| **`--compressed`**, 100 MB of text over HTTP/1.1, gzip | 140 | 207 | 130 | 190 |
+| the same, Brotli | 27 | 82 | 10 | 70 |
+| the same, Zstandard | 40 | 53 | 30 | 40 |
+
+The one wall time that's behind is the server's doing: nginx's workers share new connections by chance, and ours, opened within 0.2 ms, end up with one worker more often. Where the times are the same, nginx is what's waited for.
+
+## 2026-12-24: HTTP/3 over a network with delay and loss
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, other work running. nginx on this Mac behind a relay of datagrams that adds delay (each way), a bottleneck with a queue, and random loss,
+with the same seeds for both programs; brew's curl 8.24.0 (ngtcp2). Medians of 3 to 11 whole transfers, ms.
+
+| Path: delay each way, Mbit/s, queue, loss | Transfer | curl | swurl |
+|---|---|---:|---:|
+| 20 ms, 100, 50 ms, 0 | 13 bytes | 95 | 93 |
+| | 500 KB down | 356 | 337 |
+| | 40 MB down | 3,695 | 3,676 |
+| | 100 × 10 KB, `-Z` | 441 | 423 |
+| | 5 MB up | 2,256 | **876** |
+| the same, 3 ms of jitter | 5 MB up | 2,355 | **830** |
+| 20 ms, 20, 100 ms, 0 | 5 MB up | 2,743 | **2,333** |
+| 10 ms, 500, 20 ms, 0 | 20 MB up | 3,124 | **2,176** |
+| 50 ms, 500, 50 ms, 0 | 40 MB down | 5,193 | 4,933 |
+| | 20 MB up | 12,402 | **3,669** |
+| 50 ms, 50, 100 ms, 0.1% | 5 MB up | 6,969 | **1,852** |
+| 20 ms, 100, 50 ms, 0.5% | 5 MB up | 8,187 (7,012–10,126) | 9,272 (6,282–12,088) |
+| 5 ms, unlimited, 1% | 5 MB up | 4,733 | 4,408 |
+| 20 ms, 100, 50 ms, 1% | 500 KB down | 2,394 (394–2,647) | 2,123 (397–2,704) |
+| | 100 × 10 KB, `-Z` | 3,402 | 2,626 |
+
+Downloads go by the server's congestion control. Uploads go by ours: HyStart++ leaves slow start late enough, and pacing keeps the queue from overflowing. With much random loss both are CUBIC and as slow as
+CUBIC is; only another algorithm (BBR) would change that.
+
+From Caddy (quic-go), whose congestion control fills a long path where nginx's doesn't, the size of our receive window counts too. While a lost packet is sent again nothing after it can be read, so what
+arrives in that round trip and in the next waits in the window. With 8 MB for a stream the server stood still for a whole round trip after its first loss; it's 24 MB now (48 for the connection), taken only
+as it's needed. 40 MB down, medians of 3 to 8, ms:
+
+| Path: delay each way, Mbit/s, queue, loss | curl | swurl, 8 MB | swurl, 24 MB |
+|---|---:|---:|---:|
+| 50 ms, 500, 50 ms, 0 | 1,689 | 1,772 | **1,613** |
+| 100 ms, 200, 50 ms, 0 | 3,598 | 4,150 | **3,424** |
+| 20 ms, 1,000, 20 ms, 0 | 764 | 731 | |
+| 20 ms, 100, 50 ms, 0 | 3,600 | 3,550 | |
+| 20 ms, 100, 50 ms, 0.02% | 6,564 (4,047–14,539) | | 4,663 (3,872–7,155) |
+
+Two other ideas changed nothing that could be measured, and were taken out again: 256 acknowledged ranges instead of 32, and acknowledging a quiet moment's packets after a sixteenth of a round trip
+instead of a quarter.
+
+## 2026-12-24: through a proxy that speaks HTTP/2
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, other work running: one run each, brew's curl 8.24.0, a proxy in Node (nghttp2). User and system time, but for the last row.
+
+| Through `--proxy-http2` | curl | swurl |
+|---|---:|---:|
+| 1 GB down, HTTP/2 within | 1.02 s | 0.75 s |
+| peak memory of that | 15.5 MB | 3.6 MB |
+| 100 MB up, HTTP/1.1 within | 0.20 s | 0.12 s |
+| 1,000 small requests, instructions | 745 M | 245 M |
+
+Transfers without such a proxy cost what they did: within 0.6% in instructions (small requests, HTTP/1.1 and 2; 100 MB over TLS; `-Z`).
+
+## 2026-12-24: revocation lists
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load up to 48 (trust the instructions and memory). One request with `--crlfile` and a list of a million revoked certificates, against brew's curl:
+
+| | curl | swurl |
+|---|---:|---:|
+| 47 MB list | 0.54 s, 7,335 M instructions, 417 MB | 0.06 s, 562 M, 90 MB |
+| 66 MB list, with reasons | 2.25 s, 15,083 M, 670 MB | 0.08 s, 737 M, 123 MB |
+| a small list | 120.6 M instructions | 60.4 M |
+| `--cert-status` | 119.9 M | 60.5 M |
+
+Of the 47 MB: decoding PEM 16.8 ms, the signature 15.0 ms, a look-up 9.7 ms. The signature is checked again for each new connection. Without the options nothing changed (an HTTPS request 59.1 → 59.0 M).
+
+## 2026-12-24: resumed TLS sessions and early data
+
+M instructions for each new connection with a request of 13 bytes, the whole program, against nginx: a full handshake (`--no-sessionid`), a resumed session, a resumed one with `--tls-earlydata`.
+
+| | swurl | curl (brew) | URLSession |
+|---|--:|--:|--:|
+| HTTP/1.1 | 2.2, **1.2**, 1.5 | 7.0, 5.8, 6.2 | 14.2, never resumed |
+| HTTP/2 | 2.3, **1.3**, 1.6 | 7.2, 5.9, 6.5 | 15.0, never resumed |
+| HTTP/3 | 3.2, **2.7** | 9.6, 8.0 | |
+
+Early data costs instructions and saves a round trip. nginx resumed only every other HTTP/3 connection, for both programs, so that row is half full handshakes.
+
+The same day, with TLS 1.2 resumed, early data over HTTP/3, and early data with `-Z` (least of 7 alternated rounds, load 4 to 6, `mise`'s release build; M instructions and ms of CPU for each new connection):
+
+| | swurl before | swurl | curl (brew) |
+|---|--:|--:|--:|
+| TLS 1.2, full | 1.34, 0.15 | 1.35, 0.15 | 5.76, 0.70 |
+| TLS 1.2, a ticket | 1.35, 0.15 | **0.53, 0.10** | 5.75, 0.65 |
+| TLS 1.2, a session ID | 1.35, 0.15 | **0.53, 0.10** | 4.20, 0.55 |
+| HTTP/3, full | 1.70, 0.45 | 1.71, 0.45 | 6.55, 1.21 |
+| HTTP/3, resumed | 1.22, 0.40 | 1.23, 0.40 | 5.85, 1.11 |
+| HTTP/3, early | not early | 1.41, 0.40 | 6.29, 1.16 |
+| HTTP/1.1, early, `-Z` | not early | 1.28 | 5.28 |
+| HTTP/3, early, `-Z` | not early | 1.66 | 5.98 |
+
+And what it's for, over a relay that adds 20 ms to a round trip, the median time of a request in ms:
+
+| | swurl before | swurl | curl (brew) |
+|---|--:|--:|--:|
+| HTTP/3, early | 58 | **32** | 27 |
+| HTTP/1.1, early, `-Z` | 60 | **31** | 27 |
+| HTTP/3, early, `-Z` | 62 | **31** | 31 |
+| TLS 1.2, resumed | 88 | **60** | 89 |
+
+curl resumed nothing with that TLS 1.2 server's tickets. About one request in three isn't early, for curl too: nginx gives two tickets for a full handshake, and each is used once.
+
+## 2026-12-24: many HTTP/2 transfers at once
+
+**Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1 (26C91), Swift 6.4.4. `LibraryBenchmarks` against `./servers`' nginx, each library in turn, while other work ran: judge by instructions; CPU
+times are the least of the rounds. `-Z` was a thread for each transfer; it's one loop now (`ARCHITECTURE.md`, "one kqueue"). HTTP/2 over TLS; CPU time in ms, M instructions. (The loop and libcurl use one
+connection. The threads had one each, and only about as many ran at once as there are cores, whatever the width.)
+
+| | swurl's loop | swurl's threads | libcurl (brew, multi) | AsyncHTTPClient (POSIX) |
+|---|--:|--:|--:|--:|
+| 1,600 × 13 bytes, 16 at once | **13.7, 92** | 25.2, 148 | 40.8, 275 | 102, 709 |
+| 2,000 × 13 bytes, 100 at once | **14.0, 112** | 36.8, 185 | 51.9, 360 | 133, 834 |
+| 1,600 × 2 KB, 16 at once | **22.3, 132** | 25.9, 172 | 40.1, 336 | 134, 812 |
+| 2,000 × 2 KB, 100 at once | **24.2, 152** | 33.4, 213 | 47.9, 374 | 137, 984 |
+| 1,600 × 10 KB, 16 at once | **23.3, 149** | 26.2, 187 | 40.0, 345 | 114, 860 |
+| 320 × 100 KB, 16 at once | **18.2, 137** | 18.3, 154 | 24.4, 223 | 54.8, 415 |
+| 160 × 500 KB, 16 at once | **37.8, 310** | 40.6, 311 | 51.9, 468 | 77.0, 705 |
+| 1,600 × 13 bytes with 30 fields | **33.6, 222** | 33.8, 251 | 51.0, 506 | 280, 1,212 |
+| 1,600 × 1 KB up | **17.3, 115** | 49.7, 265 | 33.5, 246 | 219, 1,032 |
+| 320 × 100 KB up | **10.3, 130** | 17.5, 172 | 26.8, 256 | 39.6, 326 |
+
+- **Wall time went the other way for large bodies**: 160 × 500 KB took 58 ms, the threads 39. (One thread opens every record now.)
+- **The whole program** against brew's curl with `-Z`, M instructions: 1,000 × 2 KB, 206 (curl 511); 1,000 × 13 bytes, 100 at once, 206 (471); 200 × 500 KB, 523 (793); HTTP/1.1 over
+  ten connections, 220 (544).
+- **What it cost the rest**: 0.55 M instructions at launch, and 8 K for each request on a kept connection.
+- **Rejected**: `@exclusivity(unchecked)` on the transfers' state: the checks were about 8% of samples, but under strict memory safety every access would become `unsafe`.
+
+## 2026-12-23: encrypted uploads past AsyncHTTPClient's
+
+**Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1 (26C91), Swift 6.4.4. `LibraryBenchmarks`. (Corrected the same night: the AsyncHTTPClient column was labelled POSIX, but was its default client, on
+Network.framework. Its client on NIO's own sockets, the faster one, is the second table.)
+
+The program before this section's changes, the one after, and AsyncHTTPClient's **default client** (Network.framework), in turn, two rounds, load 3–4. Medians: CPU time, wall time, in ms.
+
+| | swurl before | swurl now | AsyncHTTPClient, default |
+|---|--:|--:|--:|
+| HTTP/2, 20 MB up | 7.3, 11.3 | **4.7**, 10.3 | 11.2, 15.0 |
+| TLS, 100 MB up | 38.5, 72.1 | **25.9**, 69.8 | 45.7, 77.8 |
+| TLS, 100 MB down | 52.5, 88.7 | **46.9**, 90.6 | 298, 237 |
+| HTTP/2, 100 MB down | 50.2, 83.7 | **44.1**, 82.8 | 400, 338 |
+| HTTP/1.1, 100 MB up | 18.6, 20.1 | 19.3, 20.8 | 22.4, 23.0 |
+| HTTP/1.1, 100 MB down | 8.6, 19.6 | 8.9, 19.9 | 230, 206 |
+| HTTP/3, 20 MB up | 16.3, 37.7 | 15.0, 37.4 | – |
+| HTTP/3, 100 MB down | 62.6, 120 | 59.0, 118 | – |
+| 1,000 × 13 bytes, HTTP/1.1 | 9.6, 49.5 | 9.6, 49.6 | 113, 131 |
+| 1,000 × 13 bytes, TLS | 11.1, 51.0 | 11.2, 51.3 | 121, 142 |
+| 1,000 × 13 bytes, HTTP/2 | 14.4, 55.8 | 13.9, 55.2 | 152, 165 |
+| 1,000 × 1 KB up, HTTP/1.1 | 11.5, 30.3 | 11.5, 30.2 | 131, 116 |
+
+Against **AsyncHTTPClient (POSIX)**, in turn, while other work ran (load 4 and up, so wall times are rough), five rounds for the first four rows, two for the rest. Least and median CPU time; least and
+median wall time, in ms.
+
+| | swurl, CPU | NIO, CPU | swurl, wall | NIO, wall |
+|---|--:|--:|--:|--:|
+| HTTP/2, 20 MB up | **3.7, 4.6** | 5.6, 6.3 | 9.3, 10.6 | 12.8, 14.2 |
+| TLS, 100 MB up | **20.9, 24.9** | 29.9, 32.8 | 51.6, 66.9 | 65.9, 84.3 |
+| TLS, 100 MB down | **40.6, 50.8** | 78.8, 101 | 76.6, 96.9 | 84.3, 94.5 |
+| HTTP/2, 100 MB down | **48.4, 54.9** | 92.2, 105 | 82.1, 103 | 80.5, 93.3 |
+| HTTP/1.1, 100 MB up | 18.3, 20.3 | **16.6, 19.9** | 18.6, 23.7 | 18.6, 22.6 |
+| HTTP/1.1, 100 MB down | **8.1, 11.9** | 18.7, 20.7 | 15.7, 24.3 | 20.1, 23.4 |
+| 1,000 × 13 bytes, HTTP/1.1 | **10.8, 12.2** | 67.2, 72.9 | 44.1, 55.3 | 95.7, 112 |
+| 1,000 × 13 bytes, TLS | **11.7, 18.5** | 73.5, 85.7 | 51.3, 81.8 | 114, 122 |
+| 1,000 × 13 bytes, HTTP/2 | **14.5, 16.2** | 100, 103 | 50.7, 61.8 | 136, 141 |
+| 1,000 × 1 KB up, HTTP/1.1 | **9.5, 10.6** | 66.2, 76.0 | 21.3, 27.6 | 62.2, 89.4 |
+
+Before these changes swurl took more CPU time than NIO for both encrypted uploads (least of the same five rounds, the old program in turn with the others: 6.8 ms to 5.6 over HTTP/2, 32.6 to 29.9 over TLS). An HTTP/1.1 upload without TLS is a tie, all of it the kernel's; a large
+download's wall time is a tie too, set by nginx.
+
+- **AES-GCM** is most of it (`../CryptoComparison/RESULTS.md`, "2026-12-23: AES-GCM past the assembly"): a 16 KB record takes 0.7 of the time of BoringSSL's assembly, which NIO uses. Wall
+  time hardly moves over TLS: swurl works for less than half of it, and the rest is probably nginx, whose time wasn't measured.
+- **Batches grow**, 128 KB to 512 KB, while the socket takes them whole: 4.9 ms → 4.7 for 20 MB over HTTP/2, no more at 1 MB, and nothing certain at 100 MB over TLS. With the old AES-GCM
+  the same change looked larger (7.7 → 7.0).
+- **64 KB of ciphertext a read**, not 32: 4–8% less CPU time for large downloads; 128 to 512 KB no less.
+- **A file is read into the buffer it's sent from**, 128 KB at a time, not 64 KB into an array and then copied: a 100 MB file over TLS takes 120 M cycles, not 166 M (AES-GCM's part included), 398 M instructions, not 455.
+- To a server that reads 30 MB slowly the body arrives whole, with a peak memory of 2.9 MB, 2.8 before.
+- **What's left is the kernel's**: `sendto` is 40% of an HTTP/2 upload, `recvfrom` 53% of a download. `SO_SNDBUF` is left alone, since setting it turns the kernel's own tuning off.
+
+## 2026-12-23: the internet, uploads, and QUIC against TCP (another Mac)
+
+**Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1 (26C91), Swift 6.4.4, load 3–8: not the M3 Ultra of the sections below, whose times aren't comparable with these. argument-parser is
+a stand-in here (the fork's branch wasn't on this Mac; its `@DirectParsing` does nothing), so what launching costs isn't either.
+
+**Gates**: every threshold (swurl, HTTPBytes, Bytes' CryptoBenchmarks) and codegen gate (HTTPBytes, Bytes) set on the M3 Ultra passes on this Mac as it is, before these changes and after.
+
+**Uploads from memory**, in one process (`LibraryBenchmarks`, medians), old and new sources built side by side and run in turn, twice each: total CPU time and wall time in ms, instructions.
+
+| | swurl before | swurl now | AsyncHTTPClient (POSIX) | URLSession |
+|---|--:|--:|--:|--:|
+| HTTP/2, 20 MB | 8.7, 13, 92 M | **7.0**, 11, 81 M | 5.7, 13, 65 M | 13–14, 15–17, 147 M |
+| HTTP/3, 20 MB | 15–16, 34–35, 133 M | **15**, 32–34, 128 M | – | 18–20, 35–37, 185 M |
+| TLS, HTTP/1.1, 100 MB | 39–58, 58–65, 349–417 M | **35–37**, 57, 334–340 M | 32, 68–72, 328 M | 47, 68–76, 497 M |
+| HTTP/1.1, 100 MB | 17, 17–18, 108 M | 17, 18, 107 M | 18, 18, 107 M | 21–22, 19–20, 124 M |
+
+- HTTP/2 seals the caller's bytes where they are, and uploads seal 128 KB for each `send` instead of 64. About half of HTTP/2's gain is each one's. 256 KB was hardly better.
+- What NIO still had over it in HTTP/2 (1.2 ms of CPU time here) was larger writes (about 575 KB with each `write` that succeeds, 129 KB with each of swurl's `sendto`s) and BoringSSL's
+  AES-GCM. Both are dealt with in the section above. The frames' 9-byte headers weren't it: NIO seals each as a record of its own too.
+- HTTP/3 saves a copy, which its time doesn't show: it's in sealing and in one `send` for each datagram.
+- **HTTP/1.1 without TLS is the kernel's time**: a loop in C, 90 combinations of what's sent at once (128 KB to all of it), `SO_SNDBUF` (unset to 4 MB), `SO_SNDLOWAT`, and blocking or not, had
+  medians of 17–24 ms. The M3 Ultra's 16 ms to URLSession's 13 isn't seen on this Mac.
+- Small requests take 0.3–0.8 M instructions more than before of 60–64 M, plain HTTP/1.1 too: the program is 33 KB larger.
+
+**`--http3` where UDP goes unanswered**, time to connect, three runs each:
+
+| | before | now | brew's curl |
+|---|--:|--:|--:|
+| github.com | 0.34–0.37 s | 0.14 s | 0.14 s |
+| nginx.org | 0.32–0.55 s | 0.22–0.23 s | 0.22–0.23 s |
+| www.cloudflare.com (answers: HTTP/3) | 0.02–0.07 s | 0.02 s | 0.02 s |
+
+A host that refuses TCP and drops UDP now takes 3 s to fail, not 0.3: QUIC gets the time for its first packet to be repeated.
+
+**On the internet** (`mise run internet`): 45 requests to eleven sites and badssl.com, by HTTP/1.1, 2, and 3, have the exit code, version, and status of brew's curl 8.24.0, and 28 MB the same
+bytes by each. 60 KB uploaded over HTTP/2 came back whole from three echo servers. Over HTTP/3 only nghttp2.org took an upload, and answered 502 (curl's too). Refused where macOS's curl
+isn't: example.com, whose root isn't in `/etc/ssl/cert.pem`. (Since 2026-12-24 macOS is asked too when no roots are named: that site and intel.com, europa.eu, and visa.com answer, and `internet` asks the last three.)
+
+**Whole programs** (`./compare --rounds 5`), wall and CPU time in seconds, instructions:
+
+| | swurl | brew's curl |
+|---|--:|--:|
+| 1 GB uploaded | **0.17**, 0.16, 1.39 G | 0.31, 0.30, 2.24 G |
+| 1 GB uploaded, TLS | **0.55**, 0.44, 3.97 G | 0.95, 0.94, 6.74 G |
+| 20 MB uploaded, HTTP/2 | **0.02**, 0.00, 151 M | 0.03, 0.02, 285 M |
+| 20 MB uploaded, HTTP/3 | **0.04**, 0.02, 201 M | 0.08, 0.06, 607 M |
+| 1 GB to `/dev/null` | **0.17**, 0.07, 439 M | 0.18, 0.12, 875 M |
+| 1 GB to `/dev/null`, TLS | 0.70, 0.43, 4.43 G | **0.69**, 0.52, 5.16 G |
+| 1 GB to `/dev/null`, HTTP/2 | 0.73, 0.44, 4.61 G | **0.69**, 0.55, 5.59 G |
+| 1 GB to `/dev/null`, HTTP/3 | **1.28**, 0.67, 6.29 G | 1.32, 0.80, 7.39 G |
+
 ## 2026-12-23: whole programs against curl, wget, xh, and nscurl
 
 Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2–4. swurl by `mise run build`; macOS's curl and brew's (8.24.0, OpenSSL, ngtcp2);

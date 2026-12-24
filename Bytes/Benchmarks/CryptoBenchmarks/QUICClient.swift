@@ -115,10 +115,12 @@ final class QUICClientFixture {
 
     /// One ACK frame for every packet so far, made without allocating.
     private func acknowledge(_ now: UInt64) {
-        let largest = link.client.nextPacketNumber - 1
+        // (Not the number the client left out, last of all perhaps.)
+        let skipped = link.client.skippedPacketNumber, next = link.client.nextPacketNumber
+        let largest = next - (skipped == next - 1 ? 2 : 1)
         let count = buffer.withUnsafeMutableBytes { bytes in
             var span = MutableRawSpan(_unsafeBytes: bytes)
-            return link.server.writeAcknowledgement(from: 0, to: largest, into: &span)
+            return link.server.writeAcknowledgement(from: 0, to: largest, omitting: skipped, into: &span)
         }
         buffer.withUnsafeMutableBytes { bytes in
             var span = MutableRawSpan(_unsafeStart: bytes.baseAddress!, byteCount: count)

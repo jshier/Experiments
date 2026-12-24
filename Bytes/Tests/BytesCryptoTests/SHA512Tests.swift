@@ -57,6 +57,14 @@ import Testing
         }
     }
 
+    /// SHA-512/256, which CryptoKit doesn't have: FIPS 180-4's example, and the digest of every length's digest, made with Perl's Digest::SHA.
+    @Test func sha512_256() {
+        #expect(digest(BytesCrypto.SHA512_256.self, Array("abc".utf8)) == hex("53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23"))
+        let bytes = (0..<300).map { UInt8(truncatingIfNeeded: $0 * 7 + 3) }
+        let digests = (0...300).flatMap { digest(BytesCrypto.SHA512_256.self, Array(bytes.prefix($0))) }
+        #expect(digest(BytesCrypto.SHA512_256.self, digests) == hex("1611a6e3a9f258330b9248f1b4fae378461c07790b18aca2810a8a56806fff93"))
+    }
+
     /// `hash(_:)` and `finalize()` return what `finalize(into:)` writes.
     @Test func inlineDigests() {
         var rng = SplitMix64(seed: 516)

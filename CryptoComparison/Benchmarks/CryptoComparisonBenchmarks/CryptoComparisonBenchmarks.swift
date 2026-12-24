@@ -37,6 +37,12 @@ func registerAll() {
             register("HMAC-\(algorithm.rawValue) \(label)", mac, implementations, isSmall: size < 4096) { $0.run($1) }
         }
     }
+    for algorithm in OtherHashAlgorithm.allCases {
+        for (size, label) in [(64, "64 B"), (1 << 20, "1 MB")] {
+            let fixture = Lazy { OtherHashContest(algorithm, size: size) }
+            register("\(algorithm.rawValue) \(label)", fixture, algorithm.implementations, isSmall: size < 4096) { $0.run($1) }
+        }
+    }
     register("HKDF-SHA-256 32 B", Lazy { HKDFContest() }, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: true) { $0.run($1) }
     for (algorithm, count) in [(HashAlgorithm.sha1, 66), (.sha1, 20), (.sha256, 32)] {
         register("PBKDF2-HMAC-\(algorithm.rawValue) x1000 \(count) B", Lazy { PBKDF2Contest(algorithm, outputByteCount: count) },
@@ -48,6 +54,15 @@ func registerAll() {
                      [.bytes, .commonCrypto, .boringSSL, .swiftCrypto], isSmall: size < 4096) { $0.run($1) }
         }
     }
+    for bits in [128, 256] {
+        for (size, label) in [(1024, "1 KB"), (1 << 20, "1 MB")] {
+            register("AES-\(bits)-CBC decrypt \(label)", Lazy { AESCBCContest(keyBits: bits, size: size) },
+                     [.bytes, .commonCrypto, .boringSSL], isSmall: size < 4096) { $0.run($1) }
+        }
+        register("QUIC header protection AES-\(bits)", Lazy { HeaderProtectionContest(aesKeyBits: bits) }, [.bytes, .commonCrypto, .boringSSL],
+                 isSmall: true) { $0.run($1) }
+    }
+    register("QUIC header protection ChaCha20", Lazy { HeaderProtectionContest(aesKeyBits: nil) }, [.bytes, .boringSSL], isSmall: true) { $0.run($1) }
     let aeadSizes = [(0, "0 B"), (16, "16 B"), (64, "64 B"), (1350, "1,350 B"), (1373, "1,373 B"), (16384, "16 KB"), (1 << 20, "1 MB")]
     for algorithm in AEADAlgorithm.allCases {
         for (size, label) in aeadSizes {
@@ -95,6 +110,23 @@ func registerAll() {
             }
         }
     }
+    let x25519 = Lazy { X25519Contest() }
+    for operation in X25519Operation.allCases {
+        register("X25519 \(operation.rawValue)", x25519, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: true) { $0.run($1, operation) }
+    }
+    let ed25519 = Lazy { Ed25519Contest() }
+    register("Ed25519 sign 64 B", ed25519, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: true) { $0.run($1, .sign) }
+    register("Ed25519 verify 64 B", ed25519, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: true, checks: true) { $0.run($1, .verify) }
+    for bits in [2048, 3072, 4096] {
+        let fixture = Lazy { RSASignContest(bits: bits) }
+        for operation in RSASignOperation.allCases {
+            register("RSA-\(bits) \(operation.rawValue)", fixture, [.bytes, .security, .boringSSL, .swiftCrypto], isSmall: false) { $0.run($1, operation) }
+        }
+    }
+    let p521 = Lazy { P521Contest() }
+    for operation in P521Contest.operations {
+        register("P-521 \(operation.rawValue)", p521, P521Contest.implementations(operation), isSmall: false) { $0.run($1, operation) }
+    }
     for bits in [2048, 3072, 4096] {
         let fixture = Lazy { RSAContest(bits: bits) }
         for operation in RSAOperation.allCases {
@@ -106,6 +138,10 @@ func registerAll() {
     let hpke = Lazy { HPKEContest() }
     register("HPKE P-256 AES-256-GCM seal 32 B", hpke, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: true) { $0.seal($1) }
     register("HPKE P-256 AES-256-GCM open 32 B", hpke, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: true) { $0.open($1) }
+    let mlkem = Lazy { MLKEMContest() }
+    for operation in MLKEMOperation.allCases {
+        register("ML-KEM-768 \(operation.rawValue)", mlkem, [.bytes, .cryptoKit, .boringSSL, .swiftCrypto], isSmall: true) { $0.run($1, operation) }
+    }
     for (name, label) in [("Apple Root CA - G3", "G3 (P-384)"), ("ACCVRAIZ1", "ACCVRAIZ1 (RSA-4096)")] {
         let fixture = Lazy { try! X509Contest(name) }
         register("X.509 parse \(label)", fixture, [.bytes, .security, .boringSSL], isSmall: true) { $0.parse($1) }

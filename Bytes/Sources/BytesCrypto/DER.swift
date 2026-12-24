@@ -187,25 +187,35 @@ public enum PEM {
     /// - Throws: ``BytesError/invalidValue`` for a block (of any label) whose end line is missing or mislabeled, or
     ///   whose Base64 is malformed.
     public static func decodeAll(_ text: RawSpan, label: String) throws(BytesError) -> [[UInt8]] {
-        let wanted = Array(label.utf8)
         var documents: [[UInt8]] = []
-        var offset = 0
-        while let begin = text.firstByteOffset(of: beginPrefix, from: offset) {
-            // The label runs to the next "-----".
-            let labelStart = begin &+ Byte11.byteCount
-            guard let labelEnd = text.firstByteOffset(of: dashes, from: labelStart) else { throw .invalidValue }
-            let bodyStart = labelEnd &+ Byte5.byteCount
-            guard let end = text.firstByteOffset(of: endPrefix, from: bodyStart) else { throw .invalidValue }
-            let endLabelStart = end &+ Byte9.byteCount
-            let blockLabel = text.extracting(labelStart..<labelEnd)
-            guard let endLabelEnd = text.firstByteOffset(of: dashes, from: endLabelStart),
-                  blockLabel.bytesEqual(text.extracting(endLabelStart..<endLabelEnd)) else { throw .invalidValue }
-            if blockLabel.bytesEqual(wanted.span.bytes) {
-                try documents.append(decodeBase64(text.extracting(bodyStart..<end)))
-            }
-            offset = endLabelEnd &+ Byte5.byteCount
-        }
+        try decode(text, label: label, into: &documents)
         return documents
+    }
+
+    /// Adds each block labeled `label` in `text` to `documents`, decoded, in order: those before a block that's no good stay.
+    static func decode(_ text: RawSpan, label: String, into documents: inout [[UInt8]]) throws(BytesError) {
+        let wanted = Array(label.utf8)
+        var offset = 0
+        while let block = try block(in: text, from: &offset) {
+            if text.extracting(block.label).bytesEqual(wanted.span.bytes) {
+                try documents.append(decodeBase64(text.extracting(block.body)))
+            }
+        }
+    }
+
+    /// The next block at or after `offset`, which moves past it: where its label is and what's between its lines; nil after the last.
+    static func block(in text: RawSpan, from offset: inout Int) throws(BytesError) -> (label: Range<Int>, body: Range<Int>)? {
+        guard let begin = text.firstByteOffset(of: beginPrefix, from: offset) else { return nil }
+        // The label runs to the next "-----".
+        let labelStart = begin &+ Byte11.byteCount
+        guard let labelEnd = text.firstByteOffset(of: dashes, from: labelStart) else { throw .invalidValue }
+        let bodyStart = labelEnd &+ Byte5.byteCount
+        guard let end = text.firstByteOffset(of: endPrefix, from: bodyStart) else { throw .invalidValue }
+        let endLabelStart = end &+ Byte9.byteCount
+        guard let endLabelEnd = text.firstByteOffset(of: dashes, from: endLabelStart),
+              text.extracting(labelStart..<labelEnd).bytesEqual(text.extracting(endLabelStart..<endLabelEnd)) else { throw .invalidValue }
+        offset = endLabelEnd &+ Byte5.byteCount
+        return (labelStart..<labelEnd, bodyStart..<end)
     }
 
     /// Each block labeled `label` in `text`, decoded, as ``decodeAll(_:label:)-(RawSpan,_)``.

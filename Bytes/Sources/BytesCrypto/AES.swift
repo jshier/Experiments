@@ -116,7 +116,11 @@ public struct AES: Sendable {
     ///
     /// - Parameter block: The plaintext block, byte 0 in lane 0.
     /// - Returns: The ciphertext block.
-    public func encrypt(_ block: SIMD16<UInt8>) -> SIMD16<UInt8> {
+    public func encrypt(_ block: SIMD16<UInt8>) -> SIMD16<UInt8> { encryptOne(block) }
+
+    /// ``encrypt(_:)``, inlined: the keys read where they are, for a cipher that's part of something larger.
+    @inline(__always)
+    func encryptOne(_ block: SIMD16<UInt8>) -> SIMD16<UInt8> {
         #if HardwareCrypto && arch(arm64) && !Portable
         var blocks = InlineArray<1, SIMD16<UInt8>>(repeating: block)
         encryptBlocks(&blocks)
@@ -139,7 +143,7 @@ public struct AES: Sendable {
     ///
     /// The round keys are read at constant indices, all fifteen once, then a `switch` on the round count: indexing
     /// the stored `InlineArray` with the loop's variable copied the whole array to the stack around every round
-    /// (7 `ldp` and 7 `stp` a round, in the release object of 2026-11-28), as `batches12` had found.
+    /// (7 `ldp` and 7 `stp` a round, in the release object of 2026-11-28), as the batches had found.
     @inline(__always)
     func encryptBlocks<let count: Int>(_ blocks: inout InlineArray<count, SIMD16<UInt8>>) {
         let k0 = roundKeys[0], k1 = roundKeys[1], k2 = roundKeys[2], k3 = roundKeys[3], k4 = roundKeys[4]
@@ -341,9 +345,51 @@ public struct AES: Sendable {
             }
         }
 
+        #if HardwareCrypto && arch(arm64) && !Portable
+        /// The next eight blocks, as eight calls to ``next()`` give them, in vectors.
+        @inline(__always)
+        mutating func nextGroup() -> BlockGroup {
+            let bytes = bitCast(block, to: SIMD16<UInt8>.self)
+            switch layout {
+            case .bigEndian32:
+                // The words in native order, so the last is the counter, which wraps by itself.
+                let native = bytes_rev32(bytes)
+                let (n, next) = BlockGroup.counts(native, SIMD4(0, 0, 0, 1), SIMD4(0, 0, 0, 2), SIMD4(0, 0, 0, 4)) { $0 &+ $1 }
+                block = bitCast(bytes_rev32_words(next), to: SIMD2<UInt64>.self)
+                return BlockGroup(
+                    b0: bytes, b1: bytes_rev32_words(n[1]), b2: bytes_rev32_words(n[2]), b3: bytes_rev32_words(n[3]),
+                    b4: bytes_rev32_words(n[4]), b5: bytes_rev32_words(n[5]), b6: bytes_rev32_words(n[6]), b7: bytes_rev32_words(n[7])
+                )
+            case .bigEndian64:
+                // Both halves byte-swapped, so the second is the counter.
+                let native = bytes_rev64_words(bytes)
+                let (n, next) = BlockGroup.counts(native, SIMD2(0, 1), SIMD2(0, 2), SIMD2(0, 4)) { $0 &+ $1 }
+                @inline(__always) func inOrder(_ words: SIMD2<UInt64>) -> SIMD16<UInt8> { bytes_rev64(bitCast(words, to: SIMD16<UInt8>.self)) }
+                block = bitCast(inOrder(next), to: SIMD2<UInt64>.self)
+                return BlockGroup(
+                    b0: bytes, b1: inOrder(n[1]), b2: inOrder(n[2]), b3: inOrder(n[3]), b4: inOrder(n[4]), b5: inOrder(n[5]), b6: inOrder(n[6]),
+                    b7: inOrder(n[7])
+                )
+            case .littleEndian128:
+                let native = block
+                guard native[0] <= UInt64.max &- 8 else {
+                    // A carry into the high word: block by block.
+                    return BlockGroup { next() }
+                }
+                let (n, next) = BlockGroup.counts(native, SIMD2(1, 0), SIMD2(2, 0), SIMD2(4, 0)) { $0 &+ $1 }
+                block = next
+                @inline(__always) func bytes(_ words: SIMD2<UInt64>) -> SIMD16<UInt8> { bitCast(words, to: SIMD16<UInt8>.self) }
+                return BlockGroup(
+                    b0: bytes(native), b1: bytes(n[1]), b2: bytes(n[2]), b3: bytes(n[3]), b4: bytes(n[4]), b5: bytes(n[5]), b6: bytes(n[6]),
+                    b7: bytes(n[7])
+                )
+            }
+        }
+        #endif
+
         /// The current block as bytes, then advances by one.
         @inlinable @inline(__always)
-        mutating func next() -> SIMD16<UInt8> {
+        package mutating func next() -> SIMD16<UInt8> {
             let current = bitCast(block, to: SIMD16<UInt8>.self)
             switch layout {
             case .littleEndian128:
@@ -422,8 +468,8 @@ public struct AES: Sendable {
         }
         #if HardwareCrypto && arch(arm64) && !Portable
         // Unsafe: the same buffers, 192 bytes at a time while that many remain, then 128, then the rest in one pass.
-        offset = unsafe counterModeBatches12(source, target, count: count, counter: &counter, from: offset)
-        offset = unsafe counterModeBatches(source, target, count: count, counter: &counter, from: offset)
+        if count &- offset >= 192 { offset = unsafe counterModeBatches12(source, target, count: count, counter: &counter, from: offset) }
+        if count &- offset >= 128 { offset = unsafe counterModeBatches(source, target, count: count, counter: &counter, from: offset) }
         unsafe counterModeTail(source, target, count: count, counter: &counter, from: offset)
         #else
         // Four blocks at a time through the bitsliced cipher. Unsafe: its keys' storage, read inside the closure only
@@ -484,90 +530,78 @@ public struct AES: Sendable {
 
     #if HardwareCrypto && arch(arm64) && !Portable
     /// Counter mode from `start` to `count`, after the batches, which leave under 128 bytes (`counterModeBatches`
-    /// runs while 128 remain, and handles a little-endian counter's carry itself): the rest in one pass of 1, 2, 4,
-    /// or 8 blocks, the smallest that holds it, its blocks independent chains. The counter advances once per block
-    /// used; a partial last block keeps its unused keystream as `pending`. (One block at a time, the 64 bytes a
-    /// kilobyte leaves after the 12-block batches cost four passes, each a block's full latency.)
+    /// runs while 128 remain): the rest in one pass of 1, 2, 4, or 8 blocks, the smallest that holds it, its blocks independent
+    /// chains. The counter advances once per block used; a partial last block keeps its unused keystream as `pending`.
     ///
     /// Safety: `count` bytes at `source` and `target` as for ``counterMode(_:_:count:counter:)``, and `start` at most
-    /// `count`. The pass touches only the `count - start` (under 128, checked) bytes from `start`; the partial block
+    /// `count`. Only the `count - start` (under 128, checked) bytes from `start` are touched; for the partial block
     /// only the last `used` of them.
     @unsafe
     func counterModeTail(_ source: UnsafeRawPointer, _ target: UnsafeMutableRawPointer, count: Int, counter: inout Counter, from start: Int) {
-        let offset = start
-        let left = count &- offset
+        let left = count &- start
         // A pass holds at most 128 bytes: more left would be dropped, not encrypted.
         precondition(left < 128, "Counter mode's batches left 128 bytes or more")
-        // Unsafe (each): as above; `left` (under 128) bytes from `offset` fit.
-        let stream: SIMD16<UInt8>
-        if left == 0 {
+        guard left > 0 else { return }
+        let blocks = (left &+ 15) &>> 4
+        // Unsafe (each call): the caller's `left` bytes from `start`, which take at most the pass's blocks.
+        let source = unsafe source + start, target = unsafe target + start
+        if blocks == 1 {
+            unsafe finishTail([counter.next()], source, target, left, &counter)
             return
-        } else if left <= 16 {
-            var one = InlineArray<1, SIMD16<UInt8>>(repeating: .zero)
-            stream = unsafe counterModePass(&one, source, target, offset: offset, length: left, counter: &counter)
-        } else if left <= 32 {
-            var two = InlineArray<2, SIMD16<UInt8>>(repeating: .zero)
-            stream = unsafe counterModePass(&two, source, target, offset: offset, length: left, counter: &counter)
-        } else if left <= 64 {
-            var four = InlineArray<4, SIMD16<UInt8>>(repeating: .zero)
-            stream = unsafe counterModePass(&four, source, target, offset: offset, length: left, counter: &counter)
-        } else {
-            var eight = InlineArray<8, SIMD16<UInt8>>(repeating: .zero)
-            stream = unsafe counterModePass(&eight, source, target, offset: offset, length: left, counter: &counter)
         }
-        // A partial last block, once for every pass size: use what's needed, keep the rest.
-        let used = left & 15
-        if used > 0 {
-            // Unsafe: the last `used` bytes of the `left` from `offset`.
-            unsafe xorPartialBlock(source + (count &- used), target + (count &- used), count: used, stream)
-            counter.pending = stream
-            counter.pendingCount = 16 &- used
+        // Eight counter blocks, those past `blocks` never used, and the counter moved past the ones that are.
+        var ahead = counter
+        let group = ahead.nextGroup()
+        counter.advance(by: UInt64(truncatingIfNeeded: blocks))
+        if blocks == 2 {
+            unsafe finishTail([group.b0, group.b1], source, target, left, &counter)
+        } else if blocks <= 4 {
+            unsafe finishTail([group.b0, group.b1, group.b2, group.b3], source, target, left, &counter)
+        } else {
+            unsafe finishTail([group.b0, group.b1, group.b2, group.b3, group.b4, group.b5, group.b6, group.b7], source, target, left, &counter)
         }
     }
 
-    /// The whole blocks of `length` bytes (1…16·`blocks`) from `offset` through one pass of `blocks` blocks (`pass` is
-    /// scratch, its size the pass's); returns the keystream block after them, for a partial last block (zero if
-    /// there's none). Slots past what `length` needs encrypt zero and are dropped, without advancing the counter.
+    /// Encrypts `pass`, counter blocks, and XORs the `left` bytes at `source` with them into `target`; what a partial last block
+    /// leaves goes to `counter`.
     ///
-    /// Safety: `offset + length` bytes readable at `source` and writable at `target` (coinciding or apart), and
-    /// `length` at most 16 · `blocks`. Only whole blocks inside `length` are loaded and stored (`index < length / 16`);
-    /// the partial block's keystream is returned, not applied.
-    @unsafe
-    @inline(__always)
-    func counterModePass<let blocks: Int>(
-        _ pass: inout InlineArray<blocks, SIMD16<UInt8>>, _ source: UnsafeRawPointer, _ target: UnsafeMutableRawPointer,
-        offset: Int, length: Int, counter: inout Counter
-    ) -> SIMD16<UInt8> {
-        let needed = (length &+ 15) &>> 4
-        for index in 0..<blocks {
-            pass[index] = index < needed ? counter.next() : .zero
-        }
-        encryptBlocks(&pass)
-        let whole = length &>> 4
-        var stream = SIMD16<UInt8>.zero
-        for index in 0..<blocks {
+    /// Safety: `left` bytes readable at `source` and writable at `target`, and at most `lanes` blocks of them.
+    @unsafe @inline(__always)
+    func finishTail<let lanes: Int>(
+        _ counters: InlineArray<lanes, SIMD16<UInt8>>, _ source: UnsafeRawPointer, _ target: UnsafeMutableRawPointer, _ left: Int,
+        _ counter: inout Counter
+    ) {
+        var stream = counters
+        encryptBlocks(&stream)
+        let whole = left &>> 4, used = left & 15
+        for index in 0..<lanes {
             if index < whole {
-                let at = offset &+ 16 &* index
-                // Unsafe: within the `length` bytes from `offset` (the caller's).
-                let block = unsafe source.loadUnaligned(fromByteOffset: at, as: SIMD16<UInt8>.self) ^ pass[index]
-                unsafe target.storeBytes(of: block, toByteOffset: at, as: SIMD16<UInt8>.self)
-            } else if index == whole {
-                stream = pass[index]
+                // Unsafe: block `index` of the caller's bytes. Safe: `index` is under `whole`.
+                let block = unsafe source.loadUnaligned(fromByteOffset: 16 &* index, as: SIMD16<UInt8>.self) ^ stream[index]
+                unsafe target.storeBytes(of: block, toByteOffset: 16 &* index, as: SIMD16<UInt8>.self)
+            } else if used > 0 {
+                // A partial last block: use what's needed, keep the rest.
+                // Unsafe: the last `used` of the caller's bytes.
+                unsafe xorPartialBlock(source + 16 &* index, target + 16 &* index, count: used, stream[index])
+                counter.pending = stream[index]
+                counter.pendingCount = 16 &- used
+                return
+            } else {
+                return
             }
         }
-        return stream
     }
     #endif
 
     #if HardwareCrypto && arch(arm64) && !Portable
     /// Counter mode 12 blocks at a time from `start`, while 192 bytes remain; returns where it stopped (the 8-block
-    /// kernel and single blocks finish).
+    /// kernel and one pass of the rest finish).
     ///
-    /// Twelve chains, not eight: a fused `aese`/`aesmc` round has 3 cycles of latency and the M1 Max issues 4 a cycle,
-    /// so eight chains left the units waiting (AES-128 at about 33 cycles per 128 bytes, its chains' bound). Each key
-    /// size and counter layout gets its own straight-line loop (the body inlined with constants): the last two keys
-    /// are then the real registers (selecting them cost two register copies, and 12 states and 15 keys leave few), and
-    /// the counter stays in registers across batches.
+    /// Twelve chains fill four vector units (a fused `aese`/`aesmc` round has 3 cycles of latency), and with AES-256's 15 keys, two counts,
+    /// and the next block they leave two registers, so nothing is reloaded from the stack. (Sixteen blocks must reload keys. On an M1 Max they
+    /// took 9% fewer cycles for 1 MB with AES-128, and as many with AES-256.)
+    /// Each key size and end of the block the counter is at gets its own straight-line loop (the body inlined with constants): the
+    /// last two keys are then the real registers.
     ///
     /// Safety: `count` bytes readable at `input` and writable at `output` (coinciding or apart), and `start` at most
     /// `count`. Each batch's 192 bytes are touched only while `count - offset >= 192`, so nothing past `count` is.
@@ -578,150 +612,172 @@ public struct AES: Sendable {
         guard count &- start >= 192 else { return start }
         // Unsafe (each call): the caller's buffers, as `batches12` says.
         switch (rounds, counter.layout) {
-        case (10, .littleEndian128): return unsafe batches12(input, output, count, &counter, start, rounds: 10, layout: .littleEndian128)
-        case (10, .bigEndian64): return unsafe batches12(input, output, count, &counter, start, rounds: 10, layout: .bigEndian64)
-        case (10, .bigEndian32): return unsafe batches12(input, output, count, &counter, start, rounds: 10, layout: .bigEndian32)
-        case (12, .littleEndian128): return unsafe batches12(input, output, count, &counter, start, rounds: 12, layout: .littleEndian128)
-        case (12, .bigEndian64): return unsafe batches12(input, output, count, &counter, start, rounds: 12, layout: .bigEndian64)
-        case (12, .bigEndian32): return unsafe batches12(input, output, count, &counter, start, rounds: 12, layout: .bigEndian32)
-        case (_, .littleEndian128): return unsafe batches12(input, output, count, &counter, start, rounds: 14, layout: .littleEndian128)
-        case (_, .bigEndian64): return unsafe batches12(input, output, count, &counter, start, rounds: 14, layout: .bigEndian64)
-        case (_, .bigEndian32): return unsafe batches12(input, output, count, &counter, start, rounds: 14, layout: .bigEndian32)
+        case (10, .littleEndian128): return unsafe batches12(input, output, count, &counter, start, rounds: 10, countsFirst: true)
+        case (10, _): return unsafe batches12(input, output, count, &counter, start, rounds: 10, countsFirst: false)
+        case (12, .littleEndian128): return unsafe batches12(input, output, count, &counter, start, rounds: 12, countsFirst: true)
+        case (12, _): return unsafe batches12(input, output, count, &counter, start, rounds: 12, countsFirst: false)
+        case (_, .littleEndian128): return unsafe batches12(input, output, count, &counter, start, rounds: 14, countsFirst: true)
+        default: return unsafe batches12(input, output, count, &counter, start, rounds: 14, countsFirst: false)
         }
     }
 
-    /// ``counterModeBatches12(_:_:count:counter:from:)``'s loop for one key size and counter layout (both constants
-    /// where it's inlined). A `littleEndian128` counter whose low word would carry within a batch stops the loop (the
-    /// 8-block kernel and single blocks carry).
+    /// ``counterModeBatches12(_:_:count:counter:from:)``'s loop for one key size, and a counter whose lowest byte is the block's first or its
+    /// last (constants where it's inlined). While that byte doesn't wrap, a counter block is the one before it and one byte addition, in every
+    /// layout; the one batch in 21 where it does is counted by `Counter.next`, as the layout says. (The counter is public: branching on it is
+    /// fine.)
     ///
     /// Safety: as ``counterModeBatches12(_:_:count:counter:from:)``'s, which it inherits: `count` bytes at `input` and
     /// `output`, `start` at most `count`, and loads and stores only while 192 bytes remain past `offset`.
     @unsafe @inline(__always)
     func batches12(
         _ input: UnsafeRawPointer, _ output: UnsafeMutableRawPointer, _ count: Int, _ counter: inout Counter, _ start: Int,
-        rounds: Int, layout: Counter.Layout
+        rounds: Int, countsFirst: Bool
     ) -> Int {
         var offset = start
         let keys = roundKeys
         let k0 = keys[0], k1 = keys[1], k2 = keys[2], k3 = keys[3], k4 = keys[4], k5 = keys[5], k6 = keys[6], k7 = keys[7]
         let k8 = keys[8], k9 = keys[9], k10 = keys[10], k11 = keys[11], k12 = keys[12], k13 = keys[13], k14 = keys[14]
         let (lastKey, finalKey) = rounds == 10 ? (k9, k10) : rounds == 12 ? (k11, k12) : (k13, k14)
-        // The counter in registers: the counting word (native order) and the other (memory order), or GCM's block
-        // with its words byte-swapped to native, so the last is the counter.
-        var low: UInt64 = 0, high: UInt64 = 0
-        var native = SIMD4<UInt32>.zero
-        switch layout {
-        case .bigEndian64:
-            low = UInt64(bigEndian: counter.block[1])
-            high = counter.block[0]
-        case .littleEndian128:
-            low = UInt64(littleEndian: counter.block[0])
-            high = counter.block[1]
-        case .bigEndian32:
-            native = bytes_rev32(bitCast(counter.block, to: SIMD16<UInt8>.self))
+        let one = BlockGroup.count(1, first: countsFirst), two = BlockGroup.count(2, first: countsFirst)
+        let four = BlockGroup.count(4, first: countsFirst), eight = BlockGroup.count(8, first: countsFirst)
+        // A sum kept in a register: LLVM otherwise makes a constant for each of the eleven counts, more than there are registers for.
+        @inline(__always) func sum(_ a: SIMD16<UInt8>, _ b: SIMD16<UInt8>) -> SIMD16<UInt8> {
+            bitCast(bytes_in_register(bitCast(a &+ b, to: SIMD2<UInt64>.self)), to: SIMD16<UInt8>.self)
         }
+        var block = bitCast(counter.block, to: SIMD16<UInt8>.self)
+        var lowest = countsFirst ? block[0] : block[15]
         while count &- offset >= 192 {
-            if layout == .littleEndian128, low > UInt64.max &- 12 { break }
-            var b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11: SIMD16<UInt8>
-            switch layout {
-            case .bigEndian64:
-                // Each block is the first word and the byte-swapped count (one `rev`); wrapping, no carry.
-                b0 = bitCast(SIMD2(high, low.bigEndian), to: SIMD16<UInt8>.self)
-                b1 = bitCast(SIMD2(high, (low &+ 1).bigEndian), to: SIMD16<UInt8>.self)
-                b2 = bitCast(SIMD2(high, (low &+ 2).bigEndian), to: SIMD16<UInt8>.self)
-                b3 = bitCast(SIMD2(high, (low &+ 3).bigEndian), to: SIMD16<UInt8>.self)
-                b4 = bitCast(SIMD2(high, (low &+ 4).bigEndian), to: SIMD16<UInt8>.self)
-                b5 = bitCast(SIMD2(high, (low &+ 5).bigEndian), to: SIMD16<UInt8>.self)
-                b6 = bitCast(SIMD2(high, (low &+ 6).bigEndian), to: SIMD16<UInt8>.self)
-                b7 = bitCast(SIMD2(high, (low &+ 7).bigEndian), to: SIMD16<UInt8>.self)
-                b8 = bitCast(SIMD2(high, (low &+ 8).bigEndian), to: SIMD16<UInt8>.self)
-                b9 = bitCast(SIMD2(high, (low &+ 9).bigEndian), to: SIMD16<UInt8>.self)
-                b10 = bitCast(SIMD2(high, (low &+ 10).bigEndian), to: SIMD16<UInt8>.self)
-                b11 = bitCast(SIMD2(high, (low &+ 11).bigEndian), to: SIMD16<UInt8>.self)
-            case .littleEndian128:
-                // The 128-bit little-endian counter as two native words (arm64 is little-endian); no carry here.
-                let base = SIMD2(low, high)
-                b0 = bitCast(base, to: SIMD16<UInt8>.self)
-                b1 = bitCast(base &+ SIMD2(1, 0), to: SIMD16<UInt8>.self)
-                b2 = bitCast(base &+ SIMD2(2, 0), to: SIMD16<UInt8>.self)
-                b3 = bitCast(base &+ SIMD2(3, 0), to: SIMD16<UInt8>.self)
-                b4 = bitCast(base &+ SIMD2(4, 0), to: SIMD16<UInt8>.self)
-                b5 = bitCast(base &+ SIMD2(5, 0), to: SIMD16<UInt8>.self)
-                b6 = bitCast(base &+ SIMD2(6, 0), to: SIMD16<UInt8>.self)
-                b7 = bitCast(base &+ SIMD2(7, 0), to: SIMD16<UInt8>.self)
-                b8 = bitCast(base &+ SIMD2(8, 0), to: SIMD16<UInt8>.self)
-                b9 = bitCast(base &+ SIMD2(9, 0), to: SIMD16<UInt8>.self)
-                b10 = bitCast(base &+ SIMD2(10, 0), to: SIMD16<UInt8>.self)
-                b11 = bitCast(base &+ SIMD2(11, 0), to: SIMD16<UInt8>.self)
-            case .bigEndian32:
-                // A 32-bit lane add, then the words swapped back to memory order; wrapping.
-                b0 = bytes_rev32_words(native)
-                b1 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 1))
-                b2 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 2))
-                b3 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 3))
-                b4 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 4))
-                b5 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 5))
-                b6 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 6))
-                b7 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 7))
-                b8 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 8))
-                b9 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 9))
-                b10 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 10))
-                b11 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 11))
+            var group: BlockGroup
+            var b8, b9, b10, b11: SIMD16<UInt8>
+            if lowest <= 243 {
+                // Short chains, so that no block waits long for its count: AES-256's keys leave registers for two constants, the others' for four.
+                let b1 = sum(block, one)
+                let b2 = rounds == 14 ? sum(b1, one) : sum(block, two), b3 = rounds == 14 ? sum(b2, one) : sum(b1, two)
+                let b4 = sum(block, four), b5 = sum(b1, four), b6 = sum(b2, four), b7 = sum(b3, four)
+                group = BlockGroup(b0: block, b1: b1, b2: b2, b3: b3, b4: b4, b5: b5, b6: b6, b7: b7)
+                b8 = rounds == 14 ? sum(b4, four) : sum(block, eight)
+                b9 = rounds == 14 ? sum(b5, four) : sum(b1, eight)
+                b10 = rounds == 14 ? sum(b6, four) : sum(b2, eight)
+                b11 = rounds == 14 ? sum(b7, four) : sum(b3, eight)
+                block = rounds == 14 ? sum(b8, four) : sum(b4, eight)
+            } else {
+                counter.block = bitCast(block, to: SIMD2<UInt64>.self)
+                group = BlockGroup { counter.next() }
+                b8 = counter.next()
+                b9 = counter.next()
+                b10 = counter.next()
+                b11 = counter.next()
+                block = bitCast(counter.block, to: SIMD16<UInt8>.self)
             }
-            low &+= 12
-            native &+= SIMD4(0, 0, 0, 12)
-            AES.round12(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10, &b11, k0)
-            AES.round12(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10, &b11, k1)
-            AES.round12(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10, &b11, k2)
-            AES.round12(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10, &b11, k3)
-            AES.round12(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10, &b11, k4)
-            AES.round12(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10, &b11, k5)
-            AES.round12(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10, &b11, k6)
-            AES.round12(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10, &b11, k7)
-            AES.round12(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10, &b11, k8)
+            lowest &+= 12
+            AES.round12(&group, &b8, &b9, &b10, &b11, k0)
+            AES.round12(&group, &b8, &b9, &b10, &b11, k1)
+            AES.round12(&group, &b8, &b9, &b10, &b11, k2)
+            AES.round12(&group, &b8, &b9, &b10, &b11, k3)
+            AES.round12(&group, &b8, &b9, &b10, &b11, k4)
+            AES.round12(&group, &b8, &b9, &b10, &b11, k5)
+            AES.round12(&group, &b8, &b9, &b10, &b11, k6)
+            AES.round12(&group, &b8, &b9, &b10, &b11, k7)
+            AES.round12(&group, &b8, &b9, &b10, &b11, k8)
             if rounds >= 12 {
-                AES.round12(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10, &b11, k9)
-                AES.round12(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10, &b11, k10)
+                AES.round12(&group, &b8, &b9, &b10, &b11, k9)
+                AES.round12(&group, &b8, &b9, &b10, &b11, k10)
             }
             if rounds == 14 {
-                AES.round12(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10, &b11, k11)
-                AES.round12(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10, &b11, k12)
+                AES.round12(&group, &b8, &b9, &b10, &b11, k11)
+                AES.round12(&group, &b8, &b9, &b10, &b11, k12)
             }
             // Unsafe: unchecked loads and stores. Safe: `offset + 192 <= count` (the loop's condition).
             let source = unsafe input + offset, target = unsafe output + offset
-            unsafe AES.finish(b0, lastKey, finalKey, source, target)
-            unsafe AES.finish(b1, lastKey, finalKey, source + 16, target + 16)
-            unsafe AES.finish(b2, lastKey, finalKey, source + 32, target + 32)
-            unsafe AES.finish(b3, lastKey, finalKey, source + 48, target + 48)
-            unsafe AES.finish(b4, lastKey, finalKey, source + 64, target + 64)
-            unsafe AES.finish(b5, lastKey, finalKey, source + 80, target + 80)
-            unsafe AES.finish(b6, lastKey, finalKey, source + 96, target + 96)
-            unsafe AES.finish(b7, lastKey, finalKey, source + 112, target + 112)
+            unsafe group.finish(lastKey, finalKey, source, target)
             unsafe AES.finish(b8, lastKey, finalKey, source + 128, target + 128)
             unsafe AES.finish(b9, lastKey, finalKey, source + 144, target + 144)
             unsafe AES.finish(b10, lastKey, finalKey, source + 160, target + 160)
             unsafe AES.finish(b11, lastKey, finalKey, source + 176, target + 176)
             offset &+= 192
         }
-        switch layout {
-        case .bigEndian64: counter.block[1] = low.bigEndian
-        case .littleEndian128: counter.block[0] = low.littleEndian
-        case .bigEndian32: counter.block = bitCast(bytes_rev32_words(native), to: SIMD2<UInt64>.self)
-        }
+        counter.block = bitCast(block, to: SIMD2<UInt64>.self)
         return offset
     }
 
-    /// One middle round on twelve blocks.
+    /// One middle round on twelve blocks, before any of the next (a block may run one round ahead of another): LLVM otherwise puts all
+    /// of one block's rounds in a row, and the core sees too few blocks at once to fill its units.
     @inline(__always)
     static func round12(
-        _ b0: inout SIMD16<UInt8>, _ b1: inout SIMD16<UInt8>, _ b2: inout SIMD16<UInt8>, _ b3: inout SIMD16<UInt8>,
-        _ b4: inout SIMD16<UInt8>, _ b5: inout SIMD16<UInt8>, _ b6: inout SIMD16<UInt8>, _ b7: inout SIMD16<UInt8>,
-        _ b8: inout SIMD16<UInt8>, _ b9: inout SIMD16<UInt8>, _ b10: inout SIMD16<UInt8>, _ b11: inout SIMD16<UInt8>,
-        _ key: SIMD16<UInt8>
+        _ group: inout BlockGroup, _ b8: inout SIMD16<UInt8>, _ b9: inout SIMD16<UInt8>, _ b10: inout SIMD16<UInt8>,
+        _ b11: inout SIMD16<UInt8>, _ key: SIMD16<UInt8>
     ) {
-        b0 = aesRound(b0, key); b1 = aesRound(b1, key); b2 = aesRound(b2, key); b3 = aesRound(b3, key)
-        b4 = aesRound(b4, key); b5 = aesRound(b5, key); b6 = aesRound(b6, key); b7 = aesRound(b7, key)
+        AES.round8(&group.b0, &group.b1, &group.b2, &group.b3, &group.b4, &group.b5, &group.b6, &group.b7, key)
         b8 = aesRound(b8, key); b9 = aesRound(b9, key); b10 = aesRound(b10, key); b11 = aesRound(b11, key)
+        // An assembly statement takes at most 15 values in and out: two, tied by the blocks both have.
+        // Unsafe (both): pointers to the parameters. Safe: they only name an empty statement's operands, during the call.
+        unsafe bytes_in_order8(&group.b0, &group.b1, &group.b2, &group.b3, &group.b4, &group.b5, &group.b6, &group.b7)
+        unsafe bytes_in_order8(&group.b4, &group.b5, &group.b6, &group.b7, &b8, &b9, &b10, &b11)
+    }
+
+    /// Eight blocks on their way through the rounds.
+    struct BlockGroup {
+        /// `start` and the seven counts after it, and the eighth: sums of three constants, which a loop can keep in registers beside the
+        /// round keys (seven, one a block, left AES-256's loop two reloads from the stack).
+        @inline(__always)
+        static func counts<Words>(_ start: Words, _ one: Words, _ two: Words, _ four: Words, _ sum: (Words, Words) -> Words) -> (InlineArray<8, Words>, Words) {
+            let second = sum(start, two), fourth = sum(start, four)
+            let sixth = sum(fourth, two)
+            return ([start, sum(start, one), second, sum(second, one), fourth, sum(fourth, one), sixth, sum(sixth, one)], sum(fourth, four))
+        }
+
+        var b0: SIMD16<UInt8>, b1: SIMD16<UInt8>, b2: SIMD16<UInt8>, b3: SIMD16<UInt8>
+        var b4: SIMD16<UInt8>, b5: SIMD16<UInt8>, b6: SIMD16<UInt8>, b7: SIMD16<UInt8>
+
+        @inline(__always)
+        init(
+            b0: SIMD16<UInt8>, b1: SIMD16<UInt8>, b2: SIMD16<UInt8>, b3: SIMD16<UInt8>, b4: SIMD16<UInt8>, b5: SIMD16<UInt8>,
+            b6: SIMD16<UInt8>, b7: SIMD16<UInt8>
+        ) {
+            (self.b0, self.b1, self.b2, self.b3) = (b0, b1, b2, b3)
+            (self.b4, self.b5, self.b6, self.b7) = (b4, b5, b6, b7)
+        }
+
+        /// `block` with `start` to `start` + 7 added to its lowest byte, which mustn't wrap.
+        @inline(__always)
+        init(_ block: SIMD16<UInt8>, plus start: UInt8, countsFirst: Bool) {
+            b0 = start == 0 ? block : block &+ Self.count(start, first: countsFirst)
+            b1 = block &+ Self.count(start &+ 1, first: countsFirst)
+            b2 = block &+ Self.count(start &+ 2, first: countsFirst)
+            b3 = block &+ Self.count(start &+ 3, first: countsFirst)
+            b4 = block &+ Self.count(start &+ 4, first: countsFirst)
+            b5 = block &+ Self.count(start &+ 5, first: countsFirst)
+            b6 = block &+ Self.count(start &+ 6, first: countsFirst)
+            b7 = block &+ Self.count(start &+ 7, first: countsFirst)
+        }
+
+        /// Blocks counted by `next()`.
+        @inline(__always)
+        init(countedBy next: () -> SIMD16<UInt8>) {
+            b0 = next(); b1 = next(); b2 = next(); b3 = next(); b4 = next(); b5 = next(); b6 = next(); b7 = next()
+        }
+
+        /// `value` in the first or the last byte.
+        @inline(__always)
+        static func count(_ value: UInt8, first: Bool) -> SIMD16<UInt8> {
+            first ? SIMD16(value, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) : SIMD16(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, value)
+        }
+
+        /// The last round, and the 128 bytes at `input` XORed with it into `output`.
+        ///
+        /// Safety: 128 readable bytes at `input` and 128 writable at `output`: the same ones, or none in common.
+        @unsafe @inline(__always)
+        func finish(_ lastKey: SIMD16<UInt8>, _ finalKey: SIMD16<UInt8>, _ input: UnsafeRawPointer, _ output: UnsafeMutableRawPointer) {
+            // Unsafe (each call): 16 of the caller's 128 bytes.
+            unsafe AES.finish(b0, lastKey, finalKey, input, output)
+            unsafe AES.finish(b1, lastKey, finalKey, input + 16, output + 16)
+            unsafe AES.finish(b2, lastKey, finalKey, input + 32, output + 32)
+            unsafe AES.finish(b3, lastKey, finalKey, input + 48, output + 48)
+            unsafe AES.finish(b4, lastKey, finalKey, input + 64, output + 64)
+            unsafe AES.finish(b5, lastKey, finalKey, input + 80, output + 80)
+            unsafe AES.finish(b6, lastKey, finalKey, input + 96, output + 96)
+            unsafe AES.finish(b7, lastKey, finalKey, input + 112, output + 112)
+        }
     }
 
     /// Counter mode eight blocks at a time from `start`, while 128 bytes remain; returns where it stopped.
@@ -790,43 +846,45 @@ public struct AES: Sendable {
                 b7 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 7))
                 counter.block = bitCast(bytes_rev32_words(native &+ SIMD4(0, 0, 0, 8)), to: SIMD2<UInt64>.self)
             }
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k0)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k1)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k2)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k3)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k4)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k5)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k6)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k7)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k8)
+            var group = BlockGroup(b0: b0, b1: b1, b2: b2, b3: b3, b4: b4, b5: b5, b6: b6, b7: b7)
+            AES.round8(&group, k0)
+            AES.round8(&group, k1)
+            AES.round8(&group, k2)
+            AES.round8(&group, k3)
+            AES.round8(&group, k4)
+            AES.round8(&group, k5)
+            AES.round8(&group, k6)
+            AES.round8(&group, k7)
+            AES.round8(&group, k8)
             let lastKey: SIMD16<UInt8>, finalKey: SIMD16<UInt8>
             switch rounds {
             case 10:
                 (lastKey, finalKey) = (k9, k10)
             case 12:
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k9)
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k10)
+                AES.round8(&group, k9)
+                AES.round8(&group, k10)
                 (lastKey, finalKey) = (k11, k12)
             default:
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k9)
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k10)
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k11)
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k12)
+                AES.round8(&group, k9)
+                AES.round8(&group, k10)
+                AES.round8(&group, k11)
+                AES.round8(&group, k12)
                 (lastKey, finalKey) = (k13, k14)
             }
             // Unsafe: unchecked loads and stores. Safe: `offset + 128 <= count` (the loop's condition).
             let source = unsafe input + offset, target = unsafe output + offset
-            unsafe AES.finish(b0, lastKey, finalKey, source, target)
-            unsafe AES.finish(b1, lastKey, finalKey, source + 16, target + 16)
-            unsafe AES.finish(b2, lastKey, finalKey, source + 32, target + 32)
-            unsafe AES.finish(b3, lastKey, finalKey, source + 48, target + 48)
-            unsafe AES.finish(b4, lastKey, finalKey, source + 64, target + 64)
-            unsafe AES.finish(b5, lastKey, finalKey, source + 80, target + 80)
-            unsafe AES.finish(b6, lastKey, finalKey, source + 96, target + 96)
-            unsafe AES.finish(b7, lastKey, finalKey, source + 112, target + 112)
+            unsafe group.finish(lastKey, finalKey, source, target)
             offset &+= 128
         }
         return offset
+    }
+
+    /// One middle round on a group, before any of its next.
+    @inline(__always)
+    static func round8(_ group: inout BlockGroup, _ key: SIMD16<UInt8>) {
+        AES.round8(&group.b0, &group.b1, &group.b2, &group.b3, &group.b4, &group.b5, &group.b6, &group.b7, key)
+        // Unsafe: a one-instruction-free C wrapper on this function's own values. Safe: it only says that they're in registers here.
+        unsafe bytes_in_order8(&group.b0, &group.b1, &group.b2, &group.b3, &group.b4, &group.b5, &group.b6, &group.b7)
     }
 
     /// One middle round on eight blocks.

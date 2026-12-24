@@ -60,6 +60,9 @@ package struct SentPacket: BitwiseCopyable, Sendable {
 }
 
 package struct PacketSpace: ~Copyable {
+    /// (Kilobytes, asked at every step.)
+    private let staysInPlace = StaysInPlace()
+
     // Keys, once there are any and until they're discarded.
     package var receiveKeys: QUICPacketKeys?
     package var receiveHeader: QUICHeaderProtection?
@@ -77,6 +80,10 @@ package struct PacketSpace: ~Copyable {
     package var unacknowledgedCount = 0
     /// When an ACK frame has to go out; `.max` for never.
     package var acknowledgementDeadline = UInt64.max
+    /// A stream ended in the packet being received: nothing more may follow for a while.
+    package var hasStreamEnded = false
+    /// How often packets are acknowledged when they come fast.
+    package var frequency = AcknowledgementFrequency()
 
     // What was sent.
     package var nextNumber: UInt64 = 0
@@ -111,17 +118,27 @@ package struct PacketSpace: ~Copyable {
         (sendKeys, sendHeader) = (QUICPacketKeys(secret: send), QUICHeaderProtection(secret: send))
     }
 
-    /// Forgets the keys and everything sent and received; returns the bytes that were in flight.
-    package mutating func discard() -> Int {
+    /// For early data, which nothing is received in answer to.
+    package mutating func setSendKeys(_ secret: TLSSecret) { (sendKeys, sendHeader) = (QUICPacketKeys(secret: secret), QUICHeaderProtection(secret: secret)) }
+    package mutating func dropSendKeys() { (sendKeys, sendHeader) = (nil, nil) }
+
+    /// Forgets the packets sent, as if there had been none, but for their numbers; returns the bytes that were in flight.
+    package mutating func forgetSent() -> Int {
         let bytes = bytesInFlight
-        (receiveKeys, receiveHeader, sendKeys, sendHeader) = (nil, nil, nil, nil)
-        isDiscarded = true
         packets.removeAll()
         firstFrame &+= UInt64(frames.count)
         frames.removeAll()
-        (ackElicitingInFlight, probeCount, unacknowledgedCount) = (0, 0, 0)
-        (lossTime, acknowledgementDeadline) = (.max, .max)
-        cryptoOut.release()
+        (ackElicitingInFlight, probeCount, lossTime) = (0, 0, .max)
+        return bytes
+    }
+
+    /// Forgets the keys and everything sent and received; returns the bytes that were in flight.
+    package mutating func discard() -> Int {
+        let bytes = forgetSent()
+        (receiveKeys, receiveHeader, sendKeys, sendHeader) = (nil, nil, nil, nil)
+        isDiscarded = true
+        (unacknowledgedCount, acknowledgementDeadline) = (0, .max)
+        _ = cryptoOut.release()
         cryptoIn.discard()
         return bytes
     }
@@ -146,10 +163,12 @@ package struct PacketSpace: ~Copyable {
     /// - Parameters:
     ///   - number: Its number, not a duplicate's.
     ///   - isAckEliciting: Whether it wants an acknowledgement.
+    ///   - byteCount: Its size.
     ///   - now: The time.
     ///   - delay: How long the acknowledgement of one packet may wait.
+    ///   - roundTrip: The round trip's estimate; 0 has every second packet acknowledged at once.
     @inline(__always)
-    package mutating func didReceive(_ number: UInt64, isAckEliciting: Bool, now: UInt64, delay: UInt64) {
+    package mutating func didReceive(_ number: UInt64, isAckEliciting: Bool, byteCount: Int = 0, now: UInt64, delay: UInt64, roundTrip: UInt64 = 0) {
         let expected = expectedNumber
         received.insert(number..<(number &+ 1))
         if number >= expected { largestReceivedTime = now }
@@ -158,9 +177,19 @@ package struct PacketSpace: ~Copyable {
         }
         guard isAckEliciting else { return }
         unacknowledgedCount &+= 1
-        // RFC 9000, 13.2.1 and 13.2.2: the second one, or a gap, or a packet from before one, at once.
-        if unacknowledgedCount >= 2 || number != expected {
+        frequency.didReceive(byteCount: byteCount, now: now, roundTrip: roundTrip)
+        // RFC 9000, 13.2.1 and 13.2.2: the second one, or a gap, or a packet from before one, at once. From a sender that has many on their
+        // way at a time, a few more than the second.
+        //
+        // A stream's end is acknowledged at once too, with what came before it. The caller has what it waited for and may not come back until its
+        // next request, and a server left without the acknowledgement would send the end again, and think its path worse than it is. (Over a short
+        // path that costs next to nothing, and the next request, which is likely to follow, brings the acknowledgement for free.)
+        let isEnd = hasStreamEnded && roundTrip >= Pacer.shortestRoundTrip && unacknowledgedCount >= 2
+        hasStreamEnded = false
+        if unacknowledgedCount >= frequency.threshold || number != expected || isEnd {
             acknowledgementDeadline = 0
+        } else if unacknowledgedCount >= 2 {
+            acknowledgementDeadline = min(acknowledgementDeadline, now &+ min(delay, max(roundTrip / 4, 250_000)))
         } else {
             acknowledgementDeadline = min(acknowledgementDeadline, now &+ delay)
         }
@@ -264,5 +293,31 @@ package extension MutableRawSpan {
         guard let count = QUICVarint.quic.byteCount(of: value) else { preconditionFailure("An integer QUIC can't carry") }
         QUICVarint.quic.encode(value, byteCount: count, to: &self, at: position)
         position &+= count
+    }
+}
+
+/// How many packets one ACK frame answers: two, or, from a sender that has more than sixteen on their way, an eighth of what arrived in the last round
+/// trip (a millisecond at least), up to 64 (RFC 9000, 13.2.2, leaves the number to the receiver). Each acknowledgement costs both sides a system call
+/// and more, and seven eighths of a sender's window keep it as busy as all of it does. The number follows a window that shrinks after a round trip,
+/// and until then an acknowledgement waits no longer than a quarter of one.
+package struct AcknowledgementFrequency: BitwiseCopyable, Sendable {
+    package private(set) var threshold = 2
+    /// The bytes of that many packets, or 0 when every second one is acknowledged.
+    package private(set) var burstByteCount = 0
+    private var roundStart: UInt64 = 0
+    private var count = 0
+    private var byteCount = 0
+
+    package init() {}
+
+    @inline(__always)
+    package mutating func didReceive(byteCount: Int, now: UInt64, roundTrip: UInt64) {
+        count &+= 1
+        self.byteCount &+= byteCount
+        guard now &- roundStart >= max(roundTrip, 1_000_000) else { return }
+        // (A pause isn't a round of much: what came before it says nothing of what comes now.)
+        threshold = roundTrip == 0 || now &- roundStart >= 2 &* max(roundTrip, Recovery.granularity) ? 2 : min(max(count / 8, 2), 64)
+        burstByteCount = threshold > 2 ? self.byteCount / count &* threshold : 0
+        (roundStart, count, self.byteCount) = (now, 0, 0)
     }
 }

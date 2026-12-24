@@ -79,13 +79,13 @@ extension TLSClientConnection {
     mutating func advance12() throws(TLSClientError) {
         // Records of TLS 1.3's compatibility mode, dropped before the server chose: in TLS 1.2 there's no such thing.
         guard ignoredRecordCount == 0 else { throw .failed(.unexpectedMessage) }
-        let exchange = handshake.takeOutput(at: .initial)
-        if !exchange.isEmpty, let keys = handshake.tls12?.keys {
-            queuePlain(.handshake, exchange.span.bytes)
+        let exchange = handshake.takeOutput(at: .initial), finished = handshake.takeOutput(at: .handshake)
+        if !finished.isEmpty, let keys = handshake.tls12?.keys {
+            // (Nothing before it in a resumed one.)
+            if !exchange.isEmpty { queuePlain(messages: exchange.span.bytes) }
             let one: InlineArray<1, UInt8> = [1]
             queuePlain(.changeCipherSpec, one.span.bytes)
             records12.writing = TLS12RecordProtection(keys: keys.client, recordLimit: recordLimit)
-            let finished = handshake.takeOutput(at: .handshake)
             try queueSealed12(finished.span.bytes, .handshake)
         }
         guard handshake.status == .complete, let reading = records12.reading else { return }

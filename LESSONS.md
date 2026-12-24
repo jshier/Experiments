@@ -8,7 +8,12 @@ before working in it.
 Where to look:
 
 - An HTTP client (comparing with curl by a table, state that outlives a response, deadlines against a busy peer, compiler hangs around
-  `~Copyable`, Foundation linked unasked): "swurl: curl in Swift in a night (2026-12-23)".
+  `~Copyable`, Foundation linked unasked): "swurl: curl in Swift in a night (2026-12-23)"; racing QUIC and
+  TCP, poll loops that spin, tests on the wrong path: "swurl on the internet…".
+- Waiting for a batch without hanging, a test that a debug build can't fail, a survey's clone that wasn't one: "Batches over TLS, and files written when they change (2026-12-24)".
+- Beating hand-written assembly from Swift (µop fusion, the scheduler undoing an interleaving, empty `asm`): "AES-GCM past the
+  assembly…".
+- QUIC over many datagrams, `-Z` on one kqueue, copies of large `~Copyable` structures, early data: "Every TLS method, QUIC in batches…".
 - The small formats' day (2026-12-22): LZW without back references, guess or compute, a `~Copyable` value moved whole: "ZIP's old methods…"; space a
   slowly growing file keeps: "A file that grows slowly…"; finding main-thread file calls, TCA26 tasks by ID, `terminate` twice: "File system calls on
   the main thread"; counts that follow timing, context switches, a shell in a measurement, a trait in an update: "Allocations that follow the clock…".
@@ -4475,3 +4480,89 @@ Numbers: `swurl/RESULTS.md`. Design: `swurl/ARCHITECTURE.md`. Plan and review: `
 - **`Tools/compare-runs` sends output to a file**, so a "pipe" row needs its own: `exec TOOL … > >(exec cat > /dev/null)` keeps the tool the process measured.
 - **Give the other libraries their best API**: a delegate that counts, not URLSession's `data(from:)`, which gathers the body; AsyncHTTPClient on NIO's sockets as well as its
   default on macOS, Network.framework (100 MB in 14 ms and 172).
+
+## swurl on the internet, uploads, and a race of two protocols (2026-12-23, M1 Max)
+
+Numbers: `swurl/RESULTS.md`. Plan and what its review changed: `Writeups/Swurl-Next-Plan-2026-12-23.md`.
+
+- **The first answer isn't a connection.** The plan let QUIC win the race once the server had answered, and closed TCP. Anyone on the way can write a first packet, and the
+  rest of a handshake can be lost: keep the loser until the winner is really through. Count the patience from the *first* answer; counted from the last, a peer that repeats
+  one datagram holds the other protocol back for good.
+- **A socket that's ready and that nobody takes wakes every `poll`.** Keeping a TCP winner while another attempt stayed in the poll set took 2.7 s of CPU in 4 s, with every
+  test passing. Whatever leaves the race leaves the poll set, and a time that's only relevant in one state mustn't shorten the wait in another.
+- **Decide in a value that's given the time, and do it elsewhere.** `ProtocolRace` has no sockets, so 0 ms, short deadlines, ties, and "refused, then a late answer" are tests of
+  microseconds. What the value can't show (the poll loop) needs a proxy that misbehaves: both defects above were found with one.
+- **`Deadline(after: 0)` is "none"** (as in curl's options): a delay computed from an option can be 0, which would have meant never.
+- **Check that a test takes the path it's about.** A comparison of uploads "from memory" sent a file (`--data-binary @FILE` isn't read into memory; 2.8 MiB of peak memory told), and tests of
+  HTTP/2 ran over HTTP/1.1, since the option that offers it is off by default. Assert the protocol, and break the code once to see each case fail.
+- **A script that builds and then tests must stop when the build fails**: `swift test --skip-build` runs yesterday's tests and passes.
+- **Copies aren't always the cost.** Not copying a 20 MB body saved a tenth of an HTTP/2 upload's CPU time; `send`s of 128 KB in place of 64 saved about as much again. Without TLS nothing could be saved: 90 combinations of send size, `SO_SNDBUF`, `SO_SNDLOWAT`, and blocking in bare C were no faster.
+- **Which roots are trusted shows only on the internet**: example.com's chain ends at one that's missing from macOS's `/etc/ssl/cert.pem`.
+
+## AES-GCM past the assembly, and uploads past AsyncHTTPClient (2026-12-23, M1 Max)
+
+Numbers: `CryptoComparison/RESULTS.md`, `swurl/RESULTS.md`. Plan: `Writeups/AES-GCM-Upload-Plan-2026-12-23.md`.
+
+- **Read the machine code for the order, not only the mix.** The source interleaved AES rounds with GHASH; LLVM's scheduler had put each block's ten rounds in a row, with the same
+  instructions. An empty `asm` statement with the values as operands is no instruction and keeps the order: most of 64 → 41 cycles a group, at equal instruction counts.
+- **Fusion decides which algorithm is cheaper.** `pmull` and the `eor` right after it are one µop only if the `eor` overwrites the product's register. Then schoolbook (four products, free XORs)
+  beats Karatsuba (three products, more XORs), and `eor3`, one instruction for two XORs, loses to two fused `eor`s. LLVM picks the register: one instruction of inline assembly ties it.
+- **Hand-written assembly isn't the bound.** Probes of each layout and each pair (timing only, generated) showed a floor of 39–41 cycles, below BoringSSL's 49, before any Swift was written.
+- **Data just stored is slow to load again**: hashing the group before the last one, not the last, saved 2–3 cycles a group.
+- **A `--require` gate passes if any one loop of the function does**, and a function with a body per key size has several: a forbid-only row checks them all.
+- **Check that the row compared is the one named.** A filter ending in `AsyncHTTPClient$` matched the default client, never "AsyncHTTPClient (POSIX)", and the table said POSIX: the default takes
+  1.7 to 12 times the CPU time. Another session, reading the script beside the table, saw it.
+- **Check that the binary compared is the current one.** AES-GCM figures in swurl's results had come from an old build of the comparison and were wrong.
+- **State captured by nested functions or closures brings dynamic exclusivity checks** into a hot loop: written flat, with values copied into locals, there are none.
+- **Tune the sizes again after the hot loop changes.** 1 MB batches were worth 9% of an upload with the old AES-GCM, and 512 KB 4% with the new one: the plan's 1 MB became 512 KB.
+- **A zero-tolerance instruction threshold can fail by the process, not the code**: two swurl rows land 4,096 instructions apart from run to run, in the committed code as well (`SwurlBenchmarks`'
+  Request head and Response). Run the old and the new program in turn before believing either.
+
+## Every TLS method, QUIC in batches, and many transfers on one thread (2026-12-24, M1 Max)
+
+Numbers: `CryptoComparison/RESULTS.md`, `swurl/RESULTS.md`. Plan: `Writeups/Crypto-HTTP-Night-Plan-2026-12-23.md`.
+
+- **A QUIC stream's receive window needs two round trips' worth, not one**: after a loss nothing is read for a round trip, and the server stands still when the window is full. A trace of a relay's traffic per round
+  trip showed it in a minute (one row next to empty); guesses about acknowledgements didn't, and measured as nothing once the window was right. Test against a second server (Caddy): nginx never filled the path.
+- **"Readable" isn't "an answer"**: a TLS ticket or a proxy's frame makes the socket readable, and a blocking receive then waits past every time limit. Wait for the layer above to have something, and look at the clock
+  before going round again. The same for wake-ups: whatever reads a connection has to look for a window that came along, in every place that reads.
+- **A request that moves to another connection takes its old stream number along**: `-Z`'s table preferred a transfer's QUIC stream to its HTTP/2 one, and an early HTTP/3 attempt that failed left it set, so the answer on HTTP/2 stream 3
+  was dropped and the transfer hung until `-m`. What identifies a transfer on a connection is set, both kinds, where a stream is opened. The test needs a server whose UDP goes quiet for its second client (`DatagramRelay`),
+  and a filler request that a gate releases: found by a reviewer, not by any suite.
+- **A second attempt has what the first left of its time**: `--connect-timeout` started over after a fallback, and those waiting behind a handshake that timed out queued for the next one.
+- **Events already queued come before the socket's error**: a handshake's helper had the whole answer in QUIC's queue when the next `recvmsg` said ECONNREFUSED. Read events first, on every path that can throw.
+- **Loopback datagrams on macOS are delivered by a kernel thread**, possibly after their sender has exited, and a refusal can overtake them: a test server that ends must wait for the client, or send something of its own last.
+- **AddressSanitizer in `swift test` stops at an `#expect(optionalUInt64 == literal)`** (Swift 6.4.4: Swift Testing's thunk copies 9 bytes from an 8-byte slot, "thread T-1", no stack). `Tools/debuggable` on a copy of
+  `swiftpm-testing-helper` gives lldb the stack; `ASAN_OPTIONS=replace_intrin=0` gets past it, instrumented loads and stores still checked.
+- **Lists of what's revoked fail closed**: `try?` around reading them dropped good lists because of one bad block, and a check inside a "make it once" block was skipped for the second user of the cache.
+- **Swift 6.4 copies a large `~Copyable` structure to call a nonmutating method on it** (as a class's property, a `borrowing` parameter, or `self` in a mutating method), if it could load it whole: 7 KB of
+  `memcpy` for each question a QUIC connection was asked, 30% of a profile. A stored existential makes the type address-only and the copies go (Bytes' `StaysInPlace`: 148 → 93 M instructions for 1,000 small HTTP/3
+  requests). Look for `memcpy` under getters in a profile. Likewise, `.span` of an `InlineArray` stored in a class can copy the array, secrets included.
+- **Reading back what was just stored costs a GCM of a few blocks more than its rounds**: 222 or 269 cycles for 192 bytes, by where the stack happened to be. Hash what's in registers.
+- **Values with many arrays are dear to copy even when nothing in them changes**: options copied five times for each request, and read through a property wrapper from another module, were a third of a small request.
+  Share them copy-on-write, and read a parser's wrappers once. A profile hides it: retains, `memmove`, `outlined copy`, and `<deduplicated_symbol>` each look small, so add them up by caller.
+- **Check a library for work that grows with the square of its input** before giving it thousands of anything: argument-parser copies the set of an option's places for each value (2,000 URLs: 8 G instructions).
+- **A call for one block pays for all that LLVM hoists out of the loop over blocks**: 40 round-constant vectors loaded and spilled were 13% of a 64-byte SHA-512. Look at what comes before the loop, not just in it;
+  an index hidden from the optimizer keeps a table's loads inside.
+- **Two carry chains beat a better product.** P-256's product was ahead of BoringSSL's and its point formulas behind: independent products written next to one another gained 7–10% at equal instruction counts.
+- **A datagram a system call is most of QUIC's cost**: `recvmsg_x` took 100 MB in 2,260 calls instead of 45,773. `NOTE_LOWAT` on the socket does the same for the event loop's wake-ups.
+- **Loopback UDP arrives a little later than `send` returns**: a test that reads right after sending must `poll` first.
+- **Register `EVFILT_USER` when the queue is made**: a wake-up triggered before it's registered is lost, and the loop waits for good.
+- **Benchmarks of new connections run this Mac out of its 16 K local ports**, nginx's own to its upstream too: what fails then is another row. `netstat -an -p tcp | grep -c TIME_WAIT` tells.
+- **Early data that got no answer isn't safe to repeat.** A server that hangs up may have acted on it. Only a server that showed it couldn't read it (an alert, an older version) gets it again by itself.
+- **A comparison with curl fails when curl is starved**: brew's curl missed its own one-second wait for `100 Continue` at a load of 60. Give both a longer time rather than repeat the test.
+
+
+## Batches over TLS, and files written when they change (2026-12-24)
+
+`swurl/RESULTS.md`, "2026-12-24: TLS downloads in batches"; plan in `Writeups/Swurl-Performance-Plan-2026-12-24.md`.
+
+- **A low-water mark needs an end of its own.** `NOTE_LOWAT` with a timeout of 2 ms makes every wrong guess (about the body, the window, the socket's buffer) cost that, not a hang. `SO_RCVLOWAT` has no timeout and stays on the socket.
+- **`SO_RCVBUF` isn't what a socket holds.** A new connection said 408,300 and its sender stalled with 131,072 bytes readable; with 20-byte writes 44,864. Begin low, halve after a wait that expired, double after some that didn't.
+- **Give a wait a time, not a size.** "What comes in a millisecond at the rate things come at" is 8 KB at 100 Mbit/s and 192 KB on loopback, and nothing for a small request. The gain was largest on a link of 40 to 400 MB/s (a half to three quarters of the cycles), which loopback alone
+  doesn't show: there the client is seldom idle. A relay that paces the bytes took 40 lines of C.
+- **Break the code to see the test fail, always.** The test of stalls passed with a wait of 100 s in place: in a debug build records open so slowly that no server ever looked fast, so nothing waited. An option for tests that says how fast the server is made it hang as it should.
+- **Benchmark each size.** AES-GCM's short paths looked like a gain for every short record. Copy-then-seal saves a fifth at 16 and 40 bytes and costs 3 to 5% at 100 and 200.
+- **Alternate the order, not only the programs.** 1,000 handshakes had the new program 35% slower, always second; with the order alternating it was faster.
+- **A copy of a tree may hold links into it.** A survey's "clone" was made with `rsync`, which copied `Sources`, a symbolic link to the live tree: an experiment in it changed three live files, and the report said nothing had been edited. Look for links in a clone
+  (`find CLONE -type l`), and after every read-only agent for files newer than its start in the live tree (`find … -newermt`).

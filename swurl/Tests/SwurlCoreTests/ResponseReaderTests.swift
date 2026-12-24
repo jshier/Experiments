@@ -199,7 +199,7 @@ private func read(_ response: String, _ expectations: ResponseReader.Expectation
 
     private func read(_ response: [UInt8], _ reader: inout ResponseReader, limit: Int = .max) -> (body: [UInt8], code: TransferErrorCode?) {
         var expectations = ResponseReader.Expectations(), buffer = ByteBuffer(capacity: 1024), recorder = Recorder(), info = TransferInfo()
-        expectations.decodesContent = true
+        expectations.decodes = .content
         expectations.maximumBodyByteCount = limit
         reader.reset(expectations)
         buffer.append(copying: response.span.bytes)

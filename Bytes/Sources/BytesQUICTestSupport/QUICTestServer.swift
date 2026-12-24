@@ -39,6 +39,10 @@ package final class QUICTestServer {
         package var confirmsHandshake = true
         /// Whether the first ClientHello gets a HelloRetryRequest (for `tls.group`, with `tls.cookie`).
         package var asksAgain = false
+        /// Whether early data is taken with a session in `tls.sessions`.
+        package var acceptsEarlyData = false
+        /// Whether 0-RTT packets that come before their ClientHello are kept until it's there; or lost.
+        package var keepsEarlyPackets = true
 
         package init() {
             tls.applicationProtocol = "h3"
@@ -95,6 +99,8 @@ package final class QUICTestServer {
     package let options: Options
     package var tls: TestServer
     var spaces = [Space(), Space(), Space()]
+    /// The token of every Initial packet that came.
+    package private(set) var initialTokens: [[UInt8]] = []
     /// The client's destination connection ID in its first packet.
     package private(set) var originalDestination: [UInt8]?
     package private(set) var clientParameters: QUICTransportParameters?
@@ -112,6 +118,17 @@ package final class QUICTestServer {
     package private(set) var violations: [String] = []
     /// Every frame type received, by level.
     package private(set) var frameTypes: [Set<UInt64>] = [[], [], []]
+
+    // Early data.
+    private var earlyKeys: QUICPacketKeys?
+    private var earlyHeader: QUICHeaderProtection?
+    private var waitingEarlyPackets: [([UInt8], Int)] = []
+    private var isReadingEarly = false
+    /// The 0-RTT packets that came, whether or not they were read, and those that were.
+    package private(set) var earlyPacketCount = 0, readEarlyPacketCount = 0
+    private var firstFullNumber = UInt64.max
+    /// The destination connection IDs they had.
+    package private(set) var earlyDestinations: Set<[UInt8]> = []
     package private(set) var retiredConnectionIDs: [UInt64] = []
     package private(set) var pathResponses: [[UInt8]] = []
     package private(set) var receivedPacketCount = 0
@@ -200,10 +217,11 @@ package final class QUICTestServer {
             case .initial:
                 // Any byte may be damaged: what the first packet says is believed once one authenticates.
                 let count = receivedPacketCount, isFirst = spaces[0].received.isEmpty
+                initialTokens.append(token)
                 if let expected = options.retryToken {
                     // The token ends with the ID the client made up.
                     guard token.starts(with: expected) else {
-                        if token.isEmpty { sendRetry(expected + destination, to: destination) }
+                        if isFirst { sendRetry(expected + destination, to: destination) } // One from before, or none.
                         continue
                     }
                     if isFirst {
@@ -223,10 +241,38 @@ package final class QUICTestServer {
                 let count = receivedPacketCount
                 receivePacket(&packet, numberOffset: numberOffset, level: 1, now: now)
                 if receivedPacketCount > count, destination != connectionID { violations.append("A Handshake packet to another connection ID") }
+            case .zeroRTT:
+                earlyPacketCount += 1
+                earlyDestinations.insert(destination)
+                if earlyKeys != nil {
+                    receiveEarlyPacket(&packet, numberOffset: numberOffset, now: now)
+                } else if spaces[1].sendKeys == nil, options.keepsEarlyPackets { waitingEarlyPackets.append((packet, numberOffset)) }
             default: break // Not authenticated: damage makes any type of any packet.
             }
         }
         if hasInitial, datagram.count < 1200 { violations.append("An Initial packet in \(datagram.count) bytes") }
+        guard spaces[1].sendKeys != nil, !waitingEarlyPackets.isEmpty else { return }
+        for (packet, numberOffset) in waitingEarlyPackets where earlyKeys != nil {
+            var packet = packet
+            receiveEarlyPacket(&packet, numberOffset: numberOffset, now: now)
+        }
+        waitingEarlyPackets = []
+    }
+
+    private func receiveEarlyPacket(_ packet: inout [UInt8], numberOffset: Int, now: UInt64) {
+        let expected = spaces[2].received.last?.upperBound ?? 0
+        guard let header = Self.unmask(&packet, numberOffset: numberOffset, expected: expected, protection: &earlyHeader!),
+              let payload = Self.open(packet, header: header.payload, number: header.number, keys: &earlyKeys!) else { return }
+        receivedPacketCount += 1
+        if header.number > firstFullNumber { violations.append("A 0-RTT packet after a 1-RTT one") }
+        guard !spaces[2].received.contains(header.number) else { return }
+        readEarlyPacketCount += 1
+        spaces[2].received.insert(header.number..<(header.number + 1))
+        isReadingEarly = true
+        defer { isReadingEarly = false }
+        do {
+            if try receiveFrames(payload, level: 2, now: now) { spaces[2].owesAcknowledgement = true }
+        } catch { violations.append("0-RTT frames that don't parse: \(hex(payload.prefix(64)))") }
     }
 
     package static func header(_ packet: [UInt8]) -> (destination: [UInt8], source: [UInt8], token: [UInt8], end: Int, numberOffset: Int, type: QUICPacket.LongType)? {
@@ -268,6 +314,7 @@ package final class QUICTestServer {
             if sendPhase != receivePhase { updateKeys() }
         }
         receivedPacketCount += 1
+        if level == 2 { firstFullNumber = min(firstFullNumber, header.number) }
         guard !spaces[level].received.contains(header.number) else { return }
         spaces[level].received.insert(header.number..<(header.number + 1))
         do {
@@ -312,6 +359,8 @@ package final class QUICTestServer {
             if type != 0 { frameTypes[level].insert(type) }
             if type != 0, type != 2, type != 0x1C, type != 0x1D { wantsAnswer = true }
             if level < 2, ![0, 1, 2, 6, 0x1C].contains(type) { violations.append("Frame \(type) at level \(level)") }
+            // RFC 9000, 12.4 and 12.5.
+            if isReadingEarly, [2, 3, 6, 7, 0x19, 0x1B, 0x1E].contains(type) { violations.append("Frame \(type) in a 0-RTT packet") }
             switch type {
             case 0x00, 0x01: break
             case 0x02:
@@ -440,6 +489,10 @@ package final class QUICTestServer {
             options.editEncodedParameters?(&encoded)
             tls.options.transportParameters = encoded
             try queueCrypto(tls.serverHello(for: message), level: 0)
+            if options.acceptsEarlyData, tls.resumed != nil, firstHelloByteCount == 0, offer[42] == [] {
+                tls.options.earlyDataAnswer = []
+                (earlyKeys, earlyHeader) = (QUICPacketKeys(secret: tls.clientEarly!), QUICHeaderProtection(secret: tls.clientEarly!))
+            }
             queueCrypto(Array(tls.flight().joined()), level: 1)
             spaces[1].setKeys(receive: tls.clientHandshake!, send: tls.serverHandshake!)
             (receiveSecret, sendSecret) = (tls.clientApplication!, tls.serverApplication!)
@@ -451,8 +504,15 @@ package final class QUICTestServer {
                 return
             }
             isHandshakeComplete = true
+            tls.finish(with: message)
             if options.confirmsHandshake { inject([0x1E]) }
         }
+    }
+
+    /// Gives the client a ticket, once the handshake is complete, and returns what to know it by later.
+    package func give(_ ticket: TestServer.Ticket) -> TestSession {
+        queueCrypto(ticket.message, level: 2)
+        return tls.session(ticket)
     }
 
     private static func id(_ bytes: [UInt8]) -> QUICConnectionID { QUICConnectionID(bytes.span.bytes) }

@@ -48,6 +48,22 @@ import Testing
         }
     }
 
+    /// One without room has no memory until it's given some.
+    @Test func aBufferOfNothing() {
+        var buffer = ByteBuffer(capacity: 0)
+        let isFull = buffer.isFull
+        #expect(isFull && buffer.isEmpty && buffer.capacity == 0 && buffer.unread.byteCount == 0)
+        buffer.append(copying: [UInt8]().span.bytes)
+        buffer.consume(0)
+        buffer.removeAll()
+        buffer.compact()
+        let room = buffer.fill { $0.freeCapacity }
+        #expect(room == 0)
+        buffer.reserveCapacity(4)
+        buffer.append(copying: Self.bytes([1, 2, 3]).span.bytes)
+        #expect([UInt8](copying: buffer.unread) == [1, 2, 3] && buffer.freeCapacity == 1 && buffer.compactionThreshold == 2)
+    }
+
     // MARK: - reserveCapacity(_:)
 
     /// Growth keeps the unread bytes, whatever their offset, and moves them to the front.

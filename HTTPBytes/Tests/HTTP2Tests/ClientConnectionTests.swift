@@ -229,6 +229,8 @@ enum Server {
         Exchange(name: "CONNECT ignores content-length", requests: ["CONNECT"],
                  input: Server.headers([":status": "200", "content-length": "1"]) + Server.data(end: true, "tunnel"),
                  log: ["1 200", "1 content-length: 1", "1 head -", "1 data tunnel", "1 end"]),
+        Exchange(name: "CONNECT takes any success", requests: ["CONNECT"], input: Server.headers([":status": "204"]) + Server.data(end: true, "tunnel"),
+                 log: ["1 204", "1 head -", "1 data tunnel", "1 end"]),
         Exchange(name: "interim, padding, trailers",
                  input: Server.headers([":status": "103", "link": "a"]) + Server.headers([":status": "100"]) + Server.headers([":status": "200"])
                      + Server.padded("hel", padding: 3) + Server.padded("", padding: 0) + Server.padded("lo", padding: 255) + Server.headers(end: true, ["checksum": "1"]),

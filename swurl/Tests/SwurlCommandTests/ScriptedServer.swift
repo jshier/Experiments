@@ -13,6 +13,10 @@ final class ScriptedServer: Sendable {
         case readRequest
         /// Reads up to the end of a head: what follows stays unread.
         case readHead
+        /// Reads so many bytes, noted in hexadecimal digits as if they were a request's head.
+        case read(Int)
+        /// Reads a SOCKS5 greeting, whose second byte counts the rest, noted without GSSAPI (1): brew's curl has that, swurl hasn't.
+        case readGreeting
         /// Reads the body the last head read announced.
         case readBody
         case send([UInt8])
@@ -203,6 +207,12 @@ final class ScriptedServer: Sendable {
                 case .readRequest: if readHead() { readBody() }
                 case .readHead: readHead()
                 case .readBody: readBody()
+                case let .read(count): read(count)
+                case .readGreeting:
+                    while received.count - used < 2 || received.count - used < 2 + Int(received[used + 1]) { guard receive() else { return } }
+                    let end = used + 2 + Int(received[used + 1]), methods = received[(used + 2)..<end].filter { $0 != 1 }
+                    received.replaceSubrange((used + 1)..<end, with: [UInt8(methods.count)] + methods)
+                    read(2 + methods.count)
                 case let .send(bytes): send(bytes[...])
                 case let .sendInPieces(bytes, size):
                     for start in stride(from: 0, to: bytes.count, by: size) {
@@ -251,6 +261,14 @@ final class ScriptedServer: Sendable {
                 searched = max(used, received.count - 3)
                 guard receive() else { return false }
             }
+        }
+
+        private mutating func read(_ count: Int) {
+            while received.count - used < count { guard receive() else { return } }
+            let digits = received[used..<(used + count)].map { String($0 >> 4, radix: 16) + String($0 & 15, radix: 16) }.joined()
+            let note = [UInt8]("BYTES \(digits)\r\n\r\n".utf8)
+            received.replaceSubrange(used..<(used + count), with: note)
+            used += note.count
         }
 
         @discardableResult private mutating func readBody(echoing: Bool = false) -> Bool {
@@ -337,7 +355,7 @@ struct RecordedHead {
 }
 
 /// A condition variable: threads wait until something is so, woken by whoever may have made it so.
-private final class Signal: @unchecked Sendable {
+final class Signal: @unchecked Sendable {
     private let mutex = UnsafeMutablePointer<pthread_mutex_t>.allocate(capacity: 1)
     private let condition = UnsafeMutablePointer<pthread_cond_t>.allocate(capacity: 1)
 

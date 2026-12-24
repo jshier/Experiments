@@ -1,0 +1,96 @@
+#!/bin/bash
+# Servers that staple a statement about their certificate (OCSP), or a wrong one, or none, for `--cert-status`'s tests (`mise run test`): brew's nginx, over
+# TCP and QUIC. The name asked for, `NAME.stapled.test`, chooses the statement.
+# Usage: stapling DIRECTORY PORT. The directory gets everything it writes: `root.pem` is the root to trust.
+set -euo pipefail
+mkdir -p "$1/temporary"
+cd "$1"
+printf '%s\n' '[req]' 'distinguished_name = dn' '[dn]' '[authority]' 'basicConstraints = critical, CA:TRUE' 'subjectKeyIdentifier = hash' \
+    '[server]' 'subjectAltName = DNS:*.stapled.test, DNS:*.stapled.localhost' '[responder]' 'extendedKeyUsage = OCSPSigning' '[plain]' 'keyUsage = digitalSignature' > cnf
+
+key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1.key"; }
+# issue NAME EXTENSIONS ISSUER
+issue() {
+    key "$1"
+    openssl req -config cnf -new -key "$1.key" -subj "/CN=$1" -out request
+    openssl x509 -req -in request -CA "$3.pem" -CAkey "$3.key" -extfile cnf -extensions "$2" -days 7 -out "$1.pem"
+}
+for name in root stranger; do
+    key $name
+    openssl req -config cnf -x509 -new -key $name.key -subj "/CN=$name" -extensions authority -days 7 -out $name.pem
+done
+issue middle authority root
+issue server server middle
+issue responder responder middle
+issue plain plain middle
+issue uncle responder root
+cat server.pem middle.pem > chain.pem
+
+# (openssl ocsp makes only statements that are good now.)
+cat > make.pl <<'PERL'
+use strict; use warnings; use POSIX qw(strftime);
+my ($self, $middle, $middleKey, $middle256, $middleKey256, $serial) = @ARGV;
+sub element { my ($tag, @parts) = @_; my $all = join '', @parts; my $n = length $all; chr($tag) . ($n < 128 ? chr $n : $n < 256 ? "\x81" . chr $n : "\x82" . pack 'n', $n) . $all }
+sub when { element(0x18, strftime('%Y%m%d%H%M%SZ', gmtime(time + $_[0]))) }
+sub name { element(0x30, element(0x31, element(0x30, "\x06\x03\x55\x04\x03", element(0x0C, $_[0])))) }
+sub certificate { my $der = `openssl x509 -in $_[0].pem -outform DER`; $der }
+my $sha1 = element(0x30, "\x06\x05\x2B\x0E\x03\x02\x1A", "\x05\x00"), my $sha256 = element(0x30, "\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01");
+my $day = 86400;
+my %status = (good => "\x80\x00", unknown => "\x82\x00", revoked => element(0xA1, when(-$day), element(0xA0, "\x0A\x01\x01")), plain => element(0xA1, when(-$day)));
+sub single {
+    my %a = (status => 'good', this => -3600, next => $day, serial => $serial, hash => 1, @_);
+    my $id = $a{hash} == 1 ? element(0x30, $sha1, element(4, pack 'H*', $middle), element(4, pack 'H*', $middleKey), element(2, pack 'H*', $a{serial}))
+        : element(0x30, $sha256, element(4, pack 'H*', $middle256), element(4, pack 'H*', $middleKey256), element(2, pack 'H*', $a{serial}));
+    element(0x30, $id, $status{$a{status}}, when($a{this}), defined $a{next} ? element(0xA0, when($a{next})) : '')
+}
+sub statement {
+    my ($file, $singles, %a) = (@_);
+    my $signer = $a{signer} // 'middle';
+    my $by = $a{key} ? element(0xA2, element(4, pack 'H*', $middleKey)) : element(0xA1, name($signer));
+    my $data = element(0x30, $by, when(-3600), element(0x30, @$singles));
+    open my $out, '>', 'data' or die; print $out $data; close $out;
+    my $signature = `openssl dgst -sha256 -sign $signer.key data`;
+    substr($signature, -1) = chr(1 ^ ord substr $signature, -1) if $a{forged};
+    my $basic = element(0x30, $data, element(0x30, "\x06\x08\x2A\x86\x48\xCE\x3D\x04\x03\x02"), element(3, "\0", $signature), $a{certificates} ? element(0xA0, element(0x30, map { certificate($_) } @{$a{certificates}})) : '');
+    write_response($file, element(0x30, "\x0A\x01\x00", element(0xA0, element(0x30, "\x06\x09\x2B\x06\x01\x05\x05\x07\x30\x01\x01", element(4, $basic)))));
+}
+sub write_response { open my $out, '>', "$_[0].der" or die; print $out $_[1]; close $out }
+statement('good', [single()]); statement('key', [single()], key => 1); statement('several', [single(serial => '05', status => 'revoked'), single()]);
+statement($_, [single(status => $_)]) for qw(revoked plain unknown);
+statement('other', [single(serial => '05')]); statement('sha256', [single(hash => 256)]);
+statement('expired', [single(this => -2 * $day, next => -$day)]); statement('old', [single(this => -5 * $day)]); statement('recent', [single(this => -3 * $day, next => undef)]);
+statement('future', [single(this => 3600)]);
+statement('forged', [single()], forged => 1);
+statement('delegated', [single()], signer => 'responder', certificates => ['responder']);
+statement('missing', [single()], signer => 'responder');
+statement('undelegated', [single()], signer => 'plain', certificates => ['plain']);
+statement('stranger', [single()], signer => 'stranger', certificates => ['stranger']);
+statement('uncle', [single()], signer => 'uncle', certificates => ['uncle']);
+statement('own', [single()], signer => 'server');
+statement('root', [single()], signer => 'root');
+statement('nothing', []);
+write_response('trylater', element(0x30, "\x0A\x01\x03")); write_response('odd', element(0x30, "\x0A\x01\x09")); write_response('hollow', element(0x30, "\x0A\x01\x00"));
+PERL
+hashes() { openssl x509 -in middle.pem -noout -ocspid | sed 's/.*: //'; }
+name256=$(perl -e 'my $s = "middle"; my $e = sub { chr($_[0]) . chr(length $_[1]) . $_[1] }; print $e->(0x30, $e->(0x31, $e->(0x30, "\x06\x03\x55\x04\x03" . $e->(0x0C, $s))))' | openssl dgst -sha256 -r | cut -d' ' -f1)
+key256=$(openssl x509 -in middle.pem -noout -pubkey | openssl pkey -pubin -outform DER | tail -c 65 | openssl dgst -sha256 -r | cut -d' ' -f1)
+perl make.pl - $(hashes) "$name256" "$key256" "$(openssl x509 -in server.pem -noout -serial | cut -d= -f2)"
+
+# What `--doh-url` asks for (at `NAME.stapled.localhost`: curl's `--resolve` says nothing of that server): 127.0.0.1, whatever the name (nobody.example).
+printf '\0\0\201\200\0\1\0\1\0\0\0\0\6nobody\7example\0\0\1\0\1\300\14\0\1\0\1\0\0\0\74\0\4\177\0\0\1' > dns
+port=$2
+servers=$(for name in none *.der; do
+    name=${name%.der}
+    echo "server { listen 127.0.0.1:$port ssl; listen 127.0.0.1:$port quic; http2 on; server_name $name.stapled.test $name.stapled.localhost; ssl_certificate $PWD/chain.pem; ssl_certificate_key $PWD/server.key;
+        $([ "$name" = none ] || echo "ssl_stapling on; ssl_stapling_file $PWD/$name.der;") location = /dns { root $PWD; error_page 405 =200 /dns; default_type application/dns-message; } location / { return 200 \"$name \$server_protocol \$ssl_session_reused \$connection_requests\\n\"; } }"
+done)
+cat > nginx.conf <<CONF
+daemon off; worker_processes 1; pid $PWD/nginx.pid; error_log $PWD/errors.txt;
+events { worker_connections 256; }
+http {
+  access_log off; client_body_temp_path $PWD/temporary; proxy_temp_path $PWD/temporary; fastcgi_temp_path $PWD/temporary;
+  uwsgi_temp_path $PWD/temporary; scgi_temp_path $PWD/temporary; server_names_hash_bucket_size 128;
+  $servers
+}
+CONF
+exec nginx -e "$PWD/errors.txt" -c "$PWD/nginx.conf"

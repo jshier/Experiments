@@ -1,0 +1,98 @@
+#!/bin/bash
+# Servers whose certificates are good, revoked, or can't be known to be either, for `--crlfile`'s tests (`mise run test`): brew's nginx, over TCP and QUIC, which
+# is an `https` proxy too. The name asked for chooses the certificate.
+# Usage: revocation DIRECTORY PORT. The directory gets everything it writes: `root.pem` is the root to trust, `*.crl` the revocation lists.
+set -euo pipefail
+mkdir -p "$1/temporary"
+cd "$1"
+{
+    printf '[req]\ndistinguished_name = dn\n[dn]\n[authority]\nbasicConstraints = critical, CA:TRUE\nsubjectKeyIdentifier = hash\nkeyUsage = critical, keyCertSign, cRLSign\n'
+    printf '[silent]\nbasicConstraints = critical, CA:TRUE\nsubjectKeyIdentifier = hash\nkeyUsage = critical, keyCertSign\n'
+    printf '[server]\nsubjectAltName = $ENV::NAMES\n[list]\nauthorityKeyIdentifier = keyid\n[plain]\n'
+    for authority in root middle revoked-middle silent-middle; do
+        : > $authority.txt
+        printf '[%s]\ndatabase = %s.txt\ncertificate = %s.pem\nprivate_key = %s.key\ndefault_md = sha256\n' $authority $authority $authority $authority
+    done
+    # The same name with another key.
+    : > impostor.txt
+    printf '[impostor]\ndatabase = impostor.txt\ncertificate = impostor.pem\nprivate_key = impostor.key\ndefault_md = sha256\n'
+} > cnf
+export NAMES=DNS:none.test
+
+key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1.key"; }
+# issue NAME COMMON-NAME EXTENSIONS ISSUER [OPTION...]
+issue() {
+    key "$1"
+    openssl req -config cnf -new -key "$1.key" -subj "/CN=$2" -out request
+    openssl x509 -req -in request -CA "$4.pem" -CAkey "$4.key" -extfile cnf -extensions "$3" -out "$1.pem" "${@:5}"
+}
+# list FILE ISSUER [OPTION...]
+list() { openssl ca -config cnf -name "$2" -gencrl -crldays 7 -crlexts list -out "$1.crl" "${@:3}"; }
+
+key root
+openssl req -config cnf -x509 -new -key root.key -subj "/CN=root" -extensions authority -days 7 -out root.pem
+key impostor
+openssl req -config cnf -x509 -new -key impostor.key -subj "/CN=middle" -extensions authority -days 7 -out impostor.pem
+issue middle middle authority root -days 7
+issue revoked-middle revoked-middle authority root -days 7
+issue silent-middle silent-middle silent root -days 7
+NAMES=DNS:good.test,DNS:good.localhost,DNS:localhost,IP:127.0.0.1 issue good good server middle -days 7
+NAMES=DNS:revoked.test,DNS:revoked.localhost issue revoked revoked server middle -days 7
+NAMES=DNS:old.test issue old old server middle -not_before 20200101000000Z -not_after 20210101000000Z
+NAMES=DNS:below.test issue below below server revoked-middle -days 7
+NAMES=DNS:silent.test issue silent silent server silent-middle -days 7
+key self
+NAMES=DNS:self.test openssl req -config cnf -x509 -new -key self.key -subj "/CN=self" -extensions server -days 7 -out self.pem
+for name in good revoked old; do cat middle.pem >> $name.pem; done
+cat revoked-middle.pem >> below.pem
+cat silent-middle.pem >> silent.pem
+
+list earlier middle -crl_lastupdate 20250101000000Z -crl_nextupdate 20490101000000Z
+openssl ca -config cnf -name root -revoke revoked-middle.pem
+openssl ca -config cnf -name middle -revoke revoked.pem -crl_reason keyCompromise
+openssl ca -config cnf -name middle -revoke old.pem
+for authority in root middle revoked-middle silent-middle; do list $authority $authority; done
+list expired middle -crl_lastupdate 20200101000000Z -crl_nextupdate 20210101000000Z
+list future middle -crl_lastupdate 20490101000000Z -crl_nextupdate 20491231000000Z
+openssl ca -config cnf -name impostor -gencrl -crldays 7 -out impostor.crl
+cat root.crl middle.crl revoked-middle.crl silent-middle.crl > all.crl
+cat root.pem all.crl > mixed.crl
+cat root.crl earlier.crl > before.crl
+for name in expired future impostor; do cat root.crl $name.crl > with-$name.crl; done
+openssl crl -in middle.crl -outform DER -out der.crl
+{ cat root.crl; sed 's/^MI/!!/' middle.crl; } > damaged.crl
+{ cat root.crl; sed '$d' middle.crl; } > cut.crl
+: > empty.crl
+# Lists of which a later one is no good, with a root and in a folder; and one that's still in force from before the revocation.
+cat all.crl damaged.crl > partly.crl
+cat root.pem partly.crl > partly.pem
+# Folders as `openssl rehash` makes them, without lists and with.
+mkdir -p folder listed part
+cp root.pem "folder/$(openssl x509 -in root.pem -noout -hash).0"
+cp folder/* listed
+cp folder/* part
+cp partly.crl "part/$(openssl x509 -in middle.pem -noout -hash).r0"
+cp root.crl "listed/$(openssl x509 -in root.pem -noout -hash).r0"
+cp middle.crl "listed/$(openssl x509 -in middle.pem -noout -hash).r0"
+
+server() {
+    echo "server { listen 127.0.0.1:$port ssl ${3:-}; listen 127.0.0.1:$port quic ${3:-}; http2 on; server_name $1.test $1.localhost ${4:-}; ssl_certificate $PWD/$2.pem; ssl_certificate_key $PWD/$2.key;
+        location = /dns { root $PWD; error_page 405 =200 /dns; default_type application/dns-message; }
+        location / { return 200 \"$1 \$server_protocol \$ssl_session_reused \$connection_requests\\n\"; }
+    }"
+}
+# What `--doh-url` asks for (at `NAME.localhost`: curl's `--resolve` says nothing of that server): 127.0.0.1, whatever the name (nobody.example).
+printf '\0\0\201\200\0\1\0\1\0\0\0\0\6nobody\7example\0\0\1\0\1\300\14\0\1\0\1\0\0\0\74\0\4\177\0\0\1' > dns
+port=$2
+cat > nginx.conf <<CONF
+daemon off; worker_processes 1; pid $PWD/nginx.pid; error_log /dev/null;
+events { worker_connections 256; }
+http {
+  access_log off; client_body_temp_path $PWD/temporary; proxy_temp_path $PWD/temporary; fastcgi_temp_path $PWD/temporary;
+  uwsgi_temp_path $PWD/temporary; scgi_temp_path $PWD/temporary;
+  $(server good good default_server localhost) $(server revoked revoked) $(server old old) $(server below below) $(server silent silent) $(server self self)
+  server { listen 127.0.0.1:$((port + 1)) ssl default_server; server_name good.test; ssl_certificate $PWD/good.pem; ssl_certificate_key $PWD/good.key; location / { tunnel_pass; } }
+  server { listen 127.0.0.1:$((port + 1)) ssl; server_name revoked.test; ssl_certificate $PWD/revoked.pem; ssl_certificate_key $PWD/revoked.key; location / { tunnel_pass; } }
+}
+CONF
+exec nginx -e /dev/null -c "$PWD/nginx.conf"

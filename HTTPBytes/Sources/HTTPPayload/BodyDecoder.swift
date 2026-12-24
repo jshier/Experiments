@@ -19,6 +19,9 @@ public import HTTP1
 /// Trailer fields of a chunked body are checked against the chunked decoder's limits and dropped. Once a decoder has
 /// seen a coding, ``reset(framing:)`` and ``reset(framing:contentEncoding:)`` start the next body without allocating.
 public struct HTTPBodyDecoder: ~Copyable, ByteTransform, ResettableByteTransform {
+    /// (Kilobytes, asked at every step.)
+    private let staysInPlace = StaysInPlace()
+
     /// What decoding throws: ``HTTPPayloadError``, with the chunked coding's errors as ``HTTPPayloadError/chunked(_:)``.
     public typealias Failure = HTTPPayloadError
 

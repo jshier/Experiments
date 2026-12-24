@@ -89,7 +89,7 @@ package protocol ModularArithmetic: Sendable {
     var doubled: Self { get }
     /// −self.
     var negated: Self { get }
-    /// self⁻¹ (0 for 0), by Fermat's little theorem: constant-time.
+    /// self⁻¹ (0 for 0): constant-time (`Residue`: Fermat's little theorem; P-256's field and order: safegcd).
     var inverted: Self { get }
     /// self⁻¹ (0 for 0) in variable time: for public values only.
     var invertedVariableTime: Self { get }

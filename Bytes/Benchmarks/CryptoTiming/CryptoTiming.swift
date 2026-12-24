@@ -19,6 +19,9 @@ struct CryptoTiming: ParsableCommand {
     enum Operation: String, ExpressibleByArgument, CaseIterable {
         /// ECDSA signing with a given nonce k (the secret), the key fixed.
         case p256Sign = "p256-sign", p384Sign = "p384-sign"
+        /// P-521: signing with a given nonce (the secret), ECDH and a public key with d the secret, the key and peer
+        /// fixed; verification of a fixed signature (public: for counting).
+        case p521Sign = "p521-sign", p521ECDH = "p521-ecdh", p521PublicKey = "p521-public-key", p521Verify = "p521-verify"
         /// ECDSA signing with RFC 6979's nonce, the key d the secret.
         case p256SignKey = "p256-sign-key", p384SignKey = "p384-sign-key"
         /// ECDH with the private key d the secret.
@@ -28,6 +31,13 @@ struct CryptoTiming: ParsableCommand {
         /// X25519 with the private key the secret (any 32 bytes are one), the peer's key fixed; and a private key made from
         /// the secret, with its public key.
         case x25519, x25519PublicKey = "x25519-public-key"
+        /// Ed25519 signing of a fixed message with the private key (a 32-byte seed) the secret.
+        case ed25519Sign = "ed25519-sign", ed25519PublicKey = "ed25519-public-key"
+        /// ML-KEM-768: a key made from the secret as σ, what its noise comes from (ρ, which is public, fixed); encapsulating the
+        /// secret as the message; decapsulating with the key of the first; and with a fixed key a ciphertext whose first 32
+        /// bytes the secret is XORed into (0…0 leaves it valid).
+        case mlkemGenerate = "mlkem768-generate", mlkemEncapsulate = "mlkem768-encapsulate"
+        case mlkemDecapsulate = "mlkem768-decapsulate", mlkemDecapsulateCiphertext = "mlkem768-decapsulate-ciphertext"
         /// The positive control: ECDSA verification of a digest (the "secret"), which is variable-time by design (it
         /// handles public values): `Tools/ct-check` must report it as differing.
         case p256VerifyControl = "p256-verify-control"
@@ -36,8 +46,18 @@ struct CryptoTiming: ParsableCommand {
         case rsa2048Public = "rsa2048-public", rsa4096Public = "rsa4096-public"
         /// Making an RSA-2048 key from its modulus and exponent.
         case rsa2048Key = "rsa2048-key"
+        /// RSA PKCS #1 v1.5 signing (CRT, constant time) of a SHA-256 digest (the secret's first 32 bytes), with one of two
+        /// fixed keys (the secret's last bit chooses): the counts must not depend on the key either.
+        case rsa2048Sign = "rsa2048-sign", rsa4096Sign = "rsa4096-sign"
         /// Hashing 1 MB (public data: for counting, not a constant-time check).
         case sha1Megabyte = "sha1-1mb", sha256Megabyte = "sha256-1mb", sha512Megabyte = "sha512-1mb", md5Megabyte = "md5-1mb"
+        case sha3Megabyte = "sha3-256-1mb", shake128Megabyte = "shake128-1mb"
+        /// One hash of 64 bytes.
+        case sha1Short = "sha1-64", sha256Short = "sha256-64", sha512Short = "sha512-64", md5Short = "md5-64", sha3Short = "sha3-256-64"
+        /// Keccak-f[1600] on one state, on two at once, and on one in plain Swift.
+        case keccak, keccakPair = "keccak-pair", keccakPortable = "keccak-portable"
+        /// SHA-3 and SHAKE of a 32-byte secret, and the two-stream SHAKE of the secret and another message: ML-KEM's use.
+        case sha3Key = "sha3-key"
         /// AES-128-GCM and ChaCha20-Poly1305 sealing a 0- or 64-byte message with 13 bytes of AAD (TLS's record), the key
         /// and nonce fixed: for counting only. The secret is just the message's fill byte (none for the empty one), so
         /// `Tools/ct-check` over these checks nothing about the key.
@@ -66,6 +86,10 @@ struct CryptoTiming: ParsableCommand {
         /// bodies.
         case gcm192SealKey = "gcm192-seal-key", gcm192OpenKey = "gcm192-open-key"
         case gcm256SealKey = "gcm256-seal-key", gcm256OpenKey = "gcm256-open-key"
+        /// AES-256-GCM and ChaCha20-Poly1305 keyed the same way, over 0, 16, 64, and 200 bytes: the short messages' paths.
+        case gcmShortKey = "gcm-short-key", chachaShortKey = "chacha-short-key"
+        /// QUIC's header protection, AES-256's and ChaCha20's, keyed with the secret (32 bytes): the key set up, then a mask.
+        case quicMaskAESKey = "quic-mask-aes-key", quicMaskChaChaKey = "quic-mask-chacha-key"
         /// AES-128-CTR over 1 KiB (GCM's 32-bit big-endian counter layout).
         case ctr1K = "ctr-1kb"
         /// AES-256-CBC decrypting 16 KiB of fixed ciphertext with the secret as the key (`cbc-decrypt-key`), or with a
@@ -97,7 +121,8 @@ struct CryptoTiming: ParsableCommand {
         /// The operations that only count (hashing, ciphers): their secret is a seed for data, not a key.
         var isCounting: Bool {
             switch self {
-            case .sha1Megabyte, .sha256Megabyte, .sha512Megabyte, .md5Megabyte, .gcmSeal0, .gcmSeal64, .chachaSeal0, .chachaSeal64,
+            case .sha1Megabyte, .sha256Megabyte, .sha512Megabyte, .md5Megabyte, .sha3Megabyte, .shake128Megabyte, .sha1Short, .sha256Short,
+                 .sha512Short, .md5Short, .sha3Short, .keccak, .keccakPair, .keccakPortable, .gcmSeal0, .gcmSeal64, .chachaSeal0, .chachaSeal64,
                  .gcmSeal1350, .chachaSeal1350, .gcmOpen64, .ctr1K, .gcmSeal16K, .gcmSeal1M, .gcmOpen16K, .gcmOpen1M,
                  .gcm192Seal1M, .gcm192Open1M, .gcm256Seal1M, .gcm256Open1M, .gcmOpen1350: true
             default: false
@@ -116,6 +141,7 @@ struct CryptoTiming: ParsableCommand {
         }
 
         var is384: Bool { rawValue.hasPrefix("p384") }
+        var is521: Bool { rawValue.hasPrefix("p521") }
         /// The RSA modulus' size in bytes, 0 for the curves.
         var rsaBytes: Int { rawValue.hasPrefix("rsa2048") ? 256 : rawValue.hasPrefix("rsa4096") ? 512 : 0 }
 
@@ -124,8 +150,10 @@ struct CryptoTiming: ParsableCommand {
         var isAEADKey: Bool {
             switch self {
             case .gcmSealKey, .gcmOpenKey, .gcm192SealKey, .gcm192OpenKey, .gcm256SealKey, .gcm256OpenKey, .chachaSealKey,
-                 .chachaOpenKey, .poly1305Key, .hmacKey, .hkdfKey, .scryptKey, .blake2sKey, .blake2spKey, .aesKey, .ctrKey,
-                 .tlsKeySchedule, .tlsKeySchedule384, .tagCompare, .x25519, .x25519PublicKey: true
+                 .chachaOpenKey, .gcmShortKey, .chachaShortKey, .quicMaskAESKey, .quicMaskChaChaKey, .poly1305Key, .hmacKey, .hkdfKey, .scryptKey, .blake2sKey, .blake2spKey, .aesKey, .ctrKey,
+                 .tlsKeySchedule, .tlsKeySchedule384, .tagCompare, .x25519, .x25519PublicKey, .ed25519Sign, .ed25519PublicKey, .sha3Key,
+                 .mlkemGenerate, .mlkemEncapsulate,
+                 .mlkemDecapsulate, .mlkemDecapsulateCiphertext: true
             default: false
             }
         }
@@ -143,9 +171,9 @@ struct CryptoTiming: ParsableCommand {
         var secretByteCount: Int {
             switch self {
             case .gcmSealKey, .gcmOpenKey, .gcm192SealKey, .gcm192OpenKey, .gcm256SealKey, .gcm256OpenKey, .chachaSealKey,
-                 .chachaOpenKey: aeadKeyByteCount + 12
+                 .chachaOpenKey, .gcmShortKey, .chachaShortKey: aeadKeyByteCount + 12
             case .tagCompare: 16
-            default: rsaBytes > 0 ? rsaBytes : is384 ? 48 : 32
+            default: rsaBytes > 0 ? rsaBytes : is384 ? 48 : is521 ? 66 : 32
             }
         }
     }
@@ -165,6 +193,7 @@ struct CryptoTiming: ParsableCommand {
     /// The group orders, big-endian.
     static let p256Order = "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551"
     static let p384Order = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973"
+    static let p521Order = "01FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFA51868783BF2F966B7FCC0148F709A5D03BB5C9B8899C47AEBB6FB71E91386409"
 
     func run() throws {
         let count = operation.secretByteCount
@@ -173,7 +202,7 @@ struct CryptoTiming: ParsableCommand {
         }
         let value = operation.rsaBytes > 0 || operation.isAEADKey
             ? try Self.secretBytes(secret, count: count, order: "")
-            : try Self.secretBytes(secret, count: count, order: operation.is384 ? Self.p384Order : Self.p256Order)
+            : try Self.secretBytes(secret, count: count, order: operation.is384 ? Self.p384Order : operation.is521 ? Self.p521Order : Self.p256Order, below521: operation.is521)
         // A fixed key (RFC 6979's examples' d), digest, and peer for the parts that aren't the secret.
         let fixed256 = try P256.PrivateKey(rawRepresentation: Self.hex("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721").span.bytes)
         let fixed384 = try P384.PrivateKey(rawRepresentation: Self.hex(
@@ -237,15 +266,48 @@ struct CryptoTiming: ParsableCommand {
             for _ in 0..<iterations {
                 sink ^= key.sharedSecret(with: fixed384.publicKey)[0]
             }
+        case .rsa2048Sign, .rsa4096Sign:
+            try runRSASign(operation, iterations, value: value, sink: &sink)
+        case .p521Sign, .p521ECDH, .p521PublicKey, .p521Verify:
+            try runP521(operation, iterations, value: value, digest: digest, sink: &sink)
         case .x25519:
             let key = try X25519.PrivateKey(rawRepresentation: value.span.bytes)
             let peer = try X25519.PrivateKey(rawRepresentation: digest.span.bytes).publicKey
             for _ in 0..<iterations {
                 sink ^= try key.sharedSecret(with: peer)[0]
             }
+        case .ed25519Sign:
+            let key = try Ed25519.PrivateKey(rawRepresentation: value.span.bytes)
+            for _ in 0..<iterations {
+                sink ^= key.signature(for: digest.span.bytes)[0]
+            }
+        case .ed25519PublicKey:
+            for _ in 0..<iterations {
+                sink ^= try Ed25519.PrivateKey(rawRepresentation: value.span.bytes).publicKey.rawBytes[0]
+            }
         case .x25519PublicKey:
             for _ in 0..<iterations {
                 sink ^= try X25519.PrivateKey(rawRepresentation: value.span.bytes).publicKey.rawBytes[0]
+            }
+        case .mlkemGenerate, .mlkemEncapsulate, .mlkemDecapsulate, .mlkemDecapsulateCiphertext:
+            let words = value.withUnsafeBytes { $0.loadUnaligned(as: SIMD4<UInt64>.self) }
+            let fixed = SIMD4<UInt64>(repeating: 0x0123_4567_89AB_CDEF)
+            let key = MLKEM768.PrivateKey(matrixSeed: fixed, noiseSeed: operation == .mlkemDecapsulate ? words : fixed, rejection: fixed)
+            let publicKey = key.publicKey
+            var ciphertext = publicKey.encapsulate(message: fixed).ciphertext
+            for index in 0..<32 where operation == .mlkemDecapsulateCiphertext {
+                ciphertext[index] ^= value[index]
+            }
+            for _ in 0..<iterations {
+                switch operation {
+                case .mlkemGenerate:
+                    sink ^= MLKEM768.PrivateKey(matrixSeed: fixed, noiseSeed: words, rejection: fixed).publicKey.rawBytes[0]
+                case .mlkemEncapsulate:
+                    let result = publicKey.encapsulate(message: words)
+                    sink ^= result.ciphertext[0] ^ result.sharedSecret[0]
+                default:
+                    sink ^= try key.decapsulate(ciphertext.span.bytes)[0]
+                }
             }
         case .p256PublicKey:
             for _ in 0..<iterations {
@@ -474,6 +536,23 @@ struct CryptoTiming: ParsableCommand {
                     sink ^= hash.finalize()[0]
                 }
             }
+        case .gcmShortKey, .chachaShortKey:
+            let keyCount = operation.aeadKeyByteCount
+            let key = value.span.bytes.extracting(0..<keyCount), nonce = value.span.bytes.extracting(keyCount..<(keyCount + 12))
+            for _ in 0..<iterations {
+                if operation == .gcmShortKey {
+                    sink ^= try Self.sealAndOpenShort(AESGCM(key: key), nonce: nonce)
+                } else {
+                    sink ^= try Self.sealAndOpenShort(ChaCha20Poly1305(key: key), nonce: nonce)
+                }
+            }
+        case .quicMaskAESKey, .quicMaskChaChaKey:
+            let sample = [UInt8](repeating: 7, count: 16)
+            let suite: TLSCipherSuite = operation == .quicMaskAESKey ? .aes256GCMSHA384 : .chaCha20Poly1305SHA256
+            for _ in 0..<iterations {
+                var protection = QUICHeaderProtection(key: value.span.bytes, suite: suite)
+                sink ^= UInt8(truncatingIfNeeded: protection.mask(sample: sample.span.bytes))
+            }
         case .aesKey:
             for _ in 0..<iterations {
                 sink ^= AES(key: value.span.bytes).encrypt(SIMD16(repeating: 0))[0]
@@ -512,13 +591,60 @@ struct CryptoTiming: ParsableCommand {
                 aes.counterMode(&raw, counter: &counter)
                 sink ^= message[0]
             }
-        case .sha1Megabyte, .sha256Megabyte, .sha512Megabyte, .md5Megabyte:
+        case .keccak:
+            var state = Keccak.State(repeating: UInt64(value[0]))
+            for _ in 0..<iterations {
+                Keccak.permute(&state)
+            }
+            sink ^= UInt8(truncatingIfNeeded: state[0])
+        case .keccakPair:
+            var state = Keccak.PairState(repeating: SIMD2(UInt64(value[0]), 1))
+            for _ in 0..<iterations {
+                Keccak.permute(&state)
+            }
+            sink ^= UInt8(truncatingIfNeeded: state[0][0] ^ state[0][1])
+        case .keccakPortable:
+            var state = Keccak.State(repeating: UInt64(value[0]))
+            for _ in 0..<iterations {
+                Keccak.absorbPortably(RawSpan(), rate: 0, into: &state)
+            }
+            sink ^= UInt8(truncatingIfNeeded: state[0])
+        case .sha3Key:
+            var output = InlineArray<200, UInt8>(repeating: 0)
+            for _ in 0..<iterations {
+                sink ^= SHA3_256.hash(value.span.bytes)[0] ^ SHA3_512.hash(value.span.bytes)[0]
+                var span = output.mutableSpan
+                var raw = MutableRawSpan(mutating: &span)
+                SHAKE256.hash(value.span.bytes, into: &raw)
+                sink ^= output[0]
+            }
+        case .sha1Short, .sha256Short, .sha512Short, .md5Short, .sha3Short:
+            let message = [UInt8](repeating: fillByte(value), count: 64)
+            for _ in 0..<iterations {
+                switch operation {
+                case .sha1Short: sink ^= SHA1.hash(message.span.bytes)[0]
+                case .sha256Short: sink ^= SHA256.hash(message.span.bytes)[0]
+                case .md5Short: sink ^= MD5.hash(message.span.bytes)[0]
+                case .sha3Short: sink ^= SHA3_256.hash(message.span.bytes)[0]
+                default: sink ^= SHA512.hash(message.span.bytes)[0]
+                }
+            }
+        case .sha1Megabyte, .sha256Megabyte, .sha512Megabyte, .md5Megabyte, .sha3Megabyte, .shake128Megabyte:
             let message = [UInt8](repeating: fillByte(value), count: 1 << 20)
             for _ in 0..<iterations {
                 switch operation {
                 case .sha1Megabyte: sink ^= SHA1.hash(message.span.bytes)[0]
                 case .sha256Megabyte: sink ^= SHA256.hash(message.span.bytes)[0]
                 case .md5Megabyte: sink ^= MD5.hash(message.span.bytes)[0]
+                case .sha3Megabyte: sink ^= SHA3_256.hash(message.span.bytes)[0]
+                case .shake128Megabyte:
+                    var shake = SHAKE128()
+                    shake.update(message.span.bytes)
+                    var digest = InlineArray<32, UInt8>(repeating: 0)
+                    var span = digest.mutableSpan
+                    var raw = MutableRawSpan(mutating: &span)
+                    shake.squeeze(into: &raw)
+                    sink ^= digest[0]
                 default:
                     var hash = SHA512()
                     hash.update(message.span.bytes)
@@ -539,6 +665,22 @@ struct CryptoTiming: ParsableCommand {
     /// as the secret's (2026-12-21).
     static func fillByte(_ value: [UInt8]) -> UInt8 {
         value[0] ^ 0xA5
+    }
+
+    /// Seals and opens 0, 16, 64, and 200 bytes with 13 of AAD.
+    static func sealAndOpenShort(_ aead: some AEAD, nonce: RawSpan) throws -> UInt8 {
+        let aad = InlineArray<13, UInt8>(repeating: 3)
+        var sum = UInt8(0)
+        for count in [0, 16, 64, 200] {
+            var message = InlineArray<200, UInt8>(repeating: 5)
+            var span = message.mutableSpan
+            var raw = MutableRawSpan(mutating: &span)
+            var used = raw._mutatingExtracting(0..<count)
+            let tag = aead.seal(&used, nonce: nonce, authenticating: aad.span.bytes)
+            try aead.open(&used, nonce: nonce, authenticating: aad.span.bytes, tag: tag.span.bytes)
+            sum ^= tag[0] ^ message[0]
+        }
+        return sum
     }
 
     /// `constantTimeEquals` (inlinable) compiled here once, out of line, so the loop can't hoist a comparison of the
@@ -581,6 +723,17 @@ struct CryptoTiming: ParsableCommand {
     }
 
     /// The named or hex secret, `count` bytes big-endian.
+    static func secretBytes(_ name: String, count: Int, order: String, below521: Bool = false) throws -> [UInt8] {
+        var bytes = try secretBytes(name, count: count, order: order)
+        // P-521's n is 2⁵²¹ less a little: low-ones, top, and random secrets as 521-bit values below it.
+        if below521, name == "low-ones" || name == "top" || name.hasPrefix("random:") {
+            if name == "low-ones" { bytes[1] = 0xFF }
+            bytes[0] = name == "top" ? 0x01 : 0
+            if name == "top" { bytes[1] = 0 }
+        }
+        return bytes
+    }
+
     static func secretBytes(_ name: String, count: Int, order: String) throws -> [UInt8] {
         var bytes = [UInt8](repeating: 0, count: count)
         switch name {
@@ -624,5 +777,52 @@ struct CryptoTiming: ParsableCommand {
             }
         }
         return stride(from: 0, to: digits.count - 1, by: 2).map { digits[$0] << 4 | digits[$0 + 1] }
+    }
+}
+
+extension CryptoTiming {
+    /// The P-521 operations, the fixed key RFC 6979's P-521 example's d.
+    static func runP521(_ operation: Operation, _ iterations: Int, value: [UInt8], digest: [UInt8], sink: inout UInt8) throws {
+        let fixed = try P521.PrivateKey(rawRepresentation: hex(
+            "00FAD06DAA62BA3B25D2FB40133DA757205DE67F5BB0018FEE8C86E1B68C7E75CAA896EB32F1F47C70855836A6D16FCC1466F6D8FBEC67DB89EC0C08B0E996B83538"
+        ).span.bytes)
+        let hashed = [UInt8](repeating: 0xA5, count: 64)
+        switch operation {
+        case .p521Sign:
+            for _ in 0..<iterations {
+                sink ^= try fixed.signature(digest: hashed.span.bytes, nonce: value.span.bytes).rawBytes[0]
+            }
+        case .p521ECDH:
+            let key = try P521.PrivateKey(rawRepresentation: value.span.bytes)
+            for _ in 0..<iterations {
+                sink ^= key.sharedSecret(with: fixed.publicKey)[0]
+            }
+        case .p521PublicKey:
+            for _ in 0..<iterations {
+                sink ^= try P521.PrivateKey(rawRepresentation: value.span.bytes).publicKey.x963Bytes[1]
+            }
+        case .p521Verify:
+            let signature = fixed.signature(digest: hashed.span.bytes, hashedWith: SHA512.self)
+            for _ in 0..<iterations {
+                sink ^= fixed.publicKey.isValidSignature(signature, digest: value.span.bytes) ? 1 : 0
+            }
+        default: preconditionFailure("not a P-521 operation")
+        }
+    }
+}
+
+extension CryptoTiming {
+    /// The signing rows' keys by the secret's last bit, parsed on first use (in the unmeasured warm-up pass).
+    static let rsa2048Keys = Result { try [RSATimingKeys.bits2048A, RSATimingKeys.bits2048B].map { try RSA.PrivateKey(pemRepresentation: $0) } }
+    static let rsa4096Keys = Result { try [RSATimingKeys.bits4096A, RSATimingKeys.bits4096B].map { try RSA.PrivateKey(pemRepresentation: $0) } }
+
+    /// RSA signing of the secret as a SHA-256 digest, with the key its last bit chooses.
+    static func runRSASign(_ operation: Operation, _ iterations: Int, value: [UInt8], sink: inout UInt8) throws {
+        let keys = try (operation == .rsa2048Sign ? rsa2048Keys : rsa4096Keys).get()
+        let key = keys[Int(value[31] & 1)]
+        let digest = value.span.bytes.extracting(first: 32)
+        for _ in 0..<iterations {
+            sink ^= try key.signature(digest: digest, digestAlgorithm: .sha256)[0]
+        }
     }
 }

@@ -9,6 +9,7 @@
 # - `Crypto` links BoringSSL, its wrapper, and XKCP on every platform (they were for non-Darwin platforms only);
 # - `CCryptoBoringSSL` is a product (BoringSSL's C API, for rows that call it directly), its umbrella header with HPKE's;
 # - a `NoAsm` trait defines `OPENSSL_NO_ASM` for BoringSSL: its portable C, the competitor for Bytes' portable builds;
+# - BoringSSL and XKCP are compiled with -O3 and without assertions, as their own release builds are;
 # - a macOS 26 (and siblings) minimum, for the `InlineArray` and span APIs the BoringSSL paths use.
 #
 # Needs `Tools/test-data fetch swift-crypto` first. It writes only inside the repository's TestData/.
@@ -38,6 +39,10 @@ perl -0pi -e '
     need(s/(        \.library\(name: "CryptoExtras", targets: \["CryptoExtras"\]\),\n)/$1        .library(name: "CCryptoBoringSSL", targets: ["CCryptoBoringSSL"]),\n/, "the CryptoExtras product");
     need(s/(    \],\n)(    dependencies: \[\n)/$1    traits: [\n        .trait(name: "NoAsm", description: "BoringSSL'"'"'s portable C (OPENSSL_NO_ASM)."),\n        .default(enabledTraits: []),\n    ],\n$2/, "the dependencies list");
     need(s/\.define\("OPENSSL_NO_ASM", \.when\(platforms: \[Platform\.wasi\]\)\)/.define("OPENSSL_NO_ASM", .when(traits: ["NoAsm"]))/, "the OPENSSL_NO_ASM define");
+    # As their own release builds are compiled: SwiftPM has -Os, and assertions on.
+    my $optimized = "                .unsafeFlags([\"-O3\", \"-DNDEBUG\"], .when(configuration: .release)),\n";
+    need(s/(            cSettings: \[\n)(                \/\/ These defines come from BoringSSL)/$1$optimized$2/, "the settings of BoringSSL");
+    need(s/(            cSettings: \[\n)(                \.define\("XKCP_has_KeccakP1600"\))/$1$optimized$2/, "the settings of XKCP");
     my $links = s/, condition: \.when\(platforms: nonDarwinPlatforms\)\)/)/g;
     die "make-swift-crypto-boring: expected 4 Darwin-excluded links, found $links\n" unless $links == 4;
 ' "$manifest"

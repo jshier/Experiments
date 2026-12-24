@@ -74,8 +74,9 @@ package's `.benchmarkBaselines/`, allocation thresholds in `Thresholds/`.
   them after improvements; run `benchmark thresholds check` in every package a change reaches, its clients included (Bytes:
   `./bench thresholds check`, which skips the two executables in `Benchmarks/` that aren't suites).
 - **Swift-native primitives**: every crypto primitive and compression method is Swift. C only exposes what Swift
-  can't reach: one-instruction `static inline` wrappers (`pmull`, `aesd`, `sha1c`, `tbl`, `udot`, `eor3`, `crc32x`)
-  and OS calls Swift's modules don't export. No algorithms, arithmetic chains, or fallbacks in C. "Swift compiles it
+  can't reach: one-instruction `static inline` wrappers (`pmull`, `aesd`, `sha1c`, `tbl`, `udot`, `eor3`, `crc32x`),
+  empty `asm` statements (no instruction: they only order code or hide a value from the optimizer), and OS calls Swift's
+  modules don't export. No algorithms, arithmetic chains, or fallbacks in C. "Swift compiles it
   worse" is a codegen problem to fix (Builtin, UInt128 carries, unrolling) or report, not a reason for C. Reference C
   libraries (zlib, brotli, zstd, xz, bzip2; unrar/7-Zip in scratch probes) only in tests, benchmarks, comparisons.
 - **Bytes first, then new shared API, custom code last**: start from what the Bytes libraries already offer (readers

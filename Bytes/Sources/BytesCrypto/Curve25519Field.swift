@@ -132,8 +132,15 @@ package struct Curve25519Field: Sendable {
     }
 
     /// self^(p − 2) = self^(2²⁵⁵ − 21), the inverse (0 for 0), by the usual addition chain: 254 squarings and 11
-    /// products. xₖ is self^(2ᵏ − 1).
-    package var inverted: Self {
+    /// products. xₖ is self^(2ᵏ − 1). (Replaced by ``inverted``'s safegcd; kept for the tests' differential.)
+    package var invertedByFermat: Self {
+        let (x250, eleventh) = raisedTo2250Minus1
+        return x250.squared(times: 5) * eleventh // 2²⁵⁵ − 32 + 11
+    }
+
+    /// self^(2²⁵⁰ − 1), and self¹¹ on the way: the chain Fermat's inverse (self^(p − 2)) and Ed25519's square root
+    /// (self^(2²⁵² − 3)) share.
+    var raisedTo2250Minus1: (power: Self, eleventh: Self) {
         let square = squared
         let ninth = square.squared(times: 2) * self
         let eleventh = ninth * square
@@ -144,8 +151,14 @@ package struct Curve25519Field: Sendable {
         let x50 = x40.squared(times: 10) * x10
         let x100 = x50.squared(times: 50) * x50
         let x200 = x100.squared(times: 100) * x100
-        let x250 = x200.squared(times: 50) * x50
-        return x250.squared(times: 5) * eleventh // 2²⁵⁵ − 32 + 11
+        return (x200.squared(times: 50) * x50, eleventh)
+    }
+
+    /// self⁻¹ (0 for 0), tight, by Bernstein–Yang's safegcd (SafeGCD.swift) of the canonical value. Constant time.
+    package var inverted: Self {
+        let words = canonicalWords
+        let inverse = SafeGCD<Curve25519FieldInversion>.invert(SignedLimbs62(words[0], words[1], words[2], words[3])).words
+        return Self(inverse.0, inverse.1, inverse.2, inverse.3)
     }
 
     /// The value's limbs in [0, p), least significant first, for any value.

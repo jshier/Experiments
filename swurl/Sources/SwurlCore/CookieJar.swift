@@ -12,7 +12,7 @@ internal import HTTPBytes
 /// Hosts are as in the URL, without a port, which cookies ignore (an IPv6 address with or without its brackets), and paths
 /// are the URL's without query and fragment. Times are seconds since 1970. Every cookie's bytes are in one array, so that
 /// storing one allocates nothing of its own.
-public struct CookieJar: Sendable {
+public struct CookieJar: Sendable, KeptContents {
     /// The most `Set-Cookie` fields taken from one response (or lines of that form from files before the first).
     static let maximumPerResponse = 50
     /// The longest `Set-Cookie` value looked at.
@@ -40,6 +40,8 @@ public struct CookieJar: Sendable {
     private var removedCount = 0
     private var lastCreation: UInt32 = 0
     private var receivedCount = 0
+    /// Cookies stored and removed.
+    public private(set) var changeCount = 0
 
     private struct Cookie: Sendable {
         /// Where its bytes start in `storage`: the name, the value, the domain, the path.
@@ -219,6 +221,7 @@ public struct CookieJar: Sendable {
             creation = lastCreation
         }
         if removedCount > 64, removedCount > cookies.count / 2 { compact() }
+        changeCount &+= 1
 
         let start = storage.count
         storage.append(copying: cookie.name)
@@ -237,6 +240,7 @@ public struct CookieJar: Sendable {
     }
 
     private mutating func remove(_ index: Int) {
+        changeCount &+= 1
         cookies[index].isRemoved = true
         removedCount &+= 1
     }
@@ -468,18 +472,11 @@ public struct CookieJar: Sendable {
         return output
     }
 
-    /// Writes the jar to the file at `path` (`-` is standard output: flush what's buffered first). A regular file is
-    /// replaced whole, by a temporary one beside it that takes its permissions; anything else (a device, a pipe) is
-    /// written to.
-    ///
-    /// curl only mentions a failure, with `-v`, and still ends with 0.
-    public func save(path: [UInt8], now: Int) throws(TransferError) {
-        let contents = serialized(now: now)
-        let isWritten = path.elementsEqual([UInt8(ascii: "-")])
-            ? SystemFile.writeAll(STDOUT_FILENO, contents) : SystemFile.replace(path, with: contents)
-        guard isWritten else {
-            throw TransferError(.writeError, "Failed writing received data to disk/application", systemError: errno)
-        }
+    /// The same for a ``KeptFile``: true until the first of them expires.
+    public func contents(now: Int) -> (bytes: [UInt8], until: Int) {
+        var until = Int.max
+        for cookie in cookies where !cookie.isRemoved && cookie.expires >= now { until = min(until, cookie.expires) }
+        return (serialized(now: now), until)
     }
 
     private static let heading: StaticString =

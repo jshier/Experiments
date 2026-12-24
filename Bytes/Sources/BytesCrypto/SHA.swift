@@ -130,23 +130,47 @@ struct HashBuffer<let size: Int>: Sendable {
     @inlinable
     mutating func pad(lengthByteCount: Int, littleEndian: Bool = false, _ compress: (RawSpan) -> Void) {
         let bits = length &<< 3
-        block[count] = 0x80
-        count &+= 1
-        if count > size &- lengthByteCount {
-            for index in count..<size {
-                block[index] = 0
-            }
+        let lastWord = littleEndian ? bits.littleEndian : bits.bigEndian
+        // Whether the length fits in the message's last block, or goes in another with nothing else in it.
+        let fits = count &+ 1 <= size &- lengthByteCount
+        endBlock(at: count, lastWord: fits ? lastWord : 0)
+        if !fits {
             compress(block.span.bytes)
-            count = 0
-        }
-        for index in count..<(size &- 8) {
-            block[index] = 0
-        }
-        for index in 0..<8 {
-            let at = littleEndian ? size &- 8 &+ index : size &- 1 &- index
-            block[at] = UInt8(truncatingIfNeeded: bits &>> UInt64(8 &* index))
+            var span = block.mutableSpan
+            var bytes = MutableRawSpan(mutating: &span)
+            for offset in stride(from: 0, to: size &- 16, by: 16) {
+                bytes.storeBytes(of: SIMD16<UInt8>(), toByteOffset: offset, as: SIMD16<UInt8>.self)
+            }
+            bytes.storeBytes(of: SIMD2(0, lastWord), toByteOffset: size &- 16, as: SIMD2<UInt64>.self)
         }
         compress(block.span.bytes)
+    }
+
+    /// Ends the message at `end`, below `size`: 0x80 there, zeros after it, and `lastWord`'s bits in the last eight
+    /// bytes. Sixteen bytes a store, as wide as the block functions' loads (a load that spans several smaller stores waits
+    /// for them to reach the cache), and none over the message's whole sixteens, which may still be on their way.
+    @inlinable
+    @inline(__always)
+    mutating func endBlock(at end: Int, lastWord: UInt64) {
+        var span = block.mutableSpan
+        var bytes = MutableRawSpan(mutating: &span)
+        // The sixteen bytes the message ends in: those before its end kept, the rest (an earlier block's) cleared.
+        let start = end & ~15, last = size &- 16
+        let positions = SIMD16<UInt8>(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+        let ends = SIMD16(repeating: UInt8(truncatingIfNeeded: end & 15))
+        let message = bytes.bytes.load(fromByteOffset: start, as: SIMD16<UInt8>.self)
+        var ending = SIMD16<UInt8>().replacing(with: message, where: positions .< ends)
+        ending.replace(with: SIMD16(repeating: 0x80), where: positions .== ends)
+        if start < last {
+            bytes.storeBytes(of: ending, toByteOffset: start, as: SIMD16<UInt8>.self)
+            ending = SIMD16()
+            for offset in stride(from: start &+ 16, to: last, by: 16) {
+                bytes.storeBytes(of: ending, toByteOffset: offset, as: SIMD16<UInt8>.self)
+            }
+        }
+        var words = bitCast(ending, to: SIMD2<UInt64>.self)
+        words[1] |= lastWord
+        bytes.storeBytes(of: words, toByteOffset: last, as: SIMD2<UInt64>.self)
     }
 }
 
@@ -274,7 +298,7 @@ public struct SHA1: HashFunction {
     @inline(never)
     static func compressWithInstructions(_ state: inout InlineArray<5, UInt32>, blocks: RawSpan) {
         var abcd = SIMD4(state[0], state[1], state[2], state[3])
-        var e = state[4]
+        var e = SIMD4<UInt32>(state[4], 0, 0, 0)
         let chunks = SHA.wholeBlocks(blocks, of: InlineArray<64, UInt8>.self)
         for index in chunks.indices {
             // The block's sixteen big-endian words, as four vectors.
@@ -282,28 +306,28 @@ public struct SHA1: HashFunction {
             rounds(&abcd, &e, bytes_rev32(block.lanes0.vector), bytes_rev32(block.lanes1.vector),
                    bytes_rev32(block.lanes2.vector), bytes_rev32(block.lanes3.vector))
         }
-        (state[0], state[1], state[2], state[3], state[4]) = (abcd[0], abcd[1], abcd[2], abcd[3], e)
+        (state[0], state[1], state[2], state[3], state[4]) = (abcd[0], abcd[1], abcd[2], abcd[3], e[0])
     }
 
-    /// One block's eighty rounds on `abcd` and `e`, the block's sixteen words given as four vectors (already in the
+    /// One block's eighty rounds on `abcd` and `e` (E in lane 0, the others zero), the block's sixteen words given as four vectors (already in the
     /// hash's word order), the chaining values added at the end: the block function of both the byte path and
     /// PBKDF2's word loop (``pbkdf2Iterate(inner:outer:u:t:count:)``), whose blocks are words to begin with.
     @inline(__always)
-    static func rounds(_ abcd: inout SIMD4<UInt32>, _ e: inout UInt32, _ w0: SIMD4<UInt32>, _ w1: SIMD4<UInt32>,
+    static func rounds(_ abcd: inout SIMD4<UInt32>, _ e: inout SIMD4<UInt32>, _ w0: SIMD4<UInt32>, _ w1: SIMD4<UInt32>,
                        _ w2: SIMD4<UInt32>, _ w3: SIMD4<UInt32>) {
         let k0 = SIMD4<UInt32>(repeating: 0x5A82_7999), k1 = SIMD4<UInt32>(repeating: 0x6ED9_EBA1)
         let k2 = SIMD4<UInt32>(repeating: 0x8F1B_BCDC), k3 = SIMD4<UInt32>(repeating: 0xCA62_C1D6)
         var (w0, w1, w2, w3) = (w0, w1, w2, w3)
-        let (savedABCD, savedE) = (abcd, e)
+        let (savedABCD, savedE) = (bytes_in_register_words(abcd), e)
         var (current, currentE) = (abcd, e)
         // 20 groups of four rounds; the function changes every 5. Written out: the compiler then keeps every
         // vector in a register and the constants hoisted.
         @inline(__always) func group(_ function: Int, _ k: SIMD4<UInt32>, _ w: SIMD4<UInt32>) {
-            let next = bytes_sha1h(current[0])
+            let next = bytes_sha1h_lane(current)
             switch function {
-            case 0: current = bytes_sha1c(current, currentE, w &+ k)
-            case 1: current = bytes_sha1p(current, currentE, w &+ k)
-            default: current = bytes_sha1m(current, currentE, w &+ k)
+            case 0: current = bytes_sha1c_into(current, currentE, w &+ k)
+            case 1: current = bytes_sha1p_into(current, currentE, w &+ k)
+            default: current = bytes_sha1m_into(current, currentE, w &+ k)
             }
             currentE = next
         }
@@ -320,6 +344,8 @@ public struct SHA1: HashFunction {
         group(1, k3, w0); schedule(); group(1, k3, w0); schedule(); group(1, k3, w0); schedule()
         group(1, k3, w0); schedule(); group(1, k3, w0)
         abcd = current &+ savedABCD
+        // E kept and added as a vector, where `sha1h` leaves it: as a 32-bit integer it went to a general register and back
+        // (`fmov`, `add`, `fmov`), on the chain into the next block's first `sha1c` (89 cycles a block against 83).
         e = currentE &+ savedE
     }
     #endif
@@ -407,15 +433,15 @@ public struct SHA1: HashFunction {
         // The padding's words: 0x80 after the message's fifth word, the length in bits last.
         let zero = SIMD4<UInt32>(repeating: 0), length = SIMD4<UInt32>(0, 0, 0, (64 + 20) &* 8)
         for _ in 0..<count {
-            var abcd = innerABCD, e = innerE
+            var abcd = innerABCD, e = SIMD4(innerE, 0, 0, 0)
             rounds(&abcd, &e, u0, SIMD4(u4, 0x8000_0000, 0, 0), zero, length)
             let digest = abcd
-            let digestE = e
+            let digestE = e[0]
             abcd = outerABCD
-            e = outerE
+            e = SIMD4(outerE, 0, 0, 0)
             rounds(&abcd, &e, digest, SIMD4(digestE, 0x8000_0000, 0, 0), zero, length)
             u0 = abcd
-            u4 = e
+            u4 = e[0]
             t0 ^= u0
             t4 ^= u4
         }
@@ -742,19 +768,20 @@ public struct SHA256: HashFunction {
     static func rounds(_ abcd: inout SIMD4<UInt32>, _ efgh: inout SIMD4<UInt32>, _ w0: SIMD4<UInt32>, _ w1: SIMD4<UInt32>,
                        _ w2: SIMD4<UInt32>, _ w3: SIMD4<UInt32>, _ c: ConstantVectors) {
         var (w0, w1, w2, w3) = (w0, w1, w2, w3)
-        let (savedABCD, savedEFGH) = (abcd, efgh)
+        let (savedABCD, savedEFGH) = (bytes_in_register_words(abcd), bytes_in_register_words(efgh))
         var (current, currentEFGH) = (abcd, efgh)
         // Four rounds with the next schedule words `w`, then (while the schedule continues) the next four words.
         @inline(__always) func quad(_ w: SIMD4<UInt32>, _ c: SIMD4<UInt32>) {
             let wk = w &+ c
-            let previous = current
-            current = bytes_sha256h(current, currentEFGH, wk)
-            currentEFGH = bytes_sha256h2(currentEFGH, previous, wk)
+            let previous = bytes_in_register_words(current)
+            current = bytes_sha256h_into(current, currentEFGH, wk)
+            currentEFGH = bytes_sha256h2_into(currentEFGH, previous, wk)
         }
-        // (92.8 cycles a block over 1 MB against the libraries' ~83: LLVM ties `sha256h` to a fresh copy of abcd,
-        // and the instruction run on a just-copied register costs the difference. BoringSSL copies abcd for
-        // `sha256h2`'s source and runs both in place: 85.1 cycles in a C probe with that register use pinned by
-        // inline assembly, which this repository doesn't write. Reordering, or `sha256h2` first, changed nothing.)
+        // Both instructions run in place (`bytes_sha256h_into`, `bytes_sha256h2_into`), and the copies are the old ABCD
+        // for `sha256h2` and the chaining values (`bytes_in_register_words`): with the intrinsics LLVM ran `sha256h` on a
+        // fresh copy of ABCD, 93.2 cycles a block over 1 MB against 83.3 now (M1 Max). Each instruction reads the other
+        // half one cycle later than its own (5 against 4), so a block's floor is 16 quads of 5 cycles plus the chaining
+        // add: 83.0 in an assembly probe in any order of the schedule instructions, the libraries' figure too.
         quad(w0, c.c0); w0 = bytes_sha256su1(bytes_sha256su0(w0, w1), w2, w3)
         quad(w1, c.c1); w1 = bytes_sha256su1(bytes_sha256su0(w1, w2), w3, w0)
         quad(w2, c.c2); w2 = bytes_sha256su1(bytes_sha256su0(w2, w3), w0, w1)
@@ -980,14 +1007,17 @@ package struct SHA512Core: Sendable {
         self.state = state
     }
 
-    /// Pads, and writes the first `count` words big-endian.
+    /// Pads, and writes the first `count` words (an even number) big-endian.
     @inlinable
     mutating func finalize(words count: Int, into digest: inout MutableRawSpan) {
         var state = state
         buffer.pad(lengthByteCount: 16) { SHA512Core.compress(&state, blocks: $0) }
         precondition(digest.byteCount >= 8 &* count, "The digest needs \(8 &* count) bytes")
-        for index in 0..<count {
-            digest.storeBytes(of: state[index].bigEndian, toByteOffset: 8 &* index, as: UInt64.self)
+        // Two words a store: a reader that loads the digest 16 bytes at a time (a copy) would wait for two smaller
+        // stores to reach the cache. A 64-byte message hashes 8% faster this way (HMAC 2% slower; SHA-256, whose digest
+        // is written a word at a time, gained nothing and its HMAC lost 4%).
+        for index in stride(from: 0, to: count, by: 2) {
+            digest.storeBytes(of: SIMD2(state[index].bigEndian, state[index &+ 1].bigEndian), toByteOffset: 8 &* index, as: SIMD2<UInt64>.self)
         }
     }
 
@@ -1030,8 +1060,10 @@ package struct SHA512Core: Sendable {
     static var hasInstructions: Bool { BYTES_HAS_SHA512_INSTRUCTIONS != 0 }
 
     /// Two rounds per `sha512h`/`sha512h2` pair, on the state as four pairs of words (AB, CD, EF, GH);
-    /// `sha512su0`/`sha512su1` extend the schedule two words at a time, kept in eight vectors. Written out with the
-    /// round constants as literals: a table in a `static let` is copied or loaded through a lazy initializer.
+    /// `sha512su0`/`sha512su1` extend the schedule two words at a time, kept in eight vectors. The round constants are
+    /// read from their table as the rounds use them, at an index LLVM knows nothing about: as literals, or at indices it
+    /// knows, all 40 vectors were loaded and spilled to the stack before the first block (120 instructions and about 40
+    /// cycles a call, a tenth of a short message's hash).
     @inline(never)
     static func compressWithInstructions(_ state: inout InlineArray<8, UInt64>, blocks: RawSpan) {
         // The state and the schedule in structs whose methods mutate them, not in variables that nested functions
@@ -1039,8 +1071,11 @@ package struct SHA512Core: Sendable {
         var s = SHA512Pairs(ab: SIMD2(state[0], state[1]), cd: SIMD2(state[2], state[3]),
                             ef: SIMD2(state[4], state[5]), gh: SIMD2(state[6], state[7]))
         let chunks = SHA.wholeBlocks(blocks, of: InlineArray<128, UInt8>.self)
+        var first = 0
         for index in chunks.indices {
             let saved = s
+            // Always 0, but another value in each block to LLVM, which leaves the loads that use it in the loop.
+            first = bytes_opaque_index(first)
             // The block's sixteen big-endian words, as eight pairs.
             let vectors = bitCast(chunks[index], to: InlineArray<8, SIMD16<UInt8>>.self)
             @inline(__always) func pair(_ index: Int) -> SIMD2<UInt64> {
@@ -1048,46 +1083,46 @@ package struct SHA512Core: Sendable {
             }
             var m = SHA512Window(w0: pair(0), w1: pair(1), w2: pair(2), w3: pair(3),
                                  w4: pair(4), w5: pair(5), w6: pair(6), w7: pair(7))
-            s.rounds(m.w0, 0x428A_2F98_D728_AE22, 0x7137_4491_23EF_65CD); m.advance()
-            s.rounds(m.w0, 0xB5C0_FBCF_EC4D_3B2F, 0xE9B5_DBA5_8189_DBBC); m.advance()
-            s.rounds(m.w0, 0x3956_C25B_F348_B538, 0x59F1_11F1_B605_D019); m.advance()
-            s.rounds(m.w0, 0x923F_82A4_AF19_4F9B, 0xAB1C_5ED5_DA6D_8118); m.advance()
-            s.rounds(m.w0, 0xD807_AA98_A303_0242, 0x1283_5B01_4570_6FBE); m.advance()
-            s.rounds(m.w0, 0x2431_85BE_4EE4_B28C, 0x550C_7DC3_D5FF_B4E2); m.advance()
-            s.rounds(m.w0, 0x72BE_5D74_F27B_896F, 0x80DE_B1FE_3B16_96B1); m.advance()
-            s.rounds(m.w0, 0x9BDC_06A7_25C7_1235, 0xC19B_F174_CF69_2694); m.advance()
-            s.rounds(m.w0, 0xE49B_69C1_9EF1_4AD2, 0xEFBE_4786_384F_25E3); m.advance()
-            s.rounds(m.w0, 0x0FC1_9DC6_8B8C_D5B5, 0x240C_A1CC_77AC_9C65); m.advance()
-            s.rounds(m.w0, 0x2DE9_2C6F_592B_0275, 0x4A74_84AA_6EA6_E483); m.advance()
-            s.rounds(m.w0, 0x5CB0_A9DC_BD41_FBD4, 0x76F9_88DA_8311_53B5); m.advance()
-            s.rounds(m.w0, 0x983E_5152_EE66_DFAB, 0xA831_C66D_2DB4_3210); m.advance()
-            s.rounds(m.w0, 0xB003_27C8_98FB_213F, 0xBF59_7FC7_BEEF_0EE4); m.advance()
-            s.rounds(m.w0, 0xC6E0_0BF3_3DA8_8FC2, 0xD5A7_9147_930A_A725); m.advance()
-            s.rounds(m.w0, 0x06CA_6351_E003_826F, 0x1429_2967_0A0E_6E70); m.advance()
-            s.rounds(m.w0, 0x27B7_0A85_46D2_2FFC, 0x2E1B_2138_5C26_C926); m.advance()
-            s.rounds(m.w0, 0x4D2C_6DFC_5AC4_2AED, 0x5338_0D13_9D95_B3DF); m.advance()
-            s.rounds(m.w0, 0x650A_7354_8BAF_63DE, 0x766A_0ABB_3C77_B2A8); m.advance()
-            s.rounds(m.w0, 0x81C2_C92E_47ED_AEE6, 0x9272_2C85_1482_353B); m.advance()
-            s.rounds(m.w0, 0xA2BF_E8A1_4CF1_0364, 0xA81A_664B_BC42_3001); m.advance()
-            s.rounds(m.w0, 0xC24B_8B70_D0F8_9791, 0xC76C_51A3_0654_BE30); m.advance()
-            s.rounds(m.w0, 0xD192_E819_D6EF_5218, 0xD699_0624_5565_A910); m.advance()
-            s.rounds(m.w0, 0xF40E_3585_5771_202A, 0x106A_A070_32BB_D1B8); m.advance()
-            s.rounds(m.w0, 0x19A4_C116_B8D2_D0C8, 0x1E37_6C08_5141_AB53); m.advance()
-            s.rounds(m.w0, 0x2748_774C_DF8E_EB99, 0x34B0_BCB5_E19B_48A8); m.advance()
-            s.rounds(m.w0, 0x391C_0CB3_C5C9_5A63, 0x4ED8_AA4A_E341_8ACB); m.advance()
-            s.rounds(m.w0, 0x5B9C_CA4F_7763_E373, 0x682E_6FF3_D6B2_B8A3); m.advance()
-            s.rounds(m.w0, 0x748F_82EE_5DEF_B2FC, 0x78A5_636F_4317_2F60); m.advance()
-            s.rounds(m.w0, 0x84C8_7814_A1F0_AB72, 0x8CC7_0208_1A64_39EC); m.advance()
-            s.rounds(m.w0, 0x90BE_FFFA_2363_1E28, 0xA450_6CEB_DE82_BDE9); m.advance()
-            s.rounds(m.w0, 0xBEF9_A3F7_B2C6_7915, 0xC671_78F2_E372_532B); m.advance()
-            s.rounds(m.w0, 0xCA27_3ECE_EA26_619C, 0xD186_B8C7_21C0_C207); m.shift()
-            s.rounds(m.w0, 0xEADA_7DD6_CDE0_EB1E, 0xF57D_4F7F_EE6E_D178); m.shift()
-            s.rounds(m.w0, 0x06F0_67AA_7217_6FBA, 0x0A63_7DC5_A2C8_98A6); m.shift()
-            s.rounds(m.w0, 0x113F_9804_BEF9_0DAE, 0x1B71_0B35_131C_471B); m.shift()
-            s.rounds(m.w0, 0x28DB_77F5_2304_7D84, 0x32CA_AB7B_40C7_2493); m.shift()
-            s.rounds(m.w0, 0x3C9E_BE0A_15C9_BEBC, 0x431D_67C4_9C10_0D4C); m.shift()
-            s.rounds(m.w0, 0x4CC5_D4BE_CB3E_42B6, 0x597F_299C_FC65_7E2A); m.shift()
-            s.rounds(m.w0, 0x5FCB_6FAB_3AD6_FAEC, 0x6C44_198C_4A47_5817)
+            s.rounds(m.w0, first, 0); m.advance()
+            s.rounds(m.w0, first, 1); m.advance()
+            s.rounds(m.w0, first, 2); m.advance()
+            s.rounds(m.w0, first, 3); m.advance()
+            s.rounds(m.w0, first, 4); m.advance()
+            s.rounds(m.w0, first, 5); m.advance()
+            s.rounds(m.w0, first, 6); m.advance()
+            s.rounds(m.w0, first, 7); m.advance()
+            s.rounds(m.w0, first, 8); m.advance()
+            s.rounds(m.w0, first, 9); m.advance()
+            s.rounds(m.w0, first, 10); m.advance()
+            s.rounds(m.w0, first, 11); m.advance()
+            s.rounds(m.w0, first, 12); m.advance()
+            s.rounds(m.w0, first, 13); m.advance()
+            s.rounds(m.w0, first, 14); m.advance()
+            s.rounds(m.w0, first, 15); m.advance()
+            s.rounds(m.w0, first, 16); m.advance()
+            s.rounds(m.w0, first, 17); m.advance()
+            s.rounds(m.w0, first, 18); m.advance()
+            s.rounds(m.w0, first, 19); m.advance()
+            s.rounds(m.w0, first, 20); m.advance()
+            s.rounds(m.w0, first, 21); m.advance()
+            s.rounds(m.w0, first, 22); m.advance()
+            s.rounds(m.w0, first, 23); m.advance()
+            s.rounds(m.w0, first, 24); m.advance()
+            s.rounds(m.w0, first, 25); m.advance()
+            s.rounds(m.w0, first, 26); m.advance()
+            s.rounds(m.w0, first, 27); m.advance()
+            s.rounds(m.w0, first, 28); m.advance()
+            s.rounds(m.w0, first, 29); m.advance()
+            s.rounds(m.w0, first, 30); m.advance()
+            s.rounds(m.w0, first, 31); m.advance()
+            s.rounds(m.w0, first, 32); m.shift()
+            s.rounds(m.w0, first, 33); m.shift()
+            s.rounds(m.w0, first, 34); m.shift()
+            s.rounds(m.w0, first, 35); m.shift()
+            s.rounds(m.w0, first, 36); m.shift()
+            s.rounds(m.w0, first, 37); m.shift()
+            s.rounds(m.w0, first, 38); m.shift()
+            s.rounds(m.w0, first, 39)
             s.ab &+= saved.ab; s.cd &+= saved.cd; s.ef &+= saved.ef; s.gh &+= saved.gh
         }
         (state[0], state[1], state[2], state[3]) = (s.ab[0], s.ab[1], s.cd[0], s.cd[1])
@@ -1189,11 +1224,15 @@ struct SHA512Schedule {
 struct SHA512Pairs {
     var ab, cd, ef, gh: SIMD2<UInt64>
 
-    /// Rounds i and i + 1 with the schedule words `w` and the constants `k0`, `k1`. `sha512h` takes GH plus K + W
+    /// Rounds i and i + 1 (i = 2·`pair`) with the schedule words `w` and round constants `first` + i and `first` + i + 1,
+    /// `first` being 0 (see `compressWithInstructions`). `sha512h` takes GH plus K + W
     /// with round i's in the high lane, and the pairs (F, G) and (D, E): each one `ext` of neighbouring vectors.
     /// Afterwards the state moves along: (AB, CD, EF, GH) becomes (new AB, AB, CD + T1, EF).
     @inline(__always)
-    mutating func rounds(_ w: SIMD2<UInt64>, _ k0: UInt64, _ k1: UInt64) {
+    mutating func rounds(_ w: SIMD2<UInt64>, _ first: Int, _ pair: Int) {
+        // Unsafe: `first` is 0 and `pair` a constant, 0…39, so the indices are below 80.
+        let k0 = unsafe SHA512Core.roundConstants[unchecked: first &+ 2 &* pair]
+        let k1 = unsafe SHA512Core.roundConstants[unchecked: first &+ 2 &* pair &+ 1]
         let kw = w &+ SIMD2(k0, k1)
         let t1 = bytes_sha512h(gh &+ SIMD2(kw[1], kw[0]), SIMD2(ef[1], gh[0]), SIMD2(cd[1], ef[0]))
         (ab, cd, ef, gh) = (bytes_sha512h2(t1, cd, ab), ab, cd &+ t1, ef)
@@ -1314,6 +1353,56 @@ public struct SHA384: HashFunction {
     @inlinable
     public static func hash(_ bytes: RawSpan) -> InlineArray<48, UInt8> {
         var hash = SHA384()
+        hash.update(bytes)
+        return hash.finalize()
+    }
+}
+
+/// SHA-512/256 (FIPS 180-4): SHA-512 with other initial values, truncated to 32 bytes: SHA-256's size at SHA-512's speed. HTTP's Digest
+/// authentication has it (RFC 7616).
+public struct SHA512_256: HashFunction {
+    @export(implementation) var core = SHA512Core(state: [
+        0x2231_2194_FC2B_F72C, 0x9F55_5FA3_C84C_64C2, 0x2393_B86B_6F53_B151, 0x9638_7719_5940_EABD,
+        0x9628_3EE2_A88E_FFE3, 0xBE5E_1E25_5386_3992, 0x2B01_99FC_2C85_B8AA, 0x0EB7_2DDC_81C5_2CA2,
+    ])
+
+    /// 128.
+    @inlinable public static var blockByteCount: Int { 128 }
+    /// 32.
+    @inlinable public static var digestByteCount: Int { 32 }
+
+    /// A hash of nothing yet.
+    @inlinable public init() {}
+
+    /// Adds `bytes` to the message.
+    ///
+    /// - Parameter bytes: The next bytes of the message.
+    @inlinable public mutating func update(_ bytes: RawSpan) { core.update(bytes) }
+
+    /// Finishes the message and writes its 32-byte digest to the start of `digest`.
+    ///
+    /// - Parameter digest: Room for at least 32 bytes.
+    @inlinable public mutating func finalize(into digest: inout MutableRawSpan) { core.finalize(words: 4, into: &digest) }
+
+    /// Finishes the message and returns its digest.
+    ///
+    /// - Returns: The 32-byte digest.
+    @inlinable
+    public mutating func finalize() -> InlineArray<32, UInt8> {
+        var digest = InlineArray<32, UInt8>(repeating: 0)
+        var span = digest.mutableSpan
+        var bytes = MutableRawSpan(mutating: &span)
+        finalize(into: &bytes)
+        return digest
+    }
+
+    /// The digest of `bytes`.
+    ///
+    /// - Parameter bytes: The whole message.
+    /// - Returns: The 32-byte digest.
+    @inlinable
+    public static func hash(_ bytes: RawSpan) -> InlineArray<32, UInt8> {
+        var hash = SHA512_256()
         hash.update(bytes)
         return hash.finalize()
     }

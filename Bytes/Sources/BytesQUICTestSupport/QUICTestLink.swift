@@ -18,6 +18,10 @@ package final class QUICTestLink {
         package var corruption: UInt64 = 0
         /// The largest datagram that gets from the client to the server: larger ones vanish.
         package var maximumDatagram = Int.max
+        /// What the client's datagrams pass through one after another, in bytes a second (0: any number at once), and how many bytes may wait there:
+        /// what comes with more waiting is lost.
+        package var bandwidth: UInt64 = 0
+        package var queue: UInt64 = 0
 
         package init(delay: UInt64 = 5_000_000, jitter: UInt64 = 0, loss: UInt64 = 0, duplication: UInt64 = 0, corruption: UInt64 = 0) {
             (self.delay, self.jitter, self.loss, self.duplication, self.corruption) = (delay, jitter, loss, duplication, corruption)
@@ -38,6 +42,10 @@ package final class QUICTestLink {
     package var random: SplitMix64
     var flying: [Flying] = []
     var order = 0
+    /// Until when the link to the server is busy.
+    var linkTime: UInt64 = 0
+    /// Datagrams the link's queue had no room for.
+    package var overflowCount = 0
     var buffer = [UInt8](repeating: 0, count: 1 << 16)
     /// The client's events, in order (certificate decisions are answered, and not here).
     package var events: [QUICEvent] = []
@@ -47,22 +55,30 @@ package final class QUICTestLink {
     package var recorded: [[UInt8]]?
     /// The client's largest datagram.
     package var largestSent = 0
+    /// Decides about a datagram: how much later than the others it arrives, or nil to lose it. It's given the datagram, which way it goes, and
+    /// how many went that way before it.
+    package var delay: ((_ datagram: [UInt8], _ isToClient: Bool, _ index: Int) -> UInt64?)?
+    private var sentCounts = (toClient: 0, toServer: 0)
     /// Whether what arrives is read.
     package var reads = true
     package var acceptsCertificate = true
+    /// Has the client send only after something arrived for it, or its own timer: as a program does, which sleeps until then. Without it, the
+    /// server's events give the client turns too.
+    package var sendsOnlyWhenWoken = false
+    private var isWoken = true
     /// Called for each event, after it's recorded.
     package var onEvent: ((QUICTestLink, QUICEvent) -> Void)?
 
-    package static func tlsConfiguration() -> TLSClientConfiguration {
-        TLSClientConfiguration(serverName: "example.com", applicationProtocols: [Array("h3".utf8)])
+    package static func tlsConfiguration(offersPostQuantumKeyExchange: Bool = true) -> TLSClientConfiguration {
+        TLSClientConfiguration(serverName: "example.com", applicationProtocols: [Array("h3".utf8)], offersPostQuantumKeyExchange: offersPostQuantumKeyExchange)
     }
 
     package init(
         _ options: QUICTestServer.Options = QUICTestServer.Options(), _ configuration: QUICConfiguration = QUICConfiguration(),
-        network: Network = Network(), seed: UInt64 = 1
+        tls: TLSClientConfiguration = tlsConfiguration(), network: Network = Network(), seed: UInt64 = 1
     ) {
         random = SplitMix64(seed: seed)
-        client = QUICClientConnection(Self.tlsConfiguration(), configuration, now: now, using: &random)
+        client = QUICClientConnection(tls, configuration, now: now, using: &random)
         server = QUICTestServer(options)
         self.network = network
     }
@@ -74,12 +90,24 @@ package final class QUICTestLink {
             largestSent = max(largestSent, bytes.count)
             guard bytes.count <= network.maximumDatagram else { return }
         }
-        guard !chance(network.loss) else { return }
+        let index = toClient ? sentCounts.toClient : sentCounts.toServer
+        if toClient { sentCounts.toClient += 1 } else { sentCounts.toServer += 1 }
+        guard let later = delay.map({ $0(bytes, toClient, index) }) ?? 0, !chance(network.loss) else { return }
+        var wait = network.delay + later
+        if !toClient, network.bandwidth > 0 {
+            let start = max(linkTime, now)
+            guard (start - now) * network.bandwidth / 1_000_000_000 <= network.queue else {
+                overflowCount += 1
+                return
+            }
+            linkTime = start + UInt64(bytes.count) * 1_000_000_000 / network.bandwidth
+            wait += linkTime - now
+        }
         var bytes = bytes
         if chance(network.corruption) { bytes[Int(random.next() % UInt64(bytes.count))] ^= UInt8(random.next() % 255) + 1 }
         for _ in 0..<(chance(network.duplication) ? 2 : 1) {
             let jitter = network.jitter > 0 ? random.next() % network.jitter : 0
-            flying.append(Flying(time: now + network.delay + jitter, order: order, bytes: bytes, isToClient: toClient))
+            flying.append(Flying(time: now + wait + jitter, order: order, bytes: bytes, isToClient: toClient))
             order += 1
         }
     }
@@ -90,7 +118,7 @@ package final class QUICTestLink {
         while hasMore {
             hasMore = false
             handleEvents()
-            while true {
+            while isWoken || !sendsOnlyWhenWoken {
                 let count = buffer.withUnsafeMutableBytes { bytes in
                     var span = MutableRawSpan(_unsafeBytes: bytes)
                     return client.nextDatagram(into: &span, now: now)
@@ -104,6 +132,7 @@ package final class QUICTestLink {
                 send(datagram, toClient: true)
             }
         }
+        isWoken = false
     }
 
     /// Gives the client a datagram.
@@ -144,6 +173,7 @@ package final class QUICTestLink {
     @discardableResult
     package func run(limit: Int = 1_000_000, until isDone: (QUICTestLink) -> Bool = { _ in false }) -> Bool {
         let deadline = now + 3_600_000_000_000
+        isWoken = true
         for _ in 0..<limit {
             pump()
             if isDone(self) { return true }
@@ -155,9 +185,15 @@ package final class QUICTestLink {
             guard now < deadline else { return false }
             if let next, flying[next].time <= now {
                 let datagram = flying.swapRemove(at: next)
-                if datagram.isToClient { deliver(datagram.bytes) } else { server.receive(datagram.bytes, now: now) }
+                if datagram.isToClient {
+                    deliver(datagram.bytes)
+                    isWoken = true
+                } else { server.receive(datagram.bytes, now: now) }
             }
-            if let timeout = client.nextTimeout, timeout <= now { client.timeout(now: now) }
+            if let timeout = client.nextTimeout, timeout <= now {
+                client.timeout(now: now)
+                isWoken = true
+            }
             if let timeout = server.nextTimeout, timeout <= now { server.timeout(now: now) }
         }
         return false
@@ -178,15 +214,31 @@ package final class QUICTestLink {
 }
 
 package extension QUICTestServer {
-    /// Writes a 1-RTT packet that acknowledges the numbers `from` through `to`, without allocating: for benchmarks.
-    func writeAcknowledgement(from first: UInt64, to last: UInt64, into output: inout MutableRawSpan) -> Int {
+    /// The 1-RTT numbers below the largest received that never came.
+    var missingNumbers: [UInt64] {
+        var missing: [UInt64] = [], next: UInt64 = 0
+        for range in spaces[2].received.ranges {
+            missing += next..<range.lowerBound
+            next = range.upperBound
+        }
+        return missing
+    }
+
+    /// Writes a 1-RTT packet that acknowledges the numbers `from` through `to`, except one the client left out, without allocating: for
+    /// benchmarks.
+    func writeAcknowledgement(from first: UInt64, to last: UInt64, omitting skipped: UInt64, into output: inout MutableRawSpan) -> Int {
         let number = nextNumber
         nextNumber += 1
         var position = 5
         output.storeBytes(of: 0x43 | (sendPhase ? 4 : 0), toByteOffset: 0, as: UInt8.self)
         output.storeBytes(of: UInt32(truncatingIfNeeded: number).bigEndian, toByteOffset: 1, as: UInt32.self)
-        for value in [0x02, last, 0, 0, last - first] as InlineArray<5, UInt64> {
+        let isSplit = first < skipped && skipped < last
+        for value in [0x02, last, 0, isSplit ? 1 : 0, last - (isSplit ? skipped + 1 : first)] as InlineArray<5, UInt64> {
             output.put(value, &position)
+        }
+        if isSplit {
+            output.put(0, &position)
+            output.put(skipped - 1 - first, &position)
         }
         let end = position
         output.withUnsafeMutableBytes { bytes in

@@ -25,10 +25,19 @@ internal import BytesCrypto
 /// that bound the work a hostile chain can ask for. As in curl, any certificate in the store is trusted by itself: an
 /// intermediate ends a path, and a server's certificate that's in the store (a self-signed one, usually) needs no issuer.
 ///
-/// Not checked: revocation (no CRL, OCSP, or certificate transparency).
+/// Revocation is checked only by lists given (``revocationLists``): nothing is fetched, and certificate
+/// transparency isn't looked at. An OCSP response that the server sent is ``verifyStatus(_:chain:unixTime:)``'s to check.
 public struct CertificateVerifier: Sendable {
     /// The certificates trusted.
     public var trustStore: TrustStore
+    /// The lists that say which certificates are revoked, or nil (the default) for no such check.
+    ///
+    /// With them every certificate in the path but the root needs one that its issuer signed, in force now, on which it isn't; as with
+    /// curl's `--crlfile`, and OpenSSL's `-crl_check_all`. Paths then end only in a self-signed certificate of the store, since the list
+    /// that a trusted intermediate could be on is its issuer's. A list's signature may be over any hash ``BytesCrypto/X509Certificate/isSigned(by:)``
+    /// takes, SHA-1 with RSA among them. Lists only of changes (delta), of several issuers' certificates (indirect), or for some
+    /// reasons are passed over.
+    public var revocationLists: RevocationLists?
 
     /// The most certificates in a path, the server's and the trusted one included.
     package static var maximumPathLength: Int { 8 }
@@ -61,13 +70,21 @@ public struct CertificateVerifier: Sendable {
         }
         let time = Int64(unixTime)
         let leafProblem = Self.problem(withServer: leaf, at: time)
-        if !trustStore.contains(leaf) {
-            var search = PathSearch(chain: chain, trustStore: trustStore, time: time)
+        if !trustStore.contains(leaf) || (revocationLists != nil && !leaf.isSelfSigned) {
+            var search = PathSearch(chain: chain, trustStore: trustStore, time: time, needsRoot: revocationLists != nil)
             if !search.reachesTrustedCertificate(from: leaf, count: 1, intermediates: 0) {
                 switch search.failure {
-                case .unableToGetLocalIssuer, .selfSigned, .selfSignedInChain: throw search.failure
+                case .unableToGetLocalIssuer, .unableToGetIssuer, .selfSigned, .selfSignedInChain: throw search.failure
                 default: throw leafProblem ?? search.failure
                 }
+            }
+            if let revocationLists {
+                // (OpenSSL's order: a revoked certificate's dates say nothing more.)
+                switch leafProblem {
+                case nil, .expired, .notYetValid: break
+                case let problem?: throw problem
+                }
+                if let problem = revocationLists.problem(in: search.foundPath, at: time) { throw problem }
             }
         }
         if let leafProblem { throw leafProblem }
@@ -97,18 +114,23 @@ struct PathSearch {
     /// Each sent certificate's subject's hash, the server's own left out, and which of them have one (bit n: `chain[n]`).
     private var subjectHashes = InlineArray<32, UInt64>(repeating: 0)
     private var usable: UInt32 = 0
-    /// The path so far, as indices in `chain`: the server's certificate first.
+    /// Whether a path ends only in a self-signed certificate, not in any that's trusted.
+    private let needsRoot: Bool
+    /// The path so far, the server's certificate first: indices in `chain`, and those of the store's entries as their complements (`~index`).
     private var path = InlineArray<8, Int>(repeating: 0)
+    /// How many certificates the path found has, the trusted one included.
+    private var pathCount = 0
     private var signatureChecks = CertificateVerifier.maximumSignatureChecks
     private var nameComparisons = CertificateVerifier.maximumNameComparisons
     /// The first problem met on the longest path.
     private(set) var failure = CertificateError.unableToGetLocalIssuer
     private var failureCount = 0
 
-    init(chain: [[UInt8]], trustStore: TrustStore, time: Int64) {
+    init(chain: [[UInt8]], trustStore: TrustStore, time: Int64, needsRoot: Bool) {
         self.chain = chain
         self.trustStore = trustStore
         self.time = time
+        self.needsRoot = needsRoot
         sentCount = min(chain.count, CertificateVerifier.maximumSentCertificates)
         for index in 1..<max(1, sentCount) {
             let certificate = chain[index]
@@ -120,13 +142,22 @@ struct PathSearch {
         }
     }
 
+    /// The path found, once ``reachesTrustedCertificate(from:count:intermediates:isTrusted:)`` said there's one.
+    var foundPath: CertificatePath {
+        CertificatePath(certificates: (0..<pathCount).map { certificate(path[$0]) ?? [] })
+    }
+
+    /// The DER of one of ``path``'s.
+    private func certificate(_ index: Int) -> [UInt8]? { index >= 0 ? chain[index] : trustStore.certificate(at: ~index) }
+
     /// Whether a trusted certificate issued `certificate`, the path's last, itself or through certificates sent.
     ///
     /// - Parameters:
     ///   - count: How many certificates the path has.
     ///   - intermediates: How many of them a path length constraint counts: those between the server's and the next, less
     ///     the self-issued.
-    mutating func reachesTrustedCertificate(from certificate: borrowing X509Certificate, count: Int, intermediates: Int) -> Bool {
+    ///   - isTrusted: Whether `certificate` is the store's: its issuer must be too.
+    mutating func reachesTrustedCertificate(from certificate: borrowing X509Certificate, count: Int, intermediates: Int, isTrusted: Bool = false) -> Bool {
         guard count < CertificateVerifier.maximumPathLength else {
             note(.chainTooLong, count: count)
             return false
@@ -140,7 +171,18 @@ struct PathSearch {
                 note(problem, count: count)
                 continue
             }
-            return true
+            path[count] = ~(index - 1)
+            if !needsRoot || issuer.isSelfSigned {
+                pathCount = count + 1
+                return true
+            }
+            if reachesTrustedCertificate(from: issuer, count: count + 1, intermediates: intermediates + (issuer.isSelfIssued ? 0 : 1), isTrusted: true) {
+                return true
+            }
+        }
+        guard !isTrusted else {
+            note(.unableToGetIssuer, count: count)
+            return false
         }
 
         for index in 1..<max(1, sentCount) where usable & (1 << UInt32(index)) != 0 && subjectHashes[index] == issuerHash {
@@ -211,8 +253,7 @@ struct PathSearch {
         guard let item = issuer.extension(.nameConstraints) else { return }
         let constraints = try NameConstraints(item.value, isCritical: item.isCritical)
         for position in 0..<count {
-            let der = chain[path[position]]
-            guard let certificate = try? X509Certificate(derEncoded: der.span.bytes) else { throw .malformed }
+            guard let der = certificate(path[position]), let certificate = try? X509Certificate(derEncoded: der.span.bytes) else { throw .malformed }
             guard let names = certificate.extension(.subjectAlternativeName) else { continue }
             try constraints.check(names: names.value, comparisons: &nameComparisons)
         }
@@ -221,7 +262,17 @@ struct PathSearch {
 
 // MARK: - One certificate's checks
 
-private extension X509Certificate {
+extension X509Certificate {
+    /// Whether it says its own key signed it: the names are the same, and the key identifiers too where it has both. (A certificate for
+    /// an authority's next key, signed by the last one, has only the names.)
+    var isSelfSigned: Bool {
+        guard isSelfIssued else { return false }
+        guard let signer = authorityKeyIdentifier, let own = subjectKeyIdentifier else { return true }
+        return signer.bytesEqual(own)
+    }
+}
+
+extension X509Certificate {
     /// Whether there's a critical extension other than those the verifier implements.
     var hasUnknownCriticalExtension: Bool {
         var all = extensions
@@ -246,7 +297,7 @@ private extension X509Certificate {
         return time > notAfter.secondsSince1970 ? .expired : nil
     }
 
-    /// Whether the key is one to rely on: RSA of 2,048 to 4,096 bits, or on P-256 or P-384.
+    /// Whether the key is one to rely on: RSA of 2,048 to 4,096 bits, on P-256, P-384, or P-521, or Ed25519.
     var keyProblem: CertificateError? {
         switch publicKeyAlgorithm {
         case .rsaEncryption, .rsassaPSS:
@@ -257,9 +308,11 @@ private extension X509Certificate {
             return modulus.byteCount < 256 ? .weakKey : modulus.byteCount > 513 ? .unsupportedAlgorithm : .malformed
         case .ecPublicKey:
             switch namedCurve {
-            case .prime256v1, .secp384r1: return nil
+            case .prime256v1, .secp384r1, .secp521r1: return nil
             default: return .unsupportedAlgorithm
             }
+        case .ed25519:
+            return (try? Ed25519.PublicKey(certificate: self)) == nil ? .malformed : nil
         default:
             return .unsupportedAlgorithm
         }
@@ -269,7 +322,7 @@ private extension X509Certificate {
     var signatureAlgorithmProblem: CertificateError? {
         switch signatureAlgorithm {
         case .sha256WithRSAEncryption, .sha384WithRSAEncryption, .sha512WithRSAEncryption,
-             .ecdsaWithSHA256, .ecdsaWithSHA384, .ecdsaWithSHA512:
+             .ecdsaWithSHA256, .ecdsaWithSHA384, .ecdsaWithSHA512, .ed25519:
             return nil
         case .rsassaPSS:
             guard let element = signatureAlgorithmParameters else { return .malformed }
@@ -288,16 +341,6 @@ private extension X509Certificate {
         }
     }
 
-    /// The subject key identifier, or nil if there's none (or it isn't an octet string: then it can't tell issuers apart,
-    /// and the signature does).
-    var subjectKeyIdentifier: RawSpan? {
-        @_lifetime(copy self) get {
-            guard let item = self.extension(.subjectKeyIdentifier) else { return nil }
-            var reader = AlignedBytesReader(item.value)
-            return try? reader.readASN1Contents(.octetString)
-        }
-    }
-
     /// The authority key identifier's `keyIdentifier`, or nil if there's none.
     var authorityKeyIdentifier: RawSpan? {
         @_lifetime(copy self) get {
@@ -305,6 +348,18 @@ private extension X509Certificate {
             var reader = AlignedBytesReader(item.value)
             guard var fields = try? reader.readASN1(.sequence) else { return nil }
             return try? fields.readASN1Contents(.contextSpecific(0, constructed: false))
+        }
+    }
+}
+
+extension X509Certificate {
+    /// The subject key identifier, or nil if there's none (or it isn't an octet string: then it can't tell issuers apart,
+    /// and the signature does).
+    var subjectKeyIdentifier: RawSpan? {
+        @_lifetime(copy self) get {
+            guard let item = self.extension(.subjectKeyIdentifier) else { return nil }
+            var reader = AlignedBytesReader(item.value)
+            return try? reader.readASN1Contents(.octetString)
         }
     }
 }

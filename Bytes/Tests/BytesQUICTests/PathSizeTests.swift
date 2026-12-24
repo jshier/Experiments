@@ -65,14 +65,14 @@ struct PathSizeTests {
     func pathShrinks(maximum: Int, limit: Int, expected: Int) {
         let link = link(maximum: maximum, limit: .max)
         var largest = 0, start: UInt64 = 0
-        #expect(upload(3 << 19, link) { link in
+        #expect(upload(5 << 19, link) { link in
             largest = max(largest, link.client.path.current)
             if start == 0, link.server.streams[0]?.received.count ?? 0 > 1 << 19 {
                 link.network.maximumDatagram = limit
                 start = link.now
             }
         })
-        #expect(largest == maximum && link.client.path.current == expected)
+        #expect(largest == maximum && link.client.path.current == expected, "\(largest), \(link.client.path)")
         #expect(link.now - start < 10_000_000_000, "\((link.now - start) / 1_000_000) ms")
     }
 

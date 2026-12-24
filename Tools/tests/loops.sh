@@ -1695,3 +1695,103 @@ check "--tsv without it: 12 columns" "$("$loops" "$work/spill.o" '^_spill$' --ts
 check "--forbid-operand: not a regex" "$?" 2
 "$loops" "$work/spill.o" '^_spill$' --forbid-operand > /dev/null 2>&1
 check "--forbid-operand without a value" "$?" 2
+
+# unfused-pmull and unfused-aese: _fused's pairs are together (its first product has no sum yet); _apart has an XOR over
+# the sum's register, an `eor3`, and an instruction between `aese` and `aesmc`.
+cat > "$work/fuse.s" <<'EOS'
+    .text
+    .p2align 2
+    .globl _fused
+_fused:
+Lfu_head:
+    ldr q1, [x0], #16
+    pmull v2.1q, v1.1d, v5.1d
+    pmull2 v3.1q, v1.2d, v5.2d
+    eor v3.16b, v3.16b, v2.16b
+    aese v7.16b, v6.16b
+    aesmc v7.16b, v7.16b
+    subs x3, x3, #1
+    b.ne Lfu_head
+    ret
+
+    .globl _apart
+_apart:
+Lap_head:
+    ldr q1, [x0], #16
+    pmull v2.1q, v1.1d, v5.1d
+    eor v4.16b, v4.16b, v2.16b
+    pmull2 v3.1q, v1.2d, v5.2d
+    eor3 v3.16b, v3.16b, v4.16b, v0.16b
+    aese v7.16b, v6.16b
+    subs x3, x3, #1
+    aesmc v7.16b, v7.16b
+    b.ne Lap_head
+    ret
+
+    .globl _copied
+_copied:
+Lco_head:
+    ldr q1, [x0], #16
+    pmull v2.1q, v1.1d, v5.1d
+    mov v6.16b, v2.16b
+    pmull2 v3.1q, v1.2d, v5.2d
+    eor v4.16b, v4.16b, v6.16b
+    subs x3, x3, #1
+    b.ne Lco_head
+    ret
+
+    .globl _next_time
+_next_time:
+Lne_head:
+    eor v4.16b, v4.16b, v2.16b
+    ldr q1, [x0], #16
+    pmull v2.1q, v1.1d, v5.1d
+    subs x3, x3, #1
+    b.ne Lne_head
+    ret
+
+    .globl _chained
+_chained:
+Lch_head:
+    aese v7.16b, v5.16b
+    aesmc v7.16b, v7.16b
+    pmull v2.1q, v1.1d, v5.1d
+    aese v7.16b, v6.16b
+    aesmc v7.16b, v7.16b
+    aese v8.16b, v5.16b
+    aesmc v8.16b, v8.16b
+    subs x3, x3, #1
+    b.ne Lch_head
+    ret
+
+    .globl _overlapped
+_overlapped:
+Lov_head:
+    aese v7.16b, v5.16b
+    aesmc v7.16b, v7.16b
+    aese v8.16b, v5.16b
+    aesmc v8.16b, v8.16b
+    aese v7.16b, v6.16b
+    aesmc v7.16b, v7.16b
+    aese v8.16b, v6.16b
+    aesmc v8.16b, v8.16b
+    subs x3, x3, #1
+    b.ne Lov_head
+    ret
+EOS
+xcrun clang -c -arch arm64 -march=armv8.4-a+aes+sha3 -o "$work/fuse.o" "$work/fuse.s" || { echo "FAIL: couldn't assemble fuse.s"; exit 1; }
+"$loops" "$work/fuse.o" '^_fused$' --require pmull,aese --forbid unfused-pmull,unfused-aese > /dev/null 2>&1
+check "unfused-*: pairs together pass" "$?" 0
+"$loops" "$work/fuse.o" '^_apart$' --forbid unfused-pmull > /dev/null 2>&1
+check "unfused-pmull: fails" "$?" 1
+"$loops" "$work/fuse.o" '^_apart$' --forbid unfused-aese > /dev/null 2>&1
+check "unfused-aese: fails" "$?" 1
+check "unfused-*: counted in the mix" "$("$loops" "$work/fuse.o" '^_apart$' --tsv 2> /dev/null | grep -o '[0-9]* unfused-[a-z]*' | sort | tr '\n' ' ')" "1 unfused-aese 2 unfused-pmull "
+"$loops" "$work/fuse.o" '^_copied$' --forbid unfused-pmull > /dev/null 2>&1
+check "unfused-pmull: a product copied first" "$?" 1
+"$loops" "$work/fuse.o" '^_next_time$' --forbid unfused-pmull > /dev/null 2>&1
+check "unfused-pmull: a product used in the next iteration" "$?" 1
+"$loops" "$work/fuse.o" '^_chained$' --forbid chained-aese > /dev/null 2>&1
+check "chained-aese: one block's rounds in a row" "$?" 1
+"$loops" "$work/fuse.o" '^_overlapped$' --require aese --forbid chained-aese > /dev/null 2>&1
+check "chained-aese: two blocks' in turn" "$?" 0

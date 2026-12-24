@@ -7,8 +7,9 @@ struct Messages {
     var isSilent = false
     /// `-S`: errors are shown though `isSilent`.
     var showsErrors = false
-    /// `-v`.
+    /// `-v`, `--trace`, `--trace-ascii`.
     var isVerbose = false
+    var trace: Trace?
 
     /// `swurl: (7) Failed to…`
     func error(_ code: Int32, _ message: String) {
@@ -37,8 +38,15 @@ struct Messages {
 
     /// `Warning: …`, wrapped at the terminal's width as curl does it (79 columns).
     func warning(_ message: String) {
-        guard !isSilent else { return }
-        let prefix = "Warning: ", width = 79 - prefix.utf8.count
+        if !isSilent { printWrapped(message, prefix: "Warning: ", width: 70) }
+    }
+
+    /// Something wrong with a file of options or a variable, wrapped where curl wraps it, whose name is a letter shorter.
+    func problem(_ message: String) {
+        if !isSilent || showsErrors { printWrapped(message, prefix: "swurl: ", width: 73) }
+    }
+
+    private func printWrapped(_ message: String, prefix: String, width: Int) {
         var rest = message[...]
         var text = ""
         while !rest.isEmpty {

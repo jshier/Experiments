@@ -24,13 +24,26 @@ struct Route: Equatable {
     var securedName: [UInt8]?
     /// The proxy a tunnel leads through, `host:port`; empty for none.
     var tunnel: [UInt8] = []
-    /// How the server was judged: a connection made with `-k`, or by other roots, isn't one to a server that has been checked.
-    var verifies = true
-    var rootFiles: [[UInt8]] = []
-    /// The versions of TLS it might have had.
-    var minimumVersion = SecureVersion.tls1_2, maximumVersion = SecureVersion.tls1_3
+    /// Who opened the tunnel, and what else the proxy was told: another user's isn't one to use.
+    var tunnelCredentials: Credentials?, tunnelFields: [UInt8] = []
+    /// It's a proxy that's asked for other servers' URLs.
+    var isProxy = false
+    /// This machine's end, if it was chosen, and what it was told of who's asking.
+    var localEnd: LocalEnd?, announcement: ClientAnnouncement?
+    /// How an `https` proxy was judged and told who's there, as ``tls`` for the server.
+    var proxyTLS: TLSOptions?
+    /// The SOCKS proxy it goes through first, if any, and as whom.
+    var socks: SocksRoute?
+    /// With TLS, how it was secured and the server judged: a connection made with `-k`, or by other roots, isn't one to a server
+    /// that has been checked.
+    var tls: Shared<TLSOptions>?
     /// Over QUIC.
     var isHTTP3 = false
+    /// HTTP/2 without TLS or a word before (`--http2-prior-knowledge`): what's spoken on it for as long as it lives.
+    var assumesHTTP2 = false
+
+    /// Whether both lead to one server, whatever is on the way: the end of a tunnel counts, not the proxy.
+    func hasSameEnd(as other: Route) -> Bool { tunnel == other.tunnel && (!tunnel.isEmpty || host == other.host && port == other.port) }
 }
 
 /// A connected socket and the bytes received on it that nobody has used yet.
@@ -47,12 +60,33 @@ final class Connection {
     /// Whom it leads to.
     let route: Route
 
+    /// Which of its client's it is, from 0.
+    var number = 0
+
     /// TLS, once there is any.
     var tls: SecureState?
+    /// The TLS around that, with an `https` proxy there's a tunnel through (SecureProxy.swift).
+    var proxyTLS: SecureState?
+    /// The stream of that proxy's HTTP/2 connection that everything goes through (ProxyTunnel.swift).
+    var tunnel: ProxyTunnel?
+    /// The session its server was asked to go on with, and where the tickets it gives go.
+    var offeredSession: ResumedSession?, sessionKeeper: SessionKeeper?
+    /// Whether its TLS handshake waits for the first request, to take it along.
+    var isDeferred = false
+    /// By when that must be done, besides the transfer.
+    var setupDeadline = Deadline.none
+    /// By when a server must have answered early data over QUIC, or another way is tried.
+    var earlyPatience = UInt64.max
+    /// What the TLS handshake failed with.
+    var securingFailure: TLSClientError?
+    /// Whether ``received`` has some of the answer to early data that no receiving has told of.
+    var hasEarlyAnswer = false
     /// HTTP/2, when it's what the connection speaks.
     var http2: HTTP2State?
     /// HTTP/3, when the socket is QUIC's.
     var http3: HTTP3State?
+    /// Whether it carries many requests at once, each on a stream.
+    var isMultiplexed: Bool { http2 != nil || http3 != nil }
 
     /// The buffer's size at first: a small response, head and body, in one read and one allocation malloc keeps at hand.
     static let initialCapacity = 16 << 10
@@ -78,13 +112,16 @@ final class Connection {
     /// For requests sent in more than one call: small segments leave at once, which Nagle's algorithm would hold back until
     /// the first is acknowledged, and `sendfile` to a server that left fails instead of ending the process with `SIGPIPE`
     /// (`send` has a flag for that).
-    func prepareToUpload() {
+    ///
+    /// - Parameter byteCount: The body's size, if it's known.
+    func prepareToUpload(of byteCount: Int?) {
         var on: Int32 = 1
         let size = socklen_t(MemoryLayout<Int32>.size)
         // Unsafe: `setsockopt` reads the option's value. Safe: it's told the value's own size. (A Unix socket refuses the first,
         // which costs nothing.)
         _ = unsafe setsockopt(descriptor, IPPROTO_TCP, TCP_NODELAY, &on, size)
         _ = unsafe setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &on, size)
+        prepareToSealUpload(of: byteCount)
     }
 
     /// Whether the connection is there and silent, as one between requests must be: a byte that comes before the next request
@@ -92,6 +129,7 @@ final class Connection {
     var isQuiet: Bool {
         guard received.isEmpty else { return false }
         if tls != nil { return isQuietSecurely }
+        if tunnel != nil { return receiveNow() < 0 && errno == EAGAIN }
         var byte: UInt8 = 0
         // Unsafe: `recv` writes at most one byte. Safe: it's given one. It looks without taking or waiting.
         return unsafe recv(descriptor, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && errno == EAGAIN
@@ -104,23 +142,32 @@ final class Connection {
     /// - Returns: The bytes added to ``received``; 0 when the other end has finished sending.
     func receive(until deadline: Deadline) throws(SocketFailure) -> Int {
         if tls != nil { return try receiveSecure(until: deadline) }
+        if tunnel != nil { return try receiveByTunnel(until: deadline) }
         return try receive(until: deadline) { receiveAvailable() }
     }
 
     /// The next ciphertext, into ``SecureState/encrypted``.
     func receiveEncrypted(until deadline: Deadline) throws(SocketFailure) -> Int {
-        try receive(until: deadline) { receiveEncryptedAvailable(0) }
+        // (What the proxy's TLS holds already, the socket says nothing of.)
+        if let proxyTLS {
+            let count = receiveThroughProxy(proxyTLS)
+            if count >= 0 { return count }
+            guard errno == EAGAIN || errno == EINTR else { throw .system(errno) }
+        }
+        return try receive(until: deadline) { receiveEncryptedAvailable(0) }
     }
 
     @inline(__always)
-    private func receive(until deadline: Deadline, _ receive: () -> Int) throws(SocketFailure) -> Int {
+    func receive(until deadline: Deadline, _ receive: () -> Int) throws(SocketFailure) -> Int {
         while true {
+            // (A socket that blocks, while a connection is being set up.)
+            if !isNonblocking, !deadline.isNone, waitUntilReady(descriptor, for: Int16(POLLIN), deadline) == 0 { throw .timedOut }
             let count = receive()
             if count >= 0 { return count }
             switch errno {
             case EINTR: continue
             case EAGAIN:
-                guard waitUntilReady(descriptor, for: Int16(POLLIN), deadline) != 0 else { throw .timedOut }
+                guard waitForInput(until: deadline) else { throw .timedOut }
             case let error: throw .system(error)
             }
         }
@@ -129,10 +176,19 @@ final class Connection {
     /// One `recv` into a buffer's free space; -1 with `errno`.
     private func receiveAvailable() -> Int { Self.receive(from: descriptor, into: &received, 0) }
     /// What there is, without waiting; -1 with `EAGAIN` when there's nothing.
-    func receiveNow() -> Int { Self.receive(from: descriptor, into: &received, MSG_DONTWAIT) }
-    func receiveEncryptedAvailable(_ flags: Int32) -> Int { Self.receive(from: descriptor, into: &tls!.encrypted, flags) }
+    func receiveNow() -> Int {
+        if let tunnel, let proxyTLS { return receiveThroughTunnel(tunnel, proxyTLS, into: &received) }
+        return Self.receive(from: descriptor, into: &received, MSG_DONTWAIT)
+    }
 
-    private static func receive(from descriptor: Int32, into buffer: inout ByteBuffer, _ flags: Int32) -> Int {
+    func receiveEncryptedAvailable(_ flags: Int32) -> Int {
+        if let proxyTLS { return receiveThroughProxy(proxyTLS) }
+        let count = Self.receive(from: descriptor, into: &tls!.encrypted, flags)
+        if count > 0 { tls!.receivedByteCount &+= count }
+        return count
+    }
+
+    static func receive(from descriptor: Int32, into buffer: inout ByteBuffer, _ flags: Int32) -> Int {
         var result = 0
         buffer.withFreeCapacity { span, written in
             // Unsafe: `recv` writes at most the span's size into it. Safe: that's the size it's given.
@@ -157,11 +213,11 @@ final class Connection {
             }
             switch errno {
             case EINTR: continue
-            case EAGAIN:
-                guard waitUntilReady(descriptor, for: Int16(POLLOUT), deadline) != 0 else { throw .timedOut }
+            case EAGAIN: try waitForRoom(until: deadline)
             case let error: throw .system(error)
             }
         }
+        if tunnel != nil { try finishSendingByTunnel(until: deadline) }
     }
 
     /// One `sendmsg` of `head` and `body` past their first `offset` bytes; -1 with `errno`. No `SIGPIPE` (macOS has
@@ -170,6 +226,7 @@ final class Connection {
         let headStart = Swift.min(offset, head.byteCount)
         let head = head.extracting(droppingFirst: headStart)
         let body = body.extracting(droppingFirst: offset &- headStart)
+        if let tunnel, let proxyTLS { return sendThroughTunnel(tunnel, proxyTLS, head, body) }
         let descriptor = descriptor
         guard body.byteCount > 0 else {
             // Unsafe: `send` reads the span. Safe: it's given the span's size.
@@ -223,8 +280,12 @@ extension Connection {
     /// Why no address could be connected to.
     enum ConnectFailure: Error {
         case timedOut
+        /// An `errno`, or ``bindingError``.
         case system(Int32)
     }
+
+    /// No system error: the connection's own end can't be what was asked for.
+    static let bindingError: Int32 = -1
 
     /// Connects to the first of `addresses` that answers.
     ///
@@ -246,7 +307,7 @@ extension Connection {
         return try race(addresses, for: route, options: options, deadline: deadline)
     }
 
-    private static func open(_ address: SocketAddress, _ options: ConnectionOptions) throws(ConnectFailure) -> Int32 {
+    static func open(_ address: SocketAddress, _ options: ConnectionOptions) throws(ConnectFailure) -> Int32 {
         let descriptor = socket(address.family, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw .system(errno) }
         // Keepalive probes, as curl sends them: a server that vanished ends the transfer. Not to this machine, whose
@@ -258,6 +319,14 @@ extension Connection {
             _ = unsafe setsockopt(descriptor, SOL_SOCKET, SO_KEEPALIVE, &on, size)
             _ = unsafe setsockopt(descriptor, IPPROTO_TCP, TCP_KEEPALIVE, &seconds, size)
             _ = unsafe setsockopt(descriptor, IPPROTO_TCP, TCP_KEEPINTVL, &seconds, size)
+            var count = options.keepaliveCount
+            // Unsafe and safe as above.
+            if count > 0 { _ = unsafe setsockopt(descriptor, IPPROTO_TCP, TCP_KEEPCNT, &count, size) }
+        }
+        options.setTrafficClass(descriptor, address.family)
+        if let localEnd = options.localEnd, address.family != AF_UNIX, !localEnd.bind(descriptor, to: address) {
+            close(descriptor)
+            throw .system(bindingError)
         }
         return descriptor
     }
@@ -268,7 +337,7 @@ extension Connection {
         return connectionError(descriptor)
     }
 
-    private static func connectionError(_ descriptor: Int32) -> Int32 {
+    static func connectionError(_ descriptor: Int32) -> Int32 {
         var error: Int32 = 0, size = socklen_t(MemoryLayout<Int32>.size)
         // Unsafe: `getsockopt` writes the value. Safe: it's told its size.
         guard unsafe getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &error, &size) == 0 else { return errno }
@@ -276,61 +345,20 @@ extension Connection {
         return error
     }
 
-    /// Attempts under way at once, at most (curl's six).
-    private static let maximumAttemptCount = 6
-
     private static func race(_ addresses: [SocketAddress], for route: Route, options: ConnectionOptions, deadline: Deadline) throws(ConnectFailure) -> Connection {
-        // The families in turn, starting with the resolver's choice.
-        let first = addresses.first?.family ?? AF_INET
-        var lanes = [addresses.filter { $0.family == first }[...], addresses.filter { $0.family != first }[...]], waiting: [SocketAddress] = []
-        while !lanes[0].isEmpty || !lanes[1].isEmpty {
-            for lane in 0..<2 { if let address = lanes[lane].popFirst() { waiting.append(address) } }
-        }
-        var next = waiting.makeIterator(), hasMore = true
-        var attempts: [Int32] = []
-        defer { for descriptor in attempts { close(descriptor) } }
-        var last = ECONNREFUSED, nextStart = Deadline(time: 0)
-
-        /// The winner. It blocks again unless there's a deadline: then a response costs no `poll`.
-        func won(_ descriptor: Int32) -> Connection {
-            if deadline.isNone { _ = fcntl(descriptor, F_SETFL, 0) }
-            return Connection(descriptor: descriptor, isNonblocking: !deadline.isNone, route: route)
-        }
-
+        var race = ConnectionRace(to: addresses, options: options)
         while true {
-            while hasMore, attempts.isEmpty || attempts.count < Self.maximumAttemptCount && now() >= nextStart.time {
-                guard let address = next.next() else {
-                    hasMore = false
-                    break
-                }
-                let descriptor = try open(address, options)
-                _ = fcntl(descriptor, F_SETFL, O_NONBLOCK)
-                let result = unsafe address.withAddress { unsafe Darwin.connect(descriptor, $0, $1) }
-                if result == 0 { return won(descriptor) }
-                if errno == EINPROGRESS || errno == EINTR {
-                    attempts.append(descriptor)
-                    nextStart = Deadline(after: Swift.max(options.happyEyeballsDelay, 1), from: now())
-                } else {
-                    last = errno
-                    close(descriptor)
-                }
-            }
-            guard !attempts.isEmpty else { throw .system(last) }
-            var entries = attempts.map { pollfd(fd: $0, events: Int16(POLLOUT), revents: 0) }
-            let wait = hasMore && attempts.count < Self.maximumAttemptCount ? deadline.earlier(nextStart) : deadline
+            try race.advance(at: now())
+            if race.isConnected { return race.takeConnection(for: route, deadline: deadline) }
+            guard !race.isOver else { throw .system(race.lastError) }
+            var entries = race.attempts.map { pollfd(fd: $0, events: Int16(POLLOUT), revents: 0) }
             // Unsafe: `poll` reads and writes the entries. Safe: it's given their count.
-            let ready = entries.withUnsafeMutableBufferPointer { unsafe poll($0.baseAddress!, nfds_t($0.count), wait.pollTimeout) }
+            let ready = entries.withUnsafeMutableBufferPointer {
+                unsafe poll($0.baseAddress!, nfds_t($0.count), deadline.earlier(Deadline(time: race.wakeTime)).pollTimeout)
+            }
             if ready < 0, errno != EINTR { throw .system(errno) }
             if !deadline.isNone, now() >= deadline.time { throw .timedOut }
-            for entry in entries where ready > 0 && entry.revents != 0 {
-                attempts.removeAll { $0 == entry.fd }
-                let error = connectionError(entry.fd)
-                if error == 0 { return won(entry.fd) }
-                last = error
-                close(entry.fd)
-                // The next one needn't wait.
-                nextStart = Deadline(time: 0)
-            }
+            if ready > 0 { race.take(entries) }
         }
     }
 }

@@ -1,0 +1,40 @@
+#!/bin/bash
+# An nginx that takes TLS 1.3's early data, for the live tests (`mise run test`), on the loopback interface with a certificate of its own, until it's killed:
+#   Tests/Servers/early-data FOLDER PORT
+# Every answer closes its connection. `/early` says 425 to a request that came as early data, `/last` 200 to any; what's asked for otherwise is 404.
+# The answer's `Early` is 1 for one that came early, its `Resumed` r on a connection that went on with a session, in TLS 1.2 too. PORT + 1 wants another key exchange than clients send first, and leaves early data aside for that. Both are there
+# over HTTP/3 too, and so is PORT + 2, which asks a new client to prove its address first (Retry). PORT + 8 keeps its connections, and has no HTTP/3: a test puts its own there.
+set -euo pipefail
+folder=$1 port=$2
+mkdir -p "$folder/tmp"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$folder/server.key" -out "$folder/server.pem" -days 30 -subj /CN=localhost \
+    -addext subjectAltName=DNS:localhost,IP:127.0.0.1 2> /dev/null
+openssl rand -out "$folder/tickets.key" 48
+cat > "$folder/nginx.conf" << CONF
+daemon off; worker_processes 1; pid $folder/nginx.pid; error_log $folder/error.log;
+events { worker_connections 256; }
+http {
+    access_log off; keepalive_requests 1;
+    client_body_temp_path $folder/tmp; proxy_temp_path $folder/tmp; fastcgi_temp_path $folder/tmp; uwsgi_temp_path $folder/tmp; scgi_temp_path $folder/tmp;
+    ssl_certificate $folder/server.pem; ssl_certificate_key $folder/server.key; ssl_protocols TLSv1.2 TLSv1.3; ssl_session_ticket_key $folder/tickets.key;
+    add_header Early "\$ssl_early_data" always; add_header Resumed "\$ssl_session_reused" always;
+    server {
+        listen 127.0.0.1:$port ssl; listen 127.0.0.1:$port quic; http2 on; ssl_early_data on;
+        location /early { if (\$ssl_early_data = 1) { return 425 "too early\n"; } return 200 "\$request_method\n"; }
+        location /last { return 200 "\$request_method\n"; }
+    }
+    server {
+        listen 127.0.0.1:$((port + 1)) ssl; listen 127.0.0.1:$((port + 1)) quic; http2 on; ssl_early_data on; ssl_ecdh_curve secp384r1;
+        location /last { return 200 "\$request_method\n"; }
+    }
+    server {
+        listen 127.0.0.1:$((port + 2)) quic; quic_retry on; ssl_early_data on;
+        location /last { return 200 "\$request_method\n"; }
+    }
+    server {
+        listen 127.0.0.1:$((port + 8)) ssl; http2 on; keepalive_requests 1000;
+        location /last { return 200 "\$request_method\n"; }
+    }
+}
+CONF
+exec nginx -e "$folder/error.log" -c "$folder/nginx.conf"

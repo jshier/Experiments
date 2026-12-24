@@ -13,8 +13,26 @@
 		level ERROR
 	}
 }
-https://127.0.0.1:{$SWURL_HTTP3_PORT} {
+https://127.0.0.1:{$SWURL_HTTP3_PORT}, https://localhost:{$SWURL_HTTP3_PORT} {
 	bind 127.0.0.1
 	tls internal
 	reverse_proxy 127.0.0.1:{$SWURL_FIREWALK_PORT}
+}
+# Servers that ask who the client is: the first lets anyone in and says who came, the second only those with a certificate.
+# (By name: Caddy chooses its rules by the one in the handshake, where an address has none.)
+(client) {
+	bind 127.0.0.1 ::1
+	tls internal {
+		client_auth {
+			mode {args[0]}
+		}
+	}
+	respond "{http.request.tls.client.subject} {http.request.tls.client.fingerprint} {http.request.tls.version} {http.request.proto}
+"
+}
+https://localhost:{$SWURL_CLIENT_AUTH_PORT} {
+	import client request
+}
+https://localhost:{$SWURL_CLIENT_AUTH_REQUIRED_PORT} {
+	import client require
 }

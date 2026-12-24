@@ -8,21 +8,43 @@ internal import HTTP3
 internal import HTTPBytes
 
 /// `-k`, `--cacert`, and what's offered to the server.
-public struct TLSOptions: Sendable {
+public struct TLSOptions: Sendable, Equatable {
     /// Whether the server's certificate must be good, and its own (`-k` says no).
     public var verifies = true
     /// `--cacert`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE`: PEM files of the roots trusted; empty for the system's.
     public var rootFiles: [[UInt8]] = []
+    /// `--capath`, `SSL_CERT_DIR`: folders with a root in each file, named as `openssl rehash` does.
+    public var rootDirectories: [[UInt8]] = []
+    /// `--ca-native`: whether macOS is asked about a server the named roots don't vouch for. (It is without named ones: ``consultsSystem``.)
+    public var asksSystem = false
+    /// `--crlfile`: a PEM file of the revocation lists every certificate but the root's must have one of, or `nil` for no such check.
+    public var revocationFile: [UInt8]?
+    /// `--cert-status`: whether the server must send word from its certificate's issuer that the certificate is good, even with `-k`.
+    public var asksStatus = false
+    /// `--pinnedpubkey`, or empty: the keys the server may have, asked for even with `-k`.
+    public var pinnedKey: [UInt8] = []
+    /// `-E`: who the client is, for a server that asks.
+    public var clientCertificate: ClientCertificate?
+    /// `--ciphers`, `--tls13-ciphers`, `--curves`.
+    public var choices = TLSChoices()
     /// `--http1.1`, `--no-alpn`: what the server may choose HTTP/2 from.
     public var offersHTTP2 = false
     public var offersProtocols = true
+    /// Whether a later connection may go on with this one's session, and this one with an earlier one's (`--no-sessionid` says no).
+    public var keepsSessions = true
     /// `--tlsv1.2`, `--tlsv1.3`: the oldest version accepted; `--tls-max`: the newest offered.
     public var minimumVersion = SecureVersion.tls1_2
     public var maximumVersion = SecureVersion.tls1_3
 
-    /// The roots macOS keeps in a file, Mozilla's, which its own curl uses. Those an administrator adds to the keychain aren't
-    /// in it: they need `--cacert`.
+    /// The roots macOS keeps in a file, Mozilla's, which its own curl uses. Newer ones, and those an administrator adds to the
+    /// keychain, aren't in it: macOS is asked about them.
     static let systemRootFile = [UInt8]("/etc/ssl/cert.pem".utf8)
+
+    /// Whether no roots are named, so that the system's are trusted.
+    var usesSystemRoots: Bool { rootFiles.isEmpty && rootDirectories.isEmpty }
+    /// Whether macOS is asked about a server the roots read don't vouch for: when told to, and when the system's are trusted. Not then
+    /// with revocation lists, which macOS can't be given: it could trust what they revoke.
+    package var consultsSystem: Bool { asksSystem || usesSystemRoots && revocationFile == nil }
 
     public init() {}
 }
@@ -37,34 +59,118 @@ public enum SecureVersion: Int, Sendable, Comparable {
 /// The roots, read when the first server must be checked and kept for the rest.
 struct TrustedRoots {
     private var verifier: CertificateVerifier?
-    /// The files it was made from.
-    private var rootFiles: [[UInt8]] = []
+    /// The files and folders it was made from.
+    private var rootFiles: [[UInt8]] = [], rootDirectories: [[UInt8]] = [], revocationFile: [UInt8]?
+
+    /// More of a file of revocation lists isn't read: a list of a million certificates is 50 to 70 MB of text.
+    private static let maximumRevocationByteCount = 1 << 30
 
     private func unusable(_ message: String) -> Connection.CertificateRefusal {
         Connection.CertificateRefusal(reason: TransferError(.caCertificateFile, message), alert: .internalError)
     }
 
-    mutating func verify(_ chain: [[UInt8]], host: RawSpan, _ options: TLSOptions) throws(Connection.CertificateRefusal) {
-        if verifier == nil || rootFiles != options.rootFiles {
-            var store = TrustStore()
-            for path in options.rootFiles.isEmpty ? [TLSOptions.systemRootFile] : options.rootFiles {
-                let name = String(decoding: path, as: UTF8.self)
+    /// What checks certificates by `options`' roots and lists, which are read when they aren't those of the last time.
+    mutating func verifier(for options: TLSOptions) throws(Connection.CertificateRefusal) -> CertificateVerifier {
+        // (macOS can't be given lists.)
+        if options.revocationFile != nil, options.asksSystem {
+            throw Connection.CertificateRefusal(reason: TransferError(.notBuiltIn, "CRL file not supported with native CA store; "
+                    + "the platform verifier has no CRL attachment API"), alert: .internalError)
+        }
+        if let verifier, rootFiles == options.rootFiles, rootDirectories == options.rootDirectories, revocationFile == options.revocationFile { return verifier }
+        var store = TrustStore(), lists: RevocationLists?
+        if options.revocationFile != nil { lists = RevocationLists() }
+        for directory in options.rootDirectories {
+            // (A folder that isn't there has no roots, as curl has it, and neither has a file that's something else.)
+            for path in Self.rootFiles(in: directory) {
                 let descriptor = SystemFile.open(path, O_RDONLY)
+                guard descriptor >= 0 else { continue }
                 var contents: [UInt8] = []
-                guard descriptor >= 0, SystemFile.readAll(descriptor, into: &contents) == .loaded else {
-                    if descriptor >= 0 { close(descriptor) }
-                    throw unusable("error adding trust anchors from file: \(name)")
-                }
+                if SystemFile.readAll(descriptor, into: &contents) == .loaded { try? store.add(pem: contents) }
                 close(descriptor)
-                do { try store.add(pem: contents) } catch { throw unusable("error adding trust anchors from file: \(name)") }
             }
-            guard store.count > 0 else { throw unusable("error adding trust anchors: no certificate found") }
-            verifier = CertificateVerifier(trustStore: store)
-            rootFiles = options.rootFiles
+            for path in lists == nil ? [] : Self.rootFiles(in: directory, areLists: true) {
+                // (As with roots: one that's no good isn't there. The lists before it in its file are.)
+                do { try Self.load(path, into: &lists!) } catch { continue }
+            }
         }
-        do { try verifier!.verify(chain: chain, host: host, unixTime: Int(Timestamp.now.seconds)) } catch {
-            throw Connection.CertificateRefusal(reason: error.transferError(host: host), alert: error.alert)
+        for path in options.usesSystemRoots ? [TLSOptions.systemRootFile] : options.rootFiles {
+            let name = String(decoding: path, as: UTF8.self)
+            let descriptor = SystemFile.open(path, O_RDONLY)
+            var contents: [UInt8] = []
+            guard descriptor >= 0, SystemFile.readAll(descriptor, into: &contents) == .loaded else {
+                if descriptor >= 0 { close(descriptor) }
+                throw unusable("error adding trust anchors from file: \(name)")
+            }
+            close(descriptor)
+            // (OpenSSL takes both from either file.)
+            do {
+                try lists?.add(pem: contents.span.bytes)
+                try store.add(pem: contents)
+            } catch { throw unusable("error adding trust anchors from file: \(name)") }
         }
+        guard store.count > 0 || !options.rootDirectories.isEmpty || options.asksSystem else { throw unusable("error adding trust anchors: no certificate found") }
+        if let path = options.revocationFile { try Self.load(path, into: &lists!) }
+        var made = CertificateVerifier(trustStore: store)
+        made.revocationLists = lists
+        verifier = made
+        rootFiles = options.rootFiles
+        rootDirectories = options.rootDirectories
+        revocationFile = options.revocationFile
+        return made
+    }
+
+    /// Judges a server's certificates by `verifier`'s roots, and macOS's where `options` say so. Several threads may at once: nothing changes.
+    static func verify(
+        _ chain: [[UInt8]], status: [UInt8]?, host: RawSpan, _ options: TLSOptions, by verifier: CertificateVerifier
+    ) throws(Connection.CertificateRefusal) {
+        do { try verifier.verify(chain: chain, host: host, unixTime: Int(Timestamp.now.seconds)) } catch {
+            // Only a chain that leads to no known root is macOS's to judge.
+            let isKnown = switch error {
+            case .unableToGetLocalIssuer, .selfSigned, .selfSignedInChain: !options.consultsSystem || !SystemTrust.trusts(chain, host: [UInt8](copying: host))
+            default: true
+            }
+            if isKnown { throw Connection.CertificateRefusal(reason: error.transferError(host: host), alert: error.alert) }
+        }
+        if options.asksStatus { try verifyStatus(status, chain, verifier) }
+    }
+
+    /// Checks the word a server sent about its certificate. (Where only macOS knows the issuer, none does: it has no path to check it by.)
+    static func verifyStatus(_ status: [UInt8]?, _ chain: [[UInt8]], _ verifier: CertificateVerifier) throws(Connection.CertificateRefusal) {
+        do { try verifier.verifyStatus(status, chain: chain, unixTime: Int(Timestamp.now.seconds)) } catch {
+            throw Connection.CertificateRefusal(reason: TransferError(.badCertificateStatus, error.description), alert: .badCertificateStatusResponse)
+        }
+    }
+
+    private static func load(_ path: [UInt8], into lists: inout RevocationLists) throws(Connection.CertificateRefusal) {
+        let descriptor = SystemFile.open(path, O_RDONLY)
+        var contents: [UInt8] = []
+        let isLoaded = descriptor >= 0 && SystemFile.readAll(descriptor, maximumByteCount: maximumRevocationByteCount, into: &contents) == .loaded
+        if descriptor >= 0 { close(descriptor) }
+        do throws(CertificateError) {
+            guard isLoaded, contents.count <= maximumRevocationByteCount, try lists.add(pem: contents.span.bytes) > 0 else { throw .malformedRevocationList }
+        } catch {
+            throw Connection.CertificateRefusal(
+                reason: TransferError(.revocationListFile, "error loading CRL file: \(String(decoding: path, as: UTF8.self))"), alert: .internalError
+            )
+        }
+    }
+
+    /// The files in a folder that OpenSSL would look for: eight hexadecimal digits (a hash of the subject), a dot, and a number; for a
+    /// revocation list (a hash of its issuer) with an `r` before the number.
+    private static func rootFiles(in directory: [UInt8], areLists: Bool = false) -> [[UInt8]] {
+        // Unsafe: C's calls to read a folder. Safe: the path ends in a zero, the handle is closed once, and each entry's name is
+        // copied before the next is read.
+        guard !directory.contains(0), let handle = unsafe opendir((directory + [0]).map { CChar(bitPattern: $0) }) else { return [] }
+        defer { unsafe closedir(handle) }
+        var paths: [[UInt8]] = []
+        while let entry = unsafe readdir(handle) {
+            let name = unsafe withUnsafeBytes(of: entry.pointee.d_name) { unsafe [UInt8]($0.prefix(Int(entry.pointee.d_namlen))) }
+            let isHash = name.count > 9 && name[8] == UInt8(ascii: ".") && name[..<8].allSatisfy { UInt8(ascii: "0")...UInt8(ascii: "9") ~= $0 || UInt8(ascii: "a")...UInt8(ascii: "f") ~= $0 }
+            guard isHash, (name[9] == UInt8(ascii: "r")) == areLists else { continue }
+            let number = name[(areLists ? 10 : 9)...]
+            if !number.isEmpty, number.allSatisfy({ UInt8(ascii: "0")...UInt8(ascii: "9") ~= $0 }) { paths.append(directory + [UInt8(ascii: "/")] + name) }
+        }
+        return paths
     }
 }
 
@@ -73,7 +179,7 @@ extension CertificateError {
     func transferError(host: RawSpan) -> TransferError {
         let name = String(decoding: [UInt8](copying: host), as: UTF8.self)
         let reason = if case .hostNameMismatch = self {
-            "SSL: no alternative certificate subject name matches target host name '\(name)'"
+            "SSL: no alternative certificate subject name matches target hostname '\(name)'"
         } else {
             "SSL certificate problem: \(description)"
         }
@@ -91,7 +197,8 @@ extension CertificateError {
     var alert: TLSAlert {
         switch self {
         case .expired, .notYetValid: .certificateExpired
-        case .unableToGetLocalIssuer, .selfSigned, .selfSignedInChain: .unknownCA
+        case .unableToGetLocalIssuer, .unableToGetIssuer, .selfSigned, .selfSignedInChain: .unknownCA
+        case .revoked: .certificateRevoked
         default: .badCertificate
         }
     }
@@ -118,6 +225,15 @@ final class SecureState {
     var session: TLSClientConnection
     var encrypted: ByteBuffer
     var outgoing: ByteBuffer
+    /// Whether the socket has taken a part of what's in ``outgoing``. The rest goes before anything more is sealed: room would
+    /// have to be made for that by moving the rest, each time the socket takes a little.
+    var isPartlySent = false
+    /// Whether batches may grow (``Connection/growBatch()``): an upload is on its way.
+    var isUploading = false
+    /// Ciphertext received, ever; and how much is worth waiting for, and with what.
+    var receivedByteCount = 0
+    var batching = ReceiveBatching()
+    var gathering = SocketGathering()
 
     init(_ configuration: TLSClientConfiguration, receiving: Int, sending: Int) {
         session = TLSClientConnection(configuration)
@@ -129,21 +245,88 @@ final class SecureState {
 extension Connection {
     /// How often in a row ciphertext may come without any data in it.
     private static let maximumFruitlessReceiveCount = 1000
-    /// The least ciphertext worth asking for: a whole record and some.
-    private static let encryptedCapacity = 32 << 10
+    /// The ciphertext asked for at once: a few records. (On an M1 Max, 32 KB takes 4 to 8% more CPU time for a large download, more than
+    /// 64 KB no less.)
+    static let encryptedCapacity = 64 << 10
     /// Plaintext sealed at once, and the room its records need.
-    static let sealedByteCount = 64 << 10
-    private static let outgoingCapacity = sealedByteCount + 2048
+    private static let outgoingCapacity = 64 << 10 + 2048
+    /// The same for an upload, whose batches begin at 128 KB and grow to 512 KB: a `send` costs less for each byte the more it's given.
+    /// (On an M1 Max, 20 MB took 4.9 ms of CPU time in batches of 128 KB, 4.7 in batches of 512 KB and of 1 MB.)
+    private static let uploadCapacity = 128 << 10 + 4096
+    private static let largestUploadCapacity = 512 << 10 + 16 << 10
+
+    /// Makes room for an upload's first batches; one that fits the usual ones needs none.
+    func prepareToSealUpload(of byteCount: Int?) {
+        guard let tls, byteCount ?? .max > Self.outgoingCapacity else { return }
+        tls.outgoing.reserveCapacity(Self.uploadCapacity)
+        tls.isUploading = true
+    }
+
+    /// Makes room for larger batches, after the socket took a full one whole. One that doesn't keep up gets no more at once than
+    /// it did: that would only be sealed long before it's sent, and called uploaded.
+    private func growBatch() {
+        guard let tls, tls.outgoing.capacity < Self.largestUploadCapacity else { return }
+        tls.outgoing.reserveCapacity(Swift.min(tls.outgoing.capacity &* 4, Self.largestUploadCapacity))
+    }
+
+    /// Lets go of an upload's room: a connection may be kept for long.
+    func finishSealingUpload() {
+        guard let tls, tls.isUploading else { return }
+        tls.isUploading = false
+        if tls.outgoing.isEmpty { tls.outgoing = ByteBuffer(capacity: Self.outgoingCapacity) }
+    }
+
+    /// Asks for tickets, and offers one if there's any for where this connection leads.
+    func prepareToResume(_ configuration: inout TLSClientConfiguration, _ options: TLSOptions, _ sessions: @autoclosure () -> SessionStore) {
+        // (With `--cert-status` each connection is told anew, as curl has it.)
+        guard options.keepsSessions, !options.asksStatus else { return }
+        let store = sessions()
+        configuration.requestsTickets = true
+        offeredSession = store.offer(for: route, in: &configuration)
+        sessionKeeper = SessionKeeper(store: store, route: route)
+    }
+
+    /// Whether its session is an earlier connection's.
+    var isResumed: Bool {
+        if let http3 { return http3.session.quic.isResumed }
+        return tls?.session.isResumed ?? false
+    }
 
     /// The TLS handshake.
     ///
-    /// - Parameter verify: Judges the server's certificates: throws the reason to go no further.
+    /// - Parameter verify: Judges the server's certificates: throws the reason to go no further. (Not asked in a resumed one.)
     func secure(
         _ configuration: TLSClientConfiguration, until deadline: Deadline, verify: ([[UInt8]]) throws(CertificateRefusal) -> Void
     ) throws(TransferError) {
+        startSecuring(configuration)
+        try finishSecuring(until: deadline, verify: verify)
+    }
+
+    private func startSecuring(_ configuration: TLSClientConfiguration) {
         tls = SecureState(configuration, receiving: Self.encryptedCapacity, sending: Self.outgoingCapacity)
         received.reserveCapacity(Self.encryptedCapacity)
-        while tls!.session.status != .connected {
+    }
+
+    /// Leaves the handshake until there's a request to go along with it, if the session offered allows that.
+    func startDeferred(_ configuration: TLSClientConfiguration) -> Bool {
+        startSecuring(configuration)
+        isDeferred = tls!.session.earlyDataCapacity > 0
+        if !isDeferred { tls = nil }
+        return isDeferred
+    }
+
+    /// After a handshake whose early data the server took: sends this side's end of it, for nothing else is coming to take it along, and sees to what of the answer
+    /// came with the server's.
+    func finishEarlyData(until deadline: Deadline) {
+        // (A server that has answered already may be gone. If the answer isn't there, receiving says what's wrong.)
+        do { try flushSecure(until: deadline) } catch { tls!.outgoing.consume(tls!.outgoing.unreadByteCount) }
+        hasEarlyAnswer = !received.isEmpty
+    }
+
+    /// The rest of the handshake, or all of it.
+    func finishSecuring(until deadline: Deadline, verify: ([[UInt8]]) throws(CertificateRefusal) -> Void) throws(TransferError) {
+        // (To early data a server may have answered and said goodbye before this side is done.)
+        while tls!.session.status != .connected, tls!.session.status != .peerClosed || !tls!.session.isEarlyDataAccepted {
             do throws(SocketFailure) {
                 try flushSecure(until: deadline)
                 if !deadline.isNone, now() >= deadline.time { throw .timedOut }
@@ -164,7 +347,9 @@ extension Connection {
                 if case .tls = error { try? flushSecure(until: deadline) }
                 switch error {
                 case let .transfer(reason): throw reason
-                case let .tls(failure): throw failure.connectError()
+                case let .tls(failure):
+                    securingFailure = failure
+                    throw failure.connectError()
                 case .timedOut: throw TransferError(.timedOut, "SSL connection timeout")
                 case let .system(code), let .source(code):
                     throw TransferError(.tlsConnectError, "TLS connect error: \(code == 0 ? "unexpected eof while reading" : systemMessage(code))", systemError: code)
@@ -194,7 +379,7 @@ extension Connection {
     }
 
     /// `HTTP/2`, if that's what the server chose.
-    var isHTTP2: Bool { tls?.session.applicationProtocol == [0x68, 0x32] }
+    var isHTTP2: Bool { (isDeferred ? tls?.session.earlyApplicationProtocol : tls?.session.applicationProtocol) == [0x68, 0x32] }
 
     // MARK: Receiving
 
@@ -214,17 +399,22 @@ extension Connection {
             guard progress.status == .needsOutput, received.unreadByteCount == before else { break }
             received.reserveCapacity(received.capacity &* 2)
         }
+        if let sessionKeeper, tls!.session.hasTickets { sessionKeeper.keepTickets(&tls!.session) }
         return received.unreadByteCount &- before
     }
 
-    private static func open(_ session: inout TLSClientConnection, _ encrypted: borrowing ByteBuffer, into buffer: inout ByteBuffer) throws(TLSClientError) -> TransformProgress {
+    static func open(_ session: inout TLSClientConnection, _ encrypted: borrowing ByteBuffer, into buffer: inout ByteBuffer) throws(TLSClientError) -> TransformProgress {
         try buffer.fill { output throws(TLSClientError) in try session.receive(encrypted.unread, into: &output) }
     }
 
     /// Whether a record has come whole and waits to be opened (there was no room for it): the socket says nothing of it.
     var hasWholeRecord: Bool {
-        guard let tls, tls.encrypted.unreadByteCount >= 5 else { return false }
-        return tls.encrypted.unreadByteCount >= 5 &+ Int(Self.recordByteCount(tls.encrypted))
+        guard tls != nil || proxyTLS != nil else { return false }
+        return tls.map { Self.hasWholeRecord($0.encrypted) } ?? false || proxyTLS.map { Self.hasWholeRecord($0.encrypted) } ?? false
+    }
+
+    static func hasWholeRecord(_ encrypted: borrowing ByteBuffer) -> Bool {
+        encrypted.unreadByteCount >= 5 && encrypted.unreadByteCount >= 5 &+ Int(recordByteCount(encrypted))
     }
 
     /// The length in the header at the buffer's start.
@@ -234,6 +424,10 @@ extension Connection {
 
     /// As `receive(until:)`, through TLS.
     func receiveSecure(until deadline: Deadline) throws(SocketFailure) -> Int {
+        if hasEarlyAnswer {
+            hasEarlyAnswer = false
+            return received.unreadByteCount
+        }
         var fruitless = 0
         while true {
             let count = try openRecords()
@@ -270,24 +464,26 @@ extension Connection {
     /// One `send` of what's sealed; -1 with `errno`.
     private func sendSealedOnce() -> Int {
         let state = tls!
+        if let proxyTLS { return sendThroughProxy(proxyTLS) }
         return Self.send(state.outgoing, to: descriptor)
     }
 
-    private static func send(_ buffer: borrowing ByteBuffer, to descriptor: Int32) -> Int {
+    static func send(_ buffer: borrowing ByteBuffer, to descriptor: Int32) -> Int {
         // Unsafe: `send` reads the buffer's unread bytes. Safe: it's given their count.
         buffer.unread.withUnsafeBytes { unsafe Darwin.send(descriptor, $0.baseAddress, $0.count, MSG_NOSIGNAL) }
     }
 
     private func sendSealed(until deadline: Deadline) throws(SocketFailure) {
-        while !tls!.outgoing.isEmpty {
+        while hasUnsent {
             let count = sendSealedOnce()
             if count >= 0 {
                 tls!.outgoing.consume(count)
+                tls!.isPartlySent = !tls!.outgoing.isEmpty
                 continue
             }
             switch errno {
             case EINTR: continue
-            case EAGAIN: guard waitUntilReady(descriptor, for: Int16(POLLOUT), deadline) != 0 else { throw .timedOut }
+            case EAGAIN: try waitForRoom(until: deadline)
             case let error: throw .system(error)
             }
         }
@@ -303,7 +499,7 @@ extension Connection {
         } catch { throw .tls(error) }
     }
 
-    private static func seal(_ session: inout TLSClientConnection, _ head: RawSpan, _ body: RawSpan, into buffer: inout ByteBuffer) throws(TLSClientError) -> Int {
+    static func seal(_ session: inout TLSClientConnection, _ head: RawSpan, _ body: RawSpan, into buffer: inout ByteBuffer) throws(TLSClientError) -> Int {
         try buffer.fill { output throws(TLSClientError) in
             var consumed = try session.write(head, into: &output).consumed
             if consumed == head.byteCount, body.byteCount > 0 { consumed &+= try session.write(body, into: &output).consumed }
@@ -334,7 +530,7 @@ extension Connection {
 
     /// Seals a piece, first giving the socket the batch before it if there's no room; -1 with `errno` if it doesn't take that.
     func sealGathered(_ head: RawSpan, _ body: RawSpan) throws(SocketFailure) -> Int {
-        if tls!.outgoing.availableCapacity < Self.leastSealingRoom { guard pushSealed() else { return -1 } }
+        if tls!.isPartlySent || tls!.outgoing.availableCapacity < Self.leastSealingRoom { guard pushSealed() else { return -1 } }
         return try seal(head, body)
     }
 
@@ -352,19 +548,26 @@ extension Connection {
     }
 
     /// Sealed bytes the socket hasn't taken.
-    var hasUnsent: Bool { tls.map { !$0.outgoing.isEmpty } ?? false }
+    var hasUnsent: Bool { (tls.map { !$0.outgoing.isEmpty } ?? false) || isProxyWaiting }
 
     /// Gives the socket what's sealed.
     ///
     /// - Returns: Whether it took all of it; if not, `errno` says why.
     func pushSealed() -> Bool {
-        guard tls != nil else { return true }
-        while !tls!.outgoing.isEmpty {
+        guard let tls else {
+            guard let tunnel, let proxyTLS else { return true }
+            return pushTunnel(tunnel, proxyTLS)
+        }
+        while !tls.outgoing.isEmpty {
+            let isFull = !tls.isPartlySent && tls.outgoing.availableCapacity < Self.leastSealingRoom
             let count = sendSealedOnce()
             guard count >= 0 else { return false }
-            tls!.outgoing.consume(count)
+            tls.outgoing.consume(count)
+            tls.isPartlySent = !tls.outgoing.isEmpty
+            if tls.isUploading, isFull, !tls.isPartlySent { growBatch() }
         }
-        return true
+        guard let proxyTLS else { return true }
+        return tunnel.map { pushTunnel($0, proxyTLS) } ?? push(proxyTLS)
     }
 
     /// Whether nothing but the protocol's own messages (session tickets) has come since the last response.

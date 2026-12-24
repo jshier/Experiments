@@ -9,6 +9,9 @@ import SwurlCore
 /// or many chunks) is collected and leaves in one `writev`.
 @safe
 struct Output: ~Copyable, ResponseHandler, TransferObserver {
+    /// (Kilobytes, asked at every step.)
+    private let staysInPlace = StaysInPlace()
+
     /// Where the body goes.
     enum Destination {
         case standardOutput
@@ -20,7 +23,10 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
 
     struct Settings {
         var showsHeaders = false
-        var isVerbose = false
+        /// `--suppress-connect-headers`.
+        var hidesConnectHeaders = false
+        /// `-v`, `--trace`, `--trace-ascii`.
+        var trace: Trace?
         /// `-f`.
         var failsOnError = false
         /// `-C`: the file is added to, and the server must answer with the rest.
@@ -40,10 +46,16 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
         var showsMeter = false
         var showsBar = false
         var keepsLastModified = false
-        /// `--compressed`: a body is decoded, and so checked, wherever it goes.
+        /// `--compressed`, `--tr-encoding`: a body is decoded, and so checked, wherever it goes.
         var decodes = false
         /// `--max-filesize`.
         var limitsSize = false
+        /// `-z`.
+        var timeCondition: TimeCondition?
+        /// `-r`: a part, which `-z` says nothing about.
+        var asksForRange = false
+        /// `--etag-save`.
+        var savesETag = false
     }
 
     let settings: Settings
@@ -57,6 +69,11 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
     private(set) var bodyByteCount = 0
     /// The last response's `Last-Modified`, for `-R`.
     private(set) var lastModified: HTTPDate?
+    /// The last `ETag` of a response that isn't an error, as it came.
+    private(set) var etag: [UInt8]?
+    private var newETag: [UInt8]?
+    /// The document isn't one `-z` asks for, whatever the server says: as good as a 304.
+    private(set) var isUnmodified = false
     private var status = 0
     /// The next field starts another head.
     private var isHeadDone = false
@@ -110,6 +127,7 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
         retryAfter = 0
         retryDate = nil
         lastModified = nil
+        newETag = nil
     }
 
     mutating func receiveField(_ field: HTTPFieldView) {
@@ -120,7 +138,8 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
             if serverName == nil { serverName = Self.fileName(inDisposition: field.value) }
         case .location where settings.takesServerName:
             locationName = Self.fileName(inLocation: field.value)
-        case .lastModified where settings.keepsLastModified: lastModified = try? HTTPDate(parsing: field.value)
+        case .lastModified where settings.keepsLastModified || settings.timeCondition != nil: lastModified = try? HTTPDate(parsing: field.value)
+        case .eTag where settings.savesETag: newETag = [UInt8](copying: field.value)
         case .retryAfter:
             retryAfter = HTTPToken.decimal(field.value) ?? 0
             retryDate = retryAfter == 0 ? try? HTTPDate(parsing: field.value) : nil
@@ -137,14 +156,15 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
         isHeadDone = true
         status = head.status.code
         hasShownBody = false
-        if settings.isVerbose {
+        if let newETag, !newETag.isEmpty, status / 100 == 2 || status / 100 == 3 { etag = newETag }
+        if let trace = settings.trace {
             if head.isFollowed, head.contentLength != 0 {
                 let end = bytes.byteCount &- (bytes.byteCount > 1 && bytes.byte(at: bytes.byteCount &- 2) == 0x0D ? 2 : 1)
-                showLines(bytes.extracting(first: end), prefix: "< ")
+                trace.head(bytes.extracting(first: end), isSent: false)
                 note("Ignoring the response-body")
-                showLines(bytes.extracting(droppingFirst: end), prefix: "< ")
+                trace.head(bytes.extracting(droppingFirst: end), isSent: false)
             } else {
-                showLines(bytes, prefix: "< ")
+                trace.head(bytes, isSent: false)
             }
         }
         try dump([UInt8](copying: bytes))
@@ -156,7 +176,7 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
             if settings.stylesHeaders { try writeStyled(bytes) } else { try collect(bytes) }
         }
         guard head.status.kind != .informational else { return .deliver }
-        if settings.failsOnError, status >= 400, !(settings.resumeOffset > 0 && status == 416) {
+        if settings.failsOnError, status >= 400, !head.isFollowed, !(settings.resumeOffset > 0 && status == 416) {
             try flush()
             throw TransferError(.httpError, "The requested URL returned error: \(status)")
         }
@@ -174,6 +194,12 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
                 throw TransferError(.rangeError, "HTTP server does not seem to support byte ranges. Cannot resume.")
             }
         }
+        if !head.isFollowed, settings.resumeOffset == 0, !settings.asksForRange, let condition = settings.timeCondition, let lastModified, !condition.holds(for: lastModified) {
+            note("The requested document is not \(condition.wantsOlder ? "old" : "new") enough")
+            note("Simulate an HTTP 304 response")
+            isUnmodified = true
+            return .stop
+        }
         // (A limit on the size holds for what goes nowhere, too, and only what's delivered is held to it.)
         return isDiscarding && !settings.limitsSize ? .discard : .deliver
     }
@@ -184,12 +210,13 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
         throw TransferError(.writeError, "Failed writing received data to disk/application", systemError: errno)
     }
 
-    private var isDiscarding: Bool { if case .nothing = destination { !settings.isVerbose && !settings.decodes } else { false } }
+    private var isDiscarding: Bool { if case .nothing = destination { settings.trace == nil && !settings.decodes } else { false } }
 
     mutating func receiveBody(_ bytes: RawSpan) throws(TransferError) {
-        if settings.isVerbose, !hasShownBody {
+        if let trace = settings.trace {
+            if !hasShownBody { trace.summarize(bytes.byteCount, isSent: false) }
             hasShownBody = true
-            messages.print("{ [\(bytes.byteCount) bytes data]\n")
+            trace.received(bytes)
         }
         if settings.guardsTerminal, writtenByteCount &+ vectorByteCount < 2000, bytes.containsByte(where: { $0.matching(0) }) {
             messages.warning("Binary output can mess up your terminal. Use \"--output -\" to tell swurl to output it to your terminal anyway, or consider \"--output <FILE>\" to save to a file.")
@@ -201,12 +228,12 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
     }
 
     mutating func receiveTrailer(_ field: HTTPFieldView) throws(TransferError) {
-        guard settings.showsHeaders || settings.isVerbose || settings.headerDescriptor >= 0 else { return }
+        guard settings.showsHeaders || settings.trace != nil || settings.headerDescriptor >= 0 else { return }
         var line = [UInt8](copying: field.name)
         line.append(": ")
         line.append(copying: field.value)
         line.append("\r\n")
-        if settings.isVerbose { showLines(line.span.bytes, prefix: "< ") }
+        settings.trace?.head(line.span.bytes, isSent: false)
         try dump(line)
         if settings.showsHeaders, !isDiscarding {
             try collect(line.span.bytes)
@@ -329,11 +356,26 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
     /// The file's name, for `%{filename_effective}`.
     var fileName: [UInt8]? { if case let .file(path) = destination { path } else { nil } }
 
+    /// `--xattr`: says in the file's extended attributes where it's from.
+    func describeFile(_ url: HTTPURL, referer: [UInt8], type: [UInt8]) {
+        guard descriptor > STDERR_FILENO, case let .file(path) = destination else { return }
+        let origin = (try? [UInt8](alignedByteCapacity: url.byteCountWithoutUserInfo, writing: { writer throws(BytesError) in try url.writeWithoutUserInfo(to: &writer) })) ?? []
+        for (name, value) in [("user.creator", [UInt8]("curl".utf8)), ("user.xdg.referrer.url", referer), ("user.mime_type", type), ("user.xdg.origin.url", origin)] where !value.isEmpty {
+            // Unsafe: `fsetxattr` reads the name and the value. Safe: the name ends in a zero, and it's told the value's size.
+            guard value.withUnsafeBytes({ unsafe fsetxattr(descriptor, name, $0.baseAddress, $0.count, 0, 0) }) == 0 else {
+                messages.warning("Error setting extended attributes on '\(String(decoding: path, as: UTF8.self))': \(errorText(errno))")
+                return
+            }
+        }
+    }
+
     /// After a transfer that went well: an empty file for an empty body, and the server's date.
     mutating func succeed() throws(TransferError) {
         if case let .file(path) = destination {
+            // (Nothing new: what's there stays.)
+            if descriptor < 0, isUnmodified || status == 304 { return }
             if descriptor < 0 { try open() }
-            if let lastModified {
+            if settings.keepsLastModified, let lastModified {
                 let time = timeval(tv_sec: Int(lastModified.secondsSince1970), tv_usec: 0)
                 var times = (time, time)
                 let descriptor = descriptor
@@ -448,31 +490,12 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
         try collect(styled.span.bytes)
         try flush()
     }
-
-    private func forEachLine(_ bytes: RawSpan, _ body: (RawSpan) -> Void) {
-        var start = 0
-        while start < bytes.byteCount {
-            let end = bytes.firstByteOffset(where: { $0.matching(0x0A) }, from: start).map { $0 &+ 1 } ?? bytes.byteCount
-            body(bytes.extracting(start..<end))
-            start = end
-        }
-    }
-
-    private func showLines(_ bytes: RawSpan, prefix: StaticString) {
-        var text: [UInt8] = []
-        text.reserveCapacity(bytes.byteCount * 2)
-        forEachLine(bytes) { line in
-            text.append(prefix)
-            text.append(copying: line)
-        }
-        writeAll(messages.descriptor, text)
-    }
 }
 
 // MARK: - The transfer as it goes
 
 extension Output {
-    func note(_ text: String) { if settings.isVerbose { messages.print("* \(text)\n") } }
+    func note(_ text: String) { settings.trace?.note(text) }
 
     mutating func willConnect(to host: RawSpan, port: UInt16) {
         note("  Trying \(String(decoding: [UInt8](copying: host), as: UTF8.self)):\(port)...")
@@ -480,16 +503,17 @@ extension Output {
 
     mutating func didConnect(_ info: TransferInfo, isReused: Bool) {
         startProgress(info.started)
-        guard settings.isVerbose else { return }
+        guard let trace = settings.trace else { return }
+        trace.connectionNumber = info.connectionNumber
         note(isReused ? "Reusing existing connection"
             : "Established connection to \(info.remoteAddress) port \(info.remotePort) from \(info.localAddress) port \(info.localPort)")
     }
 
     mutating func didOpenTunnel(_ head: RawSpan) {
-        if settings.isVerbose { showLines(head, prefix: "< ") }
-        if settings.headerDescriptor >= 0 { writeAll(settings.headerDescriptor, [UInt8](copying: head)) }
+        settings.trace?.head(head, isSent: false)
+        if settings.headerDescriptor >= 0, !settings.hidesConnectHeaders { writeAll(settings.headerDescriptor, [UInt8](copying: head)) }
         // Copied: the head is the caller's for the call only.
-        if settings.showsHeaders, !isDiscarding {
+        if settings.showsHeaders, !settings.hidesConnectHeaders, !isDiscarding {
             try? collect(head)
             try? flush()
         }
@@ -499,17 +523,17 @@ extension Output {
 
     mutating func willSend(_ head: RawSpan) {
         hasShownBody = false
-        if settings.isVerbose { showLines(head, prefix: "> ") }
+        settings.trace?.head(head, isSent: true)
     }
 
     mutating func didSend(_ info: TransferInfo) {
-        guard settings.isVerbose else { return }
-        if info.uploaded > 0 { messages.print("} [\(info.uploaded) bytes data]\n") }
+        guard let trace = settings.trace else { return }
+        if info.uploaded > 0 { trace.summarize(info.uploaded, isSent: true) }
         note("Request completely sent off")
     }
 
     mutating func willFollow(_ url: borrowing HTTPURL) {
-        guard settings.isVerbose else { return }
+        guard settings.trace != nil else { return }
         note("Issue another request to this URL: '\(String(decoding: [UInt8](copying: url.bytes), as: UTF8.self))'")
     }
 

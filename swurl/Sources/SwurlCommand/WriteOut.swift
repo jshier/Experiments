@@ -315,7 +315,10 @@ private struct WriteOutWriter {
         let isConnected = !info.remoteAddress.isEmpty
         switch variable {
         case .certs: return .text([])
-        case .connID, .numCerts, .proxySSLVerifyResult, .proxyUsed, .sslVerifyResult, .tlsEarlyData: return .number(0)
+        case .connID: return .number(info.connectionNumber)
+        case .numCerts, .proxySSLVerifyResult, .sslVerifyResult: return .number(0)
+        case .proxyUsed: return .number(info.usesProxy ? 1 : 0)
+        case .tlsEarlyData: return .number(info.earlyDataByteCount)
         case .contentType: return info.contentType.isEmpty ? .null : .text(info.contentType)
         case .errorMessage: return context.exitCode == 0 ? .null : .text(context.errorMessage)
         case .exitCode: return .number(Int(context.exitCode))
@@ -399,39 +402,7 @@ private struct WriteOutWriter {
     /// A JSON string: controls and bytes that aren't UTF-8 as `\u00XX`.
     mutating func writeQuoted(_ text: ArraySlice<UInt8>, lowercased: Bool = false) {
         out.append(UInt8(ascii: "\""))
-        var i = text.startIndex
-        while i < text.endIndex {
-            let byte = text[i]
-            var escape: UInt8 = 0
-            switch byte {
-            case UInt8(ascii: "\\"), UInt8(ascii: "\""): escape = byte
-            case 0x08: escape = UInt8(ascii: "b")
-            case 0x0C: escape = UInt8(ascii: "f")
-            case 0x0A: escape = UInt8(ascii: "n")
-            case 0x0D: escape = UInt8(ascii: "r")
-            case 0x09: escape = UInt8(ascii: "t")
-            default: break
-            }
-            if escape != 0 {
-                out.append(UInt8(ascii: "\\"))
-                out.append(escape)
-            } else if byte >= 0x80, let length = utf8Length(text[i...]) {
-                out += text[i..<(i + length)]
-                i += length
-                continue
-            } else if byte < 32 || byte >= 0x80 {
-                emit("\\u00")
-                let digits: StaticString = "0123456789abcdef"
-                digits.withUTF8Buffer { buffer in
-                    // Both indices are below 16, the string's length.
-                    out.append(unsafe buffer[Int(byte >> 4)])
-                    out.append(unsafe buffer[Int(byte & 15)])
-                }
-            } else {
-                out.append(lowercased && byte &- 0x41 < 26 ? byte | 0x20 : byte)
-            }
-            i += 1
-        }
+        appendJSON(text, lowercased: lowercased, to: &out)
         out.append(UInt8(ascii: "\""))
     }
 
@@ -580,6 +551,37 @@ private func matches(_ bytes: [UInt8], at index: Int, _ text: StaticString) -> B
 
 private func sameName(_ a: ArraySlice<UInt8>, _ b: ArraySlice<UInt8>) -> Bool {
     a.count == b.count && a.elementsEqual(b) { x, y in (x &- 0x41 < 26 ? x | 0x20 : x) == (y &- 0x41 < 26 ? y | 0x20 : y) }
+}
+
+/// What a JSON string has between its quotes for `text`.
+func appendJSON(_ text: some RandomAccessCollection<UInt8>, lowercased: Bool = false, to output: inout [UInt8]) {
+    let text = ArraySlice(text)
+    var index = text.startIndex
+    while index < text.endIndex {
+        let byte = text[index]
+        let escape: UInt8 = switch byte {
+        case UInt8(ascii: "\\"), UInt8(ascii: "\""): byte
+        case 0x08: UInt8(ascii: "b")
+        case 0x0C: UInt8(ascii: "f")
+        case 0x0A: UInt8(ascii: "n")
+        case 0x0D: UInt8(ascii: "r")
+        case 0x09: UInt8(ascii: "t")
+        default: 0
+        }
+        if escape != 0 {
+            output += [UInt8(ascii: "\\"), escape]
+        } else if byte >= 0x80, let length = utf8Length(text[index...]) {
+            output += text[index..<(index + length)]
+            index += length
+            continue
+        } else if byte < 32 || byte >= 0x80 {
+            output += [UInt8]("\\u00".utf8)
+            for digit in [byte >> 4, byte & 15] { output.append(digit < 10 ? 0x30 &+ digit : 0x57 &+ digit) }
+        } else {
+            output.append(lowercased && byte &- 0x41 < 26 ? byte | 0x20 : byte)
+        }
+        index += 1
+    }
 }
 
 /// The length of the UTF-8 sequence `bytes` starts with, or `nil`.

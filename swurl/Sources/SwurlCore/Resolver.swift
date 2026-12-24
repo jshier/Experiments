@@ -8,7 +8,7 @@ public struct ConnectionOptions: Sendable {
     public enum Family: Sendable { case any, v4, v6 }
 
     public var family = Family.any
-    /// `--connect-timeout`, in nanoseconds; 0 for curl's own limit of 5 minutes.
+    /// `--connect-timeout`, in nanoseconds; 0 for the system's limit on connecting, and 5 minutes for what follows until there's a server to ask.
     public var connectTimeout: UInt64 = 0
     /// `-m`, in nanoseconds; 0 for none.
     public var transferTimeout: UInt64 = 0
@@ -22,6 +22,16 @@ public struct ConnectionOptions: Sendable {
     public var unixSocketPath: [UInt8] = []
     /// Keepalive probes after this many idle seconds (`--keepalive-time`); 0 for none (`--no-keepalive`).
     public var keepaliveSeconds: Int32 = 60
+    /// Probes without an answer that end a connection (`--keepalive-cnt`); 0 for the system's number.
+    public var keepaliveCount: Int32 = 0
+    /// `--ip-tos`: what each packet asks of the network, IPv4's type of service or IPv6's traffic class; 0 for nothing.
+    public var trafficClass: Int32 = 0
+    /// `--haproxy-protocol`: who's asking, said in a line before everything else.
+    public var announcement: ClientAnnouncement?
+    /// `--doh-url`: who's asked for names in place of the system.
+    public var nameService: NameServiceOptions?
+    /// `--interface`, `--local-port`; `nil` for what the system chooses.
+    public var localEnd: LocalEnd?
 
     public struct AddressOverride: Sendable {
         public var host: [UInt8], port: UInt16, addresses: [[UInt8]]
@@ -51,7 +61,11 @@ enum Resolver {
 
     /// `host`'s addresses, in the order to try them. Numeric addresses and `localhost` (always this machine, as curl
     /// holds: RFC 6761) are answered here; the rest is `getaddrinfo`'s, which blocks: with a deadline, on a thread of its own.
-    static func addresses(of host: [UInt8], port: UInt16, options: ConnectionOptions, deadline: Deadline) throws(Failure) -> [SocketAddress] {
+    ///
+    /// - Parameter lookUp: Asked in place of `getaddrinfo`, if given.
+    static func addresses(
+        of host: [UInt8], port: UInt16, options: ConnectionOptions, deadline: Deadline, lookUp service: (() throws(Failure) -> [SocketAddress])? = nil
+    ) throws(Failure) -> [SocketAddress] {
         for entry in options.overrides where entry.port == port && (HTTPToken.equalsIgnoringCase(entry.host.span.bytes, host.span.bytes) || entry.host == [UInt8(ascii: "*")]) {
             let found = entry.addresses.compactMap { SocketAddress(numeric: $0, port: port) }.filter { allows($0, options.family) }
             guard !found.isEmpty else { throw .notFound }
@@ -68,6 +82,7 @@ enum Resolver {
             case .any: return [.loopback(v6: true, port: port), .loopback(v6: false, port: port)]
             }
         }
+        if let service { return try service() }
         let name = host.map(CChar.init(bitPattern:)) + [0]
         let family = switch options.family { case .any: AF_UNSPEC; case .v4: AF_INET; case .v6: AF_INET6 }
         guard let found = deadline.isNone ? lookUp(name, port: port, family: family)

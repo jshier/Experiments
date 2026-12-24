@@ -433,6 +433,11 @@ import Testing
 
     // MARK: Files
 
+    private static func save(_ jar: CookieJar, _ path: String) -> Bool {
+        var file = KeptFile(path: Array(path.utf8))
+        return file.save(jar, now: now)
+    }
+
     @Test func filesAreSavedWholeAndLoadedBack() throws {
         let directory = try TemporaryDirectory()
         let path = directory.url.appending(path: "jar").path
@@ -445,11 +450,11 @@ import Testing
         for field in Self.response {
             Self.receive(field, into: &jar)
         }
-        try jar.save(path: Array(path.utf8), now: Self.now)
+        #expect(Self.save(jar, path))
         #expect(try String(contentsOfFile: path, encoding: .utf8) == Self.heading + Self.responseJar)
         // A private file stays private, and nothing's left beside it.
         #expect(chmod(path, 0o600) == 0)
-        try jar.save(path: Array(path.utf8), now: Self.now)
+        #expect(Self.save(jar, path))
         let attributes = try FileManager.default.attributesOfItem(atPath: path)
         #expect(attributes[.posixPermissions] as? Int == 0o600)
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.url.path) == ["jar"])
@@ -457,8 +462,8 @@ import Testing
         var loaded = CookieJar()
         #expect(loaded.load(path: Array(path.utf8), now: Self.now) == .loaded)
         #expect(loaded.count == 17)
-        try jar.save(path: Array("/dev/null".utf8), now: Self.now)
-        #expect(throws: TransferError.self) { try jar.save(path: Array((path + "/nowhere").utf8), now: Self.now) }
+        #expect(Self.save(jar, "/dev/null"))
+        #expect(!Self.save(jar, path + "/nowhere"))
         #expect(String(decoding: CookieJar().serialized(now: 0), as: UTF8.self) == Self.heading)
     }
 }

@@ -102,6 +102,13 @@ package struct TLS12MasterSecret: Sendable {
         TLS12PRF.derive(sharedSecret, "master secret", clientRandom.span.bytes, serverRandom.span.bytes, suite: suite.protection, into: &raw)
     }
 
+    /// An earlier connection's.
+    package init(_ bytes: RawSpan, suite: TLS12CipherSuite) {
+        self.suite = suite
+        var span = storage.mutableSpan
+        span.copyBytes(from: bytes, toByteOffset: 0)
+    }
+
     /// RFC 7627, 4: the extended one, from the ECDHE secret and the hash of the handshake through ClientKeyExchange.
     package init(sharedSecret: RawSpan, sessionHash: RawSpan, suite: TLS12CipherSuite) {
         self.suite = suite

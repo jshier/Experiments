@@ -44,6 +44,9 @@ public import HTTPBytes
 /// **Memory** is allocated when the connection is made, and grows to the largest header block and the most streams it has
 /// had: nothing per frame, nor per request after the first few.
 public struct HTTP2ClientConnection: ~Copyable {
+    /// (Kilobytes, asked at every step.)
+    private let staysInPlace = StaysInPlace()
+
     /// An open or half-closed stream.
     struct Stream {
         let id: UInt32

@@ -282,6 +282,19 @@ func bytes(_ text: String) -> [UInt8] { Array(text.utf8) }
         #expect(throws: HTTP1Error.invalidContentLength) { _ = try framing([("Content-Length", " , ,")]) }
     }
 
+    /// As a client that shows the body reads it: codings only if they're accepted, and none after `chunked`.
+    @Test func clientResponseFraming() throws {
+        func body(_ codings: String..., acceptsCodings: Bool = false) throws(HTTP1Error) -> HTTP1BodyLength {
+            try framing(codings.map { ("Transfer-Encoding", $0) }).clientResponseBody(status: .ok, requestMethod: .get, acceptsCodings: acceptsCodings)
+        }
+        #expect(try body("chunked", "chunked") == .chunked && body("identity, chunked") == .chunked && body("identity") == .untilClose)
+        #expect(throws: HTTP1Error.unsupportedTransferCoding) { _ = try body("gzip, chunked") }
+        #expect(try body("gzip, chunked", acceptsCodings: true) == .chunked && body("gzip", "chunked", acceptsCodings: true) == .chunked)
+        #expect(try body("gzip", acceptsCodings: true) == .untilClose)
+        #expect(throws: HTTP1Error.invalidTransferEncoding) { _ = try body("chunked, gzip", acceptsCodings: true) }
+        #expect(throws: HTTP1Error.invalidTransferEncoding) { _ = try body("chunked, gzip, chunked", acceptsCodings: true) }
+    }
+
     /// CONNECT with a body length: the bytes after the head would be a body to one reader and the next request to another.
     @Test func connectWithContentLength() throws {
         #expect(throws: HTTP1Error.conflictingFraming) {

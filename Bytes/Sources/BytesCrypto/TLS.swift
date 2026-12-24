@@ -119,6 +119,12 @@ public struct TLSSecret: Sendable {
         span.copyBytes(from: bytes, toByteOffset: 0)
     }
 
+    /// Overwrites it, once it's of no use any more.
+    package mutating func clear() {
+        var span = storage.mutableSpan, raw = MutableRawSpan(mutating: &span)
+        secureZero(&raw)
+    }
+
     /// A secret written by `body` into its storage.
     init(suite: TLSCipherSuite, _ body: (inout MutableRawSpan) -> Void) {
         self.suite = suite

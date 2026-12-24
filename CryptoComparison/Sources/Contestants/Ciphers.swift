@@ -87,15 +87,16 @@ public final class AESCTRContest: @unchecked Sendable {
     }
 }
 
-/// An AEAD: AES-128-GCM, AES-256-GCM, or ChaCha20-Poly1305.
+/// An AEAD: AES-GCM with a key of each size, or ChaCha20-Poly1305.
 public enum AEADAlgorithm: String, CaseIterable, Sendable {
-    case aes128GCM = "AES-128-GCM", aes256GCM = "AES-256-GCM", chaCha20Poly1305 = "ChaCha20-Poly1305"
+    case aes128GCM = "AES-128-GCM", aes192GCM = "AES-192-GCM", aes256GCM = "AES-256-GCM", chaCha20Poly1305 = "ChaCha20-Poly1305"
 
-    public var keyByteCount: Int { self == .aes128GCM ? 16 : 32 }
+    public var keyByteCount: Int { self == .aes128GCM ? 16 : self == .aes192GCM ? 24 : 32 }
 
     var boringAEAD: OpaquePointer {
         switch self {
         case .aes128GCM: CCryptoBoringSSL_EVP_aead_aes_128_gcm()
+        case .aes192GCM: CCryptoBoringSSL_EVP_aead_aes_192_gcm()
         case .aes256GCM: CCryptoBoringSSL_EVP_aead_aes_256_gcm()
         case .chaCha20Poly1305: CCryptoBoringSSL_EVP_aead_chacha20_poly1305()
         }
@@ -116,8 +117,9 @@ public final class AEADContest: @unchecked Sendable {
     let keyBytes: [UInt8]
     let nonceBytes: [UInt8]
     let nonce: Buffer
-    let aesGCM: BytesCrypto.AESGCM?
-    let chaCha: BytesCrypto.ChaCha20Poly1305?
+    // Both made, whichever the contest is for, so that neither is an optional.
+    let aesGCM: BytesCrypto.AESGCM
+    let chaCha: BytesCrypto.ChaCha20Poly1305
     let boring: UnsafeMutablePointer<EVP_AEAD_CTX>
     let cryptoKitKey: CryptoKit.SymmetricKey
     let swiftCryptoKey: Crypto.SymmetricKey
@@ -142,8 +144,8 @@ public final class AEADContest: @unchecked Sendable {
         nonceBytes = seededBytes(12, seed: 54)
         nonce = Buffer(nonceBytes)
         let key = keyBytes
-        aesGCM = algorithm == .chaCha20Poly1305 ? nil : BytesCrypto.AESGCM(key: key.span.bytes)
-        chaCha = algorithm == .chaCha20Poly1305 ? BytesCrypto.ChaCha20Poly1305(key: key.span.bytes) : nil
+        aesGCM = BytesCrypto.AESGCM(key: key.span.bytes)
+        chaCha = BytesCrypto.ChaCha20Poly1305(key: seededBytes(32, seed: 53).span.bytes)
         boring = key.withUnsafeBufferPointer { CCryptoBoringSSL_EVP_AEAD_CTX_new(algorithm.boringAEAD, $0.baseAddress, $0.count, 16)! }
         cryptoKitKey = CryptoKit.SymmetricKey(data: keyBytes)
         swiftCryptoKey = Crypto.SymmetricKey(data: keyBytes)
@@ -178,18 +180,37 @@ public final class AEADContest: @unchecked Sendable {
     /// Seals `work` in place (BoringSSL appends its tag; the others' tags go to `tag`).
     @inline(never)
     public func seal(_ implementation: Implementation) -> UInt8 {
+        // The core rows apart from the API rows: in one function with them, both paid for CryptoKit's and swift-crypto's generic types (their
+        // metadata and stack room) on every call, about 40 cycles.
         switch implementation {
-        case .bytes:
-            var message = work.mutableSpan(size)
-            let result = aesGCM.map { $0.seal(&message, nonce: nonce.span(12), authenticating: aad.span(aadSize)) }
-                ?? chaCha!.seal(&message, nonce: nonce.span(12), authenticating: aad.span(aadSize))
-            for index in 0..<16 {
-                tag.pointer[index] = result[index]
-            }
-        case .boringSSL:
-            var length = 0
-            _ = CCryptoBoringSSL_EVP_AEAD_CTX_seal(boring, work.typed, &length, size + 16, nonce.typed, 12, work.typed, size, aad.typed, aadSize)
-            UnsafeMutableRawBufferPointer(rebasing: tag.pointer[0..<16]).copyMemory(from: UnsafeRawBufferPointer(rebasing: work.pointer[size..<(size + 16)]))
+        case .bytes: sealWithBytes()
+        case .boringSSL: sealWithBoringSSL()
+        default: sealWithAPI(implementation)
+        }
+    }
+
+    @inline(never)
+    private func sealWithBytes() -> UInt8 {
+        var message = work.mutableSpan(size)
+        // The AEAD used where it's stored, as BoringSSL's context is: `Optional.map` copied its 550 bytes of keys and powers for every message.
+        let result = algorithm == .chaCha20Poly1305
+            ? chaCha.seal(&message, nonce: nonce.span(12), authenticating: aad.span(aadSize))
+            : aesGCM.seal(&message, nonce: nonce.span(12), authenticating: aad.span(aadSize))
+        tag.pointer.storeBytes(of: result, as: InlineArray<16, UInt8>.self)
+        return tag.first
+    }
+
+    @inline(never)
+    private func sealWithBoringSSL() -> UInt8 {
+        var length = 0
+        _ = CCryptoBoringSSL_EVP_AEAD_CTX_seal(boring, work.typed, &length, size + 16, nonce.typed, 12, work.typed, size, aad.typed, aadSize)
+        UnsafeMutableRawBufferPointer(rebasing: tag.pointer[0..<16]).copyMemory(from: UnsafeRawBufferPointer(rebasing: work.pointer[size..<(size + 16)]))
+        return tag.first
+    }
+
+    @inline(never)
+    private func sealWithAPI(_ implementation: Implementation) -> UInt8 {
+        switch implementation {
         case .cryptoKit:
             let message = Data(bytesNoCopy: work.base, count: size, deallocator: .none)
             switch algorithm {
@@ -210,8 +231,8 @@ public final class AEADContest: @unchecked Sendable {
                 let box = try! Crypto.AES.GCM.seal(message, using: swiftCryptoKey, nonce: try! Crypto.AES.GCM.Nonce(data: nonceBytes), authenticating: aadData)
                 store(box.ciphertext, box.tag)
             }
-        case .security, .commonCrypto:
-            preconditionFailure("no AEAD")
+        case .bytes, .boringSSL, .security, .commonCrypto:
+            preconditionFailure("no AEAD of this kind")
         }
         return tag.first
     }
@@ -227,23 +248,38 @@ public final class AEADContest: @unchecked Sendable {
     @inline(never)
     public func open(_ implementation: Implementation) -> UInt8 {
         UnsafeMutableRawBufferPointer(rebasing: work.pointer[0..<(size + 16)]).copyMemory(from: UnsafeRawBufferPointer(sealed.pointer))
-        switch implementation {
-        case .bytes:
-            var message = work.mutableSpan(size)
-            let tagSpan = UnsafeRawBufferPointer(rebasing: sealed.pointer[size..<(size + 16)])
-            do throws(BytesError) {
-                if let aesGCM {
-                    try aesGCM.open(&message, nonce: nonce.span(12), authenticating: aad.span(aadSize), tag: RawSpan(_unsafeBytes: tagSpan))
-                } else {
-                    try chaCha!.open(&message, nonce: nonce.span(12), authenticating: aad.span(aadSize), tag: RawSpan(_unsafeBytes: tagSpan))
-                }
-                return 1
-            } catch {
-                return 0
+        return switch implementation {
+        case .bytes: openWithBytes()
+        case .boringSSL: openWithBoringSSL()
+        default: openWithAPI(implementation)
+        }
+    }
+
+    @inline(never)
+    private func openWithBytes() -> UInt8 {
+        var message = work.mutableSpan(size)
+        let tag = RawSpan(_unsafeBytes: UnsafeRawBufferPointer(rebasing: sealed.pointer[size..<(size + 16)]))
+        do throws(BytesError) {
+            if algorithm == .chaCha20Poly1305 {
+                try chaCha.open(&message, nonce: nonce.span(12), authenticating: aad.span(aadSize), tag: tag)
+            } else {
+                try aesGCM.open(&message, nonce: nonce.span(12), authenticating: aad.span(aadSize), tag: tag)
             }
-        case .boringSSL:
-            var length = 0
-            return CCryptoBoringSSL_EVP_AEAD_CTX_open(boring, work.typed, &length, size, nonce.typed, 12, work.typed, size + 16, aad.typed, aadSize) == 1 ? 1 : 0
+            return 1
+        } catch {
+            return 0
+        }
+    }
+
+    @inline(never)
+    private func openWithBoringSSL() -> UInt8 {
+        var length = 0
+        return CCryptoBoringSSL_EVP_AEAD_CTX_open(boring, work.typed, &length, size, nonce.typed, 12, work.typed, size + 16, aad.typed, aadSize) == 1 ? 1 : 0
+    }
+
+    @inline(never)
+    private func openWithAPI(_ implementation: Implementation) -> UInt8 {
+        switch implementation {
         case .cryptoKit:
             let opened: Data
             switch algorithm {
@@ -272,8 +308,8 @@ public final class AEADContest: @unchecked Sendable {
             }
             opened.withUnsafeBytes { if $0.count > 0 { work.pointer.copyMemory(from: $0) } }
             return 1
-        case .security, .commonCrypto:
-            preconditionFailure("no AEAD")
+        case .bytes, .boringSSL, .security, .commonCrypto:
+            preconditionFailure("no AEAD of this kind")
         }
     }
 
@@ -281,8 +317,7 @@ public final class AEADContest: @unchecked Sendable {
     @inline(never)
     public func sealLanes(_ lanes: Int) -> UInt8 {
         var message = work.mutableSpan(size)
-        let result = aesGCM.map { $0.seal(&message, nonce: nonce.span(12), authenticating: aad.span(aadSize), lanes: lanes) }
-            ?? chaCha!.seal(&message, nonce: nonce.span(12), authenticating: aad.span(aadSize), lanes: lanes)
+        let result = algorithm == .chaCha20Poly1305 ? chaCha.seal(&message, nonce: nonce.span(12), authenticating: aad.span(aadSize), lanes: lanes) : aesGCM.seal(&message, nonce: nonce.span(12), authenticating: aad.span(aadSize), lanes: lanes)
         for index in 0..<16 {
             tag.pointer[index] = result[index]
         }
@@ -296,15 +331,142 @@ public final class AEADContest: @unchecked Sendable {
         var message = work.mutableSpan(size)
         let tagSpan = UnsafeRawBufferPointer(rebasing: sealed.pointer[size..<(size + 16)])
         do throws(BytesError) {
-            if let aesGCM {
-                try aesGCM.open(&message, nonce: nonce.span(12), authenticating: aad.span(aadSize), tag: RawSpan(_unsafeBytes: tagSpan), lanes: lanes)
+            if algorithm == .chaCha20Poly1305 {
+                try chaCha.open(&message, nonce: nonce.span(12), authenticating: aad.span(aadSize), tag: RawSpan(_unsafeBytes: tagSpan), lanes: lanes)
             } else {
-                try chaCha!.open(&message, nonce: nonce.span(12), authenticating: aad.span(aadSize), tag: RawSpan(_unsafeBytes: tagSpan), lanes: lanes)
+                try aesGCM.open(&message, nonce: nonce.span(12), authenticating: aad.span(aadSize), tag: RawSpan(_unsafeBytes: tagSpan), lanes: lanes)
             }
             return 1
         } catch {
             return 0
         }
+    }
+}
+
+/// AES-CBC decryption of whole blocks, keys and cryptors kept: `output` holds the plaintext.
+public final class AESCBCContest: @unchecked Sendable {
+    public let keyBits: Int
+    public let size: Int
+    let plaintext: [UInt8]
+    let ciphertext: Buffer
+    let iv: Buffer
+    var decryptor: BytesCrypto.AES.CBCDecryptor
+    var boringKey = AES_KEY()
+    let boringIV = Buffer(count: 16)
+    let cryptor: CCCryptorRef
+    public let output: Buffer
+
+    public init(keyBits: Int, size: Int) {
+        precondition(size % 16 == 0, "CBC takes whole blocks")
+        self.keyBits = keyBits
+        self.size = size
+        plaintext = seededBytes(size, seed: 44)
+        let key = Buffer(seededBytes(keyBits / 8, seed: 45))
+        iv = Buffer(seededBytes(16, seed: 46))
+        ciphertext = Buffer(count: size)
+        // Encrypted where it lies.
+        ciphertext.base.copyMemory(from: plaintext, byteCount: size)
+        var encryptionKey = AES_KEY()
+        _ = CCryptoBoringSSL_AES_set_encrypt_key(key.typed, UInt32(keyBits), &encryptionKey)
+        boringIV.base.copyMemory(from: iv.base, byteCount: 16)
+        CCryptoBoringSSL_AES_cbc_encrypt(ciphertext.typed, ciphertext.typed, size, &encryptionKey, boringIV.typed, AES_ENCRYPT)
+        _ = CCryptoBoringSSL_AES_set_decrypt_key(key.typed, UInt32(keyBits), &boringKey)
+        decryptor = BytesCrypto.AES.CBCDecryptor(key: key.span(keyBits / 8), iv: iv.span(16))
+        var cryptor: CCCryptorRef?
+        precondition(CCCryptorCreateWithMode(
+            CCOperation(kCCDecrypt), CCMode(kCCModeCBC), CCAlgorithm(kCCAlgorithmAES), CCPadding(ccNoPadding), iv.base, key.base, keyBits / 8, nil, 0, 0,
+            0, &cryptor
+        ) == kCCSuccess)
+        self.cryptor = cryptor!
+        output = Buffer(count: size)
+    }
+
+    deinit { CCCryptorRelease(cryptor) }
+
+    public var decrypted: [UInt8] { output.bytes(size) }
+    public var expectedPlaintext: [UInt8] { plaintext }
+    public var implementations: [Implementation] { [.bytes, .commonCrypto, .boringSSL] }
+
+    @inline(never)
+    public func run(_ implementation: Implementation) -> UInt8 {
+        switch implementation {
+        case .bytes:
+            decryptor.reset(iv: iv.span(16))
+            var out = output.mutableSpan(size)
+            decryptor.decrypt(ciphertext.span(size), into: &out)
+        case .commonCrypto:
+            CCCryptorReset(cryptor, iv.base)
+            var moved = 0
+            _ = CCCryptorUpdate(cryptor, ciphertext.base, size, output.base, size, &moved)
+        case .boringSSL:
+            boringIV.base.copyMemory(from: iv.base, byteCount: 16)
+            CCryptoBoringSSL_AES_cbc_encrypt(ciphertext.typed, output.typed, size, &boringKey, boringIV.typed, AES_DECRYPT)
+        case .cryptoKit, .security, .swiftCrypto:
+            preconditionFailure("no AES-CBC of whole blocks")
+        }
+        return output.first
+    }
+}
+
+/// QUIC's header protection (RFC 9001, 5.4): the mask of one packet from its sample, the key kept. `output` holds the mask's five bytes.
+public final class HeaderProtectionContest: @unchecked Sendable {
+    public let suite: String
+    let isAES: Bool
+    let key: Buffer, sample: Buffer
+    var protection: QUICHeaderProtection
+    var boringKey = AES_KEY()
+    var cryptor: CCCryptorRef?
+    let scratch = Buffer(count: 16), zeros = Buffer(count: 5)
+    public let output = Buffer(count: 5)
+
+    /// - Parameter keyBits: 128 or 256 for AES; `nil` for ChaCha20.
+    public init(aesKeyBits keyBits: Int?) {
+        isAES = keyBits != nil
+        suite = keyBits.map { "AES-\($0)" } ?? "ChaCha20"
+        let byteCount = keyBits.map { $0 / 8 } ?? 32
+        key = Buffer(seededBytes(byteCount, seed: 47))
+        sample = Buffer(seededBytes(16, seed: 48))
+        protection = QUICHeaderProtection(
+            key: key.span(byteCount), suite: !isAES ? .chaCha20Poly1305SHA256 : byteCount == 16 ? .aes128GCMSHA256 : .aes256GCMSHA384
+        )
+        if isAES {
+            _ = CCryptoBoringSSL_AES_set_encrypt_key(key.typed, UInt32(8 * byteCount), &boringKey)
+            precondition(CCCryptorCreateWithMode(
+                CCOperation(kCCEncrypt), CCMode(kCCModeECB), CCAlgorithm(kCCAlgorithmAES), CCPadding(ccNoPadding), nil, key.base, byteCount, nil, 0, 0,
+                0, &cryptor
+            ) == kCCSuccess)
+        }
+    }
+
+    deinit { if let cryptor { CCCryptorRelease(cryptor) } }
+
+    public var mask: [UInt8] { output.bytes(5) }
+    public var implementations: [Implementation] { isAES ? [.bytes, .commonCrypto, .boringSSL] : [.bytes, .boringSSL] }
+
+    @inline(never)
+    public func run(_ implementation: Implementation) -> UInt8 {
+        switch implementation {
+        case .bytes:
+            let mask = protection.mask(sample: sample.span(16))
+            output.pointer.storeBytes(of: UInt32(truncatingIfNeeded: mask).littleEndian, as: UInt32.self)
+            output.pointer[4] = UInt8(truncatingIfNeeded: mask &>> 32)
+        case .commonCrypto:
+            var moved = 0
+            _ = CCCryptorUpdate(cryptor, sample.base, 16, scratch.base, 16, &moved)
+            output.base.copyMemory(from: scratch.base, byteCount: 5)
+        case .boringSSL:
+            // As BoringSSL's own QUIC code does: one block, or five zeros encrypted from the sample's counter and nonce.
+            if isAES {
+                CCryptoBoringSSL_AES_encrypt(sample.typed, scratch.typed, &boringKey)
+                output.base.copyMemory(from: scratch.base, byteCount: 5)
+            } else {
+                let counter = UInt32(littleEndian: sample.base.load(as: UInt32.self))
+                CCryptoBoringSSL_CRYPTO_chacha_20(output.typed, zeros.typed, 5, key.typed, sample.typed + 4, counter)
+            }
+        case .cryptoKit, .security, .swiftCrypto:
+            preconditionFailure("no header protection")
+        }
+        return output.first
     }
 }
 

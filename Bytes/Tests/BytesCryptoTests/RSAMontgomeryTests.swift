@@ -123,6 +123,37 @@ func montgomeryOperands(_ n: [UInt64], random count: Int, _ generator: inout Spl
         }
     }
 
+    /// The products as signing runs them: `withinLimbs` over operands of any value the limbs hold (every limb all ones,
+    /// n, n + 1, the values just above n's limbs' half, random), congruent to the product of the
+    /// operands' remainders; then `constantTime`, which gives `variableTime`'s values.
+    @Test(arguments: MontgomeryCase.all)
+    func productsOfUnreducedOperands(_ modulusCase: MontgomeryCase) {
+        var generator = SplitMix64(seed: UInt64(modulusCase.bits) << 8 | 0x77)
+        let n = modulusCase.modulus(&generator)
+        let count = n.count, empty = [UInt64](repeating: 0, count: count)
+        var one = empty
+        one[0] = 1
+        let ones = [UInt64](repeating: .max, count: count)
+        // n + 1: n is odd, so only a lowest limb of all ones would carry.
+        var above = n
+        above[0] &+= n[0] == .max ? 0 : 1
+        let operands = [ones, n, above, empty, one] + (0..<2).map { _ in (0..<count).map { _ in generator.next() } }
+        let remainders = operands.map { BigNumber.remainder($0, n) }
+        for (index, a) in operands.enumerated() {
+            for (product, other) in [(RSALimbs.Product.multiply, index), (.multiply, operands.count - 1), (.square, index), (.reduce, index)] {
+                let result = RSALimbs.montgomery(product, a, operands[other], modulus: n, inPlace: index & 1 == 0, finish: .withinLimbs)
+                let expected = RSALimbs.montgomery(product, remainders[index], remainders[other], modulus: n, inPlace: false)
+                #expect(BigNumber.remainder(result, n) == expected, "\(modulusCase): \(product) of operands \(index) and \(other)")
+            }
+        }
+        for a in montgomeryOperands(n, random: 2, &generator) {
+            for product in [RSALimbs.Product.multiply, .square, .reduce] {
+                #expect(RSALimbs.montgomery(product, a, a, modulus: n, inPlace: true, finish: .constantTime)
+                    == RSALimbs.montgomery(product, a, a, modulus: n, inPlace: false), "\(modulusCase): \(product)")
+            }
+        }
+    }
+
     /// The public operation at the same moduli (those a key accepts: a top limb of 1 at 1024 bits is 961): (n − 1)^e =
     /// n − 1 and 1^e = 1 for odd e, and s³ mod n against the big numbers for random s.
     @Test(arguments: MontgomeryCase.all.filter { $0.bits > 1024 || $0.top != .one })

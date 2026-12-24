@@ -104,6 +104,17 @@ package struct P256Field: ModularArithmetic {
     package var doubled: Self { @inline(__always) get { self + self } }
     package var negated: Self { @inline(__always) get { Self.zero - self } }
 
+    /// self / 2: p added where self is odd, then shifted right with the carry as bit 255; constant-time.
+    var halved: Self {
+        @inline(__always) get {
+            let mask = 0 &- (w0 & 1)
+            var carry: UInt64 = 0
+            let s0 = Self.adc(w0, Self.p0 & mask, &carry), s1 = Self.adc(w1, Self.p1 & mask, &carry)
+            let s2 = Self.adc(w2, 0, &carry), s3 = Self.adc(w3, Self.p3 & mask, &carry)
+            return Self(s0 &>> 1 | s1 &<< 63, s1 &>> 1 | s2 &<< 63, s2 &>> 1 | s3 &<< 63, s3 &>> 1 | carry &<< 63)
+        }
+    }
+
     /// abR⁻¹ mod p: the 512-bit product (separated operand scanning), then four reduction rounds, each clearing the
     /// lowest limb t with t·p (t + t·(2⁶⁴ − 1) = t·2⁶⁴; the next limbs gain t·2³² and t·(2⁶⁴ − 2³² + 1)), and one
     /// conditional subtraction; constant time.
@@ -211,38 +222,22 @@ package struct P256Field: ModularArithmetic {
         return result
     }
 
-    /// self^(p − 2) by an addition chain for p − 2 = 2²⁵⁶ − 2²²⁴ + 2¹⁹² + 2⁹⁶ − 3: 255 squarings and 12 products,
-    /// against the 4-bit window power's 252 and 46 on this exponent (its 14-entry table and a product per nonzero nibble:
-    /// 33 of the 64 are nonzero), so 31 products fewer an inversion. xₖ is
-    /// self^(2ᵏ − 1); the exponent's bits from the top are 32 ones, 31 zeros and a one, 96 zeros, 64 ones, 30 ones, a
-    /// zero and a one. Constant time: the same operations for every input.
-    package var inverted: Self {
-        let x1 = self
-        let x2 = x1.squared(times: 1) * x1
-        let x3 = x2.squared(times: 1) * x1
-        let x6 = x3.squared(times: 3) * x3
-        let x12 = x6.squared(times: 6) * x6
-        let x15 = x12.squared(times: 3) * x3
-        let x30 = x15.squared(times: 15) * x15
-        let x32 = x30.squared(times: 2) * x2
-        var result = x32.squared(times: 32) * x1 // 32 ones, 31 zeros, a one
-        result = result.squared(times: 128) * x32 // 96 zeros, 32 ones
-        result = result.squared(times: 32) * x32 // 32 ones
-        result = result.squared(times: 30) * x30 // 30 ones
-        return result.squared(times: 2) * x1 // a zero and a one
-    }
-
-    /// self^(2^count): `count` squarings.
+    /// R³ mod p in Montgomery form's words (R² · R² · R⁻¹): turns (aR)⁻¹ into a⁻¹R with one product.
     @inline(__always)
-    func squared(times count: Int) -> Self {
-        var value = self
-        for _ in 0..<count {
-            value = value.squared
-        }
-        return value
+    static var rCubed: Self { Self(0xFFFF_FFFD_0000_000A, 0xFFFF_FFED_FFFF_FFF7, 0x0000_0005_FFFF_FFFC, 0x0000_0018_0000_0001) }
+
+    /// self⁻¹ (0 for 0) by Bernstein–Yang's safegcd (SafeGCD.swift) of the Montgomery words, then one product by R³.
+    /// Constant time.
+    package var inverted: Self {
+        let inverse = SafeGCD<P256FieldInversion>.invert(SignedLimbs62(w0, w1, w2, w3)).words
+        return Self(inverse.0, inverse.1, inverse.2, inverse.3) * Self.rCubed
     }
 
-    package var invertedVariableTime: Self { Self(generic.invertedVariableTime) }
+    /// self⁻¹ (0 for 0) by the variable-time safegcd: for public values only.
+    package var invertedVariableTime: Self {
+        let inverse = SafeGCD<P256FieldInversion>.invertVariableTime(SignedLimbs62(w0, w1, w2, w3)).words
+        return Self(inverse.0, inverse.1, inverse.2, inverse.3) * Self.rCubed
+    }
 
     package init?(bigEndian bytes: RawSpan) {
         guard let value = Generic(bigEndian: bytes) else { return nil }
@@ -280,3 +275,5 @@ package struct P256Field: ModularArithmetic {
         self.init(value[0], value[1], value[2], value[3])
     }
 }
+
+extension P256Field: CurveField {}

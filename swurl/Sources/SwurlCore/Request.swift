@@ -35,6 +35,28 @@ public struct CustomHeader: Sendable {
         nameByteCount = line[..<separator].lastIndex { $0 != 0x20 && $0 != 0x09 }.map { $0 + 1 } ?? 0
         hasBlankBeforeColon = nameByteCount < separator
     }
+
+    /// Writes the line as it's sent, with its end.
+    func append(to head: inout [UInt8]) {
+        if kind == .empty {
+            head.append(copying: line.span.bytes.extracting(first: nameByteCount))
+            head.append(UInt8(ascii: ":"))
+        } else {
+            head.append(contentsOf: line)
+        }
+        head.append(0x0D)
+        head.append(0x0A)
+    }
+
+    /// The first header of `name` (as curl looks for them).
+    static func first(_ name: StaticString, in headers: [CustomHeader]) -> CustomHeader? {
+        // (Without holding each header on the way: ten names are asked for in every request's head, and most headers differ in their names' length.)
+        for index in headers.indices where headers[index].nameByteCount == name.utf8CodeUnitCount && !headers[index].hasBlankBeforeColon {
+            let line = headers[index].line
+            if HTTPToken.equalsIgnoringCase(line.span.bytes.extracting(first: name.utf8CodeUnitCount), name.bytes) { return headers[index] }
+        }
+        return nil
+    }
 }
 
 /// A request's body.
@@ -82,14 +104,24 @@ public struct RequestOptions: Sendable {
     public var refersAutomatically = false
     /// `-b NAME=VALUE`, sent as given.
     public var cookies: [UInt8] = []
-    /// The value after `Authorization: `, made from `-u` or `--oauth2-bearer`; empty for none.
-    public var authorization: [UInt8] = []
+    /// `-u`.
+    public var credentials: Credentials?
+    /// `--oauth2-bearer`'s token, or empty.
+    public var bearer: [UInt8] = []
+    /// The ways of saying who's asking that may be used: one alone at once, more once the server has said which it takes.
+    public var schemes = AuthenticationSchemes.basic
+    /// `--aws-sigv4`: the request is signed instead, by this provider, region, and service (empty for Amazon's).
+    public var signing: [UInt8]?
+    /// Where credentials are looked up for each host, if anywhere.
+    public var netrc: NetrcOptions?
     /// `-r`: the value after `bytes=`; empty for none.
     public var range: [UInt8] = []
     /// `-C`: where the download goes on from, or 0.
     public var resumeOffset = 0
     /// `--compressed`.
     public var acceptsCompression = false
+    /// `--tr-encoding`: for the way only, which HTTP/2 and HTTP/3 have no word for.
+    public var acceptsTransferCompression = false
     /// `-z`: the whole field (`If-Modified-Since: …`), without its CR LF; empty for none.
     public var condition: [UInt8] = []
     /// `--request-target`: sent instead of the URL's path and query.
@@ -100,17 +132,14 @@ public struct RequestOptions: Sendable {
     public init() {}
 
     /// The header the user gave for `name` (the first, as curl), which replaces swurl's own.
-    func header(_ name: StaticString) -> CustomHeader? {
-        headers.first { header in
-            header.nameByteCount == name.utf8CodeUnitCount && !header.hasBlankBeforeColon
-                && HTTPToken.equalsIgnoringCase(header.line.span.bytes.extracting(0..<header.nameByteCount), name.bytes)
-        }
-    }
+    func header(_ name: StaticString) -> CustomHeader? { CustomHeader.first(name, in: headers) }
 }
 
 /// `-L` and its companions.
 public struct RedirectOptions: Sendable {
     public var follows = false
+    /// `--follow`: a request that a redirect turns into a GET is one, whatever `-X` says.
+    public var dropsCustomMethod = false
     /// `--max-redirs`, or -1 for no limit.
     public var maximumCount = 50
     /// `--post301`, `--post302`, `--post303`: a POST stays one.
@@ -119,4 +148,12 @@ public struct RedirectOptions: Sendable {
     public var trustsEveryHost = false
 
     public init() {}
+}
+
+extension RequestHeadWriter {
+    /// The body that goes with the head just written: none with a request that only asks what the server wants to know.
+    func sentBody(_ framing: RequestFraming) -> RequestBody {
+        guard authentication?.isProbe ?? false else { return body }
+        return framing.isChunked ? .bytes([]) : .none
+    }
 }

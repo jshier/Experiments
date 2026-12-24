@@ -1,0 +1,115 @@
+internal import Bytes
+internal import BytesQUIC
+internal import BytesTLS
+internal import Darwin
+internal import HTTP3
+
+// `--tls-earlydata` over HTTP/3 (RFC 9001 §4.6): the request in 0-RTT packets beside QUIC's first. As over TCP only what's safe goes this way.
+//
+// There's nothing to race with: the request goes to the address the ticket is from, and if that doesn't work out, once more without early data, by all the ways there are.
+
+/// The server a connection's tickets are from: what a request made along with a later handshake goes by.
+final class SessionOrigin: @unchecked Sendable {
+    // (`@unchecked`: what changes is only used with the lock.)
+    let address: SocketAddress
+    private let lock = ThreadLock()
+    private var known: (settings: HTTP3Settings?, roundTrip: UInt64) = (nil, 0)
+
+    init(_ address: SocketAddress) { self.address = address }
+
+    /// The HTTP/3 settings it sent, which may come after its tickets; and how long the way there and back took.
+    var knowledge: (settings: HTTP3Settings?, roundTrip: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        return known
+    }
+
+    func learn(_ settings: HTTP3Settings, roundTrip: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        known = (settings, roundTrip)
+    }
+}
+
+extension HTTP3State {
+    /// Keeps the server's settings with its tickets, once.
+    func noteSettings() {
+        guard !hasNotedSettings, connection.hasPeerSettings else { return }
+        hasNotedSettings = true
+        session.sessionKeeper?.origin?.learn(connection.peerSettings, roundTrip: session.quic.roundTrip)
+    }
+}
+
+extension Client {
+    /// A connection whose handshake waits for the request, if there's a ticket that allows it from one of `addresses`.
+    func connectEarlyHTTP3(to addresses: [SocketAddress], for route: Route, _ options: TransferOptions, deadline: Deadline) throws(TransferError) -> Connection? {
+        guard options.tls.keepsSessions, let origin = sessions.earlyOrigin(for: route), addresses.contains(where: { $0.isSame(as: origin.address) }) else { return nil }
+        var configuration = try quicConfiguration(for: route, options)
+        configuration.offersEarlyData = true
+        guard let attempt = QUICAttempt(origin.address, route, configuration, options, sessions), attempt.session.quic.takesEarlyData,
+              let connection = try? attempt.win() else { return nil }
+        let known = origin.knowledge
+        if let settings = known.settings { connection.http3!.connection.rememberSettings(settings) }
+        connection.isDeferred = true
+        connection.setupDeadline = deadline
+        // Where there are other ways to try, a server that doesn't answer in good time isn't waited for as long as one that's all there is.
+        if options.http3 != .only || addresses.count > 1 {
+            connection.earlyPatience = now() &+ options.connection.happyEyeballsDelay &+ 2 &* known.roundTrip
+        }
+        return connection
+    }
+
+    /// The handshake on `connection`, with the request that has just been opened on its way before it. If the server doesn't take that, QUIC sends it again after it.
+    ///
+    /// - Throws: `.unprocessed` if the request is to be made on another connection, without early data.
+    func secureDeferredHTTP3(
+        _ state: HTTP3State, _ connection: Connection, _ options: TransferOptions, deadline: Deadline, handler: inout some TransferObserver & ~Copyable, info: inout TransferInfo
+    ) throws(ExchangeFailure) {
+        connection.isDeferred = false
+        let session = state.session, limit = Self.setupDeadline(deadline.earlier(connection.setupDeadline))
+        var hasSaid = false
+        do throws(HTTP3ConnectFailure) {
+            while true {
+                _ = state.writeSegments()
+                let isComplete = try advance(session, connection.route, options, state)
+                if !hasSaid {
+                    hasSaid = true
+                    handler.didSecure("SSL sending \(session.quic.earlyByteCount) bytes of early data")
+                }
+                if isComplete { break }
+                let time = now()
+                if time >= limit.time { throw .timedOut }
+                let patience = session.firstHeard == nil ? connection.earlyPatience : .max
+                if time >= patience { throw .system(ETIMEDOUT) }
+                guard session.isQuiet else { continue }
+                do { _ = try session.step(until: limit.earlier(Deadline(time: patience))) } catch {
+                    if case let .system(code) = error { throw .system(code) }
+                    throw .timedOut
+                }
+            }
+        } catch {
+            info.earlyDataByteCount = -session.quic.earlyByteCount
+            switch error {
+            case .timedOut: throw .socket(.timedOut, canResend: false)
+            // Nobody there, or not any more: the usual way finds out what to say.
+            case let .system(code): throw .unprocessed(TransferError(.couldNotConnect, "QUIC: \(systemMessage(code))", systemError: code))
+            case let .untrusted(reason): throw .transfer(reason)
+            // As over TCP: a server that says that it can't go on hasn't answered, and may do without early data.
+            case let .transfer(reason):
+                switch session.quic.error {
+                case .peerClosed, .versionNegotiation: throw .unprocessed(reason)
+                default: throw .transfer(reason)
+                }
+            }
+        }
+        connection.setupDeadline = .none
+        let isTaken = session.quic.isEarlyDataAccepted, count = session.quic.earlyByteCount
+        if !isTaken { state.connection.forgetSettings() }
+        info.secured = now()
+        if connection.isResumed { info.resumedSessionCount &+= 1 }
+        handler.didSecure(connection.tlsSummary)
+        handler.didSecure(isTaken ? "Server accepted \(count) bytes of TLS early data." : "Server rejected TLS early data.")
+        info.earlyDataByteCount = isTaken ? count : -count
+        reader.expectations.dropsTooEarly = isTaken
+    }
+}

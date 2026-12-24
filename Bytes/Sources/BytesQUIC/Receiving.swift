@@ -152,8 +152,7 @@ extension QUICClientConnection {
     /// A Retry packet (RFC 9000, 17.2.5): start again with its token, once.
     private mutating func receiveRetry(_ packet: RawSpan, tokenOffset: Int, source: QUICConnectionID) {
         let tokenEnd = packet.byteCount &- QUICPacket.tagByteCount
-        // (A token over 1,000 bytes leaves no room for the ClientHello in 1,200: a local limit.)
-        guard peerSource == nil, retrySource == nil, tokenEnd > tokenOffset, tokenEnd &- tokenOffset <= 1000, source != originalDestination else { return }
+        guard peerSource == nil, retrySource == nil, tokenEnd > tokenOffset, tokenEnd &- tokenOffset <= Self.maximumTokenByteCount, source != originalDestination else { return }
         var pseudoPacket = [UInt8(originalDestination.count)]
         pseudoPacket.append(copying: originalDestination.bytes)
         pseudoPacket.append(copying: packet.extracting(first: tokenEnd))
@@ -165,17 +164,24 @@ extension QUICClientConnection {
         destination = source
         setInitialKeys()
         // The packets so far are gone, for no fault of the network's; their numbers aren't used again.
-        for position in 0..<spaces[0].packets.count where spaces[0].packets[position].isOutstanding {
-            let sent = spaces[0].packets[position]
-            spaces[0].settle(at: position)
+        // (Early data goes with them; its keys stay, for the ClientHello does: RFC 9000, 17.2.3.)
+        repeatEverything(0)
+        if isEarly { repeatEverything(2) }
+        recovery.timeoutCount = 0
+    }
+
+    /// What the packets on their way at a level carry goes out again, and they're forgotten.
+    private mutating func repeatEverything(_ level: Int) {
+        for position in 0..<spaces[level].packets.count where spaces[level].packets[position].isOutstanding {
+            let sent = spaces[level].packets[position]
+            spaces[level].settle(at: position)
             recovery.bytesInFlight &-= Int(sent.byteCount)
             for index in 0..<Int(sent.frameCount) {
-                frameWasLost(spaces[0].frame(index, of: sent), 0)
+                frameWasLost(spaces[level].frame(index, of: sent), level)
             }
         }
-        spaces[0].removeSettled()
-        spaces[0].probeCount = 0
-        recovery.timeoutCount = 0
+        spaces[level].removeSettled()
+        spaces[level].probeCount = 0
     }
 
     /// Whether a packet that didn't authenticate says the server lost the connection (RFC 9000, 10.3.1).
@@ -239,7 +245,7 @@ extension QUICClientConnection {
         guard isLive else { return .accepted }
         extendIdleDeadline(now: now)
         guard !spaces[level].isDiscarded else { return .accepted }
-        spaces[level].didReceive(number, isAckEliciting: isAckEliciting, now: now, delay: level == 2 ? 25_000_000 : 0)
+        spaces[level].didReceive(number, isAckEliciting: isAckEliciting, byteCount: packet.byteCount, now: now, delay: level == 2 ? 25_000_000 : 0, roundTrip: level == 2 ? recovery.smoothed : 0)
         return .accepted
     }
 
@@ -371,7 +377,9 @@ extension QUICClientConnection {
             let data = try reader.section(reader.integer())
             try receiveCrypto(data, offset: offset, level: level, now: now)
         case 0x07: // NEW_TOKEN: of use to later connections only.
-            guard try !reader.section(reader.integer()).isEmpty else { throw .encoding }
+            let token = try reader.section(reader.integer())
+            guard !token.isEmpty else { throw .encoding }
+            if token.byteCount <= Self.maximumTokenByteCount { newToken = [UInt8](copying: token) }
         case 0x10: // MAX_DATA
             let limit = try reader.integer()
             if limit > sendLimit {
@@ -390,6 +398,10 @@ extension QUICClientConnection {
             guard limit <= QUICTransportParameters.maximumStreamCount else { throw .encoding }
             guard limit > openLimit[direction] else { break }
             openLimit[direction] = limit
+            if hasHeldStreams {
+                holdStreams()
+                (isStreamDataPending, isStreamControlPending) = (true, true)
+            }
             if wantsStreams {
                 wantsStreams = false
                 events.append(.streamsAvailable)
@@ -454,6 +466,7 @@ extension QUICClientConnection {
                 }
             }
         } catch {
+            if tls.hasForbiddenEarlyDataLimit { throw .transport(.protocolViolation) } // RFC 9001, 4.6.1.
             throw .tls(error)
         }
         guard state == .handshaking else { return }
@@ -524,9 +537,10 @@ extension QUICClientConnection {
         let (largest, delay, rangeCount, firstCount) = try (reader.integer(), reader.integer(), reader.integer(), reader.integer())
         guard largest < spaces[level].nextNumber else { throw .transport(.protocolViolation) }
         guard firstCount <= largest else { throw .encoding }
+        if level == 2, skips.skipped <= largest { try checkHonesty(&reader, largest: largest, firstCount: firstCount, rangeCount: rangeCount) }
         var outcome = AcknowledgementOutcome(largest: largest)
         var low = largest &- firstCount, high = largest
-        acknowledge(low, high, level, &outcome)
+        acknowledge(low, high, level, &outcome, now: now)
         // (As many as it says: each takes two bytes or more of the packet, which bounds them.)
         for _ in 0..<rangeCount {
             let (gap, count) = try (reader.integer(), reader.integer())
@@ -534,7 +548,7 @@ extension QUICClientConnection {
             high = low &- gap &- 2
             guard count <= high else { throw .encoding }
             low = high &- count
-            acknowledge(low, high, level, &outcome)
+            acknowledge(low, high, level, &outcome, now: now)
         }
         if hasMarks { _ = try (reader.integer(), reader.integer(), reader.integer()) }
 
@@ -542,8 +556,8 @@ extension QUICClientConnection {
         // A 1-RTT acknowledgement in a phase says the peer has its keys: nothing more to do, the numbers tell it.
         spaces[level].largestAcknowledged = max(spaces[level].largestAcknowledged ?? 0, largest)
         guard outcome.hasAny else { return }
-        // RFC 9001, 4.1.2: a 1-RTT packet acknowledged says as much as HANDSHAKE_DONE.
-        if level == 2 { confirm() }
+        // RFC 9001, 4.1.2: a 1-RTT packet acknowledged says as much as HANDSHAKE_DONE. (A 0-RTT packet says nothing of this side's Finished.)
+        if level == 2, largest >= firstFullNumber { confirm() }
         spaces[level].removeSettled()
         if let time = outcome.largestTime, outcome.hasAckEliciting, now >= time {
             var reported: UInt64 = 0
@@ -557,6 +571,28 @@ extension QUICClientConnection {
         if hasHandshakeAcknowledgement || isConfirmed { recovery.timeoutCount = 0 }
     }
 
+    /// Makes sure that an ACK frame doesn't have the number that was left out, before any of it is believed: what the first range settles
+    /// can end an upload.
+    ///
+    /// - Parameter reader: After the first range; it stays there.
+    private func checkHonesty(
+        _ reader: inout AlignedBytesReader, largest: UInt64, firstCount: UInt64, rangeCount: UInt64
+    ) throws(QUICFrameFailure) {
+        let start = reader.position
+        var low = largest &- firstCount, high = largest, remaining = rangeCount
+        // (Ranges go down: an honest server's end above it, or the next one starts below.)
+        while low > skips.skipped, remaining > 0 {
+            let (gap, count) = try (reader.integer(), reader.integer())
+            guard low >= gap &+ 2 else { throw .encoding }
+            high = low &- gap &- 2
+            guard count <= high else { throw .encoding }
+            low = high &- count
+            remaining &-= 1
+        }
+        guard !(low...high).contains(skips.skipped) else { throw .transport(.protocolViolation) }
+        reader.rewind(to: start)
+    }
+
     struct AcknowledgementOutcome {
         var hasAny = false
         var hasAckEliciting = false
@@ -567,7 +603,7 @@ extension QUICClientConnection {
     }
 
     /// Settles the packets numbered `low` to `high` that are outstanding.
-    private mutating func acknowledge(_ low: UInt64, _ high: UInt64, _ level: Int, _ outcome: inout AcknowledgementOutcome) {
+    private mutating func acknowledge(_ low: UInt64, _ high: UInt64, _ level: Int, _ outcome: inout AcknowledgementOutcome, now: UInt64) {
         var position = spaces[level].position(atOrAfter: low)
         while position < spaces[level].packets.count {
             let packet = spaces[level].packets[position]
@@ -577,7 +613,7 @@ extension QUICClientConnection {
                 if packet.number == outcome.largest { outcome.largestTime = packet.time }
                 outcome.hasAny = true
                 if packet.isAckEliciting { outcome.hasAckEliciting = true }
-                recovery.didAcknowledge(byteCount: Int(packet.byteCount), sentAt: packet.time)
+                recovery.didAcknowledge(byteCount: Int(packet.byteCount), sentAt: packet.time, now: now)
                 if packet.isSizeProbe {
                     pathSize.probeArrived(size: Int(packet.byteCount))
                     recovery.setDatagramByteCount(pathSize.current)
@@ -666,7 +702,8 @@ extension QUICClientConnection {
                 continue
             }
             recovery.didLose(byteCount: Int(packet.byteCount))
-            if packet.byteCount > PathSize.base { hasLostLarge = true }
+            // (One larger than those sent now, from before the size went back, says nothing of them.)
+            if packet.byteCount > PathSize.base, Int(packet.byteCount) <= pathSize.current { hasLostLarge = true }
             lastLost = packet.time
             if packet.isAckEliciting, let sampled = recovery.firstSampleTime, packet.time > sampled {
                 let start = runStart ?? packet.time

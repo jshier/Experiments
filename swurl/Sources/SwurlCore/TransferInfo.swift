@@ -48,6 +48,12 @@ public struct TransferInfo: Sendable {
     public var headerCount = 0
     /// Connections made.
     public var connectionCount = 0
+    /// Which of the client's connections it was last on, from 0; -1 without one.
+    public var connectionNumber = -1
+    /// Those of them whose TLS session is an earlier one's.
+    public var resumedSessionCount = 0
+    /// The request's bytes the server took as early data; less than 0 if it left as many aside.
+    public var earlyDataByteCount = 0
     /// Redirects followed.
     public var redirectCount = 0
     /// Attempts after the first (`--retry`).
@@ -59,6 +65,8 @@ public struct TransferInfo: Sendable {
     public var status = 0
     /// A proxy's answer to `CONNECT`, or 0.
     public var connectStatus = 0
+    /// Whether a proxy was on the way to the last server, of any kind, or was to be.
+    public var usesProxy = false
     /// Its version, or `nil` without one.
     public var version: HTTPVersion?
     /// Its `Content-Type`'s bytes, empty without one.

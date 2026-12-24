@@ -1,0 +1,85 @@
+#!/bin/bash
+# internet — swurl and brew's curl on real servers, by each protocol: everything else here stays on the loopback interface.
+#
+# usage: ./internet [--verbose]
+#
+# For each URL: exit code, HTTP version, and status must be the same as curl's; for files that don't change, the bytes too. Certificates
+# that must be refused are (60). Prints what differs (--verbose: everything), exit 1 if anything does. Two tries before that: a
+# network has bad moments. Hosts are asked side by side, each one thing at a time. About half a minute.
+#
+# SWURL: the program (.build/release/swurl).
+set -euo pipefail
+cd "$(dirname "$0")"
+swurl="${SWURL:-$PWD/.build/release/swurl}"
+curl="${HOMEBREW_PREFIX:-/opt/homebrew}/opt/curl/bin/curl"
+verbose=
+case "${1:-}" in
+    '') ;;
+    --verbose) verbose=1 ;;
+    -h|--help) sed -n '2,12s/^# \{0,1\}//p' "$0"; exit 0 ;;
+    *) echo "internet: unknown option $1" >&2; exit 2 ;;
+esac
+[[ -x "$swurl" ]] || { echo "internet: build it first: mise run build" >&2; exit 2; }
+[[ -x "$curl" ]] || { echo "internet: needs brew's curl: brew install curl" >&2; exit 2; }
+work="$(mktemp -d)"
+trap 'rm -r "${work:?}"' EXIT
+
+# ask TOOL FILE ARGS...: exit code, version, status, and for a FILE its size and checksum.
+ask() {
+    local tool="$1" file="$2" out
+    shift 2
+    out="$("$tool" -s -m 20 -o "${file:-/dev/null}" -w '%{exitcode} %{http_version} %{http_code}' "$@" 2> /dev/null)" || true
+    [[ -z "$file" || ! -f "$file" ]] || out+=" $(shasum -a 256 "$file" | cut -c1-16)"
+    echo "$out"
+}
+
+# same NAME FILE ARGS...: both, compared.
+same() {
+    local name="$1" file="$2" ours='' theirs=''
+    shift 2
+    for _ in 1 2; do
+        ours="$(ask "$swurl" "${file:+$file.swurl}" "$@")" theirs="$(ask "$curl" "${file:+$file.curl}" "$@")"
+        [[ "$ours" != "$theirs" ]] || { echo "ok   $name: $ours"; return; }
+    done
+    echo "DIFF $name: swurl $ours, curl $theirs"
+}
+
+# host NAME PROTOCOLS URL: a page by each protocol.
+host() {
+    for protocol in $1; do same "$protocol $2" '' "--$protocol" "$2"; done
+}
+
+# A file that stays as it is, 28 MB.
+large() { same "--$1, 28 MB" "$work/$1" "--$1" https://dl.google.com/go/go1.23.4.src.tar.gz; }
+
+# Refused, whatever curl's own roots say.
+refused() {
+    local ours
+    ours="$(ask "$swurl" '' "https://$1.badssl.com/")"
+    [[ "$ours" == "60 "* ]] || ours="$(ask "$swurl" '' "https://$1.badssl.com/")"
+    if [[ "$ours" == "60 "* ]]; then echo "ok   refused: $1"; else echo "DIFF $1.badssl.com should be refused (60): $ours"; fi
+}
+
+all='http1.1 http2 http3-only http3'
+{
+    host "$all" https://www.google.com/robots.txt &
+    host "$all" https://www.cloudflare.com/robots.txt &
+    host "$all" https://www.fastly.com/robots.txt &
+    host "$all" https://quic.nginx.org/ &
+    host "$all" https://nghttp2.org/ &
+    host "$all" https://caddyserver.com/ &
+    # Without HTTP/3: `--http3` turns to TCP.
+    host 'http1.1 http2 http3' https://github.com/robots.txt &
+    host 'http1.1 http2 http3' https://www.wikipedia.org/ &
+    host 'http1.1 http2 http3' https://swift.org/ &
+    host 'http1.1 http2' https://www.apple.com/robots.txt &
+    host 'http1.1 http2' https://letsencrypt.org/robots.txt &
+    # Their roots are in macOS's keychain but not in /etc/ssl/cert.pem.
+    for site in intel.com europa.eu visa.com; do host 'http1.1 http2' "https://$site/" & done
+    { large http1.1; large http2; large http3-only; } &
+    { for name in expired wrong.host self-signed untrusted-root no-common-name; do refused "$name"; done; } &
+    wait
+} > "$work/results"
+[[ -z "$verbose" ]] || sort "$work/results"
+echo "$(grep -c '^ok' "$work/results" || true) the same"
+! grep '^DIFF' "$work/results"

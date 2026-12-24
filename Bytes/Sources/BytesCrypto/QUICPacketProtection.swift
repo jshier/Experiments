@@ -65,10 +65,37 @@ package struct QUICPacketKeys: Sendable {
 }
 
 /// One direction's header protection (RFC 9001, 5.4): the key stays through key updates.
-package struct QUICHeaderProtection: Sendable {
-    // Two optionals, exactly one set, reached in place, as ``KeyedAEAD`` has them and for its reason.
-    private var aes: AES?
-    private var chaCha20: ChaCha20Poly1305?
+///
+/// ```swift
+/// var protection = QUICHeaderProtection(key: headerKey, suite: .aes128GCMSHA256)
+/// let mask = protection.mask(sample: packet.extracting(sampleRange))
+/// ```
+public struct QUICHeaderProtection: Sendable {
+    // Both ciphers' keys, not optionals or an enum: a mask is about 30 cycles of AES, and finding which case an optional holds, or
+    // copying the key schedule out of it, was as long again.
+    private let isAES: Bool
+    /// The AES suites' key schedule; ChaCha20's suite has one of zeros it never uses.
+    private let aes: AES
+    /// ChaCha20's key; zeros for the AES suites.
+    private let chaCha20Key: InlineArray<8, UInt32>
+
+    /// The header protection key ("quic hp") itself.
+    ///
+    /// - Precondition: `key` is as long as the suite's AEAD's: 16 bytes, or 32.
+    public init(key: RawSpan, suite: TLSCipherSuite) {
+        precondition(key.byteCount == suite.keyByteCount, "A header protection key is as long as the AEAD's")
+        switch suite {
+        case .aes128GCMSHA256, .aes256GCMSHA384:
+            isAES = true
+            aes = AES(key: key)
+            chaCha20Key = InlineArray(repeating: 0)
+        case .chaCha20Poly1305SHA256:
+            isAES = false
+            let zeros = InlineArray<16, UInt8>(repeating: 0)
+            aes = AES(key: zeros.span.bytes)
+            chaCha20Key = ChaCha20Poly1305(key: key).key
+        }
+    }
 
     /// The key of a secret.
     package init(secret: TLSSecret) {
@@ -79,13 +106,7 @@ package struct QUICHeaderProtection: Sendable {
             var used = raw._mutatingExtracting(0..<secret.suite.keyByteCount)
             secret.expandLabel("quic hp", context: RawSpan(), into: &used)
         }
-        do {
-            let keyBytes = key.span.bytes.extracting(first: secret.suite.keyByteCount)
-            switch secret.suite {
-            case .aes128GCMSHA256, .aes256GCMSHA384: aes = AES(key: keyBytes)
-            case .chaCha20Poly1305SHA256: chaCha20 = ChaCha20Poly1305(key: keyBytes)
-            }
-        }
+        self.init(key: key.span.bytes.extracting(first: secret.suite.keyByteCount), suite: secret.suite)
         var span = key.mutableSpan
         var raw = MutableRawSpan(mutating: &span)
         secureZero(&raw)
@@ -95,19 +116,21 @@ package struct QUICHeaderProtection: Sendable {
     ///
     /// - Parameter sample: 16 bytes of the encrypted payload, from 4 bytes after the packet number's start.
     /// - Precondition: `sample` is 16 bytes.
-    package mutating func mask(sample: RawSpan) -> UInt64 {
+    public mutating func mask(sample: RawSpan) -> UInt64 {
         precondition(sample.byteCount == 16, "A header protection sample is 16 bytes")
-        let block = sample.load(fromByteOffset: 0, as: SIMD16<UInt8>.self)
-        if let mask = aes?.encrypt(block) {
+        if isAES {
+            let mask = aes.encryptOne(sample.load(fromByteOffset: 0, as: SIMD16<UInt8>.self))
             return UInt64(littleEndian: bitCast(mask, to: SIMD2<UInt64>.self)[0])
         }
         // ChaCha20's keystream, the sample's first word the counter and the rest the nonce: encrypting zeros.
-        let words = bitCast(block, to: SIMD4<UInt32>.self)
-        let (first, _) = ChaCha20.keyBlock(
-            key: chaCha20!.key, counter: UInt32(littleEndian: words[0]),
-            nonce: (UInt32(littleEndian: words[1]), UInt32(littleEndian: words[2]), UInt32(littleEndian: words[3]))
+        return ChaCha20.firstWords(
+            key: chaCha20Key, counter: UInt32(littleEndian: sample.load(fromByteOffset: 0, as: UInt32.self)),
+            nonce: (
+                UInt32(littleEndian: sample.load(fromByteOffset: 4, as: UInt32.self)),
+                UInt32(littleEndian: sample.load(fromByteOffset: 8, as: UInt32.self)),
+                UInt32(littleEndian: sample.load(fromByteOffset: 12, as: UInt32.self))
+            )
         )
-        return UInt64(first[0]) | UInt64(first[1]) &<< 32
     }
 }
 

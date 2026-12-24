@@ -27,29 +27,103 @@ struct RecoveryTests {
         recovery.bytesInFlight = 12000
         #expect(!recovery.hasRoom)
         // Slow start doubles it, unless the sender had nothing to fill it with.
-        recovery.didAcknowledge(byteCount: 1200, sentAt: 10)
+        recovery.didAcknowledge(byteCount: 1200, sentAt: 10, now: 20)
         #expect(recovery.window == 12000)
         recovery.isApplicationLimited = false
         for _ in 0..<5 {
-            recovery.didAcknowledge(byteCount: 1200, sentAt: 10)
+            recovery.didAcknowledge(byteCount: 1200, sentAt: 10, now: 20)
         }
         #expect(recovery.window == 18000)
-        // Halved once for all that was sent before.
+        // Cut to seven tenths once for all that was sent before.
         recovery.didLose(byteCount: 1200)
         recovery.reduceWindow(lossSentAt: 20, now: 100)
         recovery.reduceWindow(lossSentAt: 90, now: 110)
-        #expect(recovery.window == 9000 && recovery.slowStartThreshold == 9000)
-        recovery.didAcknowledge(byteCount: 1200, sentAt: 95)
-        #expect(recovery.window == 9000)
-        // A datagram a window, from then on.
-        recovery.bytesInFlight = 9000
-        for _ in 0..<7 {
-            recovery.didAcknowledge(byteCount: 1200, sentAt: 200)
-        }
-        #expect((9900...10200).contains(recovery.window))
+        #expect(recovery.window == 12600 && recovery.slowStartThreshold == 12600)
+        recovery.didAcknowledge(byteCount: 1200, sentAt: 95, now: 120)
+        #expect(recovery.window == 12600)
         recovery.reduceWindow(lossSentAt: 300, now: 400)
         recovery.collapseWindow()
         #expect(recovery.window == 2400)
+    }
+
+    /// CUBIC (RFC 9438): back to where the loss was, slower as it gets there, and faster again past it.
+    @Test func curve() {
+        var window = CongestionWindow(datagramByteCount: 1200)
+        window.didAcknowledge(1_200_000 - window.byteCount, sentAt: 1, now: 1, roundTrip: 1, isLimited: true)
+        #expect(window.byteCount == 1_200_000)
+        window.reduce()
+        #expect(window.byteCount == 840_000)
+        // 300 datagrams to climb: (300 / 0.4)^(1/3) = 9.09 seconds.
+        var now: UInt64 = 1_000_000_000, sizes: [Int] = [], pause: UInt64 = 0
+        for second in 0..<16 {
+            // Two seconds with nothing to send aren't the curve's.
+            if second == 5 {
+                window.didAcknowledge(1200, sentAt: now, now: now, roundTrip: 100_000_000, isLimited: false)
+                pause = 2_000_000_000
+                now += pause
+            }
+            for _ in 0..<10 {
+                window.didAcknowledge(window.byteCount, sentAt: now, now: now, roundTrip: 100_000_000, isLimited: true)
+                now += 100_000_000
+            }
+            sizes.append(window.byteCount)
+        }
+        #expect((930_000...960_000).contains(sizes[0]) && (1_190_000...1_200_000).contains(sizes[7]))
+        #expect((1_200_000...1_201_000).contains(sizes[9]) && sizes[15] > 1_300_000)
+        #expect(zip(sizes, sizes.dropFirst()).allSatisfy { $0 <= $1 })
+        // Lost again before it's back: the next plateau is lower.
+        window.reduce()
+        let floor = window.byteCount
+        window.didAcknowledge(1200, sentAt: now, now: now, roundTrip: 100_000_000, isLimited: true)
+        window.reduce()
+        #expect(window.byteCount < floor * 71 / 100)
+        // With a short round trip it grows as NewReno would, half a datagram a round trip: CUBIC's own second is hardly the start of its curve.
+        var near = CongestionWindow(datagramByteCount: 1200)
+        near.reduce()
+        let start = near.byteCount
+        for round in 0..<100 {
+            near.didAcknowledge(near.byteCount, sentAt: 1, now: UInt64(round) * 1_000_000, roundTrip: 1_000_000, isLimited: true)
+        }
+        #expect((start + 50 * 1200...start + 110 * 1200).contains(near.byteCount))
+    }
+
+    /// HyStart++ (RFC 9406): longer round trips end slow start without a loss.
+    @Test(arguments: [true, false]) func slowStartEnds(isQueue: Bool) {
+        var window = CongestionWindow(datagramByteCount: 1200), now: UInt64 = 1_000_000_000
+        // The queue grows for good, or one round is slow.
+        for round in 0..<16 {
+            let roundTrip: UInt64 = 40_000_000 + (isQueue ? UInt64(max(0, round - 5)) * 6_000_000 : round == 5 ? 10_000_000 : 0)
+            for _ in 0..<10 {
+                window.addSample(roundTrip, now: now)
+                window.didAcknowledge(1200, sentAt: now - 1, now: now, roundTrip: roundTrip, isLimited: true)
+            }
+            now += roundTrip
+        }
+        #expect(window.isInSlowStart != isQueue)
+    }
+
+    /// No more than a few datagrams at once, and a window in a round trip.
+    @Test func pace() {
+        var window = CongestionWindow(datagramByteCount: 1200), pacer = Pacer(), now: UInt64 = 1_000_000_000
+        window.didAcknowledge(1_188_000, sentAt: 1, now: 1, roundTrip: 1, isLimited: true)
+        window.reduce() // 840 KB, 1.25 of it in 100 ms: 10.5 KB a millisecond.
+        var sent = 0, largest = 0
+        let start = now
+        while now < start + 100_000_000 {
+            pacer.update(window, roundTrip: 100_000_000, now: now)
+            var burst = 0
+            while pacer.allows {
+                pacer.didSend(1200)
+                burst += 1200
+            }
+            (sent, largest) = (sent + burst, max(largest, burst))
+            #expect(pacer.nextTime > now && pacer.nextTime < now + 1_000_000)
+            now = max(now + 1_000_000, pacer.nextTime)
+        }
+        #expect((1_040_000...1_090_000).contains(sent) && largest <= 24000)
+        // A short way isn't paced.
+        pacer.update(window, roundTrip: 500_000, now: now)
+        #expect(pacer.allows && pacer.nextTime == 0)
     }
 
     /// One packet's acknowledgement waits, the second one's doesn't, nor a gap's.

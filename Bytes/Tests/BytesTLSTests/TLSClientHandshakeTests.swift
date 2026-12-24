@@ -26,6 +26,11 @@ extension TLSClientHandshake {
         try receive(bytes.span.bytes, at: level)
     }
 
+    /// Expects this alert.
+    mutating func receive(_ bytes: [UInt8], at level: TLSEncryptionLevel, expecting alert: TLSAlert) throws {
+        #expect(throws: TLSClientError.failed(alert)) { try receive(bytes, at: level) }
+    }
+
     mutating func feed(_ bytes: [UInt8], at level: TLSEncryptionLevel) throws(TLSClientError) {
         try receive(bytes, at: level)
         // The certificate is accepted wherever it's asked about.
@@ -149,14 +154,80 @@ private let serverHelloExtensions = 2 + 32 + 1 + 32 + 2 + 1
         #expect(offer.extensions.map(\.type) == [0, 43, 10, 13, 51, 16])
         #expect(offer[TLSExtensionType.serverName] == [0, 14, 0, 0, 11] + Array("example.com".utf8))
         #expect(offer[TLSExtensionType.supportedVersions] == [2, 3, 4])
-        #expect(offer[TLSExtensionType.supportedGroups] == [0, 6, 0, 0x1D, 0, 0x17, 0, 0x18])
+        #expect(offer[TLSExtensionType.supportedGroups] == [0, 10, 0x11, 0xEC, 0, 0x1D, 0, 0x17, 0, 0x18, 0, 0x19])
         #expect(offer[TLSExtensionType.applicationLayerProtocolNegotiation] == [0, 12, 2] + Array("h2".utf8) + [8] + Array("http/1.1".utf8))
         #expect(offer.shares[0x1D]?.count == 32)
-        #expect(offer.shares[0x17]?.count == 65)
+        // The hybrid's: ML-KEM's key, then X25519's. P-256 and P-384 have to be asked for.
+        #expect(offer.shares[0x11EC]?.count == 1184 + 32 && offer.shares[0x11EC]?.suffix(32) == offer.shares[0x1D]?[...])
+        #expect(offer.shares.count == 2)
         // Two clients share nothing.
         var one = TLSClientHandshake(configuration()), two = TLSClientHandshake(configuration())
         let first = try TestServer.Offer(one.takeOutput(at: .initial)), second = try TestServer.Offer(two.takeOutput(at: .initial))
         #expect(first.random != second.random && first.sessionID != second.sessionID && first.shares[0x1D] != second.shares[0x1D])
+        #expect(first.shares[0x11EC]?.prefix(1184) != second.shares[0x11EC]?.prefix(1184))
+    }
+
+    /// Without the hybrid, and with TLS 1.2 only, which hasn't got it: not listed, no share, and refused from a server that names it.
+    @Test func withoutPostQuantumKeyExchange() throws {
+        var classical = configuration(), oldest = configuration()
+        classical.keyExchangeGroups.removeFirst()
+        oldest.maximumVersion = .tls1_2
+        for configuration in [classical, oldest] {
+            var client = TLSClientHandshake(configuration)
+            let offer = try TestServer.Offer(client.takeOutput(at: .initial))
+            #expect(offer[TLSExtensionType.supportedGroups] == [0, 8, 0, 0x1D, 0, 0x17, 0, 0x18, 0, 0x19])
+            #expect(offer.shares.keys.sorted() == (configuration.maximumVersion == .tls1_2 ? [] : [0x1D]))
+        }
+        var options = TestServer.Options()
+        options.group = .x25519MLKEM768
+        var client = TLSClientHandshake(classical), server = TestServer(options)
+        try client.receive(server.helloRetryRequest(for: client.takeOutput(at: .initial)), at: .initial, expecting: .illegalParameter)
+        client = TLSClientHandshake(classical)
+        server = TestServer(editing(.serverHello) { $0.replaceSubrange((serverHelloExtensions + 12)..<(serverHelloExtensions + 14), with: [0x11, 0xEC]) })
+        try client.receive(server.serverHello(for: client.takeOutput(at: .initial)), at: .initial, expecting: .illegalParameter)
+        // The classical groups go on without it.
+        client = TLSClientHandshake(classical)
+        server = TestServer()
+        try hello(&client, &server)
+        for message in server.flight() {
+            try client.feed(message, at: .handshake)
+        }
+        #expect(client.status == .complete)
+    }
+
+    /// The hybrid's share from the server, wrong in every part.
+    @Test func hybridShares() throws {
+        var options = TestServer.Options()
+        options.group = .x25519MLKEM768
+        /// ServerHello with its key_share changed; the entry's length follows.
+        func share(_ edit: @escaping @Sendable (inout [UInt8]) -> Void) -> TestServer.Options {
+            editing(.serverHello, options) { body in
+                var share = Array(body[(serverHelloExtensions + 16)...])
+                edit(&share)
+                body.removeSubrange(serverHelloExtensions...)
+                body.appendVector(Byte2.self) { extensions in
+                    extensions.appendExtension(TLSExtensionType.supportedVersions) { $0.append(bigEndian: 0x0304) }
+                    extensions.appendExtension(TLSExtensionType.keyShare) { contents in
+                        contents.append(bigEndian: 0x11EC)
+                        contents.appendVector(Byte2.self) { $0 += share }
+                    }
+                }
+            }
+        }
+        #expect(try outcome(share { $0 = Array($0.prefix(1120)) }) == nil)
+        // Lengths: refused before anything is decapsulated.
+        for count in [0, 32, 1088, 1119] {
+            #expect(try outcome(share { $0 = Array($0.prefix(count)) }) == .failed(.illegalParameter), "\(count) bytes")
+        }
+        #expect(try outcome(share { $0.append(0) }) == .failed(.illegalParameter))
+        // X25519's all-zero secret is refused in the hybrid too.
+        #expect(try outcome(share { $0.replaceSubrange(1088..., with: [UInt8](repeating: 0, count: 32)) }) == .failed(.illegalParameter))
+        // A ciphertext that isn't the server's gives another secret, which only its Finished shows; so does another X25519 key.
+        for offset in [0, 959, 960, 1087, 1088] {
+            #expect(try outcome(share { $0[offset] ^= 1 }) == .failed(.decryptError), "byte \(offset)")
+        }
+        // The parts the other way round.
+        #expect(try outcome(share { $0 = Array($0[1088...] + $0[..<1088]) }) == .failed(.decryptError))
     }
 
     @Test(arguments: [
@@ -166,6 +237,21 @@ private let serverHelloExtensions = 2 + 32 + 1 + 32 + 2 + 1
     ] as [(String, String?)])
     func serverNames(name: String, sent: String?) {
         #expect(TLSClientConfiguration(serverName: name).serverNameIndication == sent.map { Array($0.utf8) })
+    }
+
+    /// The largest cookie taken goes back whole; a larger one is refused, before it's too much for the message it would go back in.
+    @Test(arguments: [(TLSClientHandshake.maximumCookieByteCount, true), (TLSClientHandshake.maximumCookieByteCount + 1, false), (65000, false)])
+    func largeCookies(_ byteCount: Int, _ isTaken: Bool) throws {
+        var options = TestServer.Options()
+        options.cookie = [UInt8](repeating: 7, count: byteCount)
+        var client = makeClient(), server = TestServer(options)
+        let retry = try server.helloRetryRequest(for: client.takeOutput(at: .initial))
+        guard isTaken else {
+            #expect(throws: (any Error).self) { try client.receive(retry, at: .initial) }
+            return
+        }
+        try client.receive(retry, at: .initial)
+        #expect(try TestServer.Offer(client.takeOutput(at: .initial))[TLSExtensionType.cookie]?.count == byteCount + 2)
     }
 
     /// The second ClientHello is the first with the share asked for alone, and the cookie (RFC 8446, 4.1.2).
@@ -243,7 +329,7 @@ private let serverHelloExtensions = 2 + 32 + 1 + 32 + 2 + 1
             Rule("compression", change(69, 1), .illegalParameter),
             Rule("selected_version", change(77, 3), .illegalParameter),
             Rule("a group without a share", change(serverHelloExtensions + 2 + 6 + 5, 0x18), .illegalParameter),
-            Rule("an unknown group", change(serverHelloExtensions + 2 + 6 + 5, 0x19), .illegalParameter),
+            Rule("an unknown group", change(serverHelloExtensions + 2 + 6 + 5, 0x1E), .illegalParameter),
             Rule("no key_share", editing(.serverHello) { body in
                 removeExtensions(&body)
                 body.appendVector(Byte2.self) { $0.appendExtension(43) { $0.append(bigEndian: 0x0304) } }
@@ -254,8 +340,9 @@ private let serverHelloExtensions = 2 + 32 + 1 + 32 + 2 + 1
             Rule("a cookie", editing(.serverHello) { addExtension(&$0, at: serverHelloExtensions, TLSExtensionType.cookie, [0, 1, 1]) }, .unsupportedExtension),
             Rule("an extension twice", editing(.serverHello) { addExtension(&$0, at: serverHelloExtensions, 43, [3, 4]) }, .illegalParameter),
             Rule("bytes after the extensions", editing(.serverHello) { $0.append(0) }, .decodeError),
-            Rule("HelloRetryRequest for a share already sent", editing(.serverHello, retry) { $0[$0.count - 1] = 0x17 }, .illegalParameter),
-            Rule("HelloRetryRequest for a group not offered", editing(.serverHello, retry) { $0[$0.count - 1] = 0x19 }, .illegalParameter),
+            Rule("HelloRetryRequest for a share already sent", editing(.serverHello, retry) { $0[$0.count - 1] = 0x1D }, .illegalParameter),
+            Rule("HelloRetryRequest for the hybrid's share, already sent", editing(.serverHello, retry) { $0.replaceSubrange(($0.count - 2)..., with: [0x11, 0xEC]) }, .illegalParameter),
+            Rule("HelloRetryRequest for a group not offered", editing(.serverHello, retry) { $0[$0.count - 1] = 0x1E }, .illegalParameter),
             Rule("HelloRetryRequest that changes nothing", editing(.serverHello, retry) { body in
                 removeExtensions(&body)
                 body.appendVector(Byte2.self) { $0.appendExtension(43) { $0.append(bigEndian: 0x0304) } }
@@ -268,7 +355,7 @@ private let serverHelloExtensions = 2 + 32 + 1 + 32 + 2 + 1
 
     /// After a HelloRetryRequest: no second one, the same suite, and the group asked for.
     @Test func afterHelloRetryRequest() throws {
-        for edit in 0..<3 {
+        for edit in 0..<5 {
             var client = makeClient(), server = TestServer(Self.retry)
             let first = client.takeOutput(at: .initial)
             let retry = try server.helloRetryRequest(for: first)
@@ -282,7 +369,8 @@ private let serverHelloExtensions = 2 + 32 + 1 + 32 + 2 + 1
                 message[4 + 68] = 3
                 #expect(throws: TLSClientError.failed(.illegalParameter)) { try client.receive(message, at: .initial) }
             default:
-                message[4 + serverHelloExtensions + 2 + 6 + 5] = 0x17
+                // Groups whose shares the second ClientHello no longer has, or never had.
+                message.replaceSubrange((4 + serverHelloExtensions + 2 + 6 + 4)..<(4 + serverHelloExtensions + 2 + 6 + 6), with: [[0, 0x17], [0, 0x1D], [0x11, 0xEC]][edit - 2])
                 #expect(throws: TLSClientError.failed(.illegalParameter)) { try client.receive(message, at: .initial) }
             }
         }
@@ -645,5 +733,31 @@ private let serverHelloExtensions = 2 + 32 + 1 + 32 + 2 + 1
 
     @Test(arguments: 1..<TLSClientHandshakeTests.shards) func recordBytesChanged(shard: Int) throws {
         try TLSClientConnectionTests.recordBytesChanged(shard: shard)
+    }
+}
+
+/// `signatureSchemes`: a server that signs with another than those offered breaks the protocol, in either version.
+@Suite struct SignatureSchemesTests {
+    @Test func offered() throws {
+        var configuration = TLSClientConfiguration(serverName: "example.com")
+        configuration.signatureSchemes = [.ed25519, .ecdsaP256SHA256]
+        var client = TLSClientHandshake(configuration)
+        #expect(try TestServer.Offer(client.takeOutput(at: .initial))[TLSExtensionType.signatureAlgorithms] == [0, 4, 8, 7, 4, 3])
+    }
+
+    @Test(arguments: [([.ecdsaP256SHA256], nil), ([.rsaPSSSHA256, .ecdsaP384SHA384], .illegalParameter)] as [([TLSSignatureScheme], TLSAlert?)])
+    func verified(_ schemes: [TLSSignatureScheme], _ alert: TLSAlert?) throws {
+        var configuration = TLSClientConfiguration(serverName: "example.com")
+        configuration.signatureSchemes = schemes
+        var client = TLSClientHandshake(configuration), server = TestServer(TestServer.Options())
+        try client.receive(server.serverHello(for: client.takeOutput(at: .initial)), at: .initial)
+        var failure: TLSClientError?
+        do throws(TLSClientError) {
+            for message in server.flight() {
+                try client.receive(message, at: .handshake)
+                if client.status == .certificateDecision { try client.acceptCertificate() }
+            }
+        } catch { failure = error }
+        #expect(failure == alert.map { .failed($0) })
     }
 }

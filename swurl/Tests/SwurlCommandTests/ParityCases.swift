@@ -364,10 +364,10 @@ extension Parity {
         Parity("Expect asked for", "-sS -H 'Expect: 100-continue' -d ab {0}/x", [[.readHead, .send(continues), .readBody, .send(http())]]),
         Parity("Expect with -d", "-sS --data-binary @f {0}/x", [[.readHead, .send(continues), .readBody, .send(http())]], files: ["f": huge]),
         Parity("Expect in HTTP/1.0", "-sS -0 -T f {0}/x", files: ["f": huge]),
-        Parity("Expect refused with 417", "-sS -T f {0}/x", [[.readHead, .send(http("417 No")), .readRequest, .send(http())], answer(http())], files: ["f": huge]),
-        Parity("Expect refused with 417 and a close", "-sS -T f {0}/x", [[.readHead, .send(http("417 No", "Connection: close")), .close], answer(http())], files: ["f": huge]),
-        Parity("Expect refused with 413", "-sS -w %{http_code} -T f {0}/x", [[.readHead, .send(http("413 Large"))]], files: ["f": huge]),
-        Parity("Expect refused with 413, then another", "-sS -T f {0}/x {0}/y", [[.readHead, .send(http("413 Large"))], answer(http())], files: ["f": huge]),
+        Parity("Expect refused with 417", "-sS --expect100-timeout 60 -T f {0}/x", [[.readHead, .send(http("417 No")), .readRequest, .send(http())], answer(http())], files: ["f": huge]),
+        Parity("Expect refused with 417 and a close", "-sS --expect100-timeout 60 -T f {0}/x", [[.readHead, .send(http("417 No", "Connection: close")), .close], answer(http())], files: ["f": huge]),
+        Parity("Expect refused with 413", "-sS --expect100-timeout 60 -w %{http_code} -T f {0}/x", [[.readHead, .send(http("413 Large"))]], files: ["f": huge]),
+        Parity("Expect refused with 413, then another", "-sS --expect100-timeout 60 -T f {0}/x {0}/y", [[.readHead, .send(http("413 Large"))], answer(http())], files: ["f": huge]),
         Parity("Expect answered with 200 at once", "-sS -T f {0}/x", [[.readHead, .send(http()), .readBody]], files: ["f": huge], quirks: [.unreadBody]),
         Parity("413 while sending", "-sS -H Expect: -T f {0}/x", [[.readHead, .send(http("413 Large", "Connection: close")), .waitForClose]], files: ["f": huge], quirks: [.unreadBody]),
         Parity("413 while sending standard input", "-sS -T - {0}/x", [[.readHead, .send(http("413 Large", "Connection: close")), .waitForClose]], input: huge, quirks: [.unreadBody]),
@@ -561,6 +561,10 @@ extension Parity {
 
     private static func chunk(_ data: [UInt8]) -> [UInt8] { bytes("\(String(data.count, radix: 16))\r\n") + data + bytes("\r\n0\r\n\r\n") }
 
+    private static func sent(_ codings: String, _ data: [UInt8]) -> [[ScriptedServer.Step]] {
+        [[.readRequest, .send(bytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: \(codings)\r\n\r\n") + data), .close]]
+    }
+
     static let codings: [Parity] = [
         Parity("gzip", "\(shown) --compressed {0}/", coded("gzip", gzip)),
         Parity("x-gzip", "\(shown) --compressed {0}/", coded("x-gzip", gzip)),
@@ -583,6 +587,29 @@ extension Parity {
         Parity("gzip cut short", "\(shown) --compressed {0}/", coded("gzip", Array(gzip.prefix(15)))),
         Parity("gzip without its trailer", "\(shown) --compressed {0}/", coded("gzip", Array(gzip.dropLast(8)))),
         Parity("gzip with a wrong sum", "\(shown) --compressed {0}/", coded("gzip", gzip.dropLast(8) + [0, 0, 0, 0, 0x14, 0, 0, 0])),
+        // `--tr-encoding`.
+        Parity("--tr-encoding, the request", "-sS --tr-encoding --compressed -e r -H X:1 -b a=b -d x=y {0}/"),
+        Parity("--tr-encoding with a TE", "-sS --tr-encoding -H TE:x {0}/a -H 'TE;' {0}/b"),
+        Parity("--tr-encoding with a Connection", "-sS --tr-encoding -H 'Connection: foo' -H X:1 {0}/a"),
+        Parity("--tr-encoding without a Connection", "-sS --tr-encoding -H Connection: {0}/a"),
+        Parity("--tr-encoding in HTTP/1.0", "-sS --tr-encoding --http1.0 {0}/a"),
+        Parity("--no-tr-encoding", "-sS --tr-encoding --no-tr-encoding {0}/a"),
+        Parity("--tr-encoding of a proxy", "-sS --tr-encoding -x {0} http://a.test/"),
+        Parity("--tr-encoding: gzip, chunked", "\(shown) --tr-encoding {0}/", sent("gzip, chunked", chunk(gzip))),
+        Parity("--tr-encoding: gzip, chunked, nowhere", "-sS --tr-encoding -o /dev/null {0}/", sent("gzip, chunked", chunk(bytes("plain")))),
+        Parity("--tr-encoding: two fields", "\(shown) --tr-encoding {0}/", sent("gzip\r\nTransfer-Encoding: chunked", chunk(gzip))),
+        Parity("--tr-encoding: x-gzip", "\(shown) --tr-encoding {0}/", sent("x-gzip, chunked", chunk(gzip))),
+        Parity("--tr-encoding: to the end", "\(shown) --tr-encoding {0}/", sent("gzip", gzip)),
+        Parity("--tr-encoding: twice", "\(shown) --tr-encoding {0}/", sent("gzip, gzip, chunked", chunk(gzipTwice))),
+        Parity("--tr-encoding: identity", "\(shown) --tr-encoding {0}/", sent("identity, chunked", chunk(bytes("text")))),
+        Parity("--tr-encoding: something else", "-sS --tr-encoding {0}/", sent("foo, chunked", chunk(bytes("text")))),
+        Parity("--tr-encoding: after chunked", "-sS --tr-encoding {0}/", sent("chunked, gzip", gzip)),
+        Parity("--tr-encoding: content's too", "\(shown) --tr-encoding --compressed {0}/", sent("gzip, chunked\r\nContent-Encoding: gzip", chunk(gzipTwice))),
+        Parity("--tr-encoding: content's left alone", "\(shown) --tr-encoding -o f {0}/", sent("gzip, chunked\r\nContent-Encoding: gzip", chunk(gzipTwice))),
+        Parity("--tr-encoding --raw", "\(shown) --tr-encoding --raw -o f {0}/", sent("gzip, chunked", chunk(gzip))),
+        Parity("--raw of what nobody asked for", "\(shown) --raw -o f {0}/", sent("gzip, chunked", chunk(gzip))),
+        Parity("a coding after chunked", "-sS {0}/", sent("chunked, gzip", gzip)),
+        Parity("a coding in a field of its own", "-sS {0}/", sent("gzip\r\nTransfer-Encoding: chunked", chunk(gzip))),
         Parity("not gzip", "\(shown) --compressed {0}/", coded("gzip", bytes("plain text"))),
         Parity("not deflate", "\(shown) --compressed {0}/", coded("deflate", bytes("plain text"))),
         Parity("not br", "\(shown) --compressed {0}/", coded("br", bytes("plain text"))),

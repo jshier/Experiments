@@ -172,6 +172,9 @@ struct ContentDecodingStage: ~Copyable {
 /// time it's needed, and continued from with the next piece. `consumed` is less than a piece only when the output is
 /// full; pass the rest of that piece again after draining the output.
 public struct HTTPContentDecoder: ~Copyable {
+    /// (Kilobytes, asked at every step.)
+    private let staysInPlace = StaysInPlace()
+
     /// The most decoded bytes allowed: ``HTTPPayloadError/tooLarge`` past it.
     public let maximumDecodedByteCount: Int
     /// Decoded bytes so far.

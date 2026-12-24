@@ -9,6 +9,9 @@ import Testing
 enum Firewalk {
     static let port = ProcessInfo.processInfo.environment["SWURL_FIREWALK_PORT"].flatMap(UInt16.init) ?? 8080
 
+    /// Whether it was started with a TLS port (`mise run test` says so).
+    static let hasTLS = ProcessInfo.processInfo.environment["SWURL_FIREWALK_TLS_PORT"] != nil
+
     static let isRunning: Bool = {
         guard let response = try? fetch("/get") else { return false }
         return response.status == 200 && String(decoding: response.body, as: UTF8.self).contains("\"headers\"")
@@ -34,12 +37,16 @@ enum Firewalk {
         return try fetch(path, using: &client, configure)
     }
 
-    static func fetch(_ path: String, using client: inout Client, _ configure: (inout TransferOptions) -> Void = { _ in }) throws -> Response {
+    /// - Parameter securePort: Another port, with TLS.
+    static func fetch(
+        _ path: String, at securePort: UInt16? = nil, using client: inout Client, _ configure: (inout TransferOptions) -> Void = { _ in }
+    ) throws -> Response {
         var options = TransferOptions(), collector = Collector(), info = TransferInfo()
         options.wantsDetails = true
         options.connection.transferTimeout = 10_000_000_000
         configure(&options)
-        let url = try HTTPURL(parsing: Array("http://127.0.0.1:\(port)\(path)".utf8).span.bytes)
+        let base = securePort.map { "https://127.0.0.1:\($0)" } ?? "http://127.0.0.1:\(port)"
+        let url = try HTTPURL(parsing: Array((base + path).utf8).span.bytes)
         try client.perform(url, options, handler: &collector, info: &info)
         return Response(status: info.status, body: collector.body, info: info)
     }
@@ -64,7 +71,7 @@ enum Firewalk {
     @Test func credentials() throws {
         #expect(try Firewalk.fetch("/basic-auth/user/password").status == 401)
         let response = try Firewalk.fetch("/basic-auth/user/password") {
-            $0.request.authorization = basicAuthorization(user: Array("user".utf8), password: Array("password".utf8))
+            $0.request.credentials = Credentials(user: Array("user".utf8), password: Array("password".utf8))
         }
         #expect(response.status == 200)
     }

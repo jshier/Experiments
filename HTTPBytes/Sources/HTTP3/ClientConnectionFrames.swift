@@ -353,7 +353,10 @@ extension HTTP3ClientConnection {
     private mutating func receiveControlFrame(_ type: HTTP3FrameType) throws(HTTP3Error) -> Step {
         switch type {
         case .settings:
-            try HTTP3SettingsPayload(bytes: controlPayload.unread).apply(to: &peerSettings)
+            var settings = HTTP3Settings()
+            try HTTP3SettingsPayload(bytes: controlPayload.unread).apply(to: &settings)
+            if let rememberedSettings, !settings.allows(rememberedSettings) { throw .connection(.settingsError) }
+            peerSettings = settings
             hasPeerSettings = true
             // Never a request that waits for the server's decoder: it refers only to what that has acknowledged.
             encoder.setPeerSettings(maximumTableCapacity: peerSettings.qpackMaxTableCapacity, blockedStreams: 0)

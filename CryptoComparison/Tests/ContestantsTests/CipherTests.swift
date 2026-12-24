@@ -3,7 +3,7 @@ import Testing
 
 /// Every implementation of each cipher and key derivation gives the same bytes; every AEAD opens BoringSSL's sealing.
 @Suite struct CipherTests {
-    @Test(arguments: [128, 256], [0, 1, 15, 16, 17, 1024, 4099, 1 << 20])
+    @Test(arguments: [128, 192, 256], [0, 1, 15, 16, 17, 255, 256, 257, 1024, 4099, 1 << 20])
     func counterModeAgrees(_ bits: Int, _ size: Int) {
         let contest = AESCTRContest(keyBits: bits, size: size)
         _ = contest.run(.boringSSL)
@@ -12,6 +12,28 @@ import Testing
             contest.output.poison()
             _ = contest.run(implementation)
             #expect(contest.ciphertext == reference, "AES-\(bits)-CTR \(size): \(implementation.rawValue)")
+        }
+    }
+
+    @Test(arguments: [128, 192, 256], [16, 64, 240, 256, 1024, 4112, 1 << 20])
+    func cbcDecryptionAgrees(_ bits: Int, _ size: Int) {
+        let contest = AESCBCContest(keyBits: bits, size: size)
+        for implementation in contest.implementations {
+            contest.output.poison()
+            _ = contest.run(implementation)
+            #expect(contest.decrypted == contest.expectedPlaintext, "AES-\(bits)-CBC \(size): \(implementation.rawValue)")
+        }
+    }
+
+    @Test(arguments: [128, 256, nil])
+    func headerProtectionAgrees(_ aesKeyBits: Int?) {
+        let contest = HeaderProtectionContest(aesKeyBits: aesKeyBits)
+        _ = contest.run(.boringSSL)
+        let reference = contest.mask
+        for implementation in contest.implementations {
+            contest.output.poison()
+            _ = contest.run(implementation)
+            #expect(contest.mask == reference, "\(contest.suite) header protection: \(implementation.rawValue)")
         }
     }
 
@@ -67,6 +89,31 @@ import Testing
             for operation in [CurveOperation.verifyDigest, .verifyMessage, .keyGeneration] {
                 _ = contest.run(implementation, operation)
             }
+        }
+    }
+
+    @Test func x25519Agrees() {
+        let contest = X25519Contest()
+        contest.recording = true
+        for operation in X25519Operation.allCases {
+            for implementation in contest.implementations {
+                contest.output.poison()
+                _ = contest.run(implementation, operation)
+                #expect(contest.recorded == contest.expected(operation), "X25519 \(operation.rawValue): \(implementation.rawValue)")
+            }
+        }
+    }
+
+    @Test func ed25519Agrees() {
+        let contest = Ed25519Contest()
+        for implementation in contest.implementations {
+            contest.output.poison()
+            _ = contest.run(implementation, .sign)
+            #expect(contest.ourVerification(of: contest.recorded), "Ed25519 sign: \(implementation.rawValue)")
+            if implementation == .bytes || implementation == .boringSSL {
+                #expect(contest.recorded == contest.expectedSignature, "Ed25519 sign (deterministic): \(implementation.rawValue)")
+            }
+            #expect(contest.run(implementation, .verify) == 1, "Ed25519 verify: \(implementation.rawValue)")
         }
     }
 }

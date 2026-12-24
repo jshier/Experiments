@@ -35,13 +35,22 @@ Each section cites the standard it follows by section number.
 | [SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final); McGrew and Viega, "The Galois/Counter Mode of Operation (GCM)" (2005), for its test vectors | AES-GCM | §4.1–§4.3 |
 | [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439) | ChaCha20, Poly1305, and their AEAD | §4.4–§4.6 |
 | [FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final); NIST's [examples with intermediate values](https://csrc.nist.gov/projects/cryptographic-standards-and-guidelines/example-values) | SHA-1 and SHA-2 | §5.1–§5.2 |
+| [FIPS 202](https://csrc.nist.gov/pubs/fips/202/final) | SHA-3 and SHAKE | §5.7 |
 | [RFC 2104](https://www.rfc-editor.org/rfc/rfc2104), [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869), [RFC 8018](https://www.rfc-editor.org/rfc/rfc8018), [RFC 7914](https://www.rfc-editor.org/rfc/rfc7914) | HMAC, HKDF, PBKDF2, scrypt | §5.3–§5.6 |
-| [SEC 1](https://www.secg.org/sec1-v2.pdf), [FIPS 186-5](https://csrc.nist.gov/pubs/fips/186-5/final), [RFC 6979](https://www.rfc-editor.org/rfc/rfc6979) | Elliptic-curve keys, ECDH, ECDSA, deterministic nonces | §6 |
-| [RFC 8017](https://www.rfc-editor.org/rfc/rfc8017), [RFC 4055](https://www.rfc-editor.org/rfc/rfc4055) | RSA, PKCS #1 v1.5 and PSS signatures, PSS keys in certificates | §7.1–§7.3 |
+| [SEC 1](https://www.secg.org/sec1-v2.pdf), [FIPS 186-5](https://csrc.nist.gov/pubs/fips/186-5/final), [RFC 6979](https://www.rfc-editor.org/rfc/rfc6979) | Elliptic-curve keys, ECDH, ECDSA, deterministic nonces; EdDSA | §6 |
+| [RFC 7748](https://www.rfc-editor.org/rfc/rfc7748) | X25519 | §6.8 |
+| [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032) | Ed25519 | §6.9 |
+| [RFC 8017](https://www.rfc-editor.org/rfc/rfc8017), [RFC 4055](https://www.rfc-editor.org/rfc/rfc4055) | RSA, PKCS #1 v1.5 and PSS signatures, PSS keys in certificates | §7.1–§7.3, §7.7 |
+| [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final) | ML-KEM | §7.8 |
 | [RFC 9180](https://www.rfc-editor.org/rfc/rfc9180) | HPKE | §7.4 |
+| [RFC 5077](https://www.rfc-editor.org/rfc/rfc5077), [RFC 5246](https://www.rfc-editor.org/rfc/rfc5246), [RFC 7627](https://www.rfc-editor.org/rfc/rfc7627) | TLS 1.2 session resumption and the extended master secret | §7.6 |
+| [RFC 9001](https://www.rfc-editor.org/rfc/rfc9001) §4.6, §5, §6 | QUIC: early data, packet and header protection, key updates and limits | §7.6, §7.9 |
+| [RFC 6960](https://www.rfc-editor.org/rfc/rfc6960), [RFC 6066](https://www.rfc-editor.org/rfc/rfc6066) §8 | OCSP, and stapling its response in TLS | §7.5 |
+| [RFC 7292](https://www.rfc-editor.org/rfc/rfc7292), [RFC 8018](https://www.rfc-editor.org/rfc/rfc8018) | PKCS #12 and encrypted private keys | §7.5 |
+| [SP 800-67](https://csrc.nist.gov/pubs/sp/800/67/r2/final), [RFC 2268](https://www.rfc-editor.org/rfc/rfc2268) | Triple DES and RC2, read only for old key files | §7.5 |
 | [ITU-T X.690](https://www.itu.int/rec/T-REC-X.690), [RFC 5280](https://www.rfc-editor.org/rfc/rfc5280), [RFC 7468](https://www.rfc-editor.org/rfc/rfc7468) | DER, X.509 certificates, PEM | §7.5 |
 | [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446), [RFC 8448](https://www.rfc-editor.org/rfc/rfc8448) | TLS 1.3 and its example traces | §7.6 |
-| [Arm A64 instruction set](https://developer.arm.com/documentation/ddi0602/latest) | `AESE`, `AESMC`, `PMULL`, `SHA256H`, `SHA512H`, `EOR3`, `UMULH`, `ADCS`, and the `DIT` register | §8, §9 |
+| [Arm A64 instruction set](https://developer.arm.com/documentation/ddi0602/latest) | `AESE`, `AESMC`, `PMULL`, `SHA256H`, `SHA512H`, `EOR3`, `RAX1`, `XAR`, `BCAX`, `UMULH`, `ADCS`, and the `DIT` register | §8, §9 |
 | Apple, [Writing ARM64 code for Apple platforms](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms) | Data-independent timing on Apple silicon | §9.3 |
 
 ## Contents
@@ -80,6 +89,7 @@ Each section cites the standard it follows by section number.
   - [5.4 HKDF](#54-hkdf)
   - [5.5 PBKDF2](#55-pbkdf2)
   - [5.6 scrypt](#56-scrypt)
+  - [5.7 SHA-3 and the sponge](#57-sha-3-and-the-sponge)
 - [6. Elliptic curves](#6-elliptic-curves)
   - [6.1 The group law](#61-the-group-law)
   - [6.2 P-256 and P-384](#62-p-256-and-p-384)
@@ -88,6 +98,9 @@ Each section cites the standard it follows by section number.
   - [6.5 Field inversion and square roots](#65-field-inversion-and-square-roots)
   - [6.6 ECDH](#66-ecdh)
   - [6.7 ECDSA and its nonces](#67-ecdsa-and-its-nonces)
+  - [6.8 Curve25519 and X25519](#68-curve25519-and-x25519)
+  - [6.9 Edwards curves and Ed25519](#69-edwards-curves-and-ed25519)
+  - [6.10 P-521](#610-p-521)
 - [7. RSA, HPKE, certificates, and TLS 1.3](#7-rsa-hpke-certificates-and-tls-13)
   - [7.1 RSA](#71-rsa)
   - [7.2 Padding: PKCS #1 v1.5 and PSS](#72-padding-pkcs-1-v15-and-pss)
@@ -95,6 +108,9 @@ Each section cites the standard it follows by section number.
   - [7.4 HPKE (RFC 9180), base mode](#74-hpke-rfc-9180-base-mode)
   - [7.5 DER, PEM, and X.509](#75-der-pem-and-x509)
   - [7.6 TLS 1.3: the key schedule and the record layer](#76-tls-13-the-key-schedule-and-the-record-layer)
+  - [7.7 RSA signing and the Chinese remainder theorem](#77-rsa-signing-and-the-chinese-remainder-theorem)
+  - [7.8 ML-KEM: key encapsulation on lattices](#78-ml-kem-key-encapsulation-on-lattices)
+  - [7.9 QUIC packet and header protection](#79-quic-packet-and-header-protection)
 - [8. The hardware: ARMv8's cryptography instructions](#8-the-hardware-armv8s-cryptography-instructions)
   - [8.1 What the CPU provides, and how code asks](#81-what-the-cpu-provides-and-how-code-asks)
   - [8.2 AES: `aese`, `aesmc`, and why twelve blocks](#82-aes-aese-aesmc-and-why-twelve-blocks)
@@ -165,12 +181,14 @@ The rest of this section introduces one role at a time. The table is the map:
 | Mode of operation | turns the block cipher into a cipher for messages of any length | `AES.Counter`, `AES.counterMode(_:into:counter:)` | [§3.4](#34-counter-mode-and-its-three-layouts) |
 | Stream cipher | a keystream that looks random, XORed with the message | ChaCha20 (internal, inside the AEAD) | [§4.4](#44-chacha20-add-rotate-xor) |
 | AEAD | confidentiality and integrity of a message and its associated data | `AESGCM`, `ChaCha20Poly1305` | [§4](#4-authenticated-encryption-gcm-chacha20-poly1305) |
-| Hash | a fixed-size fingerprint nobody can make collide | `SHA1`, `SHA224`, `SHA256`, `SHA384`, `SHA512`, `BLAKE2sp`; `MD5` for formats that require it | [§5](#5-hashes-macs-and-key-derivation) |
+| Hash | a fixed-size fingerprint nobody can make collide | `SHA1`, `SHA224`, `SHA256`, `SHA384`, `SHA512`, `SHA3_224` to `SHA3_512`, `BLAKE2sp`; `MD5` for formats that require it | [§5](#5-hashes-macs-and-key-derivation), [§5.7](#57-sha-3-and-the-sponge) |
+| Extendable-output function | as many unpredictable bytes of output as asked for | `SHAKE128`, `SHAKE256` | [§5.7](#57-sha-3-and-the-sponge) |
 | MAC | a tag nobody without the key can forge | `HMAC`; GHASH and Poly1305 inside the AEADs | [§5.3](#53-hmac), [§4.1](#41-authenticating-with-a-polynomial-universal-hashing) |
 | KDF | keys from a secret that is not yet a uniform key | `HKDF` | [§5.4](#54-hkdf) |
 | Password hash | keys from a password, made expensive to guess | `PBKDF2`, `Scrypt` | [§5.5](#55-pbkdf2), [§5.6](#56-scrypt) |
-| Key agreement | a shared secret from each side's public key | `P256.PrivateKey.sharedSecret(with:)`, `P384`'s; HPKE | [§6.6](#66-ecdh) |
-| Signature | proof that the holder of a private key approved a message | ECDSA (`P256`, `P384`: sign and verify); RSA PKCS #1 v1.5 and PSS (verify only) | [§6.7](#67-ecdsa-and-its-nonces), [§7.1](#71-rsa) |
+| Key agreement | a shared secret from each side's public key | `P256.PrivateKey.sharedSecret(with:)`, `P384`'s, `P521`'s, `X25519`'s; HPKE | [§6.6](#66-ecdh), [§6.8](#68-curve25519-and-x25519) |
+| Key encapsulation | a fresh shared secret, sent to a public key, that quantum computers are not known to recover | `MLKEM768` | [§7.8](#78-ml-kem-key-encapsulation-on-lattices) |
+| Signature | proof that the holder of a private key approved a message | ECDSA (`P256`, `P384`, `P521`); RSA PKCS #1 v1.5 and PSS; `Ed25519` (all sign and verify) | [§6.7](#67-ecdsa-and-its-nonces), [§6.9](#69-edwards-curves-and-ed25519), [§6.10](#610-p-521), [§7.1](#71-rsa), [§7.7](#77-rsa-signing-and-the-chinese-remainder-theorem) |
 | Public-key encryption | encrypt to a public key | `HPKE` (RSA encryption is not implemented) | [§7.4](#74-hpke-rfc-9180-base-mode) |
 | Certificate | a public key bound to a name by a signature | `X509Certificate`, `isSigned(by:)` | [§7.5](#75-der-pem-and-x509) |
 <!-- src: Bytes/Sources/BytesCrypto: MD5.swift, BLAKE2.swift, AESDecryption.swift (AES.decrypt, AES.CBCDecryptor), ChaCha20Poly1305.swift (`enum ChaCha20` has no access modifier: internal), SHA.swift (public SHA1, SHA224, SHA256, SHA384, SHA512), KeyDerivation.swift (public HMAC, PBKDF2, HKDF), Scrypt.swift, NISTCurves.swift (sharedSecret(with:), signature(for:), isValidSignature), RSA.swift lines 30–32 ("RSASSA-PSS verification is isValidPSSSignature …; signing and encryption aren't implemented"), HPKE.swift, X509Certificate.swift -->
@@ -331,13 +349,15 @@ flowchart LR
   SB --> S
 ```
 
-In BytesCrypto that is `P256.PrivateKey.sharedSecret(with:)` (32 bytes, the x-coordinate) and P-384's (48 bytes). The
+In BytesCrypto that is `P256.PrivateKey.sharedSecret(with:)` (32 bytes, the x-coordinate), P-384's (48 bytes), P-521's
+(66 bytes), and X25519's (32 bytes, [§6.8](#68-curve25519-and-x25519)). The
 shared secret is input to a KDF, never a key by itself ([§6.6](#66-ecdh)).
 
 A **signature** reverses the roles: the private key's holder computes a value over a message that anyone with the public
 key can check, and nobody without the private key can produce one for a new message. BytesCrypto signs and verifies
-ECDSA on P-256 and P-384 ([§6.7](#67-ecdsa-and-its-nonces)) and verifies RSA signatures in the PKCS #1 v1.5 and PSS
-encodings ([§7.1](#71-rsa)).
+ECDSA on P-256, P-384, and P-521 ([§6.7](#67-ecdsa-and-its-nonces)), Ed25519
+([§6.9](#69-edwards-curves-and-ed25519)), and RSA in the PKCS #1 v1.5 and PSS encodings ([§7.1](#71-rsa),
+[§7.7](#77-rsa-signing-and-the-chinese-remainder-theorem)).
 
 **Hybrid encryption** encrypts to a public key without encrypting the message with public-key arithmetic: the sender
 makes a fresh key pair, agrees a secret with the recipient's public key, derives an AEAD key from it, and seals the
@@ -364,24 +384,36 @@ flowchart TD
   KDF --> SCRYPT["Scrypt"]
   KDF --> TLS
   KDF --> HPKE
-  EC["P256, P384"] --> ECDSA["ECDSA"]
+  EC["P256, P384, P521"] --> ECDSA["ECDSA"]
   EC --> ECDH["ECDH"]
   ECDH --> HPKE
-  RSA["RSA verification"] --> X509["X509Certificate.isSigned(by:)"]
+  X["X25519"] --> TLS
+  ECDH --> TLS
+  KECCAK["SHA3, SHAKE"] --> MLKEM["MLKEM768"]
+  MLKEM -- "with X25519" --> TLS
+  ED["Ed25519"] --> X509["X509Certificate.isSigned(by:)"]
+  RSA["RSA"] --> X509
   ECDSA --> X509
 ```
 
 What BytesCrypto does not implement, so that you do not look for it:
 
-- **RSA signing and RSA encryption.** RSA is public-key operations only.
-- **SHA-3, X25519, HPKE over X25519, and Ed25519.** Only the Ed25519 object identifier
-  (`ASN1ObjectIdentifier.ed25519`) is there.
-- **X.509 path validation.** `isSigned(by:)` checks one link; nothing builds or validates a chain under a policy.
-- **TLS handshake messages.** BytesCrypto has the key schedule, traffic keys, and the record layer; the application
-  builds and parses the handshake and feeds the key schedule its shared secret and transcript.
-- **CBC encryption.** `AES.CBCDecryptor` decrypts CBC, which some archive formats use; nothing writes it.
+- **RSA encryption.** RSA is for signatures.
+- **HPKE over X25519.** `HPKE` uses P-256 only.
+- **X.509 path validation.** `isSigned(by:)` checks one link. `CertificateVerifier`, in the package's BytesTLS module,
+  validates a server's chain to a trust store. It checks revocation only when you ask, against revocation lists you give
+  it or a status response the server sent ([§7.5](#75-der-pem-and-x509)).
+- **Fetching revocation data.** Nothing downloads a revocation list or asks a status responder, and certificate
+  transparency is not looked at.
+- **TLS handshake messages.** BytesCrypto has the key schedule, traffic keys, and the record layer. BytesTLS builds and
+  parses a client's handshake on top of them, for TLS 1.3 and 1.2; there is no server.
+- **CBC encryption.** `AES.CBCDecryptor` decrypts CBC, which some archive formats and encrypted key files use; nothing
+  writes it.
+- **Writing key files, and single DES.** `PrivateKeyPEM` and `PKCS12` only read; PBES1, the old scheme with single DES,
+  is not implemented; triple DES and RC2 are there only to decrypt, inside those two types.
 - **Argon2.**
-<!-- src: Bytes/Sources/BytesCrypto/AESDecryption.swift header (CBC decryption only); RSA.swift doc comment; ASN1DER.swift ASN1ObjectIdentifier.ed25519; TLS.swift; no SHA-3, Keccak, X25519, validator, or Argon2 in BytesCrypto -->
+- **ML-KEM-512 and ML-KEM-1024, and post-quantum signatures.** `MLKEM768` is the only post-quantum primitive.
+<!-- src: Bytes/Sources/BytesCrypto/AESDecryption.swift header (CBC decryption only); RSA.swift doc comment ("Encryption isn't implemented"); HPKE.swift header (DHKEM(P-256) only); TLS.swift; BytesTLS/CertificateVerifier.swift doc comment and revocationLists; BytesTLS/CertificateStatus.swift verifyStatus; BytesTLS/TLS12ClientConnection.swift; BytesCrypto/PrivateKeyPEM.swift, PKCS12.swift, PasswordEncryption.swift header, LegacyCiphers.swift; MLKEM.swift (only MLKEM768); CryptoComparison/RESULTS.md "2026-12-24" ("ML-KEM-1024 isn't there"); no Argon2 in BytesCrypto -->
 
 Each API is documented with examples, and the code it replaces, in [CRYPTO-OPTIMIZATION
 §2](CRYPTO-OPTIMIZATION.md#2-the-apis-one-primitive-at-a-time).
@@ -452,16 +484,11 @@ bit 1: 10² = 100 ≡ 15, × 5 = 75 ≡ 7        5¹⁵ ≡ 7 ≡ 5⁻¹ (mod 17
 
 The two methods differ in a way that matters for secrets. Euclid's sequence of steps depends on the value being
 inverted: how many divisions, how big each quotient. Fermat's is fixed by the exponent p − 2, which is public, so every
-input takes the same operations. BytesCrypto inverts secrets by Fermat (`Residue.inverted`, a 4-bit window over the
-exponent; P-256's field by a fixed addition chain of 255 squarings and 12 products, `P256Field.inverted`, where the window
-would take 252 squarings and 46 products on p − 2: 31 fewer operations, 267 against 298,
-[§6.5](#65-field-inversion-and-square-roots)) and public values by a binary form of Euclid
-(`invertedVariableTime`, used for the s of an ECDSA signature being verified), which is faster and branches on the
-value's bits. The scalars modulo P-256's group order have their own chain (`P256Scalar.inverted`, 253 squarings and 53
-products against the window's 252 and 69).
-<!-- src: Bytes/Sources/BytesCrypto/P256Scalar.swift inverted doc comment -->
-<!-- src: window counts: P256Field.power skips zero nibbles; p − 2 has 33 nonzero nibbles: 252 squarings, 14 + 32 = 46 products (reviews/rv-1.md finding 3, its probe; FIX-BRIEF settled fact 7) -->
-<!-- src: Bytes/Sources/BytesCrypto/ECField.swift Residue.inverted (power(M.inversionExponent): "A fixed 4-bit window") and invertedVariableTime ("Variable-time, its branches following the value's bits: for public values only (ECDSA verification's s)"); P256Field.swift P256Field.inverted ("255 squarings and 12 products … Constant time") -->
+input takes the same operations. A form of Euclid can be given the same property by fixing the number of steps and making
+every choice with a mask. BytesCrypto uses that form, **safegcd**, to invert secrets modulo P-256's prime and order and
+modulo Curve25519's prime, and Fermat for P-384 and P-521 ([§6.5](#65-field-inversion-and-square-roots)). Public values,
+such as the s of an ECDSA signature being verified, may take a faster form that branches on the value.
+<!-- src: Bytes/Sources/BytesCrypto/SafeGCD.swift header; P256Field.swift, P256Scalar.swift, Curve25519Field.swift `inverted`; ECField.swift `Residue.inverted`, `invertedVariableTime` -->
 
 Square-and-multiply is also how RSA verification raises a signature to the public exponent. The usual exponent e =
 65537 = 2¹⁶ + 1 is a 1 followed by fifteen 0s and a 1: sixteen squarings and one multiplication (`RSAModulus.power`, which
@@ -665,9 +692,12 @@ Montgomery form runs through every public-key primitive in BytesCrypto:
 | P-384 field | p | 6 | `Residue<6, P384FieldModulus>` |
 | ECDSA scalars: s = k⁻¹(e + r·d) mod n | the group order n | 4 or 6 | `P256Scalar`, `Residue<6, P384OrderModulus>` |
 | RSA verification: sᵉ mod n | the key's modulus | 16, 24, 32, 48, or 64 | `RSAModulus<limbs>` |
-<!-- src: Bytes/Sources/BytesCrypto/P256Field.swift; ECCurve.swift (Scalar typealiases); RSA.swift header -->
+| RSA signing ([§7.7](#77-rsa-signing-and-the-chinese-remainder-theorem)) | each prime | 16, 24, or 32 | `RSAModulus<limbs>` |
+| Ed25519 scalars ([§6.9](#69-edwards-curves-and-ed25519)) | the base point's order | 4 | `Residue<4, Ed25519OrderModulus>` |
+<!-- src: Bytes/Sources/BytesCrypto/P256Field.swift; ECCurve.swift (Scalar typealiases); RSA.swift header; RSASigning.swift; Ed25519.swift `Scalar` -->
 
-Poly1305 is the exception: its modulus 2¹³⁰ − 5 is so close to a power of two that reducing directly is cheaper
+Two primes need no Montgomery form because their shape makes plain reduction cheap: 2²⁵⁵ − 19
+([§6.8](#68-curve25519-and-x25519)) and 2⁵²¹ − 1 ([§6.10](#610-p-521)). Poly1305 is another such exception: its modulus 2¹³⁰ − 5 is so close to a power of two that reducing directly is cheaper
 ([§4.5](#45-poly1305-the-field-2--5)).
 
 ### 2.4 Constant-time arithmetic, in one paragraph (forward to §9)
@@ -878,10 +908,10 @@ column for MixColumns.<!-- /web --><!-- book: Each output byte comes from one by
 SubBytes and ShiftRows; `aesmc` is MixColumns. So `aese` with round key r − 1 followed by `aesmc` is FIPS 197's
 AddRoundKey of round r − 1 followed by round r's first three steps, and the cipher is nine such pairs (for AES-128), one
 more `aese` for round 10 (which has no MixColumns), and a final XOR with round key 10. `AES.encrypt` is that sentence in
-code:
+code. The source writes the rounds out with each round key read at a constant index; as a loop it is:
 
 ```swift
-// AES.encrypt (the hardware path)
+// The hardware path of AES.encrypt, written as a loop
 var state = block
 for round in 0..<(rounds &- 1) {
     state = aesRound(state, roundKeys[round])   // aese then aesmc
@@ -892,7 +922,7 @@ return bytes_aese(state, roundKeys[rounds &- 1]) ^ roundKeys[rounds]
 <!-- web -->The figure's second tab steps through the same encryption<!-- /web --><!-- book: The figure also gives the same encryption --> in this order; the state after `aese` with round key 0 is the
 state after round 1's ShiftRows above. [§8.2](#82-aes-aese-aesmc-and-why-twelve-blocks) covers the instructions'
 latency, their fusion, and why twelve blocks are kept in flight.
-<!-- src: Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h bytes_aese (vaeseq_u8), bytes_aesmc (vaesmcq_u8); AES.swift `aesRound` (`bytes_aesmc(bytes_aese(…))`) and AES.encrypt (through `encryptBlocks`); probes/cf-a/check-model.mjs "aese(in, k0) = FIPS round 1 after ShiftRows" and "ARM order … gives App. B" -->
+<!-- src: Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h bytes_aese (vaeseq_u8), bytes_aesmc (vaesmcq_u8); AES.swift `aesRound` (`bytes_aesmc(bytes_aese(…))`) and AES.encrypt (`encryptOne`, through `encryptBlocks`, whose rounds are written out); probes/cf-a/check-model.mjs "aese(in, k0) = FIPS round 1 after ShiftRows" and "ARM order … gives App. B" -->
 
 Our known-answer test for AES is FIPS 197 Appendix C, one key of each size.
 <!-- src: Bytes/Tests/BytesCryptoTests/PrimitiveTests.swift -->
@@ -1075,52 +1105,45 @@ subtraction are both XOR:
 x₀h₁ ⊕ x₁h₀       = (x₀ ⊕ x₁)(h₀ ⊕ h₁) ⊕ x₀h₀ ⊕ x₁h₁
 ```
 
-So `AESGCM.multiply` makes three products, `low` = x₀·h₀ (`pmull`), `high` = x₁·h₁ (`pmull2`), and `middle` =
-(x₀ ⊕ x₁)·(h₀ ⊕ h₁) (`pmull`), and assembles the 255-bit product P = high·2¹²⁸ ⊕ (middle ⊕ low ⊕ high)·2⁶⁴ ⊕ low.
-(`AESGCM.powerSums` stores h₀ ⊕ h₁ for each power of H, so that half of the middle factor costs nothing per block. The
-batch loops go further: they pair blocks, so that one register holds both blocks' x₀ ⊕ x₁ and one register both powers'
-sums, and `pmull` and `pmull2` make the two middle products.)
-<!-- src: Bytes/Sources/BytesCrypto/AESGCM.swift AESGCM.multiply (bytes_pmull_low(a, b), bytes_pmull_low(a ^ swapped(a), b ^ swapped(b)), bytes_pmull_high(a, b)), GroupSums.add (paired middle factors), reduceInVectors's first lines (middle ^ low ^ high), powerSums doc comment ("each one's halves XORed (Karatsuba's middle factor)") -->
+That was how an earlier version of BytesCrypto multiplied, and how BoringSSL's assembly still does. `HashSums` now makes all
+**four** products, `pmull` and `pmull2` of the block with a power of H and again with that power's halves swapped: on
+Apple's cores a `pmull` and an `eor` right after it into the same register run as one operation, so a product and its sum
+cost one µop, and Karatsuba saves a product only to spend more on XORs
+([CRYPTO-OPTIMIZATION §3.2.2](CRYPTO-OPTIMIZATION.md#322-ghash-by-pmull-four-products-eight-blocks-one-reduction)). The portable
+builds, whose products are integer multiplications, use Karatsuba.
+<!-- src: Bytes/Sources/BytesCrypto/AESGCM.swift HashSums.add, FieldElement.multiplyByIntegerProducts -->
 
 **The shift by one.** Each operand's integer holds its polynomial reflected in 128 bits: coefficient i at bit 127 − i.
 In the integer product, bit k collects the products of bits j and k − j, which are the coefficients of x^(127 − j) and
 x^(127 − k + j): their product is a term of x^(254 − k). A 256-bit value reflected the same way would hold x^(254 − k) at
 bit 255 − (254 − k) = k + 1. So the carry-less product of two reflected elements is the reflected product shifted right by
-one, and the code shifts it back left by one before reducing.
+one, and has to be shifted back left by one. BytesCrypto does that once for each key: its powers of H are stored already
+multiplied by x (`AESGCM.shiftedPower`), so no product needs it.
 
 **The reduction.** After the shift, the low 128 bits L of the 256-bit value hold the coefficients of x²⁵⁵ … x¹²⁸, the
 part above the field, and the high 128 bits G hold x¹²⁷ … x⁰. The identity x¹²⁸ ≡ x⁷ + x² + x + 1 folds a term
 x^(128 + k) down to x^(k + 7) + x^(k + 2) + x^(k + 1) + x^k. In the reflected order, raising a degree moves a bit toward
 the integer's low end, so folding all of L is L ⊕ (L ≫ 1) ⊕ (L ≫ 2) ⊕ (L ≫ 7) moved into G's position, and the bits that
-those right shifts push off L's low end land back in L's range and need a second, much smaller fold. The scalar
-reference `AESGCM.reduce` does this in shifts and XORs. The hardware path, `reduceInVectors`, does each fold as one more
-carry-less product by the constant c = `0xC2` ≪ 56 = 2⁶³ + 2⁶² + 2⁵⁷: for a 64-bit limb l, the 128-bit product l·c has low
+those right shifts push off L's low end land back in L's range and need a second, much smaller fold. Shifts and XORs do
+this in the portable builds. The hardware path, `HashSums.fold` and `folded`, does each fold as one more carry-less product by the constant c = `0xC2` ≪ 56 = 2⁶³ + 2⁶² + 2⁵⁷: for a 64-bit limb l, the 128-bit product l·c has low
 half (l ≪ 63) ⊕ (l ≪ 62) ⊕ (l ≪ 57) and high half (l ≫ 1) ⊕ (l ≫ 2) ⊕ (l ≫ 7), the two pieces the scalar form computes
 with six shifts. Folding twice, swapping the halves between:
 
 ```swift
-// AESGCM.reduceInVectors
-let middle = xor3(middle, low, high)
-// The 256-bit product as two halves: L and H.
-let l = low ^ ext8(zero, middle)
-let h = high ^ ext8(middle, zero)
-// Shifted left by one: the product of two reflected elements is the reflected product shifted right by one.
-let shiftedHigh = xor3(h &<< 1, ext8(l, h) &>> 63, zero)
-let shiftedLow = xor3(l &<< 1, ext8(zero, l) &>> 63, zero)
-let c = SIMD2<UInt64>(0xC200_0000_0000_0000, 0)
-let t = bytes_pmull_low(shiftedLow, c)
-let m = xor3(swapped(shiftedLow), t, zero)
-let u = bytes_pmull_low(m, c)
-return xor3(shiftedHigh, swapped(m), u)
+// AESGCM.HashSums.fold() and folded(), abridged. The sums are low, high, and the two middle products'.
+let folded = bytes_eor_into(bytes_pmull_low(low, SIMD2(0xC200_0000_0000_0000, 0)), middle)
+middle = bytes_in_register(xor3(folded, otherMiddle, ext8(low, low)))
+let sum = bytes_eor_into(bytes_pmull_low(middle, SIMD2(0xC200_0000_0000_0000, 0)), high)
+return ext8(sum, sum) ^ middle
 ```
 
-`xor3` is one `eor3` where the CPU has it, and `ext8` one `ext`. That is T = L × c, M = swap(L) ⊕ T, U = M × c, and the
-result H ⊕ swap(M) ⊕ U (H here is the product's high half, not the hash key). It is the reduction every hardware GHASH path calls: `AESGCM.multiply`, `absorbAggregated`, and the stitched
-loops `sealBatches` and `openBatches`. `reduce` stays as the scalar reference the tests compare it with, and both equal
-the bit-serial definition. The method is Gueron and Kounavis's reflected reduction; [§8.3](#83-pmull-and-ghash) has the instructions' costs and
+`xor3` is one `eor3` where the CPU has it, `ext8` one `ext`, and `bytes_eor_into` one `eor` into its first operand's register.
+Every hardware GHASH path ends with it: `multiply`, `absorbAggregated`, and the stitched loops `sealBatches` and `openBatches`.
+The tests compare it with SP 800-38D's bit-serial product. The method is Gueron and Kounavis's reflected reduction;
+[§8.3](#83-pmull-and-ghash) has the instructions' costs and
 [CRYPTO-OPTIMIZATION §3.2](CRYPTO-OPTIMIZATION.md#32-aes-gcm-stitching-aggregated-ghash-and-the-short-path) the loops
 that use them.
-<!-- src: Bytes/Sources/BytesCrypto/AESGCM.swift header ("Gueron and Kounavis's reflected method, its shift-XOR folds done as two more pmulls by 0xC2…: reduceInVectors; reduce, the same in scalar shifts and XORs, is the tests' reference"), reduceInVectors doc comment ("The scalar form's (x₀ ≪ 63) ⊕ (x₀ ≪ 62) ⊕ (x₀ ≪ 57) and (x₀ ≫ 1) ⊕ (x₀ ≫ 2) ⊕ (x₀ ≫ 7) are the low and high halves of x₀ × c"); calls to reduceInVectors in absorbAggregated, multiply, sealBatches, openBatches (rg); probes/cf-a/check-model.mjs: reduceInVectors = reduce = bit-serial on 500 random products -->
+<!-- src: Bytes/Sources/BytesCrypto/AESGCM.swift header ("Gueron and Kounavis's reflected method, its folds two more `pmull`s by 0xC2…"), HashSums.fold, HashSums.folded -->
 
 **A worked product: McGrew and Viega's test case 2.** Test case 2 of the GCM specification (McGrew and Viega, "The
 Galois/Counter Mode of Operation (GCM)", 2005 revision, Appendix B,
@@ -1144,7 +1167,7 @@ H = `66e94bd4ef8a2c3b884cfa59ca342b2e` and C = `0388dace60b6a392f328c2b971b2fe78
 | U = m₀ · c | `20f126d1619d64fa c000000000000000` |
 | X₁ = G ⊕ swap(M) ⊕ U | `5e2ec746917062882c85b0685353deb7` |
 
-The bit-serial algorithm and the scalar `reduce` give the same X₁. With the lengths block (0 bits of AAD, 128 bits of
+(Shown by Karatsuba, with the shift by one after the product; the code's four products and shifted powers give the same X₁, as does the bit-serial algorithm.) With the lengths block (0 bits of AAD, 128 bits of
 ciphertext): GHASH = (X₁ ⊕ `00…0080`)·H = `f38cbb1ad69223dcc3457ae5b6b0f885`, as the specification prints.
 <!-- /viz -->
 <!-- src: McGrew and Viega, GCM specification (2005 revision), Appendix B, test case 2 (H, C, X1 = 5e2ec746917062882c85b0685353deb7, GHASH = f38cbb1ad69223dcc3457ae5b6b0f885); every stage from probes/cf-a/ghash-stages.mjs (node), the figure's own model; Bytes/Tests/BytesCryptoTests/AESGCMTests.swift specificationVectors checks test case 2's C and T -->
@@ -1158,11 +1181,12 @@ Yₙ = (Y₀ ⊕ X₁)·Hⁿ ⊕ X₂·Hⁿ⁻¹ ⊕ … ⊕ Xₙ·H
 
 and reduction is linear (the reduction of a sum is the sum of the reductions), so the n products can be computed
 independently against a table of powers of H, XORed together unreduced (256 bits each), and reduced once. The hardware
-path does this eight blocks at a time in `sealBatches`, `openBatches`, and `absorbAggregated`, against `AESGCM.powers`,
-the table H¹ … H⁹ made when the key is set up (nine: a short message's last eight blocks and the lengths block). The
-chain shrinks from eight multiply-and-reduce steps to one product, a tree of XORs, and one reduction; the pipes see 24
+path does this eight blocks at a time in `sealBatches`, `openBatches`, and `absorbBatches`, and for up to nine blocks in
+`absorbAggregated`, against the powers H¹ … H⁹ made when the key is set up (`crossPowers` and `directPowers`; nine,
+because a short message's last eight blocks and the lengths block are hashed together). The
+chain shrinks from eight multiply-and-reduce steps to one product, a tree of XORs, and one reduction; the pipes see 32
 independent `pmull`s and two dependent ones where they saw a chain.
-<!-- src: Bytes/Sources/BytesCrypto/AESGCM.swift AESGCM.powers doc comment ("H¹…H⁹, for summing up to nine blocks' products before reducing once (eight in the long loops; a short message's last eight and the lengths block)"), absorbAggregated doc comment ("(hash ⊕ X₁)·Hᶜᵒᵘⁿᵗ ⊕ … ⊕ X_count·H, Karatsuba's three products each, summed, and one reduction"); the pmull counts are arithmetic on three per product and two per reduction -->
+<!-- src: Bytes/Sources/BytesCrypto/AESGCM.swift AESGCM.crossPowers doc comment, absorbAggregated; the pmull counts are arithmetic on four per product and two per reduction -->
 
 <!-- viz: cf-ghash-aggregate -->
 | n | serial (Horner) | aggregated |
@@ -1170,7 +1194,7 @@ independent `pmull`s and two dependent ones where they saw a chain.
 | 1 | 1 product, 1 reduction | 1 product, 1 reduction |
 | 2 | 2 products and 2 reductions, each waiting for the last | 2 independent products, 1 reduction |
 | 4 | 4 products and 4 reductions in a chain | 4 independent products, 1 reduction |
-| 8 | 8 products and 8 reductions in a chain: 40 `pmull`s, three of them per step one after another | 8 independent products (24 `pmull`s), 1 reduction (2 more) |
+| 8 | 8 products and 8 reductions in a chain: 48 `pmull`s, three of them per step one after another | 8 independent products (32 `pmull`s), 1 reduction (2 more) |
 
 Both give the same Yₙ<!-- web --> (the figure checks it on random blocks)<!-- /web -->; aggregation needs the powers H¹ … Hⁿ. <!-- web -->The figure animates
 both as a data flow.<!-- /web --> Serial: the blocks wait while one running Y passes through n multiply-and-reduce steps, one after
@@ -1286,8 +1310,8 @@ a += b;  d ^= a;  d <<<= 8;
 c += d;  b ^= c;  b <<<= 7;
 ```
 
-Here += is addition mod 2³² and <<<= is a left rotation. BytesCrypto's scalar form is the nested function `quarter` in
-`ChaCha20.keyBlock`, written as in the RFC:
+Here += is addition mod 2³² and <<<= is a left rotation. BytesCrypto's scalar form, `ChaCha20.quarterRounds`, runs four quarter rounds
+at once, step by step. Written for one, as in the RFC, it is:
 
 ```swift
 func quarter(_ a: Int, _ b: Int, _ c: Int, _ d: Int) {
@@ -1312,7 +1336,7 @@ The figure below runs all twelve.
 **Rounds.** A **column round** applies the quarter round to each column of the matrix: words (0, 4, 8, 12), (1, 5, 9, 13),
 (2, 6, 10, 14), (3, 7, 11, 15). A **diagonal round** applies it to the diagonals: (0, 5, 10, 15), (1, 6, 11, 12), (2, 7,
 8, 13), (3, 4, 9, 14). A **double round** is one of each, and ChaCha20 runs ten double rounds, 20 rounds in all
-(`for _ in 0..<10` in `keyBlock`, the eight `quarter` calls inside). Then it adds the input state to the result, word by
+(`for _ in 0..<10` in `keyBlock`, two `quarterRounds` calls inside, a column round and a diagonal round). Then it adds the input state to the result, word by
 word. Without that final addition the rounds could be run backwards from the output to the key, since every step is
 invertible; with it, the output is the sum of an unknown input and a permutation of that input. The 64 bytes of the 16
 words, each written little-endian, are one block of **keystream**. RFC 8439 §2.3.2 runs this on the key `00 01 … 1f`,
@@ -1342,12 +1366,16 @@ Poly1305 (`ChaCha20.seal`).
   inputs is word 12, the counter.
 
 So the fast form runs many blocks at once, **one block per SIMD lane**: register w holds word w of every block, and the
-step `x0 &+= x4` is one vector addition for all of them. `ChaCha20.xor` runs **eight blocks** (512 bytes) at a time with
+step `x0 &+= x4` is one vector addition for all of them. Where the CPU has the SHA-3 instructions, `seal` and `open` use a
+variant of this layout with each word twice in a lane, two blocks to a register, so that one instruction can XOR and
+rotate ([§8.5](#85-neon-for-arx-chacha20-across-lanes)). The other builds' `ChaCha20.xor` runs **eight blocks** (512 bytes) at a time with
 each word in a `SIMD8<UInt32>` (two 128-bit registers, so the 16 words fill all 32 vector registers), then **four
 blocks** (256 bytes) with `SIMD4<UInt32>`, then the rest with one four-block pass. The counter row is the only row that
 differs across lanes: `SIMD8(repeating: blockCounter) &+ SIMD8(0, 1, …, 7)`. After the rounds, lane b of the 16
 registers is block b's keystream, spread across registers; `xorTransposed` transposes each group of four registers (a
 4×4 transpose of 32-bit lanes) so that block b's words 0–3 form one vector, XORed into the message at offset 64b.
+<!-- src: Bytes/Sources/BytesCrypto/ChaCha20Poly1305.swift type documentation, seal (hasXAR) and xor; ChaCha20Pairs.swift header -->
+
 
 <!-- viz: cf-chacha -->
 The quarter round on RFC 8439 §2.1.1's words, step by step (hex):
@@ -1535,16 +1563,19 @@ ChaCha20-Poly1305 vectors, all of which our tests run.
  Past that the counter would wrap to 0 and reuse the key block as keystream. The nonce rule is absolute: a (key, nonce)
  pair encrypts one message, because a repeat gives the same keystream (§1.2) and the same (r, s) (§4.5).
 
-**Open.** `ChaCha20Poly1305.open` has three paths, all with one outcome: a message whose tag does not match is left as it
-was, and `open` throws `BytesError.mismatch`.
+**Open.** `ChaCha20Poly1305.open` has several paths, all with one outcome: a message whose tag does not match is left as
+it was, and `open` throws `BytesError.mismatch`. Where the CPU has the SHA-3 instructions (`openPairs`):
 
-- Up to 192 bytes, block 0 and the keystream come from one four-block pass; the tag is checked, then the message is
-  decrypted.
-- Up to 511 bytes, the tag is checked first and the message is decrypted after.
-- From 512 bytes on, ChaCha20 decrypts while Poly1305 reads the ciphertext in the same loop (Fast, Safe Cryptography §3.4's stitching); if the
-  tag then fails, `open` XORs the same keystream in again, which restores the ciphertext (`if stitched {
-  ChaCha20.xor(&message, …) }`). Another thread reading the buffer during the call could see plaintext, which the doc
-  comment warns about.
+- A short message, up to what the first pass's keystream covers (192 or 256 bytes), is checked and then decrypted.
+- Up to 256 bytes more, the tag is checked first as well, and the message is decrypted after.
+- Longer messages are decrypted while Poly1305 reads the ciphertext in the same loop (Fast, Safe Cryptography §3.4's
+  stitching). If the tag then fails, `open` XORs the same keystream in again, which restores the ciphertext. Another
+  thread reading the buffer during the call could see plaintext, which the doc comment warns about.
+
+The other builds follow the same rule with their own thresholds: checked before decrypting up to 511 bytes, stitched from
+512 bytes on.
+<!-- src: Bytes/Sources/BytesCrypto/ChaCha20Pairs.swift firstPass, openPairs; ChaCha20Poly1305.swift open (the paths for builds without xar) -->
+
 
 **The two AEADs side by side.** Both meet the same interface (§4.7); they differ in everything under it.
 
@@ -1553,10 +1584,10 @@ was, and `open` throws `BytesError.mismatch`.
 | Key | 16, 24, or 32 bytes, expanded into round keys | 32 bytes, used as eight state words, no expansion |
 | Keystream | AES in counter mode, 32-bit counter from J₀ + 1 | ChaCha20, 32-bit block counter from 1 |
 | MAC field | GF(2¹²⁸), H = E(K, 0¹²⁸), fixed for the key | integers mod 2¹³⁰ − 5, (r, s) fresh per (key, nonce) |
-| MAC work per 16 bytes | three carry-less multiplies (one Karatsuba product), and a reduction per eight blocks (§4.2) | four 128-bit and two 64-bit integer products |
-| Instructions BytesCrypto uses | `aese`, `aesmc`, `pmull` (§8.2–8.3) | vector add, XOR, shift; scalar `mul`, `umulh` |
-| Without crypto instructions | bitsliced AES, GHASH by integer products (§8.7) | the same code |
-| Blocks in flight (long messages) | twelve (CTR), eight (GCM, stitched with GHASH) | eight, stitched with one Poly1305 chain |
+| MAC work per 16 bytes | four carry-less multiplies (three with Karatsuba, in the portable builds' integer form), and a reduction per eight blocks in the hardware build (§4.2) | four 128-bit and two 64-bit integer products |
+| Instructions BytesCrypto uses | `aese`, `aesmc`, `pmull` (§8.2–8.3) | vector add, XOR, and rotate (`xar`); scalar `mul`, `umulh` |
+| Without crypto instructions | bitsliced AES, GHASH by integer products (§8.7) | the same, with rotations by shifts |
+| Blocks in flight (long messages) | twelve (CTR), eight (GCM, stitched with GHASH) | four or eight a pass, stitched with one Poly1305 chain |
 | Nonce | 12 bytes | 12 bytes |
 | Longest message | 2³⁶ − 32 bytes (`AESGCM.maximumMessageByteCount`) | (2³² − 1) × 64 bytes |
 | A repeated nonce reveals | the XOR of the plaintexts, and H (forgeries for every message under the key) | the XOR of the plaintexts, and that nonce's (r, s) |
@@ -1594,7 +1625,8 @@ goes back; [§7.6](#76-tls-13-the-key-schedule-and-the-record-layer) shows where
 A hash function maps any message to a short digest that nobody can steer ([§1.3](#13-integrity-hashes-macs-aead)
 defines the three resistances). This section builds the SHA-2 family from its compression function, shows SHA-256's
 round in full with FIPS 180-2's worked example, and then layers on it the keyed constructions BytesCrypto implements:
-HMAC, HKDF, PBKDF2, and scrypt. The standards are FIPS 180-4 (<https://doi.org/10.6028/NIST.FIPS.180-4>), RFC 2104, 5869, 8018, and 7914.
+HMAC, HKDF, PBKDF2, and scrypt. SHA-3, which is built another way, closes the section
+([§5.7](#57-sha-3-and-the-sponge)). The standards are FIPS 202, FIPS 180-4 (<https://doi.org/10.6028/NIST.FIPS.180-4>), RFC 2104, 5869, 8018, and 7914.
 The instructions behind the hardware rounds are [§8.4](#84-sha-instructions); the techniques that make them fast are
 [Fast, Safe Cryptography §3.5–3.7](CRYPTO-OPTIMIZATION.md#35-sha-hardware-rounds-constants-and-the-register-assignment-limit).
 
@@ -1712,14 +1744,14 @@ and `SHA512Schedule`). SHA-384 is SHA-512 with eight other initial words, its di
 (e, f, g, h) halves of the state, each in one vector register, and four words of W + K, and returns the new (a, b, c, d)
 after four rounds; `sha256h2` takes the same inputs and returns the new (e, f, g, h). `sha256h` overwrites its first
 operand, so the old (a, b, c, d) that `sha256h2` needs must be copied first. That copy is the `previous` in
-`SHA256.compressWithInstructions`:
+`SHA256.rounds`, where one-line assembly wrappers make both instructions write their state registers in place:
 
 ```swift
 @inline(__always) func quad(_ w: SIMD4<UInt32>, _ c: SIMD4<UInt32>) {
     let wk = w &+ c
-    let previous = current
-    current = bytes_sha256h(current, currentEFGH, wk)
-    currentEFGH = bytes_sha256h2(currentEFGH, previous, wk)
+    let previous = bytes_in_register_words(current)
+    current = bytes_sha256h_into(current, currentEFGH, wk)
+    currentEFGH = bytes_sha256h2_into(currentEFGH, previous, wk)
 }
 ```
 
@@ -1768,7 +1800,7 @@ The first rounds of SHA-256("abc"), state after each round (hex):
 | 2 | c8c347a7 | 5a6ad9ad | 5d6aebcd | 6a09e667 | f92939eb | 78ce7989 | fa2a4622 | 510e527f |
 | 3 | d550f666 | c8c347a7 | 5a6ad9ad | 5d6aebcd | 24e00850 | f92939eb | 78ce7989 | fa2a4622 |
 
-One quad in instructions (`SHA256.compressWithInstructions`): `wk = w0 + c0`; `previous = abcd`; `abcd = sha256h(abcd,
+One quad in instructions (`SHA256.rounds`): `wk = w0 + c0`; `previous = abcd`; `abcd = sha256h(abcd,
 efgh, wk)`; `efgh = sha256h2(efgh, previous, wk)`; `w0 = sha256su1(sha256su0(w0, w1), w2, w3)`. After quad 0 on "abc",
 abcd = (d550f666, c8c347a7, 5a6ad9ad, 5d6aebcd) and efgh = (24e00850, f92939eb, 78ce7989, fa2a4622): the state after
 round 3 above.
@@ -1951,12 +1983,104 @@ The derived key is `77 d6 57 62 38 65 7b 20 3b 19 ca 42 c1 8a 04 97 f1 6b 48 44 
 d0 06 9d ed 09 48 f8 32 6a 75 3a 0f c8 1f 17 e8 d3 e0 fb 2e 0d 36 28 cf 35 e2 0c 38 d1 89 06`, the RFC's.
 <!-- /viz -->
 
+### 5.7 SHA-3 and the sponge
+
+**SHA-3** ([FIPS 202](https://csrc.nist.gov/pubs/fips/202/final)) is a second family of hashes, built differently from
+SHA-2 on purpose. It has no compression function and no chaining value. It has one large state and one fixed
+**permutation** of it, a reversible scrambling with no key, called **Keccak-f[1600]**, and a way of feeding data through
+it called the **sponge**.
+<!-- src: FIPS 202 §3, §4; Bytes/Sources/BytesCrypto/SHA3.swift header -->
+
+**The sponge.** The state is 1600 bits, 200 bytes, split into two parts: the first r bytes, the **rate**, and the other
+200 − r bytes, the **capacity**. The state starts as all zeros. **Absorbing** XORs the message into the rate, r bytes at
+a time, and runs the permutation after each block. **Squeezing** reads output from the rate, and runs the permutation
+again each time r bytes have been read. The message never touches the capacity and the output never shows it; only the
+permutation mixes it with the rest.
+
+```mermaid
+flowchart LR
+    Z["state: 200 zero bytes"] --> X1["XOR block 1 into the rate"]
+    X1 --> F1["Keccak-f"]
+    F1 --> X2["XOR last block, padded"]
+    X2 --> F2["Keccak-f"]
+    F2 --> O1["read the rate: output"]
+    O1 --> F3["Keccak-f, if more is wanted"]
+    F3 --> O2["read the rate again"]
+```
+
+The capacity is what buys security, and it is set to twice the strength wanted. The rest of the state is the rate, so a
+stronger hash absorbs less per permutation and is slower:
+
+| Function | Rate (bytes) | Capacity (bytes) | Output | Domain byte |
+|---|---:|---:|---|---|
+| `SHA3_224` | 144 | 56 | 28 bytes | `06` |
+| `SHA3_256` | 136 | 64 | 32 bytes | `06` |
+| `SHA3_384` | 104 | 96 | 48 bytes | `06` |
+| `SHA3_512` | 72 | 128 | 64 bytes | `06` |
+| `SHAKE128` | 168 | 32 | any length | `1F` |
+| `SHAKE256` | 136 | 64 | any length | `1F` |
+<!-- src: Bytes/Sources/BytesCrypto/SHA3.swift: rate and digestByteCount of each type, finish(suffix:) with 0x06 and 0x1F, KeccakSponge.rate ("the state's 200 less twice the security strength's"); FIPS 202 §6 -->
+
+**Padding and domain bytes.** The message is followed by a few bits that name the function, then the padding: a 1 bit,
+zero bits, and a last 1 bit at the end of the block (FIPS 202 §5.1 and §6). In bytes, that is the **domain byte** right
+after the message (`06` for SHA-3, `1F` for SHAKE), zeros, and the last byte of the block XORed with `80`. The domain
+byte makes SHA3-256 and SHAKE256, which share a rate, give unrelated outputs for one message. For SHA3-256 of "abc" the
+one block is `61 62 63 06`, 131 zero bytes, `80`, and the digest is
+
+```text
+3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532
+```
+<!-- src: Bytes/Sources/BytesCrypto/SHA3.swift KeccakSponge.finish; block and digest computed in writeup-sync work/cf-new.mjs, which matches node's sha3-256 -->
+
+**SHAKE** is the same sponge squeezed for as long as the caller likes, an **extendable-output function** (XOF). Asking
+for more output does not change the bytes already given: SHAKE128 of "abc" begins `5881092dd818bf5cf8a3ddb793fbcba7`
+whether 16 bytes are wanted or 32. ML-KEM uses this to turn a short seed into as many pseudorandom bytes as it needs
+([§7.8](#78-ml-kem-key-encapsulation-on-lattices)).
+<!-- src: work/cf-new.mjs (matches node's shake128) -->
+
+**The permutation.** See the 200 bytes as 25 **lanes** of 64 bits, arranged in a 5 × 5 square, A[x, y]. Keccak-f runs 24
+rounds, and each round has five steps, named by Greek letters (FIPS 202 §3.2). Each does one job:
+
+| Step | What it computes | Its job |
+|---|---|---|
+| θ (theta) | XORs into each lane the parities of two neighbouring columns, one of them rotated by one bit | spreads every bit to other columns |
+| ρ (rho) | rotates each lane by its own fixed distance, 0 to 62 | moves bits between positions within a lane |
+| π (pi) | moves the lanes to other places in the square | breaks up rows and columns |
+| χ (chi) | A[x] ⊕ (¬A[x + 1] ∧ A[x + 2]) along each row | the only nonlinear step |
+| ι (iota) | XORs a constant of the round into one lane | makes the rounds differ, and breaks symmetry |
+
+χ works bit position by bit position, on five bits of a row at a time. On the row `1 0 1 1 0` (indices wrap around),
+each bit is flipped exactly when the next bit is 0 and the one after it is 1, which gives `0 0 1 0 0`. Everything here is
+XOR, AND, NOT, and rotation by constants: no table and no branch depends on the data, so the permutation is constant
+time without effort. ARMv8 has instructions for several of these combinations
+([§8.4](#84-sha-instructions)).
+<!-- src: FIPS 202 §3.2.1–§3.2.5; Bytes/Sources/BytesCrypto/Keccak.swift round and header ("Constant-time: no branch and no index depends on the state"); χ example computed in work/cf-new.mjs -->
+
+**Why length extension does not apply.** A SHA-256 digest is the whole chaining state, so anyone can continue hashing
+from it ([§5.1](#51-the-merkledamgård-construction)). A SHA-3 digest is part of the rate. The capacity, at least 56
+bytes, is never output, so a digest does not determine the state it came from, and there is nothing to continue from.
+
+<!-- viz: cf-sponge -->
+SHA3-256 (rate 136, capacity 64) of "abc": one block, one permutation, 32 bytes read.
+
+| Bytes of the state | XORed in before Keccak-f |
+|---|---|
+| 0–2 | `61 62 63` (the message) |
+| 3 | `06` (domain bits and the first padding bit) |
+| 4–134 | zeros |
+| 135 | `80` (the last padding bit) |
+| 136–199 | nothing: the capacity |
+<!-- /viz -->
+
+The APIs are [CRYPTO-OPTIMIZATION §2.13](CRYPTO-OPTIMIZATION.md#213-sha-3-and-shake), and how the permutation is made
+fast, two states at once, is [§3.14](CRYPTO-OPTIMIZATION.md#314-sha-3-keccak).
+
 ## 6. Elliptic curves
 
 Elliptic curves give public-key cryptography with short keys: a 256-bit curve key resists the best known attack about as
 well as a 3,072-bit RSA key (NIST SP 800-57 Part 1, Table 2). This section builds the group of points on a curve from the
-group and field vocabulary of [§2.1](#21-modular-arithmetic-groups-and-fields), shows the two curves BytesCrypto
-implements, P-256 and P-384, then the coordinates and scalar-multiplication algorithms it uses and why, and ends with
+group and field vocabulary of [§2.1](#21-modular-arithmetic-groups-and-fields), shows two of NIST's curves that
+BytesCrypto implements, P-256 and P-384, then the coordinates and scalar-multiplication algorithms it uses and why, and ends with
 ECDH and ECDSA with RFC 6979's nonces. The public types are `P256` and `P384`. The standards are SEC 1 version 2
 (<https://www.secg.org/sec1-v2.pdf>), FIPS 186-5 (<https://doi.org/10.6028/NIST.FIPS.186-5>) with the curve parameters
 in NIST SP 800-186 (<https://doi.org/10.6028/NIST.SP.800-186>), and RFC 6979.
@@ -2031,8 +2155,8 @@ only checks a public key needs are that it is not ∞, its coordinates are below
 §3.2.2.1, with cofactor 1). BytesCrypto's parsing does all three: `AffinePoint(x963:)` rejects the identity's encoding,
 the field's `init(bigEndian:)` rejects a coordinate of p or more, and `AffinePoint(validatingX:y:)` checks the equation.
 Curves with a cofactor
-(Curve25519 has 8) need more care; X25519 handles it by clamping the scalar to a multiple of the cofactor, which
-BytesCrypto, having no X25519, does not need.
+(Curve25519 has 8) need more care. X25519 handles it by clamping the scalar to a multiple of the cofactor, so a point of
+small order gives an all-zero secret, and BytesCrypto's `X25519` throws an error when it gets one.
 
 <!-- viz: cf-ec-group -->
 On y² = x³ − 3x + 3 over GF(17) (order 23, prime), the multiples of P = (1, 1):
@@ -2051,8 +2175,10 @@ point orders 2, 3, 5, 6, 10, 15, 30); p = 97, b = 6 (order 107); p = 97, b = 15 
 
 ### 6.2 P-256 and P-384
 
-The two curves BytesCrypto implements are NIST's P-256 (also secp256r1, prime256v1) and P-384 (secp384r1), with
-parameters from SP 800-186:
+BytesCrypto implements three of NIST's curves. This section and the ones after it, up to §6.7, show P-256 (also
+secp256r1, prime256v1) and P-384 (secp384r1), with parameters from SP 800-186; P-521 has its own section
+([§6.10](#610-p-521)), and Curve25519, which is not one of NIST's short Weierstrass curves, has two
+([§6.8](#68-curve25519-and-x25519), [§6.9](#69-edwards-curves-and-ed25519)):
 
 | | P-256 | P-384 |
 |---|---|---|
@@ -2094,35 +2220,41 @@ result squares back to y² (if not, x is not on the curve), and picks the root w
 ### 6.3 Coordinates: affine, projective, Jacobian
 
 The formulas of §6.1 divide once per addition, and a division mod p is an inversion: by Fermat's a^(p−2) about 270 field
-multiplications for P-256 (§6.5), against one for a multiplication. A scalar multiplication does hundreds of additions,
+multiplications for P-256, and even by the faster method BytesCrypto uses (§6.5) far more than the one a multiplication
+costs. A scalar multiplication does hundreds of additions,
 so working in **affine** coordinates (x, y) would spend almost all its time inverting.
 
 **Projective coordinates** defer the division. A point is stored as three numbers whose ratios give x and y, and the
 formulas only multiply. BytesCrypto uses **Jacobian** coordinates (X : Y : Z) with x = X/Z² and y = Y/Z³ (`JacobianPoint`);
 Z = 0 represents ∞. Any nonzero Z represents the same point, so the formulas never normalize, and one inversion at the
 end (x = X·(Z⁻¹)²) returns to affine form (`JacobianPoint.affineX`). The costs, in field multiplications M and squarings
-S, from the Explicit-Formulas Database (<https://hyperelliptic.org/EFD/g1p/auto-shortw-jacobian-3.html>) and counted in
-the code:
+S, counted in the code (the names are the Explicit-Formulas Database's,
+<https://hyperelliptic.org/EFD/g1p/auto-shortw-jacobian-3.html>):
 
 | Operation | Formula | Cost | BytesCrypto |
 |---|---|---|---|
-| doubling | dbl-2001-b (a = −3) | 3M + 5S | `JacobianPoint.doubled` |
-| addition, both Jacobian | add-2007-bl | 11M + 5S | `+` (branches), `addingReportingDoubling` (masks) |
-| **mixed addition**: the second point affine (Z = 1) | madd-2007-bl | 7M + 4S | `adding(_:)` (branches), `addingAffine` (masks) |
+| doubling (a = −3) | BoringSSL's operations | 4M + 4S | `JacobianPoint.doubled` |
+| addition, both Jacobian | add-1998-cmo-2 | 12M + 4S | `+` (branches), `addingReportingDoubling` (masks) |
+| **mixed addition**: the second point affine (Z = 1) | the same, with Z₂ = 1 | 8M + 3S | `adding(_:)` (branches), `addingAffine` (masks) |
 
 Mixed addition is why tables of precomputed points are stored in affine form: Z = 1 drops four multiplications and a squaring from
 every addition that reads one.
+
+The database has formulas that count more cheaply in multiplications: dbl-2001-b (3M + 5S), add-2007-bl (11M + 5S), and
+madd-2007-bl (7M + 4S). Each trades a multiplication for a squaring and several additions, and here the additions cost
+more than the trade saves, so the code keeps the forms above and writes their products in independent pairs, so that two
+dependency chains run at once.
+<!-- src: Bytes/Sources/BytesCrypto/ECCurve.swift `doubled`, `addingReportingDoubling`, `addingAffine`, `adding(_:)` and their doc comments (products counted) -->
 
 **Complete formulas, and why BytesCrypto does not use them.** These formulas have **special cases**: adding a point to
 itself (the chord formula divides by x₂ − x₁ = 0; the doubling formula is needed), adding a point to its negative, and
 adding ∞. Code that branches on them leaks, through timing, whether a case occurred, and the case depends on the secret
 scalar. Renes, Costello, and Batina's **complete** formulas ("Complete addition formulas for prime order elliptic
 curves", EUROCRYPT 2016) have no special cases at all, so they are branch-free by construction, which makes them the
-obvious alternative. They cost more: a doubling is 8M + 3S against Jacobian's 3M + 5S. BytesCrypto uses Jacobian
-formulas and handles each special case by computing every candidate and choosing with masks (§9.2). With 4-bit unsigned
-windows on both sides, the masked Jacobian ladder takes 28% fewer instructions for a P-256 ECDH than the complete
-formulas,
-820 K against 1,138 K (M3 Ultra). <!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Optimization log", rows v1 and v6, P-256 ECDH (instructions, thousands); ECCurve.swift header -->
+obvious alternative. They cost more: a doubling is 8M + 3S against Jacobian's 4M + 4S. BytesCrypto uses Jacobian
+formulas and handles each special case by computing every candidate and choosing with masks (§9.2). When the choice was
+made, with the earlier Jacobian formulas and 4-bit unsigned windows on both sides, the masked Jacobian ladder took 28%
+fewer instructions for a P-256 ECDH than the complete formulas, 820 K against 1,138 K (M3 Ultra). <!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Optimization log", rows v1 and v6, P-256 ECDH (instructions, thousands); ECCurve.swift header -->
 
 **Which special cases can occur.** Masking every case would still cost the work of computing each. The code instead
 proves which cases are possible for its scalars and computes only those (`JacobianPoint.multiply`).
@@ -2205,8 +2337,10 @@ if window & 1 != 0 {
 
 **Shamir's trick.** Verification needs u₁·G + u₂·Q. Two scalar multiplications would double twice as often; Shamir's
 trick shares one chain of doublings and adds from either table where either NAF has a digit
-(`ECVerification.linearCombination`). G's table is a literal (64 affine points, so mixed additions); Q's is computed per
-verification (one doubling and seven additions, Jacobian).
+(`ECVerification.linearCombination`). G's table is a literal (64 affine points, so mixed additions). Q's is computed per
+verification, by one doubling and seven additions, and then made affine too: one inversion serves all eight points
+(Montgomery's trick: invert the product of their Z's, then peel off one factor at a time), so every addition in the loop
+is mixed.
 
 **The fixed-base comb.** When P is the fixed generator G, more precomputation pays: P-256's comb stores, for each of 37
 windows of 7 bits, the 64 multiples 1·2⁷ⁱG … 64·2⁷ⁱG in affine form (37 × 64 = 2,368 points, literal tables generated
@@ -2223,7 +2357,7 @@ scans all 64 entries under a mask, with NEON compare-and-mask instructions ([Fas
 |---|---|---|---|
 | ECDH, d·Q | Booth, 5-bit, 52 windows | table: 8 doublings + 7 additions; ladder: 255 doublings + 52 additions, + 1 doubling selected in the last window | 264 × 8 + 59 × 16 = 3,056 |
 | public key d·G, signing k·G | comb, 37 windows of 7 bits | 37 mixed additions, + 1 doubling selected in the last window | 37 × 11 + 8 = 415 |
-| verification u₁·G + u₂·Q | Shamir, NAF width 7 and 4 | up to 256 doublings; about 257/9 ≈ 29 mixed and 257/6 ≈ 43 full additions on average; Q's table: 1 doubling + 7 additions | about 257 × 8 + 29 × 11 + 50 × 16 ≈ 3,180 |
+| verification u₁·G + u₂·Q | Shamir, NAF width 7 and 4 | up to 256 doublings; about 257/9 ≈ 29 and 257/6 ≈ 43 mixed additions on average; Q's table: 1 doubling + 7 additions, made affine | about 257 × 8 + 72 × 11 + 170 ≈ 3,020 |
 
 (Field products are arithmetic on the formula costs, counting a squaring as a product; the verification row is an
 average, from one nonzero digit in w + 2. Every row adds one field inversion at the end, §6.5.) The comb's 415 field
@@ -2236,25 +2370,26 @@ Per P-256 operation, from BytesCrypto's constants: ECDH by 5-bit Booth windows, 
 additions; ladder: 255 doublings + 52 additions, plus a selected doubling in the last window); public key and signing's
 k·G by the comb, 37 mixed additions and no doublings between windows (one defensive doubling computed and selected in
 the last window); verification by Shamir's trick over a width-7 NAF of u₁ (64 odd multiples of G) and a width-4 NAF of
-u₂ (8 odd multiples of Q), up to 256 shared doublings. Doubling 3M + 5S, addition 11M + 5S, mixed addition 7M + 4S. The
+u₂ (8 odd multiples of Q), up to 256 shared doublings. Doubling 4M + 4S, addition 12M + 4S, mixed addition 8M + 3S. The
 same instructions run for every k in the Booth ladder and the comb; double-and-add and the NAFs vary with k. For the RFC
 6979 nonce k = `a6e3c57d…8aad60`, x(k·G) mod n is RFC 6979 A.2.5's r = `efd48b2a…4eaf3716`.
 <!-- /viz -->
 
 ### 6.5 Field inversion and square roots
 
-Every scalar multiplication ends with one inversion, Z⁻¹ for x = X·Z⁻², and decompression takes a square root. Both are
-powers.
+A scalar multiplication ends with one inversion, Z⁻¹ for x = X·Z⁻², and decompression takes a square root. A square root
+is a power. An inversion can be a power too, which is the simpler method, or a gcd computation, which is faster.
 
 **Fermat inversion** computes a⁻¹ = a^(p−2) (p prime, a ≠ 0; [§2.1](#21-modular-arithmetic-groups-and-fields)). The
 exponent p − 2 is public and fixed, so the sequence of squarings and multiplications is the same for every a: constant
 time without masks. The generic `Residue.power` uses a fixed 4-bit window (a table of a⁰…a¹⁵, four squarings and at
-most one product per nibble), which P-384 still uses (`Residue.inverted` is `power(M.inversionExponent)`).
+most one product per nibble), which P-384 uses (`Residue.inverted` is `power(M.inversionExponent)`), as P-521's scalars
+do; P-521's field uses a fixed chain for its own p − 2 (`P521Field.inverted`).
 
-P-256's inversion uses an **addition chain** specific to p − 2 = 2²⁵⁶ − 2²²⁴ + 2¹⁹² + 2⁹⁶ − 3, whose bits from the top are
+A tighter power is an **addition chain** written for one exponent. P-256's field inversion used one for p − 2 = 2²⁵⁶ − 2²²⁴ + 2¹⁹² + 2⁹⁶ − 3, whose bits from the top are
 32 ones, 31 zeros and a one, 96 zeros, 64 ones, 30 ones, a zero, and a one. Write xₖ = a^(2ᵏ − 1) (k ones in binary).
 Squaring xₖ j times and multiplying by xₘ appends m ones after j − m zeros, so the chain builds the long runs of ones
-first and then shifts them into place (`P256Field.inverted`):
+first and then shifts them into place:
 
 ```text
 x2  = x1²·x1          x3  = x2²·x1          x6  = x3^(2³)·x3       x12 = x6^(2⁶)·x6
@@ -2268,15 +2403,52 @@ r = r^(2²)·x1                       a zero and a one
 
 That is 255 squarings and 12 products. The 4-bit window power on the same exponent would take 252 squarings and 46
 products: 14 for its table and one for each nonzero nibble after the first, since `power` skips zero nibbles and p − 2
-has 33 nonzero ones. The chain saves 31 operations, 267 against 298. Scalars have the same need modulo the group order
-(ECDSA's k⁻¹), and `P256Scalar.inverted` builds its exponent's top half from the same xₖ and its low half from 4-bit
-windows: 253 squarings and 53 products. <!-- src: P256Field.swift, `inverted` (the chain) and `power` (`if nibble != 0`); p − 2 = ffffffff00000001000000000000000000000000fffffffffffffffffffffffd: 33 nonzero nibbles, arithmetic; probes/cf-b/check-model.mjs (chain counts) -->
+has 33 nonzero ones. The chain saves 31 operations, 267 against 298.
+<!-- src: P256Field.swift, `power` (`if nibble != 0`); p − 2 = ffffffff00000001000000000000000000000000fffffffffffffffffffffffd: 33 nonzero nibbles, arithmetic; probes/cf-b/check-model.mjs (chain counts); SafeGCD.swift header (the chains it replaced) -->
+
+**safegcd.** Where speed matters most, BytesCrypto no longer raises to a power. Bernstein and Yang's **safegcd** (2019)
+computes the gcd of the modulus and x by very simple steps, and carries the inverse along. Start with f = M (odd),
+g = x, d = 0, e = 1, and a counter δ = 1/2. Throughout, f ≡ d·x and g ≡ e·x (mod M). Each **divstep** is:
+
+- if δ > 0 and g is odd: δ ← 1 − δ, (f, g) ← (g, (g − f)/2), (d, e) ← (e, (e − d)/2);
+- otherwise: δ ← 1 + δ, g ← (g + b·f)/2 and e ← (e + b·d)/2, where b is g's lowest bit.
+
+The halvings of g are exact, because the number halved is even; halving e is done mod M (add M first if it is odd). When g
+reaches 0, f is ±1 (the gcd), so f ≡ d·x says that x⁻¹ = f·d. For 5 modulo 17:
+
+| step | rule | δ after | f | g | d | e |
+|---|---|---:|---:|---:|---:|---:|
+| start | | 1/2 | 17 | 5 | 0 | 1 |
+| 1 | swap | 1/2 | 5 | −6 | 1 | 9 |
+| 2 | halve | 3/2 | 5 | −3 | 1 | 13 |
+| 3 | swap | −1/2 | −3 | −4 | 13 | 6 |
+| 4 | halve | 1/2 | −3 | −2 | 13 | 3 |
+| 5 | halve | 3/2 | −3 | −1 | 13 | 10 |
+| 6 | swap | −1/2 | −1 | 1 | 10 | 7 |
+| 7 | add and halve | 1/2 | −1 | 0 | 10 | 0 |
+<!-- src: the divsteps of SafeGCD.swift `divsteps59` (half-delta), computed with node -->
+
+f = −1 and d = 10, so 5⁻¹ = −10 ≡ 7, the answer square-and-multiply gave in §2.1.
+
+The speed comes from the steps looking only at the lowest bits. A run of 59 or 62 divsteps is decided by the low word of f
+and g alone, so it runs on machine words and collects its effect in a 2×2 matrix, which is then applied once to the whole
+numbers. Constant time is a fixed count: ten rounds of 59 steps, 590, enough for any input below 2²⁵⁶, with every choice
+made by a mask (`SafeGCD.invert`). For public values, a variable-time form skips runs of zeros, cancels several bits of g
+at once, and stops when g reaches 0.
+
+| Inversion modulo | Secret values | Public values |
+|---|---|---|
+| P-256's field prime and group order | safegcd, constant time (`P256Field.inverted`, `P256Scalar.inverted`; then one product by R³ to restore Montgomery form) | safegcd, variable time |
+| 2²⁵⁵ − 19 ([§6.8](#68-curve25519-and-x25519), [§6.9](#69-edwards-curves-and-ed25519)) | safegcd, constant time | the same |
+| P-384's moduli | Fermat, 4-bit window | binary Euclid |
+| P-521's field prime and group order | Fermat: a chain, and a 4-bit window | the same |
+<!-- src: SafeGCD.swift; P256Field.swift, P256Scalar.swift, Curve25519Field.swift `inverted`; ECField.swift `Residue.inverted`, `invertedVariableTime`; P521Field.swift `inverted` (field and scalar); Ed25519.swift and P521.swift uses -->
 
 
-**Variable time for public values.** ECDSA verification inverts s, which is part of the public signature, so it may use
-the faster **binary extended Euclidean algorithm** (`Residue.invertedVariableTime`): shifts and subtractions whose
-sequence follows the value's bits. Using it for s⁻¹ instead of Fermat saves 8% of a verification's instructions on both
-curves. <!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Optimization log", row v7 (P-256 verify 825 K, −8%; P-384 2,984 K, −8%), M3 Ultra -->
+**Variable time for public values.** ECDSA verification inverts s, which is part of the public signature, so it may use a
+method whose running time follows the value: the variable-time safegcd on P-256, and on P-384 the **binary extended
+Euclidean algorithm** (`Residue.invertedVariableTime`), shifts and subtractions whose sequence follows the value's bits.
+When binary Euclid replaced Fermat for s⁻¹, it saved 8% of a verification's instructions on both curves. <!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Optimization log", row v7 (P-256 verify 825 K, −8%; P-384 2,984 K, −8%), M3 Ultra -->
 
 **Square roots** for decompression are one more fixed power, c^((p+1)/4) (§6.2), by the window power.
 
@@ -2292,7 +2464,8 @@ Q_A and Q_B would need a discrete logarithm. The shared secret is the x-coordina
 - **Validation.** The peer's key was checked to be on the curve when it was parsed (§6.1), and with cofactor 1 nothing
   else is needed. d is in [1, n − 1] and Q has order n, so d·Q is never ∞ (`ECPrivateKeyCore.sharedSecret`).
 - **Constant time in d.** The scalar multiplication is the Booth ladder of §6.4 with masked table reads and masked
-  special cases, the final inversion is Fermat's, and the whole computation runs inside `withDataIndependentTiming`
+  special cases, the final inversion is constant time (safegcd on P-256, Fermat on P-384 and P-521; §6.5), and the whole
+  computation runs inside `withDataIndependentTiming`
   ([§9.3](#93-data-independent-timing)).
 
 ### 6.7 ECDSA and its nonces
@@ -2308,7 +2481,7 @@ signature = (r, s)
 ```
 
 x(k·G) is below p, and p < 2n on both curves, so x mod n is at most one subtraction. The scalar arithmetic mod n runs in
-Montgomery form ([§2.3](#23-montgomery-form)), k⁻¹ by Fermat.
+Montgomery form ([§2.3](#23-montgomery-form)), k⁻¹ in constant time ([§6.5](#65-field-inversion-and-square-roots)).
 <!-- src: Bytes/Sources/BytesCrypto/ECDSASigning.swift signatureSteps -->
 
 **Verifying** (SEC 1 §4.1.4) with public key Q: check r and s are in [1, n − 1], then
@@ -2397,17 +2570,206 @@ from k. <!-- src: Bytes/Tests/BytesCryptoTests/ECDSASigningTests.swift, `p256Exa
 | `deterministicNonces(digest:hashedWith:count:)` | RFC 6979's nonce sequence itself (tests of the retry path) | `package` |
 
 Signing runs inside `withDataIndependentTiming`, nonce generation included (`ECPrivateKeyCore.signature(e:nonces:)`); k·G
-is the comb, k⁻¹ is Fermat's, and the range checks are retries. A candidate k of n or more is rejected with probability
+is the comb on P-256 and the ladder on P-384, k⁻¹ is safegcd on P-256 and Fermat on P-384, and the range checks are
+retries. A candidate k of n or more is rejected with probability
 about 2⁻³² on P-256 ((2²⁵⁶ − n)/2²⁵⁶, n being about 2²⁵⁶ − 2²²⁴) and about 2⁻¹⁹⁴ on P-384; r or s of 0 has
 probability about 1/n. A retry depends only on HMAC output, so it reveals only that it happened. <!-- src: Bytes/Sources/BytesCrypto/ECDSASigning.swift header; arithmetic on P-256's and P-384's n (ECCurve.swift, `P256OrderModulus`, `P384OrderModulus`); Bytes/Tests/BytesCryptoTests/ECDSASigningTests.swift, the retry test's comment ("it's 1 − 2⁻³² likely") --> The APIs with examples are
 [Fast, Safe Cryptography §2.5](CRYPTO-OPTIMIZATION.md#25-elliptic-curves-p256-and-p384); how verification and signing are made fast is
 [Fast, Safe Cryptography §3.10](CRYPTO-OPTIMIZATION.md#310-ecdsa-verification-and-signing).
 
+### 6.8 Curve25519 and X25519
+
+**X25519** ([RFC 7748](https://www.rfc-editor.org/rfc/rfc7748)) is key agreement on a curve of another shape, designed
+so that the simple implementation is also the fast and constant-time one. BytesCrypto's type is `X25519`.
+
+**The curve.** A **Montgomery curve** has the equation v² = u³ + A·u² + u over GF(p). **Curve25519** takes p = 2²⁵⁵ − 19
+and A = 486662. Its points form a group of 8·L elements, where L = 2²⁵² + 27742317777372353535851937790883648493 is
+prime, and the base point is the one with u = 9, of order L. The **cofactor**, the group's order divided by the base
+point's, is 8, not 1 as for the NIST curves ([§6.1](#61-the-group-law)).
+<!-- src: RFC 7748 §4.1 -->
+
+**u alone is enough.** A point and its negative share their u. Since k·(−P) = −(k·P), the u of k·P depends only on the u
+of P. So X25519 never computes v: a public key is one u coordinate, 32 bytes little-endian, and the shared secret is the
+u of a·b·G. There is no square root and no on-curve check, because any 32 bytes are accepted as a u.
+<!-- src: RFC 7748 §5; Bytes/Sources/BytesCrypto/X25519.swift PublicKey doc comment ("Any 32 bytes are one") -->
+
+**The ladder.** To compute k·P from u, keep two points, m·P and (m + 1)·P, which always differ by P. Read k's bits from
+the top. Each bit turns the pair into one for 2m or 2m + 1: one of the two is doubled, and the two are added. This is the
+**Montgomery ladder**. Doubling and this addition, **differential addition** (adding two points whose difference is
+known), both need only u. A u is kept as a ratio X/Z, as in [§6.3](#63-coordinates-affine-projective-jacobian), with
+Z = 0 for ∞:
+
+```text
+from (x₂ : z₂) = m·P, (x₃ : z₃) = (m + 1)·P, and u = u(P), with a24 = (A − 2)/4 = 121665:
+  A = x₂ + z₂     B = x₂ − z₂     C = x₃ + z₃     D = x₃ − z₃
+  2m·P:        x = A²·B²           z = E·(A² + a24·E)      where E = A² − B²
+  (2m + 1)·P:  x = (D·A + C·B)²    z = u·(D·A − C·B)²
+```
+
+The formulas shown double m·P; for the other bit, A² and B² come from (m + 1)·P. Which of the two is doubled is chosen by
+a mask, never a branch, and every one of the 255 steps does the same work. BytesCrypto does not swap the two points as
+the RFC's pseudocode does: the sum only changes sign, which its square removes, so the bit just selects what is doubled.
+<!-- src: RFC 7748 §5 (the ladder and a24); Bytes/Sources/BytesCrypto/X25519.swift ladder and its doc comment -->
+
+**Clamping.** Before use, five bits of the 32-byte private key are fixed: the lowest three are cleared, bit 255 is
+cleared, and bit 254 is set. The cleared low bits make the scalar a multiple of 8, the cofactor. The set top bit puts
+every scalar at the same length, so a ladder that started at the highest set bit would still take the same number of
+steps.
+<!-- src: RFC 7748 §5 (decodeScalar25519); Bytes/Sources/BytesCrypto/X25519.swift clamped -->
+
+**The cofactor and the all-zero check.** Besides the subgroup of order L there are a few points of **small order**, 1, 2,
+4, or 8. An attacker can send one as a public key. Because the scalar is a multiple of 8, it takes every such point to ∞,
+whose u comes out as 0, so nothing about the private key leaks. But the "shared secret" is then all zeros whatever the
+key, so BytesCrypto checks for that and throws (RFC 7748 §6.1 allows the check, and TLS 1.3 requires it, RFC 8446
+§7.4.2).
+<!-- src: Bytes/Sources/BytesCrypto/X25519.swift sharedSecret(with:) and its Throws -->
+
+**A small example.** v² = u³ + 76u² + u over GF(101) has 88 = 8 · 11 points (after rescaling v), a cofactor of 8 like
+Curve25519's. The point with u = 24 has order 11, and a24 = (76 − 2)/4 = 69 (mod 101). The scalar 40 = `101000` in
+binary is a toy clamped scalar: a multiple of 8 with its top bit set.
+
+<!-- viz: cf-ladder -->
+The ladder for k = 40 from u = 24, on v² = u³ + 76u² + u over GF(101):
+
+| Bit | m after the bit | u of m·P | u of (m + 1)·P |
+|---:|---:|---:|---:|
+| start | 0 | ∞ | 24 |
+| 1 | 1 | 24 | 47 |
+| 0 | 2 | 47 | 79 |
+| 1 | 5 | 22 | 22 |
+| 0 | 10 | 24 | ∞ |
+| 0 | 20 | 47 | 24 |
+| 0 | 40 | 56 | 79 |
+
+The result is u(40·P) = 56, which is also u(7·P), since 40 ≡ 7 (mod 11). Passing through ∞ needs no special case. As a key
+exchange with a second private scalar, 64: the public values are u(40·P) = 56 and u(64·P) = 47, and each side reaches the
+shared u = 79, as 40 · 47 and as 64 · 56. The point u = 0 has order 2, and the ladder takes it to 0.
+<!-- /viz -->
+<!-- src: work/cf-new.mjs "toy 101": the Edwards form −x² + y² = 1 + 12x²y² has 88 points, A = 76 by u = (1 + y)/(1 − y), B = 23 a square; the ladder table and shared values computed there -->
+
+**Public keys from the other curve's table.** The ladder works for any u. For the base point there is something faster.
+Curve25519 is the same group as a twisted Edwards curve ([§6.9](#69-edwards-curves-and-ed25519)), through
+
+```text
+u = (1 + y)/(1 − y)
+```
+
+and Ed25519's base point, with y = 4/5, maps to u = (1 + 4/5)/(1 − 4/5) = 9. So a public key is k times Ed25519's base
+point, computed from that curve's precomputed table, and then converted to u. BytesCrypto reduces the clamped scalar
+mod L first, which changes nothing for a point of order L.
+<!-- src: RFC 7748 §4.1 (the birational maps); Bytes/Sources/BytesCrypto/X25519.swift multiplyBase; 9 = the image of 4/5 checked in work/cf-new.mjs -->
+
+**The field.** p = 2²⁵⁵ − 19 is chosen for speed: 2²⁵⁵ ≡ 19 (mod p), so whatever a product has above bit 255 is
+multiplied by 19 and added back at the bottom. BytesCrypto holds an element in four 64-bit limbs, where 2²⁵⁶ ≡ 38, and
+needs no Montgomery form.
+<!-- src: Bytes/Sources/BytesCrypto/Curve25519Field.swift header, reduce and foldTop -->
+
+The APIs are [CRYPTO-OPTIMIZATION §2.14](CRYPTO-OPTIMIZATION.md#214-x25519-and-ed25519), and the techniques
+[§3.15](CRYPTO-OPTIMIZATION.md#315-x25519-and-ed25519).
+
+### 6.9 Edwards curves and Ed25519
+
+**Ed25519** ([RFC 8032](https://www.rfc-editor.org/rfc/rfc8032); FIPS 186-5 also approves it) is a signature scheme on
+**edwards25519**, a **twisted Edwards curve** over the same field:
+
+```text
+−x² + y² = 1 + d·x²·y²        d = −121665/121666 (mod p)
+```
+
+It is the same group as Curve25519's in other coordinates, with the same order 8·L, and its base point B has y = 4/5.
+<!-- src: RFC 8032 §5.1; RFC 7748 §4.1 -->
+
+**Complete addition.** One formula adds any two points:
+
+```text
+x₃ = (x₁·y₂ + y₁·x₂) / (1 + d·x₁·x₂·y₁·y₂)
+y₃ = (y₁·y₂ + x₁·x₂) / (1 − d·x₁·x₂·y₁·y₂)
+```
+
+The identity is the ordinary point (0, 1), and the negative of (x, y) is (−x, y). The denominators are never zero,
+because −1 is a square mod p and d is not. So doubling, adding a point to its negative, and adding the identity need no
+special case, unlike the formulas of [§6.1](#61-the-group-law): the law is **complete**, and code that has nothing to
+branch on leaks nothing. BytesCrypto works in **extended coordinates** (X : Y : Z : T), with x = X/Z, y = Y/Z, and
+T = X·Y/Z, so that no addition divides.
+<!-- src: RFC 8032 §5.1.4; Bytes/Sources/BytesCrypto/Ed25519.swift header ("complete on this curve (−1 is a square, d isn't)"), EdwardsPoint -->
+
+On the toy curve −x² + y² = 1 + 12x²y² over GF(101), the Edwards form of the example in
+[§6.8](#68-curve25519-and-x25519), the point B = (28, 9) has order 11. Adding B to itself with the formula gives
+2B = (25, 22), and adding B to that gives 3B = (99, 54): the same formula both times. The map u = (1 + y)/(1 − y) takes
+B's y = 9 to u = 24, the base point there.
+<!-- src: work/cf-new.mjs "toy 101" -->
+
+**Keys and signing.** The private key is a 32-byte **seed**. SHA-512 of the seed gives 64 bytes: the first half, clamped
+as X25519's scalar is, is the secret scalar s; the second half is a **prefix** used only to make nonces. The public key
+is A = s·B, **encoded** as y in 32 bytes with the low bit of x in the top bit. To sign a message M:
+
+```text
+r = SHA-512(prefix ‖ M) mod L          the nonce
+R = r·B
+k = SHA-512(R ‖ A ‖ M) mod L           the challenge
+S = (r + k·s) mod L
+signature = R ‖ S                      64 bytes
+```
+
+To verify, check that S < L, compute k the same way, and accept if S·B − k·A encodes to the signature's R. It works
+because S·B = r·B + k·s·B = R + k·A. BytesCrypto checks that equation as it stands, without multiplying both sides by the
+cofactor, which RFC 8032 §5.1.7 allows.
+<!-- src: RFC 8032 §5.1.5–§5.1.7; Bytes/Sources/BytesCrypto/Ed25519.swift PrivateKey.init(seed:), signature(for:), challenge, isValidSignature ("without the cofactor") -->
+
+On the toy curve, with s ≡ 7, A = 7B = (78, 24). Take a nonce r = 4, so R = 4B = (23, 24), and pretend the hash gives
+k = 5. Then S = (4 + 5 · 7) mod 11 = 6, and 6B = (84, 58) equals R + 5A.
+<!-- src: work/cf-new.mjs "toy 101"; r and k are made up -->
+
+**A deterministic nonce.** Ed25519's signature has no random input: one key and one message always give one signature.
+The nonce has the property [§6.7](#67-ecdsa-and-its-nonces) asks for: it is secret, because the prefix is, and it
+differs between messages, because the message is hashed into it. It is the same idea as RFC 6979's, built into the scheme
+from the start and with a simpler construction, and since r comes from 512 bits reduced mod L it has no usable bias. The
+price is the one §6.7 names: an attacker who can inject a fault while the same message is signed again gets two different
+S for one r. BytesCrypto hedges its ECDSA nonces with random bytes, but Ed25519's signature is the standard's
+deterministic one.
+<!-- src: RFC 8032 §5.1.6; Ed25519.swift signature(for:) doc comment ("deterministic"); FIPS 186-5 §7 -->
+
+The APIs are [CRYPTO-OPTIMIZATION §2.14](CRYPTO-OPTIMIZATION.md#214-x25519-and-ed25519), and the techniques
+[§3.15](CRYPTO-OPTIMIZATION.md#315-x25519-and-ed25519).
+
+### 6.10 P-521
+
+**P-521** (secp521r1) is the largest of NIST's prime curves: the same short Weierstrass form with a = −3 as
+[§6.2](#62-p-256-and-p-384)'s two, prime order n, cofactor 1, and ECDSA with SHA-512. A coordinate or scalar is 66
+bytes. Everything in §6.1 to §6.7 applies; what differs is the arithmetic. BytesCrypto's type is `P521`.
+<!-- src: Bytes/Sources/BytesCrypto/P521.swift header and P521 doc comment; SP 800-186 -->
+
+**The prime is 2⁵²¹ − 1**, a **Mersenne prime**: all 521 bits are ones. Then 2⁵²¹ ≡ 1 (mod p), so a product split at
+bit 521 into h·2⁵²¹ + l is congruent to h + l. Reduction is a shift and an add, with no multiplication by the modulus and
+no Montgomery form. With the small Mersenne prime 2¹³ − 1 = 8191:
+
+```text
+5000 · 7000 = 35,000,000 = 4272 · 2¹³ + 3776
+4272 + 3776 = 8048 = 35,000,000 mod 8191
+```
+<!-- src: work/cf-new.mjs "mersenne" -->
+
+**The limbs.** 521 bits would fill nine 64-bit words with 55 bits to spare in the last. BytesCrypto instead holds an
+element in nine limbs of 58 bits, the top one 57, which is 8 · 58 + 57 = 521. The six spare bits of each word take the
+carries of an addition without passing them on at once, and a product of two limbs is small enough that a whole column of
+nine can be summed in 128 bits. A column that falls past the ninth limb has weight 2^(58·9) = 2⁵²² ≡ 2 times its place
+nine limbs lower, so it is folded back doubled, before any carry. A product is 81 limb multiplications, a square 45.
+<!-- src: Bytes/Sources/BytesCrypto/P521Field.swift header, * and squared -->
+
+The scalars mod n have no such shape, and run in Montgomery form on nine 64-bit limbs
+([§2.3](#23-montgomery-form)). One case differs in scalar multiplication too: n ≡ 9 (mod 32), so unlike P-256 and P-384
+the last window's addition can be a doubling ([§6.3](#63-coordinates-affine-projective-jacobian)); the doubling is
+computed and selected there.
+<!-- src: P521Field.swift header (scalars); P521.swift header ("n ≡ 9 mod 32"); n mod 32 = 9 checked in work/cf-new.mjs -->
+
+The APIs are [CRYPTO-OPTIMIZATION §2.15](CRYPTO-OPTIMIZATION.md#215-p-521), and the techniques
+[§3.16](CRYPTO-OPTIMIZATION.md#316-p-521-nine-limbs-of-58-bits).
+
 ## 7. RSA, HPKE, certificates, and TLS 1.3
 
-The primitives of sections 3 to 6 meet in four larger pieces: RSA signatures, hybrid public-key encryption, certificates,
-and the TLS 1.3 key schedule and record layer. Each is described here only as far as BytesCrypto implements it. RSA is
-verification only; HPKE is base mode over P-256; certificates are parsed and their signatures checked, but chains are
+The primitives of sections 3 to 6 meet in larger pieces: RSA signatures, hybrid public-key encryption, certificates, the
+TLS 1.3 key schedule and record layer, and a key encapsulation mechanism that quantum computers are not known to break.
+Each is described here only as far as BytesCrypto implements it. RSA is signatures only; HPKE is base mode over P-256; certificates are parsed and their signatures checked, but chains are
 not validated; TLS 1.3 is the key schedule and the record layer, without the handshake messages. The arithmetic is
 section 2's, the hashes and KDFs are section 5's, and the curves are section 6's.
 
@@ -2430,9 +2792,9 @@ signatures into a third (s₁·s₂ is a signature on m₁·m₂). Real signatur
 hash of the message (section 7.2), and real moduli have 2048 bits or more.
 
 Verification uses only public values: the key, the signature, and the message. So it may run in variable time, branching
-on the exponent's bits and on comparisons, and BytesCrypto's does. Signing uses d and would have to run in constant time
-(section 9); BytesCrypto does not implement RSA signing or RSA encryption. It accepts moduli of 1024
-to 4096 bits (`RSA.PublicKey.minimumModulusBitCount`, `maximumModulusBitCount`) and odd exponents from 3 to 2⁶⁴ − 1
+on the exponent's bits and on comparisons, and BytesCrypto's does. Signing uses d, so it has to run in constant time
+(section 9). BytesCrypto signs with moduli of 2048 to 4096 bits, and does not implement RSA encryption. To verify, it
+accepts moduli of 1024 to 4096 bits (`RSA.PublicKey.minimumModulusBitCount`, `maximumModulusBitCount`) and odd exponents from 3 to 2⁶⁴ − 1
 (`RSA.PublicKey.init(modulus:publicExponent:)`).
 
 **Why e = 65537.** Verification costs one squaring per bit of e below its top bit, plus one multiplication per 1 bit
@@ -2591,8 +2953,9 @@ base b, about 2 in 2⁶⁴ steps here, for random input. A test that only used r
 tests use Hacker's Delight's divmnu case, whose normalized top limbs reach it every time; removing the add-back makes
 that test fail.
 
-With division, parsing a key costs 0.12–0.15 µs (2048 to 4096 bits), 0.42–0.45x BoringSSL's parse, and parse-and-verify
-is within 7–12% of BoringSSL (M1 Max).
+When the division came in, parsing a key cost 0.12–0.15 µs (2048 to 4096 bits), 0.42–0.45x BoringSSL's parse (M1 Max). In
+the latest run (M1 Max, under load) parsing takes 0.52 to 0.59 of BoringSSL's time, and parsing and verifying 0.79 to 0.98.
+<!-- src: raw rows of CryptoComparison/RESULTS.md "2026-12-24: every other method" (crypto-night.noindex/new1.txt) -->
 <!-- src: CryptoComparison/RESULTS.md "2026-11-28: phase 4, RSA (baseline cmp-phase4-rsa-division)" (M1 Max): public key parse before 6.4 / 13 / 22 µs, Bytes 0.124 / 0.133 / 0.145, ratio 0.42 / 0.44 / 0.45; "parse-and-verify, the common case, is within 7–12% of BoringSSL"; Bytes/Sources/BytesCrypto/RSA.swift RSAModulus.toMontgomery (m significant limbs; the D3 loop `while !rOverflowed`) and divide doc comments; the add-back's probability: Knuth, The Art of Computer Programming, vol. 2, §4.3.1 (Algorithm D and its analysis), not opened for this document; LESSONS.md "Constructed inputs reach 'rare' branches" says "about once in 2⁶⁴ steps" -->
 
 Leaving Montgomery form needs no product at all: REDC of x̄ alone is x̄·R⁻¹ = x, a Montgomery product with 1 without its
@@ -2776,11 +3139,70 @@ field equal to its `DEFAULT` written out. It does not check the order of `SET OF
 
 `isSigned(by:)` checks one signature: the certificate's, with the issuer's key. It accepts RSA PKCS #1 v1.5 with SHA-1,
 SHA-224, SHA-256, SHA-384, or SHA-512 (parameters `NULL` or absent, as RFC 4055 lets verifiers accept); RSASSA-PSS with
-SHA-256, SHA-384, or SHA-512 and MGF1 over the same hash; and ECDSA with SHA-256, SHA-384, or SHA-512 over a P-256 or
-P-384 key. Anything else returns false. Everything around one signature is the caller's: names, validity periods, basic
-constraints and key usage, and trusting the root by its identity; the example in its documentation does these for a `.xip`
-archive's leaf, intermediate, and root. Path building, revocation, and name constraints are **not implemented**.
-<!-- src: Bytes/Sources/BytesCrypto/X509Certificate.swift isSigned(by:) (doc comment and body: RSA.DigestAlgorithm(signatureAlgorithm:), NULL-or-absent parameters per RFC 4055, rsassaPSS with maskDigestAlgorithm == digestAlgorithm and SHA-256/384/512 only, ecdsaWithSHA256/384/512 with prime256v1 or secp384r1); X509Validator: Writeups/Codecs-Crypto-Plan-2026-11-28.md, phase 5 and decision 9 -->
+SHA-256, SHA-384, or SHA-512 and MGF1 over the same hash; ECDSA with SHA-256, SHA-384, or SHA-512 over a P-256, P-384,
+or P-521 key; and Ed25519. Anything else returns false. Everything around one signature is the caller's: names, validity
+periods, basic constraints and key usage, and trusting the root by its identity; the example in its documentation does
+these for a `.xip` archive's leaf, intermediate, and root. For a TLS server's chain, BytesTLS's `CertificateVerifier`
+builds the path and checks all of these, name constraints included. It checks revocation too, but only on request, as
+follows.
+<!-- src: Bytes/Sources/BytesCrypto/X509Certificate.swift isSigned(by:) (doc comment and body: RSA.DigestAlgorithm(signatureAlgorithm:), NULL-or-absent parameters per RFC 4055, rsassaPSS with maskDigestAlgorithm == digestAlgorithm and SHA-256/384/512 only, ecdsaWithSHA256/384/512 with prime256v1, secp384r1, or secp521r1, ed25519); BytesTLS/CertificateVerifier.swift doc comment -->
+
+**Revocation.** A certificate is good until its `notAfter`, unless its issuer withdraws it earlier, for example because
+the private key leaked. Withdrawing it is **revocation**, and the certificate itself can't say that it happened: the
+news has to come in a second signed statement. There are two kinds.
+
+A **certificate revocation list** (**CRL**, [RFC 5280](https://www.rfc-editor.org/rfc/rfc5280) §5) is one DER document
+from a CA: its name, when the list was made (`thisUpdate`), when the next one is due (`nextUpdate`), and the serial
+number of every certificate it has revoked, each with a date and perhaps a reason. The signature covers that whole body,
+the TBSCertList, so nobody can add an entry, drop one, or change a date. A valid signature from the right key proves
+that the issuer published exactly this list. A serial number on it is revoked. A serial number that is missing was not
+revoked when the list was made, which says nothing about what happened since. An old list's signature stays valid, so
+the dates have to be checked as well.
+
+An **OCSP response** ([RFC 6960](https://www.rfc-editor.org/rfc/rfc6960)) answers about particular certificates instead
+of listing all the revoked ones. It names each by its serial number and by hashes of the issuer's name and key, and
+says **good**, **revoked**, or **unknown**, with its own `thisUpdate` and `nextUpdate`. The signature covers the
+response data, those statements included, and is made by the issuer or by a certificate the issuer has made a
+responder; the outer status that says whether there is an answer at all is not signed. A good statement proves that the
+responder vouched for that certificate as of `thisUpdate`. It can be shown again later, even after the certificate
+has been revoked, so its dates have to be checked too. A TLS server can send such a response with its certificate, which is called **stapling**
+([RFC 6066](https://www.rfc-editor.org/rfc/rfc6066) §8), so that the client does not have to ask anyone.
+<!-- src: RFC 5280 §5.1; RFC 6960 §4.2; RFC 6066 §8 -->
+
+**What BytesTLS checks.** Both checks are off unless you turn them on, and neither fetches anything.
+
+- **Lists.** `CertificateVerifier.revocationLists` is nil by default. Given a `RevocationLists`, which you fill from PEM
+  or DER, `verify` wants for every certificate of the path below the root a list that its issuer signed, that is in
+  force at the time you pass, that covers certificates of that kind, and that does not name it. A missing or expired
+  list is a failure, not a warning, and a path must then end in a self-signed certificate of the trust store. Delta
+  lists are skipped, and indirect lists are not used.
+- **A stapled response.** Set `TLSClientConfiguration.requestsCertificateStatus`, then call `verifyStatus` after `verify`;
+  `verify` does not do it for you. It refuses a missing response, one that is not signed by the leaf's issuer or a
+  responder the issuer certified, one about another certificate, one dated more than 300 seconds in the future or more
+  than four days ago, one past its `nextUpdate`, and any answer but good. It looks at the leaf only, not at the intermediates.
+
+So there is no soft failure: once a check is asked for, having no answer is a refusal. And without the request there is
+no revocation check at all.
+<!-- src: BytesTLS/RevocationLists.swift (RevocationLists doc comment and checking); BytesTLS/CertificateVerifier.swift revocationLists; BytesTLS/TLSClientHandshake.swift requestsCertificateStatus; BytesTLS/CertificateStatus.swift verifyStatus, statusTimeTolerance, maximumStatusAge; BytesCrypto/X509RevocationList.swift; BytesCrypto/OCSPResponse.swift -->
+`X509RevocationList` and `OCSPResponse` are the parsed forms, borrowed views of the DER like `X509Certificate`. Their
+`isSigned(by:)` checks the signature only; the dates, the signer's right to sign, and what the statement covers are what
+BytesTLS adds, so use it rather than these two types alone.
+<!-- src: X509RevocationList.swift doc comments on the type and lookUp; OCSPResponse.swift -->
+
+**Private key files.** A private key often arrives encrypted under a password. `PrivateKeyPEM` reads the first private
+key of a PEM text, in PKCS #8, SEC 1, or PKCS #1 form, encrypted or not, and returns PKCS #8 or the block's own DER;
+`PKCS12` reads a **PKCS #12** file ([RFC 7292](https://www.rfc-editor.org/rfc/rfc7292), `.p12` or `.pfx`), a container of
+keys and certificates, checking its MAC over the password when it has one (a file without one is accepted). Both only
+read. The bytes they return are secrets for you to clear (`secureZero`, `clearPrivateKeys()`). The password goes through
+PBKDF2 or scrypt ([§5.5](#55-pbkdf2)) or, for older files, PKCS #12's own derivation, and both types cap the work a
+file may ask for.
+
+Files written by OpenSSL before 3.0 or by macOS Keychain Access use **triple DES** (DES applied three times to 8-byte
+blocks) or **RC2**, sometimes with a 40-bit key. BytesCrypto decrypts both, only for reading such files, and keeps them
+internal. Don't take them for anything else: their blocks are small, a 40-bit key can be searched outright, and these
+implementations look up tables by secret values, so they are not constant time. To protect something new, use
+`AESGCM` or `ChaCha20Poly1305`.
+<!-- src: PrivateKeyPEM.swift decode, decrypt; PKCS12.swift init (MAC checked only when present), clearPrivateKeys; PasswordEncryption.swift header, Password.spend (ten million iterations), deriveKey (scrypt limits); LegacyCiphers.swift header -->
 
 ### 7.6 TLS 1.3: the key schedule and the record layer
 
@@ -2788,7 +3210,8 @@ TLS 1.3 ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446)) has a handshake, wh
 layer**, which protects data with them. BytesCrypto implements what a TLS 1.3 implementation derives and protects with:
 the cipher suites, the **key schedule** (§7.1), traffic keys (§7.3) and their updates (§7.2), the **transcript hash**
 (§4.4.1), and the record layer (§5). It does not build or parse handshake messages, do the (EC)DHE, or verify
-certificates: an application supplies the shared secret and the transcript hashes from its own handshake. Our tests replay [RFC 8448](https://www.rfc-editor.org/rfc/rfc8448) §3's trace byte for byte: every secret of
+certificates: an application supplies the shared secret and the transcript hashes from its own handshake, or uses the
+package's BytesTLS module, whose client does all of that (see the end of this section). Our tests replay [RFC 8448](https://www.rfc-editor.org/rfc/rfc8448) §3's trace byte for byte: every secret of
 the schedule and every protected record.
 <!-- src: TLSTests.rfc8448KeySchedule, rfc8448Records -->
 
@@ -2805,6 +3228,7 @@ Derive-Secret(Secret, Label, Messages) = HKDF-Expand-Label(Secret, Label, Transc
 ```mermaid
 flowchart TD
     PSK["PSK, or 0"] --> ES["Early Secret = Extract(0, PSK)"]
+    ES --> EARLY["c e traffic (early data)"]
     ES --> D1["Derive-Secret(., derived, empty)"]
     D1 --> HS["Handshake Secret = Extract(., (EC)DHE)"]
     DHE["(EC)DHE shared secret"] --> HS
@@ -2855,6 +3279,290 @@ made from a traffic secret updates its keys itself one record before the limit, 
 refuses at the limit.
 <!-- src: Bytes/Sources/BytesCrypto/TLS.swift TLSCipherSuite.recordLimit (23_726_566, "⌊2^24.5⌋"; UInt64.max for ChaCha20-Poly1305); Bytes/Sources/BytesCrypto/TLSRecord.swift needsKeyUpdate (sequence ≥ recordLimit − 1), sealRecord, seal (guard sequence < recordLimit else internalError); RFC 8446 §5.5; ⌊2^24.5⌋ = 23,726,566 checked in probes/cf-c/vectors.mjs -->
 
+**The client built on it.** BytesTLS's `TLSClientConnection` runs the handshake over these pieces, with no I/O of its
+own, and also has a TLS 1.2 client. Three things it does have conditions worth knowing:
+
+- **A client certificate** (`TLSClientIdentity`: a chain and its private key) is sent only if the server asks during the
+  handshake. A request after the handshake is not offered.
+- **Resumption** (`TLSSessionTicket`) goes on from an earlier connection to the same server without a certificate, so
+  it is only as trustworthy as the check made on the first one. Use a ticket once. What it protects differs by version,
+  as below.
+- **Early data** (0-RTT) is TLS 1.3 only, and is sent only if you ask for it. It can be replayed by whoever records it,
+  so it is for requests that are harmless to repeat, and whoever later learns the ticket's key can read it.
+<!-- src: BytesTLS/TLSClientIdentity.swift doc comment; TLSSessionTicket.swift doc comment; TLSEarlyData.swift header comment; TLSClientHandshake.swift requestsTickets, offersEarlyData; TLS12ClientConnection.swift -->
+
+**Forward secrecy** means that a long-lived secret that leaks later does not open connections recorded earlier.
+
+- **TLS 1.3 resumption** uses the ticket's key as the PSK and always does a new (EC)DHE as well (the mode called
+  `psk_dhe_ke`), so the ticket's key alone does not open the resumed connection. The lifetime is what the server says,
+  at most seven days, and seven days after the full handshake there has to be another, however often the ticket was
+  renewed.
+- **TLS 1.2 resumption** is by a ticket ([RFC 5077](https://www.rfc-editor.org/rfc/rfc5077)) or by a session ID that the
+  server remembers ([RFC 5246](https://www.rfc-editor.org/rfc/rfc5246) §7.3). Either way there is no new key exchange:
+  the **master secret** is the earlier session's, and only the two hellos' random values make the record keys new.
+  Whoever learns that secret, for example through the server's ticket key, can read every connection of the session.
+  BytesTLS keeps and resumes only sessions that have the **extended master secret**
+  ([RFC 7627](https://www.rfc-editor.org/rfc/rfc7627)), which ties the master secret to the handshake that made it. It
+  keeps a session for the server's lifetime hint, two hours if there is none, and never more than a day after the full
+  handshake.
+<!-- src: BytesTLS/TLSSessionTicket.swift header comment, maximumLifetime, isExpired; TLSClientHandshake.swift pskKeyExchangeModes; BytesTLS/TLS12Resumption.swift header comment, resume12, keepSession12, TLS12Session.maximumLifetime (86400) and usualLifetime (7200) -->
+
+**Early data over QUIC** works too. TLS over TCP sends it as records under the **client early traffic secret** (label
+"c e traffic", from the ticket's key and the ClientHello). QUIC ([RFC 9001](https://www.rfc-editor.org/rfc/rfc9001)
+§4.6) takes the same secret, expands its own packet and header protection keys from it, and sends **0-RTT packets**;
+once the handshake has its 1-RTT keys, data goes under those ([§7.9](#79-quic-packet-and-header-protection)). BytesQUIC's client does this with a ticket that came over
+QUIC and allows it, within the limits the server gave then. If the server refuses, the streams' data is sent again after
+the handshake.
+<!-- src: BytesTLS/TLSEarlyData.swift (TLSEarlyData.init, "c e traffic"; earlySecret); BytesQUIC/EarlyData.swift startEarlyData, refuseEarlyData; BytesQUIC/PacketSpace.swift setSendKeys; BytesCrypto/QUICPacketProtection.swift ("quic key", "quic hp"); BytesQUIC/Sending.swift (LongType.zeroRTT) -->
+
+### 7.7 RSA signing and the Chinese remainder theorem
+
+**Signing** is s = mᵈ mod n, where m is the encoded message of [§7.2](#72-padding-pkcs-1-v15-and-pss) and d the private
+exponent. BytesCrypto signs with PKCS #1 v1.5 and PSS (`RSA.PrivateKey`), PSS with a random salt. d is about as long as n,
+so this is thousands of multiplications of full size, where verification with e = 65537 needs 17.
+<!-- src: Bytes/Sources/BytesCrypto/RSASigning.swift header and PrivateKey; RFC 8017 §8.1.1, §8.2.1 -->
+
+**The Chinese remainder theorem** (CRT) says that a number below p·q is fixed by its remainders mod p and mod q. So the
+signer, who knows the primes, computes the two remainders separately and puts them together (RFC 8017 §5.2.1):
+
+```text
+dp = d mod (p − 1),  dq = d mod (q − 1),  qInv = q⁻¹ mod p        (stored in the key)
+sp = m^dp mod p
+sq = m^dq mod q
+h  = qInv · (sp − sq) mod p
+s  = sq + q·h
+```
+
+Each half works on numbers half as long, so one multiplication costs a quarter, and with an exponent half as long, so
+there are half as many. Two halves at an eighth each make the whole about four times as fast. With the toy key of
+[§7.1](#71-rsa), signing m = 65: dp = 2753 mod 60 = 53, dq = 2753 mod 52 = 49, qInv = 38, sp = 39, sq = 5,
+h = 38 · (39 − 5) mod 61 = 11, and s = 5 + 53 · 11 = 588, as before.
+<!-- src: RFC 8017 §5.2.1; RSASigning.swift RSAModulus.crt; numbers computed in work/cf-new.mjs "crt" -->
+
+**The fault attack and the check.** CRT has a sharp edge. Suppose a hardware fault or a bug makes one half wrong, say sq
+is 6 where it should be 5. The result s′ = 1808 is still right mod p and wrong mod q, so s′ᵉ − m is divisible by p and
+not by q, and anyone who sees s′ and m computes
+
+```text
+gcd(1808¹⁷ mod 3233 − 65, 3233) = gcd(1342, 3233) = 61 = p
+```
+
+One faulty signature factors the key (Boneh, DeMillo, and Lipton, 1997). So before returning s, BytesCrypto raises it to
+e, compares with m, and throws away a signature that does not match. The check costs one verification, which is small
+next to the signing.
+<!-- src: RSASigning.swift header ("so that a fault in the arithmetic (Boneh, DeMillo, and Lipton's attack on CRT) can't leak a prime") and sign; Boneh, DeMillo, Lipton, "On the Importance of Checking Cryptographic Protocols for Faults", EUROCRYPT 1997; numbers in work/cf-new.mjs "fault" -->
+
+**Windows read by masks.** The exponents dp and dq are secret, so square-and-multiply, which multiplies only on 1 bits,
+is out. Each half uses a **fixed window** of 5 bits ([§6.4](#64-scalar-multiplication)): a table of the base's powers 0 to
+31, then for every window five squarings and one product. The windows cover every bit the prime's limbs hold, not just
+the bits of the exponent, so the count does not depend on the key's value; and the wanted power is read by visiting all
+32 entries under masks ([§9.2](#92-techniques)). The Montgomery steps are those of
+[§7.3](#73-rsa-in-montgomery-form-and-entering-it-by-division) in a constant-time form. There is no **blinding** (multiplying the input by a random value so that the exponentiation works on numbers the
+attacker does not know): the defence is only that nothing branches on or indexes by a secret.
+<!-- src: RSASigning.swift header and privatePower -->
+
+**The final subtraction.** A Montgomery step computes t = (a·b + m·p)/R, where R = 2^(64L) for L limbs and m < R. Usually
+a and b are below p, t is below 2p, and one subtraction of p brings it below p. Inside signing's exponentiation
+BytesCrypto asks for less: a result below R that is congruent to t. The argument in the source is that for a and b below
+R, t < R + p; so p is subtracted, under a mask, only when t has a bit above its L limbs, and either way the result is
+below R and can be the next operand. An independent review derived this bound separately and tested it at the bounds with
+no differences from another big-integer implementation. It remains a written argument with tests, not a machine-checked
+proof. The last step takes the value out of Montgomery form, (y + m·p)/R with y below R,
+which is at most p; one more masked subtraction, after a comparison that does not branch, makes it less than p.
+<!-- src: RSA.swift, RSALimbs.Finish (withinLimbs); RSASigning.swift, privatePower's comments; RSA.swift finishConstantTime -->
+
+The APIs are [CRYPTO-OPTIMIZATION §2.6](CRYPTO-OPTIMIZATION.md#26-rsa-and-rsa-pss), and the techniques
+[§3.18](CRYPTO-OPTIMIZATION.md#318-rsa-signing).
+
+### 7.8 ML-KEM: key encapsulation on lattices
+
+A large enough quantum computer would compute discrete logarithms and factor, which ends ECDH, ECDSA, and RSA.
+**ML-KEM** ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)) replaces key agreement with a problem no quantum
+algorithm is known to solve. BytesCrypto implements one of its sizes, `MLKEM768`.
+<!-- src: Bytes/Sources/BytesCrypto/MLKEM.swift header -->
+
+**A KEM** (key encapsulation mechanism) has three operations. **Key generation** makes a public and a private key.
+**Encapsulation** takes a public key and returns a fresh random shared secret together with a **ciphertext**.
+**Decapsulation** takes the private key and the ciphertext and returns the same secret. It is not Diffie–Hellman: the two
+sides do not contribute symmetric key pairs; one side makes the secret and wraps it for the other. HPKE's DHKEM
+([§7.4](#74-hpke-rfc-9180-base-mode)) is a KEM built from ECDH.
+
+**Learning with errors.** Take a public random matrix A and a secret vector s of numbers modulo q, and publish
+t = A·s. Anyone can recover s from A and t by Gaussian elimination. Now publish t = A·s + e, where e is a secret vector
+of small random errors. The equations are each slightly wrong, elimination magnifies the errors into nonsense, and no
+efficient way to find s is known: that is **learning with errors** (LWE). **Module** LWE makes each entry of A, s, and e
+a polynomial instead of a number, which packs many equations into little space.
+
+**Encrypting a bit**, with numbers instead of polynomials and q = 97:
+
+```text
+A = [13 58; 71 29],  s = (1, −1),  e = (1, 0)
+t = A·s + e = (53, 42)                          the public key, with A
+
+the sender picks small y = (1, 1), e₁ = (0, 1), e₂ = −1:
+u = Aᵀ·y + e₁ = (84, 88)
+v = t·y + e₂ + bit · 49                         49 ≈ q/2
+  bit 0: v = 94        bit 1: v = 46
+
+the owner of s computes w = v − s·u = v − (84 − 88):
+  bit 0: w = 1, near 0      bit 1: w = 50, near q/2
+```
+
+It works because v − s·u equals the message term plus e·y + e₂ − s·e₁: products and sums of small numbers, which stay
+small. Without s, u and v are just more noisy equations.
+<!-- src: work/cf-new.mjs "lwe"; a toy, far too small to be secure -->
+
+**ML-KEM-768's ring.** A polynomial has 256 coefficients modulo q = 3329, and products are taken modulo X²⁵⁶ + 1: a term
+that reaches X²⁵⁶ comes back with its sign changed. The matrix is 3 × 3 polynomials, s, e, y, and e₁ are three each, and
+each small coefficient, from −2 to 2, is the difference of two bit counts, two bits each. A message is 256 bits, one per
+coefficient. The matrix is not sent: the public key carries a 32-byte seed ρ, and each side expands it by SHAKE128
+([§5.7](#57-sha-3-and-the-sponge)), dropping the 12-bit values of 3329 or more (**rejection sampling**). BytesCrypto's
+private key keeps its expanded matrix, so that decapsulating does not make it again. The noise comes from SHAKE256.
+<!-- src: FIPS 203; Bytes/Sources/BytesCrypto/MLKEM.swift Storage; Bytes/Sources/BytesCrypto/MLKEMScheme.swift rank; MLKEMSampling.swift noise (η = 2), reject, matrixPair -->
+
+**The number-theoretic transform** (NTT) is what makes polynomial products cheap. It is the Fourier transform done with
+integers mod q: split X²⁵⁶ + 1 into small factors, work modulo each factor separately, and put the results back together,
+which is the Chinese remainder theorem again. A tiny version with q = 17 and X⁴ + 1: since 4² = 16 ≡ −1,
+
+```text
+X⁴ + 1 = (X² − 4)·(X² + 4)        (mod 17)
+
+a = 1 + 2X + 3X² + 4X³,  b = 5 + 6X + 7X² + 8X³
+
+transform: replace X² by 4, and by −4
+  a → (13 + X,      6 + 3X)
+  b → (16 + 4X,    11 + 8X)
+multiply pair by pair, each a small product
+  (13 + X)(16 + 4X)   mod X² − 4  =  3
+  (6 + 3X)(11 + 8X)   mod X² + 4  =  4 + 13X
+transform back
+  a·b mod X⁴ + 1  =  12 + 15X + 2X² + 9X³
+```
+
+The same result comes from the 16 products of the schoolbook method. ML-KEM's q has a 256th root of unity, 17, so
+X²⁵⁶ + 1 splits into 128 factors of degree 2; the transform takes seven layers, and a product in the transformed form is
+128 small ones. Keys and the matrix stay transformed.
+<!-- src: FIPS 203 §4.3 (algorithms 9–12); Bytes/Sources/BytesCrypto/MLKEMRing.swift transform, product ("modulo X² − ζ"), MLKEMTables.swift header (17); toy product computed both ways in work/cf-new.mjs "ntt" -->
+
+**Compression.** A ciphertext's coefficients do not need all 12 bits, because decryption tolerates noise. Compression to
+d bits is round(2^d·x / q) mod 2^d, and decompression round(q·y / 2^d): 1234 becomes 380 in 10 bits and comes back as
+1235, or 6 in 4 bits and comes back as 1248. ML-KEM-768 keeps 10 bits of u and 4 of v. Decoding a message bit is the same
+operation with d = 1: it asks whether w is nearer q/2 than 0. On secret values the division by q must not be a division
+instruction, whose time can depend on the value, so BytesCrypto multiplies by a constant and corrects with masks. The
+sizes follow: a public key is 3 · 384 + 32 = 1184 bytes and a ciphertext 3 · 320 + 128 = 1088.
+<!-- src: FIPS 203 §4.2.1; MLKEMRing.swift header, compressedLarge, compressedSmall; MLKEM.swift publicKeyByteCount, ciphertextByteCount; values in work/cf-new.mjs "cmp" -->
+
+**The Fujisaki-Okamoto transform.** The encryption above is secure only against someone who watches. An attacker who may
+submit altered ciphertexts and see how the owner reacts can learn s piece by piece. The cure is to make encryption
+deterministic and check it. Encapsulation picks a random message m and derives from it, and from the public key's hash,
+both the shared secret and all the randomness of the encryption:
+
+```text
+encapsulate:  (K, coins) = SHA3-512(m ‖ H(public key))          H = SHA3-256
+              c = Encrypt(public key, m, coins)                 the secret is K
+
+decapsulate:  m′ = Decrypt(private key, c)
+              (K′, coins′) = SHA3-512(m′ ‖ H(public key))
+              c′ = Encrypt(public key, m′, coins′)              encrypted again
+              secret = K′ if c′ = c, else SHAKE256(z ‖ c)
+```
+
+A ciphertext that was not made honestly does not re-encrypt to itself. Decapsulation then does not report an error: it
+returns a secret derived from z, 32 random bytes kept in the private key, and the ciphertext. This is **implicit
+rejection**: the attacker cannot tell the two cases apart, and whatever is encrypted under that secret simply fails.
+BytesCrypto compares all of both ciphertexts and chooses the secret with a mask.
+<!-- src: FIPS 203 §6 and §7 (algorithms 16–21); MLKEMScheme.swift encapsulate, decapsulate, differenceMask, select; MLKEM.swift decapsulate doc comment -->
+
+**The hybrid in TLS.** ML-KEM is newer than the curves, so TLS uses both at once. In the group `X25519MLKEM768`, the
+client sends an ML-KEM public key followed by an X25519 public key, 1184 + 32 bytes. The server answers with an ML-KEM
+ciphertext followed by its X25519 key, 1088 + 32 bytes. The shared secret fed to TLS's key schedule
+([§7.6](#76-tls-13-the-key-schedule-and-the-record-layer)) is the ML-KEM secret followed by the X25519 one, 64 bytes, so
+an attacker has to break both. BytesTLS may send the same X25519 key as a share of its own, for servers without the
+hybrid.
+<!-- src: Bytes/Sources/BytesTLS/TLSKeyShares.swift appendPublicKey (ML-KEM's key, then X25519's); TLSClientHandshake.swift sharedSecret (ciphertext then key; SharedSecret(encapsulated, secret)) and the initializer's shares; TLSMessages.swift x25519MLKEM768 = 0x11EC -->
+
+The APIs are [CRYPTO-OPTIMIZATION §2.16](CRYPTO-OPTIMIZATION.md#216-ml-kem-768), and the techniques
+[§3.17](CRYPTO-OPTIMIZATION.md#317-ml-kem-768).
+
+### 7.9 QUIC packet and header protection
+
+**QUIC** ([RFC 9000](https://www.rfc-editor.org/rfc/rfc9000)) carries a connection in UDP packets. It takes its
+handshake and secrets from TLS 1.3 ([§7.6](#76-tls-13-the-key-schedule-and-the-record-layer)) but has no records: each
+packet is protected on its own ([RFC 9001](https://www.rfc-editor.org/rfc/rfc9001) §5), because packets can be lost or
+arrive in any order. BytesCrypto implements version 1's protection, and BytesQUIC, a client, uses it.
+<!-- src: RFC 9001 §5; BytesCrypto/QUICPacketProtection.swift header -->
+
+**Packet keys.** From each direction's traffic secret, HKDF-Expand-Label (with an empty context) makes three values: the
+AEAD key (label "quic key"), a 12-byte IV ("quic iv"), and the **header protection** key ("quic hp"). The AEAD is the
+cipher suite's, AES-GCM or ChaCha20-Poly1305. Every packet has a **packet number**, never used twice under one key. The
+nonce is the IV XOR the number, written big-endian in the IV's last 8 bytes, as for a TLS record's sequence number. The
+header only carries the number's low 1 to 4 bytes, and the receiver reconstructs the rest from what it has seen. The
+header, packet number included, is the associated data: the AEAD authenticates it without encrypting it, so a changed
+header fails the tag.
+<!-- src: QUICPacketProtection.swift QUICPacketKeys init, nonce, seal, open; BytesQUIC/PacketHeader.swift decodeNumber; RFC 9001 §5.1, §5.3 -->
+
+**Header protection** hides the packet number and a few bits of the first byte (among them the number's length and the
+key phase below) from observers, so that they can't track packets or depend on those fields. It is applied after the
+AEAD. A **sample** of 16 ciphertext bytes, starting 4 bytes after the start of the packet number whatever its real
+length, goes through the header protection key to make a **mask**:
+
+- with the AES suites, the mask is AES of the sample, one block;
+- with ChaCha20, the sample's first 4 bytes are the block counter and the other 12 the nonce, and the mask is the start
+  of that keystream block.
+
+Mask byte 0 is XORed into the low 4 bits of a long header's first byte, or the low 5 of a short header's; the next bytes
+into the packet number's. A **long header** is used during the handshake and for early data, a **short header** after it.
+The receiver samples first, unmasks the first byte, learns the number's length, then unmasks the number. The key changes
+with neither the packet nor key updates, and the sample, being ciphertext, differs from packet to packet.
+<!-- src: RFC 9001 §5.4; QUICPacketProtection.swift QUICHeaderProtection.mask(sample:); BytesQUIC/Receiving.swift openPacket; BytesQUIC/Sending.swift finishPacket -->
+
+**Initial packets** are the first ones, sent before there is any shared secret. Their keys come from the destination
+connection ID in the client's first packet and a fixed salt that the RFC prints: HKDF-Extract, then the labels "client
+in" and "server in", with AES-128-GCM. Both inputs are public, so anyone who sees that packet can derive the keys. They
+give **no secrecy**. What they do is catch corruption and keep out senders who have not seen that first packet. After a Retry the client starts again with the server's new connection ID.
+<!-- src: RFC 9001 §5.2; QUICPacketProtection.swift QUICInitialProtection.secrets; BytesQUIC/Receiving.swift receiveRetry -->
+
+**The Retry tag.** A server may answer the first packet with a **Retry**, asking the client to send again with a token.
+It ends in a 16-byte tag: AES-128-GCM with a key and nonce printed in the RFC, no plaintext, and as associated data the
+original connection ID (its length first) followed by the Retry packet without the tag. Anyone can compute it, so it
+authenticates nobody. It catches corruption, and shows that the sender saw the client's first packet.
+<!-- src: RFC 9001 §5.8; QUICPacketProtection.swift retryTag; BytesQUIC/Receiving.swift receiveRetry (tag compared in constant time, one Retry) -->
+
+**Key updates** (RFC 9001 §6) replace the packet keys during a connection without a new handshake. The next secret is
+HKDF-Expand-Label of the current one with the label "quic ku", and gives a new key and IV; the header protection key
+stays. A short header's **key phase** bit flips to say which generation protects the packet. The receiver keeps the
+previous keys for a short time for late packets.
+<!-- src: RFC 9001 §6.1, §6.5; QUICPacketProtection.swift quicUpdated; BytesQUIC/Receiving.swift openWithOtherKeys, updateSendKeys -->
+
+**Limits** (RFC 9001 §6.6). QUIC sets two. The **confidentiality limit** is how many packets one key may encrypt: 2^23
+with AES-GCM; with ChaCha20-Poly1305 it exceeds the number of packet numbers. BytesQUIC starts an update 2^16 packets
+before the limit, and gives up the connection if it still can't update 16 packets before it. The **integrity limit** is
+how many packets may fail to authenticate in a whole connection: 2^52 with AES-GCM, 2^36 with ChaCha20-Poly1305. Unlike
+TLS, which ends a connection at the first bad record, QUIC drops such a packet and counts it, so the count needs a
+bound.
+<!-- src: RFC 9001 §6.6; QUICPacketProtection.swift quicConfidentialityLimit, quicIntegrityLimit; BytesQUIC/QUICClientConnection.swift keyUpdateInterval (limit − (1 << 16)); Sending.swift prepareKeys (limit − 16); Receiving.swift countForgery -->
+
+**Worked** (RFC 9001's appendix A, the client's first Initial packet). The connection ID is `8394c8f03e515708`.
+
+```text
+initial secret  7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44
+client secret   c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea
+key             1f369613dd76d5467730efcbe3b1a22d
+iv              fa044b2f42a3fd3b46fb255c
+hp              9f50449e04a0e810283a1e9933adedd2
+
+header          c300000001088394c8f03e5157080000449e 00000002    packet number 2, in 4 bytes
+nonce           iv ⊕ 2 = fa044b2f42a3fd3b46fb255e
+sample          d1b1c98dd7689fb8ec11d242b123dc9b                 first 16 bytes of ciphertext
+mask            AES(hp, sample) = 437b9aec36 …
+protected       c000000001088394c8f03e5157080000449e 7b9aec34    c3 ⊕ (43 ∧ 0f) = c0
+```
+
+The sample is the encryption of the payload's first 16 bytes, `060040f1010000ed0303ebf8fa56f129`.
+<!-- src: RFC 9001 appendix A.1 and A.2; every line recomputed with node's crypto and compared: initial secret, client secret, key, iv, hp, sample, mask, protected header; Tests/BytesQUICTests/PacketProtectionTests.swift -->
+
+The API is [CRYPTO-OPTIMIZATION §2.8](CRYPTO-OPTIMIZATION.md#28-tls-13).
+
 ## 8. The hardware: ARMv8's cryptography instructions
 
 Sections 3 to 6 defined the computations; this section is about the machine that runs them. ARMv8 has instructions for
@@ -2893,7 +3601,7 @@ alone has 2.67 cycles of latency, not 3, and the fused `aese`+`aesmc` pair 2.70,
 
 The instructions come in **architecture extensions**, each a feature flag a CPU has or lacks: **FEAT_AES** (`aese`,
 `aesd`, `aesmc`, `aesimc`), **FEAT_PMULL** (the 64-bit `pmull`/`pmull2`), **FEAT_SHA1**, **FEAT_SHA256**, **FEAT_SHA512**
-(ARMv8.2), **FEAT_SHA3** (which brings `eor3`, a three-way XOR, and `bcax`), and **FEAT_DIT** (ARMv8.4, data-independent
+(ARMv8.2), **FEAT_SHA3** (which brings `eor3`, a three-way XOR, and `rax1`, `xar`, and `bcax`), and **FEAT_DIT** (ARMv8.4, data-independent
 timing, section 9.3). Every Apple silicon Mac has all of them. Arm documents each instruction in its A64 reference
 ([AESE](https://developer.arm.com/documentation/ddi0602/latest/SIMD-FP-Instructions/AESE--AES-single-round-encryption-),
 [PMULL](https://developer.arm.com/documentation/ddi0602/latest/SIMD-FP-Instructions/PMULL--PMULL2--Polynomial-Multiply-Long-),
@@ -2909,8 +3617,8 @@ defines that feature for arm64 macOS, so on every Apple silicon Mac SHA-512 runs
 devices have them too, but a build for another platform uses them only if the CPU it targets defines the feature;
 otherwise the constant folds to 0 and SHA-512 takes the portable path (CRYPTO-OPTIMIZATION
 [§1.3](CRYPTO-OPTIMIZATION.md#13-three-builds-and-the-c-shim)). LLVM selects `eor3` for a three-way `^` of vectors in Swift where the target has the SHA-3 extension, and uses two
-`eor`s without it. Where LLVM must not see through the XOR (the GHASH sums), a `bytes_eor3` wrapper names it.
-<!-- src: Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h (the #if on __aarch64__, __ARM_FEATURE_AES, __ARM_FEATURE_SHA2, !BYTES_PORTABLE; the SHA-512 paragraph); Bytes/Sources/BytesCrypto/AES.swift `AES.finish` and AESGCM.swift `reduceInVectors` (three-way `^`, the `eor3` of the listings below); Bytes/Sources/BytesCrypto/AES.swift and SHA.swift (#if HardwareCrypto && arch(arm64) && !Portable) -->
+`eor`s without it. Where LLVM must not see through the XOR (GHASH's fold), a `bytes_eor3` wrapper names it.
+<!-- src: Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h (the #if on __aarch64__, __ARM_FEATURE_AES, __ARM_FEATURE_SHA2, !BYTES_PORTABLE; the SHA-512 paragraph); Bytes/Sources/BytesCrypto/AES.swift `AES.finish` and AESGCM.swift `HashSums.fold` (`xor3`); Bytes/Sources/BytesCrypto/AES.swift and SHA.swift (#if HardwareCrypto && arch(arm64) && !Portable) -->
 
 DIT alone is checked at **run time**, because writing PSTATE.DIT traps on a CPU without the feature: Apple's
 `timingsafe_enable_if_supported()` does the check where BytesCrypto sets DIT (section 9.3), and
@@ -2972,10 +3680,11 @@ Eight blocks against twelve shows it. With eight blocks in flight, a group of 12
 cycles plus the final XOR, about 32 cycles: 4 bytes a cycle, a 12.8 GB/s bound at 3.21 GHz, and a loop of eight measures
 12 GB/s for AES-128-CTR at 1 MB, at that bound. With twelve chains (`counterModeBatches12`), AES-128-CTR at 1 MB takes
 70 µs against the eight-block loop's 85 (−18%, 15.1 GB/s) and AES-256-CTR 90 µs against 120 (−25%) (p25, M1 Max).
-Against other libraries, in a separate harness (p50, M1 Max), CommonCrypto's assembly stays ahead at 1 MB, 78 µs against
-Bytes' 88 for AES-128 (BoringSSL 87), 1.13x, and 107 against 129 for AES-256 (CRYPTO-OPTIMIZATION
-[§9.1](CRYPTO-OPTIMIZATION.md#91-where-the-gap-is-and-what-it-is)). Counting the rounds alone had predicted 1.5x from
-eight to twelve chains. Once the chains stop binding, issue binds: the rounds, the counter's `add` and `rev32`, the last
+Against other libraries, in a separate harness (M1 Max), CommonCrypto's assembly was ahead at 1 MB, 78 µs against Bytes'
+88 for AES-128, until the loops were rewritten to keep each round of the twelve blocks together. In the latest run (M1
+Max, under load) Bytes takes 76.5 µs against its 81.9 (0.93), and 0.83 of its time with AES-256 (CRYPTO-OPTIMIZATION
+[§8.5](CRYPTO-OPTIMIZATION.md#85-aeads-and-ctr-at-short-sizes-m1-max)). Counting the rounds alone had predicted 1.5x from
+eight to twelve chains. Once the chains stopped binding, issue bound: the rounds, the counter's `add` and `rev32`, the last
 round, and the final XOR come to about 12.5 vector µops a block in all, so twelve blocks need 12 × 12.5 ÷ 4 = 37.5
 cycles of issue per 192 bytes, not the 30 the rounds alone would take (CRYPTO-OPTIMIZATION
 [§3.1](CRYPTO-OPTIMIZATION.md#31-aes-counter-mode-twelve-chains-in-flight)).
@@ -3000,12 +3709,13 @@ Chains needed for each instruction (latency × throughput, arithmetic on the tab
 
 **Registers.** Twelve blocks need their states, the round keys, and the counter's offsets in registers at once. AES-128
 has 11 round keys and AES-256 15, so 11 + 12 or 15 + 12 (27) of the 32 vector registers hold keys and states if each
-block has its own register: 12 states and 15 keys fit with no spill. The compiled loop does something slightly different, which the
-listing shows: the twelve blocks are written one after another, each in `v8` (the first in `v31`), with the ten round
-keys in `v0`–`v7`, `v16`, `v17`, the last key in `v19`, and the counter offsets in `v20` and up. The independence is still
-there: block 3's `add.4s v8, v18, v21` does not read block 2's `v8`, so the core's **register renaming** gives each block
-its own physical register and overlaps their chains (FOUNDATIONS [§1.3](FOUNDATIONS.md#register-renaming)). The loop has
-no stack traffic.
+block has its own register: 12 states and 15 keys fit with no spill. The first compiled loop, which the listing shows, did
+something slightly different. It wrote the twelve blocks one after another, each in `v8` (the first in `v31`), with the ten
+round keys in `v0`–`v7`, `v16`, `v17`, the last key in `v19`, and the counter offsets in `v20` and up. The independence is
+still there: block 3's `add.4s v8, v18, v21` does not read block 2's `v8`, so the core's **register renaming** gives each
+block its own physical register and overlaps their chains (FOUNDATIONS [§1.3](FOUNDATIONS.md#register-renaming)). The
+current loop leaves less to the core: it applies one round to all twelve blocks before the next, and empty assembly
+statements keep LLVM from undoing that order.
 
 The key schedule needs no special instruction (ARM has no key-generation instruction for AES): `AES.init(key:)` computes
 SubWord with `aese` (section [3.3](#33-aes-round-by-round-fips-197s-example)); the portable builds use the arithmetic S-box of
@@ -3018,90 +3728,33 @@ section [3.2](#32-gf2-another-field-behind-subbytes-and-mixcolumns).
 `bytes_pmull_low` and `bytes_pmull_high`. Both have 3 cycles of latency and issue four a cycle, the same throughput
 as a vector `add` (table above).
 
-One GHASH multiplication X·H in GF(2¹²⁸) (section 4.2) takes **three** of them by Karatsuba's trick: X₀·H₀ (`pmull`),
-X₁·H₁ (`pmull2`), and (X₀ ⊕ X₁)·(H₀ ⊕ H₁) (`pmull` again), the middle term recovered by XORing the other two out. The
-**reduction** modulo x¹²⁸ + x⁷ + x² + x + 1 takes **two** more, by the constant `0xC2…` (`reduceInVectors`). The GHASH
-block arrives in GCM's byte order and must be reversed (`reverse16`: `bytes_rev64` then `bytes_ext8`, a `rev64` then an `ext`), and the
-two halves are swapped with `ext`; `eor3` adds three terms in one instruction. Aggregation (section 4.2) needs only one
-reduction for eight blocks. The batch loops also pair blocks: the low and high products of a block are a `pmull` and a
-`pmull2`, and two blocks' middle factors, zipped into one register, are multiplied by their packed power sums with one
-`pmull` and one `pmull2`, so the middle term stays in vector registers.
-<!-- src: Bytes/Sources/BytesCrypto/AESGCM.swift GroupSums.add -->
+One GHASH multiplication X·H in GF(2¹²⁸) (section 4.2) takes **four** of them, `pmull` and `pmull2` with a power of H and with
+the same power's halves swapped (**three** by Karatsuba's trick, which costs more XORs). The **reduction** modulo
+x¹²⁸ + x⁷ + x² + x + 1 takes **two** more, by the constant `0xC2…`. The GHASH block arrives in GCM's byte order and is reversed
+within each half by one `rev64`; the powers are stored so that the halves needn't be swapped. Aggregation (section 4.2) needs
+only one reduction for eight blocks. On Apple's cores (measured on an M1 Max) a `pmull` directly followed by an `eor` that
+overwrites its result is one operation of 3 cycles, the `pmull`'s own latency.
+<!-- src: Bytes/Sources/BytesCrypto/AESGCM.swift HashSums.add; CryptoComparison/RESULTS.md "2026-12-23: AES-GCM past the assembly" -->
 
-A single block's middle factor, alone in one lane, would be moved through general registers, because a `pmull` takes a
-single 64-bit value and the compiler turns a vector used for one lane into scalar code. Here is one pair from AES-128's
-sealing loop:
+One block in AES-128's opening loop, two of its four products shown:
 
 ```asm
-; AESGCM.sealBatches, AES-128's loop: the products for one pair of the previous group's blocks.
-; x9 points into the group's ciphertext; v23 and v27 hold the pair's two powers of H; v8 and v9 are the
-; running low and high sums; v30 is zero. pmull is a carry-less multiply, 64 x 64 -> 128 bits.
-  ldp       q21, q10, [x9, #-0x20]     ; load two 16-byte blocks
-  rev64.16b v21, v21                   ; reverse the bytes in each 64-bit half (GCM's byte order) …
-  ext.16b   v21, v21, v21, #0x8        ; … and swap the halves: a full 16-byte reversal
-  rev64.16b v10, v10                   ; the same for the second block
-  ext.16b   v11, v10, v10, #0x8        ; second block, reversed, into v11
-  pmull.1q  v10, v21, v23              ; first block: low half x low half of its power
-  ldr       q27, [sp, #0xe0]           ; the second block's power, from the stack
-  pmull.1q  v12, v11, v27              ; second block: low x low
-  eor3.16b  v8, v8, v10, v12           ; both into the low sum in one instruction
-  zip2.2d   v10, v21, v11              ; the two blocks' high halves side by side
-  mov.16b   v12, v21                   ; copy the first block
-  mov.d     v12[1], v11[0]             ; now the two low halves side by side
-  eor3.16b  v10, v12, v10, v30         ; low XOR high in each lane: both middle factors in one register
-  mov.16b   v12, v14                   ; restore a value the loop keeps
-  pmull2.1q v21, v21, v23              ; first block: high x high (pmull2 reads the upper halves)
-  pmull2.1q v11, v11, v27              ; second block: high x high
-  eor3.16b  v9, v9, v21, v11           ; both into the high sum
+  rev64.16b v29, v29                   ; reverse the bytes in each half (GHASH reads blocks big-endian)
+  ldr       q9, [sp, #0xc0]            ; the block's power of H
+  pmull.1q  v10, v29, v9               ; a product
+  eor.16b   v10, v10, v30              ; and the sum so far, into the product's register: one operation with it
+  pmull2.1q v9, v29, v9                ; the upper halves'
+  eor.16b   v9, v9, v28
 ```
-<!-- src: xcrun objdump -d of BytesCrypto.o (release, Xcode 27.3, Swift 6.4.4), AESGCM.sealBatches 0x11a64–0x11aa4 -->
-
-The middle factors in `v10` are multiplied by the two powers' packed sums with one `pmull` and one `pmull2`. After the
-eighth block comes the one reduction:
-
-```asm
-; The same loop: reducing the group's sums. v8 = low, v9 = high, v20 = middle; x10 = the constant c; v30 = zero.
-  eor3.16b v20, v20, v8, v9            ; middle ^= low ^ high (Karatsuba's correction)
-  ext.16b  v20, v20, v20, #0x8         ; swap middle's halves
-  eor.16b  v21, v8, v20                ; lane 1 is the low half's upper word (L)
-  eor.16b  v20, v9, v20                ; lane 0 is the high half's lower word (H)
-  ext.16b  v31, v21, v20, #0x8         ; the two words whose top bits carry upward in the shift
-  mov.d    v20[1], v9[1]               ; assemble H
-  mov.16b  v9, v26                     ; restore a value the loop keeps
-  ushr.2d  v31, v31, #0x3f             ; keep only those top bits
-  add.2d   v20, v20, v20               ; H << 1 (adding a value to itself shifts it left)
-  fmov     x11, d8                     ; the lowest word, into a general register
-  mov.d    v8[1], v21[1]               ; assemble L
-  add.2d   v21, v8, v8                 ; L << 1
-  eor3.16b v20, v20, v31, v30          ; H with the carried bits
-  lsr      x11, x11, #63               ; the lowest word's top bit
-  movi.2d  v31, #0000000000000000      ; clear v31
-  mov.d    v31[1], x11                 ; that bit, into the upper lane
-  fmov     d8, x10                     ; the constant c into a vector register
-  eor3.16b v21, v21, v31, v30          ; L with its carried bit
-  pmull.1q v31, v21, v8                ; T = L's low half x c
-  ext.16b  v21, v21, v21, #0x8         ; swap L
-  eor3.16b v21, v21, v31, v30          ; M = swap(L) ^ T
-```
-<!-- src: the same object, AESGCM.sealBatches 0x11b0c–0x11b5c -->
-
-The second multiplication by c runs a few AES rounds of the next group later, where the compiler scheduled it:
-
-```asm
-  pmull.1q v8, v21, v8                 ; U = M's low half x c
-  ext.16b  v21, v21, v21, #0x8         ; swap M
-  eor3.16b v20, v20, v21, v8           ; the reduced result: H ^ swap(M) ^ U
-```
-<!-- src: the same object, AESGCM.sealBatches 0x11bac–0x11bb4 -->
+<!-- src: Tools/loops --target Bytes BytesCrypto 'AESGCM\.openBatches\(' --body (release, Xcode 27.3, Swift 6.4.4), 2026-12-23; one unrelated load left out -->
 
 **Stitching.** AES-GCM puts eight blocks' AES rounds and the GHASH of another group in one loop body
 (CRYPTO-OPTIMIZATION [§3.2](CRYPTO-OPTIMIZATION.md#32-aes-gcm-stitching-aggregated-ghash-and-the-short-path)). Sealing
-encrypts the first group alone and then, during each later group's rounds, hashes the group before it, one block per
+encrypts the first two groups alone and then, during each later group's rounds, hashes the group two before it, one block per
 round; opening hashes each group's ciphertext while it makes that group's keystream. The blocks enter the sums in the
-order 2 to 7, then 0 and 1, so that the running hash, which rides on block 0, joins last and the chain from one group
-to the next is one product, one `eor3`, and the reduction. In order 0 to 7, sealing, whose hashing waits on the previous
-group's encryption, takes 85 cycles a group against 55 (M3 Ultra).
-<!-- src: Bytes/Sources/BytesCrypto/AESGCM.swift GroupSums doc comment, sealGroups, openGroups; CryptoComparison/RESULTS.md "2026-12-21: AES-GCM batch loops" -->
+order 1 to 7, then 0, so that the running hash, which rides on block 0, joins last and the chain from one group
+to the next is one product and the reduction.
+<!-- src: Bytes/Sources/BytesCrypto/AESGCM.swift stitchGroups; CryptoComparison/RESULTS.md "2026-12-23: AES-GCM past the assembly" -->
 
 ### 8.4 SHA instructions
 
@@ -3114,7 +3767,7 @@ state words a…h, with a message schedule of 64 words. ARM does four rounds in 
 
 So a quad of rounds is `wk = w + k`, `abcd′ = sha256h(abcd, efgh, wk)`, `efgh′ = sha256h2(efgh, abcd, wk)`. Because
 `sha256h` writes its own first operand, the old ABCD that `sha256h2` needs must be copied first
-(`SHA256.compressWithInstructions`). A listing of the block loop shows the copy:
+(`SHA256.rounds`). A listing of an earlier block loop, written with the intrinsics, shows the copy:
 
 ```asm
 ; SHA256.compressWithInstructions, quads 1 and 2 (v1 = ABCD, v0 = EFGH at the block's start).
@@ -3151,7 +3804,9 @@ BoringSSL copies ABCD for `sha256h2`'s operand and runs both in place:
 ```
 <!-- src: TestData/swift-crypto/Sources/CCryptoBoringSSL/gen/bcm/sha256-armv8-apple.S lines 1077–1079 (the file encodes the SHA instructions as .long words with the mnemonics in comments: "sha256h v0.16b,v1.16b,v16.4s", "sha256h2 v1.16b,v2.16b,v16.4s"); CRYPTO-OPTIMIZATION §3.5 quotes the same sequence -->
 
-A C version with BoringSSL's register assignment pinned by inline assembly runs 85.1 cycles a block against 93.4 for the
+The listing and the 92.8 cycles are of an earlier loop. The code now runs both instructions in place, through one-line
+assembly wrappers, and took 83.3 cycles a block on the M1 Max.
+A C version with BoringSSL's register assignment pinned by inline assembly ran 85.1 cycles a block against 93.4 for the
 same C without it, and no Swift source order changes LLVM's choice (CRYPTO-OPTIMIZATION
 [§3.5](CRYPTO-OPTIMIZATION.md#35-sha-hardware-rounds-constants-and-the-register-assignment-limit)).
 <!-- src: CryptoComparison/RESULTS.md "2026-11-28: phase 5, the hashes" (92.8 cycles a block, libraries ~82–83, 100 instructions a block; C probe 85.1 against 93.4; idle M1 Max per that file's header); listings/sha-instructions.txt (100 instructions); RESULTS.md "What the cores can do" (latencies, throughputs) -->
@@ -3160,10 +3815,25 @@ SHA-1 has `sha1c`, `sha1p`, and `sha1m` (four rounds each with the choose, parit
 rotation left by 30: `SHA1.compressWithInstructions` applies it to A to get the next group's E), and
 `sha1su0`/`sha1su1`; its loop is 107 instructions a block. SHA-512 and SHA-384 use `sha512h` and `sha512h2` (two rounds
 each) and `sha512su0`/`sha512su1` (two schedule words): 40 of each round instruction for 80 rounds, 462 instructions in
-the listing's loop. Every one of these loops is a single chain through the state, one block after another: no
+the listing's loop, made before the round constants were read inside it. Every one of these loops is a single chain through the state, one block after another: no
 instruction choice changes that, only hashing several independent messages at once would (section 8.8). The figure in
 [§5.2](#52-sha-256-schedule-rounds-and-sha-512s-pairing) steps through one quad in instructions.
 <!-- src: listings/sha-instructions.txt (SHA512Core.compressWithInstructions loop 1: 462 instructions, 40 sha512h, 40 sha512h2, 32 sha512su0, 32 sha512su1; SHA1.compressWithInstructions loop 1: 107 instructions, 5 sha1c, 10 sha1p, 5 sha1m, 20 sha1h); Bytes/Benchmarks/RESULTS.md "Crypto cleanup (2026-11-19)" ("489 instructions a block", M3 Ultra); Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h SHA-1 and SHA-512 wrappers' doc comments -->
+
+**SHA-3's four instructions.** SHA-3 ([§5.7](#57-sha-3-and-the-sponge)) has no instruction for a round. The SHA-3
+extension instead fuses the pairs of operations that a Keccak round is made of, each on two 64-bit lanes:
+
+| Instruction | Computes | Used for |
+|---|---|---|
+| `eor3` | a ⊕ b ⊕ c | θ's column parities |
+| `rax1` | a ⊕ (b rotated left by 1) | θ's change to each column |
+| `xar` | (a ⊕ b) rotated by a constant | θ's XOR and ρ's rotation together |
+| `bcax` | a ⊕ (b ∧ ¬c) | χ |
+
+A round on vector registers is 66 instructions, against 125 operations in general registers. Because each instruction
+works on two lanes, two independent states permute in the time of one. ML-KEM, which hashes many short inputs, is laid out
+in such pairs. One state alone leaves half of every vector idle and is still faster this way.
+<!-- src: Bytes/Sources/BytesCrypto/Keccak.swift header and round (10 eor3, 5 rax1, 24 xar, 25 bcax, 2 eor); CBytesCrypto.h bytes_eor3, bytes_rax1, bytes_xar_*, bytes_bcax; MLKEMSampling.swift header -->
 
 ### 8.5 NEON for ARX: ChaCha20 across lanes
 
@@ -3174,9 +3844,18 @@ instruction for four blocks, and the 16 words of four blocks take 16 registers. 
 registers a word, all 32 vector registers (`ChaCha20.xor`). At the end, a 4 × 4 transpose turns "word i of each block"
 back into "each block's 16 words" (`xorTransposed`). The figure in section 4.4 draws the layout.
 
-NEON has no rotate instruction. A rotation left by k is `shl` by k, then `usra` (unsigned shift right by 32 − k and
-accumulate, which adds, and the two parts share no bits); the rotation by 16 is a single `rev32.8h`, which swaps the
-halves of each word:
+Base NEON has no rotate instruction. The SHA-3 extension, which every Apple silicon Mac has, adds one that is not meant
+for ChaCha20: `xar` XORs two registers and rotates the result, but only in 64-bit lanes. So BytesCrypto keeps each 32-bit
+word **twice** in a 64-bit lane: rotating two equal halves together rotates each of them, and a 32-bit add works on both.
+An XOR and its rotation are then one instruction, and a quarter round is eight operations in a chain where the layout
+above takes 14. A register now holds a word of two blocks instead of four, so a block costs a little more work (64
+operations a double round for two blocks, against 112 for four), but the chain is 16 operations a double round instead of
+28, and four blocks fill the four vector pipes for as long as their chains last (`ChaCha20Pairs.swift`).
+<!-- src: Bytes/Sources/BytesCrypto/ChaCha20Pairs.swift header; CBytesCrypto.h bytes_xar_left16_into and its comment; CryptoComparison/RESULTS.md "2026-12-24: every other method" ("ChaCha20 rotates by xar where the CPU has SHA-3's instructions; the usra form stays for builds without them") -->
+
+Without `xar`, a rotation left by k is `shl` by k, then `usra` (unsigned shift right by 32 − k and accumulate, which adds,
+and the two parts share no bits); the rotation by 16 is a single `rev32.8h`, which swaps the halves of each word. That is
+the form the builds without the instruction keep, and the listing below is from the earlier loop, before `xar`:
 
 ```asm
 ; ChaCha20Poly1305.seal, one quarter round on four blocks' words. The compiler interleaves the four quarter
@@ -3202,7 +3881,7 @@ A rotation by 8 could also be a byte shuffle (`tbl`), one instruction instead of
 in a loop that uses all 32 that forces spills: the double round grows from 264 to 323 instructions (M3 Ultra).
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-18, crypto in Swift, TLS 1.3, parallel sealing…" › "Tried and reverted" ("ChaCha20's rotate by 8 as a tbl (double round 264 → 323 instructions: the table's register forced spills)"), M3 Ultra -->
 
-**Why eight blocks.** With four blocks, each quarter round's steps are four dependent chains of 2- and 3-cycle vector
+**Why eight blocks, without `xar`.** These measurements are of that layout. With four blocks, each quarter round's steps are four dependent chains of 2- and 3-cycle vector
 instructions, which leave half the vector pipes idle; eight blocks are eight chains. ChaCha20-Poly1305 at 1 MB runs at
 1.00 GB/s with four blocks and 1.34 GB/s with eight (M3 Ultra).
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-15…" › "ChaCha20-Poly1305 against CryptoKit" bullet ("ChaCha20 eight blocks at a time (SIMD8<UInt32>, all 32 NEON registers: four blocks are four dependent quarter-round chains and leave half the vector pipes idle) 1.00 → 1.34"), M3 Ultra -->
@@ -3363,12 +4042,14 @@ you pass `-Xswiftc -target-cpu -Xswiftc apple-m1 -Xcc -mcpu=apple-m1`.
   begin with.
 <!-- src: Bytes/Sources/BytesCrypto/AESBitsliced.swift header (aes_ct64 after Käsper and Schwabe; Boyar and Peralta's 113-gate circuit; planes as a struct's eight fields); Bytes/Sources/BytesCrypto/AESGCM.swift FieldElement.multiplyByIntegerProducts (masks 0x1111…, 0x2222…, 0x4444…, 0x8888…; "Constant time (integer multiplication is, on the CPUs this runs on); the portable builds' GHASH"); Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h (#if … !defined(BYTES_PORTABLE)); Bytes/Package.swift (CBytesCrypto only with the HardwareCrypto trait); CryptoComparison/RESULTS.md phase 9 ("Portable AES is BearSSL's aes_ct64 bitsliced cipher, GHASH its ghash_ctmul64") -->
 
+The times are from an earlier run of both builds; the optimized loops have become faster since:
+
 | Instruction | Portable replacement | Optimized | Portable | M1 Max, 1 MB |
 |---|---|---:|---:|---|
 | `aese`, `aesmc` | bitsliced AES, four blocks a pass | 88 µs | 4.3 ms | AES-128-CTR: about 49x |
-| `aese`, `pmull` | bitsliced AES and integer-product GHASH | 177 µs | 5.7 ms | AES-128-GCM seal |
+| `aese`, `pmull` | bitsliced AES and integer-product GHASH | 104 µs | 5.7 ms | AES-128-GCM seal |
 | `sha256h` family | unrolled rounds | 476 µs | 3,131 µs | SHA-256 |
-<!-- src: Tools/bench-table CryptoComparison, baseline cmp-final-optimized (M1 Max, p50): AES-128-CTR 1 MB: Bytes 88 µs, AES-128-GCM seal 1 MB: Bytes 177 µs, SHA-256 1 MB: Bytes 476 µs; CryptoComparison/RESULTS.md "2026-11-28: phase 9, the portable builds" (baselines cmp-portable-noasm-aes2, -sha; M1 Max): AES-128-CTR 1 MB 4.3 ms, AES-128-GCM seal 1 MB 5.7 ms, SHA-256 1 MB 3,131 µs; 4.3 ms ÷ 88 µs = 48.9 is arithmetic on the two records (probes/cf-c/vectors.mjs) -->
+<!-- src: Tools/bench-table CryptoComparison, baseline cmp-final-optimized (M1 Max, p50): AES-128-CTR 1 MB: Bytes 88 µs, SHA-256 1 MB: Bytes 476 µs; AES-128-GCM seal 1 MB 104 µs: CryptoComparison/RESULTS.md "2026-12-23: AES-GCM past the assembly"; CryptoComparison/RESULTS.md "2026-11-28: phase 9, the portable builds" (baselines cmp-portable-noasm-aes2, -sha; M1 Max): AES-128-CTR 1 MB 4.3 ms, AES-128-GCM seal 1 MB 5.7 ms, SHA-256 1 MB 3,131 µs; 4.3 ms ÷ 88 µs = 48.9 is arithmetic on the two records (probes/cf-c/vectors.mjs) -->
 
 The portable AES rows are ahead of BoringSSL's own portable C build on the same machine (AES-128-CTR 4.3 against 5.7 ms,
 GCM seal 5.7 against 7.9 ms); portable SHA-256 is 1.08x behind it.
@@ -3384,7 +4065,8 @@ independent chains it takes: latency × throughput (section 8.2). The table puts
 |---|---|---|---|---|
 | AES-CTR | every block | one block's rounds | 11–12 (fused pair: 3 × 3.7–3.95) | twelve blocks in flight (`counterModeBatches12`) |
 | AES-GCM | AES blocks; GHASH products against H¹…H⁸ | GHASH's running y, one reduction a group | AES 11–12, `pmull` 12 | eight blocks, AES stitched with GHASH, one reduction per eight |
-| ChaCha20 | every block | one block's quarter-round steps | 2- and 3-cycle vector steps, 4 pipes | eight blocks in `SIMD8<UInt32>` |
+| ChaCha20 | every block | one block's quarter-round steps | 2- and 3-cycle vector steps, 4 pipes | with `xar`, four blocks fill the four pipes; without it, eight blocks in `SIMD8<UInt32>` |
+| SHA-3 | separate messages only | the state through every round | | one message at a time; ML-KEM permutes two states at once |
 | Poly1305 | nothing within a message | h ← (h + m)·r, block after block | one | scalar, hidden under ChaCha20's vector work |
 | SHA-1/256/512 | separate messages only | the state through every block | `sha256h` 4 × 0.5 = 2 | one message at a time |
 | HMAC, PBKDF2 | separate MACs only | each iteration's hash | as SHA | one chain; the keyed state reused |
@@ -3488,6 +4170,11 @@ table[index], mask: zeroMask(index ^ digit))`; the generator's comb (`combSelect
 The cost is work: 16 compares and selects of a point instead of one load, or 64 entries × 14 instructions per comb window.
 It is paid on every window of every private-key operation.
 
+The other secret-indexed tables are read the same way: P-521's table of 16 multiples (§6.10), Ed25519's eight base-point
+multiples a window (§6.9), and the 32 powers of an RSA signing window (§7.7). ML-KEM has one secret choice of another
+kind: whether a ciphertext re-encrypts to itself, which selects between the two candidate secrets by a mask (§7.8).
+<!-- src: Bytes/Sources/BytesCrypto/P521.swift, Ed25519.swift, RSASigning.swift header, MLKEMScheme.swift -->
+
 **A fixed instruction sequence per scalar.** The ladder (`JacobianPoint.multiply`) runs the same steps whatever the
 digits: for P-256, 52 windows, five doublings before every window but the top one (255 doublings) and one addition per
 window (52), after a table of 1P…16P that costs 8 doublings and 7 additions; in the lowest window, the case where the
@@ -3563,15 +4250,16 @@ restore leaves an outer scope's DIT set. Bytes targets macOS and iOS 27, so the 
 to its old state afterwards. The API cannot be used from async code; every caller is synchronous.
 
 `withDataIndependentTiming` wraps the operations that handle a private key or a nonce: ECDSA signing, deriving a public
-key from a private scalar, and ECDH. It does **not** wrap the AEADs, the hashes, or HMAC. An enable and restore cost about
-38 ns on the M1 Max (20 ns for a bare `msr` pair): noise on a signature of about 20 µs, but 30–37% of an
-empty AEAD message, so if you want DIT around the symmetric ciphers, set it around a batch. DIT is per thread, so work
+key from a private scalar, ECDH, X25519, Ed25519 key derivation and signing, RSA signing, and ML-KEM's key generation,
+encapsulation, and decapsulation. It does **not** wrap the AEADs, the hashes, or HMAC. An enable and restore cost about
+38 ns on the M1 Max (20 ns for a bare `msr` pair): noise on a signature of 13 µs, but about twice an empty AES-GCM message
+and a third of an empty ChaCha20-Poly1305 one, so if you want DIT around the symmetric ciphers, set it around a batch. DIT is per thread, so work
 that moves to other threads must set it there.
 
 BytesCrypto reads the register's state directly (an `mrs` of `S3_3_C4_C2_5`, the register's generic name, so it
 assembles for any ARM64 target). Writing it traps on a CPU without FEAT_DIT, which is why
 `DataIndependentTiming.isAvailable` checks `hw.optional.arm.FEAT_DIT` first.
-<!-- src: Bytes/Sources/BytesCrypto/DataIndependentTiming.swift (withDataIndependentTiming: bytes_timingsafe_enable / bytes_timingsafe_restore; "check the CPU, put a speculation barrier after the write, and nest"; "Not from async code"; statesInScopes); Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h "MARK: Data-independent timing" (#include <timingsafe.h>, the wrappers; "Swift's Darwin module doesn't export them"; "about 38 ns on an M1 Max, against 20 for the bare msr pair"; the bare register access kept for reading the state and CryptoTiming's --dit); Bytes/Tests/BytesCryptoTests/ECDSASigningTests.swift dataIndependentTimingIsSetAndNests; CryptoComparison/RESULTS.md "Round 2 in detail" (step 4: "An enable/restore pair costs 37.7 ns, against 20.2 ns for the old inline `msr` pair … 30–37% of a 0-byte AEAD"; the CryptoTiming table's row "p256-sign (DIT by timingsafe, 5,000 iterations, two runs each)" 61,638–61,659 → 61,602–61,846 cycles; Step 4; M1 Max, idle); call sites: ECDSASigning.swift (three), ECKeys.swift (key derivation, ECDH); the deployment targets: Bytes/Package.swift (`platforms`: `.macOS(.v27)`, `.iOS(.v27)`, …) -->
+<!-- src: Bytes/Sources/BytesCrypto/DataIndependentTiming.swift (withDataIndependentTiming: bytes_timingsafe_enable / bytes_timingsafe_restore; "check the CPU, put a speculation barrier after the write, and nest"; "Not from async code"; statesInScopes); Bytes/Sources/CBytesCrypto/include/CBytesCrypto.h "MARK: Data-independent timing" (#include <timingsafe.h>, the wrappers; "Swift's Darwin module doesn't export them"; "about 38 ns on an M1 Max, against 20 for the bare msr pair"; the bare register access kept for reading the state and CryptoTiming's --dit); Bytes/Tests/BytesCryptoTests/ECDSASigningTests.swift dataIndependentTimingIsSetAndNests; CryptoComparison/RESULTS.md "Round 2 in detail" (step 4: "An enable/restore pair costs 37.7 ns, against 20.2 ns for the old inline `msr` pair … 30–37% of a 0-byte AEAD"; the CryptoTiming table's row "p256-sign (DIT by timingsafe, 5,000 iterations, two runs each)" 61,638–61,659 → 61,602–61,846 cycles; Step 4; M1 Max, idle); call sites: ECDSASigning.swift (three), ECKeys.swift (key derivation, ECDH), X25519.swift, Ed25519.swift, P521.swift, RSASigning.swift, MLKEM.swift; the deployment targets: Bytes/Package.swift (`platforms`: `.macOS(.v27)`, `.iOS(.v27)`, …) -->
 
 Two rules follow if you set DIT yourself. Set it around the whole computation that touches secrets, nonce generation and
 conversions included, and check the compiled code for secret arithmetic scheduled after the restore: a bare `msr` is a
@@ -3586,7 +4274,10 @@ values, or values whose only secret is whether they are well formed:
 | Operation | Why variable time is safe |
 |---|---|
 | ECDSA verification, RSA verification (PKCS #1 v1.5 and PSS) | the key, signature, and message are public |
-| Binary extended Euclid inversion (`invertedVariableTime`) | used where the value inverted is public, as in verification (section [6.5](#65-field-inversion-and-square-roots)) |
+| Variable-time inversion (`invertedVariableTime`: safegcd or binary Euclid) | used where the value inverted is public, as in verification (section [6.5](#65-field-inversion-and-square-roots)) |
+| Ed25519 verification, P-521 verification | the key, signature, and message are public |
+| ML-KEM's matrix sampling and public key check | the matrix is expanded from the public seed, and the key is public |
+| RSA private key parsing | it says only whether the key is well formed, though it is not constant time |
 | Building tables of a public point's multiples (`JacobianPoint.multiples`) | the point is public; the table is read later by scanning |
 | scrypt | ROMix's reads depend on the data by design (section [5.6](#56-scrypt)): a password's memory access pattern can leak; the price of memory-hardness |
 | Parsing a private key's range, comparing an embedded public key with the derived one | they only say whether a key is well formed |
@@ -3619,6 +4310,12 @@ instructions across secrets: spreads of 92–221 instructions against noise of 5
 instructions. A check that never fails proves nothing, so the run includes a **positive control**: ECDSA verification
 over different digests, variable time by design, differs by 3,459 instructions against noise 63, and the check reports
 it as differing.
+
+The check is now a list that runs as a gate. It names each operation whose secret is a key, a scalar, a password, or the
+data a cipher or hash takes, the newer ones included: P-521's signing, ECDH, and public key; X25519; Ed25519 signing and
+public key; ML-KEM-768's three operations; RSA-2048 and RSA-4096 signing; and SHA-3 with a secret input. RSA's rows carry
+a tolerance, because the fault check of §7.7 is verification's variable-time code, run on a public value.
+<!-- src: Bytes/ct-gates.tsv (rows and its comments) -->
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-28, latest: ECDSA signing, RSA-PSS, SHA-224, and constant time checked (M1 Max)" ("5 repeats, 8 secrets: 1, 2, n−1, n−2, 2^(bits−1)−1, 2^(bits−1), two random"; "spreads 92–221 instructions against noise of 55–315 per 1.9–8.3 M"; "the positive control … differs by 3,459 against noise 63"); Bytes/Benchmarks/CryptoTiming/CryptoTiming.swift secret menu (1, 2, n-1, n-2, low-ones, top, random:SEED, hex) -->
 
 **Statically.** Disassemble a function (`xcrun objdump -d`) and list every conditional branch with its direction
@@ -3668,12 +4365,14 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
 [FOUNDATIONS.md's glossary](FOUNDATIONS.md#glossary), and BytesCrypto's APIs and the techniques that make them fast in
 [CRYPTO-OPTIMIZATION.md's glossary](CRYPTO-OPTIMIZATION.md#glossary).
 
+- **Absorb, squeeze**: a sponge's two phases: XOR each input block into the state and permute, then read output from the
+  state, permuting between blocks ([§5.7](#57-sha-3-and-the-sponge)).
 - **Additional data (k′), hedged signature**: bytes that RFC 6979 §3.6 lets a signer mix into the nonce's derivation;
   with random k′ the signature is hedged: k is random if the random generator works, and still RFC 6979's,
   unpredictable without the private key, if it fails ([§6.7](#67-ecdsa-and-its-nonces)).
-- **Addition chain**: a fixed sequence of squarings and products that computes one fixed power; P-256's inversion is one
-  for p − 2, 255 squarings and 12 products, where a 4-bit window would take 252 squarings and 46 products
-  ([§6.5](#65-field-inversion-and-square-roots)).
+- **Addition chain**: a fixed sequence of squarings and products that computes one fixed power; for P-256's p − 2, 255
+  squarings and 12 products, where a 4-bit window would take 252 squarings and 46 products. BytesCrypto's P-256 inversion
+  used it before safegcd ([§6.5](#65-field-inversion-and-square-roots)).
 - **AddRoundKey**: the AES step that XORs the round key into the state; the only step that involves the key
   ([§3.1](#31-the-structure-of-aes)).
 - **`adds`, `adcs`, `adc`**: ARM64's additions that set the carry flag, that add the carry flag and set it again, and
@@ -3702,6 +4401,7 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
 - **Attacker levels**: the four strengths this document's promises are stated against: an attacker who sees ciphertext,
   who chooses plaintext for you to encrypt, who modifies messages, or who times your code
   ([§1.1](#11-primitives-keys-and-nonces)).
+- **`bcax`**: the SHA-3 extension's a ⊕ (b ∧ ¬c), Keccak's χ in one instruction ([§8.4](#84-sha-instructions)).
 - **Binary extended Euclidean algorithm**: inversion by shifts and subtractions whose sequence follows the value's bits;
   faster than Fermat's but variable time, so used only for public values such as ECDSA verification's s
   ([§6.5](#65-field-inversion-and-square-roots)).
@@ -3731,11 +4431,15 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
 - **Chains needed, Little's law**: the independent chains it takes to keep an instruction's units busy, latency ×
   throughput: about 11 to 12 for the fused AES pair on the M1 Max ([§8.2](#82-aes-aese-aesmc-and-why-twelve-blocks),
   [§8.8](#88-chains-throughput-and-the-vocabulary-of-foundations-12)).
-- **Clamping**: clearing fixed bits of Poly1305's r (the top four of bytes 3, 7, 11, and 15, the bottom two of bytes
-  4, 8, and 12), which leaves 106 free bits and makes the limb products fold exactly
-  ([§4.5](#45-poly1305-the-field-2--5)).
-- **Cofactor**: a curve's order divided by its generator's order; 1 for P-256 and P-384, so a public key needs only to
-  be other than ∞, have coordinates below p, and lie on the curve ([§6.1](#61-the-group-law)).
+- **Chinese remainder theorem (CRT)**: a number modulo p·q is fixed by its residues modulo p and q; RSA signs with two
+  half-size exponentiations and combines them ([§7.7](#77-rsa-signing-and-the-chinese-remainder-theorem)).
+- **Clamping**: clearing or setting fixed bits of a secret before use. Poly1305 clears bits of r (the top four of bytes 3, 7,
+  11, and 15, the bottom two of bytes 4, 8, and 12), leaving 106 free bits so that the limb products fold exactly
+  ([§4.5](#45-poly1305-the-field-2--5)); X25519 clears its scalar's lowest three bits and bit 255 and sets bit 254
+  ([§6.8](#68-curve25519-and-x25519)).
+- **Cofactor**: a curve's order divided by its generator's order; 1 for P-256, P-384, and P-521, so a public key needs
+  only to be other than ∞, have coordinates below p, and lie on the curve ([§6.1](#61-the-group-law)); 8 for Curve25519
+  ([§6.8](#68-curve25519-and-x25519)).
 - **Column round, diagonal round, double round**: ChaCha20's quarter round applied to each column of its 4 × 4 state; to
   each diagonal; one of each, of which ChaCha20 runs ten ([§4.4](#44-chacha20-add-rotate-xor)).
 - **Comb (fixed-base)**: scalar multiplication of the fixed generator from one precomputed table per window: P-256's has
@@ -3762,6 +4466,8 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
 - **Counter mode (CTR)**: a mode that encrypts a sequence of counter blocks and XORs the result, the keystream, with the
   message; encryption and decryption are one operation, and every block is independent
   ([§1.2](#12-confidentiality-block-ciphers-stream-ciphers-modes)).
+- **CRL (certificate revocation list)**: a CA's signed list of the serial numbers it has revoked
+  ([§7.5](#75-der-pem-and-x509)).
 - **Cyclic group, generator, base point**: a group whose elements are all powers of one element; that element; on a
   curve, the fixed generator G from which public keys d·G are made ([§2.1](#21-modular-arithmetic-groups-and-fields),
   [§6.2](#62-p-256-and-p-384)).
@@ -3780,6 +4486,11 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
 - **Discrete logarithm, elliptic-curve discrete logarithm problem**: finding k from g and y = gᵏ in a group; on a curve,
   finding k from P and k·P, about √n group operations (2¹²⁸ for P-256) by the best known methods
   ([§2.1](#21-modular-arithmetic-groups-and-fields), [§6.1](#61-the-group-law)).
+- **Divstep, safegcd**: safegcd is Bernstein and Yang's inversion by a gcd computed in small steps, divsteps, each
+  decided by a counter and the lowest bit; with a fixed number of steps and masks it is constant time
+  ([§6.5](#65-field-inversion-and-square-roots)).
+- **Domain byte**: the bits appended before SHA-3's padding (0x06 for SHA-3, 0x1F for SHAKE), so that the two families
+  never give the same output for the same input ([§5.7](#57-sha-3-and-the-sponge)).
 - **Double-and-add**: scalar multiplication reading k's bits from the top, doubling for every bit and adding P for every
   1 bit; its operations reveal k, so it is unusable for secrets ([§6.4](#64-scalar-multiplication)).
 - **ECB (electronic codebook)**: encrypting each block separately; equal plaintext blocks give equal ciphertext blocks,
@@ -3788,6 +4499,8 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
   shared secret is the x-coordinate of d_A·d_B·G, input to a KDF and never a key itself ([§6.6](#66-ecdh)).
 - **ECDSA**: signatures on a curve: r = x(k·G) mod n and s = k⁻¹·(e + r·d) mod n for a nonce k and digest e, verified by
   checking that x(u₁·G + u₂·Q) mod n = r ([§6.7](#67-ecdsa-and-its-nonces)).
+- **Ed25519**: the signature scheme of RFC 8032 on a twisted Edwards form of Curve25519, with a nonce derived from the
+  private key and the message ([§6.9](#69-edwards-curves-and-ed25519)).
 - **Elliptic curve, short Weierstrass form**: the points (x, y) over GF(p) with y² = x³ + a·x + b and
   4a³ + 27b² ≢ 0 (mod p), plus the point at infinity; both NIST curves have a = −3 ([§6.1](#61-the-group-law)).
 - **EMSA-PKCS1-v1_5 (PKCS #1 v1.5)**: RSA's deterministic signature encoding, 00 01 ‖ FF … FF ‖ 00 ‖ DigestInfo;
@@ -3800,11 +4513,15 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
 - **Encoded message (EM)**: the block of the modulus's size that RSA signs, built from the message's digest
   ([§7.1](#71-rsa), [§7.2](#72-padding-pkcs-1-v15-and-pss)).
 - **`eor3`**: a three-way XOR in one instruction, from FEAT_SHA3; AES-CTR uses it for plaintext ⊕ keystream ⊕ the last
-  round key ([§8.1](#81-what-the-cpu-provides-and-how-code-asks)).
+  round key, and SHA-3 for θ's column parities ([§8.1](#81-what-the-cpu-provides-and-how-code-asks),
+  [§8.4](#84-sha-instructions)).
 - **Extended Euclidean algorithm**: Euclid's repeated divisions, tracking each remainder as a multiple of a modulo n,
   which yields a⁻¹; its sequence of steps depends on a ([§2.1](#21-modular-arithmetic-groups-and-fields)).
 - **Extract, expand (HKDF)**: HKDF's two steps: PRK = HMAC(salt, IKM) condenses a nonuniform secret into one
   pseudorandom key; expand stretches a PRK into outputs, each bound to its use by an info string ([§5.4](#54-hkdf)).
+- **Fault attack**: making a computation err and learning a secret from the wrong answer; one faulty half of an RSA-CRT
+  signature reveals a prime, so the signature is checked before it is returned
+  ([§7.7](#77-rsa-signing-and-the-chinese-remainder-theorem)).
 - **FEAT_DIT, PSTATE.DIT**: Arm's Data Independent Timing extension (ARMv8.4) and the per-thread bit that turns it on:
   while set, the instructions on Arm's list take a time independent of their operands; branches and addresses remain
   the code's job ([§9.3](#93-data-independent-timing)).
@@ -3819,6 +4536,10 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
 - **Flush+Reload, Prime+Probe**: cache attacks by code on the same core or cache: flushing shared lines and timing their
   reload; evicting lines and timing its own reloads ([§9.1](#91-what-can-leak)).
 - **Forgery**: a valid tag for a message the key's holders did not tag ([§1.3](#13-integrity-hashes-macs-aead)).
+- **Forward secrecy**: a later leak of a long-lived secret does not open earlier recorded connections
+  ([§7.6](#76-tls-13-the-key-schedule-and-the-record-layer)).
+- **Fujisaki-Okamoto transform**: decapsulation re-encrypts what it decrypted and accepts only if it gets the same
+  ciphertext ([§7.8](#78-ml-kem-key-encapsulation-on-lattices)).
 - **Fusion**: Apple's cores issuing an `aese` and the `aesmc` right after it, on the same register, as one operation:
   3 cycles of latency and 3.7–3.95 pairs a cycle on the M1 Max ([§8.2](#82-aes-aese-aesmc-and-why-twelve-blocks)).
 - **Generalized Mersenne prime**: a prime that is a sum and difference of a few powers of two, as P-256's and P-384's
@@ -3839,6 +4560,8 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
   SHA-256 ([§1.3](#13-integrity-hashes-macs-aead)).
 - **Hash key (H)**: GCM's H = AES(K, 0¹²⁸), the point at which GHASH evaluates, fixed for the key; a repeated nonce
   reveals it ([§4.2](#42-gf2-and-ghash)).
+- **Header protection**: QUIC's masking of the packet number and part of the first byte, with a mask made from a sample
+  of the ciphertext ([§7.9](#79-quic-packet-and-header-protection)).
 - **HKDF**: the KDF of RFC 5869, built on HMAC in two steps, extract and expand ([§5.4](#54-hkdf)).
 - **HKDF-Expand-Label**: TLS 1.3's HKDF-Expand with the output length, "tls13 " + label, and a context as its info
   ([§7.6](#76-tls-13-the-key-schedule-and-the-record-layer)).
@@ -3852,8 +4575,12 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
   pre-shared key and no sender authentication ([§7.4](#74-hpke-rfc-9180-base-mode)).
 - **Hybrid encryption**: encrypting to a public key without public-key arithmetic on the message: a fresh key pair, a
   key agreement, a KDF, and an AEAD ([§1.5](#15-public-keys-agreement-signatures-encryption-certificates)).
+- **Hybrid key exchange**: running two key exchanges and deriving from both secrets, so that breaking one is not enough;
+  TLS's X25519MLKEM768 ([§7.8](#78-ml-kem-key-encapsulation-on-lattices)).
 - **Identifier octet**: a DER element's first byte: two class bits, the constructed bit, and a five-bit tag number
   ([§7.5](#75-der-pem-and-x509)).
+- **Implicit rejection**: answering a bad ML-KEM ciphertext with an unrelated secret derived from a private value, chosen
+  by a mask, instead of an error ([§7.8](#78-ml-kem-key-encapsulation-on-lattices)).
 - **INTEGER, BIT STRING (DER)**: two's complement, big-endian, in the fewest bytes, with a leading `00` exactly when the
   top bit would otherwise be set; bytes preceded by a count of unused bits in the last ([§7.5](#75-der-pem-and-x509)).
 - **Integerify**: scrypt's source of indices: the first 8 bytes of a block's last 64-byte part, read as a little-endian
@@ -3872,8 +4599,11 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
   (x₀ ⊕ x₁)(h₀ ⊕ h₁) ⊕ x₀h₀ ⊕ x₁h₁ ([§4.2](#42-gf2-and-ghash)).
 - **KDF (key derivation function)**: a function that turns a secret that is not a uniform key, such as a shared secret
   or a handshake secret, into keys ([§1.4](#14-keys-from-other-keys-kdfs-and-password-hashing)).
+- **Keccak-f[1600]**: SHA-3's permutation of a 1,600-bit state, 25 words of 64 bits, in 24 rounds of five steps
+  ([§5.7](#57-sha-3-and-the-sponge)).
 - **KEM (key encapsulation mechanism)**: gives the sender a fresh shared secret and an encapsulated key to send, from
-  which only the recipient can recover the same secret ([§7.4](#74-hpke-rfc-9180-base-mode)).
+  which only the recipient can recover the same secret; HPKE builds one from ECDH ([§7.4](#74-hpke-rfc-9180-base-mode)),
+  and ML-KEM is one built on lattices ([§7.8](#78-ml-kem-key-encapsulation-on-lattices)).
 - **Key agreement**: each party combines its own private key with the other's public key, and both reach the same
   shared secret, which an eavesdropper cannot compute
   ([§1.5](#15-public-keys-agreement-signatures-encryption-certificates), [§6.6](#66-ecdh)).
@@ -3919,15 +4649,19 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
   ([§7.2](#72-padding-pkcs-1-v15-and-pss)).
 - **MixColumns**: the AES step that multiplies each column of the state, as four GF(2⁸) elements, by the circulant
   matrix with first row {02 03 01 01} ([§3.2](#32-gf2-another-field-behind-subbytes-and-mixcolumns)).
-- **Mixed addition**: adding an affine point (Z = 1) to a Jacobian one, 7M + 4S instead of 11M + 5S; why precomputed
+- **Mixed addition**: adding an affine point (Z = 1) to a Jacobian one, 8M + 3S instead of 12M + 4S in BytesCrypto; why precomputed
   tables are stored affine ([§6.3](#63-coordinates-affine-projective-jacobian)).
 - **Mode of operation**: a way to use a block cipher on messages of any length
   ([§1.2](#12-confidentiality-block-ciphers-stream-ciphers-modes)).
 - **Modular inverse**: a⁻¹ with a·a⁻¹ ≡ 1 (mod n), which exists exactly when gcd(a, n) = 1
   ([§2.1](#21-modular-arithmetic-groups-and-fields)).
+- **Module learning with errors**: recovering a secret vector of polynomials from linear equations in it that carry small
+  random errors; ML-KEM's hard problem ([§7.8](#78-ml-kem-key-encapsulation-on-lattices)).
+- **Montgomery curve, Montgomery ladder**: a curve v² = u³ + Au² + u, and the scalar multiplication on it that uses only
+  u and does the same two operations for every bit ([§6.8](#68-curve25519-and-x25519)).
 - **Montgomery form, REDC**: a held as a·R mod n, R a power of two above n; REDC(t) = (t + m·n)/R with
   m = (t mod R)·n′ mod R, less n if it is at least n: t·R⁻¹ mod n with no division by n ([§2.3](#23-montgomery-form)).
-- **M, S**: the costs of curve formulas in field multiplications and field squarings, as in 3M + 5S for a doubling
+- **M, S**: the costs of curve formulas in field multiplications and field squarings, as in 4M + 4S for a doubling
   ([§6.3](#63-coordinates-affine-projective-jacobian)).
 - **`mul`, `umulh`**: the low and the high 64 bits of a 64 × 64-bit product, together the 128-bit product
   ([§8.6](#86-integer-multiply-carries-and-flags)).
@@ -3943,8 +4677,12 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
 - **Normalized, reciprocal**: a divisor shifted left until its top bit is set; ⌊(2¹²⁸ − 1)/d⌋ − 2⁶⁴ for its top limb
   d, computed once, which turns each division by d into two multiplications and a few corrections (Möller and
   Granlund) ([§7.3](#73-rsa-in-montgomery-form-and-entering-it-by-division)).
+- **Number-theoretic transform (NTT)**: a Fourier transform over integers modulo a prime, which turns polynomial
+  multiplication into many small independent products ([§7.8](#78-ml-kem-key-encapsulation-on-lattices)).
 - **OBJECT IDENTIFIER (OID)**: a path of numbers naming an algorithm or attribute, each in base-128 digits, the first
   two packed as 40·a + b ([§7.5](#75-der-pem-and-x509)).
+- **OCSP response, stapling**: a signed statement that a certificate is good, revoked, or unknown; a TLS server sending
+  it along with its certificate ([§7.5](#75-der-pem-and-x509)).
 - **Operand scanning, CIOS**: multiplying limbs row by row, each row a·bᵢ added to the sum at offset i, two carry chains
   a row; coarsely integrated operand scanning, which interleaves each row of the product with a row of Montgomery
   reduction and is how RSA and the scalars multiply ([§2.2](#22-big-integers-as-limbs)).
@@ -3963,7 +4701,7 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
 - **Plaintext, ciphertext**: the message to protect; what an encryption makes of it
   ([§1.1](#11-primitives-keys-and-nonces)).
 - **`pmull`, `pmull2`**: ARMv8's carry-less multiplications of the low or the high 64-bit lanes of two registers into
-  128 bits; three per GHASH product and two per reduction ([§8.3](#83-pmull-and-ghash)).
+  128 bits; four per GHASH product and two per reduction ([§8.3](#83-pmull-and-ghash)).
 - **Point at infinity (∞)**: the extra point of an elliptic curve, the identity of its group
   ([§6.1](#61-the-group-law)).
 - **Poly1305, one-time key**: the polynomial MAC over the integers modulo 2¹³⁰ − 5, h ← (h + block)·r and tag
@@ -3979,6 +4717,10 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
   accumulator, one carry chain ([§2.2](#22-big-integers-as-limbs)).
 - **R² mod n**: the per-modulus constant whose Montgomery product with a gives a's Montgomery form, REDC(a·R²) = a·R
   ([§2.3](#23-montgomery-form)).
+- **Rate, capacity**: the part of a sponge's state that input and output touch, and the hidden part, which sets the
+  security ([§5.7](#57-sha-3-and-the-sponge)).
+- **`rax1`, `xar`**: the SHA-3 extension's a ⊕ (b rotated left by 1), and (a ⊕ b) rotated by a constant, on 64-bit
+  lanes; ChaCha20 uses `xar` too ([§8.4](#84-sha-instructions), [§8.5](#85-neon-for-arx-chacha20-across-lanes)).
 - **Record, inner plaintext, sequence number (TLS 1.3)**: the unit the record layer protects, up to 2¹⁴ bytes; the
   content followed by its type and zero padding, which the AEAD seals; the 64-bit count of records XORed into the IV
   to make each record's nonce ([§7.6](#76-tls-13-the-key-schedule-and-the-record-layer)).
@@ -4014,6 +4756,8 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
 - **`sha256h`, `sha256h2`, `sha256su0`, `sha256su1`**: ARMv8's SHA-256 instructions: four rounds giving the new ABCD;
   the same four rounds giving the new EFGH; the two halves of the next four schedule words. `sha512h` and its kin do two
   rounds of SHA-512 ([§8.4](#84-sha-instructions)).
+- **SHAKE, extendable-output function**: SHA-3's sponge read for as long as the caller wants
+  ([§5.7](#57-sha-3-and-the-sponge)).
 - **Shamir's trick**: computing u₁·G + u₂·Q with one shared chain of doublings, adding from either table where either
   NAF has a digit ([§6.4](#64-scalar-multiplication)).
 - **ShiftRows**: the AES step that rotates row r of the state left by r bytes ([§3.1](#31-the-structure-of-aes)).
@@ -4031,6 +4775,8 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
   PSTATE.DIT; `timingsafe_enable_if_supported()`, which BytesCrypto calls, issues it ([§9.3](#93-data-independent-timing)).
 - **SPKI (SubjectPublicKeyInfo)**: the DER structure holding a public key with its algorithm identifier, in
   certificates and in PEM "PUBLIC KEY" files ([§7.5](#75-der-pem-and-x509)).
+- **Sponge**: the construction of SHA-3: a large state that absorbs input into part of itself and is squeezed for output
+  ([§5.7](#57-sha-3-and-the-sponge)).
 - **Square-and-multiply**: exponentiation reading the exponent's bits from the top, squaring for each bit after the
   first and multiplying by the base for each 1 bit ([§2.1](#21-modular-arithmetic-groups-and-fields)).
 - **State (AES)**: the 16-byte block as a 4 × 4 grid of bytes, filled column by column
@@ -4053,6 +4799,8 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
   AEAD key and IV and replaced at a KeyUpdate ([§7.6](#76-tls-13-the-key-schedule-and-the-record-layer)).
 - **Transcript hash**: the hash of the handshake messages so far, to which Derive-Secret binds each secret
   ([§7.6](#76-tls-13-the-key-schedule-and-the-record-layer)).
+- **Twisted Edwards curve**: a curve −x² + y² = 1 + d·x²y² (the form Ed25519 uses), whose addition formula has no special
+  cases ([§6.9](#69-edwards-curves-and-ed25519)).
 - **Two-time pad**: one keystream used for two messages, so that the XOR of the ciphertexts is the XOR of the
   plaintexts ([§1.2](#12-confidentiality-block-ciphers-stream-ciphers-modes)).
 - **Universal hash**: a keyed hash under which any two different messages collide for few keys, such as a polynomial

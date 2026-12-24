@@ -113,6 +113,29 @@ extension AES {
     }
     #endif
 
+    #if HardwareCrypto && arch(arm64) && !Portable
+    /// What computes any of the sixteen comes before what uses any of them, give or take a round between two blocks.
+    @inline(__always)
+    static func inOrder(_ first: inout BlockGroup, _ second: inout BlockGroup) {
+        // An assembly statement takes at most 15 values in and out: two, tied by the block both have.
+        // Unsafe (both): pointers to the parameters. Safe: they only name an empty statement's operands, during the call.
+        unsafe bytes_in_order9(
+            &first.b0, &first.b1, &first.b2, &first.b3, &first.b4, &first.b5, &first.b6, &first.b7, &second.b0
+        )
+        unsafe bytes_in_order8(
+            &second.b0, &second.b1, &second.b2, &second.b3, &second.b4, &second.b5, &second.b6, &second.b7
+        )
+    }
+
+    /// One middle round of the inverse cipher on sixteen blocks, before any of the next, as ``round12(_:_:_:_:_:_:)``.
+    @inline(__always)
+    static func inverseRound16(_ first: inout BlockGroup, _ second: inout BlockGroup, _ key: SIMD16<UInt8>) {
+        first.inverseRound(key)
+        second.inverseRound(key)
+        AES.inOrder(&first, &second)
+    }
+    #endif
+
     // MARK: - CBC
 
     /// CBC decryption (NIST SP 800-38A, 6.2) of whole blocks, the chaining value carried from call to call: one
@@ -256,19 +279,22 @@ extension AES {
         }
 
         #if HardwareCrypto && arch(arm64) && !Portable
-        /// CBC decryption with the instructions, for one key size (`rounds` a constant where it's inlined): eight blocks
-        /// at a time while that many remain, then four, then one at a time.
+        /// CBC decryption with the instructions, for one key size (`rounds` a constant where it's inlined): sixteen
+        /// blocks at a time while that many remain, then eight, then four, then one at a time.
         ///
-        /// Eight blocks keep the AES units busy: twelve took the same cycles, and eight with each block's predecessor
-        /// re-loaded from memory (stored last to first, for in place) 13% more, stalled on the loads after stores
-        /// (2026-12-10, AES-256, 1 MB: 397 M cycles against 448 M).
+        /// Sixteen (counter mode has twelve): enough for the AES units while the XORs and stores of the batch before take their turns. Their states and
+        /// the keys leave no registers for the ciphertext blocks, so each is loaded again when it's needed, before its place is written.
         @unsafe @inline(__always)
         mutating func hardware(_ source: UnsafeRawPointer, _ target: UnsafeMutableRawPointer, count: Int, rounds: Int) {
             let keys = keys
             var previous = iv
             var offset = 0
             // Unsafe (each call): whole blocks from `offset`, within `count` by each loop's condition.
-            while count &- offset >= 128 {
+            while count &- offset >= 256 {
+                unsafe CBCDecryptor.batch16(source + offset, target + offset, keys, rounds, &previous)
+                offset &+= 256
+            }
+            if count &- offset >= 128 {
                 unsafe CBCDecryptor.batch(InlineArray<8, SIMD16<UInt8>>.self, source + offset, target + offset, keys, rounds, &previous)
                 offset &+= 128
             }
@@ -281,6 +307,38 @@ extension AES {
                 offset &+= 16
             }
             iv = previous
+        }
+
+        /// Decrypts sixteen blocks at `source` into `target`, which may be the same.
+        @unsafe @inline(__always)
+        static func batch16(
+            _ source: UnsafeRawPointer, _ target: UnsafeMutableRawPointer, _ keys: InlineArray<15, SIMD16<UInt8>>, _ rounds: Int,
+            _ previous: inout SIMD16<UInt8>
+        ) {
+            let k0 = keys[0], k1 = keys[1], k2 = keys[2], k3 = keys[3], k4 = keys[4], k5 = keys[5], k6 = keys[6], k7 = keys[7]
+            let k8 = keys[8], k9 = keys[9], k10 = keys[10], k11 = keys[11], k12 = keys[12], k13 = keys[13], k14 = keys[14]
+            let (lastKey, finalKey) = rounds == 10 ? (k9, k10) : rounds == 12 ? (k11, k12) : (k13, k14)
+            // Unsafe (each call): the caller's sixteen blocks.
+            var first = unsafe BlockGroup(loading: source), second = unsafe BlockGroup(loading: source + 128)
+            AES.inverseRound16(&first, &second, k0)
+            AES.inverseRound16(&first, &second, k1)
+            AES.inverseRound16(&first, &second, k2)
+            AES.inverseRound16(&first, &second, k3)
+            AES.inverseRound16(&first, &second, k4)
+            AES.inverseRound16(&first, &second, k5)
+            AES.inverseRound16(&first, &second, k6)
+            AES.inverseRound16(&first, &second, k7)
+            AES.inverseRound16(&first, &second, k8)
+            if rounds >= 12 {
+                AES.inverseRound16(&first, &second, k9)
+                AES.inverseRound16(&first, &second, k10)
+            }
+            if rounds == 14 {
+                AES.inverseRound16(&first, &second, k11)
+                AES.inverseRound16(&first, &second, k12)
+            }
+            unsafe first.finishInverse(lastKey, finalKey, source, target, &previous)
+            unsafe second.finishInverse(lastKey, finalKey, source + 128, target + 128, &previous)
         }
 
         /// Decrypts `lanes` blocks at `source` into `target`: each block's decryption XORed with the ciphertext before
@@ -335,3 +393,61 @@ extension AES {
         #endif
     }
 }
+
+#if HardwareCrypto && arch(arm64) && !Portable
+extension AES.BlockGroup {
+    /// Eight blocks from memory.
+    ///
+    /// Safety: 128 readable bytes at `source`.
+    @unsafe @inline(__always)
+    init(loading source: UnsafeRawPointer) {
+        // Unsafe (each load): 16 of the caller's 128 bytes.
+        b0 = unsafe source.loadUnaligned(as: SIMD16<UInt8>.self)
+        b1 = unsafe source.loadUnaligned(fromByteOffset: 16, as: SIMD16<UInt8>.self)
+        b2 = unsafe source.loadUnaligned(fromByteOffset: 32, as: SIMD16<UInt8>.self)
+        b3 = unsafe source.loadUnaligned(fromByteOffset: 48, as: SIMD16<UInt8>.self)
+        b4 = unsafe source.loadUnaligned(fromByteOffset: 64, as: SIMD16<UInt8>.self)
+        b5 = unsafe source.loadUnaligned(fromByteOffset: 80, as: SIMD16<UInt8>.self)
+        b6 = unsafe source.loadUnaligned(fromByteOffset: 96, as: SIMD16<UInt8>.self)
+        b7 = unsafe source.loadUnaligned(fromByteOffset: 112, as: SIMD16<UInt8>.self)
+    }
+
+    /// One middle round of the inverse cipher.
+    @inline(__always)
+    mutating func inverseRound(_ key: SIMD16<UInt8>) {
+        b0 = aesdRound(b0, key); b1 = aesdRound(b1, key); b2 = aesdRound(b2, key); b3 = aesdRound(b3, key)
+        b4 = aesdRound(b4, key); b5 = aesdRound(b5, key); b6 = aesdRound(b6, key); b7 = aesdRound(b7, key)
+    }
+
+    /// CBC's end: the last round, each block XORed with the ciphertext before it (`previous` for the first, then moved on), into `target`.
+    ///
+    /// Safety: 128 readable bytes at `source`, the ciphertext, and 128 writable at `target`: the same ones, or none in common (each
+    /// ciphertext block is loaded before its place is written).
+    @unsafe @inline(__always)
+    func finishInverse(
+        _ lastKey: SIMD16<UInt8>, _ finalKey: SIMD16<UInt8>, _ source: UnsafeRawPointer, _ target: UnsafeMutableRawPointer,
+        _ previous: inout SIMD16<UInt8>
+    ) {
+        // Unsafe (each call): 16 of the caller's 128 bytes at each pointer.
+        unsafe Self.finishInverse(b0, lastKey, finalKey, source, target, &previous)
+        unsafe Self.finishInverse(b1, lastKey, finalKey, source + 16, target + 16, &previous)
+        unsafe Self.finishInverse(b2, lastKey, finalKey, source + 32, target + 32, &previous)
+        unsafe Self.finishInverse(b3, lastKey, finalKey, source + 48, target + 48, &previous)
+        unsafe Self.finishInverse(b4, lastKey, finalKey, source + 64, target + 64, &previous)
+        unsafe Self.finishInverse(b5, lastKey, finalKey, source + 80, target + 80, &previous)
+        unsafe Self.finishInverse(b6, lastKey, finalKey, source + 96, target + 96, &previous)
+        unsafe Self.finishInverse(b7, lastKey, finalKey, source + 112, target + 112, &previous)
+    }
+
+    @unsafe @inline(__always)
+    private static func finishInverse(
+        _ state: SIMD16<UInt8>, _ lastKey: SIMD16<UInt8>, _ finalKey: SIMD16<UInt8>, _ source: UnsafeRawPointer,
+        _ target: UnsafeMutableRawPointer, _ previous: inout SIMD16<UInt8>
+    ) {
+        // Unsafe: the caller's 16 bytes, loaded before they may be overwritten.
+        let ciphertext = unsafe source.loadUnaligned(as: SIMD16<UInt8>.self)
+        unsafe target.storeBytes(of: bytes_aesd(state, lastKey) ^ finalKey ^ previous, as: SIMD16<UInt8>.self)
+        previous = ciphertext
+    }
+}
+#endif

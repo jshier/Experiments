@@ -13,6 +13,10 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         case waitForRequest
         /// Waits for all of it.
         case waitForRequestEnd
+        /// Waits for the first bytes the client sends on a stream.
+        case waitForStream(UInt64)
+        /// Waits for all that the client sends on a stream.
+        case waitForStreamEnd(UInt64)
         /// Waits until the client has everything sent so far.
         case waitForDelivery
         case send([UInt8], on: UInt64, isFinal: Bool)
@@ -24,6 +28,8 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         case frames([UInt8])
         /// Neither hears nor says anything from here on.
         case vanish
+        /// A ticket for later connections, which allows early data.
+        case giveTicket
     }
 
     public struct Options: Sendable {
@@ -32,6 +38,12 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         public var streamCount: UInt64?
         /// What the client may send on a stream, which never grows.
         public var streamWindow: UInt64?
+        /// The same on connections after the first.
+        public var laterStreamWindow: UInt64?
+        /// What becomes of a ticket it gave, and the early data that comes with it.
+        public var earlyData = EarlyData.taken
+
+        public enum EarlyData: Sendable { case taken, refused, forgotten }
 
         public init() {}
     }
@@ -43,6 +55,8 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         public var isRequestComplete = false
         /// The code of its CONNECTION_CLOSE.
         public var closeCode: UInt64?
+        /// How many 0-RTT packets came.
+        public var earlyPacketCount = 0
     }
 
     public struct Failure: Error { public var call: String, code: Int32 }
@@ -61,6 +75,7 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         let address: sockaddr_in
         var steps: ArraySlice<Step>
         var hasVanished = false
+        var session: TestSession?
 
         init(_ address: sockaddr_in, _ options: QUICTestServer.Options, _ steps: [Step]) {
             self.address = address
@@ -75,12 +90,18 @@ public final class ScriptedQUICServer: @unchecked Sendable {
                 switch step {
                 case .waitForRequest: guard server.streams[0]?.received.isEmpty == false else { return }
                 case .waitForRequestEnd: guard server.streams[0]?.isComplete == true else { return }
+                case let .waitForStream(id): guard server.streams[id]?.received.isEmpty == false else { return }
+                case let .waitForStreamEnd(id): guard server.streams[id]?.isComplete == true else { return }
                 case .waitForDelivery: guard server.hasDelivered else { return }
                 case let .send(bytes, id, isFinal): server.send(bytes, on: id, isFinal: isFinal)
                 case let .stopSending(id, code): server.inject([0x05, UInt8(id), 0x41, code]) // Integers of two bytes: 0x100 + code.
                 case let .close(code): server.inject([0x1D, 0x41, code, 0])
                 case let .frames(bytes): server.inject(bytes)
                 case .vanish: hasVanished = true
+                case .giveTicket:
+                    var ticket = TestServer.Ticket()
+                    ticket.earlyData = .max
+                    session = server.give(ticket)
                 }
                 steps.removeFirst()
             }
@@ -118,14 +139,31 @@ public final class ScriptedQUICServer: @unchecked Sendable {
 
     /// Ends the server, and gives what each connection was asked. The clients must be gone.
     public func stop() -> [Connection] {
+        sendLast()
         Darwin.close(wake.write)
         pthread_join(thread!, nil)
         Darwin.close(wake.read)
         Darwin.close(descriptor)
         return peers.map { peer in
             Connection(request: peer.server.streams[0]?.received ?? [], isRequestComplete: peer.server.streams[0]?.isComplete ?? false,
-                       closeCode: peer.server.closed?.code)
+                       closeCode: peer.server.closed?.code, earlyPacketCount: peer.server.earlyPacketCount)
         }
+    }
+
+    /// A datagram behind the clients' last: loopback's are delivered by a thread of the kernel's, in order, and maybe after whoever sent them has gone.
+    private func sendLast() {
+        let last = socket(AF_INET, SOCK_DGRAM, 0)
+        guard last >= 0 else { return }
+        var name = sockaddr_in()
+        name.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        name.sin_family = sa_family_t(AF_INET)
+        name.sin_addr.s_addr = inet_addr("127.0.0.1")
+        name.sin_port = port.bigEndian
+        var byte: UInt8 = 0
+        withUnsafePointer(to: &name) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { _ = sendto(last, &byte, 1, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        Darwin.close(last)
     }
 
     private func run() {
@@ -136,20 +174,24 @@ public final class ScriptedQUICServer: @unchecked Sendable {
                 let current = Self.now()
                 return time <= current ? 0 : Int32(clamping: (time - current + 999_999) / 1_000_000)
             } ?? -1)
-            // (What the clients said last is here by now, if they're gone.)
-            receive()
+            var isLast = receive()
+            if entries[1].revents != 0 {
+                // What the clients said last may still be on its way (``sendLast()``; a second is for one that was lost).
+                while !isLast, poll(&entries, 1, 1000) > 0 { isLast = receive() }
+                return
+            }
             for peer in peers where !peer.hasVanished {
                 peer.advance()
                 if let timeout = peer.server.nextTimeout, timeout <= Self.now() { peer.server.timeout(now: Self.now()) }
                 send(peer)
             }
-            if entries[1].revents != 0 { return }
         }
     }
 
     private static func now() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
 
-    private func receive() {
+    /// - Returns: Whether ``sendLast()``'s was there.
+    private func receive() -> Bool {
         var buffer = [UInt8](repeating: 0, count: 65535)
         while true {
             var from = sockaddr_in()
@@ -157,7 +199,9 @@ public final class ScriptedQUICServer: @unchecked Sendable {
             let count = withUnsafeMutablePointer(to: &from) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(descriptor, &buffer, buffer.count, MSG_DONTWAIT, $0, &length) }
             }
-            guard count > 0 else { return }
+            guard count > 0 else { return false }
+            // (No packet is that short.)
+            if count == 1 { return true }
             let known = peers.first { $0.address.sin_port == from.sin_port }
             let peer = known ?? Peer(from, serverOptions(), peers.count < scripts.count ? scripts[peers.count] : [])
             if known == nil { peers.append(peer) }
@@ -172,10 +216,12 @@ public final class ScriptedQUICServer: @unchecked Sendable {
     private func serverOptions() -> QUICTestServer.Options {
         var result = QUICTestServer.Options()
         result.tls.applicationProtocol = options.applicationProtocol
-        let options = options
+        if options.earlyData != .forgotten { result.tls.sessions = peers.compactMap(\.session) }
+        result.acceptsEarlyData = options.earlyData == .taken
+        let options = options, window = peers.isEmpty ? options.streamWindow : options.laterStreamWindow ?? options.streamWindow
         result.editParameters = { parameters in
             if let count = options.streamCount { parameters.initialMaximumStreamsBidirectional = count }
-            if let window = options.streamWindow { parameters.initialMaximumStreamDataBidirectionalRemote = window }
+            if let window { parameters.initialMaximumStreamDataBidirectionalRemote = window }
         }
         return result
     }

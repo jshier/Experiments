@@ -14,6 +14,13 @@ brew "shellcheck"  # linting the Tools
 brew "mise"        # Unwrap's tasks (Unwrap/mise.toml): build, test, archive, bench, icons
 brew "container"   # Apple's Linux containers: Tools/linux (Swift on Linux arm64, swift.org's images)
 
+# What swurl is compared with and tested against (swurl/compare, swurl/servers, its parity tests).
+brew "curl"        # keg-only: /opt/homebrew/opt/curl/bin/curl
+brew "nginx"       # swurl/servers
+brew "caddy"       # HTTP/3 in front of Firewalk, for the live tests
+brew "wget"
+brew "xh"          # Rust's reqwest
+
 # Unarchivers and decompressors the archive work compares against (NativeArchives/RESULTS.md): output
 # item by item, then time.
 brew "sevenzip"    # 7zz: 7z, and every other format it reads

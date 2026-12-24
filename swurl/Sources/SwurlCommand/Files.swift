@@ -49,12 +49,13 @@ func createDirectories(of path: [UInt8]) -> Bool {
     return true
 }
 
-/// Everything `descriptor` has, or `nil` with `errno`.
-func readToEnd(_ descriptor: Int32) -> [UInt8]? {
+/// Everything `descriptor` has, or `nil` with `errno`: `EFBIG` for more than `maximumByteCount`.
+func readToEnd(_ descriptor: Int32, maximumByteCount: Int) -> [UInt8]? {
     var bytes: [UInt8] = []
     var failed = false
     while true {
-        let room = Swift.max(64 << 10, bytes.count)
+        // (The system reads less than 2 GB at once.)
+        let room = Swift.min(Swift.max(64 << 10, bytes.count), 1 << 30)
         let before = bytes.count
         bytes.append(addingCapacity: room) { output in
             unsafe output.withUnsafeMutableBufferPointer { buffer, initialized in
@@ -67,16 +68,22 @@ func readToEnd(_ descriptor: Int32) -> [UInt8]? {
         }
         if failed { return nil }
         if bytes.count == before { return bytes }
+        guard bytes.count <= maximumByteCount else {
+            errno = EFBIG
+            return nil
+        }
     }
 }
 
 /// A file's contents, `-` being standard input; `nil` with `errno`.
-func contents(of path: [UInt8]) -> [UInt8]? {
-    if path == [UInt8(ascii: "-")] { return readToEnd(STDIN_FILENO) }
+///
+/// - Parameter maximumByteCount: More is an error: the files options name are text someone wrote, and `/dev/zero` has no end.
+func contents(of path: [UInt8], maximumByteCount: Int = 64 << 20) -> [UInt8]? {
+    if path == [UInt8(ascii: "-")] { return readToEnd(STDIN_FILENO, maximumByteCount: maximumByteCount) }
     let descriptor = openFile(path, O_RDONLY)
     guard descriptor >= 0 else { return nil }
     defer { close(descriptor) }
-    return readToEnd(descriptor)
+    return readToEnd(descriptor, maximumByteCount: maximumByteCount)
 }
 
 func errorText(_ code: Int32) -> String {

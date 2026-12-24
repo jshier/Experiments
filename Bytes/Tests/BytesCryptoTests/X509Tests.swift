@@ -246,13 +246,13 @@ func verifies(_ certificate: borrowing X509Certificate, issuedBy issuer: borrowi
 #else
 /// Whether `certificate`'s signature verifies with `issuer`'s key. Without Security (Linux), BytesCrypto's own
 /// `isSigned(by:)`: no second opinion, but the expected answers (OpenSSL's chains, the wrong issuer) still hold. Nil
-/// where the Security form is nil (other algorithms) and on P-521, which Security verifies and BytesCrypto doesn't.
+/// where the Security form is nil (other algorithms).
 func verifies(_ certificate: borrowing X509Certificate, issuedBy issuer: borrowing X509Certificate) -> Bool? {
     let checked: [ASN1ObjectIdentifier] = [
         .ecdsaWithSHA256, .ecdsaWithSHA384, .ecdsaWithSHA512,
         .sha1WithRSAEncryption, .sha256WithRSAEncryption, .sha384WithRSAEncryption, .sha512WithRSAEncryption,
     ]
-    guard checked.contains(certificate.signatureAlgorithm), issuer.namedCurve != .secp521r1 else { return nil }
+    guard checked.contains(certificate.signatureAlgorithm) else { return nil }
     return certificate.isSigned(by: issuer)
 }
 #endif

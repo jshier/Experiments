@@ -25,7 +25,9 @@
 #                         and 4096 bits with SHA-256/384/512, and the signature-generation sets' 1024–4096-bit
 #                         keys with SHA-1 among their hashes), X25519, Ed25519, HPKE with X25519, HMAC-SHA3, and
 #                         RSA-PSS (2048–4096 bits, salt lengths 0 to 64, with and without parameters, mixed hashes):
-#                         edge cases and known attacks. Used by BytesCrypto's tests.
+#                         edge cases and known attacks, and ML-KEM-768. Used by BytesCrypto's tests.
+#   acvp-ml-kem           NIST's ACVP vectors for ML-KEM (FIPS 203): key generation, encapsulation, decapsulation.
+#                         Used by BytesCrypto's tests.
 #   rfc8448               RFC 8448, "Example Handshake Traces for TLS 1.3": every secret, key, and protected record
 #                         of real handshakes. Used by BytesCrypto's TLS tests.
 #   rfc9180               RFC 9180's (HPKE) test vectors, from the CFRG draft's repository: every intermediate value
@@ -271,6 +273,7 @@ ROOT="$TESTDATA_ROOT"
 
 SBP="https://raw.githubusercontent.com/apple/swift-binary-parsing/8f0f56a795e36eff6d532b01e8e94f640e3443dd/Sources/TestData/Data"
 WP="https://raw.githubusercontent.com/C2SP/wycheproof/65ca494727a52944c204441c860b039e6786b99b/testvectors_v1"
+ACVP="https://raw.githubusercontent.com/usnistgov/ACVP-Server/3adf0837732eab0f801b387692b2db2166687208/gen-val/json-files"
 DOWNLOADS="
 linux-packages-real-downloads https://snapshot.debian.org/archive/debian/20240101T000000Z/pool/main/h/hello/hello_2.10-3_amd64.deb 2e6e2f1a0007dc43bc91c273fd36e91e40a4f1c2765a03eca68b70a42103878a hello_2.10-3_amd64.deb
 linux-packages-real-downloads https://snapshot.debian.org/archive/debian/20240101T000000Z/pool/main/p/perl/perl-modules-5.36_5.36.0-10_all.deb c84c24985bcbf2f50daf8444fe0fbcb707d51596e12f4143a9f32a147f36d1fe perl-modules-5.36_5.36.0-10_all.deb
@@ -343,6 +346,14 @@ wycheproof $WP/rsa_pss_4096_sha512_mgf1_64_test.json c93ceaa56a190c9fd4707441c5c
 wycheproof $WP/rsa_pss_4096_sha512_mgf1_64_params_test.json bcac95454269a5599ae9de4e5f595a985b59471a1a32ec7fdfc50b8b129eb2cc rsa_pss_4096_sha512_mgf1_64_params_test.json
 wycheproof $WP/rsa_pss_misc_test.json 1fac515f67fea8ccbf44ea08fde2de00cd76169f774a54ce2994c9963c31e84f rsa_pss_misc_test.json
 wycheproof $WP/rsa_pss_misc_params_test.json 02c876f0170b5fc1251a9221b290667b87673f6ae75c8dfd6878158107f537ef rsa_pss_misc_params_test.json
+wycheproof $WP/mlkem_768_encaps_test.json 9d4381f94c40853bba430245b94968b7390d9175aacd9f1ae4e250a71c78b713 mlkem_768_encaps_test.json
+wycheproof $WP/mlkem_768_keygen_seed_test.json fde5abe284396f4cb3c4610b90d680f0b57782e94c3365c97aee59e24881ebe4 mlkem_768_keygen_seed_test.json
+wycheproof $WP/mlkem_768_semi_expanded_decaps_test.json e4438ab7d4dd7b6ace7165e45aeed4403082f981f86300c8369f69d3d071060a mlkem_768_semi_expanded_decaps_test.json
+wycheproof $WP/mlkem_768_test.json c59c067ae794c343df575dd90f6f7458f51881b11a22d6e9d8677c8d9ee21e90 mlkem_768_test.json
+acvp-ml-kem $ACVP/ML-KEM-keyGen-FIPS203/prompt.json 41fba17a98bd1f1964b0aadc5ea0c719a25c2a147a953a8671e55a5008363fec ML-KEM-keyGen-FIPS203-prompt.json
+acvp-ml-kem $ACVP/ML-KEM-keyGen-FIPS203/expectedResults.json f88e02c023e01202529f4701fcfd81426ba6a074c0d2a64df044fbadf01e170f ML-KEM-keyGen-FIPS203-expectedResults.json
+acvp-ml-kem $ACVP/ML-KEM-encapDecap-FIPS203/prompt.json ace9bd00814c71c9b1043438533c28c81f57b880d795ff1ab0d0b5a5edc2f29d ML-KEM-encapDecap-FIPS203-prompt.json
+acvp-ml-kem $ACVP/ML-KEM-encapDecap-FIPS203/expectedResults.json 47709884b4d8b462f5fa7de8b5f88a06b9a774e223c55f32c004351c65fcf122 ML-KEM-encapDecap-FIPS203-expectedResults.json
 rfc8448 https://www.rfc-editor.org/rfc/rfc8448.txt 6564d1376d1ec744fc7a9993da15ebc1b9be361908b166091f47ef605c537fba rfc8448.txt
 c-references https://github.com/lzfse/lzfse/archive/e634ca58b4821d9f3d560cdc6df5dec02ffc93fd.tar.gz ca98aa6644d44500e3315858daa747ce15bd06d49e3edb12a5458e5525e8ebdb lzfse-e634ca5.tar.gz
 c-references https://github.com/eafer/libzbitmap/archive/2fcb0809f5879697c6f97df8058e9f7b1df96e0d.tar.gz 6ad591404538f0ea2dfcba9037333da6c890cf0085291d628834347f9acdcc24 libzbitmap-2fcb080.tar.gz

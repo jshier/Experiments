@@ -234,16 +234,155 @@ import Testing
         #expect(throws: BytesError.invalidValue) { _ = try open(sealed.ciphertext, aad, Array(sealed.tag.prefix(12))).0.get() }
     }
 
-    // Both reductions exist only where GHASH uses PMULL (AESGCM.swift's condition).
+    // The batch loops exist only where there's hardware for them (AESGCM.swift's condition).
     #if HardwareCrypto && arch(arm64) && !Portable
-    @Test func vectorReductionMatchesTheScalarOne() {
-        var rng = SplitMix64(seed: 21)
-        for _ in 0..<2000 {
-            let low = SIMD2(rng.next(), rng.next()), middle = SIMD2(rng.next(), rng.next()), high = SIMD2(rng.next(), rng.next())
-            #expect(AESGCM.reduceInVectors(low: low, middle: middle, high: high) == AESGCM.reduce(low: low, middle: middle, high: high))
+    /// The batch loops from counters whose last byte, and whose last 32 bits, wrap at every place in a group: no message
+    /// gets there through `seal` (its counter starts at 2, so a group's at 2 more than a multiple of 8). The ciphertext is
+    /// counter mode's, the hash the bit-serial product's, and the counter ends where it should, its nonce untouched. One
+    /// to four groups: sealing hashes two groups behind.
+    @Test(arguments: [16, 24, 32])
+    func batchesFromAnyCounter(keyLength: Int) {
+        var rng = SplitMix64(seed: 0xC0 &+ UInt64(keyLength))
+        let key = rng.bytes(keyLength), aes = AES(key: key.span.bytes), aead = AESGCM(key: key.span.bytes)
+        var zero = [UInt8](repeating: 0, count: 16), zeroCounter = AES.Counter(bigEndian32BitCounterIn: [UInt8](repeating: 0, count: 16).span.bytes)
+        do {
+            var span = zero.mutableSpan
+            var raw = MutableRawSpan(mutating: &span)
+            aes.counterMode(&raw, counter: &zeroCounter)
+        }
+        let hashKey = FieldElement(zero.span.bytes, at: 0)
+        let nonce = [UInt8](repeating: 0xFF, count: 12)
+        // Every last byte, and those near the wrap (whose four groups pass it at every place) with each number of groups.
+        for (groups, start) in (0..<256).map({ (1 &+ $0 / 8 % 4, $0) }) + (220..<256).flatMap({ start in (1...4).map { ($0, start) } }) {
+            let count = 128 &* groups
+            for upper: UInt32 in [0x00FF_FF00, 0xFFFF_FF00] {
+                let first = upper | UInt32(start), label = "\(groups) groups from \(first)"
+                let block = nonce + (0..<4).map { UInt8(truncatingIfNeeded: first &>> UInt32(24 &- 8 &* $0)) }
+                let plaintext = rng.bytes(count), y = FieldElement(low: rng.next(), high: rng.next())
+
+                var expected = plaintext, expectedCounter = AES.Counter(bigEndian32BitCounterIn: block.span.bytes)
+                do {
+                    var span = expected.mutableSpan
+                    var raw = MutableRawSpan(mutating: &span)
+                    aes.counterMode(&raw, counter: &expectedCounter)
+                }
+                var expectedHash = y
+                for offset in stride(from: 0, to: count, by: 16) {
+                    let x = FieldElement(expected.span.bytes, at: offset)
+                    expectedHash = FieldElement.multiplyPortably(FieldElement(low: expectedHash.low ^ x.low, high: expectedHash.high ^ x.high), hashKey)
+                }
+                let next = expectedCounter.next()
+
+                var sealed = [UInt8](repeating: 0xEE, count: count), opened = sealed
+                var counter = AES.Counter(bigEndian32BitCounterIn: block.span.bytes), hash = y
+                // Unsafe: arrays' memory for the loops. Safe: each has `count` bytes, and the pointers stay in the closures.
+                let done = plaintext.withUnsafeBytes { source in
+                    sealed.withUnsafeMutableBytes { target in
+                        unsafe aead.sealBatches(source.baseAddress, to: target.baseAddress, count: count, counter: &counter, hash: &hash)
+                    }
+                }
+                #expect(done == count && sealed == expected, "\(label): sealed")
+                #expect(hash == expectedHash, "\(label): sealing's hash")
+                #expect(counter.next() == next, "\(label): sealing's counter")
+
+                counter = AES.Counter(bigEndian32BitCounterIn: block.span.bytes)
+                hash = y
+                // Unsafe: as above.
+                _ = expected.withUnsafeBytes { source in
+                    opened.withUnsafeMutableBytes { target in
+                        unsafe aead.openBatches(source.baseAddress, to: target.baseAddress, count: count, counter: &counter, hash: &hash)
+                    }
+                }
+                #expect(opened == plaintext, "\(label): opened")
+                #expect(hash == expectedHash, "\(label): opening's hash")
+                #expect(counter.next() == next, "\(label): opening's counter")
+            }
+        }
+    }
+
+    /// Sealing from one buffer into another, with more of the message already after it there (a TLS record's type and
+    /// padding), and opening from one into another: what the calls in place give, the source left alone. A forged message
+    /// leaves nothing decrypted in the destination.
+    @Test(arguments: [16, 24, 32])
+    func fromOneBufferToAnother(keyLength: Int) throws {
+        var rng = SplitMix64(seed: 0x0FF &+ UInt64(keyLength))
+        let key = rng.bytes(keyLength), aead = AESGCM(key: key.span.bytes)
+        for length in [0, 1, 16, 17, 47, 48, 63, 64, 65, 111, 112, 126, 127, 128, 129, 191, 254, 255, 256, 383, 384, 640, 1000] {
+            for following in [0, 1, 2, 16, 127, 128, 129, 300] {
+                let nonce = rng.bytes(12), aad = rng.bytes(5), content = rng.bytes(length), rest = rng.bytes(following)
+                let label = "\(length) bytes and \(following) after them"
+                let expected = seal(key, nonce, content + rest, aad)
+                var message = [UInt8](repeating: 0xEE, count: length) + rest
+                let tag: [UInt8]
+                do {
+                    var span = message.mutableSpan
+                    var raw = MutableRawSpan(mutating: &span)
+                    tag = aead.seal(copying: content.span.bytes, to: &raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes).array
+                }
+                #expect(message == expected.ciphertext && tag == expected.tag, "\(label): sealed")
+
+                var opened = [UInt8](repeating: 0xEE, count: message.count)
+                do {
+                    var span = opened.mutableSpan
+                    var raw = MutableRawSpan(mutating: &span)
+                    try aead.open(copying: message.span.bytes, to: &raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
+                }
+                #expect(opened == content + rest, "\(label): opened")
+
+                var forged = tag
+                forged[3] ^= 0x20
+                opened = [UInt8](repeating: 0xEE, count: message.count)
+                #expect(throws: BytesError.mismatch, "\(label): forged") {
+                    var span = opened.mutableSpan
+                    var raw = MutableRawSpan(mutating: &span)
+                    try aead.open(copying: message.span.bytes, to: &raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: forged.span.bytes)
+                }
+                let zeros = message.count &- message.count % 128
+                // (A short one is as it was sealed.)
+                let left = message.count < 128 ? message : [UInt8](repeating: 0, count: zeros) + [UInt8](repeating: 0xEE, count: message.count &- zeros)
+                #expect(opened == left, "\(label): nothing decrypted")
+            }
         }
     }
     #endif
+
+    /// The same between buffers in every build, and with ChaCha20-Poly1305, whose calls copy first: the calls in place's results,
+    /// and nothing of the plaintext after a forgery.
+    @Test func fromOneBufferToAnotherWithEveryCipher() throws {
+        func check(_ aead: some AEAD, _ rng: inout SplitMix64) throws {
+            for length in [0, 1, 127, 128, 300, 1000] {
+                let nonce = rng.bytes(12), aad = rng.bytes(5), content = rng.bytes(length), rest = rng.bytes(3)
+                var inPlace = content + rest, message = [UInt8](repeating: 0xEE, count: length) + rest
+                var span = inPlace.mutableSpan
+                var raw = MutableRawSpan(mutating: &span)
+                let expected = aead.seal(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes).array
+                span = message.mutableSpan
+                raw = MutableRawSpan(mutating: &span)
+                var tag = aead.seal(copying: content.span.bytes, to: &raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes).array
+                #expect(message == inPlace && tag == expected, "\(length) bytes")
+
+                var opened = [UInt8](repeating: 0xEE, count: message.count)
+                span = opened.mutableSpan
+                raw = MutableRawSpan(mutating: &span)
+                try aead.open(copying: message.span.bytes, to: &raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
+                #expect(opened == content + rest, "\(length) bytes")
+                tag[0] ^= 1
+                opened = [UInt8](repeating: 0xEE, count: message.count)
+                #expect(throws: BytesError.mismatch, "\(length) bytes") {
+                    var span = opened.mutableSpan
+                    var raw = MutableRawSpan(mutating: &span)
+                    try aead.open(copying: message.span.bytes, to: &raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
+                }
+                // Whatever is there is what was there, zeros, or the ciphertext.
+                let isClean = opened.indices.allSatisfy { [0xEE, 0, message[$0]].contains(opened[$0]) }
+                #expect(isClean, "\(length) bytes")
+            }
+        }
+        var rng = SplitMix64(seed: 0x2B)
+        try check(AESGCM(key: rng.bytes(16).span.bytes), &rng)
+        try check(AESGCM(key: rng.bytes(32).span.bytes), &rng)
+        try check(ChaCha20Poly1305(key: rng.bytes(32).span.bytes), &rng)
+    }
 
     @Test func multiplicationMatchesTheBitSerialForm() {
         var rng = SplitMix64(seed: 12)

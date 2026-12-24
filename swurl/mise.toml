@@ -14,7 +14,8 @@ set -euo pipefail
 swift build --build-tests
 # Ports nobody else is likely to have, below those the system hands out.
 port=$((20000 + RANDOM % 20000))
-export SWURL_FIREWALK_PORT=$port SWURL_FIREWALK_TLS_PORT=$((port + 1)) SWURL_HTTP3_PORT=$((port + 3))
+export SWURL_FIREWALK_PORT=$port SWURL_FIREWALK_TLS_PORT=$((port + 1)) SWURL_HTTP3_PORT=$((port + 3)) \
+    SWURL_CLIENT_AUTH_PORT=$((port + 4)) SWURL_CLIENT_AUTH_REQUIRED_PORT=$((port + 5)) SWURL_SECURE_PROXY_PORT=$((port + 6))
 firewalk --port $port --tls-port $((port + 1)) --expired-tls-port $((port + 2)) > /dev/null 2>&1 &
 servers=$!
 data=$(mktemp -d)
@@ -24,6 +25,39 @@ if command -v caddy > /dev/null; then
     servers="$servers $!"
     until nc -z 127.0.0.1 $SWURL_HTTP3_PORT 2> /dev/null; do kill -0 $!; done
 fi
+# (A brew nginx of 1.31 or later, which knows `tunnel_pass`; without one those tests are skipped.)
+if command -v nginx > /dev/null; then
+    mkdir "$data/proxy"
+    export SWURL_SECURE_PROXY_ROOT="$data/proxy/root.pem"
+    Tests/Servers/secure-proxy "$data/proxy" $SWURL_SECURE_PROXY_PORT > /dev/null 2>&1 &
+    servers="$servers $!"
+    until nc -z 127.0.0.1 $SWURL_SECURE_PROXY_PORT 2> /dev/null || ! kill -0 $! 2> /dev/null; do :; done
+fi
+# (Without brew's node, or the certificate secure-proxy makes, the tests of --proxy-http2 are skipped.)
+if command -v node > /dev/null && [ -s "$data/proxy/root.pem" ]; then
+    export SWURL_HTTP2_PROXY_PORT=$((port + 9))
+    Tests/Servers/http2-proxy "$data/proxy" $SWURL_HTTP2_PROXY_PORT > /dev/null 2>&1 &
+    servers="$servers $!"
+    until nc -z 127.0.0.1 $SWURL_HTTP2_PROXY_PORT 2> /dev/null || ! kill -0 $! 2> /dev/null; do :; done
+fi
+# (Without a brew nginx and openssl those tests are skipped.)
+if command -v nginx > /dev/null; then
+    export SWURL_EARLY_DATA_PORT=$((port + 7))
+    Tests/Servers/early-data "$data/early" $SWURL_EARLY_DATA_PORT > /dev/null 2>&1 &
+    servers="$servers $!"
+    until nc -z 127.0.0.1 $SWURL_EARLY_DATA_PORT 2> /dev/null; do kill -0 $!; done
+fi
+# (Without a brew nginx and openssl these too are skipped.)
+if command -v nginx > /dev/null; then
+    export SWURL_REVOCATION_PORT=$((port + 20)) SWURL_REVOCATION_DIRECTORY="$data/revocation"
+    Tests/Servers/revocation "$SWURL_REVOCATION_DIRECTORY" $SWURL_REVOCATION_PORT > /dev/null 2>&1 &
+    servers="$servers $!"
+    until nc -z 127.0.0.1 $SWURL_REVOCATION_PORT 2> /dev/null; do kill -0 $!; done
+    export SWURL_STAPLING_PORT=$((port + 22)) SWURL_STAPLING_DIRECTORY="$data/stapling"
+    Tests/Servers/stapling "$SWURL_STAPLING_DIRECTORY" $SWURL_STAPLING_PORT > /dev/null 2>&1 &
+    servers="$servers $!"
+    until nc -z 127.0.0.1 $SWURL_STAPLING_PORT 2> /dev/null; do kill -0 $!; done
+fi
 until nc -z 127.0.0.1 $port 2> /dev/null && nc -z 127.0.0.1 $((port + 1)) 2> /dev/null; do kill -0 ${servers%% *}; done
 swift test --skip-build --parallel
 '''
@@ -32,6 +66,11 @@ swift test --skip-build --parallel
 description = "Time the release program against curl, wget, xh, and nscurl, as whole programs"
 depends = ["build"]
 run = "./compare"
+
+[tasks.internet]
+description = "Compare the release program with curl on real servers, by every protocol (never part of the tests)"
+depends = ["build"]
+run = "./internet"
 
 [tasks.bench]
 description = "Check the benchmarks' thresholds"

@@ -82,11 +82,14 @@ public struct MD5: HashFunction {
             @inline(__always) func ff(_ a: inout UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32, _ k: Int, _ s: Int, _ t: UInt32) {
                 a = b &+ (a &+ (d ^ (b & (c ^ d))) &+ x(k) &+ t).rotatedLeft(by: s)
             }
+            // G and H with the terms that don't need b (the last round's result) added first: G = (b & d) | (c & ~d) is the sum of
+            // its two halves, which share no bit, so only `and` and one add wait for b (4 operations from b to the next b,
+            // against 6 for c ^ (d & (b ^ c))); H = b ^ (c ^ d) waits for b in one `eor` (against two for (b ^ c) ^ d).
             @inline(__always) func gg(_ a: inout UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32, _ k: Int, _ s: Int, _ t: UInt32) {
-                a = b &+ (a &+ (c ^ (d & (b ^ c))) &+ x(k) &+ t).rotatedLeft(by: s)
+                a = b &+ ((a &+ x(k) &+ t &+ (c & ~d)) &+ (b & d)).rotatedLeft(by: s)
             }
             @inline(__always) func hh(_ a: inout UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32, _ k: Int, _ s: Int, _ t: UInt32) {
-                a = b &+ (a &+ (b ^ c ^ d) &+ x(k) &+ t).rotatedLeft(by: s)
+                a = b &+ ((a &+ x(k) &+ t) &+ (b ^ (c ^ d))).rotatedLeft(by: s)
             }
             @inline(__always) func ii(_ a: inout UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32, _ k: Int, _ s: Int, _ t: UInt32) {
                 a = b &+ (a &+ (c ^ (b | ~d)) &+ x(k) &+ t).rotatedLeft(by: s)

@@ -122,7 +122,6 @@ public struct TLSRecordProtection: Sendable {
             TLSContentType.applicationData.rawValue, 0x03, 0x03, UInt8(truncatingIfNeeded: encrypted &>> 8), UInt8(truncatingIfNeeded: encrypted),
         ]
         output.copyBytes(from: header.span.bytes, toByteOffset: 0)
-        output.copyBytes(from: content, toByteOffset: TLSRecord.headerSize)
         output.storeBytes(of: type.rawValue, toByteOffset: TLSRecord.headerSize &+ count, as: UInt8.self)
         for index in 0..<padding {
             output.storeBytes(of: 0 as UInt8, toByteOffset: TLSRecord.headerSize &+ count &+ 1 &+ index, as: UInt8.self)
@@ -131,7 +130,7 @@ public struct TLSRecordProtection: Sendable {
         sequence &+= 1
         let plaintextEnd = TLSRecord.headerSize &+ count &+ 1 &+ padding
         var body = output._mutatingExtracting(TLSRecord.headerSize..<plaintextEnd)
-        let tag = aead.seal(&body, nonce: nonce.span.bytes, authenticating: header.span.bytes)
+        let tag = aead.seal(copying: content, to: &body, nonce: nonce.span.bytes, authenticating: header.span.bytes)
         output.copyBytes(from: tag.span.bytes, toByteOffset: plaintextEnd)
         return total
     }
@@ -150,11 +149,13 @@ public struct TLSRecordProtection: Sendable {
         guard body.byteCount > TLSRecord.tagSize else { throw .badRecordMAC }
         let encryptedLength = body.byteCount &- TLSRecord.tagSize
         precondition(output.byteCount >= encryptedLength, "No room for the record's plaintext")
-        output.copyBytes(from: body.extracting(first: encryptedLength), toByteOffset: 0)
         let nonce = TLSRecord.nonce(iv, sequence: sequence)
         var plaintext = output._mutatingExtracting(0..<encryptedLength)
         do throws(BytesError) {
-            try aead.open(&plaintext, nonce: nonce.span.bytes, authenticating: header, tag: body.extracting(droppingFirst: encryptedLength))
+            try aead.open(
+                copying: body.extracting(first: encryptedLength), to: &plaintext, nonce: nonce.span.bytes, authenticating: header,
+                tag: body.extracting(droppingFirst: encryptedLength)
+            )
         } catch {
             throw .badRecordMAC
         }
@@ -387,7 +388,7 @@ extension TLSRecordSealer: ResettableByteTransform {
 /// A record is a unit: it's opened only once all of it has arrived (its tag covers it all), straight into the
 /// output: ciphertext copied in, tag checked, decrypted in place. Plaintext is never released before its record
 /// is authenticated. Other content: a close_notify alert ends the stream (`.finished`); another alert throws; a
-/// KeyUpdate updates the keys (the opener must have the traffic secret); NewSessionTicket messages are skipped. Any
+/// KeyUpdate updates the keys (the opener must have the traffic secret); NewSessionTicket messages are skipped, or kept when asked to. Any
 /// failure throws ``BytesError/invalidValue`` or ``BytesError/mismatch``.
 ///
 /// A handshake message may span records (RFC 8446, 5.1): its first part is kept until the rest arrives, in a buffer
@@ -408,6 +409,11 @@ public struct TLSRecordOpener: ~Copyable, Sendable {
     package private(set) var peerRequestedKeyUpdate = false
     /// Whether the peer sent close_notify.
     package private(set) var isClosed = false
+    /// Whether NewSessionTicket messages are kept for ``takeTickets()``.
+    package var keepsTickets = false
+    /// Their bodies: the first few, since whoever sends more than anyone takes gets no memory for them.
+    private var tickets: [[UInt8]] = []
+    private static var maximumTicketCount: Int { 4 }
     /// Whether to drop the unprotected change_cipher_spec records TLS 1.3 tolerates during a handshake.
     package var allowsChangeCipherSpec = false
 
@@ -434,6 +440,16 @@ public struct TLSRecordOpener: ~Copyable, Sendable {
         return peerRequestedKeyUpdate
     }
 
+    /// Whether there are tickets to take.
+    package var hasTickets: Bool { !tickets.isEmpty }
+
+    /// The bodies of the NewSessionTicket messages since the last time, if they're kept.
+    package mutating func takeTickets() -> [[UInt8]] {
+        var taken: [[UInt8]] = []
+        swap(&taken, &tickets)
+        return taken
+    }
+
     /// The longest handshake message kept while its records arrive, header included: 2¹⁸ bytes. A local limit (the
     /// protocol allows 2²⁴); the largest NewSessionTicket TLS 1.3 allows is about 131 KB. A longer one is a
     /// decode_error.
@@ -441,7 +457,7 @@ public struct TLSRecordOpener: ~Copyable, Sendable {
 
     /// The post-handshake messages a peer may send.
     enum HandshakeType: UInt8 {
-        /// For resumption, which this layer doesn't do: skipped.
+        /// For resumption, which is the handshake's: skipped, or kept for it.
         case newSessionTicket = 4
         /// New keys: the last message of its record.
         case keyUpdate = 24
@@ -488,7 +504,7 @@ public struct TLSRecordOpener: ~Copyable, Sendable {
             guard var body = try Self.section(&reader, byteCount: length) else { return start.byteOffset }
             switch HandshakeType(rawValue: type) {
             case .newSessionTicket:
-                break
+                if keepsTickets, tickets.count < Self.maximumTicketCount { tickets.append([UInt8](copying: messages.extracting((start.byteOffset &+ 4)..<(start.byteOffset &+ 4 &+ length)))) }
             case .keyUpdate:
                 // `update_not_requested` (0) or `update_requested` (1), ending the record: no message spans the key change.
                 guard let request = try? body.read(UInt8.self), body.isAtEnd, request <= 1 else { throw .decodeError }

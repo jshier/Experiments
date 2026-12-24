@@ -71,11 +71,10 @@ package struct TLS12RecordProtection: Sendable {
         let nonce = TLSRecord.nonce(iv, sequence: sequence)
         let start = TLSRecord.headerSize &+ explicitNonceByteCount
         if explicitNonceByteCount != 0 { output.copyBytes(from: nonce.span.bytes.extracting(4..<12), toByteOffset: TLSRecord.headerSize) }
-        output.copyBytes(from: content, toByteOffset: start)
         let data = additionalData(type, count)
         sequence &+= 1
         var body = output._mutatingExtracting(start..<(start &+ count))
-        let tag = aead.seal(&body, nonce: nonce.span.bytes, authenticating: data.span.bytes)
+        let tag = aead.seal(copying: content, to: &body, nonce: nonce.span.bytes, authenticating: data.span.bytes)
         output.copyBytes(from: tag.span.bytes, toByteOffset: start &+ count)
         return total
     }
@@ -103,10 +102,12 @@ package struct TLS12RecordProtection: Sendable {
         }
         let nonce = TLSRecord.nonce(iv, sequence: number)
         let data = additionalData(type, count)
-        output.copyBytes(from: body.extracting(explicitNonceByteCount..<(explicitNonceByteCount &+ count)), toByteOffset: 0)
         var plaintext = output._mutatingExtracting(0..<count)
         do throws(BytesError) {
-            try aead.open(&plaintext, nonce: nonce.span.bytes, authenticating: data.span.bytes, tag: body.extracting(droppingFirst: explicitNonceByteCount &+ count))
+            try aead.open(
+                copying: body.extracting(explicitNonceByteCount..<(explicitNonceByteCount &+ count)), to: &plaintext, nonce: nonce.span.bytes,
+                authenticating: data.span.bytes, tag: body.extracting(droppingFirst: explicitNonceByteCount &+ count)
+            )
         } catch {
             throw .badRecordMAC
         }

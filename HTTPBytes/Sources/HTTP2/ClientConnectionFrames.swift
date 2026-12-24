@@ -245,9 +245,12 @@ extension HTTP2ClientConnection {
         return .proceed
     }
 
-    /// The next open stream past GOAWAY's last, given up.
+    /// The first open stream past GOAWAY's last, given up: in their own order, so that those asked again elsewhere keep theirs.
     private mutating func nextRefusedStream() -> Step? {
-        guard let last = lastProcessedStream, let slot = streams.firstIndex(where: { $0.id > last }) else { return nil }
+        guard let last = lastProcessedStream else { return nil }
+        var slot = -1
+        for index in streams.indices where streams[index].id > last && (slot < 0 || streams[index].id < streams[slot].id) { slot = index }
+        guard slot >= 0 else { return nil }
         let stream = HTTP2StreamID(uncheckedRawValue: streams[slot].id)
         abandon(at: slot)
         return .reset(stream, HTTP2StreamReset(cause: .goingAway, code: .refusedStream))

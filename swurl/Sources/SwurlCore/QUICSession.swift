@@ -10,21 +10,42 @@ internal import Darwin
 final class QUICSession {
     let descriptor: Int32
     var quic: QUICClientConnection
-    private var incoming: ByteBuffer
-    private var outgoing: ByteBuffer
-    /// A datagram the socket had no room for.
+    private var incoming: DatagramBatch
+    private var outgoing: DatagramBatch
+    /// Datagrams the socket had no room for are in `outgoing`.
     private var isUnsent = false
+    /// How many datagrams the last look at the socket found.
+    private var lastTaken = 0
+    /// A kqueue to wait for many datagrams with, once there was a reason to; or -1.
+    private var gathering = SocketGathering()
+    /// Whether the last such wait ended with nothing there: the server has stopped, and the next datagram is waited for as usual.
+    private var hasPaused = false
+    private var isGathered = false
     /// The socket's error, which the system tells once: kept until everything that came before it is used.
     private var refusal: SocketFailure?
     /// When a datagram last came, or a ping was last sent for want of one.
     private var lastSign: UInt64
+    /// When the server was first known to be there.
+    private(set) var firstHeard: UInt64?
+    /// Where the server's tickets and tokens go.
+    let sessionKeeper: SessionKeeper?
+    /// Whether the last step found nothing to do. If it did, there may be an answer to send, or an error the socket tells only once: no `poll`
+    /// would wake for either.
+    private(set) var isQuiet = false
 
-    /// Datagrams taken in one go before what they bring is looked at and answered.
+    /// Whether the socket was found empty within the last millisecond, right after a datagram.
+    var isUpToDate: Bool { incoming.isDrained && refusal == nil && now() &- lastSign < 1_000_000 }
+
+    /// Datagrams taken in one go before what they bring is looked at and answered, and written before they're sent.
     private static let batchCount = 64
-    /// Room for any datagram: the loopback interface's are larger than Ethernet's.
-    private static let incomingByteCount = 65527
+    /// The bytes of a batch written before it's sent: what a socket's buffer on the other side surely holds.
+    private static let outgoingByteCount = 128 << 10
     /// The most macOS sends in one unless told otherwise (`net.inet.udp.maxdgram`).
     private static let loopbackDatagramByteCount = 9216
+    /// Bytes fewer than which are taken as they come.
+    private static let smallestBurst = 16 << 10
+    /// So few in one go that the next ones aren't there yet.
+    private static let fewDatagrams = 4
     /// However soon the server says it gives up.
     private static let shortestPingInterval: UInt64 = 200_000_000
     /// What the kernel holds for a reader that's busy: a round trip's worth of a fast transfer.
@@ -32,26 +53,36 @@ final class QUICSession {
 
     /// - Parameter descriptor: A socket ``open(_:)`` made, which stays the caller's to close.
     /// - Parameter isLoopback: Whether it leads to this machine, whose datagrams needn't fit Ethernet's.
-    init(descriptor: Int32, isLoopback: Bool, _ configuration: TLSClientConfiguration) {
+    init(descriptor: Int32, isLoopback: Bool, _ configuration: TLSClientConfiguration, keeping sessionKeeper: SessionKeeper? = nil) {
         self.descriptor = descriptor
+        self.sessionKeeper = sessionKeeper
         var settings = QUICConfiguration()
-        settings.receiveDatagramByteCount = Self.incomingByteCount
-        // (QUIC finds out what the path carries, up to this.)
-        if isLoopback { settings.maximumDatagramByteCount = Self.loopbackDatagramByteCount }
+        if let sessionKeeper { settings.addressToken = sessionKeeper.store.takeToken(for: sessionKeeper.route) }
+        // (QUIC finds out what the path carries, up to this. The server is told what there's room for here.)
+        if isLoopback {
+            settings.maximumDatagramByteCount = Self.loopbackDatagramByteCount
+            settings.receiveDatagramByteCount = Self.loopbackDatagramByteCount
+        }
         lastSign = now()
         quic = QUICClientConnection(configuration, settings, now: lastSign)
-        incoming = ByteBuffer(capacity: Self.incomingByteCount, compactingBelow: Self.incomingByteCount)
-        outgoing = ByteBuffer(capacity: settings.maximumDatagramByteCount, compactingBelow: settings.maximumDatagramByteCount)
+        incoming = DatagramBatch(capacity: 8, maximumCapacity: Self.batchCount, slotByteCount: settings.receiveDatagramByteCount)
+        outgoing = DatagramBatch(capacity: 2, maximumCapacity: min(Self.batchCount, Self.outgoingByteCount / settings.maximumDatagramByteCount), slotByteCount: settings.maximumDatagramByteCount)
     }
 
     /// A socket to `address`, or `nil` with `errno`.
-    static func open(_ address: SocketAddress) -> Int32? {
+    static func open(_ address: SocketAddress, from localEnd: LocalEnd?, _ options: ConnectionOptions) -> Int32? {
         let descriptor = socket(address.family, SOCK_DGRAM, 0)
         guard descriptor >= 0 else { return nil }
         var size = socketBufferByteCount
         // Unsafe: `setsockopt` reads the value. Safe: it's told its size. Less is what a refusal leaves.
         _ = unsafe setsockopt(descriptor, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+        options.setTrafficClass(descriptor, address.family)
         _ = fcntl(descriptor, F_SETFL, O_NONBLOCK)
+        if let localEnd, !localEnd.bind(descriptor, to: address) {
+            Darwin.close(descriptor)
+            errno = Connection.bindingError
+            return nil
+        }
         guard unsafe address.withAddress({ unsafe Darwin.connect(descriptor, $0, $1) }) == 0 else {
             let error = errno
             Darwin.close(descriptor)
@@ -64,31 +95,27 @@ final class QUICSession {
     /// Sends every datagram there is to send, until the socket is full.
     func sendDatagrams() throws(SocketFailure) {
         while true {
+            var isLast = false
             if !isUnsent {
-                outgoing.removeAll()
                 let time = now()
-                outgoing.withFreeCapacity { span, written in written = quic.nextDatagram(into: &span, now: time) }
-                guard !outgoing.isEmpty else { return }
+                while !outgoing.isFull, !isLast { isLast = !outgoing.append { quic.nextDatagram(into: &$0, now: time) } }
             }
-            let sent = Self.send(outgoing, to: descriptor)
             isUnsent = false
-            if sent >= 0 { continue }
-            switch errno {
-            case EINTR: isUnsent = true
-            case EAGAIN:
-                // Waited for along with the next receive.
-                isUnsent = true
-                return
-            // Dropped on the way out, like any other a network drops: QUIC makes up for it, and slows down.
-            case ENOBUFS, EMSGSIZE: continue
-            case let error: throw .system(error)
+            while case let error = outgoing.send(to: descriptor), error != 0 {
+                switch error {
+                case EAGAIN:
+                    // Waited for along with the next receive.
+                    isUnsent = true
+                    return
+                // Dropped on the way out, like any other a network drops: QUIC makes up for it, and slows down.
+                case ENOBUFS, EMSGSIZE: outgoing.removeFirst()
+                default:
+                    outgoing.removeAll()
+                    throw .system(error)
+                }
             }
+            if isLast { return }
         }
-    }
-
-    private static func send(_ buffer: borrowing ByteBuffer, to descriptor: Int32) -> Int {
-        // Unsafe: `send` reads the datagram. Safe: it's given its size.
-        buffer.unread.withUnsafeBytes { unsafe Darwin.send(descriptor, $0.baseAddress, $0.count, MSG_NOSIGNAL) }
     }
 
     /// Sends what waits, takes the datagrams that have come, and, if there were none, waits for some, a timer, or `source`.
@@ -97,18 +124,25 @@ final class QUICSession {
     ///   - limit: When to stop waiting.
     ///   - source: Another descriptor to wait for, or -1.
     ///   - waits: `false` only looks.
+    ///   - expected: How much is known to come, at least: while the server sends much, a few datagrams that aren't all aren't worth waking for.
     /// - Returns: Whether `source` has something.
-    func step(until limit: Deadline, source: Int32 = -1, waits: Bool = true) throws(SocketFailure) -> Bool {
+    func step(until limit: Deadline, source: Int32 = -1, waits: Bool = true, expecting expected: Int = 0) throws(SocketFailure) -> Bool {
         // A server that's gone refuses what's sent, but what it sent before may be here.
         do { try sendDatagrams() } catch { refusal = error }
-        let hasTaken = try receiveDatagrams() > 0
+        let burst = min(quic.burstByteCount, expected)
+        if burst >= Self.smallestBurst, waits, source < 0, !isUnsent, incoming.isDrained, !hasPaused, refusal == nil { gather(burst, until: limit) }
+        // (Not looked at when nothing was left a moment ago and little had come: an answer takes a round trip, and `poll` tells of it.)
+        let isExpected = !incoming.isDrained || isGathered || lastTaken > Self.fewDatagrams || !waits || source >= 0 || refusal != nil
+        let hasTaken = isExpected ? try receiveDatagrams() > 0 : false
+        hasPaused = isGathered && !hasTaken
+        isGathered = false
+        isQuiet = !hasTaken
         if let refusal, !hasTaken { throw refusal }
-        let keepalive = keepaliveTime
         var isSourceReady = false
         if source >= 0 || waits && !hasTaken {
-            let wake = Deadline(time: Swift.min(quic.nextTimeout ?? .max, keepalive)).earlier(limit)
+            let wake = Deadline(time: wakeTime).earlier(limit)
             var entries = (
-                pollfd(fd: descriptor, events: Int16(POLLIN) | (isUnsent ? Int16(POLLOUT) : 0), revents: 0),
+                pollfd(fd: descriptor, events: pollEvents, revents: 0),
                 pollfd(fd: source, events: Int16(POLLIN), revents: 0)
             )
             // Unsafe: two entries of one type next to each other, seen as the array `poll` takes. Safe: the count is 2, and a
@@ -118,17 +152,80 @@ final class QUICSession {
             }
             if count > 0 {
                 isSourceReady = entries.1.revents != 0
-                if entries.0.revents != 0 { _ = try receiveDatagrams() }
+                if entries.0.revents != 0, try receiveDatagrams() > 0 { isQuiet = false }
             }
         }
         let time = now()
-        if let timeout = quic.nextTimeout, time >= timeout { quic.timeout(now: time) }
+        if let timeout = quic.nextTimeout, time >= timeout {
+            quic.timeout(now: time)
+            isQuiet = false
+        }
         if time >= keepaliveTime {
             quic.ping()
             lastSign = time
+            isQuiet = false
         }
         return isSourceReady
     }
+
+    /// Waits until that many bytes are in the socket's buffer, or for as long as QUIC may wait with its answer.
+    private func gather(_ byteCount: Int, until limit: Deadline) {
+        let time = now(), wake = Swift.min(time &+ quic.burstDelay, wakeTime, limit.time)
+        guard wake > time else { return }
+        gathering.wait(descriptor, atLeast: byteCount, nanoseconds: wake &- time)
+        isGathered = true
+    }
+
+    // For whoever has other sockets too: these never wait.
+
+    /// Whether datagrams wait for room in the socket.
+    var isBlocked: Bool { isUnsent }
+
+    /// As ``sendDatagrams()``; a failure is told by the next ``receiveReady(isReadable:keepsAlive:)``, once everything that came before it is used.
+    func sendReady() { do { try sendDatagrams() } catch { refusal = error } }
+
+    /// Takes the datagrams there are, up to a batch, and does what the time asks for.
+    ///
+    /// - Parameters:
+    ///   - isReadable: Whether the socket may have any.
+    ///   - keepsAlive: Whether a silent server is asked for a sign of life.
+    func receiveReady(isReadable: Bool, keepsAlive: Bool) throws(SocketFailure) {
+        if isReadable || refusal != nil {
+            let count = try receiveDatagrams()
+            if let refusal, count == 0 { throw refusal }
+        }
+        let time = now()
+        if let timeout = quic.nextTimeout, time >= timeout { quic.timeout(now: time) }
+        if keepsAlive, time >= keepaliveTime {
+            quic.ping()
+            lastSign = time
+        }
+    }
+
+    /// When to call it next, if nothing comes before.
+    func nextTime(keepsAlive: Bool) -> UInt64 {
+        guard refusal == nil else { return 0 }
+        let time = keepsAlive ? wakeTime : quic.nextTimeout ?? .max
+        // (What waits for the socket isn't to be asked for over and over.)
+        return isUnsent ? Swift.max(time, now() &+ 1_000_000) : time
+    }
+
+    /// How many bytes are worth waiting for, for ``burstDelay`` at most, when `expected` more are known to come: 0 where any datagram is worth waking for.
+    func burst(expecting expected: Int) -> Int {
+        let burst = min(quic.burstByteCount, expected)
+        return burst >= Self.smallestBurst && incoming.isDrained && refusal == nil && !isUnsent ? burst : 0
+    }
+
+    var isBurst: Bool { quic.burstByteCount >= Self.smallestBurst }
+    var burstDelay: UInt64 { quic.burstDelay }
+    /// How many datagrams the last receive took.
+    var takenCount: Int { lastTaken }
+
+    // For whoever waits for this along with something else: `step(until:waits:)` with `false` until it's quiet, seeing to events after each,
+    // then `poll` for these until then.
+
+    var pollEvents: Int16 { Int16(POLLIN) | (isUnsent ? Int16(POLLOUT) : 0) }
+    var wakeTime: UInt64 { Swift.min(quic.nextTimeout ?? .max, keepaliveTime) }
 
     /// When to ask a silent server for a sign of life: at half the time after which either end gives a silent connection up. A server
     /// may take longer than that to answer.
@@ -147,32 +244,28 @@ final class QUICSession {
     /// - Returns: How many datagrams were taken.
     private func receiveDatagrams() throws(SocketFailure) -> Int {
         var taken = 0
-        while taken < Self.batchCount {
-            incoming.removeAll()
-            let descriptor = descriptor
-            var count = 0
-            incoming.withFreeCapacity { span, written in
-                // Unsafe: `recv` writes at most the span's size into it. Safe: that's the size it's given.
-                count = span.withUnsafeMutableBytes { unsafe recv(descriptor, $0.baseAddress!, $0.count, MSG_DONTWAIT) }
-                written = Swift.max(count, 0)
+        repeat {
+            let count = incoming.receive(from: descriptor)
+            guard count >= 0 else {
+                let error = errno
+                if error == EAGAIN { break }
+                // A server that ends right after its last word refuses what's sent to it from then on: the word comes first.
+                guard taken > 0 else { throw .system(error) }
+                refusal = .system(error)
+                break
             }
-            if count < 0 {
-                switch errno {
-                case EINTR: continue
-                case EAGAIN: return taken
-                case let error:
-                    // A server that ends right after its last word refuses what's sent to it from then on: the word comes first.
-                    guard taken == 0 else {
-                        refusal = .system(error)
-                        return taken
-                    }
-                    throw .system(error)
-                }
-            }
-            taken &+= 1
             let time = now()
             lastSign = time
-            incoming.withMutableUnread { quic.receive(&$0, now: time) }
+            while !incoming.isEmpty {
+                incoming.takeFirst { quic.receive(&$0, now: time) }
+            }
+            if firstHeard == nil, quic.hasReceivedPacket { firstHeard = time }
+            taken &+= count
+        } while !incoming.isDrained && taken < Self.batchCount
+        lastTaken = taken
+        if let sessionKeeper {
+            if quic.hasTickets { sessionKeeper.store.keep(sessionKeeper.route, from: sessionKeeper.origin) { quic.takeTickets(at: $0) } }
+            if quic.hasAddressToken { sessionKeeper.store.keep(quic.takeAddressToken(), for: sessionKeeper.route) }
         }
         return taken
     }

@@ -7,6 +7,8 @@
 #   cases.tsv         case, host, time (seconds since 1970), the verdict expected of CertificateVerifier (`ok` or a
 #                     CertificateError case), OpenSSL's (`ok` or its error number), OpenSSL's sentence, and, where the two
 #                     differ on whether the chain is good, why
+#   keys.tsv          private keys as OpenSSL writes them: name, the algorithm, the password (empty for none), the public key's DER in hex
+#   keys/NAME.pem     each
 #
 # OpenSSL's verdict is `openssl verify -x509_strict -partial_chain -auth_level 2 -purpose sslserver` with the host: curl's
 # settings (partial chains, level 2), and strict. A case whose verdicts differ without a reason, or agree with one, fails
@@ -39,6 +41,7 @@ done
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out p384.key
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-521 -out p521.key
 openssl genpkey -algorithm ED25519 -out ed25519.key
+openssl genpkey -algorithm ED448 -out ed448.key
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa.key
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa2.key
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:1024 -out rsa1024.key
@@ -295,6 +298,8 @@ hash=sha1 certificate a-rsa-sha1 a "/O=Test/CN=A" r-rsa-sha256:rsa "$(authority)
 certificate p521-leaf p521 "/CN=www.example.com" a:a "$server$ids$san"
 certificate ed25519-ca ed25519 "/O=Test/CN=Ed" root:root "$(authority)"
 hash="" certificate ed25519-ca-leaf leaf "/CN=www.example.com" ed25519-ca:ed25519 "$server$ids$san"
+certificate ed448-ca ed448 "/O=Test/CN=Ed" root:root "$(authority)"
+hash="" certificate ed448-ca-leaf leaf "/CN=www.example.com" ed448-ca:ed448 "$server$ids$san"
 check weak-key root "rsa1024-leaf a" weakKey
 check weak-key-intermediate root "rsa1024-ca-leaf rsa1024-ca" weakKey
 check weak-hash root "sha1-leaf a" weakHash
@@ -305,8 +310,9 @@ openssl req -x509 -x509v1 -key root.key -subj "/O=Test/CN=Root" -not_before "$fr
 openssl req -x509 -x509v1 -key a.key -subj "/O=Test/CN=A" -CA root.pem -CAkey root.key -not_before "$from" -not_after "$to" -out a-v1.pem 2> /dev/null
 check valid-version-1-root root-v1 "leaf a" ok "version 1, from before basic constraints: OpenSSL's strict mode wants them"
 check version-1-intermediate root "leaf a-v1" notCertificateAuthority
-check unsupported-key root "p521-leaf a" unsupportedAlgorithm "P-521 isn't implemented"
-check unsupported-key-intermediate root "ed25519-ca-leaf ed25519-ca" unsupportedAlgorithm "Ed25519 isn't implemented"
+check valid-p521 root "p521-leaf a" ok
+check valid-ed25519-intermediate root "ed25519-ca-leaf ed25519-ca" ok
+check unsupported-key-intermediate root "ed448-ca-leaf ed448-ca" unsupportedAlgorithm "Ed448 isn't implemented"
 
 # Signatures by another key: an issuer of the right name without key identifiers, and a signature changed.
 noids=$'basicConstraints = critical, CA:TRUE\n'"$usage"
@@ -335,6 +341,30 @@ for key in b c d e f g h; do
     [[ $key != g ]] || check valid-eight root "long-g-leaf $rest" ok
 done
 check too-long root "long-h-leaf $rest" chainTooLong "eight certificates at most; OpenSSL allows a hundred"
+
+# Private keys in every form, for PrivateKeyPEM.
+mkdir -p "$out/keys"
+printf 'name\talgorithm\tpassword\tpublicKey\n' > "$out/keys.tsv"
+# written NAME KEY PASSWORD COMMAND...: a key's file, by an openssl command that writes it to standard output.
+written() {
+    local name="$1" key="$2" password="$3"
+    shift 3
+    openssl "$@" > "$out/keys/$name.pem" 2> /dev/null
+    printf '%s\t%s\t%s\t%s\n' "$name" "$key" "$password" "$(openssl pkey -in "$key.key" -pubout -outform DER | xxd -p | tr -d '\n')" >> "$out/keys.tsv"
+}
+for key in leaf p384 p521 ed25519 rsa; do
+    written "$key-pkcs8" $key "" pkey -in $key.key
+    [[ $key == ed25519 ]] || written "$key-traditional" $key "" pkey -in $key.key -traditional
+    written "$key-encrypted" $key "a pass word" pkcs8 -topk8 -in $key.key -v2 aes-256-cbc -passout "pass:a pass word"
+done
+for cipher in aes-128-cbc aes-192-cbc aes-256-cbc; do
+    for prf in hmacWithSHA1 hmacWithSHA256 hmacWithSHA384 hmacWithSHA512; do
+        written "$cipher-$prf" leaf secret pkcs8 -topk8 -in leaf.key -v2 $cipher -v2prf $prf -iter 7 -passout pass:secret
+    done
+    written "$cipher-scrypt" leaf secret pkcs8 -topk8 -in leaf.key -v2 $cipher -scrypt -scrypt_N 16 -scrypt_r 8 -scrypt_p 1 -passout pass:secret
+    written "$cipher-old" leaf secret ec -in leaf.key -$cipher -passout pass:secret
+    written "$cipher-old-rsa" rsa secret rsa -in rsa.key -traditional -$cipher -passout pass:secret
+done
 
 [[ $failed == 0 ]] || exit 1
 echo "make-certificates: $(($(wc -l < "$out/cases.tsv") - 1)) cases with $(openssl version)" >&2

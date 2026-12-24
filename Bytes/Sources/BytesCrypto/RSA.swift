@@ -12,10 +12,10 @@ public import Bytes
 // garbage can be accepted. (Versions and measurements: Benchmarks/RESULTS-rsa.md.)
 //
 // Variable time: verification handles only public values (the key, the signature, the digest), so the arithmetic
-// branches on them freely (the exponent's bits, the final subtractions, comparisons). Don't use this code with
-// secrets.
+// branches on them freely (the exponent's bits, the final subtractions, comparisons). Signing has arithmetic of its
+// own, without such branches (RSASigning.swift).
 
-/// RSA: public keys and PKCS #1 v1.5 signature verification.
+/// RSA: keys and signatures, PKCS #1 v1.5's and PSS's.
 ///
 /// ```swift
 /// let key = try RSA.PublicKey(derRepresentation: der)            // SubjectPublicKeyInfo or PKCS #1 RSAPublicKey
@@ -29,7 +29,7 @@ public import Bytes
 /// of factoring, and SHA-1 collisions are practical. Verification allocates nothing and isn't constant-time (it
 /// handles only public values). RSASSA-PSS verification is ``RSA/PublicKey/isValidPSSSignature(_:digest:parameters:)``
 /// (certificates signed with it verify through ``X509Certificate/isSigned(by:)``, as RSA PKCS #1 v1.5 ones do); signing
-/// and encryption aren't implemented.
+/// is ``RSA/PrivateKey``'s. Encryption isn't implemented.
 public enum RSA {
     /// The hash a PKCS #1 v1.5 signature's digest was made with: the DigestInfo the signature encodes.
     public enum DigestAlgorithm: Sendable, Hashable, CaseIterable {
@@ -350,24 +350,9 @@ public enum RSA {
         /// - Returns: `true` if the signature is valid; `false` for any other signature, digest, or length.
         public func isValidSignature(_ signature: RawSpan, digest: RawSpan, digestAlgorithm: DigestAlgorithm) -> Bool {
             let k = modulusByteCount
-            let (prefix, prefixCount) = digestAlgorithm.digestInfoPrefix
-            let digestCount = digestAlgorithm.digestByteCount
-            let encodedCount = prefixCount &+ digestCount
-            // An `id-RSASSA-PSS` key signs nothing else (RFC 4055, 1.2).
-            guard !isPSSOnly, digest.byteCount == digestCount, signature.byteCount == k, k >= encodedCount &+ 11 else { return false }
-            // EM = 00 01 FF…FF 00 ‖ prefix ‖ digest, k bytes.
-            var expected = InlineArray<512, UInt8>(repeating: 0xFF)
-            expected[0] = 0
-            expected[1] = 1
-            let prefixStart = k &- encodedCount
-            expected[prefixStart &- 1] = 0
-            for index in 0..<prefixCount {
-                expected[prefixStart &+ index] = prefix[index]
-            }
-            let digestStart = prefixStart &+ prefixCount
-            for index in 0..<digestCount {
-                expected[digestStart &+ index] = digest.byte(at: index)
-            }
+            // An `id-RSASSA-PSS` key signs nothing else (RFC 4055, 1.2). EM = 00 01 FF…FF 00 ‖ prefix ‖ digest, k bytes.
+            guard !isPSSOnly, signature.byteCount == k,
+                  let expected = pkcs1Encoding(digest: digest, digestAlgorithm: digestAlgorithm) else { return false }
             let encoded = expected.span.bytes.extracting(first: k)
             switch limbCount {
             case 16: return RSAModulus<16>.verify(signature, encoded, self)
@@ -447,17 +432,30 @@ package enum RSALimbs {
         case reduce
     }
 
+    /// How a product's value, below 2n (below n + R for operands that `withinLimbs` left), becomes its result.
+    package enum Finish: Sendable {
+        /// Below n, by a comparison and a branch: public values only.
+        case variableTime
+        /// Below n, the subtraction under a mask.
+        case constantTime
+        /// Below R = 2^(64 · limbs) and congruent, not necessarily below n: n subtracted, under a mask, only when the
+        /// value has a bit above its limbs. One pass instead of two, for exponentiation, whose products take such
+        /// operands: a, b < R give (a·b + m·n)/R < R + n, which is below R once n is subtracted.
+        case withinLimbs
+    }
+
     /// `product` of a and b (below n) modulo the odd n, through the specialization verification runs for n's limb
     /// count (16, 24, 32, 48, or 64; a and b as many), with its result written over a when `inPlace` (as the
     /// exponentiation does) or into another block, and its scratch filled with garbage first: what the tests check
-    /// the kernels with.
-    package static func montgomery(_ product: Product, _ a: [UInt64], _ b: [UInt64], modulus: [UInt64], inPlace: Bool) -> [UInt64] {
+    /// the kernels with. With `finish` `withinLimbs`, a and b can be any values of n's limb count.
+    package static func montgomery(_ product: Product, _ a: [UInt64], _ b: [UInt64], modulus: [UInt64], inPlace: Bool,
+                                   finish: Finish = .variableTime) -> [UInt64] {
         switch modulus.count {
-        case 16: RSAModulus<16>.product(product, a, b, modulus, inPlace)
-        case 24: RSAModulus<24>.product(product, a, b, modulus, inPlace)
-        case 32: RSAModulus<32>.product(product, a, b, modulus, inPlace)
-        case 48: RSAModulus<48>.product(product, a, b, modulus, inPlace)
-        case 64: RSAModulus<64>.product(product, a, b, modulus, inPlace)
+        case 16: RSAModulus<16>.product(product, a, b, modulus, inPlace, finish)
+        case 24: RSAModulus<24>.product(product, a, b, modulus, inPlace, finish)
+        case 32: RSAModulus<32>.product(product, a, b, modulus, inPlace, finish)
+        case 48: RSAModulus<48>.product(product, a, b, modulus, inPlace, finish)
+        case 64: RSAModulus<64>.product(product, a, b, modulus, inPlace, finish)
         default: preconditionFailure("RSA's limb counts are 16, 24, 32, 48, and 64")
         }
     }
@@ -502,7 +500,8 @@ enum RSAModulus<let limbs: Int> {
     }
 
     /// ``RSALimbs/montgomery(_:_:_:modulus:inPlace:)``: a, b, n, the result, and the scratch in a workspace's blocks.
-    static func product(_ product: RSALimbs.Product, _ a: [UInt64], _ b: [UInt64], _ modulus: [UInt64], _ inPlace: Bool) -> [UInt64] {
+    static func product(_ product: RSALimbs.Product, _ a: [UInt64], _ b: [UInt64], _ modulus: [UInt64], _ inPlace: Bool,
+                        _ finish: RSALimbs.Finish) -> [UInt64] {
         precondition(a.count == limbs && b.count == limbs && modulus.count == limbs && modulus[0] & 1 == 1)
         var key = InlineArray<64, UInt64>(repeating: 0)
         for index in 0..<limbs {
@@ -518,13 +517,13 @@ enum RSAModulus<let limbs: Int> {
                 unsafe y[index] = b[index]
             }
             unsafe t.update(repeating: 0xA5A5_A5A5_A5A5_A5A5, count: 2 &* limbs)
-            precondition(unsafe isBelow(x, n) && isBelow(y, n), "the operands are below n")
+            precondition(unsafe finish == .withinLimbs || (isBelow(x, n) && isBelow(y, n)), "the operands are below n")
             let inverse = RSALimbs.negativeInverse(modulus[0])
             let result = unsafe inPlace ? x : other
             switch product {
-            case .multiply: unsafe multiply(x, y, n, inverse, t, into: result)
-            case .square: unsafe square(x, n, inverse, t, into: result)
-            case .reduce: unsafe reduce(x, n, inverse, t, into: result)
+            case .multiply: unsafe multiply(x, y, n, inverse, t, into: result, finish: finish)
+            case .square: unsafe square(x, n, inverse, t, into: result, finish: finish)
+            case .reduce: unsafe reduce(x, n, inverse, t, into: result, finish: finish)
             }
             return (0..<limbs).map { unsafe result[$0] }
         }
@@ -546,8 +545,27 @@ enum RSAModulus<let limbs: Int> {
     /// value − n into `result` if value (`limbs` limbs, and `top` above them) is at least n, else value: the last
     /// step of every product, whose value is below 2n. `result` may be any block, `value`'s included.
     @unsafe @inline(__always)
-    static func finish(_ value: UnsafePointer<UInt64>, top: UInt64, _ modulus: UnsafePointer<UInt64>,
-                       into result: UnsafeMutablePointer<UInt64>) {
+    static func conclude(_ value: UnsafePointer<UInt64>, top: UInt64, _ modulus: UnsafePointer<UInt64>,
+                         into result: UnsafeMutablePointer<UInt64>, _ finish: RSALimbs.Finish) {
+        switch finish {
+        case .variableTime: break
+        case .constantTime:
+            unsafe finishConstantTime(value, top: top, modulus, into: result)
+            return
+        case .withinLimbs:
+            // One pass, the mask known before it starts: n or 0 subtracted.
+            let subtract = 0 &- top
+            var borrow: UInt64 = 0
+            // Four limbs at a time, a step written out: the counter's compare takes the flags the chain runs in.
+            var index = 0
+            while index < limbs {
+                for limb in index..<(index &+ 4) {
+                    unsafe (result[limb], borrow) = subtractWithBorrow(unsafe value[limb], unsafe modulus[limb] & subtract, borrow)
+                }
+                index &+= 4
+            }
+            return
+        }
         // Unsafe (throughout): reads and writes at indices below `limbs`, within each block.
         if unsafe top != 0 || !isBelow(value, modulus) {
             var borrow: UInt64 = 0
@@ -556,6 +574,24 @@ enum RSAModulus<let limbs: Int> {
             }
         } else if unsafe UnsafePointer(result) != value {
             unsafe result.update(from: value, count: limbs)
+        }
+    }
+
+    /// ``conclude(_:top:_:into:_:)`` without a branch or an early exit on the value (signing's products, on
+    /// secrets): the borrow of value − n found in one pass, then n or 0 subtracted, under a mask, in another.
+    @unsafe @inline(__always)
+    static func finishConstantTime(_ value: UnsafePointer<UInt64>, top: UInt64, _ modulus: UnsafePointer<UInt64>,
+                                   into result: UnsafeMutablePointer<UInt64>) {
+        // Unsafe (throughout): reads and writes at indices below `limbs`, within each block.
+        var borrow: UInt64 = 0
+        for index in 0..<limbs {
+            borrow = unsafe borrowOut(value[index], modulus[index], borrow)
+        }
+        // Subtract when the top limb is set or value ≥ n (no borrow).
+        let subtract = ~zeroMask(top) | (0 &- (borrow ^ 1))
+        var second: UInt64 = 0
+        for index in 0..<limbs {
+            unsafe (result[index], second) = subtractWithBorrow(unsafe value[index], unsafe modulus[index] & subtract, second)
         }
     }
 
@@ -583,6 +619,64 @@ enum RSAModulus<let limbs: Int> {
         carry = p4 &+ c
     }
 
+    /// The carry out of a limb that a Montgomery multiplier clears: s + (n₀·m mod 2⁶⁴) is 0 mod 2⁶⁴ by m's choice, so
+    /// it's 2⁶⁴ unless s was 0 already. The product's low limb needn't be computed (a `mul` a limb fewer).
+    @inline(__always)
+    static func carryOfClearing(_ s: UInt64) -> UInt64 {
+        addWithCarry(s, .max, 0).carry
+    }
+
+    /// ``row(_:_:_:_:_:_:_:_:_:_:)`` for the multiplier m that clears s0 (which isn't written: it's 0 afterwards) and
+    /// a carry in of 0: s0…s3 += (n0, n1, n2, n3)·m, and the limb above them into `carry`.
+    @inline(__always)
+    static func clearingRow(_ n0: UInt64, _ n1: UInt64, _ n2: UInt64, _ n3: UInt64, _ m: UInt64, _ carry: inout UInt64,
+                            _ s0: UInt64, _ s1: inout UInt64, _ s2: inout UInt64, _ s3: inout UInt64) {
+        let h0 = n0.multipliedFullWidth(by: m).high
+        let (h1, l1) = n1.multipliedFullWidth(by: m)
+        let (h2, l2) = n2.multipliedFullWidth(by: m)
+        let (h3, l3) = n3.multipliedFullWidth(by: m)
+        var c: UInt64
+        let p1: UInt64, p2: UInt64, p3: UInt64
+        (p1, c) = addWithCarry(l1, h0, 0)
+        (p2, c) = addWithCarry(l2, h1, c)
+        (p3, c) = addWithCarry(l3, h2, c)
+        let p4 = h3 &+ c
+        (s1, c) = addWithCarry(s1, p1, carryOfClearing(s0))
+        (s2, c) = addWithCarry(s2, p2, c)
+        (s3, c) = addWithCarry(s3, p3, c)
+        carry = p4 &+ c
+    }
+
+    /// The same a limb higher in the window: s1…s3 += (n0, n1, n2)·m, m clearing s1.
+    @inline(__always)
+    static func clearingRow(_ n0: UInt64, _ n1: UInt64, _ n2: UInt64, _ m: UInt64, _ carry: inout UInt64,
+                            _ s1: UInt64, _ s2: inout UInt64, _ s3: inout UInt64) {
+        let h0 = n0.multipliedFullWidth(by: m).high
+        let (h1, l1) = n1.multipliedFullWidth(by: m)
+        let (h2, l2) = n2.multipliedFullWidth(by: m)
+        var c: UInt64
+        let p2: UInt64, p3: UInt64
+        (p2, c) = addWithCarry(l1, h0, 0)
+        (p3, c) = addWithCarry(l2, h1, c)
+        let p4 = h2 &+ c
+        (s2, c) = addWithCarry(s2, p2, carryOfClearing(s1))
+        (s3, c) = addWithCarry(s3, p3, c)
+        carry = p4 &+ c
+    }
+
+    /// The same two limbs higher: s2 and s3 += (n0, n1)·m, m clearing s2.
+    @inline(__always)
+    static func clearingRow(_ n0: UInt64, _ n1: UInt64, _ m: UInt64, _ carry: inout UInt64, _ s2: UInt64, _ s3: inout UInt64) {
+        let h0 = n0.multipliedFullWidth(by: m).high
+        let (h1, l1) = n1.multipliedFullWidth(by: m)
+        var c: UInt64
+        let p3: UInt64
+        (p3, c) = addWithCarry(l1, h0, 0)
+        let p4 = h1 &+ c
+        (s3, c) = addWithCarry(s3, p3, carryOfClearing(s2))
+        carry = p4 &+ c
+    }
+
     /// Two rows on one window, for `x` at x[k]: x[k…k+3]·y0, and x[k−1…k+2]·y1 (a limb higher, so read a limb lower).
     @unsafe @inline(__always)
     static func rows(_ x: UnsafePointer<UInt64>, _ y0: UInt64, _ y1: UInt64, _ c0: inout UInt64, _ c1: inout UInt64,
@@ -607,14 +701,14 @@ enum RSAModulus<let limbs: Int> {
         row(x0, x1, x2, x3, y3, &c3, &s0, &s1, &s2, &s3)
     }
 
-    /// a·b·R⁻¹ mod n into `result`, for a and b below n, by CIOS (Koç, Acar, and Kaliski) two limbs of b at a time:
+    /// a·b·R⁻¹ mod n into `result`, for a and b below n (or below R, for `withinLimbs`: ``Finish`` has the bounds then), by CIOS (Koç, Acar, and Kaliski) two limbs of b at a time:
     /// each pass adds a·(bᵢ + bᵢ₊₁·2⁶⁴) + n·(m₀ + m₁·2⁶⁴), the multipliers chosen in the pass's first window to clear
     /// its two low limbs, and shifts t down two limbs as it writes it back. Every window is four rows (a and n, each
-    /// at two offsets), 16 products. t stays below 2n, so the result is below 2n before ``finish(_:top:_:into:)``.
+    /// at two offsets), 16 products. t stays below 2n, so the result is below 2n before ``conclude(_:top:_:into:_:)``.
     /// `result` may be `a` or `b`; `t` is scratch of `limbs` + 1 limbs.
     @unsafe @inline(never)
     static func multiply(_ a: UnsafePointer<UInt64>, _ b: UnsafePointer<UInt64>, _ modulus: UnsafePointer<UInt64>,
-                         _ inverse: UInt64, _ t: UnsafeMutablePointer<UInt64>, into result: UnsafeMutablePointer<UInt64>) {
+                         _ inverse: UInt64, _ t: UnsafeMutablePointer<UInt64>, into result: UnsafeMutablePointer<UInt64>, finish: RSALimbs.Finish) {
         // Unsafe (throughout): t[0…limbs], and a, b, and n at indices below `limbs`, as each block states.
         unsafe t.update(repeating: 0, count: limbs &+ 1)
         var i = 0
@@ -627,10 +721,10 @@ enum RSAModulus<let limbs: Int> {
             let n0 = unsafe modulus[0], n1 = unsafe modulus[1], n2 = unsafe modulus[2], n3 = unsafe modulus[3]
             row(a0, a1, a2, a3, b0, &ca0, &s0, &s1, &s2, &s3)
             let m0 = s0 &* inverse
-            row(n0, n1, n2, n3, m0, &cn0, &s0, &s1, &s2, &s3)
+            clearingRow(n0, n1, n2, n3, m0, &cn0, s0, &s1, &s2, &s3)
             row(0, a0, a1, a2, b1, &ca1, &s0, &s1, &s2, &s3)
             let m1 = s1 &* inverse
-            row(0, n0, n1, n2, m1, &cn1, &s0, &s1, &s2, &s3)
+            clearingRow(n0, n1, n2, m1, &cn1, s1, &s2, &s3)
             unsafe t[0] = s2
             unsafe t[1] = s3
             // Windows t[k…k+3] for k = 4, 8, …, limbs − 4, written back two limbs down (to t[k−2…k+1], already read).
@@ -673,15 +767,15 @@ enum RSAModulus<let limbs: Int> {
             unsafe t[limbs] = w2 &+ c
             i &+= 2
         }
-        unsafe finish(t, top: t[limbs], modulus, into: result)
+        unsafe conclude(t, top: t[limbs], modulus, into: result, finish)
     }
 
-    /// a²·R⁻¹ mod n into `result`, for a below n: the cross products aᵢaⱼ (i < j) once, four rows to a window, then
+    /// a²·R⁻¹ mod n into `result`, for a below n (or below R, as for a product): the cross products aᵢaⱼ (i < j) once, four rows to a window, then
     /// doubled with the squares aᵢ² added, then ``reduceWide(_:_:_:into:)``: about three quarters of a product's
     /// products. `result` may be `a`; `t` is scratch of 2·`limbs` limbs.
     @unsafe @inline(never)
     static func square(_ a: UnsafePointer<UInt64>, _ modulus: UnsafePointer<UInt64>, _ inverse: UInt64,
-                       _ t: UnsafeMutablePointer<UInt64>, into result: UnsafeMutablePointer<UInt64>) {
+                       _ t: UnsafeMutablePointer<UInt64>, into result: UnsafeMutablePointer<UInt64>, finish: RSALimbs.Finish) {
         // Unsafe (throughout): t[0..<2·limbs] and a below `limbs`, as each block states. Every limb of t is written
         // before it's read: the low half zeroed here; the upper half four limbs at a time, t[i+limbs…i+limbs+3] by
         // block i's tail, and read back only by later blocks' windows (block i + 4 onward reaches up to i + limbs + 3).
@@ -761,27 +855,28 @@ enum RSAModulus<let limbs: Int> {
             }
             k &+= 4
         }
-        unsafe reduceWide(t, modulus, inverse, into: result)
+        unsafe reduceWide(t, modulus, inverse, into: result, finish: finish)
     }
 
     /// y·R⁻¹ mod n into `result`, for y below n: Montgomery's reduction alone, out of Montgomery form.
     /// `result` may be `y`; `t` is scratch of 2·`limbs` limbs.
     @unsafe @inline(never)
     static func reduce(_ y: UnsafePointer<UInt64>, _ modulus: UnsafePointer<UInt64>, _ inverse: UInt64,
-                       _ t: UnsafeMutablePointer<UInt64>, into result: UnsafeMutablePointer<UInt64>) {
+                       _ t: UnsafeMutablePointer<UInt64>, into result: UnsafeMutablePointer<UInt64>, finish: RSALimbs.Finish) {
         // Unsafe: t's 2·limbs limbs, y's `limbs`.
         unsafe t.update(from: y, count: limbs)
         unsafe (t + limbs).update(repeating: 0, count: limbs)
-        unsafe reduceWide(t, modulus, inverse, into: result)
+        unsafe reduceWide(t, modulus, inverse, into: result, finish: finish)
     }
 
     /// t·R⁻¹ mod n into `result`, for t (2·`limbs` limbs) below n·R: Montgomery's reduction in place, four limbs a
     /// pass. Each pass's first window chooses m₀…m₃ as its rows clear t's four low limbs; its last window takes the
     /// rows' carries and the products past it, and leaves its carry out (a few units) for the next pass's last window,
-    /// four limbs up. The value left in t's upper half and that carry is below 2n.
+    /// four limbs up. The value left in t's upper half and that carry is below 2n (below n + R for any t of that size, which
+    /// `withinLimbs` takes).
     @unsafe @inline(__always)
     static func reduceWide(_ t: UnsafeMutablePointer<UInt64>, _ modulus: UnsafePointer<UInt64>, _ inverse: UInt64,
-                           into result: UnsafeMutablePointer<UInt64>) {
+                           into result: UnsafeMutablePointer<UInt64>, finish: RSALimbs.Finish) {
         // Unsafe (throughout): t[0..<2·limbs] and n below `limbs`; each pass reads and writes t[i…i+limbs+3], with
         // i + limbs + 3 < 2·limbs.
         var e: UInt64 = 0
@@ -792,13 +887,14 @@ enum RSAModulus<let limbs: Int> {
             var s0 = unsafe w[0], s1 = unsafe w[1], s2 = unsafe w[2], s3 = unsafe w[3]
             let n0 = unsafe modulus[0], n1 = unsafe modulus[1], n2 = unsafe modulus[2], n3 = unsafe modulus[3]
             let m0 = s0 &* inverse
-            row(n0, n1, n2, n3, m0, &c0, &s0, &s1, &s2, &s3)
+            clearingRow(n0, n1, n2, n3, m0, &c0, s0, &s1, &s2, &s3)
             let m1 = s1 &* inverse
-            row(0, n0, n1, n2, m1, &c1, &s0, &s1, &s2, &s3)
+            clearingRow(n0, n1, n2, m1, &c1, s1, &s2, &s3)
             let m2 = s2 &* inverse
-            row(0, 0, n0, n1, m2, &c2, &s0, &s1, &s2, &s3)
+            clearingRow(n0, n1, m2, &c2, s2, &s3)
             let m3 = s3 &* inverse
-            row(0, 0, 0, n0, m3, &c3, &s0, &s1, &s2, &s3)
+            // The last row clears the window's top limb: what's left is n₀·m₃'s high limb and the carry.
+            c3 = n0.multipliedFullWidth(by: m3).high &+ carryOfClearing(s3)
             // Windows w[k…k+3] for k = 4, …, limbs − 4 (their limbs 0 now, not written back).
             var np = unsafe modulus + 4, wp = unsafe w + 4
             let end = unsafe w + limbs
@@ -836,25 +932,30 @@ enum RSAModulus<let limbs: Int> {
             e = top
             i &+= 4
         }
-        unsafe finish(t + limbs, top: e, modulus, into: result)
+        unsafe conclude(t + limbs, top: e, modulus, into: result, finish)
     }
 
-    /// base^exponent in Montgomery form into `accumulator`, left to right a bit at a time. For base = xR, that's
-    /// x^exponent·R. `t` is scratch of 2·`limbs` limbs.
+    /// x^exponent, out of Montgomery form, into `accumulator`, for base = xR and `plain` = x, and an odd exponent of at
+    /// least 3: left to right a bit at a time in Montgomery form, x^(exponent − 1)·R before the last bit, whose product
+    /// with the plain x (Montgomery's, times R⁻¹) leaves the domain: no reduction after it (3% of a verification).
+    /// `t` is scratch of 2·`limbs` limbs.
     @unsafe @inline(__always)
-    static func power(_ base: UnsafePointer<UInt64>, _ exponent: UInt64, _ modulus: UnsafePointer<UInt64>, _ inverse: UInt64,
-                      _ t: UnsafeMutablePointer<UInt64>, into accumulator: UnsafeMutablePointer<UInt64>) {
+    static func power(_ base: UnsafePointer<UInt64>, plain: UnsafePointer<UInt64>, _ exponent: UInt64, _ modulus: UnsafePointer<UInt64>,
+                      _ inverse: UInt64, _ t: UnsafeMutablePointer<UInt64>, into accumulator: UnsafeMutablePointer<UInt64>) {
         // Unsafe (throughout): distinct workspace blocks of `limbs` limbs (`t` two of them); the products read their
         // operands before writing their result, so the accumulator is both.
         unsafe accumulator.update(from: base, count: limbs)
         var bit = 62 &- exponent.leadingZeroBitCount
-        while bit >= 0 {
-            unsafe square(accumulator, modulus, inverse, t, into: accumulator)
+        while bit >= 1 {
+            unsafe square(accumulator, modulus, inverse, t, into: accumulator, finish: .variableTime)
             if (exponent &>> UInt64(bit)) & 1 == 1 {
-                unsafe multiply(accumulator, base, modulus, inverse, t, into: accumulator)
+                unsafe multiply(accumulator, base, modulus, inverse, t, into: accumulator, finish: .variableTime)
             }
             bit &-= 1
         }
+        // Bit 0, set (the exponent is odd).
+        unsafe square(accumulator, modulus, inverse, t, into: accumulator, finish: .variableTime)
+        unsafe multiply(accumulator, plain, modulus, inverse, t, into: accumulator, finish: .variableTime)
     }
 
     /// x·R mod n in place, R = 2^(64·limbs), for x below n: Montgomery form by long division, x·2⁶⁴ mod n `limbs`
@@ -1021,13 +1122,16 @@ enum RSAModulus<let limbs: Int> {
                 unsafe base[index] = s[index]
             }
             guard unsafe isBelow(base, n) else { return nil }
-            // sR (by division, `factor` holding the normalized n), then (sR)^e = s^e·R, then s^e.
+            // sR (by division, `factor` holding the normalized n), then s^e (the last product with the plain s, put in
+            // `factor` once the division is done with it).
             unsafe toMontgomery(base, n, significant: significant, normalized: factor)
-            unsafe power(base, exponent, n, inverse, t, into: x)
-            unsafe reduce(x, n, inverse, t, into: factor)
+            for index in 0..<limbs {
+                unsafe factor[index] = s[index]
+            }
+            unsafe power(base, plain: factor, exponent, n, inverse, t, into: x)
             var value = Limbs(repeating: 0)
             for index in 0..<limbs {
-                value[index] = unsafe factor[index]
+                value[index] = unsafe x[index]
             }
             return value
         }

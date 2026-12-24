@@ -34,14 +34,23 @@ struct Upload: ~Copyable {
     /// Body bytes sent, or staged to be (framing aside).
     private(set) var bodyByteCount = 0
 
-    private static let readByteCount = 64 << 10
+    /// What's read of a file or a stream at once. (A 100 MB file through TLS on an M1 Max took 10% more cycles 64 KB at a time, and 3%
+    /// fewer 256 KB at a time.)
+    private static let readByteCount = 128 << 10
+    /// A chunk of a chunked body.
+    private static let chunkByteCount = 64 << 10
     /// Room for a chunk's framing: 16 digits, two CR LFs.
     private static let chunkOverhead = 24
 
-    init(head: RawSpan, body: RequestBody, isChunked: Bool) {
+    private let observer: any SentBodyObserver?
+    /// How much of a body in memory `observer` has seen.
+    private var shownCount = 0
+
+    init(head: RawSpan, body: RequestBody, isChunked: Bool, observer: any SentBodyObserver? = nil) {
+        self.observer = observer
         self.body = body
         self.isChunked = isChunked
-        staged = ByteBuffer(capacity: Swift.max(head.byteCount, 1))
+        staged = ByteBuffer(capacity: head.byteCount)
         staged.append(copying: head)
     }
 
@@ -116,7 +125,7 @@ struct Upload: ~Copyable {
             if staged.isEmpty {
                 switch source {
                 case let .bytes(bytes, range):
-                    stageChunk(bytes.span.bytes.extracting(range.lowerBound..<Swift.min(range.upperBound, range.lowerBound &+ Self.readByteCount)))
+                    stageChunk(bytes.span.bytes.extracting(range.lowerBound..<Swift.min(range.upperBound, range.lowerBound &+ Self.chunkByteCount)))
                 case .file, .stream: return .needsSource
                 case .end:
                     guard !hasStagedEnd else { return try Self.finished(on: connection) }
@@ -127,6 +136,10 @@ struct Upload: ~Copyable {
         }
         switch source {
         case let .bytes(bytes, range):
+            if let observer, shownCount <= bodyByteCount {
+                observer.willSendBody(bytes.span.bytes.extracting(range))
+                shownCount = bodyByteCount &+ range.count
+            }
             let headCount = staged.unreadByteCount
             let count = try connection.sendAvailable(staged.unread, bytes.span.bytes.extracting(range))
             guard count >= 0 else { return try Self.failed() }
@@ -137,7 +150,7 @@ struct Upload: ~Copyable {
         case let .file(descriptor, offset, count):
             guard staged.isEmpty else { return try sendStaged(on: connection) }
             // TLS seals what it's given: the file is read.
-            guard connection.tls == nil else { return .needsSource }
+            guard connection.tls == nil, connection.tunnel == nil, observer == nil else { return .needsSource }
             // The length is always what's left, never 0: that means "to the file's end", which a growing file moves.
             let sent = connection.sendFile(descriptor, from: offset, count: count)
             guard sent >= 0 else { return try Self.failed() }
@@ -189,13 +202,21 @@ struct Upload: ~Copyable {
         case let .stream(stream): (descriptor, limit, fileOffset) = (stream, Self.readByteCount, -1)
         case .bytes, .end: return
         }
+        // A chunk's size comes before it: those bytes are read apart. The rest go where they're sent from.
+        var chunk = ByteBuffer(capacity: isChunked ? Self.chunkByteCount : 1)
         var count = 0
-        let bytes = unsafe [UInt8](unsafeUninitializedCapacity: Self.readByteCount) { buffer, initialized in
-            // Unsafe: reads into the array's new storage. Safe: at most its capacity, and only what was read is counted.
-            repeat {
-                count = unsafe fileOffset >= 0 ? pread(descriptor, buffer.baseAddress!, limit, off_t(fileOffset)) : read(descriptor, buffer.baseAddress!, limit)
-            } while count < 0 && errno == EINTR
-            initialized = Swift.max(count, 0)
+        if isChunked {
+            chunk.withFreeCapacity { room, written in
+                count = Self.readOnce(descriptor, limit, at: fileOffset, into: &room)
+                written = Swift.max(count, 0)
+            }
+        } else {
+            staged.reserveCapacity(Self.readByteCount)
+            staged.withFreeCapacity { room, written in
+                count = Self.readOnce(descriptor, limit, at: fileOffset, into: &room)
+                written = Swift.max(count, 0)
+            }
+            if let observer, count > 0 { observer.willSendBody(staged.unread.extracting(last: count)) }
         }
         // A descriptor shared with a program that made it non-blocking: nothing yet.
         if count < 0, errno == EAGAIN { return }
@@ -208,11 +229,23 @@ struct Upload: ~Copyable {
             return
         }
         if isChunked {
-            stageChunk(bytes.span.bytes)
+            stageChunk(chunk.unread)
         } else {
-            staged.reserveCapacity(Self.readByteCount)
-            staged.append(copying: bytes.span.bytes)
             advance(count)
+        }
+    }
+
+    /// One read of at most `limit` bytes into `room`, from `offset` or, if that's negative, from where the descriptor is; -1 with
+    /// `errno`.
+    private static func readOnce(_ descriptor: Int32, _ limit: Int, at offset: Int, into room: inout MutableRawSpan) -> Int {
+        room.withUnsafeMutableBytes { room in
+            let size = Swift.min(room.count, limit)
+            var count = 0
+            // Unsafe: reads into the span. Safe: at most its size, and only what was read is counted.
+            repeat {
+                count = unsafe offset >= 0 ? pread(descriptor, room.baseAddress!, size, off_t(offset)) : read(descriptor, room.baseAddress!, size)
+            } while count < 0 && errno == EINTR
+            return count
         }
     }
 
@@ -229,6 +262,8 @@ struct Upload: ~Copyable {
     }
 
     private mutating func frame(_ bytes: RawSpan, _ flush: TransformFlush) {
+        let earlierCount = staged.unreadByteCount
+        defer { observer?.willSendBody(staged.unread.extracting(droppingFirst: earlierCount)) }
         staged.reserveCapacity(bytes.byteCount &+ Self.chunkOverhead)
         var chunker = HTTP1Chunker()
         staged.fill { output in _ = chunker.transform(bytes, into: &output, flush: flush) }
@@ -245,16 +280,16 @@ extension Upload {
         mutating get throws(SocketFailure) { if case .end = try source() { true } else { false } }
     }
 
-    /// Copies the body's next bytes, as many as fit, into `buffer`.
+    /// Puts the body's next bytes into `window`: all that's in memory, as it is, or what one read gives.
     ///
     /// - Parameter isReady: Whether a stream has something to read, or has ended; if not, it's to be waited for.
-    mutating func take(into buffer: inout ByteBuffer, isReady: Bool) throws(SocketFailure) -> Taken {
+    mutating func take(into window: inout UploadWindow, isReady: Bool) throws(SocketFailure) -> Taken {
         let descriptor: Int32, limit: Int, fileOffset: Int
         switch try source() {
         case let .bytes(bytes, range):
-            let count = Swift.min(range.count, buffer.availableCapacity)
-            buffer.append(copying: bytes.span.bytes.extracting(range.lowerBound..<range.lowerBound &+ count))
-            advance(count)
+            window.lend(bytes, range)
+            observer?.willSendBody(bytes.span.bytes.extracting(range))
+            advance(range.count)
             return .bytes
         case let .file(file, offset, count): (descriptor, limit, fileOffset) = (file, count, offset)
         case let .stream(stream):
@@ -263,14 +298,8 @@ extension Upload {
         case .end: return .end
         }
         var count = 0
-        buffer.withFreeCapacity { span, written in
-            span.withUnsafeMutableBytes { room in
-                let size = Swift.min(room.count, limit)
-                // Unsafe: reads into the buffer's free space. Safe: at most its size, and only what was read is counted.
-                repeat {
-                    count = unsafe fileOffset >= 0 ? pread(descriptor, room.baseAddress!, size, off_t(fileOffset)) : read(descriptor, room.baseAddress!, size)
-                } while count < 0 && errno == EINTR
-            }
+        window.read { room, written in
+            count = Self.readOnce(descriptor, limit, at: fileOffset, into: &room)
             written = Swift.max(count, 0)
         }
         if count < 0, errno == EAGAIN { return .waits }
@@ -279,8 +308,9 @@ extension Upload {
         guard count > 0 else {
             guard fileOffset < 0 else { throw .source(0) }
             isStreamEnded = true
-            return try take(into: &buffer, isReady: false)
+            return try take(into: &window, isReady: false)
         }
+        observer?.willSendBody(window.unread)
         advance(count)
         return .bytes
     }

@@ -34,6 +34,14 @@ package struct StreamRing: Sendable {
         (storage, capacity, head) = (new, grown, 0)
     }
 
+    /// Gives the memory away, for another ring, which starts empty.
+    package mutating func take() -> StreamRing {
+        var ring = StreamRing()
+        swap(&ring, &self)
+        ring.head = 0
+        return ring
+    }
+
     /// Copies bytes in, `offset` from the ring's first.
     ///
     /// - Precondition: ``reserve(_:keeping:)`` made room for them.
@@ -110,9 +118,18 @@ package struct SendBuffer: ~Copyable, Sendable {
     /// What is to be sent again.
     package private(set) var lost = NumberRanges()
     /// The most bytes kept.
-    private let limit: Int
+    package private(set) var limit: Int
+    /// Where the bytes end that fit before the limit last grew.
+    private var growth: UInt64 = 0
 
     package init(limit: Int) { self.limit = limit }
+
+    /// Doubles the limit, up to `maximum`, if everything written was sent, and a round trip has passed since it last grew.
+    package mutating func growIfStarved(upTo maximum: Int) {
+        guard next == end, lost.isEmpty, limit < maximum, base >= growth else { return }
+        limit = min(limit &* 2, maximum)
+        growth = end
+    }
 
     /// The bytes there's room for.
     package var freeByteCount: Int { limit &- Int(end &- base) }
@@ -183,13 +200,24 @@ package struct SendBuffer: ~Copyable, Sendable {
         }
     }
 
-    /// Frees the memory: nothing more is sent.
-    package mutating func release() {
-        ring.release()
+    /// Nothing that was sent arrived, and it's as if it hadn't been sent. (Nothing may have been acknowledged.)
+    package mutating func rewind() {
+        precondition(base == 0 && acknowledged.isEmpty, "Rewound past what arrived")
+        next = 0
+        lost = NumberRanges()
+    }
+
+    /// Gives the memory away: nothing more is sent.
+    package mutating func release() -> StreamRing {
+        let ring = ring.take()
         (base, next) = (end, end)
         acknowledged = NumberRanges()
         lost = NumberRanges()
+        return ring
     }
+
+    /// Takes a ring to use, before anything is written.
+    package mutating func use(_ ring: StreamRing) { self.ring = ring }
 }
 
 /// A stream's receiving side: what has arrived and wasn't read, in order and beyond gaps.
@@ -241,6 +269,12 @@ package struct ReceiveBuffer: ~Copyable, Sendable {
         }
         try insertOutOfOrder(bytes, offset..<upper)
     }
+
+    /// Gives the memory away, once everything was read.
+    package mutating func takeRing() -> StreamRing { ring.take() }
+
+    /// Takes a ring to use, before anything has arrived.
+    package mutating func use(_ ring: StreamRing) { self.ring = ring }
 
     @inline(never)
     private mutating func insertOutOfOrder(_ bytes: RawSpan, _ range: Range<UInt64>) throws(QUICTransportErrorCode) {

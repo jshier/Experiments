@@ -109,6 +109,9 @@ public struct TrustStore: Sendable {
         return nil
     }
 
+    /// The DER of entry `index`, one ``nextCertificate(subjectHash:from:)`` moved past; nil if it doesn't decode.
+    func certificate(at index: Int) -> [UInt8]? { der(entries[index]) }
+
     /// Whether the store holds exactly this certificate.
     package func contains(_ certificate: borrowing X509Certificate) -> Bool {
         let hash = Self.hash(certificate.subject.der)

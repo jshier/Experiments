@@ -5,6 +5,8 @@ extension Parity {
         var reason: String
         var parts: Parts
         var names: [String]
+        /// curl doesn't do the same each time: sometimes there's no difference.
+        var isOccasional = false
     }
 
     static let exceptions: [Exception] = [
@@ -12,11 +14,16 @@ extension Parity {
                   parts: [.messages, .exitCode], names: ["a head cut off"]),
         // The command line.
         Exception(reason: "other words for a command line that can't be read, with the same exit code",
-                  parts: .messages, names: ["an unknown letter", "--no- of an option with a value", "--max-filesize with a wrong unit", "-C with -r",
-                                            "standard input through a 307", "standard input to a kept connection that dies"]),
-        Exception(reason: "curl ignores a flag's value and a --connect-to it can't use; here both are mistakes (2)",
-                  parts: [.requests, .connections, .output, .messages, .exitCode], names: ["a flag with a value", "a bad --connect-to"]),
+                  parts: .messages, names: ["-C with -r", "--proto-default, unknown", "--next with a combination that can't be",
+                                            "standard input through a 307", "--anyauth, -T -", "--socks5, GSSAPI", "standard input to a kept connection that dies"]),
+        Exception(reason: "curl ignores a --connect-to it can't use; here it's a mistake (2)",
+                  parts: [.requests, .connections, .output, .messages, .exitCode], names: ["a bad --connect-to"]),
+        Exception(reason: "curl asks a proxy whose nonces are always stale until it has read 5,000 fields; swurl ten times",
+                  parts: [.requests, .output, .messages, .exitCode], names: ["a proxy whose nonces are always stale"]),
         // Requests.
+        Exception(reason: "after a 417 curl sometimes takes a new connection; swurl keeps the first", parts: [.requests, .connections], names: ["Expect refused with 417", "-Z, Expect refused"],
+                  isOccasional: true),
+        Exception(reason: "HTTP's dates have four digits for a year", parts: .requests, names: ["-z 'Sep 1 12345'"]),
         Exception(reason: "curl drops --url-query when -G is there too", parts: .requests, names: ["--url-query with -G and -d"]),
         Exception(reason: "curl sends a carriage return from the file inside the head", parts: .requests, names: ["-H from a file"]),
         Exception(reason: "curl speaks HTTP/1.0 to a server that did", parts: .requests, names: ["HTTP/1.0 kept alive"]),
@@ -50,7 +57,13 @@ extension Parity {
         Exception(reason: "curl takes a chunk size of any length if it starts with zeros; more than 15 digits are refused here",
                   parts: [.output, .messages, .exitCode], names: ["a chunk size with too many digits"]),
         Exception(reason: "%{size_header} counts the whole head, which was read when a coding in it was refused; and at most two content codings",
-                  parts: [.output, .messages], names: ["Transfer-Encoding: gzip, chunked", "six codings"]),
+                  parts: [.output, .messages], names: ["six codings"]),
+        Exception(reason: "%{size_header} counts the whole head, which was read when a coding in it was refused", parts: .output, names: ["Transfer-Encoding: gzip, chunked"]),
+        Exception(reason: "%{size_download} counts what came, as it does for the content's codings; curl counts what a transfer coding decodes to", parts: .output,
+                  names: ["--tr-encoding: gzip, chunked", "--tr-encoding: two fields", "--tr-encoding: x-gzip", "--tr-encoding: to the end", "--tr-encoding: twice",
+                          "--tr-encoding: content's too", "--tr-encoding: content's left alone"]),
+        Exception(reason: "zlib's words for damaged data", parts: .messages, names: ["--tr-encoding: gzip, chunked, nowhere"]),
+        Exception(reason: "--raw gives what came; curl, asked for both, tries to decompress the chunks' framing", parts: [.output, .messages, .files, .exitCode], names: ["--tr-encoding --raw"]),
         Exception(reason: "%{size_header} counts the whole head", parts: .output, names: ["an unknown transfer coding"]),
         Exception(reason: "how much had come when it was refused", parts: .messages, names: ["a head of 400 KB", "-J over a file"]),
         Exception(reason: "a file of Set-Cookie lines without domains matches no host, as curl's manual says; its code sends them to addresses",

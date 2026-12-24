@@ -6,10 +6,10 @@ public extension QUICClientConnection {
     /// Opens a stream.
     ///
     /// - Parameter bidirectional: Whether the server sends on it too.
-    /// - Returns: The stream, or nil if the handshake isn't complete, the connection is over, or the server allows no more
-    ///   now: a `.streamsAvailable` event says when it does.
+    /// - Returns: The stream, or nil if the handshake isn't complete (and there's no early data: ``takesEarlyData``), the connection is over, or the server
+    ///   allows no more now: a `.streamsAvailable` event says when it does.
     mutating func openStream(bidirectional: Bool = true) -> QUICStreamID? {
-        guard state == .established else { return nil }
+        guard state == .established || state == .handshaking && isEarly else { return nil }
         let direction = bidirectional ? 0 : 1
         guard opened[direction] < openLimit[direction] else {
             wantsStreams = true
@@ -28,7 +28,8 @@ public extension QUICClientConnection {
     /// How many more streams the server allows now.
     func availableStreamCount(bidirectional: Bool = true) -> Int {
         let direction = bidirectional ? 0 : 1
-        return state == .established ? Int(clamping: openLimit[direction] &- opened[direction]) : 0
+        guard state == .established || state == .handshaking && isEarly, opened[direction] < openLimit[direction] else { return 0 }
+        return Int(clamping: openLimit[direction] &- opened[direction])
     }
 
     /// Writes to a stream: copies as much as its buffer has room for, whatever the server's flow control allows now.
@@ -193,16 +194,41 @@ extension QUICClientConnection {
     }
 
     mutating func addStream(_ stream: consuming QUICStream) {
+        if stream.receiveState == .open, let ring = takeSpareRing() { stream.receive.use(ring) }
+        if stream.sendState == .open, let ring = takeSpareRing() { stream.send.use(ring) }
         lastStreamIndex = streamIDs.count
         streamIDs.append(stream.id)
         streams.append(stream)
     }
 
+    /// Keeps a stream's memory for the next one's, unless it's much, or there's enough.
+    private mutating func keep(_ ring: StreamRing) {
+        guard ring.capacity > 0, ring.capacity <= 1 << 18, spareByteCount &+ ring.capacity <= Self.maximumSpareByteCount else { return }
+        spareByteCount &+= ring.capacity
+        spareRings.append(ring)
+    }
+
+    /// Enough for a hundred small requests at a time and their responses.
+    private static var maximumSpareByteCount: Int { 4 << 20 }
+
+    private mutating func takeSpareRing() -> StreamRing? {
+        guard let ring = spareRings.popLast() else { return nil }
+        spareByteCount &-= ring.capacity
+        return ring
+    }
+
     mutating func removeIfDone(_ index: Int) {
         guard streams[index].isDone else { return }
+        keep(streams[index].receive.takeRing())
         let id = streams[index].id
-        _ = streams.remove(at: index)
-        streamIDs.remove(at: index)
+        // (The last one goes in its place: moving a hundred down for each that ends was most of a small request's work here.)
+        let last = streamIDs.count &- 1
+        if index < last {
+            streams.swapAt(index, last)
+            streamIDs.swapAt(index, last)
+        }
+        _ = streams.removeLast()
+        streamIDs.removeLast()
         if id & 1 == 1 {
             // The server may open another in its place; it's told once half its streams are used up.
             let direction = Int(id >> 1 & 1)
@@ -293,6 +319,7 @@ extension QUICClientConnection {
             }
             if isWhole {
                 streams[index].receiveState = .finished
+                spaces[2].hasStreamEnded = true
                 events.append(.streamFinished(QUICStreamID(rawValue: id)))
             }
         }
@@ -362,7 +389,7 @@ extension QUICClientConnection {
         guard streams[index].sendState == .open || streams[index].sendState == .finished else { return }
         streams[index].resetCode = code
         streams[index].resetSize = streams[index].send.next
-        streams[index].send.release()
+        keep(streams[index].send.release())
         streams[index].sendState = .reset
         streams[index].isEndPending = false
         streams[index].isResetPending = true
@@ -379,9 +406,12 @@ extension QUICClientConnection {
         }
         if streams[index].isEndAcknowledged, streams[index].send.isAcknowledged {
             streams[index].sendState = .done
-            streams[index].send.release()
+            keep(streams[index].send.release())
             removeIfDone(index)
-        } else if streams[index].wantsRoom, streams[index].send.freeByteCount >= max(1, configuration.streamSendBuffer / 4) {
+        } else if streams[index].wantsRoom {
+            // (A short way holds no more than the first buffer, however fast it is.)
+            if recovery.isApplicationLimited, recovery.minimum >= Pacer.shortestRoundTrip { streams[index].send.growIfStarved(upTo: configuration.maximumStreamSendBuffer) }
+            guard streams[index].send.freeByteCount >= max(1, streams[index].send.limit / 4) else { return }
             streams[index].wantsRoom = false
             events.append(.streamWritable(QUICStreamID(rawValue: frame.stream)))
         }

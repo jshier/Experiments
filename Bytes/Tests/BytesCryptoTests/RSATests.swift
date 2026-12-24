@@ -396,7 +396,7 @@ enum RSAFile: String, CaseIterable, Sendable {
     // MARK: Certificates
 
     /// One system root certificate of each kind (`systemRootSample`): its self-signature verifies natively exactly
-    /// when Security says it does, RSA and ECDSA alike; P-521 isn't implemented, and its roots don't verify.
+    /// when Security says it does, RSA and ECDSA (P-521 included) alike.
     /// `RSABulkTests` checks every root.
     @Test(.enabled(if: !systemRoots.isEmpty)) func systemRootCertificates() throws {
         let (rsaVerified, ecdsaVerified, _, sizes) = try Self.checkRoots(systemRootSample)
@@ -406,19 +406,15 @@ enum RSAFile: String, CaseIterable, Sendable {
     }
 
     /// Checks each root's self-signature, natively against Security: the RSA and ECDSA roots verified, the RSA key
-    /// sizes, and the P-521 roots (not verified).
-    static func checkRoots(_ roots: [[UInt8]]) throws -> (rsa: Int, ecdsa: Int, unsupported: Int, sizes: Set<Int>) {
-        var rsaVerified = 0, ecdsaVerified = 0, unsupported = 0
+    /// sizes, and the roots on P-521 (verified with the rest; counted).
+    static func checkRoots(_ roots: [[UInt8]]) throws -> (rsa: Int, ecdsa: Int, p521: Int, sizes: Set<Int>) {
+        var rsaVerified = 0, ecdsaVerified = 0, p521Roots = 0
         var sizes: Set<Int> = []
         for der in roots {
             let certificate = try X509Certificate(derEncoded: der.span.bytes)
             guard certificate.isSelfIssued, let security = verifies(certificate, issuedBy: certificate) else { continue }
             let native = certificate.isSigned(by: certificate)
-            if certificate.namedCurve == .secp521r1 {
-                #expect(!native)
-                unsupported += 1
-                continue
-            }
+            if certificate.namedCurve == .secp521r1 { p521Roots += 1 }
             #expect(native == security, "\(certificate.subject.commonName ?? "?")")
             guard native else { continue }
             if RSA.DigestAlgorithm(signatureAlgorithm: certificate.signatureAlgorithm) != nil {
@@ -428,7 +424,7 @@ enum RSAFile: String, CaseIterable, Sendable {
                 ecdsaVerified += 1
             }
         }
-        return (rsaVerified, ecdsaVerified, unsupported, sizes)
+        return (rsaVerified, ecdsaVerified, p521Roots, sizes)
     }
 
     /// Certificates whose issuer's key doesn't fit their algorithm, or whose signature has been changed.
@@ -671,13 +667,12 @@ enum RSAFile: String, CaseIterable, Sendable {
     }
 
     /// Every system root certificate signed with RSA: its self-signature verifies natively exactly when Security
-    /// says it does (and ECDSA roots on P-256 and P-384 the same, through the same API; P-521 isn't implemented, and
-    /// its roots don't verify).
+    /// says it does (and ECDSA roots on P-256, P-384, and P-521 the same, through the same API).
     @Test(.enabled(if: !systemRoots.isEmpty)) func systemRootCertificates() throws {
-        let (rsaVerified, ecdsaVerified, unsupported, sizes) = try RSATests.checkRoots(systemRoots)
+        let (rsaVerified, ecdsaVerified, p521Roots, sizes) = try RSATests.checkRoots(systemRoots)
         #expect(rsaVerified > 80, "\(rsaVerified) RSA roots")
         #expect(ecdsaVerified > 10, "\(ecdsaVerified) ECDSA roots")
         #expect(sizes.isSuperset(of: [2048, 4096]), "\(sizes)")
-        print("System roots: \(rsaVerified) RSA (\(sizes.sorted()) bits), \(ecdsaVerified) ECDSA verified; \(unsupported) on P-521")
+        print("System roots: \(rsaVerified) RSA (\(sizes.sorted()) bits), \(ecdsaVerified) ECDSA verified; \(p521Roots) of them on P-521")
     }
 }

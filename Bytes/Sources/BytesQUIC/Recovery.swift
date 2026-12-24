@@ -1,4 +1,4 @@
-// The round trip's estimate and NewReno's congestion window (RFC 9002, 5 and 7), shared by the packet number spaces.
+// The round trip's estimate (RFC 9002, 5) and what limits sending (7; the window itself is in Congestion.swift), shared by the packet number spaces.
 // Times are nanoseconds.
 
 package struct Recovery: Sendable {
@@ -17,10 +17,12 @@ package struct Recovery: Sendable {
     package var timeoutCount = 0
 
     // Congestion.
+    package private(set) var congestion: CongestionWindow
+    package var pacer = Pacer()
     /// The most a datagram of this connection has.
-    package private(set) var datagramByteCount: Int
-    package private(set) var window: Int
-    package private(set) var slowStartThreshold = Int.max
+    package var datagramByteCount: Int { congestion.datagramByteCount }
+    package var window: Int { congestion.byteCount }
+    package var slowStartThreshold: Int { congestion.slowStartThreshold }
     package var bytesInFlight = 0
     /// When the current recovery period began: packets sent up to then don't change the window again.
     private var recoveryStart: UInt64?
@@ -29,14 +31,12 @@ package struct Recovery: Sendable {
     package private(set) var lostPacketCount: UInt64 = 0
 
     package init(datagramByteCount: Int) {
-        self.datagramByteCount = datagramByteCount
-        window = min(10 * datagramByteCount, max(14720, 2 * datagramByteCount))
+        congestion = CongestionWindow(datagramByteCount: datagramByteCount)
     }
 
     /// The size of the connection's datagrams changed. The window has room for two.
     package mutating func setDatagramByteCount(_ byteCount: Int) {
-        datagramByteCount = byteCount
-        window = max(window, 2 &* byteCount)
+        congestion.setDatagramByteCount(byteCount)
     }
 
     /// A probe of a larger datagram was lost: no sign of congestion (RFC 9000, 14.4).
@@ -45,8 +45,17 @@ package struct Recovery: Sendable {
     /// The window left for a packet that isn't a probe.
     package var hasRoom: Bool { bytesInFlight &+ datagramByteCount <= window }
 
+    /// Whether such a packet may leave now.
+    package var maySend: Bool { hasRoom && pacer.allows }
+
+    package mutating func didSend(_ byteCount: Int) {
+        bytesInFlight &+= byteCount
+        pacer.didSend(byteCount)
+    }
+
     package mutating func addSample(_ sample: UInt64, acknowledgementDelay: UInt64, now: UInt64) {
         latest = sample
+        congestion.addSample(sample, now: now)
         guard firstSampleTime != nil else {
             (firstSampleTime, minimum, smoothed, variation) = (now, sample, sample, sample / 2)
             return
@@ -68,15 +77,10 @@ package struct Recovery: Sendable {
         return max(round &+ round / 8, Self.granularity)
     }
 
-    package mutating func didAcknowledge(byteCount: Int, sentAt time: UInt64) {
+    package mutating func didAcknowledge(byteCount: Int, sentAt time: UInt64, now: UInt64) {
         bytesInFlight &-= byteCount
         if let recoveryStart, time <= recoveryStart { return }
-        guard !isApplicationLimited else { return }
-        if window < slowStartThreshold {
-            window &+= byteCount
-        } else {
-            window &+= max(1, datagramByteCount &* byteCount / window)
-        }
+        congestion.didAcknowledge(byteCount, sentAt: time, now: now, roundTrip: smoothed, isLimited: !isApplicationLimited)
     }
 
     package mutating func didLose(byteCount: Int) {
@@ -88,13 +92,12 @@ package struct Recovery: Sendable {
     package mutating func reduceWindow(lossSentAt time: UInt64, now: UInt64) {
         if let recoveryStart, time <= recoveryStart { return }
         recoveryStart = now
-        slowStartThreshold = max(window / 2, 2 &* datagramByteCount)
-        window = slowStartThreshold
+        congestion.reduce()
     }
 
     /// Nothing got through for a long time (RFC 9002, 7.6).
     package mutating func collapseWindow() {
-        window = 2 &* datagramByteCount
+        congestion.collapse()
         recoveryStart = nil
     }
 }

@@ -19,6 +19,8 @@ public extension QUICClientConnection {
         case .closing: return isClosePending ? writeClose(into: &buffer) : 0
         case .handshaking, .established: break
         }
+        // (The handshake, which is a few datagrams, isn't paced; nor is what the pace isn't for: acknowledgements and probes.)
+        if isConfirmed { recovery.pacer.update(recovery.congestion, roundTrip: recovery.firstSampleTime == nil ? nil : recovery.smoothed, now: now) }
         if let count = writeSizeProbe(into: &buffer, now: now) { return count }
         // A probe for lost acknowledgements has to arrive: it isn't larger than any path carries.
         let isProbing = spaces[2].probeCount > 0
@@ -40,8 +42,9 @@ public extension QUICClientConnection {
         }
         // Writing may have found that it can't go on (keys used up).
         if state == .closing { return writeClose(into: &buffer) }
-        // With nothing more to say, the window isn't what holds this side back (RFC 9002, 7.8).
-        recovery.isApplicationLimited = written == 0 && recovery.hasRoom
+        // With nothing more to say, the window isn't what holds this side back (RFC 9002, 7.8), whether or not the pacer would let more go: after a
+        // burst's last datagram it nearly never would, and nothing asks again before the acknowledgement that would then grow the window.
+        recovery.isApplicationLimited = written == 0 && recovery.hasRoom && !isStreamDataPending && !hasControlFrames
         return written
     }
 }
@@ -50,12 +53,12 @@ extension QUICClientConnection {
     private func wantsToSend(_ level: Int, now: UInt64) -> Bool {
         guard spaces[level].sendKeys != nil else { return false }
         if spaces[level].acknowledgementDeadline <= now || spaces[level].probeCount > 0 { return true }
-        guard recovery.hasRoom else { return false }
+        guard recovery.maySend else { return false }
         if spaces[level].cryptoOut.next < spaces[level].cryptoOut.end || spaces[level].cryptoOut.hasLost { return true }
         return level == 2 && hasControlFrames || level == 2 && isStreamDataPending
     }
 
-    private var hasControlFrames: Bool {
+    var hasControlFrames: Bool {
         isDataLimitPending || isStreamControlPending || isPingPending || pathResponse != nil || !retirePending.isEmpty
             || isStreamsLimitPending[0] || isStreamsLimitPending[1]
     }
@@ -80,12 +83,12 @@ extension QUICClientConnection {
         guard output.byteCount >= 40 &+ (level == 0 ? token.count &+ 2 : 0) &+ 48 else { return nil }
         var position = 1, lengthOffset: Int?
         var first = UInt8(truncatingIfNeeded: numberByteCount &- 1)
-        if level == 2 {
+        if level == 2, !isEarly {
             first |= 0x40 | (sendPhase ? 4 : 0)
             output.copyBytes(from: destination.bytes, toByteOffset: position)
             position &+= destination.count
         } else {
-            first |= 0xC0 | (level == 0 ? QUICPacket.LongType.initial : .handshake).rawValue << 4
+            first |= 0xC0 | (level == 0 ? QUICPacket.LongType.initial : level == 1 ? .handshake : .zeroRTT).rawValue << 4
             output.storeBytes(of: QUICPacket.version.bigEndian, toByteOffset: 1, as: UInt32.self)
             output.storeBytes(of: UInt8(destination.count), toByteOffset: 5, as: UInt8.self)
             output.copyBytes(from: destination.bytes, toByteOffset: 6)
@@ -120,13 +123,16 @@ extension QUICClientConnection {
         packet.storeBytes(of: tag, toByteOffset: end, as: InlineArray<16, UInt8>.self)
         let sample = draft.numberOffset &+ 4
         let mask = spaces[level].sendHeader!.mask(sample: packet.bytes.extracting(sample..<(sample &+ 16)))
-        let first = packet.bytes.byte(at: 0) ^ (UInt8(truncatingIfNeeded: mask) & (level == 2 ? 0x1F : 0x0F))
+        let first = packet.bytes.byte(at: 0) ^ (UInt8(truncatingIfNeeded: mask) & (draft.lengthOffset == nil ? 0x1F : 0x0F))
         packet.storeBytes(of: first, toByteOffset: 0, as: UInt8.self)
         let numberByteCount = draft.payload &- draft.numberOffset
         let number = UInt32(littleEndian: packet.bytes.load(fromByteOffset: draft.numberOffset, as: UInt32.self))
             ^ (UInt32(truncatingIfNeeded: mask &>> 8) & (UInt32.max &>> UInt32(32 &- 8 &* numberByteCount)))
         packet.storeBytes(of: number.littleEndian, toByteOffset: draft.numberOffset, as: UInt32.self)
         spaces[level].nextNumber &+= 1
+        if level == 2, skips.isDue(spaces[2].nextNumber) {
+            spaces[2].nextNumber = skips.skip(spaces[2].nextNumber, acknowledged: spaces[2].largestAcknowledged)
+        }
         return size
     }
 
@@ -143,7 +149,7 @@ extension QUICClientConnection {
         }
         let isProbe = spaces[level].probeCount > 0
         let afterAcknowledgement = position
-        if isProbe || recovery.hasRoom {
+        if isProbe || recovery.maySend {
             position = writeCrypto(level, into: &output, at: position, end: end)
             if level == 2 {
                 if hasControlFrames { position = writeControlFrames(into: &output, at: position, end: end) }
@@ -172,7 +178,7 @@ extension QUICClientConnection {
         let frameCount = spaces[level].frames.count &- framesBefore
         if isAckEliciting || isPadded {
             spaces[level].didSend(draft.number, byteCount: size, frameCount: frameCount, isAckEliciting: isAckEliciting, now: now)
-            recovery.bytesInFlight &+= size
+            recovery.didSend(size)
         } else {
             // Only an acknowledgement: it's not in flight, nothing is owed for it.
             spaces[level].frames.removeLast(frameCount)
@@ -195,7 +201,7 @@ extension QUICClientConnection {
     private mutating func writeSizeProbe(into buffer: inout MutableRawSpan, now: UInt64) -> Int? {
         guard hasMuchToSend, isConfirmed, !pathSize.isProbing, let size = pathSize.target, size <= buffer.byteCount else { return nil }
         // (Not of a size that would take most of the window.)
-        guard recovery.hasRoom, spaces[2].probeCount == 0, size <= recovery.window / 2, prepareKeys(now: now) else { return nil }
+        guard recovery.maySend, spaces[2].probeCount == 0, size <= recovery.window / 2, prepareKeys(now: now) else { return nil }
         var output = buffer._mutatingExtracting(0..<size)
         guard let draft = startPacket(2, in: &output) else { return nil }
         let end = size &- QUICPacket.tagByteCount
@@ -203,7 +209,7 @@ extension QUICClientConnection {
         output.fillWithZeros((draft.payload &+ 1)..<end)
         let count = finishPacket(draft, 2, in: &output, end: end)
         spaces[2].didSend(draft.number, byteCount: count, frameCount: 0, isAckEliciting: true, isSizeProbe: true, now: now)
-        recovery.bytesInFlight &+= count
+        recovery.didSend(count)
         lastActivity = now
         pathSize.didSendProbe()
         return count
@@ -220,16 +226,19 @@ extension QUICClientConnection {
         return false
     }
 
+    /// Whether the end is said at a level: by early data's keys a server may not have read anything.
+    private func closes(_ level: Int) -> Bool { spaces[level].sendKeys != nil && (level < 2 || !isEarly) }
+
     /// CONNECTION_CLOSE, at every level the server may have keys for (RFC 9000, 10.2.3).
     private mutating func writeClose(into buffer: inout MutableRawSpan) -> Int {
         isClosePending = false
         let limit = min(buffer.byteCount, pathSize.current)
         var written = 0
         let hasInitial = spaces[0].sendKeys != nil
-        for level in 0..<3 where spaces[level].sendKeys != nil {
+        for level in 0..<3 where closes(level) {
             if isConfirmed, level < 2 { continue }
             var isLast = true
-            for later in (level &+ 1)..<3 where spaces[later].sendKeys != nil {
+            for later in (level &+ 1)..<3 where closes(later) {
                 isLast = false
             }
             var output = buffer._mutatingExtracting(written..<limit)
@@ -311,6 +320,7 @@ extension QUICClientConnection {
         for index in 0..<streams.count {
             guard end &- position >= 3 &* longest else { return position } // The rest in the next packet.
             let id = streams[index].id
+            guard !isHeld(id) else { continue }
             if streams[index].isResetPending {
                 streams[index].isResetPending = false
                 output.put(0x04, &position)
@@ -366,6 +376,7 @@ extension QUICClientConnection {
         var position = start
         guard streams[index].sendState == .open || streams[index].sendState == .finished else { return position }
         let id = streams[index].id
+        guard !isHeld(id) else { return position }
         while end &- position >= Self.minimumStreamRoom {
             let next = streams[index].send.next, written = streams[index].send.end
             let limit = min(streams[index].sendLimit, next &+ (sendLimit &- sent))

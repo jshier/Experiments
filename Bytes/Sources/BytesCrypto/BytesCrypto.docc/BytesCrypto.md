@@ -33,6 +33,7 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 - ``SHA224``
 - ``SHA256``
 - ``SHA384``
+- ``SHA512_256``
 - ``SHA512``
 - ``BLAKE2sp``
 - ``HMAC``
@@ -53,7 +54,10 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 
 - ``P256``
 - ``P384``
+- ``P521``
 - ``X25519``
+- ``Ed25519``
+- ``MLKEM768``
 - ``RSA``
 
 ### TLS
@@ -80,5 +84,9 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 - ``X509KeyUsage``
 - ``X509ObjectIdentifiers``
 - ``X509Time``
+- ``X509RevocationList``
+- ``OCSPResponse``
 - ``ASN1ObjectIdentifier``
 - ``PEM``
+- ``PrivateKeyPEM``
+- ``PKCS12``

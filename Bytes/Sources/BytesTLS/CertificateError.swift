@@ -36,24 +36,53 @@ public enum CertificateError: Error, Hashable, Sendable, CaseIterable {
     case weakKey
     /// A signature over MD5, SHA-1, or SHA-224.
     case weakHash
-    /// A key or signature algorithm BytesCrypto doesn't verify with (P-521, Ed25519, RSA over 4,096 bits).
+    /// A key or signature algorithm BytesCrypto doesn't verify with (Ed448, other curves, RSA over 4,096 bits).
     case unsupportedAlgorithm
+    /// The path ends in a trusted certificate that isn't self-signed, and whose issuer isn't trusted: with revocation lists that's no end.
+    case unableToGetIssuer
+    /// A revocation list has a certificate on it (``CertificateVerifier/revocationLists``).
+    case revoked
+    /// There are revocation lists, and none for a certificate in the path.
+    case unableToGetRevocationList
+    /// A revocation list isn't strict DER of RFC 5280's structure, or there's none in the text given.
+    case malformedRevocationList
+    /// A revocation list's signature doesn't verify with the key of the certificate's issuer.
+    case revocationListSignatureFailure
+    /// A revocation list's `thisUpdate` is still to come.
+    case revocationListNotYetValid
+    /// A revocation list's `nextUpdate` has passed.
+    case revocationListExpired
+    /// The issuer has a key usage without `cRLSign`.
+    case notRevocationListSigner
+    /// A revocation list, or an entry of it, has a critical extension that this verifier doesn't implement.
+    case unsupportedCriticalRevocationListExtension
+    /// The issuer's revocation list is about other certificates than this one: only authorities', say.
+    case differentRevocationListScope
 
     /// OpenSSL's `X509_V_ERR_…` number for the problem; `X509_V_ERR_UNSPECIFIED` (1) where it has none.
     public var openSSLCode: Int {
         switch self {
-        case .malformed, .unsupportedAlgorithm: 1
+        case .malformed, .unsupportedAlgorithm, .malformedRevocationList: 1
+        case .unableToGetIssuer: 2
+        case .unableToGetRevocationList: 3
         case .signatureFailure: 7
+        case .revocationListSignatureFailure: 8
         case .notYetValid: 9
         case .expired: 10
+        case .revocationListNotYetValid: 11
+        case .revocationListExpired: 12
         case .selfSigned: 18
         case .selfSignedInChain: 19
         case .unableToGetLocalIssuer: 20
         case .chainTooLong: 22
+        case .revoked: 23
         case .notCertificateAuthority: 79
         case .pathLengthExceeded: 25
         case .wrongPurpose: 26
         case .unsupportedCriticalExtension: 34
+        case .notRevocationListSigner: 35
+        case .unsupportedCriticalRevocationListExtension: 36
+        case .differentRevocationListScope: 44
         case .nameConstraintViolation: 47
         case .hostNameMismatch: 62
         case .weakKey: 66
@@ -83,6 +112,16 @@ extension CertificateError: CustomStringConvertible {
         case .weakKey: "EE certificate key too weak"
         case .weakHash: "CA signature digest algorithm too weak"
         case .unsupportedAlgorithm: "unsupported certificate key or signature algorithm"
+        case .unableToGetIssuer: "unable to get issuer certificate"
+        case .revoked: "certificate revoked"
+        case .unableToGetRevocationList: "unable to get certificate CRL"
+        case .malformedRevocationList: "malformed CRL"
+        case .revocationListSignatureFailure: "CRL signature failure"
+        case .revocationListNotYetValid: "CRL is not yet valid"
+        case .revocationListExpired: "CRL has expired"
+        case .notRevocationListSigner: "key usage does not include CRL signing"
+        case .unsupportedCriticalRevocationListExtension: "unhandled critical CRL extension"
+        case .differentRevocationListScope: "different CRL scope"
         }
     }
 }

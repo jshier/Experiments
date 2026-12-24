@@ -33,10 +33,33 @@ serves TCP and QUIC.
   or HTTP/2, only their own messages). Bytes that came early would answer the next request. A request that dies on a kept
   connection before any answer is made again, but never with a body that can't be read again (65): a second `-T -` would
   upload nothing and succeed.
-- **`Route` is what makes connections interchangeable**: address, port, tunnel, and with TLS the name that was verified and how. Two
-  names at one address (`--connect-to`) don't share a TLS connection, nor do `-k` and a checked one.
+- **`Route` is what makes connections interchangeable**: address, port, this machine's end (`--interface`), proxies and who they were told
+  is asking, tunnel, and with TLS the name that was verified and by what (`TLSOptions`, whole: a new option of TLS is part of it by being
+  there). Two names at one address (`--connect-to`) don't share a TLS connection, nor do `-k` and a checked one, nor two users one
+  tunnel. It matters more since `--next`: commands with different options share a `Client`.
+- **`TransferCourse` decides where a transfer goes**, without I/O: the URL, then wherever each response leads, and what changes on the way:
+  method, body, credentials, proxy. `Client` only makes the request it says is next.
 - **Every hop is compared with the first URL's origin** for credentials, `-b` strings, and a custom `Host`; proxies and `no_proxy` are
   decided for every hop.
+- **`Authentication` has two parties, the server and the proxy**, each with what the user allows, what was offered, and what was picked. A
+  request whose answer can only be a challenge goes without its body (a probe). What a proxy says to a `CONNECT` is about the proxy
+  alone: a 401 there would let it choose how the server is told a password. Another origin or proxy starts without the last one's nonce.
+  A proxy gets ten tries at a tunnel: one that calls every nonce stale would go on for ever.
+- **An `https://` proxy is TLS in TLS** (`SecureProxy`): the proxy's session is kept beside the connection's own, and the origin's records go through it. Its options are
+  its own (`Route.proxyTLS`): `-k`, `-E`, and `--cacert` say nothing about the proxy, whose own are `--proxy-insecure` and so on. Whoever waits for the
+  socket asks first whether the outer session still holds bytes, which `poll` can't see.
+- **Revocation lists are read with the roots and kept with them** (BytesTLS' `RevocationLists`); a list's entries are read in place for each question, without an index: one pass over a million of them is cheaper
+  than checking the list's signature, which has to come first. `TLSOptions.revocationFile` and `asksStatus` are part of the route, so connections and sessions aren't shared across them. A certificate is
+  asked about in curl's order: path, lists, dates, host, status (`--cert-status`), pin.
+- **`--proxy-http2` is a third layer between those two** (`ProxyTunnel`): the server's bytes are DATA on one stream of the proxy's HTTP/2, one tunnel to a connection, as in curl. It stands in for `recv` and
+  `send`, `errno` included, so that what's above doesn't know. `Connection.proxyTLS` is always the outer TLS and `tls` the inner one, or nil. Whoever waits for room asks `isWaitingForWindow` first: a shut window
+  opens by something that's received, not by the socket's room. An upload asks `hasArrived()` before a receive that can wait, since the tunnel may hold what the socket won't tell of again.
+- **SOCKS is spoken over a connection before anything else is** (`Connection.passSocks`), and an HTTP proxy may come after it (`--preproxy`).
+- **Setting a connection up has a limit, 5 minutes, even when nobody asked for one**: a proxy or a TLS server that says nothing. The socket still
+  blocks, and is waited for with `poll` before each `recv`, only until there's a server to ask.
+- **Pacing** (`--limit-rate`, `-Y`/`-y`) is asked in the same places as the progress meter, so a transfer without either has neither's cost.
+- **macOS is asked about trust only when BytesTLS's own check finds no way to a root** (`SystemTrust`), and only when no roots are named or with `--ca-native`, without fetching anything. Security is
+  loaded by `dlopen` then, so that no other launch loads it. A pin (`--pinnedpubkey`) is looked at last, and even with `-k`.
 - **Deadlines are absolute** and looked at after every receive, not only when waiting: a server that never stops sending
   never makes anyone wait. Records without data are counted.
 - **HTTP/2 goes through the same `ResponseReader`** as events (`StreamedResponse.swift`): status, fields, data, end. Limits,
@@ -47,9 +70,59 @@ serves TCP and QUIC.
   response's bytes go from QUIC's receive ring to `write`; the ring is consumed, which lets the server fill it again, only after a
   `flush()`.
   An upload is over when the server has acknowledged it, not when QUIC has taken it: nobody sends the rest once the process ends.
-- **`--http3` tries QUIC, then TCP**, one after the other: a refusal turns to TCP at once, silence after 0.3 s. curl
-  races the two, TCP starting after 0.1 s of silence; a network that drops UDP costs swurl 0.2 s more. A certificate that isn't
+- **`--http3` races QUIC and TCP.** `ProtocolRace` decides (a value that's given the time, tested with an invented clock), `connectHTTP3` does it on one
+  thread: QUIC starts; TCP starts when that fails, or after half of `--happy-eyeballs-timeout-ms` (0.1 s, as curl's), and QUIC tries the other
+  family's first address at the same moment. TCP that connects wins if no server has answered over QUIC. **An answer holds TCP back but doesn't win**:
+  anyone on the way can write a first packet, and what follows may be lost. TCP's connection is kept, without TLS, until QUIC's handshake is
+  over, and used if that fails or isn't over a second after the answer (less before a deadline). (curl lets both finish their handshakes; here nothing but `poll` is shared.) A certificate that isn't
   trusted ends it: TCP leads to the same server.
+- `ConnectionRace` is TCP's side, and what connects by TCP alone: it starts what's due and closes what it still has when it goes. One address without a
+  deadline is a blocking `connect`, as before.
+- **`-Z` is one thread and one kqueue** (`ParallelClient`): every transfer is a state machine (`ParallelTransfer`) over the same `TransferCourse`, `ResponseReader`, and
+  `HTTP2State` as the blocking client's. Only making a connection blocks (names, handshakes, certificates), so helper threads do that (`ConnectionMaker`) and wake the loop by `EVFILT_USER`,
+  registered when the queue is made: added later, a wake-up before it was lost. Transfers to one HTTP/2 server share a connection up to its limit of streams. curl waits for the first
+  transfer to learn whether a server has HTTP/2 even without TLS; swurl doesn't, and remembers which servers have only HTTP/1.1.
+- **`-Z` over HTTP/3** (`ParallelHTTP3`) has up to 100 streams on a QUIC connection. A turn of the loop reads datagrams, hands out events, settles what ended, starts new
+  requests, and only then sends once: acknowledgements leave with the requests. Each connection has a time it wants to be woken at (`wakeTime`: losses, pacing, idling) besides its
+  socket, and while bodies stream the socket wakes the loop only once a batch is there (`NOTE_LOWAT`). Requests past the server's MAX_STREAMS wait for the connection, or for
+  another one if it goes. An idle connection whose server allows nothing for two round trips and 50 ms is closed for them. Before a lost connection's transfers fail, those that need nothing
+  more of it end well (`settleBeforeLoss`): a server may close as soon as it has all of an upload, or has sent all of a response that's held to a speed. Bodies take turns, and one held back by `--limit-rate` holds nobody else.
+- **Options are `@Shared`**: copy-on-write objects, since each transfer, its course, and its request's writer have a copy. Changing one for a transfer makes that transfer's own copy, so
+  only change what differs. The command reads its own options, slow wrappers of the parser's, once for all transfers (`Session.Manners`).
+- **Large `~Copyable` structures say `StaysInPlace`** (Bytes): Swift 6.4 calls a nonmutating method on a structure it could load with a copy of all of it, 7 KB for a QUIC connection, for
+  every packet. A stored existential makes it address-only. (LESSONS.md, 2026-12-24.)
+- **TLS sessions are resumed by `Route`** (`SessionStore`): all that makes a connection usable for another request makes a ticket usable for another connection, so one from a
+  connection made with `-k` is no use to one without. A ticket is offered once. The store is the client's, in memory, and shared by `-Z`'s threads; QUIC's address tokens are kept beside.
+- **Early data waits for its request** (`EarlyData`, `Connection.isDeferred`): a handshake that may take some isn't begun until there's a head to send with it. The server refusing it means the
+  same bytes again on the same connection; a 425, again on this or another. It's sent on another connection only when the server shows it couldn't read it (an older
+  version, an alert): one that only hangs up may have acted on it.
+  A session remembers the address, HTTP/3 settings, and round trip it came from (`SessionOrigin`): the early request goes only to that address, and a failure falls back once to the usual way.
+  With `-Z` a connection belongs to its helper until `didSecure`: the loop writes the request, the helper finishes the handshake with it (`isSecuring`). QUIC's handshake is confirmed only by an
+  ACK of a 1-RTT packet, never of a 0-RTT one.
+- **A refusal counts against a request only if it says something of it** (`ParallelClient.settle`): behind a farewell (GOAWAY) only the connection's first stream's does, so a server that takes one
+  request a connection is asked until all are done, and one that takes none only so often.
+- **`--alt-svc` is one hop's `--connect-to`** (`AlternativeServices`, `TransferCourse.chooseAlternative`): the name that's checked, `Host`, and what credentials are compared with stay
+  the URL's. Only what a server says over TLS is believed.
+- **`--doh-url` is a `Client` of its own** (`SecureNameService`), whose options come from the transfer's one by one: not its credentials, headers, proxy, or `-k`. The server's
+  own name is the system's to find. Answers are kept for a minute, as curl keeps them.
+- **`--haproxy-protocol`'s line goes before the server's TLS**, after a proxy's tunnel (`ClientAnnouncement`), and is part of the route: a connection announced as one client isn't
+  another's.
+- **QUIC moves datagrams in batches** (`DatagramBatch`): `recvmsg_x` and `sendmsg_x`, macOS's own, with one call for each where they aren't there. Batches grow with what comes, and the
+  client acknowledges a share of the window rather than every second packet. The send buffer grows from 1 to 16 MiB with the path. CUBIC with HyStart++ (RFC 9438, 9406);
+  packets are paced unless the round trip is under 2 ms, where timers are coarser than the gaps.
+- **A TLS download waits for a batch** (`ReceiveBatching`): for what comes in a millisecond at the rate things come at, 8 to 192 KB, before the next `recv`. No wait is longer than 2 ms, so a wrong guess about what's still to come hangs nothing. Only for bytes that are sure to
+  come, on a connection's own TLS (no tunnel), with no body going out and no `--limit-rate`; without TLS it costs more than it saves. The limit begins at 64 KB, halves after a wait that expired, and doubles after eight that didn't: `SO_RCVBUF` doesn't say what a socket holds. The blocking
+  client waits on a kqueue of the connection's (`SocketGathering`, QUIC's too), `-Z` by its loop's own mark (`ParallelClient.gather`). A download over 1 MB gets buffers of 256 KB, until the connection is idle.
+- **Files kept for the user are written when they'd change** (`KeptFile`; `-c`, `--hsts`, `--alt-svc`): after each transfer, as curl does, so that a command cut short has kept what it learned, but only if the store changed, a cookie in the file expired, or someone else touched the
+  file. What isn't a regular file is written each time.
+- **A head over HTTP/2 or HTTP/3 is written out as text only for who shows it** (`TransferOptions.wantsHeadText`). Its size is counted without.
+- **Certificates are checked side by side** (`SharedTrust`): the lock covers reading the roots; each check has a copy of the verifier, whose arrays are shared.
+- **A body in memory is sent from where it is** (`UploadWindow`): HTTP/2 seals it from the caller's array, HTTP/3 copies it once, into the ring QUIC sends again
+  from. The window holds the array by a reference and lets go of it on every way out of a request, or a kept connection would keep the caller's body. Files and streams are read into
+  its 256 KB buffer.
+- **An upload's batches of records grow** (`Connection.growBatch`): 128 KB at first, up to 512 KB once the socket has taken a full one whole, and back to 64 KB when the request is
+  over, since a connection may be kept for long. A server that's slow gets no larger ones: they'd be sealed long before they're sent, and counted as uploaded. What the socket took a part of goes
+  out before more is sealed (`SecureState.isPartlySent`), so the rest is never moved to make room.
 - **A request goes out again by itself only if the server can't have acted on it** (HTTP/2's REFUSED_STREAM, HTTP/3's
   H3_REQUEST_REJECTED, a GOAWAY that leaves it out), or if doing it twice is the same as once.
 
@@ -58,9 +131,17 @@ serves TCP and QUIC.
 - **`Arguments` spells curl's command line for the parser**: joined letters taken apart (`-sSXPUT`), `-X=PUT` kept as curl means
   it, URLs and `-O` written as options so that their order among the others survives. Its two tables of options that take a
   value are checked against the parser's own by a test.
+- **URLs, `-o`, and `-T` never reach the parser** (`Arguments.lists(_:)`), which takes time in the square of how often an option repeats: `-K` files have thousands of them.
 - argument-parser is the fork's `unwrap` branch, through a mirror (`../NativeArchives/ARCHITECTURE.md`, "The argument-parser
   branch"), with `@DirectParsing`. On a new clone, here and in `Benchmarks`: `swift package config set-mirror --original URL
   --mirror ~/Code/swift-argument-parser` for `https://github.com/apple/swift-argument-parser` with and without `.git`.
+- **Options are read in one pass, in order** (`ArgumentReader`), from the command line and from `-K`'s files alike, since a variable or a
+  file may change what comes after it. `--next` starts another list; curl's global options go into all of them. Each list becomes a
+  `Session` with its own options, over the `Client` of the one before.
+- **Files that options name are read up to 64 MB** (variables 1 GB): `-K /dev/zero` has no end.
+- Secrets are written over in the process's arguments before a file of options is read, which can take any time, and else after parsing.
+- **`--trace` is an observer of the same calls as `-v`** (`Trace`): it's given the bytes, and asks for nothing that a transfer without it would do. A chunked upload's frames are shown
+  apart from their data; curl shows a chunk whole.
 - Launch is most of a small request, so nothing runs that wasn't asked for, Foundation comes only with the parser, and the program ends
   with `_exit`.
 - Two types are classes for the compiler's sake (`Session`, `Client`): as `~Copyable` structures around large ones they kept
@@ -68,10 +149,13 @@ serves TCP and QUIC.
 
 ## Tests
 
-- `ParityTests`: about 720 command lines through swurl and brew's curl against `ScriptedServer`, comparing requests, output,
+- `ParityTests`: about 1,000 command lines through swurl and brew's curl against `ScriptedServer`, comparing requests, output,
   messages, files, connections, and exit codes, in about three seconds. Where swurl differs on purpose is in `ParityExceptions`,
   with the reason; an exception that no longer differs fails. Timed cases need `BULK_TESTS=1`.
 - `HTTP2ScriptTests`, `HTTP3ScriptTests`: servers that misbehave, frame by frame (HTTP/3's on `ScriptedQUICServer`, from Bytes).
-- `SecureParityTests`, `LiveTests`: against a running Firewalk, and over HTTP/3 a Caddy in front of it (`mise run test` starts both).
+- `SecureParityTests` also runs its lines through an `https://` proxy, and asks for names over HTTPS (`Tests/Servers/secure-proxy`, brew's nginx).
+- `SecureParityTests`, `HTTP3FallbackTests`, `LiveTests`, `UploadTests`: against a running Firewalk, and over HTTP/3 a Caddy in front of it (`mise run test` starts both).
+- `ProtocolRaceTests`: who wins between QUIC and TCP, and when, by an invented clock.
 - `ResponseReaderTests`: the engine, every response in pieces of several sizes.
 - **Loopback only**, so that a test never waits for a firewall's prompt.
+- `./internet` (`mise run internet`) isn't a test: it asks real servers by every protocol, as curl does, and says what differs.

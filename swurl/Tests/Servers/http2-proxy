@@ -1,0 +1,100 @@
+#!/usr/bin/env node
+// An `https` proxy that speaks HTTP/2 (brew's node, whose HTTP/2 is nghttp2, as curl's), and HTTP/1.1 to who asks for no more, for the live tests
+// (`mise run test`).
+// Usage: http2-proxy DIRECTORY PORT. The directory has `key.pem` and `root.pem`, as Tests/Servers/secure-proxy made them.
+//
+// What it does goes by the name it's reached by (`--resolve NAME:PORT:127.0.0.1`):
+//   pNNNNN.localhost        only TLS: what's inside goes to and from 127.0.0.1:NNNNN, a script of the tests' own, which speaks HTTP/2 without TLS
+//   basic., digest.         wants user `u`, password `p`: another answer's 407 has a body
+//   refuse.                 403 to every CONNECT
+//   small.                  windows of 1,000 bytes
+//   anything else           a proxy
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
+import http2 from 'node:http2'
+import net from 'node:net'
+import tls from 'node:tls'
+
+const [directory, port] = process.argv.slice(2)
+const nonce = 'abcdef'
+
+function refusal(name, method, target, authorization) {
+  if (name.startsWith('refuse.') && method === 'CONNECT') return [403, {}]
+  if (name.startsWith('basic.') && authorization !== 'Basic ' + Buffer.from('u:p').toString('base64')) return [407, { 'proxy-authenticate': 'Basic realm="r"' }]
+  if (name.startsWith('digest.')) {
+    const md5 = text => crypto.createHash('md5').update(text).digest('hex')
+    const field = key => new RegExp(`[ ,]${key}="?([^",]*)`).exec(authorization ?? '')?.[1]
+    const response = md5([md5('u:r:p'), nonce, field('nc'), field('cnonce'), 'auth', md5(`${method}:${target}`)].join(':'))
+    if (field('response') !== response) return [407, { 'proxy-authenticate': `Digest realm="r", nonce="${nonce}", qop="auth", algorithm=MD5` }]
+  }
+}
+
+function connect(target, opened, failed) {
+  const url = new URL('http://' + target)
+  const socket = net.connect(Number(url.port || 80), url.hostname.replace(/^\[|\]$/g, ''))
+  socket.once('connect', () => { socket.off('error', failed); socket.on('error', () => socket.destroy()); opened(socket) })
+  socket.once('error', failed)
+}
+
+function onStream(stream, headers) {
+  const name = stream.session.name, method = headers[':method'], isConnect = method === 'CONNECT'
+  stream.on('error', () => {})
+  const refused = refusal(name, method, isConnect ? headers[':authority'] : headers[':path'], headers['proxy-authorization'])
+  if (refused) {
+    stream.respond({ ':status': refused[0], ...refused[1], 'x-proxy': 'h2' })
+    return stream.end('refused\n')
+  }
+  if (isConnect) {
+    return connect(headers[':authority'], socket => {
+      if (stream.destroyed) return socket.destroy()
+      // What the proxy was told, for the tests to see.
+      const told = Object.entries(headers).filter(([key]) => !key.startsWith(':')).map(([key, value]) => `${key}=${value}`).join('; ')
+      stream.respond({ ':status': 200, 'x-proxy': 'h2', 'x-told': told.replace(/s?wurl|curl/, 'curl').replace(/curl\/[0-9.]+/, 'UA') })
+      stream.pipe(socket).pipe(stream)
+      stream.on('close', () => socket.destroy())
+      socket.on('close', () => stream.end())
+    }, () => { stream.respond({ ':status': 502 }); stream.end() })
+  }
+  const url = new URL(`http://${headers[':authority']}${headers[':path']}`)
+  const kept = Object.entries(headers).filter(([key]) => !key.startsWith(':') && key !== 'proxy-authorization')
+  const request = http.request(url, { method, headers: { ...Object.fromEntries(kept), host: headers[':authority'] } }, response => {
+    const { connection, 'keep-alive': _, 'transfer-encoding': __, ...fields } = response.headers
+    if (stream.destroyed) return response.destroy()
+    stream.respond({ ':status': response.statusCode, ...fields, 'x-proxy': 'h2' })
+    response.pipe(stream)
+  })
+  request.on('error', () => { if (!stream.destroyed) { stream.respond({ ':status': 502 }); stream.end() } })
+  stream.pipe(request)
+}
+
+const certificate = { key: fs.readFileSync(directory + '/key.pem'), cert: fs.readFileSync(directory + '/root.pem') }
+const small = { settings: { initialWindowSize: 1000 } }
+const proxies = new Map()
+const older = http.createServer((request, response) => { response.end('http/1.1\n') })
+older.on('connect', (request, socket) => {
+  socket.on('error', () => {})
+  const refused = refusal(socket.servername || '', 'CONNECT', request.url, request.headers['proxy-authorization'])
+  if (refused) {
+    const fields = Object.entries(refused[1]).map(([key, value]) => `${key}: ${value}\r\n`).join('')
+    return socket.write(`HTTP/1.1 ${refused[0]} Refused\r\n${fields}Content-Length: 0\r\n\r\n`)
+  }
+  connect(request.url, other => { socket.write('HTTP/1.1 200 OK\r\n\r\n'); socket.pipe(other).pipe(socket) }, () => socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'))
+})
+
+tls.createServer({ ...certificate, ALPNProtocols: ['h2', 'http/1.1'] }, socket => {
+  const name = socket.servername || ''
+  socket.on('error', () => {})
+  const script = /^p([0-9]+)\./.exec(name)
+  if (script) {
+    const inside = net.connect({ port: Number(script[1]), host: '127.0.0.1', allowHalfOpen: true })
+    inside.on('error', () => socket.destroy())
+    socket.on('close', () => inside.destroy())
+    return socket.pipe(inside).pipe(socket)
+  }
+  if (socket.alpnProtocol !== 'h2') return older.emit('connection', socket)
+  const session = http2.performServerHandshake(socket, name.startsWith('small.') ? small : {})
+  session.name = name
+  session.on('error', () => {})
+  session.on('stream', onStream)
+}).listen(Number(port), '127.0.0.1')

@@ -19,9 +19,11 @@ public enum SwurlTool {
     }
 
     static func run() -> Int32 {
-        let options: Swurl
-        do { options = try Swurl.parse(Arguments.normalized(CommandLine.arguments.dropFirst())) } catch { return refuse(error) }
-        if options.user != nil || options.proxyUser != nil || options.bearer != nil { Arguments.hideSecrets() }
+        let operations: [Swurl]
+        do { operations = try Arguments.operations(CommandLine.arguments.dropFirst(), willReadFile: Arguments.hideSecrets).map(parse) } catch { return refuse(error) }
+        if operations.contains(where: { $0.user != nil || $0.proxyUser != nil || $0.bearer != nil }) { Arguments.hideSecrets() }
+        // (The options for the whole command are in each.)
+        let options = operations[0]
         if options.showsVersion {
             writeAll(STDOUT_FILENO, [UInt8]("""
             swurl \(version) (\(architecture)-apple-macos) HTTPBytes
@@ -31,7 +33,7 @@ public enum SwurlTool {
             """.utf8))
             return 0
         }
-        var messages = Messages(isSilent: options.silent, showsErrors: options.showError, isVerbose: options.verbose)
+        var messages = Messages(isSilent: options.silent, showsErrors: options.showError, isVerbose: options.verbose || options.trace != nil || options.traceASCII != nil)
         if let path = options.standardError {
             messages.descriptor = path == "-" ? STDOUT_FILENO : openFile([UInt8](path.utf8), O_WRONLY | O_CREAT | O_TRUNC)
             if messages.descriptor < 0 {
@@ -39,15 +41,52 @@ public enum SwurlTool {
                 messages.warning("Failed to open \(path)")
             }
         }
-        do {
-            let session = try Session(options, messages)
-            return session.run()
-        } catch {
-            // Said already.
-            if error.message.isEmpty { return error.code.rawValue }
+        messages.trace = trace(options, messages)
+        var session: Session?, code: Int32 = 0
+        do { for options in operations { try Session.check(options, messages) } } catch {
             messages.show(error)
             return error.code.rawValue
         }
+        if let first = operations.first, first.parallel { return ParallelRun(operations, messages).run() }
+        for options in operations {
+            do {
+                session = try Session(options, messages, after: session)
+                code = session!.run()
+            } catch {
+                // (Nothing to say: it's been said.)
+                if !error.message.isEmpty { messages.show(error) }
+                return error.code.rawValue
+            }
+            if code != 0, options.failEarly { break }
+        }
+        return code
+    }
+
+    /// Reads one operation's options.
+    private static func parse(_ operation: [String]) throws -> Swurl {
+        let lists = Arguments.lists(operation)
+        var options = try Swurl.parse(lists.options)
+        options.allURLs = lists.urls
+        options.outputs = lists.outputs.map(Ordered.parse)
+        options.uploads = lists.uploads
+        return options
+    }
+
+    /// What `-v`, `--trace`, or `--trace-ascii` asks for: the last of them, which the arguments' reader leaves.
+    private static func trace(_ options: Swurl, _ messages: Messages) -> Trace? {
+        guard let path = options.trace ?? options.traceASCII else {
+            return options.verbose ? Trace(.plain, showsTime: options.traceTime, showsIDs: options.traceIDs, descriptor: messages.descriptor) : nil
+        }
+        let descriptor: Int32 = switch path {
+        case "-": STDOUT_FILENO
+        case "%": messages.descriptor
+        default: openFile([UInt8](path.utf8), O_WRONLY | O_CREAT | O_TRUNC)
+        }
+        guard descriptor >= 0 else {
+            messages.warning("Failed to create/open output")
+            return nil
+        }
+        return Trace(options.trace != nil ? .hexadecimal : .ascii, showsTime: options.traceTime, showsIDs: options.traceIDs, descriptor: descriptor)
     }
 
     /// Help and the version, which the parser "throws" too, or a command line it can't read.
@@ -57,7 +96,7 @@ public enum SwurlTool {
             return 0
         }
         Messages().error("\(reason(error))\nswurl: try 'swurl --help' for more information")
-        return 2
+        return (error as? ArgumentFailure)?.code ?? 2
     }
 
     /// What's wrong with a command line, in curl's words where the parser's say the same.
@@ -70,6 +109,8 @@ public enum SwurlTool {
         if message.hasPrefix("The value '"), let option = message.firstRange(of: "' is invalid for '") {
             let name = message[option.upperBound...].prefix { $0 != " " && $0 != "'" }
             let why = message.firstRange(of: "': ").map { String(message[$0.upperBound...]) } ?? "expected a proper numerical parameter"
+            // (Two lines, for this one.)
+            if why == "unsupported --rate unit" { return "\(why)\nswurl: option \(name): is badly used here" }
             return "option \(name): \(why)"
         }
         return message

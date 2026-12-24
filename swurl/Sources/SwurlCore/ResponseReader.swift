@@ -8,6 +8,9 @@ internal import HTTPPayload
 ///
 /// Nothing is copied on the way: the head is parsed, and the body handed on, where `recv` put them.
 public struct ResponseReader: ~Copyable {
+    /// (Kilobytes, asked at every step.)
+    private let staysInPlace = StaysInPlace()
+
     public enum Phase {
         case head
         case length(Int)
@@ -18,30 +21,61 @@ public struct ResponseReader: ~Copyable {
         case done
     }
 
+    public struct Codings: OptionSet, Sendable {
+        public var rawValue: UInt8
+        public init(rawValue: UInt8) { self.rawValue = rawValue }
+        /// `--compressed`: `Content-Encoding`.
+        public static let content = Codings(rawValue: 1)
+        /// `--tr-encoding`: what's coded for the way only (`Transfer-Encoding: gzip, chunked`).
+        public static let transfer = Codings(rawValue: 2)
+    }
+
     /// What the request and the options say about the response.
     public struct Expectations: Sendable {
         public var isHead = false
         /// `-L`: a redirect with a `Location` is followed, its body dropped.
         public var followsRedirects = false
-        /// `--compressed`.
-        public var decodesContent = false
+        /// What's decompressed. (One value to look at: nearly always there's nothing.)
+        public var decodes: Codings = []
         /// `--raw`: chunked framing is handed on too.
         public var keepsFraming = false
         /// `--ignore-content-length`.
         public var ignoresLength = false
+        /// `--http0.9`: an answer without a head is all body.
+        var acceptsHeadless = false
+        /// The connection has answered before, with a head: every answer has one.
+        var isReused = false
+        /// ``ResponseReader/strictHosts`` learns from `Strict-Transport-Security`.
+        var learnsStrictHosts = false
+        /// ``ResponseReader/alternatives`` learns from `Alt-Svc`, for those who ask in this version.
+        var learnsAlternatives = false, version = AlternativeServices.Version.http1
         /// `--max-filesize`, or `.max`.
         public var maximumBodyByteCount = Int.max
         /// The request has `Expect: 100-continue`: a 417's body isn't shown, as the request is made again without it.
         public var dropsRefusedExpectation = false
+        /// The request went as early data: a 425 is for it to be made again (``ResponseReader/isTooEarly``).
+        public var dropsTooEarly = false
         /// The request is a `CONNECT`: a 2xx answer has no body, and what follows its head is the tunnel.
         public var isTunnel = false
         /// Whether there's a jar for `Set-Cookie`.
         public var keepsCookies = false
         /// `-w`: whether ``TransferInfo``'s content type and header lines are wanted.
         public var keepsDetails = false
+        /// Whether a head that comes as fields is written out as text.
+        public var keepsHeadText = true
+        /// Someone's asking: ``ResponseReader/authentication`` gets the challenges, and says whether the request is made again for them. (A flag:
+        /// a reference here is counted for every response.)
+        var authenticates = false
+        /// The request is of a kind with a body.
+        var sendsBody = false
 
         public init() {}
     }
+
+    /// Who's asking, for ``Expectations/authenticates``.
+    var authentication: Authentication?
+    /// Who learns, for ``Expectations/learnsStrictHosts`` and ``Expectations/learnsAlternatives``, and the host that's asked.
+    var strictHosts: StrictHosts?, alternatives: AlternativeServices?, strictHost: [UInt8] = [], port: UInt16 = 0
 
     /// curl's limit on a response's heads.
     static let maximumHeadByteCount = 300 << 10
@@ -52,6 +86,8 @@ public struct ResponseReader: ~Copyable {
     private var chunks = HTTP1ChunkedDecoder(allowsBareLineFeed: true)
     /// The head of a response that came as events, written out.
     var headText: [UInt8] = []
+    /// How long that is, or would be.
+    var headTextByteCount = 0
     var statusLine = (version: HTTPVersion.http1_1, status: HTTPStatus.ok)
     /// The head being read has got as far as its first line's end.
     private var hasStatusLine = false
@@ -62,9 +98,9 @@ public struct ResponseReader: ~Copyable {
     private var deliveredByteCount = 0
     private var disposition = BodyDisposition.deliver
     /// Undoes the content coding (`--compressed`), kept from one response to the next.
-    private var decoder: HTTPContentDecoder?
+    private var decoder: ContentDecoder?
     private var isDecoding = false
-    private var decoded = ByteBuffer(capacity: 1)
+    private var decoded = ByteBuffer(capacity: 0)
     public var expectations = Expectations()
 
     /// The last head's `Location`, or empty; its first, should there be several alike.
@@ -79,6 +115,8 @@ public struct ResponseReader: ~Copyable {
     public private(set) var continues = false
     /// The final status, once its head has been read: 0 before.
     public private(set) var finalStatus = 0
+    /// Whether the server wants the request, which went as early data, again after the handshake.
+    public var isTooEarly: Bool { finalStatus == 425 && expectations.dropsTooEarly }
     /// Whether the connection can take another request after this response.
     public var isPersistent: Bool { allowsReuse && !isAbandoned && !hasUnusableLength }
     private var allowsReuse = false
@@ -165,6 +203,12 @@ public struct ResponseReader: ~Copyable {
         }
         while true {
             switch phase {
+            case .head where !isHTTP && (expectations.isReused || expectations.acceptsHeadless):
+                guard !expectations.isReused else { throw TransferError(.weirdServerReply, "Invalid status line") }
+                // (Only a head could have answered that.)
+                guard !expectations.isHead else { throw TransferError(.gotNothing, "Empty reply from server") }
+                info.expectedDownload = -1
+                phase = .untilClose
             case .head:
                 switch try readHead(buffer.unread, handler: &handler, info: &info) {
                 case let .end(byteCount): buffer.consume(byteCount)
@@ -342,7 +386,10 @@ public struct ResponseReader: ~Copyable {
             }
             do { try framing.observe(field) } catch { throw TransferError(.weirdServerReply, "Invalid Content-Length: value") }
         case .transferEncoding, .connection:
-            if name == .transferEncoding { transferEncoding.append(copying: field.value) }
+            if name == .transferEncoding {
+                if !transferEncoding.isEmpty { transferEncoding.append(UInt8(ascii: ",")) }
+                transferEncoding.append(copying: field.value)
+            }
             // Neither throws.
             try? framing.observe(field)
         case .location:
@@ -357,6 +404,12 @@ public struct ResponseReader: ~Copyable {
             if !contentEncoding.isEmpty { contentEncoding.append(UInt8(ascii: ",")) }
             contentEncoding.append(copying: field.value)
         case .setCookie where expectations.keepsCookies: cookies.append([UInt8](copying: field.value))
+        case .wwwAuthenticate where expectations.authenticates && statusLine.status.code == 401 && !expectations.isTunnel: authentication?.receiveChallenge(field.value, isProxy: false)
+        case .proxyAuthenticate where expectations.authenticates && statusLine.status.code == 407: authentication?.receiveChallenge(field.value, isProxy: true)
+        case .strictTransportSecurity where expectations.learnsStrictHosts && !expectations.isTunnel && statusLine.status.code >= 200:
+            strictHosts?.receive(field.value, host: strictHost.span.bytes)
+        case .altSvc where expectations.learnsAlternatives && !expectations.isTunnel && statusLine.status.code >= 200:
+            alternatives?.receive(field.value, host: strictHost.span.bytes, port: port, version: expectations.version)
         case .contentType where expectations.keepsDetails:
             info.contentType.removeAll(keepingCapacity: true)
             info.contentType.append(copying: field.value)
@@ -369,19 +422,22 @@ public struct ResponseReader: ~Copyable {
         return true
     }
 
-    /// - Parameter isStreamed: The body ends with its stream, whatever the fields say.
-    mutating func endHead(_ bytes: RawSpan, isStreamed: Bool = false, handler: inout some ResponseHandler & ~Copyable, info: inout TransferInfo) throws(TransferError) {
+    /// - Parameters:
+    ///   - byteCount: The head's size, where `bytes` haven't been written out.
+    ///   - isStreamed: The body ends with its stream, whatever the fields say.
+    mutating func endHead(_ bytes: RawSpan, byteCount: Int? = nil, isStreamed: Bool = false, handler: inout some ResponseHandler & ~Copyable, info: inout TransferInfo) throws(TransferError) {
         let (version, status) = statusLine
         info.status = status.code
         info.version = version
         info.headerCount = fieldCount
-        info.headerByteCount &+= bytes.byteCount
+        let byteCount = byteCount ?? bytes.byteCount
+        info.headerByteCount &+= byteCount
         if expectations.keepsDetails {
             info.headerLines.removeAll(keepingCapacity: true)
             info.headerLines.append(copying: bytes)
         }
         // One request's heads together (interim ones are endless otherwise), and a whole transfer's.
-        headsByteCount &+= bytes.byteCount
+        headsByteCount &+= byteCount
         guard headsByteCount <= Self.maximumHeadByteCount, info.headerByteCount <= 20 &* Self.maximumHeadByteCount else {
             throw TransferError(.receiveError, "Too large response headers: \(headsByteCount) > \(Self.maximumHeadByteCount)")
         }
@@ -394,13 +450,16 @@ public struct ResponseReader: ~Copyable {
             return
         }
         finalStatus = status.code
-        let isRefused = status.code == 417 && expectations.dropsRefusedExpectation
+        let isEarly = isTooEarly, isRefused = isEarly || status.code == 417 && expectations.dropsRefusedExpectation
         head.isFollowed = expectations.followsRedirects && status.kind == .redirection && !location.isEmpty
+        if expectations.authenticates, let authentication, authentication.judge(status: status.code, hasBody: expectations.sendsBody, isTunnel: expectations.isTunnel) { head.isFollowed = true }
+        // (Asked for again after the handshake, whatever the handler makes of a 425.)
+        if isEarly { head.isFollowed = true }
         let body: HTTP1BodyLength
         do {
             // 101 to a request that asked for nothing of the kind: whatever follows, until the end.
             body = isStreamed || status == .switchingProtocols ? .untilClose : try framing.clientResponseBody(status: status, requestMethod: expectations.isTunnel ? .connect : expectations.isHead ? .head : .get)
-        } catch { throw TransferError(.badContentEncoding, "Unsolicited Transfer-Encoding (\(String(decoding: transferEncoding, as: UTF8.self))) found") }
+        } catch { body = try codedBody() }
         // (A stream's end leaves the connection to the others.)
         allowsReuse = isStreamed || framing.isPersistent(version: version, body: body)
         disposition = try handler.receiveHead(head, bytes: bytes)
@@ -436,7 +495,44 @@ public struct ResponseReader: ~Copyable {
             chunks = HTTP1ChunkedDecoder(allowsBareLineFeed: true)
             phase = .chunked
         }
-        if expectations.decodesContent, !contentEncoding.isEmpty, case .deliver = disposition, !isDone { try prepareDecoder() }
+        if !expectations.decodes.isEmpty, case .deliver = disposition, !isDone {
+            if expectations.decodes.contains(.transfer) { addTransferCodings(isStreamed: isStreamed) }
+            if !contentEncoding.isEmpty { try prepareDecoder() }
+        }
+    }
+
+    /// The codings of the way go on top of the content's own, if those are to be decoded.
+    @inline(never)
+    private mutating func addTransferCodings(isStreamed: Bool) {
+        var codings = expectations.decodes.contains(.content) ? contentEncoding : []
+        defer { contentEncoding = codings }
+        guard !isStreamed else { return }
+        HTTPList.forEachElement(of: transferEncoding.span.bytes) {
+            let name = HTTPToken.prefix($0, upTo: 0x3B)
+            guard !HTTPToken.equalsIgnoringCase(name, "chunked"), !HTTPToken.equalsIgnoringCase(name, "identity") else { return }
+            if !codings.isEmpty { codings.append(UInt8(ascii: ",")) }
+            codings.append(copying: name)
+        }
+    }
+
+    /// How a body is framed that's coded for the way: an error, unless that was asked for, or it's kept as it comes.
+    @inline(never)
+    private func codedBody() throws(TransferError) -> HTTP1BodyLength {
+        guard expectations.decodes.contains(.transfer) || expectations.keepsFraming else { throw transferCodingError(.unsupportedTransferCoding) }
+        do { return try framing.clientResponseBody(status: statusLine.status, requestMethod: .get, acceptsCodings: true) } catch { throw transferCodingError(error) }
+    }
+
+    private func transferCodingError(_ error: HTTP1Error) -> TransferError {
+        if case .invalidTransferEncoding = error { return TransferError(.badContentEncoding, "Reject response due to 'chunked' not being the last Transfer-Encoding") }
+        var isChunked = false, first: (name: String, isLate: Bool)?
+        HTTPList.forEachElement(of: transferEncoding.span.bytes) {
+            let name = HTTPToken.prefix($0, upTo: 0x3B)
+            if HTTPToken.equalsIgnoringCase(name, "chunked") { isChunked = true } else if first == nil, !HTTPToken.equalsIgnoringCase(name, "identity") {
+                first = (String(decoding: [UInt8](copying: name), as: UTF8.self), isChunked)
+            }
+        }
+        let name = first?.name ?? ""
+        return TransferError(.badContentEncoding, first?.isLate == true ? "A Transfer-Encoding (\(name)) was listed after chunked" : "Unsolicited Transfer-Encoding (\(name)) found")
     }
 
     /// The sentence curl has for a head it can't read.
@@ -526,9 +622,9 @@ public struct ResponseReader: ~Copyable {
     private mutating func prepareDecoder() throws(TransferError) {
         do {
             if decoder == nil {
-                decoder = try HTTPContentDecoder(contentEncoding: contentEncoding.span.bytes, maximumDecodedByteCount: .max)
+                decoder = try ContentDecoder(contentEncoding.span.bytes)
             } else {
-                try decoder!.reset(contentEncoding: contentEncoding.span.bytes)
+                try decoder!.decoder.reset(contentEncoding: contentEncoding.span.bytes)
             }
         } catch {
             throw TransferError(.badContentEncoding, "Unrecognized content encoding type")
@@ -541,7 +637,7 @@ public struct ResponseReader: ~Copyable {
         var position = 0
         while true {
             let progress: TransformProgress
-            do { progress = try Self.decode(bytes.extracting(droppingFirst: position), &decoder!, into: &decoded) } catch { throw Self.contentError(error) }
+            do { progress = try Self.decode(bytes.extracting(droppingFirst: position), &decoder!.decoder, into: &decoded) } catch { throw Self.contentError(error) }
             position &+= progress.consumed
             if !decoded.isEmpty {
                 // The limit is on what's written: a few bytes can decode to any number.
@@ -583,7 +679,7 @@ public struct ResponseReader: ~Copyable {
     mutating func finishBody(handler _: inout some ResponseHandler & ~Copyable) throws(TransferError) {
         guard isDecoding else { return }
         isDecoding = false
-        do { try decoder!.finish() } catch { throw TransferError(.badContentEncoding, "\(codingName) stream ended before completion") }
+        do { try decoder!.decoder.finish() } catch { throw TransferError(.badContentEncoding, "\(codingName) stream ended before completion") }
     }
 
     /// The request wasn't sent whole: whatever the response says, the connection can't take another.
@@ -608,4 +704,11 @@ public struct ResponseReader: ~Copyable {
             throw TransferError(.partialFile, "transfer closed with outstanding read data remaining")
         }
     }
+}
+
+/// A decoder's 13 KB, out of the way of those who need none: a reader is made for each transfer of a ``ParallelClient``.
+private final class ContentDecoder {
+    var decoder: HTTPContentDecoder
+
+    init(_ contentEncoding: RawSpan) throws(HTTPPayloadError) { decoder = try HTTPContentDecoder(contentEncoding: contentEncoding, maximumDecodedByteCount: .max) }
 }

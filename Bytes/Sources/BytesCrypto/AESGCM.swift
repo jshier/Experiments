@@ -1,32 +1,16 @@
 public import Bytes
 #if HardwareCrypto && arch(arm64) && !Portable
 internal import CBytesCrypto
-
-/// All sixteen bytes reversed (`rev64`, then the halves swapped: `ext`): a GCM block as one big-endian 128-bit integer,
-/// in two native 64-bit lanes (low, high).
-@inline(__always)
-func reverse16(_ bytes: SIMD16<UInt8>) -> SIMD2<UInt64> {
-    let swapped = bytes_rev64(bytes)
-    return bitCast(bytes_ext8(swapped, swapped), to: SIMD2<UInt64>.self)
-}
-
-/// The inverse of `reverse16`: two native lanes back to sixteen bytes in GCM's order.
-@inline(__always)
-func unreverse16(_ words: SIMD2<UInt64>) -> SIMD16<UInt8> {
-    let swapped = bytes_rev64(bitCast(words, to: SIMD16<UInt8>.self))
-    return bytes_ext8(swapped, swapped)
-}
 #endif
 
 // AES-GCM (NIST SP 800-38D) with 96-bit nonces and 128-bit tags: TLS 1.3's `TLS_AES_128_GCM_SHA256` (the suite
 // every implementation must support) and `TLS_AES_256_GCM_SHA384`.
 //
-// GHASH multiplies in GF(2¹²⁸). With `HardwareCrypto` (the default on Apple silicon) each product is three
-// `pmull`s (Karatsuba) on the blocks byte-reversed into 128-bit integers, eight blocks are summed against H⁸…H¹
-// before one reduction (Gueron and Kounavis's reflected method, its shift-XOR folds done as two more `pmull`s by
-// 0xC2…: `reduceInVectors`; `reduce`, the same in scalar shifts and XORs, is the tests' reference). Elsewhere,
-// BearSSL's `ghash_ctmul64` (`FieldElement.multiplyByIntegerProducts`: carry-less products from integer multiplies
-// with holes between the bits), constant-time; SP 800-38D's bit-serial multiply remains as a reference for tests.
+// GHASH multiplies in GF(2¹²⁸). With `HardwareCrypto` (the default on Apple silicon) each product is four `pmull`s, and
+// eight blocks are summed against H⁸…H¹ before one reduction (Gueron and Kounavis's reflected method, its folds two more
+// `pmull`s by 0xC2…): `HashSums`. Elsewhere, BearSSL's `ghash_ctmul64` (`FieldElement.multiplyByIntegerProducts`:
+// carry-less products from integer multiplies with holes between the bits), constant-time; SP 800-38D's bit-serial
+// multiply remains as a reference for tests.
 // All are tested against each other and against published vectors and CryptoKit.
 
 /// The `count` (1…15) bytes at `offset`, zero-padded to 16, as two little-endian words, without reading past them:
@@ -151,8 +135,8 @@ func xorPartialBlock(_ source: UnsafeRawPointer, _ target: UnsafeMutableRawPoint
 /// the coefficient of xⁱ is bit 127 − i.
 @usableFromInline
 package struct FieldElement: Sendable, Equatable {
-    @usableFromInline var low: UInt64
-    @usableFromInline var high: UInt64
+    @usableFromInline package var low: UInt64
+    @usableFromInline package var high: UInt64
 
     @inlinable package init(low: UInt64, high: UInt64) {
         self.low = low
@@ -161,7 +145,7 @@ package struct FieldElement: Sendable, Equatable {
 
     /// A block's 16 bytes, at `offset` in `bytes`.
     @inlinable
-    init(_ bytes: RawSpan, at offset: Int) {
+    package init(_ bytes: RawSpan, at offset: Int) {
         high = UInt64(bigEndian: bytes.load(fromByteOffset: offset, as: UInt64.self))
         low = UInt64(bigEndian: bytes.load(fromByteOffset: offset &+ 8, as: UInt64.self))
     }
@@ -250,12 +234,11 @@ public struct AESGCM: Sendable {
     /// The hash key H = E(K, 0¹²⁸).
     @export(implementation) let hashKey: FieldElement
     #if HardwareCrypto && arch(arm64) && !Portable
-    /// H¹…H⁹, for summing up to nine blocks' products before reducing once (eight in the long loops; a short
-    /// message's last eight and the lengths block), and each one's halves XORed (Karatsuba's middle factor): Hᵏ⁺¹'s
-    /// in lane 0 of element k, and Hᵏ's in lane 1 (0 for k = 0), so the batch loops multiply two blocks' middle
-    /// factors against one register (`pmull` and `pmull2`).
-    let powers: InlineArray<9, SIMD2<UInt64>>
-    let powerSums: InlineArray<9, SIMD2<UInt64>>
+    /// H¹…H⁹ as `HashSums` multiplies by them (`shiftedPower`), Hᵏ⁺¹ in element k, for summing up to nine blocks'
+    /// products before reducing once (eight in the long loops; a short message's last eight and the lengths block):
+    /// with the low half in lane 0, and with the halves swapped.
+    let crossPowers: InlineArray<9, SIMD2<UInt64>>
+    let directPowers: InlineArray<9, SIMD2<UInt64>>
     #endif
 
     /// The longest message: 2³⁹ − 256 bits.
@@ -279,17 +262,24 @@ public struct AESGCM: Sendable {
         let element = FieldElement(bytes.span.bytes, at: 0)
         hashKey = element
         #if HardwareCrypto && arch(arm64) && !Portable
+        // Powers with the high half in lane 0, as `HashSums` takes a block and gives a hash.
         var powers = InlineArray<9, SIMD2<UInt64>>(repeating: .zero)
-        var sums = InlineArray<9, SIMD2<UInt64>>(repeating: .zero)
-        var power = element, previousSum: UInt64 = 0
+        var cross = InlineArray<9, SIMD2<UInt64>>(repeating: .zero)
+        var direct = InlineArray<9, SIMD2<UInt64>>(repeating: .zero)
+        powers[0] = SIMD2(element.high, element.low)
         for index in 0..<9 {
-            powers[index] = SIMD2(power.low, power.high)
-            sums[index] = SIMD2(power.low ^ power.high, previousSum)
-            previousSum = power.low ^ power.high
-            power = AESGCM.multiply(power, element)
+            if index > 0 {
+                // Hᵃ⁺ᵇ = Hᵃ·Hᵇ from the middle: four products deep to H⁹, not eight.
+                let half = (index &- 1) &>> 1
+                var product = HashSums(powers[index &- 1 &- half], direct: direct[half], cross: cross[half])
+                product.fold()
+                powers[index] = product.folded()
+            }
+            cross[index] = AESGCM.shiftedPower(AESGCM.ext8(powers[index], powers[index]))
+            direct[index] = AESGCM.ext8(cross[index], cross[index])
         }
-        self.powers = powers
-        powerSums = sums
+        crossPowers = cross
+        directPowers = direct
         #endif
     }
 
@@ -307,23 +297,22 @@ public struct AESGCM: Sendable {
         precondition(message.byteCount <= Self.maximumMessageByteCount, "AES-GCM messages are at most 2^36 - 32 bytes")
         #if HardwareCrypto && arch(arm64) && !Portable
         let j0 = Self.j0(nonce)
+        if message.byteCount == 0, aad.byteCount <= 128 { return tagOfEmptyMessage(aad, j0: j0) }
+        if Self.isShort(message.byteCount, aad: aad.byteCount) { return sealShort(&message, authenticating: aad, j0: j0) }
         var counter = AES.Counter(gcmJ0: j0)
         var hash = FieldElement.zero
         absorb(aad, into: &hash)
         // Unsafe: the message's memory for the stitched loop. Safe: the loop stays within `byteCount`, and the
         // pointer doesn't outlive the closure.
-        let done = message.byteCount < 128 ? 0 : message.withUnsafeMutableBytes { buffer in
-            unsafe sealBatches(buffer.baseAddress, count: buffer.count, counter: &counter, hash: &hash)
+        if message.byteCount > 128, message.byteCount < 256 {
+            sealGroup(&message, counter: &counter, hash: &hash)
+            return sealTail(&message, from: 128, counter: counter, hash: hash, aadByteCount: aad.byteCount, j0: j0)
         }
-        let messageByteCount = message.byteCount
-        var rest = message._mutatingExtracting(done...)
-        let stream = tailKeystream(blocks: (rest.byteCount &+ 15) &>> 4, counter: counter, j0: j0)
-        // The ciphertext's blocks go to GHASH from registers, not reloaded from where they were just stored.
-        var blocks = InlineArray<9, SIMD2<UInt64>>(repeating: .zero)
-        let count = Self.sealTail(&rest, stream, into: &blocks)
-        blocks[count] = SIMD2(UInt64(messageByteCount) &<< 3, UInt64(aad.byteCount) &<< 3)
-        let y = absorbAggregated(blocks, count: count &+ 1, hash: SIMD2(hash.low, hash.high))
-        return bitCast(unreverse16(y) ^ stream[0], to: InlineArray<16, UInt8>.self)
+        // One group alone goes with the tag's block instead: one pass fewer.
+        let done = message.byteCount <= 128 ? 0 : message.withUnsafeMutableBytes { buffer in
+            unsafe sealBatches(buffer.baseAddress, to: buffer.baseAddress, count: buffer.count, counter: &counter, hash: &hash)
+        }
+        return sealTail(&message, from: done, counter: counter, hash: hash, aadByteCount: aad.byteCount, j0: j0)
         #else
         let (j0, counter) = Self.counterBlocks(nonce)
         var counterState = counter
@@ -334,6 +323,262 @@ public struct AESGCM: Sendable {
         return finishTag(hash, aadByteCount: aad.byteCount, ciphertextByteCount: message.byteCount, j0: j0)
         #endif
     }
+
+    #if HardwareCrypto && arch(arm64) && !Portable
+    /// The blocks GHASH takes of `count` bytes.
+    @inline(__always)
+    static func blockCount(_ count: Int) -> Int { (count &+ 15) &>> 4 }
+
+    /// Whether a message's and its additional data's blocks and the lengths block are few enough to sum before one reduction.
+    @inline(__always)
+    static func isShort(_ messageByteCount: Int, aad: Int) -> Bool {
+        messageByteCount < 128 && aad <= 128 && blockCount(messageByteCount) &+ blockCount(aad) <= 8
+    }
+
+    /// The tag of `aad` alone (at most 128 bytes): one block encrypted beside one reduction, and nothing kept in memory but the blocks.
+    @inline(__always)
+    func tagOfEmptyMessage(_ aad: RawSpan, j0: SIMD2<UInt64>) -> InlineArray<16, UInt8> {
+        let lengths = SIMD2(UInt64(aad.byteCount) &<< 3, 0)
+        let y: SIMD2<UInt64>
+        if aad.byteCount == 0 {
+            y = .zero
+        } else if aad.byteCount <= 16 {
+            // A record's or a packet's header: no array.
+            var sums = HashSums(bytes_rev64_words(Self.loadPadded(aad, at: 0, count: aad.byteCount)), direct: directPowers[1], cross: crossPowers[1])
+            sums.add(lengths, direct: directPowers[0], cross: crossPowers[0])
+            sums.fold()
+            y = sums.folded()
+        } else {
+            var blocks = InlineArray<9, SIMD2<UInt64>>(repeating: .zero)
+            let count = Self.gatherBlocks(aad, into: &blocks, from: 0)
+            blocks[count] = lengths
+            y = absorbAggregated(blocks, count: count &+ 1, hash: .zero)
+        }
+        let mask = aes.encryptOne(bitCast(j0, to: SIMD16<UInt8>.self))
+        return bitCast(bytes_rev64(bitCast(y, to: SIMD16<UInt8>.self)) ^ mask, to: InlineArray<16, UInt8>.self)
+    }
+
+    /// ``seal(_:nonce:authenticating:)`` for what ``isShort(_:aad:)`` says: everything GHASH takes in one sum.
+    @inline(__always)
+    func sealShort(_ message: inout MutableRawSpan, authenticating aad: RawSpan, j0: SIMD2<UInt64>) -> InlineArray<16, UInt8> {
+        let messageByteCount = message.byteCount
+        if messageByteCount <= 64, aad.byteCount <= 16 {
+            // The additional data's own reduction is done while the AES rounds are.
+            var hash = SIMD2<UInt64>.zero
+            if aad.byteCount > 0 {
+                var sums = HashSums(bytes_rev64_words(Self.loadPadded(aad, at: 0, count: aad.byteCount)), direct: directPowers[0], cross: crossPowers[0])
+                sums.fold()
+                hash = sums.folded()
+            }
+            return sealUpTo64(
+                &message, counter: AES.Counter(gcmJ0: j0), j0: j0, hash: hash, lengths: SIMD2(UInt64(aad.byteCount) &<< 3, UInt64(messageByteCount) &<< 3)
+            )
+        }
+        let stream = tailKeystream(blocks: Self.blockCount(messageByteCount), counter: AES.Counter(gcmJ0: j0), j0: j0)
+        var blocks = InlineArray<9, SIMD2<UInt64>>(repeating: .zero)
+        var count = Self.gatherBlocks(aad, into: &blocks, from: 0)
+        count = Self.sealTail(&message, stream, into: &blocks, from: count)
+        blocks[count] = SIMD2(UInt64(aad.byteCount) &<< 3, UInt64(messageByteCount) &<< 3)
+        let y = absorbAggregated(blocks, count: count &+ 1, hash: .zero)
+        return bitCast(bytes_rev64(bitCast(y, to: SIMD16<UInt8>.self)) ^ stream[0], to: InlineArray<16, UInt8>.self)
+    }
+
+    /// Sealing's end where 1 to 64 bytes are left: every block stays in a register from its counter to its product. (Through arrays on the
+    /// stack, 64 bytes took 151 cycles, not 116.)
+    @inline(__always)
+    func sealUpTo64(
+        _ rest: inout MutableRawSpan, counter: AES.Counter, j0: SIMD2<UInt64>, hash: SIMD2<UInt64>, lengths: SIMD2<UInt64>
+    ) -> InlineArray<16, UInt8> {
+        switch (rest.byteCount &- 1) &>> 4 {
+        case 0: sealBlocks(InlineArray<2, SIMD16<UInt8>>.self, &rest, counter: counter, j0: j0, hash: hash, lengths: lengths)
+        case 1: sealBlocks(InlineArray<3, SIMD16<UInt8>>.self, &rest, counter: counter, j0: j0, hash: hash, lengths: lengths)
+        case 2: sealBlocks(InlineArray<4, SIMD16<UInt8>>.self, &rest, counter: counter, j0: j0, hash: hash, lengths: lengths)
+        default: sealBlocks(InlineArray<5, SIMD16<UInt8>>.self, &rest, counter: counter, j0: j0, hash: hash, lengths: lengths)
+        }
+    }
+
+    /// ``sealUpTo64(_:counter:j0:hash:lengths:)`` for `lanes` - 1 blocks, the last of which may be partial, and the tag's.
+    @inline(__always)
+    func sealBlocks<let lanes: Int>(
+        _: InlineArray<lanes, SIMD16<UInt8>>.Type, _ rest: inout MutableRawSpan, counter: AES.Counter, j0: SIMD2<UInt64>, hash: SIMD2<UInt64>,
+        lengths: SIMD2<UInt64>
+    ) -> InlineArray<16, UInt8> {
+        var pass = InlineArray<lanes, SIMD16<UInt8>>(repeating: .zero)
+        Self.fillCounters(&pass, bitCast(j0, to: SIMD16<UInt8>.self), bytes_rev32(bitCast(counter.block, to: SIMD16<UInt8>.self)))
+        aes.encryptBlocks(&pass)
+        // Written out, not a loop: a loop's variable index copies the powers to the stack (as in `aggregate`).
+        let last = lanes &- 1
+        var sums = HashSums(Self.sealBlock(&rest, 0, pass[1]) ^ hash, direct: directPowers[last], cross: crossPowers[last])
+        if last > 1 { sums.add(Self.sealBlock(&rest, 1, pass[min(2, last)]), direct: directPowers[max(last &- 1, 0)], cross: crossPowers[max(last &- 1, 0)]) }
+        if last > 2 { sums.add(Self.sealBlock(&rest, 2, pass[min(3, last)]), direct: directPowers[max(last &- 2, 0)], cross: crossPowers[max(last &- 2, 0)]) }
+        if last > 3 { sums.add(Self.sealBlock(&rest, 3, pass[min(4, last)]), direct: directPowers[max(last &- 3, 0)], cross: crossPowers[max(last &- 3, 0)]) }
+        sums.add(lengths, direct: directPowers[0], cross: crossPowers[0])
+        sums.fold()
+        return bitCast(bytes_rev64(bitCast(sums.folded(), to: SIMD16<UInt8>.self)) ^ pass[0], to: InlineArray<16, UInt8>.self)
+    }
+
+    /// Encrypts the first 128 bytes of `message` and hashes them from the registers that hold them. (The stitched loop reads the group back
+    /// from memory. With only one, that was right after it was stored, and the core sometimes loaded first and had to start over: 222 cycles
+    /// or 269 for 192 bytes, by where the stack and the message were.)
+    @inline(__always)
+    func sealGroup(_ message: inout MutableRawSpan, counter: inout AES.Counter, hash: inout FieldElement) {
+        let group = counter.nextGroup()
+        var pass: InlineArray = [group.b0, group.b1, group.b2, group.b3, group.b4, group.b5, group.b6, group.b7]
+        aes.encryptBlocks(&pass)
+        var sums = HashSums(Self.sealBlock(&message, 0, pass[0]) ^ SIMD2(hash.high, hash.low), direct: directPowers[7], cross: crossPowers[7])
+        sums.add(Self.sealBlock(&message, 1, pass[1]), direct: directPowers[6], cross: crossPowers[6])
+        sums.add(Self.sealBlock(&message, 2, pass[2]), direct: directPowers[5], cross: crossPowers[5])
+        sums.add(Self.sealBlock(&message, 3, pass[3]), direct: directPowers[4], cross: crossPowers[4])
+        sums.add(Self.sealBlock(&message, 4, pass[4]), direct: directPowers[3], cross: crossPowers[3])
+        sums.add(Self.sealBlock(&message, 5, pass[5]), direct: directPowers[2], cross: crossPowers[2])
+        sums.add(Self.sealBlock(&message, 6, pass[6]), direct: directPowers[1], cross: crossPowers[1])
+        sums.add(Self.sealBlock(&message, 7, pass[7]), direct: directPowers[0], cross: crossPowers[0])
+        sums.fold()
+        let y = sums.folded()
+        hash = FieldElement(low: y[1], high: y[0])
+    }
+
+    /// Encrypts block `index` of `rest`, whole or what there is of it, with `stream`, and returns the ciphertext as a field element, zero-padded.
+    @inline(__always)
+    static func sealBlock(_ rest: inout MutableRawSpan, _ index: Int, _ stream: SIMD16<UInt8>) -> SIMD2<UInt64> {
+        let offset = 16 &* index, left = rest.byteCount &- offset
+        if left >= 16 {
+            let block = rest.bytes.load(fromByteOffset: offset, as: SIMD16<UInt8>.self) ^ stream
+            rest.storeBytes(of: block, toByteOffset: offset, as: SIMD16<UInt8>.self)
+            return bytes_rev64_words(block)
+        }
+        let key = bitCast(stream, to: SIMD2<UInt64>.self)
+        let (low, high) = loadPaddedWords(rest.bytes, at: offset, count: left)
+        let c0 = low ^ UInt64(littleEndian: key[0]), c1 = high ^ UInt64(littleEndian: key[1])
+        storePartialWords(&rest, at: offset, count: left, c0, c1)
+        // The padding's keystream masked off, as in `sealTail`.
+        let lowMask = UInt64.max &>> UInt64(truncatingIfNeeded: 64 &- 8 &* min(left, 8))
+        let highMask = left > 8 ? UInt64.max &>> UInt64(truncatingIfNeeded: 128 &- 8 &* left) : 0
+        return SIMD2((c0 & lowMask).byteSwapped, (c1 & highMask).byteSwapped)
+    }
+
+    /// ``open(_:nonce:authenticating:tag:)`` for what ``isShort(_:aad:)`` says.
+    @inline(__always)
+    func openShort(
+        _ message: inout MutableRawSpan, authenticating aad: RawSpan, tag: RawSpan, j0: SIMD2<UInt64>
+    ) throws(BytesError) {
+        let messageByteCount = message.byteCount
+        let stream = tailKeystream(blocks: Self.blockCount(messageByteCount), counter: AES.Counter(gcmJ0: j0), j0: j0)
+        var blocks = InlineArray<9, SIMD2<UInt64>>(repeating: .zero)
+        var count = Self.gatherBlocks(aad, into: &blocks, from: 0)
+        count = Self.gatherBlocks(message.bytes, into: &blocks, from: count)
+        blocks[count] = SIMD2(UInt64(aad.byteCount) &<< 3, UInt64(messageByteCount) &<< 3)
+        let y = absorbAggregated(blocks, count: count &+ 1, hash: .zero)
+        let expected = bitCast(bytes_rev64(bitCast(y, to: SIMD16<UInt8>.self)) ^ stream[0], to: InlineArray<16, UInt8>.self)
+        guard constantTimeEquals(expected.span.bytes, tag) else { throw .mismatch }
+        Self.xorTail(&message, stream)
+    }
+    #endif
+
+    #if HardwareCrypto && arch(arm64) && !Portable
+    /// Sealing's end: the last bytes of `message`, those from `done` (at most 128), and the tag.
+    @inline(__always)
+    func sealTail(
+        _ message: inout MutableRawSpan, from done: Int, counter: AES.Counter, hash: FieldElement, aadByteCount: Int, j0: SIMD2<UInt64>
+    ) -> InlineArray<16, UInt8> {
+        let messageByteCount = message.byteCount
+        var rest = message._mutatingExtracting(done...)
+        // (After a lone group, the arrays: 192 bytes took 196 cycles with them and 227 without.)
+        if done != 128, rest.byteCount > 0, rest.byteCount <= 64 {
+            return sealUpTo64(
+                &rest, counter: counter, j0: j0, hash: SIMD2(hash.high, hash.low), lengths: SIMD2(UInt64(aadByteCount) &<< 3, UInt64(messageByteCount) &<< 3)
+            )
+        }
+        let stream = tailKeystream(blocks: (rest.byteCount &+ 15) &>> 4, counter: counter, j0: j0)
+        // The ciphertext's blocks go to GHASH from registers, not reloaded from where they were just stored.
+        var blocks = InlineArray<9, SIMD2<UInt64>>(repeating: .zero)
+        let count = Self.sealTail(&rest, stream, into: &blocks, from: 0)
+        blocks[count] = SIMD2(UInt64(aadByteCount) &<< 3, UInt64(messageByteCount) &<< 3)
+        let y = absorbAggregated(blocks, count: count &+ 1, hash: SIMD2(hash.high, hash.low))
+        return bitCast(bytes_rev64(bitCast(y, to: SIMD16<UInt8>.self)) ^ stream[0], to: InlineArray<16, UInt8>.self)
+    }
+    #endif
+
+    #if HardwareCrypto && arch(arm64) && !Portable
+    /// Encrypts `message` as ``seal(_:nonce:authenticating:)`` does, its first bytes taken from `content`: what's there in
+    /// `message` is only written, so the caller needn't copy them first. The rest of `message` is encrypted in place (a TLS
+    /// record's type and padding).
+    ///
+    /// - Precondition: `message` is at least as long as `content`, and what ``seal(_:nonce:authenticating:)`` asks.
+    package func seal(copying content: RawSpan, to message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan) -> InlineArray<16, UInt8> {
+        precondition(message.byteCount <= Self.maximumMessageByteCount, "AES-GCM messages are at most 2^36 - 32 bytes")
+        precondition(content.byteCount <= message.byteCount, "No room for the content")
+        // A short one is copied first: `seal` in place has a path for it that keeps everything in registers. (Records of 16 and 40 bytes took a fifth less time;
+        // of 100 and 200, 3 to 5% more.)
+        if message.byteCount <= 64 {
+            message.copyBytes(from: content, toByteOffset: 0)
+            return seal(&message, nonce: nonce, authenticating: aad)
+        }
+        let j0 = Self.j0(nonce)
+        var counter = AES.Counter(gcmJ0: j0)
+        var hash = FieldElement.zero
+        absorb(aad, into: &hash)
+        // Unsafe: the content's and the message's memory for the stitched loop. Safe: it reads and writes at most
+        // `content.byteCount` bytes, which both have; they don't overlap, since `message` is held exclusively; and no
+        // pointer outlives its closure.
+        var done = content.byteCount < 128 ? 0 : content.withUnsafeBytes { source in
+            message.withUnsafeMutableBytes { target in
+                unsafe sealBatches(source.baseAddress, to: target.baseAddress, count: source.count, counter: &counter, hash: &hash)
+            }
+        }
+        message.copyBytes(from: content.extracting(done...), toByteOffset: done)
+        // What follows the content may make another group.
+        if message.byteCount &- done >= 128 {
+            var rest = message._mutatingExtracting(done...)
+            // Unsafe: as in `seal(_:nonce:authenticating:)`.
+            done &+= rest.withUnsafeMutableBytes { buffer in
+                unsafe sealBatches(buffer.baseAddress, to: buffer.baseAddress, count: buffer.count, counter: &counter, hash: &hash)
+            }
+        }
+        return sealTail(&message, from: done, counter: counter, hash: hash, aadByteCount: aad.byteCount, j0: j0)
+    }
+
+    /// Checks `tag` against `ciphertext` and `aad` as ``open(_:nonce:authenticating:tag:)`` does, and decrypts into `message`.
+    ///
+    /// - Throws: As ``open(_:nonce:authenticating:tag:)``; `message` then holds nothing of the plaintext (what was decrypted
+    ///   before the tag was checked is overwritten with zeros; one under 128 bytes, checked first, is there as it was sealed).
+    /// - Precondition: `message` is as long as `ciphertext`, and `nonce` is 12 bytes.
+    package func open(
+        copying ciphertext: RawSpan, to message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan, tag: RawSpan
+    ) throws(BytesError) {
+        precondition(message.byteCount == ciphertext.byteCount, "The plaintext is as long as the ciphertext")
+        guard tag.byteCount == 16, message.byteCount <= Self.maximumMessageByteCount else { throw .invalidValue }
+        // As in sealing. (Nothing's decrypted before the tag is checked.)
+        if message.byteCount < 128 {
+            message.copyBytes(from: ciphertext, toByteOffset: 0)
+            return try open(&message, nonce: nonce, authenticating: aad, tag: tag)
+        }
+        let j0 = Self.j0(nonce)
+        var counter = AES.Counter(gcmJ0: j0)
+        var hash = FieldElement.zero
+        absorb(aad, into: &hash)
+        // Unsafe: the two memories for the stitched loop. Safe: as in `seal(copying:to:nonce:authenticating:)`.
+        let done = ciphertext.byteCount < 128 ? 0 : ciphertext.withUnsafeBytes { source in
+            message.withUnsafeMutableBytes { target in
+                unsafe openBatches(source.baseAddress, to: target.baseAddress, count: source.count, counter: &counter, hash: &hash)
+            }
+        }
+        let tail = ciphertext.extracting(done...)
+        let stream = tailKeystream(blocks: (tail.byteCount &+ 15) &>> 4, counter: counter, j0: j0)
+        let y = absorbTail(tail, hash: hash, aadByteCount: aad.byteCount, messageByteCount: ciphertext.byteCount)
+        let expected = bitCast(bytes_rev64(bitCast(y, to: SIMD16<UInt8>.self)) ^ stream[0], to: InlineArray<16, UInt8>.self)
+        guard constantTimeEquals(expected.span.bytes, tag) else {
+            _ = message.withUnsafeMutableBytes { buffer in
+                // Unsafe: writes the message's first `done` bytes. Safe: `done` is at most its length.
+                unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[..<done]).initializeMemory(as: UInt8.self, repeating: 0)
+            }
+            throw .mismatch
+        }
+        message.copyBytes(from: tail, toByteOffset: done)
+        var rest = message._mutatingExtracting(done...)
+        Self.xorTail(&rest, stream)
+    }
+    #endif
 
     /// Checks `tag` against `message` and `aad`, and decrypts `message` in place.
     ///
@@ -350,6 +595,14 @@ public struct AESGCM: Sendable {
         guard tag.byteCount == 16, message.byteCount <= Self.maximumMessageByteCount else { throw .invalidValue }
         #if HardwareCrypto && arch(arm64) && !Portable
         let j0 = Self.j0(nonce)
+        if message.byteCount == 0, aad.byteCount <= 128 {
+            let expected = tagOfEmptyMessage(aad, j0: j0)
+            guard constantTimeEquals(expected.span.bytes, tag) else { throw .mismatch }
+            return
+        }
+        if Self.isShort(message.byteCount, aad: aad.byteCount) {
+            return try openShort(&message, authenticating: aad, tag: tag, j0: j0)
+        }
         let counter = AES.Counter(gcmJ0: j0)
         var counterState = counter
         var hash = FieldElement.zero
@@ -359,12 +612,12 @@ public struct AESGCM: Sendable {
         // Unsafe: the message's memory for the stitched loop. Safe: the loop stays within `byteCount`, and the
         // pointer doesn't outlive the closure.
         let done = message.byteCount < 128 ? 0 : message.withUnsafeMutableBytes { buffer in
-            unsafe openBatches(buffer.baseAddress, count: buffer.count, counter: &counterState, hash: &hash)
+            unsafe openBatches(buffer.baseAddress, to: buffer.baseAddress, count: buffer.count, counter: &counterState, hash: &hash)
         }
         let messageByteCount = message.byteCount
         let stream = tailKeystream(blocks: (messageByteCount &- done &+ 15) &>> 4, counter: counterState, j0: j0)
         let y = absorbTail(message.bytes.extracting(done...), hash: hash, aadByteCount: aad.byteCount, messageByteCount: messageByteCount)
-        let expected = bitCast(unreverse16(y) ^ stream[0], to: InlineArray<16, UInt8>.self)
+        let expected = bitCast(bytes_rev64(bitCast(y, to: SIMD16<UInt8>.self)) ^ stream[0], to: InlineArray<16, UInt8>.self)
         guard constantTimeEquals(expected.span.bytes, tag) else {
             if done > 0 {
                 // The same keystream again: the ciphertext, as it was.
@@ -398,7 +651,7 @@ public struct AESGCM: Sendable {
         return SIMD2(first, last | UInt64(UInt32(1).bigEndian) &<< 32)
     }
 
-    /// A message's last fewer-than-128 bytes take `blocks` (0…8) keystream blocks: those and E(K, J₀) (element 0)
+    /// A message's last bytes, at most 128 of them, take `blocks` (0…8) keystream blocks: those and E(K, J₀) (element 0)
     /// in one interleaved pass, eight blocks' work taking about the time of one block's latency. The pass's size is
     /// the smallest of 2, 4, 6, and 9 blocks that fits. `counter` is GCM's (big-endian 32-bit, always): each block is
     /// a lane add on its words byte-swapped to native, as in the batches, not `AES.Counter.next()`'s layout switch
@@ -444,7 +697,7 @@ public struct AESGCM: Sendable {
         }
     }
 
-    /// XORs the keystream's blocks 1… into `rest` (under 128 bytes): whole blocks as vectors, a last partial one as a
+    /// XORs the keystream's blocks 1… into `rest` (at most 128 bytes): whole blocks as vectors, a last partial one as a
     /// padded load, XOR, and at most four stores.
     @inline(__always)
     static func xorTail(_ rest: inout MutableRawSpan, _ stream: borrowing InlineArray<9, SIMD16<UInt8>>) {
@@ -461,31 +714,32 @@ public struct AESGCM: Sendable {
     }
 
     /// Sealing's ``xorTail(_:_:)``, which also writes the ciphertext's blocks (the last zero-padded) into `blocks` as
-    /// field elements, for GHASH, from the registers that computed them; returns how many.
+    /// field elements from `start` on, for GHASH, from the registers that computed them; returns where they end.
     @inline(__always)
     static func sealTail(
-        _ rest: inout MutableRawSpan, _ stream: borrowing InlineArray<9, SIMD16<UInt8>>, into blocks: inout InlineArray<9, SIMD2<UInt64>>
+        _ rest: inout MutableRawSpan, _ stream: borrowing InlineArray<9, SIMD16<UInt8>>, into blocks: inout InlineArray<9, SIMD2<UInt64>>,
+        from start: Int
     ) -> Int {
         let count = rest.byteCount
-        var offset = 0, index = 0
+        var offset = 0, index = start
         while count &- offset >= 16 {
-            let block = rest.bytes.load(fromByteOffset: offset, as: SIMD16<UInt8>.self) ^ stream[1 &+ index]
+            let block = rest.bytes.load(fromByteOffset: offset, as: SIMD16<UInt8>.self) ^ stream[1 &+ offset &>> 4]
             rest.storeBytes(of: block, toByteOffset: offset, as: SIMD16<UInt8>.self)
-            blocks[index] = reverse16(block)
+            blocks[index] = bytes_rev64_words(block)
             offset &+= 16
             index &+= 1
         }
         if offset < count {
             let used = count &- offset
-            let key = bitCast(stream[1 &+ index], to: SIMD2<UInt64>.self)
+            let key = bitCast(stream[1 &+ offset &>> 4], to: SIMD2<UInt64>.self)
             let (low, high) = loadPaddedWords(rest.bytes, at: offset, count: used)
             let c0 = low ^ UInt64(littleEndian: key[0]), c1 = high ^ UInt64(littleEndian: key[1])
             storePartialWords(&rest, at: offset, count: used, c0, c1)
             // The padding's keystream masked off (GHASH pads with zeros): the low `used` bytes of (c0, c1) kept.
             let lowMask = UInt64.max &>> UInt64(truncatingIfNeeded: 64 &- 8 &* min(used, 8))
             let highMask = used > 8 ? UInt64.max &>> UInt64(truncatingIfNeeded: 128 &- 8 &* used) : 0
-            // As `reverse16` of the padded block: bytes 8…15 read big-endian in lane 0, bytes 0…7 in lane 1.
-            blocks[index] = SIMD2((c1 & highMask).byteSwapped, (c0 & lowMask).byteSwapped)
+            // As `rev64` of the padded block: bytes 0…7 read big-endian in lane 0, bytes 8…15 in lane 1.
+            blocks[index] = SIMD2((c0 & lowMask).byteSwapped, (c1 & highMask).byteSwapped)
             index &+= 1
         }
         return index
@@ -496,22 +750,22 @@ public struct AESGCM: Sendable {
     @inline(__always)
     func absorbTail(_ ciphertext: RawSpan, hash: FieldElement, aadByteCount: Int, messageByteCount: Int) -> SIMD2<UInt64> {
         var blocks = InlineArray<9, SIMD2<UInt64>>(repeating: .zero)
-        let count = Self.gatherBlocks(ciphertext, into: &blocks)
-        blocks[count] = SIMD2(UInt64(messageByteCount) &<< 3, UInt64(aadByteCount) &<< 3)
-        return absorbAggregated(blocks, count: count &+ 1, hash: SIMD2(hash.low, hash.high))
+        let count = Self.gatherBlocks(ciphertext, into: &blocks, from: 0)
+        blocks[count] = SIMD2(UInt64(aadByteCount) &<< 3, UInt64(messageByteCount) &<< 3)
+        return absorbAggregated(blocks, count: count &+ 1, hash: SIMD2(hash.high, hash.low))
     }
 
-    /// The blocks of `bytes` (under 144 bytes) as field elements, the last padded with zeros; returns how many.
+    /// The blocks of `bytes` as field elements into `blocks` from `start` on, the last padded with zeros; returns where they end.
     @inline(__always)
-    static func gatherBlocks(_ bytes: RawSpan, into blocks: inout InlineArray<9, SIMD2<UInt64>>) -> Int {
-        var offset = 0, count = 0
+    static func gatherBlocks(_ bytes: RawSpan, into blocks: inout InlineArray<9, SIMD2<UInt64>>, from start: Int) -> Int {
+        var offset = 0, count = start
         while bytes.byteCount &- offset >= 16 {
-            blocks[count] = reverse16(bytes.load(fromByteOffset: offset, as: SIMD16<UInt8>.self))
+            blocks[count] = bytes_rev64_words(bytes.load(fromByteOffset: offset, as: SIMD16<UInt8>.self))
             offset &+= 16
             count &+= 1
         }
         if offset < bytes.byteCount {
-            blocks[count] = reverse16(loadPadded(bytes, at: offset, count: bytes.byteCount &- offset))
+            blocks[count] = bytes_rev64_words(loadPadded(bytes, at: offset, count: bytes.byteCount &- offset))
             count &+= 1
         }
         return count
@@ -524,7 +778,7 @@ public struct AESGCM: Sendable {
     }
 
     /// GHASH over `count` (1…9) blocks with `hash` folded into the first: (hash ⊕ X₁)·Hᶜᵒᵘⁿᵗ ⊕ … ⊕ X_count·H,
-    /// Karatsuba's three products each, summed, and one reduction.
+    /// four products each, summed, and one reduction.
     ///
     /// One specialization per count, so every power is read at a constant index: indexing the stored tables with a
     /// variable copied both to the stack for every block hashed (17 `ldp`, 16 `stp` a block in the release object of
@@ -547,22 +801,20 @@ public struct AESGCM: Sendable {
     /// `absorbAggregated` for a count known where it's inlined: X₁…X_count against H^count…H¹.
     @inline(__always)
     func aggregate(_ blocks: borrowing InlineArray<9, SIMD2<UInt64>>, hash: SIMD2<UInt64>, of count: Int) -> SIMD2<UInt64> {
-        var low = SIMD2<UInt64>.zero, middle = SIMD2<UInt64>.zero, high = SIMD2<UInt64>.zero
+        let first = blocks[0] ^ hash
+        var sums = HashSums(first, direct: directPowers[count &- 1], cross: crossPowers[count &- 1])
         // Written out, not a loop: LLVM stopped unrolling the loop at six blocks and up, and a loop's variable index
-        // copies `powers` and `powerSums` to the stack for every block.
-        @inline(__always) func add(_ index: Int) {
-            guard index < count else { return }
-            let x = index == 0 ? blocks[0] ^ hash : blocks[index]
-            let power = count &- 1 &- index
-            // Sums by `eor3` and the halves' swap by `ext`, as in `GroupSums`: with plain XORs (feeding `pmull`'s one
-            // lane) LLVM moved them through general registers, and `reduceInVectors`'s vectors moved them back.
-            let factor = AESGCM.xor3(x, AESGCM.ext8(x, x), .zero)
-            low = AESGCM.xor3(low, bytes_pmull_low(x, powers[power]), .zero)
-            high = AESGCM.xor3(high, bytes_pmull_high(x, powers[power]), .zero)
-            middle = AESGCM.xor3(middle, bytes_pmull_low(factor, powerSums[power]), .zero)
-        }
-        add(0); add(1); add(2); add(3); add(4); add(5); add(6); add(7); add(8)
-        return AESGCM.reduceInVectors(low: low, middle: middle, high: high)
+        // copies the powers to the stack for every block.
+        if count > 1 { sums.add(blocks[1], direct: directPowers[count &- 2], cross: crossPowers[count &- 2]) }
+        if count > 2 { sums.add(blocks[2], direct: directPowers[count &- 3], cross: crossPowers[count &- 3]) }
+        if count > 3 { sums.add(blocks[3], direct: directPowers[count &- 4], cross: crossPowers[count &- 4]) }
+        if count > 4 { sums.add(blocks[4], direct: directPowers[count &- 5], cross: crossPowers[count &- 5]) }
+        if count > 5 { sums.add(blocks[5], direct: directPowers[count &- 6], cross: crossPowers[count &- 6]) }
+        if count > 6 { sums.add(blocks[6], direct: directPowers[count &- 7], cross: crossPowers[count &- 7]) }
+        if count > 7 { sums.add(blocks[7], direct: directPowers[count &- 8], cross: crossPowers[count &- 8]) }
+        if count > 8 { sums.add(blocks[8], direct: directPowers[count &- 9], cross: crossPowers[count &- 9]) }
+        sums.fold()
+        return sums.folded()
     }
     #endif
 
@@ -606,9 +858,9 @@ public struct AESGCM: Sendable {
         // The rest (under 128 bytes) against Hᵏ…H¹ with one reduction.
         if offset < bytes.byteCount {
             var blocks = InlineArray<9, SIMD2<UInt64>>(repeating: .zero)
-            let count = Self.gatherBlocks(bytes.extracting(offset...), into: &blocks)
-            let y = absorbAggregated(blocks, count: count, hash: SIMD2(hash.low, hash.high))
-            hash = FieldElement(low: y[0], high: y[1])
+            let count = Self.gatherBlocks(bytes.extracting(offset...), into: &blocks, from: 0)
+            let y = absorbAggregated(blocks, count: count, hash: SIMD2(hash.high, hash.low))
+            hash = FieldElement(low: y[1], high: y[0])
         }
         #else
         var offset = 0
@@ -635,49 +887,17 @@ public struct AESGCM: Sendable {
 
     package static func multiply(_ x: FieldElement, _ y: FieldElement) -> FieldElement {
         #if HardwareCrypto && arch(arm64) && !Portable
-        let a = SIMD2(x.low, x.high), b = SIMD2(y.low, y.high)
-        let product = reduceInVectors(
-            low: bytes_pmull_low(a, b), middle: bytes_pmull_low(a ^ swapped(a), b ^ swapped(b)),
-            high: bytes_pmull_high(a, b)
-        )
-        return FieldElement(low: product[0], high: product[1])
+        let cross = shiftedPower(SIMD2(y.low, y.high))
+        var sums = HashSums(SIMD2(x.high, x.low), direct: ext8(cross, cross), cross: cross)
+        sums.fold()
+        let product = sums.folded()
+        return FieldElement(low: product[1], high: product[0])
         #else
         return FieldElement.multiplyByIntegerProducts(x, y)
         #endif
     }
 
     #if HardwareCrypto && arch(arm64) && !Portable
-    /// The lanes of `x` swapped: one `ext`.
-    @inline(__always)
-    static func swapped(_ x: SIMD2<UInt64>) -> SIMD2<UInt64> { SIMD2(x[1], x[0]) }
-
-    /// `reduce(low:middle:high:)` in vector instructions: the shift and the shift-XOR folds as two carry-less
-    /// multiplications by 0xC200000000000000 (x⁶³ + x⁶² + x⁵⁷, the reflected polynomial's low terms).
-    ///
-    /// The scalar form's `(x₀ ≪ 63) ⊕ (x₀ ≪ 62) ⊕ (x₀ ≪ 57)` and `(x₀ ≫ 1) ⊕ (x₀ ≫ 2) ⊕ (x₀ ≫ 7)` are the low and
-    /// high halves of x₀ × c; folding twice, swapping halves between: T = L × c, M = swap(L) ⊕ T, U = M × c, and
-    /// the result is H ⊕ swap(M) ⊕ U.
-    ///
-    /// Every lane move is an `ext` and every sum an `eor3` (`xor3`), so the values `pmull` reads lane 0 of stay
-    /// vectors: plain lane reads and XORs went through general registers (`fmov`, `mov.d`, `extr`).
-    @inline(__always)
-    package static func reduceInVectors(low: SIMD2<UInt64>, middle: SIMD2<UInt64>, high: SIMD2<UInt64>) -> SIMD2<UInt64> {
-        let zero = SIMD2<UInt64>.zero
-        let middle = xor3(middle, low, high)
-        // The 256-bit product as two halves: L = (x₀, x₁ ⊕ m₀), H = (x₂ ⊕ m₁, x₃).
-        let l = low ^ ext8(zero, middle)
-        let h = high ^ ext8(middle, zero)
-        // Shifted left by one: the product of two reflected elements is the reflected product shifted right by one.
-        // The bits shifted in don't overlap the shifted ones, so XOR is OR.
-        let shiftedHigh = xor3(h &<< 1, ext8(l, h) &>> 63, zero)
-        let shiftedLow = xor3(l &<< 1, ext8(zero, l) &>> 63, zero)
-        let c = SIMD2<UInt64>(0xC200_0000_0000_0000, 0)
-        let t = bytes_pmull_low(shiftedLow, c)
-        let m = xor3(swapped(shiftedLow), t, zero)
-        let u = bytes_pmull_low(m, c)
-        return xor3(shiftedHigh, swapped(m), u)
-    }
-
     /// a ⊕ b ⊕ c: one `eor3` (see `bytes_eor3`).
     @inline(__always)
     static func xor3(_ a: SIMD2<UInt64>, _ b: SIMD2<UInt64>, _ c: SIMD2<UInt64>) -> SIMD2<UInt64> {
@@ -695,349 +915,362 @@ public struct AESGCM: Sendable {
         bitCast(bytes_ext8(bitCast(a, to: SIMD16<UInt8>.self), bitCast(b, to: SIMD16<UInt8>.self)), to: SIMD2<UInt64>.self)
     }
 
-    /// Reduces a 256-bit carry-less product, given as Karatsuba's three partial products (`middle` not yet
-    /// corrected by the other two), to a field element, in the order of `FieldElement` (lane 0 low).
-    ///
-    /// The product of two bit-reflected elements is the reflected product shifted right by one, so it's shifted
-    /// left by one first; then the reflected reduction modulo x¹²⁸ + x⁷ + x² + x + 1, in shifts and XORs.
+    /// Hᵏ (as `FieldElement`: low lane first) as GHASH's steps multiply by it: times x, that is shifted left by one, with
+    /// the bit shifted out folded back in. The product of two bit-reflected elements is the reflected product shifted
+    /// right by one; with one factor already shifted, neither the products nor their sum need it. By masks: H is secret.
     @inline(__always)
-    package static func reduce(low: SIMD2<UInt64>, middle: SIMD2<UInt64>, high: SIMD2<UInt64>) -> SIMD2<UInt64> {
-        let middle = middle ^ low ^ high
-        var x0 = low[0], x1 = low[1] ^ middle[0], x2 = high[0] ^ middle[1], x3 = high[1]
-        x3 = x3 &<< 1 | x2 &>> 63
-        x2 = x2 &<< 1 | x1 &>> 63
-        x1 = x1 &<< 1 | x0 &>> 63
-        x0 = x0 &<< 1
-        let d = x1 ^ (x0 &<< 63) ^ (x0 &<< 62) ^ (x0 &<< 57)
-        let e0 = x0 &>> 1 | d &<< 63, e1 = d &>> 1
-        let f0 = x0 &>> 2 | d &<< 62, f1 = d &>> 2
-        let g0 = x0 &>> 7 | d &<< 57, g1 = d &>> 7
-        let h0 = x0 ^ e0 ^ f0 ^ g0, h1 = d ^ e1 ^ f1 ^ g1
-        return SIMD2(x2 ^ h0, x3 ^ h1)
+    static func shiftedPower(_ power: SIMD2<UInt64>) -> SIMD2<UInt64> {
+        let carries = power &>> 63
+        // All ones in lane 1 if the top bit is set: x¹²⁸ = x⁷ + x² + x + 1, reflected.
+        let mask = SIMD2<UInt64>(truncatingIfNeeded: SIMD2<Int64>(truncatingIfNeeded: power) &>> 63)
+        return (power &<< 1) ^ ext8(carries, carries) ^ (mask & SIMD2(0, 0xC200_0000_0000_0000))
     }
 
-    /// GHASH's three Karatsuba sums over a group of eight blocks against H⁸…H¹, added a block at a time (between AES
-    /// rounds in the batch loops), then reduced once.
+    /// GHASH's sums of products, not yet reduced: blocks are added one at a time (between AES rounds in the batch loops),
+    /// then reduced once.
     ///
-    /// Blocks come in the order 2, 3, …, 7, 0, 1: pair (2, 3) starts the sums, and block 0, which carries the running
-    /// hash, comes last, so the hash's chain from one group to the next is one product, one `eor3`, and the reduction.
-    /// (In order 0…7, the hash's products went through the whole chain of sums: sealing, whose hashing waits on the
-    /// previous group's encryption, took 85 cycles a group against 55.)
-    struct GroupSums {
-        var low = SIMD2<UInt64>.zero, middle = SIMD2<UInt64>.zero, high = SIMD2<UInt64>.zero
-        /// A pair's even block, until its odd partner comes.
-        var even = SIMD2<UInt64>.zero
-        #if DEBUG
-        /// The index `add` takes next: debug builds check the order (2…7, 0, 1, then the next group's 2), on which
-        /// index 3's starting the sums rests.
-        var expected = 2
-        #endif
+    /// A block comes as `rev64` leaves it (each half big-endian, the high half in lane 0), so against a power with its
+    /// halves in order (`cross`) `pmull` and `pmull2` give the two middle products, and against it with them swapped
+    /// (`direct`) the high and the low one. Four products, no additions of halves: Karatsuba's three need two more XORs
+    /// a block, and here a product and the XOR into its sum are one operation (`bytes_eor_into`), so the fourth product
+    /// costs less than they do.
+    struct HashSums {
+        var low: SIMD2<UInt64>, high: SIMD2<UInt64>, middle: SIMD2<UInt64>, otherMiddle: SIMD2<UInt64>
 
-        /// Block `index` (0…7, a constant where it's inlined) against H⁸⁻ⁱⁿᵈᵉˣ; at an odd index, the pair's products.
-        /// Blocks 2j and 2j + 1 are zipped (`zip1`, `zip2`, `eor`: each lane one block's halves XORed) and multiplied
-        /// by their packed power sums with `pmull` and `pmull2`, one vector for both, as BoringSSL does. A block's own
-        /// middle factor alone in lane 0 (`x ⊕ swap(x)`) went through general registers instead (`fmov`, `mov.d`,
-        /// `eor`, `fmov`: LLVM's `pmull` takes 64-bit scalars, so it scalarized a vector used only by one).
+        /// The sums' first block.
         @inline(__always)
-        mutating func add(
-            _ x: SIMD2<UInt64>, _ index: Int, _ powers: borrowing InlineArray<9, SIMD2<UInt64>>,
-            _ sums: borrowing InlineArray<9, SIMD2<UInt64>>
-        ) {
-            #if DEBUG
-            assert(index == expected, "GroupSums: blocks come in the order 2…7, 0, 1")
-            expected = (index &+ 1) & 7
-            #endif
-            guard index & 1 == 1 else {
-                even = x
-                return
-            }
-            // The pair's products: the even block against H⁹⁻ⁱⁿᵈᵉˣ, this one against H⁸⁻ⁱⁿᵈᵉˣ.
-            let power = 7 &- index, evenPower = 8 &- index
-            let lowProducts = (bytes_pmull_low(even, powers[evenPower]), bytes_pmull_low(x, powers[power]))
-            let highProducts = (bytes_pmull_high(even, powers[evenPower]), bytes_pmull_high(x, powers[power]))
-            let factors = AESGCM.xor3(SIMD2(even[0], x[0]), SIMD2(even[1], x[1]), .zero)
-            // Lane 0 of `sums[evenPower]` is the even block's power's, lane 1 this block's.
-            let middleProducts = (bytes_pmull_low(factors, sums[evenPower]), bytes_pmull_high(factors, sums[evenPower]))
-            if index == 3 {
-                low = lowProducts.0 ^ lowProducts.1
-                high = highProducts.0 ^ highProducts.1
-                middle = middleProducts.0 ^ middleProducts.1
+        init(_ x: SIMD2<UInt64>, direct: SIMD2<UInt64>, cross: SIMD2<UInt64>) {
+            // Whole registers: LLVM otherwise loads each `pmull`'s lane by itself.
+            let direct = bytes_in_register(direct), cross = bytes_in_register(cross)
+            high = bytes_pmull_low(x, direct)
+            low = bytes_pmull_high(x, direct)
+            middle = bytes_pmull_low(x, cross)
+            otherMiddle = bytes_pmull_high(x, cross)
+        }
+
+        @inline(__always)
+        mutating func add(_ x: SIMD2<UInt64>, direct: SIMD2<UInt64>, cross: SIMD2<UInt64>) {
+            let direct = bytes_in_register(direct), cross = bytes_in_register(cross)
+            high = bytes_eor_into(bytes_pmull_low(x, direct), high)
+            low = bytes_eor_into(bytes_pmull_high(x, direct), low)
+            middle = bytes_eor_into(bytes_pmull_low(x, cross), middle)
+            otherMiddle = bytes_eor_into(bytes_pmull_high(x, cross), otherMiddle)
+        }
+
+        /// The reduction's first half: the low 64 bits folded into the middle by a carry-less product with
+        /// 0xC2… (x⁶³ + x⁶² + x⁵⁷, the reflected polynomial's low terms).
+        @inline(__always)
+        mutating func fold() {
+            let folded = bytes_eor_into(bytes_pmull_low(low, SIMD2(0xC200_0000_0000_0000, 0)), middle)
+            middle = bytes_in_register(AESGCM.xor3(folded, otherMiddle, AESGCM.ext8(low, low)))
+        }
+
+        /// The second half, after ``fold()``: the hash, its high half in lane 0, as the next block's to be added to.
+        @inline(__always)
+        func folded() -> SIMD2<UInt64> {
+            let sum = bytes_eor_into(bytes_pmull_low(middle, SIMD2(0xC200_0000_0000_0000, 0)), high)
+            return AESGCM.ext8(sum, sum) ^ middle
+        }
+    }
+
+    /// Block `index` at `group` as GHASH multiplies it.
+    ///
+    /// Safety: 16 readable bytes at `group + 16 × index`.
+    @unsafe @inline(__always)
+    static func hashBlock(_ group: UnsafeRawPointer, _ index: Int) -> SIMD2<UInt64> {
+        // Unsafe: an unchecked load. Safe: the caller's 16 bytes.
+        bytes_rev64_words(unsafe group.loadUnaligned(fromByteOffset: 16 &* index, as: SIMD16<UInt8>.self))
+    }
+
+    /// The hash `y` with the eight blocks at `group` added.
+    ///
+    /// Safety: 128 readable bytes at `group`.
+    @unsafe @inline(__always)
+    static func hashGroup(
+        _ group: UnsafeRawPointer, _ y: SIMD2<UInt64>, _ direct: InlineArray<9, SIMD2<UInt64>>, _ cross: InlineArray<9, SIMD2<UInt64>>
+    ) -> SIMD2<UInt64> {
+        // Unsafe (each load): blocks 0…7 of the caller's 128 bytes.
+        // Block 0, which carries the hash so far, comes last: the chain from a group to the next is one product and the
+        // reduction.
+        var sums = HashSums(unsafe hashBlock(group, 1), direct: direct[6], cross: cross[6])
+        sums.add(unsafe hashBlock(group, 2), direct: direct[5], cross: cross[5])
+        sums.add(unsafe hashBlock(group, 3), direct: direct[4], cross: cross[4])
+        sums.add(unsafe hashBlock(group, 4), direct: direct[3], cross: cross[3])
+        sums.add(unsafe hashBlock(group, 5), direct: direct[2], cross: cross[2])
+        sums.add(unsafe hashBlock(group, 6), direct: direct[1], cross: cross[1])
+        sums.add(unsafe hashBlock(group, 7), direct: direct[0], cross: cross[0])
+        sums.add(bytes_in_register(unsafe hashBlock(group, 0) ^ y), direct: direct[7], cross: cross[7])
+        sums.fold()
+        return sums.folded()
+    }
+
+    /// Eight counter blocks on their way through the AES rounds.
+    struct GroupStates {
+        var b0: SIMD16<UInt8>, b1: SIMD16<UInt8>, b2: SIMD16<UInt8>, b3: SIMD16<UInt8>
+        var b4: SIMD16<UInt8>, b5: SIMD16<UInt8>, b6: SIMD16<UInt8>, b7: SIMD16<UInt8>
+
+        @inline(__always)
+        mutating func round(_ key: SIMD16<UInt8>) { AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, key) }
+
+        /// Everything before this happens before everything after it, for the states (`bytes_in_order8`): the core
+        /// finds eight blocks' rounds to overlap where LLVM would have scheduled one block's rounds as a chain.
+        @inline(__always)
+        mutating func inOrder() {
+            var s0 = b0, s1 = b1, s2 = b2, s3 = b3, s4 = b4, s5 = b5, s6 = b6, s7 = b7
+            // Unsafe: locals' addresses, for the call. Safe: the wrapper reads and writes just those, and keeps none.
+            unsafe bytes_in_order8(&s0, &s1, &s2, &s3, &s4, &s5, &s6, &s7)
+            (b0, b1, b2, b3, b4, b5, b6, b7) = (s0, s1, s2, s3, s4, s5, s6, s7)
+        }
+
+        /// ``inOrder()`` for the states and the hash's sums.
+        @inline(__always)
+        mutating func inOrder(with sums: inout HashSums) {
+            var s0 = b0, s1 = b1, s2 = b2, s3 = b3, s4 = b4, s5 = b5, s6 = b6, s7 = b7
+            var low = sums.low, high = sums.high, middle = sums.middle, otherMiddle = sums.otherMiddle
+            // Unsafe: as in `inOrder()`.
+            unsafe bytes_in_order12(&s0, &s1, &s2, &s3, &s4, &s5, &s6, &s7, &low, &high, &middle, &otherMiddle)
+            (b0, b1, b2, b3, b4, b5, b6, b7) = (s0, s1, s2, s3, s4, s5, s6, s7)
+            (sums.low, sums.high, sums.middle, sums.otherMiddle) = (low, high, middle, otherMiddle)
+        }
+
+        /// The last round, and the 128 bytes at `input` XORed with it into `output`.
+        ///
+        /// Safety: 128 readable bytes at `input` and 128 writable at `output`: the same ones, or none in common.
+        @unsafe @inline(__always)
+        func finish(_ lastKey: SIMD16<UInt8>, _ finalKey: SIMD16<UInt8>, _ input: UnsafeRawPointer, _ output: UnsafeMutableRawPointer) {
+            // Unsafe (each call): 16 of the caller's 128 bytes.
+            unsafe AES.finish(b0, lastKey, finalKey, input, output)
+            unsafe AES.finish(b1, lastKey, finalKey, input + 16, output + 16)
+            unsafe AES.finish(b2, lastKey, finalKey, input + 32, output + 32)
+            unsafe AES.finish(b3, lastKey, finalKey, input + 48, output + 48)
+            unsafe AES.finish(b4, lastKey, finalKey, input + 64, output + 64)
+            unsafe AES.finish(b5, lastKey, finalKey, input + 80, output + 80)
+            unsafe AES.finish(b6, lastKey, finalKey, input + 96, output + 96)
+            unsafe AES.finish(b7, lastKey, finalKey, input + 112, output + 112)
+        }
+    }
+
+    /// GCM's counter for the batch loops: the next block, big-endian as AES takes it. Eight blocks at a time are byte
+    /// additions to the last byte, except in the one group of 32 where that byte wraps; the counter is public, so a
+    /// branch on it is fine.
+    struct GroupCounter {
+        var block: SIMD16<UInt8>
+        var lastByte: UInt8
+
+        @inline(__always)
+        init(_ counter: AES.Counter) {
+            block = bitCast(counter.block, to: SIMD16<UInt8>.self)
+            lastByte = UInt8(truncatingIfNeeded: UInt64(littleEndian: counter.block[1]) &>> 56)
+        }
+
+        @inline(__always)
+        var counterBlock: SIMD2<UInt64> { bitCast(block, to: SIMD2<UInt64>.self) }
+
+        /// The next eight blocks.
+        @inline(__always)
+        mutating func next() -> GroupStates {
+            let states: GroupStates
+            if lastByte <= 247 {
+                states = GroupStates(
+                    b0: block, b1: block &+ Self.last(1), b2: block &+ Self.last(2), b3: block &+ Self.last(3),
+                    b4: block &+ Self.last(4), b5: block &+ Self.last(5), b6: block &+ Self.last(6), b7: block &+ Self.last(7)
+                )
+                block = block &+ Self.last(8)
             } else {
-                low = AESGCM.xor3(low, lowProducts.0, lowProducts.1)
-                high = AESGCM.xor3(high, highProducts.0, highProducts.1)
-                middle = AESGCM.xor3(middle, middleProducts.0, middleProducts.1)
+                // The words in native order, so the last is the 32-bit counter, which wraps by itself.
+                let native = bytes_rev32(block)
+                states = GroupStates(
+                    b0: block, b1: bytes_rev32_words(native &+ SIMD4(0, 0, 0, 1)), b2: bytes_rev32_words(native &+ SIMD4(0, 0, 0, 2)),
+                    b3: bytes_rev32_words(native &+ SIMD4(0, 0, 0, 3)), b4: bytes_rev32_words(native &+ SIMD4(0, 0, 0, 4)),
+                    b5: bytes_rev32_words(native &+ SIMD4(0, 0, 0, 5)), b6: bytes_rev32_words(native &+ SIMD4(0, 0, 0, 6)),
+                    b7: bytes_rev32_words(native &+ SIMD4(0, 0, 0, 7))
+                )
+                block = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 8))
             }
+            lastByte &+= 8
+            return states
         }
 
         @inline(__always)
-        func reduced() -> SIMD2<UInt64> { AESGCM.reduceInVectors(low: low, middle: middle, high: high) }
+        static func last(_ byte: UInt8) -> SIMD16<UInt8> { SIMD16(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, byte) }
     }
 
-    /// Encrypts whole groups of eight blocks of `base` in place and hashes the ciphertext, in one pass: each
-    /// group's AES rounds interleaved with GHASH over the previous group's ciphertext (already in memory, in L1),
-    /// one block per round, so the AES and carry-less multiply units work at once. Separately, counter mode and
-    /// GHASH took 61 and 107 µs per MB.
+    /// Encrypts whole groups of eight blocks from `input` to `output` and hashes the ciphertext, in one pass: each
+    /// group's AES rounds interleaved with GHASH over a group already written, one block a round, so the AES and
+    /// carry-less multiply units work at once.
+    ///
+    /// Safety: `count` bytes readable at `input` and writable at `output`: the same ones, or none in common.
     ///
     /// - Returns: The bytes done: a multiple of 128.
     @unsafe @inline(never)
-    func sealBatches(_ base: UnsafeMutableRawPointer?, count: Int, counter: inout AES.Counter, hash: inout FieldElement) -> Int {
+    package func sealBatches(
+        _ input: UnsafeRawPointer?, to output: UnsafeMutableRawPointer?, count: Int, counter: inout AES.Counter, hash: inout FieldElement
+    ) -> Int {
         let batches = count / 128
-        guard batches > 0, let base = unsafe base else { return 0 }
-        // Unsafe (each call): `sealGroups` reads and writes 128 × `batches` bytes at `base`. Safe: the guard makes
-        // `batches` at least 1, and 128 × `batches` ≤ `count`, the caller's writable bytes at `base`.
-        // AES-128's loop alone, and one for AES-192 and AES-256 (rounds tested in the loop): 2.5 KB less than a loop
-        // per key size, the same speed for AES-128, and faster for AES-256 (482 K cycles a MB against 542 K,
-        // 2026-12-21).
+        guard batches > 0, let input = unsafe input, let output = unsafe output else { return 0 }
+        // Unsafe (each call): `stitchGroups` reads and writes 128 × `batches` bytes. Safe: the guard makes `batches` at
+        // least 1, and 128 × `batches` ≤ `count`, the caller's bytes.
+        // AES-128's loop alone, and one for AES-192 and AES-256 (rounds tested in the loop): less code than a loop per
+        // key size, and no slower (2026-12-21).
         switch aes.rounds {
-        case 10: unsafe sealGroups(base, batches, &counter, &hash, rounds: 10)
-        default: unsafe sealGroups(base, batches, &counter, &hash, rounds: aes.rounds)
+        case 10: unsafe stitchGroups(input, output, batches, &counter, &hash, opening: false, rounds: 10)
+        default: unsafe stitchGroups(input, output, batches, &counter, &hash, opening: false, rounds: aes.rounds)
         }
         return batches &* 128
     }
 
-    /// ``sealBatches(_:count:counter:hash:)``'s loop for a key size (`rounds` a constant where it's inlined as 10:
-    /// AES-128's loop holds 11 keys, not 15). Group 0 is only encrypted; each later group's rounds hash the group
-    /// before it, unconditionally; the last group is hashed after the loop.
+    /// Hashes and decrypts whole groups of eight blocks from `input` to `output`, in one pass, as
+    /// ``sealBatches(_:to:count:counter:hash:)`` does: each group hashed, before it's overwritten, while its own
+    /// keystream is made.
     ///
-    /// Safety: `batches` (at least 1) groups of 128 bytes readable and writable at `base`.
+    /// Safety: `count` bytes readable at `input` and writable at `output`: the same ones, or none in common.
+    ///
+    /// - Returns: The bytes done: a multiple of 128.
+    @unsafe @inline(never)
+    package func openBatches(
+        _ input: UnsafeRawPointer?, to output: UnsafeMutableRawPointer?, count: Int, counter: inout AES.Counter, hash: inout FieldElement
+    ) -> Int {
+        let batches = count / 128
+        guard batches > 0, let input = unsafe input, let output = unsafe output else { return 0 }
+        // Unsafe (each call): as in `sealBatches`.
+        switch aes.rounds {
+        case 10: unsafe stitchGroups(input, output, batches, &counter, &hash, opening: true, rounds: 10)
+        default: unsafe stitchGroups(input, output, batches, &counter, &hash, opening: true, rounds: aes.rounds)
+        }
+        return batches &* 128
+    }
+
+    /// The batch loops of ``sealBatches(_:to:count:counter:hash:)`` and ``openBatches(_:to:count:counter:hash:)``, for a
+    /// direction and a key size (constants where it's inlined).
+    ///
+    /// The order written here is the order in the machine code: a round of eight blocks, then a block's hash, with
+    /// `inOrder` between them. Without it LLVM's scheduler, which models neither how much the core can overlap nor that
+    /// a product and its XOR are one operation, put a group's whole hash first and then each block's ten rounds, one
+    /// block after another: 64 cycles a group against 41 (M1 Max, 2026-12-23).
+    ///
+    /// Opening hashes the group it decrypts. Sealing hashes the group two before the one it encrypts (the one just
+    /// before is still on its way to the cache: 2–3 cycles a group), so its first two groups are only encrypted, and
+    /// its last two hashed after the loop.
+    ///
+    /// Safety: `batches` (at least 1) groups of 128 bytes readable at `input` and writable at `output`: the same bytes, or
+    /// none in common.
     @unsafe @inline(__always)
-    func sealGroups(
-        _ base: UnsafeMutableRawPointer, _ batches: Int, _ counter: inout AES.Counter, _ hash: inout FieldElement, rounds: Int
+    func stitchGroups(
+        _ input: UnsafeRawPointer, _ output: UnsafeMutableRawPointer, _ batches: Int, _ counter: inout AES.Counter,
+        _ hash: inout FieldElement, opening: Bool, rounds: Int
     ) {
         let keys = aes.roundKeys
         let k0 = keys[0], k1 = keys[1], k2 = keys[2], k3 = keys[3], k4 = keys[4], k5 = keys[5], k6 = keys[6], k7 = keys[7]
         let k8 = keys[8], k9 = keys[9], k10 = keys[10], k11 = keys[11], k12 = keys[12], k13 = keys[13], k14 = keys[14]
         let (lastKey, finalKey) = rounds == 10 ? (k9, k10) : rounds == 12 ? (k11, k12) : (k13, k14)
-        let p = powers, s = powerSums
-        var y = SIMD2(hash.low, hash.high)
-        // GCM's counter: the block's words byte-swapped to native, so the last is the counter.
-        var native = bytes_rev32(bitCast(counter.block, to: SIMD16<UInt8>.self))
-        var sums = GroupSums()
-
-        /// Block `index` of the ciphertext group at `group` into the sums, the running hash added to block 0.
-        @inline(__always) func accumulate(_ group: UnsafeRawPointer, _ index: Int) {
-            // Unsafe: an unchecked load. Safe: callers pass a whole group already written, within the buffer.
-            var x = reverse16(unsafe group.loadUnaligned(fromByteOffset: 16 &* index, as: SIMD16<UInt8>.self))
-            if index == 0 { x ^= y }
-            sums.add(x, index, p, s)
-        }
-
-        // Group 0: encrypted only.
-        do {
-            var b0 = bytes_rev32_words(native)
-            var b1 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 1))
-            var b2 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 2))
-            var b3 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 3))
-            var b4 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 4))
-            var b5 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 5))
-            var b6 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 6))
-            var b7 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 7))
-            native &+= SIMD4(0, 0, 0, 8)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k0)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k1)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k2)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k3)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k4)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k5)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k6)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k7)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k8)
-            if rounds >= 12 {
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k9)
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k10)
-            }
-            if rounds == 14 {
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k11)
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k12)
-            }
-            // Unsafe: in-place loads and stores of group 0. Safe: `batches` is at least 1.
-            unsafe AES.finish(b0, lastKey, finalKey, base, base)
-            unsafe AES.finish(b1, lastKey, finalKey, base + 16, base + 16)
-            unsafe AES.finish(b2, lastKey, finalKey, base + 32, base + 32)
-            unsafe AES.finish(b3, lastKey, finalKey, base + 48, base + 48)
-            unsafe AES.finish(b4, lastKey, finalKey, base + 64, base + 64)
-            unsafe AES.finish(b5, lastKey, finalKey, base + 80, base + 80)
-            unsafe AES.finish(b6, lastKey, finalKey, base + 96, base + 96)
-            unsafe AES.finish(b7, lastKey, finalKey, base + 112, base + 112)
-        }
-        var batch = 1
-        while batch < batches {
-            // Unsafe: this group's and the previous one's starts. Safe: `128 × (batch + 1) <= 128 × batches`.
-            let block = unsafe base + 128 &* batch
-            let previous = unsafe UnsafeRawPointer(block - 128)
-            var b0 = bytes_rev32_words(native)
-            var b1 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 1))
-            var b2 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 2))
-            var b3 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 3))
-            var b4 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 4))
-            var b5 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 5))
-            var b6 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 6))
-            var b7 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 7))
-            native &+= SIMD4(0, 0, 0, 8)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k0); unsafe accumulate(previous, 2)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k1); unsafe accumulate(previous, 3)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k2); unsafe accumulate(previous, 4)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k3); unsafe accumulate(previous, 5)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k4); unsafe accumulate(previous, 6)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k5); unsafe accumulate(previous, 7)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k6); unsafe accumulate(previous, 0)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k7); unsafe accumulate(previous, 1)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k8)
-            y = sums.reduced()
-            if rounds >= 12 {
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k9)
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k10)
-            }
-            if rounds == 14 {
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k11)
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k12)
-            }
-            // Unsafe: in-place loads and stores of this group. Safe: within the group, above.
-            unsafe AES.finish(b0, lastKey, finalKey, block, block)
-            unsafe AES.finish(b1, lastKey, finalKey, block + 16, block + 16)
-            unsafe AES.finish(b2, lastKey, finalKey, block + 32, block + 32)
-            unsafe AES.finish(b3, lastKey, finalKey, block + 48, block + 48)
-            unsafe AES.finish(b4, lastKey, finalKey, block + 64, block + 64)
-            unsafe AES.finish(b5, lastKey, finalKey, block + 80, block + 80)
-            unsafe AES.finish(b6, lastKey, finalKey, block + 96, block + 96)
-            unsafe AES.finish(b7, lastKey, finalKey, block + 112, block + 112)
-            batch &+= 1
-        }
-        // The last group's hash, alone.
-        // Unsafe: the last group's start. Safe: `batches` is at least 1.
-        let last = unsafe UnsafeRawPointer(base + 128 &* (batches &- 1))
-        unsafe accumulate(last, 2); unsafe accumulate(last, 3); unsafe accumulate(last, 4); unsafe accumulate(last, 5)
-        unsafe accumulate(last, 6); unsafe accumulate(last, 7); unsafe accumulate(last, 0); unsafe accumulate(last, 1)
-        y = sums.reduced()
-        counter.block = bitCast(bytes_rev32_words(native), to: SIMD2<UInt64>.self)
-        hash = FieldElement(low: y[0], high: y[1])
-    }
-
-    /// Hashes and decrypts whole groups of eight blocks of `base` in place, in one pass: each group's ciphertext
-    /// hashed (one block per AES round, read before the group is overwritten) while its keystream is made, so the
-    /// AES and carry-less multiply units work at once, as in ``sealBatches(_:count:counter:hash:)``.
-    ///
-    /// - Returns: The bytes done: a multiple of 128.
-    @unsafe @inline(never)
-    func openBatches(_ base: UnsafeMutableRawPointer?, count: Int, counter: inout AES.Counter, hash: inout FieldElement) -> Int {
-        let batches = count / 128
-        guard batches > 0, let base = unsafe base else { return 0 }
-        // Unsafe (each call): `openGroups` reads and writes 128 × `batches` bytes at `base`. Safe: the guard makes
-        // `batches` at least 1, and 128 × `batches` ≤ `count`, the caller's writable bytes at `base`.
-        // A loop per key size: AES-128's took 479 K cycles a MB against 491 K with one loop for AES-192 and AES-256
-        // (which made AES-192 513 K against 530 K, AES-256 554 K against 565 K; and AES-128 at 1,350 bytes, with the
-        // key's setup, 1,500 cycles against 1,490; 2026-12-21).
-        switch aes.rounds {
-        case 10: unsafe openGroups(base, batches, &counter, &hash, rounds: 10)
-        case 12: unsafe openGroups(base, batches, &counter, &hash, rounds: 12)
-        default: unsafe openGroups(base, batches, &counter, &hash, rounds: 14)
-        }
-        return batches &* 128
-    }
-
-    /// ``openBatches(_:count:counter:hash:)``'s loop for one key size (`rounds` a constant where it's inlined: the
-    /// last two keys are registers, and AES-128's loop holds 11 keys, not 15).
-    ///
-    /// Safety: `batches` (at least 1) groups of 128 bytes readable and writable at `base`.
-    @unsafe @inline(__always)
-    func openGroups(
-        _ base: UnsafeMutableRawPointer, _ batches: Int, _ counter: inout AES.Counter, _ hash: inout FieldElement, rounds: Int
-    ) {
-        let keys = aes.roundKeys
-        let k0 = keys[0], k1 = keys[1], k2 = keys[2], k3 = keys[3], k4 = keys[4], k5 = keys[5], k6 = keys[6], k7 = keys[7]
-        let k8 = keys[8], k9 = keys[9], k10 = keys[10], k11 = keys[11], k12 = keys[12], k13 = keys[13], k14 = keys[14]
-        let (lastKey, finalKey) = rounds == 10 ? (k9, k10) : rounds == 12 ? (k11, k12) : (k13, k14)
-        let p = powers, s = powerSums
-        var y = SIMD2(hash.low, hash.high)
-        // GCM's counter: the block's words byte-swapped to native, so the last is the counter.
-        var native = bytes_rev32(bitCast(counter.block, to: SIMD16<UInt8>.self))
-        var sums = GroupSums()
-
-        /// One ciphertext block of the group at `group` into the sums, the running hash added to block 0.
-        @inline(__always) func accumulate(_ group: UnsafeRawPointer, _ index: Int) {
-            // Unsafe: an unchecked load. Safe: `group` is a whole group within the buffer, not yet decrypted.
-            var x = reverse16(unsafe group.loadUnaligned(fromByteOffset: 16 &* index, as: SIMD16<UInt8>.self))
-            if index == 0 { x ^= y }
-            sums.add(x, index, p, s)
-        }
-
+        let direct = directPowers, cross = crossPowers
+        // The hash with its high half in lane 0, as `rev64` leaves the blocks it's added to.
+        var y = SIMD2(hash.high, hash.low)
+        var blocks = GroupCounter(counter)
+        let lag = opening ? 0 : 2
         var batch = 0
-        while batch < batches {
-            // Unsafe: this group's start. Safe: `128 × (batch + 1) <= 128 × batches`.
-            let block = unsafe base + 128 &* batch
-            let ciphertext = UnsafeRawPointer(block)
-            var b0 = bytes_rev32_words(native)
-            var b1 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 1))
-            var b2 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 2))
-            var b3 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 3))
-            var b4 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 4))
-            var b5 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 5))
-            var b6 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 6))
-            var b7 = bytes_rev32_words(native &+ SIMD4(0, 0, 0, 7))
-            native &+= SIMD4(0, 0, 0, 8)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k0); unsafe accumulate(ciphertext, 2)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k1); unsafe accumulate(ciphertext, 3)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k2); unsafe accumulate(ciphertext, 4)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k3); unsafe accumulate(ciphertext, 5)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k4); unsafe accumulate(ciphertext, 6)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k5); unsafe accumulate(ciphertext, 7)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k6); unsafe accumulate(ciphertext, 0)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k7); unsafe accumulate(ciphertext, 1)
-            AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k8)
-            y = sums.reduced()
-            if rounds >= 12 {
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k9)
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k10)
-            }
-            if rounds == 14 {
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k11)
-                AES.round8(&b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, k12)
-            }
-            // Unsafe: in-place loads and stores of this group, after it's hashed. Safe: within the group, above.
-            unsafe AES.finish(b0, lastKey, finalKey, block, block)
-            unsafe AES.finish(b1, lastKey, finalKey, block + 16, block + 16)
-            unsafe AES.finish(b2, lastKey, finalKey, block + 32, block + 32)
-            unsafe AES.finish(b3, lastKey, finalKey, block + 48, block + 48)
-            unsafe AES.finish(b4, lastKey, finalKey, block + 64, block + 64)
-            unsafe AES.finish(b5, lastKey, finalKey, block + 80, block + 80)
-            unsafe AES.finish(b6, lastKey, finalKey, block + 96, block + 96)
-            unsafe AES.finish(b7, lastKey, finalKey, block + 112, block + 112)
+        while batch < min(lag, batches) {
+            var states = blocks.next()
+            states.round(k0); states.round(k1); states.round(k2); states.round(k3); states.round(k4)
+            states.round(k5); states.round(k6); states.round(k7); states.round(k8)
+            if rounds >= 12 { states.round(k9); states.round(k10) }
+            if rounds == 14 { states.round(k11); states.round(k12) }
+            // Unsafe: group `batch`. Safe: `batch < batches`.
+            unsafe states.finish(lastKey, finalKey, input + 128 &* batch, output + 128 &* batch)
             batch &+= 1
         }
-        counter.block = bitCast(bytes_rev32_words(native), to: SIMD2<UInt64>.self)
-        hash = FieldElement(low: y[0], high: y[1])
+        while batch < batches {
+            // Unsafe: the start of the group hashed: this one's ciphertext, or one already written. Safe: `batch` is at
+            // least `lag` and less than `batches`.
+            let hashed = opening ? unsafe input + 128 &* batch : unsafe UnsafeRawPointer(output) + 128 &* (batch &- lag)
+            var states = blocks.next()
+            states.inOrder()
+            states.round(k0)
+            states.inOrder()
+            // Unsafe (each load below): a block of that group.
+            var sums = HashSums(unsafe Self.hashBlock(hashed, 1), direct: direct[6], cross: cross[6])
+            states.inOrder(with: &sums)
+            states.round(k1)
+            states.inOrder(with: &sums)
+            sums.add(unsafe Self.hashBlock(hashed, 2), direct: direct[5], cross: cross[5])
+            states.inOrder(with: &sums)
+            states.round(k2)
+            states.inOrder(with: &sums)
+            sums.add(unsafe Self.hashBlock(hashed, 3), direct: direct[4], cross: cross[4])
+            states.inOrder(with: &sums)
+            states.round(k3)
+            states.inOrder(with: &sums)
+            sums.add(unsafe Self.hashBlock(hashed, 4), direct: direct[3], cross: cross[3])
+            states.inOrder(with: &sums)
+            states.round(k4)
+            states.inOrder(with: &sums)
+            sums.add(unsafe Self.hashBlock(hashed, 5), direct: direct[2], cross: cross[2])
+            states.inOrder(with: &sums)
+            states.round(k5)
+            states.inOrder(with: &sums)
+            sums.add(unsafe Self.hashBlock(hashed, 6), direct: direct[1], cross: cross[1])
+            states.inOrder(with: &sums)
+            states.round(k6)
+            states.inOrder(with: &sums)
+            sums.add(unsafe Self.hashBlock(hashed, 7), direct: direct[0], cross: cross[0])
+            states.inOrder(with: &sums)
+            states.round(k7)
+            states.inOrder(with: &sums)
+            // The block that carries the hash so far, last: the chain from a group to the next is one product and the
+            // reduction.
+            sums.add(bytes_in_register(unsafe Self.hashBlock(hashed, 0) ^ y), direct: direct[7], cross: cross[7])
+            states.inOrder(with: &sums)
+            states.round(k8)
+            states.inOrder(with: &sums)
+            sums.fold()
+            states.inOrder(with: &sums)
+            if rounds >= 12 {
+                states.round(k9)
+                states.round(k10)
+                states.inOrder(with: &sums)
+            }
+            y = bytes_in_register(sums.folded())
+            if rounds == 14 {
+                states.round(k11)
+                states.round(k12)
+            }
+            // Unsafe: this group. Safe: `batch < batches`.
+            unsafe states.finish(lastKey, finalKey, input + 128 &* batch, output + 128 &* batch)
+            batch &+= 1
+        }
+        if !opening {
+            var group = max(batches &- lag, 0)
+            while group < batches {
+                // Unsafe: a group already written. Safe: `group < batches`.
+                y = unsafe Self.hashGroup(UnsafeRawPointer(output) + 128 &* group, y, direct, cross)
+                group &+= 1
+            }
+        }
+        counter.block = blocks.counterBlock
+        hash = FieldElement(low: y[1], high: y[0])
     }
 
     /// GHASH over whole groups of eight blocks: each group's products against H⁸…H¹ summed, then reduced once.
     ///
     /// - Returns: Where it stopped: the start of the last fewer-than-128 bytes.
     func absorbBatches(_ bytes: RawSpan, into hash: inout FieldElement) -> Int {
-        var offset = 0
-        guard bytes.byteCount >= 128 else { return 0 }
-        let p = powers, s = powerSums
-        var y = SIMD2(hash.low, hash.high)
-        // Checked loads, kept: they cost 7 compares and 7 branches in this 114-instruction loop (171 before the pairs and
-        // `eor3` sums of 2026-12-21), but read through a typed view of 128-byte batches (`RawSpan.chunks(of:)`, no
-        // checks) LLVM moved Karatsuba's middle XOR into general registers: 173 instructions, 22 lane moves against 14
-        // (2026-11-25, before the pairs).
-        while bytes.byteCount &- offset >= 128 {
-            var sums = GroupSums()
-            @inline(__always) func block(_ index: Int) -> SIMD2<UInt64> {
-                reverse16(bytes.load(fromByteOffset: offset &+ 16 &* index, as: SIMD16<UInt8>.self))
+        let batches = bytes.byteCount / 128
+        guard batches > 0 else { return 0 }
+        let direct = directPowers, cross = crossPowers
+        let start = SIMD2(hash.high, hash.low)
+        // Unsafe: the bytes' address, for the groups' unchecked loads. Safe: whole groups within `byteCount`, and it
+        // doesn't outlive the closure.
+        let y = bytes.withUnsafeBytes { buffer in
+            guard let base = buffer.baseAddress else { return start }
+            var y = start, batch = 0
+            while batch < batches {
+                y = unsafe Self.hashGroup(base + 128 &* batch, y, direct, cross)
+                batch &+= 1
             }
-            sums.add(block(2), 2, p, s)
-            sums.add(block(3), 3, p, s)
-            sums.add(block(4), 4, p, s)
-            sums.add(block(5), 5, p, s)
-            sums.add(block(6), 6, p, s)
-            sums.add(block(7), 7, p, s)
-            sums.add(block(0) ^ y, 0, p, s)
-            sums.add(block(1), 1, p, s)
-            y = sums.reduced()
-            offset &+= 128
+            return y
         }
-        hash = FieldElement(low: y[0], high: y[1])
-        return offset
+        hash = FieldElement(low: y[1], high: y[0])
+        return batches &* 128
     }
     #endif
 }

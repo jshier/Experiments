@@ -7,11 +7,11 @@ internal import Bytes
 // by the generator's comb (`JacobianPoint.multiplyGenerator`: signed 7-bit digits, every table entry read under a
 // `cmeq` mask, the mixed addition's special cases chosen by masks) where the curve has one (P-256), else by
 // `JacobianPoint.multiply`; and ECDH, by `multiply` (signed 5-bit windows, masked reads of all 16 entries, the
-// special cases by masks); then affine coordinates by a Fermat inversion (P-256's an addition chain). Checked in
+// special cases by masks); then affine coordinates by a constant-time inversion (P-256: safegcd, SafeGCD.swift; P-384: Fermat's). Checked in
 // the compiled code (Xcode 27.3, 2026-11-28, default and no-C builds): `combMultiply` branches only on its window
 // counter and position, `combSelect` is `cmeq`/`and`/`orr` over a fixed 64 entries, `multiply`'s table read is
 // `cmp`/`csel`/`bit` over all 16 entries, `doubled`, `addingReportingDoubling`, and `addingAffine` branch only on the
-// stack guard, and the inversions only on loop counters or public exponents; `Tools/ct-check` counts are the same
+// stack guard, and the inversions only on loop counters or public exponents (safegcd: fixed rounds, a `nobranch` row in codegen-gates.tsv); `Tools/ct-check` counts are the same
 // for every secret (public key, signing per nonce and per key, ECDH, both curves). Parsing a private key checks its range
 // with ordinary comparisons, and comparing an embedded public key with the derived one isn't constant-time
 // either: both only say whether a key is well formed. Verification handles nothing secret and isn't constant-time.
@@ -480,18 +480,13 @@ enum ECVerification<C: PrimeCurve> {
     static var pointWidth: Int { 4 }
 
     /// u₁G + u₂Q by Shamir's trick on width-w NAFs: one chain of doublings, adding (or subtracting) an odd multiple
-    /// of G (affine, from the static table) where u₁'s NAF has a digit, and of Q (Jacobian, made here) where u₂'s does.
+    /// of G (affine, from the static table) where u₁'s NAF has a digit, and of Q (affine, made here) where u₂'s does.
     static func linearCombination(u1: InlineArray<6, UInt64>, u2: InlineArray<6, UInt64>, point: AffinePoint<C>) -> JacobianPoint<C> {
         typealias Point = JacobianPoint<C>
         let bits = C.byteCount &* 8
         let gDigits = nonAdjacentForm(u1, bits: bits, width: generatorWidth)
         let qDigits = nonAdjacentForm(u2, bits: bits, width: pointWidth)
-        var qTable = InlineArray<8, Point>(repeating: .identity)
-        qTable[0] = Point(point)
-        let twice = qTable[0].doubled
-        for index in 1..<8 {
-            qTable[index] = qTable[index &- 1] + twice
-        }
+        let qTable = affineOddMultiples(of: point)
         // The pointer reads below assume all 64 odd multiples: a curve whose table is short would read past it.
         precondition(C.generatorOddMultiples.count == 64 &* 2 &* C.Field.limbCount, "The odd-multiples table has the wrong size")
         // Unsafe: G's odd multiples (literal data), read inside the closure, at indices below 64 (the NAF's digits are
@@ -509,12 +504,55 @@ enum ECVerification<C: PrimeCurve> {
                 }
                 let q = Int(qDigits[index])
                 if q > 0 {
-                    accumulator = accumulator + qTable[q &>> 1]
+                    accumulator = accumulator.adding(qTable[q &>> 1])
                 } else if q < 0 {
-                    accumulator = accumulator + qTable[(0 &- q) &>> 1].negated
+                    let entry = qTable[(0 &- q) &>> 1]
+                    accumulator = accumulator.adding(AffinePoint(x: entry.x, y: entry.y.negated))
                 }
             }
             return accumulator
         }
+    }
+
+    /// Q, 3Q, …, 15Q in affine coordinates, with one variable-time inversion for all eight (Montgomery's trick): the
+    /// additions of ``linearCombination(u1:u2:point:)`` are then mixed, 8M + 3S against 12M + 4S, about 50 of them.
+    /// (Small odd multiples of a point of prime order are never the identity: every Z is nonzero.) Out of line, and its
+    /// field arithmetic in small out-of-line steps (``product(_:_:)``, ``affine(_:zInverse:)``): in this function's
+    /// loops, P-384's `Residue` products kept 1,149 `InlineArray` index checks as calls (review 2026-12-24).
+    @inline(never)
+    static func affineOddMultiples(of point: AffinePoint<C>) -> InlineArray<8, AffinePoint<C>> {
+        typealias Point = JacobianPoint<C>
+        var qJacobian = InlineArray<8, Point>(repeating: .identity)
+        qJacobian[0] = Point(point)
+        let twice = qJacobian[0].doubled
+        for index in 1..<8 {
+            qJacobian[index] = qJacobian[index &- 1] + twice
+        }
+        var prefix = InlineArray<8, C.Field>(repeating: .one)
+        var running = qJacobian[0].z
+        prefix[0] = running
+        for index in 1..<8 {
+            running = product(running, qJacobian[index].z)
+            prefix[index] = running
+        }
+        var inverse = running.invertedVariableTime
+        var qTable = InlineArray<8, AffinePoint<C>>(repeating: point)
+        for index in (1..<8).reversed() {
+            let zInverse = product(inverse, prefix[index &- 1])
+            inverse = product(inverse, qJacobian[index].z)
+            qTable[index] = affine(qJacobian[index], zInverse: zInverse)
+        }
+        return qTable
+    }
+
+    /// a · b, out of line: see ``affineOddMultiples(of:)``.
+    @inline(never)
+    static func product(_ a: C.Field, _ b: C.Field) -> C.Field { a * b }
+
+    /// (X·Z⁻², Y·Z⁻³) from Z⁻¹, out of line: see ``affineOddMultiples(of:)``.
+    @inline(never)
+    static func affine(_ point: JacobianPoint<C>, zInverse: C.Field) -> AffinePoint<C> {
+        let zInverseSquared = zInverse.squared
+        return AffinePoint(x: point.x * zInverseSquared, y: point.y * zInverseSquared * zInverse)
     }
 }

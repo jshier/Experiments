@@ -71,7 +71,7 @@ private let response = "X-A: 1\r\nX-B:  two \"q\" \r\nx-a: 3\r\nContent-Type: te
         var value = context(exit: 7) { $0.method = Array("GET".utf8) }
         value.version = Array("v \u{1}".utf8) + [0xFF]
         let text = expand("%{json}", value)
-        #expect(text.hasPrefix(#"{"certs":"","conn_id":0,"content_type":null,"errormsg":"boom","exitcode":7,"filename_effective":null,"ftp_entry_path":null,"http_code":0,"http_connect":0,"http_version":"0","local_ip":"","local_port":-1,"method":"GET","num_certs":0,"#))
+        #expect(text.hasPrefix(#"{"certs":"","conn_id":-1,"content_type":null,"errormsg":"boom","exitcode":7,"filename_effective":null,"ftp_entry_path":null,"http_code":0,"http_connect":0,"http_version":"0","local_ip":"","local_port":-1,"method":"GET","num_certs":0,"#))
         #expect(text.hasSuffix(#""urlnum":0,"xfer_id":0,"curl_version":"v \u0001\u00ff"}"#))
     }
 

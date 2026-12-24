@@ -8,13 +8,10 @@ final class HTTP2State {
     var connection = HTTP2ClientConnection()
     var fields = HTTPFieldStore()
     /// The request body's next bytes, which frames are sent from.
-    var body = ByteBuffer(capacity: 1)
+    var body = UploadWindow()
 
     /// The server wants no more of the current request's body (a reset without an error, after its response).
     var uploadIsUnwanted = false
-
-    /// What's read of a body at once: a few frames, sealed and sent together.
-    static let bodyByteCount = 256 << 10
 }
 
 extension Connection {
@@ -56,18 +53,22 @@ extension Client {
         if !deadline.isNone || options.reportsProgress { connection.makeNonblocking() }
         var isUploading = true
         if case .none = body { isUploading = false }
+        let isUploadRequest = isUploading
         info.expectedUpload = body.byteCount ?? -1
         try checkMethod(options)
         let isIdempotent = Self.isIdempotent(options.request.customMethod, kind)
         let stream = try openStream(state, url, endStream: !isUploading)
+        if connection.isDeferred { try secureDeferredHTTP2(state, connection, options, deadline: deadline, handler: &handler, info: &info) }
         if isUploading {
             connection.makeNonblocking()
-            connection.prepareToUpload()
-            state.body.removeAll()
-            state.body.reserveCapacity(HTTP2State.bodyByteCount)
+            connection.prepareToUpload(of: body.byteCount)
         }
-        var upload = Upload(head: RawSpan(), body: body, isChunked: false)
-        defer { consumedStream = upload.consumedStream }
+        var upload = Upload(head: RawSpan(), body: body, isChunked: false, observer: options.sentBody)
+        defer {
+            consumedStream = upload.consumedStream
+            state.body.release()
+            if isUploadRequest { connection.finishSealingUpload() }
+        }
         /// The body bytes in `state.body` that are in frames already.
         var framed = 0
         var isBodyRead = false, isSourceReady = false, hasSaidSent = false
@@ -106,7 +107,8 @@ extension Client {
                 while !reader.isDone, let count = try? receiveBytes(connection, options, deadline, handler: &handler, info: info), count > 0 {
                     try Self.readEvents(state, connection, stream, &reader, handler: &handler, info: &info)
                 }
-                if reader.isDone, reader.finalStatus >= 300 { break }
+                // (Without a body, all that's left to send is of the connection's own.)
+                if reader.isDone, reader.finalStatus >= 300 || !isUploadRequest { break }
                 throw .socket(error, canResend: isIdempotent)
             }
             if !isUploading, !isBlocked, !hasSaidSent {
@@ -116,19 +118,21 @@ extension Client {
             }
             // More to send and nothing in its way: on with it, but for what the server has to say meanwhile.
             if isUploading, !waitsForSource, !waitsForWindow, !isBlocked {
-                if options.reportsProgress { do { try handler.progress(info) } catch { throw .transfer(error) } }
+                if options.reportsProgress { try watch(info, deadline, handler: &handler) }
                 if !deadline.isNone, now() >= deadline.time { throw .socket(.timedOut, canResend: false) }
                 guard connection.hasWholeRecord || waitUntilReady(connection.descriptor, for: Int16(POLLIN), Deadline(time: 0)) != 0 else { continue }
             } else if isBlocked || waitsForSource {
                 let events = waitForUpload(connection, source: waitsForSource ? upload.sourceDescriptor : -1, Int16(POLLIN), isBlocked: isBlocked, options, deadline)
                 guard events.any else {
                     if !deadline.isNone, now() >= deadline.time { throw .socket(.timedOut, canResend: false) }
-                    do { try handler.progress(info) } catch { throw .transfer(error) }
+                    try watch(info, deadline, handler: &handler)
                     continue
                 }
                 if events.source { isSourceReady = true }
                 guard events.readable else { continue }
             }
+            // (What came through a tunnel may be the proxy's alone: that's no reason to wait here for the server.)
+            if isBlocked || isUploading && !waitsForWindow, !connection.hasArrived() { continue }
             let room = connection.received.availableCapacity
             let count = try receiveBytes(connection, options, deadline, handler: &handler, info: info)
             guard count > 0 else {
@@ -138,7 +142,7 @@ extension Client {
                 throw .socket(.system(0), canResend: true)
             }
             try Self.readEvents(state, connection, stream, &reader, handler: &handler, info: &info)
-            if options.reportsProgress { do { try handler.progress(info) } catch { throw .transfer(error) } }
+            if options.reportsProgress { try watch(info, deadline, handler: &handler) }
             try prepareToReceiveMore(connection, count, of: room, deadline)
         }
         // The response is all there. A request that isn't is of no use any more (RFC 9113 §8.1).
@@ -164,13 +168,13 @@ extension Client {
     }
 
     /// Opens the stream for the request written in `head`: what `-v` shows is what's sent.
-    private func openStream(_ state: HTTP2State, _ url: borrowing HTTPURL, endStream: Bool) throws(ExchangeFailure) -> HTTP2StreamID {
+    func openStream(_ state: HTTP2State, _ url: borrowing HTTPURL, endStream: Bool) throws(ExchangeFailure) -> HTTP2StreamID {
         // (A copy of the reference, whose memory the spans below borrow.)
         let head = head
         let text = head.span.bytes, parts = try StreamedRequestHead(text, fields: &state.fields)
         do {
             return try state.connection.openStream(method: text.extracting(parts.method), scheme: url.scheme.name.bytes, authority: text.extracting(parts.authority),
-                                                   path: text.extracting(parts.target), fields: state.fields, endStream: endStream)
+                                                   path: text.extracting(parts.path), fields: state.fields, endStream: endStream)
         } catch {
             switch error {
             case .tooManyStreams, .connectionClosing: throw .unprocessed(TransferError(.http2, "Error in the HTTP2 framing layer"))
@@ -202,7 +206,7 @@ extension Client {
         return false
     }
 
-    private static func sendSegment(_ http2: borrowing HTTP2ClientConnection, _ body: borrowing ByteBuffer, on connection: Connection) throws(SocketFailure) -> Int {
+    static func sendSegment(_ http2: borrowing HTTP2ClientConnection, _ body: borrowing UploadWindow, on connection: Connection) throws(SocketFailure) -> Int {
         let segment = http2.segment(at: 0)
         return try connection.sendGathered(segment.bytes, body.unread.extracting(first: segment.bodyByteCount))
     }
@@ -266,7 +270,7 @@ extension Client {
     }
 }
 
-private extension HTTP2StreamReset {
+extension HTTP2StreamReset {
     func transferError(_ stream: HTTP2StreamID) -> TransferError {
         switch cause {
         case .peer, .goingAway: TransferError(.http2Stream, "HTTP/2 stream \(stream.rawValue) was not closed cleanly: \(code) (err \(code.rawValue))")
@@ -281,6 +285,8 @@ private extension HTTP2StreamReset {
 struct StreamedRequestHead {
     var method: Range<Int>
     var target: Range<Int>
+    /// What's asked for of the server itself: a proxy is told of the rest by the scheme and the authority.
+    var path: Range<Int>
     /// `Host`'s value, which isn't among the fields.
     var authority = 0..<0
 
@@ -292,6 +298,9 @@ struct StreamedRequestHead {
         let methodEnd = Swift.min(text.firstByteOffset(where: { $0.matching(0x20) }) ?? lineEnd, lineEnd)
         method = 0..<methodEnd
         target = methodEnd &+ 1..<Swift.max(methodEnd &+ 1, lineEnd &- (" HTTP/2" as StaticString).utf8CodeUnitCount)
+        let places = Self.places(in: text, target)
+        path = places.path
+        authority = places.authority
         var position = lineEnd &+ 2
         while position < text.byteCount, let end = text.firstByteOffset(where: { $0.matching(0x0A) }, from: position) {
             let start = position
@@ -303,13 +312,30 @@ struct StreamedRequestHead {
             while first < last, Self.isBlank(text.byte(at: first)) { first &+= 1 }
             while last > first, Self.isBlank(text.byte(at: last &- 1)) { last &-= 1 }
             if HTTPToken.equalsIgnoringCase(name, "host") {
-                authority = first..<last
+                if places.authority.isEmpty { authority = first..<last }
                 continue
             }
             do { try fields.append(name: name, value: text.extracting(first..<last)) } catch {
                 throw .transfer(TransferError(.sendError, "A header field HTTP doesn't allow"))
             }
         }
+    }
+
+    /// `target`'s authority, empty if it has none, and what's after it.
+    ///
+    /// For a proxy the authority is the server the request goes to: `Host`, which may name any other, has no say in that.
+    private static func places(in text: RawSpan, _ target: Range<Int>) -> (authority: Range<Int>, path: Range<Int>) {
+        // (As nearly all of them do.)
+        guard !target.isEmpty, text.byte(at: target.lowerBound) != UInt8(ascii: "/") else { return (0..<0, target) }
+        for prefix in ["http://", "https://"] as [StaticString] {
+            guard target.count > prefix.utf8CodeUnitCount, HTTPToken.equalsIgnoringCase(text.extracting(target).extracting(first: prefix.utf8CodeUnitCount), prefix) else { continue }
+            let start = target.lowerBound &+ prefix.utf8CodeUnitCount
+            var end = start
+            while end < target.upperBound, text.byte(at: end) != UInt8(ascii: "/") { end &+= 1 }
+            guard end < target.upperBound else { break }
+            return (start..<end, end..<target.upperBound)
+        }
+        return (0..<0, target)
     }
 
     private static func isBlank(_ byte: UInt8) -> Bool { byte == 0x20 || byte == 0x09 || byte == 0x0D }

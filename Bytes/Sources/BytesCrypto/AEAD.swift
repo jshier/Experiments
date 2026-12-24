@@ -24,6 +24,24 @@ package extension AEAD {
     static var tagByteCount: Int { 16 }
 }
 
+package extension AEAD {
+    /// Encrypts `message`, whose first bytes are taken from `content` (the rest is there already), and returns its tag.
+    /// (``AESGCM`` has its own, which reads and writes them once.)
+    func seal(copying content: RawSpan, to message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan) -> InlineArray<16, UInt8> {
+        message.copyBytes(from: content, toByteOffset: 0)
+        return seal(&message, nonce: nonce, authenticating: aad)
+    }
+
+    /// Checks `tag` against `ciphertext` and `aad`, then decrypts into `message`, as long as `ciphertext`. When it throws,
+    /// `message` holds nothing of the plaintext.
+    func open(
+        copying ciphertext: RawSpan, to message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan, tag: RawSpan
+    ) throws(BytesError) {
+        message.copyBytes(from: ciphertext, toByteOffset: 0)
+        try open(&message, nonce: nonce, authenticating: aad, tag: tag)
+    }
+}
+
 extension AESGCM: AEAD {}
 extension ChaCha20Poly1305: AEAD {}
 
@@ -64,6 +82,27 @@ struct KeyedAEAD: Sendable {
             try aesGCMCipher?.open(&message, nonce: nonce, authenticating: aad, tag: tag)
         } else {
             try chaCha20Poly1305Cipher!.open(&message, nonce: nonce, authenticating: aad, tag: tag)
+        }
+    }
+
+    /// `mutating` as above.
+    @inline(__always)
+    mutating func seal(
+        copying content: RawSpan, to message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan
+    ) -> InlineArray<16, UInt8> {
+        if let tag = aesGCMCipher?.seal(copying: content, to: &message, nonce: nonce, authenticating: aad) { return tag }
+        return chaCha20Poly1305Cipher!.seal(copying: content, to: &message, nonce: nonce, authenticating: aad)
+    }
+
+    /// `mutating` as above.
+    @inline(__always)
+    mutating func open(
+        copying ciphertext: RawSpan, to message: inout MutableRawSpan, nonce: RawSpan, authenticating aad: RawSpan, tag: RawSpan
+    ) throws(BytesError) {
+        if aesGCMCipher != nil {
+            try aesGCMCipher?.open(copying: ciphertext, to: &message, nonce: nonce, authenticating: aad, tag: tag)
+        } else {
+            try chaCha20Poly1305Cipher!.open(copying: ciphertext, to: &message, nonce: nonce, authenticating: aad, tag: tag)
         }
     }
 }

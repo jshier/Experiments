@@ -49,6 +49,18 @@ func hashed<H: HashFunction>(_ type: H.Type, _ bytes: [UInt8], splits: [Int]) ->
         #expect(SHA256.hash(million.span.bytes).array == hex("cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"))
     }
 
+    /// The padding after every length of the message's last block, over what an earlier block left in the buffer: a first
+    /// piece fills part of a block and the second completes it, all of nonzero bytes that must not reach the last block.
+    @Test func paddingOverAnEarlierBlock() {
+        for tail in 0..<128 {
+            let bytes = [UInt8](repeating: 0xFF, count: 128 + tail), splits = [100, 128]
+            #expect(hashed(SHA1.self, bytes, splits: splits) == Array(Insecure.SHA1.hash(data: bytes)), "SHA-1, \(tail) bytes after a block")
+            #expect(hashed(SHA256.self, bytes, splits: splits) == Array(Crypto.SHA256.hash(data: bytes)), "SHA-256, \(tail) bytes after a block")
+            #expect(hashed(BytesCrypto.SHA512.self, bytes, splits: splits) == Array(Crypto.SHA512.hash(data: bytes)), "SHA-512, \(tail) bytes after a block")
+            #expect(hashed(MD5.self, bytes, splits: splits) == Array(Insecure.MD5.hash(data: bytes)), "MD5, \(tail) bytes after a block")
+        }
+    }
+
     @Test(arguments: [0, 1, 55, 56, 63, 64, 65, 119, 120, 127, 128, 129, 1000, 4097])
     func matchesCryptoKit(length: Int) {
         var rng = SplitMix64(seed: UInt64(length))
@@ -347,7 +359,7 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
 
     /// Counter mode against single blocks of `encrypt`, for each key size and counter layout: lengths around each
     /// batch (16-byte blocks, 8- and 12-block batches: 127–129, 191–193, 319–321, 383–385, 575–577), counters that
-    /// carry or wrap inside a batch (the 12-block kernel stops for `littleEndian128` when its low word would carry),
+    /// carry or wrap inside a batch (the 12-block kernel counts block by block where the lowest byte wraps),
     /// in place and not, whole and in pieces.
     @Test(arguments: [16, 24, 32])
     func counterModeAtEveryBatchBoundaryAndCarry(keyLength: Int) {
@@ -357,16 +369,16 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
         let message = rng.bytes(4_099)
         let prefix8 = rng.bytes(8), prefix12 = rng.bytes(12)
         var models: [CounterModel] = [.littleEndian128(1), .bigEndian64(prefix: prefix8, low: 7), .bigEndian32(prefix: prefix12, low: 9)]
-        for back in [13, 12, 11, 5, 1] {
+        for back in [17, 16, 15, 13, 9, 8, 7, 5, 1] {
             models.append(.littleEndian128(UInt64.max - UInt64(back)))
             models.append(.bigEndian64(prefix: prefix8, low: UInt64.max - UInt64(back)))
             models.append(.bigEndian32(prefix: prefix12, low: UInt32.max - UInt32(back)))
         }
-        // Also every size of the tail's one pass (1, 2, 4, or 8 blocks) at its edges, alone and after a 12-block batch,
+        // Also every size of the tail's one pass (1, 2, 4, or 8 blocks) at its edges, alone and after a batch,
         // and 1,024 (a batch-sized tail of four blocks).
         let lengths = [
             0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 97, 112, 113, 127, 128, 129, 191, 192, 193, 207, 208, 209,
-            223, 224, 225, 255, 256, 257, 289, 305, 319, 320, 321, 383, 384, 385, 575, 576, 577, 1_024, 4_099,
+            223, 224, 225, 255, 256, 257, 289, 305, 319, 320, 321, 383, 384, 385, 511, 512, 513, 575, 576, 577, 1_024, 4_099,
         ]
         for model in models {
             let stream = (0..<(message.count / 16 + 1)).flatMap { index in

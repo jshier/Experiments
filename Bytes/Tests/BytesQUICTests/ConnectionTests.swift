@@ -208,6 +208,16 @@ struct ConnectionTests {
         #expect(transfer(QUICTestLink(), upload: 0, download: 0, streams: 3))
     }
 
+    /// As many as an HTTP/3 server allows, twice: streams end in any order, and leave their memory to others.
+    @Test func manyStreams() {
+        var options = QUICTestServer.Options()
+        options.editParameters = { $0.initialMaximumStreamsBidirectional = 240 }
+        let link = QUICTestLink(options)
+        for round in 1...3 {
+            #expect(transfer(link, upload: 200 * round, download: 2000 * round, streams: 80), "\(round): \(link.server.violations) \(String(describing: link.client.error))")
+        }
+    }
+
     @Test func serverStreams() {
         let link = QUICTestLink()
         #expect(link.connect())
@@ -500,6 +510,7 @@ struct ConnectionTests {
         )
         let link = QUICTestLink(options, network: network, seed: seed)
         #expect(transfer(link, upload: 2 << 20, download: 3 << 20, streams: 2), "\(network) \(link.server.violations) \(String(describing: link.client.error))")
+        #expect(link.client.skippedPacketCount >= 2)
     }
 }
 

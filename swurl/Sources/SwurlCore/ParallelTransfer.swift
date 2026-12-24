@@ -1,0 +1,386 @@
+internal import Bytes
+internal import BytesQUIC
+internal import Darwin
+internal import HTTP2
+internal import HTTP3
+public import HTTPBytes
+
+/// Where the response of one of many transfers goes: what ``ResponseHandler`` and ``TransferObserver`` say, for an object. (``TransferObserver/progress(_:)`` isn't
+/// called: ``ParallelSupply/tick(_:)`` is, for all of them.)
+public protocol ParallelHandler: AnyObject, ResponseHandler, TransferObserver {}
+
+/// Where a ``ParallelClient``'s transfers come from, and what becomes of them.
+public protocol ParallelSupply: AnyObject {
+    /// The next transfer, asked for once there's been room for the one before it.
+    func nextTransfer() -> ParallelNext
+    /// A transfer is over.
+    ///
+    /// - Parameter failure: Why it failed, or `nil`.
+    func didEnd(_ transfer: ParallelTransfer, failure: TransferError?) -> ParallelVerdict
+    /// A transfer won't be made, or not again, since everything stops.
+    func didAbandon(_ transfer: ParallelTransfer)
+    /// Half a second passed, or the first thing happened (``ParallelLimits/ticks``).
+    func tick(_ transfers: ParallelProgress)
+}
+
+/// What a ``ParallelSupply`` has next.
+public enum ParallelNext {
+    case transfer(ParallelTransfer)
+    case none
+    /// Something's wrong with what comes next: all that's under way is abandoned.
+    case stop
+}
+
+/// What follows from a transfer's end.
+public enum ParallelVerdict: Sendable {
+    case done
+    /// It's made again, so many nanoseconds from now.
+    case again(after: UInt64)
+    /// Every other one is given up, too.
+    case stop
+}
+
+/// The transfers there are.
+public struct ParallelProgress {
+    /// Those started and not over, and those waiting to be made again.
+    public var transfers: [ParallelTransfer]
+    /// How many are under way.
+    public var runningCount: Int
+    /// How many were started, tries counted one by one.
+    public var startedCount: Int
+
+    public init(transfers: [ParallelTransfer], runningCount: Int, startedCount: Int) {
+        self.transfers = transfers
+        self.runningCount = runningCount
+        self.startedCount = startedCount
+    }
+}
+
+/// curl's limits on transfers side by side.
+public struct ParallelLimits: Sendable {
+    /// `--parallel-max`.
+    public var maximumCount = 50
+    /// `--parallel-max-host`: connections to one host and port; 0 for any number.
+    public var maximumConnectionsPerHost = 0
+    /// `--parallel-immediate`: a connection is made rather than waiting for one that might be shared.
+    public var connectsImmediately = false
+    /// Whether ``ParallelSupply/tick(_:)`` is called.
+    public var ticks = false
+
+    public init() {}
+}
+
+/// One of a ``ParallelClient``'s transfers: what's asked for, where the answer goes, and how far it is.
+public final class ParallelTransfer {
+    public let url: HTTPURL
+    public let options: TransferOptions
+    public let handler: any ParallelHandler
+    /// What happened, up to date at any time.
+    public internal(set) var info = TransferInfo()
+
+    // MARK: The client's
+
+    var course: TransferCourse
+    var reader = ResponseReader()
+    var target: HandlerReference
+    /// Whether its course is as it was made.
+    private var isFresh = true
+    /// Its place among those under way.
+    var index = -1
+    /// Taken away when it leaves, or the connection does.
+    var connection: ParallelConnection? { didSet { if connection != nil { hasHadConnection = true } } }
+    /// The connection that's being made for it, and for this try: an earlier one's comes too late.
+    var job: ConnectionMaker.Job?
+    var stream = HTTP2StreamID.connection
+    /// Over HTTP/3.
+    var quicStream: QUICStreamID?
+    /// Whether it has its connection's first stream, or none.
+    var isFirstStream: Bool { quicStream.map { $0.rawValue == 0 } ?? (stream.rawValue <= 1) }
+    /// All of the stream's bytes have come, read or not.
+    var isStreamFinished = false
+    /// The request had a body, which the server must have, or not want.
+    var sendsBody = false
+    /// The server wants no more of the body, and why.
+    var stopCode: HTTP3ErrorCode?
+    /// The connection had been used before it.
+    var isReused = false
+    /// Whether the request at hand has had its chance to go along with a handshake: whatever became of it, another try waits.
+    private var hasHadConnection = false
+    /// Whether it may.
+    var maySendEarly: Bool { course.options.sendsEarlyData && !hasHadConnection && Client.isSafe(course.options.request, course.writer.kind) }
+    /// How often the request at hand was made again.
+    var resends = 0
+    /// As ``Client/retryDeadline``.
+    var retryDeadline = Deadline.none
+    var consumedStream = false
+    /// The request's body, until it's all in the connection's hands.
+    var body: OutgoingBody?
+    var sending = Sending.done
+    /// The server wants no more of the body.
+    var isBodyUnwanted = false
+    /// 417 came before the body was out: the same again without `Expect`.
+    var isRefused = false
+    /// Doing it twice is the same as doing it once.
+    var isIdempotent = false
+    /// It was given bytes, or fields, that it must be done with before the receive buffer is used again.
+    var isTouched = false
+    /// What holds the request to its speed, when there's something to.
+    var pacing: Pacing?
+    /// Until when it does nothing, having been too fast.
+    var resumeTime: UInt64?
+    /// Whether its connection was read from before that.
+    var wasReading = false
+    var outcome: Outcome?
+
+    /// How a request over HTTP/1.1 goes out, when that takes more than one call.
+    enum Sending {
+        case done
+        /// The head, which asks whether to go on.
+        case head
+        /// The server's answer to that, until a time.
+        case awaitingContinue(UInt64)
+        case body
+        /// Sending failed; the server may have said why.
+        case failed(SocketFailure)
+    }
+
+    /// How the request at hand ended.
+    enum Outcome {
+        case complete
+        /// 417: the same again without `Expect`.
+        case refusedExpectation
+        case failed(Client.ExchangeFailure)
+    }
+
+    public init(_ url: HTTPURL, _ options: TransferOptions, handler: any ParallelHandler) {
+        self.url = url
+        self.options = options
+        self.handler = handler
+        target = HandlerReference(handler: handler)
+        course = TransferCourse(url, options)
+    }
+
+    /// Before the first try, and each other one.
+    func start() throws(TransferError) {
+        if !isFresh {
+            let retries = info.retryCount
+            info = TransferInfo()
+            info.retryCount = retries
+            course = TransferCourse(url, options)
+        }
+        isFresh = false
+        try course.begin(&info)
+        beginHop()
+    }
+
+    func beginHop() {
+        course.beginHop(&info)
+        pacing = course.options.pacing.isActive ? Pacing(course.options.pacing, started: info.requestStarted) : nil
+        resumeTime = nil
+        course.writer.omitsExpect = false
+        consumedStream = false
+        resends = 0
+        retryDeadline = .none
+        hasHadConnection = false
+    }
+
+    /// Before the request at hand is made again: its time starts over.
+    func restartPacing() {
+        resumeTime = nil
+        if pacing != nil { pacing = Pacing(course.options.pacing, started: now()) }
+    }
+
+    /// Whether all there is to a response over a stream has happened. A success that comes before all of the body is out doesn't mean that
+    /// the rest isn't wanted, unless the server says so (RFC 9113 §8.1); an error does.
+    var isStreamComplete: Bool { reader.isDone && (reader.finalStatus >= 300 || body == nil || isBodyUnwanted) }
+
+    /// Before its request goes on a QUIC stream.
+    func beginStream(sendsBody: Bool) {
+        (self.sendsBody, quicStream, isStreamFinished, stopCode) = (sendsBody, nil, false, nil)
+    }
+
+    /// Lets go of the body, having noted what it took from its source.
+    func dropBody() {
+        guard let body else { return }
+        consumedStream = body.upload.consumedStream
+        body.transfer = nil
+        self.body = nil
+    }
+}
+
+/// The handler as the reader wants it: a structure, for which the reader's functions are compiled.
+struct HandlerReference: ResponseHandler, TransferObserver {
+    var handler: any ParallelHandler
+
+    mutating func receiveField(_ field: HTTPFieldView) { handler.receiveField(field) }
+    mutating func receiveHead(_ head: ResponseHead, bytes: RawSpan) throws(TransferError) -> BodyDisposition { try handler.receiveHead(head, bytes: bytes) }
+    mutating func receiveBody(_ bytes: RawSpan) throws(TransferError) { try handler.receiveBody(bytes) }
+    mutating func receiveTrailer(_ field: HTTPFieldView) throws(TransferError) { try handler.receiveTrailer(field) }
+    mutating func flush() throws(TransferError) { try handler.flush() }
+    mutating func willConnect(to host: RawSpan, port: UInt16) { handler.willConnect(to: host, port: port) }
+    mutating func didConnect(_ info: TransferInfo, isReused: Bool) { handler.didConnect(info, isReused: isReused) }
+    mutating func didOpenTunnel(_ head: RawSpan) { handler.didOpenTunnel(head) }
+    mutating func didSecure(_ summary: String) { handler.didSecure(summary) }
+    mutating func willSend(_ head: RawSpan) { handler.willSend(head) }
+    mutating func didSend(_ info: TransferInfo) { handler.didSend(info) }
+    mutating func willFollow(_ url: borrowing HTTPURL) { handler.willFollow(url) }
+    mutating func didFinish(_ info: TransferInfo, keepsConnection: Bool) { handler.didFinish(info, keepsConnection: keepsConnection) }
+}
+
+/// A request's body on its way out.
+final class OutgoingBody {
+    var upload: Upload
+    /// Whose it is; `nil` once that's over, when what's left of a frame is all that goes out.
+    ///
+    /// (Each has the other until ``ParallelTransfer/dropBody()``, which every end of a request comes by. A weak reference cost a small upload 2% of its instructions.)
+    var transfer: ParallelTransfer?
+    /// The body's next bytes, which frames are sent from (over HTTP/2).
+    var window = UploadWindow()
+    /// How many of them are in frames already.
+    var framedByteCount = 0
+    /// Body bytes that went before it was made.
+    var sentBefore = 0
+    /// The body's end is in `window`, or has been framed.
+    var isRead = false, isFramed = false
+    /// Its source has something, or has ended.
+    var isSourceReady = false
+    /// It's waited for.
+    var isSourceWatched = false
+
+    /// Whether there's more of it to be read at once.
+    var mayGoOn: Bool { window.isEmpty && !isRead && !isSourceWatched && transfer.map { $0.resumeTime == nil && $0.outcome == nil } ?? false }
+
+    init(head: RawSpan, _ body: RequestBody, isChunked: Bool, _ transfer: ParallelTransfer, observer: any SentBodyObserver?) {
+        upload = Upload(head: head, body: body, isChunked: isChunked, observer: observer)
+        self.transfer = transfer
+    }
+}
+
+/// One of a ``ParallelClient``'s connections: with one request at a time, or, over HTTP/2 and HTTP/3, a stream for each.
+final class ParallelConnection {
+    let connection: Connection
+    var isReadingWatched = false, isWritingWatched = false
+    /// It can send more when a proxy's window opens, whatever room the socket has.
+    var awaitsWindow = false
+    /// Requests made on it.
+    var servedCount = 0
+    /// Closed, or about to be: nothing goes on it any more.
+    var isLost = false
+    /// Its handshake waits for a request, or a helper sees to both: nothing else touches it.
+    var isSecuring: Bool
+    /// It has something to send at the end of the turn.
+    var isWaitingToSend = false
+    /// Its transfer is held to a speed, and was too fast.
+    var isPaused = false
+    /// Receives in a row that brought nothing of use.
+    var fruitlessCount = 0
+
+    /// The request on it, without streams.
+    var transfer: ParallelTransfer?
+
+    // MARK: Streams
+
+    /// The transfers with a stream each: where its number says, or, if another is there, in `others`.
+    private var slots: [ParallelTransfer?] = []
+    private var others: [ParallelTransfer] = []
+    private(set) var streamCount = 0
+    /// Bodies with something still to be framed, in the order of their turns.
+    var bodies: [OutgoingBody] = []
+    /// The one frames are being sent from: one that's begun must be finished, or the connection is lost, whatever became of its transfer.
+    var framedBody: OutgoingBody?
+    /// Transfers whose request is all framed, to be told so once it's sent.
+    var unsaid: [ParallelTransfer] = []
+
+    // MARK: Over QUIC
+
+    /// When it must be seen to, whatever comes: 0 for at once.
+    var wakeTime = UInt64.max
+    /// How many bytes must have come for the loop to be told of them, and whether that many are being waited for: not longer than ``burstTime``.
+    /// (Over TLS too.)
+    var lowWaterMark = 1, burstTime = UInt64.max
+    /// Transfers that wait for the server to allow another stream.
+    var waiting: [ParallelTransfer] = []
+    /// Until when they do, once nothing else is on the connection.
+    var allowanceTime = UInt64.max
+    /// Whether a silent server is to be asked if it's still there.
+    var isAwaited: Bool { !isIdle || !waiting.isEmpty }
+    /// Those with a response, and a body the server hasn't all of yet.
+    var undelivered: [ParallelTransfer] = []
+    /// Streams that can go on, and those to be given up, once the bytes at hand are used.
+    var unblocked: [QUICStreamID] = [], refused: [(stream: QUICStreamID, code: HTTP3ErrorCode)] = []
+
+    init(_ connection: Connection) {
+        self.connection = connection
+        isSecuring = connection.isDeferred
+        guard connection.isMultiplexed else { return }
+        slots = Array(repeating: nil, count: Self.slotCount)
+        guard connection.http2 != nil else { return }
+        // (Requests leave at once, whatever hasn't been acknowledged.)
+        connection.prepareToUpload(of: 0)
+    }
+
+    /// curl's limit on streams, below which the server's own holds.
+    static let maximumStreamCount = 100
+    private static let slotCount = 256
+
+    private static func slot(_ stream: HTTP2StreamID) -> Int { Int(stream.rawValue &>> 1) & (slotCount &- 1) }
+    private static func slot(_ stream: QUICStreamID) -> Int { Int(truncatingIfNeeded: stream.rawValue &>> 2) & (slotCount &- 1) }
+    private static func slot(_ transfer: ParallelTransfer) -> Int { transfer.quicStream.map(slot) ?? slot(transfer.stream) }
+
+    /// Whether another request can go on it now.
+    var hasRoom: Bool {
+        guard !isLost, !isSecuring else { return false }
+        if let http3 = connection.http3 { return streamCount < Self.maximumStreamCount && !http3.connection.isClosingOrFailed && http3.session.quic.availableStreamCount() > 0 }
+        guard let http2 = connection.http2 else { return transfer == nil }
+        return !isTaken && streamCount < Self.maximumStreamCount && http2.connection.canOpenStream
+    }
+
+    /// Whether it would have room if its server allowed another stream, which it does as others end: it's to say when.
+    var awaitsStreams: Bool {
+        guard !isLost, !isSecuring, let http3 = connection.http3, http3.session.quic.isEstablished, !http3.connection.isClosingOrFailed else { return false }
+        return streamCount < Self.maximumStreamCount && http3.session.quic.openStream() == nil
+    }
+
+    /// Its transfer is one that shares it with no other.
+    private var isTaken = false
+
+    var isIdle: Bool { transfer == nil && streamCount == 0 }
+
+    func add(_ transfer: ParallelTransfer) {
+        let slot = Self.slot(transfer)
+        if slots[slot] == nil { slots[slot] = transfer } else { others.append(transfer) }
+        streamCount &+= 1
+        // (Over QUIC a stream can be left alone by itself.)
+        isTaken = transfer.course.isAlone && connection.http3 == nil
+    }
+
+    func remove(_ transfer: ParallelTransfer) {
+        (isTaken, isPaused) = (false, false)
+        if self.transfer === transfer { self.transfer = nil }
+        guard connection.isMultiplexed else { return }
+        let slot = Self.slot(transfer)
+        if slots[slot] === transfer {
+            slots[slot] = nil
+            streamCount &-= 1
+        } else if let index = others.firstIndex(where: { $0 === transfer }) {
+            others.remove(at: index)
+            streamCount &-= 1
+        }
+        if let body = transfer.body { bodies.removeAll { $0 === body } }
+    }
+
+    func transfer(on stream: HTTP2StreamID) -> ParallelTransfer? {
+        if let found = slots[Self.slot(stream)], found.stream == stream { return found }
+        return others.isEmpty ? nil : others.first { $0.stream == stream }
+    }
+
+    func transfer(on stream: QUICStreamID) -> ParallelTransfer? {
+        if let found = slots[Self.slot(stream)], found.quicStream == stream { return found }
+        return others.isEmpty ? nil : others.first { $0.quicStream == stream }
+    }
+
+    /// Everyone on it.
+    var transfers: [ParallelTransfer] {
+        (transfer.map { [$0] } ?? slots.compactMap(\.self) + others).sorted { ($0.quicStream?.rawValue ?? 0, $0.stream.rawValue) < ($1.quicStream?.rawValue ?? 0, $1.stream.rawValue) }
+    }
+}

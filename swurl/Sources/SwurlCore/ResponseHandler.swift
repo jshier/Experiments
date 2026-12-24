@@ -7,7 +7,7 @@ public struct ResponseHead: Sendable {
     public var status: HTTPStatus
     /// The body's size as announced, or `nil`.
     public var contentLength: Int?
-    /// A redirect that will be followed: its body isn't shown.
+    /// A redirect that will be followed, or an answer the same is asked again after: its body isn't shown.
     public var isFollowed = false
 }
 

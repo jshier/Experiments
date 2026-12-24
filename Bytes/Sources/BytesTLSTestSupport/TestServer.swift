@@ -11,13 +11,15 @@ import Security
 /// What signs a server's CertificateVerify, with a certificate for its key (unsigned: the handshake doesn't check that).
 package struct ServerIdentity: Sendable {
     package enum Kind: CaseIterable, Sendable {
-        case p256, p384, rsaSHA256, rsaSHA384, rsaSHA512
+        case p256, p384, p521, ed25519, rsaSHA256, rsaSHA384, rsaSHA512, rsaPSSKeySHA256
     }
 
     package let kind: Kind
     package let certificate: [UInt8]
     let p256: P256.PrivateKey?
     let p384: P384.PrivateKey?
+    let p521: P521.PrivateKey?
+    let ed25519: Ed25519.PrivateKey?
 
     /// An RSA-2048 key, once for all tests (never in a keychain).
     nonisolated(unsafe) static let rsaKey: SecKey = {
@@ -25,11 +27,16 @@ package struct ServerIdentity: Sendable {
         return SecKeyCreateRandomKey(attributes as CFDictionary, nil)!
     }()
 
+    static let rsaPrivateKey: RSA.PrivateKey = {
+        let pkcs1 = [UInt8](SecKeyCopyExternalRepresentation(rsaKey, nil)! as Data)
+        return try! RSA.PrivateKey(derRepresentation: pkcs1.span.bytes)
+    }()
+
     package static let all: [Kind: ServerIdentity] = Dictionary(uniqueKeysWithValues: Kind.allCases.map { ($0, ServerIdentity($0)) })
 
     package init(_ kind: Kind, keyUsage: [UInt8]? = nil) {
         self.kind = kind
-        var p256: P256.PrivateKey?, p384: P384.PrivateKey?
+        var p256: P256.PrivateKey?, p384: P384.PrivateKey?, p521: P521.PrivateKey?, ed25519: Ed25519.PrivateKey?
         let info: [UInt8]
         switch kind {
         case .p256:
@@ -38,12 +45,26 @@ package struct ServerIdentity: Sendable {
         case .p384:
             p384 = try! P384.PrivateKey(rawRepresentation: [UInt8](repeating: 0x38, count: 48).span.bytes)
             info = p384!.publicKey.derRepresentation
+        case .p521:
+            p521 = try! P521.PrivateKey(rawRepresentation: ([0] + [UInt8](repeating: 0x52, count: 65)).span.bytes)
+            info = p521!.publicKey.derRepresentation
+        case .ed25519:
+            ed25519 = try! Ed25519.PrivateKey(rawRepresentation: [UInt8](repeating: 0x19, count: 32).span.bytes)
+            info = hex("302a300506032b6570032100") + ed25519!.publicKey.rawRepresentation // RFC 8410, 4.
         case .rsaSHA256, .rsaSHA384, .rsaSHA512:
             let pkcs1 = [UInt8](SecKeyCopyExternalRepresentation(SecKeyCopyPublicKey(Self.rsaKey)!, nil)! as Data)
             info = try! RSA.PublicKey(derRepresentation: pkcs1.span.bytes).derRepresentation
+        case .rsaPSSKeySHA256:
+            // The same key, named as one for PSS only: another algorithm, without parameters (RFC 4055, 1.2).
+            let pkcs1 = [UInt8](SecKeyCopyExternalRepresentation(SecKeyCopyPublicKey(Self.rsaKey)!, nil)! as Data)
+            let bits = [0x03, 0x82, UInt8((pkcs1.count + 1) >> 8), UInt8(truncatingIfNeeded: pkcs1.count + 1), 0] + pkcs1
+            let contents = hex("300b06092a864886f70d01010a") + bits
+            info = [0x30, 0x82, UInt8(contents.count >> 8), UInt8(truncatingIfNeeded: contents.count)] + contents
         }
         self.p256 = p256
         self.p384 = p384
+        self.p521 = p521
+        self.ed25519 = ed25519
         certificate = Self.certificate(subjectPublicKeyInfo: info, keyUsage: keyUsage)
     }
 
@@ -51,9 +72,12 @@ package struct ServerIdentity: Sendable {
         switch kind {
         case .p256: .ecdsaP256SHA256
         case .p384: .ecdsaP384SHA384
+        case .p521: .ecdsaP521SHA512
+        case .ed25519: .ed25519
         case .rsaSHA256: .rsaPSSSHA256
         case .rsaSHA384: .rsaPSSSHA384
         case .rsaSHA512: .rsaPSSSHA512
+        case .rsaPSSKeySHA256: .rsaPSSKeySHA256
         }
     }
 
@@ -64,9 +88,35 @@ package struct ServerIdentity: Sendable {
         return switch kind {
         case .p256: p256!.signature(for: message.span.bytes).derRepresentation
         case .p384: p384!.signature(for: message.span.bytes).derRepresentation
+        case .p521: p521!.signature(for: message.span.bytes).derRepresentation
+        case .ed25519: ed25519!.signature(for: message.span.bytes).bytes
+        case .rsaSHA256, .rsaPSSKeySHA256: rsa(.rsaSignatureMessagePSSSHA256)
+        case .rsaSHA384: rsa(.rsaSignatureMessagePSSSHA384)
+        case .rsaSHA512: rsa(.rsaSignatureMessagePSSSHA512)
+        }
+    }
+
+    /// The client's side of it, for the kinds of key a client signs with, or nil. `others` go after its certificate.
+    package func client(others: [[UInt8]] = []) -> TLSClientIdentity? {
+        let key: TLSClientIdentity.PrivateKey? = p256.map { .p256($0) } ?? p384.map { .p384($0) } ?? p521.map { .p521($0) } ?? ed25519.map { .ed25519($0) }
+            ?? (kind == .rsaPSSKeySHA256 ? nil : .rsa(Self.rsaPrivateKey))
+        return key.map { try! TLSClientIdentity(certificateChain: [certificate] + others, key: $0) }
+    }
+
+    /// Whether `signature` is this key's, over `message`.
+    package func verifies(_ signature: [UInt8], of message: [UInt8]) -> Bool {
+        func rsa(_ algorithm: SecKeyAlgorithm) -> Bool {
+            SecKeyVerifySignature(SecKeyCopyPublicKey(Self.rsaKey)!, algorithm, Data(message) as CFData, Data(signature) as CFData, nil)
+        }
+        return switch kind {
+        case .p256: (try? P256.Signature(derRepresentation: signature.span.bytes)).map { p256!.publicKey.isValidSignature($0, for: message.span.bytes) } ?? false
+        case .p384: (try? P384.Signature(derRepresentation: signature.span.bytes)).map { p384!.publicKey.isValidSignature($0, for: message.span.bytes) } ?? false
+        case .ed25519: ed25519!.publicKey.isValidSignature(signature.span.bytes, for: message.span.bytes)
+        case .p521: (try? P521.Signature(derRepresentation: signature.span.bytes)).map { p521!.publicKey.isValidSignature($0, for: message.span.bytes) } ?? false
         case .rsaSHA256: rsa(.rsaSignatureMessagePSSSHA256)
         case .rsaSHA384: rsa(.rsaSignatureMessagePSSSHA384)
         case .rsaSHA512: rsa(.rsaSignatureMessagePSSSHA512)
+        case .rsaPSSKeySHA256: false
         }
     }
 
@@ -106,12 +156,24 @@ package struct TestServer {
         /// The protocol EncryptedExtensions names.
         package var applicationProtocol: String?
         package var requestsCertificate = false
+        /// The signature schemes it asks for.
+        package var requestedSchemes: [TLSSignatureScheme] = [.ecdsaP256SHA256]
+        /// Whose certificate it expects, and what follows it; nil for none.
+        package var client: (kind: ServerIdentity.Kind, others: [[UInt8]])?
         /// The cookie a HelloRetryRequest carries.
         package var cookie: [UInt8]?
         /// QUIC's, in EncryptedExtensions.
         package var transportParameters: [UInt8]?
         /// Changes a message's bytes before they're hashed, signed over, and sent: what a server that means it would do.
         package var edit: (@Sendable (TLSHandshakeType, inout [UInt8]) -> Void)?
+        /// The sessions it goes on with when a client offers their tickets.
+        package var sessions: [TestSession] = []
+        /// The identity ServerHello selects, whatever was offered.
+        package var selectedIdentity: UInt16?
+        /// Whether the flight of a resumed handshake has a certificate all the same.
+        package var sendsCertificateAnyway = false
+        /// early_data's contents in EncryptedExtensions: empty ones take the early data.
+        package var earlyDataAnswer: [UInt8]?
 
         package init() {}
     }
@@ -121,8 +183,14 @@ package struct TestServer {
     package var schedule: TLSKeySchedule
     package var clientHandshake: TLSSecret?
     package var serverHandshake: TLSSecret?
+    /// What protects the client's early data, if it resumed a session.
+    package var clientEarly: TLSSecret?
     package var clientApplication: TLSSecret?
     package var serverApplication: TLSSecret?
+    /// The session the client resumed.
+    package var resumed: TestSession?
+    /// What tickets are made from, once the client's last flight is known.
+    var resumptionSecret: TLSSecret?
 
     package init(_ options: Options = Options()) {
         self.options = options
@@ -210,10 +278,23 @@ package struct TestServer {
     /// ServerHello, and the handshake's secrets.
     package mutating func serverHello(for clientHello: [UInt8]) throws -> [UInt8] {
         let offer = try Offer(clientHello)
+        resumed = try session(offered: offer, clientHello)
+        if let resumed { schedule = TLSKeySchedule(suite: options.suite, preSharedKey: resumed.key.span.bytes) }
+        let selected = options.selectedIdentity ?? (resumed == nil ? nil : 0)
         transcript.add(clientHello.span.bytes)
+        let helloHash = transcript.hash
+        if resumed != nil { clientEarly = schedule.secret("c e traffic", transcriptHash: helloHash.bytes) }
         let peer = offer.shares[options.group.rawValue]!
         let share: [UInt8], secret: [UInt8]
         switch options.group {
+        case .x25519MLKEM768:
+            // The client's share is its encapsulation key and its X25519 key; the answer a ciphertext and an X25519 key.
+            guard peer.count == 1216 else { throw TLSAlert.illegalParameter }
+            let key = X25519.PrivateKey()
+            let (theirs, other) = (Array(peer[..<1184]), Array(peer[1184...]))
+            let encapsulated = try MLKEM768.PublicKey(rawRepresentation: theirs.span.bytes).encapsulate()
+            share = encapsulated.ciphertext.bytes + key.publicKey.rawRepresentation
+            secret = try encapsulated.sharedSecret.bytes + key.sharedSecret(with: X25519.PublicKey(rawRepresentation: other.span.bytes)).bytes
         case .x25519:
             let key = X25519.PrivateKey()
             share = key.publicKey.rawRepresentation
@@ -226,6 +307,10 @@ package struct TestServer {
             let key = P384.PrivateKey()
             share = key.publicKey.x963Representation
             secret = try key.sharedSecret(with: P384.PublicKey(x963Representation: peer.span.bytes)).bytes
+        case .secp521r1:
+            let key = P521.PrivateKey()
+            share = key.publicKey.x963Representation
+            secret = try key.sharedSecret(with: P521.PublicKey(x963Representation: peer.span.bytes)).bytes
         }
         let (group, suite) = (options.group, options.suite)
         let hello = message(.serverHello) { body in
@@ -240,6 +325,7 @@ package struct TestServer {
                     contents.append(bigEndian: group.rawValue)
                     contents.appendVector(Byte2.self) { $0 += share }
                 }
+                if let selected { extensions.appendExtension(TLSExtensionType.preSharedKey) { $0.append(bigEndian: selected) } }
             }
         }
         let keyMaterial = secret // A span of a `let` set in a switch doesn't compile.
@@ -262,16 +348,22 @@ package struct TestServer {
                 if let parameters = options.transportParameters {
                     extensions.appendExtension(TLSExtensionType.quicTransportParameters) { $0 += parameters }
                 }
+                if let answer = options.earlyDataAnswer { extensions.appendExtension(TLSExtensionType.earlyData) { $0 += answer } }
             }
         }
     }
 
     package mutating func certificateRequest() -> [UInt8] {
-        message(.certificateRequest) { body in
+        let schemes = options.requestedSchemes
+        return message(.certificateRequest) { body in
             body.append(0)
             body.appendVector(Byte2.self) { extensions in
                 extensions.appendExtension(TLSExtensionType.signatureAlgorithms) { contents in
-                    contents.appendVector(Byte2.self) { $0.append(bigEndian: 0x0403) }
+                    contents.appendVector(Byte2.self) { list in
+                        for scheme in schemes {
+                            list.append(bigEndian: scheme.rawValue)
+                        }
+                    }
                 }
             }
         }
@@ -316,12 +408,16 @@ package struct TestServer {
         let end = transcript.hash
         clientApplication = schedule.secret("c ap traffic", transcriptHash: end.bytes)
         serverApplication = schedule.secret("s ap traffic", transcriptHash: end.bytes)
+        // The client's EndOfEarlyData, which a test looks at itself, comes before its Finished.
+        // (QUIC has none: RFC 9001, 8.3.)
+        if options.earlyDataAnswer != nil, options.transportParameters == nil { transcript.add([TLSHandshakeType.endOfEarlyData.rawValue, 0, 0, 0].span.bytes) }
         return finished
     }
 
     /// The flight after ServerHello, message by message.
     package mutating func flight() -> [[UInt8]] {
         var messages = [encryptedExtensions()]
+        if resumed != nil, !options.sendsCertificateAnyway { return messages + [finished()] }
         if options.requestsCertificate { messages.append(certificateRequest()) }
         messages.append(certificate())
         messages.append(certificateVerify())
@@ -329,15 +425,32 @@ package struct TestServer {
         return messages
     }
 
-    /// Checks the client's last flight: an empty Certificate if one was asked for, and Finished.
+    /// Checks the client's last flight: Certificate if one was asked for, with CertificateVerify unless it's empty, and Finished.
     package func accepts(_ flight: [UInt8]) -> Bool {
         var transcript = transcript
         var rest = flight[...]
         if options.requestsCertificate {
-            let empty: [UInt8] = [TLSHandshakeType.certificate.rawValue, 0, 0, 4, 0, 0, 0, 0]
-            guard rest.starts(with: empty) else { return false }
-            rest = rest.dropFirst(empty.count)
-            transcript.add(empty.span.bytes)
+            let identity = options.client.map { ServerIdentity.all[$0.kind]! }
+            var expected: [UInt8] = []
+            expected.appendMessage(.certificate) { body in
+                body.append(0)
+                body.appendVector(Byte3.self) { list in
+                    for certificate in identity.map({ [$0.certificate] + options.client!.others }) ?? [] {
+                        list.appendVector(Byte3.self) { $0 += certificate }
+                        list += [0, 0]
+                    }
+                }
+            }
+            guard rest.starts(with: expected) else { return false }
+            rest = rest.dropFirst(expected.count)
+            transcript.add(expected.span.bytes)
+            if let identity {
+                let hash = transcript.hash
+                let content = [UInt8](repeating: 0x20, count: 64) + Array("TLS 1.3, client CertificateVerify\0".utf8) + hash.array
+                guard let count = identity.checkedCertificateVerify(rest, of: content) else { return false }
+                transcript.add(Array(rest.prefix(count)).span.bytes)
+                rest = rest.dropFirst(count)
+            }
         }
         let hash = transcript.hash
         let expected = clientHandshake!.finishedKey.verifyData(transcriptHash: hash.bytes).array
@@ -347,6 +460,18 @@ package struct TestServer {
 
 package extension InlineArray where Element == UInt8 {
     var bytes: [UInt8] { (0..<count).map { self[$0] } }
+}
+
+extension ServerIdentity {
+    /// The size of the CertificateVerify `messages` start with, or nil if it isn't this key's signature of `content`.
+    func checkedCertificateVerify(_ messages: ArraySlice<UInt8>, of content: [UInt8]) -> Int? {
+        let bytes = Array(messages)
+        guard bytes.count > 8, bytes[0] == TLSHandshakeType.certificateVerify.rawValue else { return nil }
+        let count = Int(bytes[6]) << 8 | Int(bytes[7])
+        guard Int(bytes[2]) << 8 | Int(bytes[3]) == count + 4, bytes.count >= 8 + count,
+              UInt16(bytes[4]) << 8 | UInt16(bytes[5]) == scheme.rawValue, verifies(Array(bytes[8..<(8 + count)]), of: content) else { return nil }
+        return 8 + count
+    }
 }
 
 package extension TLSSecret {

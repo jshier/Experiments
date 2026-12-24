@@ -23,6 +23,9 @@ public import BytesCrypto
 ///
 /// After an error, ``write(_:into:)`` still gives the alert for the peer.
 public struct TLSClientConnection: ~Copyable, Sendable {
+    /// (Kilobytes, asked at every step.)
+    private let staysInPlace = StaysInPlace()
+
     /// Where the connection is.
     public enum Status: Sendable {
         /// Handshaking: write what's pending, then receive.
@@ -55,6 +58,9 @@ public struct TLSClientConnection: ~Copyable, Sendable {
     var sentChangeCipherSpec = false
     /// A KeyUpdate answering the peer's waits to be written: one answers any number of requests (RFC 8446, 4.6.3).
     var keyUpdatePending = false
+    /// What sealed the early data, until its end is sent, and how much there was.
+    var earlyProtection: TLSRecordProtection?
+    var sentEarlyDataByteCount = 0
     var failure: TLSClientError?
     var isPeerClosed = false
     var isWriteClosed = false
@@ -92,6 +98,8 @@ public struct TLSClientConnection: ~Copyable, Sendable {
 
     /// The server's certificates, DER, its own first.
     public var certificateChain: [[UInt8]] { handshake.certificateChain }
+    /// The OCSP response the server sent with its certificate, DER, or nil: ``TLSClientHandshake/certificateStatus``.
+    public var certificateStatus: [UInt8]? { handshake.certificateStatus }
     /// The application protocol the server chose, or nil.
     public var applicationProtocol: [UInt8]? { handshake.applicationProtocol }
     /// The version, once the server has chosen it.
@@ -252,16 +260,28 @@ public struct TLSClientConnection: ~Copyable, Sendable {
 
     /// Takes what the handshake has produced: a second ClientHello, keys, the last flight.
     private mutating func advance() throws(TLSClientError) {
-        guard handshake.version != .tls1_2 else { return try advance12() }
+        guard handshake.version != .tls1_2 else {
+            // RFC 8446, D.3: a server that has forgotten TLS 1.3 since it gave the ticket can't read what follows the ClientHello.
+            guard sentEarlyDataByteCount == 0 else { throw .unsupportedServerVersion }
+            return try advance12()
+        }
         if handshakeOpener == nil, let secret = handshake.secret(.handshake, .server) { handshakeOpener = TLSRecordProtection(secret: secret) }
         queueHello()
         guard handshake.status == .complete, let handshakeSecret = handshake.secret(.handshake, .client),
               let reading = handshake.secret(.application, .server), let writing = handshake.secret(.application, .client) else { return }
         queueChangeCipherSpec()
+        endEarlyData()
         let flight = handshake.takeOutput(at: .handshake)
         var protection = TLSRecordProtection(secret: handshakeSecret)
-        queueSealed(flight.span.bytes, .handshake, &protection)
+        // A client's certificates can take more than a record.
+        var offset = 0
+        while offset < flight.count {
+            let end = min(offset &+ TLSRecord.maximumPlaintext, flight.count)
+            queueSealed(flight.span.bytes.extracting(offset..<end), .handshake, &protection)
+            offset = end
+        }
         opener = TLSRecordOpener(secret: reading)
+        opener?.keepsTickets = handshake.configuration.requestsTickets
         sealer = TLSRecordSealer(secret: writing, recordLimit: recordLimit)
         handshakeOpener = nil
         scratch = []
@@ -269,15 +289,17 @@ public struct TLSClientConnection: ~Copyable, Sendable {
 
     /// Opens application records into `output`, and answers a KeyUpdate that asks for one.
     private mutating func receiveData(_ input: RawSpan, into output: inout OutputRawSpan) throws(TLSClientError) -> TransformProgress {
+        let progress: TransformProgress
         do throws(BytesError) {
             // (Never nil here: `receive` checked.)
-            let progress = try opener!.transform(input, into: &output, flush: .none)
+            progress = try opener!.transform(input, into: &output, flush: .none)
             if opener!.takePeerKeyUpdateRequest() { try answerKeyUpdate() }
             if progress.status == .finished { isPeerClosed = true }
-            return progress
         } catch {
             throw fail(opener.failure)
         }
+        if opener.hasTickets { try receiveTickets() }
+        return progress
     }
 
     /// Queues a KeyUpdate, unless one is waiting to be written already: it answers every request before it.
@@ -357,16 +379,21 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         guard !hello.isEmpty else { return }
         let isFirst = handshake.retrySuite == nil
         if !isFirst { queueChangeCipherSpec() }
+        // RFC 8446, 5.1: the first may say TLS 1.0, for old middleboxes; everything else says 1.2.
+        queuePlain(messages: hello.span.bytes, minorVersion: isFirst ? 1 : 3)
+    }
+
+    /// Queues handshake messages, unprotected, in as many records as they need.
+    mutating func queuePlain(messages: RawSpan, minorVersion: UInt8 = 3) {
         var offset = 0
-        while offset < hello.count {
-            let count = min(hello.count &- offset, TLSRecord.maximumPlaintext)
-            // RFC 8446, 5.1: the first may say TLS 1.0, for old middleboxes; everything else says 1.2.
-            queuePlain(.handshake, hello.span.bytes.extracting(offset..<(offset &+ count)), minorVersion: isFirst ? 1 : 3)
-            offset &+= count
+        while offset < messages.byteCount {
+            let end = min(offset &+ TLSRecord.maximumPlaintext, messages.byteCount)
+            queuePlain(.handshake, messages.extracting(offset..<end), minorVersion: minorVersion)
+            offset = end
         }
     }
 
-    private mutating func queueChangeCipherSpec() {
+    mutating func queueChangeCipherSpec() {
         guard !sentChangeCipherSpec, !handshake.sessionID.isEmpty else { return }
         sentChangeCipherSpec = true
         let one: InlineArray<1, UInt8> = [1]
@@ -381,13 +408,13 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         pending.append(copying: content)
     }
 
-    private mutating func queueSealed(_ content: RawSpan, _ type: TLSContentType, _ protection: inout TLSRecordProtection) {
+    mutating func queueSealed(_ content: RawSpan, _ type: TLSContentType, _ protection: inout TLSRecordProtection) {
         let start = pending.count
         pending.append(contentsOf: repeatElement(0, count: TLSRecord.size(content: content.byteCount)))
         var span = pending.mutableSpan
         var raw = MutableRawSpan(mutating: &span)
         var room = raw._mutatingExtracting(droppingFirst: start)
-        // Can't fail: a new key, and a flight far below a record's size.
+        // Can't fail: a new key, and no more than a record's size.
         _ = try? protection.seal(content, type: type, into: &room)
     }
 
@@ -420,6 +447,13 @@ public struct TLSClientConnection: ~Copyable, Sendable {
 // Reads of an optional noncopyable value: optional chaining would consume it, a `switch` over `self` borrows.
 
 private extension TLSRecordOpener? {
+    var hasTickets: Bool {
+        switch self {
+        case let .some(opener): opener.hasTickets
+        case .none: false
+        }
+    }
+
     /// The alert it failed with, as this connection's error: the peer's, or the one to send.
     var failure: TLSClientError {
         switch self {

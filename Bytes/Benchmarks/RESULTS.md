@@ -19,6 +19,36 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2026-12-24: short TLS records (`BytesCrypto`; `short-before` → `short-after`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+Sealing from one buffer into another copies first and takes `seal`'s path for short messages up to 64 bytes, opening `open`'s under 128. ns a record, p50 (rows `TLS seal|open N B …`, one 10,000th):
+
+| Bytes | Seal, AES-128 | Seal, AES-256 | Open, AES-128 | Open, AES-256 |
+|--:|--:|--:|--:|--:|
+| 16 | 42.4 → **33.7** | 48.5 → **35.8** | 57.3 → **49.5** | 57.5 → **50.0** |
+| 40 | 52.6 → **42.4** | 56.1 → **45.7** | 59.0 → **50.1** | 59.5 → **51.6** |
+| 100 | 51.6 → 52.5 | 57.2 → 57.8 | 72.8 → **63.9** | 74.9 → **68.3** |
+| 200 | 70.5 → 70.9 | 81.5 → 80.6 | 84.3 → 81.5 | 90.4 → 87.2 |
+
+The runs weren't interleaved: 200 bytes to open, which didn't change, came out 3% faster. Sealing 100 and 200 bytes the same way took 3 to 5% more, so those are as they were. Constant-time gates: the same.
+
+## 2026-12-23: AES-GCM (`BytesCrypto`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+A 16 KB record sealed with AES-128-GCM takes 5,214 cycles, not 8,246, and 0.71 of BoringSSL's time: `../../CryptoComparison/RESULTS.md`, "2026-12-23: AES-GCM past the
+assembly". Allocations and system calls are the same, and the thresholds as they were.
+
+## 2026-12-23: packet numbers left out (`BytesQUIC`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+A server that acknowledges what it can't have received is found out by a 1-RTT number that's left out now and then (RFC 9000, 21.4; `NumberSkips`). Old and new built side by side, run in turn, twice,
+1 MB with AES-128-GCM (p50):
+
+| | Before | Now |
+|---|--:|--:|
+| Send | 388–391 µs, 5,943 K instructions | 396–402 µs, 6,013 K (+1.2%) |
+| Receive | 236–240 µs, 4,049 K | 246–248 µs, 4,049 K |
+
+Receiving runs the same instructions; its few µs are the runs' own. Still no mallocs. CryptoBenchmarks' thresholds and every codegen gate, set on the M3 Ultra, pass on this Mac unchanged.
+
 ## 2026-12-23: a QUIC v1 client transport (`BytesQUIC`; Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, other agents building)
 
 In memory, datagrams of 1,452 bytes (`CryptoBenchmarks`, `QUIC client …`):
@@ -65,7 +95,7 @@ chosen). 20 MB each way with AES-128, AES-256, and ChaCha20, and 100 MB down fro
 | Connection, send 4 MB | 609 µs | 11.0 M | 0 |
 | The record layer alone, seal 4 MB, 1 lane | 608 µs | 11.0 M | |
 
-A handshake is both key shares (X25519 and P-256), the shared secret, the key schedule, the certificate parsed and
+(As of that day: a client now sends X25519MLKEM768 and X25519 shares, so a handshake costs otherwise.) A handshake was both key shares (X25519 and P-256), the shared secret, the key schedule, the certificate parsed and
 CertificateVerify checked (no chain: that is `CertificateVerifier`'s), both Finished, over records, against a recorded server.
 Records through the connection cost what the record layer costs alone. Gates: `Allocations:TLS_client_records` (0 mallocs, 0
 system calls), `Allocations:TLS_client_handshake` (22 mallocs).

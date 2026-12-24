@@ -167,57 +167,22 @@ package struct P256Scalar: ModularArithmetic {
     /// self^exponent, the exponent public (`Residue.power`, through the generic product: nothing hot uses it).
     package func power(_ exponent: InlineArray<6, UInt64>) -> Self { Self(generic.power(exponent)) }
 
-    /// self^(n − 2) (0 for 0). n − 2's top 128 bits are 32 ones, 32 zeros and 64 ones, made from xₖ = self^(2ᵏ − 1);
-    /// its low 128 bits by 4-bit windows over self¹…self¹⁵. 53 products and 253 squarings, against the generic
-    /// power's 69 and 252. Constant time: the same operations for every input (the exponent's nibbles, from a
-    /// constant, choose the table entries).
+    /// R³ mod n in Montgomery form's words: turns (aR)⁻¹ into a⁻¹R with one product.
+    @inline(__always)
+    static var rCubed: Self { Self(0xAC8E_BEC9_0B65_A624, 0x111F_28AE_0C05_55C9, 0x2543_B924_6BA5_E93F, 0x503A_54E7_6407_BE65) }
+
+    /// self⁻¹ (0 for 0) by Bernstein–Yang's safegcd (SafeGCD.swift) of the Montgomery words, then one product by R³.
+    /// Constant time.
     package var inverted: Self {
-        // table[k] = self^k (entry 0 isn't read: every nibble of n − 2's low half is nonzero). A literal:
-        // `InlineArray(repeating:)` left an out-of-line call to its closure.
-        var table: InlineArray<16, Self> = [.one, self, self, self, self, self, self, self, self, self, self, self, self, self, self, self]
-        for index in 2..<16 {
-            table[index] = table[index &- 1] * self
-        }
-        let x2 = table[3], x3 = table[7]
-        let x6 = x3.squared(times: 3) * x3
-        let x12 = x6.squared(times: 6) * x6
-        let x15 = x12.squared(times: 3) * x3
-        let x30 = x15.squared(times: 15) * x15
-        let x32 = x30.squared(times: 2) * x2
-        var result = x32.squared(times: 64) * x32 // 32 ones, 32 zeros, 32 ones
-        result = result.squared(times: 32) * x32 // 32 more ones
-        // n − 2's low 128 bits, most significant nibble first.
-        // Through a span: passed by value, the 512-byte table was copied (`memcpy`) at every window step, 32 copies an
-        // inversion, whose cost followed the stack's alignment (about 190 instructions a signature from one process to
-        // the next, which hid as noise in `Tools/ct-check`).
-        let entries = table.span
-        result = result.window(0xBCE6_FAAD_A717_9E84, entries)
-        return result.window(0xF3B9_CAC2_FC63_254F, entries)
+        let inverse = SafeGCD<P256OrderInversion>.invert(SignedLimbs62(w0, w1, w2, w3)).words
+        return Self(inverse.0, inverse.1, inverse.2, inverse.3) * Self.rCubed
     }
 
-    /// self^(2⁶⁴) · x^word, given table[k] = x^k: sixteen 4-bit windows of `word` (a public constant).
-    @inline(__always)
-    func window(_ word: UInt64, _ table: Span<Self>) -> Self {
-        var result = self
-        // A counted loop: `stride(from:through:by:)`'s iterator stayed an out-of-line call here.
-        for index in 0..<16 {
-            let nibble = Int(truncatingIfNeeded: (word &>> UInt64(60 &- 4 &* index)) & 0xF)
-            result = result.squared(times: 4) * table[nibble]
-        }
-        return result
+    /// self⁻¹ (0 for 0) by the variable-time safegcd: for public values only (ECDSA verification's s).
+    package var invertedVariableTime: Self {
+        let inverse = SafeGCD<P256OrderInversion>.invertVariableTime(SignedLimbs62(w0, w1, w2, w3)).words
+        return Self(inverse.0, inverse.1, inverse.2, inverse.3) * Self.rCubed
     }
-
-    /// self^(2^count): `count` squarings.
-    @inline(__always)
-    func squared(times count: Int) -> Self {
-        var value = self
-        for _ in 0..<count {
-            value = value.squared
-        }
-        return value
-    }
-
-    package var invertedVariableTime: Self { Self(generic.invertedVariableTime) }
 
     package init?(bigEndian bytes: RawSpan) {
         guard let value = Generic(bigEndian: bytes) else { return nil }

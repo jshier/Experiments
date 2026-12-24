@@ -7,7 +7,7 @@ internal import Bytes
 //
 // What runs in constant time: everything touching d or k. HMAC over them is SHA (no data-dependent branches or
 // tables); k·G is `JacobianPoint.multiplyGenerator` (the comb where the curve has one, else `multiply`; ECKeys.swift
-// says how each was checked); k⁻¹ is Fermat's (`inverted`, branching only on the public exponent); r·d
+// says how each was checked); k⁻¹ is `inverted` (P-256: safegcd, fixed rounds and divsteps; P-384: Fermat's, branching only on the public exponent); r·d
 // and the sums are Montgomery arithmetic. A candidate k of 0 or n and above is rejected (RFC 6979's loop), and r or s
 // of 0 retried. A candidate is n or more with probability about 2⁻³² on P-256 ((2²⁵⁶ − n)/2²⁵⁶) and 2⁻¹⁹⁴ on P-384; r
 // or s is 0 with probability about 1/n. Each reveals only that it happened.

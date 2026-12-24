@@ -27,8 +27,21 @@ package enum SystemFile {
         return unsafe withCPath(path) { unsafe stat($0, &status) } == 0
     }
 
-    /// Reads `descriptor` to its end; stops at a line longer than `maximumLineByteCount`.
-    static func readAll(_ descriptor: Int32, maximumLineByteCount: Int = .max, into output: inout [UInt8]) -> CookieJar.LoadResult {
+    /// What tells a file from another, and from itself after someone wrote to it.
+    struct Identity: Equatable {
+        var device: Int32, inode: UInt64, size: Int64, seconds: Int, nanoseconds: Int
+    }
+
+    /// The regular file at `path`, or nil if there's none.
+    static func identity(_ path: [UInt8]) -> Identity? {
+        var status = stat()
+        // Safe: `path` is NUL-terminated and valid for the call, and `status` is one to fill.
+        guard unsafe withCPath(path, { unsafe stat($0, &status) }) == 0, status.st_mode & S_IFMT == S_IFREG else { return nil }
+        return Identity(device: status.st_dev, inode: status.st_ino, size: status.st_size, seconds: status.st_mtimespec.tv_sec, nanoseconds: status.st_mtimespec.tv_nsec)
+    }
+
+    /// Reads `descriptor` to its end; stops at a line longer than `maximumLineByteCount`, or past `maximumByteCount`.
+    static func readAll(_ descriptor: Int32, maximumLineByteCount: Int = .max, maximumByteCount: Int = .max, into output: inout [UInt8]) -> CookieJar.LoadResult {
         var status = stat()
         // Safe: `status` outlives the call.
         guard unsafe fstat(descriptor, &status) == 0 else { return .failed(errno) }
@@ -56,8 +69,9 @@ package enum SystemFile {
                     return .lineTooLong
                 }
             }
-            if isRegular, count < room { return .loaded }
-            room = max(16384, output.count)
+            if isRegular && count < room || output.count > maximumByteCount { return .loaded }
+            // (The system reads less than 2 GB at once.)
+            room = min(max(16384, output.count), 1 << 30)
         }
     }
 

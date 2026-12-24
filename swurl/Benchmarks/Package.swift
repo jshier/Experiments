@@ -52,6 +52,7 @@ let package = Package(
             dependencies: [
                 "CCurl",
                 "SwurlRequester",
+                .product(name: "SwurlCore", package: "swurl"),
                 .product(name: "AsyncHTTPClient", package: "async-http-client"),
                 .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),

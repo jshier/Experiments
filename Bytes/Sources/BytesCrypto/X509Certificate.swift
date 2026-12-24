@@ -882,8 +882,8 @@ public extension X509Certificate {
     /// Whether this certificate's signature verifies with `issuer`'s public key: RSA PKCS #1 v1.5
     /// (`sha1WithRSAEncryption`, `sha224WithRSAEncryption`, `sha256WithRSAEncryption`, `sha384WithRSAEncryption`,
     /// `sha512WithRSAEncryption`, their parameters `NULL` or absent) or RSASSA-PSS (SHA-256, SHA-384, or SHA-512 with
-    /// MGF1 over the same hash) with an RSA key of 1024 to 4096 bits, or ECDSA (`ecdsaWithSHA256`, `ecdsaWithSHA384`,
-    /// `ecdsaWithSHA512`) with a P-256 or P-384 key.
+    /// MGF1 over the same hash) with an RSA key of 1024 to 4096 bits, ECDSA (`ecdsaWithSHA256`, `ecdsaWithSHA384`,
+    /// `ecdsaWithSHA512`) with a P-256, P-384, or P-521 key, or Ed25519 (RFC 8410).
     ///
     /// Only the signature is checked: a chain needs the names, validity, and constraints checked too, and its root
     /// trusted by identity. Leaf → intermediate → root, as Apple's `.xip` archives carry theirs:
@@ -907,20 +907,29 @@ public extension X509Certificate {
     /// - Returns: `true` if the signature is valid; `false` for an invalid signature, an unsupported algorithm or key,
     ///   or a key that doesn't match the algorithm.
     func isSigned(by issuer: borrowing X509Certificate) -> Bool {
-        let algorithm = signatureAlgorithm
+        Self.isValidSignature(signature, layout.signatureAlgorithm, for: tbsCertificate, by: issuer)
+    }
+}
+
+extension X509Certificate {
+    /// Whether `signature` is `issuer`'s over `message`, as ``isSigned(by:)`` says: certificates and revocation lists are signed alike.
+    static func isValidSignature(
+        _ signature: RawSpan, _ signatureAlgorithm: borrowing X509Algorithm, for message: RawSpan, by issuer: borrowing X509Certificate
+    ) -> Bool {
+        let algorithm = ASN1ObjectIdentifier(validated: signatureAlgorithm.identifier)
         if let digestAlgorithm = RSA.DigestAlgorithm(signatureAlgorithm: algorithm) {
             // RFC 4055, 5: the parameters are NULL, and verifiers accept them absent too.
-            if let parameters = signatureAlgorithmParameters {
+            if let parameters = signatureAlgorithm.parameters {
                 guard parameters.byteCount == 2, parameters.byte(at: 0) == ASN1Tag.null.rawValue,
                       parameters.byte(at: 1) == 0 else { return false }
             }
             guard let key = try? RSA.PublicKey(certificate: issuer) else { return false }
-            return key.isValidSignature(signature, for: tbsCertificate, digestAlgorithm: digestAlgorithm)
+            return key.isValidSignature(signature, for: message, digestAlgorithm: digestAlgorithm)
         }
         if algorithm == .rsassaPSS {
             // RFC 4055, 3.1: RSASSA-PSS-params are required here. Accepted: SHA-256, SHA-384, or SHA-512, with MGF1
             // over the same hash (what certificates use; RFC 8017 recommends it), any salt length, the trailer 0xBC.
-            guard let element = signatureAlgorithmParameters,
+            guard let element = signatureAlgorithm.parameters,
                   let parameters = try? Self.pssParameters(element),
                   parameters.maskDigestAlgorithm == parameters.digestAlgorithm,
                   let key = try? RSA.PublicKey(certificate: issuer) else { return false }
@@ -928,7 +937,12 @@ public extension X509Certificate {
             case .sha256, .sha384, .sha512: break
             case .sha1, .sha224: return false
             }
-            return key.isValidPSSSignature(signature, for: tbsCertificate, parameters: parameters)
+            return key.isValidPSSSignature(signature, for: message, parameters: parameters)
+        }
+        if algorithm == .ed25519 {
+            // RFC 8410, 3: no parameters, in the signature's algorithm or the key's.
+            guard signatureAlgorithm.parameters == nil, let key = try? Ed25519.PublicKey(certificate: issuer) else { return false }
+            return key.isValidSignature(signature, for: message)
         }
         let digestAlgorithm: RSA.DigestAlgorithm
         switch algorithm {
@@ -939,7 +953,7 @@ public extension X509Certificate {
         }
         guard issuer.publicKeyAlgorithm == .ecPublicKey else { return false }
         var digestBytes = InlineArray<64, UInt8>(repeating: 0)
-        digestAlgorithm.hash(tbsCertificate, into: &digestBytes)
+        digestAlgorithm.hash(message, into: &digestBytes)
         let digest = digestBytes.span.bytes.extracting(first: digestAlgorithm.digestByteCount)
         switch issuer.namedCurve {
         case .prime256v1:
@@ -949,6 +963,10 @@ public extension X509Certificate {
         case .secp384r1:
             guard let key = try? P384.PublicKey(x963Representation: issuer.publicKey),
                   let value = try? P384.Signature(derRepresentation: signature) else { return false }
+            return key.isValidSignature(value, digest: digest)
+        case .secp521r1:
+            guard let key = try? P521.PublicKey(x963Representation: issuer.publicKey),
+                  let value = try? P521.Signature(derRepresentation: signature) else { return false }
             return key.isValidSignature(value, digest: digest)
         default:
             return false

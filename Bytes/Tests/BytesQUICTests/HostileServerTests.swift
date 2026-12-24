@@ -32,7 +32,7 @@ struct HostileServerTests {
         link.reads = false
         let id = link.client.openStream()!.rawValue
         #expect(link.deliver(frames: QUICTestServer.stream(id, [1], at: 0)) == nil)
-        #expect(link.deliver(frames: QUICTestServer.stream(id, [], at: 8 << 20 - 1, isFinal: true)) == nil)
+        #expect(link.deliver(frames: QUICTestServer.stream(id, [], at: UInt64(QUICConfiguration().streamReceiveWindow) - 1, isFinal: true)) == nil)
         #expect(link.deliver(frames: QUICTestServer.stream(id, [2], at: 100)) == nil)
         let early = QUICTestLink()
         #expect(early.run { $0.server.clientParameters != nil })
@@ -115,5 +115,81 @@ struct HostileServerTests {
         let link = QUICTestLink(options, network: seed < 8 ? .init() : .init(jitter: 3_000_000, loss: 200), seed: seed)
         #expect(link.connect())
         #expect(link.server.violations.isEmpty)
+    }
+}
+
+/// Packet numbers left out on purpose, and servers that acknowledge them (RFC 9000 §21.4).
+struct SkippedNumberTests {
+    /// Uploads until a number has been left out and a few more were sent.
+    private func linkPastSkip(seed: UInt64) -> QUICTestLink {
+        let link = QUICTestLink(seed: seed)
+        #expect(link.connect())
+        let id = link.client.openStream()!, bytes = SampleBytes.random(1 << 20, seed: seed)
+        var written = 0
+        let hasSkipped = link.run { link in
+            written += link.client.write(bytes.span.bytes.extracting(written...), to: id)
+            return link.client.skippedPacketCount == 1 && link.client.nextPacketNumber > link.client.skippedPacketNumber + 3
+        }
+        #expect(hasSkipped && link.client.error == nil)
+        return link
+    }
+
+    private func acknowledgement(_ ranges: Range<UInt64>...) -> [UInt8] {
+        var numbers = NumberRanges()
+        for range in ranges { numbers.insert(range) }
+        return QUICTestServer.acknowledgement(numbers)
+    }
+
+    @Test(arguments: 0..<8 as Range<UInt64>) func acknowledgingAllIsALie(seed: UInt64) {
+        let link = linkPastSkip(seed: seed)
+        #expect(link.deliver(frames: acknowledgement(0..<link.client.nextPacketNumber)) == .protocolError(.protocolViolation))
+    }
+
+    /// The lie comes second: nothing of the frame is believed, the true range before it neither.
+    @Test func lieInALaterRange() {
+        let link = linkPastSkip(seed: 1), skipped = link.client.skippedPacketNumber
+        let outstanding = link.client.recoveryState.bytesInFlight
+        #expect(outstanding > 0)
+        #expect(link.deliver(frames: acknowledgement(skipped..<(skipped + 1), (skipped + 2)..<link.client.nextPacketNumber)) == .protocolError(.protocolViolation))
+        let afterwards = link.client.recoveryState.bytesInFlight
+        #expect(afterwards == outstanding)
+    }
+
+    @Test func honestRangesAroundIt() {
+        let link = linkPastSkip(seed: 1), skipped = link.client.skippedPacketNumber
+        #expect(link.deliver(frames: acknowledgement(0..<skipped, (skipped + 1)..<link.client.nextPacketNumber)) == nil)
+    }
+
+    /// Every gap in what arrives on a clean network is a number left out, one at a time.
+    @Test(arguments: 0..<4 as Range<UInt64>) func onlyThoseAreMissing(seed: UInt64) {
+        let link = QUICTestLink(seed: seed)
+        #expect(link.connect())
+        let id = link.client.openStream()!, bytes = SampleBytes.random(3 << 20, seed: seed)
+        var written = 0
+        link.run { link in
+            written += link.client.write(bytes.span.bytes.extracting(written...), to: id)
+            return written == bytes.count && link.client.hasDeliveredEverything
+        }
+        let count = link.client.skippedPacketCount, missing = link.server.missingNumbers
+        #expect(link.client.error == nil && count >= 2)
+        #expect(missing.count == count && missing.last == link.client.skippedPacketNumber)
+    }
+
+    /// Keys updated as often as acknowledgements allow: numbers are left out around updates.
+    @Test(arguments: 0..<24 as Range<UInt64>) func withKeyUpdates(seed: UInt64) {
+        let link = QUICTestLink(seed: seed)
+        link.client.keyUpdateInterval = 1 + seed % 6
+        var updateCount = 0, phase = link.server.receivePhase
+        #expect(link.connect())
+        let id = link.client.openStream()!, bytes = SampleBytes.random(1 << 20, seed: seed)
+        var written = 0
+        link.run { link in
+            if link.server.receivePhase != phase { (updateCount, phase) = (updateCount + 1, link.server.receivePhase) }
+            written += link.client.write(bytes.span.bytes.extracting(written...), to: id)
+            return written == bytes.count && link.client.hasDeliveredEverything
+        }
+        let count = link.client.skippedPacketCount
+        #expect(link.client.error == nil && link.server.violations.isEmpty && written == bytes.count && count > 0)
+        #expect(updateCount >= 3, "\(updateCount)")
     }
 }

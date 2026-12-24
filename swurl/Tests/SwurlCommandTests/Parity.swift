@@ -37,6 +37,8 @@ struct Parity: Sendable, CustomTestStringConvertible {
         case meter
         /// Files' modification times are compared too.
         case times
+        /// Transfers side by side (`-Z`): what's sent and shown, in whatever order.
+        case unordered
     }
 
     /// One server's connections.
@@ -69,6 +71,12 @@ struct Parity: Sendable, CustomTestStringConvertible {
     }
 
     var testDescription: String { name }
+
+    func with(_ quirk: Quirk) -> Self {
+        var copy = self
+        copy.quirks.append(quirk)
+        return copy
+    }
 
     private static func split(_ command: String) -> [String] {
         var result: [String] = [], current = "", isQuoted = false, isOpen = false
@@ -168,16 +176,19 @@ struct ParityOutcome: Sendable {
 
 extension Parity {
     /// Runs both programs and records what differs.
-    func check(timeout: Int32 = 20000, sourceLocation: SourceLocation = #_sourceLocation) throws {
+    ///
+    /// - Parameter allowsFewer: Whether what's expected to differ may be the same.
+    func check(timeout: Int32 = 20000, allowsFewer: Bool = false, sourceLocation: SourceLocation = #_sourceLocation) throws {
         let curl = try run(#require(ParityPrograms.curl), timeout: timeout)
         let swurl = try run(#require(ParityPrograms.swurl), timeout: timeout)
         let expected = exception?.parts ?? []
         let parts = swurl.differences(from: curl)
         // Alike in that neither ended is no success.
         let isHung = curl.exitCode == ParityProcess.hung || swurl.exitCode == ParityProcess.hung
-        guard parts != expected || isHung else { return }
+        let allowsFewer = allowsFewer || exception?.isOccasional ?? false
+        guard isHung || (allowsFewer ? !parts.isSubset(of: expected) : parts != expected) else { return }
         var text = "\(name): \(arguments.map { $0.contains(" ") || $0.isEmpty ? "'\($0)'" : $0 }.joined(separator: " "))"
-        if !parts.isSuperset(of: expected) { text += "\nno longer differs: \(expected.subtracting(parts)) (\(exception?.reason ?? ""))" }
+        if !allowsFewer, !parts.isSuperset(of: expected) { text += "\nno longer differs: \(expected.subtracting(parts)) (\(exception?.reason ?? ""))" }
         if isHung { text += "\nhung: curl \(curl.exitCode), swurl \(swurl.exitCode)" }
         for part in [Parts.requests, .connections, .output, .messages, .files, .exitCode] where parts.subtracting(expected).contains(part) {
             text += "\n== \(part)\n-- curl:\n\(curl.text(of: part))\n-- swurl:\n\(swurl.text(of: part))"
@@ -244,18 +255,25 @@ extension Parity {
             var text = text
             for (name, value) in names where !value.isEmpty && !name.hasPrefix("{p") { text = text.replacing(value, with: name) }
             for (name, value) in names where !value.isEmpty { text = text.replacing(value, with: name) }
+            // (The connection's own port, in HAProxy's line.)
+            text = text.replacing(#/(PROXY TCP.*) \d+ \{/#) { "\($0.1) PORT {" }
             return Self.withoutProduct(text)
         }
         for server in running {
             // One that sent nothing isn't counted: whether the server ever saw it is a race its client can win.
             let connections = server.stop().filter { !$0.isEmpty }
             outcome.connections.append(connections.count)
-            outcome.requests.append(connections.map { normal(Self.requests(in: $0, headsOnly: quirks.contains { if case .unreadBody = $0 { true } else { false } })) })
+            outcome.requests.append(connections.map { normal(Self.judgingDigests(Self.requests(in: $0, headsOnly: quirks.contains { if case .unreadBody = $0 { true } else { false } }))) })
         }
         outcome.output = result.output.count < 1 << 16 ? bytes(normal(String(decoding: result.output, as: UTF8.self))) : result.output
-        outcome.messages = messages(normal(String(decoding: result.errors, as: UTF8.self)))
+        outcome.messages = messages(normal(Self.judgingDigests(String(decoding: result.errors, as: UTF8.self))))
         outcome.files = try Self.tree(root, normal, times: quirks.contains { if case .times = $0 { true } else { false } })
         outcome.exitCode = result.exitCode
+        if quirks.contains(where: { if case .unordered = $0 { true } else { false } }) {
+            outcome.requests = outcome.requests.map { $0.flatMap { $0.split(separator: "\n===\n").map(String.init) }.sorted() }
+            outcome.output = bytes(String(decoding: outcome.output, as: UTF8.self).split(separator: "\n").sorted().joined(separator: "\n"))
+            outcome.messages = outcome.messages.split(separator: "\n").sorted().joined(separator: "\n")
+        }
         return outcome
     }
 

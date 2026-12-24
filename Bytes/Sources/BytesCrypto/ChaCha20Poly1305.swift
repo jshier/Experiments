@@ -9,18 +9,18 @@ public import Bytes
 /// try aead.open(&message, nonce: nonce, authenticating: header, tag: tag.span.bytes)  // throws `.mismatch` if forged
 /// ```
 ///
-/// ChaCha20 runs eight blocks (512 bytes) at a time, then four, one block per lane of 16 state words
-/// (`SIMD8<UInt32>`, `SIMD4<UInt32>`), so each quarter round is vector adds, XORs, and rotates on every
-/// block; a 4×4 transpose per group of words puts each block's keystream back in order. Poly1305 works in
-/// radix 2^64 with 64 × 64 → 128-bit multiplies, as OpenSSL's 64-bit code.
+/// ChaCha20 runs several blocks at a time in vector lanes. With the `HardwareCrypto` trait it keeps every word twice, in the halves of
+/// a 64-bit lane, so that an XOR and its rotation are one `xar`: four or eight blocks a pass (`ChaCha20Pairs.swift`), Poly1305's
+/// products made between the rounds. Elsewhere one block takes a lane of 16 state words (`SIMD8<UInt32>`, then `SIMD4<UInt32>`), and a
+/// 4×4 transpose per group of words puts each block's keystream back in order. Poly1305 works in radix 2^64 with
+/// 64 × 64 → 128-bit multiplies, as OpenSSL's 64-bit code.
 ///
 /// Security: tested against all of Project Wycheproof's vectors for this AEAD (RFC 8439 §2.8.2's is its first) and
 /// CryptoKit; no table lookup or branch depends on the key or data (Poly1305's carries are 128-bit sums: written as
 /// `Bool`s they compiled to branches in some inlined copies; checked with `Tools/calls --branches` on `seal`, `open`,
 /// and `ChaCha20.seal`/`open`, 2026-11-29), and the tag is compared in constant time.
 ///
-/// Opening leaves a forged message as it was: messages under 512 bytes are authenticated before anything is decrypted; longer ones are decrypted while they're
-/// authenticated and encrypted back if the tag doesn't match, so don't read the buffer from elsewhere during the call.
+/// Opening leaves a forged message as it was: short messages (up to 511 bytes) are authenticated before anything is decrypted; longer ones are decrypted while they're authenticated and encrypted back if the tag doesn't match, so don't read the buffer from elsewhere during the call.
 /// A message is at most 2³² − 1 blocks (RFC 8439's limit, which keeps the 32-bit block counter from wrapping). Not
 /// independently audited.
 public struct ChaCha20Poly1305: Sendable {
@@ -70,6 +70,9 @@ public struct ChaCha20Poly1305: Sendable {
         precondition(message.byteCount <= Self.maximumMessageByteCount, "ChaCha20-Poly1305 messages are at most 2^32 - 1 blocks")
         let (n0, n1, n2) = Self.nonceWords(nonce)
         let count = message.byteCount
+        #if HardwareCrypto && arch(arm64) && !Portable
+        if ChaCha20.hasXAR, count >= 1 { return sealPairs(&message, nonce: (n0, n1, n2), authenticating: aad) }
+        #endif
         if count >= 1, count <= 192 {
             // The Poly1305 key (block 0) and the keystream (blocks 1–3) in one vector pass.
             let blocks = ChaCha20.blocks4(key: key, counter: 0, nonce: (n0, n1, n2))
@@ -111,6 +114,9 @@ public struct ChaCha20Poly1305: Sendable {
         guard tag.byteCount == 16, message.byteCount <= Self.maximumMessageByteCount else { throw .invalidValue }
         let (n0, n1, n2) = Self.nonceWords(nonce)
         let count = message.byteCount
+        #if HardwareCrypto && arch(arm64) && !Portable
+        if ChaCha20.hasXAR, count >= 1 { return try openPairs(&message, nonce: (n0, n1, n2), authenticating: aad, tag: tag) }
+        #endif
         if count >= 1, count <= 192 {
             // The Poly1305 key (block 0) and the keystream (blocks 1–3) in one vector pass; decrypted once checked.
             let blocks = ChaCha20.blocks4(key: key, counter: 0, nonce: (n0, n1, n2))
@@ -160,7 +166,7 @@ public struct ChaCha20Poly1305: Sendable {
 }
 
 /// The ChaCha20 stream cipher (RFC 8439, 2.3 and 2.4).
-enum ChaCha20 {
+package enum ChaCha20 {
     /// "expand 32-byte k".
     static var constants: (UInt32, UInt32, UInt32, UInt32) { (0x6170_7865, 0x3320_646E, 0x7962_2D32, 0x6B20_6574) }
 
@@ -168,28 +174,56 @@ enum ChaCha20 {
     /// code: four independent quarter rounds of one-cycle operations, a shorter chain than the vector pass's (an
     /// empty message sealed in 0.183 µs with this, 0.295 with the key from a vector pass), and it overlaps a short
     /// message's vector keystream.
+    @inline(__always)
     static func keyBlock(key: InlineArray<8, UInt32>, counter: UInt32, nonce: (UInt32, UInt32, UInt32)) -> (SIMD4<UInt32>, SIMD4<UInt32>) {
-        var state = InlineArray<16, UInt32>(repeating: 0)
         let c = constants
-        state[0] = c.0; state[1] = c.1; state[2] = c.2; state[3] = c.3
-        for index in 0..<8 {
-            state[4 &+ index] = key[index]
-        }
-        state[12] = counter; state[13] = nonce.0; state[14] = nonce.1; state[15] = nonce.2
-        var x = state
-        @inline(__always)
-        func quarter(_ a: Int, _ b: Int, _ c: Int, _ d: Int) {
-            x[a] &+= x[b]; x[d] ^= x[a]; x[d] = x[d].rotatedLeft(by: 16)
-            x[c] &+= x[d]; x[b] ^= x[c]; x[b] = x[b].rotatedLeft(by: 12)
-            x[a] &+= x[b]; x[d] ^= x[a]; x[d] = x[d].rotatedLeft(by: 8)
-            x[c] &+= x[d]; x[b] ^= x[c]; x[b] = x[b].rotatedLeft(by: 7)
-        }
+        // Locals, not an array: the sixteen words stay in registers.
+        var x0 = c.0, x1 = c.1, x2 = c.2, x3 = c.3, x4 = key[0], x5 = key[1], x6 = key[2], x7 = key[3]
+        var x8 = key[4], x9 = key[5], x10 = key[6], x11 = key[7], x12 = counter, x13 = nonce.0, x14 = nonce.1, x15 = nonce.2
         for _ in 0..<10 {
-            quarter(0, 4, 8, 12); quarter(1, 5, 9, 13); quarter(2, 6, 10, 14); quarter(3, 7, 11, 15)
-            quarter(0, 5, 10, 15); quarter(1, 6, 11, 12); quarter(2, 7, 8, 13); quarter(3, 4, 9, 14)
+            quarterRounds(&x0, &x1, &x2, &x3, &x4, &x5, &x6, &x7, &x8, &x9, &x10, &x11, &x12, &x13, &x14, &x15)
+            quarterRounds(&x0, &x1, &x2, &x3, &x5, &x6, &x7, &x4, &x10, &x11, &x8, &x9, &x15, &x12, &x13, &x14)
         }
-        return (SIMD4(x[0] &+ state[0], x[1] &+ state[1], x[2] &+ state[2], x[3] &+ state[3]),
-                SIMD4(x[4] &+ state[4], x[5] &+ state[5], x[6] &+ state[6], x[7] &+ state[7]))
+        return (SIMD4(x0 &+ c.0, x1 &+ c.1, x2 &+ c.2, x3 &+ c.3), SIMD4(x4 &+ key[0], x5 &+ key[1], x6 &+ key[2], x7 &+ key[3]))
+    }
+
+    /// The first two words of a keystream block, the first in the low half: ``keyBlock(key:counter:nonce:)`` without what only the
+    /// other words need, for QUIC's header protection masks.
+    @inline(__always)
+    static func firstWords(key: InlineArray<8, UInt32>, counter: UInt32, nonce: (UInt32, UInt32, UInt32)) -> UInt64 {
+        let c = constants
+        var x0 = c.0, x1 = c.1, x2 = c.2, x3 = c.3, x4 = key[0], x5 = key[1], x6 = key[2], x7 = key[3]
+        var x8 = key[4], x9 = key[5], x10 = key[6], x11 = key[7], x12 = counter, x13 = nonce.0, x14 = nonce.1, x15 = nonce.2
+        for _ in 0..<9 {
+            quarterRounds(&x0, &x1, &x2, &x3, &x4, &x5, &x6, &x7, &x8, &x9, &x10, &x11, &x12, &x13, &x14, &x15)
+            quarterRounds(&x0, &x1, &x2, &x3, &x5, &x6, &x7, &x4, &x10, &x11, &x8, &x9, &x15, &x12, &x13, &x14)
+        }
+        quarterRounds(&x0, &x1, &x2, &x3, &x4, &x5, &x6, &x7, &x8, &x9, &x10, &x11, &x12, &x13, &x14, &x15)
+        // The last diagonals, two of the four, as far as words 0 and 1 go.
+        x0 = x0 &+ x5
+        x1 = x1 &+ x6
+        x10 = x10 &+ (x15 ^ x0).rotatedLeft(by: 16)
+        x11 = x11 &+ (x12 ^ x1).rotatedLeft(by: 16)
+        x0 = x0 &+ (x5 ^ x10).rotatedLeft(by: 12)
+        x1 = x1 &+ (x6 ^ x11).rotatedLeft(by: 12)
+        return UInt64(x0 &+ c.0) | UInt64(x1 &+ c.1) &<< 32
+    }
+
+    /// Four quarter rounds of one block in scalar code, step by step.
+    @inline(__always)
+    static func quarterRounds(
+        _ a0: inout UInt32, _ a1: inout UInt32, _ a2: inout UInt32, _ a3: inout UInt32, _ b0: inout UInt32, _ b1: inout UInt32,
+        _ b2: inout UInt32, _ b3: inout UInt32, _ c0: inout UInt32, _ c1: inout UInt32, _ c2: inout UInt32, _ c3: inout UInt32,
+        _ d0: inout UInt32, _ d1: inout UInt32, _ d2: inout UInt32, _ d3: inout UInt32
+    ) {
+        a0 &+= b0; a1 &+= b1; a2 &+= b2; a3 &+= b3
+        d0 = (d0 ^ a0).rotatedLeft(by: 16); d1 = (d1 ^ a1).rotatedLeft(by: 16); d2 = (d2 ^ a2).rotatedLeft(by: 16); d3 = (d3 ^ a3).rotatedLeft(by: 16)
+        c0 &+= d0; c1 &+= d1; c2 &+= d2; c3 &+= d3
+        b0 = (b0 ^ c0).rotatedLeft(by: 12); b1 = (b1 ^ c1).rotatedLeft(by: 12); b2 = (b2 ^ c2).rotatedLeft(by: 12); b3 = (b3 ^ c3).rotatedLeft(by: 12)
+        a0 &+= b0; a1 &+= b1; a2 &+= b2; a3 &+= b3
+        d0 = (d0 ^ a0).rotatedLeft(by: 8); d1 = (d1 ^ a1).rotatedLeft(by: 8); d2 = (d2 ^ a2).rotatedLeft(by: 8); d3 = (d3 ^ a3).rotatedLeft(by: 8)
+        c0 &+= d0; c1 &+= d1; c2 &+= d2; c3 &+= d3
+        b0 = (b0 ^ c0).rotatedLeft(by: 7); b1 = (b1 ^ c1).rotatedLeft(by: 7); b2 = (b2 ^ c2).rotatedLeft(by: 7); b3 = (b3 ^ c3).rotatedLeft(by: 7)
     }
 
     @inline(__always)
@@ -306,17 +340,35 @@ enum ChaCha20 {
     }
 
     /// Encrypts `message` in place, adding the ciphertext to `mac`: ``xor(_:key:counter:nonce:)`` stitched
-    /// with Poly1305.
+    /// with Poly1305. For builds without `xar` (`pairs` otherwise), and the tests of `pairs`.
     @inline(never)
-    static func seal(_ message: inout MutableRawSpan, key: InlineArray<8, UInt32>, counter: UInt32, nonce: (UInt32, UInt32, UInt32), mac: inout Poly1305) {
+    package static func seal(_ message: inout MutableRawSpan, key: InlineArray<8, UInt32>, counter: UInt32, nonce: (UInt32, UInt32, UInt32), mac: inout Poly1305) {
         xor(&message, key: key, counter: counter, nonce: nonce, authenticating: &mac, sealing: true)
     }
 
     /// Decrypts `message` in place, adding the ciphertext to `mac` first: ``xor(_:key:counter:nonce:)`` stitched
-    /// with Poly1305.
+    /// with Poly1305. For builds without `xar`, as `seal`.
     @inline(never)
-    static func open(_ message: inout MutableRawSpan, key: InlineArray<8, UInt32>, counter: UInt32, nonce: (UInt32, UInt32, UInt32), mac: inout Poly1305) {
+    package static func open(_ message: inout MutableRawSpan, key: InlineArray<8, UInt32>, counter: UInt32, nonce: (UInt32, UInt32, UInt32), mac: inout Poly1305) {
         xor(&message, key: key, counter: counter, nonce: nonce, authenticating: &mac, sealing: false)
+    }
+
+    /// Encrypts or decrypts one lane's piece of a longer message, adding its ciphertext to `mac`, with whichever kernel this build has.
+    static func lane(
+        _ message: inout MutableRawSpan, key: InlineArray<8, UInt32>, counter: UInt32, nonce: (UInt32, UInt32, UInt32), mac: inout Poly1305,
+        sealing: Bool
+    ) {
+        #if HardwareCrypto && arch(arm64) && !Portable
+        if hasXAR {
+            pairs(&message, from: 0, authenticated: 0, Rows(key: key, nonce: nonce), counter: counter, mac: &mac, sealing: sealing)
+            return
+        }
+        #endif
+        if sealing {
+            seal(&message, key: key, counter: counter, nonce: nonce, mac: &mac)
+        } else {
+            open(&message, key: key, counter: counter, nonce: nonce, mac: &mac)
+        }
     }
 
     /// The ChaCha20 XOR with Poly1305 over the ciphertext stitched into it: Poly1305's multiplies are scalar
@@ -484,19 +536,21 @@ enum ChaCha20 {
     @inline(__always)
     static func xorChunks(_ message: inout MutableRawSpan, from offset: Int, count: Int,
                           _ blocks: borrowing InlineArray<16, SIMD4<UInt32>>, first: Int) {
+        // Through a span: indexed, the array was copied (256 bytes) for every chunk.
+        let keystream = blocks.span, chunks = blocks.count
+        precondition(offset >= 0 && count >= 0 && count <= message.byteCount &- offset, "Keystream past the message")
+        precondition(first >= 0 && count <= 16 &* (chunks &- first), "More bytes than keystream")
         var done = 0, chunk = first
         while count &- done >= 16 {
-            let words = message.bytes.load(fromByteOffset: offset &+ done, as: SIMD4<UInt32>.self)
-            #if _endian(little)
-            message.storeBytes(of: words ^ blocks[chunk], toByteOffset: offset &+ done, as: SIMD4<UInt32>.self)
-            #else
-            message.storeBytes(of: words ^ blocks[chunk].byteSwapped, toByteOffset: offset &+ done, as: SIMD4<UInt32>.self)
-            #endif
+            // Unsafe: unchecked. Safe: `chunk` has at least 16 of the `count` bytes checked above against both the array and the message.
+            xor16(&message, offset &+ done, unsafe keystream[unchecked: chunk])
             done &+= 16
             chunk &+= 1
         }
         if done < count {
-            xorPartialBlock(&message, at: offset &+ done, count: count &- done, bitCast(blocks[chunk].littleEndianBytes, to: SIMD16<UInt8>.self))
+            // Unsafe: unchecked. Safe: as above, with fewer than 16 bytes.
+            let last = unsafe keystream[unchecked: chunk]
+            xorPartialBlock(&message, at: offset &+ done, count: count &- done, bitCast(last.littleEndianBytes, to: SIMD16<UInt8>.self))
         }
     }
 
@@ -645,7 +699,7 @@ package struct Poly1305 {
 
     /// The MAC input's last block: the additional data's and the ciphertext's lengths.
     @inline(__always)
-    mutating func lengths(aad: Int, ciphertext: Int) {
+    package mutating func lengths(aad: Int, ciphertext: Int) {
         absorb(UInt64(aad), UInt64(ciphertext))
     }
 

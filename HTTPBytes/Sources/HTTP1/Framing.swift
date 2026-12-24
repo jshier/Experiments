@@ -172,14 +172,17 @@ public struct HTTP1Framing: Sendable {
     /// send it, and its framing would otherwise end up in the body), a repeated `chunked` is one, `identity` is no coding, and a
     /// coding nobody asked for is an error, not a body given as it is.
     ///
-    /// - Throws: ``HTTP1Error/unsupportedTransferCoding`` for a coding other than `chunked` and `identity`.
-    public func clientResponseBody(status: HTTPStatus, requestMethod: HTTPMethod) throws(HTTP1Error) -> HTTP1BodyLength {
+    /// - Parameter acceptsCodings: The request asked for others (`TE`), or the body is kept as it came: what's framed is then still coded.
+    /// - Throws: ``HTTP1Error/unsupportedTransferCoding`` for a coding other than `chunked` and `identity` that isn't accepted;
+    ///   ``HTTP1Error/invalidTransferEncoding`` for one that is, but comes after `chunked`.
+    public func clientResponseBody(status: HTTPStatus, requestMethod: HTTPMethod, acceptsCodings: Bool = false) throws(HTTP1Error) -> HTTP1BodyLength {
         if requestMethod == .head || status.kind == .informational || status == .noContent || status == .notModified {
             return .none
         }
         if requestMethod == .connect, status.kind == .successful { return .none }
         if hasTransferEncoding {
-            guard !hasUnknownCodings else { throw .unsupportedTransferCoding }
+            guard !hasUnknownCodings || acceptsCodings else { throw .unsupportedTransferCoding }
+            guard !hasUnknownCodings || !chunkedNotLast else { throw .invalidTransferEncoding }
             return endsInChunked ? .chunked : .untilClose
         }
         if let contentLength { return .length(contentLength) }

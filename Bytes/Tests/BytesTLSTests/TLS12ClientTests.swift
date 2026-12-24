@@ -83,16 +83,16 @@ private func outcome(_ options: TLS12TestServer.Options, _ configuration: TLSCli
             return options
         }
 
-        static func isECDSA(_ scheme: TLSSignatureScheme) -> Bool { scheme == .ecdsaP256SHA256 || scheme == .ecdsaP384SHA384 }
+        static func isECDSA(_ scheme: TLSSignatureScheme) -> Bool { scheme == .ecdsaP256SHA256 || scheme == .ecdsaP384SHA384 || scheme == .ecdsaP521SHA512 || scheme == .ed25519 }
 
         /// Every suite with every group, then every scheme with every kind of key that signs with it: an ECDSA key signs with
         /// either hash, whatever its curve, and the RSA key in either padding.
         static let all: [Case] = TLS12CipherSuite.allCases.flatMap { suite in
-            TLSNamedGroup.allCases.map { group in
+            TLSNamedGroup.allCases.filter { $0 != .x25519MLKEM768 }.map { group in
                 Case(suite: suite, group: group, identity: suite.isECDSA ? .p256 : .rsaSHA256, scheme: suite.isECDSA ? .ecdsaP256SHA256 : .rsaPSSSHA256)
             }
         } + TLSSignatureScheme.allCases.flatMap { scheme in
-            (isECDSA(scheme) ? [ServerIdentity.Kind.p256, .p384] : [.rsaSHA256]).map { identity in
+            (scheme == .ed25519 ? [ServerIdentity.Kind.ed25519] : isECDSA(scheme) ? [.p256, .p384, .p521] : scheme.isForPSSKey ? [.rsaPSSKeySHA256] : [.rsaSHA256]).map { identity in
                 Case(suite: isECDSA(scheme) ? .ecdheECDSAWithAES256GCMSHA384 : .ecdheRSAWithAES256GCMSHA384, group: .x25519, identity: identity, scheme: scheme)
             }
         }
@@ -294,6 +294,7 @@ private func outcome(_ options: TLS12TestServer.Options, _ configuration: TLSCli
             Rule("an ECDSA certificate for an RSA suite", ecdsaCertificate, .illegalParameter),
             Rule("explicit curve parameters", exchange { $0[0] = 1 }, .illegalParameter),
             Rule("a group not offered", exchange { $0[2] = 0x19 }, .illegalParameter),
+            Rule("the hybrid group, TLS 1.3's", exchange { $0.replaceSubrange(1..<3, with: [0x11, 0xEC]) }, .illegalParameter),
             Rule("a key of another group's length", exchange { $0[2] = 0x17 }, .illegalParameter),
             Rule("an empty key", exchange { $0.replaceSubrange(3..<36, with: [0]) }, .illegalParameter),
             Rule("another key than the one signed", exchange { $0[10] ^= 1 }, .decryptError),
@@ -920,4 +921,9 @@ private func connect(_ peer: inout Peer, recordLimit: UInt64? = nil) throws -> T
     @Test(arguments: 1..<TLSClientHandshakeTests.shards) func recordBytesChanged(shard: Int) throws {
         try TLS12ClientConnectionTests.recordBytesChanged(shard: shard)
     }
+}
+
+private extension TLSSignatureScheme {
+    /// The certificate says that the key is for PSS only.
+    var isForPSSKey: Bool { self == .rsaPSSKeySHA256 || self == .rsaPSSKeySHA384 || self == .rsaPSSKeySHA512 }
 }

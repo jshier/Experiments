@@ -50,6 +50,10 @@
 #   --require OPS comma-separated mnemonics that must all appear in an innermost loop (`ld3.16b,st4.16b`);
 #                 a mnemonic without its suffix matches every form (`zip` matches `zip1.16b`, `tbl` `tbl.16b`);
 #                 a verdict is an op too: `vector128` (a q-register `ldr` prints as `ldr`), `vector64`, `scalar`
+#                 and so are pairs that Apple's cores would run as one operation, found apart: `unfused-pmull` (a
+#                 product XORed into a sum by other than an `eor` right after it into its own register) and
+#                 `unfused-aese` (an `aesmc` not right after its `aese`), and `chained-aese`, two rounds in a row of one
+#                 block where other blocks' could overlap them; the mix counts them, too
 #   --forbid OPS  mnemonics that must not (`mov.b,ins,umov,bl`: `bl` doesn't match `tbl` or `blr`)
 #   --forbid-operand REGEX
 #                 a Perl regex no instruction of the passing innermost loop may have in its operands, as objdump

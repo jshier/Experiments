@@ -30,7 +30,7 @@ public struct HMAC<H: HashFunction>: Sendable {
     /// - Parameter key: The key, of any length (at least the digest's length is recommended).
     @export(implementation)
     public init(key: RawSpan) {
-        var padded = InlineArray<128, UInt8>(repeating: 0) // The largest block: SHA-512's.
+        var padded = InlineArray<144, UInt8>(repeating: 0) // The largest block: SHA3-224's.
         let blockByteCount = H.blockByteCount
         if key.byteCount > blockByteCount {
             var hash = H()

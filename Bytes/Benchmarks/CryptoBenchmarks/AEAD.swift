@@ -263,6 +263,15 @@ func registerAEADBenchmarks() {
             return opened == plaintext.count && output.prefix(opened).elementsEqual(plaintext)
         }
     }
+    // Records as small requests and answers are sent in: 10,000 sealed or opened, one at a time.
+    for size in [16, 40, 100, 200] {
+        for suite in [TLSCipherSuite.aes128GCMSHA256, .aes256GCMSHA384] {
+            let name = "\(size) B AES-\(suite == .aes128GCMSHA256 ? 128 : 256)-GCM (x10000): Bytes"
+            let fixture = Lazy { SmallRecordFixture(suite: suite, size: size) }
+            register("TLS seal \(name)", fixture, check: { _, count in count == size + 22 }) { f in f.seal() }
+            register("TLS open \(name)", fixture, check: { _, count in count == size }) { f in f.open() }
+        }
+    }
     for suite in [TLSCipherSuite.aes128GCMSHA256, .chaCha20Poly1305SHA256] {
         let name = suite == .aes128GCMSHA256 ? "AES-128-GCM" : "ChaCha20-Poly1305"
         for lanes in [1, 4, 8] {
@@ -286,6 +295,51 @@ func registerAEADBenchmarks() {
         }) { f in
             tlsOpenAll(f)
         }
+    }
+}
+
+/// One record of a few bytes, sealed and opened again and again.
+final class SmallRecordFixture {
+    let content: [UInt8], sealed: [UInt8]
+    let output = [UInt8](repeating: 0, count: 512)
+    let sealer: TLSRecordProtection, opener: TLSRecordProtection
+
+    init(suite: TLSCipherSuite, size: Int) {
+        let keys = TLSKeySchedule.applicationKeys(sharedSecret: [UInt8](repeating: 3, count: 32).span.bytes, suite: suite).server
+        let content = (0..<size).map { UInt8(truncatingIfNeeded: $0 &* 7) }
+        self.content = content
+        sealer = TLSRecordProtection(keys: keys)
+        opener = TLSRecordProtection(keys: keys)
+        var record = [UInt8](repeating: 0, count: size + 22), first = sealer
+        var span = record.mutableSpan
+        var raw = MutableRawSpan(mutating: &span)
+        _ = try! first.seal(content.span.bytes, type: .applicationData, into: &raw)
+        sealed = record
+    }
+
+    @inline(never)
+    func seal() -> Int {
+        var protection = sealer, count = 0, output = output
+        let content = content
+        var span = output.mutableSpan
+        var raw = MutableRawSpan(mutating: &span)
+        for _ in 0..<10000 { count = try! protection.seal(content.span.bytes, type: .applicationData, into: &raw) }
+        return count
+    }
+
+    @inline(never)
+    func open() -> Int {
+        var count = 0, output = output
+        let sealed = sealed
+        let record = sealed.span.bytes
+        var span = output.mutableSpan
+        var raw = MutableRawSpan(mutating: &span)
+        for _ in 0..<10000 {
+            // (Always the first record: a copy with its number.)
+            var protection = opener
+            count = try! protection.open(header: record.extracting(first: 5), body: record.extracting(droppingFirst: 5), into: &raw).count
+        }
+        return count
     }
 }
 

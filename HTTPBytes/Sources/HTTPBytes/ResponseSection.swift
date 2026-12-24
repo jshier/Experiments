@@ -50,8 +50,8 @@ package struct HTTPResponseSection: Sendable {
     /// The length a final head gives the response's body: `nil` if it doesn't, 0 for a response without one whatever the
     /// field says (to HEAD, 204, 304).
     package func bodyLength(isHead: Bool, isConnect: Bool) -> Int? {
-        if isHead || status == .noContent || status == .notModified { return 0 }
-        // A tunnel (RFC 9110 §8.6: a client ignores the field).
-        return isConnect && status.code < 300 ? nil : contentLength
+        // A tunnel, whatever the success (RFC 9110 §9.3.6, §8.6: a client ignores the field).
+        if isConnect, status.code < 300 { return nil }
+        return isHead || status == .noContent || status == .notModified ? 0 : contentLength
     }
 }

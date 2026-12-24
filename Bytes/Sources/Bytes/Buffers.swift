@@ -436,14 +436,15 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
     /// Creates an empty buffer.
     ///
     /// - Parameters:
-    ///   - capacity: The buffer's size in bytes. More than 0.
+    ///   - capacity: The buffer's size in bytes. One of 0 has no memory until ``reserveCapacity(_:)``.
     ///   - compactionThreshold: ``fill(_:)`` moves the unread bytes to the front first when fewer than this
     ///     many bytes are free at the end: by default, half the capacity (and still half after growing). Lower
     ///     means fewer moves and smaller fills.
     @inlinable
     public init(capacity: Int, compactingBelow compactionThreshold: Int? = nil) {
-        precondition(capacity > 0, "A buffer needs room")
-        unsafe _storage = .allocate(byteCount: capacity, alignment: 64)
+        precondition(capacity >= 0, "A buffer of less than nothing")
+        // (One that may never be used, or not before ``reserveCapacity(_:)``, costs no allocation.)
+        unsafe _storage = capacity > 0 ? .allocate(byteCount: capacity, alignment: 64) : UnsafeMutableRawBufferPointer(start: nil, count: 0)
         _capacity = capacity
         _compactionThreshold = compactionThreshold ?? capacity &>> 1
         _halfThreshold = compactionThreshold == nil
@@ -509,7 +510,8 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
         // Unsafe: copies the unread bytes between two allocations, then frees the old one. Safe: `_start ..< _end` is
         // within the old allocation and initialized, `count` bytes fit in the new one (it's larger), and nothing
         // refers to the old one past this point (spans over it borrowed `self`, which this call holds `inout`).
-        unsafe bigger.baseAddress!.copyMemory(from: _storage.baseAddress!.advanced(by: _start), byteCount: count)
+        // (There's no old one if its capacity was 0.)
+        if let old = unsafe _storage.baseAddress { unsafe bigger.baseAddress!.copyMemory(from: old.advanced(by: _start), byteCount: count) }
         unsafe _storage.deallocate()
         unsafe _storage = bigger
         _capacity = minimumCapacity

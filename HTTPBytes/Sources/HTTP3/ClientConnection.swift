@@ -51,6 +51,9 @@ public import HTTPBytes
 /// **Memory** is allocated when the connection is made, and grows to the largest field sections and the most requests it has had
 /// at once: nothing per frame, nor per request after the first few.
 public struct HTTP3ClientConnection: ~Copyable {
+    /// (Kilobytes, asked at every step.)
+    private let staysInPlace = StaysInPlace()
+
     /// What waits to be written on a stream.
     struct Output: ~Copyable {
         var id: UInt64
@@ -201,6 +204,8 @@ public struct HTTP3ClientConnection: ~Copyable {
     public internal(set) var peerSettings = HTTP3Settings()
     /// Whether the server's SETTINGS have arrived. Requests needn't wait for them.
     public internal(set) var hasPeerSettings = false
+    /// Those of an earlier connection, which this one's may not fall short of.
+    var rememberedSettings: HTTP3Settings?
     /// Why the connection failed, if it did: a connection error.
     public internal(set) var failure: HTTP3Error?
     /// The requests open: those with a response still to end, or a request still to be written.

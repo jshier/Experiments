@@ -61,6 +61,8 @@ struct HTTP3Script: Sendable, CustomTestStringConvertible {
     // MARK: Cases
 
     static let large = "-T large", largeByteCount = 1_500_000
+    /// The same in memory: `-d` reads the file.
+    static let inMemory = "-d @large"
     static let cases: [HTTP3Script] = [
         HTTP3Script("a response", "", [[settings, .waitForRequestEnd, ok]], exits: 0, "ok", closesWith: 0x100),
         HTTP3Script("a response, and the end of the connection with it", "", [[settings, .waitForRequestEnd, .frames(together)]], exits: 0, "ok"),
@@ -70,7 +72,7 @@ struct HTTP3Script: Sendable, CustomTestStringConvertible {
                     exits: 95, "ok"),
         HTTP3Script("closed before an answer", "", [[settings, .waitForRequestEnd, .close(code: 2)]], exits: 95),
         // (A server's words, with what would clear a terminal's screen.)
-        HTTP3Script("closed by the transport", "", [[settings, .waitForRequestEnd, .frames([0x1C, 0x01, 0, 4, 0x1B, 0x5B, 0x32, 0x4A])]], exits: 96),
+        HTTP3Script("closed by the transport", "", [[settings, .waitForRequestEnd, .frames([0x1C, 0x01, 0, 4, 0x1B, 0x5B, 0x32, 0x4A])]], exits: 56),
         HTTP3Script("frames out of order: the server is told", "", [[settings, .waitForRequestEnd, .send([0, 0], on: 0, isFinal: false)]],
                     exits: 95, closesWith: 0x105),
         HTTP3Script("another protocol", "", [[]], applicationProtocol: "h2", exits: 35),
@@ -85,6 +87,10 @@ struct HTTP3Script: Sendable, CustomTestStringConvertible {
         HTTP3Script("an early success, the rest refused", large, [[settings, .waitForRequest, ok, .waitForDelivery, .stopSending(0, code: 2)]],
                     streamWindow: 100_000, exits: 95, "ok"),
         HTTP3Script("refused, then a success", large, [[settings, .waitForRequest, .stopSending(0, code: 2), .waitForDelivery, ok]], exits: 95, "ok"),
+        HTTP3Script("an early success, and all of a body from memory", inMemory, [[settings, .waitForRequest, ok]], exits: 0, "ok", uploads: largeByteCount),
+        HTTP3Script("an early success, the rest of a body from memory not wanted", inMemory, [[settings, .waitForRequest, ok, .waitForDelivery, .stopSending(0, code: 0)]],
+                    streamWindow: 100_000, exits: 0, "ok"),
+        HTTP3Script("a body from memory refused, then a success", inMemory, [[settings, .waitForRequest, .stopSending(0, code: 2), .waitForDelivery, ok]], exits: 95, "ok"),
     ]
 
     /// Those that end when their time does.

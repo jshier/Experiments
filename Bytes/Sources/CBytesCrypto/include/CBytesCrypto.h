@@ -93,6 +93,36 @@ BYTES_CRYPTO_INLINE bytes_crypto_u32x4 bytes_sha1su1(bytes_crypto_u32x4 tw, byte
     return (bytes_crypto_u32x4)vsha1su1q_u32((uint32x4_t)tw, (uint32x4_t)w3);
 }
 
+// SHA-1's round instructions with E as a vector (in lane 0) and ABCD written in place, as `bytes_sha256h_into` is: E stays
+// in the vector register `sha1h` writes it to and is added to the chaining value there (as `uint32_t`, LLVM moved it through
+// a general register and back, on the chain into the next block's first round); and the round runs on ABCD's own register,
+// not on a copy made just before.
+
+/// `sha1h` on lane 0 of `abcd`: A rotated left by 30, in lane 0 of a vector whose other lanes are zero.
+BYTES_CRYPTO_INLINE bytes_crypto_u32x4 bytes_sha1h_lane(bytes_crypto_u32x4 abcd) {
+    bytes_crypto_u32x4 e;
+    __asm__("sha1h %s0, %s1" : "=w"(e) : "w"(abcd));
+    return e;
+}
+
+/// `sha1c` written over `abcd`'s register, E in lane 0 of `e`.
+BYTES_CRYPTO_INLINE bytes_crypto_u32x4 bytes_sha1c_into(bytes_crypto_u32x4 abcd, bytes_crypto_u32x4 e, bytes_crypto_u32x4 wk) {
+    __asm__("sha1c %q0, %s1, %2.4s" : "+w"(abcd) : "w"(e), "w"(wk));
+    return abcd;
+}
+
+/// `sha1p` written over `abcd`'s register, E in lane 0 of `e`.
+BYTES_CRYPTO_INLINE bytes_crypto_u32x4 bytes_sha1p_into(bytes_crypto_u32x4 abcd, bytes_crypto_u32x4 e, bytes_crypto_u32x4 wk) {
+    __asm__("sha1p %q0, %s1, %2.4s" : "+w"(abcd) : "w"(e), "w"(wk));
+    return abcd;
+}
+
+/// `sha1m` written over `abcd`'s register, E in lane 0 of `e`.
+BYTES_CRYPTO_INLINE bytes_crypto_u32x4 bytes_sha1m_into(bytes_crypto_u32x4 abcd, bytes_crypto_u32x4 e, bytes_crypto_u32x4 wk) {
+    __asm__("sha1m %q0, %s1, %2.4s" : "+w"(abcd) : "w"(e), "w"(wk));
+    return abcd;
+}
+
 // MARK: SHA-256
 
 /// `sha256h`: four rounds, updating ABCD. `abcd` and `efgh` are SHA-256's eight state words and `wk` four message
@@ -105,6 +135,22 @@ BYTES_CRYPTO_INLINE bytes_crypto_u32x4 bytes_sha256h(bytes_crypto_u32x4 abcd, by
 /// `sha256h2`: four rounds, updating EFGH: pass the old ABCD (not the one `sha256h` returned) with the same `wk`.
 BYTES_CRYPTO_INLINE bytes_crypto_u32x4 bytes_sha256h2(bytes_crypto_u32x4 efgh, bytes_crypto_u32x4 abcd, bytes_crypto_u32x4 wk) {
     return (bytes_crypto_u32x4)vsha256h2q_u32((uint32x4_t)efgh, (uint32x4_t)abcd, (uint32x4_t)wk);
+}
+
+/// `sha256h` written over `abcd`'s register, as `bytes_sha256h2_into` is over `efgh`'s: four rounds' new ABCD. Each
+/// instruction reads its other state half one cycle later than its own (5 cycles against 4, M1 Max), so a block's floor is
+/// 16 quads of 5 cycles, met only when neither result is copied after it is made. With the intrinsics LLVM runs
+/// `sha256h` on a fresh copy of ABCD and moves the result back, on that chain (93 cycles a block against 83); with both
+/// instructions in place, the one copy a quad needs (the old ABCD, for `sha256h2`) is made before them, off the chain.
+BYTES_CRYPTO_INLINE bytes_crypto_u32x4 bytes_sha256h_into(bytes_crypto_u32x4 abcd, bytes_crypto_u32x4 efgh, bytes_crypto_u32x4 wk) {
+    __asm__("sha256h %q0, %q1, %2.4s" : "+w"(abcd) : "w"(efgh), "w"(wk));
+    return abcd;
+}
+
+/// `sha256h2` written over `efgh`'s register: pass the old ABCD (not the one `sha256h` returned) with the same `wk`.
+BYTES_CRYPTO_INLINE bytes_crypto_u32x4 bytes_sha256h2_into(bytes_crypto_u32x4 efgh, bytes_crypto_u32x4 abcd, bytes_crypto_u32x4 wk) {
+    __asm__("sha256h2 %q0, %q1, %2.4s" : "+w"(efgh) : "w"(abcd), "w"(wk));
+    return efgh;
 }
 
 /// `sha256su0`: the first half of the message schedule update (the schedule expands the block's 16 message words into
@@ -180,6 +226,21 @@ BYTES_CRYPTO_INLINE bytes_crypto_u8x16 bytes_ext8(bytes_crypto_u8x16 a, bytes_cr
     return (bytes_crypto_u8x16)vextq_u8((uint8x16_t)a, (uint8x16_t)b, 8);
 }
 
+/// `trn1`: words 0 of `a` and `b`, then words 2 of both (Swift's lanes, picked one by one, compiled to a lane insert each).
+BYTES_CRYPTO_INLINE bytes_crypto_u32x4 bytes_trn1_words(bytes_crypto_u32x4 a, bytes_crypto_u32x4 b) {
+    return (bytes_crypto_u32x4)vtrn1q_u32((uint32x4_t)a, (uint32x4_t)b);
+}
+
+/// `zip1`: the low halves of `a` and `b`.
+BYTES_CRYPTO_INLINE bytes_crypto_u32x4 bytes_low_halves(bytes_crypto_u32x4 a, bytes_crypto_u32x4 b) {
+    return (bytes_crypto_u32x4)vzip1q_u64((uint64x2_t)a, (uint64x2_t)b);
+}
+
+/// `zip2`: the high halves of `a` and `b`.
+BYTES_CRYPTO_INLINE bytes_crypto_u32x4 bytes_high_halves(bytes_crypto_u32x4 a, bytes_crypto_u32x4 b) {
+    return (bytes_crypto_u32x4)vzip2q_u64((uint64x2_t)a, (uint64x2_t)b);
+}
+
 /// `rev64`: each 64-bit word's bytes reversed, kept as bytes. With `ext` by 8 it reverses a whole 16-byte block, which
 /// is how a GHASH block arrives in GCM's byte order.
 BYTES_CRYPTO_INLINE bytes_crypto_u8x16 bytes_rev64(bytes_crypto_u8x16 bytes) {
@@ -219,6 +280,226 @@ BYTES_CRYPTO_INLINE bytes_crypto_u64x2 bytes_pmull_high(bytes_crypto_u64x2 a, by
 BYTES_CRYPTO_EOR3_INLINE bytes_crypto_u64x2 bytes_eor3(bytes_crypto_u64x2 a, bytes_crypto_u64x2 b, bytes_crypto_u64x2 c) {
     return (bytes_crypto_u64x2)veor3q_u64((uint64x2_t)a, (uint64x2_t)b, (uint64x2_t)c);
 }
+
+// MARK: SHA-3
+
+// The other three of the SHA-3 extension's four instructions (`eor3` is above, and `BYTES_CRYPTO_HAS_EOR3` says whether
+// the build has them all). Each works on two independent 64-bit lanes: two Keccak states a register.
+
+/// `rax1`: a ⊕ (b rotated left by 1), each 64-bit lane: a column's change in Keccak's θ, from its neighbours' parities.
+BYTES_CRYPTO_EOR3_INLINE bytes_crypto_u64x2 bytes_rax1(bytes_crypto_u64x2 a, bytes_crypto_u64x2 b) {
+    return (bytes_crypto_u64x2)vrax1q_u64((uint64x2_t)a, (uint64x2_t)b);
+}
+
+/// `bcax`: a ⊕ (b & ~c): Keccak's χ, one lane.
+BYTES_CRYPTO_EOR3_INLINE bytes_crypto_u64x2 bytes_bcax(bytes_crypto_u64x2 a, bytes_crypto_u64x2 b, bytes_crypto_u64x2 c) {
+    return (bytes_crypto_u64x2)vbcaxq_u64((uint64x2_t)a, (uint64x2_t)b, (uint64x2_t)c);
+}
+
+// `xar`: (a ⊕ b) rotated left by `n` (the instruction's own count is to the right: 64 − n), Keccak's θ and ρ on one lane.
+// The count is part of the instruction, so each of Keccak's 24 has a function: `bytes_xar_1`, …
+#define BYTES_CRYPTO_XAR(n) \
+    BYTES_CRYPTO_EOR3_INLINE bytes_crypto_u64x2 bytes_xar_##n(bytes_crypto_u64x2 a, bytes_crypto_u64x2 b) { \
+        return (bytes_crypto_u64x2)vxarq_u64((uint64x2_t)a, (uint64x2_t)b, 64 - n); \
+    }
+BYTES_CRYPTO_XAR(1) BYTES_CRYPTO_XAR(2) BYTES_CRYPTO_XAR(3) BYTES_CRYPTO_XAR(6) BYTES_CRYPTO_XAR(8) BYTES_CRYPTO_XAR(10)
+BYTES_CRYPTO_XAR(14) BYTES_CRYPTO_XAR(15) BYTES_CRYPTO_XAR(18) BYTES_CRYPTO_XAR(20) BYTES_CRYPTO_XAR(21) BYTES_CRYPTO_XAR(25)
+BYTES_CRYPTO_XAR(27) BYTES_CRYPTO_XAR(28) BYTES_CRYPTO_XAR(36) BYTES_CRYPTO_XAR(39) BYTES_CRYPTO_XAR(41) BYTES_CRYPTO_XAR(43)
+BYTES_CRYPTO_XAR(44) BYTES_CRYPTO_XAR(45) BYTES_CRYPTO_XAR(55) BYTES_CRYPTO_XAR(56) BYTES_CRYPTO_XAR(61) BYTES_CRYPTO_XAR(62)
+#undef BYTES_CRYPTO_XAR
+
+/// `eor`: `product` ⊕ `sum`, written over `product`'s register. On Apple's cores a `pmull` or `pmull2` and the `eor` right
+/// after it are one operation, with a `pmull`'s latency, if the `eor` overwrites the product's register, and two
+/// otherwise (`eor3` never fuses). As `^` LLVM is as likely to overwrite the sum's; tied operands are the one way to say
+/// which.
+BYTES_CRYPTO_INLINE bytes_crypto_u64x2 bytes_eor_into(bytes_crypto_u64x2 product, bytes_crypto_u64x2 sum) {
+    __asm__("eor %0.16b, %0.16b, %1.16b" : "+w"(product) : "w"(sum));
+    return product;
+}
+
+/// `add`: four 32-bit sums, written over `a`'s register. ChaCha20's four-block passes fill all 32 vector registers: with `&+` LLVM
+/// gives some sums a new register, and spills and copies others to have one (59 loads, stores, and moves a double round).
+BYTES_CRYPTO_INLINE bytes_crypto_u32x4 bytes_add_into(bytes_crypto_u32x4 a, bytes_crypto_u32x4 b) {
+    __asm__("add %0.4s, %0.4s, %1.4s" : "+w"(a) : "w"(b));
+    return a;
+}
+
+/// `xar`: `a` ⊕ `b`, each 64-bit lane then rotated left by 16 (right by 48), written over `a`'s register: one instruction, one
+/// vector operation. ChaCha20 keeps every 32-bit word twice in a 64-bit lane, and a 64-bit rotation of two equal halves rotates
+/// both of them. There is one wrapper for each of ChaCha20's distances because the instruction encodes it. Only with
+/// `BYTES_CRYPTO_HAS_EOR3` (the SHA-3 extension has both).
+BYTES_CRYPTO_EOR3_INLINE bytes_crypto_u32x4 bytes_xar_left16_into(bytes_crypto_u32x4 a, bytes_crypto_u32x4 b) {
+    __asm__("xar %0.2d, %0.2d, %1.2d, #48" : "+w"(a) : "w"(b));
+    return a;
+}
+
+/// `xar`, rotating left by 12.
+BYTES_CRYPTO_EOR3_INLINE bytes_crypto_u32x4 bytes_xar_left12_into(bytes_crypto_u32x4 a, bytes_crypto_u32x4 b) {
+    __asm__("xar %0.2d, %0.2d, %1.2d, #52" : "+w"(a) : "w"(b));
+    return a;
+}
+
+/// `xar`, rotating left by 8.
+BYTES_CRYPTO_EOR3_INLINE bytes_crypto_u32x4 bytes_xar_left8_into(bytes_crypto_u32x4 a, bytes_crypto_u32x4 b) {
+    __asm__("xar %0.2d, %0.2d, %1.2d, #56" : "+w"(a) : "w"(b));
+    return a;
+}
+
+/// `xar`, rotating left by 7.
+BYTES_CRYPTO_EOR3_INLINE bytes_crypto_u32x4 bytes_xar_left7_into(bytes_crypto_u32x4 a, bytes_crypto_u32x4 b) {
+    __asm__("xar %0.2d, %0.2d, %1.2d, #57" : "+w"(a) : "w"(b));
+    return a;
+}
+
+// No instructions, only what LLVM may assume: each value goes in and comes out of an empty piece of assembly, so what
+// computes them stays before it and what uses them after it. LLVM's scheduler otherwise undoes the interleaving of
+// AES rounds and GHASH that AES-GCM's batch loops are written for (`AESGCM.stitchGroups`).
+
+/// `a`, in a vector register: not a lane at a time through general registers, or loaded in halves.
+BYTES_CRYPTO_INLINE bytes_crypto_u64x2 bytes_in_register(bytes_crypto_u64x2 a) {
+    __asm__("" : "+w"(a));
+    return a;
+}
+
+/// `a`, in a vector register of its own: a copy where `a` is used again, which LLVM must make before the value it copies is
+/// overwritten (SHA-256's old ABCD for `sha256h2`, so that `sha256h` runs in place: `bytes_sha256h_into`).
+BYTES_CRYPTO_INLINE bytes_crypto_u32x4 bytes_in_register_words(bytes_crypto_u32x4 a) {
+    __asm__("" : "+w"(a));
+    return a;
+}
+
+/// `index`, as a number LLVM knows nothing about. Passed through this in each turn of a loop, a table's index keeps the loads
+/// that use it where they are: LLVM otherwise loads a constant table's vectors before the loop, and spills them when they're more
+/// than the registers (SHA-512's 40).
+BYTES_CRYPTO_INLINE long bytes_opaque_index(long index) {
+    __asm__("" : "+r"(index));
+    return index;
+}
+
+/// Whatever computes any of the eight comes before whatever uses any of them afterwards.
+BYTES_CRYPTO_INLINE void bytes_in_order8(
+    bytes_crypto_u8x16 *a, bytes_crypto_u8x16 *b, bytes_crypto_u8x16 *c, bytes_crypto_u8x16 *d,
+    bytes_crypto_u8x16 *e, bytes_crypto_u8x16 *f, bytes_crypto_u8x16 *g, bytes_crypto_u8x16 *h
+) {
+    __asm__("" : "+w"(*a), "+w"(*b), "+w"(*c), "+w"(*d), "+w"(*e), "+w"(*f), "+w"(*g), "+w"(*h));
+}
+
+/// `bytes_in_order8` for nine.
+BYTES_CRYPTO_INLINE void bytes_in_order9(
+    bytes_crypto_u8x16 *a, bytes_crypto_u8x16 *b, bytes_crypto_u8x16 *c, bytes_crypto_u8x16 *d, bytes_crypto_u8x16 *e,
+    bytes_crypto_u8x16 *f, bytes_crypto_u8x16 *g, bytes_crypto_u8x16 *h, bytes_crypto_u8x16 *i
+) {
+    __asm__("" : "+w"(*a), "+w"(*b), "+w"(*c), "+w"(*d), "+w"(*e), "+w"(*f), "+w"(*g), "+w"(*h), "+w"(*i));
+}
+
+/// `bytes_in_order8` for eight vectors of 32-bit words.
+BYTES_CRYPTO_INLINE void bytes_in_order8_words(
+    bytes_crypto_u32x4 *a, bytes_crypto_u32x4 *b, bytes_crypto_u32x4 *c, bytes_crypto_u32x4 *d,
+    bytes_crypto_u32x4 *e, bytes_crypto_u32x4 *f, bytes_crypto_u32x4 *g, bytes_crypto_u32x4 *h
+) {
+    __asm__("" : "+w"(*a), "+w"(*b), "+w"(*c), "+w"(*d), "+w"(*e), "+w"(*f), "+w"(*g), "+w"(*h));
+}
+
+/// `bytes_in_order8` for eight AES states and GHASH's four sums.
+BYTES_CRYPTO_INLINE void bytes_in_order12(
+    bytes_crypto_u8x16 *a, bytes_crypto_u8x16 *b, bytes_crypto_u8x16 *c, bytes_crypto_u8x16 *d,
+    bytes_crypto_u8x16 *e, bytes_crypto_u8x16 *f, bytes_crypto_u8x16 *g, bytes_crypto_u8x16 *h,
+    bytes_crypto_u64x2 *i, bytes_crypto_u64x2 *j, bytes_crypto_u64x2 *k, bytes_crypto_u64x2 *l
+) {
+    __asm__("" : "+w"(*a), "+w"(*b), "+w"(*c), "+w"(*d), "+w"(*e), "+w"(*f), "+w"(*g), "+w"(*h),
+                 "+w"(*i), "+w"(*j), "+w"(*k), "+w"(*l));
+}
+
+// MARK: ML-KEM
+
+// Arithmetic on eight 16-bit lanes that Swift's SIMD types don't name, and rearrangements of lanes that Swift compiles
+// to moves through general registers. (`mul` and `mls` are `&*` and `&-` in Swift.)
+
+/// Eight signed 16-bit words, imported into Swift as `SIMD8<Int16>`.
+typedef int16_t bytes_crypto_s16x8 __attribute__((ext_vector_type(8)));
+/// Four signed 32-bit words, imported into Swift as `SIMD4<Int32>`.
+typedef int32_t bytes_crypto_s32x4 __attribute__((ext_vector_type(4)));
+
+/// `sqrdmulh`: round(2ab / 2¹⁶), each lane.
+BYTES_CRYPTO_INLINE bytes_crypto_s16x8 bytes_sqrdmulh(bytes_crypto_s16x8 a, bytes_crypto_s16x8 b) {
+    return (bytes_crypto_s16x8)vqrdmulhq_s16((int16x8_t)a, (int16x8_t)b);
+}
+
+/// `sqdmulh`: 2ab / 2¹⁶ rounded down, each lane.
+BYTES_CRYPTO_INLINE bytes_crypto_s16x8 bytes_sqdmulh(bytes_crypto_s16x8 a, bytes_crypto_s16x8 b) {
+    return (bytes_crypto_s16x8)vqdmulhq_s16((int16x8_t)a, (int16x8_t)b);
+}
+
+/// `smull`: the four low lanes' products, 32 bits each.
+BYTES_CRYPTO_INLINE bytes_crypto_s32x4 bytes_smull_low(bytes_crypto_s16x8 a, bytes_crypto_s16x8 b) {
+    return (bytes_crypto_s32x4)vmull_s16(vget_low_s16((int16x8_t)a), vget_low_s16((int16x8_t)b));
+}
+
+/// `smull2`: the four high lanes' products.
+BYTES_CRYPTO_INLINE bytes_crypto_s32x4 bytes_smull_high(bytes_crypto_s16x8 a, bytes_crypto_s16x8 b) {
+    return (bytes_crypto_s32x4)vmull_high_s16((int16x8_t)a, (int16x8_t)b);
+}
+
+/// `smlal`: the four low lanes' products added to `sum`.
+BYTES_CRYPTO_INLINE bytes_crypto_s32x4 bytes_smlal_low(bytes_crypto_s32x4 sum, bytes_crypto_s16x8 a, bytes_crypto_s16x8 b) {
+    return (bytes_crypto_s32x4)vmlal_s16((int32x4_t)sum, vget_low_s16((int16x8_t)a), vget_low_s16((int16x8_t)b));
+}
+
+/// `smlal2`: the four high lanes' products added to `sum`.
+BYTES_CRYPTO_INLINE bytes_crypto_s32x4 bytes_smlal_high(bytes_crypto_s32x4 sum, bytes_crypto_s16x8 a, bytes_crypto_s16x8 b) {
+    return (bytes_crypto_s32x4)vmlal_high_s16((int32x4_t)sum, (int16x8_t)a, (int16x8_t)b);
+}
+
+/// `uzp1` and `uzp2`: the even lanes of `a`, then of `b`; the odd ones.
+BYTES_CRYPTO_INLINE bytes_crypto_s16x8 bytes_uzp1_16(bytes_crypto_s16x8 a, bytes_crypto_s16x8 b) {
+    return (bytes_crypto_s16x8)vuzp1q_s16((int16x8_t)a, (int16x8_t)b);
+}
+BYTES_CRYPTO_INLINE bytes_crypto_s16x8 bytes_uzp2_16(bytes_crypto_s16x8 a, bytes_crypto_s16x8 b) {
+    return (bytes_crypto_s16x8)vuzp2q_s16((int16x8_t)a, (int16x8_t)b);
+}
+
+/// `zip1` and `zip2`: `a`'s and `b`'s lanes alternately, from their low halves; from their high ones.
+BYTES_CRYPTO_INLINE bytes_crypto_s16x8 bytes_zip1_16(bytes_crypto_s16x8 a, bytes_crypto_s16x8 b) {
+    return (bytes_crypto_s16x8)vzip1q_s16((int16x8_t)a, (int16x8_t)b);
+}
+BYTES_CRYPTO_INLINE bytes_crypto_s16x8 bytes_zip2_16(bytes_crypto_s16x8 a, bytes_crypto_s16x8 b) {
+    return (bytes_crypto_s16x8)vzip2q_s16((int16x8_t)a, (int16x8_t)b);
+}
+
+/// The same of bytes.
+BYTES_CRYPTO_INLINE bytes_crypto_u8x16 bytes_zip1_8(bytes_crypto_u8x16 a, bytes_crypto_u8x16 b) {
+    return (bytes_crypto_u8x16)vzip1q_u8((uint8x16_t)a, (uint8x16_t)b);
+}
+BYTES_CRYPTO_INLINE bytes_crypto_u8x16 bytes_zip2_8(bytes_crypto_u8x16 a, bytes_crypto_u8x16 b) {
+    return (bytes_crypto_u8x16)vzip2q_u8((uint8x16_t)a, (uint8x16_t)b);
+}
+
+/// `trn1` and `trn2` on pairs of lanes (32 bits) and on fours (64): the steps that transpose a 4 × 4 matrix of pairs.
+BYTES_CRYPTO_INLINE bytes_crypto_s16x8 bytes_trn1_32(bytes_crypto_s16x8 a, bytes_crypto_s16x8 b) {
+    return (bytes_crypto_s16x8)vtrn1q_s32((int32x4_t)a, (int32x4_t)b);
+}
+BYTES_CRYPTO_INLINE bytes_crypto_s16x8 bytes_trn2_32(bytes_crypto_s16x8 a, bytes_crypto_s16x8 b) {
+    return (bytes_crypto_s16x8)vtrn2q_s32((int32x4_t)a, (int32x4_t)b);
+}
+BYTES_CRYPTO_INLINE bytes_crypto_s16x8 bytes_trn1_64(bytes_crypto_s16x8 a, bytes_crypto_s16x8 b) {
+    return (bytes_crypto_s16x8)vtrn1q_s64((int64x2_t)a, (int64x2_t)b);
+}
+BYTES_CRYPTO_INLINE bytes_crypto_s16x8 bytes_trn2_64(bytes_crypto_s16x8 a, bytes_crypto_s16x8 b) {
+    return (bytes_crypto_s16x8)vtrn2q_s64((int64x2_t)a, (int64x2_t)b);
+}
+
+/// `cmgt`: all ones in the lanes where `a` is the greater, else 0.
+BYTES_CRYPTO_INLINE bytes_crypto_s16x8 bytes_cmgt_16(bytes_crypto_s16x8 a, bytes_crypto_s16x8 b) {
+    return (bytes_crypto_s16x8)vcgtq_s16((int16x8_t)a, (int16x8_t)b);
+}
+
+/// `tbl`: byte i is byte `indices[i]` of `table`, or 0 past its 16.
+BYTES_CRYPTO_INLINE bytes_crypto_u8x16 bytes_crypto_tbl(bytes_crypto_u8x16 table, bytes_crypto_u8x16 indices) {
+    return (bytes_crypto_u8x16)vqtbl1q_u8((uint8x16_t)table, (uint8x16_t)indices);
+}
+
+/// `addv`: the sum of the eight lanes.
+BYTES_CRYPTO_INLINE uint16_t bytes_addv_16(bytes_crypto_s16x8 a) { return (uint16_t)vaddvq_s16((int16x8_t)a); }
 
 // MARK: Data-independent timing
 

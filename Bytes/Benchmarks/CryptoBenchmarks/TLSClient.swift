@@ -10,7 +10,12 @@ import BytesTLSTestSupport
 // compare with the record layer's own rows ("TLS open 4 MB", "TLS seal 4 MB"), and the gates: nothing allocated a record.
 
 final class TLSClientFixture {
-    static let configuration = TLSClientConfiguration(serverName: "example.com", applicationProtocols: [Array("http/1.1".utf8)])
+    /// The hybrid group only where a row names it: the others measure what they always have.
+    let group: TLSNamedGroup
+    static let configuration = TLSClientConfiguration(
+        serverName: "example.com", applicationProtocols: [Array("http/1.1".utf8)], offersPostQuantumKeyExchange: false
+    )
+    static let hybridConfiguration = TLSClientConfiguration(serverName: "example.com", applicationProtocols: [Array("http/1.1".utf8)])
     static let recordByteCount = 1 << 14
 
     /// The server's records up to its Finished.
@@ -21,11 +26,12 @@ final class TLSClientFixture {
     var output = [UInt8](repeating: 0, count: (4 << 20) + (64 << 10))
     var connection: TLSClientConnection
 
-    init(_ identity: ServerIdentity.Kind) {
+    init(_ identity: ServerIdentity.Kind, group: TLSNamedGroup = .x25519) {
+        self.group = group
         var options = TestServer.Options()
-        (options.identity, options.applicationProtocol) = (identity, "http/1.1")
+        (options.identity, options.group, options.applicationProtocol) = (identity, group, "http/1.1")
         var server = TestServer(options)
-        var handshake = Self.handshake()
+        var handshake = Self.handshake(group)
         let hello = try! server.serverHello(for: handshake.takeOutput(at: .initial))
         let flight = Array(server.flight().joined())
         var sealing = TestRecords(server.serverHandshake!)
@@ -36,11 +42,12 @@ final class TLSClientFixture {
             records += writing.seal(Array(plaintext[start..<(start + Self.recordByteCount)]))
         }
         self.records = records
-        connection = TLSClientConnection(Self.handshake())
+        connection = TLSClientConnection(Self.handshake(group))
         precondition(Self.connect(&connection, answer, &output) > 0)
     }
 
-    static func handshake() -> TLSClientHandshake {
+    static func handshake(_ group: TLSNamedGroup = .x25519) -> TLSClientHandshake {
+        let configuration = group == .x25519MLKEM768 ? hybridConfiguration : configuration
         var generator = SplitMix64(seed: 0x7154)
         return TLSClientHandshake(configuration, using: &generator)
     }
@@ -60,7 +67,7 @@ final class TLSClientFixture {
     }
 
     func handshakeByteCount() -> Int {
-        var connection = TLSClientConnection(Self.handshake())
+        var connection = TLSClientConnection(Self.handshake(group))
         return Self.connect(&connection, answer, &output)
     }
 
@@ -168,7 +175,9 @@ final class TLS12ClientFixture {
 func registerTLSClientBenchmarks() {
     let p256 = Lazy { TLSClientFixture(.p256) }
     let rsa = Lazy { TLSClientFixture(.rsaSHA256) }
+    let hybrid = Lazy { TLSClientFixture(.p256, group: .x25519MLKEM768) }
     register("TLS client handshake (X25519, P-256): Bytes", p256) { $0.handshakeByteCount() }
+    register("TLS client handshake (X25519MLKEM768, P-256): Bytes", hybrid) { $0.handshakeByteCount() }
     register("TLS client handshake (X25519, RSA-2048): Bytes", rsa) { $0.handshakeByteCount() }
     register("TLS client receive 4 MB AES-128-GCM: Bytes", configuration: Fixtures.largeConfiguration, p256, check: { f, count in
         count == f.plaintext.count && f.output.prefix(count).elementsEqual(f.plaintext)
@@ -179,6 +188,8 @@ func registerTLSClientBenchmarks() {
     // The gates: a record allocates nothing either way; a handshake as much as it does today.
     register("Allocations:TLS_client_records", configuration: Fixtures.allocationConfiguration, p256) { $0.receiveAll() + $0.sendAll() }
     register("Allocations:TLS_client_handshake", configuration: Fixtures.countConfiguration(mallocs: 2, syscalls: 0), p256) { $0.handshakeByteCount() }
+    // One more: ML-KEM's private key, expanded.
+    register("Allocations:TLS_client_handshake_hybrid", configuration: Fixtures.countConfiguration(mallocs: 3, syscalls: 0), hybrid) { $0.handshakeByteCount() }
     let tls12 = Lazy { TLS12ClientFixture() }
     register("TLS 1.2 client handshake (X25519, P-256): Bytes", tls12) { $0.handshakeByteCount() }
     register("TLS 1.2 client receive 4 MB AES-128-GCM: Bytes", configuration: Fixtures.largeConfiguration, tls12, check: { f, count in

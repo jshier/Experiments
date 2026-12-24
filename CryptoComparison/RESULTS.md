@@ -968,6 +968,61 @@ keystream in the machine code); the stack protector; BoringSSL's twisted H (powe
 skips the shift by one, about 6 instructions a group) changes `powers` for every user and wasn't tried. The BoringSSL
 ratio and the quiet cycles are above ("Quiet re-measure", "Against BoringSSL").
 
+## 2026-12-23: AES-GCM past the assembly
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3–5. Not measured on the M3 Ultra of the sections around this one.
+Plan and probes: `Writeups/AES-GCM-Upload-Plan-2026-12-23.md`.
+
+`sealBatches`, `openBatches`, and `absorbBatches` from what BoringSSL's assembly (`aes_gcm_…_kernel_eor3`) showed, and two things it doesn't do:
+
+- **Products fused with their sums.** `pmull` and an `eor` right after it that overwrites its result are one µop here. So four products a block (schoolbook), not
+  Karatsuba's three: 32 µops a group for GHASH, about 51 before.
+- **The interleaving kept.** LLVM's scheduler had put each block's ten rounds in a row; empty `asm` statements with the states and sums as operands hold the order.
+- Powers of H stored times x and with their halves in both orders: no shift by one, no `ext` a block. Sealing hashes two groups behind, not one.
+
+Cycles a 128-byte group, AES-128: sealing 63.9 → 41, opening 56.2 → 41; BoringSSL's kernel 49.1 and 47.1.
+
+Against BoringSSL and CryptoKit (wall time, the least of three runs' medians, the libraries in turn):
+
+| | Bytes | BoringSSL | CryptoKit | Bytes ÷ BoringSSL |
+|---|---:|---:|---:|---:|
+| AES-128 seal 64 B | 61.2 ns | 60.8 ns | 2,171 ns | 1.01 |
+| AES-128 seal 1,350 B | 198 ns | 254 ns | 2,392 ns | 0.78 |
+| AES-128 seal 16 KB | 1.68 µs | 2.38 µs | 4.63 µs | 0.71 |
+| AES-128 seal 1 MB | 104 µs | 149 µs | 168 µs | 0.70 |
+| AES-128 open 64 B | 58.0 ns | 64.0 ns | 2,257 ns | 0.91 |
+| AES-128 open 1,350 B | 208 ns | 285 ns | 2,484 ns | 0.73 |
+| AES-128 open 16 KB | 1.89 µs | 2.72 µs | 5.14 µs | 0.70 |
+| AES-128 open 1 MB | 122 µs | 172 µs | 223 µs | 0.71 |
+| AES-256 seal 64 B | 66.4 ns | 65.1 ns | 2,220 ns | 1.02 |
+| AES-256 seal 1,350 B | 233 ns | 300 ns | 2,472 ns | 0.77 |
+| AES-256 seal 16 KB | 2.09 µs | 2.86 µs | 5.17 µs | 0.73 |
+| AES-256 seal 1 MB | 130 µs | 180 µs | 199 µs | 0.72 |
+| AES-256 open 64 B | 60.4 ns | 65.9 ns | 2,304 ns | 0.92 |
+| AES-256 open 1,350 B | 242 ns | 313 ns | 2,564 ns | 0.77 |
+| AES-256 open 16 KB | 2.29 µs | 3.00 µs | 5.60 µs | 0.76 |
+| AES-256 open 1 MB | 144 µs | 191 µs | 248 µs | 0.75 |
+
+`CryptoTiming`, cycles per operation, old and new programs in turn (instructions within −7 to +1.3%):
+
+| | Before | Now |
+|---|---:|---:|
+| `gcm-seal-16kb` | 8,246 | 5,214 |
+| `gcm-open-16kb` | 7,989 | 5,913 |
+| `gcm-seal-1mb` | 522,715 | 327,972 |
+| `gcm-open-1mb` | 516,636 | 382,708 |
+| `gcm-256-seal-1mb` | 537,795 | 409,959 |
+| `gcm-256-open-1mb` | 657,266 | 459,823 |
+
+By size, AES-128 sealing: 0 B 74 → 67 cycles, 128 B 164 → 141, 512 B 354 → 267, 4 KB 2,137 → 1,386. Setting up a key costs what it did (779 → 771).
+
+TLS records are sealed and opened from one buffer into the other (`seal(copying:to:…)`, `open(copying:to:…)`), without the copy that came first. A forged record's
+plaintext is overwritten with zeros before `open` throws.
+
+Checks: every counter value around a wrap at every place in a group (breaking the limit by one fails 12 cases), forgeries, one buffer to another at every length, `ct-check` on every
+GCM and AES key row ("same"), a review with 25,000 differential cases against the previous code and CryptoKit. The gates now forbid what costs time, `unfused-pmull`, `unfused-aese`, and
+`chained-aese`; without the ordering statements the last one fails.
+
 ## 2026-12-21: gates (G1, G2)
 
 G1 and G2 of `Writeups/BytesCrypto-Plan-2026-12-21.md` (M3 Ultra, Xcode 27.3, Swift 6.4.4): BytesCrypto's machine-code
@@ -1224,3 +1279,81 @@ Each with its measured reason; M1 Max unless said. (Later sections may have move
 - **scrypt, and the composites' allocations and copies** (HPKE, TLS, X.509, DER, PEM): planned, not worked in these
   rounds (TLS record protection's copies went on 2026-12-05).
 - **AES-CBC decryption** (Native7z's own code) has no comparison row.
+
+## 2026-12-24: every other method (keys, curves, RSA signing, ChaCha20, short GCM, CTR, CBC, hashes)
+
+**Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1 (26C91), Swift 6.4.4, **under load** (other builds ran: 11–27): the least median of the rounds, each library in turn, so the ratios say more than the times. "Best
+other" is the fastest of BoringSSL with its assembly, swift-crypto on it, CryptoKit, Security, and CommonCrypto; below 1.00 Bytes is faster, and within 0.05 of it is a tie ("Method").
+
+| | Bytes | best other | ratio |
+|---|--:|--:|--:|
+| X25519 public key | 7.02 µs | 11.6 | **0.60** |
+| X25519 shared secret | 21.8 µs | 31.5 | **0.69** |
+| Ed25519 sign (BoringSSL's deterministic too), verify 64 B | 7.27, 23.0 µs | 12.2, 37.2 | **0.59, 0.62** |
+| ML-KEM-768 generate, encapsulate, decapsulate | 6.86, 6.58, 3.59 µs | 27.2, 17.6, 21.1 | **0.25, 0.37, 0.17** |
+| P-256 generate, public key | 10.1, 9.89 µs | 11.3, 11.0 | **0.89, 0.90** |
+| P-256 sign digest, message | 13.0, 13.0 µs | 16.8, 16.8 | **0.78, 0.78** |
+| P-256 ECDH | 40.2 µs | 41.6 | 0.97, a tie |
+| P-256 verify digest, message | 42.1, 42.7 µs | 42.1, 42.1 | 1.00, 1.01, ties |
+| P-384 generate, ECDH, sign, verify | 166, 168, 185, 158 µs | 353, 322, 337, 330 | **0.47, 0.52, 0.55, 0.48** |
+| P-521 public key, ECDH, sign, verify | 245, 245, 346, 407 µs | 872, 897, 974, 940 | **0.28, 0.27, 0.35, 0.43** |
+| RSA verify PKCS #1, 2048, 3072, 4096 | 11.9, 25.5, 43.8 µs | 13.0, 27.5, 46.8 | **0.92, 0.93, 0.94** |
+| HPKE P-256 AES-256-GCM seal, open 32 B | 52.3, 44.3 µs | 57.1, 45.5 | **0.92**, 0.97 |
+| ChaCha20-Poly1305, 0 B to 1 MB | | | **0.54–0.75** |
+| AES-GCM, every key size, 0 B to 1 MB | | | **0.52–0.85** |
+| AES-CTR 1 KB, 1 MB, 128 and 256 | | | **0.79–0.93** |
+| AES-CBC decrypt 1 KB, 1 MB | | | **0.73–0.95** |
+| QUIC header masks: AES-128, AES-256, ChaCha20 | | | **0.86, 0.86**, 0.97 |
+| SHA-1, 224, 256 of 1 MB, and their HMACs | 0.44–0.45 ms | 0.43–0.45 | 1.00–1.04, ties |
+| SHA-384, SHA-512 of 1 MB | 0.76 ms | 0.76 | 1.00, ties |
+| SHA-224, SHA-256 64 B; HMACs of SHA-1, 224, 256 | | | **0.80–0.88** |
+| SHA3-256, SHA3-512, 64 B; 1 MB | | | **0.46–0.47; 0.93–0.94** |
+| MD5 64 B, 1 MB | | | **0.90, 0.95** |
+| HKDF-SHA-256; PBKDF2-HMAC-SHA-1, SHA-256 | | | **0.87; 0.68, 0.73** |
+| X.509 parse, P-384 and RSA-4096; P-256 key from DER, PEM | | | **0.24, 0.12; 0.42, 0.09** |
+
+RSA signing and SHA-384/512 of 64 bytes are in the next section. A long hash is bounded by the hash instructions' latency, a chain nobody can shorten: every library takes the same cycles there.
+
+- **Curves, 2026-12-24.** P-256's products are written as pairs that don't depend on each other, next to one another, so that two carry chains are in flight. The instruction counts didn't change; cycles did:
+  doubling 367 → 335 (BoringSSL 306), full addition 608 → 566 (532), mixed addition 431 (402), five doublings in a row 315 each (307). `CryptoTiming`: ECDH 142.6 K → 138.4 K → 124.5 K cycles over two
+  rounds, verify 151.6 K → 148.6 K → 131.9 K, sign 38.0 K → 35.9 K, public key 32.0 K → 29.9 K, P-384 ECDH 560 K → 515 K. The product is 40 cycles to BoringSSL's 55, the square 36 to 39: it's ahead there and
+  behind in the point formulas, and the two cancel out.
+  *Rejected*: lazy reduction (four limbs leave no headroom), five doublings inlined, δ = Z² computed earlier, the pairs out of line, an affine table for ECDH, a wider window for G (width 8: 4–6 KB for 1.1%), Q
+  at width 5, a NEON scan of ECDH's table.
+- **X25519's public key comes from Ed25519's table** of the base point's multiples (u = (1 + y)/(1 − y)), as BoringSSL's does: 18.9 → 7.0 µs. The ladder it replaces took 1.62 times BoringSSL's time.
+- **P-521 is nine limbs of 58 bits**, its products written out (the carries are still loops of nine). With rolled loops ECDH took 4.7 times as long. No table for the base point yet.
+- **RSA signing** is CRT with windows of 5 bits read by masks, and the public key's check against a fault. *Not done*: blinding, a cheaper way into Montgomery's form (7–8% of a verification).
+- **ML-KEM** holds secrets in storage a class owns: `.span` of an `InlineArray` stored in a class can copy the whole array to the stack, secrets included. ML-KEM-1024 isn't there.
+- **ChaCha20** rotates by `xar` where the CPU has SHA-3's instructions; the `usra` form stays for builds without them. *Rejected*: `xar` not tied to its first operand, the end's test inside the loop.
+- **GCM of a few blocks** hashes what's in registers. Reading a group back for GHASH right after storing it took 222 or 269 cycles for 192 bytes, depending on where the stack was. *Rejected*: the last group with
+  the tag at every multiple of 128 bytes.
+- **CTR with 16 blocks in flight** was no clear gain over 12: 9% fewer cycles for 1 MB with AES-128, as many with AES-256, and it reloads keys from the stack.
+- **Hashes**: SHA-256 of 1 MB 1,522 K → 1,365 K cycles, SHA-1 1,463 K → 1,380 K, MD5 5.07 M → 4.83 M, SHA3-256 3.74 M. *Rejected*: another order for SHA's schedule, Keccak's rounds interleaved with their spills,
+  BoringSSL's rolling reduction.
+
+## 2026-12-24: RSA signing and short SHA-512
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load about 23: the ratios are Bytes ÷ the best other library of the same run, least p50 of three rounds. The rows that the section before left
+behind; no row loses to another library now.
+
+| | Time before | Time now | Instructions before | Now |
+|---|---:|---:|---:|---:|
+| SHA-512 64 B | 1.06 | **0.87** | 1.14 | 0.95 |
+| SHA-384 64 B | 1.07 | **0.88** | 1.14 | 0.96 |
+| HMAC-SHA-512, 384 64 B | 1.04, 1.06 | **0.92, 0.92** | 1.03, 1.01 | 0.86, 0.85 |
+| RSA-2048 sign, PKCS #1 | 0.98 | **0.84** | 1.06 | 0.96 |
+| RSA-3072 sign, PKCS #1; PSS | 1.03; 1.02 | **0.89; 0.90** | 1.11 | 1.00 |
+| RSA-4096 sign, PKCS #1; PSS | 1.05; 1.02 | **0.94; 0.94** | 1.09 | 1.03 |
+| SHA-384, SHA-512 1 MB | 1.00 | 0.99, a tie | 0.87 | 0.86 |
+| RSA verify, all sizes | 0.90–0.96 | 0.92–0.94 | 0.93–0.96 | 0.93–0.97 |
+
+`CryptoTiming`, old and new, least of seven: SHA-512 of 64 bytes 332 → 304 cycles (908 → 758 instructions), an RSA-2048 signature 1.721 M → 1.487 M, RSA-4096 10.95 M → 10.02 M; long hashes, HMAC-SHA-256 and the
+public operation the same.
+
+- **SHA-512's constants were loaded before the first block**, all 40 vectors, and most spilled to the stack: 120 instructions of each call, whatever its length. They're read inside the loop now, at an index
+  LLVM can't see through (`bytes_opaque_index`, an empty `asm`). The gate forbids stack operands there. Padding writes 16 bytes at a time, in every hash; SHA-512's digest is stored two words at once.
+- **The products of an RSA exponentiation stay below R, not below the prime**: one masked subtraction instead of two passes, and the last reduction brings the value below the prime. The argument is at
+  `RSALimbs.Finish`. The low product that Montgomery's multiplier cancels isn't computed; the table's masked read keeps its sums in vector registers; even entries of the table are squares; `s^q mod p` for the
+  check takes two products, not a table.
+- *Rejected*: windows of 6 bits (+2.7% cycles for 2048 bits, −0.15% for 4096); the constants through a span's pointer (copies the 640-byte table in each call); padding that rewrites the whole block
+  (HMAC-SHA-256 3% slower); wide digest stores for SHA-1 and SHA-256 (HMAC 4%, HKDF 6% slower); Karatsuba, by arithmetic only (a 32-limb square is about 574 cycles, three of 16 limbs and their sums over 600).

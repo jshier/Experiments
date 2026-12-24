@@ -24,6 +24,16 @@ struct SocketAddress: Sendable {
         }
     }
 
+    /// fe80::/10.
+    var isLinkLocal: Bool {
+        guard family == AF_INET6 else { return false }
+        return unsafe withAddress { address, _ in
+            // Unsafe: reads the structure the family names. Safe: `storage` is as large as any.
+            let bytes = unsafe UnsafeRawPointer(address).load(as: sockaddr_in6.self).sin6_addr.__u6_addr.__u6_addr8
+            return bytes.0 == 0xFE && bytes.1 & 0xC0 == 0x80
+        }
+    }
+
     /// Copies an address the system made, with `port` in place of its own.
     init(_ address: UnsafePointer<sockaddr>, byteCount: socklen_t, port: UInt16) {
         self.byteCount = Swift.min(byteCount, socklen_t(MemoryLayout<sockaddr_storage>.size))
@@ -70,7 +80,17 @@ struct SocketAddress: Sendable {
         store(address, byteCount: MemoryLayout<sockaddr_un>.size)
     }
 
-    private init(v4 address: in_addr, port: UInt16) {
+    /// The address in ``bytes``' form; `nil` unless they're 4 or 16.
+    init?(bytes: [UInt8], port: UInt16) {
+        func word(_ index: Int) -> UInt32 { (0..<4).reduce(0) { $0 | UInt32(bytes[index * 4 + $1]) << UInt32($1 * 8) } }
+        switch bytes.count {
+        case 4: self.init(v4: in_addr(s_addr: word(0)), port: port)
+        case 16: self.init(v6: in6_addr(__u6_addr: .init(__u6_addr32: (word(0), word(1), word(2), word(3)))), port: port)
+        default: return nil
+        }
+    }
+
+    init(v4 address: in_addr, port: UInt16) {
         var value = sockaddr_in()
         value.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         value.sin_family = sa_family_t(AF_INET)
@@ -79,7 +99,7 @@ struct SocketAddress: Sendable {
         store(value, byteCount: MemoryLayout<sockaddr_in>.size)
     }
 
-    private init(v6 address: in6_addr, port: UInt16) {
+    init(v6 address: in6_addr, port: UInt16) {
         var value = sockaddr_in6()
         value.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
         value.sin6_family = sa_family_t(AF_INET6)
@@ -96,7 +116,7 @@ struct SocketAddress: Sendable {
         self.byteCount = socklen_t(byteCount)
     }
 
-    private mutating func setPort(_ port: UInt16) {
+    mutating func setPort(_ port: UInt16) {
         guard family == AF_INET || family == AF_INET6 else { return }
         // Unsafe: the port's offset. Safe: `sockaddr_in` and `sockaddr_in6` both have it at 2.
         withUnsafeMutableBytes(of: &storage) { unsafe $0.storeBytes(of: port.bigEndian, toByteOffset: 2, as: UInt16.self) }
@@ -105,6 +125,21 @@ struct SocketAddress: Sendable {
     func withAddress<Result>(_ body: (UnsafePointer<sockaddr>, socklen_t) -> Result) -> Result {
         // Unsafe: the storage seen as the `sockaddr` system calls take. Safe: that's what `sockaddr_storage` is for.
         withUnsafeBytes(of: storage) { unsafe body($0.baseAddress!.assumingMemoryBound(to: sockaddr.self), byteCount) }
+    }
+
+    /// Whether both are one machine's. (Not a word of the port.)
+    func isSame(as other: SocketAddress) -> Bool { family == other.family && bytes == other.bytes }
+
+    /// The address alone, as it goes over a network: 4 bytes or 16; empty for a socket's path.
+    var bytes: [UInt8] {
+        withUnsafeBytes(of: storage) { storage in
+            switch family {
+            // Unsafe: the bytes of the structure's address. Safe: the storage is as large as any structure, and initialized.
+            case AF_INET: unsafe [UInt8](storage[4..<8])
+            case AF_INET6: unsafe [UInt8](storage[8..<24])
+            default: []
+            }
+        }
     }
 
     /// The address as text, and its port, as `getsockname` and `getpeername` give them.

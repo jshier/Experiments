@@ -176,7 +176,7 @@ extension AESGCM {
         #if HardwareCrypto && arch(arm64) && !Portable
         // Unsafe: the chunk's memory for the stitched loop. Safe: within its `byteCount`, not kept.
         done = chunk.byteCount < 128 ? 0 : chunk.withUnsafeMutableBytes { buffer in
-            unsafe sealBatches(buffer.baseAddress, count: buffer.count, counter: &counter, hash: &hash)
+            unsafe sealBatches(buffer.baseAddress, to: buffer.baseAddress, count: buffer.count, counter: &counter, hash: &hash)
         }
         #endif
         var rest = chunk._mutatingExtracting(done...)
@@ -192,7 +192,7 @@ extension AESGCM {
         #if HardwareCrypto && arch(arm64) && !Portable
         // Unsafe: the chunk's memory for the stitched loop. Safe: within its `byteCount`, not kept.
         done = chunk.byteCount < 128 ? 0 : chunk.withUnsafeMutableBytes { buffer in
-            unsafe openBatches(buffer.baseAddress, count: buffer.count, counter: &counter, hash: &hash)
+            unsafe openBatches(buffer.baseAddress, to: buffer.baseAddress, count: buffer.count, counter: &counter, hash: &hash)
         }
         #endif
         absorb(chunk.bytes.extracting(done...), into: &hash)
@@ -309,11 +309,7 @@ extension ChaCha20Poly1305 {
                     var laneMAC = zero
                     // Block 0 made the Poly1305 key; the message starts at block 1.
                     let counter = UInt32(truncatingIfNeeded: 1 &+ offset &>> 6)
-                    if sealing {
-                        ChaCha20.seal(&piece, key: key, counter: counter, nonce: nonce, mac: &laneMAC)
-                    } else {
-                        ChaCha20.open(&piece, key: key, counter: counter, nonce: nonce, mac: &laneMAC)
-                    }
+                    ChaCha20.lane(&piece, key: key, counter: counter, nonce: nonce, mac: &laneMAC, sealing: sealing)
                     let base = chunk &* 24
                     unsafe results.buffer.storeBytes(of: laneMAC.h0, toByteOffset: base, as: UInt64.self)
                     unsafe results.buffer.storeBytes(of: laneMAC.h1, toByteOffset: base &+ 8, as: UInt64.self)

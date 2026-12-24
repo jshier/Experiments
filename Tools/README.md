@@ -57,7 +57,10 @@ Per loop: span, instruction count, depth, mix, a header/pieces line when it isn'
 verdict over its own instructions: `vector128`, `vector64` (often a vectorizer epilogue), `scalar`, `+lane-moves`
 (single lanes moved with `mov.b v3[2], w12`/`ins`/`umov`: a shuffle built a lane at a time), `+calls`. `--tsv` adds
 headers (comma-separated), pieces, and `natural|irreducible` columns; `--body` prints the blocks in address order
-with gaps marked. (Until 2026-11-24 it took any backward branch as a loop's end: it invented loops, split loops with two
+with gaps marked. Pairs that Apple's cores run as one operation, and that came apart, count as ops of their own, in the mix and for
+`--require`/`--forbid`: `unfused-pmull` (a product XORed into a sum by other than an `eor` right after it into its own register),
+`unfused-aese` (an `aesmc` not right after its `aese`), and `chained-aese` (two rounds of one block in a row, where other blocks' could
+overlap them). (Until 2026-11-24 it took any backward branch as a loop's end: it invented loops, split loops with two
 back edges, and counted tail calls; counts quoted before then may differ, see the re-check in Bytes'
 Benchmarks/RESULTS.md.) `--require`/`--forbid` make it an assertion (exit 1):
 

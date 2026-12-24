@@ -51,3 +51,21 @@ import Testing
         }
     }
 }
+
+/// SHA-3, SHAKE, and MD5: every implementation against Bytes' (whose SHA-3 is checked against FIPS 202's examples and a
+/// reference in BytesCryptoTests); SHAKE against CryptoKit's SHA-3 isn't possible, so its rows check only that they write.
+@Suite struct OtherHashTests {
+    @Test(arguments: OtherHashAlgorithm.allCases, [0, 1, 71, 72, 135, 136, 1000, 1 << 20])
+    func hashesAgree(_ algorithm: OtherHashAlgorithm, _ size: Int) {
+        let contest = OtherHashContest(algorithm, size: size)
+        contest.output.poison()
+        _ = contest.run(.bytes)
+        let reference = contest.digest
+        #expect(reference != [UInt8](repeating: 0xA5, count: algorithm.digestByteCount))
+        for implementation in algorithm.implementations {
+            contest.output.poison()
+            _ = contest.run(implementation)
+            #expect(contest.digest == reference, "\(algorithm.rawValue) \(size): \(implementation.rawValue)")
+        }
+    }
+}
