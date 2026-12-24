@@ -15,8 +15,8 @@ struct SocksRoute: Equatable {
         host = [UInt8](copying: proxy.url.host)
         port = proxy.url.port
         credentials = proxy.credentials
-        if HTTPToken.equalsIgnoringCase(proxy.url.host, "localhost"), proxy.url.path.byteCount > 1 {
-            unixSocketPath = RequestHeadWriter.percentDecoded(proxy.url.path)
+        if proxy.url.host.equalsIgnoringASCIICase("localhost"), proxy.url.path.byteCount > 1 {
+            unixSocketPath = HTTPPercentEncoding.decodedLeniently(proxy.url.path)
         }
     }
 
@@ -127,9 +127,10 @@ extension Connection {
         } else if let literal {
             request += [literal.family == AF_INET6 ? 4 : 1] + literal.bytes
         } else {
-            request += [3, UInt8(host.count)] + host
+            request.append(3)
+            request.append(sectionPrefixedBy: UInt8.self) { $0 += host }
         }
-        request += [UInt8(port >> 8), UInt8(truncatingIfNeeded: port)]
+        request.append(port, as: Byte2.self, .bigEndian)
         try sendSocks(request, deadline)
 
         // The address it connected from, of whatever kind, is part of the reply.
@@ -154,7 +155,10 @@ extension Connection {
         let user = credentials?.user ?? [], password = credentials?.password ?? []
         guard user.count <= 255 else { throw Self.failure("Excessive username length for proxy auth") }
         guard password.count <= 255 else { throw Self.failure("Excessive password length for proxy auth") }
-        try sendSocks([1, UInt8(user.count)] + user + [UInt8(password.count)] + password, deadline)
+        var message: [UInt8] = [1]
+        message.append(sectionPrefixedBy: UInt8.self) { $0 += user }
+        message.append(sectionPrefixedBy: UInt8.self) { $0 += password }
+        try sendSocks(message, deadline)
         let answer = try receiveSocks(2, deadline)
         guard answer[1] == 0 else { throw Self.failure("User was rejected by the SOCKS5 server (\(answer[0]) \(answer[1])).") }
         received.consume(2)

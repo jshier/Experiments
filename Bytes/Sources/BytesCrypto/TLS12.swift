@@ -8,7 +8,7 @@ internal import Bytes
 // transcript hashes the handshake.
 
 /// TLS 1.2's cipher suites with forward secrecy and an AEAD (RFC 5289, 7905): the ones RFC 9325 recommends.
-public enum TLS12CipherSuite: UInt16, Sendable, CaseIterable {
+public enum TLS12CipherSuite: UInt16, Sendable, BitwiseCopyable, CaseIterable {
     case ecdheECDSAWithAES128GCMSHA256 = 0xC02B
     case ecdheECDSAWithAES256GCMSHA384 = 0xC02C
     case ecdheRSAWithAES128GCMSHA256 = 0xC02F
@@ -47,8 +47,10 @@ package enum TLS12PRF {
     }
 
     private static func derive<H: HashFunction>(
-        _ keyed: HMAC<H>, _ label: StaticString, _ seed: RawSpan, _ rest: RawSpan, into output: inout MutableRawSpan
+        _ keyed: consuming HMAC<H>, _ label: StaticString, _ seed: RawSpan, _ rest: RawSpan, into output: inout MutableRawSpan
     ) {
+        var keyed = keyed
+        defer { keyed.wipe() }
         func addSeed(_ mac: inout HMAC<H>) {
             // Unsafe: the static string's bytes, read within the closure that lends them.
             label.withUTF8Buffer { mac.update(unsafe RawSpan(_unsafeElements: $0)) }
@@ -58,12 +60,17 @@ package enum TLS12PRF {
         let size = H.digestByteCount
         var chain = InlineArray<64, UInt8>(repeating: 0) // A(i)
         var block = InlineArray<64, UInt8>(repeating: 0)
+        defer {
+            secureZero(&chain)
+            secureZero(&block)
+        }
         do {
             var mac = keyed
             addSeed(&mac)
             var span = chain.mutableSpan
             var raw = MutableRawSpan(mutating: &span)
             mac.finalize(into: &raw)
+            mac.wipe()
         }
         var offset = 0
         while offset < output.byteCount {
@@ -82,15 +89,14 @@ package enum TLS12PRF {
             var span = chain.mutableSpan
             var raw = MutableRawSpan(mutating: &span)
             next.finalize(into: &raw)
+            mac.wipe()
+            next.wipe()
         }
-        var span = block.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
-        secureZero(&raw)
     }
 }
 
 /// TLS 1.2's master secret, and what comes from it.
-package struct TLS12MasterSecret: Sendable {
+package struct TLS12MasterSecret: Sendable, BitwiseCopyable {
     package let suite: TLS12CipherSuite
     package private(set) var storage = InlineArray<48, UInt8>(repeating: 0)
 
@@ -141,11 +147,8 @@ package struct TLS12MasterSecret: Sendable {
             ivSpan.copyBytes(from: block.span.bytes.extracting(start..<(start &+ ivSize)), toByteOffset: 0)
             return TLSTrafficKeys(suite: protection, key: key, iv: iv)
         }
-        let result = (client: keys(0), server: keys(1))
-        var span = block.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
-        secureZero(&raw)
-        return result
+        defer { secureZero(&block) }
+        return (client: keys(0), server: keys(1))
     }
 
     /// Finished's `verify_data` (RFC 5246, 7.4.9): `PRF(master_secret, label, Hash(handshake_messages))`, 12 bytes.

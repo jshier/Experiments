@@ -1,11 +1,11 @@
+import BytesTestSupport
 import Darwin
 import Synchronization
 
 /// A TCP (or Unix-domain) server that follows a script, one list of steps for each connection in the order they come, and
 /// keeps every byte each connection sent.
 ///
-/// Plain blocking sockets and a thread for each connection: nothing here waits for Swift's thread pool, which the tests
-/// themselves fill, and nothing sleeps. A connection past the script's last is closed at once, and counted. After its last
+/// Plain blocking sockets and a thread for each connection (``LoopbackServer``). A connection past the script's last is closed at once, and counted. After its last
 /// step a connection waits for the client to go.
 final class ScriptedServer: Sendable {
     enum Step: Sendable {
@@ -24,6 +24,8 @@ final class ScriptedServer: Sendable {
         case sendInPieces([UInt8], Int)
         /// Reads the body, sending each piece back before reading the next.
         case echoBody
+        /// Reads HTTP/2 frames (after the preface's head) up to the end of a request's stream.
+        case readStream(UInt32)
         /// Sends no more, and reads until the client goes.
         case close
         /// Ends the connection with a reset.
@@ -51,72 +53,30 @@ final class ScriptedServer: Sendable {
         func wait(_ gate: Int) { changed.wait { opened.withLock { $0.contains(gate) || $0.contains(-1) } } }
     }
 
-    enum Address: Sendable { case ipv4, ipv6, unix(path: String) }
+    typealias Address = LoopbackServer.Address
+    typealias Failure = LoopbackServer.Failure
 
-    /// The port it listens on; 0 for a Unix-domain socket.
-    let port: UInt16
-    private let listener: Int32
-    /// Written to when the server stops.
-    private let wake: (read: Int32, write: Int32)
+    private let server: LoopbackServer
     private let gates: Gates
     private let records = Mutex<[[UInt8]]>([])
-    private let running = Mutex(1)
-    private let ended = Signal()
 
-    struct Failure: Error { var call: String, code: Int32 }
+    /// The port it listens on; 0 for a Unix-domain socket.
+    var port: UInt16 { server.port }
 
     init(_ address: Address = .ipv4, gates: Gates = Gates()) throws {
         self.gates = gates
-        let family = switch address { case .ipv4: AF_INET; case .ipv6: AF_INET6; case .unix: AF_UNIX }
-        let listener = socket(family, SOCK_STREAM, 0)
-        self.listener = listener
-        guard listener >= 0 else { throw Failure(call: "socket", code: errno) }
-        var bound: Int32 = -1
-        switch address {
-        case .ipv4:
-            var name = sockaddr_in()
-            name.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            name.sin_family = sa_family_t(AF_INET)
-            name.sin_addr.s_addr = inet_addr("127.0.0.1")
-            bound = Self.bind(listener, &name)
-        case .ipv6:
-            var name = sockaddr_in6()
-            name.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
-            name.sin6_family = sa_family_t(AF_INET6)
-            name.sin6_addr = in6addr_loopback
-            bound = Self.bind(listener, &name)
-        case let .unix(path):
-            var name = sockaddr_un()
-            name.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-            name.sun_family = sa_family_t(AF_UNIX)
-            precondition(path.utf8.count < MemoryLayout.size(ofValue: name.sun_path), "a Unix socket's path is too long")
-            withUnsafeMutableBytes(of: &name.sun_path) { $0.copyBytes(from: path.utf8) }
-            bound = Self.bind(listener, &name)
-        }
-        guard bound == 0 else { throw Failure(call: "bind", code: errno) }
-        guard listen(listener, 64) == 0 else { throw Failure(call: "listen", code: errno) }
-        if case .unix = address { port = 0 } else {
-            // The port is in the same place for both families.
-            var name = sockaddr_in6()
-            var size = socklen_t(MemoryLayout<sockaddr_in6>.size)
-            _ = withUnsafeMutablePointer(to: &name) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(listener, $0, &size) } }
-            port = UInt16(bigEndian: name.sin6_port)
-        }
-        var ends: [Int32] = [0, 0]
-        guard pipe(&ends) == 0 else { throw Failure(call: "pipe", code: errno) }
-        wake = (ends[0], ends[1])
-        _ = fcntl(listener, F_SETFL, O_NONBLOCK)
-    }
-
-    private static func bind<Name>(_ descriptor: Int32, _ name: inout Name) -> Int32 {
-        withUnsafePointer(to: &name) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(descriptor, $0, socklen_t(MemoryLayout<Name>.size)) } }
+        server = try LoopbackServer(address)
     }
 
     /// Starts answering. The scripts come now rather than at `init`, so that they can name the server's port.
     func start(_ scripts: [[Step]]) {
-        detach { [self] in
-            accept(scripts)
-            leave()
+        server.start { [self] descriptor, index in
+            var connection = Connection(descriptor: descriptor, gates: gates)
+            if index < scripts.count { connection.run(scripts[index]) }
+            records.withLock { records in
+                while records.count <= index { records.append([]) }
+                records[index] = connection.received
+            }
         }
     }
 
@@ -125,58 +85,8 @@ final class ScriptedServer: Sendable {
     /// The clients must be gone: a connection ends when its client does.
     func stop() -> [[UInt8]] {
         gates.openAll()
-        close(wake.write)
-        ended.wait { running.withLock { $0 == 0 } }
-        close(wake.read)
-        close(listener)
+        server.stop()
         return records.withLock { $0 }
-    }
-
-    // MARK: Threads
-
-    private func detach(_ body: @escaping @Sendable () -> Void) {
-        var thread: pthread_t?
-        let work = Unmanaged.passRetained(Work(body))
-        let code = pthread_create(&thread, nil, { context in
-            Unmanaged<Work>.fromOpaque(context).takeRetainedValue().body()
-            return nil
-        }, work.toOpaque())
-        precondition(code == 0, "pthread_create: \(code)")
-        pthread_detach(thread!)
-    }
-
-    private final class Work: Sendable {
-        let body: @Sendable () -> Void
-        init(_ body: @escaping @Sendable () -> Void) { self.body = body }
-    }
-
-    private func leave() {
-        running.withLock { $0 -= 1 }
-        ended.broadcast()
-    }
-
-    private func accept(_ scripts: [[Step]]) {
-        var stopping = false
-        while true {
-            let connection = Darwin.accept(listener, nil, nil)
-            if connection >= 0 {
-                let index = records.withLock { $0.append([]); return $0.count - 1 }
-                running.withLock { $0 += 1 }
-                detach { [self] in
-                    var connection = Connection(descriptor: connection, gates: gates)
-                    if index < scripts.count { connection.run(scripts[index]) }
-                    Darwin.close(connection.descriptor)
-                    records.withLock { $0[index] = connection.received }
-                    leave()
-                }
-                continue
-            }
-            // Asked to stop, and nobody left in the queue.
-            if stopping { return }
-            var entries = [pollfd(fd: listener, events: Int16(POLLIN), revents: 0), pollfd(fd: wake.read, events: Int16(POLLIN), revents: 0)]
-            _ = poll(&entries, 2, -1)
-            stopping = entries[1].revents != 0
-        }
     }
 
     // MARK: A connection
@@ -193,12 +103,6 @@ final class ScriptedServer: Sendable {
         init(descriptor: Int32, gates: Gates) {
             self.descriptor = descriptor
             self.gates = gates
-            var on: Int32 = 1
-            let size = socklen_t(MemoryLayout<Int32>.size)
-            setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &on, size)
-            setsockopt(descriptor, IPPROTO_TCP, TCP_NODELAY, &on, size)
-            // Accepted sockets inherit the listener's flags on Darwin.
-            _ = fcntl(descriptor, F_SETFL, 0)
         }
 
         mutating func run(_ steps: [Step]) {
@@ -219,6 +123,7 @@ final class ScriptedServer: Sendable {
                         guard send(bytes[start..<min(start + size, bytes.count)]) else { break }
                     }
                 case .echoBody: readBody(echoing: true)
+                case let .readStream(stream): readStream(stream)
                 case .close:
                     shutdown(descriptor, SHUT_WR)
                     readToEnd()
@@ -260,6 +165,20 @@ final class ScriptedServer: Sendable {
                 }
                 searched = max(used, received.count - 3)
                 guard receive() else { return false }
+            }
+        }
+
+        private mutating func readStream(_ stream: UInt32) {
+            let preface = [UInt8]("SM\r\n\r\n".utf8)
+            while true {
+                while received.count - used < 9 { guard receive() else { return } }
+                if received[used...].starts(with: preface) { used += preface.count }
+                while received.count - used < 9 { guard receive() else { return } }
+                let header = Array(received[used..<used + 9]), size = header[..<3].reduce(0) { $0 << 8 | Int($1) }
+                while received.count - used < 9 + size { guard receive() else { return } }
+                used += 9 + size
+                // (DATA or HEADERS, with END_STREAM.)
+                if header[3] < 2, header[4] & 1 != 0, header[5...].reduce(0, { $0 << 8 | UInt32($1) }) == stream { return }
             }
         }
 
@@ -352,35 +271,4 @@ struct RecordedHead {
 
     var contentLength: Int { value("content-length").flatMap { Int($0) } ?? 0 }
     var isChunked: Bool { value("transfer-encoding")?.lowercased().hasSuffix("chunked") ?? false }
-}
-
-/// A condition variable: threads wait until something is so, woken by whoever may have made it so.
-final class Signal: @unchecked Sendable {
-    private let mutex = UnsafeMutablePointer<pthread_mutex_t>.allocate(capacity: 1)
-    private let condition = UnsafeMutablePointer<pthread_cond_t>.allocate(capacity: 1)
-
-    init() {
-        pthread_mutex_init(mutex, nil)
-        pthread_cond_init(condition, nil)
-    }
-
-    deinit {
-        pthread_cond_destroy(condition)
-        pthread_mutex_destroy(mutex)
-        condition.deallocate()
-        mutex.deallocate()
-    }
-
-    func broadcast() {
-        pthread_mutex_lock(mutex)
-        pthread_cond_broadcast(condition)
-        pthread_mutex_unlock(mutex)
-    }
-
-    /// `isSo` is asked with the lock held, so nothing said after it was asked is missed.
-    func wait(until isSo: () -> Bool) {
-        pthread_mutex_lock(mutex)
-        while !isSo() { pthread_cond_wait(condition, mutex) }
-        pthread_mutex_unlock(mutex)
-    }
 }

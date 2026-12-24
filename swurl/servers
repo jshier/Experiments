@@ -109,8 +109,8 @@ http {
 }
 CONF
 # (The binary is made again when its source is newer.)
-sources=(Benchmarks/Benchmarks/SwurlBenchmarks/Server.swift Tests/Servers/Sink/main.swift)
-if [[ ! -x "$work/sink" || "${sources[0]}" -nt "$work/sink" || "${sources[1]}" -nt "$work/sink" ]]; then
+sources=(Benchmarks/Benchmarks/SwurlBenchmarks/Server.swift Tests/Servers/Sink/main.swift ../Bytes/Sources/BytesTestSupport/LoopbackServer.swift)
+if [[ ! -x "$work/sink" || "${sources[0]}" -nt "$work/sink" || "${sources[1]}" -nt "$work/sink" || "${sources[2]}" -nt "$work/sink" ]]; then
     stop_sink
     swiftc -O -swift-version 6 "${sources[@]}" -o "$work/sink"
 fi

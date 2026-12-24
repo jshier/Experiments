@@ -44,16 +44,19 @@ public enum RSA {
         /// SHA-512 (64 bytes).
         case sha512
 
-        /// The digest's size in bytes.
-        public var digestByteCount: Int {
+        /// The hash function. (Not the other way around: what a signature may be made with is this list, however long that one gets.)
+        public var hashAlgorithm: HashAlgorithm {
             switch self {
-            case .sha1: 20
-            case .sha224: 28
-            case .sha256: 32
-            case .sha384: 48
-            case .sha512: 64
+            case .sha1: .sha1
+            case .sha224: .sha224
+            case .sha256: .sha256
+            case .sha384: .sha384
+            case .sha512: .sha512
             }
         }
+
+        /// The digest's size in bytes.
+        public var digestByteCount: Int { hashAlgorithm.digestByteCount }
 
         /// The algorithm of an X.509 signature algorithm identifier (`sha1WithRSAEncryption`, `sha224WithRSAEncryption`,
         /// `sha256WithRSAEncryption`, `sha384WithRSAEncryption`, `sha512WithRSAEncryption`), or nil for any other.
@@ -85,32 +88,7 @@ public enum RSA {
 
         /// Hashes `message` into the start of `digest`.
         @inline(__always)
-        package func hash(_ message: RawSpan, into digest: inout InlineArray<64, UInt8>) {
-            var span = digest.mutableSpan
-            var output = MutableRawSpan(mutating: &span)
-            switch self {
-            case .sha1:
-                var hash = SHA1()
-                hash.update(message)
-                hash.finalize(into: &output)
-            case .sha224:
-                var hash = SHA224()
-                hash.update(message)
-                hash.finalize(into: &output)
-            case .sha256:
-                var hash = SHA256()
-                hash.update(message)
-                hash.finalize(into: &output)
-            case .sha384:
-                var hash = SHA384()
-                hash.update(message)
-                hash.finalize(into: &output)
-            case .sha512:
-                var hash = SHA512()
-                hash.update(message)
-                hash.finalize(into: &output)
-            }
-        }
+        package func hash(_ message: RawSpan, into digest: inout InlineArray<64, UInt8>) { hashAlgorithm.hash(message, into: &digest) }
 
         /// The DER of DigestInfo up to the digest (RFC 8017, 9.2, note 1): SEQUENCE { SEQUENCE { the hash's OID,
         /// NULL }, OCTET STRING header }, in `prefix`'s first `count` bytes.

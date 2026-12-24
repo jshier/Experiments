@@ -93,3 +93,4 @@ BytesCrypto	static MLKEMScheme\.differenceMask\(	nobranch	cbn?z|tbn?z|b\.(lo|hs|
 BytesCrypto	static MLKEMScheme\.(select|store)\(	nobranch	cbn?z|tbn?z|b\.(ne|eq|hs|hi|ls|ge|gt|le)	ML-KEM's choice between the two secrets, and writing it: a mask; checks of the room (b.lo, b.lt) only
 BytesCrypto	P521Field\.(\*|squared)	none	^(?!___stack_chk_fail)	P-521's field product and square: nine 58-bit limbs, columns unrolled (rolled loops made ECDH 4.7 times slower), no calls
 BytesCrypto	P521(Field|Point|Scalar)\.|privatePower	none	swift_allocObject|swift_once|_checkIndex	No allocation, lazy global, or bounds check left as a call in P-521's arithmetic or RSA signing's exponentiation
+Bytes	RawSpan\.equalsIgnoringASCIICase\(	none	swift_|memcmp|byte	Text compared ignoring case: 8 bytes at a time, nothing called

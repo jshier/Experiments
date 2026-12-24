@@ -16,12 +16,12 @@ internal import Bytes
 // with ordinary comparisons, and comparing an embedded public key with the derived one isn't constant-time
 // either: both only say whether a key is well formed. Verification handles nothing secret and isn't constant-time.
 
-/// Reads an AlgorithmIdentifier for an EC key on curve `C`: SEQUENCE { id-ecPublicKey, namedCurve }. Explicit curve
+/// Reads an AlgorithmIdentifier for an EC key on `curve`: SEQUENCE { id-ecPublicKey, namedCurve }. Explicit curve
 /// parameters (RFC 5480 forbids them) are rejected.
-func readECAlgorithm<C: PrimeCurve>(_ reader: inout AlignedBytesReader, curve: C.Type) throws(BytesError) {
+func readECAlgorithm(_ reader: inout AlignedBytesReader, curve: ASN1ObjectIdentifier) throws(BytesError) {
     try reader.readASN1(.sequence) { algorithm throws(BytesError) in
         guard try ASN1ObjectIdentifier.ecPublicKey.matches(algorithm.readASN1Contents(.objectIdentifier)),
-              try C.objectIdentifier.matches(algorithm.readASN1Contents(.objectIdentifier))
+              try curve.matches(algorithm.readASN1Contents(.objectIdentifier))
         else { throw .invalidValue }
     }
 }
@@ -68,7 +68,7 @@ package func randomFill<let size: Int, G: RandomNumberGenerator>(
 
 // MARK: - Public keys
 
-struct ECPublicKeyCore<C: PrimeCurve>: Sendable {
+struct ECPublicKeyCore<C: PrimeCurve>: Sendable, BitwiseCopyable {
     let point: AffinePoint<C>
 
     init(point: AffinePoint<C>) {
@@ -78,7 +78,7 @@ struct ECPublicKeyCore<C: PrimeCurve>: Sendable {
     /// SubjectPublicKeyInfo (RFC 5480): SEQUENCE { AlgorithmIdentifier, BIT STRING (the X9.63 point) }.
     init(subjectPublicKeyInfo der: RawSpan) throws(BytesError) {
         point = try parseDER(der, .sequence) { info throws(BytesError) in
-            try readECAlgorithm(&info, curve: C.self)
+            try readECAlgorithm(&info, curve: C.objectIdentifier)
             return try AffinePoint(x963: info.readASN1BitString())
         }
     }
@@ -251,7 +251,12 @@ struct ECSignatureCore<C: PrimeCurve>: Sendable {
 
 // MARK: - Private keys
 
-struct ECPrivateKeyCore<C: PrimeCurve>: Sendable {
+struct ECPrivateKeyCore<C: PrimeCurve>: ECPrivateKeyContainer, Sendable, BitwiseCopyable {
+    static var curveIdentifier: ASN1ObjectIdentifier { C.objectIdentifier }
+    static var scalarByteCount: Int { C.byteCount }
+    static var scalarTopByteMask: UInt8 { 0xFF }
+    var x963PublicKey: [UInt8] { publicKey.x963 }
+
     /// The secret scalar d in [1, n − 1], canonical limbs.
     let scalar: InlineArray<6, UInt64>
     let publicKey: ECPublicKeyCore<C>
@@ -272,19 +277,72 @@ struct ECPrivateKeyCore<C: PrimeCurve>: Sendable {
         publicKey = ECPublicKeyCore(point: point)
     }
 
+    /// Throws unless `encoded` (an X9.63 point) is this key's public key.
+    func checkPublicKey(_ encoded: RawSpan) throws(BytesError) {
+        let embedded = try AffinePoint<C>(x963: encoded)
+        guard embedded.x.equalMask(publicKey.point.x) != 0, embedded.y.equalMask(publicKey.point.y) != 0 else {
+            throw .invalidValue
+        }
+    }
+
+    /// d, big-endian, at the start of `output` (``PrimeCurve/byteCount`` bytes).
+    func writeRaw(to output: inout MutableRawSpan) {
+        for index in 0..<(C.byteCount / 8) {
+            output.storeBytes(of: scalar[index].bigEndian, toByteOffset: C.byteCount &- 8 &* (index &+ 1), as: UInt64.self)
+        }
+    }
+
+    /// Calls `body` with d, big-endian, in a stack buffer cleared afterwards.
+    func withRaw<R: ~Copyable, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
+        // 48 bytes: P-384's; a longer curve (P-521's 66) needs a larger buffer.
+        precondition(C.byteCount <= 48, "withRaw's buffer holds scalars of up to 48 bytes")
+        var bytes = InlineArray<48, UInt8>(repeating: 0)
+        var span = bytes.mutableSpan
+        var output = MutableRawSpan(mutating: &span)
+        writeRaw(to: &output)
+        defer { secureZero(&output) }
+        return try body(output.bytes.extracting(first: C.byteCount))
+    }
+
+    /// ECDH: the x coordinate of dQ, big-endian, at the start of `output` (``PrimeCurve/byteCount`` bytes).
+    /// Constant-time in d.
+    func sharedSecret(with other: ECPublicKeyCore<C>, into output: inout MutableRawSpan) {
+        // Q is a valid point (checked when parsed) of prime order n, and d is in [1, n − 1]: dQ isn't the identity. The
+        // secret's conversion out of Montgomery form (`write`) inside the data-independent timing too.
+        withDataIndependentTiming { JacobianPoint<C>.multiply(other.point, by: scalar).affineX.write(bigEndianTo: &output, at: 0) }
+    }
+}
+
+/// A NIST curve's private key as bytes: the forms it's read from and written in, the same for every curve, around the scalar d and its arithmetic, which each
+/// has of its own. (P-521 is ``P521/PrivateKey`` itself, the others ``ECPrivateKeyCore``.)
+protocol ECPrivateKeyContainer {
+    /// The curve's object identifier, as keys name it.
+    static var curveIdentifier: ASN1ObjectIdentifier { get }
+    /// d's length: n's, in whole bytes.
+    static var scalarByteCount: Int { get }
+    /// The bits of d's first byte that n has.
+    static var scalarTopByteMask: UInt8 { get }
+    /// d from exactly ``scalarByteCount`` big-endian bytes, in [1, n − 1], and its public key.
+    init(scalar: RawSpan) throws(BytesError)
+    /// Throws unless `encoded` (an X9.63 point) is this key's public key.
+    func checkPublicKey(_ encoded: RawSpan) throws(BytesError)
+    /// The public key, 04 ‖ x ‖ y.
+    var x963PublicKey: [UInt8] { get }
+    /// Calls `body` with d, big-endian, in a stack buffer cleared afterwards.
+    func withRaw<R: ~Copyable, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R
+}
+
+extension ECPrivateKeyContainer {
     /// A random key from `generator`, which must be cryptographically secure, drawn 64 bits at a time.
     init<G: RandomNumberGenerator>(using generator: inout G) {
-        var bytes = InlineArray<48, UInt8>(repeating: 0)
+        var bytes = InlineArray<72, UInt8>(repeating: 0)
         // The candidates (the accepted d among them) cleared on the way out, as every other copy of d is.
-        defer {
-            var span = bytes.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
-            secureZero(&raw)
-        }
+        defer { secureZero(&bytes) }
         while true {
-            // Rejection sampling: uniform in [1, n − 1] (n is close to 2^bits on both curves, so this rarely loops).
-            randomFill(&bytes, count: C.byteCount, using: &generator)
-            if let key = try? Self(scalar: bytes.span.bytes.extracting(first: C.byteCount)) {
+            // Rejection sampling: uniform in [1, n − 1] (n is close to 2^bits on every curve, so this rarely loops).
+            randomFill(&bytes, count: (Self.scalarByteCount &+ 7) & ~7, using: &generator)
+            bytes[0] &= Self.scalarTopByteMask
+            if let key = try? Self(scalar: bytes.span.bytes.extracting(first: Self.scalarByteCount)) {
                 self = key
                 return
             }
@@ -294,18 +352,10 @@ struct ECPrivateKeyCore<C: PrimeCurve>: Sendable {
     /// X9.63's private form: the uncompressed public point, then d (CryptoKit's `x963Representation`). The point
     /// must be d's.
     init(x963: RawSpan) throws(BytesError) {
-        let pointCount = 1 &+ 2 &* C.byteCount
-        guard x963.byteCount == pointCount &+ C.byteCount else { throw .invalidValue }
+        let pointCount = 1 &+ 2 &* Self.scalarByteCount
+        guard x963.byteCount == pointCount &+ Self.scalarByteCount else { throw .invalidValue }
         try self.init(scalar: x963.extracting(pointCount...))
         try checkPublicKey(x963.extracting(0..<pointCount))
-    }
-
-    /// Throws unless `encoded` (an X9.63 point) is this key's public key.
-    func checkPublicKey(_ encoded: RawSpan) throws(BytesError) {
-        let embedded = try AffinePoint<C>(x963: encoded)
-        guard embedded.x.equalMask(publicKey.point.x) != 0, embedded.y.equalMask(publicKey.point.y) != 0 else {
-            throw .invalidValue
-        }
     }
 
     /// SEC 1's ECPrivateKey (RFC 5915): SEQUENCE { INTEGER 1, OCTET STRING d, [0] namedCurve OPTIONAL,
@@ -322,18 +372,19 @@ struct ECPrivateKeyCore<C: PrimeCurve>: Sendable {
         guard try key.readASN1SmallInteger() == 1 else { throw .invalidValue }
         let secret = try key.readASN1Contents(.octetString)
         // SEC 1 pads d to n's length; some writers drop leading zeros.
-        var padded = InlineArray<48, UInt8>(repeating: 0)
+        var padded = InlineArray<72, UInt8>(repeating: 0)
+        defer { secureZero(&padded) }
         do {
             var span = padded.mutableSpan
             var raw = MutableRawSpan(mutating: &span)
-            guard secret.byteCount <= C.byteCount else { throw .invalidValue }
-            try leftPad(secret, to: C.byteCount, into: &raw)
+            guard secret.byteCount <= Self.scalarByteCount else { throw .invalidValue }
+            try leftPad(secret, to: Self.scalarByteCount, into: &raw)
         }
-        try self.init(scalar: padded.span.bytes.extracting(first: C.byteCount))
+        try self.init(scalar: padded.span.bytes.extracting(first: Self.scalarByteCount))
         let parametersTag = ASN1Tag.contextSpecific(0, constructed: true)
         if key.nextASN1Tag == parametersTag {
             try key.readASN1(parametersTag) { parameters throws(BytesError) in
-                guard try C.objectIdentifier.matches(parameters.readASN1Contents(.objectIdentifier)) else { throw .invalidValue }
+                guard try Self.curveIdentifier.matches(parameters.readASN1Contents(.objectIdentifier)) else { throw .invalidValue }
             }
         }
         let publicKeyTag = ASN1Tag.contextSpecific(1, constructed: true)
@@ -353,7 +404,7 @@ struct ECPrivateKeyCore<C: PrimeCurve>: Sendable {
         try outer.expectEnd()
         let version = try info.readASN1SmallInteger()
         guard version == 0 || version == 1 else { throw .invalidValue }
-        try readECAlgorithm(&info, curve: C.self)
+        try readECAlgorithm(&info, curve: Self.curveIdentifier)
         try self.init(sec1: info.readASN1Contents(.octetString))
         let attributesTag = ASN1Tag.contextSpecific(0, constructed: true)
         if info.nextASN1Tag == attributesTag { _ = try info.readASN1Contents(attributesTag) }
@@ -396,59 +447,36 @@ struct ECPrivateKeyCore<C: PrimeCurve>: Sendable {
     }
 
     /// SEC 1's ECPrivateKey DER, with the named curve and the public key (as `openssl ecparam -genkey` writes it).
+    /// A secret: whoever has it clears it.
     var sec1: [UInt8] {
-        let secret = raw, point = publicKey.x963
+        let point = x963PublicKey
         // Every length computed first: nothing is moved, so no stray copy of d is left in the array's spare capacity.
-        let curve = DERWriter.elementByteCount(contents: C.objectIdentifier.contents.byteCount)
+        let curve = DERWriter.elementByteCount(contents: Self.curveIdentifier.contents.byteCount)
         let bitString = DERWriter.elementByteCount(contents: point.count &+ 1)
-        let contents = 3 &+ DERWriter.elementByteCount(contents: secret.count) // INTEGER 1, then d.
+        let contents = 3 &+ DERWriter.elementByteCount(contents: Self.scalarByteCount) // INTEGER 1, then d.
             &+ DERWriter.elementByteCount(contents: curve) &+ DERWriter.elementByteCount(contents: bitString)
-        return DERWriter.encode(maximumByteCount: DERWriter.elementByteCount(contents: contents)) { writer throws(BytesError) in
-            try writer.writeASN1Header(.sequence, length: contents)
-            try writer.writeASN1UnsignedInteger([UInt8(1)].span.bytes)
-            try writer.writeASN1(.octetString, contents: secret.span.bytes)
-            try writer.writeASN1Header(.contextSpecific(0, constructed: true), length: curve)
-            try writer.writeASN1(C.objectIdentifier)
-            try writer.writeASN1Header(.contextSpecific(1, constructed: true), length: bitString)
-            try writer.writeASN1BitString(point.span.bytes)
+        return withRaw { secret in
+            DERWriter.encode(maximumByteCount: DERWriter.elementByteCount(contents: contents)) { writer throws(BytesError) in
+                try writer.writeASN1Header(.sequence, length: contents)
+                try writer.writeASN1UnsignedInteger([UInt8(1)].span.bytes)
+                try writer.writeASN1(.octetString, contents: secret)
+                try writer.writeASN1Header(.contextSpecific(0, constructed: true), length: curve)
+                try writer.writeASN1(Self.curveIdentifier)
+                try writer.writeASN1Header(.contextSpecific(1, constructed: true), length: bitString)
+                try writer.writeASN1BitString(point.span.bytes)
+            }
         }
+    }
+
+    /// An "EC PRIVATE KEY" PEM block of ``sec1``, the DER cleared once it's written.
+    var pem: String {
+        var der = sec1
+        defer { secureZero(&der) }
+        return PEM.encode(der.span.bytes, label: "EC PRIVATE KEY")
     }
 
     /// d, big-endian.
-    var raw: [UInt8] {
-        var bytes = [UInt8](repeating: 0, count: C.byteCount)
-        var span = bytes.mutableSpan
-        var output = MutableRawSpan(mutating: &span)
-        writeRaw(to: &output)
-        return bytes
-    }
-
-    /// d, big-endian, at the start of `output` (``PrimeCurve/byteCount`` bytes).
-    func writeRaw(to output: inout MutableRawSpan) {
-        for index in 0..<(C.byteCount / 8) {
-            output.storeBytes(of: scalar[index].bigEndian, toByteOffset: C.byteCount &- 8 &* (index &+ 1), as: UInt64.self)
-        }
-    }
-
-    /// Calls `body` with d, big-endian, in a stack buffer cleared afterwards.
-    func withRaw<R: ~Copyable, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
-        // 48 bytes: P-384's; a longer curve (P-521's 66) needs a larger buffer.
-        precondition(C.byteCount <= 48, "withRaw's buffer holds scalars of up to 48 bytes")
-        var bytes = InlineArray<48, UInt8>(repeating: 0)
-        var span = bytes.mutableSpan
-        var output = MutableRawSpan(mutating: &span)
-        writeRaw(to: &output)
-        defer { secureZero(&output) }
-        return try body(output.bytes.extracting(first: C.byteCount))
-    }
-
-    /// ECDH: the x coordinate of dQ, big-endian, at the start of `output` (``PrimeCurve/byteCount`` bytes).
-    /// Constant-time in d.
-    func sharedSecret(with other: ECPublicKeyCore<C>, into output: inout MutableRawSpan) {
-        // Q is a valid point (checked when parsed) of prime order n, and d is in [1, n − 1]: dQ isn't the identity. The
-        // secret's conversion out of Montgomery form (`write`) inside the data-independent timing too.
-        withDataIndependentTiming { JacobianPoint<C>.multiply(other.point, by: scalar).affineX.write(bigEndianTo: &output, at: 0) }
-    }
+    var raw: [UInt8] { withRaw { [UInt8](copying: $0) } }
 }
 
 // MARK: - Verification's scalar multiplication

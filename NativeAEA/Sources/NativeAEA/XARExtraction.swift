@@ -1,4 +1,5 @@
 import Bytes
+import BytesCrypto
 public import Disk
 
 /// Settings for ``XARArchive/extract(into:options:)``.
@@ -152,7 +153,7 @@ struct XARStepper {
     private var consumed = 0
     private var produced = 0
     private var compressed = false
-    private var extracted: XARDigest?
+    private var extracted: HashAlgorithm.Hasher?
 
     init(data: XARDataRef) {
         self.data = data
@@ -168,11 +169,11 @@ struct XARStepper {
         if !started {
             started = true
             if let kind = data.archived.kind {
-                var digest = XARDigest(kind)
+                var digest = HashAlgorithm.Hasher(kind)
                 archive.file.forEachPiece(in: start..<end, readsWhole: reader.readAhead.readsWhole) { digest.update($0) }
                 guard digest.finalize(matching: catalog.text(data.archived.digest)) else { throw .checksumMismatch("", .archived) }
             }
-            extracted = data.extracted.kind.map { XARDigest($0) }
+            extracted = data.extracted.kind.map { HashAlgorithm.Hasher($0) }
             if let (format, skip) = try XARMemberReader.format(data, input, in: catalog) {
                 compressed = true
                 consumed = skip
@@ -225,7 +226,7 @@ struct XARStepper {
             }
         }
         guard produced == data.size else { throw .sizeMismatch("") }
-        if var digest = extracted {
+        if let digest = extracted {
             extracted = nil
             guard digest.finalize(matching: catalog.text(data.extracted.digest)) else { throw .checksumMismatch("", .extracted) }
         }

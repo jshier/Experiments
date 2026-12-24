@@ -1,6 +1,8 @@
 import Bytes
 import BytesBase64
 import Darwin
+import FileBytes
+import HTTPBytes
 
 /// `--variable`'s names and values, and `--expand-…`, which puts them where `{{name}}` is.
 struct Variables {
@@ -28,7 +30,7 @@ struct Variables {
             return nil
         }
         // Unsafe: C's string for the variable. Safe: the name ends in a zero, and the value is copied at once.
-        let imported = isImported ? unsafe withPath(name) { name in unsafe getenv(name).map { unsafe [UInt8](String(cString: $0).utf8) } } : nil
+        let imported = isImported ? unsafe FileIO.withPath(name) { name in unsafe getenv(name).map { unsafe [UInt8](String(cString: $0).utf8) } } : nil
         var range = 0...Int.max
         if rest.first == UInt8(ascii: "["), let digit = rest.dropFirst().first, digit &- 0x30 < 10 {
             guard let given = Self.readRange(&rest) else { return "syntax error in --variable argument" }
@@ -148,7 +150,7 @@ struct Variables {
             return quoted
         case "url":
             var encoded: [UInt8] = []
-            PercentEncoding.append(value, to: &encoded)
+            HTTPPercentEncoding.append(value.span.bytes, to: &encoded)
             return encoded
         case "b64": return [UInt8](Base64.encodedString(value.span.bytes).utf8)
         // (Nothing decoded is nothing, not a failure.)

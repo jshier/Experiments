@@ -68,7 +68,7 @@ extension Client {
             _ = state.connection.didSend(count)
         }
         guard try !secureDeferred(connection, sending: bytes.span.bytes, options, deadline: deadline, handler: &handler, info: &info) else { return }
-        do { try connection.send(bytes.span.bytes, RawSpan(), until: deadline) } catch { throw .socket(error, canResend: true) }
+        do { try connection.send(bytes.span.bytes, RawSpan(), until: deadline) } catch { throw .socket(error) }
     }
 
     private static func appendSegment(_ http2: borrowing HTTP2ClientConnection, to bytes: inout [UInt8]) -> Int {

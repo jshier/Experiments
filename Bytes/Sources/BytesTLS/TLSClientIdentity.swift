@@ -67,22 +67,15 @@ public struct TLSClientIdentity: Sendable {
         // (A message has 24 bits for them all; a server takes far less.)
         guard let own = certificateChain.first, certificateChain.reduce(4, { $0 + $1.count + 5 }) < 1 << 24 else { throw .invalidValue }
         let certificate = try X509Certificate(derEncoded: own.span.bytes)
-        let isKeys: Bool = switch key {
-        case let .p256(key):
-            certificate.publicKeyAlgorithm == .ecPublicKey && certificate.namedCurve == .prime256v1
-                && (try? P256.PublicKey(x963Representation: certificate.publicKey)) == key.publicKey
-        case let .p384(key):
-            certificate.publicKeyAlgorithm == .ecPublicKey && certificate.namedCurve == .secp384r1
-                && (try? P384.PublicKey(x963Representation: certificate.publicKey)) == key.publicKey
-        case let .p521(key):
-            certificate.publicKeyAlgorithm == .ecPublicKey && certificate.namedCurve == .secp521r1
-                && (try? P521.PublicKey(x963Representation: certificate.publicKey)) == key.publicKey
-        case let .rsa(key):
-            certificate.publicKeyAlgorithm == .rsaEncryption && (try? RSA.PublicKey(certificate: certificate)) == key.publicKey
-        case let .ed25519(key):
-            certificate.publicKeyAlgorithm == .ed25519 && (try? Ed25519.PublicKey(certificate: certificate)) == key.publicKey
+        let publicKey: VerificationKey = switch key {
+        case let .p256(key): .p256(key.publicKey)
+        case let .p384(key): .p384(key.publicKey)
+        case let .p521(key): .p521(key.publicKey)
+        case let .rsa(key): .rsa(key.publicKey)
+        case let .ed25519(key): .ed25519(key.publicKey)
         }
-        guard isKeys else { throw .invalidValue }
+        // (Not a key that signs only with PSS: its schemes aren't among this one's.)
+        guard certificate.publicKeyAlgorithm != .rsassaPSS, VerificationKey(certificate: certificate) == publicKey else { throw .invalidValue }
         self.certificateChain = certificateChain
         self.key = key
     }
@@ -146,7 +139,7 @@ extension TLSClientHandshake {
         guard let signature = try? identity.signature(for: content, scheme) else { throw .internalError }
         flight.appendMessage(.certificateVerify) { body in
             body.append(bigEndian: scheme.rawValue)
-            body.appendVector(Byte2.self) { $0 += signature }
+            body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { $0 += signature }
         }
     }
 }

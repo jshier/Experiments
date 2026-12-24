@@ -37,6 +37,7 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 - ``SHA512``
 - ``BLAKE2sp``
 - ``HMAC``
+- ``HashAlgorithm``
 - ``HKDF``
 - ``PBKDF2``
 - ``Scrypt``

@@ -131,7 +131,7 @@ struct AWSSignature {
         for part in [date, region, service, kind, Array(subject)] { key = Self.code(part, key: key) }
 
         var result = Array("Authorization: ".utf8) + algorithm + Array("-HMAC-SHA256 Credential=".utf8)
-        Self.appendEncoded(credentials.user, to: &result)
+        HTTPPercentEncoding.append(credentials.user.span.bytes, to: &result)
         result += Array("/".utf8) + scope + Array(", SignedHeaders=".utf8) + signedNames + Array(", Signature=".utf8)
         result.append(contentsOf: String(hexadecimal: key.span.bytes).utf8)
         for line in [dateLine, hashLine] where !line.isEmpty { result += Array("\r\n".utf8) + line }
@@ -143,18 +143,21 @@ struct AWSSignature {
     /// The path, percent-encoded once more, but S3's as it is.
     private func canonicalPath(_ path: [UInt8]) -> [UInt8] {
         let isEncodedAgain = !["s3", "s3express", "s3-outposts", "s3-object-lambda"].contains(Self.text(service))
-        var result: [UInt8] = [], index = 0
-        while index < path.count {
-            let byte = path[index]
-            if !isEncodedAgain, byte == UInt8(ascii: "%"), Self.escape(in: path[index...]) != nil {
-                result += path[index..<index + 3]
-                index += 3
+        guard !path.isEmpty else { return [UInt8(ascii: "/")] }
+        let bytes = path.span.bytes, kept = HTTPPercentEncoding.ByteSet.unreserved.union(.init("/"))
+        var result: [UInt8] = [], start = 0, index = 0
+        while !isEncodedAgain, index < path.count {
+            guard HTTPPercentEncoding.hasEscape(bytes, at: index) else {
+                index += 1
                 continue
             }
-            if byte == UInt8(ascii: "/") { result.append(byte) } else { Self.appendEncoded([byte], to: &result) }
-            index += 1
+            HTTPPercentEncoding.append(bytes.extracting(start..<index), keeping: kept, to: &result)
+            result += path[index..<index + 3]
+            index += 3
+            start = index
         }
-        return result.isEmpty ? [UInt8(ascii: "/")] : result
+        HTTPPercentEncoding.append(bytes.extracting(droppingFirst: start), keeping: kept, to: &result)
+        return result
     }
 
     /// The parameters in order, each encoded one way.
@@ -170,39 +173,10 @@ struct AWSSignature {
 
     /// Decoded and encoded again; a `+` is a blank, but not one that was encoded.
     private static func normalized(_ text: ArraySlice<UInt8>) -> [UInt8] {
-        var result: [UInt8] = [], rest = text
-        while let byte = rest.first {
-            if byte == UInt8(ascii: "%"), let decoded = escape(in: rest) {
-                rest = rest.dropFirst(3)
-                appendEncoded([decoded], to: &result)
-            } else {
-                rest = rest.dropFirst()
-                appendEncoded([byte == UInt8(ascii: "+") ? 0x20 : byte], to: &result)
-            }
-        }
+        let blanked = text.map { $0 == UInt8(ascii: "+") ? 0x20 : $0 }
+        var result: [UInt8] = []
+        HTTPPercentEncoding.append(HTTPPercentEncoding.decodedLeniently(blanked.span.bytes).span.bytes, to: &result)
         return result
-    }
-
-    /// The byte that a `%XX` at the start stands for.
-    private static func escape(in text: ArraySlice<UInt8>) -> UInt8? {
-        guard text.count > 2 else { return nil }
-        let digits = text.dropFirst().prefix(2)
-        guard digits.allSatisfy({ $0 &- 0x30 < 10 || ($0 | 0x20) &- 0x61 < 6 }) else { return nil }
-        return UInt8(Self.text(digits), radix: 16)
-    }
-
-    /// Appends `bytes`, percent-encoded but for RFC 3986's unreserved characters.
-    private static func appendEncoded(_ bytes: [UInt8], to output: inout [UInt8]) {
-        for byte in bytes {
-            switch byte {
-            case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "0")...UInt8(ascii: "9"),
-                 UInt8(ascii: "-"), UInt8(ascii: "."), UInt8(ascii: "_"), UInt8(ascii: "~"):
-                output.append(byte)
-            default:
-                output.append(UInt8(ascii: "%"))
-                output.append(contentsOf: String(hexadecimal: [byte].span.bytes, uppercase: true).utf8)
-            }
-        }
     }
 
     // MARK: Pieces
@@ -212,7 +186,7 @@ struct AWSSignature {
         Array(value.split { $0 == 0x20 || $0 == 0x09 }.joined(separator: [0x20]))
     }
 
-    private static func lowercased(_ text: ArraySlice<UInt8>) -> [UInt8] { text.map { $0 &- 0x41 < 26 ? $0 | 0x20 : $0 } }
+    private static func lowercased(_ text: ArraySlice<UInt8>) -> [UInt8] { text.map(\.asciiLowercased) }
     private static func text(_ bytes: some Collection<UInt8>) -> String { String(decoding: bytes, as: UTF8.self) }
 
     /// The value of the first of the user's headers of that name.

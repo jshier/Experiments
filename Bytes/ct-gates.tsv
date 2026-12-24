@@ -23,6 +23,7 @@ p384-sign-key	1,2,n-1,n-2,low-ones,top,random:1	200
 p384-ecdh	1,2,n-1,n-2,low-ones,top,random:1	200
 p384-public-key	1,2,n-1,n-2,low-ones,top,random:1	200
 p521-sign	1,2,n-1,n-2,low-ones,top,random:1	40
+p521-sign-key	1,2,n-1,n-2,low-ones,top,random:1	40
 p521-ecdh	1,2,n-1,n-2,low-ones,top,random:1	40
 p521-public-key	1,2,n-1,n-2,low-ones,top,random:1	40
 # X25519's private key: any 32 bytes (little-endian, so `top` is bit 7 of the first byte), five of their bits fixed by the

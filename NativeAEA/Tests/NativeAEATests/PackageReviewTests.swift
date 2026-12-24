@@ -1,4 +1,5 @@
 import Bytes
+import BytesCrypto
 import BytesTesting
 import BytesTestSupport
 import Disk
@@ -168,6 +169,40 @@ import Testing
             let archive = try StreamArchive(path: path)
             defer { archive.close() }
             await #expect(throws: AEAError.authenticationFailed("the RPM header's SHA-256")) { _ = try await archive.verify() }
+        }
+    }
+
+    /// A v6 package's SHA3-256 of the header, the only digest here.
+    @Test(.ownThreads(timeLimit: .minutes(1)), arguments: [false, true]) func theHeadersSHA3IsChecked(isDamaged: Bool) async throws {
+        func word(_ value: Int) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: value >> (24 - 8 * $0)) } }
+        let magic: [UInt8] = [0x8E, 0xAD, 0xE8, 0x01, 0, 0, 0, 0]
+        // SIZE, 0 bytes.
+        let header: [UInt8] = magic + [1, 4, 1009, 4, 0, 1, 0].flatMap(word)
+        var hash = SHA3_256()
+        hash.update(header.span.bytes)
+        let digest = hash.finalize()
+        let digits = Array("0123456789abcdef".utf8)
+        var text: [UInt8] = []
+        for byte in [UInt8](copying: digest.span.bytes) {
+            text += [digits[Int(byte >> 4)], digits[Int(byte & 15)]]
+        }
+        if isDamaged { text[63] = text[63] == 0x30 ? 0x31 : 0x30 }
+        var bytes: [UInt8] = [0xED, 0xAB, 0xEE, 0xDB, 4] + [UInt8](repeating: 0, count: 91)
+        bytes += magic + [1, 65, 279, 6, 0, 1].flatMap(word)
+        bytes += text + [0]
+        bytes += [UInt8](repeating: 0, count: -(bytes.count - 96) & 7)
+        // An empty cpio archive.
+        bytes += header + Array("070701".utf8)
+        bytes += [UInt8](repeating: 0x30, count: 88) + Array("0000000B00000000TRAILER!!!\0\0\0\0".utf8)
+        try await Self.withFile(bytes, "sha3.rpm") { path, _ in
+            let archive = try StreamArchive(path: path)
+            defer { archive.close() }
+            #expect(!archive.isHeaderUnvouched)
+            if isDamaged {
+                await #expect(throws: AEAError.authenticationFailed("the RPM header's SHA3-256")) { _ = try await archive.verify() }
+            } else {
+                try await archive.verify()
+            }
         }
     }
 

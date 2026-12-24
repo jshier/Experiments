@@ -260,16 +260,16 @@ package struct TestServer {
         return message(.serverHello) { body in
             body.append(bigEndian: 0x0303)
             body.append(copying: TLSClientHandshake.helloRetryRequestRandom.span.bytes)
-            body.appendVector(Byte.self) { $0 += offer.sessionID }
+            body.append(sectionPrefixedBy: UInt8.self) { $0 += offer.sessionID }
             body.append(bigEndian: suite.rawValue)
             body.append(0)
-            body.appendVector(Byte2.self) { extensions in
+            body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { extensions in
                 extensions.appendExtension(TLSExtensionType.supportedVersions) { $0.append(bigEndian: 0x0304) }
                 if offer.shares[group.rawValue] == nil {
                     extensions.appendExtension(TLSExtensionType.keyShare) { $0.append(bigEndian: group.rawValue) }
                 }
                 if let cookie {
-                    extensions.appendExtension(TLSExtensionType.cookie) { contents in contents.appendVector(Byte2.self) { $0 += cookie } }
+                    extensions.appendExtension(TLSExtensionType.cookie) { contents in contents.append(sectionPrefixedBy: Byte2.self, .bigEndian) { $0 += cookie } }
                 }
             }
         }
@@ -316,14 +316,14 @@ package struct TestServer {
         let hello = message(.serverHello) { body in
             body.append(bigEndian: 0x0303)
             body += (0..<32).map { UInt8($0 * 7 + 1) }
-            body.appendVector(Byte.self) { $0 += offer.sessionID }
+            body.append(sectionPrefixedBy: UInt8.self) { $0 += offer.sessionID }
             body.append(bigEndian: suite.rawValue)
             body.append(0)
-            body.appendVector(Byte2.self) { extensions in
+            body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { extensions in
                 extensions.appendExtension(TLSExtensionType.supportedVersions) { $0.append(bigEndian: 0x0304) }
                 extensions.appendExtension(TLSExtensionType.keyShare) { contents in
                     contents.append(bigEndian: group.rawValue)
-                    contents.appendVector(Byte2.self) { $0 += share }
+                    contents.append(sectionPrefixedBy: Byte2.self, .bigEndian) { $0 += share }
                 }
                 if let selected { extensions.appendExtension(TLSExtensionType.preSharedKey) { $0.append(bigEndian: selected) } }
             }
@@ -339,10 +339,10 @@ package struct TestServer {
     package mutating func encryptedExtensions() -> [UInt8] {
         let options = options
         return message(.encryptedExtensions) { body in
-            body.appendVector(Byte2.self) { extensions in
+            body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { extensions in
                 if let name = options.applicationProtocol {
                     extensions.appendExtension(TLSExtensionType.applicationLayerProtocolNegotiation) { contents in
-                        contents.appendVector(Byte2.self) { list in list.appendVector(Byte.self) { $0 += Array(name.utf8) } }
+                        contents.append(sectionPrefixedBy: Byte2.self, .bigEndian) { list in list.append(sectionPrefixedBy: UInt8.self) { $0 += Array(name.utf8) } }
                     }
                 }
                 if let parameters = options.transportParameters {
@@ -357,9 +357,9 @@ package struct TestServer {
         let schemes = options.requestedSchemes
         return message(.certificateRequest) { body in
             body.append(0)
-            body.appendVector(Byte2.self) { extensions in
+            body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { extensions in
                 extensions.appendExtension(TLSExtensionType.signatureAlgorithms) { contents in
-                    contents.appendVector(Byte2.self) { list in
+                    contents.append(sectionPrefixedBy: Byte2.self, .bigEndian) { list in
                         for scheme in schemes {
                             list.append(bigEndian: scheme.rawValue)
                         }
@@ -373,11 +373,11 @@ package struct TestServer {
         let certificate = ServerIdentity.all[options.identity]!.certificate
         return message(.certificate) { body in
             body.append(0)
-            body.appendVector(Byte3.self) { list in
+            body.append(sectionPrefixedBy: Byte3.self, .bigEndian) { list in
                 // The leaf, and something after it: the chain is the caller's to judge.
                 for entry in [certificate, [0x30, 0x00]] {
-                    list.appendVector(Byte3.self) { $0 += entry }
-                    list.appendVector(Byte2.self) { _ in }
+                    list.append(sectionPrefixedBy: Byte3.self, .bigEndian) { $0 += entry }
+                    list.append(sectionPrefixedBy: Byte2.self, .bigEndian) { _ in }
                 }
             }
         }
@@ -395,7 +395,7 @@ package struct TestServer {
         let signature = signature ?? identity.signature(of: signedContent)
         return message(.certificateVerify) { body in
             body.append(bigEndian: scheme ?? identity.scheme.rawValue)
-            body.appendVector(Byte2.self) { $0 += signature }
+            body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { $0 += signature }
         }
     }
 
@@ -434,9 +434,9 @@ package struct TestServer {
             var expected: [UInt8] = []
             expected.appendMessage(.certificate) { body in
                 body.append(0)
-                body.appendVector(Byte3.self) { list in
+                body.append(sectionPrefixedBy: Byte3.self, .bigEndian) { list in
                     for certificate in identity.map({ [$0.certificate] + options.client!.others }) ?? [] {
-                        list.appendVector(Byte3.self) { $0 += certificate }
+                        list.append(sectionPrefixedBy: Byte3.self, .bigEndian) { $0 += certificate }
                         list += [0, 0]
                     }
                 }

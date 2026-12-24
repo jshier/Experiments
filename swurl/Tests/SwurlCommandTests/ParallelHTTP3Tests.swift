@@ -47,6 +47,11 @@ struct ParallelHTTP3Script: Sendable, CustomTestStringConvertible {
     private static let begin: [Step] = [settings, .waitForStreamEnd(0), .waitForStreamEnd(4), .waitForStreamEnd(8)]
     private static let rejected: UInt8 = 0x0B, cancelled: UInt8 = 0x0C, internalError: UInt8 = 0x02
 
+    /// One answer, and the connection closed under the second request.
+    private static func kept(_ arguments: String, _ next: [[Step]], exits exitCode: Int32, _ output: String) -> Self {
+        Self("closed under the second request, \(arguments)", arguments, [[settings, .waitForStreamEnd(0), ok(0, "a"), .waitForStreamEnd(4), .close(code: 0)]] + next, exits: exitCode, output)
+    }
+
     static let cases: [Self] = [
         Self("three streams", "", [begin + [ok(0, "a"), .waitForDelivery, ok(4, "b"), .waitForDelivery, ok(8, "c")]], exits: 0, "a 0:0:200\nb 1:0:200\nc 2:0:200\n", closesWith: 0x100),
         Self("in another order", "", [begin + [ok(8, "c"), .waitForDelivery, ok(4, "b"), .waitForDelivery, ok(0, "a")]], exits: 0, "c 2:0:200\nb 1:0:200\na 0:0:200\n"),
@@ -72,6 +77,11 @@ struct ParallelHTTP3Script: Sendable, CustomTestStringConvertible {
         Self("closed with nothing begun", "", [begin + [.close(code: 0)], [settings, .waitForStreamEnd(4), ok(0, "b"), .waitForDelivery, ok(4, "c")]],
              exits: 95, " 0:95:000\nb 1:0:200\nc 2:0:200\n"),
         Self("closed with nothing begun, not to be done twice", "-X POST", [begin + [.close(code: 0)]], exits: 95, " 0:95:000\n 1:95:000\n 2:95:000\n"),
+        // On a kept connection, one at a time and with `-Z`: closed in good order, so only what can be done twice is asked again.
+        kept("--parallel-max 1", [[settings, .waitForStreamEnd(0), ok(0, "b"), .waitForStreamEnd(4), ok(4, "c")]], exits: 0, "a 0:0:200\nb 1:0:200\nc 2:0:200\n"),
+        kept("--no-parallel", [[settings, .waitForStreamEnd(0), ok(0, "b"), .waitForStreamEnd(4), ok(4, "c")]], exits: 0, "a 0:0:200\nb 1:0:200\nc 2:0:200\n"),
+        kept("--parallel-max 1 -X POST", [[settings, .waitForStreamEnd(0), ok(0, "c")]], exits: 95, "a 0:0:200\n 1:95:000\nc 2:0:200\n"),
+        kept("--no-parallel -X POST", [[settings, .waitForStreamEnd(0), ok(0, "c")]], exits: 0, "a 0:0:200\n 1:95:000\nc 2:0:200\n"),
         Self("frames out of order: the server is told", "", [begin + [ok(0, "a"), .waitForDelivery, part(4, [0, 0])]],
              exits: 95, "a 0:0:200\n 1:95:000\n 2:95:000\n", closesWith: 0x105),
         Self("one stream at a time", "", [[

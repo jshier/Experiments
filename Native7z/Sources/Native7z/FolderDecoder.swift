@@ -176,6 +176,7 @@ final class FolderDecoder {
             archive.parts.withBytes(range.lowerBound..<(range.lowerBound + 16), scratch: &scratch) { bytes.copyBytes(from: $0, toByteOffset: 0) }
             var decryptor = AES.CBCDecryptor(key: archive.keys.key(for: properties, password: password).span.bytes, iv: properties.iv)
             decryptor.decrypt(&bytes)
+            decryptor.wipe()
             header = FrameHeaders.zstandard(block.span.bytes)
         }
         guard case let .frame(windowSize) = header else { return largest }

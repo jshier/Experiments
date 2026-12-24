@@ -150,7 +150,7 @@ extension AES {
     ///
     /// Whole blocks only: a stream whose pieces end mid-block keeps the partial block until the rest arrives, and
     /// padding (7z's and RAR's zeros) is the format's to remove.
-    public struct CBCDecryptor: Sendable {
+    public struct CBCDecryptor: Sendable, BitwiseCopyable {
         #if HardwareCrypto && arch(arm64) && !Portable
         /// The equivalent inverse cipher's round keys.
         let keys: InlineArray<15, SIMD16<UInt8>>
@@ -169,7 +169,7 @@ extension AES {
         ///   - iv: The initialization vector, 16 bytes.
         /// - Precondition: `key` is 16, 24, or 32 bytes and `iv` 16.
         public init(key: RawSpan, iv: RawSpan) {
-            self.init(AES(key: key), iv: CBCDecryptor.block(iv))
+            self.init(key: key, iv: CBCDecryptor.block(iv))
         }
 
         /// A decryptor for `key`, chaining from `iv`.
@@ -179,8 +179,14 @@ extension AES {
         ///   - iv: The initialization vector, byte 0 in lane 0.
         /// - Precondition: `key` is 16, 24, or 32 bytes.
         public init(key: RawSpan, iv: SIMD16<UInt8>) {
-            self.init(AES(key: key), iv: iv)
+            var cipher = AES(key: key)
+            self.init(cipher, iv: iv)
+            cipher.wipe()
         }
+
+        /// Clears the round keys and the chaining value with a store the optimizer keeps: once the key is of no use any
+        /// more. The decryptor can't be used afterwards; copies of it aren't reached.
+        public mutating func wipe() { secureZero(&self) }
 
         /// A decryptor for a key schedule already made (one archive key, many files' IVs), chaining from `iv`.
         ///

@@ -21,24 +21,24 @@ extension TLSClientConnection {
     /// Handles the handshake record at the start of `input`, once the server has chosen TLS 1.2, and returns its length, or nil
     /// if it isn't all there.
     mutating func receiveHandshakeRecord12(_ input: RawSpan) throws(TLSClientError) -> Int? {
-        let start: TLS12RecordHeader?
-        do throws(TLSAlert) { start = try TLS12RecordHeader(input) } catch { throw .failed(error) }
+        let start: TLSRecordHeader?
+        do throws(TLSAlert) { start = try TLSRecordHeader(tls12: input) } catch { throw .failed(error) }
         guard let header = start else { return nil }
-        guard header.length <= records12.reading?.maximumEncrypted ?? TLSRecord.maximumPlaintext else { throw .failed(.recordOverflow) }
+        guard header.byteCount <= records12.reading?.maximumEncrypted ?? TLSRecord.maximumPlaintext else { throw .failed(.recordOverflow) }
         // Refused from its header: application data before the server's Finished, and ChangeCipherSpec anywhere but in its place.
         guard header.type != .applicationData,
               header.type != .changeCipherSpec || (records12.reading == nil && handshake.expectsChangeCipherSpec) else { throw .failed(.unexpectedMessage) }
-        guard input.byteCount >= header.size else { return nil }
-        let body = input.extracting(5..<header.size)
+        guard input.byteCount >= header.recordByteCount else { return nil }
+        let body = input.extracting(5..<header.recordByteCount)
         if header.type == .changeCipherSpec {
-            guard header.length == 1, body.byte(at: 0) == 1 else { throw .failed(.illegalParameter) }
+            guard header.byteCount == 1, body.byte(at: 0) == 1 else { throw .failed(.illegalParameter) }
             guard let keys = handshake.tls12?.keys else { throw .failed(.internalError) }
             records12.reading = TLS12RecordProtection(keys: keys.server)
-            return header.size
+            return header.recordByteCount
         }
         guard records12.reading != nil else {
             try receiveContent12(header.type, body, at: .initial)
-            return header.size
+            return header.recordByteCount
         }
         // Out of `self` while its message is handled.
         var scratch: [UInt8] = []
@@ -54,7 +54,7 @@ extension TLSClientConnection {
             throw .failed(error)
         }
         try receiveContent12(header.type, scratch.span.bytes.extracting(first: count), at: .handshake)
-        return header.size
+        return header.recordByteCount
     }
 
     private mutating func receiveContent12(_ type: TLSContentType, _ content: RawSpan, at level: TLSEncryptionLevel) throws(TLSClientError) {
@@ -91,7 +91,7 @@ extension TLSClientConnection {
         guard handshake.status == .complete, let reading = records12.reading else { return }
         records12.opener = TLS12RecordOpener(protection: reading)
         records12.reading = nil
-        handshake.tls12?.keys = nil
+        handshake.forgetSecrets()
         scratch = []
     }
 

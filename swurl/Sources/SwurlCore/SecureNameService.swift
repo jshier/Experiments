@@ -31,7 +31,7 @@ final class SecureNameService {
             default: break
             }
             known.removeAll { $0.until <= now() }
-            if let entry = known.first(where: { $0.family == family && HTTPToken.equalsIgnoringCase($0.host.span.bytes, host.span.bytes) }) {
+            if let entry = known.first(where: { $0.family == family && $0.host.span.bytes.equalsIgnoringASCIICase(host.span.bytes) }) {
                 found += entry.addresses
                 continue
             }
@@ -105,8 +105,7 @@ package enum DNSMessage {
         if labels.count > 1, labels.last?.isEmpty ?? false { labels.removeLast() }
         for label in labels {
             guard 1...63 ~= label.count else { return nil }
-            message.append(UInt8(label.count))
-            message += label
+            message.append(sectionPrefixedBy: UInt8.self) { $0 += label }
         }
         message.append(0)
         guard message.count - 12 <= 255 else { return nil }

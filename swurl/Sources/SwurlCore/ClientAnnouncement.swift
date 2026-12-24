@@ -15,7 +15,7 @@ public struct ClientAnnouncement: Sendable, Equatable {
         // (A Unix socket has no addresses.)
         guard !peer.address.isEmpty else { return [UInt8]("PROXY UNKNOWN\r\n".utf8) }
         let source = address.map { String(decoding: $0, as: UTF8.self) } ?? own.address, destination = address == nil ? peer.address : source
-        let isIPv4 = HTTPHost.ipv4Address(Array(source.utf8).span.bytes) != nil
+        let isIPv4 = IPAddress(ipv4: Array(source.utf8).span.bytes) != nil
         return [UInt8]("PROXY \(isIPv4 ? "TCP4" : "TCP6") \(source) \(destination) \(own.port) \(peer.port)\r\n".utf8)
     }
 }

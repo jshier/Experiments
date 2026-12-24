@@ -12,8 +12,27 @@ internal import Bytes
 // of 0 retried. A candidate is n or more with probability about 2⁻³² on P-256 ((2²⁵⁶ − n)/2²⁵⁶) and 2⁻¹⁹⁴ on P-384; r
 // or s is 0 with probability about 1/n. Each reveals only that it happened.
 
-/// RFC 6979's HMAC_DRBG (3.2, steps b through h), producing nonces in [1, n − 1] for curve `C` with hash `H`.
-struct DeterministicNonces<C: PrimeCurve, H: HashFunction>: ~Copyable {
+/// What RFC 6979's generator needs to know of a curve's scalars.
+package protocol NonceScalar {
+    /// The size of n, and of a scalar big-endian: rlen in bytes.
+    static var byteCount: Int { get }
+    /// All ones if self is 0, else 0: constant-time.
+    var zeroMask: UInt64 { get }
+    /// Writes the canonical value big-endian at `offset` in `output`: ``byteCount`` bytes.
+    func write(bigEndianTo output: inout MutableRawSpan, at offset: Int)
+    /// bits2int of a candidate's ``byteCount`` bytes; `nil` if that's n or more.
+    init?(nonceCandidate bytes: RawSpan)
+}
+
+package extension ModularArithmetic {
+    /// n's length being whole bytes, all of them.
+    @inline(__always)
+    init?(nonceCandidate bytes: RawSpan) { self.init(bigEndian: bytes) }
+}
+
+/// RFC 6979's HMAC_DRBG (3.2, steps b through h), producing nonces in [1, n − 1] for a curve's scalars with hash `H`.
+/// `capacity` is the room for a scalar's bytes.
+struct DeterministicNonces<Scalar: NonceScalar, H: HashFunction, let capacity: Int>: ~Copyable {
     /// K and V, `H.digestByteCount` bytes each.
     var key = InlineArray<64, UInt8>(repeating: 0)
     var value = InlineArray<64, UInt8>(repeating: 1)
@@ -23,20 +42,16 @@ struct DeterministicNonces<C: PrimeCurve, H: HashFunction>: ~Copyable {
     static var length: Int { H.digestByteCount }
 
     /// Steps b–g: K = 0…, V = 1…, then two HMAC rounds over V ‖ 0x00/0x01 ‖ int2octets(x) ‖ bits2octets(h1) ‖ k'.
-    init(privateKey x: RawSpan, digest: C.Scalar, additionalData: RawSpan) {
-        precondition(H.digestByteCount <= 64, "RFC 6979's K and V hold digests of up to 64 bytes")
-        var octets = InlineArray<48, UInt8>(repeating: 0)
+    init(privateKey x: RawSpan, digest: Scalar, additionalData: RawSpan) {
+        precondition(H.digestByteCount <= 64 && Scalar.byteCount <= capacity, "RFC 6979's K and V hold digests of up to 64 bytes")
+        var octets = InlineArray<capacity, UInt8>(repeating: 0)
+        defer { secureZero(&octets) }
         do {
             var span = octets.mutableSpan
             var raw = MutableRawSpan(mutating: &span)
             digest.write(bigEndianTo: &raw, at: 0)
         }
-        defer {
-            var span = octets.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
-            secureZero(&raw)
-        }
-        let h = octets.span.bytes.extracting(first: C.byteCount)
+        let h = octets.span.bytes.extracting(first: Scalar.byteCount)
         for separator: UInt8 in 0...1 {
             var mac = HMAC<H>(key: key.span.bytes.extracting(first: Self.length))
             mac.update(value.span.bytes.extracting(first: Self.length))
@@ -65,8 +80,8 @@ struct DeterministicNonces<C: PrimeCurve, H: HashFunction>: ~Copyable {
     }
 
     /// Step h: the next candidate T (V's concatenated until n's length), taken when it's in [1, n − 1].
-    mutating func next() -> C.Scalar {
-        let count = C.byteCount
+    mutating func next() -> Scalar {
+        let count = Scalar.byteCount
         while true {
             if produced {
                 // K = HMAC_K(V ‖ 0x00); V = HMAC_K(V).
@@ -77,9 +92,8 @@ struct DeterministicNonces<C: PrimeCurve, H: HashFunction>: ~Copyable {
                 Self.step(key: key, value: &value)
             }
             produced = true
-            // T: at most 48 bytes, from 64-byte (SHA-512) to 20-byte (SHA-1) blocks; bits2int(T) is its first
-            // `count` bytes, n's length being whole bytes.
-            var t = InlineArray<64, UInt8>(repeating: 0)
+            // T's first `count` bytes, all that bits2int takes, from 64-byte (SHA-512) to 20-byte (SHA-1) blocks.
+            var t = InlineArray<capacity, UInt8>(repeating: 0)
             var filled = 0
             while filled < count {
                 Self.step(key: key, value: &value)
@@ -89,23 +103,15 @@ struct DeterministicNonces<C: PrimeCurve, H: HashFunction>: ~Copyable {
                 }
                 filled &+= take
             }
-            defer {
-                var span = t.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
-                secureZero(&raw)
-            }
-            if let k = C.Scalar(bigEndian: t.span.bytes.extracting(first: count)), k.zeroMask == 0 { return k }
+            defer { secureZero(&t) }
+            if let k = Scalar(nonceCandidate: t.span.bytes.extracting(first: count)), k.zeroMask == 0 { return k }
         }
     }
 
     /// Clears K and V (a struct's `deinit` can't write its storage: the owner calls this on every exit).
     mutating func wipe() {
-        var keySpan = key.mutableSpan
-        var keyBytes = MutableRawSpan(mutating: &keySpan)
-        secureZero(&keyBytes)
-        var valueSpan = value.mutableSpan
-        var valueBytes = MutableRawSpan(mutating: &valueSpan)
-        secureZero(&valueBytes)
+        secureZero(&key)
+        secureZero(&value)
     }
 }
 
@@ -162,9 +168,9 @@ extension ECPrivateKeyCore {
     }
 
     /// RFC 6979's nonce generator for this key, the digest's e, and hash `H`.
-    func nonces<H: HashFunction>(e: C.Scalar, hash _: H.Type, additionalData: RawSpan) -> DeterministicNonces<C, H> {
+    func nonces<H: HashFunction>(e: C.Scalar, hash _: H.Type, additionalData: RawSpan) -> DeterministicNonces<C.Scalar, H, 48> {
         withDataIndependentTiming {
-            withRaw { x in DeterministicNonces<C, H>(privateKey: x, digest: e, additionalData: additionalData) }
+            withRaw { x in DeterministicNonces<C.Scalar, H, 48>(privateKey: x, digest: e, additionalData: additionalData) }
         }
     }
 

@@ -25,7 +25,7 @@ struct RPMHeader: Sendable {
 
     enum Tag {
         // Signature header.
-        static let sha1 = 269, sha256 = 273, md5 = 1004
+        static let sha1 = 269, sha256 = 273, sha3 = 279, md5 = 1004
         // Main header.
         static let size = 1009, payloadFormat = 1124, fileSizes = 1028, fileModes = 1030, fileRDevs = 1033, fileTimes = 1034, fileLinkTargets = 1036
         static let fileFlags = 1037, fileDevices = 1095, fileINodes = 1096, directoryIndexes = 1116, baseNames = 1117
@@ -163,6 +163,7 @@ struct RPMPackageInfo: Sendable {
     let payloadCompressor: [UInt8]?
     // Digests, as the package states them.
     let headerSHA256: [UInt8]?
+    let headerSHA3: [UInt8]?
     let headerSHA1: [UInt8]?
     let payloadSHA256: [UInt8]?
     let md5: [UInt8]?
@@ -191,6 +192,7 @@ struct RPMPackageInfo: Sendable {
             return digest
         }
         headerSHA256 = try hex(signature, RPMHeader.Tag.sha256, count: 32, "the RPM header's SHA-256")
+        headerSHA3 = try hex(signature, RPMHeader.Tag.sha3, count: 32, "the RPM header's SHA3-256")
         headerSHA1 = try hex(signature, RPMHeader.Tag.sha1, count: 20, "the RPM header's SHA-1")
         if let entry = try signature.entry(RPMHeader.Tag.md5) {
             if entry.count == 16, signature.bytes.count - entry.offset >= 16 {
@@ -220,25 +222,26 @@ struct RPMPackageInfo: Sendable {
         if let malformedDigest { throw .authenticationFailed(malformedDigest) }
     }
 
-    /// Checks the header against each digest of it that's stated (SHA-256, SHA-1), as `rpm -K` does. A v6 package's
-    /// SHA3-256 isn't checked (BytesCrypto has no SHA-3); its SHA-256 comes with it.
+    /// Checks the header against each digest of it that's stated (SHA-256, a v6 package's SHA3-256, SHA-1), as `rpm -K` does.
     func checkHeader() throws(AEAError) {
-        if let headerSHA256 {
-            var hash = SHA256()
-            hash.update(header.bytes.span.bytes)
-            let digest = hash.finalize()
-            guard digest.span.bytes.bytesEqual(headerSHA256.span.bytes) else { throw .authenticationFailed("the RPM header's SHA-256") }
-        }
-        if let headerSHA1 {
-            var hash = SHA1()
-            hash.update(header.bytes.span.bytes)
-            let digest = hash.finalize()
-            guard digest.span.bytes.bytesEqual(headerSHA1.span.bytes) else { throw .authenticationFailed("the RPM header's SHA-1") }
-        }
+        try check(headerSHA256, SHA256.self, "the RPM header's SHA-256")
+        try check(headerSHA3, SHA3_256.self, "the RPM header's SHA3-256")
+        try check(headerSHA1, SHA1.self, "the RPM header's SHA-1")
+    }
+
+    private func check<Hash: HashFunction>(_ expected: [UInt8]?, _: Hash.Type, _ what: String) throws(AEAError) {
+        guard let expected else { return }
+        var hash = Hash()
+        hash.update(header.bytes.span.bytes)
+        var digest = [UInt8](repeating: 0, count: Hash.digestByteCount)
+        var span = digest.mutableSpan
+        var room = span.mutableBytes
+        hash.finalize(into: &room)
+        guard digest.span.bytes.bytesEqual(expected.span.bytes) else { throw .authenticationFailed(what) }
     }
 
     /// Whether any digest covers the header (the MD5 covers it and the payload).
-    var vouchesForHeader: Bool { headerSHA256 != nil || headerSHA1 != nil || md5 != nil }
+    var vouchesForHeader: Bool { headerSHA256 != nil || headerSHA3 != nil || headerSHA1 != nil || md5 != nil }
 
     /// Whether any digest covers the payload.
     var vouchesForPayload: Bool { payloadSHA256 != nil || md5 != nil }
@@ -248,10 +251,10 @@ struct RPMPackageInfo: Sendable {
     @concurrent
     func checkPayload(_ file: InputFile) async -> AEAError? {
         async let sha = payloadSHA256.map {
-            RangeDigestCheck<SHA256>(file: file, range: payload, expected: $0, what: "the RPM payload's SHA-256")
+            RangeDigestCheck(algorithm: .sha256, file: file, range: payload, expected: $0, what: "the RPM payload's SHA-256")
         }?.run()
         async let whole = md5.map {
-            RangeDigestCheck<MD5>(file: file, range: headerStart..<payload.upperBound, expected: $0, what: "the RPM's MD5")
+            RangeDigestCheck(algorithm: .md5, file: file, range: headerStart..<payload.upperBound, expected: $0, what: "the RPM's MD5")
         }?.run()
         let (first, second) = await (sha, whole)
         return first ?? second ?? nil

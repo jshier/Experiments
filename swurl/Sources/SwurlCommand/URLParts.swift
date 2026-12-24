@@ -1,3 +1,6 @@
+internal import Bytes
+import HTTPBytes
+
 /// A URL's parts as `%{url.…}` shows them: what curl's URL parser keeps, with its guessed scheme and default port.
 struct URLParts {
     var scheme, user, password, host, port, path, query, fragment, zoneID: [UInt8]?
@@ -8,7 +11,7 @@ struct URLParts {
         var rest = url[...]
         if let colon = rest.firstIndex(of: 0x3A), colon > 0, colon + 2 < url.count, url[colon + 1] == 0x2F,
            url[colon + 2] == 0x2F, url[..<colon].allSatisfy({ Self.isSchemeByte($0) }) {
-            scheme = url[..<colon].map { $0 &- 0x41 < 26 ? $0 | 0x20 : $0 }
+            scheme = url[..<colon].map(\.asciiLowercased)
             rest = url[(colon + 3)...]
         }
         let authorityEnd = rest.firstIndex { $0 == 0x2F || $0 == 0x3F || $0 == 0x23 } ?? rest.endIndex
@@ -66,12 +69,12 @@ struct URLParts {
                 if number > 65535 { return nil }
             }
             port = []
-            port?.appendDecimal(number)
+            port?.append(asciiDecimal: number)
         } else {
             let defaults: [(String.UTF8View, Int)] = [("http".utf8, 80), ("https".utf8, 443), ("ftp".utf8, 21), ("ws".utf8, 80), ("wss".utf8, 443)]
             if let found = defaults.first(where: { scheme?.elementsEqual($0.0) == true }) {
                 port = []
-                port?.appendDecimal(found.1)
+                port?.append(asciiDecimal: found.1)
             }
         }
         if let hash = rest.firstIndex(of: 0x23) {
@@ -90,25 +93,7 @@ struct URLParts {
     }
 
     private static func decoded(_ text: ArraySlice<UInt8>) -> [UInt8] {
-        var result: [UInt8] = []
-        result.reserveCapacity(text.count)
-        var i = text.startIndex
-        while i < text.endIndex {
-            if text[i] == 0x25, i + 2 < text.endIndex, let high = hexValue(text[i + 1]), let low = hexValue(text[i + 2]) {
-                result.append(high << 4 | low)
-                i += 3
-            } else {
-                result.append(text[i])
-                i += 1
-            }
-        }
-        return result
-    }
-
-    private static func hexValue(_ byte: UInt8) -> UInt8? {
-        if byte &- 0x30 < 10 { return byte - 0x30 }
-        let letter = (byte | 0x20) &- 0x61
-        return letter < 6 ? letter + 10 : nil
+        HTTPPercentEncoding.decodedLeniently(Array(text).span.bytes)
     }
 
     /// RFC 3986's `.` and `..` removal from a path that starts with `/`.

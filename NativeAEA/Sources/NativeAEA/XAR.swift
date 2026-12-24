@@ -1,6 +1,7 @@
 import Bytes
 import BytesBase64
 import BytesCompression
+import BytesCrypto
 import BytesMacros
 
 // XAR (the eXtensible ARchiver format), what `.xip` and `.pkg` files are: a big-endian header, a table of contents
@@ -92,10 +93,7 @@ public enum XAR {
     /// The digest `style` names of `bytes` (`sha1`, `sha256`, `sha512`, `md5`: what `xar` and bsdtar write), or `nil`
     /// for one this doesn't compute.
     static func digest(_ style: String, _ bytes: RawSpan) -> [UInt8]? {
-        guard let kind = XARDigest.Kind(style) else { return nil }
-        var digest = XARDigest(kind)
-        digest.update(bytes)
-        return digest.finalize()
+        HashAlgorithm(style).map { [UInt8](copying: $0.hash(bytes).bytes) }
     }
 
     /// The TOC from its XML: the elements this reader uses, by their paths. Strict about the XML it reads (balanced

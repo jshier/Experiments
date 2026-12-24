@@ -923,53 +923,32 @@ extension X509Certificate {
                 guard parameters.byteCount == 2, parameters.byte(at: 0) == ASN1Tag.null.rawValue,
                       parameters.byte(at: 1) == 0 else { return false }
             }
-            guard let key = try? RSA.PublicKey(certificate: issuer) else { return false }
-            return key.isValidSignature(signature, for: message, digestAlgorithm: digestAlgorithm)
+            return VerificationKey(certificate: issuer)?.isValidSignature(signature, for: message, .rsaPKCS1(digestAlgorithm)) ?? false
         }
         if algorithm == .rsassaPSS {
             // RFC 4055, 3.1: RSASSA-PSS-params are required here. Accepted: SHA-256, SHA-384, or SHA-512, with MGF1
             // over the same hash (what certificates use; RFC 8017 recommends it), any salt length, the trailer 0xBC.
             guard let element = signatureAlgorithm.parameters,
                   let parameters = try? Self.pssParameters(element),
-                  parameters.maskDigestAlgorithm == parameters.digestAlgorithm,
-                  let key = try? RSA.PublicKey(certificate: issuer) else { return false }
+                  parameters.maskDigestAlgorithm == parameters.digestAlgorithm else { return false }
             switch parameters.digestAlgorithm {
             case .sha256, .sha384, .sha512: break
             case .sha1, .sha224: return false
             }
-            return key.isValidPSSSignature(signature, for: message, parameters: parameters)
+            return VerificationKey(certificate: issuer)?.isValidSignature(signature, for: message, .rsaPSS(parameters)) ?? false
         }
         if algorithm == .ed25519 {
             // RFC 8410, 3: no parameters, in the signature's algorithm or the key's.
-            guard signatureAlgorithm.parameters == nil, let key = try? Ed25519.PublicKey(certificate: issuer) else { return false }
-            return key.isValidSignature(signature, for: message)
+            guard signatureAlgorithm.parameters == nil else { return false }
+            return VerificationKey(certificate: issuer)?.isValidSignature(signature, for: message, .ed25519) ?? false
         }
-        let digestAlgorithm: RSA.DigestAlgorithm
+        let hash: HashAlgorithm
         switch algorithm {
-        case .ecdsaWithSHA256: digestAlgorithm = .sha256
-        case .ecdsaWithSHA384: digestAlgorithm = .sha384
-        case .ecdsaWithSHA512: digestAlgorithm = .sha512
+        case .ecdsaWithSHA256: hash = .sha256
+        case .ecdsaWithSHA384: hash = .sha384
+        case .ecdsaWithSHA512: hash = .sha512
         default: return false
         }
-        guard issuer.publicKeyAlgorithm == .ecPublicKey else { return false }
-        var digestBytes = InlineArray<64, UInt8>(repeating: 0)
-        digestAlgorithm.hash(message, into: &digestBytes)
-        let digest = digestBytes.span.bytes.extracting(first: digestAlgorithm.digestByteCount)
-        switch issuer.namedCurve {
-        case .prime256v1:
-            guard let key = try? P256.PublicKey(x963Representation: issuer.publicKey),
-                  let value = try? P256.Signature(derRepresentation: signature) else { return false }
-            return key.isValidSignature(value, digest: digest)
-        case .secp384r1:
-            guard let key = try? P384.PublicKey(x963Representation: issuer.publicKey),
-                  let value = try? P384.Signature(derRepresentation: signature) else { return false }
-            return key.isValidSignature(value, digest: digest)
-        case .secp521r1:
-            guard let key = try? P521.PublicKey(x963Representation: issuer.publicKey),
-                  let value = try? P521.Signature(derRepresentation: signature) else { return false }
-            return key.isValidSignature(value, digest: digest)
-        default:
-            return false
-        }
+        return VerificationKey(certificate: issuer)?.isValidSignature(signature, for: message, .ecdsa(hash)) ?? false
     }
 }

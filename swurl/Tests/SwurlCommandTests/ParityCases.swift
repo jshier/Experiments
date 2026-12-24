@@ -1,3 +1,5 @@
+import BytesTestSupport
+
 /// The table. A case without a script gets a server that answers everything with `ok`. No case leaves the loopback interface:
 /// other names come with `--resolve`, `--connect-to`, or a proxy.
 extension Parity {

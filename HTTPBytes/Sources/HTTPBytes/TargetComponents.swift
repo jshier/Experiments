@@ -347,7 +347,7 @@ public struct HTTPContentDisposition: ~Escapable {
             var inner = HTTPParameters(parameterBytes)
             var earlier = 0
             while earlier < index, let previous = try inner.next() {
-                guard !HTTPToken.equalsIgnoringCase(parameter.name, previous.name) else { throw .invalidParameter }
+                guard !parameter.name.equalsIgnoringASCIICase(previous.name) else { throw .invalidParameter }
                 earlier &+= 1
             }
             index &+= 1
@@ -363,7 +363,7 @@ public struct HTTPContentDisposition: ~Escapable {
 
     /// Whether the type is `attachment` (a download), ignoring case.
     @inlinable
-    public var isAttachment: Bool { HTTPToken.equalsIgnoringCase(type, "attachment") }
+    public var isAttachment: Bool { type.equalsIgnoringASCIICase("attachment") }
 
     /// Writes the file name, UTF-8: `filename*` decoded if it's there in a charset this knows (UTF-8 or ISO-8859-1, the
     /// latter converted), else `filename`'s text (RFC 6266 §4.3). Returns whether there was one. Either way the name is
@@ -469,9 +469,8 @@ public enum HTTPExtendedValue {
         let rest = value.extracting(droppingFirst: first &+ 1)
         guard let second = rest.firstByteOffset(where: { $0.matching(0x27) }) else { throw .invalidPercentEncoding }
         let text = rest.extracting(droppingFirst: second &+ 1)
-        // Lowercase literals: `equalsIgnoringCase(_:_: StaticString)` folds only the field's side.
-        let isUTF8 = HTTPToken.equalsIgnoringCase(charset, "utf-8")
-        guard isUTF8 || HTTPToken.equalsIgnoringCase(charset, "iso-8859-1") else { throw .invalidPercentEncoding }
+        let isUTF8 = charset.equalsIgnoringASCIICase("utf-8")
+        guard isUTF8 || charset.equalsIgnoringASCIICase("iso-8859-1") else { throw .invalidPercentEncoding }
         var check = FileNameTextCheck()
         var position = 0
         while position < text.byteCount {

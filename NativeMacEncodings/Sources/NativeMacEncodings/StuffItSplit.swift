@@ -1,6 +1,7 @@
 import Bytes
 import BytesMacros
 import Disk
+import FileBytes
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -79,17 +80,14 @@ enum StuffItSplit {
         let directory = path.removingLastComponent()
         let stem = Array((path.lastComponent?.stem ?? "").utf8)
         var found = [FilePath?](repeating: nil, count: 256)
-        // Unsafe: the directory stream, closed at the end of this call; each entry's name read before the next.
-        guard let stream = unsafe opendir(directory.isEmpty ? "." : directory.string) else { return [] }
-        defer { unsafe closedir(stream) }
-        while let entry = unsafe readdir(stream) {
-            // Unsafe: the entry's name, a C string ending at its NUL (Linux's `dirent` has no `d_namlen`). Safe: copied
-            // before `readdir` runs again.
-            let name = unsafe withUnsafeBytes(of: entry.pointee.d_name) { unsafe [UInt8]($0.prefix { $0 != 0 }) }
-            guard name.starts(with: stem), let component = FilePath.Component(String(decoding: name, as: UTF8.self)) else { continue }
+        try? FileIO.forEachEntry(of: Array((directory.isEmpty ? "." : directory.string).utf8)) { name in
+            let name = [UInt8](copying: name)
+            guard name.starts(with: stem), let component = FilePath.Component(String(decoding: name, as: UTF8.self)) else { return true }
             let candidate = directory.appending(component)
-            guard let head = Self.head(of: candidate), let fields = Self.fields(head.span.bytes), Self.identity(head.span.bytes, fields) == identity else { continue }
-            found[fields.part] = candidate
+            if let head = Self.head(of: candidate), let fields = Self.fields(head.span.bytes), Self.identity(head.span.bytes, fields) == identity {
+                found[fields.part] = candidate
+            }
+            return true
         }
         var parts: [FilePath] = []
         for number in 1..<256 {

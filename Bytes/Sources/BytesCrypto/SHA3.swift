@@ -4,9 +4,10 @@ import Bytes
 // bytes a block at a time, the permutation after each, so there's no buffer beside the state; the padding is two bits. The
 // digest is read from the same bytes.
 
-/// The sponge every function here is: the state, the block's size, and the place in the block.
+/// The sponge every function here is: the state, the block's size, and the place in the block. A plain value: a hash of a
+/// secret is cleared with ``secureZero(_:)``.
 @usableFromInline
-struct KeccakSponge: Sendable {
+struct KeccakSponge: Sendable, BitwiseCopyable {
     /// The 25 lanes, whose bytes in memory are the sponge's (little-endian).
     var state = Keccak.State(repeating: 0)
     /// The bytes of a block: the state's 200 less twice the security strength's.
@@ -303,7 +304,7 @@ public struct SHA3_512: HashFunction {
 /// shake.squeeze(into: &first)           // the output's first bytes
 /// shake.squeeze(into: &second)          // the bytes after them
 /// ```
-public struct SHAKE128: Sendable {
+public struct SHAKE128: Sendable, BitwiseCopyable {
     @usableFromInline var sponge = KeccakSponge(rate: 168)
 
     /// 168: the bytes absorbed, or squeezed, by each permutation.
@@ -350,7 +351,7 @@ public struct SHAKE128: Sendable {
 /// shake.squeeze(into: &first)           // the output's first bytes
 /// shake.squeeze(into: &second)          // the bytes after them
 /// ```
-public struct SHAKE256: Sendable {
+public struct SHAKE256: Sendable, BitwiseCopyable {
     @usableFromInline var sponge = KeccakSponge(rate: 136)
 
     /// 136: the bytes absorbed, or squeezed, by each permutation.

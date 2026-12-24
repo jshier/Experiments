@@ -265,29 +265,13 @@ private struct CurlParts {
 
     // MARK: Numeric hosts
 
-    @Test func addresses() {
-        func ipv4(_ text: String) -> UInt32? { HTTPHost.ipv4Address(Array(text.utf8).span.bytes) }
-        func ipv6(_ text: String) -> SIMD8<UInt16>? { HTTPHost.ipv6Address(Array(text.utf8).span.bytes) }
-        #expect(ipv4("192.0.2.255") == 0xC000_02FF)
-        #expect(ipv4("127.1") == nil && ipv4("256.0.0.1") == nil && ipv4("") == nil)
-        #expect(ipv6("::") == SIMD8(repeating: 0))
-        #expect(ipv6("1:2:3:4:5:6:7:8") == [1, 2, 3, 4, 5, 6, 7, 8])
-        #expect(ipv6("2001:db8::ff00:42:8329") == [0x2001, 0xDB8, 0, 0, 0, 0xFF00, 0x42, 0x8329])
-        #expect(ipv6("1::") == [1, 0, 0, 0, 0, 0, 0, 0])
-        #expect(ipv6("1:2:3:4:5:6:7::") == [1, 2, 3, 4, 5, 6, 7, 0])
-        #expect(ipv6("::2:3:4:5:6:7:8") == [0, 2, 3, 4, 5, 6, 7, 8])
-        #expect(ipv6("::ffff:192.0.2.1") == [0, 0, 0, 0, 0, 0xFFFF, 0xC000, 0x201])
-        #expect(ipv6("1:2:3:4:5:6:1.2.3.4") == [1, 2, 3, 4, 5, 6, 0x102, 0x304])
-        #expect(ipv6(":::") == nil && ipv6("1:2:3:4:5:6:7") == nil && ipv6("1::2::3") == nil && ipv6("") == nil)
-    }
-
     /// Every pattern of zero and nonzero groups: written in RFC 5952's form and read back.
     @Test func ipv6Forms() throws {
         for pattern in 0..<256 {
             let groups = (0..<8).map { pattern >> $0 & 1 == 0 ? "0" : "a\($0)" }
             let url = try parse("http://[" + groups.joined(separator: ":") + "]/")
-            let expected = SIMD8<UInt16>((0..<8).map { pattern >> $0 & 1 == 0 ? 0 : 0xA0 + UInt16($0) })
-            #expect(HTTPHost.ipv6Address(url.host) == expected, "\(latin1(url.host))")
+            let expected = (0..<8).reduce(UInt128(0)) { value, index in value << 16 | (pattern >> index & 1 == 0 ? 0 : 0xA0 + UInt128(index)) }
+            #expect(IPAddress(ipv6: url.host) == IPAddress(ipv6: expected), "\(latin1(url.host))")
             // The longest run of zeros, if there are two or more, is `::`.
             let runs = String(groups.map { $0 == "0" ? "0" : "x" }).split(separator: "x")
             #expect(latin1(url.host).contains("::") == runs.contains { $0.count > 1 })

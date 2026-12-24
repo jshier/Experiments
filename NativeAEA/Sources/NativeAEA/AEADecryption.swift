@@ -100,12 +100,13 @@ extension AEAKeys {
         case .ecdhe, .ecdheSigned:
             guard case let .recipientPrivateKey(scalar) = decryptionKey else { throw .missingKey("the recipient's private key") }
             // HKDF(ECDH x-coordinate, salt, info … | ephemeral public | recipient public | signing public).
-            let (secret, recipient) = try scalar.withBytes { scalar throws(AEAError) in
+            var agreed = try scalar.withBytes { scalar throws(AEAError) in
                 try ecdh(scalar, ephemeralPublicKey: prologue.keyMaterial)
             }
+            defer { secureZero(&agreed.secret) }
             return mainKey(
-                prologue, input: secret.span.bytes, salt: salt, sender: prologue.keyMaterial,
-                recipient: recipient.span.bytes, signing: signing.span.bytes
+                prologue, input: agreed.secret.span.bytes, salt: salt, sender: prologue.keyMaterial,
+                recipient: agreed.recipient.span.bytes, signing: signing.span.bytes
             )
         case .scrypt:
             guard case let .password(password) = decryptionKey else { throw .missingKey("a password") }
@@ -119,14 +120,19 @@ extension AEAKeys {
             BytesCrypto.HKDF<BytesCrypto.SHA256>.extract(salt: RawSpan(), inputKeyMaterial: salt, into: &prk)
             BytesCrypto.HKDF<BytesCrypto.SHA256>.expand(pseudorandomKey: pseudorandom.span.bytes, info: Array("AEA_SCRYPT".utf8).span.bytes, into: &extendedBytes)
             let cost = 0x4000 << (2 * prologue.scryptStrength)
-            let passwordKey = try scrypt(password, salt: extended.span.bytes.extracting(0..<32), cost: cost)
+            var passwordKey = try scrypt(password, salt: extended.span.bytes.extracting(0..<32), cost: cost)
+            defer {
+                secureZero(&passwordKey)
+                secureZero(&pseudorandom)
+                secureZero(&extended)
+            }
             return mainKey(prologue, input: passwordKey.span.bytes, salt: extended.span.bytes.extracting(32..<64))
         }
     }
 
     /// ECDH on P-256 (BytesCrypto's, constant-time in the private key): the shared x-coordinate and the recipient's
     /// public key (X9.63).
-    static func ecdh(_ scalar: RawSpan, ephemeralPublicKey: RawSpan) throws(AEAError) -> (Key32, InlineArray<65, UInt8>) {
+    static func ecdh(_ scalar: RawSpan, ephemeralPublicKey: RawSpan) throws(AEAError) -> (secret: Key32, recipient: InlineArray<65, UInt8>) {
         guard let privateKey = try? P256.PrivateKey(rawRepresentation: scalar),
               let publicKey = try? P256.PublicKey(x963Representation: ephemeralPublicKey)
         else { throw .missingKey("a valid P-256 key pair") }

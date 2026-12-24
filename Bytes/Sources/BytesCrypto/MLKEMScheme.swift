@@ -57,12 +57,6 @@ enum MLKEMScheme {
         }
     }
 
-    static func clear<let count: Int>(_ bytes: inout InlineArray<count, UInt8>) {
-        var span = bytes.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
-        secureZero(&raw)
-    }
-
     // MARK: - Keys
 
     /// FIPS 203, 7.2: every number of a public key's vector below q.

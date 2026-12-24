@@ -145,7 +145,7 @@ public struct HTTPSetCookie: ~Escapable {
         if let maxAge {
             try Self.attribute("; Max-Age=", to: &writer)
             if maxAge <= 0 { try FieldGrammar.write(0x30, to: &writer) } else {
-                do throws(BytesError) { try FieldGrammar.writeNumber(maxAge, to: &writer) } catch { throw .outputTooSmall }
+                do throws(BytesError) { try writer.write(asciiDecimal: maxAge) } catch { throw .outputTooSmall }
             }
         }
         if let domain {
@@ -217,29 +217,29 @@ public extension HTTPSetCookie {
             case 4:
                 // A path that isn't absolute (inside its quotes, if any) is ignored.
                 let first = text.byteCount > 1 && text.byte(at: 0) == 0x22 ? 1 : 0
-                if text.byteCount > first, text.byte(at: first) == 0x2F, HTTPToken.equalsIgnoringCase(attribute, "path") { path = text }
+                if text.byteCount > first, text.byte(at: first) == 0x2F, attribute.equalsIgnoringASCIICase("path") { path = text }
             case 6:
-                if HTTPToken.equalsIgnoringCase(attribute, "secure") {
+                if attribute.equalsIgnoringASCIICase("secure") {
                     isSecure = true
-                } else if text.byteCount > 0, HTTPToken.equalsIgnoringCase(attribute, "domain") {
+                } else if text.byteCount > 0, attribute.equalsIgnoringASCIICase("domain") {
                     domain = text
                 }
             case 7:
-                if HTTPToken.equalsIgnoringCase(attribute, "max-age") {
+                if attribute.equalsIgnoringASCIICase("max-age") {
                     if let seconds = Self.seconds(text) { maxAge = seconds }
-                } else if HTTPToken.equalsIgnoringCase(attribute, "expires"), let date = HTTPDate(parsingCookieDate: text) {
+                } else if attribute.equalsIgnoringASCIICase("expires"), let date = HTTPDate(parsingCookieDate: text) {
                     expires = date
                 }
             case 8:
-                if HTTPToken.equalsIgnoringCase(attribute, "httponly") {
+                if attribute.equalsIgnoringASCIICase("httponly") {
                     isHTTPOnly = true
-                } else if HTTPToken.equalsIgnoringCase(attribute, "samesite") {
-                    if HTTPToken.equalsIgnoringCase(text, "strict") { sameSite = .strict }
-                    if HTTPToken.equalsIgnoringCase(text, "lax") { sameSite = .lax }
-                    if HTTPToken.equalsIgnoringCase(text, "none") { sameSite = SameSite.none }
+                } else if attribute.equalsIgnoringASCIICase("samesite") {
+                    if text.equalsIgnoringASCIICase("strict") { sameSite = .strict }
+                    if text.equalsIgnoringASCIICase("lax") { sameSite = .lax }
+                    if text.equalsIgnoringASCIICase("none") { sameSite = SameSite.none }
                 }
             case 11:
-                if HTTPToken.equalsIgnoringCase(attribute, "partitioned") { isPartitioned = true }
+                if attribute.equalsIgnoringASCIICase("partitioned") { isPartitioned = true }
             default: break
             }
         }

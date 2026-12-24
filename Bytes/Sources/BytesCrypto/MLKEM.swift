@@ -309,8 +309,8 @@ public enum MLKEM768 {
                 )
             }
             secureZero(&work)
-            MLKEMScheme.clear(&message)
-            MLKEMScheme.clear(&again)
+            secureZero(&message)
+            secureZero(&again)
         }
     }
 }

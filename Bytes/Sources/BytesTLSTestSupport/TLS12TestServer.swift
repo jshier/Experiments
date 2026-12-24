@@ -125,17 +125,17 @@ package struct TLS12TestServer {
         return message(.serverHello) { body in
             body.append(bigEndian: 0x0303)
             body.append(copying: random.span.bytes)
-            body.appendVector(Byte.self) { $0 += id }
+            body.append(sectionPrefixedBy: UInt8.self) { $0 += id }
             body.append(bigEndian: options.suite.rawValue)
             body.append(0)
-            body.appendVector(Byte2.self) { extensions in
+            body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { extensions in
                 if options.hasRenegotiationInfo { extensions.appendExtension(TLSExtensionType.renegotiationInfo) { $0.append(0) } }
                 if options.hasExtendedMasterSecret { extensions.appendExtension(TLSExtensionType.extendedMasterSecret) { _ in } }
                 extensions.appendExtension(TLSExtensionType.ecPointFormats) { $0 += [3, 0, 1, 2] }
                 if owesTicket { extensions.appendExtension(TLSExtensionType.sessionTicket) { _ in } }
                 if let name = options.applicationProtocol {
                     extensions.appendExtension(TLSExtensionType.applicationLayerProtocolNegotiation) { contents in
-                        contents.appendVector(Byte2.self) { list in list.appendVector(Byte.self) { $0 += Array(name.utf8) } }
+                        contents.append(sectionPrefixedBy: Byte2.self, .bigEndian) { list in list.append(sectionPrefixedBy: UInt8.self) { $0 += Array(name.utf8) } }
                     }
                 }
             }
@@ -145,9 +145,9 @@ package struct TLS12TestServer {
     package mutating func certificate() -> [UInt8] {
         let certificate = ServerIdentity.all[options.identity]!.certificate
         return message(.certificate) { body in
-            body.appendVector(Byte3.self) { list in
+            body.append(sectionPrefixedBy: Byte3.self, .bigEndian) { list in
                 for entry in [certificate, [0x30, 0x00]] {
-                    list.appendVector(Byte3.self) { $0 += entry }
+                    list.append(sectionPrefixedBy: Byte3.self, .bigEndian) { $0 += entry }
                 }
             }
         }
@@ -175,7 +175,7 @@ package struct TLS12TestServer {
         return message(.serverKeyExchange) { body in
             body += parameters
             body.append(bigEndian: scheme ?? options.scheme.rawValue)
-            body.appendVector(Byte2.self) { $0 += signature }
+            body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { $0 += signature }
         }
     }
 
@@ -183,7 +183,7 @@ package struct TLS12TestServer {
         let schemes = options.requestedSchemes
         return message(.certificateRequest) { body in
             body += [2, 1, 64]
-            body.appendVector(Byte2.self) { list in
+            body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { list in
                 for scheme in schemes {
                     list.append(bigEndian: scheme.rawValue)
                 }
@@ -208,9 +208,9 @@ package struct TLS12TestServer {
         if options.requestsCertificate {
             var expected: [UInt8] = []
             expected.appendMessage(.certificate) { body in
-                body.appendVector(Byte3.self) { list in
+                body.append(sectionPrefixedBy: Byte3.self, .bigEndian) { list in
                     for certificate in options.client.map({ [ServerIdentity.all[$0.kind]!.certificate] + $0.others }) ?? [] {
-                        list.appendVector(Byte3.self) { $0 += certificate }
+                        list.append(sectionPrefixedBy: Byte3.self, .bigEndian) { $0 += certificate }
                     }
                 }
             }
@@ -261,7 +261,7 @@ package struct TLS12TestServer {
         return message(.newSessionTicket) { body in
             body.append(bigEndian: UInt16(options.ticketLifetime >> 16))
             body.append(bigEndian: UInt16(truncatingIfNeeded: options.ticketLifetime))
-            body.appendVector(Byte2.self) { $0 += options.ticket ?? [] }
+            body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { $0 += options.ticket ?? [] }
         }
     }
 
@@ -289,12 +289,12 @@ package struct TLS12TestRecords {
     /// Opens the first record of `bytes` and removes it.
     package mutating func open(_ bytes: inout [UInt8]) throws -> (type: TLSContentType, content: [UInt8]) {
         let record = bytes
-        guard let header = try TLS12RecordHeader(record.span.bytes), record.count >= header.size else { throw TLSAlert.decodeError }
-        var output = [UInt8](repeating: 0, count: header.length)
+        guard let header = try TLSRecordHeader(tls12: record.span.bytes), record.count >= header.recordByteCount else { throw TLSAlert.decodeError }
+        var output = [UInt8](repeating: 0, count: header.byteCount)
         var span = output.mutableSpan
         var raw = MutableRawSpan(mutating: &span)
-        let count = try protection.open(header.type, body: record.span.bytes.extracting(5..<header.size), into: &raw)
-        bytes.removeFirst(header.size)
+        let count = try protection.open(header.type, body: record.span.bytes.extracting(5..<header.recordByteCount), into: &raw)
+        bytes.removeFirst(header.recordByteCount)
         return (header.type, Array(output.prefix(count)))
     }
 }

@@ -223,9 +223,18 @@ public struct HTTP2ClientConnection: ~Copyable {
         }
         if let index = HTTPRequestRules.firstInvalidField(in: fields) { throw .invalidField(at: index) }
 
+        let byteCount = method.byteCount + scheme.byteCount + authority.byteCount + path.byteCount + fields.byteCount
+        if options.checksServerHeaderListSize, let limit = peerSettings.maxHeaderListSize {
+            // `:method`; `:authority`; `:scheme` and `:path`.
+            let hasAuthority = authority.byteCount > 0
+            let pseudoCount = 1 + (hasAuthority ? 1 : 0) + (isConnect ? 0 : 2)
+            let nameByteCount = 7 + (hasAuthority ? 10 : 0) + (isConnect ? 0 : 12)
+            guard byteCount + nameByteCount + 32 * (fields.count + pseudoCount) <= Int(limit) else { throw .headerListTooLarge }
+        }
+
         let id = nextStreamID
         // No string is written longer than it is, and no integer in more than six bytes, three to a field.
-        let bound = method.byteCount + scheme.byteCount + authority.byteCount + path.byteCount + fields.byteCount + 18 * (fields.count + 5)
+        let bound = byteCount + 18 * (fields.count + 5)
         let limit = Int(peerSettings.maxFrameSize)
         output.makeRoom(for: 9 + bound + 9 * (bound / limit))
         Self.appendHeaders(to: &output, encoder: &encoder, bound: bound, limit: limit, stream: id, endStream: endStream) { encoder, output throws(HPACKError) in

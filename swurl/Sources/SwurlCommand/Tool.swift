@@ -1,5 +1,6 @@
 import ArgumentParser
 import Darwin
+import FileBytes
 import HTTPBytes
 import SwurlCore
 
@@ -35,7 +36,7 @@ public enum SwurlTool {
         }
         var messages = Messages(isSilent: options.silent, showsErrors: options.showError, isVerbose: options.verbose || options.trace != nil || options.traceASCII != nil)
         if let path = options.standardError {
-            messages.descriptor = path == "-" ? STDOUT_FILENO : openFile([UInt8](path.utf8), O_WRONLY | O_CREAT | O_TRUNC)
+            messages.descriptor = path == "-" ? STDOUT_FILENO : FileIO.open([UInt8](path.utf8), O_WRONLY | O_CREAT | O_TRUNC)
             if messages.descriptor < 0 {
                 messages.descriptor = STDERR_FILENO
                 messages.warning("Failed to open \(path)")
@@ -80,7 +81,7 @@ public enum SwurlTool {
         let descriptor: Int32 = switch path {
         case "-": STDOUT_FILENO
         case "%": messages.descriptor
-        default: openFile([UInt8](path.utf8), O_WRONLY | O_CREAT | O_TRUNC)
+        default: FileIO.open([UInt8](path.utf8), O_WRONLY | O_CREAT | O_TRUNC)
         }
         guard descriptor >= 0 else {
             messages.warning("Failed to create/open output")

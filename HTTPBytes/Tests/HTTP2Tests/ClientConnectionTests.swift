@@ -555,6 +555,30 @@ enum Server {
         #expect(throws: HTTP2OpenStreamError.invalidField(at: 1)) { try harness.request(fields: [("a", "b"), ("Host", "c")]) }
     }
 
+    /// Exactly what RFC 9113 §6.5.2 counts: one byte past the server's limit is refused, and nothing about the connection changed.
+    @Test func headerListsPastTheServersLimit() throws {
+        // `:method GET`, `:scheme http`, `:authority example.com`, `:path /`: 10 + 11 + 21 + 6, and `a: b`; 32 each.
+        let settings = frame(4, Server.setting(6, 48 + 128 + 34))
+        var harness = ClientHarness()
+        harness.receive(settings)
+        harness.flush()
+        #expect(throws: HTTP2OpenStreamError.headerListTooLarge) { try harness.request(fields: [("a", "bc")]) }
+        #expect(harness.connection.streamCount == 0 && !harness.connection.hasOutput)
+        #expect(try harness.request(fields: [("a", "b")]) == HTTP2StreamID(1))
+        // CONNECT has neither scheme nor path: 14 + 21 and 64.
+        var tunnel = ClientHarness()
+        tunnel.receive(frame(4, Server.setting(6, 98)))
+        #expect(throws: HTTP2OpenStreamError.headerListTooLarge) { try tunnel.request("CONNECT") }
+        tunnel.receive(frame(4, Server.setting(6, 99)))
+        #expect(throws: Never.self) { try tunnel.request("CONNECT") }
+
+        var options = HTTP2ClientOptions()
+        options.checksServerHeaderListSize = false
+        var unchecked = ClientHarness(options: options)
+        unchecked.receive(settings)
+        #expect(throws: Never.self) { try unchecked.request(fields: [("a", "bc")]) }
+    }
+
     /// Blocks longer than the server's frame size, of characters Huffman's code makes longer.
     @Test(arguments: [0, 16_330, 16_384, 40_000, 70_000]) func longRequestHeads(byteCount: Int) throws {
         var harness = ClientHarness()

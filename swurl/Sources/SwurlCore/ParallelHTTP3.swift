@@ -29,7 +29,6 @@ extension ParallelClient {
             connection.servedCount &-= 1
             return end(transfer, .failed(error))
         }
-        transfer.isIdempotent = Client.isIdempotent(transfer.course.options.request.customMethod, transfer.course.writer.kind)
         connection.add(transfer)
         if hasBody {
             transfer.body = OutgoingBody(head: RawSpan(), body, isChunked: false, transfer, observer: transfer.course.options.sentBody)
@@ -80,15 +79,12 @@ extension ParallelClient {
         if !hasMore { awaitBurst(state, connection) }
         // (A server needn't ever allow another stream. One that does says so about when it ends the last.)
         if !connection.waiting.isEmpty, connection.isIdle {
-            if connection.allowanceTime == .max { connection.allowanceTime = now() &+ 2 &* state.session.quic.roundTrip &+ Self.allowanceDelay }
+            if connection.allowanceTime == .max { connection.allowanceTime = state.allowanceTime }
             connection.wakeTime = Swift.min(connection.wakeTime, connection.allowanceTime)
         } else {
             connection.allowanceTime = .max
         }
     }
-
-    /// How long, besides two round trips, a server without a request left to answer may take to allow the next.
-    private static let allowanceDelay: UInt64 = 50_000_000
 
     /// While the server sends much, a few datagrams that aren't all aren't worth waking for: waits for as many as one acknowledgement is for, or as long
     /// as QUIC may wait with it.
@@ -124,7 +120,7 @@ extension ParallelClient {
             guard transfer.resumeTime == nil else { return false }
             if body.window.isEmpty, !body.isRead {
                 do throws(SocketFailure) { guard try readWindow(of: body) else { return false } } catch {
-                    end(transfer, .failed(.socket(error, canResend: false)))
+                    end(transfer, .failed(.socket(error)))
                     return true
                 }
             }
@@ -191,7 +187,7 @@ extension ParallelClient {
             readEvents(state, connection)
             guard !connection.isLost else { return }
             settleBeforeLoss(state, connection)
-            return lose(connection) { .socket(error, canResend: $0.isIdempotent) }
+            return lose(connection) { _ in .socket(error) }
         }
         readEvents(state, connection)
         guard !connection.isLost else { return }
@@ -256,9 +252,7 @@ extension ParallelClient {
         settleBeforeLoss(state, connection)
         lose(connection) { transfer in
             if transfer.reader.isDone { return .transfer(Self.interruptedUpload) }
-            // As a kept TCP connection that turns out to be gone; but one that was asked, pinged, and stayed silent isn't that. The server may have
-            // acted on the request, so only what can be done twice is asked again.
-            return transfer.reader.hasBegun || reason == .idleTimeout || !transfer.isIdempotent ? .transfer(error) : .lost(error)
+            return transfer.reader.hasBegun ? .transfer(error) : HTTP3State.failure(reason, error)
         }
     }
 
@@ -273,10 +267,10 @@ extension ParallelClient {
     }
 
     /// Ends a transfer whose response is there, once its body is too: one that's written is only in QUIC's hands, which this process moves, so it's done when
-    /// the server has it. A success that comes before that doesn't mean that the rest isn't wanted, unless the server says so (RFC 9114 §4.1).
+    /// the server has it.
     private func finishIfComplete(_ transfer: ParallelTransfer, on connection: ParallelConnection) {
         guard transfer.outcome == nil, transfer.reader.isDone, let stream = transfer.quicStream else { return }
-        if !transfer.sendsBody || transfer.reader.finalStatus >= 300 || transfer.stopCode == .noError { return end(transfer, .complete) }
+        if transfer.reader.isOver(isBodyWanted: transfer.sendsBody && transfer.stopCode != .noError) { return end(transfer, .complete) }
         if let code = transfer.stopCode {
             return end(transfer, .failed(.transfer(TransferError(.http3, "HTTP/3 stream \(stream.rawValue) stopped by server (\(code))"))))
         }
@@ -373,11 +367,7 @@ extension ParallelClient {
                 switch event {
                 case let .head(_, status): transfer.reader.beginHead(status, version: .http3, info: &transfer.info)
                 case let .field(_, field):
-                    if transfer.reader.isReadingTrailers {
-                        try transfer.target.receiveTrailer(field)
-                    } else {
-                        try transfer.reader.addField(field, handler: &transfer.target, info: &transfer.info)
-                    }
+                    try transfer.reader.addField(field, handler: &transfer.target, info: &transfer.info)
                 case .headEnd: try transfer.reader.endHead(handler: &transfer.target, info: &transfer.info)
                 case let .data(_, bytes): try transfer.reader.addBody(bytes, handler: &transfer.target, info: &transfer.info)
                 case .trailers: transfer.reader.isReadingTrailers = true

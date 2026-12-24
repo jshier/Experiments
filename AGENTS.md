@@ -341,6 +341,9 @@ without special cases. The decisions and their reasons: `BytesCompression/ARCHIT
   is Bytes' `BitRegister<MostSignificantFirst|LeastSignificantFirst>`, canonical Huffman codes with lenient lengths
   `HuffmanTable.CanonicalCode` (`.firstPlace` or `.invalid` for codes past the used symbols, as the reference tool
   does), with literal pairs `PairedCodeTable` (RAR's, LHA's, LZX's); CRCs of 64 bytes and up fold with Bytes' `CRCFold`;
+  secrets are cleared with BytesCrypto's `secureZero`, a hash chosen at run time is its `HashAlgorithm`, a certificate's key its
+  `VerificationKey`; whole files read, replaced, or listed on the calling thread Bytes' `FileBytes`; decimal, hexadecimal, and
+  case-ignoring ASCII and `IPAddress` Bytes'; percent-encoding and host trimming HTTPBytes' `HTTPPercentEncoding` and `HTTPHost`;
   keys and checksums BytesCrypto's (BLAKE2 keyed, `AES.CBCDecryptor`, `PBKDF2.Chain`). A second copy of any of
   these is a review finding; a new primitive goes where its second user can reach it.
 - **Same answers across formats**: verification throws `.cancelled` when cancelled before every item was checked
@@ -367,7 +370,7 @@ without special cases. The decisions and their reasons: `BytesCompression/ARCHIT
   functions.
 - **Small groups first, the whole suite last**: `swift build --build-tests`, then `swift test --skip-build --filter
   'Suite/'` (several `--filter`s work) plus clients' suites; the full set once at the end.
-- **Shared helpers are Bytes' support products**, not copies: `BytesTestSupport` (`SplitMix64`, `SampleBytes`,
+- **Shared helpers are Bytes' support products**, not copies: `BytesTestSupport` (`SplitMix64`, `SampleBytes`, `LoopbackServer`,
   `TestData.file`, `TemporaryDirectory`, `ExternalTool.run`), `BytesTesting` (`.bulk`), `BytesReferenceCodecs`, Disk's
   `DiskTestSupport` (`readTree` with `readdir`, `TreeParts`, xattrs/ACLs/`decmpfs`; `com.apple.provenance` ignored by
   default).

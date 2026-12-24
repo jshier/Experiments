@@ -305,7 +305,7 @@ public struct HTTP3ClientConnection: ~Copyable {
         guard !isClosingOrFailed else { throw .connectionClosing }
         let isConnect = method.bytesEqual(("CONNECT" as StaticString).bytes)
         guard HTTPRequestRules.isValid(method: method, scheme: scheme, authority: authority, path: path, isConnect: isConnect),
-              authority.byteCount > 0 || !HTTPToken.equalsIgnoringCase(scheme, "https") && !HTTPToken.equalsIgnoringCase(scheme, "http") else {
+              authority.byteCount > 0 || !scheme.equalsIgnoringASCIICase("https") && !scheme.equalsIgnoringASCIICase("http") else {
             throw .invalidRequest
         }
         if let index = HTTPRequestRules.firstInvalidField(in: fields) { throw .invalidField(at: index) }

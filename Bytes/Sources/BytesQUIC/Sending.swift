@@ -192,7 +192,7 @@ extension QUICClientConnection {
             }
         }
         // RFC 9001, 4.9.1: with the first Handshake packet, the Initial keys are done.
-        if level == 1, !spaces[0].isDiscarded { recovery.bytesInFlight &-= spaces[0].discard() }
+        if level == 1, !spaces[0].isDiscarded { discardKeys(level: 0) }
         return size
     }
 

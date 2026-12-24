@@ -20,7 +20,7 @@ public import Bytes
 public enum X25519 {
     /// A public key: a u coordinate, 32 bytes. Any 32 bytes are one (RFC 7748, 5): what's wrong with a key shows in
     /// ``PrivateKey/sharedSecret(with:)``.
-    public struct PublicKey: Sendable, Equatable {
+    public struct PublicKey: Sendable, BitwiseCopyable, Equatable {
         /// The bytes as four little-endian words, as received: the top bit, and values of p or more, kept.
         let words: InlineArray<4, UInt64>
 
@@ -53,7 +53,7 @@ public enum X25519 {
     }
 
     /// A private key: 32 random bytes, with its public key.
-    public struct PrivateKey: Sendable {
+    public struct PrivateKey: Sendable, BitwiseCopyable {
         /// The bytes as four little-endian words, as given: RFC 7748's clamping is the ladder's.
         let words: InlineArray<4, UInt64>
         /// The public key.
@@ -63,11 +63,7 @@ public enum X25519 {
         public init() {
             var generator = SystemRandomNumberGenerator()
             var bytes = InlineArray<32, UInt8>(repeating: 0)
-            defer {
-                var span = bytes.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
-                secureZero(&raw)
-            }
+            defer { secureZero(&bytes) }
             randomFill(&bytes, count: 32, using: &generator)
             self.init(words: X25519.words(bytes.span.bytes))
         }

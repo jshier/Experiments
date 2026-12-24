@@ -47,11 +47,7 @@ struct TripleDES: LegacyBlockCipher {
         addRoundKeys(key.bigEndianWord(at: 0), isBackwards: true)
     }
 
-    mutating func clear() {
-        var span = rounds.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
-        secureZero(&bytes)
-    }
+    mutating func clear() { secureZero(&rounds) }
 
     func decrypt(_ block: UInt64) -> UInt64 {
         // (Each pass's last permutation undoes the next one's first.)
@@ -152,11 +148,7 @@ struct RC2: LegacyBlockCipher {
         keys = (0..<64).map { UInt16(bytes[2 &* $0]) | UInt16(bytes[2 &* $0 &+ 1]) &<< 8 }
     }
 
-    mutating func clear() {
-        var span = keys.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
-        secureZero(&bytes)
-    }
+    mutating func clear() { secureZero(&keys) }
 
     func decrypt(_ block: UInt64) -> UInt64 {
         // (Its words are little-endian.)

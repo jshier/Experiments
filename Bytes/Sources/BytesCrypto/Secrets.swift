@@ -111,6 +111,35 @@ public func secureZero(_ bytes: inout MutableRawSpan) {
     bytes.withUnsafeMutableBytes { buffer in unsafe secureZero(buffer) }
 }
 
+/// Clears a plain value's bytes in place (an `InlineArray` of a secret, a hash's state, a key schedule) with a store the
+/// optimizer can't drop: `memset_s` on Apple platforms, `explicit_bzero` elsewhere.
+///
+/// It reaches this copy only. A copy made when the value was returned, passed on, or kept in a register stays wherever it was.
+///
+/// - Parameter value: The value; all its bytes become 0, which its type must have a use for, or nobody read it again.
+@export(implementation)
+public func secureZero<Value: BitwiseCopyable>(_ value: inout Value) {
+    withUnsafeMutableBytes(of: &value) { buffer in
+        // Unsafe: a span over the value's own bytes, which live through this closure, and which the span doesn't leave. The
+        // type is bitwise copyable: no reference among them.
+        var bytes = unsafe MutableRawSpan(_unsafeBytes: buffer)
+        secureZero(&bytes)
+    }
+}
+
+/// Clears an array's elements (UTF-16 units, round keys) with a store the optimizer can't drop.
+///
+/// - Parameter elements: The array; its count stays.
+@export(implementation)
+public func secureZero<Element: BitwiseCopyable>(_ elements: inout [Element]) {
+    elements.withUnsafeMutableBytes { buffer in
+        // Unsafe: a span over the array's own elements, which live through this closure, and which the span doesn't leave.
+        // They're bitwise copyable: no reference among them.
+        var bytes = unsafe MutableRawSpan(_unsafeBytes: buffer)
+        secureZero(&bytes)
+    }
+}
+
 /// A password as archive formats' key derivations take it: UTF-16 code units, or their little-endian bytes (7-Zip's
 /// 7zAES, RAR 2.9–4.x). Characters past the Basic Multilingual Plane are surrogate pairs.
 ///

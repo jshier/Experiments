@@ -1,3 +1,4 @@
+public import Bytes
 public import HTTPBytes
 
 /// A field decoded from an HPACK field block: views of the block (literal strings sent as they are), of the decoder's
@@ -399,7 +400,7 @@ public struct HPACKDecoder: ~Copyable {
         switch index {
         case HTTPFieldName.connection.index, HTTPFieldName.keepAlive.index, HTTPFieldName.proxyConnection.index,
              HTTPFieldName.transferEncoding.index, HTTPFieldName.upgrade.index: return false
-        case HTTPFieldName.te.index: return HTTPToken.equalsIgnoringCase(field.value, "trailers")
+        case HTTPFieldName.te.index: return field.value.equalsIgnoringASCIICase("trailers")
         default: return true
         }
     }
@@ -480,13 +481,8 @@ public struct HPACKDecoder: ~Copyable {
             let first = Int(unsafe base[position])
             if first >= 0x80 {
                 // Indexed field (RFC 7541 §6.1).
-                var index = first & 0x7F
-                if index == 0x7F {
-                    index = unsafe readPrefixIntegerContinuation(base, count, &position, 0x7F)
-                    if index < 0 { return fail(index == prefixIntegerTruncated ? .truncated : .integerOverflow) }
-                } else {
-                    position &+= 1
-                }
+                let index = unsafe readPrefixInteger(base, count, &position, first, mask: 0x7F, isWide: false)
+                if index < 0 { return fail(index == prefixIntegerTruncated ? .truncated : .integerOverflow) }
                 if requiredUpdate >= 0 { return fail(.missingTableSizeUpdate) }
                 sawField = true
                 var field: HPACKDecodedField
@@ -513,13 +509,8 @@ public struct HPACKDecoder: ~Copyable {
             if first & 0xE0 == 0x20 {
                 // Dynamic table size update (RFC 7541 §6.3).
                 guard !sawField else { return fail(.misplacedTableSizeUpdate) }
-                var size = first & 0x1F
-                if size == 0x1F {
-                    size = unsafe readPrefixIntegerContinuation(base, count, &position, 0x1F)
-                    if size < 0 { return fail(size == prefixIntegerTruncated ? .truncated : .integerOverflow) }
-                } else {
-                    position &+= 1
-                }
+                let size = unsafe readPrefixInteger(base, count, &position, first, mask: 0x1F, isWide: false)
+                if size < 0 { return fail(size == prefixIntegerTruncated ? .truncated : .integerOverflow) }
                 guard size <= maximumTableSizeSetting else { return fail(.tableSizeUpdateTooLarge) }
                 if requiredUpdate >= 0 {
                     guard size <= requiredUpdate else { return fail(.missingTableSizeUpdate) }
@@ -546,13 +537,8 @@ public struct HPACKDecoder: ~Copyable {
         var position = start
         let indexing = first & 0x40 != 0
         let mask = indexing ? 0x3F : 0x0F
-        var nameIndex = first & mask
-        if nameIndex == mask {
-            nameIndex = unsafe readPrefixIntegerContinuation(base, count, &position, mask)
-            if nameIndex < 0 { return fail(nameIndex == prefixIntegerTruncated ? .truncated : .integerOverflow) }
-        } else {
-            position &+= 1
-        }
+        let nameIndex = unsafe readPrefixInteger(base, count, &position, first, mask: mask, isWide: false)
+        if nameIndex < 0 { return fail(nameIndex == prefixIntegerTruncated ? .truncated : .integerOverflow) }
         if requiredUpdate >= 0 { return fail(.missingTableSizeUpdate) }
         sawField = true
         var name: UnsafeRawPointer?
@@ -562,9 +548,9 @@ public struct HPACKDecoder: ~Copyable {
         var used = 0
         var tooLarge = false
         if nameIndex == 0 {
-            let string = unsafe self.string(base, count, &position, scratchOffset: 0)
-            if string.status != 0 {
-                if string.status != tooLargeStatus { return fail(HPACKError(code: string.status)) }
+            let string = unsafe strings.literal(base, count, &position, mask: 0x7F, isWide: false, at: 0)
+            if string.status != FieldStringStatus.ok {
+                if string.status != FieldStringStatus.tooLarge { return fail(Self.error(string.status)) }
                 tooLarge = true
             }
             unsafe name = string.address
@@ -572,16 +558,11 @@ public struct HPACKDecoder: ~Copyable {
             // Only a Huffman-decoded name is in the scratch buffer (at most its limit: longer is too large), so the
             // value's room there, `scratchLimit + 16 - used`, is at least 16 bytes. A raw name stays in the block and
             // takes none, however long.
-            used = string.coding == HPACKDecodedString.raw ? 0 : string.count
-            known = 0xFF
+            used = string.coding == FieldStringCoding.raw ? 0 : string.count
             if !tooLarge, let address = unsafe name {
-                // Unsafe: a span over the name just decoded, used only for the lookup.
-                let span = unsafe RawSpan(_unsafeStart: address, byteCount: nameCount)
-                if let found = HTTPFieldName(lowercase: span) { known = found.index }
-                // Checked once: a dynamic entry keeps the verdict.
-                characters = known != 0xFF || HTTP2FieldValidator.isValidRegularName(span) ? DynamicFieldTableEntry.nameIsValid : 0
+                (known, characters) = unsafe lookUpLiteralName(address, nameCount)
             } else {
-                characters = 0
+                (known, characters) = (0xFF, 0)
             }
         } else if nameIndex <= 61 {
             let entry = statics[nameIndex]
@@ -598,9 +579,9 @@ public struct HPACKDecoder: ~Copyable {
             nameCount = Int(entry.nameCount)
             characters = entry.flags & DynamicFieldTableEntry.nameIsValid
         }
-        let valueString = unsafe string(base, count, &position, scratchOffset: used, skips: tooLarge)
-        if valueString.status != 0 {
-            if valueString.status != tooLargeStatus { return fail(HPACKError(code: valueString.status)) }
+        let valueString = unsafe strings.literal(base, count, &position, mask: 0x7F, isWide: false, at: used, skips: tooLarge)
+        if valueString.status != FieldStringStatus.ok {
+            if valueString.status != FieldStringStatus.tooLarge { return fail(Self.error(valueString.status)) }
             tooLarge = true
         }
         var value = unsafe valueString.address
@@ -615,9 +596,7 @@ public struct HPACKDecoder: ~Copyable {
             stallForSkip()
             return HPACKDecodedField(error: .headerListTooLarge)
         }
-        if unsafe Self.isValidValue(value.unsafelyUnwrapped, valueCount, coding: valueString.coding) {
-            characters |= DynamicFieldTableEntry.valueIsValid
-        }
+        if valueString.isValidValue { characters |= DynamicFieldTableEntry.valueIsValid }
         if indexing {
             let number = unsafe table.insert(name: name, nameCount: nameCount, knownName: known, value: value, valueCount: valueCount,
                                              flags: characters)
@@ -636,21 +615,6 @@ public struct HPACKDecoder: ~Copyable {
         ))
     }
 
-    /// Whether a value's characters are valid (RFC 9113 §8.2.1): for a Huffman-coded one, the decoder said whether it had
-    /// NUL, LF, or CR, so only its ends are checked; a raw one is scanned.
-    @inline(__always)
-    static func isValidValue(_ value: UnsafeRawPointer, _ count: Int, coding: UInt8) -> Bool {
-        if coding == HPACKDecodedString.raw {
-            // Unsafe: a span over the value (in the block), `count` bytes, used only for the check.
-            return unsafe HTTP2FieldValidator.isValidValue(RawSpan(_unsafeStart: value, byteCount: count))
-        }
-        guard coding == HPACKDecodedString.huffman else { return false }
-        guard count > 0 else { return true }
-        // Unsafe: the value's first and last bytes. Safe: count > 0.
-        let first = unsafe value.load(as: UInt8.self), last = unsafe value.load(fromByteOffset: count &- 1, as: UInt8.self)
-        return first != 0x20 && first != 0x09 && last != 0x20 && last != 0x09
-    }
-
     /// Adds a field to the block's header list size, failing (once per block) past the limit.
     @inline(__always)
     mutating func account(_ field: HPACKDecodedField) -> HPACKDecodedField {
@@ -663,65 +627,17 @@ public struct HPACKDecoder: ~Copyable {
         return field
     }
 
-    @inline(__always) var tooLargeStatus: UInt8 { 1 }
+    /// Where strings are decoded.
+    @inline(__always) var strings: FieldStringScratch { unsafe FieldStringScratch(scratch, limit: scratchLimit) }
 
-    /// A string literal (RFC 7541 §5.2) at `position`, moved past: raw, its address in the block; Huffman-coded, decoded
-    /// into the scratch buffer at `scratchOffset`. Status 0, `tooLargeStatus` (past the scratch's limit, or `skips`:
-    /// not decoded), or an error's code.
-    @inline(__always)
-    func string(_ base: UnsafePointer<UInt8>, _ count: Int, _ position: inout Int, scratchOffset: Int, skips: Bool = false)
-        -> HPACKDecodedString {
-        guard position < count else { return unsafe HPACKDecodedString(nil, 0, HPACKError.truncated.code) }
-        // Unsafe: an unchecked read. Safe: position < count.
-        let first = Int(unsafe base[position])
-        var length = first & 0x7F
-        if length == 0x7F {
-            length = unsafe readPrefixIntegerContinuation(base, count, &position, 0x7F)
-            if length < 0 { return unsafe HPACKDecodedString(nil, 0, length == prefixIntegerTruncated ? HPACKError.truncated.code : HPACKError.integerOverflow.code) }
-        } else {
-            position &+= 1
+    /// The error of a string that couldn't be read, but for `tooLarge`, which the block goes on after.
+    static func error(_ status: UInt8) -> HPACKError {
+        switch status {
+        case FieldStringStatus.truncated: .truncated
+        case FieldStringStatus.integerOverflow: .integerOverflow
+        case FieldStringStatus.invalidHuffmanCode: .invalidHuffmanCode
+        default: .headerListTooLarge
         }
-        guard length <= count &- position else { return unsafe HPACKDecodedString(nil, 0, HPACKError.truncated.code) }
-        // Unsafe: the string's address in the block. Safe: `length` bytes from `position` are within it (checked).
-        let start = unsafe UnsafeRawPointer(base + position)
-        position &+= length
-        if first & 0x80 == 0 { return unsafe HPACKDecodedString(start, length, 0) }
-        if skips { return unsafe HPACKDecodedString(nil, 0, tooLargeStatus) }
-        // Unsafe: decodes into the scratch buffer from `scratchOffset`, with its room (the limit and 16 bytes more,
-        // allocated) as the capacity. Safe: `scratchOffset` is 0 or a Huffman-decoded name's length, which is at most
-        // `scratchLimit` (longer is too large), so the room is at least 16 bytes and the start is inside the buffer.
-        assert(scratchOffset >= 0 && scratchOffset <= scratchLimit, "a value decodes after a name in the scratch buffer")
-        let room = scratchLimit &+ 16 &- scratchOffset
-        let output = unsafe (scratch + scratchOffset).assumingMemoryBound(to: UInt8.self)
-        let result = unsafe huffmanDecode(input: start, inputCount: length, output: output, capacity: room)
-        if result == huffmanInvalid { return unsafe HPACKDecodedString(nil, 0, HPACKError.invalidHuffmanCode.code) }
-        let decoded = result & (huffmanForbiddenCharacters &- 1)
-        if result < 0 || decoded > scratchLimit &- scratchOffset { return unsafe HPACKDecodedString(nil, 0, tooLargeStatus) }
-        var string = unsafe HPACKDecodedString(UnsafeRawPointer(output), decoded, 0)
-        string.coding = result >= huffmanForbiddenCharacters ? HPACKDecodedString.huffmanWithForbidden : HPACKDecodedString.huffman
-        return string
-    }
-}
-
-/// A string literal as the decoder's step found it: its address (in the block, or the scratch buffer) and length, and a
-/// status (0, too large, or an error's code).
-@frozen @usableFromInline @safe
-struct HPACKDecodedString {
-    @usableFromInline var address: UnsafeRawPointer?
-    @usableFromInline var count: Int
-    @usableFromInline var status: UInt8
-    /// `raw`, `huffman`, or `huffmanWithForbidden` (the decoded bytes have NUL, LF, or CR: the Huffman decoder says).
-    @usableFromInline var coding: UInt8 = 0
-
-    @inlinable static var raw: UInt8 { 0 }
-    @inlinable static var huffman: UInt8 { 1 }
-    @inlinable static var huffmanWithForbidden: UInt8 { 2 }
-
-    @inlinable @inline(__always)
-    init(_ address: UnsafeRawPointer?, _ count: Int, _ status: UInt8) {
-        unsafe self.address = address
-        self.count = count
-        self.status = status
     }
 }
 

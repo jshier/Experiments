@@ -439,8 +439,15 @@ extension QUICClientConnection {
     private mutating func confirm() {
         guard !isConfirmed else { return }
         isConfirmed = true
-        recovery.bytesInFlight &-= spaces[1].discard()
+        discardKeys(level: 1)
         events.append(.confirmed)
+    }
+
+    /// Drops a space with its keys, and what was in flight in it. The probe timeouts so far say nothing about the other spaces, which start without
+    /// their backoff (RFC 9002, 6.2.2 and A.11).
+    mutating func discardKeys(level: Int) {
+        recovery.bytesInFlight &-= spaces[level].discard()
+        recovery.timeoutCount = 0
     }
 
     /// CRYPTO bytes: to TLS, in order.

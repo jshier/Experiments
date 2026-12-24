@@ -1,4 +1,5 @@
 import Darwin
+import FileBytes
 import HTTPBytes
 import SwurlCore
 
@@ -89,8 +90,8 @@ final class ParallelRun: ParallelSupply {
             let session = session!
             var fileName: [UInt8]?
             // (Without its file there's no transfer to write about.)
-            let etagDescriptor: Int32
-            do throws(TransferError) { etagDescriptor = try session.openETagFile() } catch {
+            let etagFile: FileDescriptorOwner?
+            do throws(TransferError) { etagFile = try session.openETagFile() } catch {
                 // (For curl that's no failure here.)
                 continue
             }
@@ -99,7 +100,7 @@ final class ParallelRun: ParallelSupply {
                     skipped.append((session, item, fileName))
                     continue
                 }
-                prepared.etagDescriptor = etagDescriptor
+                prepared.etagFile = etagFile
                 // One meter for all.
                 prepared.settings.showsMeter = false
                 prepared.settings.showsBar = false
@@ -175,7 +176,7 @@ final class ParallelRun: ParallelSupply {
         var info = transfer.info
         if let failure { if !isShown { messages.show(failure) } } else { output.session.complete(output.prepared, &output.output, &info) }
         output.prepared.closeUpload()
-        if output.prepared.etagDescriptor > STDERR_FILENO { close(output.prepared.etagDescriptor) }
+        output.prepared.etagFile = nil
         output.session.finish(output.item.url, output.item.number, info, failure, output.output.fileName)
     }
 
@@ -189,7 +190,8 @@ final class ParallelRun: ParallelSupply {
 
 /// One transfer's output, where a ``ParallelTransfer`` finds it.
 final class ParallelOutput: ParallelHandler {
-    let session: Session, item: Session.Item, prepared: Session.Prepared
+    let session: Session, item: Session.Item
+    var prepared: Session.Prepared
     var output: Output
     var tries: Session.Tries
 

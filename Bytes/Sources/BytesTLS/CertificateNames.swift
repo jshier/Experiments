@@ -1,4 +1,4 @@
-internal import Bytes
+package import Bytes
 internal import BytesCrypto
 
 // Names in certificates: the host against subject alternative names (RFC 9525), and those names against issuers' name
@@ -9,7 +9,7 @@ package struct HostIdentity: ~Escapable {
     /// The DNS name, without a trailing dot; empty when the host is an address.
     let name: RawSpan
     /// The address, or nil when the host is a name.
-    package let address: IPAddressBytes?
+    package let address: IPAddress?
 
     /// The identity of `host`: letters, digits, `-`, and `_` in labels of 1 to 63 bytes (an internationalized name in its
     /// ASCII form), an IPv4 address of four decimal numbers, or an IPv6 address, with brackets or without.
@@ -21,12 +21,12 @@ package struct HostIdentity: ~Escapable {
         var text = host
         if text.byteCount >= 2, text.byte(at: 0) == UInt8(ascii: "["), text.byte(at: text.byteCount - 1) == UInt8(ascii: "]") {
             text = text.extracting(1..<(text.byteCount - 1))
-            guard let address = IPAddressBytes(ipv6: text) else { throw .hostNameMismatch }
+            guard let address = IPAddress(ipv6: text) else { throw .hostNameMismatch }
             self.address = address
             name = text.extracting(0..<0)
             return
         }
-        if let address = IPAddressBytes(ipv4: text) ?? IPAddressBytes(ipv6: text) {
+        if let address = IPAddress(parsing: text) {
             self.address = address
             name = text.extracting(0..<0)
             return
@@ -66,114 +66,13 @@ package struct HostIdentity: ~Escapable {
         var names = try GeneralNames(value), isNamed = false
         while let item = try names.next() {
             if let address {
-                if item.tag == .ipAddress, address.isEqual(item.value) { isNamed = true }
+                if item.tag == .ipAddress, address.hasBytes(item.value) { isNamed = true }
             } else if item.tag == .dnsName, DNSName.matches(item.value, host: name) {
                 isNamed = true
             }
         }
         return isNamed
     }
-}
-
-/// An IP address's bytes: 4 or 16.
-package struct IPAddressBytes {
-    private var bytes = InlineArray<16, UInt8>(repeating: 0)
-    private var count: Int
-
-    /// Four decimal numbers up to 255, without leading zeros (which some parsers read as octal).
-    init?(ipv4 text: RawSpan) {
-        count = 4
-        guard Self.parseIPv4(text, into: &bytes, at: 0) else { return nil }
-    }
-
-    /// RFC 4291's text forms: groups of up to four hexadecimal digits, one `::` at most, and an IPv4 address at the end.
-    /// No zone.
-    init?(ipv6 text: RawSpan) {
-        count = 16
-        var filled = 0, gap: Int?
-        var offset = 0
-        guard text.byteCount >= 2 else { return nil }
-        if text.byte(at: 0) == UInt8(ascii: ":") {
-            guard text.byte(at: 1) == UInt8(ascii: ":") else { return nil }
-            gap = 0
-            offset = 2
-        }
-        while offset < text.byteCount {
-            let start = offset
-            var value = 0
-            while offset < text.byteCount, offset - start < 4, let digit = Self.hexadecimal(text.byte(at: offset)) {
-                value = value << 4 | digit
-                offset += 1
-            }
-            guard offset > start else { return nil }
-            if offset < text.byteCount, text.byte(at: offset) == UInt8(ascii: ".") {
-                guard filled <= 12, Self.parseIPv4(text.extracting(start..<text.byteCount), into: &bytes, at: filled) else { return nil }
-                filled += 4
-                offset = text.byteCount
-                break
-            }
-            guard filled <= 14 else { return nil }
-            bytes[filled] = UInt8(value >> 8)
-            bytes[filled + 1] = UInt8(value & 0xFF)
-            filled += 2
-            guard offset < text.byteCount else { break }
-            // A colon, which something must follow: another group, or the one gap's second colon.
-            guard text.byte(at: offset) == UInt8(ascii: ":"), offset + 1 < text.byteCount else { return nil }
-            offset += 1
-            if text.byte(at: offset) == UInt8(ascii: ":") {
-                guard gap == nil else { return nil }
-                gap = filled
-                offset += 1
-            }
-        }
-        if let gap {
-            guard filled <= 14 else { return nil }
-            // The groups after the gap move to the end.
-            let moved = filled - gap
-            for index in stride(from: moved - 1, through: 0, by: -1) {
-                bytes[16 - moved + index] = bytes[gap + index]
-            }
-            for index in gap..<(16 - moved) {
-                bytes[index] = 0
-            }
-        } else {
-            guard filled == 16 else { return nil }
-        }
-    }
-
-    private static func hexadecimal(_ byte: UInt8) -> Int? {
-        switch byte {
-        case UInt8(ascii: "0")...UInt8(ascii: "9"): Int(byte) - 0x30
-        case UInt8(ascii: "a")...UInt8(ascii: "f"): Int(byte) - 0x57
-        case UInt8(ascii: "A")...UInt8(ascii: "F"): Int(byte) - 0x37
-        default: nil
-        }
-    }
-
-    private static func parseIPv4(_ text: RawSpan, into bytes: inout InlineArray<16, UInt8>, at start: Int) -> Bool {
-        var part = 0, digits = 0, value = 0
-        for index in 0..<text.byteCount {
-            let byte = text.byte(at: index)
-            if byte == UInt8(ascii: ".") {
-                guard digits > 0, part < 3 else { return false }
-                bytes[start + part] = UInt8(value)
-                part += 1
-                digits = 0
-                value = 0
-                continue
-            }
-            guard byte >= 0x30, byte <= 0x39, digits == 0 || value != 0 else { return false }
-            value = value * 10 + Int(byte) - 0x30
-            digits += 1
-            guard value <= 255 else { return false }
-        }
-        guard part == 3, digits > 0 else { return false }
-        bytes[start + 3] = UInt8(value)
-        return true
-    }
-
-    /// Whether `other`, an `iPAddress` name's contents, is the same address: the same size and bytes.
-    func isEqual(_ other: RawSpan) -> Bool { bytes.span.bytes.extracting(0..<count).bytesEqual(other) }
 }
 
 extension ASN1Tag {
@@ -254,10 +153,10 @@ package enum DNSName {
     /// with `*` as its whole first label, for exactly one label of the host's, and at least two labels after it.
     package static func matches(_ name: RawSpan, host: RawSpan) -> Bool {
         guard isWellFormed(name) else { return false }
-        guard isWildcard(name) else { return equalsIgnoringCase(name, host) }
+        guard isWildcard(name) else { return name.equalsIgnoringASCIICase(host) }
         let rest = name.extracting(droppingFirst: 1) // ".example.com"
         guard firstDot(rest, from: 1) != nil, let hostDot = firstDot(host, from: 0), hostDot > 0 else { return false }
-        return equalsIgnoringCase(rest, host.extracting(droppingFirst: hostDot))
+        return rest.equalsIgnoringASCIICase(host.extracting(droppingFirst: hostDot))
     }
 
     static func isWildcard(_ name: RawSpan) -> Bool {
@@ -271,25 +170,12 @@ package enum DNSName {
         return nil
     }
 
-    static func equalsIgnoringCase(_ a: RawSpan, _ b: RawSpan) -> Bool {
-        guard a.byteCount == b.byteCount else { return false }
-        for index in 0..<a.byteCount where a.byte(at: index).asciiLowercased != b.byte(at: index).asciiLowercased {
-            return false
-        }
-        return true
-    }
-
-    /// Whether `name` ends in `suffix`, without regard to case.
-    static func hasSuffix(_ name: RawSpan, _ suffix: RawSpan) -> Bool {
-        name.byteCount >= suffix.byteCount && equalsIgnoringCase(name.extracting(droppingFirst: name.byteCount - suffix.byteCount), suffix)
-    }
-
     /// Whether `name` is `base` or under it. `base` is empty (every name), a name, or a name after a dot (only names under
     /// it, as OpenSSL reads that form, which RFC 5280 doesn't define for `dNSName`).
     static func isWithin(_ name: RawSpan, _ base: RawSpan) -> Bool {
         if base.byteCount == 0 { return true }
-        if base.byte(at: 0) == UInt8(ascii: ".") { return name.byteCount > base.byteCount && hasSuffix(name, base) }
-        guard hasSuffix(name, base) else { return false }
+        if base.byte(at: 0) == UInt8(ascii: ".") { return name.byteCount > base.byteCount && name.hasSuffixIgnoringASCIICase(base) }
+        guard name.hasSuffixIgnoringASCIICase(base) else { return false }
         return name.byteCount == base.byteCount || name.byte(at: name.byteCount - base.byteCount - 1) == UInt8(ascii: ".")
     }
 
@@ -299,7 +185,7 @@ package enum DNSName {
         let base = base.byteCount > 0 && base.byte(at: 0) == UInt8(ascii: ".") ? base.extracting(droppingFirst: 1) : base
         if isWithin(name, base) { return true }
         guard isWildcard(name), let dot = firstDot(base, from: 0) else { return false }
-        return equalsIgnoringCase(name.extracting(droppingFirst: 1), base.extracting(droppingFirst: dot))
+        return name.extracting(droppingFirst: 1).equalsIgnoringASCIICase(base.extracting(droppingFirst: dot))
     }
 }
 

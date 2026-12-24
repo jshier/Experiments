@@ -235,7 +235,7 @@ public final class ParallelClient {
                 transfer.dequeue(from: &unplaced, &waitingForHost, jobs, quicConnections)
                 end(transfer, .failed(transfer.connection == nil
                         ? .transfer(TransferError(.timedOut, "Connection timed out after \((time &- transfer.info.started) / 1_000_000) milliseconds"))
-                        : .socket(.timedOut, canResend: false)))
+                        : .socket(.timedOut)))
             } else if case let .awaitingContinue(limit) = transfer.sending, time >= limit, let connection = transfer.connection {
                 setSending(transfer, .body)
                 sendBody(of: transfer, on: connection)
@@ -283,13 +283,14 @@ public final class ParallelClient {
                 leave(transfer, connection, keeps: false, isWhole: false)
                 // (Cookies that came before the failure are kept all the same.)
                 if transfer.reader.finalStatus > 0 { storeCookies(of: transfer) }
-                try client.resend(after: failure, transfer.course.writer.body, isReused: transfer.isReused, consumedStream: transfer.consumedStream, &transfer.resends,
+                try client.resend(after: failure, transfer.course.options, transfer.course.writer, on: transfer.use, consumedStream: transfer.consumedStream, &transfer.resends,
                                   transfer.reader, transfer.info)
                 if case .unprocessed = failure, !isCounted { transfer.resends = resends }
                 transfer.restartPacing()
                 unplaced.append(transfer)
                 return
             case .refusedExpectation:
+                connection?.hasAnswered = true
                 transfer.info.ended = now()
                 storeCookies(of: transfer)
                 leave(transfer, connection, keeps: transfer.reader.isPersistent && connection.map { !$0.connection.isSpent } ?? false)
@@ -300,6 +301,7 @@ public final class ParallelClient {
             case .complete: break
             }
             transfer.info.ended = now()
+            connection?.hasAnswered = true
             storeCookies(of: transfer)
             let keeps = transfer.reader.isPersistent && connection.map { !$0.connection.isSpent } ?? false
             if transfer.reader.isTooEarly {
@@ -516,9 +518,10 @@ public final class ParallelClient {
     }
 
     private func begin(_ transfer: ParallelTransfer, on connection: ParallelConnection) {
-        transfer.isReused = connection.servedCount > 0
+        transfer.use = connection.hasAnswered ? .kept : connection.servedCount > 0 ? .shared : .new
+        let isReused = transfer.use != .new
         connection.servedCount &+= 1
-        if transfer.isReused || transfer.info.connected == 0 {
+        if isReused || transfer.info.connected == 0 {
             transfer.info.resolved = now()
             transfer.info.connected = transfer.info.resolved
             Client.describeEnds(of: connection.connection, transfer.course.options, &transfer.info)
@@ -531,7 +534,7 @@ public final class ParallelClient {
         watchReading(connection, !connection.isSecuring)
         let framing: RequestFraming
         do throws(TransferError) {
-            framing = try transfer.course.prepareRequest(on: connection.connection, isReused: transfer.isReused, client, &transfer.reader, handler: &transfer.target, info: &transfer.info)
+            framing = try transfer.course.prepareRequest(on: connection.connection, isReused: isReused, client, &transfer.reader, handler: &transfer.target, info: &transfer.info)
         } catch {
             transfer.connection = nil
             connection.servedCount &-= 1
@@ -727,18 +730,12 @@ public final class ParallelClient {
     ///
     /// - Returns: `false` when its source is waited for.
     func readWindow(of body: OutgoingBody) throws(SocketFailure) -> Bool {
-        var taken = try body.upload.take(into: &body.window, isReady: body.isSourceReady)
-        body.isSourceReady = false
-        if case .waits = taken, isSourceReady(body) {
-            taken = try body.upload.take(into: &body.window, isReady: true)
-            if case .waits = taken { watchSource(of: body) }
-        }
-        switch taken {
-        case .bytes: body.isRead = try body.upload.isAtEnd
-        case .end: body.isRead = true
-        case .waits: return false
-        }
-        return true
+        if try body.upload.fill(&body.window, isReady: &body.isSourceReady, isRead: &body.isRead) { return true }
+        guard isSourceReady(body) else { return false }
+        body.isSourceReady = true
+        if try body.upload.fill(&body.window, isReady: &body.isSourceReady, isRead: &body.isRead) { return true }
+        watchSource(of: body)
+        return false
     }
 
     func watchSource(of body: OutgoingBody) {

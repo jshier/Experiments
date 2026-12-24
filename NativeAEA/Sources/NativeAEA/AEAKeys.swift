@@ -35,14 +35,16 @@ public struct DataKey: Sendable {
     /// Decrypts (or encrypts: the same) `bytes` in place with AES-256 in counter mode: CommonCrypto's 64-bit
     /// big-endian counter in the IV's last eight bytes.
     func crypt(_ bytes: inout MutableRawSpan) {
-        let aes = AES(key: cipher.span.bytes)
+        var aes = AES(key: cipher.span.bytes)
+        defer { aes.wipe() }
         var counter = AES.Counter(bigEndian64BitCounterIn: iv.span.bytes)
         aes.counterMode(&bytes, counter: &counter)
     }
 
     /// Decrypts `input` into `output` (at least as long).
     func crypt(_ input: RawSpan, into output: inout MutableRawSpan) {
-        let aes = AES(key: cipher.span.bytes)
+        var aes = AES(key: cipher.span.bytes)
+        defer { aes.wipe() }
         var counter = AES.Counter(bigEndian64BitCounterIn: iv.span.bytes)
         aes.counterMode(input, into: &output, counter: &counter)
     }
@@ -105,6 +107,7 @@ public enum AEAKeys {
         var outputSpan = output.mutableSpan
         var out = MutableRawSpan(mutating: &outputSpan)
         HKDF<SHA256>.expand(pseudorandomKey: pseudorandom.span.bytes, info: info, into: &out)
+        secureZero(&pseudorandom)
         return output
     }
 
@@ -115,7 +118,9 @@ public enum AEAKeys {
 
     /// HKDF-SHA256 of `key` with no salt, 80 bytes: a MAC key, an AES key, and an IV.
     public static func deriveDataKey(_ key: Key32, _ info: KeyInfo) -> DataKey {
-        expandDataKey(KeyExpander(key), info)
+        var expander = KeyExpander(key)
+        defer { expander.wipe() }
+        return expandDataKey(expander, info)
     }
 
     /// HKDF-SHA256's expand step from `expander`'s key, 80 bytes: a MAC key, an AES key, and an IV.
@@ -132,6 +137,7 @@ public enum AEAKeys {
         for index in 0..<16 {
             key.iv[index] = output[64 + index]
         }
+        secureZero(&output)
         return key
     }
 
@@ -194,6 +200,7 @@ public enum AEAKeys {
         var span = result.mutableSpan
         var bytes = MutableRawSpan(mutating: &span)
         hmac.finalize(into: &bytes)
+        hmac.wipe()
         return result
     }
 

@@ -43,22 +43,6 @@ public enum HTTPList {
 
 /// Tokens and numbers in field values.
 public enum HTTPToken {
-    /// Whether `bytes` spell `token` in any case (ASCII letters only fold). `token` must be lowercase: only `bytes` are
-    /// folded (the overload taking two spans folds both).
-    @inlinable
-    public static func equalsIgnoringCase(_ bytes: RawSpan, _ token: StaticString) -> Bool {
-        let expected = token.bytes
-        assert((0..<expected.byteCount).allSatisfy { expected.byte(at: $0) &- 0x41 >= 26 },
-               "a lowercase literal")
-        guard bytes.byteCount == expected.byteCount else { return false }
-        for offset in 0..<bytes.byteCount {
-            let byte = bytes.byte(at: offset)
-            let folded = byte &- 0x41 < 26 ? byte | 0x20 : byte
-            guard folded == expected.byte(at: offset) else { return false }
-        }
-        return true
-    }
-
     /// `bytes` up to the first `delimiter` (or all of them), trimmed of trailing spaces and tabs.
     @inlinable
     @_lifetime(copy bytes)

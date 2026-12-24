@@ -56,7 +56,7 @@ extension TLSClientHandshake {
         if let ticket { extensions.appendExtension(TLSExtensionType.sessionTicket) { $0 += ticket } }
         extensions.appendExtension(TLSExtensionType.extendedMasterSecret) { _ in }
         extensions.appendExtension(TLSExtensionType.renegotiationInfo) { $0.append(0) }
-        extensions.appendExtension(TLSExtensionType.ecPointFormats) { contents in contents.appendVector(Byte.self) { $0.append(0) } }
+        extensions.appendExtension(TLSExtensionType.ecPointFormats) { contents in contents.append(sectionPrefixedBy: UInt8.self) { $0.append(0) } }
     }
 
     // MARK: - Messages in
@@ -208,9 +208,10 @@ extension TLSClientHandshake {
         var publicKey: [UInt8] = []
         publicKey.reserveCapacity(group.publicKeyByteCount)
         shares.appendPublicKey(group, to: &publicKey)
-        let secret = try sharedSecret(group, key)
+        var secret = try sharedSecret(group, key)
         tls12?.exchange = (secret, publicKey)
-        shares = TLSKeyShares()
+        secret.clear()
+        shares.clear()
     }
 
     /// Checks a signature by the server's first certificate.
@@ -223,41 +224,20 @@ extension TLSClientHandshake {
         let leaf = certificateChain[0]
         guard let certificate = try? X509Certificate(derEncoded: leaf.span.bytes) else { throw .badCertificate }
         guard certificate.keyUsage?.contains(.digitalSignature) ?? true, certificate.isSigner(of: suite) else { throw .illegalParameter }
-        let isValid: Bool
+        let isSchemes: Bool
         switch scheme {
         case .ecdsaP256SHA256, .ecdsaP384SHA384, .ecdsaP521SHA512:
-            guard suite.isECDSA else { throw .illegalParameter }
-            var storage = InlineArray<64, UInt8>(repeating: 0)
-            scheme.digestAlgorithm.hash(signed, into: &storage)
-            let digest = storage.span.bytes.extracting(first: scheme.digestAlgorithm.digestByteCount)
-            switch certificate.namedCurve {
-            case .prime256v1:
-                guard let key = try? P256.PublicKey(x963Representation: certificate.publicKey) else { throw .badCertificate }
-                guard let value = try? P256.Signature(derRepresentation: signature) else { throw .decryptError }
-                isValid = key.isValidSignature(value, digest: digest)
-            case .secp384r1:
-                guard let key = try? P384.PublicKey(x963Representation: certificate.publicKey) else { throw .badCertificate }
-                guard let value = try? P384.Signature(derRepresentation: signature) else { throw .decryptError }
-                isValid = key.isValidSignature(value, digest: digest)
-            case .secp521r1:
-                guard let key = try? P521.PublicKey(x963Representation: certificate.publicKey) else { throw .badCertificate }
-                guard let value = try? P521.Signature(derRepresentation: signature) else { throw .decryptError }
-                isValid = key.isValidSignature(value, digest: digest)
-            default:
-                throw .illegalParameter // A curve that wasn't offered (RFC 8422, 5.1.1).
-            }
+            // On a curve that was offered (RFC 8422, 5.1.1), whichever.
+            let curve = certificate.namedCurve
+            isSchemes = suite.isECDSA && (curve == .prime256v1 || curve == .secp384r1 || curve == .secp521r1)
         case .ed25519:
-            guard certificate.publicKeyAlgorithm == .ed25519 else { throw .illegalParameter }
-            guard let key = try? Ed25519.PublicKey(certificate: certificate) else { throw .badCertificate }
-            isValid = key.isValidSignature(signature, for: signed)
+            isSchemes = certificate.publicKeyAlgorithm == .ed25519
         case .rsaPSSSHA256, .rsaPSSSHA384, .rsaPSSSHA512, .rsaPSSKeySHA256, .rsaPSSKeySHA384, .rsaPSSKeySHA512, .rsaPKCS1SHA256, .rsaPKCS1SHA384, .rsaPKCS1SHA512:
-            guard certificate.publicKeyAlgorithm == scheme.rsaKeyAlgorithm else { throw .illegalParameter }
-            guard let key = try? RSA.PublicKey(certificate: certificate) else { throw .badCertificate }
-            isValid = scheme.isPKCS1
-                ? key.isValidSignature(signature, for: signed, digestAlgorithm: scheme.digestAlgorithm)
-                : key.isValidPSSSignature(signature, for: signed, parameters: RSA.PSSParameters(digestAlgorithm: scheme.digestAlgorithm))
+            isSchemes = certificate.publicKeyAlgorithm == scheme.rsaKeyAlgorithm
         }
-        guard isValid else { throw .decryptError }
+        guard isSchemes else { throw .illegalParameter }
+        guard let key = VerificationKey(certificate: certificate) else { throw .badCertificate }
+        guard key.isValidSignature(signature, for: signed, scheme.verification) else { throw .decryptError }
     }
 
     /// RFC 5246, 7.4.4. The kinds of certificate say less than the algorithms, and the authorities are hints: only that they're well formed
@@ -280,25 +260,28 @@ extension TLSClientHandshake {
     /// This side's flight, once the certificate is accepted: Certificate if one was asked for, empty without one, ClientKeyExchange, and
     /// with a certificate CertificateVerify, all at `.initial`; then Finished, at `.handshake`.
     mutating func exchangeKeys12() throws(TLSAlert) {
-        guard var tls12, var transcript, let exchange = tls12.exchange else { preconditionFailure("ServerKeyExchange came before ServerHelloDone") }
+        guard var tls12, var transcript, var exchange = tls12.exchange else { preconditionFailure("ServerKeyExchange came before ServerHelloDone") }
         var flight: [UInt8] = []
         let chosen = chosenIdentity
         if certificateRequested {
             flight.appendMessage(.certificate) { body in
-                body.appendVector(Byte3.self) { list in
+                body.append(sectionPrefixedBy: Byte3.self, .bigEndian) { list in
                     for certificate in chosen?.identity.certificateChain ?? [] {
-                        list.appendVector(Byte3.self) { $0 += certificate }
+                        list.append(sectionPrefixedBy: Byte3.self, .bigEndian) { $0 += certificate }
                     }
                 }
             }
         }
-        flight.appendMessage(.clientKeyExchange) { body in body.appendVector(Byte.self) { $0.append(contentsOf: exchange.publicKey) } }
+        flight.appendMessage(.clientKeyExchange) { body in body.append(sectionPrefixedBy: UInt8.self) { $0.append(contentsOf: exchange.publicKey) } }
         transcript.add(flight.span.bytes)
         let hash = transcript.hash
-        let secret = tls12.hasExtendedMasterSecret
+        var secret = tls12.hasExtendedMasterSecret
             ? TLS12MasterSecret(sharedSecret: exchange.secret.bytes, sessionHash: hash.bytes, suite: tls12.suite)
             : TLS12MasterSecret(sharedSecret: exchange.secret.bytes, clientRandom: clientRandom, serverRandom: tls12.serverRandom, suite: tls12.suite)
+        defer { secureZero(&secret) }
+        exchange.secret.clear()
         tls12.exchange?.secret.clear()
+        self.tls12?.exchange?.secret.clear()
         tls12.keys = secret.keys(clientRandom: clientRandom, serverRandom: tls12.serverRandom)
         if let chosen, let messages = tls12.messages {
             // RFC 5246, 7.4.8: every message so far, these included. (The master secret's hash ends before it, RFC 7627, 3.)

@@ -267,16 +267,8 @@ enum P521Encoding {
     /// SubjectPublicKeyInfo: SEQUENCE { SEQUENCE { id-ecPublicKey, secp521r1 }, BIT STRING point }.
     static func point(subjectPublicKeyInfo der: RawSpan) throws(BytesError) -> (x: P521Field, y: P521Field) {
         try parseDER(der, .sequence) { info throws(BytesError) in
-            try readAlgorithm(&info)
+            try readECAlgorithm(&info, curve: .secp521r1)
             return try point(x963: info.readASN1BitString())
-        }
-    }
-
-    static func readAlgorithm(_ reader: inout AlignedBytesReader) throws(BytesError) {
-        try reader.readASN1(.sequence) { algorithm throws(BytesError) in
-            guard try ASN1ObjectIdentifier.ecPublicKey.matches(algorithm.readASN1Contents(.objectIdentifier)),
-                  try ASN1ObjectIdentifier.secp521r1.matches(algorithm.readASN1Contents(.objectIdentifier))
-            else { throw .invalidValue }
         }
     }
 
@@ -325,7 +317,7 @@ enum P521Encoding {
 /// verification handles public values only and branches on them.
 public enum P521 {
     /// A public key: a point on the curve, never the identity.
-    public struct PublicKey: Sendable, Equatable {
+    public struct PublicKey: Sendable, BitwiseCopyable, Equatable {
         let x: P521Field
         let y: P521Field
 
@@ -512,7 +504,7 @@ public enum P521 {
     }
 
     /// A private key d in [1, n − 1], with its public key dG.
-    public struct PrivateKey: Sendable {
+    public struct PrivateKey: ECPrivateKeyContainer, Sendable, BitwiseCopyable {
         /// d, canonical words.
         let scalar: InlineArray<9, UInt64>
         /// dG.
@@ -524,30 +516,18 @@ public enum P521 {
             self.init(using: &generator)
         }
 
-        /// A random key from `generator`, which must be cryptographically secure.
-        package init<G: RandomNumberGenerator>(using generator: inout G) {
-            var bytes = InlineArray<72, UInt8>(repeating: 0)
-            defer {
-                var span = bytes.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
-                secureZero(&raw)
-            }
-            while true {
-                // Rejection sampling over 521 bits: the top byte's 7 high bits cleared, d < n nearly always.
-                randomFill(&bytes, count: 72, using: &generator)
-                bytes[0] &= 1
-                if let key = try? Self(rawRepresentation: bytes.span.bytes.extracting(first: 66)) {
-                    self = key
-                    return
-                }
-            }
-        }
+        static var curveIdentifier: ASN1ObjectIdentifier { .secp521r1 }
+        static var scalarByteCount: Int { 66 }
+        static var scalarTopByteMask: UInt8 { 1 }
+        var x963PublicKey: [UInt8] { publicKey.x963Representation }
 
         /// A key from d, big-endian, 66 bytes.
         ///
         /// - Parameter bytes: 66 bytes.
         /// - Throws: ``BytesError/invalidValue`` for another length, or d of 0 or n or more.
-        public init(rawRepresentation bytes: RawSpan) throws(BytesError) {
+        public init(rawRepresentation bytes: RawSpan) throws(BytesError) { try self.init(scalar: bytes) }
+
+        init(scalar bytes: RawSpan) throws(BytesError) {
             let (scalar, point) = try withDataIndependentTiming { () throws(BytesError) -> (InlineArray<9, UInt64>, (x: P521Field, y: P521Field)) in
                 guard bytes.byteCount == 66, let value = P521Scalar(bigEndian: bytes), value.zeroMask == 0 else { throw .invalidValue }
                 let scalar = value.canonicalWords
@@ -564,96 +544,20 @@ public enum P521 {
         /// - Parameter x963Representation: 199 bytes.
         /// - Throws: ``BytesError/invalidValue`` for another length, d out of range, or a point that isn't dG.
         public init(x963Representation: RawSpan) throws(BytesError) {
-            guard x963Representation.byteCount == 199 else { throw .invalidValue }
-            try self.init(rawRepresentation: x963Representation.extracting(133...))
-            try checkPublicKey(x963Representation.extracting(0..<133))
+            try self.init(x963: x963Representation)
         }
 
         /// A key from DER: SEC 1's ECPrivateKey or PKCS #8's PrivateKeyInfo.
         ///
         /// - Parameter der: The DER.
         /// - Throws: ``BytesError`` for malformed DER, another curve, d out of range, or a mismatched public key.
-        public init(derRepresentation der: RawSpan) throws(BytesError) {
-            var outer = AlignedBytesReader(der)
-            var probe = try outer.readASN1(.sequence)
-            _ = try probe.readASN1SmallInteger()
-            if probe.nextASN1Tag == .sequence {
-                try self.init(pkcs8: der)
-            } else {
-                try self.init(sec1: der)
-            }
-        }
+        public init(derRepresentation der: RawSpan) throws(BytesError) { try self.init(der: der) }
 
         /// A key from PEM: an "EC PRIVATE KEY" or a "PRIVATE KEY" block.
         ///
         /// - Parameter pem: The PEM text.
         /// - Throws: ``BytesError`` for a missing block, bad Base64, or what ``init(derRepresentation:)`` throws.
-        public init(pemRepresentation pem: String) throws(BytesError) {
-            var documents = try PEM.decodeAll(pem, label: "EC PRIVATE KEY")
-            defer {
-                for index in documents.indices {
-                    secureZero(&documents[index])
-                }
-            }
-            if let der = documents.first {
-                try self.init(sec1: der.span.bytes)
-            } else {
-                var der = try PEM.decode(pem, label: "PRIVATE KEY")
-                defer { secureZero(&der) }
-                try self.init(pkcs8: der.span.bytes)
-            }
-        }
-
-        /// SEC 1's ECPrivateKey (RFC 5915).
-        init(sec1 der: RawSpan) throws(BytesError) {
-            var outer = AlignedBytesReader(der)
-            var key = try outer.readASN1(.sequence)
-            try outer.expectEnd()
-            guard try key.readASN1SmallInteger() == 1 else { throw .invalidValue }
-            let secret = try key.readASN1Contents(.octetString)
-            var padded = InlineArray<66, UInt8>(repeating: 0)
-            defer {
-                var span = padded.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
-                secureZero(&raw)
-            }
-            do {
-                var span = padded.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
-                guard secret.byteCount <= 66 else { throw .invalidValue }
-                try leftPad(secret, to: 66, into: &raw)
-            }
-            try self.init(rawRepresentation: padded.span.bytes)
-            let parametersTag = ASN1Tag.contextSpecific(0, constructed: true)
-            if key.nextASN1Tag == parametersTag {
-                try key.readASN1(parametersTag) { parameters throws(BytesError) in
-                    guard try ASN1ObjectIdentifier.secp521r1.matches(parameters.readASN1Contents(.objectIdentifier)) else { throw .invalidValue }
-                }
-            }
-            let publicKeyTag = ASN1Tag.contextSpecific(1, constructed: true)
-            if key.nextASN1Tag == publicKeyTag {
-                var wrapper = try key.readASN1(publicKeyTag)
-                try checkPublicKey(wrapper.readASN1BitString())
-                try wrapper.expectEnd()
-            }
-            try key.expectEnd()
-        }
-
-        /// PKCS #8 (RFC 5208, 5958).
-        init(pkcs8 der: RawSpan) throws(BytesError) {
-            var outer = AlignedBytesReader(der)
-            var info = try outer.readASN1(.sequence)
-            try outer.expectEnd()
-            let version = try info.readASN1SmallInteger()
-            guard version == 0 || version == 1 else { throw .invalidValue }
-            try P521Encoding.readAlgorithm(&info)
-            try self.init(sec1: info.readASN1Contents(.octetString))
-            let attributesTag = ASN1Tag.contextSpecific(0, constructed: true)
-            if info.nextASN1Tag == attributesTag { _ = try info.readASN1Contents(attributesTag) }
-            let publicKeyTag = ASN1Tag.contextSpecific(1, constructed: false)
-            if version == 1, info.nextASN1Tag == publicKeyTag { try checkPublicKey(info.readASN1BitString(publicKeyTag)) }
-            try info.expectEnd()
-        }
+        public init(pemRepresentation pem: String) throws(BytesError) { try self.init(pem: pem) }
 
         /// Throws unless `encoded` (an X9.63 point) is this key's public key.
         func checkPublicKey(_ encoded: RawSpan) throws(BytesError) {
@@ -661,16 +565,16 @@ public enum P521 {
         }
 
         /// d, big-endian: 66 bytes.
-        public var rawRepresentation: [UInt8] {
-            withRawRepresentation { raw in (0..<66).map { raw.byte(at: $0) } }
-        }
+        public var rawRepresentation: [UInt8] { raw }
 
         /// Calls `body` with d (66 bytes, big-endian) in a buffer cleared afterwards.
         ///
         /// - Parameter body: What reads d; the span is valid only during the call.
         /// - Returns: What `body` returns.
         /// - Throws: What `body` throws.
-        public func withRawRepresentation<R: ~Copyable, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
+        public func withRawRepresentation<R: ~Copyable, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R { try withRaw(body) }
+
+        func withRaw<R: ~Copyable, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
             var bytes = InlineArray<66, UInt8>(repeating: 0)
             var span = bytes.mutableSpan
             var output = MutableRawSpan(mutating: &span)
@@ -680,30 +584,10 @@ public enum P521 {
         }
 
         /// SEC 1's ECPrivateKey DER, with the named curve and the public key.
-        public var derRepresentation: [UInt8] {
-            let point = publicKey.x963Representation
-            return withRawRepresentation { secret in
-                let curve = DERWriter.elementByteCount(contents: ASN1ObjectIdentifier.secp521r1.contents.byteCount)
-                let bitString = DERWriter.elementByteCount(contents: point.count &+ 1)
-                let contents = 3 &+ DERWriter.elementByteCount(contents: 66)
-                    &+ DERWriter.elementByteCount(contents: curve) &+ DERWriter.elementByteCount(contents: bitString)
-                return DERWriter.encode(maximumByteCount: DERWriter.elementByteCount(contents: contents)) { writer throws(BytesError) in
-                    try writer.writeASN1Header(.sequence, length: contents)
-                    try writer.writeASN1UnsignedInteger([UInt8(1)].span.bytes)
-                    try writer.writeASN1(.octetString, contents: secret)
-                    try writer.writeASN1Header(.contextSpecific(0, constructed: true), length: curve)
-                    try writer.writeASN1(.secp521r1)
-                    try writer.writeASN1Header(.contextSpecific(1, constructed: true), length: bitString)
-                    try writer.writeASN1BitString(point.span.bytes)
-                }
-            }
-        }
+        public var derRepresentation: [UInt8] { sec1 }
 
         /// An "EC PRIVATE KEY" PEM block of ``derRepresentation``.
-        public var pemRepresentation: String {
-            let der = derRepresentation
-            return PEM.encode(der.span.bytes, label: "EC PRIVATE KEY")
-        }
+        public var pemRepresentation: String { pem }
 
         /// ECDH: the x coordinate of d·Q. Constant-time in d. Allocates nothing.
         ///
@@ -756,7 +640,7 @@ public enum P521 {
         public func signature<H: HashFunction>(digest: RawSpan, hashedWith hash: H.Type, additionalData: RawSpan = RawSpan()) -> Signature {
             let e = P521Encoding.digestScalar(digest)
             return withDataIndependentTiming {
-                var nonces = withRawRepresentation { x in P521Nonces<H>(privateKey: x, digest: e, additionalData: additionalData) }
+                var nonces = withRaw { x in DeterministicNonces<P521Scalar, H, 66>(privateKey: x, digest: e, additionalData: additionalData) }
                 defer { nonces.wipe() }
                 while true {
                     if let signature = signatureSteps(e: e, nonce: nonces.next()) { return signature }
@@ -789,87 +673,16 @@ public enum P521 {
     }
 }
 
-/// RFC 6979's HMAC_DRBG (3.2) for P-521: qlen = 521, int2octets and bits2octets 66 bytes, a candidate the first 66
-/// bytes of T shifted right by 7.
-struct P521Nonces<H: HashFunction>: ~Copyable {
-    var key = InlineArray<64, UInt8>(repeating: 0)
-    var value = InlineArray<64, UInt8>(repeating: 1)
-    var produced = false
+extension P521Scalar: NonceScalar {
+    package static var byteCount: Int { 66 }
 
-    static var length: Int { H.digestByteCount }
-
-    init(privateKey x: RawSpan, digest: P521Scalar, additionalData: RawSpan) {
-        precondition(H.digestByteCount <= 64, "RFC 6979's K and V hold digests of up to 64 bytes")
-        var octets = InlineArray<66, UInt8>(repeating: 0)
-        do {
-            var span = octets.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
-            digest.write(bigEndianTo: &raw, at: 0)
+    /// bits2int: the first 521 bits.
+    package init?(nonceCandidate bytes: RawSpan) {
+        var words = P521Words.read(bytes)
+        for index in 0..<8 {
+            words[index] = words[index] &>> 7 | words[index &+ 1] &<< 57
         }
-        for separator: UInt8 in 0...1 {
-            var mac = HMAC<H>(key: key.span.bytes.extracting(first: Self.length))
-            mac.update(value.span.bytes.extracting(first: Self.length))
-            mac.update(InlineArray<1, UInt8>(repeating: separator).span.bytes)
-            mac.update(x)
-            mac.update(octets.span.bytes)
-            mac.update(additionalData)
-            Self.finish(&mac, into: &key)
-            Self.step(key: key, value: &value)
-        }
-    }
-
-    static func step(key: InlineArray<64, UInt8>, value: inout InlineArray<64, UInt8>) {
-        var mac = HMAC<H>(key: key.span.bytes.extracting(first: length))
-        mac.update(value.span.bytes.extracting(first: length))
-        finish(&mac, into: &value)
-    }
-
-    static func finish(_ mac: inout HMAC<H>, into output: inout InlineArray<64, UInt8>) {
-        var span = output.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
-        mac.finalize(into: &raw)
-        mac.wipe()
-    }
-
-    mutating func next() -> P521Scalar {
-        while true {
-            if produced {
-                var mac = HMAC<H>(key: key.span.bytes.extracting(first: Self.length))
-                mac.update(value.span.bytes.extracting(first: Self.length))
-                mac.update(InlineArray<1, UInt8>(repeating: 0).span.bytes)
-                Self.finish(&mac, into: &key)
-                Self.step(key: key, value: &value)
-            }
-            produced = true
-            var t = InlineArray<132, UInt8>(repeating: 0)
-            defer {
-                var span = t.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
-                secureZero(&raw)
-            }
-            var filled = 0
-            while filled < 66 {
-                Self.step(key: key, value: &value)
-                for index in 0..<Self.length {
-                    t[filled &+ index] = value[index]
-                }
-                filled &+= Self.length
-            }
-            var words = P521Words.read(t.span.bytes.extracting(first: 66))
-            for index in 0..<8 {
-                words[index] = words[index] &>> 7 | words[index &+ 1] &<< 57
-            }
-            words[8] &>>= 7
-            if let k = P521Scalar(canonicalWords: words), k.zeroMask == 0 { return k }
-        }
-    }
-
-    mutating func wipe() {
-        var keySpan = key.mutableSpan
-        var keyBytes = MutableRawSpan(mutating: &keySpan)
-        secureZero(&keyBytes)
-        var valueSpan = value.mutableSpan
-        var valueBytes = MutableRawSpan(mutating: &valueSpan)
-        secureZero(&valueBytes)
+        words[8] &>>= 7
+        self.init(canonicalWords: words)
     }
 }

@@ -173,7 +173,7 @@ private struct WriteOutWriter {
         destination = new
     }
 
-    mutating func emit(_ text: StaticString) { out.append(text) }
+    mutating func emit(_ text: StaticString) { out.append(ascii: text) }
 
     mutating func run(_ format: [UInt8]) {
         var i = 0
@@ -250,8 +250,8 @@ private struct WriteOutWriter {
 
     mutating func write(_ value: Value) {
         switch value {
-        case let .number(number): out.appendDecimal(number)
-        case let .code(code): out.appendDecimal(code, width: 3)
+        case let .number(number): out.append(asciiDecimal: number)
+        case let .code(code): out.append(asciiDecimal: code, minimumWidth: 3)
         case let .time(nanoseconds): writeSeconds(nanoseconds)
         case let .text(text): out += text
         case .null: break
@@ -260,9 +260,9 @@ private struct WriteOutWriter {
 
     mutating func writeSeconds(_ nanoseconds: UInt64) {
         let microseconds = nanoseconds / 1000
-        out.appendDecimal(Int(microseconds / 1_000_000))
+        out.append(asciiDecimal: Int(microseconds / 1_000_000))
         out.append(UInt8(ascii: "."))
-        out.appendDecimal(Int(microseconds % 1_000_000), width: 6)
+        out.append(asciiDecimal: Int(microseconds % 1_000_000), minimumWidth: 6)
     }
 
     /// From the transfer's start to `moment`, 0 for what didn't happen.
@@ -330,10 +330,10 @@ private struct WriteOutWriter {
         case .httpVersion:
             guard let version = info.version else { return .text([UInt8(ascii: "0")]) }
             var text: [UInt8] = []
-            text.appendDecimal(Int(version.major))
+            text.append(asciiDecimal: Int(version.major))
             if version.major == 1 {
                 text.append(UInt8(ascii: "."))
-                text.appendDecimal(Int(version.minor))
+                text.append(asciiDecimal: Int(version.minor))
             }
             return .text(text)
         case .localIP: return .text(Array(info.localAddress.utf8))
@@ -384,10 +384,10 @@ private struct WriteOutWriter {
             default: break
             }
             out.append(UInt8(ascii: "\""))
-            out.append(variable.name)
+            out.append(ascii: variable.name)
             emit("\":")
             switch value(variable) {
-            case let .number(number), let .code(number): out.appendDecimal(number)
+            case let .number(number), let .code(number): out.append(asciiDecimal: number)
             case let .time(nanoseconds): writeSeconds(nanoseconds)
             case let .text(text): writeQuoted(text[...])
             case .null: emit("null")
@@ -421,13 +421,13 @@ private struct WriteOutWriter {
         let fields = fields()
         out.append(UInt8(ascii: "{"))
         var isFirst = true
-        for (index, field) in fields.enumerated() where !fields[..<index].contains(where: { sameName($0.name, field.name) }) {
+        for (index, field) in fields.enumerated() where !fields[..<index].contains(where: { $0.name.span.bytes.equalsIgnoringASCIICase(field.name.span.bytes) }) {
             if !isFirst { emit(",\n") }
             isFirst = false
             writeQuoted(field.name, lowercased: true)
             emit(":[")
             var separated = false
-            for other in fields[index...] where sameName(other.name, field.name) {
+            for other in fields[index...] where other.name.span.bytes.equalsIgnoringASCIICase(field.name.span.bytes) {
                 if separated { out.append(UInt8(ascii: ",")) }
                 separated = true
                 writeQuoted(other.value)
@@ -458,7 +458,7 @@ private struct WriteOutWriter {
             name = format[start..<colon]
         }
         var found = false
-        for field in fields() where sameName(field.name, name) {
+        for field in fields() where field.name.span.bytes.equalsIgnoringASCIICase(name.span.bytes) {
             guard let separator else {
                 out += field.value
                 break
@@ -505,11 +505,11 @@ private struct WriteOutWriter {
         while i < close {
             if format[i] == UInt8(ascii: "%"), i + 1 < close {
                 switch format[i + 1] {
-                case UInt8(ascii: "f"): pattern.appendDecimal(Int(now.nanoseconds / 1000), width: 6)
-                case UInt8(ascii: "s"): pattern.appendDecimal(Int(now.seconds))
-                case UInt8(ascii: "Z"): pattern.append("UTC")
-                case UInt8(ascii: "z"): pattern.append("+0000")
-                case UInt8(ascii: "%"): pattern.append("%%")
+                case UInt8(ascii: "f"): pattern.append(asciiDecimal: Int(now.nanoseconds / 1000), minimumWidth: 6)
+                case UInt8(ascii: "s"): pattern.append(asciiDecimal: Int(now.seconds))
+                case UInt8(ascii: "Z"): pattern.append(ascii: "UTC")
+                case UInt8(ascii: "z"): pattern.append(ascii: "+0000")
+                case UInt8(ascii: "%"): pattern.append(ascii: "%%")
                 default:
                     pattern.append(format[i])
                     i += 1
@@ -549,10 +549,6 @@ private func matches(_ bytes: [UInt8], at index: Int, _ text: StaticString) -> B
     index + text.utf8CodeUnitCount <= bytes.count && equals(bytes[index..<(index + text.utf8CodeUnitCount)], text)
 }
 
-private func sameName(_ a: ArraySlice<UInt8>, _ b: ArraySlice<UInt8>) -> Bool {
-    a.count == b.count && a.elementsEqual(b) { x, y in (x &- 0x41 < 26 ? x | 0x20 : x) == (y &- 0x41 < 26 ? y | 0x20 : y) }
-}
-
 /// What a JSON string has between its quotes for `text`.
 func appendJSON(_ text: some RandomAccessCollection<UInt8>, lowercased: Bool = false, to output: inout [UInt8]) {
     let text = ArraySlice(text)
@@ -576,9 +572,9 @@ func appendJSON(_ text: some RandomAccessCollection<UInt8>, lowercased: Bool = f
             continue
         } else if byte < 32 || byte >= 0x80 {
             output += [UInt8]("\\u00".utf8)
-            for digit in [byte >> 4, byte & 15] { output.append(digit < 10 ? 0x30 &+ digit : 0x57 &+ digit) }
+            output.append(asciiHexadecimalOf: CollectionOfOne(byte).span.bytes)
         } else {
-            output.append(lowercased && byte &- 0x41 < 26 ? byte | 0x20 : byte)
+            output.append(lowercased ? byte.asciiLowercased : byte)
         }
         index += 1
     }

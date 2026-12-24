@@ -40,7 +40,7 @@ public struct HTTPTokenList: ~Escapable {
         var found = false
         do throws(HTTPFieldValueError) {
             while let element = try list.next() {
-                if HTTPToken.equalsIgnoringCase(element, token.bytes) { found = true }
+                if element.equalsIgnoringASCIICase(token.bytes) { found = true }
             }
         } catch {
             return false
@@ -142,7 +142,7 @@ public struct HTTPHost: ~Escapable {
                 guard Self.isIPFuture(literal) else { throw .invalidHost }
                 kind = .ipFuture
             } else {
-                guard Self.isIPv6(literal) else { throw .invalidHost }
+                guard IPAddress(ipv6: literal) != nil else { throw .invalidHost }
                 kind = .ipv6
             }
             host = literal
@@ -156,7 +156,7 @@ public struct HTTPHost: ~Escapable {
             guard Self.isRegisteredName(name) else { throw .invalidHost }
             // An IPv4 address starts with a digit; most names don't, and skip the test.
             let digitFirst = hostEnd > 0 && name.byte(at: 0) &- 0x30 < 10
-            kind = digitFirst && Self.isIPv4(name) ? .ipv4 : .registeredName
+            kind = digitFirst && IPAddress(ipv4: name) != nil ? .ipv4 : .registeredName
             host = name
         }
         guard hostEnd < count else { port = nil; return }
@@ -205,68 +205,6 @@ public struct HTTPHost: ~Escapable {
         case 0x21, 0x24, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x3B, 0x3D: true
         default: false
         }
-    }
-
-    /// Four dec-octets (0–255, no leading zeros) joined by dots.
-    @inlinable
-    static func isIPv4(_ text: RawSpan) -> Bool {
-        var position = 0
-        for octet in 0..<4 {
-            if octet > 0 {
-                guard position < text.byteCount, text.byte(at: position) == 0x2E else { return false }
-                position &+= 1
-            }
-            let start = position
-            var value = 0
-            while position < text.byteCount, position &- start < 3, case let digit = text.byte(at: position) &- 0x30, digit < 10 {
-                value = value &* 10 &+ Int(digit)
-                position &+= 1
-            }
-            let length = position &- start
-            guard length > 0, value <= 255, length == 1 || text.byte(at: start) != 0x30 else { return false }
-        }
-        return position == text.byteCount
-    }
-
-    /// An IPv6 address (RFC 3986 §3.2.2): up to eight groups of 1–4 hexadecimal digits, at most one `::`, the last 32
-    /// bits optionally an IPv4 address.
-    @inlinable
-    static func isIPv6(_ text: RawSpan) -> Bool {
-        let count = text.byteCount
-        guard count >= 2 else { return false }
-        var groups = 0, position = 0
-        var compressed = false
-        if text.byte(at: 0) == 0x3A {
-            guard text.byte(at: 1) == 0x3A else { return false }
-            compressed = true
-            position = 2
-            if position == count { return true }
-        }
-        while position < count {
-            // A group, or the trailing IPv4 address.
-            let start = position
-            while position < count, position &- start < 5, isHexDigit(text.byte(at: position)) {
-                position &+= 1
-            }
-            if position < count, text.byte(at: position) == 0x2E {
-                guard groups <= (compressed ? 5 : 6), isIPv4(text.extracting(droppingFirst: start)) else { return false }
-                return compressed || groups == 6
-            }
-            let length = position &- start
-            guard length >= 1, length <= 4 else { return false }
-            groups &+= 1
-            guard groups <= 8 else { return false }
-            if position == count { break }
-            guard text.byte(at: position) == 0x3A, position &+ 1 < count else { return false }
-            position &+= 1
-            if text.byte(at: position) == 0x3A {
-                guard !compressed else { return false }
-                compressed = true
-                position &+= 1
-                if position == count { break }
-            }
-        }
-        return compressed ? groups <= 7 : groups == 8
     }
 
     /// `"v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )`.

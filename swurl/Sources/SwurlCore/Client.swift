@@ -203,10 +203,10 @@ public final class Client {
             let end: ExchangeEnd
             do {
                 if let http3 = connection.http3 {
-                    try runHTTP3(http3, connection, url, writer.kind, body, options, deadline: deadline, handler: &handler, info: &info)
+                    try runHTTP3(http3, connection, url, body, options, deadline: deadline, handler: &handler, info: &info)
                     end = .complete
                 } else if connection.http2 != nil {
-                    try runHTTP2(connection, url, writer.kind, body, options, deadline: deadline, handler: &handler, info: &info)
+                    try runHTTP2(connection, url, body, options, deadline: deadline, handler: &handler, info: &info)
                     end = .complete
                 } else {
                     end = try run(connection, body, framing, options, deadline: deadline, handler: &handler, info: &info)
@@ -215,7 +215,7 @@ public final class Client {
                 retryDeadline = connection.setupDeadline
                 // (Cookies that came before the failure are kept all the same.)
                 if reader.finalStatus > 0 { storeCookies(reader.cookies, from: url, options, writer.trust) }
-                try resend(after: error, writer.body, isReused: isReused, consumedStream: consumedStream, &resends, reader, info)
+                try resend(after: error, options, writer, on: isReused ? .kept : .new, consumedStream: consumedStream, &resends, reader, info)
                 continue
             }
             info.ended = now()
@@ -298,32 +298,49 @@ public final class Client {
         return framing
     }
 
-    /// Returns if a request that failed is to be made again, on another connection; throws what to say if not.
+    /// What a connection had carried when a request went out on it.
+    enum ConnectionUse {
+        case new
+        /// Other requests, none of them answered yet (streams that start together on a new connection).
+        case shared
+        /// A request and its response: it was kept, and the server may have been closing it.
+        case kept
+    }
+
+    /// Returns if a request that failed is to be made again, on another connection; throws what to say if not. The one place that decides it, for every
+    /// protocol, one at a time and with `-Z`: the exchanges only say what happened.
     ///
-    /// - Parameters:
-    ///   - isReused: Whether its connection had been used before it.
-    ///   - consumedStream: Whether some of its body came from a source that can't be read again.
+    /// What the server says it did nothing with is made again. So is, on a connection that wasn't new, what was lost before anything of an answer (an interim
+    /// head is something, HTTP/2's settings aren't): any request on a kept connection that broke, as curl does it, and only one that can be done twice where
+    /// curl makes none again (a clean end of HTTP/2 or HTTP/3) or one of several (streams on a new connection). Its body must be there to be sent again.
+    ///
+    /// - Parameter consumedStream: Whether some of its body came from a source that can't be read again.
     func resend(
-        after error: ExchangeFailure, _ body: RequestBody, isReused: Bool, consumedStream: Bool, _ resends: inout Int, _ reader: borrowing ResponseReader,
-        _ info: TransferInfo
+        after error: ExchangeFailure, _ options: TransferOptions, _ writer: borrowing RequestHeadWriter, on use: ConnectionUse, consumedStream: Bool, _ resends: inout Int,
+        _ reader: borrowing ResponseReader, _ info: TransferInfo
     ) throws(TransferError) {
-        if case .unprocessed = error, resends < Self.maximumResendCount, !consumedStream || body.byteCount != nil {
+        let hasBody = !consumedStream || writer.body.byteCount != nil
+        if case .unprocessed = error, resends < Self.maximumResendCount, hasBody {
             resends &+= 1
             return
         }
-        // The server had closed a kept connection by the time the request got there: nothing of an answer has come,
-        // so it's asked again on another.
-        let isLost = switch error {
-        case let .socket(failure, canResend): canResend && failure.isDisconnection
-        case .lost: true
-        default: false
+        let isRepeated = switch error {
+        case let .socket(failure): failure.isDisconnection && (use == .kept || Self.isIdempotent(options.request.customMethod, writer.kind))
+        case .lost: use == .kept || Self.isIdempotent(options.request.customMethod, writer.kind)
+        case .closed: Self.isIdempotent(options.request.customMethod, writer.kind)
+        case .transfer, .unprocessed: false
         }
-        guard isReused, isLost, !reader.hasBegun, resends < Self.maximumResendCount else { throw error.transferError(info, reader) }
+        guard use != .new, isRepeated, !reader.hasBegun, resends < Self.maximumResendCount else { throw error.transferError(info, reader) }
         // Not a body that's gone: another try would send an empty one in its place.
-        guard !consumedStream || body.byteCount != nil else {
-            throw TransferError(.rewindFailed, "necessary data rewind was not possible")
-        }
+        guard hasBody else { throw TransferError(.rewindFailed, "necessary data rewind was not possible") }
         resends &+= 1
+    }
+
+    /// Whether doing it twice is the same as doing it once (RFC 9110 §9.2.2).
+    private static func isIdempotent(_ method: [UInt8]?, _ kind: RequestKind) -> Bool {
+        guard let method else { return kind != .post }
+        let names: [StaticString] = ["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"]
+        return names.contains { method.span.bytes.bytesEqual($0.bytes) }
     }
 
     /// The host cookies are matched with: the one a custom `Host` names, on the origin it's for.
@@ -373,31 +390,33 @@ public final class Client {
         case transfer(TransferError)
         /// The server did nothing with the request, and says so: it can be made again. (What to say if it can't.)
         case unprocessed(TransferError)
-        /// The connection ended before any answer, and the request may be made again on another: what to say if it isn't.
+        /// The connection broke before any answer: what to say if the request isn't made again.
         case lost(TransferError)
-        /// The socket failed; whether the body could be sent again.
-        case socket(SocketFailure, canResend: Bool)
+        /// The server ended a connection of streams in good order, without a word on the request, which it may have acted on.
+        case closed(TransferError)
+        /// The socket failed.
+        case socket(SocketFailure)
 
         func transferError(_ info: TransferInfo, _ reader: borrowing ResponseReader) -> TransferError {
             switch self {
-            case let .transfer(error), let .unprocessed(error), let .lost(error): return error
-            case .socket(.timedOut, _):
+            case let .transfer(error), let .unprocessed(error), let .lost(error), let .closed(error): return error
+            case .socket(.timedOut):
                 let elapsed = (now() &- info.started) / 1_000_000
                 let total = info.expectedDownload > 0 && reader.finalStatus > 0 ? " out of \(info.expectedDownload)" : ""
                 return TransferError(.timedOut, "Operation timed out after \(elapsed) milliseconds with \(info.downloaded)\(total) bytes received")
-            case let .socket(.transfer(error), _): return error
-            case let .socket(.tls(failure), _):
+            case let .socket(.transfer(error)): return error
+            case let .socket(.tls(failure)):
                 return switch failure {
                 case .truncated: TransferError(.receiveError, "SSL_read: unexpected eof while reading")
                 case let .peerAlert(alert), let .failed(alert): TransferError(.receiveError, "SSL_read: \(alert)")
                 case .unsupportedServerVersion: failure.connectError()
                 }
-            case let .socket(.source(code), _):
+            case let .socket(.source(code)):
                 return TransferError(.readError, code == 0 ? "The file being sent got shorter" : "Failed to open/read local data from file/application: \(systemMessage(code))", systemError: code)
-            case .socket(.system(0), _): return TransferError(.gotNothing, "Empty reply from server")
+            case .socket(.system(0)): return TransferError(.gotNothing, "Empty reply from server")
             // (Only a tunnel's frames fail so.)
-            case .socket(.system(EPROTO), _): return TransferError(.http2, "Error in the HTTP2 framing layer")
-            case let .socket(.system(code), _):
+            case .socket(.system(EPROTO)): return TransferError(.http2, "Error in the HTTP2 framing layer")
+            case let .socket(.system(code)):
                 return code == EPIPE
                     ? TransferError(.sendError, "Send failure: \(systemMessage(code))", systemError: code)
                     : TransferError(.receiveError, "Recv failure: \(systemMessage(code))", systemError: code)
@@ -437,7 +456,7 @@ public final class Client {
     private func send(_ connection: Connection, _ body: RawSpan, _ deadline: Deadline) throws(ExchangeFailure) {
         // (A copy of the reference: a span can't borrow the property.)
         let head = head
-        do { try connection.send(head.span.bytes, body, until: deadline) } catch { throw .socket(error, canResend: true) }
+        do { try connection.send(head.span.bytes, body, until: deadline) } catch { throw .socket(error) }
     }
 
     /// Receives once, showing whoever watches every second that nothing comes, too.
@@ -453,7 +472,7 @@ public final class Client {
             if pacing == nil { connection.gather(expecting: info.stillExpected, assumedRate: options.assumedReceiveRate, until: wait) }
             do { return try connection.receive(until: wait) } catch {
                 guard case .timedOut = error, options.reportsProgress, deadline.isNone || now() < deadline.time else {
-                    throw .socket(error, canResend: true)
+                    throw .socket(error)
                 }
                 try watch(info, deadline, handler: &handler)
             }
@@ -478,7 +497,7 @@ public final class Client {
             try reader.process(&connection.received, handler: &handler, info: &info)
         } catch {
             // An end before any answer is what a dead connection looks like.
-            if error.code == .gotNothing { throw .socket(.system(0), canResend: true) }
+            if error.code == .gotNothing { throw .socket(.system(0)) }
             throw .transfer(error)
         }
         if options.reportsProgress { try watch(info, deadline, handler: &handler) }
@@ -489,7 +508,7 @@ public final class Client {
     /// Between two receives.
     func prepareToReceiveMore(_ connection: Connection, _ count: Int, of room: Int, _ deadline: Deadline) throws(ExchangeFailure) {
         // The deadline holds while bytes keep coming, too: only waiting looks at it otherwise.
-        if !deadline.isNone, !reader.isDone, now() >= deadline.time { throw .socket(.timedOut, canResend: false) }
+        if !deadline.isNone, !reader.isDone, now() >= deadline.time { throw .socket(.timedOut) }
         // A full read says there's more where that came from: fewer, larger ones.
         // (What's read in one go isn't held to a speed.)
         if count == room, pacing == nil, connection.received.capacity < Self.largeBufferByteCount, !reader.isDone {
@@ -581,18 +600,18 @@ public final class Client {
         }
         if let failure {
             switch failure {
-            case .timedOut, .source, .tls, .transfer: throw .socket(failure, canResend: false)
+            case .timedOut, .source, .tls, .transfer: throw .socket(failure)
             case .system: break
             }
             while !reader.isDone {
                 do { _ = try receive(connection, options, deadline, handler: &handler, info: &info) } catch {
                     // Nothing said why: the failure to send is the reason.
-                    guard reader.hasBegun else { throw .socket(failure, canResend: true) }
+                    guard reader.hasBegun else { throw .socket(failure) }
                     throw error
                 }
             }
             // An error's answer explains the rest that wasn't sent. A success doesn't: the server can't have all of it.
-            if reader.finalStatus < 300 { throw .socket(failure, canResend: false) }
+            if reader.finalStatus < 300 { throw .socket(failure) }
         }
         return false
     }
@@ -628,7 +647,7 @@ public final class Client {
     /// Where `--connect-to` leads instead of to `url`'s server, if anywhere.
     static func connectTo(_ url: borrowing HTTPURL, _ options: TransferOptions) -> ConnectionOptions.Route? {
         for route in options.connection.routes where route.port == 0 || route.port == url.port {
-            if route.host.isEmpty || HTTPToken.equalsIgnoringCase(route.host.span.bytes, url.host) { return route }
+            if route.host.isEmpty || route.host.span.bytes.equalsIgnoringASCIICase(url.host) { return route }
         }
         return nil
     }
@@ -664,7 +683,7 @@ public final class Client {
         let isV6 = host.contains(UInt8(ascii: ":"))
         var authority = (isV6 ? [UInt8(ascii: "[")] : []) + host + (isV6 ? [UInt8(ascii: "]")] : [])
         authority.append(UInt8(ascii: ":"))
-        RequestHeadWriter.appendDecimal(Int(port), to: &authority)
+        authority.append(asciiDecimal: Int(port))
         return authority
     }
 
@@ -689,10 +708,10 @@ public final class Client {
     static func leadsDirectly(_ route: Route, to url: borrowing HTTPURL, _ options: TransferOptions, wantsHTTP3: Bool) -> Bool {
         guard route.port == url.port, route.socks == nil, !route.isProxy, (route.securedName != nil) == (url.scheme == .https), route.tunnel.isEmpty,
               route.isHTTP3 ? wantsHTTP3 : options.http3 != .only, route.localEnd == options.connection.localEnd, route.announcement == options.connection.announcement,
-              route.unixSocketPath == options.connection.unixSocketPath, HTTPToken.equalsIgnoringCase(route.host.span.bytes, url.host) else { return false }
+              route.unixSocketPath == options.connection.unixSocketPath, route.host.span.bytes.equalsIgnoringASCIICase(url.host) else { return false }
         // With TLS, one made for this name (another may live at the same address), and judged as this one would be.
         guard let name = route.securedName else { return route.assumesHTTP2 == options.assumesHTTP2 }
-        return HTTPToken.equalsIgnoringCase(name.span.bytes, url.host) && route.tls == options.$tls
+        return name.span.bytes.equalsIgnoringASCIICase(url.host) && route.tls == options.$tls
     }
 
     /// Whether `url` is asked for over QUIC. (Not through a proxy, which would have to pass datagrams on.)
@@ -905,7 +924,7 @@ public final class Client {
             }
             if !route.unixSocketPath.isEmpty {
                 way = " over unix://\(String(decoding: route.unixSocketPath, as: UTF8.self))"
-            } else if route.port != url.port || !HTTPToken.equalsIgnoringCase(route.host.span.bytes, url.host) {
+            } else if route.port != url.port || !route.host.span.bytes.equalsIgnoringASCIICase(url.host) {
                 way = " via \(String(decoding: route.host, as: UTF8.self)):\(route.port)"
             }
             return TransferError(code == ETIMEDOUT ? .timedOut : .couldNotConnect,

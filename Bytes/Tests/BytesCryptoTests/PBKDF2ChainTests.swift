@@ -220,6 +220,35 @@ import CommonCrypto
         #expect(Self.value(chain) == [UInt8](repeating: 0, count: 32))
     }
 
+    /// Whether every byte of a plain value is zero, looked at in place: a copy's padding could be anything.
+    static func isZero<Value: BitwiseCopyable>(_ value: inout Value) -> Bool {
+        withUnsafeBytes(of: &value) { bytes in bytes.allSatisfy { $0 == 0 } }
+    }
+
+    /// `wipe()` leaves nothing in the value: a keyed HMAC, an expander, a chain, AES's key schedule, and a CBC decryptor.
+    @Test func wipedValuesAreZero() {
+        let key = [UInt8](repeating: 0xA5, count: 32), iv = SIMD16<UInt8>(repeating: 7)
+        func check<Value: BitwiseCopyable>(_ value: Value, _ wipe: (inout Value) -> Void) -> Bool {
+            var value = value
+            guard !Self.isZero(&value) else { return false }
+            wipe(&value)
+            return Self.isZero(&value)
+        }
+        #expect(check(HMAC<SHA256>(key: key.span.bytes)) { $0.wipe() })
+        #expect(check(HMAC<SHA3_256>(key: key.span.bytes)) { $0.wipe() })
+        #expect(check(HKDF<SHA384>.Expander(pseudorandomKey: key.span.bytes)) { $0.wipe() })
+        #expect(check(AES(key: key.span.bytes)) { $0.wipe() })
+        #expect(check(AES.CBCDecryptor(key: key.span.bytes, iv: iv)) { $0.wipe() })
+        var hash = SHA3_512()
+        hash.update(key.span.bytes)
+        #expect(check(hash) { secureZero(&$0) })
+        #expect(check(TLSRecordProtection(secret: TLSSecret(key.span.bytes, suite: .chaCha20Poly1305SHA256))) { $0.clear() })
+        #expect(check(TLSRecordProtection(secret: TLSSecret(key.span.bytes, suite: .aes128GCMSHA256))) { $0.clear() })
+        var shake = SHAKE256()
+        shake.update(key.span.bytes)
+        #expect(check(shake) { secureZero(&$0) })
+    }
+
     /// Block 0, a negative step, and a value longer than a digest stop the process.
     @Test func preconditions() async {
         await #expect(processExitsWith: .failure) {

@@ -301,7 +301,7 @@ extension X509Certificate {
     var keyProblem: CertificateError? {
         switch publicKeyAlgorithm {
         case .rsaEncryption, .rsassaPSS:
-            if let key = try? RSA.PublicKey(certificate: self) { return key.modulusBitCount >= 2048 ? nil : .weakKey }
+            if case let .rsa(key) = VerificationKey(certificate: self) { return key.modulusBitCount >= 2048 ? nil : .weakKey }
             // Of a size BytesCrypto doesn't take, or malformed.
             var outer = AlignedBytesReader(publicKey)
             guard var key = try? outer.readASN1(.sequence), let modulus = try? key.readASN1Contents(.integer) else { return .malformed }
@@ -312,7 +312,7 @@ extension X509Certificate {
             default: return .unsupportedAlgorithm
             }
         case .ed25519:
-            return (try? Ed25519.PublicKey(certificate: self)) == nil ? .malformed : nil
+            return VerificationKey(certificate: self) == nil ? .malformed : nil
         default:
             return .unsupportedAlgorithm
         }

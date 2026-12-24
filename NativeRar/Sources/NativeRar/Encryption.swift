@@ -87,9 +87,8 @@ struct DerivedKeys: Sendable {
 /// many files share it (RAR 5 archives usually have one salt; RAR 4 ones one per file, or none).
 ///
 /// BytesCrypto's `KeyDerivationCache`: each key derived once, however many workers need it at once; at most
-/// ``capacity`` kept (unrar keeps 4); dropped ones and those kept when the archive goes have their MAC keys, check
-/// values, and IVs cleared (the AES schedules inside `CBCDecryptor`s can't be reached from here: they, and copies of
-/// them, aren't).
+/// ``capacity`` kept (unrar keeps 4); dropped ones and those kept when the archive goes are cleared, AES schedules, MAC
+/// keys, check values, and IVs (the cache's own: copies handed out aren't reached from here).
 struct KeyCache: Sendable {
     /// What a key is derived from, besides the password: the salt (16 bytes for RAR5, 8 or none for RAR 2.9–4.x) and
     /// the scheme (RAR5's iteration count, or -1 for RAR 2.9–4.x, -2 for no salt). Fixed size: a lookup allocates
@@ -118,9 +117,8 @@ struct KeyCache: Sendable {
     static let capacity = 8
 
     private let cache = KeyDerivationCache<Key, DerivedKeys>(capacity: capacity) { keys in
-        wipeValue(&keys.hashKey)
-        wipeValue(&keys.passwordCheck)
-        wipeValue(&keys.initializationVector)
+        // All of it: the AES schedule, the MAC key, the check value, the IV.
+        secureZero(&keys)
     }
 
     /// How many keys were derived (for tests).
@@ -180,7 +178,7 @@ enum RAR3Key {
         secureZero(&raw)
         let keys = DerivedKeys(decryptor: AES.CBCDecryptor(key: key.span.bytes, iv: iv), initializationVector: iv)
         // The key, cleared once the schedule holds it.
-        wipe(&key)
+        secureZero(&key)
         return keys
     }
 
@@ -196,7 +194,7 @@ enum RAR3Key {
         }
         var digest = hash.finalize()
         // The state, which hashed the password, cleared.
-        wipeValue(&hash)
+        secureZero(&hash)
         // unrar's key: each digest word's bytes, least significant first.
         var key = InlineArray<16, UInt8>(repeating: 0)
         for word in 0..<4 {
@@ -204,7 +202,7 @@ enum RAR3Key {
                 key[word * 4 + byte] = digest[word * 4 + 3 - byte]
             }
         }
-        wipe(&digest)
+        secureZero(&digest)
         return (key, iv)
     }
 
@@ -215,8 +213,8 @@ enum RAR3Key {
         var state = copy hash
         var digest = state.finalize()
         iv[round / ivInterval] = digest[19]
-        wipe(&digest)
-        wipeValue(&state)
+        secureZero(&digest)
+        secureZero(&state)
     }
 
     /// The rounds for a password and salt of at most 64 bytes, which no round can hash in place (the quirk needs a
@@ -298,7 +296,7 @@ enum RAR5Key {
         var bytes: [UInt8] = []
         bytes.reserveCapacity(units.count * 3)
         _ = transcode(units.makeIterator(), from: UTF16.self, to: UTF8.self, stoppingOnError: false) { bytes.append($0) }
-        wipe(&units)
+        secureZero(&units)
         return bytes
     }
 
@@ -325,9 +323,9 @@ enum RAR5Key {
             decryptor: AES.CBCDecryptor(key: key.span.bytes, iv: SIMD16<UInt8>()), hashKey: Digest32(hashKey), passwordCheck: folded
         )
         // The derived values, cleared once the keys hold what they need (the schedule, the hash key, the folded check).
-        wipe(&key)
-        wipe(&hashKey)
-        wipe(&check)
+        secureZero(&key)
+        secureZero(&hashKey)
+        secureZero(&check)
         return keys
     }
 
@@ -552,32 +550,5 @@ struct HeaderBytes {
             let span = unsafe RawSpan(_unsafeStart: shadow.base, byteCount: shadow.byteCount)
             return unsafe _overrideLifetime(span, borrowing: self)
         }
-    }
-}
-
-/// Clears a fixed-size secret (a derived key or check value) before it's dropped: BytesCrypto's `secureZero`, which the
-/// optimizer can't remove.
-func wipe<let count: Int>(_ secret: inout InlineArray<count, UInt8>) {
-    var span = secret.mutableSpan
-    var bytes = MutableRawSpan(mutating: &span)
-    secureZero(&bytes)
-}
-
-/// Clears UTF-16 units of a password.
-func wipe(_ units: inout [UInt16]) {
-    var span = units.mutableSpan
-    var bytes = MutableRawSpan(mutating: &span)
-    secureZero(&bytes)
-}
-
-/// Clears a value's own bytes in place: a hash's state, a cipher's key. Only for trivial types (no references):
-/// zeroing a reference would leak or crash.
-func wipeValue<T>(_ value: inout T) {
-    assert(_isPOD(T.self), "wipeValue of a type holding references")
-    withUnsafeMutableBytes(of: &value) { buffer in
-        // Unsafe: a span over the value's bytes. Safe: they live through this closure, which the span doesn't leave,
-        // and a trivial type's bytes may be anything (zero included).
-        var bytes = unsafe MutableRawSpan(_unsafeBytes: buffer)
-        secureZero(&bytes)
     }
 }

@@ -1,4 +1,5 @@
 public import Bytes
+import FileBytes
 import Synchronization
 #if canImport(Darwin)
 import Darwin
@@ -190,22 +191,12 @@ package enum TimeZoneNames {
 
     /// Whether the directory at `path` lists an entry named `name`, byte for byte.
     static func listsEntry(_ path: String, _ name: [UInt8]) -> Bool {
-        // Unsafe: `opendir` returns a stream pointer. Safe: checked for `nil`; closed once (the `defer`) on every path.
-        guard let stream = unsafe opendir(path) else { return false }
-        // Unsafe: `closedir` on the stream. Safe: open until then, closed exactly once.
-        defer { unsafe _ = closedir(stream) }
-        // Unsafe: `readdir` on the stream. Safe: the entry is valid for this iteration only, where it's used.
-        while let entry = unsafe readdir(stream) {
-            // Unsafe: the entry's name as a C string. Safe: `d_name` is NUL-terminated within the entry, read inside
-            // this iteration's closure only.
-            let matches = unsafe withUnsafePointer(to: entry.pointee.d_name) { tuple in
-                let listed = unsafe UnsafeRawPointer(tuple)
-                let length = unsafe strlen(listed.assumingMemoryBound(to: CChar.self))
-                return unsafe length == name.count && UnsafeRawBufferPointer(start: listed, count: length).elementsEqual(name)
-            }
-            if matches { return true }
+        var isListed = false
+        try? FileBytes.FileIO.forEachEntry(of: Array(path.utf8)) { listed in
+            isListed = listed.bytesEqual(name.span.bytes)
+            return !isListed
         }
-        return false
+        return isListed
     }
 
     /// The rules of the TZif file at `path` (at most 1 MiB: the largest zone is about 4 KiB).

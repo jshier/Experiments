@@ -1,7 +1,7 @@
 public import Bytes
 public import BytesCompression
 public import HTTP1
-public import HTTPBytes
+internal import HTTPBytes
 
 /// A content coding (RFC 9110 §8.4.1): how a representation's bytes are compressed.
 @frozen
@@ -21,11 +21,11 @@ public enum HTTPContentCoding: Sendable, Hashable {
     /// The coding named `token` (any case), or `nil` for codings this module doesn't decode (`compress`, `dcb`, …).
     @inlinable
     public init?(token: RawSpan) {
-        if HTTPToken.equalsIgnoringCase(token, "gzip") || HTTPToken.equalsIgnoringCase(token, "x-gzip") { self = .gzip }
-        else if HTTPToken.equalsIgnoringCase(token, "br") { self = .brotli }
-        else if HTTPToken.equalsIgnoringCase(token, "zstd") { self = .zstd }
-        else if HTTPToken.equalsIgnoringCase(token, "deflate") { self = .deflate }
-        else if HTTPToken.equalsIgnoringCase(token, "identity") { self = .identity }
+        if token.equalsIgnoringASCIICase("gzip") || token.equalsIgnoringASCIICase("x-gzip") { self = .gzip }
+        else if token.equalsIgnoringASCIICase("br") { self = .brotli }
+        else if token.equalsIgnoringASCIICase("zstd") { self = .zstd }
+        else if token.equalsIgnoringASCIICase("deflate") { self = .deflate }
+        else if token.equalsIgnoringASCIICase("identity") { self = .identity }
         else { return nil }
     }
 

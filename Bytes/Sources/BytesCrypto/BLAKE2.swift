@@ -87,13 +87,6 @@ struct BLAKE2sNode: Sendable {
         return block
     }
 
-    /// Clears a copy of a key block with a store the optimizer keeps.
-    static func clear(_ block: inout InlineArray<64, UInt8>) {
-        var span = block.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
-        secureZero(&bytes)
-    }
-
     mutating func update(_ bytes: RawSpan) {
         var rest = bytes
         guard rest.byteCount > 0 else { return }
@@ -223,7 +216,7 @@ package struct BLAKE2s: HashFunction {
         if key.byteCount > 0 {
             var block = BLAKE2sNode.keyBlock(key)
             node.update(block.span.bytes)
-            BLAKE2sNode.clear(&block)
+            secureZero(&block)
         }
     }
 
@@ -399,7 +392,7 @@ public struct BLAKE2sp: HashFunction {
         Self.compressFour(&high, keyBlock, keyBlock, keyBlock, keyBlock, counter: 64)
         leafCounter = 64
         keyPending = false
-        BLAKE2sNode.clear(&keyBlock)
+        secureZero(&keyBlock)
     }
 
     /// Finishes the message and writes its digest, ``digestByteCount-swift.property`` bytes, to the start of `digest`.
@@ -440,13 +433,13 @@ public struct BLAKE2sp: HashFunction {
             let leafDigest = BLAKE2sNode.digest(node.finish())
             if keyed {
                 // The leaf's kept block may be the key.
-                BLAKE2sNode.clear(&node.block)
+                secureZero(&node.block)
             }
             root.update(leafDigest.span.bytes)
         }
         if keyed {
             keyPending = false
-            BLAKE2sNode.clear(&keyBlock)
+            secureZero(&keyBlock)
         }
         return root.finish()
     }

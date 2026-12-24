@@ -144,6 +144,12 @@ public struct ResponseReader: ~Copyable {
 
     public var isDone: Bool { if case .done = phase { true } else { false } }
 
+    /// Whether a request on a stream is over. A success that comes before all of the body is out doesn't mean that the rest isn't wanted, unless the server
+    /// says so (RFC 9113 §8.1, RFC 9114 §4.1); an error does.
+    ///
+    /// - Parameter isBodyWanted: Whether some of the request's body isn't out, or not delivered, and the server hasn't said that it can do without.
+    func isOver(isBodyWanted: Bool) -> Bool { isDone && (finalStatus >= 300 || !isBodyWanted) }
+
     /// Starts the next response.
     public mutating func reset(_ expectations: Expectations) {
         self.expectations = expectations
@@ -398,7 +404,7 @@ public struct ResponseReader: ~Copyable {
             } else if !location.span.bytes.bytesEqual(field.value) {
                 throw TransferError(.weirdServerReply, "Multiple Location headers")
             }
-        case .contentEncoding where HTTPToken.equalsIgnoringCase(field.value, "none"): break // `identity`, to some servers.
+        case .contentEncoding where field.value.equalsIgnoringASCIICase("none"): break // `identity`, to some servers.
         case .contentEncoding:
             // Several fields are one list (RFC 9110 §5.3).
             if !contentEncoding.isEmpty { contentEncoding.append(UInt8(ascii: ",")) }
@@ -509,7 +515,7 @@ public struct ResponseReader: ~Copyable {
         guard !isStreamed else { return }
         HTTPList.forEachElement(of: transferEncoding.span.bytes) {
             let name = HTTPToken.prefix($0, upTo: 0x3B)
-            guard !HTTPToken.equalsIgnoringCase(name, "chunked"), !HTTPToken.equalsIgnoringCase(name, "identity") else { return }
+            guard !name.equalsIgnoringASCIICase("chunked"), !name.equalsIgnoringASCIICase("identity") else { return }
             if !codings.isEmpty { codings.append(UInt8(ascii: ",")) }
             codings.append(copying: name)
         }
@@ -527,7 +533,7 @@ public struct ResponseReader: ~Copyable {
         var isChunked = false, first: (name: String, isLate: Bool)?
         HTTPList.forEachElement(of: transferEncoding.span.bytes) {
             let name = HTTPToken.prefix($0, upTo: 0x3B)
-            if HTTPToken.equalsIgnoringCase(name, "chunked") { isChunked = true } else if first == nil, !HTTPToken.equalsIgnoringCase(name, "identity") {
+            if name.equalsIgnoringASCIICase("chunked") { isChunked = true } else if first == nil, !name.equalsIgnoringASCIICase("identity") {
                 first = (String(decoding: [UInt8](copying: name), as: UTF8.self), isChunked)
             }
         }

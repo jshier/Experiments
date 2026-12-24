@@ -14,12 +14,13 @@ public extension ResponseReader {
         guard expectations.keepsHeadText else { return }
         headText.removeAll(keepingCapacity: true)
         headText.append(copying: version == .http3 ? ("HTTP/3 " as StaticString).bytes : ("HTTP/2 " as StaticString).bytes)
-        RequestHeadWriter.appendDecimal(status.code, to: &headText)
+        headText.append(asciiDecimal: status.code)
         headText.append(copying: (" \r\n" as StaticString).bytes)
     }
 
-    /// One of its fields.
+    /// One of its fields, or, after the body, a trailer.
     mutating func addField(_ field: HTTPFieldView, handler: inout some ResponseHandler & ~Copyable, info: inout TransferInfo) throws(TransferError) {
+        guard !isReadingTrailers else { return try handler.receiveTrailer(field) }
         try receive(field, handler: &handler, info: &info)
         headTextByteCount &+= field.name.byteCount &+ field.value.byteCount &+ 4
         guard expectations.keepsHeadText else { return }

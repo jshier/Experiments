@@ -11,7 +11,7 @@ struct CertificateStatusTests {
     /// `CertificateStatus`, with this in it.
     private static func status(_ response: [UInt8], type: UInt8 = 1) -> [UInt8] {
         var status = [type]
-        status.appendVector(Byte3.self) { $0 += response }
+        status.append(sectionPrefixedBy: Byte3.self, .bigEndian) { $0 += response }
         return status
     }
 
@@ -40,10 +40,10 @@ struct CertificateStatusTests {
             message = []
             message.appendMessage(.certificate) { body in
                 body.append(0)
-                body.appendVector(Byte3.self) { list in
+                body.append(sectionPrefixedBy: Byte3.self, .bigEndian) { list in
                     for block in blocks {
                         list += certificate
-                        list.appendVector(Byte2.self) { extensions in
+                        list.append(sectionPrefixedBy: Byte2.self, .bigEndian) { extensions in
                             for item in block {
                                 extensions.appendExtension(item.type) { $0 += item.contents }
                             }
@@ -94,7 +94,7 @@ struct CertificateStatusTests {
                 let start = 4 + 2 + 32 + 5 + 2 + 1
                 var body = Array(message[4..<start]), block = Array(message[(start + 2)...])
                 block.appendExtension(5) { $0 += announced }
-                body.appendVector(Byte2.self) { $0 += block }
+                body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { $0 += block }
                 message = []
                 message.appendMessage(.serverHello) { $0 += body }
             } else if type == after {

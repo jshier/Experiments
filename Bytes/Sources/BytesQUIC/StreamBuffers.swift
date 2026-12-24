@@ -306,7 +306,7 @@ package struct ReceiveBuffer: ~Copyable, Sendable {
             while compared < known.upperBound {
                 let mine = ring.bytes(at: Int(compared &- base), count: Int(known.upperBound &- compared))
                 let start = Int(compared &- range.lowerBound)
-                guard Self.areEqual(mine, bytes.extracting(start..<(start &+ mine.byteCount))) else { throw .protocolViolation }
+                guard mine.bytesEqual(bytes.extracting(start..<(start &+ mine.byteCount))) else { throw .protocolViolation }
                 compared &+= UInt64(mine.byteCount)
             }
             position = max(known.upperBound, position)
@@ -321,13 +321,6 @@ package struct ReceiveBuffer: ~Copyable, Sendable {
             pieces.insert(range)
             guard pieces.count <= Self.maximumPieceCount else { throw .internalError }
         }
-    }
-
-    private static func areEqual(_ a: RawSpan, _ b: RawSpan) -> Bool {
-        for index in 0..<a.byteCount where a.byte(at: index) != b.byte(at: index) {
-            return false
-        }
-        return true
     }
 
     /// Drops the first `count` readable bytes.

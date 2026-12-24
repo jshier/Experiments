@@ -88,7 +88,7 @@ extension Client {
             // A second at most, for the meter.
             let wake = deadline.earlier(Deadline(time: time &+ Swift.min(delay, 1_000_000_000)))
             if let session {
-                do { _ = try session.step(until: wake) } catch { throw .socket(error, canResend: false) }
+                do { _ = try session.step(until: wake) } catch { throw .socket(error) }
             } else {
                 // (No descriptor: only the time.)
                 _ = waitUntilReady(-1, for: 0, wake)

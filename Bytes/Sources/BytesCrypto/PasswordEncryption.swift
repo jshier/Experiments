@@ -180,23 +180,13 @@ enum PasswordEncryption {
         try password.spend(iterations, blocks: (key.byteCount &+ SHA1.digestByteCount &- 1) / SHA1.digestByteCount)
         let password = password.bytes.span.bytes
         // HMAC-SHA1 is the default (RFC 8018, A.2).
-        guard parameters.nextASN1Tag != nil else {
-            PBKDF2.deriveKey(SHA1.self, password: password, salt: salt, iterations: iterations, into: &key)
-            return
+        var algorithm = HashAlgorithm.sha1
+        if parameters.nextASN1Tag != nil {
+            var function = try parameters.readASN1(.sequence)
+            guard let named = try HashAlgorithm(hmacIdentifier: function.readASN1Contents(.objectIdentifier)) else { throw .invalidValue }
+            algorithm = named
         }
-        var function = try parameters.readASN1(.sequence)
-        let hash = try function.readASN1Contents(.objectIdentifier)
-        if ASN1ObjectIdentifier.hmacWithSHA1.matches(hash) {
-            PBKDF2.deriveKey(SHA1.self, password: password, salt: salt, iterations: iterations, into: &key)
-        } else if ASN1ObjectIdentifier.hmacWithSHA256.matches(hash) {
-            PBKDF2.deriveKey(SHA256.self, password: password, salt: salt, iterations: iterations, into: &key)
-        } else if ASN1ObjectIdentifier.hmacWithSHA384.matches(hash) {
-            PBKDF2.deriveKey(SHA384.self, password: password, salt: salt, iterations: iterations, into: &key)
-        } else if ASN1ObjectIdentifier.hmacWithSHA512.matches(hash) {
-            PBKDF2.deriveKey(SHA512.self, password: password, salt: salt, iterations: iterations, into: &key)
-        } else {
-            throw .invalidValue
-        }
+        algorithm.deriveKey(password: password, salt: salt, iterations: iterations, into: &key)
     }
 
     /// What PKCS #12's derivation makes, each its own even from the same password and salt (RFC 7292, B.3).
@@ -235,6 +225,8 @@ enum PasswordEncryption {
                 var span = digest.mutableSpan
                 var bytes = MutableRawSpan(mutating: &span)
                 hash.finalize(into: &bytes)
+                // (The first one read the password; the others, what it made of it, in the same place.)
+                if iteration == 0 || iteration == iterations &- 1 { secureZero(&hash) }
             }
             for byte in digest.prefix(count &- derived.count) { derived.append(byte) }
             guard derived.count < count else { return derived }
@@ -260,6 +252,7 @@ enum PasswordEncryption {
         case .aes:
             plaintext = [UInt8](copying: ciphertext)
             var decryptor = AES.CBCDecryptor(key: key, iv: iv)
+            defer { decryptor.wipe() }
             var span = plaintext.mutableSpan
             var bytes = MutableRawSpan(mutating: &span)
             decryptor.decrypt(&bytes)

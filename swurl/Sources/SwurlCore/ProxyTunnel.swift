@@ -12,7 +12,7 @@ internal import HTTPBytes
 /// stand for `recv` and `send`, with `errno`. One thing is different: a full window is `EAGAIN` though the socket has room, and goes by something
 /// that must be received. Whoever waits for room asks ``Connection/isWaitingForWindow``.
 final class ProxyTunnel {
-    var connection = HTTP2ClientConnection()
+    var connection = HTTP2ClientConnection(options: .asCurl)
     var stream = HTTP2StreamID.connection
     /// Frames that haven't been gone through: between calls, the start of one at most.
     var wire = ByteBuffer(capacity: 64 << 10)
@@ -317,7 +317,7 @@ extension Client {
         } catch {
             switch error {
             case .tooManyStreams, .connectionClosing: return false
-            case .invalidRequest, .invalidField: throw TransferError(.sendError, "Failed sending CONNECT to proxy")
+            case .invalidRequest, .invalidField, .headerListTooLarge: throw TransferError(.sendError, "Failed sending CONNECT to proxy")
             }
         }
     }

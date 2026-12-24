@@ -386,6 +386,7 @@ public struct QUICClientConnection: ~Copyable {
         (clientSecret, serverSecret) = (client, server)
         spaces[2].setKeys(receive: server, send: client)
         nextReceiveKeys = QUICPacketKeys(secret: server.quicUpdated)
+        tls.forgetSecrets()
         keyUpdateInterval = min(keyUpdateInterval, client.suite.quicConfidentialityLimit &- (1 << 16))
         hasNewKeys = true
         state = .established
@@ -450,6 +451,7 @@ public struct QUICClientConnection: ~Copyable {
         state = .closing
         self.error = error
         (deferred, deferredSizes) = ([], [])
+        tls.forgetSecrets()
         events.append(.closed)
     }
 
@@ -459,6 +461,7 @@ public struct QUICClientConnection: ~Copyable {
             self.error = error
             events.append(.closed)
         }
+        tls.forgetSecrets()
         state = .ended
     }
 

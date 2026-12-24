@@ -76,6 +76,10 @@ serves TCP and QUIC.
   anyone on the way can write a first packet, and what follows may be lost. TCP's connection is kept, without TLS, until QUIC's handshake is
   over, and used if that fails or isn't over a second after the answer (less before a deadline). (curl lets both finish their handshakes; here nothing but `poll` is shared.) A certificate that isn't
   trusted ends it: TCP leads to the same server.
+- **What's sent again is one rule** (`Client.resend`): on a connection that was kept, any method after a reset, or after HTTP/1.1's clean end, as curl. After a clean end of
+  HTTP/2 or HTTP/3 only what's idempotent (curl: nothing, exit 16). With `-Z`, a POST on a connection others share isn't sent again. HTTP/3 servers that allow no
+  streams: another connection after two round trips and 50 ms, six in all, then exit 95.
+- **HTTP/2's header list limit is ignored**, as curl does (`HTTP2ClientOptions.checksServerHeaderListSize`); HTTP/3's isn't.
 - `ConnectionRace` is TCP's side, and what connects by TCP alone: it starts what's due and closes what it still has when it goes. One address without a
   deadline is a blocking `connect`, as before.
 - **`-Z` is one thread and one kqueue** (`ParallelClient`): every transfer is a state machine (`ParallelTransfer`) over the same `TransferCourse`, `ResponseReader`, and

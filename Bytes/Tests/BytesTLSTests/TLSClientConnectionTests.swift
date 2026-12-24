@@ -470,6 +470,33 @@ private func connect(_ peer: inout Peer, recordLimit: UInt64? = nil) throws -> T
         #expect(type == .alert && content == [2, 20] && written.isEmpty)
     }
 
+    /// The traffic secrets are gone once the connection has its keys, and after a failure, but not before its alert is sealed; unless they're wanted.
+    @Test func secretsForgotten() throws {
+        func secrets(_ client: borrowing TLSClientConnection) -> [TLSSecret?] {
+            [client.secret(.handshake, .client), client.secret(.handshake, .server), client.secret(.application, .client), client.secret(.application, .server)]
+        }
+        for keeps in [false, true] {
+            var configuration = configuration()
+            configuration.keepsTrafficSecrets = keeps
+            var client = TLSClientConnection(configuration), peer = Peer(server: TestServer())
+            _ = try client.take(peer.answer(client.written()))
+            #expect(client.status == .connected)
+            #expect(secrets(client).allSatisfy { ($0 != nil) == keeps })
+            var last = try client.written([7])
+            try peer.finish(&last)
+            #expect(try peer.reading!.open(&last).content == [7])
+        }
+        var client = TLSClientConnection(configuration()), peer = Peer(server: TestServer())
+        var bytes = try peer.answer(client.written())
+        _ = try client.received(&bytes)
+        #expect(client.secret(.handshake, .client) != nil)
+        client.rejectCertificate(.certificateExpired)
+        #expect(secrets(client).allSatisfy { $0 == nil })
+        var written = try client.written()
+        var opening = TestRecords(peer.server.clientHandshake!)
+        #expect(try opening.open(&written).content == [2, 45])
+    }
+
     @Test func refusedCertificate() throws {
         var client = TLSClientConnection(configuration()), peer = Peer(server: TestServer())
         var bytes = try peer.answer(client.written())

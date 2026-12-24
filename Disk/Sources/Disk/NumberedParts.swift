@@ -1,3 +1,5 @@
+internal import Bytes
+internal import FileBytes
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -157,18 +159,15 @@ public struct NumberedParts: Sendable, Hashable {
     public func laterPart(after parts: SplitParts) -> FilePath? {
         guard let last = parts.paths.last else { return nil }
         let folder = last.removingLastComponent()
-        // Unsafe: the folder's C string, to `opendir`. Safe: valid for the call.
-        guard let stream = unsafe (folder.isEmpty ? FilePath(".") : folder).withPlatformString({ unsafe opendir($0) }) else { return nil }
-        defer { unsafe closedir(stream) }
-        while let entry = unsafe readdir(stream) {
-            // Unsafe: the entry's name, a C string in its fixed-size field. Safe: terminated by `readdir`, copied before
-            // the next call.
-            let name = unsafe withUnsafeBytes(of: &entry.pointee.d_name) { unsafe String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
-            if let part = NumberedParts(fileName: name), part.wholeName == wholeName, part.number > parts.paths.count {
-                return folder.appending(name)
-            }
+        var later: FilePath?
+        // (A folder that can't be read, or not to its end, shows no more.)
+        try? FileBytes.FileIO.forEachEntry(of: Array((folder.isEmpty ? "." : folder.string).utf8)) { entry in
+            let name = String(decoding: [UInt8](copying: entry), as: UTF8.self)
+            guard let part = NumberedParts(fileName: name), part.wholeName == wholeName, part.number > parts.paths.count else { return true }
+            later = folder.appending(name)
+            return false
         }
-        return nil
+        return later
     }
 
     /// The size of the file at `path`, or `nil` when there's none.

@@ -1,5 +1,6 @@
 import Bytes
 import Darwin
+import FileBytes
 import HTTPBytes
 import SwurlCore
 
@@ -230,9 +231,9 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
     mutating func receiveTrailer(_ field: HTTPFieldView) throws(TransferError) {
         guard settings.showsHeaders || settings.trace != nil || settings.headerDescriptor >= 0 else { return }
         var line = [UInt8](copying: field.name)
-        line.append(": ")
+        line.append(ascii: ": ")
         line.append(copying: field.value)
-        line.append("\r\n")
+        line.append(ascii: "\r\n")
         settings.trace?.head(line.span.bytes, isSent: false)
         try dump(line)
         if settings.showsHeaders, !isDiscarding {
@@ -332,18 +333,18 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
         }
         // A server's choice of name never replaces a file, unless the user said so.
         if settings.resumeOffset > 0 {
-            descriptor = openFile(path, O_WRONLY | O_CREAT | O_APPEND)
+            descriptor = FileIO.open(path, O_WRONLY | O_CREAT | O_APPEND)
         } else if settings.clobbers == false || isServerNamed && settings.clobbers != true {
-            descriptor = openFile(path, O_WRONLY | O_CREAT | O_EXCL)
+            descriptor = FileIO.open(path, O_WRONLY | O_CREAT | O_EXCL)
             var number = 1
             while descriptor < 0, errno == EEXIST, settings.clobbers == false, number < 100 {
                 let numbered = Self.numbered(path, number)
-                descriptor = openFile(numbered, O_WRONLY | O_CREAT | O_EXCL)
+                descriptor = FileIO.open(numbered, O_WRONLY | O_CREAT | O_EXCL)
                 if descriptor >= 0 { destination = .file(numbered) }
                 number += 1
             }
         } else {
-            descriptor = openFile(path, O_WRONLY | O_CREAT | O_TRUNC)
+            descriptor = FileIO.open(path, O_WRONLY | O_CREAT | O_TRUNC)
         }
         guard descriptor >= 0 else {
             messages.warning("Failed to open the file \(String(decoding: path, as: UTF8.self)): \(errorText(errno))")
@@ -390,10 +391,10 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
         }
     }
 
-    /// `--remove-on-error`.
+    /// `--remove-on-error`: only a regular file, as curl does; a pipe or a device stays.
     func removeFile() {
-        guard case let .file(path) = destination, descriptor >= 0 else { return }
-        _ = unsafe withPath(path) { unsafe unlink($0) }
+        guard case let .file(path) = destination, descriptor >= 0, FileIO.isRegular(descriptor) else { return }
+        _ = unsafe FileIO.withPath(path) { unsafe unlink($0) }
         messages.note("Removed output file: \(String(decoding: path, as: UTF8.self))")
     }
 
@@ -462,13 +463,13 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
         var numbered: [UInt8]
         if let dot = path.lastIndex(of: UInt8(ascii: ".")), dot > base, dot + 1 < path.count {
             numbered = Array(path[..<dot])
-            numbered.append("-")
-            numbered.appendDecimal(number)
+            numbered.append(ascii: "-")
+            numbered.append(asciiDecimal: number)
             numbered.append(contentsOf: path[dot...])
         } else {
             numbered = path
-            numbered.append(".")
-            numbered.appendDecimal(number)
+            numbered.append(ascii: ".")
+            numbered.append(asciiDecimal: number)
         }
         return numbered
     }
@@ -479,9 +480,9 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
         styled.reserveCapacity(bytes.byteCount * 2)
         forEachLine(bytes) { line in
             if let colon = line.firstByteOffset(where: { $0.matching(0x3A) }) {
-                styled.append("\u{1B}[1m")
+                styled.append(ascii: "\u{1B}[1m")
                 styled.append(copying: line.extracting(first: colon))
-                styled.append("\u{1B}[0m")
+                styled.append(ascii: "\u{1B}[0m")
                 styled.append(copying: line.extracting(droppingFirst: colon))
             } else {
                 styled.append(copying: line)

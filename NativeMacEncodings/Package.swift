@@ -39,6 +39,8 @@ let package = Package(
                 .product(name: "BytesMacros", package: "Bytes"),
                 // `begin-base64`'s lines: the vectorized decoder.
                 .product(name: "BytesBase64", package: "Bytes"),
+                // The folder a split file's parts are in.
+                .product(name: "FileBytes", package: "Bytes"),
                 // The decoded pieces' pool (`AsyncIndexPool`), clocks.
                 .product(name: "BytesAsync", package: "Bytes"),
                 // Reading the input (`MappedFile`) and writing what it holds.

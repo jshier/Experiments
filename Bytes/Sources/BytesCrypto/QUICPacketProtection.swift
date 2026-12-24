@@ -30,9 +30,7 @@ package struct QUICPacketKeys: Sendable {
             case .chaCha20Poly1305SHA256: .chaCha20Poly1305(ChaCha20Poly1305(key: keyBytes))
             }
         }
-        var span = key.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
-        secureZero(&raw)
+        secureZero(&key)
     }
 
     /// The packet's nonce: the IV XOR its number.
@@ -107,9 +105,7 @@ public struct QUICHeaderProtection: Sendable {
             secret.expandLabel("quic hp", context: RawSpan(), into: &used)
         }
         self.init(key: key.span.bytes.extracting(first: secret.suite.keyByteCount), suite: secret.suite)
-        var span = key.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
-        secureZero(&raw)
+        secureZero(&key)
     }
 
     /// The mask for a packet: byte 0 for the first byte's low bits, 1 to 4 for the packet number (the rest unused).

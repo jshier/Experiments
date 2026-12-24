@@ -28,7 +28,7 @@ package final class QUICTestLink {
         }
     }
 
-    struct Flying {
+    package struct Flying {
         var time: UInt64
         var order: Int
         var bytes: [UInt8]
@@ -40,7 +40,7 @@ package final class QUICTestLink {
     package var network: Network
     package var now: UInt64 = 1_000_000_000
     package var random: SplitMix64
-    var flying: [Flying] = []
+    package var flying: [Flying] = []
     var order = 0
     /// Until when the link to the server is busy.
     var linkTime: UInt64 = 0

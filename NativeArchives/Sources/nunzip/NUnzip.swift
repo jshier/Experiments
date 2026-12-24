@@ -4,6 +4,7 @@ import ArgumentParserMacros
 import Bytes
 import BytesAsync
 import Disk
+import FileBytes
 import Foundation
 import NativeZip
 #if canImport(Glibc)
@@ -619,7 +620,8 @@ struct NUnzip: AsyncParsableCommand {
             if withNames, quiet == 0 { Console.out("\(Self.label(for: entry).leftPadded(to: 11)): \(entry.path)") }
             do throws(ZipContentsError<Errno>) {
                 try zip.contents(of: entry, using: &decoder, password: password) { chunk throws(Errno) in
-                    try Self.writeToStandardOutput(chunk)
+                    let failure = FileIO.writeAll(STDOUT_FILENO, chunk)
+                    if failure != 0 { throw Errno(rawValue: failure) }
                 }
             } catch {
                 switch error {
@@ -634,21 +636,6 @@ struct NUnzip: AsyncParsableCommand {
             if withNames { Console.out("") }
         }
         if code != 0 { throw ExitCode(code) }
-    }
-
-    /// Writes all of `bytes` to standard output (`write(2)` until they're written, again after an interruption:
-    /// `FileDescriptor.writeAll`).
-    private static func writeToStandardOutput(_ bytes: RawSpan) throws(Errno) {
-        // Unsafe: `writeAll` reads the buffer. Safe: `buffer` is valid for the closure, and the call doesn't keep it.
-        let failure: Errno? = bytes.withUnsafeBytes { buffer in
-            do {
-                _ = try unsafe FileDescriptor.standardOutput.writeAll(buffer)
-                return nil
-            } catch {
-                return (error as? Errno) ?? .ioError
-            }
-        }
-        if let failure { throw failure }
     }
 
     // MARK: Timestamp

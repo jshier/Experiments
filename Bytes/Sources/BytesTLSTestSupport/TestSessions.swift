@@ -31,9 +31,9 @@ package extension TestServer {
             message.appendMessage(.newSessionTicket) { body in
                 append(lifetime, to: &body)
                 append(ageAdd, to: &body)
-                body.appendVector(Byte.self) { $0 += nonce }
-                body.appendVector(Byte2.self) { $0 += ticket }
-                body.appendVector(Byte2.self) { extensions in
+                body.append(sectionPrefixedBy: UInt8.self) { $0 += nonce }
+                body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { $0 += ticket }
+                body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { extensions in
                     if let earlyData { extensions.appendExtension(TLSExtensionType.earlyData) { append(earlyData, to: &$0) } }
                     extensions += others
                 }

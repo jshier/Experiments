@@ -76,6 +76,8 @@ struct HTTP3Script: Sendable, CustomTestStringConvertible {
         HTTP3Script("frames out of order: the server is told", "", [[settings, .waitForRequestEnd, .send([0, 0], on: 0, isFinal: false)]],
                     exits: 95, closesWith: 0x105),
         HTTP3Script("another protocol", "", [[]], applicationProtocol: "h2", exits: 35),
+        // (Asked for on six connections, and not for ever: there's no `-m`.)
+        HTTP3Script("no requests allowed", "", Array(repeating: [settings], count: 6), streamCount: 0, exits: 95, closesWith: 0x100),
         // Uploads answered before they're over.
         HTTP3Script("an early success, and all of the body all the same", large, [[settings, .waitForRequest, ok]], exits: 0, "ok", uploads: largeByteCount),
         HTTP3Script("an early success, and the end", large, [[settings, .waitForRequest, ok, .waitForDelivery, .close(code: 2)]], streamWindow: 100_000,
@@ -95,7 +97,6 @@ struct HTTP3Script: Sendable, CustomTestStringConvertible {
 
     /// Those that end when their time does.
     static let timed: [HTTP3Script] = [
-        HTTP3Script("no requests allowed", "-m 2", [[settings]], streamCount: 0, exits: 28, closesWith: 0x100),
         HTTP3Script("an early success, and no room for the rest", "-m 2 " + large, [[settings, .waitForRequest, ok]], streamWindow: 100_000,
                     exits: 28, "ok"),
         HTTP3Script("an early success, and silence", "-m 2 " + large, [[settings, .waitForRequest, ok, .waitForDelivery, .vanish]], streamWindow: 100_000,

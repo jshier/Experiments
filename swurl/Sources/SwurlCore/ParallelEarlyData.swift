@@ -14,7 +14,7 @@ extension Client {
             } else if let http2 = connection.http2 {
                 try secureDeferredHTTP2(http2, connection, job.options, deadline: job.deadline, handler: &job.record, info: &job.info)
             } else if try !secureDeferred(connection, sending: job.head.span.bytes, job.options, deadline: job.deadline, handler: &job.record, info: &job.info) {
-                do { try connection.send(job.head.span.bytes, RawSpan(), until: job.deadline) } catch { throw .socket(error, canResend: true) }
+                do { try connection.send(job.head.span.bytes, RawSpan(), until: job.deadline) } catch { throw .socket(error) }
             }
             job.isEarlyDataAccepted = reader.expectations.dropsTooEarly
         } catch { job.earlyFailure = error }
@@ -44,7 +44,7 @@ extension ParallelClient {
     func didSecure(_ job: ConnectionMaker.Job, _ connection: ParallelConnection, isOwned: Bool) {
         let transfer = job.owner, socket = connection.connection
         connection.isSecuring = false
-        if case .socket(.timedOut, _) = job.earlyFailure { endLate(job) }
+        if case .socket(.timedOut) = job.earlyFailure { endLate(job) }
         place(again: job.waiting)
         // (Everything may have been given up.)
         guard !connection.isLost else { return }

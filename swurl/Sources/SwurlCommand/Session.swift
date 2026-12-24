@@ -1,5 +1,6 @@
 import Bytes
 import Darwin
+import FileBytes
 import HTTPBytes
 import SwurlCore
 
@@ -52,7 +53,7 @@ final class Session {
             default:
                 let bytes = [UInt8](path.utf8)
                 if options.createDirectories, !createDirectories(of: bytes) { throw TransferError(.writeError, "Failed to open \(path)") }
-                headerDescriptor = openFile(bytes, O_WRONLY | O_CREAT | O_TRUNC)
+                headerDescriptor = FileIO.open(bytes, O_WRONLY | O_CREAT | O_TRUNC)
                 guard headerDescriptor >= 0 else {
                     messages.error("Failed to open \(path)")
                     throw TransferError(.writeError, "Failed writing received data to disk/application")
@@ -147,7 +148,7 @@ final class Session {
             (options.netrcFile, "--netrc-file"), (options.caCertificates, "--cacert"), (options.proxyCACertificates, "--proxy-cacert"),
             (options.revocationLists, "--crlfile"), (options.proxyRevocationLists, "--proxy-crlfile"),
         ] {
-            guard let path, !SystemFile.exists([UInt8](path.utf8)) else { continue }
+            guard let path, !FileIO.exists([UInt8](path.utf8)) else { continue }
             messages.problem("The file '\(path)' provided to \(option) does not exist")
             throw usage("option \(option): is badly used here")
         }
@@ -279,7 +280,7 @@ final class Session {
         if time == nil {
             var information = stat()
             // Unsafe: `stat` fills the structure. Safe: it's one of its own.
-            if unsafe withPath(bytes, { unsafe stat($0, &information) }) == 0 {
+            if unsafe FileIO.withPath(bytes, { unsafe stat($0, &information) }) == 0 {
                 time = information.st_mtimespec.tv_sec
             } else {
                 messages.warning("Failed to get filetime: \(errorText(errno))")
@@ -420,7 +421,7 @@ final class Session {
     /// A file large enough to be worth sending from the disk; `nil` for anything else, which is read.
     private static func regularFile(_ path: [UInt8]) -> RequestBody? {
         guard path != [UInt8(ascii: "-")] else { return nil }
-        let descriptor = openFile(path, O_RDONLY)
+        let descriptor = FileIO.open(path, O_RDONLY)
         guard descriptor >= 0 else { return nil }
         var information = stat()
         // Unsafe: `fstat` fills the structure. Safe: it's one of its own.
@@ -560,7 +561,7 @@ final class Session {
     }
 
     private static func withoutBrackets(_ text: ArraySlice<UInt8>) -> [UInt8] {
-        text.first == UInt8(ascii: "[") && text.last == UInt8(ascii: "]") ? Array(text.dropFirst().dropLast()) : Array(text)
+        [UInt8](copying: HTTPHost.withoutBrackets(Array(text).span.bytes))
     }
 
     /// `host:port:other:port`, any of them empty, an IPv6 address in brackets.
@@ -803,17 +804,16 @@ final class Session {
     private func transferOne(_ item: Item) -> Int32 {
         var info = TransferInfo()
         var fileName: [UInt8]?
-        let etagDescriptor: Int32
+        let etagFile: FileDescriptorOwner?
         // (Without its file there's no transfer to write about.)
-        do throws(TransferError) { etagDescriptor = try openETagFile() } catch {
+        do throws(TransferError) { etagFile = try openETagFile() } catch {
             messages.error(error.message)
             return error.code.rawValue
         }
-        defer { if etagDescriptor > STDERR_FILENO { close(etagDescriptor) } }
         do throws(TransferError) {
             if var prepared = try prepare(item, &fileName) {
                 defer { prepared.closeUpload() }
-                prepared.etagDescriptor = etagDescriptor
+                prepared.etagFile = etagFile
                 var target = Output(prepared.destination, prepared.settings, messages)
                 try perform(prepared.url, prepared.transfer, &target, &info)
                 fileName = target.fileName
@@ -852,7 +852,7 @@ final class Session {
             case .standardOutput: writeAll(STDOUT_FILENO, segment.bytes)
             case .standardError: writeAll(messages.descriptor, segment.bytes)
             case let .file(name, appends):
-                let descriptor = openFile(name, O_WRONLY | O_CREAT | (appends ? O_APPEND : O_TRUNC))
+                let descriptor = FileIO.open(name, O_WRONLY | O_CREAT | (appends ? O_APPEND : O_TRUNC))
                 if descriptor >= 0 {
                     writeAll(descriptor, segment.bytes)
                     close(descriptor)
@@ -871,8 +871,8 @@ final class Session {
         var settings: Output.Settings
         /// Whether the body is a file opened for it (`-T`).
         var ownsUpload: Bool
-        /// `--etag-save`'s file, or -1.
-        var etagDescriptor: Int32 = -1
+        /// `--etag-save`'s file.
+        var etagFile: FileDescriptorOwner?
 
         func closeUpload() { if ownsUpload { Session.closeFile(of: transfer.request.body) } }
     }
@@ -901,7 +901,7 @@ final class Session {
         let destination = try destination(output, url, item.glob, settings.directory)
         if case let .file(path) = destination {
             fileName = path
-            if manners.skipsExisting, SystemFile.exists(path) {
+            if manners.skipsExisting, FileIO.exists(path) {
                 messages.note("skips transfer, \"\(String(decoding: path, as: UTF8.self))\" exists locally")
                 return nil
             }
@@ -935,26 +935,28 @@ final class Session {
     /// What's written beside a response that's there.
     func complete(_ prepared: borrowing Prepared, _ target: inout Output, _ info: inout TransferInfo) {
         if manners.setsAttributes { target.describeFile(prepared.url, referer: prepared.transfer.request.referer, type: info.contentType) }
-        save(target.etag, to: prepared.etagDescriptor)
+        if let etag = target.etag { Self.save(etag, to: prepared.etagFile) }
         if target.isUnmodified { info.status = 304 }
     }
 
-    /// `--etag-save`'s file, or -1. What it has stays until there's an ETag to put in its place.
-    func openETagFile() throws(TransferError) -> Int32 {
-        guard let bytes = manners.etagSave else { return -1 }
-        if bytes == [UInt8(ascii: "-")] { return STDOUT_FILENO }
-        let descriptor = manners.createsDirectories && !createDirectories(of: bytes) ? -1 : openFile(bytes, O_WRONLY | O_CREAT)
-        guard descriptor >= 0 else {
+    /// `--etag-save`'s file. What it has stays until there's an ETag to put in its place.
+    func openETagFile() throws(TransferError) -> FileDescriptorOwner? {
+        guard let bytes = manners.etagSave else { return nil }
+        if bytes == [UInt8(ascii: "-")] { return FileDescriptorOwner(borrowing: STDOUT_FILENO) }
+        guard !manners.createsDirectories || createDirectories(of: bytes), let file = try? FileDescriptorOwner(opening: bytes, O_WRONLY | O_CREAT) else {
             messages.warning("Failed creating file for saving etags: \"\(String(decoding: bytes, as: UTF8.self))\". Skip this transfer")
             throw TransferError(.readError, "no transfer performed")
         }
-        return descriptor
+        return file
     }
 
-    private func save(_ etag: [UInt8]?, to descriptor: Int32) {
-        guard let etag, descriptor >= 0 else { return }
-        if descriptor > STDERR_FILENO { ftruncate(descriptor, 0) }
-        writeAll(descriptor, etag + [0x0A])
+    private static func save(_ etag: [UInt8], to file: borrowing FileDescriptorOwner?) {
+        switch file {
+        case let .some(file):
+            if file.isOwned { ftruncate(file.descriptor, 0) }
+            writeAll(file.descriptor, etag + [0x0A])
+        case .none: break
+        }
     }
 
     private func parse(_ text: [UInt8]) throws(TransferError) -> HTTPURL {
@@ -989,10 +991,10 @@ final class Session {
         if url.path.byte(at: url.path.byteCount - 1) == UInt8(ascii: "/"), url.query == nil {
             let name = path.lastIndex(of: UInt8(ascii: "/")).map { Array(path[($0 + 1)...]) } ?? path
             var encoded: [UInt8] = []
-            PercentEncoding.append(name, to: &encoded)
+            HTTPPercentEncoding.append(name.span.bytes, to: &encoded)
             do { url = try url.resolving(encoded.span.bytes) } catch { throw TransferError(.malformedURL, "URL rejected: \(error.curlDescription)") }
         }
-        let descriptor = openFile(path, O_RDONLY)
+        let descriptor = FileIO.open(path, O_RDONLY)
         var information = stat()
         // Unsafe: `fstat` fills the structure. Safe: it's one of its own.
         guard descriptor >= 0, unsafe fstat(descriptor, &information) == 0 else {
@@ -1039,7 +1041,7 @@ final class Session {
             guard case let .file(path) = destination else { return 0 }
             var information = stat()
             // Unsafe: `stat` fills the structure. Safe: it's one of its own.
-            return unsafe withPath(path) { unsafe stat($0, &information) } == 0 ? Int(information.st_size) : 0
+            return unsafe FileIO.withPath(path) { unsafe stat($0, &information) } == 0 ? Int(information.st_size) : 0
         }
         guard let offset = Int(text), offset >= 0 else { throw Self.usage("option -C: expected a proper numerical parameter") }
         return offset

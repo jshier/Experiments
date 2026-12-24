@@ -108,7 +108,8 @@ enum WinZipAES {
     static func verify(_ payload: RawSpan, bits: Int, password: RawSpan) -> Bool {
         let saltSize = saltSize(bits: bits)
         guard payload.byteCount >= saltSize + verifierSize else { return false }
-        let derived = deriveKeys(salt: payload.extracting(0..<saltSize), bits: bits, password: password)
+        var derived = deriveKeys(salt: payload.extracting(0..<saltSize), bits: bits, password: password)
+        defer { secureZero(&derived) }
         let keyBytes = bits / 8
         return constantTimeEquals(derived.span.bytes.extracting((2 * keyBytes)..<(2 * keyBytes + verifierSize)),
                                   payload.extracting(saltSize..<(saltSize + verifierSize)))
@@ -138,7 +139,8 @@ enum WinZipAES {
         let start = saltSize + verifierSize
         let ciphertext = start..<(payloadSize - macSize)
 
-        let derived = deriveKeys(salt: head.extracting(0..<saltSize), bits: bits, password: password)
+        var derived = deriveKeys(salt: head.extracting(0..<saltSize), bits: bits, password: password)
+        defer { secureZero(&derived) }
         let keys = derived.span.bytes
         guard constantTimeEquals(keys.extracting((2 * keyBytes)..<(2 * keyBytes + verifierSize)), head.extracting(saltSize..<start)) else {
             throw .badPassword
@@ -149,6 +151,7 @@ enum WinZipAES {
         var span = digest.mutableSpan
         var bytes = MutableRawSpan(mutating: &span)
         mac.finalize(into: &bytes)
+        mac.wipe()
         guard constantTimeEquals(digest.span.bytes.extracting(0..<macSize), tail) else {
             throw .authenticationFailed
         }
@@ -171,6 +174,9 @@ struct PayloadDecryptor {
 
     /// Whether all the ciphertext has been decrypted.
     var isFinished: Bool { position == ciphertext.upperBound }
+
+    /// Clears the keys (this copy's), once the entry is done with.
+    mutating func wipe() { secureZero(&cipher) }
 
     /// Decrypts the next piece of the payload's ciphertext into the start of `output`, as much as fits.
     ///

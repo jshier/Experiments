@@ -2,6 +2,7 @@ internal import Bytes
 internal import BytesBase64
 internal import BytesCrypto
 internal import Darwin
+internal import FileBytes
 
 /// macOS's own judgement of a server's certificates (when no roots are named, or with `--ca-native`): by its roots, and those an administrator added to the keychain.
 ///
@@ -86,12 +87,10 @@ struct PinnedKey {
     }
 
     private func matchesFile(_ key: [UInt8]) -> Bool {
-        let descriptor = SystemFile.open(text, O_RDONLY)
-        guard descriptor >= 0 else { return false }
-        defer { close(descriptor) }
+        // (curl asks for the size by seeking, which a pipe can't do.)
+        guard let file = try? FileDescriptorOwner(opening: text, O_RDONLY), lseek(file.descriptor, 0, SEEK_SET) == 0 else { return false }
         var contents: [UInt8] = []
-        guard lseek(descriptor, 0, SEEK_END) <= Self.maximumFileByteCount, lseek(descriptor, 0, SEEK_SET) == 0,
-              SystemFile.readAll(descriptor, into: &contents) == .loaded else { return false }
+        do { try FileIO.readAll(file.descriptor, limit: Self.maximumFileByteCount, into: &contents) } catch { return false }
         if contents == key { return true }
         return (try? PEM.decode(String(decoding: contents, as: UTF8.self), label: "PUBLIC KEY")) == key
     }

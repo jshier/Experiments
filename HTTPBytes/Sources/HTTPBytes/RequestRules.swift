@@ -1,4 +1,4 @@
-import Bytes
+public import Bytes
 
 /// What a request must be to be sent as HTTP/2 or HTTP/3 (RFC 9113 §8.2.1, §8.3.1; RFC 9114 §4.2, §4.3.1, §4.4: the same rules).
 package enum HTTPRequestRules {
@@ -43,7 +43,7 @@ package func isConnectionSpecificField(_ name: HTTPFieldName, value: RawSpan) ->
     switch name.index {
     case HTTPFieldName.connection.index, HTTPFieldName.keepAlive.index, HTTPFieldName.proxyConnection.index,
          HTTPFieldName.transferEncoding.index, HTTPFieldName.upgrade.index: true
-    case HTTPFieldName.te.index: !HTTPToken.equalsIgnoringCase(value, "trailers")
+    case HTTPFieldName.te.index: !value.equalsIgnoringASCIICase("trailers")
     default: false
     }
 }

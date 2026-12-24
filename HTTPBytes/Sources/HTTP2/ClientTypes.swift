@@ -17,6 +17,10 @@ public struct HTTP2ClientOptions: Sendable, Hashable {
     /// SETTINGS_MAX_HEADER_LIST_SIZE (name + value + 32 per field): a response with a larger header or trailer section is
     /// reset. The default is what curl accepts of HTTP/1 heads.
     public var maximumHeaderListSize = 300 << 10
+    /// Whether a request past the server's SETTINGS_MAX_HEADER_LIST_SIZE is refused with
+    /// ``HTTP2OpenStreamError/headerListTooLarge`` rather than sent. The limit is advisory (RFC 9113 §6.5.2): curl, for one,
+    /// sends anyway, and leaves the refusal to the server.
+    public var checksServerHeaderListSize = true
     /// The replies (acknowledgments, window updates, resets) that may wait unsent. A server that asks for more without
     /// reading them gets ENHANCE_YOUR_CALM; a driver sends what waits before it receives again, so an honest one never
     /// comes near.
@@ -126,6 +130,9 @@ public enum HTTP2OpenStreamError: Error, Sendable, Hashable {
     /// The field at this index has a name or value HTTP/2 doesn't allow, is a pseudo-header field, or is `host`
     /// (`authority` says it).
     case invalidField(at: Int)
+    /// More fields than the server's SETTINGS_MAX_HEADER_LIST_SIZE allows (RFC 9113 §6.5.2), with
+    /// ``HTTP2ClientOptions/checksServerHeaderListSize``.
+    case headerListTooLarge
 }
 
 /// A piece of what a connection has to send: `bytes` of its own, then `bodyByteCount` of the caller's for `stream`.

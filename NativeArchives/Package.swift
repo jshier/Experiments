@@ -74,6 +74,8 @@ let package = Package(
                 "NativeArchives",
                 // Listings' times: `Timestamp`, `UTCDateTime`, `TimeZoneRules`.
                 .product(name: "Bytes", package: "Bytes"),
+                // Standard output and error, written whole.
+                .product(name: "FileBytes", package: "Bytes"),
                 .product(name: "Disk", package: "Disk"),
             ],
             swiftSettings: strictSettings
@@ -83,6 +85,7 @@ let package = Package(
             dependencies: [
                 "NativeArchives", "ArchiveCommandLine",
                 .product(name: "Bytes", package: "Bytes"),
+                .product(name: "FileBytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
                 .product(name: "Disk", package: "Disk"),
                 .product(name: "NativeAEA", package: "NativeAEA"),
@@ -100,6 +103,7 @@ let package = Package(
             name: "nunzip",
             dependencies: [
                 "NativeArchives", "ArchiveCommandLine",
+                .product(name: "FileBytes", package: "Bytes"),
                 .product(name: "NativeZip", package: "NativeZipArchive"),
                 .product(name: "Disk", package: "Disk"),
                 .product(name: "Bytes", package: "Bytes"),
@@ -115,6 +119,7 @@ let package = Package(
                 "NativeArchives", "ArchiveCommandLine",
                 // `unwrap`'s option validation.
                 "UnwrapCommand",
+                .product(name: "FileBytes", package: "Bytes"),
                 .product(name: "Disk", package: "Disk"),
                 .product(name: "DiskTestSupport", package: "Disk"),
                 .product(name: "DiskTesting", package: "Disk"),

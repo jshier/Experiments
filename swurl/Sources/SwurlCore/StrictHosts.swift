@@ -1,5 +1,6 @@
 internal import Bytes
 internal import Darwin
+internal import FileBytes
 internal import HTTPBytes
 
 /// `--hsts`: the hosts that have said they're only to be asked over TLS (RFC 6797), by curl 8.24's rules and in its file format. An `http` URL
@@ -30,11 +31,11 @@ public final class StrictHosts: @unchecked Sendable, KeptContents {
     package func contains(_ host: RawSpan, now: Int) -> Bool {
         guard !entries.isEmpty else { return false }
         removeExpired(now)
-        let host = Self.withoutDot(host)
+        let host = HTTPHost.withoutTrailingDot(host)
         return entries.contains { entry in
             let extra = host.byteCount - entry.host.count
             guard extra == 0 || extra > 0 && entry.includesSubdomains && host.byte(at: extra - 1) == UInt8(ascii: ".") else { return false }
-            return HTTPToken.equalsIgnoringCase(host.extracting(droppingFirst: extra), entry.host.span.bytes)
+            return host.extracting(droppingFirst: extra).equalsIgnoringASCIICase(entry.host.span.bytes)
         }
     }
 
@@ -51,7 +52,7 @@ public final class StrictHosts: @unchecked Sendable, KeptContents {
     package func receive(_ field: RawSpan, host: RawSpan, now: Int = StrictHosts.now) {
         // An address isn't a name one can hold to anything (RFC 6797 §8.1.1).
         guard SocketAddress(numeric: [UInt8](copying: host), port: 0) == nil, let (age, includesSubdomains) = Self.parse(field) else { return }
-        let host = [UInt8](copying: Self.withoutDot(host)), index = index(of: host)
+        let host = [UInt8](copying: HTTPHost.withoutTrailingDot(host)), index = index(of: host)
         guard age > 0 else {
             if let index { entries.remove(at: index) }
             return
@@ -99,7 +100,7 @@ public final class StrictHosts: @unchecked Sendable, KeptContents {
                     if value == nil { break }
                 }
             }
-            if let value, HTTPToken.equalsIgnoringCase(field.extracting(name), "max-age") {
+            if let value, field.extracting(name).equalsIgnoringASCIICase("max-age") {
                 guard age == nil else { return nil }
                 var seconds = 0, end = value.lowerBound
                 while end < value.upperBound, field.byte(at: end) &- 0x30 < 10 {
@@ -108,7 +109,7 @@ public final class StrictHosts: @unchecked Sendable, KeptContents {
                 }
                 guard end > value.lowerBound else { return nil }
                 age = seconds
-            } else if HTTPToken.equalsIgnoringCase(field.extracting(name), "includesubdomains") {
+            } else if field.extracting(name).equalsIgnoringASCIICase("includesubdomains") {
                 guard !includesSubdomains else { return nil }
                 includesSubdomains = true
             }
@@ -120,12 +121,10 @@ public final class StrictHosts: @unchecked Sendable, KeptContents {
 
     /// Adds a file's entries; one that isn't there has none.
     public func load(path: [UInt8]) {
-        guard !path.isEmpty else { return }
-        let descriptor = SystemFile.open(path, O_RDONLY | O_CLOEXEC)
-        guard descriptor >= 0 else { return }
-        defer { close(descriptor) }
+        guard !path.isEmpty, let file = try? FileDescriptorOwner(opening: path, O_RDONLY) else { return }
         var contents: [UInt8] = []
-        _ = SystemFile.readAll(descriptor, maximumLineByteCount: Self.maximumLineByteCount, maximumByteCount: 1 << 26, into: &contents)
+        // (What comes before a line that's too long, or past the limit, counts.)
+        try? FileIO.readAll(file.descriptor, limit: 1 << 26, maximumLineByteCount: Self.maximumLineByteCount, into: &contents)
         load(contents, now: Self.now)
     }
 
@@ -139,16 +138,15 @@ public final class StrictHosts: @unchecked Sendable, KeptContents {
             let text = Array(date[(date.startIndex + 1)..<end]), rest = date[(end + 1)...]
             guard rest.isEmpty || rest.first == 0x0D, text.count <= Self.maximumDateByteCount else { continue }
             let expires = text.elementsEqual("unlimited".utf8) ? Int.max : LooseDate.parse(text) ?? 0
-            var host = line[..<space]
+            var host = [UInt8](copying: HTTPHost.withoutTrailingDot(line.span.bytes.extracting(0..<space - line.startIndex)))
             let includesSubdomains = host.first == UInt8(ascii: ".")
-            if includesSubdomains { host = host.dropFirst() }
-            if host.last == UInt8(ascii: ".") { host = host.dropLast() }
+            if includesSubdomains { host.removeFirst() }
             guard expires > now, !host.isEmpty else { continue }
-            if let index = index(of: Array(host)) {
+            if let index = index(of: host) {
                 entries[index].expires = Swift.max(entries[index].expires, expires)
                 if includesSubdomains { entries[index].includesSubdomains = true }
             } else {
-                add(Entry(host: Array(host), includesSubdomains: includesSubdomains, expires: expires))
+                add(Entry(host: host, includesSubdomains: includesSubdomains, expires: expires))
             }
         }
     }
@@ -169,11 +167,7 @@ public final class StrictHosts: @unchecked Sendable, KeptContents {
 
     package static var now: Int { Int(Timestamp.now.seconds) }
 
-    private static func withoutDot(_ host: RawSpan) -> RawSpan {
-        host.byteCount > 0 && host.byte(at: host.byteCount - 1) == UInt8(ascii: ".") ? host.extracting(0..<host.byteCount - 1) : host
-    }
-
-    private func index(of host: [UInt8]) -> Int? { entries.firstIndex { HTTPToken.equalsIgnoringCase($0.host.span.bytes, host.span.bytes) } }
+    private func index(of host: [UInt8]) -> Int? { entries.firstIndex { $0.host.span.bytes.equalsIgnoringASCIICase(host.span.bytes) } }
 
     private func removeExpired(_ now: Int) { if entries.contains(where: { $0.expires <= now }) { entries.removeAll { $0.expires <= now } } }
 

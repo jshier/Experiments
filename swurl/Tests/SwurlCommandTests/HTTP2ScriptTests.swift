@@ -28,6 +28,8 @@ struct HTTP2Script: Sendable, CustomTestStringConvertible {
     }
 
     static let settings = frame(4, 0, 0)
+    /// WINDOW_UPDATE of the connection, which wants no answer.
+    static let window = frame(8, 0, 0, [0, 0, 0, 1])
 
     /// HEADERS: a status, and fields as literals.
     static func head(_ stream: UInt32, _ status: Int = 200, _ fields: [(String, String)] = [], ends: Bool = false) -> [UInt8] {
@@ -89,6 +91,18 @@ struct HTTP2Script: Sendable, CustomTestStringConvertible {
         let outcome = try parity.run(#require(ParityPrograms.swurl), timeout: 10000)
         #expect(outcome.exitCode == script.exitCode)
         #expect(String(decoding: outcome.output, as: UTF8.self) == script.output)
+    }
+
+    /// More fields than the server says it takes (SETTINGS_MAX_HEADER_LIST_SIZE is advisory): sent, as curl does.
+    @Test func headerListPastTheServersLimit() throws {
+        let settings = HTTP2Script.frame(4, 0, 0, [0, 6, 0, 0, 0, 200])
+        let steps: [ScriptedServer.Step] = [.readHead, .send(settings + HTTP2Script.head(1) + HTTP2Script.data(1, "a")), .read(4000),
+                                            .send(HTTP2Script.head(3) + HTTP2Script.data(3, "b")), .waitForClose]
+        let field = "a:" + String(repeating: "x", count: 5000)
+        let parity = Parity("past the header list's limit", "-s --http2-prior-knowledge {0}/ --next -s --http2-prior-knowledge -H \(field) {0}/", [steps])
+        let outcome = try parity.run(#require(ParityPrograms.swurl), timeout: 10000)
+        #expect(outcome.exitCode == 0)
+        #expect(String(decoding: outcome.output, as: UTF8.self) == "ab")
     }
 
     private struct Heads: ~Copyable, ResponseHandler, TransferObserver {

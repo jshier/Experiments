@@ -1,5 +1,6 @@
 internal import Bytes
 internal import Darwin
+internal import FileBytes
 internal import HTTPBytes
 
 /// The cookies of a command (`-b FILE`, `-c FILE`): read from files, taken from responses, and sent with the requests they
@@ -25,6 +26,7 @@ public struct CookieJar: Sendable, KeptContents {
     static let maximumAge = 400 * 24 * 3600
     /// The longest line of a cookie file.
     static let maximumFileLineByteCount = 8_000_000
+    /// A file's: it's parsed whole. (curl's isn't, and has no limit: one that has no end keeps curl reading.)
 
     /// `-j`: cookies without an expiry are left out when files are read.
     public var dropsSessionCookies: Bool
@@ -121,7 +123,7 @@ public struct CookieJar: Sendable, KeptContents {
     /// - Returns: Whether it was stored.
     @discardableResult
     public mutating func receive(setCookie: RawSpan, host: RawSpan, path: RawSpan, isSecure: Bool, now: Int) -> Bool {
-        let host = Self.withoutBrackets(host)
+        let host = HTTPHost.withoutBrackets(host)
         let isTrusted = isSecure || !usesProxy && Self.isThisMachine(host)
         return receive(setCookie: setCookie, host: host, path: path, isTrusted: isTrusted, isLive: true, now: now)
     }
@@ -137,7 +139,7 @@ public struct CookieJar: Sendable, KeptContents {
         guard !second.containsByte(where: { $0.matching(UInt8(ascii: ".")) }) else { return false }
         let words: [StaticString] = ["ac", "co", "com", "edu", "gob", "gouv", "gov", "gen", "go", "ltd", "mil", "ne", "net", "nhs", "nom", "or", "org",
                                      "plc", "police", "sch", "school"]
-        return words.contains { HTTPToken.equalsIgnoringCase(second, $0.bytes) }
+        return words.contains { second.equalsIgnoringASCIICase($0.bytes) }
     }
 
     /// `host` is `nil` for a file's line.
@@ -158,7 +160,7 @@ public struct CookieJar: Sendable, KeptContents {
             var isAlone = Self.isSingleLabel(domain) || Self.isAddress(domain)
             if let host {
                 isAlone = isAlone || Self.isAddress(host)
-                guard isAlone ? HTTPToken.equalsIgnoringCase(host, domain) : Self.domain(domain, covers: host) else { return false }
+                guard isAlone ? host.equalsIgnoringASCIICase(domain) : Self.domain(domain, covers: host) else { return false }
             }
             includesSubdomains = !isAlone
         }
@@ -205,7 +207,7 @@ public struct CookieJar: Sendable, KeptContents {
             if old.isSecure, !cookie.isSecure, !isTrusted, Self.areRelated(oldDomain, cookie.domain),
                Self.path(oldPath, isHiddenBy: cookie.path) { return false }
             if replaced == nil, old.includesSubdomains == cookie.includesSubdomains,
-               HTTPToken.equalsIgnoringCase(oldDomain, cookie.domain), oldPath.bytesEqual(cookie.path) {
+               oldDomain.equalsIgnoringASCIICase(cookie.domain), oldPath.bytesEqual(cookie.path) {
                 // A response's cookie is newer than any file's.
                 if old.isLive, !isLive { return false }
                 replaced = oldIndex
@@ -285,11 +287,11 @@ public struct CookieJar: Sendable, KeptContents {
         let start = output.count
         var isFull = false
         if !cookies.isEmpty {
-            let host = Self.withoutBrackets(host)
+            let host = HTTPHost.withoutBrackets(host)
             isFull = !writeMatches(host: host, path: path, isSecure: isSecure || !usesProxy && Self.isThisMachine(host), now: now, to: &output)
         }
         if !isFull, !extra.isEmpty {
-            if output.count > start { output.append(text: "; ") }
+            if output.count > start { output.append(ascii: "; ") }
             output.append(contentsOf: extra)
         }
         return output.count > start
@@ -307,7 +309,7 @@ public struct CookieJar: Sendable, KeptContents {
             guard !cookie.isRemoved, !cookie.isExpired(at: now), isSecure || !cookie.isSecure else { continue }
             let domain = bytes.extracting(cookie.domain)
             guard cookie.includesSubdomains && !isAddress
-                ? Self.domain(domain, covers: host) : HTTPToken.equalsIgnoringCase(domain, host),
+                ? Self.domain(domain, covers: host) : domain.equalsIgnoringASCIICase(host),
                 Self.path(bytes.extracting(cookie.path), covers: path) else { continue }
             var place = count
             while place > 0, cookie.comes(before: cookies[Int(matches[place &- 1])]) {
@@ -325,7 +327,7 @@ public struct CookieJar: Sendable, KeptContents {
             let cookie = cookies[Int(matches[place])]
             let added = cookie.nameByteCount &+ cookie.valueByteCount &+ 1
             guard lineByteCount &+ added < Self.maximumLineByteCount else { return false }
-            if place > 0 { output.append(text: "; ") }
+            if place > 0 { output.append(ascii: "; ") }
             output.append(contentsOf: storage[cookie.name])
             output.append(UInt8(ascii: "="))
             output.append(contentsOf: storage[cookie.value])
@@ -354,14 +356,17 @@ public struct CookieJar: Sendable, KeptContents {
     public mutating func load(path: [UInt8], now: Int) -> LoadResult {
         guard !path.isEmpty else { return .loaded }
         let isStandardInput = path.elementsEqual([UInt8(ascii: "-")])
-        var descriptor = STDIN_FILENO
-        if !isStandardInput {
-            descriptor = SystemFile.open(path, O_RDONLY | O_CLOEXEC)
-            guard descriptor >= 0 else { return .failed(errno) }
+        var contents: [UInt8] = [], result = LoadResult.loaded
+        do throws(FileError) {
+            let file = isStandardInput ? FileDescriptorOwner(borrowing: STDIN_FILENO) : try FileDescriptorOwner(opening: path, O_RDONLY)
+            try FileIO.readAll(file.descriptor, maximumLineByteCount: Self.maximumFileLineByteCount, into: &contents)
+        } catch {
+            result = switch error {
+            case .isDirectory: .isDirectory
+            case .lineTooLong: .lineTooLong
+            case .system, .limitExceeded: .failed(error.errorNumber)
+            }
         }
-        defer { if !isStandardInput { close(descriptor) } }
-        var contents: [UInt8] = []
-        let result = SystemFile.readAll(descriptor, maximumLineByteCount: Self.maximumFileLineByteCount, into: &contents)
         load(contents.span.bytes, now: now)
         return result
     }
@@ -384,7 +389,7 @@ public struct CookieJar: Sendable, KeptContents {
     private mutating func loadLine(_ line: RawSpan, now: Int) {
         let prefix: StaticString = "set-cookie:"
         if line.byteCount >= prefix.utf8CodeUnitCount,
-           HTTPToken.equalsIgnoringCase(line.extracting(0..<prefix.utf8CodeUnitCount), prefix) {
+           line.extracting(0..<prefix.utf8CodeUnitCount).equalsIgnoringASCIICase(prefix) {
             var start = prefix.utf8CodeUnitCount
             while start < line.byteCount, line.byte(at: start) == 0x20 || line.byte(at: start) == 0x09 {
                 start &+= 1
@@ -451,18 +456,18 @@ public struct CookieJar: Sendable, KeptContents {
     public func serialized(now: Int) -> [UInt8] {
         var output: [UInt8] = []
         output.reserveCapacity(Self.heading.utf8CodeUnitCount &+ storage.count &+ count &* 48)
-        output.append(text: Self.heading)
+        output.append(ascii: Self.heading)
         var order = cookies.indices.filter { !cookies[$0].isRemoved && !cookies[$0].isExpired(at: now) && cookies[$0].domainByteCount > 0 }
         order.sort { cookies[$0].creation > cookies[$1].creation }
         for index in order {
             let cookie = cookies[index]
-            if cookie.isHTTPOnly { output.append(text: "#HttpOnly_") }
+            if cookie.isHTTPOnly { output.append(ascii: "#HttpOnly_") }
             if cookie.includesSubdomains, storage[cookie.domain.lowerBound] != UInt8(ascii: ".") { output.append(UInt8(ascii: ".")) }
             output.append(contentsOf: storage[cookie.domain])
-            output.append(text: cookie.includesSubdomains ? "\tTRUE\t" : "\tFALSE\t")
+            output.append(ascii: cookie.includesSubdomains ? "\tTRUE\t" : "\tFALSE\t")
             output.append(contentsOf: storage[cookie.path])
-            output.append(text: cookie.isSecure ? "\tTRUE\t" : "\tFALSE\t")
-            output.append(decimal: cookie.expires)
+            output.append(ascii: cookie.isSecure ? "\tTRUE\t" : "\tFALSE\t")
+            output.append(asciiDecimal: cookie.expires)
             output.append(UInt8(ascii: "\t"))
             output.append(contentsOf: storage[cookie.name])
             output.append(UInt8(ascii: "\t"))
@@ -504,7 +509,7 @@ public struct CookieJar: Sendable, KeptContents {
     /// Whether `host` is `domain` or a name under it.
     private static func domain(_ domain: RawSpan, covers host: RawSpan) -> Bool {
         let extra = host.byteCount &- domain.byteCount
-        guard extra >= 0, HTTPToken.equalsIgnoringCase(host.extracting(droppingFirst: extra), domain) else { return false }
+        guard extra >= 0, host.extracting(droppingFirst: extra).equalsIgnoringASCIICase(domain) else { return false }
         return extra == 0 || host.byte(at: extra &- 1) == UInt8(ascii: ".")
     }
 
@@ -558,37 +563,13 @@ public struct CookieJar: Sendable, KeptContents {
     }
 
     private static func isThisMachine(_ host: RawSpan) -> Bool {
-        HTTPToken.equalsIgnoringCase(host, "localhost") || HTTPToken.equalsIgnoringCase(host, "127.0.0.1")
-            || HTTPToken.equalsIgnoringCase(host, "::1")
+        host.equalsIgnoringASCIICase("localhost") || host.equalsIgnoringASCIICase("127.0.0.1")
+            || host.equalsIgnoringASCIICase("::1")
     }
 
-    @_lifetime(copy host)
-    private static func withoutBrackets(_ host: RawSpan) -> RawSpan {
-        guard host.byteCount >= 2, host.byte(at: 0) == UInt8(ascii: "["), host.byte(at: host.byteCount &- 1) == UInt8(ascii: "]") else {
-            return host
-        }
-        return host.extracting(1..<host.byteCount &- 1)
-    }
-
-    /// Whether `host` is an IP address. A name can't have a colon, so one decides IPv6; IPv4 is four numbers to 255
-    /// without leading zeros, as `inet_pton` takes them.
+    /// Whether `host` is an IP address. A name can't have a colon, so one decides IPv6.
     private static func isAddress(_ host: RawSpan) -> Bool {
-        if host.firstByteOffset(where: { $0.matching(0x3A) }) != nil { return true }
-        var parts = 1, digits = 0, value = 0
-        for offset in 0..<host.byteCount {
-            let byte = host.byte(at: offset)
-            if byte == UInt8(ascii: "."), digits > 0 {
-                parts &+= 1
-                digits = 0
-                value = 0
-                continue
-            }
-            guard byte &- 0x30 <= 9, digits == 0 || value > 0 else { return false }
-            value = value &* 10 &+ Int(byte &- 0x30)
-            digits &+= 1
-            guard value <= 255 else { return false }
-        }
-        return parts == 4 && digits > 0
+        host.firstByteOffset(where: { $0.matching(0x3A) }) != nil || IPAddress(ipv4: host) != nil
     }
 
     /// Whether `field` is `text` or its first bytes, none included: how curl compares a file's `TRUE` and `FALSE`.
@@ -596,7 +577,7 @@ public struct CookieJar: Sendable, KeptContents {
     private static func isStart(_ field: RawSpan, of text: StaticString, ignoringCase: Bool) -> Bool {
         guard field.byteCount <= text.utf8CodeUnitCount else { return false }
         let start = text.bytes.extracting(0..<field.byteCount)
-        return ignoringCase ? HTTPToken.equalsIgnoringCase(field, start) : field.bytesEqual(start)
+        return ignoringCase ? field.equalsIgnoringASCIICase(start) : field.bytesEqual(start)
     }
 
     /// The number `field` begins with, or `nil` without one or past what fits.

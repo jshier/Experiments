@@ -17,7 +17,10 @@ internal import CBytesCrypto
 /// hash.update(body)
 /// let digest = hash.finalize()          // InlineArray<32, UInt8>
 /// ```
-public protocol HashFunction: Sendable {
+///
+/// A hash is a plain value (words, a buffer, a count: no references), so that one that read a secret can be cleared whole
+/// (``secureZero(_:)``).
+public protocol HashFunction: Sendable, BitwiseCopyable {
     /// The size of the blocks the function compresses, in bytes: 64 for SHA-1 and SHA-256, 128 for SHA-384
     /// and SHA-512. HMAC pads its key to this size.
     static var blockByteCount: Int { get }
@@ -62,7 +65,7 @@ public func constantTimeEquals(_ a: RawSpan, _ b: RawSpan) -> Bool {
 
 /// The part of a Merkle–Damgård hash every variant shares: a partial block, and the message length.
 @usableFromInline
-struct HashBuffer<let size: Int>: Sendable {
+struct HashBuffer<let size: Int>: Sendable, BitwiseCopyable {
     @usableFromInline var block = InlineArray<size, UInt8>(repeating: 0)
     @usableFromInline var count = 0
     @usableFromInline var length: UInt64 = 0
@@ -994,7 +997,7 @@ public struct SHA224: HashFunction {
 /// initial values and digest lengths. On Apple silicon the block function uses ARM's SHA-512 instructions, two rounds
 /// per `sha512h`/`sha512h2` pair; elsewhere, plain Swift.
 @usableFromInline
-package struct SHA512Core: Sendable {
+package struct SHA512Core: Sendable, BitwiseCopyable {
     @usableFromInline package var state: InlineArray<8, UInt64>
     @usableFromInline var buffer = HashBuffer<128>()
 

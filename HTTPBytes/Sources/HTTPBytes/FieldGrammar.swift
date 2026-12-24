@@ -159,8 +159,8 @@ public struct HTTPQuotedString: ~Escapable {
             if bEscapes, b.byte(at: j) == 0x5C { j &+= 1 }
             var x = a.byte(at: i), y = b.byte(at: j)
             if ignoringCase {
-                if x &- 0x41 < 26 { x |= 0x20 }
-                if y &- 0x41 < 26 { y |= 0x20 }
+                x = x.asciiLowercased
+                y = y.asciiLowercased
             }
             guard x == y else { return false }
             i &+= 1
@@ -186,7 +186,7 @@ public enum HTTPParameterValue: ~Escapable {
     public func equals(_ text: RawSpan, ignoringCase: Bool = false) -> Bool {
         switch self {
         case let .token(token):
-            ignoringCase ? HTTPToken.equalsIgnoringCase(token, text) : token.bytesEqual(text)
+            ignoringCase ? token.equalsIgnoringASCIICase(text) : token.bytesEqual(text)
         case let .quoted(string):
             string.equals(text, ignoringCase: ignoringCase)
         }
@@ -219,7 +219,7 @@ public struct HTTPParameter: ~Escapable {
 
     /// Whether the name is `name`, ignoring case on both sides (parameter names are case-insensitive).
     @inlinable
-    public func isNamed(_ name: StaticString) -> Bool { HTTPToken.equalsIgnoringCase(self.name, name.bytes) }
+    public func isNamed(_ name: StaticString) -> Bool { self.name.equalsIgnoringASCIICase(name.bytes) }
 }
 
 /// Parameters after a value: `*( OWS ";" OWS [ parameter ] )` (RFC 9110 §5.6.6), each `name=value` with no whitespace
@@ -391,21 +391,6 @@ public enum HTTPWeight {
         }
         if first == 0x31 { return value == 0 ? 1000 : nil }
         return value
-    }
-}
-
-public extension HTTPToken {
-    /// Whether `bytes` and `other` are the same bytes, ASCII letters compared without case.
-    @inlinable
-    static func equalsIgnoringCase(_ bytes: RawSpan, _ other: RawSpan) -> Bool {
-        guard bytes.byteCount == other.byteCount else { return false }
-        for offset in 0..<bytes.byteCount {
-            var a = bytes.byte(at: offset), b = other.byte(at: offset)
-            if a &- 0x41 < 26 { a |= 0x20 }
-            if b &- 0x41 < 26 { b |= 0x20 }
-            guard a == b else { return false }
-        }
-        return true
     }
 }
 

@@ -64,7 +64,8 @@ client: swurl"). Bold is the least CPU time.
 | 100 MB up, plain HTTP/1.1 | **16.9, 17.1** | 22.5, 23.2 | 18.5, 15.4 | **17.1, 17.2** |
 
 swurl's CPU time is the least in every row of the full comparison, two of them ties. Its wall time is usually the least
-or level, but not in every row. A comparison of whole programs against brew's curl is under "Against curl, over many
+or level, but not in every row. The two rows of 100 MB down over TLS and the small requests are from before the changes in
+"TLS downloads in batches" and "Less work for a small request". A comparison of whole programs against brew's curl is under "Against curl, over many
 cases".
 
 ## What's in the package
@@ -672,7 +673,8 @@ doesn't pay for it, and macOS is told to fetch nothing: the server has to send i
 
 M1 Max, macOS 27.3.1, Swift 6.4.4, other work running (load 7 to 20). swurl and brew's curl 8.24.0 in turn against a
 local nginx with four workers, medians of 5 runs (TLS uploads: 9). Wall and CPU time in ms; wall time includes launching
-the program, and CPU is user and system time, to 10 ms.
+the program, and CPU is user and system time, to 10 ms. These runs are from before TLS downloads came in batches (below),
+which halved the cycles of the large ones.
 
 | | wall: swurl | wall: curl | CPU: swurl | CPU: curl |
 |---|--:|--:|--:|--:|
@@ -717,7 +719,7 @@ M1 Max (8 performance, 2 efficiency cores), macOS 27.3.1, Swift 6.4.4, load 4 to
 cell is a median, CPU time (user and system, all threads) then wall time, in ms for the whole of a row's requests. In an
 "at a time" row each client's figure is the better by CPU of its two ways (swurl: threads or one loop; libcurl: threads
 or `curl_multi`), and AsyncHTTPClient's is the better of its two transports, its POSIX one in nearly every row. libcurl
-is brew's. A blank is a row that client wasn't run for.
+is brew's. A blank is a row that client wasn't run for. This run too is from before TLS downloads came in batches.
 
 Bold marks the least CPU time in a row, and only that; wall time isn't bolded.
 
@@ -809,7 +811,8 @@ These were done on an M1 Max, and their figures are before and after each change
   server gets no larger batches: they'd be sealed long before they're sent, and counted as uploaded. What the socket took
   part of goes out before more is sealed, so nothing is moved to make room. To a server that reads 30 MB slowly, peak
   memory is 2.9 MB.
-- **64 KB of ciphertext a read** instead of 32 takes 4–8% less CPU time for large downloads; 128 to 512 KB take no less.
+- **64 KB of ciphertext a read** instead of 32 takes 4–8% less CPU time for large downloads; 128 to 512 KB take no less on
+  their own. Larger buffers pay once swurl waits for them to fill (below).
 - **A file is read into the buffer it's sent from**, 128 KB at a time, instead of into an array and then copied. A 100 MB
   file over TLS takes 120 M cycles, not 166 M, and 398 M instructions, not 455 M (the faster AES-GCM is part of the cycles).
 - **AES-GCM is most of the last step.** A 16 KB record sealed with AES-128-GCM takes 1.68 µs to BoringSSL's 2.38 µs
@@ -838,10 +841,105 @@ Before these changes swurl took more CPU time than AsyncHTTPClient on NIO's sock
 least of the rounds: 6.8 ms to 5.6 over HTTP/2 and 32.6 to 29.9 over TLS), and after them less (3.7 to 5.6 and 20.9 to
 29.9, in the same run of five rounds, M1 Max, load 4 and up).
 
-**What's left is the kernel's.** `sendto` is 40% of an HTTP/2 upload and `recvfrom` 53% of a download over TCP. (QUIC now
-receives with `recvmsg_x`.) `SO_SNDBUF` is left
+**What's left is the kernel's.** `sendto` is 40% of an HTTP/2 upload, and `recvfrom` was 53% of a download over TCP before
+downloads came in batches. (QUIC receives with `recvmsg_x`.) `SO_SNDBUF` is left
 alone, since setting it turns the kernel's own tuning off. For HTTP/1.1 without TLS, a C loop over 90 combinations of send
 size, buffer options, and blocking or not had medians of 17–24 ms for 100 MB up: there was nothing to save.
+
+### TLS downloads in batches
+
+A fast server's bytes used to wake swurl for every 20 KB or so, and each time cost a receive and a wait. Over TLS it now
+waits until more have come, as it already did for QUIC's datagrams.
+
+- **The wait is given a time, not a size.** It's for what comes in a millisecond at the rate bytes have been coming,
+  rounded down to a power of two between 8 and 192 KB. Below about 8 MB/s that isn't worth a wait, and every receive is as
+  it was.
+- **A wrong guess can't hang it.** `kevent` with `NOTE_LOWAT` takes a time limit, 2 ms here, so a mistake about what's
+  still to come costs that much. `SO_RCVLOWAT` has no time limit and stays on the socket for every wait after.
+- **The limit is learned.** `SO_RCVBUF` doesn't say what a socket will hold: one that reported 408,300 bytes stopped its
+  sender at 131,072. So the most asked for starts at 64 KB, halves after a wait that ran out, and doubles after eight that
+  didn't.
+- **It waits only for bytes that are sure to come:** the rest of a body whose length is known, or any body once 1 MB of it
+  has arrived. It doesn't while the request's own body is going out, with `--limit-rate`, or through a tunnel or an
+  `https` proxy. Without TLS the receive is nearly all the work, and larger ones took about 10% more.
+- **The buffers grow with it,** from 64 to 256 KB for downloads over 1 MB, and go back when the connection is idle. The
+  larger buffer alone gains almost nothing.
+
+M1 Max, macOS 27.3.1, Swift 6.4.4, the whole program before and after in turn, against a local nginx: the least
+instructions and cycles of 5 runs (`-Z`: 15), the median wall time (which varies by 20% and more), and the largest peak
+memory. The figures include the other changes of this section and the next.
+
+| Large downloads, before → after | M instructions | M cycles | Wall, ms | Peak memory, MiB |
+|---|--:|--:|--:|--:|
+| 1 GB, HTTP/1.1 with TLS | 4,058 → **3,031** | 1,510 → **671** | 970 → 860 | 2.7 → 3.2 |
+| 1 GB, HTTP/2 | 4,317 → **3,157** | 1,605 → **704** | 1,070 → 970 | 2.8 → 3.3 |
+| 100 MB, HTTP/2 | 481 → **362** | 184 → **92** | 120 → 100 | 2.8 → 3.3 |
+| 100 MB in chunks, HTTP/1.1 with TLS | 469 → **354** | 163 → **85** | 130 → 120 | 2.6 → 3.2 |
+| 8 × 100 MB, `-Z`, HTTP/2 | 3,467 → **2,533** | 1,078 → **543** | 760 → 670 | 2.9 → 3.3 |
+| 8 × 100 MB, `-Z`, HTTP/1.1 with TLS | 2,641 → **2,367** | 677 → **530** | 470 → 410 | 4.3 → 8.1 |
+| 100 × 500 KB, HTTP/2 | 263 → **232** | 84 → **65** | 50 → 50 | 2.8 → 2.8 |
+<!-- src: swurl/RESULTS.md "2026-12-24: TLS downloads in batches, and less work a request", first table; swurl/Sources/SwurlCore/ReceiveBatching.swift -->
+
+With `-Z` over HTTP/1.1 each of the 8 connections has its own buffers, which is the memory in that row.
+
+**Slower links gain more.** On loopback the client is seldom idle. At 40 to 400 MB/s it woke for nearly every segment, and
+now it uses a quarter to two fifths of the cycles. A second's worth of bytes over HTTP/2 (1 GB in the last row), through a
+relay that paces them, on the same machine. The last two rows were measured with waits half as long as they are now.
+
+| HTTP/2 at a paced speed, before → after | M cycles | Context switches | Wall, s |
+|---|--:|--:|--:|
+| 3 MB/s | 86 → 84 | 2,080 → 2,080 | 1.01 → 1.01 |
+| 12 MB/s (100 Mbit/s) | 159 → **108** | 8,304 → 3,867 | 1.01 → 1.01 |
+| 40 MB/s | 236 → **78** | 11,248 → 8 | 1.01 → 1.01 |
+| 110 MB/s (1 Gbit/s) | 315 → **129** | 10,908 → 5 | 1.01 → 1.01 |
+| 400 MB/s | 1,326 → **331** | 28,769 → 7 | 1.13 → 1.01 |
+| 1,200 MB/s | 2,880 → **810** | 57,415 → 6 | 2.26 → 1.71 |
+<!-- src: swurl/RESULTS.md "2026-12-24: TLS downloads in batches, and less work a request", "On links slower than loopback" -->
+
+### Less work for a small request
+
+- **A head is written out as text only for whoever shows it.** HTTP/2 and HTTP/3 heads arrive as fields, and swurl used to
+  write each out as HTTP/1.1 text even when nothing would print it. Its size is still counted, for the limit.
+- **An ordinary reference in place of a weak one,** between an upload's body and its transfer, with the cycle broken where
+  the body is dropped. The weak one cost a small upload 2% of its instructions.
+- **Files are written when they'd change.** curl writes the files of `-c`, `--hsts`, and `--alt-svc` after every
+  transfer, so that a command cut short has kept what it learned, and swurl did the same. Writing one and giving it its
+  name took 30 times the instructions of a small request. swurl still looks after each transfer, but writes only the first
+  time, when the contents would differ, or when someone else has changed or removed the file. What isn't a regular file is
+  written every time, since someone may be reading it.
+
+The same run as the downloads above:
+
+| Small requests, before → after | M instructions | M cycles |
+|---|--:|--:|
+| 1,000 × 13 bytes, HTTP/1.1 without TLS | 133 → 131 | 59 → 57 |
+| 1,000 × 13 bytes, HTTP/2 | 160 → 155 | 69 → 69 |
+| 1,000 × 13 bytes under 30 fields, HTTP/2 | 226 → **205** | 87 → 83 |
+| 1,000 × 13 bytes, HTTP/3 | 165 → 159 | 93 → 97 |
+| 1,000 × 13 bytes, `-Z`, HTTP/3 | 140 → **130** | 49 → 44 |
+| 1,000 × 1 KB up, `-Z`, HTTP/2 | 148 → **140** | 55 → 53 |
+| 300 requests with `-c`, no cookies | 774 → **90** | 226 → **37** |
+| 300 requests with `-c`, another cookie each time | 809 → 812 | 236 → 239 |
+| 300 requests with `--hsts` | 798 → **108** | 233 → **48** |
+<!-- src: swurl/RESULTS.md "2026-12-24: TLS downloads in batches, and less work a request", first table and "Heads as text only for who shows them"; swurl/Sources/SwurlCore/KeptFile.swift, ParallelTransfer.swift -->
+
+A cookie that changes with every request still costs a write each time. One small row got no better: 1,000 requests over
+HTTP/3, one at a time, took 4% fewer instructions and 4% more cycles.
+
+**Short records.** A small request's TLS records are short, and AES-GCM has a quicker path for short messages that works in
+place. Sealing from one buffer into another now copies up to 64 bytes first and takes that path, and opening does under 128.
+Nanoseconds a record, p50, M1 Max:
+
+| Record, bytes | Seal, AES-128 | Seal, AES-256 | Open, AES-128 | Open, AES-256 |
+|---|--:|--:|--:|--:|
+| 16 | 42.4 → **33.7** | 48.5 → **35.8** | 57.3 → **49.5** | 57.5 → **50.0** |
+| 40 | 52.6 → **42.4** | 56.1 → **45.7** | 59.0 → **50.1** | 59.5 → **51.6** |
+| 100 | 51.6 → 52.5 | 57.2 → 57.8 | 72.8 → **63.9** | 74.9 → **68.3** |
+| 200 | 70.5 → 70.9 | 81.5 → 80.6 | 84.3 → 81.5 | 90.4 → 87.2 |
+<!-- src: Bytes/Benchmarks/RESULTS.md "2026-12-24: short TLS records" -->
+
+The runs weren't interleaved: opening 200 bytes, which didn't change, came out 3% faster. Sealing 100 and 200 bytes by way
+of a copy took 3 to 5% more, so those are sealed as before.
 
 ### Many transfers at once
 
@@ -858,6 +956,13 @@ HTTP/1.1.
 Over HTTP/3 a QUIC connection takes up to 100 streams. A turn of the loop reads datagrams, hands out events, settles what
 ended, starts new requests, and then sends once, so acknowledgements leave with the requests. Requests past the server's
 MAX_STREAMS wait for the connection, or go to another if it's lost.
+
+**Certificates are checked side by side.** The helper threads used to check them one at a time, under the lock that covers
+the roots. The lock now covers only reading the roots, and each check has its own copy of the verifier, whose arrays are
+shared. With `-Z`, 600 new connections took a median of 0.25 s, not 0.44, on one local server, and 0.54, not 0.67, on
+another, with a wide spread (0.10 to 0.89 s). To 16 hosts on the internet a handshake took 41 ms before and after: there the
+network decides.
+<!-- src: swurl/RESULTS.md "2026-12-24: TLS downloads in batches, and less work a request", "Certificates checked side by side" -->
 
 This is an earlier run; the current comparison is in "In one process, against libcurl, URLSession, and AsyncHTTPClient".
 It's kept for what one thread costs against a thread a transfer.
@@ -1269,6 +1374,7 @@ CPU time in milliseconds (all the process's threads) and mallocs, from the same 
   on each; its loop for many transfers is what shares an HTTP/2 or HTTP/3 connection.
 - **QUIC:** no migration or preferred addresses, ECN marks, or server side; only CUBIC for congestion control, which random loss slows as much as any CUBIC; after a fallback, datagram sizes at or
   above the one that failed aren't tried again.
-- **Measurements still to make:** the upload, AES-GCM, and HTTP/3 changes on an M3 Ultra. Prefetching in the record loop and
+- **Measurements still to make:** the upload, download, AES-GCM, and HTTP/3 changes on an M3 Ultra, and the comparisons with
+  other clients again, now that TLS downloads come in batches. Prefetching in the record loop and
   putting a frame's header in the body's record weren't tried.
 - **Also deferred:** HTTP Datagrams and capsules (RFC 9297), h2c upgrade, ORIGIN and ALTSVC frames.

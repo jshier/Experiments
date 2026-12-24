@@ -102,8 +102,8 @@ public final class ParallelTransfer {
     var sendsBody = false
     /// The server wants no more of the body, and why.
     var stopCode: HTTP3ErrorCode?
-    /// The connection had been used before it.
-    var isReused = false
+    /// What its connection had carried before it.
+    var use = Client.ConnectionUse.new
     /// Whether the request at hand has had its chance to go along with a handshake: whatever became of it, another try waits.
     private var hasHadConnection = false
     /// Whether it may.
@@ -120,8 +120,6 @@ public final class ParallelTransfer {
     var isBodyUnwanted = false
     /// 417 came before the body was out: the same again without `Expect`.
     var isRefused = false
-    /// Doing it twice is the same as doing it once.
-    var isIdempotent = false
     /// It was given bytes, or fields, that it must be done with before the receive buffer is used again.
     var isTouched = false
     /// What holds the request to its speed, when there's something to.
@@ -190,9 +188,8 @@ public final class ParallelTransfer {
         if pacing != nil { pacing = Pacing(course.options.pacing, started: now()) }
     }
 
-    /// Whether all there is to a response over a stream has happened. A success that comes before all of the body is out doesn't mean that
-    /// the rest isn't wanted, unless the server says so (RFC 9113 §8.1); an error does.
-    var isStreamComplete: Bool { reader.isDone && (reader.finalStatus >= 300 || body == nil || isBodyUnwanted) }
+    /// Whether its HTTP/2 stream has nothing left to do.
+    var isStreamComplete: Bool { reader.isOver(isBodyWanted: body != nil && !isBodyUnwanted) }
 
     /// Before its request goes on a QUIC stream.
     func beginStream(sendsBody: Bool) {
@@ -264,6 +261,8 @@ final class ParallelConnection {
     var awaitsWindow = false
     /// Requests made on it.
     var servedCount = 0
+    /// Whether one of them has its whole response.
+    var hasAnswered = false
     /// Closed, or about to be: nothing goes on it any more.
     var isLost = false
     /// Its handshake waits for a request, or a helper sees to both: nothing else touches it.

@@ -60,11 +60,7 @@ struct MLKEMHashPair {
         }
     }
 
-    mutating func clear() {
-        var span = words.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
-        secureZero(&raw)
-    }
+    mutating func clear() { secureZero(&words) }
 }
 
 /// A message on its way into one side of a pair of states: SHA3-256's and SHAKE256's 136-byte blocks.

@@ -65,6 +65,8 @@ let package = Package(
                 .target(name: "CDiskLinux", condition: .when(platforms: [.linux])),
                 // Spans, `ByteLanes` (path validation), readers for the Apple Archive metadata blobs, `RawStorage`.
                 .product(name: "Bytes", package: "Bytes"),
+                // Folder listings.
+                .product(name: "FileBytes", package: "Bytes"),
                 // The records: AppleSingle's and AppleDouble's headers and entries, `copyfile`'s attribute header,
                 // `decmpfs`' header, an ACL blob's entry (swift-syntax: everything downstream builds it already).
                 .product(name: "BytesMacros", package: "Bytes"),

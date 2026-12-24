@@ -275,23 +275,10 @@ private extension OCSPResponse {
         /// Whether the ID names `issuer`.
         func isAbout(_ issuer: borrowing X509Certificate) -> Bool {
             let name = issuer.subject.der, key = issuer.publicKey
-            if ASN1ObjectIdentifier.sha1.matches(hashAlgorithm) {
-                let nameHash = SHA1.hash(name), keyHash = SHA1.hash(key)
-                return issuerNameHash.bytesEqual(nameHash.span.bytes) && issuerKeyHash.bytesEqual(keyHash.span.bytes)
-            }
-            if ASN1ObjectIdentifier.sha256.matches(hashAlgorithm) {
-                let nameHash = SHA256.hash(name), keyHash = SHA256.hash(key)
-                return issuerNameHash.bytesEqual(nameHash.span.bytes) && issuerKeyHash.bytesEqual(keyHash.span.bytes)
-            }
-            if ASN1ObjectIdentifier.sha384.matches(hashAlgorithm) {
-                let nameHash = SHA384.hash(name), keyHash = SHA384.hash(key)
-                return issuerNameHash.bytesEqual(nameHash.span.bytes) && issuerKeyHash.bytesEqual(keyHash.span.bytes)
-            }
-            if ASN1ObjectIdentifier.sha512.matches(hashAlgorithm) {
-                let nameHash = SHA512.hash(name), keyHash = SHA512.hash(key)
-                return issuerNameHash.bytesEqual(nameHash.span.bytes) && issuerKeyHash.bytesEqual(keyHash.span.bytes)
-            }
-            return false
+            // (Not SHA-224, which nobody names one by.)
+            guard let algorithm = HashAlgorithm(hashIdentifier: hashAlgorithm), algorithm != .sha224 else { return false }
+            let nameHash = algorithm.hash(name), keyHash = algorithm.hash(key)
+            return issuerNameHash.bytesEqual(nameHash.bytes) && issuerKeyHash.bytesEqual(keyHash.bytes)
         }
     }
 }

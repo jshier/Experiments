@@ -3,6 +3,7 @@ internal import BytesCrypto
 internal import BytesQUIC
 internal import BytesTLS
 internal import Darwin
+internal import FileBytes
 internal import HTTP2
 internal import HTTP3
 internal import HTTPBytes
@@ -64,6 +65,8 @@ struct TrustedRoots {
 
     /// More of a file of revocation lists isn't read: a list of a million certificates is 50 to 70 MB of text.
     private static let maximumRevocationByteCount = 1 << 30
+    /// Nor of one of certificates or a key, which is parsed whole: the system's file of roots has 350 KB. (curl has no limit.)
+    static let maximumCertificateByteCount = 1 << 26
 
     private func unusable(_ message: String) -> Connection.CertificateRefusal {
         Connection.CertificateRefusal(reason: TransferError(.caCertificateFile, message), alert: .internalError)
@@ -82,11 +85,8 @@ struct TrustedRoots {
         for directory in options.rootDirectories {
             // (A folder that isn't there has no roots, as curl has it, and neither has a file that's something else.)
             for path in Self.rootFiles(in: directory) {
-                let descriptor = SystemFile.open(path, O_RDONLY)
-                guard descriptor >= 0 else { continue }
-                var contents: [UInt8] = []
-                if SystemFile.readAll(descriptor, into: &contents) == .loaded { try? store.add(pem: contents) }
-                close(descriptor)
+                guard let contents = try? FileIO.contents(of: path, limit: Self.maximumCertificateByteCount) else { continue }
+                try? store.add(pem: contents)
             }
             for path in lists == nil ? [] : Self.rootFiles(in: directory, areLists: true) {
                 // (As with roots: one that's no good isn't there. The lists before it in its file are.)
@@ -95,13 +95,9 @@ struct TrustedRoots {
         }
         for path in options.usesSystemRoots ? [TLSOptions.systemRootFile] : options.rootFiles {
             let name = String(decoding: path, as: UTF8.self)
-            let descriptor = SystemFile.open(path, O_RDONLY)
-            var contents: [UInt8] = []
-            guard descriptor >= 0, SystemFile.readAll(descriptor, into: &contents) == .loaded else {
-                if descriptor >= 0 { close(descriptor) }
+            guard let contents = try? FileIO.contents(of: path, limit: Self.maximumCertificateByteCount) else {
                 throw unusable("error adding trust anchors from file: \(name)")
             }
-            close(descriptor)
             // (OpenSSL takes both from either file.)
             do {
                 try lists?.add(pem: contents.span.bytes)
@@ -142,12 +138,9 @@ struct TrustedRoots {
     }
 
     private static func load(_ path: [UInt8], into lists: inout RevocationLists) throws(Connection.CertificateRefusal) {
-        let descriptor = SystemFile.open(path, O_RDONLY)
-        var contents: [UInt8] = []
-        let isLoaded = descriptor >= 0 && SystemFile.readAll(descriptor, maximumByteCount: maximumRevocationByteCount, into: &contents) == .loaded
-        if descriptor >= 0 { close(descriptor) }
+        let contents = try? FileIO.contents(of: path, limit: maximumRevocationByteCount)
         do throws(CertificateError) {
-            guard isLoaded, contents.count <= maximumRevocationByteCount, try lists.add(pem: contents.span.bytes) > 0 else { throw .malformedRevocationList }
+            guard let contents, try lists.add(pem: contents.span.bytes) > 0 else { throw .malformedRevocationList }
         } catch {
             throw Connection.CertificateRefusal(
                 reason: TransferError(.revocationListFile, "error loading CRL file: \(String(decoding: path, as: UTF8.self))"), alert: .internalError
@@ -158,17 +151,14 @@ struct TrustedRoots {
     /// The files in a folder that OpenSSL would look for: eight hexadecimal digits (a hash of the subject), a dot, and a number; for a
     /// revocation list (a hash of its issuer) with an `r` before the number.
     private static func rootFiles(in directory: [UInt8], areLists: Bool = false) -> [[UInt8]] {
-        // Unsafe: C's calls to read a folder. Safe: the path ends in a zero, the handle is closed once, and each entry's name is
-        // copied before the next is read.
-        guard !directory.contains(0), let handle = unsafe opendir((directory + [0]).map { CChar(bitPattern: $0) }) else { return [] }
-        defer { unsafe closedir(handle) }
         var paths: [[UInt8]] = []
-        while let entry = unsafe readdir(handle) {
-            let name = unsafe withUnsafeBytes(of: entry.pointee.d_name) { unsafe [UInt8]($0.prefix(Int(entry.pointee.d_namlen))) }
+        try? FileIO.forEachEntry(of: directory) { name in
+            let name = [UInt8](copying: name)
             let isHash = name.count > 9 && name[8] == UInt8(ascii: ".") && name[..<8].allSatisfy { UInt8(ascii: "0")...UInt8(ascii: "9") ~= $0 || UInt8(ascii: "a")...UInt8(ascii: "f") ~= $0 }
-            guard isHash, (name[9] == UInt8(ascii: "r")) == areLists else { continue }
+            guard isHash, (name[9] == UInt8(ascii: "r")) == areLists else { return true }
             let number = name[(areLists ? 10 : 9)...]
             if !number.isEmpty, number.allSatisfy({ UInt8(ascii: "0")...UInt8(ascii: "9") ~= $0 }) { paths.append(directory + [UInt8(ascii: "/")] + name) }
+            return true
         }
         return paths
     }

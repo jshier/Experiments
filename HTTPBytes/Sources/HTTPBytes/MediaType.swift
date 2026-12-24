@@ -42,7 +42,7 @@ public struct HTTPMediaType: ~Escapable {
     /// Whether this is `type/subtype`, ignoring case on both sides.
     @inlinable
     public func matches(_ type: StaticString, _ subtype: StaticString) -> Bool {
-        HTTPToken.equalsIgnoringCase(self.type, type.bytes) && HTTPToken.equalsIgnoringCase(self.subtype, subtype.bytes)
+        self.type.equalsIgnoringASCIICase(type.bytes) && self.subtype.equalsIgnoringASCIICase(subtype.bytes)
     }
 
     /// The `charset` parameter's value, if there is one.
@@ -140,7 +140,7 @@ public struct HTTPAcceptList: ~Escapable {
         var list = HTTPAcceptList(value)
         var exact = -1, any = -1
         while let element = try list.next() {
-            if HTTPToken.equalsIgnoringCase(element.value, token) {
+            if element.value.equalsIgnoringASCIICase(token) {
                 exact = Swift.max(exact, element.weight)
             } else if element.value.byteCount == 1, element.value.byte(at: 0) == 0x2A {
                 any = Swift.max(any, element.weight)
@@ -148,7 +148,7 @@ public struct HTTPAcceptList: ~Escapable {
         }
         if exact >= 0 { return exact }
         if any >= 0 { return any }
-        return HTTPToken.equalsIgnoringCase(token, "identity") ? 1000 : 0
+        return token.equalsIgnoringASCIICase("identity") ? 1000 : 0
     }
 
     /// How much a media type is wanted (`Accept`, RFC 9110 §12.5.1): the weight of the most specific range that matches
@@ -176,9 +176,9 @@ public struct HTTPAcceptList: ~Escapable {
                 guard anySubtype else { continue }
                 specificity = 0
             } else {
-                guard HTTPToken.equalsIgnoringCase(rangeType, type) else { continue }
+                guard rangeType.equalsIgnoringASCIICase(type) else { continue }
                 if anySubtype { specificity = 1 } else {
-                    guard HTTPToken.equalsIgnoringCase(rangeSubtype, subtype) else { continue }
+                    guard rangeSubtype.equalsIgnoringASCIICase(subtype) else { continue }
                     specificity = 2
                 }
             }
@@ -190,7 +190,7 @@ public struct HTTPAcceptList: ~Escapable {
                 var mine = HTTPParameters(parameters)
                 var found = false
                 while let candidate = try mine.next() {
-                    if HTTPToken.equalsIgnoringCase(candidate.name, parameter.name), parameterValuesEqual(candidate.value, parameter.value) {
+                    if candidate.name.equalsIgnoringASCIICase(parameter.name), parameterValuesEqual(candidate.value, parameter.value) {
                         found = true
                         break
                     }
@@ -231,7 +231,7 @@ public struct HTTPAcceptList: ~Escapable {
             if range.byteCount == 1, range.byte(at: 0) == 0x2A {
                 length = 0
             } else if range.byteCount <= tag.byteCount,
-                      HTTPToken.equalsIgnoringCase(range, tag.extracting(0..<range.byteCount)),
+                      range.equalsIgnoringASCIICase(tag.extracting(0..<range.byteCount)),
                       range.byteCount == tag.byteCount || tag.byte(at: range.byteCount) == 0x2D {
                 length = range.byteCount
             } else {

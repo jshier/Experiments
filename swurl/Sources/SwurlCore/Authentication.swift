@@ -102,7 +102,7 @@ final class Authentication: @unchecked Sendable {
 
         private static func isScheme(_ name: StaticString, _ text: RawSpan) -> Bool {
             let count = name.utf8CodeUnitCount
-            guard text.byteCount >= count, HTTPToken.equalsIgnoringCase(text.extracting(first: count), name.bytes) else { return false }
+            guard text.byteCount >= count, text.extracting(first: count).equalsIgnoringASCIICase(name.bytes) else { return false }
             guard text.byteCount > count else { return true }
             let next = text.byte(at: count)
             return (next | 0x20) &- 0x61 >= 26 && next &- 0x30 >= 10
@@ -214,13 +214,11 @@ final class Authentication: @unchecked Sendable {
 struct DigestChallenge {
     enum Reading { case usable, unusable }
 
-    private enum Algorithm { case md5, sha256, sha512_256 }
-
     private(set) var nonce: [UInt8] = []
     private var realm: [UInt8] = [], opaque: [UInt8] = []
     /// As the server spelled it, or empty: MD5 then.
     private var algorithmName: [UInt8] = []
-    private var algorithm = Algorithm.md5
+    private var algorithm = HashAlgorithm.md5
     /// `-sess`: the key is made with the nonces.
     private var isSession = false
     /// `auth`, `auth-int`, or empty.
@@ -247,8 +245,8 @@ struct DigestChallenge {
             case "qop":
                 var hasAuth = false, hasAuthInt = false
                 HTTPList.forEachElement(of: value.span.bytes) {
-                    if HTTPToken.equalsIgnoringCase($0, "auth") { hasAuth = true }
-                    if HTTPToken.equalsIgnoringCase($0, "auth-int") { hasAuthInt = true }
+                    if $0.equalsIgnoringASCIICase("auth") { hasAuth = true }
+                    if $0.equalsIgnoringASCIICase("auth-int") { hasAuthInt = true }
                 }
                 if hasAuth { protection = [UInt8]("auth".utf8) } else if hasAuthInt { protection = [UInt8]("auth-int".utf8) }
             case "algorithm":
@@ -271,7 +269,7 @@ struct DigestChallenge {
         return nonce.isEmpty || isSession && protection.isEmpty ? .unusable : .usable
     }
 
-    private static func equals(_ value: [UInt8], _ text: StaticString) -> Bool { HTTPToken.equalsIgnoringCase(value.span.bytes, text.bytes) }
+    private static func equals(_ value: [UInt8], _ text: StaticString) -> Bool { value.span.bytes.equalsIgnoringASCIICase(text.bytes) }
 
     /// The next `name=value`, the value with or without quotes; `nil` at the end, or at what isn't one.
     private static func parameter(in text: RawSpan, _ position: inout Int) -> (name: [UInt8], value: [UInt8])? {
@@ -325,74 +323,62 @@ struct DigestChallenge {
         if hasProtection { proof += count + colon + clientNonce + colon + protection + colon }
         proof += hash(request)
 
-        output.append(text: "Digest username=\"")
+        output.append(ascii: "Digest username=\"")
         Self.appendQuoted(hidesUser ? hash(credentials.user + colon + realm) : credentials.user, to: &output)
-        output.append(text: "\", realm=\"")
+        output.append(ascii: "\", realm=\"")
         Self.appendQuoted(realm, to: &output)
-        output.append(text: "\", nonce=\"")
+        output.append(ascii: "\", nonce=\"")
         Self.appendQuoted(nonce, to: &output)
-        output.append(text: "\", uri=\"")
+        output.append(ascii: "\", uri=\"")
         Self.appendQuoted(target, to: &output)
         if hasProtection {
-            output.append(text: "\", cnonce=\"")
+            output.append(ascii: "\", cnonce=\"")
             output += clientNonce
-            output.append(text: "\", nc=")
+            output.append(ascii: "\", nc=")
             output += count
-            output.append(text: ", qop=")
+            output.append(ascii: ", qop=")
             output += protection
-            output.append(text: ", response=\"")
+            output.append(ascii: ", response=\"")
         } else {
-            output.append(text: "\", response=\"")
+            output.append(ascii: "\", response=\"")
         }
         output += hash(proof)
-        output.append(text: "\"")
+        output.append(ascii: "\"")
         if hasOpaque {
-            output.append(text: ", opaque=\"")
+            output.append(ascii: ", opaque=\"")
             Self.appendQuoted(opaque, to: &output)
-            output.append(text: "\"")
+            output.append(ascii: "\"")
         }
         if !algorithmName.isEmpty {
-            output.append(text: ", algorithm=")
+            output.append(ascii: ", algorithm=")
             output += algorithmName
         }
-        if hidesUser { output.append(text: ", userhash=true") }
+        if hidesUser { output.append(ascii: ", userhash=true") }
     }
 
     /// `bytes`' hash in hexadecimal.
     private func hash(_ bytes: [UInt8]) -> [UInt8] {
-        switch algorithm {
-        case .md5:
-            let digest = MD5.hash(bytes.span.bytes)
-            return Self.hexadecimal(digest.span.bytes)
-        case .sha256:
-            let digest = SHA256.hash(bytes.span.bytes)
-            return Self.hexadecimal(digest.span.bytes)
-        case .sha512_256:
-            let digest = SHA512_256.hash(bytes.span.bytes)
-            return Self.hexadecimal(digest.span.bytes)
-        }
+        let digest = algorithm.hash(bytes.span.bytes)
+        return Self.hexadecimal(digest.bytes)
     }
 
     private static func hexadecimal(_ bytes: RawSpan) -> [UInt8] {
         var text: [UInt8] = []
         text.reserveCapacity(bytes.byteCount * 2)
-        for offset in 0..<bytes.byteCount {
-            let byte = bytes.byte(at: offset)
-            for digit in [byte >> 4, byte & 15] { text.append(digit < 10 ? 0x30 &+ digit : 0x57 &+ digit) }
-        }
+        text.append(asciiHexadecimalOf: bytes)
         return text
     }
 
+    private static let notControls = HTTPPercentEncoding.ByteSet(0x00...0x1F).union(.init(0x7F...0x7F)).inverted
+
     /// What goes between quotes: quotes and backslashes with a backslash, and controls, which no field may have, as `%XX`.
     private static func appendQuoted(_ text: [UInt8], to output: inout [UInt8]) {
+        var escaped: [UInt8] = []
+        escaped.reserveCapacity(text.count)
         for byte in text {
-            if byte < 0x20 || byte == 0x7F {
-                output.append(UInt8(ascii: "%"))
-                for digit in [byte >> 4, byte & 15] { output.append(digit < 10 ? 0x30 &+ digit : 0x37 &+ digit) }
-                continue
-            }
-            if byte == UInt8(ascii: "\"") || byte == UInt8(ascii: "\\") { output.append(UInt8(ascii: "\\")) }
-            output.append(byte)
+            if byte == UInt8(ascii: "\"") || byte == UInt8(ascii: "\\") { escaped.append(UInt8(ascii: "\\")) }
+            escaped.append(byte)
         }
+        HTTPPercentEncoding.append(escaped.span.bytes, keeping: notControls, to: &output)
     }
 }

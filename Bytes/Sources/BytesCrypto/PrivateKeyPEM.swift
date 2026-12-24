@@ -101,6 +101,8 @@ public enum PrivateKeyPEM {
             hash.update(iv.span.bytes.extracting(first: 8))
             var room = whole._mutatingExtracting(offset..<(offset &+ 16))
             hash.finalize(into: &room)
+            // (It read the password.)
+            secureZero(&hash)
             offset &+= 16
         }
         let ciphertext = try PEM.decodeBase64(info.extracting(droppingFirst: end))

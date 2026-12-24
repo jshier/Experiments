@@ -1,5 +1,6 @@
 import ArchiveCommandLine
 import Bytes
+import FileBytes
 import Foundation
 import NativeArchives
 
@@ -96,7 +97,7 @@ struct EntryCommand {
     /// Gives `bytes` to the child; after it stops reading, the rest is dropped.
     mutating func write(_ bytes: RawSpan) throws(EntryCommandError) {
         guard input >= 0, !inputClosedByChild else { return }
-        let errorNumber = Console.writeAll(input, bytes)
+        let errorNumber = FileIO.writeAll(input, bytes)
         if errorNumber == EPIPE {
             inputClosedByChild = true
         } else if errorNumber != 0 {

@@ -5,4 +5,3 @@
 HTTPBytes	static FieldGrammar\.trimmed\(	ldrb	bl,blr	Field values trimmed of spaces and tabs: byte(at:) inline
 HTTPBytes	HTTPParameters\.next\(	ldrb	bl,blr	Parameters (`;a=b`): whitespace and separators by byte(at:) inline
 HTTPBytes	specialized static HTTPQuotedString\.equal\(	ldrb	bl,blr	Quoted strings compared, escapes resolved: byte(at:) inline
-HTTPBytes	specialized static HTTPToken\.equalsIgnoringCase\(	ldrb	bl,blr	Tokens compared ignoring case: byte(at:) inline

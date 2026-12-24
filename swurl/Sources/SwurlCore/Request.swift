@@ -53,7 +53,7 @@ public struct CustomHeader: Sendable {
         // (Without holding each header on the way: ten names are asked for in every request's head, and most headers differ in their names' length.)
         for index in headers.indices where headers[index].nameByteCount == name.utf8CodeUnitCount && !headers[index].hasBlankBeforeColon {
             let line = headers[index].line
-            if HTTPToken.equalsIgnoringCase(line.span.bytes.extracting(first: name.utf8CodeUnitCount), name.bytes) { return headers[index] }
+            if line.span.bytes.extracting(first: name.utf8CodeUnitCount).equalsIgnoringASCIICase(name.bytes) { return headers[index] }
         }
         return nil
     }

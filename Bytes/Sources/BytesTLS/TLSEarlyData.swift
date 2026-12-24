@@ -37,7 +37,9 @@ struct TLSEarlyData {
         var transcript = TLSTranscript(suite: suite)
         transcript.add(clientHello.span.bytes)
         let hash = transcript.hash, suite = suite
-        secret = ticket.key.withBytes { TLSKeySchedule(suite: suite, preSharedKey: $0) }.secret("c e traffic", transcriptHash: hash.bytes)
+        var schedule = ticket.key.withBytes { TLSKeySchedule(suite: suite, preSharedKey: $0) }
+        secret = schedule.secret("c e traffic", transcriptHash: hash.bytes)
+        schedule.clear()
     }
 }
 
@@ -94,6 +96,7 @@ public extension TLSClientConnection {
             offset = end
         }
         earlyProtection = protection
+        protection.clear()
         sentEarlyDataByteCount = data.byteCount
         return true
     }
@@ -112,7 +115,9 @@ extension TLSClientConnection {
             var protection = earlyProtection ?? TLSRecordProtection(secret: secret)
             let end = TLSEarlyData.end
             queueSealed(end.span.bytes, .handshake, &protection)
+            protection.clear()
         }
+        earlyProtection?.clear()
         earlyProtection = nil
         handshake.earlyData?.forgetSecret()
     }

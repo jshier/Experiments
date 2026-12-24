@@ -430,6 +430,7 @@ public struct ZipDecoder: ~Copyable {
             readAhead.reset()
             payloadEnd = 0
         }
+        decryptor?.wipe()
         decryptor = nil
         cut = nil
         unsafe payload = UnsafeRawBufferPointer(start: nil, count: 0)

@@ -86,6 +86,9 @@ let package = Package(
         .library(name: "BytesMacros", targets: ["BytesMacros"]),
         .library(name: "BytesFoundation", targets: ["BytesFoundation"]),
         .library(name: "BytesBase64", targets: ["BytesBase64"]),
+        // Whole files on the calling thread, for tools whose launch pays for every library: no Foundation, System, or Dispatch.
+        // (Here rather than in Disk, whose dependencies a client would resolve: swift-system.)
+        .library(name: "FileBytes", targets: ["FileBytes"]),
         // Test and benchmark support (above).
         .library(name: "BytesTestSupport", targets: ["BytesTestSupport"]),
         .library(name: "BytesTesting", targets: ["BytesTesting"]),
@@ -181,6 +184,12 @@ let package = Package(
             name: "BytesBase64",
             dependencies: ["Bytes"],
             swiftSettings: strictSettings + portableSwiftSettings
+        ),
+        .target(name: "FileBytes", swiftSettings: strictSettings),
+        .testTarget(
+            name: "FileBytesTests",
+            dependencies: ["FileBytes", "BytesTestSupport"],
+            swiftSettings: commonSettings
         ),
         .testTarget(
             name: "BytesBase64Tests",

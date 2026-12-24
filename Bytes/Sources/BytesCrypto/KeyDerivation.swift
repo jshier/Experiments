@@ -19,7 +19,7 @@ public import Bytes
 ///
 /// The key's padded inner and outer hash states are computed once, so the keyed MAC can be copied and reused for
 /// many messages at the cost of hashing the messages alone.
-public struct HMAC<H: HashFunction>: Sendable {
+public struct HMAC<H: HashFunction>: Sendable, BitwiseCopyable {
     /// The hash with the key's inner pad absorbed, then the message.
     @export(implementation) var inner: H
     /// The hash with the key's outer pad absorbed: the inner digest goes in last.
@@ -38,6 +38,7 @@ public struct HMAC<H: HashFunction>: Sendable {
             var span = padded.mutableSpan
             var bytes = MutableRawSpan(mutating: &span)
             hash.finalize(into: &bytes)
+            secureZero(&hash)
         } else {
             var span = padded.mutableSpan
             span.copyBytes(from: key, toByteOffset: 0)
@@ -62,13 +63,8 @@ public struct HMAC<H: HashFunction>: Sendable {
 
     /// Clears the keyed states (and the message's last partial block in them): for a MAC keyed with a secret, once
     /// it's done. The MAC can't be used afterwards.
-    package mutating func wipe() {
-        // The hash functions are plain values (inline arrays of words and a count): their bytes are the whole state.
-        precondition(_isPOD(H.self), "HMAC.wipe clears plain hash states only")
-        // Unsafe: `inner` and `outer` are plain values (checked above), overwritten in place within these closures.
-        withUnsafeMutableBytes(of: &inner) { unsafe secureZero($0) }
-        withUnsafeMutableBytes(of: &outer) { unsafe secureZero($0) }
-    }
+    @export(implementation)
+    public mutating func wipe() { secureZero(&self) }
 
     /// Adds `bytes` to the message.
     ///
@@ -114,6 +110,7 @@ public struct HMAC<H: HashFunction>: Sendable {
         var hmac = HMAC(key: key)
         hmac.update(message)
         hmac.finalize(into: &mac)
+        hmac.wipe()
     }
 }
 
@@ -164,7 +161,7 @@ public enum PBKDF2 {
         _ hash: H.Type, password: RawSpan, salt: RawSpan, iterations: Int, into key: inout MutableRawSpan
     ) {
         precondition(iterations >= 1, "PBKDF2 needs at least one iteration")
-        let keyed = HMAC<H>(key: password)
+        var keyed = HMAC<H>(key: password)
         var block: UInt32 = 1
         var offset = 0
         while offset < key.byteCount {
@@ -172,9 +169,11 @@ public enum PBKDF2 {
             chain.iterate(iterations &- 1)
             let take = min(H.digestByteCount, key.byteCount &- offset)
             key.copyBytes(from: chain.t.span.bytes.extracting(first: take), toByteOffset: offset)
+            chain.wipe()
             offset &+= take
             block &+= 1
         }
+        keyed.wipe()
     }
 
     /// One block of PBKDF2 (RFC 8018, 5.2: Tᵢ = U₁ ⊕ … ⊕ U_c), advanced any number of iterations at a time, its value
@@ -235,10 +234,12 @@ public enum PBKDF2 {
                 var bytes = MutableRawSpan(mutating: &span)
                 mac.finalize(into: &bytes)
             }
+            mac.wipe()
             self.keyed = keyed
             u = first
             t = first
             count = 1
+            secureZero(&first)
         }
 
         /// Advances the chain `count` iterations: Uⱼ = HMAC(password, Uⱼ₋₁), each XORed into T.
@@ -283,6 +284,8 @@ public enum PBKDF2 {
             self.u = u
             self.t = t
             self.count &+= count
+            secureZero(&u)
+            secureZero(&t)
         }
 
         /// Writes the start of T at `iterationCount` iterations (the block's whole value is `H.digestByteCount`
@@ -298,19 +301,11 @@ public enum PBKDF2 {
 
         /// Clears the keyed HMAC and the chain's values, with stores the optimizer keeps: for a chain kept after its
         /// last use. The chain can't be used afterwards.
-        ///
-        /// Not inlinable (it calls the package's `HMAC.wipe()`): a generic call, made once per chain.
-        ///
-        /// - Precondition: `H` is a plain value (no references), as every hash function here is: its state's bytes are
-        ///   all it holds.
+        @export(implementation)
         public mutating func wipe() {
             keyed.wipe()
-            var uSpan = u.mutableSpan
-            var uBytes = MutableRawSpan(mutating: &uSpan)
-            secureZero(&uBytes)
-            var tSpan = t.mutableSpan
-            var tBytes = MutableRawSpan(mutating: &tSpan)
-            secureZero(&tBytes)
+            secureZero(&u)
+            secureZero(&t)
         }
     }
 }
@@ -340,7 +335,9 @@ public enum HKDF<H: HashFunction> {
     /// - Precondition: `output` is at most `255 × H.digestByteCount` bytes.
     @export(implementation)
     public static func expand(pseudorandomKey: RawSpan, info: RawSpan, into output: inout MutableRawSpan) {
-        Expander(pseudorandomKey: pseudorandomKey).expand(info: info, into: &output)
+        var expander = Expander(pseudorandomKey: pseudorandomKey)
+        expander.expand(info: info, into: &output)
+        expander.wipe()
     }
 
     /// `HKDF-Expand` from one pseudorandom key, any number of times: the HMAC keyed with it is made once (two
@@ -349,13 +346,19 @@ public enum HKDF<H: HashFunction> {
     /// and IV, an archive's per-segment keys).
     ///
     /// ```swift
-    /// let expander = HKDF<SHA256>.Expander(salt: salt, inputKeyMaterial: sharedSecret)
+    /// var expander = HKDF<SHA256>.Expander(salt: salt, inputKeyMaterial: sharedSecret)
     /// expander.expand(info: keyLabel, into: &key)
     /// expander.expand(info: ivLabel, into: &iv)
+    /// expander.wipe()
     /// ```
-    public struct Expander: Sendable {
+    public struct Expander: Sendable, BitwiseCopyable {
         /// The HMAC keyed with the pseudorandom key.
-        @export(implementation) let keyed: HMAC<H>
+        @export(implementation) var keyed: HMAC<H>
+
+        /// Clears the keyed HMAC with a store the optimizer keeps: after the last output. The expander can't be used
+        /// afterwards.
+        @export(implementation)
+        public mutating func wipe() { keyed.wipe() }
 
         /// An expander for a pseudorandom key: one from ``HKDF/extract(salt:inputKeyMaterial:into:)``, or a secret
         /// that already is one (TLS 1.3's).
@@ -379,6 +382,7 @@ public enum HKDF<H: HashFunction> {
             var used = bytes._mutatingExtracting(0..<H.digestByteCount)
             HKDF.extract(salt: salt, inputKeyMaterial: inputKeyMaterial, into: &used)
             keyed = HMAC(key: key.span.bytes.extracting(first: H.digestByteCount))
+            secureZero(&key)
         }
 
         /// `HKDF-Expand(prk, info, L)`, with `L` the output's length.
@@ -405,12 +409,14 @@ public enum HKDF<H: HashFunction> {
                 var span = previous.mutableSpan
                 var bytes = MutableRawSpan(mutating: &span)
                 mac.finalize(into: &bytes)
+                mac.wipe()
                 previousCount = digestByteCount
                 let take = min(digestByteCount, output.byteCount &- offset)
                 output.copyBytes(from: previous.span.bytes.extracting(first: take), toByteOffset: offset)
                 offset &+= take
                 counter &+= 1
             }
+            secureZero(&previous)
         }
     }
 }

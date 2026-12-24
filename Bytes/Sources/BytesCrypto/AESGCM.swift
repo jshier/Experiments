@@ -134,7 +134,7 @@ func xorPartialBlock(_ source: UnsafeRawPointer, _ target: UnsafeMutableRawPoint
 /// An element of GCM's field as a 128-bit integer: a block's bytes read big-endian (byte 0 most significant), so
 /// the coefficient of xⁱ is bit 127 − i.
 @usableFromInline
-package struct FieldElement: Sendable, Equatable {
+package struct FieldElement: Sendable, BitwiseCopyable, Equatable {
     @usableFromInline package var low: UInt64
     @usableFromInline package var high: UInt64
 
@@ -229,7 +229,7 @@ package struct FieldElement: Sendable, Equatable {
 /// don't read the buffer from elsewhere while `open` runs (shorter messages are checked before anything is
 /// decrypted). Nonces must never repeat under one key (TLS's record nonces don't: they're the sequence number XOR a
 /// per-direction IV). A message is at most 2³⁶ − 32 bytes, SP 800-38D's limit.
-public struct AESGCM: Sendable {
+public struct AESGCM: Sendable, BitwiseCopyable {
     @export(implementation) let aes: AES
     /// The hash key H = E(K, 0¹²⁸).
     @export(implementation) let hashKey: FieldElement

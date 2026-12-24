@@ -26,7 +26,7 @@ public import Bytes
 /// (compare secrets in constant time, if at all).
 public enum P256 {
     /// A public key: a point on the curve, checked when made.
-    public struct PublicKey: Sendable, Equatable {
+    public struct PublicKey: Sendable, BitwiseCopyable, Equatable {
         let core: ECPublicKeyCore<P256Curve>
 
         init(core: ECPublicKeyCore<P256Curve>) {
@@ -155,7 +155,7 @@ public enum P256 {
     }
 
     /// A private key d in [1, n − 1], with its public key dG.
-    public struct PrivateKey: Sendable {
+    public struct PrivateKey: Sendable, BitwiseCopyable {
         let core: ECPrivateKeyCore<P256Curve>
 
         /// A random key from the system's secure generator.
@@ -206,10 +206,7 @@ public enum P256 {
         public var derRepresentation: [UInt8] { core.sec1 }
 
         /// An "EC PRIVATE KEY" PEM block of ``derRepresentation``.
-        public var pemRepresentation: String {
-            let der = core.sec1
-            return PEM.encode(der.span.bytes, label: "EC PRIVATE KEY")
-        }
+        public var pemRepresentation: String { core.pem }
 
         /// d, big-endian: 32 bytes.
         public var rawRepresentation: [UInt8] { core.raw }
@@ -316,7 +313,7 @@ public enum P256 {
 /// ``P256``, with 48-byte coordinates and scalars.
 public enum P384 {
     /// A public key: a point on the curve, checked when made.
-    public struct PublicKey: Sendable, Equatable {
+    public struct PublicKey: Sendable, BitwiseCopyable, Equatable {
         let core: ECPublicKeyCore<P384Curve>
 
         init(core: ECPublicKeyCore<P384Curve>) {
@@ -443,7 +440,7 @@ public enum P384 {
     }
 
     /// A private key d in [1, n − 1], with its public key dG.
-    public struct PrivateKey: Sendable {
+    public struct PrivateKey: Sendable, BitwiseCopyable {
         let core: ECPrivateKeyCore<P384Curve>
 
         /// A random key from the system's secure generator.
@@ -492,10 +489,7 @@ public enum P384 {
         public var derRepresentation: [UInt8] { core.sec1 }
 
         /// An "EC PRIVATE KEY" PEM block of ``derRepresentation``.
-        public var pemRepresentation: String {
-            let der = core.sec1
-            return PEM.encode(der.span.bytes, label: "EC PRIVATE KEY")
-        }
+        public var pemRepresentation: String { core.pem }
 
         /// d, big-endian: 48 bytes.
         public var rawRepresentation: [UInt8] { core.raw }

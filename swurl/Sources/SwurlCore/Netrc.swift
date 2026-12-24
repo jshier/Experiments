@@ -1,5 +1,6 @@
 internal import Bytes
 internal import Darwin
+internal import FileBytes
 internal import HTTPBytes
 
 /// A user's name and password for a server.
@@ -35,15 +36,12 @@ package enum Netrc {
 
     /// The file's text without its comments; empty for a folder.
     static func read(_ path: [UInt8]) throws(Failure) -> [UInt8] {
-        let descriptor = SystemFile.open(path, O_RDONLY | O_CLOEXEC)
-        guard descriptor >= 0 else { throw .missingFile }
-        defer { close(descriptor) }
+        guard let file = try? FileDescriptorOwner(opening: path, O_RDONLY) else { throw .missingFile }
         var text: [UInt8] = []
-        switch SystemFile.readAll(descriptor, maximumLineByteCount: maximumLineByteCount, maximumByteCount: maximumByteCount, into: &text) {
-        case .loaded where text.count <= maximumByteCount: return withoutComments(text)
-        case .isDirectory: throw .missingFile
-        default: throw .syntax
-        }
+        do {
+            try FileIO.readAll(file.descriptor, limit: maximumByteCount, maximumLineByteCount: maximumLineByteCount, into: &text)
+        } catch { throw error == .isDirectory ? .missingFile : .syntax }
+        return withoutComments(text)
     }
 
     package static func withoutComments(_ text: [UInt8]) -> [UInt8] {
@@ -76,7 +74,7 @@ package enum Netrc {
                 if let credentials = found() { return credentials }
                 (login, password) = (nil, nil)
                 let name = try words.next()?.text ?? []
-                matches = HTTPToken.equalsIgnoringCase(host, name.span.bytes)
+                matches = host.equalsIgnoringASCIICase(name.span.bytes)
             case .default:
                 if let credentials = found() { return credentials }
                 (matches, login, password) = (true, nil, nil)

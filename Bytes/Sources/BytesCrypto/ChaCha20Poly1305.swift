@@ -23,7 +23,7 @@ public import Bytes
 /// Opening leaves a forged message as it was: short messages (up to 511 bytes) are authenticated before anything is decrypted; longer ones are decrypted while they're authenticated and encrypted back if the tag doesn't match, so don't read the buffer from elsewhere during the call.
 /// A message is at most 2³² − 1 blocks (RFC 8439's limit, which keeps the 32-bit block counter from wrapping). Not
 /// independently audited.
-public struct ChaCha20Poly1305: Sendable {
+public struct ChaCha20Poly1305: Sendable, BitwiseCopyable {
     /// The longest message: 2³² − 1 blocks of 64 bytes (block 0 makes the Poly1305 key), or `Int.max` where that's less
     /// (32-bit platforms, where the product would overflow).
     package static var maximumMessageByteCount: Int { Int(clamping: UInt64(UInt32.max) &* 64) }

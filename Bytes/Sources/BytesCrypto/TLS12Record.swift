@@ -65,7 +65,7 @@ package struct TLS12RecordProtection: Sendable {
         // (An alert, the connection's last word, goes out past it: without close_notify the server can't tell an end from a cut.)
         guard sequence < recordLimit || type == .alert && sequence &- recordLimit < 2 else { throw .internalError }
         let length = overhead &+ count
-        let header: InlineArray<5, UInt8> = [type.rawValue, 3, 3, UInt8(truncatingIfNeeded: length &>> 8), UInt8(truncatingIfNeeded: length)]
+        let header = TLSRecordHeader(type, byteCount: length).bytes
         output.copyBytes(from: header.span.bytes, toByteOffset: 0)
         // The IV's last eight bytes are zero for AES-GCM: the nonce is the salt and the sequence number, as sent.
         let nonce = TLSRecord.nonce(iv, sequence: sequence)
@@ -153,25 +153,25 @@ package struct TLS12RecordOpener: ~Copyable, Sendable {
         var produced = 0
         while !isClosed {
             let rest = input.extracting(droppingFirst: consumed)
-            guard let header = try TLS12RecordHeader(rest) else { break }
+            guard let header = try TLSRecordHeader(tls12: rest) else { break }
             // No ChangeCipherSpec after the handshake's: there's no renegotiation.
             guard header.type != .changeCipherSpec else { throw .unexpectedMessage }
-            guard header.length <= protection.maximumEncrypted else { throw .recordOverflow }
-            guard header.length >= protection.overhead else { throw .badRecordMAC }
-            guard rest.byteCount >= header.size else { break }
-            let count = header.length &- protection.overhead
+            guard header.byteCount <= protection.maximumEncrypted else { throw .recordOverflow }
+            guard header.byteCount >= protection.overhead else { throw .badRecordMAC }
+            guard rest.byteCount >= header.recordByteCount else { break }
+            let count = header.byteCount &- protection.overhead
             guard output.freeCapacity >= count else {
                 return TransformProgress(consumed: consumed, produced: produced, status: .needsOutput)
             }
             try output.withFreeCapacity(byteCount: count) { span, written throws(TLSAlert) in
-                let opened = try protection.open(header.type, body: rest.extracting(TLSRecord.headerSize..<header.size), into: &span)
+                let opened = try protection.open(header.type, body: rest.extracting(TLSRecord.headerSize..<header.recordByteCount), into: &span)
                 if header.type == .applicationData {
                     written = opened
                 } else {
                     try handle(header.type, span.bytes.extracting(first: opened))
                 }
             }
-            consumed &+= header.size
+            consumed &+= header.recordByteCount
             if header.type == .applicationData { produced &+= count }
         }
         return TransformProgress(consumed: consumed, produced: produced, status: isClosed ? .finished : .needsInput)
@@ -199,22 +199,12 @@ package struct TLS12RecordOpener: ~Copyable, Sendable {
     }
 }
 
-/// A TLS 1.2 record's header.
-package struct TLS12RecordHeader {
-    package let type: TLSContentType
-    /// The body's length.
-    package let length: Int
-    /// The whole record's.
-    package var size: Int { TLSRecord.headerSize &+ length }
-
-    /// The header at the start of `input`, or nil if it isn't all there. A type that isn't one is refused from its first byte.
-    package init?(_ input: RawSpan) throws(TLSAlert) {
-        guard !input.isEmpty else { return nil }
-        guard let type = TLSContentType(rawValue: input.byte(at: 0)) else { throw .unexpectedMessage }
-        guard input.byteCount >= TLSRecord.headerSize else { return nil }
-        guard input.byte(at: 1) == 3, input.byte(at: 2) == 3 else { throw .protocolVersion }
-        self.type = type
-        length = Int(input.byte(at: 3)) &<< 8 | Int(input.byte(at: 4))
+package extension TLSRecordHeader {
+    /// The header at the start of `input`, or nil if it isn't all there, of a TLS 1.2 record: any other version is refused.
+    init?(tls12 input: RawSpan) throws(TLSAlert) {
+        guard let header = try TLSRecordHeader(input) else { return nil }
+        guard header.version == 0x0303 else { throw .protocolVersion }
+        self = header
     }
 }
 

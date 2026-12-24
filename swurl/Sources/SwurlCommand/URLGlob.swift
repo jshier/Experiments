@@ -1,3 +1,4 @@
+internal import Bytes
 internal import Darwin
 public import SwurlCore
 
@@ -12,15 +13,15 @@ public struct URLGlobError: Error, Sendable, Equatable {
     /// The sentence with the URL and its column marker.
     public var message: String {
         var text: [UInt8] = []
-        text.append(reason)
+        text.append(ascii: reason)
         if position != 0 {
-            text.append(" in position ")
-            text.appendDecimal(position)
-            text.append(":\n")
+            text.append(ascii: " in position ")
+            text.append(asciiDecimal: position)
+            text.append(ascii: ":\n")
             text += url
-            text.append("\n")
+            text.append(ascii: "\n")
             for _ in 0..<max(position - 1, 1) { text.append(0x20) }
-            text.append("^")
+            text.append(ascii: "^")
         }
         return String(decoding: text, as: UTF8.self)
     }
@@ -50,7 +51,7 @@ public struct URLGlob: Sendable {
             case let .literal(text): out += text
             case let .set(elements): out += elements[current]
             case .letters: out.append(UInt8(truncatingIfNeeded: current))
-            case let .numbers(_, _, _, width): out.appendDecimal(current, width: width)
+            case let .numbers(_, _, _, width): out.append(asciiDecimal: current, minimumWidth: width)
             }
         }
 
@@ -229,12 +230,8 @@ public struct URLGlob: Sendable {
         func ipv6LiteralLength() -> Int {
             guard let close = url[index...].firstIndex(of: 0x5D), close - index + 1 < 128 else { return 0 }
             let inside = url[(index + 1)..<close]
-            var address = Array(inside.prefix { $0 != 0x25 })
-            address.append(0)
-            var parsed = in6_addr()
-            // `address` ends in NUL; `parsed` has the 16 bytes AF_INET6 writes.
-            let result = address.withUnsafeBytes { unsafe inet_pton(AF_INET6, $0.baseAddress!.assumingMemoryBound(to: CChar.self), &parsed) }
-            return result == 1 ? close - index + 1 : 0
+            let address = Array(inside.prefix { $0 != 0x25 })
+            return IPAddress(ipv6: address.span.bytes) == nil ? 0 : close - index + 1
         }
 
         mutating func readSet() throws(URLGlobError) -> Part {

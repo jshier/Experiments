@@ -20,21 +20,6 @@ public import BytesCrypto
 /// if let ticket = tickets.popLast() { configuration.resume(ticket, now: now) }
 /// ```
 public struct TLSSessionTicket: Sendable {
-    /// Bytes that are written over when the last ticket that has them goes.
-    final class Key: @unchecked Sendable {
-        // (`@unchecked`: only `deinit` changes it, when nobody else is left.)
-        private var storage: [UInt8]
-
-        init(_ secret: TLSSecret) { storage = [UInt8](copying: secret.bytes) }
-        init(_ secret: RawSpan) { storage = [UInt8](copying: secret) }
-        deinit { secureZero(&storage) }
-
-        func withBytes<R>(_ body: (RawSpan) -> R) -> R {
-            let bytes = storage // The array itself, held for the call.
-            return body(bytes.span.bytes)
-        }
-    }
-
     /// The longest a ticket may be used, whatever the server says: seven days, in seconds (RFC 8446, 4.6.1).
     public static var maximumLifetime: UInt32 { 604_800 }
     /// The longest one kept: longer ones would make a ClientHello of many packets.
@@ -44,7 +29,8 @@ public struct TLSSessionTicket: Sendable {
 
     /// What the server recognizes it by; empty for a TLS 1.2 session that it knows by an ID.
     public let ticket: [UInt8]
-    let key: Key
+    /// Cleared when the last ticket that has it goes.
+    let key: SecretBytes
     /// The cipher suite of the connection it came on: a later one's needs the same hash. (With TLS 1.2, the one with the same protection.)
     public let cipherSuite: TLSCipherSuite
     /// How long the server takes it, in seconds: at most ``maximumLifetime``.
@@ -90,13 +76,13 @@ struct TLSTicketOffer {
 
     /// pre_shared_key's contents, the binder zeros (RFC 8446, 4.2.11).
     func append(to contents: inout [UInt8]) {
-        contents.appendVector(Byte2.self) { identities in
-            identities.appendVector(Byte2.self) { $0.append(contentsOf: ticket.ticket) }
+        contents.append(sectionPrefixedBy: Byte2.self, .bigEndian) { identities in
+            identities.append(sectionPrefixedBy: Byte2.self, .bigEndian) { $0.append(contentsOf: ticket.ticket) }
             identities.append(bigEndian: UInt16(obfuscatedAge >> 16))
             identities.append(bigEndian: UInt16(truncatingIfNeeded: obfuscatedAge))
         }
-        contents.appendVector(Byte2.self) { binders in
-            binders.appendVector(Byte.self) { $0.append(contentsOf: repeatElement(0, count: suite.hashByteCount)) }
+        contents.append(sectionPrefixedBy: Byte2.self, .bigEndian) { binders in
+            binders.append(sectionPrefixedBy: UInt8.self) { $0.append(contentsOf: repeatElement(0, count: suite.hashByteCount)) }
         }
     }
 
@@ -108,7 +94,12 @@ struct TLSTicketOffer {
         var transcript = transcript ?? TLSTranscript(suite: suite)
         let nothing = TLSTranscript(suite: suite).hash
         transcript.add(hello.span.bytes.extracting(first: hello.count &- hashByteCount &- 3)) // The binders' two lengths go too.
-        let binderKey = ticket.key.withBytes { TLSKeySchedule(suite: suite, preSharedKey: $0) }.secret("res binder", transcriptHash: nothing.bytes)
+        var schedule = ticket.key.withBytes { TLSKeySchedule(suite: suite, preSharedKey: $0) }
+        var binderKey = schedule.secret("res binder", transcriptHash: nothing.bytes)
+        defer {
+            schedule.clear()
+            binderKey.clear()
+        }
         let hash = transcript.hash
         let binder = binderKey.finishedKey.verifyData(transcriptHash: hash.bytes)
         var span = hello.mutableSpan
@@ -124,7 +115,7 @@ struct TLSTicketFields {
     var nonce: [UInt8] = []
     var ticket: [UInt8] = []
     var maximumEarlyDataByteCount: UInt32 = 0
-    var key: TLSSessionTicket.Key?
+    var key: SecretBytes?
     /// A TLS 1.2 session; and one that's just been resumed, and stays what it was.
     var tls12: TLS12Session?
     var same: TLSSessionTicket?
@@ -187,7 +178,9 @@ extension TLSClientHandshake {
     /// Keeps the resumption secret, for the tickets that may come: `transcript` is the whole handshake's, this side's Finished included.
     mutating func prepareForTickets(_ schedule: TLSKeySchedule, _ transcript: TLSTranscript) {
         let hash = transcript.hash
-        resumptionSecret = TLSSessionTicket.Key(schedule.secret("res master", transcriptHash: hash.bytes))
+        var secret = schedule.secret("res master", transcriptHash: hash.bytes)
+        resumptionSecret = SecretBytes(copying: secret.bytes)
+        secret.clear()
     }
 
     /// Handles a NewSessionTicket's body: skipped if none was asked for, else checked whether or not it's kept.
@@ -202,7 +195,13 @@ extension TLSClientHandshake {
         guard let resumptionSecret, let suite = cipherSuite, fields.lifetime > 0, !fields.ticket.isEmpty, tickets.count < TLSSessionTicket.maximumPendingCount else { return }
         let nonce = fields.nonce
         fields.key = resumptionSecret.withBytes { secret in
-            TLSSessionTicket.Key(TLSSecret(secret, suite: suite).derive("resumption", transcriptHash: nonce.span.bytes))
+            var secret = TLSSecret(secret, suite: suite)
+            var key = secret.derive("resumption", transcriptHash: nonce.span.bytes)
+            defer {
+                secret.clear()
+                key.clear()
+            }
+            return SecretBytes(copying: key.bytes)
         }
         tickets.append(fields)
     }

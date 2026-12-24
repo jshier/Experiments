@@ -1,5 +1,6 @@
 internal import Bytes
 internal import Darwin
+internal import FileBytes
 internal import HTTPBytes
 
 /// `--alt-svc`: where else servers say they can be asked (`Alt-Svc`, RFC 7838), by curl 8.24's rules and in its file format. A server that has
@@ -45,10 +46,10 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
     package func alternative(to host: RawSpan, _ port: UInt16, from versions: [Version], allowing allowed: [Version], now: Int = StrictHosts.now) -> Service? {
         guard !entries.isEmpty else { return nil }
         if entries.contains(where: { $0.expires < now }) { entries.removeAll { $0.expires < now } }
-        let host = Self.withoutDot(host)
+        let host = HTTPHost.withoutTrailingDot(host)
         for version in versions {
             for entry in entries where entry.origin.version == version && entry.origin.port == port && allowed.contains(entry.alternative.version) {
-                if HTTPToken.equalsIgnoringCase(entry.origin.host.span.bytes, host) { return entry.alternative }
+                if entry.origin.host.span.bytes.equalsIgnoringASCIICase(host) { return entry.alternative }
             }
         }
         return nil
@@ -58,7 +59,7 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
 
     /// An `Alt-Svc` field that came from `host` over TLS, in `version`. What isn't one is passed over.
     package func receive(_ field: RawSpan, host: RawSpan, port: UInt16, version: Version, now: Int = StrictHosts.now) {
-        let origin = Service(version: version, host: [UInt8](copying: Self.withoutDot(host)), port: port)
+        let origin = Service(version: version, host: [UInt8](copying: HTTPHost.withoutTrailingDot(host)), port: port)
         var text = Text([UInt8](copying: field)), start = text
         if Self.isWord(Self.trimmed(start.word(until: ";")), "clear") { return forget(origin) }
         var isFirst = true
@@ -122,12 +123,10 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
 
     /// Adds a file's entries; one that isn't there has none.
     public func load(path: [UInt8]) {
-        guard !path.isEmpty else { return }
-        let descriptor = SystemFile.open(path, O_RDONLY | O_CLOEXEC)
-        guard descriptor >= 0 else { return }
-        defer { close(descriptor) }
+        guard !path.isEmpty, let file = try? FileDescriptorOwner(opening: path, O_RDONLY) else { return }
         var contents: [UInt8] = []
-        _ = SystemFile.readAll(descriptor, maximumLineByteCount: Self.maximumLineByteCount, maximumByteCount: 1 << 26, into: &contents)
+        // (What comes before a line that's too long, or past the limit, counts.)
+        try? FileIO.readAll(file.descriptor, limit: 1 << 26, maximumLineByteCount: Self.maximumLineByteCount, into: &contents)
         load(contents, now: StrictHosts.now)
     }
 
@@ -142,13 +141,13 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
                 guard let name = text.word(until: " "), name.count <= Self.maximumNameByteCount, text.skip(" "),
                       let host = text.word(until: " "), host.count <= Self.maximumHostByteCount, text.skip(" "),
                       let port = text.number(upTo: 0xFFFF), text.skip(" "), let version = Version(name) else { return nil }
-                return Service(version: version, host: Self.withoutBrackets(host), port: UInt16(port))
+                return Service(version: version, host: host.count > 2 ? [UInt8](copying: HTTPHost.withoutBrackets(host.span.bytes)) : host, port: UInt16(port))
             }
             guard line.first != UInt8(ascii: "#"), var origin = service(), let alternative = service(), Self.isHost(alternative.host), text.skip("\""),
                   let date = text.word(until: "\""), date.count <= Self.maximumDateByteCount, text.skip("\""), text.skip(" "),
                   let persists = text.number(upTo: 1), text.skip(" "), text.number(upTo: 0) != nil, text.isAtEnd,
                   let expires = LooseDate.parse(date), now < expires else { continue }
-            if origin.host.last == UInt8(ascii: ".") { origin.host.removeLast() }
+            origin.host = [UInt8](copying: HTTPHost.withoutTrailingDot(origin.host.span.bytes))
             guard !origin.host.isEmpty else { continue }
             add(Entry(origin: origin, alternative: alternative, expires: expires, persists: persists == 1))
         }
@@ -160,7 +159,7 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
     package func serialized() -> [UInt8] {
         func text(_ service: Service) -> String {
             let host = String(decoding: service.host, as: UTF8.self)
-            return "\(service.version.rawValue) \(HTTPHost.ipv6Address(service.host.span.bytes) == nil ? host : "[\(host)]") \(service.port)"
+            return "\(service.version.rawValue) \(IPAddress(ipv6: service.host.span.bytes) == nil ? host : "[\(host)]") \(service.port)"
         }
         var lines = "# Your alt-svc cache. https://curl.se/docs/alt-svc.html\n# This file was generated by libcurl! Edit at your own risk.\n"
         for entry in entries {
@@ -172,7 +171,7 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
     // MARK: The list
 
     private func forget(_ origin: Service) {
-        entries.removeAll { $0.origin.port == origin.port && HTTPToken.equalsIgnoringCase($0.origin.host.span.bytes, origin.host.span.bytes) }
+        entries.removeAll { $0.origin.port == origin.port && $0.origin.host.span.bytes.equalsIgnoringASCIICase(origin.host.span.bytes) }
     }
 
     private func add(_ entry: Entry) {
@@ -228,22 +227,14 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
         return Array(text[...last].drop(while: isBlank))
     }
 
-    private static func isWord(_ text: [UInt8], _ word: StaticString) -> Bool { HTTPToken.equalsIgnoringCase(text.span.bytes, word) }
+    private static func isWord(_ text: [UInt8], _ word: StaticString) -> Bool { text.span.bytes.equalsIgnoringASCIICase(word) }
 
     /// `%68` is an `h` (RFC 7838 §3).
-    private static func decoded(_ name: [UInt8]) -> [UInt8] { name.contains(UInt8(ascii: "%")) ? RequestHeadWriter.percentDecoded(name.span.bytes) : name }
-
-    private static func withoutDot(_ host: RawSpan) -> RawSpan {
-        host.byteCount > 0 && host.byte(at: host.byteCount - 1) == UInt8(ascii: ".") ? host.extracting(0..<host.byteCount - 1) : host
-    }
-
-    private static func withoutBrackets(_ host: [UInt8]) -> [UInt8] {
-        host.count > 2 && host.first == UInt8(ascii: "[") && host.last == UInt8(ascii: "]") ? Array(host.dropFirst().dropLast()) : host
-    }
+    private static func decoded(_ name: [UInt8]) -> [UInt8] { name.contains(UInt8(ascii: "%")) ? HTTPPercentEncoding.decodedLeniently(name.span.bytes) : name }
 
     /// Whether it's a name or an address, as a URL could have it.
     private static func isHost(_ host: [UInt8]) -> Bool {
-        if HTTPHost.ipv6Address(host.span.bytes) != nil { return true }
+        if IPAddress(ipv6: host.span.bytes) != nil { return true }
         return (try? HTTPURL(parsing: ([UInt8]("https://".utf8) + host + [UInt8]("/".utf8)).span.bytes)).map { $0.host.byteCount == host.count } ?? false
     }
 }

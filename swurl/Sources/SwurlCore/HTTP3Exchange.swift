@@ -31,6 +31,10 @@ final class HTTP3State {
                                            decoder: HTTP3StreamID(decoder.rawValue))
     }
 
+    /// How long a server without a request left to answer may take to allow another stream, which it needn't ever: one that does says so about when it ends
+    /// the last, or with its handshake.
+    var allowanceTime: UInt64 { now() &+ 2 &* session.quic.roundTrip &+ 50_000_000 }
+
     /// Whether another request can be made on it, once what has come since the last one is dealt with.
     var isReadyForAnotherStream: Bool {
         var nobody = NoResponse(), info = TransferInfo()
@@ -115,6 +119,15 @@ final class HTTP3State {
         var isTransfer: Bool { if case .transfer = self { true } else { false } }
     }
 
+    /// What a connection's end before an answer is. One that was asked, pinged, and stayed silent isn't a kept one that turns out to be gone.
+    static func failure(_ reason: QUICConnectionError?, _ error: TransferError) -> Client.ExchangeFailure {
+        switch reason {
+        case .idleTimeout: .transfer(error)
+        case .statelessReset: .lost(error)
+        default: .closed(error)
+        }
+    }
+
     private func failure(_ failure: HTTP3Failure, _ stream: QUICStreamID, _ reader: borrowing ResponseReader) -> Client.ExchangeFailure {
         switch failure {
         case let .transfer(error): return .transfer(error)
@@ -127,8 +140,7 @@ final class HTTP3State {
             return .transfer(TransferError(.http3, "HTTP/3 connection error: \(code)"))
         case .closed:
             let error = session.quic.error?.transferError() ?? TransferError(.http3, "HTTP/3 connection closed")
-            // As a kept TCP connection that turns out to be gone; but one that was asked, pinged, and stayed silent isn't that.
-            return reader.hasBegun || session.quic.error == .idleTimeout ? .transfer(error) : .lost(error)
+            return reader.hasBegun ? .transfer(error) : Self.failure(session.quic.error, error)
         }
     }
 
@@ -182,12 +194,7 @@ final class HTTP3State {
         do throws(TransferError) {
             switch event {
             case let .head(id, status) where id == ours: reader.beginHead(status, version: .http3, info: &info)
-            case let .field(id, field) where id == ours:
-                if reader.isReadingTrailers {
-                    try handler.receiveTrailer(field)
-                } else {
-                    try reader.addField(field, handler: &handler, info: &info)
-                }
+            case let .field(id, field) where id == ours: try reader.addField(field, handler: &handler, info: &info)
             case let .headEnd(id, _) where id == ours: try reader.endHead(handler: &handler, info: &info)
             case let .data(id, bytes) where id == ours: try reader.addBody(bytes, handler: &handler, info: &info)
             case let .trailers(id) where id == ours: reader.isReadingTrailers = true
@@ -217,14 +224,13 @@ private struct NoResponse: ~Copyable, ResponseHandler {
 extension Client {
     /// Makes the request whose head is written in `head` on a stream of its own, and reads its response.
     func runHTTP3(
-        _ state: HTTP3State, _ connection: Connection, _ url: borrowing HTTPURL, _ kind: RequestKind, _ body: RequestBody, _ options: TransferOptions, deadline: Deadline,
+        _ state: HTTP3State, _ connection: Connection, _ url: borrowing HTTPURL, _ body: RequestBody, _ options: TransferOptions, deadline: Deadline,
         handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
     ) throws(ExchangeFailure) {
         var isUploading = true
         if case .none = body { isUploading = false }
         info.expectedUpload = body.byteCount ?? -1
         try checkMethod(options)
-        let isIdempotent = Self.isIdempotent(options.request.customMethod, kind)
         state.isFinished = false
         state.stopCode = nil
         let stream = try newStream(state, deadline: deadline, handler: &handler, info: &info)
@@ -250,11 +256,9 @@ extension Client {
                     isUploading = false
                     framed = 0
                 }
+                // (What's written is only in QUIC's hands, which this process moves: it's out when the server has it.)
+                if reader.isOver(isBodyWanted: hasBody && state.stopCode != .noError) { break }
                 if reader.isDone {
-                    // A success before all of the body is there doesn't mean that the rest isn't wanted, unless the server says so
-                    // (RFC 9114 §4.1), and what's written is only in QUIC's hands, which this process moves: it's done when the
-                    // server has it.
-                    if !hasBody || reader.finalStatus >= 300 || state.stopCode == .noError { break }
                     if let code = state.stopCode { throw .transfer(TransferError(.http3, "HTTP/3 stream \(stream.rawValue) stopped by server (\(code))")) }
                     if !isUploading, framed == 0, state.session.quic.isDelivered(stream) { break }
                     if state.session.quic.error != nil || state.connection.failure != nil {
@@ -265,14 +269,7 @@ extension Client {
                 // The body: read some, and frame it.
                 if isUploading {
                     if state.body.isEmpty, !isBodyRead {
-                        do {
-                            switch try upload.take(into: &state.body, isReady: isSourceReady) {
-                            case .bytes: isBodyRead = try upload.isAtEnd
-                            case .waits: waitsForSource = true
-                            case .end: isBodyRead = true
-                            }
-                        } catch { throw .socket(error, canResend: false) }
-                        isSourceReady = false
+                        do { waitsForSource = try !upload.fill(&state.body, isReady: &isSourceReady, isRead: &isBodyRead) } catch { throw .socket(error) }
                     }
                     let count = state.body.unreadByteCount &- framed
                     if !waitsForSource, count > 0 || isBodyRead {
@@ -302,17 +299,13 @@ extension Client {
                 if mayHaveAnswer { mayHaveAnswer = false } else {
                     do {
                         if try state.session.step(until: limit, source: waitsForSource ? upload.sourceDescriptor : -1, waits: !hasMore, expecting: expected) { isSourceReady = true }
-                    } catch { throw .socket(error, canResend: isIdempotent) }
+                    } catch { throw .socket(error) }
                 }
-                do { try state.readEvents(stream, &reader, handler: &handler, info: &info) } catch {
-                    // The server may have acted on it: only what can be done twice is asked again.
-                    if case let .lost(reason) = error, !isIdempotent { throw .transfer(reason) }
-                    throw error
-                }
+                try state.readEvents(stream, &reader, handler: &handler, info: &info)
                 if options.reportsProgress { try watch(info, deadline, session: state.session, handler: &handler) }
                 // (Whatever is still to come: the answer, or the rest of the body's way.)
                 if !deadline.isNone, now() >= deadline.time, !reader.isDone || hasBody && !state.session.quic.isDelivered(stream) {
-                    throw .socket(.timedOut, canResend: false)
+                    throw .socket(.timedOut)
                 }
             }
         } catch {
@@ -329,17 +322,20 @@ extension Client {
         try? state.session.sendDatagrams()
     }
 
-    /// A stream for a request, waited for if the server allows none yet.
+    /// A stream for a request, waited for a moment if the server allows none yet: then another connection is tried, as with `-Z`.
     private func newStream(
         _ state: HTTP3State, deadline: Deadline, handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
     ) throws(ExchangeFailure) -> QUICStreamID {
+        var limit = Deadline.none
         while true {
             if let stream = state.session.quic.openStream() { return stream }
             guard !state.connection.isClosingOrFailed else { throw .unprocessed(TransferError(.http3, "The HTTP/3 connection is closing")) }
-            do { _ = try state.session.step(until: deadline) } catch { throw .socket(error, canResend: true) }
+            if limit.isNone { limit = Deadline(time: state.allowanceTime) }
+            do { _ = try state.session.step(until: deadline.earlier(limit)) } catch { throw .socket(error) }
             // (No stream has that number.)
             try state.readEvents(QUICStreamID(rawValue: .max), &reader, handler: &handler, info: &info)
-            if !deadline.isNone, now() >= deadline.time { throw .socket(.timedOut, canResend: false) }
+            if !deadline.isNone, now() >= deadline.time { throw .socket(.timedOut) }
+            if now() >= limit.time { throw .unprocessed(TransferError(.http3, "The server allows no HTTP/3 requests")) }
         }
     }
 

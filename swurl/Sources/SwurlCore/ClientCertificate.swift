@@ -2,6 +2,7 @@ import Bytes
 import BytesCrypto
 import BytesTLS
 import Darwin
+import FileBytes
 
 /// `-E`, `--key`, `--pass`: where the client's own certificate and its key are.
 public struct ClientCertificate: Sendable, Equatable {
@@ -88,10 +89,6 @@ public struct ClientCertificate: Sendable, Equatable {
     }
 
     private static func contents(of path: [UInt8]) -> [UInt8]? {
-        let descriptor = SystemFile.open(path, O_RDONLY)
-        guard descriptor >= 0 else { return nil }
-        defer { close(descriptor) }
-        var contents: [UInt8] = []
-        return SystemFile.readAll(descriptor, into: &contents) == .loaded ? contents : nil
+        try? FileIO.contents(of: path, limit: TrustedRoots.maximumCertificateByteCount)
     }
 }

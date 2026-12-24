@@ -38,6 +38,7 @@ let package = Package(
                 "SwurlRequester",
                 .product(name: "SwurlCore", package: "swurl"),
                 .product(name: "Bytes", package: "Bytes"),
+                .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "HTTPBytes", package: "HTTPBytes"),
                 .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),

@@ -1,3 +1,4 @@
+internal import Bytes
 internal import Darwin
 
 /// curl 8.24's default progress meter, as text to write to standard error.
@@ -79,12 +80,12 @@ public struct ProgressMeter: Sendable {
         if !wroteHeader {
             wroteHeader = true
             if resumeOffset != 0 {
-                output.append("** Resuming transfer from byte position ")
-                output.appendDecimal(resumeOffset)
+                output.append(ascii: "** Resuming transfer from byte position ")
+                output.append(asciiDecimal: resumeOffset)
                 output.append(0x0A)
             }
-            output.append("  % Total    % Received % Xferd  Average Speed  Time    Time    Time   Current\n")
-            output.append("                                 Dload  Upload  Total   Spent   Left   Speed\n")
+            output.append(ascii: "  % Total    % Received % Xferd  Average Speed  Time    Time    Time   Current\n")
+            output.append(ascii: "                                 Dload  Upload  Total   Spent   Left   Speed\n")
         }
         let downloadSpeed = Self.speed(downloaded, elapsed)
         let uploadSpeed = Self.speed(uploaded, elapsed)
@@ -129,14 +130,14 @@ public struct ProgressMeter: Sendable {
 
     /// `%3d `.
     private mutating func column(_ percent: Int) {
-        output.appendDecimal(percent, width: 3, fill: 0x20)
+        output.append(asciiDecimal: percent, minimumWidth: 3, fill: 0x20)
         output.append(0x20)
     }
 
     /// Six columns: the count, or `xx.yyk` and `xxx.yM` in units of 1024.
     private mutating func size(_ count: Int) {
         if count < 100_000 {
-            output.appendDecimal(count, width: 6, fill: 0x20)
+            output.append(asciiDecimal: count, minimumWidth: 6, fill: 0x20)
             return
         }
         var bytes = count
@@ -149,13 +150,13 @@ public struct ProgressMeter: Sendable {
         }
         let rest = bytes % 1024
         if whole <= 99 {
-            output.appendDecimal(whole, width: 2, fill: 0x20)
+            output.append(asciiDecimal: whole, minimumWidth: 2, fill: 0x20)
             output.append(0x2E)
-            output.appendDecimal(rest * 100 / 1024, width: 2)
+            output.append(asciiDecimal: rest * 100 / 1024, minimumWidth: 2)
         } else {
-            output.appendDecimal(whole, width: 3, fill: 0x20)
+            output.append(asciiDecimal: whole, minimumWidth: 3, fill: 0x20)
             output.append(0x2E)
-            output.appendDecimal(rest * 10 / 1024)
+            output.append(asciiDecimal: rest * 10 / 1024)
         }
         let units: InlineArray<6, UInt8> = [0x6B, 0x4D, 0x47, 0x54, 0x50, 0x45]
         output.append(units[unit])
@@ -164,48 +165,48 @@ public struct ProgressMeter: Sendable {
     /// Seven columns, blank for nothing.
     private mutating func time(_ seconds: Int) {
         guard seconds > 0 else {
-            output.append("       ")
+            output.append(ascii: "       ")
             return
         }
         var hours = seconds / 3600
         if hours <= 99 {
             let minutes = (seconds - hours * 3600) / 60
             if hours > 9 {
-                output.appendDecimal(hours)
-                output.append("h ")
-                output.appendDecimal(minutes, width: 2)
-                output.append("m")
+                output.append(asciiDecimal: hours)
+                output.append(ascii: "h ")
+                output.append(asciiDecimal: minutes, minimumWidth: 2)
+                output.append(ascii: "m")
                 return
             }
             if hours != 0 {
-                output.appendDecimal(hours)
-                output.append(":")
+                output.append(asciiDecimal: hours)
+                output.append(ascii: ":")
             } else {
-                output.append("  ")
+                output.append(ascii: "  ")
             }
-            output.appendDecimal(minutes, width: 2)
-            output.append(":")
-            output.appendDecimal(seconds % 60, width: 2)
+            output.append(asciiDecimal: minutes, minimumWidth: 2)
+            output.append(ascii: ":")
+            output.append(asciiDecimal: seconds % 60, minimumWidth: 2)
             return
         }
         let days = seconds / 86400
         hours = (seconds - days * 86400) / 3600
         if days <= 99 {
-            output.appendDecimal(days, width: 2, fill: 0x20)
-            output.append("d ")
-            output.appendDecimal(hours, width: 2)
-            output.append("h")
+            output.append(asciiDecimal: days, minimumWidth: 2, fill: 0x20)
+            output.append(ascii: "d ")
+            output.append(asciiDecimal: hours, minimumWidth: 2)
+            output.append(ascii: "h")
         } else if days <= 999 {
-            output.appendDecimal(days, width: 6, fill: 0x20)
-            output.append("d")
+            output.append(asciiDecimal: days, minimumWidth: 6, fill: 0x20)
+            output.append(ascii: "d")
         } else if days / 30 <= 999 {
-            output.appendDecimal(days / 30, width: 6, fill: 0x20)
-            output.append("m")
+            output.append(asciiDecimal: days / 30, minimumWidth: 6, fill: 0x20)
+            output.append(ascii: "m")
         } else if days / 365 <= 99999 {
-            output.appendDecimal(days / 365, width: 6, fill: 0x20)
-            output.append("y")
+            output.append(asciiDecimal: days / 365, minimumWidth: 6, fill: 0x20)
+            output.append(ascii: "y")
         } else {
-            output.append(">99999y")
+            output.append(ascii: ">99999y")
         }
     }
 }
@@ -260,9 +261,9 @@ public struct ProgressBar: Sendable {
             var tenths = Int((percent * 10).rounded(.down))
             let excess = (-(Double(tenths) + 0.5)).addingProduct(percent, 10)
             if excess > 0 || (excess == 0 && tenths & 1 == 1) { tenths += 1 }
-            output.appendDecimal(tenths / 10, width: 3, fill: 0x20)
+            output.append(asciiDecimal: tenths / 10, minimumWidth: 3, fill: 0x20)
             output.append(0x2E)
-            output.appendDecimal(tenths % 10)
+            output.append(asciiDecimal: tenths % 10)
             output.append(0x25)
         }
         previous = point

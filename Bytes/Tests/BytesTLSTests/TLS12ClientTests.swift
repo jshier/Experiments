@@ -40,7 +40,7 @@ private func editing(_ type: TLSHandshakeType, _ options: TLS12TestServer.Option
 private func extensions(_ list: [(UInt16, [UInt8])]) -> TLS12TestServer.Options {
     editing(.serverHello) { body in
         body.removeSubrange(serverHelloExtensions...)
-        body.appendVector(Byte2.self) { block in
+        body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { block in
             for (type, contents) in list {
                 block.appendExtension(type) { $0 += contents }
             }
@@ -262,7 +262,7 @@ private func outcome(_ options: TLS12TestServer.Options, _ configuration: TLSCli
         func certificate(_ entries: @escaping @Sendable (inout [UInt8]) -> Void) -> TLS12TestServer.Options {
             editing(.certificate) { body in
                 body = []
-                body.appendVector(Byte3.self, entries)
+                body.append(sectionPrefixedBy: Byte3.self, .bigEndian, entries)
             }
         }
         func exchange(_ options: TLS12TestServer.Options = .init(), _ edit: @escaping @Sendable (inout [UInt8]) -> Void) -> TLS12TestServer.Options {
@@ -687,6 +687,26 @@ private func connect(_ peer: inout Peer, recordLimit: UInt64? = nil) throws -> T
         }
         var trickled = makeConnection()
         #expect(try trickled.take(bytes, by: 1) == Array("hello".utf8))
+    }
+
+    /// A server may hang up while its certificate is looked at: accepting it then finds the connection over, and refusing it does nothing.
+    @Test(arguments: [true, false]) func theCertificateIsJudgedTooLate(_ hangsUp: Bool) throws {
+        let recording = try Recording()
+        var client = makeConnection(), waiting = Array(recording.bytes[..<recording.first])
+        _ = try client.received(&waiting)
+        #expect(client.status == .certificateDecision)
+        let error: TLSClientError
+        if hangsUp {
+            #expect(throws: TLSClientError.truncated) { try client.receiveEnd() }
+            error = .truncated
+        } else {
+            client.close()
+            error = .failed(.userCanceled)
+        }
+        #expect(throws: error) { try client.acceptCertificate() }
+        client.rejectCertificate(.unknownCA)
+        #expect(throws: error) { try client.receiveEnd() }
+        #expect(client.status == .failed)
     }
 
     static func truncated(shard: Int) throws {

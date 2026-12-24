@@ -1,3 +1,4 @@
+import BytesTestSupport
 import Darwin
 import Synchronization
 
@@ -21,13 +22,7 @@ final class DatagramRelay: Sendable {
         var ends: [Int32] = [0, 0]
         guard pipe(&ends) == 0 else { throw ScriptedServer.Failure(call: "pipe", code: errno) }
         wake = (ends[0], ends[1])
-        var thread: pthread_t?
-        let code = pthread_create(&thread, nil, { context in
-            Unmanaged<DatagramRelay>.fromOpaque(context).takeRetainedValue().run()
-            return nil
-        }, Unmanaged.passRetained(self).toOpaque())
-        guard code == 0, let thread else { throw ScriptedServer.Failure(call: "pthread_create", code: code) }
-        pthread_detach(thread)
+        LoopbackServer.detach { [self] in run() }
     }
 
     func stop() {

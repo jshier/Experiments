@@ -38,7 +38,7 @@ func aesdRound(_ state: SIMD16<UInt8>, _ key: SIMD16<UInt8>) -> SIMD16<UInt8> {
 /// var counter = AES.Counter(littleEndianFrom: 1)         // WinZip AES's
 /// aes.counterMode(ciphertext, into: &plaintext, counter: &counter)
 /// ```
-public struct AES: Sendable {
+public struct AES: Sendable, BitwiseCopyable {
     /// The round keys: one per round and one more, 11, 13, or 15.
     @export(implementation) var roundKeys: InlineArray<15, SIMD16<UInt8>>
     /// The number of rounds: 10, 12, or 14.
@@ -86,6 +86,10 @@ public struct AES: Sendable {
         bitslicedKeys = AESBitsliced.roundKeys(keys, rounds: rounds)
         #endif
     }
+
+    /// Clears the key schedule with a store the optimizer keeps: once the key is of no use any more. The cipher can't be
+    /// used afterwards; copies of it aren't reached.
+    public mutating func wipe() { secureZero(&self) }
 
     /// The S-box applied to each byte of `word`, constant-time.
     ///
@@ -266,9 +270,9 @@ public struct AES: Sendable {
     // MARK: Counter mode
 
     /// A counter block for ``counterMode(_:into:counter:)``: its next value, and how it counts.
-    public struct Counter: Sendable {
+    public struct Counter: Sendable, BitwiseCopyable {
         /// How the block counts.
-        @usableFromInline enum Layout: Sendable {
+        @usableFromInline enum Layout: Sendable, BitwiseCopyable {
             /// The whole block, a 128-bit little-endian counter (WinZip).
             case littleEndian128
             /// The last four bytes, big-endian, wrapping (GCM).

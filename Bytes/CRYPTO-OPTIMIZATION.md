@@ -1229,12 +1229,15 @@ _ = try opener.transform(records.bytes, into: &plaintext, flush: .none)
 <!-- src: TLS.swift applicationKeys; TLSRecord.swift TLSRecordSealer/TLSRecordOpener public members -->
 
 **From one buffer into the other.** A record's content starts in the caller's memory and ends, encrypted, in the record, so
-sealing needs no copy before the cipher: the stitched loop reads the content and writes the record. Only what has to be
+sealing a long one needs no copy before the cipher: the stitched loop reads the content and writes the record. Only what has to be
 there already (the content type, the padding, and fewer than 128 bytes of content after the last whole group) is written
 into the record first and encrypted in place. Opening works the same way from the record into the plaintext buffer, and
 changes what a forgery leaves behind. The record is never written, so there is nothing to restore. Whatever was decrypted
 into the plaintext buffer before the tag was checked (the whole groups of eight blocks) is overwritten with zeros before
-`open` throws, so the buffer holds nothing of the plaintext; as with `open` in place
+`open` throws, so the buffer holds nothing of the plaintext. Short records are copied first, up to 64 bytes to seal and
+under 128 to open, because the path for short messages works in place and is quicker
+([§3.2.4](#324-short-messages-and-tails)); a forged one that short is never decrypted, and leaves its ciphertext in the
+plaintext buffer. As with `open` in place
 ([§3.2.3](#323-open-in-one-pass-with-a-restore)), don't read it from elsewhere while the call runs. TLS 1.2 records work the
 same way, and ChaCha20-Poly1305 suites still copy and then work in place.
 <!-- src: AESGCM.swift seal(copying:to:…), open(copying:to:…); AEAD.swift default seal/open(copying:) (ChaCha20Poly1305); TLSRecord.swift TLSRecordProtection.seal/open; TLS12Record.swift (aead.seal(copying:), aead.open(copying:)); CryptoComparison/RESULTS.md "2026-12-23: AES-GCM past the assembly" -->
@@ -2460,7 +2463,7 @@ On the M1 Max, `open` at 16 KB and 1 MB takes 0.70–0.76 of BoringSSL's time wi
 
 **Opening into another buffer.** Where the ciphertext and the plaintext are different memory, as for a TLS record
 ([§2.8](#28-tls-13)), there is nothing to restore: a forgery's decrypted bytes are overwritten with zeros before the call
-throws.<!-- src: AESGCM.swift open(copying:to:…) -->
+throws. Under 128 bytes the tag is checked before anything is decrypted, so what a forgery leaves there is the ciphertext.<!-- src: AESGCM.swift open(copying:to:…) -->
 
 **How it is tested.** Forgeries of every kind at 16 lengths and three key sizes, and every Wycheproof vector with its
 tag forged, must leave the buffer byte for byte as it was.<!-- src: Bytes/Benchmarks/RESULTS.md "Crypto cleanup (2026-11-19)", bullet "AES-GCM open in one pass" -->
@@ -2543,6 +2546,23 @@ applied to a block's padding. Poly1305 uses the same function for its last block
 | 127 | 344 → 137 | 319 → 115 |
 | 1,350 (a TLS record) | 806 → 682 | 802 → 665 |
 <!-- src: Bytes/Benchmarks/RESULTS.md "AES-GCM's tail: nine steps written out, not a loop" -->
+
+**Short records, from one buffer into another.** `seal(copying:to:)` and `open(copying:to:)`, which TLS records use, had
+only the general path, so a record of a few bytes missed the register path above. Copying the bytes first and working in
+place turned out quicker for the shortest ones. Nanoseconds on the M1 Max for a whole TLS 1.3 record, its
+header and nonce included, by the size of its content, before → after (p50):
+
+| Bytes | Seal, AES-128 | Seal, AES-256 | Open, AES-128 | Open, AES-256 |
+|--:|--:|--:|--:|--:|
+| 16 | 42.4 → 33.7 | 48.5 → 35.8 | 57.3 → 49.5 | 57.5 → 50.0 |
+| 40 | 52.6 → 42.4 | 56.1 → 45.7 | 59.0 → 50.1 | 59.5 → 51.6 |
+| 100 | 51.6 → 52.5 | 57.2 → 57.8 | 72.8 → 63.9 | 74.9 → 68.3 |
+| 200 | 70.5 → 70.9 | 81.5 → 80.6 | 84.3 → 81.5 | 90.4 → 87.2 |
+
+Sealing copies up to 64 bytes and opening under 128, the content type's byte counted. Sealing 100 and 200 bytes by way of a copy took 3 to 5% more, so
+those keep the general path. The runs weren't interleaved: opening 200 bytes, whose code didn't change, came out 3%
+faster, so differences of that size say nothing. The constant-time gates give the same result as before.
+<!-- src: Bytes/Benchmarks/RESULTS.md "2026-12-24: short TLS records"; AESGCM.swift seal(copying:to:…), open(copying:to:…) -->
 
 **When not to.** There is nothing for the caller to choose. The code picks by length: an empty message encrypts its one
 block beside the hash's reduction, up to 64 bytes stay in registers, and other short messages and tails go through the
@@ -6763,6 +6783,7 @@ Each was measured and lost, or was not pursued for a stated reason.
 | P-256 doubling by dbl-2001-b (3M + 5S) | 16 additions and subtractions; 390 against 367 cycles, 6% slower | not stated |
 | P-256 full addition by add-2007-bl (11M + 5S) | 13 additions and subtractions; 8% slower | not stated |
 | AES-GCM: the last group taken with the tag at every multiple of 128 bytes | rejected | M1 Max |
+| AES-GCM from one buffer into another: copying first and sealing in place, at 100 and 200 bytes | 3–5% slower; kept up to 64 bytes, where it takes a fifth less time | M1 Max |
 | AES-CTR with 16 blocks in flight, against 12 | 9% fewer cycles for 1 MB with AES-128, as many with AES-256, with keys reloaded from the stack; not kept | M1 Max |
 | Another order for SHA's schedule instructions; Keccak's rounds interleaved with their spills; BoringSSL's rolling reduction | rejected | M1 Max |
 | Keccak: two rounds an iteration | 503 cycles for two states against 490 with four | M1 Max |

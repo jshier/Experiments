@@ -4566,3 +4566,21 @@ Numbers: `CryptoComparison/RESULTS.md`, `swurl/RESULTS.md`. Plan: `Writeups/Cryp
 - **Alternate the order, not only the programs.** 1,000 handshakes had the new program 35% slower, always second; with the order alternating it was faster.
 - **A copy of a tree may hold links into it.** A survey's "clone" was made with `rsync`, which copied `Sources`, a symbolic link to the live tree: an experiment in it changed three live files, and the report said nothing had been edited. Look for links in a clone
   (`find CLONE -type l`), and after every read-only agent for files newer than its start in the live tree (`find … -newermt`).
+
+## Shared API for swurl, TLS, and the archives (2026-12-24)
+
+Plan and outcome: `Writeups/Shared-API-Plan-2026-12-24.md`.
+
+- **macOS' `inet_pton` is looser than it says**: it takes zeros in front (`127.0.0.01`), IPv6 groups over four digits, and zones
+  (`fe80::1%en0`, the scope put inside the address). Bytes' `IPAddress` is strict; what a user types goes on to `getaddrinfo` with
+  `AI_NUMERICHOST`.
+- **curl never resends over HTTP/2 after a clean end** (exit 16, not even a GET), and resends any method after a reset. A survey said
+  otherwise from reading: probe each case.
+- **A struct's `deinit` can't clear its own fields** (`self` is immutable there): secrets that have to go with their owner belong in a
+  class (`SecretBytes`), or are cleared by a method called at the end.
+- **Clearing secrets at the end of a connection breaks calls that come late**: `acceptCertificate()` after the peer hung up found
+  nothing left and trapped. A state that ends early needs a test for every call that may still come.
+- **A generic function over `Array` closures that isn't inlinable** added 11 symbols and about 0.3 M instructions to swurl's launch;
+  `@export(implementation)` removed them.
+- **Wall-clock limits fail under load**: with several builds running, tests that pass alone failed, curl's own among them. Rerun alone,
+  and compare with an unchanged clone before looking for a cause.

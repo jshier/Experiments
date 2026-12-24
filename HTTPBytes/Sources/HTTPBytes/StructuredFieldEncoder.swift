@@ -336,16 +336,7 @@ public enum HTTPStructuredFieldEncoder {
     /// An integer's digits, with `-` if it's negative.
     @inlinable
     static func integer(_ value: Int64, to writer: inout AlignedBytesWriter) throws(BytesError) {
-        if value < 0 { try writer.write("-") }
-        var digits = InlineArray<20, UInt8>(repeating: 0)
-        var index = 20
-        var rest = value.magnitude
-        repeat {
-            index &-= 1
-            digits[index] = 0x30 &+ UInt8(truncatingIfNeeded: rest % 10)
-            rest /= 10
-        } while rest != 0
-        try writer.write(digits.span.bytes.extracting(index..<20))
+        try writer.write(asciiDecimal: Int(value))
     }
 
     /// A decimal's integer digits, `.`, and 1 to 3 fractional digits (trailing zeros dropped, one kept).
@@ -444,10 +435,8 @@ public enum HTTPStructuredFieldEncoder {
                     continue
                 }
             }
-            let digits = (byte &>> 4, byte & 0xF)
             try writer.write("%")
-            try writer.write(digits.0 < 10 ? 0x30 &+ digits.0 : 0x57 &+ digits.0)
-            try writer.write(digits.1 < 10 ? 0x30 &+ digits.1 : 0x57 &+ digits.1)
+            try writer.write(byte, asciiHexDigits: 2)
         }
         try writer.write("\"")
     }

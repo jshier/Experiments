@@ -1,3 +1,4 @@
+internal import Bytes
 public import HTTPBytes
 
 /// How a message's body is delimited (RFC 9112 §6.3).
@@ -75,7 +76,7 @@ public struct HTTP1Framing: Sendable {
 
     @usableFromInline
     mutating func observeExpect(_ value: RawSpan) {
-        if HTTPToken.equalsIgnoringCase(value, "100-continue") { hasExpectContinue = true }
+        if value.equalsIgnoringASCIICase("100-continue") { hasExpectContinue = true }
     }
 
     @usableFromInline
@@ -96,12 +97,12 @@ public struct HTTP1Framing: Sendable {
             // A coding's name, before any parameters.
             let name = HTTPToken.prefix(element, upTo: 0x3B)
             if endsInChunked { chunkedNotLast = true }
-            if HTTPToken.equalsIgnoringCase(name, "chunked") {
+            if name.equalsIgnoringASCIICase("chunked") {
                 endsInChunked = true
             } else {
                 endsInChunked = false
                 hasOtherCodings = true
-                if !HTTPToken.equalsIgnoringCase(name, "identity") { hasUnknownCodings = true }
+                if !name.equalsIgnoringASCIICase("identity") { hasUnknownCodings = true }
             }
         }
     }
@@ -109,9 +110,9 @@ public struct HTTP1Framing: Sendable {
     @usableFromInline
     mutating func observeConnection(_ value: RawSpan) {
         HTTPList.forEachElement(of: value) { option in
-            if HTTPToken.equalsIgnoringCase(option, "close") { requestsClose = true }
-            else if HTTPToken.equalsIgnoringCase(option, "keep-alive") { requestsKeepAlive = true }
-            else if HTTPToken.equalsIgnoringCase(option, "upgrade") { requestsUpgrade = true }
+            if option.equalsIgnoringASCIICase("close") { requestsClose = true }
+            else if option.equalsIgnoringASCIICase("keep-alive") { requestsKeepAlive = true }
+            else if option.equalsIgnoringASCIICase("upgrade") { requestsUpgrade = true }
         }
     }
 

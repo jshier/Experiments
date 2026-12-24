@@ -289,14 +289,6 @@ package func withMLKEMMemory<let count: Int, R>(_ vectors: inout InlineArray<cou
     }
 }
 
-/// Clears vectors that held a secret, with a store the optimizer keeps.
-@inline(__always)
-func secureZero<let count: Int>(_ vectors: inout InlineArray<count, MLKEMLanes>) {
-    var span = vectors.mutableSpan
-    // Unsafe: the span's own bytes, within the closure.
-    span.withUnsafeMutableBufferPointer { unsafe secureZero(UnsafeMutableRawBufferPointer($0)) }
-}
-
 /// A table of constants read eight at a time, its bounds checked in debug builds only.
 @safe
 struct MLKEMTable {

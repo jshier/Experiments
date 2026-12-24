@@ -1,5 +1,6 @@
 internal import Bytes
 public import BytesAsync
+internal import BytesCrypto
 import Disk
 
 public extension ZipArchive {
@@ -70,7 +71,8 @@ public extension ZipArchive {
 
     /// Whether `password` passes the check in `payload`'s first bytes.
     private static func passwordMatches(_ password: String, for entry: ZipEntry, _ encryption: ZipEncryption, payload: RawSpan) -> Bool {
-        let key = Array(password.utf8)
+        var key = Array(password.utf8)
+        defer { secureZero(&key) }
         switch encryption {
         case .traditional:
             guard payload.byteCount >= TraditionalCipher.headerSize else { return false }

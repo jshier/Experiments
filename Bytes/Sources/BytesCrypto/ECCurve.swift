@@ -251,7 +251,7 @@ package enum P384Curve: PrimeCurve {
 // MARK: - Affine points
 
 /// A point (x, y) on the curve, never the identity, coordinates in Montgomery form.
-struct AffinePoint<C: PrimeCurve>: Sendable {
+struct AffinePoint<C: PrimeCurve>: Sendable, BitwiseCopyable {
     var x: C.Field
     var y: C.Field
 

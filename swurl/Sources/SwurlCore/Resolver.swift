@@ -66,7 +66,7 @@ enum Resolver {
     static func addresses(
         of host: [UInt8], port: UInt16, options: ConnectionOptions, deadline: Deadline, lookUp service: (() throws(Failure) -> [SocketAddress])? = nil
     ) throws(Failure) -> [SocketAddress] {
-        for entry in options.overrides where entry.port == port && (HTTPToken.equalsIgnoringCase(entry.host.span.bytes, host.span.bytes) || entry.host == [UInt8(ascii: "*")]) {
+        for entry in options.overrides where entry.port == port && (entry.host.span.bytes.equalsIgnoringASCIICase(host.span.bytes) || entry.host == [UInt8(ascii: "*")]) {
             let found = entry.addresses.compactMap { SocketAddress(numeric: $0, port: port) }.filter { allows($0, options.family) }
             guard !found.isEmpty else { throw .notFound }
             return found
@@ -100,15 +100,23 @@ enum Resolver {
 
     /// `localhost`, `x.localhost`, either with a trailing dot.
     static func isLocalhost(_ host: [UInt8]) -> Bool {
-        let end = host.last == UInt8(ascii: ".") ? host.count - 1 : host.count
-        guard end >= 9, HTTPToken.equalsIgnoringCase(host.span.bytes.extracting(end - 9..<end), "localhost") else { return false }
-        return end == 9 || host[end - 10] == UInt8(ascii: ".")
+        let name = HTTPHost.withoutTrailingDot(host.span.bytes), count = name.byteCount
+        guard count >= 9, name.extracting(droppingFirst: count - 9).equalsIgnoringASCIICase("localhost") else { return false }
+        return count == 9 || name.byte(at: count - 10) == UInt8(ascii: ".")
+    }
+
+    /// The address `host` is in a form that takes the system to read: with a zone (`fe80::1%en0`), whose number is the system's.
+    static func numericAddress(_ host: borrowing [UInt8], port: UInt16) -> SocketAddress? {
+        var name = host.map { CChar(bitPattern: $0) }
+        name.append(0)
+        return lookUp(name, port: port, family: AF_UNSPEC, flags: AI_NUMERICHOST)?.first
     }
 
     /// `getaddrinfo`, blocking; `nil` when it finds nothing.
-    private static func lookUp(_ name: [CChar], port: UInt16, family: Int32) -> [SocketAddress]? {
+    private static func lookUp(_ name: [CChar], port: UInt16, family: Int32, flags: Int32 = 0) -> [SocketAddress]? {
         // Unsafe: a structure with pointers, all nil. Safe: `getaddrinfo` reads only the fields set here.
         var hints = unsafe addrinfo()
+        unsafe hints.ai_flags = flags
         unsafe hints.ai_family = family
         unsafe hints.ai_socktype = SOCK_STREAM
         var list: UnsafeMutablePointer<addrinfo>?

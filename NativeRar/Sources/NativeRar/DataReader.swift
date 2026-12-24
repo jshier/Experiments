@@ -390,7 +390,11 @@ struct DataReader: ~Copyable {
         plainEnd = 0
         carryCount = 0
         needsMoreInput = false
-        cipher = nil
+        if cipher != nil {
+            // The last entry's keys.
+            secureZero(&cipher)
+            cipher = nil
+        }
         if data.isEncrypted {
             guard let decryption = archive.decryption(index) else {
                 finished = true

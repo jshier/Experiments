@@ -91,7 +91,7 @@ public struct HTTPCacheControl: Sendable, Hashable {
 
     @inlinable
     mutating func apply(_ name: RawSpan, _ argument: RawSpan?, _ escapes: Bool) {
-        func named(_ text: StaticString) -> Bool { HTTPToken.equalsIgnoringCase(name, text) }
+        func named(_ text: StaticString) -> Bool { name.equalsIgnoringASCIICase(text) }
         switch name.byteCount {
         case 6:
             if named("public") { isPublic = true }

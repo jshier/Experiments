@@ -128,33 +128,35 @@ public struct PKCS12: Sendable {
             let derivation = try parameters.readASN1Contents(.sequence)
             var scheme = try parameters.readASN1(.sequence)
             let hash = try scheme.readASN1Contents(.objectIdentifier)
-            if ASN1ObjectIdentifier.hmacWithSHA256.matches(hash) { return try Self.isValid(SHA256.self, contents, keyFrom: derivation, &password, expected) }
-            if ASN1ObjectIdentifier.hmacWithSHA384.matches(hash) { return try Self.isValid(SHA384.self, contents, keyFrom: derivation, &password, expected) }
-            if ASN1ObjectIdentifier.hmacWithSHA512.matches(hash) { return try Self.isValid(SHA512.self, contents, keyFrom: derivation, &password, expected) }
-            throw .invalidValue
+            // (RFC 9579 has SHA-1's HMAC not taken.)
+            guard let algorithm = HashAlgorithm(hmacIdentifier: hash), algorithm != .sha1 else { throw .invalidValue }
+            return try isValid(algorithm, contents, keyFrom: derivation, &password, expected)
         }
         try password.spend(iterations)
         let wide = password.wide
-        func isValid<H: HashFunction>(_: H.Type) -> Bool {
-            var key = PasswordEncryption.derive(H.self, .mac, wide, salt: salt, iterations, count: H.digestByteCount)
-            defer { secureZero(&key) }
-            return Self.isValid(H.self, contents, key: key.span.bytes, expected)
+        guard let algorithm = HashAlgorithm(hashIdentifier: identifier) else { throw .invalidValue }
+        func key<H: HashFunction>(_: H.Type) -> [UInt8] {
+            PasswordEncryption.derive(H.self, .mac, wide, salt: salt, iterations, count: H.digestByteCount)
         }
-        if ASN1ObjectIdentifier.sha1.matches(identifier) { return isValid(SHA1.self) }
-        if ASN1ObjectIdentifier.sha224.matches(identifier) { return isValid(SHA224.self) }
-        if ASN1ObjectIdentifier.sha256.matches(identifier) { return isValid(SHA256.self) }
-        if ASN1ObjectIdentifier.sha384.matches(identifier) { return isValid(SHA384.self) }
-        if ASN1ObjectIdentifier.sha512.matches(identifier) { return isValid(SHA512.self) }
-        throw .invalidValue
+        var key = switch algorithm {
+        case .sha1: key(SHA1.self)
+        case .sha224: key(SHA224.self)
+        case .sha256: key(SHA256.self)
+        case .sha384: key(SHA384.self)
+        case .sha512: key(SHA512.self)
+        case .md5, .sha512_256: throw BytesError.invalidValue // (No identifier says so.)
+        }
+        defer { secureZero(&key) }
+        return isValid(algorithm, contents, key: key.span.bytes, expected)
     }
 
     /// PBMAC1's, its key as long as the derivation says, as it has to (RFC 9579, 6).
-    private static func isValid<H: HashFunction>(
-        _: H.Type, _ contents: RawSpan, keyFrom derivation: RawSpan, _ password: inout PasswordEncryption.Password, _ expected: RawSpan
+    private static func isValid(
+        _ algorithm: HashAlgorithm, _ contents: RawSpan, keyFrom derivation: RawSpan, _ password: inout PasswordEncryption.Password, _ expected: RawSpan
     ) throws(BytesError) -> Bool {
-        var algorithm = AlignedBytesReader(derivation)
-        _ = try algorithm.readASN1Contents(.objectIdentifier)
-        var parameters = try algorithm.readASN1(.sequence)
+        var reader = AlignedBytesReader(derivation)
+        _ = try reader.readASN1Contents(.objectIdentifier)
+        var parameters = try reader.readASN1(.sequence)
         _ = try (parameters.readASN1Contents(.octetString), parameters.readASN1SmallInteger())
         let count = try parameters.readASN1SmallInteger()
         guard (16...128).contains(count) else { throw .invalidValue }
@@ -167,14 +169,11 @@ public struct PKCS12: Sendable {
             var bytes = MutableRawSpan(mutating: &span)
             try PasswordEncryption.deriveKey(&derivation, password: &password, into: &bytes)
         }
-        return isValid(H.self, contents, key: key.span.bytes, expected)
+        return isValid(algorithm, contents, key: key.span.bytes, expected)
     }
 
-    private static func isValid<H: HashFunction>(_: H.Type, _ contents: RawSpan, key: RawSpan, _ expected: RawSpan) -> Bool {
-        var hmac = HMAC<H>(key: key), code = InlineArray<64, UInt8>(repeating: 0), span = code.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
-        hmac.update(contents)
-        hmac.finalize(into: &bytes)
-        return expected.byteCount == H.digestByteCount && constantTimeEquals(bytes.bytes.extracting(first: H.digestByteCount), expected)
+    private static func isValid(_ algorithm: HashAlgorithm, _ contents: RawSpan, key: RawSpan, _ expected: RawSpan) -> Bool {
+        let code = algorithm.authenticationCode(for: contents, key: key)
+        return expected.byteCount == code.byteCount && constantTimeEquals(code.bytes, expected)
     }
 }

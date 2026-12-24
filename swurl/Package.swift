@@ -53,6 +53,8 @@ let package = Package(
                 .product(name: "HTTP2", package: "HTTPBytes"),
                 .product(name: "HTTP3", package: "HTTPBytes"),
                 .product(name: "HTTPPayload", package: "HTTPBytes"),
+                // Files read and replaced whole.
+                .product(name: "FileBytes", package: "Bytes"),
             ],
             swiftSettings: strictSettings
         ),
@@ -64,6 +66,7 @@ let package = Package(
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesBase64", package: "Bytes"),
                 .product(name: "HTTPBytes", package: "HTTPBytes"),
+                .product(name: "FileBytes", package: "Bytes"),
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "ArgumentParserMacros", package: "swift-argument-parser"),
             ],

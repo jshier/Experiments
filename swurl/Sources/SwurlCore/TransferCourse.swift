@@ -133,7 +133,7 @@ struct TransferCourse: ~Copyable {
         let mayUseHTTP3 = usualHTTP3 != .never || options.acceptsAlternativeHTTP3
         let allowed = mayUseHTTP3 && options.proxy == nil && options.socks == nil ? usual + [.http3] : usual.filter { $0 != .http3 }
         guard let service = alternatives.alternative(to: current.host, current.port, from: usual, allowing: allowed) else { return }
-        if service.port == current.port, HTTPToken.equalsIgnoringCase(service.host.span.bytes, current.host) {
+        if service.port == current.port, service.host.span.bytes.equalsIgnoringASCIICase(current.host) {
             if service.version == .http3, usualHTTP3 == .never { options.http3 = .preferred }
             return
         }
@@ -210,7 +210,7 @@ struct TransferCourse: ~Copyable {
         } catch {
             guard options.redirects.follows else { return false }
             // Schemes curl knows and doesn't follow a redirect to.
-            if error == .unsupportedScheme, let scheme = HTTPURL.scheme(of: location.span.bytes), HTTPToken.equalsIgnoringCase(scheme, "file") {
+            if error == .unsupportedScheme, let scheme = HTTPURL.scheme(of: location.span.bytes), scheme.equalsIgnoringASCIICase("file") {
                 throw TransferError(.unsupportedProtocol, "Protocol \"file\" is disabled (in redirect)")
             }
             throw TransferError(error == .unsupportedScheme ? .unsupportedProtocol : .malformedURL,

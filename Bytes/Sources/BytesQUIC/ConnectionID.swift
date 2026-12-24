@@ -30,11 +30,5 @@ package struct QUICConnectionID: Equatable, Sendable {
 
     package static func ==(a: Self, b: Self) -> Bool { a.matches(b.bytes) }
 
-    package func matches(_ other: RawSpan) -> Bool {
-        guard other.byteCount == count else { return false }
-        for index in 0..<count where storage[index] != other.byte(at: index) {
-            return false
-        }
-        return true
-    }
+    package func matches(_ other: RawSpan) -> Bool { bytes.bytesEqual(other) }
 }

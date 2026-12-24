@@ -1,4 +1,3 @@
-public import Bytes
 public import HTTPBytes
 
 /// How the encoder may use the dynamic table for a field: the core's ``HTTPFieldIndexingStrategy``, shared with QPACK.
@@ -123,8 +122,8 @@ public struct HPACKEncoder: ~Copyable {
                     let known = field.knownName
                     let written: Bool
                     if let known, removesConnectionSpecificFields, isConnectionSpecificField(known, value: field.value) { continue }
-                    // A known name's bytes are replaced by its lowercase ones if it's written as a literal (`spelling`).
-                    if known == nil, field.name.containsByte(where: Self.uppercaseLetters) {
+                    // A known name's bytes are replaced by its lowercase ones if it's written as a literal (`lowercaseSpelling`).
+                    if known == nil, FieldNameLowercasing.hasUppercase(field.name) {
                         written = encodeFieldLowercasing(field.name, field.value, strategy, &cursor)
                     } else {
                         // One call site: the field encoder is inlined once.
@@ -140,12 +139,6 @@ public struct HPACKEncoder: ~Copyable {
             }
         }
         if ok < 0 { throw .outputTooSmall }
-    }
-
-    /// Lanes that are ASCII uppercase letters.
-    @inlinable @inline(__always)
-    static func uppercaseLetters(_ lanes: ByteLanes) -> ByteMatches {
-        lanes.matching(in: 0x41...0x5A)
     }
 
     /// Encodes a field whose name (one HTTPBytes doesn't know) has uppercase letters: lowercased into the scratch
@@ -298,20 +291,6 @@ public struct HPACKEncoder: ~Copyable {
         return true
     }
 
-    /// A known name's lowercase bytes (``HTTPFieldName/lowercaseBytes``), or `name` if it isn't known: what a literal
-    /// writes as its name. (A store's known name may be spelled as HTTP/1 sent it; matching ignores a known name's
-    /// bytes, and the encoder's own table entries are matched by known name too, so only this write needs them.) Out of
-    /// the way: a known name is written as a string only when neither table has it.
-    @inlinable @inline(__always)
-    static func spelling(_ knownName: UInt8, _ name: UnsafeRawPointer?, _ nameCount: Int) -> (UnsafeRawPointer?, Int) {
-        guard knownName != 0xFF else { return unsafe (name, nameCount) }
-        return HTTPFieldName(tableIndex: knownName).lowercaseBytes.withUnsafeBytes { bytes in
-            // The address escapes the closure, which is safe here: it's the static table of names, a global constant that
-            // lives as long as the program and never changes.
-            (bytes.baseAddress, bytes.count)
-        }
-    }
-
     /// Writes a literal: the first byte's `flags` and the name index in `mask`'s prefix, the name as a string if the
     /// index is 0, then the value.
     @inlinable @inline(__always)
@@ -319,7 +298,8 @@ public struct HPACKEncoder: ~Copyable {
                  _ valueCount: Int, flags: UInt8, mask: Int, _ output: inout FieldEncoderOutput) -> Bool {
         guard output.integer(nameIndex, mask: mask, flags: flags) else { return false }
         if nameIndex == 0 {
-            let (name, nameCount) = unsafe Self.spelling(knownName, name, nameCount)
+            // (A store may spell a known name as HTTP/1 did.)
+            let (name, nameCount) = unsafe HTTPFieldName.lowercaseSpelling(knownName, name, nameCount)
             guard unsafe output.string(name, nameCount, huffman: usesHuffmanCoding) else { return false }
         }
         return unsafe output.string(value, valueCount, huffman: usesHuffmanCoding)

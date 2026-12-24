@@ -460,23 +460,13 @@ public struct QPACKDecoder: ~Copyable {
         guard count >= 2, let base = unsafe base else { return Int(QPACKError.truncated.code) }
         var position = 0
         // Required Insert Count (§4.5.1.1), an 8-bit prefix.
-        var encoded = Int(unsafe base[0])
-        if encoded == 0xFF {
-            encoded = unsafe readPrefixInteger62Continuation(base, count, &position, 0xFF)
-            if encoded < 0 { return Int((encoded == prefixIntegerTruncated ? QPACKError.truncated : .integerOverflow).code) }
-        } else {
-            position = 1
-        }
+        let encoded = unsafe readPrefixInteger(base, count, &position, Int(base[0]), mask: 0xFF, isWide: true)
+        if encoded < 0 { return Int((encoded == prefixIntegerTruncated ? QPACKError.truncated : .integerOverflow).code) }
         guard position < count else { return Int(QPACKError.truncated.code) }
         // Unsafe: an unchecked read. Safe: position < count.
-        let signed = unsafe base[position] & 0x80 != 0
-        var delta = Int(unsafe base[position] & 0x7F)
-        if delta == 0x7F {
-            delta = unsafe readPrefixInteger62Continuation(base, count, &position, 0x7F)
-            if delta < 0 { return Int((delta == prefixIntegerTruncated ? QPACKError.truncated : .integerOverflow).code) }
-        } else {
-            position &+= 1
-        }
+        let first = Int(unsafe base[position]), signed = first & 0x80 != 0
+        let delta = unsafe readPrefixInteger(base, count, &position, first, mask: 0x7F, isWide: true)
+        if delta < 0 { return Int((delta == prefixIntegerTruncated ? QPACKError.truncated : .integerOverflow).code) }
         var required = 0
         if encoded != 0 {
             let fullRange = 2 &* maximumEntries
@@ -571,14 +561,9 @@ public struct QPACKDecoder: ~Copyable {
         let first = Int(unsafe base[position])
         if first >= 0x80 {
             // Indexed field line (§4.5.2): 1 T index(6).
-            var index = first & 0x3F
             var next = position
-            if index == 0x3F {
-                index = unsafe readPrefixInteger62Continuation(base, count, &next, 0x3F)
-                if index < 0 { return fail(index == prefixIntegerTruncated ? .truncated : .integerOverflow) }
-            } else {
-                next &+= 1
-            }
+            let index = unsafe readPrefixInteger(base, count, &next, first, mask: 0x3F, isWide: true)
+            if index < 0 { return fail(index == prefixIntegerTruncated ? .truncated : .integerOverflow) }
             let field: QPACKDecodedField
             if first & 0x40 != 0 {
                 guard index < 99 else { return fail(.invalidIndex) }
@@ -607,14 +592,9 @@ public struct QPACKDecoder: ~Copyable {
         }
         if first >= 0x10 {
             // Indexed field line with post-base index (§4.5.3): 0001 index(4).
-            var index = first & 0x0F
             var next = position
-            if index == 0x0F {
-                index = unsafe readPrefixInteger62Continuation(base, count, &next, 0x0F)
-                if index < 0 { return fail(index == prefixIntegerTruncated ? .truncated : .integerOverflow) }
-            } else {
-                next &+= 1
-            }
+            let index = unsafe readPrefixInteger(base, count, &next, first, mask: 0x0F, isWide: true)
+            if index < 0 { return fail(index == prefixIntegerTruncated ? .truncated : .integerOverflow) }
             let number = reference(self.base &+ index)
             guard number >= 0 else { return fail(.invalidIndex) }
             offset = next
@@ -650,29 +630,16 @@ public struct QPACKDecoder: ~Copyable {
         let used: Int
         if nameReference == 3 {
             let string = unsafe self.string(base, count, &position, mask: mask, scratchOffset: 0)
-            if string.status != 0 { return fail(QPACKError(code: string.status)) }
-            let address = unsafe string.address.unsafelyUnwrapped
-            unsafe name = address
+            if string.status != FieldStringStatus.ok { return fail(Self.error(string.status)) }
+            // Unsafe: an unchecked unwrap. Safe: a string that was read has an address.
+            unsafe name = string.address.unsafelyUnwrapped
             nameCount = string.count
-            used = string.coding == HPACKDecodedStringCoding.raw ? 0 : string.count
-            // Unsafe: a span over the name just decoded, used only for the lookup.
-            let span = unsafe RawSpan(_unsafeStart: address, byteCount: string.count)
-            if let found = HTTPFieldName(lowercase: span) {
-                known = found.index
-                characters = DynamicFieldTableEntry.nameIsValid
-            } else {
-                known = 0xFF
-                characters = HTTPFieldSectionValidator.isValidRegularName(span) ? DynamicFieldTableEntry.nameIsValid : 0
-            }
+            used = string.coding == FieldStringCoding.raw ? 0 : string.count
+            (known, characters) = unsafe lookUpLiteralName(name, nameCount)
         } else {
             used = 0
-            var index = first & mask
-            if index == mask {
-                index = unsafe readPrefixInteger62Continuation(base, count, &position, mask)
-                if index < 0 { return fail(index == prefixIntegerTruncated ? .truncated : .integerOverflow) }
-            } else {
-                position &+= 1
-            }
+            let index = unsafe readPrefixInteger(base, count, &position, first, mask: mask, isWide: true)
+            if index < 0 { return fail(index == prefixIntegerTruncated ? .truncated : .integerOverflow) }
             if nameReference == 1 {
                 guard index < 99 else { return fail(.invalidIndex) }
                 let entry = statics[index]
@@ -697,12 +664,10 @@ public struct QPACKDecoder: ~Copyable {
             }
         }
         let value = unsafe string(base, count, &position, mask: 0x7F, scratchOffset: used)
-        if value.status != 0 { return fail(QPACKError(code: value.status)) }
+        if value.status != FieldStringStatus.ok { return fail(Self.error(value.status)) }
         offset = position
         let address = unsafe value.address.unsafelyUnwrapped
-        if unsafe Self.isValidValue(address, value.count, coding: value.coding) {
-            characters |= DynamicFieldTableEntry.valueIsValid
-        }
+        if value.isValidValue { characters |= DynamicFieldTableEntry.valueIsValid }
         return account(unsafe QPACKDecodedField(
             name: name, nameCount: nameCount, value: address, valueCount: value.count, knownName: known,
             characters: characters, status: neverIndexed ? QPACKDecodedField.neverIndexedField : QPACKDecodedField.field
@@ -717,60 +682,24 @@ public struct QPACKDecoder: ~Copyable {
         return field
     }
 
-    /// Whether a value's characters are valid (RFC 9114 §4.2): for a Huffman-coded one, the decoder said whether it had
-    /// NUL, LF, or CR, so only its ends are checked; a raw one is scanned.
+    /// Where strings are decoded.
+    @inline(__always) var strings: FieldStringScratch { unsafe FieldStringScratch(scratch, limit: scratchLimit) }
+
+    /// A section's string literal at `position` with a `mask` length prefix, moved past: a raw one, too, is held to the
+    /// scratch's limit.
     @inline(__always)
-    static func isValidValue(_ value: UnsafeRawPointer, _ count: Int, coding: UInt8) -> Bool {
-        if coding == HPACKDecodedStringCoding.raw {
-            // Unsafe: a span over the value (in the section or the stream), `count` bytes, used only for the check.
-            return unsafe HTTPFieldSectionValidator.isValidValue(RawSpan(_unsafeStart: value, byteCount: count))
-        }
-        guard coding == HPACKDecodedStringCoding.huffman else { return false }
-        guard count > 0 else { return true }
-        // Unsafe: the value's first and last bytes. Safe: count > 0.
-        let first = unsafe value.load(as: UInt8.self), last = unsafe value.load(fromByteOffset: count &- 1, as: UInt8.self)
-        return first != 0x20 && first != 0x09 && last != 0x20 && last != 0x09
+    func string(_ base: UnsafePointer<UInt8>, _ count: Int, _ position: inout Int, mask: Int, scratchOffset: Int) -> DecodedFieldString {
+        unsafe strings.literal(base, count, &position, mask: mask, isWide: true, at: scratchOffset, limitsRaw: true)
     }
 
-    /// A string literal (RFC 9204 §4.1.2) at `position` with a `mask` length prefix (H at `mask + 1`), moved past: raw,
-    /// its address in the bytes; Huffman-coded, decoded into the scratch buffer at `scratchOffset`. Status 0 or an error's
-    /// code (``QPACKError/fieldSectionTooLarge`` past the scratch's limit; ``QPACKError/truncated`` when the bytes end).
-    @inline(__always)
-    func string(_ base: UnsafePointer<UInt8>, _ count: Int, _ position: inout Int, mask: Int, scratchOffset: Int)
-        -> QPACKDecodedString {
-        guard position < count else { return unsafe QPACKDecodedString(nil, 0, QPACKError.truncated.code) }
-        // Unsafe: an unchecked read. Safe: position < count.
-        let first = Int(unsafe base[position])
-        var length = first & mask
-        if length == mask {
-            length = unsafe readPrefixInteger62Continuation(base, count, &position, mask)
-            if length < 0 {
-                return unsafe QPACKDecodedString(nil, 0, (length == prefixIntegerTruncated ? QPACKError.truncated : .integerOverflow).code)
-            }
-        } else {
-            position &+= 1
+    /// The error of a section's string that couldn't be read.
+    static func error(_ status: UInt8) -> QPACKError {
+        switch status {
+        case FieldStringStatus.truncated: .truncated
+        case FieldStringStatus.integerOverflow: .integerOverflow
+        case FieldStringStatus.invalidHuffmanCode: .invalidHuffmanCode
+        default: .fieldSectionTooLarge
         }
-        guard length <= count &- position else { return unsafe QPACKDecodedString(nil, 0, QPACKError.truncated.code) }
-        // Unsafe: the string's address in the bytes. Safe: `length` bytes from `position` are within them (checked).
-        let start = unsafe UnsafeRawPointer(base + position)
-        position &+= length
-        if first & (mask &+ 1) == 0 {
-            guard length <= scratchLimit else { return unsafe QPACKDecodedString(nil, 0, QPACKError.fieldSectionTooLarge.code) }
-            return unsafe QPACKDecodedString(start, length, 0)
-        }
-        // Unsafe: decodes into the scratch buffer from `scratchOffset`, with its room (the limit and 16 bytes more,
-        // allocated) as the capacity.
-        let room = scratchLimit &+ 16 &- scratchOffset
-        let output = unsafe (scratch + scratchOffset).assumingMemoryBound(to: UInt8.self)
-        let result = unsafe huffmanDecode(input: start, inputCount: length, output: output, capacity: room)
-        if result == huffmanInvalid { return unsafe QPACKDecodedString(nil, 0, QPACKError.invalidHuffmanCode.code) }
-        let decoded = result & (huffmanForbiddenCharacters &- 1)
-        if result < 0 || decoded > scratchLimit &- scratchOffset {
-            return unsafe QPACKDecodedString(nil, 0, QPACKError.fieldSectionTooLarge.code)
-        }
-        var string = unsafe QPACKDecodedString(UnsafeRawPointer(output), decoded, 0)
-        string.coding = result >= huffmanForbiddenCharacters ? HPACKDecodedStringCoding.huffmanWithForbidden : HPACKDecodedStringCoding.huffman
-        return string
     }
 
     // MARK: - The encoder stream
@@ -812,7 +741,7 @@ public struct QPACKDecoder: ~Copyable {
         let first = Int(unsafe base[start])
         var position = start
         if first < 0x40 {
-            let value = unsafe Self.integer(base, count, &position, first, mask: 0x1F)
+            let value = unsafe readPrefixInteger(base, count, &position, first, mask: 0x1F, isWide: true)
             if value < 0 { return value == prefixIntegerTruncated ? 0 : invalid }
             if first >= 0x20 {
                 // Set Dynamic Table Capacity (§4.3.1): 001 capacity(5).
@@ -838,7 +767,7 @@ public struct QPACKDecoder: ~Copyable {
         var used = 0
         if first >= 0x80 {
             // Insert with name reference (§4.3.2): 1 T index(6), then the value.
-            let index = unsafe Self.integer(base, count, &position, first, mask: 0x3F)
+            let index = unsafe readPrefixInteger(base, count, &position, first, mask: 0x3F, isWide: true)
             if index < 0 { return index == prefixIntegerTruncated ? 0 : invalid }
             if first & 0x40 != 0 {
                 guard index < 99 else { return invalid }
@@ -865,83 +794,50 @@ public struct QPACKDecoder: ~Copyable {
             let leastValue = unsafe Self.skipInstructionString(base, count, &end, mask: 0x7F, known: leastName, capacity: table.maximumSize)
             if leastValue < 0 { return leastValue == -1 ? 0 : leastValue }
             let string = unsafe instructionString(base, count, &position, mask: 0x1F, scratchOffset: 0, known: 0)
-            if string.status != 0 { return string.status == 1 ? 0 : -Int(string.status) }
+            if string.status != FieldStringStatus.ok { return Self.instructionResult(string.status) }
             unsafe name = string.address
             nameCount = string.count
-            used = string.coding == HPACKDecodedStringCoding.raw ? 0 : nameCount
-            // Unsafe: a span over the name just decoded, used only for the lookup and check.
-            let span = unsafe RawSpan(_unsafeStart: string.address.unsafelyUnwrapped, byteCount: nameCount)
-            if let found = HTTPFieldName(lowercase: span) {
-                known = found.index
-                characters = DynamicFieldTableEntry.nameIsValid
-            } else {
-                known = 0xFF
-                characters = HTTPFieldSectionValidator.isValidRegularName(span) ? DynamicFieldTableEntry.nameIsValid : 0
-            }
+            used = string.coding == FieldStringCoding.raw ? 0 : nameCount
+            // Unsafe: an unchecked unwrap. Safe: a string that was read has an address.
+            (known, characters) = unsafe lookUpLiteralName(string.address.unsafelyUnwrapped, nameCount)
         }
         let value = unsafe instructionString(base, count, &position, mask: 0x7F, scratchOffset: used, known: nameCount)
-        if value.status != 0 { return value.status == 1 ? 0 : -Int(value.status) }
+        if value.status != FieldStringStatus.ok { return Self.instructionResult(value.status) }
         guard nameCount &+ value.count &+ 32 <= table.maximumSize else { return -Int(QPACKError.entryTooLarge.code) }
-        // Unsafe: the value's address (in the stream's bytes or the scratch buffer), `count` bytes.
-        if unsafe Self.isValidValue(value.address.unsafelyUnwrapped, value.count, coding: value.coding) {
-            characters |= DynamicFieldTableEntry.valueIsValid
-        }
+        if value.isValidValue { characters |= DynamicFieldTableEntry.valueIsValid }
         _ = unsafe table.insert(name: name, nameCount: nameCount, knownName: known, value: value.address, valueCount: value.count,
                                 flags: characters)
         return position
     }
 
-    /// A prefix integer at `position`, whose first byte is `first`, moved past: its value, `prefixIntegerTruncated`, or
-    /// `prefixIntegerOverflow`.
-    @inline(__always)
-    static func integer(_ base: UnsafePointer<UInt8>, _ count: Int, _ position: inout Int, _ first: Int, mask: Int) -> Int {
-        let value = first & mask
-        guard value == mask else {
-            position &+= 1
-            return value
+    /// What an instruction whose string couldn't be read gives: 0 if it's incomplete, or minus an error's code.
+    static func instructionResult(_ status: UInt8) -> Int {
+        switch status {
+        case FieldStringStatus.truncated: 0
+        case FieldStringStatus.tooLarge: -Int(QPACKError.entryTooLarge.code)
+        default: -Int(QPACKError.invalidEncoderInstruction.code)
         }
-        return unsafe readPrefixInteger62Continuation(base, count, &position, mask)
     }
 
-    /// An encoder instruction's string: as `string(_:_:_:mask:scratchOffset:)`, but status 1 when the bytes end first
-    /// (the instruction is incomplete), and ``QPACKError/entryTooLarge`` as soon as the length (with `known` bytes of the
-    /// entry already counted) shows the entry can't fit the table, so an incomplete instruction is never held longer than
-    /// about four times the capacity.
+    /// An encoder instruction's string: as `string(_:_:_:mask:scratchOffset:)`, but `tooLarge` as soon as the length (with
+    /// `known` bytes of the entry already counted) shows the entry can't fit the table, so an incomplete instruction is never
+    /// held longer than about four times the capacity.
     @inline(__always)
     func instructionString(_ base: UnsafePointer<UInt8>, _ count: Int, _ position: inout Int, mask: Int, scratchOffset: Int,
-                           known: Int) -> QPACKDecodedString {
-        guard position < count else { return unsafe QPACKDecodedString(nil, 0, 1) }
+                           known: Int) -> DecodedFieldString {
+        guard position < count else { return DecodedFieldString(failed: FieldStringStatus.truncated) }
         // Unsafe: an unchecked read. Safe: position < count.
         let first = Int(unsafe base[position])
-        var length = first & mask
-        if length == mask {
-            length = unsafe readPrefixInteger62Continuation(base, count, &position, mask)
-            if length < 0 {
-                return unsafe QPACKDecodedString(nil, 0, length == prefixIntegerTruncated ? 1 : QPACKError.invalidEncoderInstruction.code)
-            }
-        } else {
-            position &+= 1
+        let length = unsafe readPrefixInteger(base, count, &position, first, mask: mask, isWide: true)
+        if length < 0 {
+            return DecodedFieldString(failed: length == prefixIntegerTruncated ? FieldStringStatus.truncated : FieldStringStatus.integerOverflow)
         }
-        let huffman = first & (mask &+ 1) != 0
-        let least = Self.leastDecodedCount(length, huffman: huffman)
-        guard known &+ least &+ 32 <= table.maximumSize else { return unsafe QPACKDecodedString(nil, 0, QPACKError.entryTooLarge.code) }
-        guard length <= count &- position else { return unsafe QPACKDecodedString(nil, 0, 1) }
-        // Unsafe: the string's address in the bytes. Safe: `length` bytes from `position` are within them (checked).
-        let start = unsafe UnsafeRawPointer(base + position)
-        position &+= length
-        if !huffman { return unsafe QPACKDecodedString(start, length, 0) }
-        // Unsafe: decodes into the scratch buffer from `scratchOffset`, within its room (as in `string`).
-        let room = scratchLimit &+ 16 &- scratchOffset
-        let output = unsafe (scratch + scratchOffset).assumingMemoryBound(to: UInt8.self)
-        let result = unsafe huffmanDecode(input: start, inputCount: length, output: output, capacity: room)
-        if result == huffmanInvalid { return unsafe QPACKDecodedString(nil, 0, QPACKError.invalidEncoderInstruction.code) }
-        let decoded = result & (huffmanForbiddenCharacters &- 1)
-        if result < 0 || decoded > scratchLimit &- scratchOffset {
-            return unsafe QPACKDecodedString(nil, 0, QPACKError.entryTooLarge.code)
+        let isHuffman = first & (mask &+ 1) != 0
+        guard known &+ Self.leastDecodedCount(length, huffman: isHuffman) &+ 32 <= table.maximumSize else {
+            return DecodedFieldString(failed: FieldStringStatus.tooLarge)
         }
-        var string = unsafe QPACKDecodedString(UnsafeRawPointer(output), decoded, 0)
-        string.coding = result >= huffmanForbiddenCharacters ? HPACKDecodedStringCoding.huffmanWithForbidden : HPACKDecodedStringCoding.huffman
-        return string
+        guard length <= count &- position else { return DecodedFieldString(failed: FieldStringStatus.truncated) }
+        return unsafe strings.string(base, &position, length: length, isHuffman: isHuffman, at: scratchOffset)
     }
 
     /// The fewest bytes a string of `length` bytes can decode to: all of them raw; Huffman-coded, at least a quarter
@@ -961,44 +857,13 @@ public struct QPACKDecoder: ~Copyable {
         guard position < count else { return -1 }
         // Unsafe: an unchecked read. Safe: position < count.
         let first = Int(unsafe base[position])
-        var length = first & mask
-        if length == mask {
-            length = unsafe readPrefixInteger62Continuation(base, count, &position, mask)
-            if length < 0 { return length == prefixIntegerTruncated ? -1 : -Int(QPACKError.invalidEncoderInstruction.code) }
-        } else {
-            position &+= 1
-        }
+        let length = unsafe readPrefixInteger(base, count, &position, first, mask: mask, isWide: true)
+        if length < 0 { return length == prefixIntegerTruncated ? -1 : -Int(QPACKError.invalidEncoderInstruction.code) }
         let least = leastDecodedCount(length, huffman: first & (mask &+ 1) != 0)
         guard known &+ least &+ 32 <= capacity else { return -Int(QPACKError.entryTooLarge.code) }
         guard length <= count &- position else { return -1 }
         position &+= length
         return least
-    }
-}
-
-/// How a string literal was sent: `raw`, `huffman`, or `huffmanWithForbidden` (the decoded bytes have NUL, LF, or CR: the
-/// Huffman decoder says).
-@usableFromInline
-enum HPACKDecodedStringCoding {
-    @inlinable static var raw: UInt8 { 0 }
-    @inlinable static var huffman: UInt8 { 1 }
-    @inlinable static var huffmanWithForbidden: UInt8 { 2 }
-}
-
-/// A string literal as the decoder's step found it: its address (in the bytes, or the scratch buffer) and length, a
-/// status (0, or an error's code), and its coding.
-@frozen @usableFromInline @safe
-struct QPACKDecodedString {
-    @usableFromInline var address: UnsafeRawPointer?
-    @usableFromInline var count: Int
-    @usableFromInline var status: UInt8
-    @usableFromInline var coding: UInt8 = 0
-
-    @inlinable @inline(__always)
-    init(_ address: UnsafeRawPointer?, _ count: Int, _ status: UInt8) {
-        unsafe self.address = address
-        self.count = count
-        self.status = status
     }
 }
 

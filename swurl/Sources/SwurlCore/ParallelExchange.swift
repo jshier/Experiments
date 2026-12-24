@@ -78,7 +78,7 @@ extension ParallelClient {
         do throws(SocketFailure) {
             count = try socket.sendAvailable(head.span.bytes, small.span.bytes)
             guard count >= 0 || errno == EAGAIN || errno == EINTR || errno == ENOBUFS else { throw .system(errno) }
-        } catch { return end(transfer, .failed(.socket(error, canResend: true))) }
+        } catch { return end(transfer, .failed(.socket(error))) }
         let sent = Swift.max(count, 0), fromHead = Swift.min(sent, head.count), fromBody = sent &- fromHead
         transfer.info.uploaded = fromBody
         guard sent == head.count &+ small.count, !socket.hasUnsent else {
@@ -158,7 +158,7 @@ extension ParallelClient {
         transfer.reader.abandonConnection()
         watchWriting(connection, false)
         transfer.dropBody()
-        guard case .system = failure else { return end(transfer, .failed(.socket(failure, canResend: false))) }
+        guard case .system = failure else { return end(transfer, .failed(.socket(failure))) }
         setSending(transfer, .failed(failure))
         if transfer.reader.isDone { return endResponse(transfer) }
         // (Not watched after an end.)
@@ -167,7 +167,7 @@ extension ParallelClient {
 
     private func endResponse(_ transfer: ParallelTransfer) {
         // An error's answer explains the rest that wasn't sent. A success doesn't: the server can't have all of it.
-        if case let .failed(failure) = transfer.sending, transfer.reader.finalStatus < 300 { return end(transfer, .failed(.socket(failure, canResend: false))) }
+        if case let .failed(failure) = transfer.sending, transfer.reader.finalStatus < 300 { return end(transfer, .failed(.socket(failure))) }
         end(transfer, transfer.isRefused ? .refusedExpectation : .complete)
     }
 
@@ -184,7 +184,7 @@ extension ParallelClient {
         let room = socket.received.availableCapacity
         let count: Int?
         do { count = try socket.receiveReady(&connection.fruitlessCount) } catch {
-            failResponse(transfer, .socket(error, canResend: true))
+            failResponse(transfer, .socket(error))
             return false
         }
         if socket.hasUnsent, transfer.body == nil { watchWriting(connection, true) }
@@ -193,7 +193,7 @@ extension ParallelClient {
             guard count > 0 else {
                 guard transfer.reader.hasBegun else {
                     // An end before any answer is what a dead connection looks like.
-                    failResponse(transfer, .socket(.system(0), canResend: true))
+                    failResponse(transfer, .socket(.system(0)))
                     return false
                 }
                 try transfer.reader.finish(handler: &transfer.target, info: transfer.info)
@@ -228,7 +228,7 @@ extension ParallelClient {
 
     private func failResponse(_ transfer: ParallelTransfer, _ failure: Client.ExchangeFailure) {
         // Nothing said why sending failed: that is the reason.
-        if case let .failed(reason) = transfer.sending, !transfer.reader.hasBegun { return end(transfer, .failed(.socket(reason, canResend: true))) }
+        if case let .failed(reason) = transfer.sending, !transfer.reader.hasBegun { return end(transfer, .failed(.socket(reason))) }
         end(transfer, .failed(failure))
     }
 }
@@ -252,7 +252,6 @@ extension ParallelClient {
             connection.servedCount &-= 1
             return end(transfer, .failed(error))
         }
-        transfer.isIdempotent = Client.isIdempotent(transfer.course.options.request.customMethod, transfer.course.writer.kind)
         connection.add(transfer)
         if hasBody {
             if connection.bodies.isEmpty { connection.connection.prepareToSealUpload(of: body.byteCount) }
@@ -287,7 +286,7 @@ extension ParallelClient {
         } catch {
             // The server stopped listening; it may have said why first.
             while !connection.isLost, receiveStreams(on: connection) {}
-            return lose(connection) { .socket(error, canResend: $0.isIdempotent) }
+            return lose(connection) { _ in .socket(error) }
         }
         watchWriting(connection, isBlocked || hasMore && !connection.isPaused)
         if connection.bodies.isEmpty, connection.framedBody == nil, !isBlocked { connection.connection.finishSealingUpload() }
@@ -344,7 +343,7 @@ extension ParallelClient {
                         continue
                     }
                 } catch {
-                    end(transfer, .failed(.socket(error, canResend: false)))
+                    end(transfer, .failed(.socket(error)))
                     continue
                 }
             }
@@ -374,7 +373,7 @@ extension ParallelClient {
         let room = socket.received.availableCapacity
         let count: Int?
         do { count = try socket.receiveReady(&connection.fruitlessCount) } catch {
-            lose(connection) { .socket(error, canResend: $0.isIdempotent) }
+            lose(connection) { _ in .socket(error) }
             return false
         }
         if socket.hasUnsent { watchWriting(connection, true) }
@@ -382,9 +381,7 @@ extension ParallelClient {
         guard count > 0 else {
             lose(connection) { transfer in
                 if transfer.reader.hasBegun { return .transfer(TransferError(.partialFile, "transfer closed with outstanding read data remaining")) }
-                // The server may have acted on it, unless it said otherwise: only what can be done twice is asked again.
-                guard transfer.isIdempotent else { return .transfer(TransferError(.http2, "Error in the HTTP2 framing layer")) }
-                return .socket(.system(0), canResend: true)
+                return .closed(HTTP2State.closedError)
             }
             return false
         }
@@ -429,11 +426,7 @@ extension ParallelClient {
         case let .field(id, field):
             guard let transfer = touch(id, connection) else { break }
             do throws(TransferError) {
-                if transfer.reader.isReadingTrailers {
-                    try transfer.target.receiveTrailer(field)
-                } else {
-                    try transfer.reader.addField(field, handler: &transfer.target, info: &transfer.info)
-                }
+                try transfer.reader.addField(field, handler: &transfer.target, info: &transfer.info)
             } catch { end(transfer, .failed(.transfer(error))) }
         case let .headEnd(id, _):
             guard let transfer = touch(id, connection) else { break }

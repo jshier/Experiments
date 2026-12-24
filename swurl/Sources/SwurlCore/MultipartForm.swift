@@ -1,5 +1,6 @@
 internal import Bytes
 internal import Darwin
+internal import FileBytes
 internal import HTTPBytes
 
 /// The form of `-F` and `--form-string`, by curl 8.24's rules: fields as given on the command line, then the
@@ -163,7 +164,7 @@ public struct MultipartForm: Sendable {
     private static func isFormData(_ type: [UInt8]) -> Bool {
         let formData: StaticString = "multipart/form-data"
         let count = formData.utf8CodeUnitCount
-        guard type.count >= count, HTTPToken.equalsIgnoringCase(type.span.bytes.extracting(0..<count), formData) else { return false }
+        guard type.count >= count, type.span.bytes.extracting(0..<count).equalsIgnoringASCIICase(formData) else { return false }
         return type.count == count || [0x09, 0x0A, 0x0D, 0x20, UInt8(ascii: ";")].contains(type[count])
     }
 
@@ -171,7 +172,7 @@ public struct MultipartForm: Sendable {
     static func type(ofFile name: [UInt8]) -> StaticString? {
         func ends(_ text: StaticString) -> Bool {
             let start = name.count - text.utf8CodeUnitCount
-            return start >= 0 && HTTPToken.equalsIgnoringCase(name.span.bytes.extracting(droppingFirst: start), text)
+            return start >= 0 && name.span.bytes.extracting(droppingFirst: start).equalsIgnoringASCIICase(text)
         }
         if ends(".gif") { return "image/gif" }
         if ends(".jpg") || ends(".jpeg") { return "image/jpeg" }
@@ -214,14 +215,14 @@ public struct MultipartForm: Sendable {
         mutating func write(group: Int, boundary: [UInt8], disposition: StaticString, depth: Int) throws(TransferError) {
             guard depth <= MultipartForm.maximumDepth else { throw TransferError(.tooLarge, "A value or data field grew larger than allowed") }
             for (offset, child) in form.parts[group].children.enumerated() {
-                body.bytes.append(text: offset == 0 ? "--" : "\r\n--")
+                body.bytes.append(ascii: offset == 0 ? "--" : "\r\n--")
                 body.bytes.append(contentsOf: boundary)
-                body.bytes.append(text: "\r\n")
+                body.bytes.append(ascii: "\r\n")
                 try write(part: form.parts[child], at: child, disposition: disposition, depth: depth)
             }
-            body.bytes.append(text: form.parts[group].children.isEmpty ? "--" : "\r\n--")
+            body.bytes.append(ascii: form.parts[group].children.isEmpty ? "--" : "\r\n--")
             body.bytes.append(contentsOf: boundary)
-            body.bytes.append(text: "--\r\n")
+            body.bytes.append(ascii: "--\r\n")
         }
 
         mutating func write(part: Part, at index: Int, disposition: StaticString, depth: Int) throws(TransferError) {
@@ -230,7 +231,7 @@ public struct MultipartForm: Sendable {
                 encoder = try Self.encoder(part.encoder)
             } catch {
                 // A missing file comes first, as in curl.
-                if case let .file(path, _) = part.content, path != [UInt8(ascii: "-")], !SystemFile.exists(path) { throw Self.unreadable(errno) }
+                if case let .file(path, _) = part.content, path != [UInt8(ascii: "-")], !FileIO.exists(path) { throw Self.unreadable(errno) }
                 throw error
             }
             var filename = part.filename
@@ -261,24 +262,24 @@ public struct MultipartForm: Sendable {
                 try writeDisposition(disposition, part: part, filename: filename, type: type)
             }
             if let type {
-                body.bytes.append(text: "Content-Type: ")
+                body.bytes.append(ascii: "Content-Type: ")
                 body.bytes.append(contentsOf: type)
                 if let boundary {
-                    body.bytes.append(text: "; boundary=")
+                    body.bytes.append(ascii: "; boundary=")
                     body.bytes.append(contentsOf: boundary)
                 }
-                body.bytes.append(text: "\r\n")
+                body.bytes.append(ascii: "\r\n")
             }
             if let encoder, Self.value(of: "content-transfer-encoding", in: part.headers) == nil {
-                body.bytes.append(text: "Content-Transfer-Encoding: ")
-                body.bytes.append(text: encoder)
-                body.bytes.append(text: "\r\n")
+                body.bytes.append(ascii: "Content-Transfer-Encoding: ")
+                body.bytes.append(ascii: encoder)
+                body.bytes.append(ascii: "\r\n")
             }
             for header in part.headers where Self.value(of: "content-type", in: [header]) == nil {
                 body.bytes.append(contentsOf: header)
-                body.bytes.append(text: "\r\n")
+                body.bytes.append(ascii: "\r\n")
             }
-            body.bytes.append(text: "\r\n")
+            body.bytes.append(ascii: "\r\n")
 
             switch part.content {
             case let .bytes(bytes): body.bytes.append(contentsOf: bytes)
@@ -292,25 +293,27 @@ public struct MultipartForm: Sendable {
         mutating func writeDisposition(_ disposition: StaticString, part: Part, filename: [UInt8]?, type: [UInt8]?) throws(TransferError) {
             // An attachment is one by its name; without one the field would say nothing.
             if part.name == nil, filename == nil, disposition.utf8CodeUnitCount == 10 { return }
-            body.bytes.append(text: "Content-Disposition: ")
-            body.bytes.append(text: disposition)
+            body.bytes.append(ascii: "Content-Disposition: ")
+            body.bytes.append(ascii: disposition)
             if let name = part.name { try writeQuoted("; name=\"", name) }
             if let filename { try writeQuoted("; filename=\"", filename) }
-            body.bytes.append(text: "\r\n")
+            body.bytes.append(ascii: "\r\n")
         }
 
+        /// What a quoted name has as it is.
+        private static let quotable = HTTPPercentEncoding.ByteSet("\n\r\"").inverted
+
         mutating func writeQuoted(_ label: StaticString, _ text: [UInt8]) throws(TransferError) {
-            body.bytes.append(text: label)
-            for byte in text {
-                switch byte {
-                case 0x0A, 0x0D:
+            body.bytes.append(ascii: label)
+            if form.escapesWithBackslash {
+                for byte in text {
                     // Nothing a backslash can say: written as it is, it would start a header of its own.
-                    guard !form.escapesWithBackslash else { throw Self.badArgument }
-                    body.bytes.append(text: byte == 0x0A ? "%0A" : "%0D")
-                case UInt8(ascii: "\""): body.bytes.append(text: form.escapesWithBackslash ? "\\\"" : "%22")
-                case UInt8(ascii: "\\") where form.escapesWithBackslash: body.bytes.append(text: "\\\\")
-                default: body.bytes.append(byte)
+                    guard byte != 0x0A, byte != 0x0D else { throw Self.badArgument }
+                    if byte == UInt8(ascii: "\"") || byte == UInt8(ascii: "\\") { body.bytes.append(UInt8(ascii: "\\")) }
+                    body.bytes.append(byte)
                 }
+            } else {
+                HTTPPercentEncoding.append(text.span.bytes, keeping: Self.quotable, to: &body.bytes)
             }
             body.bytes.append(UInt8(ascii: "\""))
         }
@@ -324,12 +327,12 @@ public struct MultipartForm: Sendable {
                     let count = max(Int(status.st_size) - Int(offset), 0)
                     if count > 0 { append(.standardInput(offset: Int(offset), count: count), count: count) }
                 } else {
-                    guard case .loaded = SystemFile.readAll(STDIN_FILENO, into: &body.bytes) else { throw Self.unreadable(errno) }
+                    do { try FileIO.readAll(STDIN_FILENO, into: &body.bytes) } catch { throw Self.unreadable(error.errorNumber) }
                 }
                 return
             }
             // Safe: `path` is NUL-terminated, and both are valid for the call.
-            let result = unsafe SystemFile.withCPath(path) { path in unsafe stat(path, &status) }
+            let result = unsafe FileIO.withPath(path) { path in unsafe stat(path, &status) }
             guard result == 0 else { throw Self.unreadable(errno) }
             guard status.st_mode & S_IFMT != S_IFDIR else { throw Self.unreadable(EISDIR) }
             if status.st_mode & S_IFMT == S_IFREG {
@@ -349,7 +352,7 @@ public struct MultipartForm: Sendable {
         /// The encoder's name: only those that leave the content alone.
         static func encoder(_ name: [UInt8]?) throws(TransferError) -> StaticString? {
             guard let name else { return nil }
-            func isNamed(_ text: StaticString) -> Bool { HTTPToken.equalsIgnoringCase(name.span.bytes, text) }
+            func isNamed(_ text: StaticString) -> Bool { name.span.bytes.equalsIgnoringASCIICase(text) }
             if isNamed("binary") { return "binary" }
             if isNamed("8bit") { return "8bit" }
             guard isNamed("7bit") || isNamed("base64") || isNamed("quoted-printable") else { throw badArgument }
@@ -363,7 +366,7 @@ public struct MultipartForm: Sendable {
         static func bytes(_ text: StaticString?) -> [UInt8]? {
             guard let text else { return nil }
             var bytes: [UInt8] = []
-            bytes.append(text: text)
+            bytes.append(ascii: text)
             return bytes
         }
 
@@ -377,7 +380,7 @@ public struct MultipartForm: Sendable {
         static func value(of name: StaticString, in headers: [[UInt8]]) -> [UInt8]? {
             let count = name.utf8CodeUnitCount
             for header in headers where header.count > count && header[count] == UInt8(ascii: ":") {
-                guard HTTPToken.equalsIgnoringCase(header.span.bytes.extracting(0..<count), name) else { continue }
+                guard header.span.bytes.extracting(0..<count).equalsIgnoringASCIICase(name) else { continue }
                 return Array(header[(count + 1)...].drop { $0 == 0x20 })
             }
             return nil
@@ -527,16 +530,15 @@ private struct FieldParser {
 
     /// Adds the headers of a file: a line each, `#` starting a comment, a line after a space going on with the one before.
     private func readHeaders(_ path: [UInt8], into field: inout Field) throws(TransferError) {
-        let descriptor = SystemFile.open(path, O_RDONLY | O_CLOEXEC)
-        guard descriptor >= 0 else {
+        let file: FileDescriptorOwner
+        do { file = try FileDescriptorOwner(opening: path, O_RDONLY) } catch {
             // Safe: `strerror`'s text is NUL-terminated and copied at once.
-            let reason = unsafe String(cString: strerror(errno))
+            let reason = unsafe String(cString: strerror(error.errorNumber))
             field.warnings.append(Array("Cannot read from ".utf8) + path + Array(": \(reason)".utf8))
             return
         }
-        defer { close(descriptor) }
         var contents: [UInt8] = []
-        guard case .loaded = SystemFile.readAll(descriptor, maximumLineByteCount: 8191, into: &contents) else { throw Self.unreadableHeaders }
+        do { try FileIO.readAll(file.descriptor, limit: 1 << 26, maximumLineByteCount: 8191, into: &contents) } catch { throw Self.unreadableHeaders }
         for line in contents.split(separator: 0x0A) {
             guard line.count < 8191 else { throw Self.unreadableHeaders }
             guard let first = line.first(where: { !Self.isBlank($0) }), first != UInt8(ascii: "#") else { continue }
@@ -564,7 +566,7 @@ private struct FieldParser {
     /// Moves past `keyword` (lowercase) if it's next, in any case.
     private mutating func take(_ keyword: StaticString) -> Bool {
         let end = position + keyword.utf8CodeUnitCount
-        guard end <= argument.count, HTTPToken.equalsIgnoringCase(argument.span.bytes.extracting(position..<end), keyword) else { return false }
+        guard end <= argument.count, argument.span.bytes.extracting(position..<end).equalsIgnoringASCIICase(keyword) else { return false }
         position = end
         return true
     }

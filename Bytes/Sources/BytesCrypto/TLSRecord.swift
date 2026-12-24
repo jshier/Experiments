@@ -30,6 +30,47 @@ package enum TLSRecord {
     static func keyUpdate(requested: Bool) -> InlineArray<5, UInt8> { [24, 0, 0, 1, requested ? 1 : 0] }
 }
 
+/// A record's header (RFC 8446, 5.1, and RFC 5246, 6.2.1): what follows is of `type`, `byteCount` bytes long. TLS 1.2 and 1.3 have the same one.
+package struct TLSRecordHeader: Sendable {
+    package let type: TLSContentType
+    /// The version it says: 0x0303, but for a first ClientHello's. TLS 1.3 ignores it.
+    package let version: UInt16
+    /// The body's length, unchecked: the most depends on the protection.
+    package let byteCount: Int
+    /// The whole record's.
+    package var recordByteCount: Int { TLSRecord.headerSize &+ byteCount }
+
+    /// A header to write.
+    @inline(__always)
+    package init(_ type: TLSContentType, byteCount: Int, version: UInt16 = 0x0303) {
+        self.type = type
+        self.version = version
+        self.byteCount = byteCount
+    }
+
+    /// The header at the start of `input`, or nil if it isn't all there. A type that isn't one is refused from its first byte: a plain HTTP server's
+    /// answer fails at once.
+    @inline(__always)
+    package init?(_ input: RawSpan) throws(TLSAlert) {
+        guard !input.isEmpty else { return nil }
+        guard let type = TLSContentType(rawValue: input.byte(at: 0)) else { throw .unexpectedMessage }
+        guard input.byteCount >= TLSRecord.headerSize else { return nil }
+        self.type = type
+        version = UInt16(input.byte(at: 1)) &<< 8 | UInt16(input.byte(at: 2))
+        byteCount = Int(input.byte(at: 3)) &<< 8 | Int(input.byte(at: 4))
+    }
+
+    /// Its bytes: also a protected TLS 1.3 record's additional data.
+    package var bytes: InlineArray<5, UInt8> {
+        @inline(__always) get {
+            [
+                type.rawValue, UInt8(truncatingIfNeeded: version &>> 8), UInt8(truncatingIfNeeded: version),
+                UInt8(truncatingIfNeeded: byteCount &>> 8), UInt8(truncatingIfNeeded: byteCount),
+            ]
+        }
+    }
+}
+
 extension KeyedAEAD {
     /// The suite's AEAD, keyed.
     init(keys: TLSTrafficKeys) {
@@ -43,7 +84,7 @@ extension KeyedAEAD {
 
 /// One direction's record protection: the AEAD, the IV, and the record sequence, inside a ``TLSRecordSealer`` or
 /// ``TLSRecordOpener``. Publicly it reports the record ``sequence``.
-public struct TLSRecordProtection: Sendable {
+public struct TLSRecordProtection: Sendable, BitwiseCopyable {
     /// The cipher suite.
     package let suite: TLSCipherSuite
     var aead: KeyedAEAD
@@ -89,14 +130,21 @@ public struct TLSRecordProtection: Sendable {
     ///
     /// - Precondition: The protection was made from a secret.
     package mutating func update() {
-        guard let current = secret else { preconditionFailure("Updating keys needs the traffic secret") }
-        let next = current.updated
-        let keys = TLSTrafficKeys(secret: next)
+        guard var current = secret else { preconditionFailure("Updating keys needs the traffic secret") }
+        var next = current.updated
+        var keys = TLSTrafficKeys(secret: next)
         aead = KeyedAEAD(keys: keys)
         iv = keys.iv
         secret = next
+        // The local copies.
+        current.clear()
+        next.clear()
+        secureZero(&keys)
         sequence = 0
     }
+
+    /// Clears the secret, the IV, and the AEAD's key, once the last record under them is done. It can't be used afterwards.
+    package mutating func clear() { secureZero(&self) }
 
     /// Seals `content` as one record of `type` into the start of `output`: header, then the encrypted content,
     /// type, and `padding` zeros, then the tag.

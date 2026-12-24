@@ -90,7 +90,7 @@ extension Client {
         } catch {
             info.earlyDataByteCount = -session.quic.earlyByteCount
             switch error {
-            case .timedOut: throw .socket(.timedOut, canResend: false)
+            case .timedOut: throw .socket(.timedOut)
             // Nobody there, or not any more: the usual way finds out what to say.
             case let .system(code): throw .unprocessed(TransferError(.couldNotConnect, "QUIC: \(systemMessage(code))", systemError: code))
             case let .untrusted(reason): throw .transfer(reason)

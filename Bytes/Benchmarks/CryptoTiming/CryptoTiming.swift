@@ -23,7 +23,7 @@ struct CryptoTiming: ParsableCommand {
         /// fixed; verification of a fixed signature (public: for counting).
         case p521Sign = "p521-sign", p521ECDH = "p521-ecdh", p521PublicKey = "p521-public-key", p521Verify = "p521-verify"
         /// ECDSA signing with RFC 6979's nonce, the key d the secret.
-        case p256SignKey = "p256-sign-key", p384SignKey = "p384-sign-key"
+        case p256SignKey = "p256-sign-key", p384SignKey = "p384-sign-key", p521SignKey = "p521-sign-key"
         /// ECDH with the private key d the secret.
         case p256ECDH = "p256-ecdh", p384ECDH = "p384-ecdh"
         /// A private key made from d (the secret): its public key dG.
@@ -268,7 +268,7 @@ struct CryptoTiming: ParsableCommand {
             }
         case .rsa2048Sign, .rsa4096Sign:
             try runRSASign(operation, iterations, value: value, sink: &sink)
-        case .p521Sign, .p521ECDH, .p521PublicKey, .p521Verify:
+        case .p521Sign, .p521SignKey, .p521ECDH, .p521PublicKey, .p521Verify:
             try runP521(operation, iterations, value: value, digest: digest, sink: &sink)
         case .x25519:
             let key = try X25519.PrivateKey(rawRepresentation: value.span.bytes)
@@ -791,6 +791,11 @@ extension CryptoTiming {
         case .p521Sign:
             for _ in 0..<iterations {
                 sink ^= try fixed.signature(digest: hashed.span.bytes, nonce: value.span.bytes).rawBytes[0]
+            }
+        case .p521SignKey:
+            let key = try P521.PrivateKey(rawRepresentation: value.span.bytes)
+            for _ in 0..<iterations {
+                sink ^= key.signature(digest: hashed.span.bytes, hashedWith: SHA512.self).rawBytes[1]
             }
         case .p521ECDH:
             let key = try P521.PrivateKey(rawRepresentation: value.span.bytes)

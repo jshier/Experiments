@@ -1,6 +1,7 @@
 import ArchiveCommandLine
 import Bytes
 import BytesTestSupport
+import FileBytes
 import Foundation
 import Testing
 import UnwrapCommand
@@ -267,7 +268,7 @@ struct UnwrapCommandLineTests {
         let (reader, writer) = (descriptors[0], descriptors[1])
         let bytes = (0..<(1 << 20) + 17).map { UInt8(truncatingIfNeeded: $0 &* 31) }
         let received = Thread.detachedReading(reader, count: bytes.count)
-        #expect(Console.writeAll(writer, bytes.span.bytes) == 0)
+        #expect(FileIO.writeAll(writer, bytes.span.bytes) == 0)
         close(writer)
         #expect(received.wait() == bytes)
         close(reader)
@@ -282,14 +283,14 @@ struct UnwrapCommandLineTests {
         let bytes: [UInt8] = Array("line\n".utf8)
         #if canImport(Darwin)
         #expect(fcntl(descriptors[1], F_SETNOSIGPIPE, 1) == 0)
-        #expect(Console.writeAll(descriptors[1], bytes.span.bytes) == EPIPE)
+        #expect(FileIO.writeAll(descriptors[1], bytes.span.bytes) == EPIPE)
         #else
         // Linux has no such flag: `SIGPIPE` blocked on this thread alone, and the one raised taken off its queue.
         var pipeSignal = sigset_t(), previous = sigset_t()
         sigemptyset(&pipeSignal)
         sigaddset(&pipeSignal, SIGPIPE)
         #expect(pthread_sigmask(SIG_BLOCK, &pipeSignal, &previous) == 0)
-        #expect(Console.writeAll(descriptors[1], bytes.span.bytes) == EPIPE)
+        #expect(FileIO.writeAll(descriptors[1], bytes.span.bytes) == EPIPE)
         var now = timespec()
         _ = sigtimedwait(&pipeSignal, nil, &now)
         #expect(pthread_sigmask(SIG_SETMASK, &previous, nil) == 0)

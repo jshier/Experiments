@@ -9,122 +9,45 @@ import Disk
 // the catalog's memory is charged against a limit as it grows (a TOC of `<file/>`s compresses ~1000:1, and a record is
 // larger than its XML: review 2026-12-12, H1).
 
-/// A checksum's state while its bytes go by: the styles `xar` and bsdtar write.
-struct XARDigest {
-    enum Kind: UInt8, Sendable {
-        case sha1, sha256, sha512, md5
+/// The checksums `xar` and bsdtar write.
+extension HashAlgorithm {
+    /// The style a checksum element names (`sha1`, …; ASCII case ignored), or `nil` for another.
+    init?(_ style: String) {
+        var style = style
+        style.makeContiguousUTF8()
+        self.init(style: style.utf8Span.span.bytes)
+    }
 
-        /// The style a checksum element names (`sha1`, …; ASCII case ignored), or `nil` for another.
-        init?(_ style: String) {
-            var style = style
-            style.makeContiguousUTF8()
-            self.init(style: style.utf8Span.span.bytes)
-        }
-
-        init?(style: RawSpan) {
-            func equals(_ name: StaticString) -> Bool {
-                guard style.byteCount == name.utf8CodeUnitCount else { return false }
-                let bytes = name.bytes
-                for index in 0..<style.byteCount {
-                    let byte = style.byte(at: index)
-                    // ASCII letters to lowercase.
-                    guard (byte >= 0x41 && byte <= 0x5A ? byte | 0x20 : byte) == bytes.byte(at: index) else { return false }
-                }
-                return true
+    init?(style: RawSpan) {
+        func equals(_ name: StaticString) -> Bool {
+            guard style.byteCount == name.utf8CodeUnitCount else { return false }
+            let bytes = name.bytes
+            for index in 0..<style.byteCount {
+                let byte = style.byte(at: index)
+                // ASCII letters to lowercase.
+                guard (byte >= 0x41 && byte <= 0x5A ? byte | 0x20 : byte) == bytes.byte(at: index) else { return false }
             }
-            if equals("sha1") {
-                self = .sha1
-            } else if equals("sha256") {
-                self = .sha256
-            } else if equals("sha512") {
-                self = .sha512
-            } else if equals("md5") {
-                self = .md5
-            } else {
-                return nil
-            }
+            return true
         }
-
-        var byteCount: Int {
-            switch self {
-            case .sha1: 20
-            case .sha256: 32
-            case .sha512: 64
-            case .md5: 16
-            }
+        if equals("sha1") {
+            self = .sha1
+        } else if equals("sha256") {
+            self = .sha256
+        } else if equals("sha512") {
+            self = .sha512
+        } else if equals("md5") {
+            self = .md5
+        } else {
+            return nil
         }
     }
+}
 
-    private enum State {
-        case sha1(SHA1)
-        case sha256(SHA256)
-        case sha512(SHA512)
-        case md5(MD5)
-    }
-
-    private var state: State
-
-    init(_ kind: Kind) {
-        state = switch kind {
-        case .sha1: .sha1(SHA1())
-        case .sha256: .sha256(SHA256())
-        case .sha512: .sha512(SHA512())
-        case .md5: .md5(MD5())
-        }
-    }
-
-    mutating func update(_ bytes: RawSpan) {
-        switch state {
-        case var .sha1(hash):
-            hash.update(bytes)
-            state = .sha1(hash)
-        case var .sha256(hash):
-            hash.update(bytes)
-            state = .sha256(hash)
-        case var .sha512(hash):
-            hash.update(bytes)
-            state = .sha512(hash)
-        case var .md5(hash):
-            hash.update(bytes)
-            state = .md5(hash)
-        }
-    }
-
-    /// The digest into `digest`'s first bytes: how many.
-    private mutating func finalize(into digest: inout MutableRawSpan) -> Int {
-        switch state {
-        case var .sha1(hash):
-            hash.finalize(into: &digest)
-            return 20
-        case var .sha256(hash):
-            hash.finalize(into: &digest)
-            return 32
-        case var .sha512(hash):
-            hash.finalize(into: &digest)
-            return 64
-        case var .md5(hash):
-            hash.finalize(into: &digest)
-            return 16
-        }
-    }
-
+extension HashAlgorithm.Hasher {
     /// Whether the digest is `expected` (compared in constant time; no allocation).
-    mutating func finalize(matching expected: RawSpan) -> Bool {
-        var digest = InlineArray<64, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
-        let count = finalize(into: &bytes)
-        guard count == expected.byteCount else { return false }
-        return constantTimeEquals(bytes.bytes.extracting(0..<count), expected)
-    }
-
-    /// The digest, as an array (the TOC's, once per archive).
-    mutating func finalize() -> [UInt8] {
-        var digest = InlineArray<64, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
-        let count = finalize(into: &bytes)
-        return [UInt8](copying: bytes.bytes.extracting(0..<count))
+    func finalize(matching expected: RawSpan) -> Bool {
+        let digest = finalize()
+        return digest.byteCount == expected.byteCount && constantTimeEquals(digest.bytes, expected)
     }
 }
 
@@ -170,7 +93,7 @@ struct XARText: Sendable {
 /// A checksum element: its style, and its digest (decoded from hex) in the arena.
 struct XARChecksumRef: Sendable {
     /// `nil`: no checksum, or a style this doesn't compute (not checked, as `xip`'s reader leaves them: ``unknownStyle``).
-    var kind: XARDigest.Kind?
+    var kind: HashAlgorithm?
     /// The style, when it's one this doesn't compute.
     var unknownStyle = XARText()
     var digest = XARText()
@@ -261,7 +184,7 @@ struct XARCatalog: Sendable {
     var attributes: [XARAttribute] = []
     var arena: [UInt8] = []
     /// The TOC's checksum: its style (`nil` for one this can't compute, `styleName` holds it), and its place in the heap.
-    var checksum: (kind: XARDigest.Kind?, styleName: String, offset: Int, size: Int)?
+    var checksum: (kind: HashAlgorithm?, styleName: String, offset: Int, size: Int)?
     /// Referenced originals (hard links' targets): their count, each record's ``XARRecord/ordinal`` below it.
     var referencedOriginals = 0
 
@@ -472,7 +395,7 @@ extension XARCatalog {
                         }
                     } else if `is`("archived-checksum") || `is`("extracted-checksum") {
                         element = `is`("archived-checksum") ? .archivedChecksum : .extractedChecksum
-                        let kind = token.style.flatMap { XARDigest.Kind(style: xml.extracting($0)) }
+                        let kind = token.style.flatMap { HashAlgorithm(style: xml.extracting($0)) }
                         var unknownStyle = XARText()
                         if kind == nil, let style = token.style {
                             unknownStyle = XARText(start: Int32(catalog.arena.count), count: Int32(style.count))
@@ -618,7 +541,7 @@ extension XARCatalog {
         guard sawTOC else { throw .invalidArchive("XAR TOC without a toc element") }
         if let tocChecksum {
             let styleName = tocChecksum.style.map { String(decoding: xml.extracting($0), as: UTF8.self) } ?? ""
-            catalog.checksum = (XARDigest.Kind(styleName), styleName, tocChecksum.offset, tocChecksum.size)
+            catalog.checksum = (HashAlgorithm(styleName), styleName, tocChecksum.offset, tocChecksum.size)
         }
         if attributesInterleaved { catalog.regroupAttributes() }
         catalog.checkData(heapSize: heapSize)

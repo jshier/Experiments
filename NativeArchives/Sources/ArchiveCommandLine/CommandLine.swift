@@ -6,6 +6,7 @@ import Glibc
 package import Bytes
 package import Disk
 import Dispatch
+import FileBytes
 import Foundation
 import Synchronization
 
@@ -68,40 +69,11 @@ package enum Console {
 
     private static func write(output bytes: RawSpan) {
         guard failure.load(ordering: .relaxed) == 0 else { return }
-        let errorNumber = ProgressBoard.writingOutput { writeAll(STDOUT_FILENO, bytes) }
+        let errorNumber = ProgressBoard.writingOutput { FileIO.writeAll(STDOUT_FILENO, bytes) }
         guard errorNumber != 0 else { return }
         // The first failure only: one handler call, however many threads saw it.
         guard failure.compareExchange(expected: 0, desired: errorNumber, ordering: .relaxed).exchanged else { return }
         failureHandler.withLock { $0 }?()
-    }
-
-    /// Writes all of `bytes` to `descriptor`, looping on short writes, `EINTR`, and `EAGAIN` (a non-blocking descriptor
-    /// waits until it's writable).
-    ///
-    /// - Returns: 0, or the `errno` of the write that failed.
-    package static func writeAll(_ descriptor: Int32, _ bytes: RawSpan) -> Int32 {
-        var offset = 0
-        while offset < bytes.byteCount {
-            // Unsafe: `write` reads the bytes past `offset`. Safe: `offset < byteCount`, within the span's memory, which
-            // the closure borrows for the call.
-            let written = bytes.withUnsafeBytes { buffer in
-                unsafe systemWrite(descriptor, buffer.baseAddress! + offset, buffer.count - offset)
-            }
-            if written > 0 {
-                offset += written
-                continue
-            }
-            let errorNumber = written < 0 ? errno : EIO
-            switch errorNumber {
-            case EINTR: continue
-            case EAGAIN:
-                var request = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
-                // Unsafe: `poll` reads and writes one local. Safe: valid for the call.
-                _ = unsafe poll(&request, 1, -1)
-            default: return errorNumber
-            }
-        }
-        return 0
     }
 
     /// Lines on standard output gathered into writes of about `capacity` bytes, for output of many lines (a listing:
@@ -498,7 +470,7 @@ package enum ProgressBoard {
 
     private static func write(_ text: String) {
         guard !text.isEmpty else { return }
-        _ = Console.writeAll(STDERR_FILENO, text.utf8.span.bytes)
+        FileIO.writeAll(STDERR_FILENO, text.utf8.span.bytes)
     }
 
     /// Standard error's terminal's size (80 by 24 when it can't be read).

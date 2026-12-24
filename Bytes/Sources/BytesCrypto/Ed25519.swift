@@ -119,7 +119,7 @@ public enum Ed25519 {
         public init() {
             var generator = SystemRandomNumberGenerator()
             var bytes = InlineArray<32, UInt8>(repeating: 0)
-            defer { Ed25519.wipe(&bytes) }
+            defer { secureZero(&bytes) }
             randomFill(&bytes, count: 32, using: &generator)
             self.init(seed: bytes.span.bytes)
         }
@@ -166,8 +166,8 @@ public enum Ed25519 {
                 hash.update(bytes)
                 var expanded = hash.finalize()
                 defer {
-                    Ed25519.wipe(&hash)
-                    Ed25519.wipe(&expanded)
+                    secureZero(&hash)
+                    secureZero(&expanded)
                 }
                 let scalar = Scalar(reducing: X25519.clamped(X25519.words(expanded.span.bytes.extracting(0..<32))))
                 let point = Ed25519.multiplyBase(by: scalar.canonicalWords)
@@ -187,7 +187,7 @@ public enum Ed25519 {
         /// - Throws: What `body` throws.
         public func withRawRepresentation<R, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
             var bytes = X25519.bytes(seed)
-            defer { Ed25519.wipe(&bytes) }
+            defer { secureZero(&bytes) }
             return try body(bytes.span.bytes)
         }
 
@@ -204,9 +204,9 @@ public enum Ed25519 {
                 hash.update(message)
                 var digest = hash.finalize()
                 defer {
-                    Ed25519.wipe(&hash)
-                    Ed25519.wipe(&prefix)
-                    Ed25519.wipe(&digest)
+                    secureZero(&hash)
+                    secureZero(&prefix)
+                    secureZero(&digest)
                 }
                 let nonce = Scalar(reducing: digest)
                 let r = Ed25519.multiplyBase(by: nonce.canonicalWords).encoding.words
@@ -239,19 +239,6 @@ public enum Ed25519 {
     @inline(__always)
     static func areEqual(_ a: InlineArray<4, UInt64>, _ b: InlineArray<4, UInt64>) -> Bool {
         (a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]) == 0
-    }
-
-    /// Clears a secret's bytes.
-    static func wipe<let count: Int>(_ bytes: inout InlineArray<count, UInt8>) {
-        var span = bytes.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
-        secureZero(&raw)
-    }
-
-    /// Clears a hash that read a secret; it can't be used afterwards.
-    static func wipe(_ hash: inout SHA512) {
-        // Unsafe: a plain value (inline arrays of words and a count), overwritten in place within the closure.
-        withUnsafeMutableBytes(of: &hash) { unsafe secureZero($0) }
     }
 }
 

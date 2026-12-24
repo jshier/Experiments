@@ -59,7 +59,10 @@ package struct AESProperties: Hashable, Sendable {
     /// (little-endian), all in one hash; or, with power 63, the salt and password themselves, zero-padded.
     func key(password: [UInt8]) -> [UInt8] {
         if cyclesPower == 0x3F {
-            var key = Array(salt.prefix(32))
+            var key: [UInt8] = []
+            // Reserved whole: growing would leave the password in a freed buffer.
+            key.reserveCapacity(32)
+            key.append(contentsOf: salt.prefix(32))
             key.append(contentsOf: password.prefix(32 - key.count))
             key.append(contentsOf: repeatElement(0, count: 32 - key.count))
             return key
@@ -78,6 +81,11 @@ package struct AESProperties: Hashable, Sendable {
             }
         }
         var hash = SHA256()
+        // Up to 64 copies of the password, and the state that hashed them.
+        defer {
+            secureZero(&units)
+            secureZero(&hash)
+        }
         let rounds = 1 << cyclesPower
         var round = 0
         while round < rounds {
@@ -92,7 +100,8 @@ package struct AESProperties: Hashable, Sendable {
             hash.update(units.span.bytes)
             round += unroll
         }
-        let digest = hash.finalize()
+        var digest = hash.finalize()
+        defer { secureZero(&digest) }
         var key = [UInt8](repeating: 0, count: 32)
         for index in 0..<32 {
             key[index] = digest[index]
@@ -143,7 +152,13 @@ final class AESStream: ByteStream {
     private var properties: [UInt8] = []
     private var initialIV = SIMD16<UInt8>.zero
 
+    deinit {
+        decryptor?.wipe()
+        secureZero(&pending)
+    }
+
     func reset(key: [UInt8], iv: SIMD16<UInt8>, size: Int, properties: ArraySlice<UInt8>) {
+        decryptor?.wipe()
         decryptor = AES.CBCDecryptor(key: key.span.bytes, iv: iv)
         self.properties = Array(properties)
         initialIV = iv
@@ -205,6 +220,7 @@ final class AESStream: ByteStream {
             return (count, count)
         }
         decryptor = chain
+        chain.wipe()
         remaining -= decrypted
         return true
     }

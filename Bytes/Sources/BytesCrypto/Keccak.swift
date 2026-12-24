@@ -238,6 +238,8 @@ package enum Keccak {
             for lane in 0..<25 {
                 pair[lane][index] = state[lane]
             }
+            // (The caller clears `pair`, not this copy. The lanes in `absorbPortably`'s registers and spills can't be reached.)
+            secureZero(&state)
         }
     }
 

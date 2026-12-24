@@ -29,8 +29,11 @@ import Testing
         Script("closed with all three begun", "", [Script.answer(Script.head(1), Script.head(3), Script.head(5), then: [.close])],
                exits: 18, " 0:18:200\n 1:18:200\n 2:18:200\n"),
         // The first on a new connection isn't asked again (as by itself); the others are.
-        Script("closed with nothing begun", "", [Script.answer(then: [.close]), Script.answer(ok(1, "b"), ok(3, "c"))], exits: 52, " 0:52:000\nbc 1:0:200\n 2:0:200\n"),
+        Script("closed with nothing begun", "", [Script.answer(then: [.close]), Script.answer(ok(1, "b"), ok(3, "c"))], exits: 16, " 0:16:000\nbc 1:0:200\n 2:0:200\n"),
         Script("closed with nothing begun, not to be done twice", "-X POST", [Script.answer(then: [.close])], exits: 16, " 0:16:000\n 1:16:000\n 2:16:000\n"),
+        // (curl makes one of the two again, whichever saw the reset, and the other 16.)
+        Script("reset with nothing begun", "", [[.readHead, .readStream(5), .reset], Script.answer(ok(1, "b"), ok(3, "c"))], exits: 56, " 0:56:000\nbc 1:0:200\n 2:0:200\n"),
+        Script("reset with nothing begun, not to be done twice", "-X POST", [[.readHead, .readStream(5), .reset]], exits: 56, " 0:56:000\n 1:56:000\n 2:56:000\n"),
         Script("a broken frame", "", [Script.answer(ok(1, "a"), Script.frame(7, 0, 0, [0]))], exits: 16, "a 0:0:200\n 1:16:000\n 2:16:000\n"),
         Script("a frame for a stream nobody opened", "", [Script.answer(ok(9, "x"))], exits: 16, " 0:16:000\n 1:16:000\n 2:16:000\n"),
         Script("bodies answered early, and not wanted", "-T large", [

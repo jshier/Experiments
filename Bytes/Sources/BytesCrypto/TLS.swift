@@ -9,7 +9,7 @@ internal import Bytes
 // the tests replay byte for byte.
 
 /// TLS 1.3's cipher suites (RFC 8446, B.4): an AEAD and the hash for HKDF and the transcript.
-public enum TLSCipherSuite: UInt16, Sendable, CaseIterable {
+public enum TLSCipherSuite: UInt16, Sendable, BitwiseCopyable, CaseIterable {
     /// AES-128-GCM with SHA-256: the suite every TLS 1.3 implementation must support.
     case aes128GCMSHA256 = 0x1301
     /// AES-256-GCM with SHA-384.
@@ -95,7 +95,7 @@ public enum TLSAlert: UInt8, Error, Sendable {
 // MARK: - Secrets
 
 /// A secret of the key schedule: as long as the suite's hash (32 or 48 bytes), and the suite it belongs to.
-public struct TLSSecret: Sendable {
+public struct TLSSecret: Sendable, BitwiseCopyable {
     /// The cipher suite whose hash made it.
     public let suite: TLSCipherSuite
     var storage: InlineArray<48, UInt8>
@@ -120,10 +120,7 @@ public struct TLSSecret: Sendable {
     }
 
     /// Overwrites it, once it's of no use any more.
-    package mutating func clear() {
-        var span = storage.mutableSpan, raw = MutableRawSpan(mutating: &span)
-        secureZero(&raw)
-    }
+    package mutating func clear() { secureZero(&storage) }
 
     /// A secret written by `body` into its storage.
     init(suite: TLSCipherSuite, _ body: (inout MutableRawSpan) -> Void) {
@@ -145,9 +142,13 @@ public struct TLSSecret: Sendable {
     package func expandLabel(_ label: StaticString, context: RawSpan, into output: inout MutableRawSpan) {
         switch suite {
         case .aes128GCMSHA256, .chaCha20Poly1305SHA256:
-            Self.expandLabel(label, context: context, into: &output, with: HKDF<SHA256>.Expander(pseudorandomKey: bytes))
+            var expander = HKDF<SHA256>.Expander(pseudorandomKey: bytes)
+            Self.expandLabel(label, context: context, into: &output, with: expander)
+            expander.wipe()
         case .aes256GCMSHA384:
-            Self.expandLabel(label, context: context, into: &output, with: HKDF<SHA384>.Expander(pseudorandomKey: bytes))
+            var expander = HKDF<SHA384>.Expander(pseudorandomKey: bytes)
+            Self.expandLabel(label, context: context, into: &output, with: expander)
+            expander.wipe()
         }
     }
 
@@ -230,7 +231,7 @@ public struct TLSSecret: Sendable {
 
 /// One direction's traffic keys (RFC 8446, 7.3): the AEAD key and the IV the record nonces start from, and the
 /// suite they're for.
-public struct TLSTrafficKeys: Sendable {
+public struct TLSTrafficKeys: Sendable, BitwiseCopyable {
     /// The cipher suite.
     package let suite: TLSCipherSuite
     /// The AEAD key: `keyByteCount` bytes of 32.
@@ -253,9 +254,13 @@ public struct TLSTrafficKeys: Sendable {
         // Both from one expander: the HMAC keyed with the secret once.
         switch suite {
         case .aes128GCMSHA256, .chaCha20Poly1305SHA256:
-            expand(with: HKDF<SHA256>.Expander(pseudorandomKey: secret.bytes))
+            var expander = HKDF<SHA256>.Expander(pseudorandomKey: secret.bytes)
+            expand(with: expander)
+            expander.wipe()
         case .aes256GCMSHA384:
-            expand(with: HKDF<SHA384>.Expander(pseudorandomKey: secret.bytes))
+            var expander = HKDF<SHA384>.Expander(pseudorandomKey: secret.bytes)
+            expand(with: expander)
+            expander.wipe()
         }
     }
 
@@ -283,7 +288,7 @@ public struct TLSTrafficKeys: Sendable {
 ///
 /// Its public use is ``applicationKeys(sharedSecret:suite:)``: both directions' application keys from a shared
 /// secret, without a handshake.
-public struct TLSKeySchedule: Sendable {
+public struct TLSKeySchedule: Sendable, BitwiseCopyable {
     /// The current stage's secret: early, then handshake, then master.
     package private(set) var current: TLSSecret
 
@@ -347,15 +352,22 @@ public struct TLSKeySchedule: Sendable {
     /// - Parameter sharedSecret: The (EC)DHE shared secret (32 bytes for X25519).
     package mutating func addSharedSecret(_ sharedSecret: RawSpan) {
         let empty = emptyHash
-        current = current.derive("derived", transcriptHash: empty.bytes).extract(sharedSecret)
+        var derived = current.derive("derived", transcriptHash: empty.bytes)
+        current = derived.extract(sharedSecret)
+        derived.clear()
     }
 
     /// Moves to the master secret: `HKDF-Extract(Derive-Secret(handshake, "derived", ""), 0)`.
     package mutating func finishHandshakeSecrets() {
         let empty = emptyHash
         let zeros = InlineArray<48, UInt8>(repeating: 0)
-        current = current.derive("derived", transcriptHash: empty.bytes).extract(zeros.span.bytes.extracting(first: suite.hashByteCount))
+        var derived = current.derive("derived", transcriptHash: empty.bytes)
+        current = derived.extract(zeros.span.bytes.extracting(first: suite.hashByteCount))
+        derived.clear()
     }
+
+    /// Clears the current stage's secret, once nothing more is made from it.
+    package mutating func clear() { current.clear() }
 
     /// Both directions' application traffic keys from an (EC)DHE shared secret, with every transcript hash taken
     /// as the empty transcript's: for tests and benchmarks that need realistic keys without a handshake. A real

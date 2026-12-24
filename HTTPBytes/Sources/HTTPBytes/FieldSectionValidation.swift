@@ -129,7 +129,7 @@ public struct HTTPFieldSectionValidator: Sendable {
             case .connection, .keepAlive, .proxyConnection, .transferEncoding, .upgrade:
                 throw .connectionSpecificField
             case .te:
-                guard HTTPToken.equalsIgnoringCase(value, "trailers") else { throw .invalidTE }
+                guard value.equalsIgnoringASCIICase("trailers") else { throw .invalidTE }
             default:
                 break
             }
@@ -200,7 +200,7 @@ public struct HTTPFieldSectionValidator: Sendable {
             case .pseudoPath:
                 emptyPath = value.byteCount == 0
             case .pseudoScheme:
-                httpScheme = HTTPToken.equalsIgnoringCase(value, "https") || HTTPToken.equalsIgnoringCase(value, "http")
+                httpScheme = value.equalsIgnoringASCIICase("https") || value.equalsIgnoringASCIICase("http")
             default:
                 break
             }

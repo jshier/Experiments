@@ -1,6 +1,13 @@
 import Bytes
 import BytesCrypto
 
+/// Clears a secret where it's kept, with stores the optimizer keeps, and lets go of it.
+func forget<Secret: BitwiseCopyable>(_ secret: inout Secret?) {
+    guard secret != nil else { return }
+    secureZero(&secret)
+    secret = nil
+}
+
 /// The private keys of the shares a ClientHello has, each until the shared secret is made.
 struct TLSKeyShares {
     /// X25519's serves its own share and the hybrid's: a draft of the hybrids' design allows the one key in both.
@@ -15,6 +22,15 @@ struct TLSKeyShares {
     /// No keys.
     init() {}
 
+    /// Clears the keys, and has none. (ML-KEM's clears itself, with its last reference.)
+    mutating func clear() {
+        forget(&x25519)
+        forget(&p256)
+        forget(&p384)
+        forget(&p521)
+        self = TLSKeyShares()
+    }
+
     /// Makes a key for `group`, or uses the one there is.
     mutating func add(_ group: TLSNamedGroup, using generator: inout some RandomNumberGenerator) {
         switch group {
@@ -24,9 +40,7 @@ struct TLSKeyShares {
             randomFill(&seeds, count: 64, using: &generator)
             mlkem = try? MLKEM768.PrivateKey(seedRepresentation: seeds.span.bytes)
             precondition(mlkem != nil, "64 bytes are a key")
-            var span = seeds.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
-            secureZero(&raw)
+            secureZero(&seeds)
         case .x25519: addX25519(using: &generator)
         case .secp256r1: if p256 == nil { p256 = P256.PrivateKey() }
         case .secp384r1: if p384 == nil { p384 = P384.PrivateKey() }
@@ -52,9 +66,7 @@ struct TLSKeyShares {
         randomFill(&seed, count: 32, using: &generator)
         x25519 = try? X25519.PrivateKey(rawRepresentation: seed.span.bytes)
         precondition(x25519 != nil, "32 bytes are a key")
-        var span = seed.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
-        secureZero(&raw)
+        secureZero(&seed)
     }
 
     /// Appends this side's public key for `group`, if there's a private one.
@@ -75,7 +87,7 @@ struct TLSKeyShares {
     func appendShares(to bytes: inout [UInt8]) {
         for group in groups {
             bytes.append(bigEndian: group.rawValue)
-            bytes.appendVector(Byte2.self) { appendPublicKey(group, to: &$0) }
+            bytes.append(sectionPrefixedBy: Byte2.self, .bigEndian) { appendPublicKey(group, to: &$0) }
         }
     }
 }

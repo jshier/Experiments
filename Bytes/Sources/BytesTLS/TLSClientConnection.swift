@@ -109,8 +109,8 @@ public struct TLSClientConnection: ~Copyable, Sendable {
     /// TLS 1.2's, if the server chose that version.
     public var tls12CipherSuite: TLS12CipherSuite? { handshake.tls12CipherSuite }
     /// The traffic secret protecting what `sender` sends at `level`, as ``TLSClientHandshake/secret(_:_:)``: with
-    /// ``clientRandom``, what a key log (`SSLKEYLOGFILE`) holds. The application level's stay the first ones after a
-    /// KeyUpdate.
+    /// ``clientRandom``, what a key log (`SSLKEYLOGFILE`) holds. Nil once the
+    /// connection has its keys, unless ``TLSClientConfiguration/keepsTrafficSecrets`` is set; then the application level's stay the first ones after a KeyUpdate.
     public func secret(_ level: TLSEncryptionLevel, _ sender: TLSSender) -> TLSSecret? { handshake.secret(level, sender) }
     /// The ClientHello's random: how a key log names the connection.
     public var clientRandom: InlineArray<32, UInt8> { handshake.clientRandom }
@@ -127,6 +127,8 @@ public struct TLSClientConnection: ~Copyable, Sendable {
     /// - Throws: `TLSClientError` if what had arrived after the certificate is wrong.
     /// - Precondition: ``status`` is `.certificateDecision`.
     public mutating func acceptCertificate() throws(TLSClientError) {
+        // It may have ended while the certificate was looked at.
+        if let failure { throw failure }
         do throws(TLSClientError) {
             try handshake.acceptCertificate()
             try advance()
@@ -140,6 +142,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
     /// - Parameter alert: Why, for the server.
     /// - Precondition: ``status`` is `.certificateDecision`.
     public mutating func rejectCertificate(_ alert: TLSAlert) {
+        guard failure == nil else { return }
         handshake.rejectCertificate(alert)
         _ = fail(.failed(alert))
     }
@@ -191,14 +194,14 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         }
         // Judged by its first byte, then its length, before the rest is waited for: a plain HTTP server's answer fails
         // at once.
-        guard !input.isEmpty else { return nil }
-        guard let type = TLSContentType(rawValue: input.byte(at: 0)) else { throw .failed(.unexpectedMessage) }
-        guard input.byteCount >= 5 else { return nil }
-        let length = Int(input.byte(at: 3)) << 8 | Int(input.byte(at: 4))
+        let start: TLSRecordHeader?
+        do throws(TLSAlert) { start = try TLSRecordHeader(input) } catch { throw .failed(error) }
+        guard let header = start else { return nil }
+        let type = header.type, length = header.byteCount
         let isProtected = type == .applicationData
         guard length <= (isProtected ? TLSRecord.maximumPlaintext &+ 256 : TLSRecord.maximumPlaintext) else { throw .failed(.recordOverflow) }
         guard isProtected == (handshakeOpener != nil) || type == .changeCipherSpec else { throw .failed(.unexpectedMessage) }
-        let size = 5 &+ length
+        let size = header.recordByteCount
         guard input.byteCount >= size else { return nil }
         let body = input.extracting(5..<size)
         // RFC 8446, 5.1: nothing comes between a handshake message's parts.
@@ -283,7 +286,10 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         opener = TLSRecordOpener(secret: reading)
         opener?.keepsTickets = handshake.configuration.requestsTickets
         sealer = TLSRecordSealer(secret: writing, recordLimit: recordLimit)
+        handshakeOpener?.clear()
         handshakeOpener = nil
+        protection.clear()
+        handshake.forgetSecrets()
         scratch = []
     }
 
@@ -362,7 +368,10 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         isWriteClosed = true
         queueAlert(.closeNotify)
         // Nothing more may be sealed after it under the handshake's key, whose first record it was.
-        if sealer == nil, records12.opener == nil { failure = .failed(.userCanceled) }
+        if sealer == nil, records12.opener == nil {
+            failure = .failed(.userCanceled)
+            forgetKeys()
+        }
     }
 
     /// Expects the application record numbered `sequence` next: to open the same records again, in a benchmark.
@@ -401,10 +410,8 @@ public struct TLSClientConnection: ~Copyable, Sendable {
     }
 
     mutating func queuePlain(_ type: TLSContentType, _ content: RawSpan, minorVersion: UInt8 = 3) {
-        pending.append(type.rawValue)
-        pending.append(3)
-        pending.append(minorVersion)
-        pending.append(bigEndian: UInt16(content.byteCount))
+        let header = TLSRecordHeader(type, byteCount: content.byteCount, version: 0x0300 | UInt16(minorVersion))
+        pending.append(copying: header.bytes.span.bytes)
         pending.append(copying: content)
     }
 
@@ -430,6 +437,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         } else if let secret = handshake.secret(.handshake, .client) {
             var protection = TLSRecordProtection(secret: secret)
             queueSealed(message.span.bytes, .alert, &protection)
+            protection.clear()
         } else {
             queuePlain(.alert, message.span.bytes)
         }
@@ -440,7 +448,18 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         if let failure { return failure }
         failure = error
         if let alert = error.alertToSend, !isWriteClosed { queueAlert(alert) }
+        // (Not before: the alert is sealed with one of them.)
+        forgetKeys()
         return error
+    }
+
+    /// Clears what a handshake that's come to nothing leaves.
+    private mutating func forgetKeys() {
+        handshake.forgetSecrets()
+        handshakeOpener?.clear()
+        handshakeOpener = nil
+        earlyProtection?.clear()
+        earlyProtection = nil
     }
 }
 

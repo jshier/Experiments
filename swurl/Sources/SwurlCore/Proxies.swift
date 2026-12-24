@@ -71,9 +71,9 @@ public struct ProxySettings: Sendable {
                 continue
             }
             if name.first == UInt8(ascii: ".") { name.removeFirst() }
-            if name.first == UInt8(ascii: "["), name.last == UInt8(ascii: "]") { name = Array(name.dropFirst().dropLast()) }
+            name = [UInt8](copying: HTTPHost.withoutBrackets(name.span.bytes))
             guard !name.isEmpty, name.count <= host.count,
-                  HTTPToken.equalsIgnoringCase(host.span.bytes.extracting(droppingFirst: host.count - name.count), name.span.bytes) else { continue }
+                  host.span.bytes.extracting(droppingFirst: host.count - name.count).equalsIgnoringASCIICase(name.span.bytes) else { continue }
             if name.count == host.count || host[host.count - name.count - 1] == UInt8(ascii: ".") { return true }
         }
         return false
@@ -82,20 +82,9 @@ public struct ProxySettings: Sendable {
     /// Whether `host` is in the block `text` writes as `address/bits`; `nil` if `text` isn't one.
     private static func block(_ text: [UInt8], contains host: [UInt8]) -> Bool? {
         guard let slash = text.lastIndex(of: UInt8(ascii: "/")), let bits = HTTPToken.decimal(text.span.bytes.extracting(droppingFirst: slash + 1)) else { return nil }
-        var network = Array(text[..<slash])
-        if network.first == UInt8(ascii: "["), network.last == UInt8(ascii: "]") { network = Array(network.dropFirst().dropLast()) }
-        if let block = HTTPHost.ipv4Address(network.span.bytes) {
-            guard bits <= 32, let address = HTTPHost.ipv4Address(host.span.bytes) else { return false }
-            return bits == 0 || (block ^ address) >> UInt32(32 - bits) == 0
-        }
-        if let block = HTTPHost.ipv6Address(network.span.bytes) {
-            guard bits <= 128, let address = HTTPHost.ipv6Address(host.span.bytes) else { return false }
-            for group in 0..<8 {
-                let wanted = Swift.min(Swift.max(bits - group * 16, 0), 16)
-                guard wanted == 0 || (block[group] ^ address[group]) >> UInt16(16 - wanted) == 0 else { return false }
-            }
-            return true
-        }
-        return nil
+        let network = [UInt8](copying: HTTPHost.withoutBrackets(text.span.bytes.extracting(0..<slash)))
+        guard let block = IPAddress(parsing: network.span.bytes) else { return nil }
+        guard bits <= block.bitWidth, let address = IPAddress(parsing: host.span.bytes) else { return false }
+        return address.isInBlock(block, prefixLength: bits)
     }
 }

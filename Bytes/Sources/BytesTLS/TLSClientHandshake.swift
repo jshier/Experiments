@@ -75,6 +75,9 @@ public struct TLSClientConfiguration: Sendable {
     public var requestsTickets = false
     /// Whether ``TLSClientConnection/sendEarlyData(_:)`` may be used, if the ticket offered allows it; over QUIC, whether 0-RTT packets may carry streams.
     public var offersEarlyData = false
+    /// Whether ``TLSClientConnection/secret(_:_:)`` goes on having the traffic secrets once the connection has its keys, for a key log: otherwise they're
+    /// cleared then.
+    public var keepsTrafficSecrets = false
     /// What ``resume(_:now:)`` was given.
     var ticketOffer: TLSTicketOffer?
 
@@ -191,7 +194,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     /// Whether it's settled that the server hasn't taken any, offered or not.
     package internal(set) var isEarlyDataRefused = false
     /// What the keys of the server's tickets are made from, if any are wanted, and the tickets nobody has taken yet.
-    var resumptionSecret: TLSSessionTicket.Key?
+    var resumptionSecret: SecretBytes?
     var tickets: [TLSTicketFields] = []
     /// Whether it failed because a ticket's early data limit isn't one QUIC allows: an error of QUIC's.
     package internal(set) var hasForbiddenEarlyDataLimit = false
@@ -293,7 +296,8 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     package init(
         clientHello: [UInt8], x25519: X25519.PrivateKey, retryClientHello: [UInt8]? = nil, retryP256: P256.PrivateKey? = nil
     ) {
-        let configuration = TLSClientConfiguration(serverName: "", minimumVersion: .tls1_3, offersPostQuantumKeyExchange: false)
+        var configuration = TLSClientConfiguration(serverName: "", minimumVersion: .tls1_3, offersPostQuantumKeyExchange: false)
+        configuration.keepsTrafficSecrets = true // To compare with the published ones.
         var shares = TLSKeyShares()
         shares.add(x25519)
         self.init(configuration, clientHello: clientHello, random: InlineArray(repeating: 0), shares)
@@ -432,12 +436,37 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         state = .failed
         failure = error
         carry = []
-        shares = TLSKeyShares()
+        shares.clear()
         ticketOffer = nil
         session12 = nil
-        tls12?.secret = nil
+        forget(&schedule)
+        forgetSecrets12()
         earlyData?.forgetSecret()
         return error
+    }
+
+    /// Clears the secrets the handshake has: once its driver has the keys made from them, or, after a failure, once the alert is sealed. Only what late tickets
+    /// are made from stays, and the traffic secrets if ``TLSClientConfiguration/keepsTrafficSecrets`` says so.
+    ///
+    /// These are the ones kept here: copies the compiler made while they were handed around can't be reached.
+    package mutating func forgetSecrets() {
+        shares.clear()
+        forget(&schedule)
+        forgetSecrets12()
+        earlyData?.forgetSecret()
+        guard !configuration.keepsTrafficSecrets else { return }
+        forget(&clientHandshakeSecret)
+        forget(&serverHandshakeSecret)
+        forget(&clientApplicationSecret)
+        forget(&serverApplicationSecret)
+    }
+
+    private mutating func forgetSecrets12() {
+        guard tls12 != nil else { return }
+        tls12!.exchange?.secret.clear()
+        tls12!.exchange = nil
+        forget(&tls12!.secret)
+        forget(&tls12!.keys)
     }
 
     // MARK: - Messages in
@@ -656,7 +685,8 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         clientHandshakeSecret = schedule.secret("c hs traffic", transcriptHash: hash.bytes)
         serverHandshakeSecret = schedule.secret("s hs traffic", transcriptHash: hash.bytes)
         self.schedule = schedule
-        shares = TLSKeyShares()
+        schedule.clear()
+        shares.clear()
         state = .encryptedExtensions
     }
 
@@ -713,7 +743,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
 
         if let group {
             // RFC 8446, 4.1.2: only the share asked for.
-            shares = TLSKeyShares()
+            shares.clear()
             if group == .secp256r1, let fixedRetryKey {
                 shares.add(fixedRetryKey)
             } else {
@@ -784,7 +814,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     }
 
     /// 32, 48, 64, or 66 bytes, whichever the group gives.
-    struct SharedSecret {
+    struct SharedSecret: BitwiseCopyable {
         var storage = InlineArray<66, UInt8>(repeating: 0)
         let byteCount: Int
 
@@ -800,10 +830,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
             @_lifetime(borrow self) get { storage.span.bytes.extracting(first: byteCount) }
         }
 
-        mutating func clear() {
-            var span = storage.mutableSpan, raw = MutableRawSpan(mutating: &span)
-            secureZero(&raw)
-        }
+        mutating func clear() { secureZero(&storage) }
     }
 
     // MARK: The server's flight
@@ -912,36 +939,20 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         guard let certificate = try? X509Certificate(derEncoded: leaf.span.bytes) else { throw .badCertificate }
         // RFC 8446, 4.4.2.2: a key usage, if it's there, must allow signatures.
         guard certificate.keyUsage?.contains(.digitalSignature) ?? true else { throw .illegalParameter }
-        let isValid: Bool
-        switch scheme {
-        case .ecdsaP256SHA256:
-            guard certificate.publicKeyAlgorithm == .ecPublicKey, certificate.namedCurve == .prime256v1 else { throw .illegalParameter }
-            guard let key = try? P256.PublicKey(x963Representation: certificate.publicKey) else { throw .badCertificate }
-            guard let value = try? P256.Signature(derRepresentation: signature) else { throw .decryptError }
-            isValid = key.isValidSignature(value, for: signed)
-        case .ecdsaP384SHA384:
-            guard certificate.publicKeyAlgorithm == .ecPublicKey, certificate.namedCurve == .secp384r1 else { throw .illegalParameter }
-            guard let key = try? P384.PublicKey(x963Representation: certificate.publicKey) else { throw .badCertificate }
-            guard let value = try? P384.Signature(derRepresentation: signature) else { throw .decryptError }
-            isValid = key.isValidSignature(value, for: signed)
-        case .ecdsaP521SHA512:
-            guard certificate.publicKeyAlgorithm == .ecPublicKey, certificate.namedCurve == .secp521r1 else { throw .illegalParameter }
-            guard let key = try? P521.PublicKey(x963Representation: certificate.publicKey) else { throw .badCertificate }
-            guard let value = try? P521.Signature(derRepresentation: signature) else { throw .decryptError }
-            isValid = key.isValidSignature(value, for: signed)
+        // The key must be of the scheme's kind, and on its curve.
+        let isSchemes = switch scheme {
+        case .ecdsaP256SHA256: certificate.publicKeyAlgorithm == .ecPublicKey && certificate.namedCurve == .prime256v1
+        case .ecdsaP384SHA384: certificate.publicKeyAlgorithm == .ecPublicKey && certificate.namedCurve == .secp384r1
+        case .ecdsaP521SHA512: certificate.publicKeyAlgorithm == .ecPublicKey && certificate.namedCurve == .secp521r1
         case .rsaPSSSHA256, .rsaPSSSHA384, .rsaPSSSHA512, .rsaPSSKeySHA256, .rsaPSSKeySHA384, .rsaPSSKeySHA512:
-            guard certificate.publicKeyAlgorithm == scheme.rsaKeyAlgorithm else { throw .illegalParameter }
-            guard let key = try? RSA.PublicKey(certificate: certificate) else { throw .badCertificate }
-            // The salt is as long as the hash (RFC 8446, 4.2.3). A PSS-only key's own limits are the key's to check.
-            isValid = key.isValidPSSSignature(signature, for: signed, parameters: RSA.PSSParameters(digestAlgorithm: scheme.digestAlgorithm))
-        case .ed25519:
-            guard certificate.publicKeyAlgorithm == .ed25519 else { throw .illegalParameter }
-            guard let key = try? Ed25519.PublicKey(certificate: certificate) else { throw .badCertificate }
-            isValid = key.isValidSignature(signature, for: signed)
-        case .rsaPKCS1SHA256, .rsaPKCS1SHA384, .rsaPKCS1SHA512:
-            throw .illegalParameter
+            certificate.publicKeyAlgorithm == scheme.rsaKeyAlgorithm
+        case .ed25519: certificate.publicKeyAlgorithm == .ed25519
+        case .rsaPKCS1SHA256, .rsaPKCS1SHA384, .rsaPKCS1SHA512: false
         }
-        guard isValid else { throw .decryptError }
+        guard isSchemes else { throw .illegalParameter }
+        guard let key = VerificationKey(certificate: certificate) else { throw .badCertificate }
+        // (A PSS-only key's own limits are the key's to check.)
+        guard key.isValidSignature(signature, for: signed, scheme.verification) else { throw .decryptError }
     }
 
     /// What a CertificateVerify signs: 64 spaces, a context string, a zero, and the transcript's hash.
@@ -981,9 +992,9 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
             let chosen = chosenIdentity
             flight.appendMessage(.certificate) { body in
                 body.append(0)
-                body.appendVector(Byte3.self) { list in
+                body.append(sectionPrefixedBy: Byte3.self, .bigEndian) { list in
                     for certificate in chosen?.identity.certificateChain ?? [] {
-                        list.appendVector(Byte3.self) { $0 += certificate }
+                        list.append(sectionPrefixedBy: Byte3.self, .bigEndian) { $0 += certificate }
                         list.append(bigEndian: 0) // No extensions.
                     }
                 }
@@ -1010,7 +1021,8 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         // (Over records it's still to seal the end of it.)
         if configuration.quicTransportParameters != nil { earlyData?.forgetSecret() }
         self.transcript = nil
-        self.schedule = nil
+        schedule.clear()
+        forget(&self.schedule)
         state = .complete
     }
 
@@ -1036,8 +1048,8 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         hello.appendMessage(.clientHello) { body in
             body.append(bigEndian: 0x0303)
             body.append(copying: random.span.bytes)
-            body.appendVector(Byte.self) { $0.append(contentsOf: sessionID) }
-            body.appendVector(Byte2.self) { suites in
+            body.append(sectionPrefixedBy: UInt8.self) { $0.append(contentsOf: sessionID) }
+            body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { suites in
                 if configuration.offersTLS13 {
                     for suite in configuration.cipherSuites {
                         suites.append(bigEndian: suite.rawValue)
@@ -1049,33 +1061,33 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
                     }
                 }
             }
-            body.appendVector(Byte.self) { $0.append(0) } // No compression.
-            body.appendVector(Byte2.self) { extensions in
+            body.append(sectionPrefixedBy: UInt8.self) { $0.append(0) } // No compression.
+            body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { extensions in
                 if let name = configuration.serverNameIndication {
                     extensions.appendExtension(TLSExtensionType.serverName) { contents in
-                        contents.appendVector(Byte2.self) { list in
+                        contents.append(sectionPrefixedBy: Byte2.self, .bigEndian) { list in
                             list.append(0) // host_name
-                            list.appendVector(Byte2.self) { $0.append(contentsOf: name) }
+                            list.append(sectionPrefixedBy: Byte2.self, .bigEndian) { $0.append(contentsOf: name) }
                         }
                     }
                 }
                 if configuration.offersTLS13 {
                     extensions.appendExtension(TLSExtensionType.supportedVersions) { contents in
-                        contents.appendVector(Byte.self) { list in
+                        contents.append(sectionPrefixedBy: UInt8.self) { list in
                             list.append(bigEndian: TLSVersion.tls1_3.rawValue)
                             if configuration.offersTLS12 { list.append(bigEndian: TLSVersion.tls1_2.rawValue) }
                         }
                     }
                 }
                 extensions.appendExtension(TLSExtensionType.supportedGroups) { contents in
-                    contents.appendVector(Byte2.self) { list in
+                    contents.append(sectionPrefixedBy: Byte2.self, .bigEndian) { list in
                         for group in configuration.keyExchangeGroups where configuration.offers(group) {
                             list.append(bigEndian: group.rawValue)
                         }
                     }
                 }
                 extensions.appendExtension(TLSExtensionType.signatureAlgorithms) { contents in
-                    contents.appendVector(Byte2.self) { list in
+                    contents.append(sectionPrefixedBy: Byte2.self, .bigEndian) { list in
                         for scheme in configuration.signatureSchemes {
                             list.append(bigEndian: scheme.rawValue)
                         }
@@ -1083,7 +1095,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
                 }
                 if configuration.offersTLS13 {
                     extensions.appendExtension(TLSExtensionType.keyShare) { contents in
-                        contents.appendVector(Byte2.self) { shares.appendShares(to: &$0) }
+                        contents.append(sectionPrefixedBy: Byte2.self, .bigEndian) { shares.appendShares(to: &$0) }
                     }
                 }
                 if configuration.requestsCertificateStatus {
@@ -1095,17 +1107,17 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
                 }
                 if !configuration.applicationProtocols.isEmpty {
                     extensions.appendExtension(TLSExtensionType.applicationLayerProtocolNegotiation) { contents in
-                        contents.appendVector(Byte2.self) { list in
+                        contents.append(sectionPrefixedBy: Byte2.self, .bigEndian) { list in
                             for name in configuration.applicationProtocols {
                                 precondition(!name.isEmpty, "An empty application protocol")
-                                list.appendVector(Byte.self) { $0.append(contentsOf: name) }
+                                list.append(sectionPrefixedBy: UInt8.self) { $0.append(contentsOf: name) }
                             }
                         }
                     }
                 }
                 if let cookie {
                     extensions.appendExtension(TLSExtensionType.cookie) { contents in
-                        contents.appendVector(Byte2.self) { $0.append(contentsOf: cookie) }
+                        contents.append(sectionPrefixedBy: Byte2.self, .bigEndian) { $0.append(contentsOf: cookie) }
                     }
                 }
                 if let parameters = configuration.quicTransportParameters {

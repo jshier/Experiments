@@ -89,7 +89,9 @@ public final class AEAArchive: Sendable {
                 }
             }
             let signing = prologue.profile.isSigned ? try AEASignature.signer(prologue, signingKey) : nil
-            let mainKey = try AEAKeys.mainKey(prologue, signingPublicKey: signing?.publicKey ?? [], decryptionKey: decryptionKey)
+            var mainKey = try AEAKeys.mainKey(prologue, signingPublicKey: signing?.publicKey ?? [], decryptionKey: decryptionKey)
+            // (What stays for the archive's life is each segment's own key.)
+            defer { secureZero(&mainKey) }
             if let signing {
                 try AEASignature.verify(prologue, signer: signing, mainKey: mainKey)
             }
@@ -146,7 +148,10 @@ public final class AEAArchive: Sendable {
                 guard offset + header.count <= fileSize else { throw AEAError.truncated }
                 try Self.read(file, at: offset, into: &header)
                 // The cluster key's HKDF extract and keyed HMAC, once for its header key and every segment's key.
-                let clusterKey = KeyExpander(AEAKeys.derive(mainKey, KeyInfo("AEA_CK", index: UInt32(cluster))))
+                var derived = AEAKeys.derive(mainKey, KeyInfo("AEA_CK", index: UInt32(cluster)))
+                var clusterKey = KeyExpander(derived)
+                secureZero(&derived)
+                defer { clusterKey.wipe() }
                 let headerKey = AEAKeys.expandDataKey(clusterKey, KeyInfo("AEA_CHEK"))
                 do {
                     let headerSpan = header.span.bytes
@@ -206,7 +211,10 @@ public final class AEAArchive: Sendable {
             // next-cluster slot.
             if offset < fileSize {
                 let padding = try Self.read(file, at: offset, count: fileSize - offset)
-                var hmac = HMAC<SHA256>(key: AEAKeys.derive(mainKey, KeyInfo("AEA_PAK")).span.bytes)
+                var derived = AEAKeys.derive(mainKey, KeyInfo("AEA_PAK"))
+                var hmac = HMAC<SHA256>(key: derived.span.bytes)
+                secureZero(&derived)
+                defer { hmac.wipe() }
                 hmac.update(padding.span.bytes)
                 let mac = AEAKeys.finalize(&hmac)
                 guard AEAKeys.equal(expectedMAC, mac.span.bytes) else {

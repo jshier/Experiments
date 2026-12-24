@@ -144,7 +144,7 @@ public struct RequestHeadWriter {
         } else if let coding = options.header("Transfer-Encoding") {
             if coding.kind == .field, hasBody {
                 let value = coding.line.span.bytes.extracting(droppingFirst: coding.nameByteCount &+ 1)
-                HTTPList.forEachElement(of: value) { if HTTPToken.equalsIgnoringCase($0, "chunked") { framing.isChunked = true } }
+                HTTPList.forEachElement(of: value) { if $0.equalsIgnoringASCIICase("chunked") { framing.isChunked = true } }
             }
         } else if hasBody, bodyByteCount == nil {
             framing.isChunked = true
@@ -161,21 +161,21 @@ public struct RequestHeadWriter {
         for header in isProxied ? options.headers + proxy!.headers : options.headers where header.kind != .removal {
             let name = header.line.span.bytes.extracting(first: header.nameByteCount)
             // Sent above, or below.
-            if HTTPToken.equalsIgnoringCase(name, "host") { continue }
-            if HTTPToken.equalsIgnoringCase(name, "connection") {
+            if name.equalsIgnoringASCIICase("host") { continue }
+            if name.equalsIgnoringASCIICase("connection") {
                 hasConnection = true
                 continue
             }
-            if isStreamed, HTTPToken.equalsIgnoringCase(name, "transfer-encoding") { continue }
-            if !trust.sendsSecrets, HTTPToken.equalsIgnoringCase(name, "authorization") || HTTPToken.equalsIgnoringCase(name, "cookie") { continue }
-            if isProbe, HTTPToken.equalsIgnoringCase(name, "content-length") { continue }
+            if isStreamed, name.equalsIgnoringASCIICase("transfer-encoding") { continue }
+            if !trust.sendsSecrets, name.equalsIgnoringASCIICase("authorization") || name.equalsIgnoringASCIICase("cookie") { continue }
+            if isProbe, name.equalsIgnoringASCIICase("content-length") { continue }
             // A form's own field, with its boundary, takes this one's place.
-            if kind == .post, case .multipart = body, HTTPToken.equalsIgnoringCase(name, "content-type") { continue }
+            if kind == .post, case .multipart = body, name.equalsIgnoringASCIICase("content-type") { continue }
             appendLine(header, to: &head)
         }
         if hasBody { appendBodyFields(&framing, bodyByteCount, isProbe: isProbe, isHTTP1_1: isHTTP1_1, to: &head) }
         for header in hasConnection ? options.headers : [] where header.kind != .removal {
-            guard HTTPToken.equalsIgnoringCase(header.line.span.bytes.extracting(first: header.nameByteCount), "connection") else { continue }
+            guard header.line.span.bytes.extracting(first: header.nameByteCount).equalsIgnoringASCIICase("connection") else { continue }
             appendLine(header, to: &head)
             guard asksTransfer, !hasSaidTransfer else { continue }
             head.removeLast(2)
@@ -215,7 +215,7 @@ public struct RequestHeadWriter {
     private func appendBodyFields(_ framing: inout RequestFraming, _ byteCount: Int?, isProbe: Bool, isHTTP1_1: Bool, to head: inout [UInt8]) {
         if let count = byteCount, !framing.isChunked, isProbe || options.header("Content-Length") == nil {
             append("Content-Length: ", to: &head)
-            Self.appendDecimal(count, to: &head)
+            head.append(asciiDecimal: count)
             append("\r\n", to: &head)
         }
         if kind == .post {
@@ -231,7 +231,7 @@ public struct RequestHeadWriter {
         if let custom = options.header("Expect") {
             guard custom.kind == .field else { return }
             HTTPList.forEachElement(of: custom.line.span.bytes.extracting(droppingFirst: custom.nameByteCount &+ 1)) {
-                if HTTPToken.equalsIgnoringCase($0, "100-continue") { framing.expectsContinue = true }
+                if $0.equalsIgnoringASCIICase("100-continue") { framing.expectsContinue = true }
             }
         } else if !omitsExpect, isHTTP1_1, (byteCount ?? .max) > Self.expectThreshold {
             append("Expect: 100-continue\r\n", to: &head)
@@ -245,7 +245,7 @@ public struct RequestHeadWriter {
             guard options.header("Range") == nil else { return }
             append("Range: bytes=", to: &head)
             if options.resumeOffset > 0 {
-                Self.appendDecimal(options.resumeOffset, to: &head)
+                head.append(asciiDecimal: options.resumeOffset)
                 append("-", to: &head)
             } else {
                 head.append(contentsOf: options.range)
@@ -255,16 +255,9 @@ public struct RequestHeadWriter {
             append("Content-Range: bytes ", to: &head)
             head.append(contentsOf: options.range)
             append("/", to: &head)
-            Self.appendDecimal(count, to: &head)
+            head.append(asciiDecimal: count)
         }
         append("\r\n", to: &head)
-    }
-
-    static func percentDecoded(_ bytes: RawSpan) -> [UInt8] {
-        // Never longer than what it decodes.
-        (try? [UInt8](alignedByteCapacity: bytes.byteCount, writing: { writer throws(BytesError) in
-            try HTTPPercentEncoding.decodeLeniently(bytes, to: &writer)
-        })) ?? []
     }
 
     private func appendTarget(_ url: borrowing HTTPURL, to head: inout [UInt8]) {
@@ -289,24 +282,14 @@ public struct RequestHeadWriter {
 
     @inline(__always)
     private func append(_ text: StaticString, to head: inout [UInt8]) { head.append(copying: text.bytes) }
-
-    static func appendDecimal(_ value: Int, to bytes: inout [UInt8]) {
-        var digits = InlineArray<20, UInt8>(repeating: 0), start = 20, rest = UInt(value)
-        repeat {
-            start &-= 1
-            digits[start] = UInt8(truncatingIfNeeded: rest % 10) &+ 0x30
-            rest /= 10
-        } while rest > 0
-        for index in start..<20 { bytes.append(digits[index]) }
-    }
 }
 
 public extension Credentials {
     /// Those in a URL, decoded; `nil` if it has none.
     init?(in url: borrowing HTTPURL) {
         guard let user = url.user, user.byteCount > 0 || url.password != nil else { return nil }
-        self.init(user: RequestHeadWriter.percentDecoded(user), password: [])
-        if let password = url.password { self.password = RequestHeadWriter.percentDecoded(password) }
+        self.init(user: HTTPPercentEncoding.decodedLeniently(user), password: [])
+        if let password = url.password { self.password = HTTPPercentEncoding.decodedLeniently(password) }
     }
 }
 

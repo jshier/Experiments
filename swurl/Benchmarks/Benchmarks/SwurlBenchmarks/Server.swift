@@ -1,11 +1,15 @@
+#if canImport(BytesTestSupport)
+import BytesTestSupport
+#endif
 import Darwin
 
 /// A server for the benchmarks, in the process: a thread for each connection, answering by path from bytes made beforehand.
 /// `/small` is 13 bytes, `/bytes/N` N of them with a length, `/chunked/N` the same in 4 KiB chunks; a POST's body is read and
 /// `/small` answered, or with `countsBodies` how many bytes the body had. No HTTP library: it finds a head's end and a length, which
-/// is all its own clients need. (`../servers` compiles this file too, as where uploads go.)
+/// is all its own clients need. (`../servers` compiles this file and `LoopbackServer`'s too, without a package, as where uploads go.)
 final class Server: Sendable {
-    let port: UInt16
+    var port: UInt16 { server.port }
+    private let server: LoopbackServer
     /// By path, as bytes: a request is answered without allocating, so that what a benchmark counts is its client's.
     private let responses: [(path: [UInt8], response: [UInt8])]
     private let countsBodies: Bool
@@ -13,24 +17,8 @@ final class Server: Sendable {
     init(_ paths: [String], port: UInt16 = 0, countsBodies: Bool = false) {
         self.countsBodies = countsBodies
         responses = paths.map { (Array($0.utf8), Self.response($0)) }
-        let listener = socket(AF_INET, SOCK_STREAM, 0)
-        var on: Int32 = 1
-        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &on, 4)
-        var address = sockaddr_in()
-        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_addr.s_addr = UInt32(0x7F00_0001).bigEndian
-        address.sin_port = port.bigEndian
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        withUnsafeMutablePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                precondition(bind(listener, $0, length) == 0 && listen(listener, 128) == 0 && getsockname(listener, $0, &length) == 0)
-            }
-        }
-        self.port = UInt16(bigEndian: address.sin_port)
-        Self.start { [self] in
-            while case let connection = accept(listener, nil, nil), connection >= 0 { Self.start { self.serve(connection) } }
-        }
+        server = try! LoopbackServer(port: port)
+        server.start { [self] connection, _ in serve(connection) }
     }
 
     private static func response(_ path: String) -> [UInt8] {
@@ -50,11 +38,8 @@ final class Server: Sendable {
     }
 
     private func serve(_ connection: Int32) {
-        var on: Int32 = 1
-        setsockopt(connection, IPPROTO_TCP, TCP_NODELAY, &on, 4)
-        setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &on, 4)
         let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 1 << 20, alignment: 16)
-        defer { buffer.deallocate(); close(connection) }
+        defer { buffer.deallocate() }
         var filled = 0
         while true {
             // A head, then as much body as it announces.
@@ -105,19 +90,5 @@ final class Server: Sendable {
 
     private static func find(_ text: StaticString, in buffer: UnsafeMutableRawBufferPointer, _ count: Int) -> Int? {
         memmem(buffer.baseAddress!, count, text.utf8Start, text.utf8CodeUnitCount).map { $0 - UnsafeMutableRawPointer(buffer.baseAddress!) }
-    }
-
-    private final class Job: Sendable {
-        let body: @Sendable () -> Void
-        init(_ body: @escaping @Sendable () -> Void) { self.body = body }
-    }
-
-    private static func start(_ body: @escaping @Sendable () -> Void) {
-        var thread: pthread_t?
-        pthread_create(&thread, nil, {
-            Unmanaged<Job>.fromOpaque($0).takeRetainedValue().body()
-            return nil
-        }, Unmanaged.passRetained(Job(body)).toOpaque())
-        pthread_detach(thread!)
     }
 }

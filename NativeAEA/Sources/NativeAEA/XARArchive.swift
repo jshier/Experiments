@@ -1,6 +1,7 @@
 import Bytes
 public import BytesAsync
 import BytesCompression
+import BytesCrypto
 public import Disk
 
 /// A XAR archive (`xar`'s, bsdtar's), opened: mapped, its table of contents decoded, checked against its checksum, and
@@ -98,12 +99,11 @@ public struct XARArchive: Sendable {
         guard algorithm != 0 else { return }
         guard let checksum = catalog.checksum else { throw .invalidArchive("table of contents (no checksum)") }
         guard let kind = checksum.kind else { throw .unsupported("table of contents checksum \(checksum.styleName)") }
-        guard checksum.size == kind.byteCount, checksum.offset <= heap.byteCount - checksum.size else {
+        guard checksum.size == kind.digestByteCount, checksum.offset <= heap.byteCount - checksum.size else {
             throw checksum.offset > heap.byteCount ? .truncated("the table of contents' checksum") : .invalidArchive("table of contents' checksum")
         }
-        var digest = XARDigest(kind)
-        digest.update(compressed)
-        guard digest.finalize(matching: heap.extracting(checksum.offset..<(checksum.offset + checksum.size))) else {
+        let digest = kind.hash(compressed)
+        guard constantTimeEquals(digest.bytes, heap.extracting(checksum.offset..<(checksum.offset + checksum.size))) else {
             throw .checksumMismatch("", .tableOfContents)
         }
     }

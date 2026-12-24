@@ -3,6 +3,7 @@ import ArgumentParser
 import Bytes
 import BytesAsync
 import Disk
+import FileBytes
 import Foundation
 import NativeAEA
 import NativeArchives
@@ -332,7 +333,7 @@ struct ArchiveRun: Sendable {
         // Unsafe: `pipe` fills the two-element array. Safe: it holds two.
         guard unsafe pipe(&descriptors) == 0 else { throw ArchiveError.option("can't pass the key from standard input") }
         defer { close(descriptors[0]) }
-        let failed = Console.writeAll(descriptors[1], bytes.span.bytes) != 0
+        let failed = FileIO.writeAll(descriptors[1], bytes.span.bytes) != 0
         close(descriptors[1])
         if failed { throw ArchiveError.option("can't pass the key from standard input") }
         return try body(FilePath("/dev/fd/\(descriptors[0])"))

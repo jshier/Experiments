@@ -1,4 +1,5 @@
 internal import Darwin
+internal import FileBytes
 
 /// What a ``KeptFile`` is a copy of.
 public protocol KeptContents {
@@ -17,7 +18,7 @@ public struct KeptFile: Sendable {
     private let isStandardOutput: Bool
     private var written: [UInt8] = []
     /// The file as it was after that; nil if there's none, or it's no regular one.
-    private var identity: SystemFile.Identity?
+    private var identity: FileIO.Identity?
     private var changeCount = 0, until = 0
 
     /// - Parameter writesDash: Whether `-` is standard output, not a file of that name.
@@ -32,15 +33,18 @@ public struct KeptFile: Sendable {
     @discardableResult
     public mutating func save(_ kept: some KeptContents, now: Int) -> Bool {
         guard !path.isEmpty else { return false }
-        if isStandardOutput { return SystemFile.writeAll(STDOUT_FILENO, kept.contents(now: now).bytes) }
-        let isThere = identity != nil && SystemFile.identity(path) == identity
+        if isStandardOutput {
+            let bytes = kept.contents(now: now).bytes
+            return FileIO.writeAll(STDOUT_FILENO, bytes.span.bytes) == 0
+        }
+        let isThere = identity != nil && FileIO.identity(path) == identity
         if isThere, kept.changeCount == changeCount, now <= until { return false }
         let (bytes, until) = kept.contents(now: now)
         (self.until, changeCount) = (until, kept.changeCount)
         if isThere, bytes == written { return false }
         identity = nil
-        guard SystemFile.replace(path, with: bytes) else { return false }
-        identity = SystemFile.identity(path)
+        do { try FileIO.replace(path, with: bytes.span.bytes) } catch { return false }
+        identity = FileIO.identity(path)
         written = bytes
         return true
     }

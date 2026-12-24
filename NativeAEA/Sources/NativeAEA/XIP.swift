@@ -317,8 +317,8 @@ public final class XIPArchive: Sendable {
     }
 
     /// The check of the content as stored, if the TOC gives its SHA-1.
-    func contentCheck() -> RangeDigestCheck<SHA1>? {
+    func contentCheck() -> RangeDigestCheck? {
         guard let expected = contentChecksum else { return nil }
-        return RangeDigestCheck(file: file, range: contentStart..<(contentStart + contentSize), expected: expected, what: "the xip's Content SHA-1")
+        return RangeDigestCheck(algorithm: .sha1, file: file, range: contentStart..<(contentStart + contentSize), expected: expected, what: "the xip's Content SHA-1")
     }
 }

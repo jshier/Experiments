@@ -703,6 +703,13 @@ enum ECDHFile: String, CaseIterable, Sendable {
             secureZero(&raw)
         }
         #expect(none.isEmpty)
+        // Plain values and arrays of them.
+        var words = InlineArray<5, UInt64>(repeating: 0xA5A5)
+        secureZero(&words)
+        #expect((0..<5).allSatisfy { words[$0] == 0 })
+        var units: [UInt16] = [1, 2, 3]
+        secureZero(&units)
+        #expect(units == [0, 0, 0])
         let key = P256.PrivateKey()
         let kept = key.withRawRepresentation { SecretBytes(copying: $0) }
         let restored = kept.withBytes { try? P256.PrivateKey(rawRepresentation: $0) }

@@ -1270,7 +1270,15 @@ So the contract holds at return, by path:
 | Hardware AES-GCM, 128 bytes and more | after decrypting the whole groups of eight blocks in one pass | possibly a forged message's decryption, encrypted back before `open` throws |
 | Portable builds (both), every size | before anything is decrypted | the ciphertext, until the tag matches |
 
-In every case a forged message leaves `open` throwing `BytesError.mismatch` with the buffer as it was given. The rule
+In every case a forged message leaves `open` throwing `BytesError.mismatch` with the buffer as it was given.
+
+TLS records use an internal form that opens from one buffer into another, so there the ciphertext is never written and
+needs no restoring. From 128 bytes up, what was decrypted into the second buffer is overwritten with zeros if the tag
+fails. A shorter message is copied into it and opened there in place, checked before it is decrypted, so a forgery leaves
+only its ciphertext. Neither leaves any plaintext.
+<!-- src: Bytes/Sources/BytesCrypto/AESGCM.swift open(copying:to:nonce:authenticating:tag:), doc comment and the under-128 branch -->
+
+The rule
 for callers: don't read the buffer from another thread while `open` runs.
 [§4.7](#47-the-aead-interface-as-a-contract) states the rest of the interface, including ChaCha20-Poly1305's threshold,
 and [CRYPTO-OPTIMIZATION §2.1](CRYPTO-OPTIMIZATION.md#21-aeads-aesgcm-and-chacha20poly1305) the same contract for the

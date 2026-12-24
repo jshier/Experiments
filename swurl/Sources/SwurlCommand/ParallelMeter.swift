@@ -1,3 +1,4 @@
+internal import Bytes
 public import SwurlCore
 
 /// curl's progress meter for `-Z`: one line for all transfers.
@@ -38,7 +39,7 @@ public struct ParallelMeter {
         output.removeAll(keepingCapacity: true)
         if !hasHeader {
             hasHeader = true
-            output.append("DL% UL%  Dled  Uled  Xfers  Live Total     Current  Left    Speed\n")
+            output.append(ascii: "DL% UL%  Dled  Uled  Xfers  Live Total     Current  Left    Speed\n")
         }
         var (downloaded, uploaded, expectedDownload, expectedUpload) = (downloaded, uploaded, expectedDownload, expectedUpload)
         var knowsDownload = true, knowsUpload = true
@@ -62,10 +63,10 @@ public struct ParallelMeter {
         output.append(0x20)
         size(uploaded)
         output.append(0x20)
-        output.appendDecimal(progress.startedCount, width: 5, fill: 0x20)
+        output.append(asciiDecimal: progress.startedCount, minimumWidth: 5, fill: 0x20)
         output.append(0x20)
-        output.appendDecimal(progress.runningCount, width: 5, fill: 0x20)
-        output.append("  ")
+        output.append(asciiDecimal: progress.runningCount, minimumWidth: 5, fill: 0x20)
+        output.append(ascii: "  ")
         time(total)
         output.append(0x20)
         time(now > started ? Int((now - started) / 1_000_000_000) : 0)
@@ -73,7 +74,7 @@ public struct ParallelMeter {
         time(left)
         output.append(0x20)
         size(speed)
-        output.append(isFinal ? "     \n" : "      ")
+        output.append(ascii: isFinal ? "     \n" : "      ")
     }
 
     /// Bytes a second, the higher of the two ways: over the last samples once there are enough, else since the start.
@@ -89,25 +90,25 @@ public struct ParallelMeter {
 
     /// `%-3s `: three columns, or `--` for unknown.
     private mutating func percent(_ total: Int, _ current: Int) {
-        guard total > 0 else { return output.append("--  ") }
-        output.appendDecimal(current < .max / 100 ? current * 100 / total : current / max(total / 100, 1), width: 3, fill: 0x20)
+        guard total > 0 else { return output.append(ascii: "--  ") }
+        output.append(asciiDecimal: current < .max / 100 ? current * 100 / total : current / max(total / 100, 1), minimumWidth: 3, fill: 0x20)
         output.append(0x20)
     }
 
     /// Five columns: the count, or `xx.yk` and `xxxxM` in units of 1024.
     private mutating func size(_ count: Int) {
-        if count < 100_000 { return output.appendDecimal(count, width: 5, fill: 0x20) }
+        if count < 100_000 { return output.append(asciiDecimal: count, minimumWidth: 5, fill: 0x20) }
         var bytes = count, unit = 0
         while true {
             let whole = bytes / 1024
             if whole < 100 {
-                output.appendDecimal(whole, width: 2, fill: 0x20)
+                output.append(asciiDecimal: whole, minimumWidth: 2, fill: 0x20)
                 output.append(0x2E)
-                output.appendDecimal(bytes % 1024 * 10 / 1024)
+                output.append(asciiDecimal: bytes % 1024 * 10 / 1024)
                 break
             }
             if whole < 10000 {
-                output.appendDecimal(whole, width: 4, fill: 0x20)
+                output.append(asciiDecimal: whole, minimumWidth: 4, fill: 0x20)
                 break
             }
             bytes = whole
@@ -119,32 +120,32 @@ public struct ParallelMeter {
 
     /// Eight columns, blank for nothing.
     private mutating func time(_ seconds: Int) {
-        guard seconds > 0 else { return output.append("        ") }
+        guard seconds > 0 else { return output.append(ascii: "        ") }
         let hours = seconds / 3600
         if hours <= 99 {
-            output.appendDecimal(hours, width: 2)
-            output.append(":")
-            output.appendDecimal(seconds % 3600 / 60, width: 2)
-            output.append(":")
-            output.appendDecimal(seconds % 60, width: 2)
+            output.append(asciiDecimal: hours, minimumWidth: 2)
+            output.append(ascii: ":")
+            output.append(asciiDecimal: seconds % 3600 / 60, minimumWidth: 2)
+            output.append(ascii: ":")
+            output.append(asciiDecimal: seconds % 60, minimumWidth: 2)
             return
         }
         let days = seconds / 86400
         if days <= 999 {
-            output.appendDecimal(days, width: 3, fill: 0x20)
-            output.append("d ")
-            output.appendDecimal(seconds % 86400 / 3600, width: 2)
-            output.append("h")
+            output.append(asciiDecimal: days, minimumWidth: 3, fill: 0x20)
+            output.append(ascii: "d ")
+            output.append(asciiDecimal: seconds % 86400 / 3600, minimumWidth: 2)
+            output.append(ascii: "h")
         } else if days / 30 <= 999 {
-            output.appendDecimal(days / 30, width: 3, fill: 0x20)
-            output.append("m ")
-            output.appendDecimal(days % 30, width: 2)
-            output.append("d")
+            output.append(asciiDecimal: days / 30, minimumWidth: 3, fill: 0x20)
+            output.append(ascii: "m ")
+            output.append(asciiDecimal: days % 30, minimumWidth: 2)
+            output.append(ascii: "d")
         } else if days / 365 <= 99999 {
-            output.appendDecimal(days / 365, width: 7, fill: 0x20)
-            output.append("y")
+            output.append(asciiDecimal: days / 365, minimumWidth: 7, fill: 0x20)
+            output.append(ascii: "y")
         } else {
-            output.append(" >99999y")
+            output.append(ascii: " >99999y")
         }
     }
 }

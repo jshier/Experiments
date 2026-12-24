@@ -14,7 +14,7 @@ internal import Bytes
 
 /// An element of P-521's field: nine limbs of 58 bits (the top one 57), least significant first, each below 2⁵⁸ + 2¹¹
 /// (the value isn't necessarily below p until ``canonicalLimbs``).
-package struct P521Field: Sendable {
+package struct P521Field: Sendable, BitwiseCopyable {
     package var limbs: InlineArray<9, UInt64>
 
     @inline(__always)

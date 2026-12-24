@@ -78,9 +78,9 @@ public struct HTTPURL: Sendable, Hashable {
 
         /// The scheme named `name`, ignoring case.
         init?(_ name: RawSpan) {
-            if HTTPToken.equalsIgnoringCase(name, "http") {
+            if name.equalsIgnoringASCIICase("http") {
                 self = .http
-            } else if HTTPToken.equalsIgnoringCase(name, "https") {
+            } else if name.equalsIgnoringASCIICase("https") {
                 self = .https
             } else {
                 return nil
@@ -230,10 +230,10 @@ public extension HTTPURL {
     /// Whether credentials given for one URL may be sent to the other: the same scheme, host (ignoring case), zone, and
     /// port.
     func hasSameOrigin(as other: HTTPURL) -> Bool {
-        guard scheme == other.scheme, port == other.port, HTTPToken.equalsIgnoringCase(host, other.host) else { return false }
+        guard scheme == other.scheme, port == other.port, host.equalsIgnoringASCIICase(other.host) else { return false }
         return switch (zoneID, other.zoneID) {
         case (nil, nil): true
-        case let (zone?, otherZone?): HTTPToken.equalsIgnoringCase(zone, otherZone)
+        case let (zone?, otherZone?): zone.equalsIgnoringASCIICase(otherZone)
         default: false
         }
     }
@@ -587,7 +587,7 @@ extension HTTPURL {
             layout.port = port
             fitting { () throws(BytesError) in
                 try writer.write(0x3A as UInt8)
-                try FieldGrammar.writeNumber(Int(port), to: &writer)
+                try writer.write(asciiDecimal: Int(port))
             }
         } else {
             layout.port = scheme.defaultPort
@@ -621,7 +621,7 @@ extension HTTPURL {
         if let address = HTTPHost.looseIPv4Address(writer.writtenBytes.extracting(droppingFirst: start)) {
             layout.hostKind = .ipv4
             writer.rewind(to: position)
-            fitting { () throws(BytesError) in try HTTPHost.write(ipv4: address, to: &writer) }
+            fitting { () throws(BytesError) in try writer.write(IPAddress(ipv4: address)) }
         } else {
             try checkName(writer.writtenBytes.extracting(droppingFirst: start))
         }
@@ -651,7 +651,7 @@ extension HTTPURL {
         let inside = literal.extracting(1..<literal.byteCount &- 1)
         let insideCount = inside.byteCount // Read here: `??` and `||` take closures, which can't capture the view.
         let percent = inside.firstByteOffset(where: { $0.matching(0x25) })
-        guard let address = HTTPHost.ipv6Address(inside.extracting(first: percent ?? insideCount)) else { throw .invalidIPv6 }
+        guard let address = IPAddress(ipv6: inside.extracting(first: percent ?? insideCount)) else { throw .invalidIPv6 }
         // Empty without a zone; a `%` needs one.
         let zone = inside.extracting(droppingFirst: percent.map { $0 &+ 1 } ?? insideCount)
         let zoneCount = zone.byteCount
@@ -662,7 +662,7 @@ extension HTTPURL {
         // Not `fitting`: a closure can't capture a view of a local buffer.
         do throws(BytesError) {
             try writer.write(0x5B as UInt8)
-            try HTTPHost.write(ipv6: address, to: &writer)
+            try writer.write(address)
             layout.hostEnd = UInt32(writer.byteCount)
             if zoneCount > 0 {
                 try writer.write("%25")

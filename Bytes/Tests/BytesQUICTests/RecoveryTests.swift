@@ -181,4 +181,30 @@ struct RecoveryTests {
         #expect(link.run { $0.client.isDelivered(id) })
         #expect(link.server.streams[0]?.received == data)
     }
+
+    /// The timeouts of the ClientHello say nothing about the Handshake packets, which start without its backoff: RFC 9002, 6.2.2 and A.11.
+    @Test func backoffEndsWithTheInitialKeys() {
+        let link = QUICTestLink(), start = link.now
+        var most = 0
+        link.delay = { [unowned link] _, _, _ in
+            most = max(most, link.client.recoveryState.timeoutCount)
+            return link.now < start + 3_000_000_000 ? nil : 0
+        }
+        // (With its Finished, which the server hasn't yet: only the keys' end can have reset it.)
+        link.run { $0.events.contains(.established) }
+        #expect(most >= 2)
+        #expect(link.client.recoveryState.timeoutCount == 0)
+    }
+
+    @Test func backoffEndsWithTheHandshakeKeys() {
+        let link = QUICTestLink()
+        link.run { $0.events.contains(.established) }
+        link.network.loss = 1000
+        link.flying.removeAll()
+        link.run { $0.client.recoveryState.timeoutCount >= 2 }
+        #expect(link.client.recoveryState.timeoutCount >= 2)
+        // HANDSHAKE_DONE alone, without an acknowledgement.
+        link.deliver(link.server.packet([0x1E], level: 2))
+        #expect(link.client.recoveryState.timeoutCount == 0)
+    }
 }

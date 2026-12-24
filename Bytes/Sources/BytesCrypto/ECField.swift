@@ -74,7 +74,7 @@ func zeroMask(_ value: UInt64) -> UInt64 {
 
 /// What point arithmetic needs of a field (and ECDSA of the scalars): one protocol so that the curve code can be
 /// generic, while every call is specialized to a `Residue` of known size.
-package protocol ModularArithmetic: Sendable {
+package protocol ModularArithmetic: NonceScalar, Sendable, BitwiseCopyable {
     /// The size of a canonical big-endian encoding: 32 or 48.
     static var byteCount: Int { get }
     static var zero: Self { get }

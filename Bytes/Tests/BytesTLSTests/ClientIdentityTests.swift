@@ -75,8 +75,8 @@ import Testing
             message = []
             message.appendMessage(.certificateRequest) { body in
                 body.append(0)
-                body.appendVector(Byte2.self) { extensions in
-                    extensions.appendExtension(13) { contents in contents.appendVector(Byte2.self) { $0 += list } }
+                body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { extensions in
+                    extensions.appendExtension(13) { contents in contents.append(sectionPrefixedBy: Byte2.self, .bigEndian) { $0 += list } }
                 }
             }
         }

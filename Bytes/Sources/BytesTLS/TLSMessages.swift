@@ -186,37 +186,16 @@ struct TLSExtensionReader: ~Copyable, ~Escapable {
 }
 
 package extension [UInt8] {
-    /// Appends a vector: its length in as many bytes as `L` has, big-endian, then what `body` appends.
-    mutating func appendVector<L: ByteGroup>(_ length: L.Type, _ body: (inout [UInt8]) -> Void) {
-        appendVector(lengthByteCount: L.byteCount, body)
-    }
-
-    /// Appends a vector whose length takes one byte (which isn't a `ByteGroup`).
-    mutating func appendVector(_: Byte.Type, _ body: (inout [UInt8]) -> Void) {
-        appendVector(lengthByteCount: 1, body)
-    }
-
-    private mutating func appendVector(lengthByteCount: Int, _ body: (inout [UInt8]) -> Void) {
-        let start = count
-        append(contentsOf: repeatElement(0, count: lengthByteCount))
-        body(&self)
-        let contents = count - start - lengthByteCount
-        precondition(contents < 1 << (8 * lengthByteCount), "A vector too long for its length field")
-        for index in 0..<lengthByteCount {
-            self[start + index] = UInt8(truncatingIfNeeded: contents >> (8 * (lengthByteCount - 1 - index)))
-        }
-    }
-
     /// Appends a handshake message: its type, and its body's length and what `body` appends.
     mutating func appendMessage(_ type: TLSHandshakeType, _ body: (inout [UInt8]) -> Void) {
         append(type.rawValue)
-        appendVector(Byte3.self, body)
+        append(sectionPrefixedBy: Byte3.self, .bigEndian, body)
     }
 
     /// Appends an extension: its type, and its contents' length and what `body` appends.
     mutating func appendExtension(_ type: UInt16, _ body: (inout [UInt8]) -> Void) {
         append(bigEndian: type)
-        appendVector(Byte2.self, body)
+        append(sectionPrefixedBy: Byte2.self, .bigEndian, body)
     }
 
     mutating func append(bigEndian value: UInt16) {

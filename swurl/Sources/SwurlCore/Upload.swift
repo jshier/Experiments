@@ -1,5 +1,6 @@
 internal import Bytes
 internal import Darwin
+internal import FileBytes
 internal import HTTP1
 
 /// A request on its way out when it can't leave in one call: its head, then a body that's too large to be sure the socket
@@ -100,7 +101,7 @@ struct Upload: ~Copyable {
 
     private mutating func openPart(_ path: [UInt8]) throws(SocketFailure) -> Int32 {
         if partDescriptor < 0 {
-            partDescriptor = SystemFile.open(path, O_RDONLY)
+            partDescriptor = FileIO.open(path, O_RDONLY)
             guard partDescriptor >= 0 else { throw .source(errno) }
         }
         return partDescriptor
@@ -280,10 +281,27 @@ extension Upload {
         mutating get throws(SocketFailure) { if case .end = try source() { true } else { false } }
     }
 
+    /// Puts the body's next bytes into `window`, which is empty, for frames to be made of.
+    ///
+    /// - Parameters:
+    ///   - isReady: Whether a stream has something to read, or has ended: said once for each time that it has.
+    ///   - isRead: Set when what's in the window is the last of the body.
+    /// - Returns: Whether that's done; if not, the source is to be waited for.
+    mutating func fill(_ window: inout UploadWindow, isReady: inout Bool, isRead: inout Bool) throws(SocketFailure) -> Bool {
+        let taken = try take(into: &window, isReady: isReady)
+        isReady = false
+        switch taken {
+        case .bytes: isRead = try isAtEnd
+        case .end: isRead = true
+        case .waits: return false
+        }
+        return true
+    }
+
     /// Puts the body's next bytes into `window`: all that's in memory, as it is, or what one read gives.
     ///
     /// - Parameter isReady: Whether a stream has something to read, or has ended; if not, it's to be waited for.
-    mutating func take(into window: inout UploadWindow, isReady: Bool) throws(SocketFailure) -> Taken {
+    private mutating func take(into window: inout UploadWindow, isReady: Bool) throws(SocketFailure) -> Taken {
         let descriptor: Int32, limit: Int, fileOffset: Int
         switch try source() {
         case let .bytes(bytes, range):

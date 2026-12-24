@@ -275,13 +275,6 @@ extension RSA.PublicKey {
     }
 }
 
-/// Wipes limbs that held a secret.
-private func secureZero<let count: Int>(_ limbs: inout InlineArray<count, UInt64>) {
-    var span = limbs.mutableSpan
-    var raw = MutableRawSpan(mutating: &span)
-    secureZero(&raw)
-}
-
 /// Arithmetic on whole primes. `product` is part of signing, and `rSquared` handles a secret prime: both constant-time.
 enum RSAPrimeArithmetic {
     /// Whether two 64-limb values are equal.

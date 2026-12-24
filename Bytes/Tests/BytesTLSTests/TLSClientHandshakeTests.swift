@@ -85,7 +85,7 @@ private func editing(
 private func addExtension(_ body: inout [UInt8], at offset: Int, _ type: UInt16, _ contents: [UInt8]) {
     let block = Array(body[(offset + 2)...])
     body.removeSubrange(offset...)
-    body.appendVector(Byte2.self) { extensions in
+    body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { extensions in
         extensions += block
         extensions.appendExtension(type) { $0 += contents }
     }
@@ -205,11 +205,11 @@ private let serverHelloExtensions = 2 + 32 + 1 + 32 + 2 + 1
                 var share = Array(body[(serverHelloExtensions + 16)...])
                 edit(&share)
                 body.removeSubrange(serverHelloExtensions...)
-                body.appendVector(Byte2.self) { extensions in
+                body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { extensions in
                     extensions.appendExtension(TLSExtensionType.supportedVersions) { $0.append(bigEndian: 0x0304) }
                     extensions.appendExtension(TLSExtensionType.keyShare) { contents in
                         contents.append(bigEndian: 0x11EC)
-                        contents.appendVector(Byte2.self) { $0 += share }
+                        contents.append(sectionPrefixedBy: Byte2.self, .bigEndian) { $0 += share }
                     }
                 }
             }
@@ -332,7 +332,7 @@ private let serverHelloExtensions = 2 + 32 + 1 + 32 + 2 + 1
             Rule("an unknown group", change(serverHelloExtensions + 2 + 6 + 5, 0x1E), .illegalParameter),
             Rule("no key_share", editing(.serverHello) { body in
                 removeExtensions(&body)
-                body.appendVector(Byte2.self) { $0.appendExtension(43) { $0.append(bigEndian: 0x0304) } }
+                body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { $0.appendExtension(43) { $0.append(bigEndian: 0x0304) } }
             }, .missingExtension),
             Rule("an all-zero X25519 secret", editing(.serverHello) { $0.replaceSubrange(($0.count - 32)..., with: [UInt8](repeating: 0, count: 32)) }, .illegalParameter),
             Rule("an extension not offered", editing(.serverHello) { addExtension(&$0, at: serverHelloExtensions, TLSExtensionType.preSharedKey, [0, 0]) }, .unsupportedExtension),
@@ -345,7 +345,7 @@ private let serverHelloExtensions = 2 + 32 + 1 + 32 + 2 + 1
             Rule("HelloRetryRequest for a group not offered", editing(.serverHello, retry) { $0[$0.count - 1] = 0x1E }, .illegalParameter),
             Rule("HelloRetryRequest that changes nothing", editing(.serverHello, retry) { body in
                 removeExtensions(&body)
-                body.appendVector(Byte2.self) { $0.appendExtension(43) { $0.append(bigEndian: 0x0304) } }
+                body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { $0.appendExtension(43) { $0.append(bigEndian: 0x0304) } }
             }, .illegalParameter),
             Rule("HelloRetryRequest with an empty cookie", editing(.serverHello, retry) { addExtension(&$0, at: serverHelloExtensions, 44, [0, 0]) }, .decodeError),
         ]
@@ -389,7 +389,7 @@ private let serverHelloExtensions = 2 + 32 + 1 + 32 + 2 + 1
         }
         @Sendable func list(_ body: inout [UInt8], _ entries: (inout [UInt8]) -> Void) {
             body = [0]
-            body.appendVector(Byte3.self, entries)
+            body.append(sectionPrefixedBy: Byte3.self, .bigEndian, entries)
         }
         var p384 = TestServer.Options()
         p384.identity = .p384
@@ -451,8 +451,8 @@ private let serverHelloExtensions = 2 + 32 + 1 + 32 + 2 + 1
         let certificate = ServerIdentity(.p256, keyUsage: bits).certificate
         let options = editing(.certificate) { body in
             body = [0]
-            body.appendVector(Byte3.self) { list in
-                list.appendVector(Byte3.self) { $0 += certificate }
+            body.append(sectionPrefixedBy: Byte3.self, .bigEndian) { list in
+                list.append(sectionPrefixedBy: Byte3.self, .bigEndian) { $0 += certificate }
                 list += [0, 0]
             }
         }

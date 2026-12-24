@@ -37,9 +37,9 @@ final class Trace: SentBodyObserver, @unchecked Sendable {
     /// `* …`
     func note(_ text: String) {
         var line = start()
-        line.append("* ")
+        line.append(ascii: "* ")
         line.append(contentsOf: text.utf8)
-        line.append("\n")
+        line.append(ascii: "\n")
         writeAll(descriptor, line)
     }
 
@@ -57,7 +57,7 @@ final class Trace: SentBodyObserver, @unchecked Sendable {
         forEachLine(bytes) { line in
             guard style == .plain else { return dump("<= Recv header", line, time, &text) }
             text.append(contentsOf: time)
-            text.append(isSent ? "> " : "< ")
+            text.append(ascii: isSent ? "> " : "< ")
             text.append(copying: line)
         }
         writeAll(descriptor, text)
@@ -122,12 +122,12 @@ final class Trace: SentBodyObserver, @unchecked Sendable {
         var start = 0
         while start < bytes.byteCount {
             text.append(contentsOf: Self.padded(start, 4, base: 16))
-            text.append(": ")
+            text.append(ascii: ": ")
             let end = min(start + width, bytes.byteCount)
             var next = end
             if style == .hexadecimal {
                 for offset in start..<end { text.append(contentsOf: Self.padded(Int(bytes.byte(at: offset)), 2, base: 16) + [UInt8(ascii: " ")]) }
-                for _ in end..<(start + width) { text.append("   ") }
+                for _ in end..<(start + width) { text.append(ascii: "   ") }
             }
             for offset in start..<end {
                 if style == .ascii, isLineEnd(offset) {
@@ -142,7 +142,7 @@ final class Trace: SentBodyObserver, @unchecked Sendable {
                     break
                 }
             }
-            text.append("\n")
+            text.append(ascii: "\n")
             start = next
         }
     }
