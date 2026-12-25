@@ -77,7 +77,8 @@ Beyond the types below, `Bytes` extends the standard library (DocC can't link th
 `String(utf8Capacity:writing:)`, which passes an ``AlignedBytesWriter``;
 `withBytesWriter`, `withAlignedBytesWriter`, and `withBytesWriter(mode:_:)` on `OutputSpan` and `OutputRawSpan`;
 `withLentBytes(_:)` on `RawSpan` and `MutableRawSpan`, and `withLentFreeCapacity(_:)` on `OutputRawSpan` (see ``LentBytes``); `append(copying:)` and
-`withFreeCapacity(byteCount:_:)` on `OutputRawSpan`; `copyBytes(from:toByteOffset:)` and
+`withFreeCapacity(byteCount:_:)` on `OutputRawSpan`; `withOutputRawSpan(initializedCount:_:)` on
+`UnsafeMutableRawBufferPointer`; `isASCIIBlank` on `UInt8` and `trimmingASCIIBlanks()` on `RawSpan`; `copyBytes(from:toByteOffset:)` and
 `copyBytes(within:toByteOffset:)` on `MutableRawSpan` and `MutableSpan<UInt8>`; one value at an offset without a
 cursor, `read(_:_:at:)` (a byte group, or a record in a byte order) and `read(_:at:)` (a record), and `bytes(from:)`
 (empty past the end) on `RawSpan`; `hasPrefix`, `hasSuffix`,
@@ -92,7 +93,7 @@ standard library's 2), and `utf8ValidPrefixByteCount` on `RawSpan` (how many lea
 characters); and bit
 helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bits(from:upTo:)`,
 `bits(from:count:)`, `keepingLowBits(_:)`, `lowBitMask(_:)`, `signedBits(_:as:)`, and `matches(_:mask:)`, and
-`init(asciiDigits:)` for a number already delimited.
+`init(asciiDigits:)` for a number already delimited (`asciiDigitRun(at:)` on `RawSpan` finds where one ends), and `prefixXOR` on `UInt64` (what's between quotes, from a mask of them).
 
 ## Topics
 
@@ -263,6 +264,7 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 - ``CarrylessFold``
 - ``CRC16ARC``
 - ``Adler32``
+- ``InternetChecksum``
 - ``RunningChecksum``
 - ``CombinableChecksum``
 

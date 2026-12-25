@@ -37,8 +37,9 @@ public struct MacBinaryHeader: Sendable {
         dataLength = fields.dataLength
         resourceLength = fields.resourceLength
         finderInfo = MacBinary.finderInfo(fields)
-        creationTime = Timestamp(macLocal: fields.created)
-        modificationTime = Timestamp(macLocal: fields.modified)
+        var dates = LocalTimeConverter()
+        creationTime = dates.timestamp(macLocal: fields.created)
+        modificationTime = dates.timestamp(macLocal: fields.modified)
         storedModificationTime = fields.modified
     }
 }

@@ -89,8 +89,7 @@ public extension TNEFArchive {
         bytes.reserveCapacity(entry.size)
         var failure: TNEFError?
         _ = try readContents(of: [entry.index], begin: { _ in .continue }, piece: { piece in
-            // Unsafe: the piece's bytes, copied. Safe: read during the call.
-            piece.withUnsafeBytes { unsafe bytes.append(contentsOf: $0) }
+            bytes.append(copying: piece)
             return .continue
         }, end: { _, check in
             if case let .failed(error) = check { failure = error }

@@ -52,12 +52,10 @@ enum StuffItFixedHuffmanWriter {
         return out
     }
 
-    static func bigEndian32(_ value: Int) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: value >> (24 - 8 * $0)) } }
-
     /// One block of `data`: stored, or coded with `filler` bytes after the codes. Also the byte where its codes end.
     static func block(_ data: ArraySlice<UInt8>, stored: Bool, filler: Int = 3) -> (bytes: [UInt8], codesEnd: Int) {
         let packed = packBits(data)
-        if stored { return (bigEndian32(-(packed.count + 4)) + packed, packed.count + 4) }
+        if stored { return (big(-(packed.count + 4), 4) + packed, packed.count + 4) }
         var counts = [Int](repeating: 0, count: 256)
         for byte in packed { counts[Int(byte)] += 1 }
         let values = (0..<256).filter { counts[$0] > 0 }.sorted { counts[$0] != counts[$1] ? counts[$0] > counts[$1] : $0 < $1 }
@@ -73,7 +71,7 @@ enum StuffItFixedHuffmanWriter {
         let header = [UInt8(packed.count >> 8 & 0xFF), UInt8(packed.count & 0xFF), UInt8(values.count >> 8), UInt8(values.count & 0xFF)]
         let body = [UInt8(packed.count >> 24 & 0xFF), UInt8(packed.count >> 16 & 0xFF)] + header + values.map { UInt8($0) } + codes
         let size = 4 + body.count + filler
-        return (bigEndian32(size) + body + [UInt8](repeating: 0xA5, count: filler), 4 + body.count)
+        return (big(size, 4) + body + [UInt8](repeating: 0xA5, count: filler), 4 + body.count)
     }
 
     /// `data` in blocks of `blockSize`, those whose indexes are in `stored` stored.

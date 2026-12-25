@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesCrypto
 public import Disk
 internal import Synchronization
 
@@ -117,7 +118,7 @@ public struct SevenZipArchive: Sendable {
     }
 
     /// Opens a set of volumes as one archive, with the volumes it's in.
-    private static func open(_ set: SplitParts, password: [UInt8]?) throws(SevenZipError) -> (ArchiveStorage, SplitParts) {
+    private static func open(_ set: SplitParts, password: SecretBytes?) throws(SevenZipError) -> (ArchiveStorage, SplitParts) {
         let parts = try rethrowing(as: { SevenZipError($0) }) { () throws(DiskError) in try MappedParts(paths: set.paths) }
         do throws(SevenZipError) {
             let storage = try ArchiveStorage.open(parts, password: password)
@@ -316,15 +317,15 @@ final class ArchiveStorage: Sendable {
     let end: Int
     let database: Database
     let entries: [SevenZipEntry]
-    /// The password as 7zAES hashes it (UTF-16LE).
-    let password: [UInt8]?
+    /// The password as 7zAES hashes it (UTF-16LE), cleared when the archive's last copy goes.
+    let password: SecretBytes?
     let keys: KeyCache
     let headerEncrypted: Bool
     /// Whether `password` is known to be right (an encrypted header decoded, or a file decoded by `checkPassword()`).
     private let passwordVerified: Atomic<Bool>
 
     init(
-        parts: MappedParts, end: Int, database: Database, entries: [SevenZipEntry], password: [UInt8]?, keys: KeyCache, headerEncrypted: Bool,
+        parts: MappedParts, end: Int, database: Database, entries: [SevenZipEntry], password: SecretBytes?, keys: KeyCache, headerEncrypted: Bool,
         passwordVerified: Bool = false
     ) {
         self.parts = parts
@@ -370,7 +371,7 @@ final class ArchiveStorage: Sendable {
     static let maximumHeaderSize = 1 << 30
 
     /// Reads the archive's header.
-    static func open(_ parts: MappedParts, password: [UInt8]?) throws(SevenZipError) -> ArchiveStorage {
+    static func open(_ parts: MappedParts, password: SecretBytes?) throws(SevenZipError) -> ArchiveStorage {
         var scratch: RawStorage?
         let signature = try parts.withBytes(0..<min(SignatureHeader.size, parts.count), scratch: &scratch) { bytes throws(SevenZipError) in
             try SignatureHeader.parse(bytes)
@@ -420,7 +421,7 @@ final class ArchiveStorage: Sendable {
     /// Decodes an encoded header's folder: whole, checked against its CRC. A failure in an encrypted header is a
     /// wrong password (or damage: 7-Zip can't tell them apart).
     private static func decodeHeader(
-        _ folder: Folder, encoded: Database, parts: MappedParts, password: [UInt8]?, keys: KeyCache
+        _ folder: Folder, encoded: Database, parts: MappedParts, password: SecretBytes?, keys: KeyCache
     ) throws(SevenZipError) -> [UInt8] {
         if folder.isEncrypted, password == nil { throw .passwordRequired("header") }
         let size = folder.unpackSize(in: encoded)

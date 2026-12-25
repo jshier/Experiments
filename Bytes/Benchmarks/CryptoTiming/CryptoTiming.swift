@@ -1,6 +1,7 @@
 import ArgumentParser
 import Bytes
 import BytesCrypto
+import BytesTestSupport
 #if canImport(Darwin)
 import Darwin
 #endif
@@ -49,6 +50,12 @@ struct CryptoTiming: ParsableCommand {
         /// RSA PKCS #1 v1.5 signing (CRT, constant time) of a SHA-256 digest (the secret's first 32 bytes), with one of two
         /// fixed keys (the secret's last bit chooses): the counts must not depend on the key either.
         case rsa2048Sign = "rsa2048-sign", rsa4096Sign = "rsa4096-sign"
+        /// RSA decryption with one of the same keys (chosen as for signing) of a ciphertext whose block the secret is: never OAEP's, and refused,
+        /// whether its first byte is 0 (1, 2: what Manger's attack asks for) or not; for PKCS #1 v1.5, one that's padded right where the secret's
+        /// first byte is 0.
+        case rsa2048DecryptOAEP = "rsa2048-decrypt-oaep", rsa4096DecryptOAEP = "rsa4096-decrypt-oaep", rsa2048DecryptPKCS1 = "rsa2048-decrypt-pkcs1"
+        /// RSA encryption (OAEP) of the secret's last 32 bytes, the public key fixed.
+        case rsa2048Encrypt = "rsa2048-encrypt"
         /// Hashing 1 MB (public data: for counting, not a constant-time check).
         case sha1Megabyte = "sha1-1mb", sha256Megabyte = "sha256-1mb", sha512Megabyte = "sha512-1mb", md5Megabyte = "md5-1mb"
         case sha3Megabyte = "sha3-256-1mb", shake128Megabyte = "shake128-1mb"
@@ -268,6 +275,8 @@ struct CryptoTiming: ParsableCommand {
             }
         case .rsa2048Sign, .rsa4096Sign:
             try runRSASign(operation, iterations, value: value, sink: &sink)
+        case .rsa2048DecryptOAEP, .rsa4096DecryptOAEP, .rsa2048DecryptPKCS1, .rsa2048Encrypt:
+            try runRSAEncryption(operation, iterations, value: value, sink: &sink)
         case .p521Sign, .p521SignKey, .p521ECDH, .p521PublicKey, .p521Verify:
             try runP521(operation, iterations, value: value, digest: digest, sink: &sink)
         case .x25519:
@@ -694,14 +703,7 @@ struct CryptoTiming: ParsableCommand {
     /// A fixed odd modulus of `byteCount` bytes, its top bit set (SplitMix64 from a fixed seed: the public operation
     /// doesn't need a real key's factors).
     static func rsaModulus(byteCount: Int) -> [UInt8] {
-        var state: UInt64 = 0x5253_4131
-        var bytes = (0..<byteCount).map { _ -> UInt8 in
-            state &+= 0x9E37_79B9_7F4A_7C15
-            var z = state
-            z = (z ^ (z &>> 30)) &* 0xBF58_476D_1CE4_E5B9
-            z = (z ^ (z &>> 27)) &* 0x94D0_49BB_1331_11EB
-            return UInt8(truncatingIfNeeded: z ^ (z &>> 31))
-        }
+        var bytes = SampleBytes.random(byteCount, seed: 0x5253_4131)
         bytes[0] |= 0x80
         bytes[byteCount - 1] |= 1
         return bytes
@@ -749,15 +751,7 @@ struct CryptoTiming: ParsableCommand {
             bytes[0] = 0x80
         default:
             if name.hasPrefix("random:"), let seed = UInt64(name.dropFirst(7)) {
-                var state = seed
-                for index in 0..<count {
-                    // SplitMix64's output function.
-                    state &+= 0x9E37_79B9_7F4A_7C15
-                    var z = state
-                    z = (z ^ (z &>> 30)) &* 0xBF58_476D_1CE4_E5B9
-                    z = (z ^ (z &>> 27)) &* 0x94D0_49BB_1331_11EB
-                    bytes[index] = UInt8(truncatingIfNeeded: z ^ (z &>> 31))
-                }
+                bytes = SampleBytes.random(count, seed: seed)
                 bytes[0] &= 0x7F // Below n.
             } else {
                 bytes = hex(name)
@@ -828,6 +822,37 @@ extension CryptoTiming {
         let digest = value.span.bytes.extracting(first: 32)
         for _ in 0..<iterations {
             sink ^= try key.signature(digest: digest, digestAlgorithm: .sha256)[0]
+        }
+    }
+
+    /// RSA encryption of the secret's last 32 bytes, or decryption of the block the secret is.
+    static func runRSAEncryption(_ operation: Operation, _ iterations: Int, value: [UInt8], sink: inout UInt8) throws {
+        let keys = try (operation.rsaBytes == 256 ? rsa2048Keys : rsa4096Keys).get()
+        if operation == .rsa2048Encrypt {
+            let message = value.span.bytes.extracting(last: 32)
+            for _ in 0..<iterations {
+                sink ^= try keys[0].publicKey.encrypt(message, padding: .oaep(hash: .sha256))[0]
+            }
+            return
+        }
+        let key = keys[Int(value[value.count - 1] & 1)]
+        var block = value
+        let isPKCS1 = operation == .rsa2048DecryptPKCS1
+        if isPKCS1, value[0] == 0 {
+            block = [0, 2] + [UInt8](repeating: 0xFF, count: value.count - 35) + [0] + value.suffix(32)
+        }
+        guard let ciphertext = key.publicKey.publicOperation(block.span.bytes) else { throw ValidationError("the block isn't below the modulus") }
+        for _ in 0..<iterations {
+            if isPKCS1 {
+                sink ^= try UInt8(truncatingIfNeeded: key.decrypt(ciphertext.span.bytes, padding: .pkcs1v15).byteCount)
+            } else {
+                do throws(BytesError) {
+                    _ = try key.decrypt(ciphertext.span.bytes, padding: .oaep(hash: .sha1))
+                    preconditionFailure("the block isn't OAEP's")
+                } catch {
+                    sink ^= error == .mismatch ? 1 : 2
+                }
+            }
         }
     }
 }

@@ -30,7 +30,7 @@ public struct HTTPCredentials: ~Escapable {
     @inlinable
     @_lifetime(copy value)
     public init(parsing value: RawSpan) throws(HTTPFieldValueError) {
-        let value = FieldGrammar.trimmed(value)
+        let value = value.trimmingASCIIBlanks()
         var position = 0
         guard let credentials = try Self.scan(value, &position, challenges: false), position == value.byteCount else {
             throw .invalidCredentials
@@ -133,7 +133,7 @@ public struct HTTPCredentials: ~Escapable {
             guard bytes.byte(at: cursor) == 0x2C else { throw .invalidCredentials }
             // Past commas and whitespace: another parameter (a token, then `=`), or, in a challenge list, a new challenge.
             var next = cursor
-            while next < count, case let byte = bytes.byte(at: next), byte == 0x2C || FieldGrammar.isWhitespace(byte) {
+            while next < count, case let byte = bytes.byte(at: next), byte == 0x2C || byte.isASCIIBlank {
                 next &+= 1
             }
             guard next < count else { position = next; break }
@@ -179,7 +179,7 @@ public struct HTTPAuthParameters: ~Escapable {
     @_lifetime(copy self)
     public mutating func next() -> HTTPParameter? {
         let count = bytes.byteCount
-        while position < count, case let byte = bytes.byte(at: position), byte == 0x2C || FieldGrammar.isWhitespace(byte) {
+        while position < count, case let byte = bytes.byte(at: position), byte == 0x2C || byte.isASCIIBlank {
             position &+= 1
         }
         guard position < count else { return nil }
@@ -229,7 +229,7 @@ public struct HTTPChallenges: ~Escapable {
     @inlinable
     @_lifetime(copy self)
     public mutating func next() throws(HTTPFieldValueError) -> HTTPCredentials? {
-        while position < bytes.byteCount, case let byte = bytes.byte(at: position), byte == 0x2C || FieldGrammar.isWhitespace(byte) {
+        while position < bytes.byteCount, case let byte = bytes.byte(at: position), byte == 0x2C || byte.isASCIIBlank {
             position &+= 1
         }
         guard position < bytes.byteCount else { return nil }

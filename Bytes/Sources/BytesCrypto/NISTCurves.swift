@@ -158,10 +158,22 @@ public enum P256 {
     public struct PrivateKey: Sendable, BitwiseCopyable {
         let core: ECPrivateKeyCore<P256Curve>
 
+        init(core: ECPrivateKeyCore<P256Curve>) { self.core = core }
+
+        /// A random key, the stack left as it is: for a caller that clears it.
+        static var randomCore: ECPrivateKeyCore<P256Curve> {
+            var generator = SystemRandomNumberGenerator()
+            return ECPrivateKeyCore(using: &generator)
+        }
+
+        /// Clears d (and the public key with it) with a store the optimizer keeps: once the key is of no use any more. It can't be used afterwards; copies
+        /// of it aren't reached, so don't make any. (The key is in the value itself, so that one made for a handshake allocates nothing. What an operation
+        /// with it leaves on the stack is cleared by the operation.)
+        public mutating func wipe() { secureZero(&self) }
+
         /// A random key from the system's secure generator.
         public init() {
-            var generator = SystemRandomNumberGenerator()
-            core = ECPrivateKeyCore(using: &generator)
+            self.init(core: erasingDeadStack { Self.randomCore })
         }
 
         /// A key from d, big-endian, 32 bytes (CryptoKit's `rawRepresentation`).
@@ -169,7 +181,7 @@ public enum P256 {
         /// - Parameter rawRepresentation: 32 bytes.
         /// - Throws: ``BytesError/invalidValue`` for another length, or d of 0 or n or more.
         public init(rawRepresentation: RawSpan) throws(BytesError) {
-            core = try ECPrivateKeyCore(scalar: rawRepresentation)
+            core = try erasingDeadStack { () throws(BytesError) in try ECPrivateKeyCore(scalar: rawRepresentation) }
         }
 
         /// A key from X9.63's private form: 04 ‖ x ‖ y ‖ d (97 bytes), the point d's public key.
@@ -177,7 +189,7 @@ public enum P256 {
         /// - Parameter x963Representation: 97 bytes.
         /// - Throws: ``BytesError/invalidValue`` for another length, d out of range, or a point that isn't dG.
         public init(x963Representation: RawSpan) throws(BytesError) {
-            core = try ECPrivateKeyCore(x963: x963Representation)
+            core = try erasingDeadStack { () throws(BytesError) in try ECPrivateKeyCore(x963: x963Representation) }
         }
 
         /// A key from DER: SEC 1's ECPrivateKey (`openssl ecparam -genkey`) or PKCS #8's PrivateKeyInfo. An
@@ -186,7 +198,7 @@ public enum P256 {
         /// - Parameter derRepresentation: The DER.
         /// - Throws: ``BytesError`` for malformed DER, another curve, d out of range, or a mismatched public key.
         public init(derRepresentation: RawSpan) throws(BytesError) {
-            core = try ECPrivateKeyCore(der: derRepresentation)
+            core = try erasingDeadStack { () throws(BytesError) in try ECPrivateKeyCore(der: derRepresentation) }
         }
 
         /// A key from PEM: an "EC PRIVATE KEY" block (SEC 1; an "EC PARAMETERS" block before it is skipped) or a
@@ -195,20 +207,20 @@ public enum P256 {
         /// - Parameter pemRepresentation: The PEM text.
         /// - Throws: ``BytesError`` for a missing block, bad Base64, or what ``init(derRepresentation:)`` throws.
         public init(pemRepresentation: String) throws(BytesError) {
-            core = try ECPrivateKeyCore(pem: pemRepresentation)
+            core = try erasingDeadStack { () throws(BytesError) in try ECPrivateKeyCore(pem: pemRepresentation) }
         }
 
         /// The public key, dG.
         public var publicKey: PublicKey { PublicKey(core: core.publicKey) }
 
         /// SEC 1's ECPrivateKey DER, with the named curve and public key (as `openssl ecparam -genkey` writes it):
-        /// what ``init(derRepresentation:)`` reads.
-        public var derRepresentation: [UInt8] { core.sec1 }
+        /// what ``init(derRepresentation:)`` reads. The caller's to clear.
+        public var derRepresentation: [UInt8] { erasingDeadStack { core.sec1 } }
 
-        /// An "EC PRIVATE KEY" PEM block of ``derRepresentation``.
-        public var pemRepresentation: String { core.pem }
+        /// An "EC PRIVATE KEY" PEM block of ``derRepresentation``. A `String`: nothing can clear it.
+        public var pemRepresentation: String { erasingDeadStack { core.pem } }
 
-        /// d, big-endian: 32 bytes.
+        /// d, big-endian: 32 bytes: the caller's to clear (``secureZero(_:)-([UInt8])``).
         public var rawRepresentation: [UInt8] { core.raw }
 
         /// Calls `body` with ``rawRepresentation``'s bytes in a buffer cleared afterwards: d without a copy in an array
@@ -225,8 +237,13 @@ public enum P256 {
         /// nothing.
         ///
         /// - Parameter publicKey: The other party's key (validated when it was made).
-        /// - Returns: The shared secret: 32 bytes, big-endian. Derive keys from it (HKDF); don't use it as one.
+        /// - Returns: The shared secret: 32 bytes, big-endian, the caller's to clear. Derive keys from it (HKDF); don't use it as one.
         public func sharedSecret(with publicKey: PublicKey) -> InlineArray<32, UInt8> {
+            erasingDeadStack { product(with: publicKey) }
+        }
+
+        /// ``sharedSecret(with:)``, the stack left as it is: for a caller that clears it.
+        func product(with publicKey: PublicKey) -> InlineArray<32, UInt8> {
             var secret = InlineArray<32, UInt8>(repeating: 0)
             var span = secret.mutableSpan
             var bytes = MutableRawSpan(mutating: &span)
@@ -242,7 +259,7 @@ public enum P256 {
         /// - Returns: The signature.
         public func signature(for message: RawSpan) -> Signature {
             let random = ECPrivateKeyCore<P256Curve>.freshAdditionalData
-            return Signature(core: core.signature(message: message, additionalData: random.span.bytes))
+            return erasingDeadStack { Signature(core: core.signature(message: message, additionalData: random.span.bytes)) }
         }
 
         /// ECDSA signature of `message`, hashed with SHA-256, with RFC 6979's nonce and `additionalData` mixed in
@@ -253,7 +270,7 @@ public enum P256 {
         ///   - additionalData: Bytes mixed into the nonce.
         /// - Returns: The signature.
         public func signature(for message: RawSpan, additionalData: RawSpan) -> Signature {
-            Signature(core: core.signature(message: message, additionalData: additionalData))
+            erasingDeadStack { Signature(core: core.signature(message: message, additionalData: additionalData)) }
         }
 
         /// ECDSA signature of a digest made with hash `H` (its leftmost 256 bits signed), the nonce RFC 6979's over
@@ -265,6 +282,10 @@ public enum P256 {
         ///   - additionalData: Bytes mixed into the nonce (none for RFC 6979's signatures).
         /// - Returns: The signature.
         public func signature<H: HashFunction>(digest: RawSpan, hashedWith hash: H.Type, additionalData: RawSpan = RawSpan()) -> Signature {
+            erasingDeadStack { signed(digest: digest, hashedWith: hash, additionalData: additionalData) }
+        }
+
+        private func signed<H: HashFunction>(digest: RawSpan, hashedWith hash: H.Type, additionalData: RawSpan) -> Signature {
             // This body is generic (a caller in another module can't specialize it), so the nonce's HMAC over `H` ran
             // unspecialized (+16.5 K instructions, 8%, a signature): this library's hashes go to concrete calls.
             if let signed = core.signature(digest: digest, knownHash: hash, additionalData: additionalData) {
@@ -443,10 +464,22 @@ public enum P384 {
     public struct PrivateKey: Sendable, BitwiseCopyable {
         let core: ECPrivateKeyCore<P384Curve>
 
+        init(core: ECPrivateKeyCore<P384Curve>) { self.core = core }
+
+        /// A random key, the stack left as it is: for a caller that clears it.
+        static var randomCore: ECPrivateKeyCore<P384Curve> {
+            var generator = SystemRandomNumberGenerator()
+            return ECPrivateKeyCore(using: &generator)
+        }
+
+        /// Clears d (and the public key with it) with a store the optimizer keeps: once the key is of no use any more. It can't be used afterwards; copies
+        /// of it aren't reached, so don't make any. (The key is in the value itself, so that one made for a handshake allocates nothing. What an operation
+        /// with it leaves on the stack is cleared by the operation.)
+        public mutating func wipe() { secureZero(&self) }
+
         /// A random key from the system's secure generator.
         public init() {
-            var generator = SystemRandomNumberGenerator()
-            core = ECPrivateKeyCore(using: &generator)
+            self.init(core: erasingDeadStack { Self.randomCore })
         }
 
         /// A key from d, big-endian, 48 bytes.
@@ -454,7 +487,7 @@ public enum P384 {
         /// - Parameter rawRepresentation: 48 bytes.
         /// - Throws: ``BytesError/invalidValue`` for another length, or d of 0 or n or more.
         public init(rawRepresentation: RawSpan) throws(BytesError) {
-            core = try ECPrivateKeyCore(scalar: rawRepresentation)
+            core = try erasingDeadStack { () throws(BytesError) in try ECPrivateKeyCore(scalar: rawRepresentation) }
         }
 
         /// A key from X9.63's private form: 04 ‖ x ‖ y ‖ d (145 bytes).
@@ -462,7 +495,7 @@ public enum P384 {
         /// - Parameter x963Representation: 145 bytes.
         /// - Throws: ``BytesError/invalidValue`` for another length, d out of range, or a point that isn't dG.
         public init(x963Representation: RawSpan) throws(BytesError) {
-            core = try ECPrivateKeyCore(x963: x963Representation)
+            core = try erasingDeadStack { () throws(BytesError) in try ECPrivateKeyCore(x963: x963Representation) }
         }
 
         /// A key from DER: SEC 1's ECPrivateKey or PKCS #8's PrivateKeyInfo.
@@ -470,7 +503,7 @@ public enum P384 {
         /// - Parameter derRepresentation: The DER.
         /// - Throws: ``BytesError`` for malformed DER, another curve, d out of range, or a mismatched public key.
         public init(derRepresentation: RawSpan) throws(BytesError) {
-            core = try ECPrivateKeyCore(der: derRepresentation)
+            core = try erasingDeadStack { () throws(BytesError) in try ECPrivateKeyCore(der: derRepresentation) }
         }
 
         /// A key from PEM: an "EC PRIVATE KEY" or a "PRIVATE KEY" block.
@@ -478,20 +511,20 @@ public enum P384 {
         /// - Parameter pemRepresentation: The PEM text.
         /// - Throws: ``BytesError`` for a missing block, bad Base64, or what ``init(derRepresentation:)`` throws.
         public init(pemRepresentation: String) throws(BytesError) {
-            core = try ECPrivateKeyCore(pem: pemRepresentation)
+            core = try erasingDeadStack { () throws(BytesError) in try ECPrivateKeyCore(pem: pemRepresentation) }
         }
 
         /// The public key, dG.
         public var publicKey: PublicKey { PublicKey(core: core.publicKey) }
 
         /// SEC 1's ECPrivateKey DER, with the named curve and public key (as `openssl ecparam -genkey` writes it):
-        /// what ``init(derRepresentation:)`` reads.
-        public var derRepresentation: [UInt8] { core.sec1 }
+        /// what ``init(derRepresentation:)`` reads. The caller's to clear.
+        public var derRepresentation: [UInt8] { erasingDeadStack { core.sec1 } }
 
-        /// An "EC PRIVATE KEY" PEM block of ``derRepresentation``.
-        public var pemRepresentation: String { core.pem }
+        /// An "EC PRIVATE KEY" PEM block of ``derRepresentation``. A `String`: nothing can clear it.
+        public var pemRepresentation: String { erasingDeadStack { core.pem } }
 
-        /// d, big-endian: 48 bytes.
+        /// d, big-endian: 48 bytes: the caller's to clear (``secureZero(_:)-([UInt8])``).
         public var rawRepresentation: [UInt8] { core.raw }
 
         /// Calls `body` with ``rawRepresentation``'s bytes in a buffer cleared afterwards. Keep it in ``SecretBytes``
@@ -507,8 +540,13 @@ public enum P384 {
         /// ECDH: the x coordinate of d·Q. Constant-time in d. Allocates nothing.
         ///
         /// - Parameter publicKey: The other party's key.
-        /// - Returns: The shared secret: 48 bytes, big-endian.
+        /// - Returns: The shared secret: 48 bytes, big-endian, the caller's to clear.
         public func sharedSecret(with publicKey: PublicKey) -> InlineArray<48, UInt8> {
+            erasingDeadStack { product(with: publicKey) }
+        }
+
+        /// ``sharedSecret(with:)``, the stack left as it is: for a caller that clears it.
+        func product(with publicKey: PublicKey) -> InlineArray<48, UInt8> {
             var secret = InlineArray<48, UInt8>(repeating: 0)
             var span = secret.mutableSpan
             var bytes = MutableRawSpan(mutating: &span)
@@ -523,7 +561,7 @@ public enum P384 {
         /// - Returns: The signature.
         public func signature(for message: RawSpan) -> Signature {
             let random = ECPrivateKeyCore<P384Curve>.freshAdditionalData
-            return Signature(core: core.signature(message: message, additionalData: random.span.bytes))
+            return erasingDeadStack { Signature(core: core.signature(message: message, additionalData: random.span.bytes)) }
         }
 
         /// ECDSA signature of `message`, hashed with SHA-384, with RFC 6979's nonce and `additionalData` mixed in.
@@ -533,7 +571,7 @@ public enum P384 {
         ///   - additionalData: Bytes mixed into the nonce.
         /// - Returns: The signature.
         public func signature(for message: RawSpan, additionalData: RawSpan) -> Signature {
-            Signature(core: core.signature(message: message, additionalData: additionalData))
+            erasingDeadStack { Signature(core: core.signature(message: message, additionalData: additionalData)) }
         }
 
         /// ECDSA signature of a digest made with hash `H` (its leftmost 384 bits signed), the nonce RFC 6979's over
@@ -545,6 +583,10 @@ public enum P384 {
         ///   - additionalData: Bytes mixed into the nonce.
         /// - Returns: The signature.
         public func signature<H: HashFunction>(digest: RawSpan, hashedWith hash: H.Type, additionalData: RawSpan = RawSpan()) -> Signature {
+            erasingDeadStack { signed(digest: digest, hashedWith: hash, additionalData: additionalData) }
+        }
+
+        private func signed<H: HashFunction>(digest: RawSpan, hashedWith hash: H.Type, additionalData: RawSpan) -> Signature {
             // As P256's: this library's hashes as concrete calls, others with the curve arithmetic called where the curve
             // is concrete.
             if let signed = core.signature(digest: digest, knownHash: hash, additionalData: additionalData) {

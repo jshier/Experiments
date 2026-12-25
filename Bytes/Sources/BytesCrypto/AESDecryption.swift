@@ -24,7 +24,9 @@ extension AES {
     public func decrypt(_ block: SIMD16<UInt8>) -> SIMD16<UInt8> {
         #if HardwareCrypto && arch(arm64) && !Portable
         var blocks = InlineArray<1, SIMD16<UInt8>>(repeating: block)
-        AES.decryptBlocks(&blocks, AES.inverseKeys(roundKeys, rounds: rounds), rounds: rounds)
+        var keys = AES.inverseKeys(roundKeys, rounds: rounds)
+        AES.decryptBlocks(&blocks, keys, rounds: rounds)
+        secureZero(&keys)
         return blocks[0]
         #else
         var blocks = InlineArray<4, SIMD16<UInt8>>(repeating: .zero)
@@ -181,12 +183,16 @@ extension AES {
         public init(key: RawSpan, iv: SIMD16<UInt8>) {
             var cipher = AES(key: key)
             self.init(cipher, iv: iv)
-            cipher.wipe()
+            secureZero(&cipher)
         }
 
-        /// Clears the round keys and the chaining value with a store the optimizer keeps: once the key is of no use any
-        /// more. The decryptor can't be used afterwards; copies of it aren't reached.
-        public mutating func wipe() { secureZero(&self) }
+        /// Clears the round keys and the chaining value with a store the optimizer keeps, and what the decryptor's calls
+        /// left of them on the stack (``eraseDeadStack(depth:)``): once the key is of no use any more. The decryptor can't
+        /// be used afterwards; copies of it aren't reached.
+        public mutating func wipe() {
+            secureZero(&self)
+            eraseDeadStack()
+        }
 
         /// A decryptor for a key schedule already made (one archive key, many files' IVs), chaining from `iv`.
         ///

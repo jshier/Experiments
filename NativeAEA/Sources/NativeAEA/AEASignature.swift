@@ -48,7 +48,7 @@ public enum AEASigningKey: Sendable {
             return .publicKey(key.x963Representation)
         }
         // The same encodings as a symmetric key's.
-        guard case let .symmetric(bytes)? = try? AEADecryptionKey.symmetric(text: trimmed), bytes.count == 65,
+        guard let bytes = try? AEADecryptionKey.keyBytes(text: trimmed), bytes.count == 65,
               (try? P256.PublicKey(x963Representation: bytes.span.bytes)) != nil
         else { throw .untrustedSigningKey("not a P-256 public key") }
         return .publicKey(bytes)
@@ -93,7 +93,12 @@ public enum AEASignature {
         // DER, zero-padded to the field's size: parsed where it's stored, or (encrypted profiles) decrypted on the stack.
         let parsed: P256.Signature?
         if prologue.profile != .signed {
-            let signatureKey = AEAKeys.deriveDataKey(AEAKeys.derive(mainKey, KeyInfo("AEA_SEK")), KeyInfo("AEA_SEK2"))
+            var derived = AEAKeys.derive(mainKey, KeyInfo("AEA_SEK"))
+            var signatureKey = AEAKeys.deriveDataKey(derived, KeyInfo("AEA_SEK2"))
+            defer {
+                secureZero(&derived)
+                secureZero(&signatureKey)
+            }
             let mac = AEAKeys.mac(signatureKey.mac, data: stored.extracting(0..<128))
             guard AEAKeys.equal(mac, stored.extracting(128..<160)) else {
                 throw .incorrectKey("signature")

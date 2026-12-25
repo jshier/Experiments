@@ -172,14 +172,14 @@ extension Archive {
         case .symmetric, .symmetricSigned:
             guard let text = credentials[.key] else { throw .credential(CredentialRequest(kind: .key)) }
             // Text that isn't a 32-byte key in hex or base64: ask again.
-            guard case let .symmetric(key)? = try? AEADecryptionKey.symmetric(text: text), key.count == 32 else {
+            guard case let .symmetric(key)? = try? AEADecryptionKey.symmetric(text: text), key.byteCount == 32 else {
                 throw .credential(CredentialRequest(kind: .key, isRetry: true))
             }
             decryptionKey = .symmetric(key)
             decryptionKind = .key
         case .scrypt:
             guard let password = credentials[.password] else { throw .credential(CredentialRequest(kind: .password)) }
-            decryptionKey = .password(Array(password.utf8))
+            decryptionKey = .password(text: password)
             decryptionKind = .password
         case .ecdhe, .ecdheSigned:
             guard let text = credentials[.recipientPrivateKey] else { throw .credential(CredentialRequest(kind: .recipientPrivateKey)) }

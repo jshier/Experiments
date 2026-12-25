@@ -10,55 +10,77 @@ internal import Synchronization
 /// An encrypted entry whose record says so (`FHEXTRA_CRYPT_HASHMAC`) stores its checksum MAC'd with the hash key the
 /// password derives: given the key, the checksum computed is converted the same way before it's compared (unrar's
 /// `ConvertHashToMAC`). Nothing passes a key until decryption exists.
-enum DataChecksum {
-    case none
-    case crc(CRC32, expected: UInt32, hashKey: Digest32?)
-    case blake2sp(BLAKE2sp, expected: Digest32, hashKey: Digest32?)
-    /// RAR 1.4's checksum (unrar's `Checksum14`): each byte added, then the 16 bits rotated left by one.
-    case rar14(UInt16, expected: UInt16)
+struct DataChecksum {
+    /// What's computed, against what the record says.
+    private enum Running {
+        case none
+        case crc(CRC32, expected: UInt32)
+        case blake2sp(BLAKE2sp, expected: Digest32)
+        /// RAR 1.4's checksum (unrar's `Checksum14`): each byte added, then the 16 bits rotated left by one.
+        case rar14(UInt16, expected: UInt16)
+    }
+
+    private var running: Running
+    /// The key the checksum is MAC'd with. Whoever has the checksum clears it with ``wipe()`` after its last use.
+    private var hashKey: Digest32?
+
+    private init(_ running: Running) { self.running = running }
+
+    /// Nothing to check.
+    static var none: DataChecksum { DataChecksum(.none) }
 
     /// Entry `index`'s checksum, MAC'd with `hashKey` when given (an encrypted entry's, its record saying so).
     init(_ catalog: Catalog, _ index: Int, hashKey: Digest32? = nil) {
         let record = catalog.records[index]
         if record.flags.contains(.rar14Checksum) {
-            self = .rar14(0, expected: UInt16(truncatingIfNeeded: record.crc))
+            running = .rar14(0, expected: UInt16(truncatingIfNeeded: record.crc))
             return
         }
         switch catalog.checksum(catalog.records[index]) {
-        case let (_, hash?): self = .blake2sp(BLAKE2sp(), expected: hash, hashKey: hashKey)
-        case let (crc?, nil): self = .crc(CRC32(), expected: crc, hashKey: hashKey)
-        case (nil, nil): self = .none
+        case let (_, hash?): running = .blake2sp(BLAKE2sp(), expected: hash)
+        case let (crc?, nil): running = .crc(CRC32(), expected: crc)
+        case (nil, nil):
+            running = .none
+            return
         }
+        self.hashKey = hashKey
+    }
+
+    /// Clears the key it has, if it has one: after its last use.
+    mutating func wipe() {
+        guard hashKey != nil else { return }
+        secureZero(&hashKey)
+        hashKey = nil
     }
 
     /// Whether there's anything to check.
     var isChecked: Bool {
-        if case .none = self { return false }
+        if case .none = running { return false }
         return true
     }
 
     mutating func update(_ bytes: RawSpan) {
-        switch self {
+        switch running {
         case .none:
             break
-        case .crc(var crc, let expected, let key):
+        case .crc(var crc, let expected):
             crc.update(bytes)
-            self = .crc(crc, expected: expected, hashKey: key)
-        case .blake2sp(var hash, let expected, let key):
+            running = .crc(crc, expected: expected)
+        case .blake2sp(var hash, let expected):
             hash.update(bytes)
-            self = .blake2sp(hash, expected: expected, hashKey: key)
+            running = .blake2sp(hash, expected: expected)
         case let .rar14(sum, expected):
-            self = .rar14(Self.checksum14(sum, bytes), expected: expected)
+            running = .rar14(Self.checksum14(sum, bytes), expected: expected)
         }
     }
 
     /// Whether `other` (the same kind of checksum, from the same start) covers the same bytes: its running value is
     /// this one's. For a file decoded again, compared with what was written (rare: a hash is finalized on copies).
     func matches(_ other: DataChecksum) -> Bool {
-        switch (self, other) {
+        switch (running, other.running) {
         case (.none, .none): true
-        case let (.crc(a, _, _), .crc(b, _, _)): a.value == b.value
-        case var (.blake2sp(a, _, _), .blake2sp(b, _, _)): Digest32(a.finalize()) == Digest32(b.finalize())
+        case let (.crc(a, _), .crc(b, _)): a.value == b.value
+        case var (.blake2sp(a, _), .blake2sp(b, _)): Digest32(a.finalize()) == Digest32(b.finalize())
         case let (.rar14(a, _), .rar14(b, _)): a == b
         default: false
         }
@@ -67,18 +89,18 @@ enum DataChecksum {
     /// Throws if the data, followed by what the decoder produced past the entry's size (`overrun`, which unrar writes
     /// and checksums), doesn't match (the entry's name is filled in by the caller).
     func check(overrun: borrowing Overrun = Overrun()) throws(RarError) {
-        switch self {
+        switch running {
         case .none:
             return
-        case .crc(var crc, let expected, let key):
+        case .crc(var crc, let expected):
             if overrun.count > 0 { crc.update(overrun.bytes.span.bytes) }
             var actual = crc.value
-            if let key { actual = Self.mac(crc: actual, key: key) }
+            if let hashKey { actual = Self.mac(crc: actual, key: hashKey) }
             if actual != expected { throw .crcMismatch("", expected: expected, actual: actual) }
-        case .blake2sp(var hash, let expected, let key):
+        case .blake2sp(var hash, let expected):
             if overrun.count > 0 { hash.update(overrun.bytes.span.bytes) }
             var digest = Digest32(hash.finalize())
-            if let key { digest = Self.mac(digest, key: key) }
+            if let hashKey { digest = Self.mac(digest, key: hashKey) }
             if digest != expected { throw .hashMismatch("") }
         case .rar14(var sum, let expected):
             if overrun.count > 0 { sum = Self.checksum14(sum, overrun.bytes.span.bytes) }
@@ -305,8 +327,10 @@ struct DataReader: ~Copyable {
     /// The most input given to the decoder in one call: its work per call is bounded by this and the output's room.
     static let inputSlice = 4 << 20
 
-    /// An encrypted entry's decryptor: its CBC chain continues across the entry's parts (volumes).
-    private var cipher: DataCipher?
+    /// An encrypted entry's decryptor: its CBC chain continues across the entry's parts (volumes). Cleared by the next entry's
+    /// start, or when the reader goes: neither this type nor one that holds it may have a `deinit` of its own (a debug build moves
+    /// the value into it, and only the moved copy would be cleared).
+    private var cipher = SecretCell<DataCipher?>(nil)
     /// Decrypted packed bytes (an encrypted entry's) not given on yet: `plainStart..<plainEnd` of `plain`, made once
     /// per reader on its first encrypted entry.
     private var plain: RawStorage?
@@ -390,17 +414,15 @@ struct DataReader: ~Copyable {
         plainEnd = 0
         carryCount = 0
         needsMoreInput = false
-        if cipher != nil {
-            // The last entry's keys.
-            secureZero(&cipher)
-            cipher = nil
-        }
+        // The last entry's keys.
+        if cipher.value != nil { cipher.clear() }
         if data.isEncrypted {
-            guard let decryption = archive.decryption(index) else {
+            guard var decryption = archive.decryption(index) else {
                 finished = true
                 throw .passwordRequired("")
             }
-            cipher = decryption.cipher
+            defer { secureZero(&decryption) }
+            cipher.value = decryption.cipher
             if plain == nil { plain = RawStorage(byteCount: Self.plainSize) }
         }
         let size = archive.catalog.size(index).map { Int(clamping: $0) }
@@ -478,7 +500,7 @@ struct DataReader: ~Copyable {
     }
 
     /// Whether the entry started is stored and unencrypted: its bytes are its packed bytes, so ``skip(_:)`` can seek.
-    var canSeek: Bool { stored && cipher == nil }
+    var canSeek: Bool { stored && cipher.value == nil }
 
     /// Skips the next `count` bytes of a stored, unencrypted entry (``canSeek``) without reading them: a contents read's
     /// range from past the entry's start. Their packed checksums aren't run (a reader that skips has no log).
@@ -504,7 +526,7 @@ struct DataReader: ~Copyable {
     }
 
     private mutating func readStored(into output: inout OutputRawSpan) throws(RarError) {
-        if cipher != nil {
+        if cipher.value != nil {
             // Decrypted, and cut at the size (the padding to 16 bytes dropped).
             while left > 0, output.freeCapacity > 0 {
                 if plainStart == plainEnd, !fillPlain() {
@@ -556,7 +578,7 @@ struct DataReader: ~Copyable {
         while output.freeCapacity > 0, !finished {
             let before = output.byteCount
             let progress: TransformProgress
-            if cipher != nil {
+            if cipher.value != nil {
                 // Encrypted: the decoder reads decrypted bytes (whole blocks; what it leaves unconsumed stays for the
                 // next fill), told the input ended once the ciphertext has.
                 if plainStart == plainEnd || needsMoreInput { _ = fillPlain() }
@@ -606,7 +628,7 @@ struct DataReader: ~Copyable {
                     throw failure(error)
                 }
             }
-            if cipher == nil { offset += progress.consumed }
+            if cipher.value == nil { offset += progress.consumed }
             let moved = output.byteCount - before
             if replaying { probe?.replayed(moved) } else { probe?.decoded(moved) }
             if moved > left {
@@ -685,11 +707,11 @@ struct DataReader: ~Copyable {
             filled += count
             if offset == current.range.count { leavePiece() }
         }
-        let blockSize = cipher!.blockSize
+        let blockSize = cipher.value!.blockSize
         let whole = (filled - kept) / blockSize * blockSize
         if whole > 0 {
             // Unsafe: the reader's buffer, as above (whole blocks decrypted in place).
-            unsafe room.withMutableBytes(kept..<(kept + whole)) { bytes in cipher!.decrypt(&bytes) }
+            unsafe room.withMutableBytes(kept..<(kept + whole)) { bytes in cipher.value!.decrypt(&bytes) }
         }
         let rest = filled - kept - whole
         if rest > 0 {
@@ -739,6 +761,7 @@ extension ArchiveStorage {
             return withBytes(volume: volume, piece.range.lowerBound..<(piece.range.lowerBound + 2)) { RAR4Decoder.ppmdMemory(firstPackedBytes: $0) } ?? 0
         }
         guard piece.range.count >= 16, encryptionFailure(index, named: "") == nil, var decryption = decryption(index) else { return 0 }
+        defer { secureZero(&decryption) }
         var block = InlineArray<16, UInt8>(repeating: 0)
         withBytes(volume: volume, piece.range.lowerBound..<(piece.range.lowerBound + 16)) { bytes in
             for offset in 0..<16 {
@@ -766,6 +789,45 @@ extension DataReader {
         switch rar4 {
         case let decoder?: decoder.requestedPPMdMemory
         case nil: 0
+        }
+    }
+}
+
+package extension RarTestEncryption {
+    /// How many words of entry `index`'s round keys (AES) are in the memory of a reader that started it, and in the same memory once the
+    /// reader is gone.
+    static func keyWords(startingEntry index: Int, of archive: RarArchive) throws(RarError) -> (reading: Int, gone: Int) {
+        // Unsafe: memory for one reader, made here. Safe: initialized next, deinitialized once, read as raw bytes within its size, and
+        // freed after the last read.
+        let memory = UnsafeMutablePointer<DataReader>.allocate(capacity: 1)
+        defer { unsafe memory.deallocate() }
+        let raw = unsafe UnsafeRawBufferPointer(start: memory, count: MemoryLayout<DataReader>.size)
+        unsafe memory.initialize(to: DataReader(archive: archive.storage))
+        do throws(RarError) {
+            try unsafe memory.pointee.start(index, continuing: false)
+        } catch {
+            unsafe memory.deinitialize(count: 1)
+            throw error
+        }
+        let keys = unsafe memory.pointee.roundKeyWords
+        func count() -> Int {
+            stride(from: 0, through: raw.count - 8, by: 8).count { unsafe keys.contains(raw.loadUnaligned(fromByteOffset: $0, as: UInt64.self)) }
+        }
+        let reading = count()
+        unsafe memory.deinitialize(count: 1)
+        return (reading, count())
+    }
+}
+
+private extension DataReader {
+    /// The words of the entry's AES round keys: only those, since what `DataCipher` has room for past them isn't written, and holds whatever was
+    /// on the stack. Without the words that have a byte below 16: padding isn't written either, and beside a small number it could be one.
+    var roundKeyWords: Set<UInt64> {
+        guard case let .aes(decryptor)? = cipher.value else { return [] }
+        return withUnsafeBytes(of: decryptor) { bytes in
+            // Unsafe: the decryptor's bytes. Safe: each word is read within them (15 round keys of 16 bytes come first).
+            let words = stride(from: 0, to: 15 * 16, by: 8).map { unsafe bytes.loadUnaligned(fromByteOffset: $0, as: UInt64.self) }
+            return Set(words.filter { word in withUnsafeBytes(of: word) { unsafe !$0.contains { $0 < 16 } } })
         }
     }
 }

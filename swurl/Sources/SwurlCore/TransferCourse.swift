@@ -1,4 +1,6 @@
 internal import Bytes
+internal import BytesCrypto
+internal import BytesSockets
 internal import HTTPBytes
 
 /// Where a transfer goes: its URL, then wherever each response leads, with the request that changes on the way. No I/O: ``Client`` follows it one
@@ -9,7 +11,7 @@ struct TransferCourse: ~Copyable {
     private var first: HTTPURL
     private let hasCustomAuthorization: Bool
     /// `.netrc`'s text, once read.
-    private var netrc: [UInt8]?
+    private var netrc: SecretBytes?
     /// The URL to ask for next.
     private(set) var current: HTTPURL
     /// The transfer's, with the proxy of the hop at hand.
@@ -56,18 +58,18 @@ struct TransferCourse: ~Copyable {
 
     /// Who asks ``current``: whom the user named, if it's the origin that's for, or else the URL's own, or `.netrc`'s.
     private mutating func chooseCredentials(isSameOrigin: Bool) throws(TransferError) {
-        let isTrusted = writer.trust.sendsSecrets, bearer = isTrusted ? options.request.bearer : []
+        let isTrusted = writer.trust.sendsSecrets, bearer = isTrusted ? options.request.bearer : nil
         var credentials = isTrusted ? options.request.credentials : nil
         if credentials == nil {
             credentials = Credentials(in: current)
-            if let netrc = options.request.netrc, bearer.isEmpty, let found = try lookUp(credentials, netrc) { credentials = found }
+            if let netrc = options.request.netrc, bearer == nil, let found = try lookUp(credentials, netrc) { credentials = found }
         }
         writer.signature = nil
         if let signing = options.request.signing, let credentials, !(isTrusted && hasCustomAuthorization) {
             guard !options.keepsPath else { throw TransferError(.badArgument, "Cannot use sigv4 authentication with path-as-is flag") }
             writer.signature = try AWSSignature(signing, credentials: credentials, host: current.host)
         }
-        let isAsked = credentials != nil || !bearer.isEmpty
+        let isAsked = credentials != nil || bearer != nil
         guard isAsked || writer.authentication != nil else { return }
         let authentication = writer.authentication ?? Authentication()
         authentication.server.wanted = options.request.schemes
@@ -81,7 +83,7 @@ struct TransferCourse: ~Copyable {
     /// `.netrc`'s credentials for ``current``; `nil` for those there are already.
     private mutating func lookUp(_ own: Credentials?, _ options: NetrcOptions) throws(TransferError) -> Credentials? {
         // (What a URL says is only completed, if the file is optional.)
-        if options.isOptional, let own, !own.user.isEmpty, !own.password.isEmpty { return nil }
+        if options.isOptional, let own, !own.user.isEmpty, own.password.byteCount > 0 { return nil }
         let found: Credentials?
         do throws(Netrc.Failure) {
             if netrc == nil { netrc = try Netrc.read(options.path) }
@@ -107,7 +109,7 @@ struct TransferCourse: ~Copyable {
                 authentication.proxy.wanted = proxy.schemes
                 authentication.proxy.isOverridden = proxy.header("Proxy-Authorization") != nil
                 // (Another proxy knows nothing of this one's nonce.)
-                authentication.proxy.change(credentials: proxy.credentials, bearer: [], isSameOrigin: previous.map { $0.url.hasSameOrigin(as: proxy.url) } ?? true)
+                authentication.proxy.change(credentials: proxy.credentials, bearer: nil, isSameOrigin: previous.map { $0.url.hasSameOrigin(as: proxy.url) } ?? true)
                 writer.authentication = authentication
                 options.authentication = authentication
             }

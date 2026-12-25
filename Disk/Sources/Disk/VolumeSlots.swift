@@ -1,3 +1,4 @@
+import Bytes
 import Dispatch
 import Synchronization
 #if canImport(Darwin)
@@ -315,7 +316,7 @@ public final class VolumeSlots: Sendable {
     package static func containerKey(device: String, fileSystemID: (Int32, Int32)) -> String {
         let prefix = "/dev/disk"
         if device.utf8.starts(with: prefix.utf8) {
-            let digits = device.utf8.dropFirst(prefix.utf8.count).prefix { $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }
+            let digits = device.utf8.dropFirst(prefix.utf8.count).prefix(while: \.isASCIIDigit)
             if !digits.isEmpty { return "disk" + String(decoding: digits, as: UTF8.self) }
         }
         return "fsid:\(fileSystemID.0):\(fileSystemID.1)"

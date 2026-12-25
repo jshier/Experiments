@@ -71,8 +71,8 @@ func unwrapArchiveKey(privateKeyPEM: String, encRequest: [UInt8], wrappedKey: [U
             // The sender's encapsulation and key schedule.
             var sender = HPKE.Sender(recipientKey: recipientKey.publicKey, aead: aead, info: info.span.bytes, ephemeralKey: ephemeral)
             #expect(sender.encapsulatedKey == enc)
-            #expect(sender.context.baseNonce.array == baseNonce)
-            #expect(sender.context.exporterSecret.array == exporterSecret)
+            #expect(sender.context.value!.baseNonce.array == baseNonce)
+            #expect(sender.context.value!.exporterSecret.array == exporterSecret)
             var recipient = try HPKE.Recipient(privateKey: recipientKey, aead: aead, info: info.span.bytes, encapsulatedKey: enc.span.bytes)
             for (sequence, encryption) in encryptions.enumerated() {
                 let aad = hex(encryption.aad), plaintext = hex(encryption.pt)

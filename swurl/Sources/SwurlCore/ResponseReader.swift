@@ -1,4 +1,5 @@
 public import Bytes
+internal import BytesSockets
 internal import HTTP1
 internal import HTTPBytes
 internal import HTTPPayload
@@ -341,7 +342,7 @@ public struct ResponseReader: ~Copyable {
             var end = line
             while end < count, bytes.bytes.byte(at: end) != 0x0A { end &+= 1 }
             // Folds: this line goes on in the next.
-            while !isFirst, end &+ 1 < count, bytes.bytes.byte(at: end &+ 1) == 0x20 || bytes.bytes.byte(at: end &+ 1) == 0x09 {
+            while !isFirst, end &+ 1 < count, bytes.bytes.byte(at: end &+ 1).isASCIIBlank {
                 bytes.storeBytes(of: 0x20 as UInt8, toByteOffset: end, as: UInt8.self)
                 if end > line, bytes.bytes.byte(at: end &- 1) == 0x0D { bytes.storeBytes(of: 0x20 as UInt8, toByteOffset: end &- 1, as: UInt8.self) }
                 while end < count, bytes.bytes.byte(at: end) != 0x0A { end &+= 1 }
@@ -350,7 +351,7 @@ public struct ResponseReader: ~Copyable {
                 var colon = line
                 while colon < end, bytes.bytes.byte(at: colon) != 0x3A { colon &+= 1 }
                 var name = colon
-                while name > line, bytes.bytes.byte(at: name &- 1) == 0x20 || bytes.bytes.byte(at: name &- 1) == 0x09 { name &-= 1 }
+                while name > line, bytes.bytes.byte(at: name &- 1).isASCIIBlank { name &-= 1 }
                 if colon < end, name < colon, name > line {
                     bytes.storeBytes(of: 0x3A as UInt8, toByteOffset: name, as: UInt8.self)
                     bytes.storeBytes(of: 0x20 as UInt8, toByteOffset: colon, as: UInt8.self)
@@ -424,7 +425,7 @@ public struct ResponseReader: ~Copyable {
     }
 
     private static func isNumber(_ bytes: RawSpan) -> Bool {
-        for offset in 0..<bytes.byteCount where bytes.byte(at: offset) &- 0x30 > 9 { return false }
+        for offset in 0..<bytes.byteCount where !bytes.byte(at: offset).isASCIIDigit { return false }
         return true
     }
 
@@ -598,17 +599,12 @@ public struct ResponseReader: ~Copyable {
 
     private static func chunkError(_ error: HTTP1Error, _ bytes: RawSpan) -> TransferError {
         switch error {
-        case .invalidChunkSize where bytes.byteCount > 0 && hexadecimalValue(bytes.byte(at: 0)) == nil:
+        case .invalidChunkSize where bytes.byteCount > 0 && !bytes.byte(at: 0).isASCIIHexDigit:
             TransferError(.receiveError, "chunk hex-length char not a hex digit: 0x\(String(bytes.byte(at: 0), radix: 16))")
         case .invalidChunkSize, .chunkExtensionsTooLong: TransferError(.receiveError, "invalid chunk size in chunked-encoding")
         case .invalidChunkEnd: TransferError(.receiveError, "Malformed encoding found in chunked-encoding")
         default: TransferError(.receiveError, "Failed reading the chunked-encoded stream")
         }
-    }
-
-    private static func hexadecimalValue(_ byte: UInt8) -> UInt8? {
-        if byte &- 0x30 < 10 { return byte &- 0x30 }
-        return (byte | 0x20) &- 0x61 < 6 ? (byte | 0x20) &- 0x57 : nil
     }
 
     mutating func deliver(_ bytes: RawSpan, handler: inout some ResponseHandler & ~Copyable, info: inout TransferInfo) throws(TransferError) {

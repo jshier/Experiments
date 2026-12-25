@@ -51,6 +51,36 @@ public extension [UInt8] {
         append(copying: digits.span)
     }
 
+    /// Appends `number` in decimal with `fractionDigits` digits after the point, rounded as C's `%.3f` rounds: to the nearest, and to the even one of two.
+    ///
+    /// ```swift
+    /// line.append(asciiDecimal: 0.1445, fractionDigits: 3) // 0.144
+    /// ```
+    ///
+    /// It isn't for numbers of any size: from 2^63 / 10^`fractionDigits` on, it's the largest that is.
+    ///
+    /// - Parameters:
+    ///   - number: The number to append; `nan` and `inf` if it's that.
+    ///   - fractionDigits: How many digits follow the point, 15 at most; none, and no point, for 0.
+    @inlinable
+    mutating func append(asciiDecimal number: Double, fractionDigits: Int) {
+        if number.sign == .minus, !number.isNaN { append(0x2D) }
+        guard number.isFinite else { return append(contentsOf: number.isNaN ? [0x6E, 0x61, 0x6E] : [0x69, 0x6E, 0x66]) }
+        var scale: UInt = 1
+        for _ in 0..<fractionDigits { scale &*= 10 }
+        // The product is rounded once itself, which may turn what's nearly a half into one: what that took away says where it was.
+        let magnitude = number.magnitude, product = magnitude * Double(scale)
+        var units = product < 0x1p63 ? UInt(product) : UInt(Int.max)
+        if product < 0x1p52 {
+            let rest = product - Double(units), error = (-product).addingProduct(magnitude, Double(scale))
+            if rest > 0.5 || rest == 0.5 && (error > 0 || error == 0 && units & 1 == 1) { units &+= 1 }
+        }
+        append(copying: _DecimalDigits(units / scale).span)
+        guard fractionDigits > 0 else { return }
+        append(0x2E)
+        append(asciiDecimal: Int(units % scale), minimumWidth: fractionDigits)
+    }
+
     /// Appends two hexadecimal digits for each of `bytes`: a digest in a header, an escape.
     ///
     /// ```swift
@@ -92,6 +122,29 @@ public extension GenericBytesWriter {
             digits.bytes[digits.start] = 0x2D
         }
         try write(digits.span)
+    }
+}
+
+// MARK: - Trimming
+
+public extension RawSpan {
+    /// These bytes without the blanks (spaces and tabs) at their start and end; empty if they're all blanks. Line ends
+    /// stay: a value read up to a line feed keeps its carriage return.
+    ///
+    /// ```swift
+    /// let value = line.extracting((colon + 1)...).trimmingASCIIBlanks()
+    /// ```
+    @inlinable
+    @_lifetime(copy self)
+    func trimmingASCIIBlanks() -> RawSpan {
+        var start = 0, end = byteCount
+        while start < end, byte(at: start).isASCIIBlank {
+            start &+= 1
+        }
+        while end > start, byte(at: end &- 1).isASCIIBlank {
+            end &-= 1
+        }
+        return extracting(start..<end)
     }
 }
 

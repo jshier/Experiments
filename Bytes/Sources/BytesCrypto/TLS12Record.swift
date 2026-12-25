@@ -5,7 +5,7 @@ package import Bytes
 // and AES-GCM's records carry the last eight bytes of their nonce.
 
 /// One direction's TLS 1.2 record protection: the AEAD, the IV, and the record sequence, from ChangeCipherSpec on.
-package struct TLS12RecordProtection: Sendable {
+package struct TLS12RecordProtection: Sendable, BitwiseCopyable {
     var aead: KeyedAEAD
     let iv: InlineArray<12, UInt8>
     /// The part of the nonce each record carries: eight bytes for AES-GCM (RFC 5288, 3), none for ChaCha20-Poly1305 (RFC
@@ -119,7 +119,7 @@ package struct TLS12RecordProtection: Sendable {
 /// Opens TLS 1.2 records into their application data once the handshake is done, straight into the caller's output, as
 /// ``TLSRecordOpener`` does TLS 1.3's. Nothing is released before its record is authenticated.
 package struct TLS12RecordOpener: ~Copyable, Sendable {
-    var protection: TLS12RecordProtection
+    var protection: SecretCell<TLS12RecordProtection>
     /// Whether the error thrown is an alert the peer sent, rather than one to send it.
     package private(set) var receivedAlert = false
     /// Whether the peer sent close_notify.
@@ -129,7 +129,7 @@ package struct TLS12RecordOpener: ~Copyable, Sendable {
 
     /// Goes on from the protection that opened the peer's Finished.
     package init(protection: TLS12RecordProtection) {
-        self.protection = protection
+        self.protection = SecretCell(protection)
     }
 
     /// The warnings a peer may send that don't end the connection: a local limit (OpenSSL's is 5 in a row).
@@ -142,7 +142,7 @@ package struct TLS12RecordOpener: ~Copyable, Sendable {
     }
 
     /// As ``TLS12RecordProtection/reset(sequence:)``.
-    package mutating func reset(sequence: UInt64) { protection.reset(sequence: sequence) }
+    package mutating func reset(sequence: UInt64) { protection.value.reset(sequence: sequence) }
 
     /// Opens the whole records in `input` into `output`; a partial record stays unconsumed.
     ///
@@ -156,15 +156,15 @@ package struct TLS12RecordOpener: ~Copyable, Sendable {
             guard let header = try TLSRecordHeader(tls12: rest) else { break }
             // No ChangeCipherSpec after the handshake's: there's no renegotiation.
             guard header.type != .changeCipherSpec else { throw .unexpectedMessage }
-            guard header.byteCount <= protection.maximumEncrypted else { throw .recordOverflow }
-            guard header.byteCount >= protection.overhead else { throw .badRecordMAC }
+            guard header.byteCount <= protection.value.maximumEncrypted else { throw .recordOverflow }
+            guard header.byteCount >= protection.value.overhead else { throw .badRecordMAC }
             guard rest.byteCount >= header.recordByteCount else { break }
-            let count = header.byteCount &- protection.overhead
+            let count = header.byteCount &- protection.value.overhead
             guard output.freeCapacity >= count else {
                 return TransformProgress(consumed: consumed, produced: produced, status: .needsOutput)
             }
             try output.withFreeCapacity(byteCount: count) { span, written throws(TLSAlert) in
-                let opened = try protection.open(header.type, body: rest.extracting(TLSRecord.headerSize..<header.recordByteCount), into: &span)
+                let opened = try protection.value.open(header.type, body: rest.extracting(TLSRecord.headerSize..<header.recordByteCount), into: &span)
                 if header.type == .applicationData {
                     written = opened
                 } else {

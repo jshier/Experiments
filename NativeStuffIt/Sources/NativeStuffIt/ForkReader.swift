@@ -1,5 +1,6 @@
 import Bytes
 import BytesCompression
+import BytesCrypto
 import Disk
 
 /// Decodes forks a piece at a time into a buffer it owns, checking each one's size and CRC-16: one per worker, reused
@@ -64,7 +65,7 @@ import Disk
     ///   for compressed bytes past the archive's end or a stream ending early, ``StuffItError/decoding(_:_:)``,
     ///   ``StuffItError/crcMismatch(_:expected:actual:)``; what `body` throws.
     nonisolated(nonsending) mutating func decode(
-        _ fork: StuffItFork, of path: String, in archive: StuffItArchive, password: [UInt8]? = nil,
+        _ fork: StuffItFork, of path: String, in archive: StuffItArchive, password: SecretBytes? = nil,
         _ body: (RawSpan) async throws(StuffItError) -> Void
     ) async throws(StuffItError) {
         if fork.stream >= 0 {
@@ -82,6 +83,7 @@ import Disk
         var produced = 0
         if fork.isEncrypted {
             var cipher = try archive.cipher(for: fork, password: password, path: path)
+            defer { secureZero(&cipher) }
             // Classic: the key after the compressed bytes, whole 8-byte blocks, the last one padded.
             var packedCount = fork.packedSize, plainCount = fork.packedSize
             if archive.format == .classic {
@@ -274,16 +276,15 @@ import Disk
     ///   `.decoding(.checksumMismatch, path)`).
     @inline(always)
     mutating func decodeStep(_ input: RawSpan, consumed: inout Int, path: String) throws(StuffItError) -> Step {
-        // Unsafe: an output span over the buffer. Safe: the buffer outlives it; it's finalized before the piece is read.
-        var output = unsafe OutputRawSpan(buffer: buffer, initializedCount: 0)
-        let progress: TransformProgress
+        let count: Int, progress: TransformProgress
         do throws(BytesError) {
-            progress = try decompressor.transform(input.extracting(consumed...), into: &output, flush: .finish)
+            // Unsafe: writes the buffer. Safe: this reader's alone; the piece is read after.
+            (count, progress) = try unsafe buffer.withOutputRawSpan { output throws(BytesError) in
+                try decompressor.transform(input.extracting(consumed...), into: &output, flush: .finish)
+            }
         } catch {
             throw error == .insufficientData ? .truncated("the data of '\(path)'") : .decoding(error, path)
         }
-        // Unsafe: ends the span's use of the buffer. Safe: the span was made over it above.
-        let count = unsafe output.finalize(for: buffer)
         consumed += progress.consumed
         switch progress.status {
         case .finished: return Step(count: count, ends: true)
@@ -351,18 +352,17 @@ import Disk
         unsafe Self.topUp(input, into: plain, state: &state, cipher: &cipher)
         let valid = Self.plainCount(held: state.held, deciphered: state.deciphered, plainCount: plainCount)
         let ends = state.deciphered == input.byteCount
-        // Unsafe: an output span over the buffer. Safe: the buffer outlives it; it's finalized before the piece is read.
-        var output = unsafe OutputRawSpan(buffer: buffer, initializedCount: 0)
-        let progress: TransformProgress
+        let count: Int, progress: TransformProgress
         do throws(BytesError) {
-            // Unsafe: the deciphered bytes. Safe: `valid` bytes initialized; the view ends with the call.
-            let given = unsafe plain.bytes.extracting(..<valid)
-            progress = try decompressor.transform(given, into: &output, flush: ends ? .finish : .none)
+            // Unsafe: writes the buffer. Safe: this reader's alone; the piece is read after.
+            (count, progress) = try unsafe buffer.withOutputRawSpan { output throws(BytesError) in
+                // Unsafe: the deciphered bytes. Safe: `valid` bytes initialized; the view ends with the call.
+                let given = unsafe plain.bytes.extracting(..<valid)
+                return try decompressor.transform(given, into: &output, flush: ends ? .finish : .none)
+            }
         } catch {
             throw error == .insufficientData ? .truncated("the data of '\(path)'") : .decoding(error, path)
         }
-        // Unsafe: ends the span's use of the buffer. Safe: the span was made over it above.
-        let count = unsafe output.finalize(for: buffer)
         // What's left (and any padding after it) to the front.
         if progress.consumed > 0 {
             // Unsafe: moves the unconsumed bytes within the buffer. Safe: both ranges within `held`.
@@ -427,39 +427,36 @@ import Disk
     mutating func streamStep(
         _ bytes: RawSpan, blocks: [Range<Int>], at position: inout StreamPosition, staged: inout [UInt8], path: String
     ) throws(StuffItError) -> Step {
-        // Unsafe: an output span over the buffer. Safe: the buffer outlives it; it's finalized before the piece is read.
-        var output = unsafe OutputRawSpan(buffer: buffer, initializedCount: 0)
-        let progress: TransformProgress
-        let inputCount: Int
+        let count: Int, progress: TransformProgress
+        var inputCount = 0
         let cursor = position.cursor
         do throws(BytesError) {
-            if position.straddle > 0 {
-                staged.removeAll(keepingCapacity: true)
-                var reach = cursor
-                while reach.index < blocks.count, staged.count < position.straddle + 65536 {
-                    let block = blocks[reach.index]
-                    let piece = bytes.extracting((block.lowerBound + reach.offset)..<block.upperBound)
-                    // Unsafe: the bytes copied. Safe: read during the call.
-                    piece.withUnsafeBytes { unsafe staged.append(contentsOf: $0) }
-                    reach.advance(piece.byteCount, in: blocks)
+            // Unsafe: writes the buffer. Safe: this reader's alone; the piece is read after.
+            (count, progress) = try unsafe buffer.withOutputRawSpan { output throws(BytesError) in
+                if position.straddle > 0 {
+                    staged.removeAll(keepingCapacity: true)
+                    var reach = cursor
+                    while reach.index < blocks.count, staged.count < position.straddle + 65536 {
+                        let block = blocks[reach.index]
+                        let piece = bytes.extracting((block.lowerBound + reach.offset)..<block.upperBound)
+                        staged.append(copying: piece)
+                        reach.advance(piece.byteCount, in: blocks)
+                    }
+                    inputCount = staged.count
+                    let ends = reach.index >= blocks.count
+                    return try decompressor.transform(staged.span.bytes, into: &output, flush: ends ? .finish : .none)
                 }
-                inputCount = staged.count
-                let ends = reach.index >= blocks.count
-                progress = try decompressor.transform(staged.span.bytes, into: &output, flush: ends ? .finish : .none)
-            } else if cursor.index < blocks.count {
-                let block = blocks[cursor.index]
-                let input = bytes.extracting((block.lowerBound + cursor.offset)..<block.upperBound)
-                inputCount = input.byteCount
-                progress = try decompressor.transform(input, into: &output, flush: cursor.index == blocks.count - 1 ? .finish : .none)
-            } else {
-                inputCount = 0
-                progress = try decompressor.transform(bytes.extracting(0..<0), into: &output, flush: .finish)
+                if cursor.index < blocks.count {
+                    let block = blocks[cursor.index]
+                    let input = bytes.extracting((block.lowerBound + cursor.offset)..<block.upperBound)
+                    inputCount = input.byteCount
+                    return try decompressor.transform(input, into: &output, flush: cursor.index == blocks.count - 1 ? .finish : .none)
+                }
+                return try decompressor.transform(bytes.extracting(0..<0), into: &output, flush: .finish)
             }
         } catch {
             throw error == .insufficientData ? .truncated("the data of '\(path)'") : .decoding(error, path)
         }
-        // Unsafe: ends the span's use of the buffer. Safe: the span was made over it above.
-        let count = unsafe output.finalize(for: buffer)
         position.cursor.advance(progress.consumed, in: blocks)
         switch progress.status {
         case .finished: return Step(count: count, ends: true)

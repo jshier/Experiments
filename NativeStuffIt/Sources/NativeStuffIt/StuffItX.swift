@@ -478,8 +478,7 @@ extension StuffItX {
         var packed: [UInt8] = []
         packed.reserveCapacity(stream.packedSize)
         for block in stream.blocks {
-            // Unsafe: the block's bytes, copied. Safe: read during the call.
-            bytes.extracting(block).withUnsafeBytes { unsafe packed.append(contentsOf: $0) }
+            packed.append(copying: bytes.extracting(block))
         }
         let method = StuffItMethod(stuffItX: stream.compression)
         guard method != .storedX else { return packed }

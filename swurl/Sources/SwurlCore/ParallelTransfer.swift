@@ -1,5 +1,6 @@
 internal import Bytes
 internal import BytesQUIC
+internal import BytesSockets
 internal import Darwin
 internal import HTTP2
 internal import HTTP3
@@ -248,7 +249,7 @@ final class OutgoingBody {
     var mayGoOn: Bool { window.isEmpty && !isRead && !isSourceWatched && transfer.map { $0.resumeTime == nil && $0.outcome == nil } ?? false }
 
     init(head: RawSpan, _ body: RequestBody, isChunked: Bool, _ transfer: ParallelTransfer, observer: any SentBodyObserver?) {
-        upload = Upload(head: head, body: body, isChunked: isChunked, observer: observer)
+        upload = Upload(head: head, body: body, isChunked: isChunked, isHeadSecret: transfer.course.writer.authentication != nil, observer: observer)
         self.transfer = transfer
     }
 }

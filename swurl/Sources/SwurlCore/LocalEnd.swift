@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesSockets
 internal import Darwin
 
 /// This machine's end of the connections to make: `--interface` and `--local-port`.
@@ -44,9 +45,9 @@ public struct LocalEnd: Sendable, Equatable {
         guard let first = Self.takePort(&rest) else { return false }
         var last = first
         if !rest.isEmpty {
-            if Self.isBlank(rest.first) { rest.removeFirst() }
+            if rest.first?.isASCIIBlank == true { rest.removeFirst() }
             guard rest.popFirst() == UInt8(ascii: "-") else { return false }
-            if Self.isBlank(rest.first) { rest.removeFirst() }
+            if rest.first?.isASCIIBlank == true { rest.removeFirst() }
             guard let end = Self.takePort(&rest), rest.isEmpty, end >= first else { return false }
             last = end
         }
@@ -55,10 +56,8 @@ public struct LocalEnd: Sendable, Equatable {
         return true
     }
 
-    private static func isBlank(_ byte: UInt8?) -> Bool { byte == 0x20 || byte == 0x09 }
-
     private static func takePort(_ text: inout ArraySlice<UInt8>) -> UInt16? {
-        let digits = text.prefix { $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }
+        let digits = text.prefix(while: \.isASCIIDigit)
         text = text.dropFirst(digits.count)
         return UInt16(String(decoding: digits, as: UTF8.self))
     }

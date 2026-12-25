@@ -16,8 +16,9 @@ internal import Synchronization
 /// dropped first (a key being derived is never dropped).
 ///
 /// Keys dropped, and those kept when the cache goes, are wiped with the `wipe` given at `init`, in place: a value's own
-/// bytes where the cache keeps them, an array's storage when the cache holds the last reference to it. A copy a caller
-/// still holds is the caller's (wiping the cache's shared array copies it first: the caller's bytes stay as they were).
+/// bytes where the cache keeps them (each key's in memory of its own, never moved), an array's storage when the cache
+/// holds the last reference to it. A copy a caller still holds is the caller's (wiping the cache's shared array copies it
+/// first: the caller's bytes stay as they were).
 ///
 /// Not inlinable: it's called once per file or folder, beside a derivation of milliseconds.
 public final class KeyDerivationCache<ID: Equatable & Sendable, Keys: Sendable>: Sendable {
@@ -26,19 +27,33 @@ public final class KeyDerivationCache<ID: Equatable & Sendable, Keys: Sendable>:
         let group = DispatchGroup()
     }
 
-    /// One key, ready or being derived. Slots are reused in place, never shifted: a key's bytes are wiped where they
-    /// are (an array's removal would leave copies of a value's bytes behind).
+    /// A key's memory, wiped when the last reference goes: the cache's, or that of a caller just copying it. (In the slots
+    /// themselves, a value's bytes were left behind whenever their array grew.)
+    private final class Ready: @unchecked Sendable {
+        // @unchecked: written in `init`, and in `deinit`, when there's no other reference.
+        var keys: Keys
+        let wipe: @Sendable (inout Keys) -> Void
+
+        init(_ keys: Keys, wipe: @escaping @Sendable (inout Keys) -> Void) {
+            self.keys = keys
+            self.wipe = wipe
+        }
+
+        deinit { wipe(&keys) }
+    }
+
+    /// One key, ready or being derived.
     private struct Slot {
         var id: ID
         /// When it was added: the oldest ready one is dropped first.
         var order: Int
-        var ready: Keys?
+        var ready: Ready?
         var pending: Pending?
     }
 
     /// What a lookup found.
     private enum Found {
-        case ready(Keys)
+        case ready(Ready)
         case wait(Pending)
         case derive(Pending)
     }
@@ -58,19 +73,10 @@ public final class KeyDerivationCache<ID: Equatable & Sendable, Keys: Sendable>:
     /// - Parameters:
     ///   - capacity: The most keys kept; at least 1.
     ///   - wipe: Clears a key's bytes in place (``secureZero(_:)-([UInt8])``, or zeroing a value's own bytes).
-    public init(capacity: Int = 8, wipe: @escaping @Sendable (inout Keys) -> Void = { _ in }) {
+    public init(capacity: Int = 8, wipe: @escaping @Sendable (inout Keys) -> Void) {
         precondition(capacity > 0, "a key cache keeps at least one key")
         self.capacity = capacity
         self.wipe = wipe
-    }
-
-    deinit {
-        state.withLock { state in
-            for index in 0..<state.slots.count where state.slots[index].ready != nil {
-                // In place: the slot's own bytes, or the array's storage it holds.
-                wipe(&state.slots[index].ready!)
-            }
-        }
     }
 
     /// How many keys were derived (for tests and measurements): one per ID, unless dropped and needed again.
@@ -86,7 +92,7 @@ public final class KeyDerivationCache<ID: Equatable & Sendable, Keys: Sendable>:
     public func keys(for id: ID, derive: () -> Keys) -> Keys {
         let found = state.withLock { state -> Found in
             if let index = state.slots.firstIndex(where: { $0.id == id }) {
-                if let keys = state.slots[index].ready { return .ready(keys) }
+                if let ready = state.slots[index].ready { return .ready(ready) }
                 return .wait(state.slots[index].pending!)
             }
             let pending = Pending()
@@ -94,7 +100,7 @@ public final class KeyDerivationCache<ID: Equatable & Sendable, Keys: Sendable>:
             let slot = Slot(id: id, order: state.added, ready: nil, pending: pending)
             state.added += 1
             if state.slots.count >= capacity, let oldest = Self.oldestReady(state.slots) {
-                wipe(&state.slots[oldest].ready!)
+                // (Its key's wiped as the last reference goes.)
                 state.slots[oldest] = slot
             } else {
                 state.slots.append(slot)
@@ -102,8 +108,8 @@ public final class KeyDerivationCache<ID: Equatable & Sendable, Keys: Sendable>:
             return .derive(pending)
         }
         switch found {
-        case let .ready(keys):
-            return keys
+        case let .ready(ready):
+            return ready.keys
         case let .wait(pending):
             // Another caller derives them (milliseconds to a second); this one would only repeat the work. Then they're
             // kept (or, dropped already by others' keys, derived again).
@@ -112,9 +118,10 @@ public final class KeyDerivationCache<ID: Equatable & Sendable, Keys: Sendable>:
         case let .derive(pending):
             let derived = derive()
             derivations.add(1, ordering: .relaxed)
+            let ready = Ready(derived, wipe: wipe)
             state.withLock { state in
                 if let index = state.slots.firstIndex(where: { $0.id == id }) {
-                    state.slots[index].ready = derived
+                    state.slots[index].ready = ready
                     state.slots[index].pending = nil
                 }
             }

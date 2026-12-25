@@ -52,9 +52,7 @@ enum Fixtures {
         return iterations.map { FilePath(output.appending(path: "\(prefix)-\($0)-\(run)").path(percentEncoded: false)) }
     }
 
-    static func removeOutput() {
-        try? FileManager.default.removeItem(at: output)
-    }
+    static func removeOutput() { TemporaryDirectory.removeTree(at: output) }
 }
 
 // Registration does no work: cabinets are made and opened in each benchmark's body, before `startMeasurement()`. The codecs' own

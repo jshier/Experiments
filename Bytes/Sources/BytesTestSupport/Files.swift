@@ -60,9 +60,22 @@ public final class TemporaryDirectory: Sendable {
             record.check(self, when: "when the directory was removed")
             record.removed(self)
         }
+        Self.removeTree(at: url)
+    }
+
+    /// Removes `url` and everything in it, as ``remove()`` does, for a directory that outlives one owner (a benchmark
+    /// executable's output, removed before each row and at its end). Does nothing if there's no such directory.
+    ///
+    /// The ACLs and permissions change only after removing failed: walking a large tree for them takes seconds, and
+    /// few trees need it.
+    ///
+    /// - Parameter url: The directory.
+    public static func removeTree(at url: URL) {
         if (try? FileManager.default.removeItem(at: url)) != nil { return }
-        _ = try? ExternalTool.run("/bin/chmod", ["-R", "-N", url.path(percentEncoded: false)])
-        _ = try? ExternalTool.run("/bin/chmod", ["-R", "u+w", url.path(percentEncoded: false)])
+        let path = url.path(percentEncoded: false)
+        guard FileManager.default.fileExists(atPath: path) else { return }
+        _ = try? ExternalTool.run("/bin/chmod", ["-R", "-N", path])
+        _ = try? ExternalTool.run("/bin/chmod", ["-R", "u+w", path])
         try? FileManager.default.removeItem(at: url)
     }
 }

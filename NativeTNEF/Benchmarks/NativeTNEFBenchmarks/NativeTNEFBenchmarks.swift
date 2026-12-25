@@ -11,34 +11,30 @@ enum Samples {
 
     static func path(_ url: URL) -> FilePath { FilePath(url.path(percentEncoded: false)) }
 
-    static func removeOutput() {
-        guard FileManager.default.fileExists(atPath: output.path(percentEncoded: false)) else { return }
-        try? FileManager.default.removeItem(at: output)
-    }
+    static func removeOutput() { TemporaryDirectory.removeTree(at: output) }
 
     /// `count` attachments of `size` bytes, each with a long name in its properties: the same work an attachment whatever
     /// the count, for what must not grow with it.
     static func message(_ count: Int, size: Int = 5) throws -> FilePath {
         let url = output.appending(path: "message-\(count)-\(size).dat")
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        func le(_ value: Int, _ count: Int) -> [UInt8] { (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) } }
         var bytes: [UInt8] = [0x78, 0x9F, 0x3E, 0x22, 1, 0]
         func attribute(_ id: Int, _ data: [UInt8]) {
             bytes.append(2)
-            bytes += le(id, 4) + le(data.count, 4) + data + le(data.reduce(0) { $0 + Int($1) }, 2)
+            bytes += little(id, 4) + little(data.count, 4) + data + little(data.reduce(0) { $0 + Int($1) }, 2)
         }
         let contents = (0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31) }
         for index in 0..<count {
-            attribute(0x0006_9002, le(1, 2) + le(-1, 4) + le(0, 8))
+            attribute(0x0006_9002, little(1, 2) + little(-1, 4) + little(0, 8))
             attribute(0x0006_800F, contents)
             var name: [UInt8] = []
-            for unit in "attachment \(index).txt".utf16 { name += le(Int(unit), 2) }
+            for unit in "attachment \(index).txt".utf16 { name += little(Int(unit), 2) }
             name += [0, 0]
-            var list = le(1, 4)
-            list += le(0x001F, 2) + le(0x3707, 2)
-            list += le(1, 4) + le(name.count, 4)
+            var list = little(1, 4)
+            list += little(0x001F, 2) + little(0x3707, 2)
+            list += little(1, 4) + little(name.count, 4)
             list += name
-            list += le(0, (4 - name.count % 4) % 4)
+            list += little(0, (4 - name.count % 4) % 4)
             attribute(0x0006_9005, list)
         }
         try Data(bytes).write(to: url)

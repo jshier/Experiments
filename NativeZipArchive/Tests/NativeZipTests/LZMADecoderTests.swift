@@ -1,3 +1,4 @@
+import Bytes
 import BytesReferenceCodecs
 import BytesTesting
 import BytesTestSupport
@@ -115,7 +116,7 @@ func lzmaDecode(_ payload: [UInt8], size: Int, hasEndMarker: Bool, decoder: inou
         payload.span.bytes, method: ZipArchive.Method.lzma, uncompressedSize: UInt64(size), hasEndMarker: hasEndMarker
     ) { chunk in
         #expect(chunk.byteCount <= 1 << 20, "A chunk larger than the decoder's buffer")
-        chunk.withUnsafeBytes { output.append(contentsOf: $0) }
+        output.append(copying: chunk)
     }
     return output
 }
@@ -240,7 +241,7 @@ enum LZMAOutcome: Equatable {
             LZMAOutcome { () throws(ZipError) in
                 var output: [UInt8] = []
                 try decoder.decodePayload(payload.span.bytes, method: method, uncompressedSize: UInt64(size), hasEndMarker: hasEndMarker) { chunk in
-                    chunk.withUnsafeBytes { output.append(contentsOf: $0) }
+                    output.append(copying: chunk)
                 }
                 return output
             }

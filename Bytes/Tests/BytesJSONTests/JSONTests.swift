@@ -1,0 +1,108 @@
+import Bytes
+import BytesJSON
+import BytesTestSupport
+import Testing
+
+@Suite struct JSONTests {
+    private func parse(_ text: String, maximumDepth: Int = 128) throws(BytesError) -> JSONValue {
+        try JSONValue(parsing: Array(text.utf8).span.bytes, maximumDepth: maximumDepth)
+    }
+
+    private func read(_ text: [UInt8], _ invalidText: JSONValue.InvalidText = .rejected) throws(BytesError) -> JSONValue { try JSONValue(parsing: text.span.bytes, invalidText: invalidText) }
+
+    private func write(_ value: JSONValue, _ style: JSONValue.Style = .compact) -> String { String(decoding: value.text(style), as: UTF8.self) }
+
+    @Test func `values of every kind are read`() throws {
+        let value = try parse(#" { "a" : [1, -2.5e3, true, false, null, "x\n\"\\\/\b\f\r\t"] , "b":{}, "c":[ ] } "#)
+        #expect(value == ["a": [1, -2500.0, true, false, .null, "x\n\"\\/\u{8}\u{C}\r\t"], "b": [:], "c": []])
+        #expect(value["a"]?.array?[1].integer == -2500)
+        #expect(value["a"]?.array?[0].double == 1)
+        #expect(value["missing"] == nil && value["b"]?["c"] == nil && value["c"]?["d"] == nil)
+    }
+
+    @Test(arguments: [
+        ("0", .integer(0)), ("-0", .integer(0)), ("9223372036854775807", .integer(.max)), ("-9223372036854775808", .integer(.min)),
+        ("9223372036854775808", .double(9_223_372_036_854_775_808)), ("1.5", .double(1.5)), ("1e2", .double(100)), ("1E-2", .double(0.01)), ("0.25e+1", .double(2.5)),
+    ] as [(String, JSONValue)])
+    func numbers(_ text: String, _ value: JSONValue) throws { #expect(try parse(text) == value) }
+
+    @Test(arguments: [
+        "01", "-", "1.", ".5", "1e", "1e+", "+1", "0x1", "1 2", "tru", "nul", "True", "[1,]", "[,1]", "{,}", #"{"a"}"#, #"{"a":}"#, #"{"a":1,}"#, "{1:2}", "[1 2]", "[", "]", "{", "",
+        " ", #"""#, #""a"#, "\"\n\"", #""\x""#, #""\u12"#, #""\u12G4""#, #""\ud800""#, #""\ud800\u0041""#, #""\udc00""#, "[1]]", "{}x", "NaN", "Infinity", "//1", "-01", "- 1",
+    ])
+    func `what isn't JSON is refused`(_ text: String) { #expect(throws: BytesError.self) { _ = try parse(text) } }
+
+    @Test func `text cut anywhere is refused, as cut short or invalid`() {
+        let text = #"{"ab":[1.5e3,true,null,"\u00e9\ud83d\ude00é"],"c":{"d":-7}}"#, bytes = Array(text.utf8)
+        for count in 0..<bytes.count {
+            #expect(throws: BytesError.insufficientData) { _ = try read(Array(bytes[..<count])) }
+        }
+    }
+
+    @Test func `escapes name scalars`() throws {
+        #expect(try parse(#""\u0041\u00e9\u20AC\ud83d\ude00\u0000""#) == "Aé€😀\0")
+    }
+
+    @Test func `bytes that aren't UTF-8 are refused or repaired`() throws {
+        let text = [UInt8(ascii: "\""), 0x61, 0xFF, 0x62, UInt8(ascii: "\"")]
+        #expect(throws: BytesError.invalidValue) { _ = try read(text) }
+        #expect(try read(text, .repaired) == "a\u{FFFD}b")
+    }
+
+    @Test func `depth is limited`() throws {
+        #expect(throws: BytesError.limitExceeded) { _ = try parse("[[[1]]]", maximumDepth: 2) }
+        #expect(try parse("[[[1]]]", maximumDepth: 3) == [[[1]]])
+        #expect(throws: BytesError.limitExceeded) { _ = try parse(String(repeating: "[", count: 1_000_000)) }
+    }
+
+    @Test func `both layouts`() {
+        let value: JSONValue = ["a": 1, "b": [1, "x", ["c": true]], "d": [:], "e": []]
+        #expect(write(value) == #"{"a":1,"b":[1,"x",{"c":true}],"d":{},"e":[]}"#)
+        #expect(write(value, .indented) == "{\n\t\"a\":\t1,\n\t\"b\":\t[1, \"x\", {\n\t\t\t\"c\":\ttrue\n\t\t}],\n\t\"d\":\t{\n\t},\n\t\"e\":\t[]\n}")
+    }
+
+    @Test(arguments: [
+        (0, "0"), (-3, "-3"), (0.1, "0.1"), (1e10, "10000000000"), (12345.678, "12345.678"), (1.0 / 3, "0.3333333333333333"), (1e300, "1e+300"), (.infinity, "null"), (.nan, "null"),
+        (9_007_199_254_740_992, "9007199254740992"), (5e-7, "5e-07"),
+    ] as [(Double, String)])
+    func `numbers are written`(_ number: Double, _ text: String) { #expect(write(.double(number)) == text) }
+
+    @Test func `strings are escaped, and bytes that aren't text can still be read`() {
+        #expect(write("a\"\\\n\u{1}é😀\u{7F}") == #""a\"\\\n\u0001é😀"# + "\u{7F}\"")
+        var output: [UInt8] = []
+        let bytes: [UInt8] = [0x61, 0xFF, 0xC3, 0xA9, 0xC3, 0xED, 0xA0, 0x80, 0xE0, 0x80, 0x80, 0xF4, 0x90, 0x80, 0x80, 0xF0, 0x9F, 0x98, 0x80, 0xE2, 0x82]
+        output.append(jsonEscaping: bytes.span.bytes)
+        #expect(String(validating: output, as: UTF8.self) == #"a\u00ffé\u00c3\u00ed\u00a0\u0080\u00e0\u0080\u0080\u00f4\u0090\u0080\u0080😀\u00e2\u0082"#)
+    }
+
+    @Test func `what's written reads back`() throws {
+        var random = SplitMix64(seed: 7)
+        func value(_ depth: Int) -> JSONValue {
+            switch Int.random(in: 0..<(depth == 0 ? 5 : 7), using: &random) {
+            case 0: .null
+            case 1: .bool(.random(using: &random))
+            case 2: .integer(.random(in: .min ... .max, using: &random))
+            case 3: .double(Double.random(in: -1e6..<1e6, using: &random) + 0.0001)
+            case 4: .string(String((0..<Int.random(in: 0..<20, using: &random)).map { _ in ["a", "\"", "\\", "\n", "é", "😀", "\0", "/"].randomElement(using: &random)! as Character }))
+            case 5: .array((0..<Int.random(in: 0..<5, using: &random)).map { _ in value(depth - 1) })
+            default: .object((0..<Int.random(in: 0..<5, using: &random)).reduce(into: JSONObject()) { object, index in object.append("k\(index)", value(depth - 1)) })
+            }
+        }
+        for _ in 0..<500 {
+            let original = value(4)
+            for style in [JSONValue.Style.compact, .indented] {
+                #expect(try read(original.text(style)) == original)
+            }
+        }
+    }
+
+    @Test func `members keep their order, and are found, replaced, and removed by name`() throws {
+        var object: JSONObject = ["b": 1, "a": 2]
+        object["c"] = 3
+        object["b"] = 4
+        object["a"] = nil
+        object["z"] = nil
+        #expect(object == ["b": 4, "c": 3])
+        #expect(try parse(#"{"a":1,"a":2}"#)["a"] == 1)
+    }
+}

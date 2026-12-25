@@ -32,7 +32,7 @@ struct Variables {
         // Unsafe: C's string for the variable. Safe: the name ends in a zero, and the value is copied at once.
         let imported = isImported ? unsafe FileIO.withPath(name) { name in unsafe getenv(name).map { unsafe [UInt8](String(cString: $0).utf8) } } : nil
         var range = 0...Int.max
-        if rest.first == UInt8(ascii: "["), let digit = rest.dropFirst().first, digit &- 0x30 < 10 {
+        if rest.first == UInt8(ascii: "["), rest.dropFirst().first?.isASCIIDigit == true {
             guard let given = Self.readRange(&rest) else { return "syntax error in --variable argument" }
             range = given
         }
@@ -65,12 +65,12 @@ struct Variables {
         return nil
     }
 
-    private static func isNamed(_ byte: UInt8) -> Bool { (byte | 0x20) &- 0x61 < 26 || byte &- 0x30 < 10 || byte == UInt8(ascii: "_") }
+    private static func isNamed(_ byte: UInt8) -> Bool { byte.isASCIILetter || byte.isASCIIDigit || byte == UInt8(ascii: "_") }
 
     /// `[start-end]` or `[start-]`.
     private static func readRange(_ text: inout ArraySlice<UInt8>) -> ClosedRange<Int>? {
         func number() -> Int? {
-            let digits = text.prefix { $0 &- 0x30 < 10 }
+            let digits = text.prefix(while: \.isASCIIDigit)
             text = text.dropFirst(digits.count)
             return Int(String(decoding: digits, as: UTF8.self))
         }
@@ -143,7 +143,7 @@ struct Variables {
     /// `nil` for a function there isn't.
     private static func apply(_ function: ArraySlice<UInt8>, to value: [UInt8]) -> [UInt8]? {
         switch String(decoding: function, as: UTF8.self) {
-        case "trim": return Array(value.drop(while: ConfigFile.isSpace).reversed().drop(while: ConfigFile.isSpace).reversed())
+        case "trim": return Array(value.drop(while: \.isASCIIWhitespace).reversed().drop(while: \.isASCIIWhitespace).reversed())
         case "json":
             var quoted: [UInt8] = []
             appendJSON(value, to: &quoted)

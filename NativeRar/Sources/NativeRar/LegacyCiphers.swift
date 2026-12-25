@@ -21,19 +21,24 @@ enum DataCipher {
         }
     }
 
-    /// Decrypts `bytes` in place (whole blocks for the block ciphers), continuing the cipher's state.
+    /// Decrypts `bytes` in place (whole blocks for the block ciphers), continuing the cipher's state. (The copy it works on is
+    /// cleared: `bytes` are a buffer's worth, the copy at most a kilobyte or two.)
     mutating func decrypt(_ bytes: inout MutableRawSpan) {
         switch self {
         case var .aes(decryptor):
+            defer { secureZero(&decryptor) }
             decryptor.decrypt(&bytes)
             self = .aes(decryptor)
         case var .rar20(cipher):
+            defer { secureZero(&cipher) }
             cipher.decrypt(&bytes)
             self = .rar20(cipher)
         case var .rar15(cipher):
+            defer { secureZero(&cipher) }
             cipher.decrypt(&bytes)
             self = .rar15(cipher)
         case var .rar13(cipher):
+            defer { secureZero(&cipher) }
             cipher.decrypt(&bytes)
             self = .rar13(cipher)
         }
@@ -50,20 +55,17 @@ enum DataCipher {
         return bytes
     }
 
-    /// A cipher keyed from `password`'s bytes, which are cleared once it has them.
-    static func keyed<Cipher>(_ password: String, _ make: ([UInt8]) -> Cipher) -> Cipher {
-        var bytes = passwordBytes(password)
-        defer { secureZero(&bytes) }
-        return make(bytes)
-    }
+    /// A cipher keyed from `password`'s bytes (``passwordBytes(_:)``).
+    static func keyed<Cipher>(_ password: SecretBytes, _ make: (RawSpan) -> Cipher) -> Cipher { password.withBytes(make) }
 }
 
 /// RAR 1.3's cipher (`SetKey13`, `Decrypt13`): a byte stream.
 struct RAR13Cipher {
     var key0: UInt8 = 0, key1: UInt8 = 0, key2: UInt8 = 0
 
-    init(password: [UInt8]) {
-        for byte in password {
+    init(password: RawSpan) {
+        for index in 0..<password.byteCount {
+            let byte = password.byte(at: index)
             key0 &+= byte
             key1 ^= byte
             key2 &+= byte
@@ -86,11 +88,12 @@ struct RAR15Cipher {
     var key: InlineArray<4, UInt16>
     let table = CRC32.byteTable
 
-    init(password: [UInt8]) {
+    init(password: RawSpan) {
         // unrar's `CRC32(0xffffffff, …)`: the register, not inverted at the end.
-        let crc = ~CRC32.checksum(password.span.bytes)
+        let crc = ~CRC32.checksum(password)
         key = [UInt16(truncatingIfNeeded: crc), UInt16(truncatingIfNeeded: crc >> 16), 0, 0]
-        for byte in password {
+        for index in 0..<password.byteCount {
+            let byte = password.byte(at: index)
             let entry = table[Int(byte)]
             key[2] ^= UInt16(byte) ^ UInt16(truncatingIfNeeded: entry)
             key[3] &+= UInt16(byte) &+ UInt16(truncatingIfNeeded: entry >> 16)
@@ -135,15 +138,15 @@ struct RAR20Cipher {
         184, 160, 96, 109, 37, 30, 106, 140, 104, 150, 5, 204, 117, 112, 84,
     ]
 
-    init(password: [UInt8]) {
+    init(password: RawSpan) {
         substitution = Self.initialSubstitution
         // unrar reads the byte after the password's last (its terminator, 0) for an odd length.
-        let length = password.count
+        let length = password.byteCount
         for j in 0..<256 {
             var i = 0
             while i < length {
-                let next = i + 1 < length ? password[i + 1] : 0
-                var n1 = Int(UInt8(truncatingIfNeeded: table[Int(password[i] &- UInt8(truncatingIfNeeded: j))]))
+                let next = i + 1 < length ? password.byte(at: i + 1) : 0
+                var n1 = Int(UInt8(truncatingIfNeeded: table[Int(password.byte(at: i) &- UInt8(truncatingIfNeeded: j))]))
                 let n2 = Int(UInt8(truncatingIfNeeded: table[Int(next &+ UInt8(truncatingIfNeeded: j))]))
                 var k = 1
                 while n1 != n2 {
@@ -158,7 +161,7 @@ struct RAR20Cipher {
         for start in stride(from: 0, to: length, by: 16) {
             var words = InlineArray<4, UInt32>(repeating: 0)
             for index in 0..<16 where start + index < length {
-                words[index >> 2] |= UInt32(password[start + index]) << (8 * UInt32(index & 3))
+                words[index >> 2] |= UInt32(password.byte(at: start + index)) << (8 * UInt32(index & 3))
             }
             encryptBlock(words)
         }
@@ -228,7 +231,7 @@ package enum RarTestEncryption {
     /// `bytes` under RAR 1.5's cipher with `password` (a keystream XORed in: encrypting is decrypting).
     package static func rar15(_ bytes: [UInt8], password: String) -> [UInt8] {
         var result = bytes
-        var cipher = DataCipher.keyed(password, RAR15Cipher.init)
+        var cipher = RAR15Cipher(password: DataCipher.passwordBytes(password).span.bytes)
         do {
             var span = result.mutableSpan
             var raw = MutableRawSpan(mutating: &span)

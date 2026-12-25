@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesCompression
 
 /// 7z's filters, decoding: branch converters for executable code (x86's BCJ, ARM, ARM Thumb, ARM64, PowerPC, SPARC,
 /// IA-64, RISC-V), Delta, and byte swaps.
@@ -7,29 +8,29 @@ internal import Bytes
 /// end) waits for more data, and passes unconverted at the stream's end, as 7-Zip's filter coder does. The branch
 /// converters are 7-Zip's (`Bra.c`, `Bra86.c`, `BraIA64.c`), the instruction position (`pc`) counting from the
 /// coder's start offset property.
-struct Filter {
-    enum Kind: Hashable {
+package struct Filter {
+    package enum Kind: Hashable {
         case x86, arm, armThumb, arm64, ppc, sparc, ia64, riscv
         case delta(distance: Int)
         case swap2, swap4
     }
 
-    let kind: Kind
+    package let kind: Kind
     /// The position of the next byte, as the converters count it (wrapping, as 7-Zip's 32-bit `pc`).
     private var pc: UInt32
     /// x86's state across calls: which of the previous three bytes were E8/E9 (7-Zip's `prevMask`).
-    private var x86State: UInt32 = 0
+    package private(set) var x86State: UInt32 = 0
     /// Delta's last `distance` bytes, newest last (empty for the other filters).
     private var history: [UInt8]
 
-    init(kind: Kind, startOffset: UInt32) {
+    package init(kind: Kind, startOffset: UInt32) {
         self.kind = kind
         pc = startOffset
         if case let .delta(distance) = kind { history = [UInt8](repeating: 0, count: distance) } else { history = [] }
     }
 
     /// Converts what it can of `bytes` in place: the count finished.
-    mutating func process(_ bytes: inout MutableRawSpan) -> Int {
+    package mutating func process(_ bytes: inout MutableRawSpan) -> Int {
         let processed = switch kind {
         case .x86: Self.x86(&bytes, pc: pc, state: &x86State)
         case .arm: Self.arm(&bytes, pc: pc)
@@ -82,12 +83,16 @@ struct Filter {
     // MARK: x86 (BCJ)
 
     /// 7-Zip's x86 converter: the operand of each E8 (call) and E9 (jump) whose top byte is 00 or FF, made relative
-    /// again; `state` remembers which of the last three bytes were E8/E9 (a following one isn't an opcode).
+    /// again; `state` remembers which of the last three bytes were E8/E9 (a following one isn't an opcode). The next E8 or E9 is
+    /// found 16 bytes at a time (BytesCompression's `X86Calls`).
     static func x86(_ bytes: inout MutableRawSpan, pc: UInt32, state: inout UInt32) -> Int {
         let size = bytes.byteCount
         guard size >= 5 else { return 0 }
-        let allowed: [Bool] = [true, true, true, false, true, false, false, false]
-        let bitNumber: [Int] = [0, 1, 2, 2, 3, 3, 3, 3]
+        /// Whether an opcode may follow the ones in `mask` (not after two of the last three bytes, or three: 7-Zip's
+        /// `kMaskToAllowedStatus`, a bit each).
+        @inline(__always) func isAllowed(_ mask: UInt32) -> Bool { 0b0001_0111 &>> mask & 1 != 0 }
+        /// How many bytes back the earliest of them is (7-Zip's `kMaskToBitNumber`): the bits `mask` takes.
+        @inline(__always) func bitNumber(_ mask: UInt32) -> Int { UInt32.bitWidth &- mask.leadingZeroBitCount }
         @inline(__always) func isMSByte(_ byte: UInt32) -> Bool { byte == 0 || byte == 0xFF }
         let ip = pc &+ 5
         var position = 0
@@ -95,9 +100,7 @@ struct Filter {
         var mask = state & 7
         let limit = size - 4
         while true {
-            while position < limit, byte(bytes, position) & 0xFE != 0xE8 {
-                position += 1
-            }
+            position = X86Calls.next(in: bytes.bytes, from: position, limit: limit)
             if position >= limit { break }
             let distance = position - previous
             if distance > 3 {
@@ -105,8 +108,8 @@ struct Filter {
             } else {
                 mask = (mask << UInt32(distance - 1)) & 7
                 if mask != 0 {
-                    let check = byte(bytes, position + 4 - bitNumber[Int(mask)])
-                    if !allowed[Int(mask)] || isMSByte(check) {
+                    let check = byte(bytes, position + 4 - bitNumber(mask))
+                    if !isAllowed(mask) || isMSByte(check) {
                         previous = position
                         mask = ((mask << 1) & 7) | 1
                         position += 1
@@ -121,7 +124,7 @@ struct Filter {
                 while true {
                     destination = source &- (ip &+ UInt32(truncatingIfNeeded: position))
                     if mask == 0 { break }
-                    let index = UInt32(bitNumber[Int(mask)] * 8)
+                    let index = UInt32(bitNumber(mask) * 8)
                     let check = (destination >> (24 - index)) & 0xFF
                     if !isMSByte(check) { break }
                     source = destination ^ ((1 << (32 - index)) &- 1)

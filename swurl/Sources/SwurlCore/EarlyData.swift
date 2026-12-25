@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesSockets
 internal import BytesTLS
 internal import HTTP2
 internal import HTTPBytes

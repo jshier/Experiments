@@ -8,6 +8,20 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-25: `X86Calls` finds opcodes for 7z too (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7–17 from another agent: counts only)
+
+`X86Calls.next` (E8, E9) and `nextBranch` (0F 8x too) are public, for Native7z; RAR's and LZX's `forEach` goes from one `next` to the next. E8 and E9 are
+one masked comparison, and the lane comes from `nibbleMask` (`shrn`) instead of `any` and `bitmask`. Instructions a byte of the two filters over
+the old scan and the new, in one program, on 48 MB of x86_64 system programs in 32 KB pieces (the same output):
+
+| | Before | After |
+|---|--:|--:|
+| RAR E8 | 1.53 | 1.26 |
+| RAR E8E9 | 1.61 | 1.30 |
+| LZX | 1.09 | 0.81 |
+
+In 64-byte, 4 KB, and 256 KB pieces: 18 to 26% fewer each. Gates for both searches; the two that were there hold.
+
 ## 2026-12-22: Compact Pro (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 20–60 from other agents: counts)
 
 `CompactProDecoder`, reached as `.stuffIt(.compactPro(.lzh))` and `.stuffIt(.compactPro(.runs))`: 8 KiB LZ77 with three static codes a block, then `81 82`

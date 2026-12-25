@@ -118,11 +118,11 @@ public struct URLGlob: Sendable {
         let end = fileName.count
         while i < end {
             if fileName[i] == 0x23, i + 1 < end {
-                if fileName[i + 1] &- 0x30 < 10 {
+                if fileName[i + 1].isASCIIDigit {
                     var j = i + 1
                     var number = 0
-                    while j < end, fileName[j] &- 0x30 < 10, number <= parts.count {
-                        number = number * 10 + Int(fileName[j] - 0x30)
+                    while j < end, let digit = fileName[j].asciiDigitValue, number <= parts.count {
+                        number = number * 10 + Int(digit)
                         j += 1
                     }
                     if number > 0, number <= parts.count, let part = parts.first(where: { $0.number == number - 1 }) {
@@ -271,8 +271,7 @@ public struct URLGlob: Sendable {
         mutating func number(maximum: Int = .max) -> Int? {
             var i = index
             var value = 0
-            while i < url.count, url[i] &- 0x30 < 10 {
-                let digit = Int(url[i] - 0x30)
+            while i < url.count, let digit = url[i].asciiDigitValue.map(Int.init) {
                 if value > (maximum - digit) / 10 { return nil }
                 value = value * 10 + digit
                 i += 1
@@ -290,7 +289,7 @@ public struct URLGlob: Sendable {
 
         mutating func readRange() throws(URLGlobError) -> Part {
             let start = index
-            if (byte() | 0x20) &- 0x61 < 26 {
+            if byte().isASCIILetter {
                 var first = 0
                 var last = 0
                 var step = 1
@@ -316,10 +315,10 @@ public struct URLGlob: Sendable {
                 try multiply((last - first) / step + 1, at: position)
                 return Part(kind: .letters(first: first, last: last, step: step), current: first)
             }
-            guard byte() &- 0x30 < 10 else { throw failure("bad range specification") }
+            guard byte().isASCIIDigit else { throw failure("bad range specification") }
             var width = 0
             if byte() == 0x30 {
-                while byte(width) &- 0x30 < 10 { width += 1 }
+                while byte(width).isASCIIDigit { width += 1 }
             }
             var first = 0
             var last = 0
@@ -327,7 +326,7 @@ public struct URLGlob: Sendable {
             if let low = number() {
                 first = low
                 if expect(0x2D) {
-                    while byte() == 0x20 || byte() == 0x09 { index += 1 }
+                    while byte().isASCIIBlank { index += 1 }
                     if let high = number() {
                         last = high
                         if expect(0x5D) {

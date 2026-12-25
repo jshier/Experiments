@@ -35,11 +35,11 @@ private extension RawSpan {
 }
 
 /// Triple DES (NIST SP 800-67): decrypts with the third key, encrypts with the second, decrypts with the first.
-struct TripleDES: LegacyBlockCipher {
+package struct TripleDES: LegacyBlockCipher {
     /// Each key's sixteen round keys, 48 bits, in the order they're used.
-    private var rounds: [UInt64] = []
+    package private(set) var rounds: [UInt64] = []
 
-    init(key: RawSpan) {
+    package init(key: RawSpan) {
         precondition(key.byteCount == 24)
         rounds.reserveCapacity(48)
         addRoundKeys(key.bigEndianWord(at: 16), isBackwards: true)
@@ -47,9 +47,9 @@ struct TripleDES: LegacyBlockCipher {
         addRoundKeys(key.bigEndianWord(at: 0), isBackwards: true)
     }
 
-    mutating func clear() { secureZero(&rounds) }
+    package mutating func clear() { secureZero(&rounds) }
 
-    func decrypt(_ block: UInt64) -> UInt64 {
+    package func decrypt(_ block: UInt64) -> UInt64 {
         // (Each pass's last permutation undoes the next one's first.)
         var block = Self.permute(block, of: 64, Self.initial)
         for pass in 0..<3 {
@@ -80,7 +80,8 @@ struct TripleDES: LegacyBlockCipher {
             low = (low &<< shift | low &>> (28 &- shift)) & 0xFFF_FFFF
             rounds.append(Self.permute(high &<< 28 | low, of: 56, Self.roundChoice))
         }
-        if isBackwards { rounds[first...].reverse() }
+        // One by one: `rounds[first...].reverse()` works on a copy, on the heap, which nothing clears.
+        if isBackwards { for index in 0..<8 { rounds.swapAt(first &+ index, first &+ 15 &- index) } }
     }
 
     /// The bits `table` names, 1 being the first of `count`, one after the other.

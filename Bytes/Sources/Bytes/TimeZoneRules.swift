@@ -440,14 +440,14 @@ extension TimeZoneRules {
                 if peek(text) == UInt8(ascii: "<") {
                     position &+= 1
                     while let byte = peek(text), byte != UInt8(ascii: ">") {
-                        guard byte == UInt8(ascii: "+") || byte == UInt8(ascii: "-") || Self.isLetter(byte) || Self.isDigit(byte)
+                        guard byte == UInt8(ascii: "+") || byte == UInt8(ascii: "-") || byte.isASCIILetter || byte.isASCIIDigit
                         else { throw .invalidValue }
                         position &+= 1
                     }
                     try expect(text, ">")
                     guard position &- start > 2 else { throw .invalidValue }
                 } else {
-                    while let byte = peek(text), Self.isLetter(byte) {
+                    while let byte = peek(text), byte.isASCIILetter {
                         position &+= 1
                     }
                     guard position > start else { throw .invalidValue }
@@ -506,17 +506,14 @@ extension TimeZoneRules {
             mutating func number(_ text: RawSpan, maximum: Int) throws(BytesError) -> Int {
                 var value = 0
                 var digits = 0
-                while digits < 3, let byte = peek(text), Self.isDigit(byte) {
-                    value = value &* 10 &+ Int(byte &- UInt8(ascii: "0"))
+                while digits < 3, let digit = peek(text)?.asciiDigitValue {
+                    value = value &* 10 &+ Int(digit)
                     digits &+= 1
                     position &+= 1
                 }
                 guard digits > 0, value <= maximum else { throw .invalidValue }
                 return value
             }
-
-            static func isLetter(_ byte: UInt8) -> Bool { (byte | 0x20) &- UInt8(ascii: "a") < 26 }
-            static func isDigit(_ byte: UInt8) -> Bool { byte &- UInt8(ascii: "0") < 10 }
         }
     }
 }

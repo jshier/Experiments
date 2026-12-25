@@ -86,7 +86,7 @@ public struct NumberedParts: Sendable, Hashable {
         let bytes = fileName.utf8
         guard let dot = bytes.lastIndex(of: UInt8(ascii: ".")), dot != bytes.startIndex else { return nil }
         let extent = bytes[bytes.index(after: dot)...]
-        guard (Self.minimumDigits...9).contains(extent.count), extent.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }) else { return nil }
+        guard (Self.minimumDigits...9).contains(extent.count), extent.allSatisfy(\.isASCIIDigit) else { return nil }
         wholeName = String(fileName[..<dot])
         number = extent.reduce(0) { $0 * 10 + Int($1 - UInt8(ascii: "0")) }
         digits = extent.count

@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesCrypto
 internal import Darwin
 
 // `--tls-earlydata` with `-Z`. A helper gets the connection as far as the handshake; the loop writes the request, for which it needs to know what's spoken there; and the
@@ -8,6 +9,8 @@ extension Client {
     /// The handshake that waited for a job's request, and the request, whole. For a helper's thread.
     func secureEarly(_ job: ConnectionMaker.Job, _ connection: Connection) {
         reader.expectations.dropsTooEarly = false
+        // (With credentials, perhaps.)
+        defer { secureZero(&job.head) }
         do throws(ExchangeFailure) {
             if let http3 = connection.http3 {
                 try secureDeferredHTTP3(http3, connection, job.options, deadline: job.deadline, handler: &job.record, info: &job.info)
@@ -33,7 +36,7 @@ extension ParallelClient {
         transfer.connection = nil
         let job = ConnectionMaker.Job(transfer, connection.connection.route)
         job.securing = connection
-        if !connection.connection.isMultiplexed { job.head = client.head }
+        if !connection.connection.isMultiplexed { swap(&job.head, &client.head) }
         job.waiting = waiting
         start(job)
     }

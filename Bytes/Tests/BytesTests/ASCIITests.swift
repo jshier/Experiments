@@ -21,7 +21,18 @@ import Testing
             let upper = byte < 0x80 ? UInt8(String(scalar).uppercased().utf8.first!) : byte
             #expect(byte.asciiLowercased == lower, "\(byte)")
             #expect(byte.asciiUppercased == upper, "\(byte)")
+            #expect(byte.isASCIIBlank == (byte == 0x20 || byte == 0x09), "\(byte)")
         }
+    }
+
+    @Test(arguments: [
+        ("", ""), (" ", ""), ("\t", ""), (" \t \t", ""), ("a", "a"), (" a", "a"), ("a\t", "a"), ("\t a b \t", "a b"),
+        ("a\tb", "a\tb"), ("a \r", "a \r"), (" \r ", "\r"), ("\n a", "\n a"), ("\u{B} \u{C}", "\u{B} \u{C}"),
+        (" \u{0} ", "\u{0}"), (" \u{A0} ", "\u{A0}")
+    ])
+    func trimmingBlanks(text: String, expected: String) {
+        let bytes = Array(text.utf8)
+        #expect([UInt8](copying: bytes.span.bytes.trimmingASCIIBlanks()) == Array(expected.utf8))
     }
 
     @Test func laneClassesAgreeWithBytes() {

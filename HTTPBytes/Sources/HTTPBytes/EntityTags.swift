@@ -23,7 +23,7 @@ public struct HTTPEntityTag: ~Escapable {
     @inlinable
     @_lifetime(copy value)
     public init(parsing value: RawSpan) throws(HTTPFieldValueError) {
-        let value = FieldGrammar.trimmed(value)
+        let value = value.trimmingASCIIBlanks()
         guard let (isWeak, start, end) = Self.scan(value, from: 0), end == value.byteCount else { throw .invalidEntityTag }
         self.isWeak = isWeak
         opaque = value.extracting(start..<end &- 1)
@@ -99,7 +99,7 @@ public struct HTTPEntityTagList: ~Escapable {
     @inlinable
     @_lifetime(copy value)
     public init(_ value: RawSpan) {
-        let value = FieldGrammar.trimmed(value)
+        let value = value.trimmingASCIIBlanks()
         bytes = value
         isAny = value.byteCount == 1 && value.byte(at: 0) == 0x2A
     }
@@ -112,7 +112,7 @@ public struct HTTPEntityTagList: ~Escapable {
     public mutating func next() throws(HTTPFieldValueError) -> HTTPEntityTag? {
         guard !isAny else { return nil }
         let count = bytes.byteCount
-        while position < count, case let byte = bytes.byte(at: position), byte == 0x2C || FieldGrammar.isWhitespace(byte) {
+        while position < count, case let byte = bytes.byte(at: position), byte == 0x2C || byte.isASCIIBlank {
             position &+= 1
         }
         guard position < count else { return nil }
@@ -159,7 +159,7 @@ public enum HTTPIfRange: ~Escapable {
     @inlinable
     @_lifetime(copy value)
     public init(parsing value: RawSpan) throws(HTTPFieldValueError) {
-        let value = FieldGrammar.trimmed(value)
+        let value = value.trimmingASCIIBlanks()
         if value.byteCount > 0, value.byte(at: 0) == 0x22 || value.byte(at: 0) == 0x57 && value.byteCount > 1 && value.byte(at: 1) == 0x2F {
             self = try .entityTag(HTTPEntityTag(parsing: value))
         } else {

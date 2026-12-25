@@ -12,8 +12,8 @@ enum RAR4Builder {
     /// 2020-01-02 03:04:06 as a DOS date (high half) and time.
     static let dosTime: UInt32 = (40 << 9 | 1 << 5 | 2) << 16 | (3 << 11 | 4 << 5 | 3)
 
-    static func le16(_ value: UInt16) -> [UInt8] { [UInt8(truncatingIfNeeded: value), UInt8(truncatingIfNeeded: value >> 8)] }
-    static func le32(_ value: UInt32) -> [UInt8] { le16(UInt16(truncatingIfNeeded: value)) + le16(UInt16(truncatingIfNeeded: value >> 16)) }
+    static func le16(_ value: UInt16) -> [UInt8] { little(value, 2) }
+    static func le32(_ value: UInt32) -> [UInt8] { little(value, 4) }
 
     /// A block: its CRC16 (CRC-32's low 16 bits from the type on; flipped when `damaged`), type, flags, size, fields.
     static func block(type: UInt8, flags: UInt16, fields: [UInt8], damaged: Bool = false) -> [UInt8] {

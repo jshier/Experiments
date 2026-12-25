@@ -1,4 +1,5 @@
 import Bytes
+import BytesTestSupport
 import Disk
 import DiskTesting
 import Foundation
@@ -57,7 +58,7 @@ import Testing
         func path(_ bytes: [UInt8], _ system: Character, level: UInt8 = 2, codePage: UInt32? = nil) async throws -> String? {
             var entry = TestEntry(name: bytes, level: level)
             entry.system = system.asciiValue!
-            if let codePage { entry.extended = [(0x46, TestEntry.le(UInt64(codePage), 4))] }
+            if let codePage { entry.extended = [(0x46, little(UInt64(codePage), 4))] }
             return try await Self.paths([entry]).first
         }
         #expect(try await path([0x66, 0x81, 0x72], "M") == "für")
@@ -73,7 +74,7 @@ import Testing
         #expect(try await Self.paths([TestEntry(name: [0xC3, 0xBD])]) == ["ý"])
         #expect(try await Self.paths([TestEntry(name: [0xC3, 0xBD])], encoding: .codePage932) == ["ﾃｽ"])
         var stated = TestEntry(name: [0xC3, 0xBD])
-        stated.extended = [(0x46, TestEntry.le(65001, 4))]
+        stated.extended = [(0x46, little(65001, 4))]
         #expect(try await Self.paths([stated], encoding: .codePage932) == ["ý"])
         #expect(try await Self.paths([TestEntry(name: [0x95, 0x5C])], encoding: .codePage932) == ["表"])
         #expect(try await Self.paths([TestEntry(name: [0x66, 0x81, 0x72])], encoding: .codePage437) == ["für"])
@@ -83,7 +84,7 @@ import Testing
 
     /// UTF-16 names and folders (UNLHA32's) win; 0xFFFF separates folders.
     @Test func wideNames() async throws {
-        func wide(_ text: String) -> [UInt8] { text.utf16.flatMap { TestEntry.le(UInt64($0), 2) } }
+        func wide(_ text: String) -> [UInt8] { text.utf16.flatMap { little(UInt64($0), 2) } }
         var entry = TestEntry(name: [0x3F, 0x3F], [1])
         entry.extended = [(0x44, wide("ünï日.txt")), (0x45, wide("a") + [0xFF, 0xFF] + wide("ß") + [0xFF, 0xFF]), (2, [0x3F, 0xFF])]
         #expect(try await Self.paths([entry]) == ["a/ß/ünï日.txt"])

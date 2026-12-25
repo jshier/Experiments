@@ -646,9 +646,8 @@ struct TarWalker: ~Copyable {
             // The length: decimal digits, a space; it counts the whole record, itself and the newline included.
             var length = 0, cursor = index
             while cursor < records.count, records[cursor] != 0x20 {
-                let digit = records[cursor]
-                guard digit >= 0x30, digit <= 0x39, length < 1 << 40 else { throw .invalidArchive("a pax record's length isn't a number") }
-                length = length * 10 + Int(digit - 0x30)
+                guard let digit = records[cursor].asciiDigitValue, length < 1 << 40 else { throw .invalidArchive("a pax record's length isn't a number") }
+                length = length * 10 + Int(digit)
                 cursor += 1
             }
             guard length > cursor - index + 1, index + length <= records.count, records[index + length - 1] == 0x0A else {
@@ -668,7 +667,7 @@ struct TarWalker: ~Copyable {
         func isKey(_ name: String) -> Bool { key.elementsEqual(name.utf8) }
         func integer() throws(AEAError) -> Int {
             // At most 18 digits: no overflow (sizes are then bounded by the entry's maximum).
-            guard !value.isEmpty, value.count <= 18, value.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else {
+            guard !value.isEmpty, value.count <= 18, value.allSatisfy(\.isASCIIDigit) else {
                 throw .invalidArchive("a pax number that isn't one")
             }
             return value.reduce(0) { $0 * 10 + Int($1 - 0x30) }
@@ -682,9 +681,8 @@ struct TarWalker: ~Copyable {
             }
             var digits = 0
             while index < value.endIndex, value[index] != 0x2E {
-                let digit = value[index]
-                guard digit >= 0x30, digit <= 0x39, digits < 18 else { throw .invalidArchive("a pax time that isn't one") }
-                seconds = seconds * 10 + Int64(digit - 0x30)
+                guard let digit = value[index].asciiDigitValue, digits < 18 else { throw .invalidArchive("a pax time that isn't one") }
+                seconds = seconds * 10 + Int64(digit)
                 digits += 1
                 index += 1
             }
@@ -692,9 +690,8 @@ struct TarWalker: ~Copyable {
                 index += 1
                 var scale: UInt32 = 100_000_000
                 while index < value.endIndex {
-                    let digit = value[index]
-                    guard digit >= 0x30, digit <= 0x39 else { throw .invalidArchive("a pax time that isn't one") }
-                    nanoseconds += UInt32(digit - 0x30) * scale
+                    guard let digit = value[index].asciiDigitValue else { throw .invalidArchive("a pax time that isn't one") }
+                    nanoseconds += UInt32(digit) * scale
                     scale /= 10
                     index += 1
                 }
@@ -744,17 +741,9 @@ struct TarWalker: ~Copyable {
     static func percentDecoded(_ bytes: ArraySlice<UInt8>) -> String? {
         var out: [UInt8] = []
         var index = bytes.startIndex
-        func hex(_ byte: UInt8) -> UInt8? {
-            switch byte {
-            case 0x30...0x39: byte - 0x30
-            case 0x41...0x46: byte - 0x37
-            case 0x61...0x66: byte - 0x57
-            default: nil
-            }
-        }
         while index < bytes.endIndex {
             if bytes[index] == 0x25 {
-                guard index + 2 < bytes.endIndex, let high = hex(bytes[index + 1]), let low = hex(bytes[index + 2]) else { return nil }
+                guard index + 2 < bytes.endIndex, let high = bytes[index + 1].asciiHexDigitValue, let low = bytes[index + 2].asciiHexDigitValue else { return nil }
                 out.append(high << 4 | low)
                 index += 3
             } else {

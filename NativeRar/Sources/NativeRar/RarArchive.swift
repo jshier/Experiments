@@ -84,7 +84,7 @@ public struct RarArchive: Sendable {
     ///   ``RarError/passwordIncorrect(_:)`` with the wrong one.
     public init(path: FilePath, password: String? = nil) throws(RarError) {
         // An empty password is none, as in unrar.
-        let password = password?.isEmpty == true ? nil : password
+        let password = RarPassword(password)
         // Keys derived for the headers are kept for the data (archives usually share one salt).
         let keyCache = KeyCache()
         let volumes = try VolumeSet.volumes(from: path, keys: HeaderKeys(password: password, cache: keyCache))
@@ -100,7 +100,7 @@ public struct RarArchive: Sendable {
     ///
     /// - Throws: As ``init(path:password:)``; ``RarError/missingVolume(_:)`` for a volume of a set.
     public init(file: MappedFile, path: FilePath, password: String? = nil) throws(RarError) {
-        let password = password?.isEmpty == true ? nil : password
+        let password = RarPassword(password)
         let keyCache = KeyCache()
         let volume = try VolumeSet.open(file, path: path, index: 0, keys: HeaderKeys(password: password, cache: keyCache))
         if volume.headers.headerEncryption != nil, volume.shadow == nil { throw .passwordRequired("headers") }
@@ -266,7 +266,8 @@ final class ArchiveStorage: Sendable {
     /// howfar's parallel verification spent a third of its time in contended `swift_retain`).
     let files: [MappedFile]
     let catalog: Catalog
-    let password: String?
+    /// Made once from the password given, and cleared when the last who has it goes.
+    let password: RarPassword?
     let isSolid: Bool
     let isLocked: Bool
     /// Whether the last volume ends as its format's do.
@@ -284,7 +285,7 @@ final class ArchiveStorage: Sendable {
     /// Whether the password is proven (``isPasswordVerified``): set once, by any copy reading this storage.
     let passwordVerified = Atomic<Bool>(false)
 
-    init(volumes: [OpenedVolume], password: String?, keyCache: KeyCache = KeyCache()) throws(RarError) {
+    init(volumes: [OpenedVolume], password: RarPassword?, keyCache: KeyCache = KeyCache()) throws(RarError) {
         files = volumes.map(\.file)
         // Unsafe: the mappings' addresses. Safe: each lives as long as its file, which `files` keeps.
         self.volumes = volumes.map { unsafe Volume(path: $0.path, bytes: $0.file.buffer(0..<$0.file.count)) }
@@ -496,6 +497,7 @@ final class ArchiveStorage: Sendable {
             // Room for what the header claims, up to what its packed data could plausibly hold: grown as it comes.
             bytes.reserveCapacity(min(expected ?? 0, 1 << 20))
             var checksum = self.checksum(index)
+            defer { checksum.wipe() }
             while true {
                 let before = bytes.count
                 var more = true
@@ -525,7 +527,7 @@ final class ArchiveStorage: Sendable {
     }
 
     /// `other` with another password.
-    fileprivate init(sharing other: ArchiveStorage, password: String) {
+    fileprivate init(sharing other: ArchiveStorage, password: RarPassword) {
         volumes = other.volumes
         files = other.files
         catalog = other.catalog
@@ -558,7 +560,7 @@ final class ArchiveStorage: Sendable {
 extension ArchiveStorage {
     /// This storage, or one sharing its volumes and catalog with `password` instead (when given and different).
     func with(password other: String?) -> ArchiveStorage {
-        guard let other, !other.isEmpty, other != password else { return self }
+        guard let other = RarPassword(other), other != password else { return self }
         return ArchiveStorage(sharing: self, password: other)
     }
 }

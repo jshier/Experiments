@@ -4,31 +4,44 @@ import BytesCrypto
 public import Disk
 import Foundation
 
-/// What decrypts an encrypted archive (profiles 1–5).
+/// What decrypts an encrypted archive (profiles 1–5): each kept where it's cleared when the last copy of the key goes. (Text it was
+/// made from, a `String`, can't be.)
 public enum AEADecryptionKey: Sendable {
     /// Profiles 1 and 2: the symmetric key (32 bytes), as `aea -key` takes it.
-    case symmetric([UInt8])
-    /// Profiles 3 and 4: the recipient's P-256 private key, the raw 32-byte scalar, kept where it's cleared when the
-    /// last copy of the key goes.
+    case symmetric(SecretBytes)
+    /// Profiles 3 and 4: the recipient's P-256 private key, the raw 32-byte scalar.
     case recipientPrivateKey(SecretBytes)
     /// Profile 5: the password's bytes.
-    case password([UInt8])
+    case password(SecretBytes)
+
+    /// A password typed or read as text: its UTF-8.
+    public static func password(text: String) -> AEADecryptionKey {
+        // One allocation, of the UTF-8's size: nothing is left behind by growing.
+        var bytes = Array(text.utf8)
+        return .password(SecretBytes(clearing: &bytes))
+    }
 
     /// A symmetric key from text as `aea -key-value` takes it: `hex:…`, `base64:…`, or bare hex.
     ///
     /// Base64 is strict (BytesBase64): padded, and a last character's unused bits zero, as `aea` prints keys.
     /// (Foundation's `Data(base64Encoded:)`, used before, also took nonzero unused bits.)
     public static func symmetric(text: String) throws(AEAError) -> AEADecryptionKey {
+        var bytes = try keyBytes(text: text)
+        return .symmetric(SecretBytes(clearing: &bytes))
+    }
+
+    /// The bytes of a key as `aea` spells one: `hex:…`, `base64:…`, or bare hex. The caller's to clear, if they're secret.
+    static func keyBytes(text: String) throws(AEAError) -> [UInt8] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("base64:") {
             guard let key = try? Base64.decodedBytes(String(trimmed.dropFirst(7))) else { throw .missingKey("a base64 key") }
-            return .symmetric(key)
+            return key
         }
         let hex = trimmed.hasPrefix("hex:") ? String(trimmed.dropFirst(4)) : trimmed
         guard hex.utf8.count.isMultiple(of: 2) else { throw .missingKey("a hex key of whole bytes") }
         // Digits only: `UInt8(_:radix:)`, used before, also took a sign ("+f").
         guard let bytes = try? [UInt8](hexadecimal: hex) else { throw .missingKey("a hex or base64 key") }
-        return .symmetric(bytes)
+        return bytes
     }
 
     /// A recipient private key from a PEM file (SEC1 `EC PRIVATE KEY` or PKCS #8 `PRIVATE KEY`), as `aea
@@ -69,7 +82,7 @@ public enum AEADecryptionKey: Sendable {
             return .recipientPrivateKey(key.withRawRepresentation { SecretBytes(copying: $0) })
         }
         // The same encodings as a symmetric key's.
-        guard case var .symmetric(bytes)? = try? symmetric(text: trimmed) else {
+        guard var bytes = try? keyBytes(text: trimmed) else {
             throw .missingKey("a P-256 private key: a PEM, or its 32-byte scalar in hex or base64")
         }
         defer { secureZero(&bytes) }
@@ -95,8 +108,8 @@ extension AEAKeys {
             return mainKey(prologue, input: prologue.keyMaterial, salt: salt, signing: signing.span.bytes)
         case .symmetric, .symmetricSigned:
             guard case let .symmetric(key) = decryptionKey else { throw .missingKey("a symmetric key") }
-            guard key.count == 32 else { throw .missingKey("a 32-byte symmetric key (this one has \(key.count))") }
-            return mainKey(prologue, input: key.span.bytes, salt: salt, signing: signing.span.bytes)
+            guard key.byteCount == 32 else { throw .missingKey("a 32-byte symmetric key (this one has \(key.byteCount))") }
+            return key.withBytes { mainKey(prologue, input: $0, salt: salt, signing: signing.span.bytes) }
         case .ecdhe, .ecdheSigned:
             guard case let .recipientPrivateKey(scalar) = decryptionKey else { throw .missingKey("the recipient's private key") }
             // HKDF(ECDH x-coordinate, salt, info … | ephemeral public | recipient public | signing public).
@@ -115,17 +128,17 @@ extension AEAKeys {
             var extendedSpan = extended.mutableSpan
             var extendedBytes = MutableRawSpan(mutating: &extendedSpan)
             var pseudorandom = Key32(repeating: 0)
+            defer {
+                secureZero(&pseudorandom)
+                secureZero(&extended)
+            }
             var prkSpan = pseudorandom.mutableSpan
             var prk = MutableRawSpan(mutating: &prkSpan)
             BytesCrypto.HKDF<BytesCrypto.SHA256>.extract(salt: RawSpan(), inputKeyMaterial: salt, into: &prk)
             BytesCrypto.HKDF<BytesCrypto.SHA256>.expand(pseudorandomKey: pseudorandom.span.bytes, info: Array("AEA_SCRYPT".utf8).span.bytes, into: &extendedBytes)
             let cost = 0x4000 << (2 * prologue.scryptStrength)
             var passwordKey = try scrypt(password, salt: extended.span.bytes.extracting(0..<32), cost: cost)
-            defer {
-                secureZero(&passwordKey)
-                secureZero(&pseudorandom)
-                secureZero(&extended)
-            }
+            defer { secureZero(&passwordKey) }
             return mainKey(prologue, input: passwordKey.span.bytes, salt: extended.span.bytes.extracting(32..<64))
         }
     }
@@ -141,12 +154,14 @@ extension AEAKeys {
 
     /// scrypt(password, salt, N = cost, r = 8, p = 1), 32 bytes: BytesCrypto's, with one buffer of N × 1 KiB for
     /// the call (16 MiB at the strength `aea` writes, 1 GiB at the highest).
-    static func scrypt(_ password: [UInt8], salt: RawSpan, cost: Int) throws(AEAError) -> Key32 {
+    static func scrypt(_ password: SecretBytes, salt: RawSpan, cost: Int) throws(AEAError) -> Key32 {
         var key = Key32(repeating: 0)
-        var keySpan = key.mutableSpan
-        var keyBytes = MutableRawSpan(mutating: &keySpan)
-        do {
-            try Scrypt.deriveKey(password: password.span.bytes, salt: salt, cost: cost, blockSize: 8, parallelism: 1, into: &keyBytes)
+        do throws(BytesError) {
+            try password.withBytes { password throws(BytesError) in
+                var keySpan = key.mutableSpan
+                var keyBytes = MutableRawSpan(mutating: &keySpan)
+                try Scrypt.deriveKey(password: password, salt: salt, cost: cost, blockSize: 8, parallelism: 1, into: &keyBytes)
+            }
         } catch {
             throw .missingKey("a password scrypt accepts (\(error))")
         }

@@ -364,7 +364,7 @@ public struct ASN1ObjectIdentifier: Hashable, Sendable, CustomStringConvertible 
     public init(_ dotted: String) throws(BytesError) {
         var arcs: [UInt64] = []
         for part in dotted.split(separator: ".", omittingEmptySubsequences: false) {
-            guard !part.isEmpty, part.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }), let arc = UInt64(part) else { throw .invalidValue }
+            guard !part.isEmpty, part.utf8.allSatisfy(\.isASCIIDigit), let arc = UInt64(part) else { throw .invalidValue }
             arcs.append(arc)
         }
         guard arcs.count >= 2, arcs[0] <= 2, arcs[0] == 2 || arcs[1] < 40, arcs[1] <= UInt64.max - 80 else { throw .invalidValue }

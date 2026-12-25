@@ -314,15 +314,11 @@ enum ZstdFrames {
     }
 
     /// The low 32 bits of the XXH64 of `content`, little-endian: a frame's checksum.
-    static func checksum(_ content: [UInt8]) -> [UInt8] {
-        let value = UInt32(truncatingIfNeeded: XXHash64.hash(content.span.bytes))
-        return (0..<4).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
-    }
+    static func checksum(_ content: [UInt8]) -> [UInt8] { little(XXHash64.hash(content.span.bytes), 4) }
 
     /// A skippable frame holding `payload`.
     static func skippable(_ payload: [UInt8], nibble: UInt8 = 0) -> [UInt8] {
-        let size = UInt32(payload.count)
-        return [0x50 | nibble, 0x2A, 0x4D, 0x18] + (0..<4).map { UInt8(truncatingIfNeeded: size >> (8 * $0)) } + payload
+        [0x50 | nibble, 0x2A, 0x4D, 0x18] + little(payload.count, 4) + payload
     }
 }
 

@@ -395,6 +395,25 @@ struct ConnectionTests {
         }
     }
 
+    /// The keys from before an update go at their time, though no late packet comes to say so.
+    @Test func previousKeysExpire() {
+        let link = QUICTestLink()
+        #expect(link.connect())
+        #expect(link.client.hasPreviousKeys == false)
+        link.server.updateKeys()
+        #expect(link.deliver(frames: [0x01]) == nil)
+        #expect(link.client.hasPreviousKeys == true)
+        let deadline = link.now + 5_000_000_000
+        // (At most a few: a deadline that's never met would come back for ever.)
+        for _ in 0..<100 where link.client.hasPreviousKeys {
+            guard let next = link.client.nextTimeout, next < deadline else { break }
+            link.now = max(link.now, next)
+            link.client.timeout(now: link.now)
+            _ = link.run { _ in true }
+        }
+        #expect(link.client.hasPreviousKeys == false && link.client.error == nil)
+    }
+
     /// The client updates its keys itself, before they've encrypted too much.
     @Test func keyUpdateByCount() {
         let link = QUICTestLink()

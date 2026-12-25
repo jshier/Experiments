@@ -1,4 +1,5 @@
 import Bytes
+import BytesCrypto
 import Disk
 
 /// Where Disk's writers get files' bytes: each writer decodes its file's forks with its own ``ForkReader`` (one
@@ -20,10 +21,10 @@ struct StuffItContentSource: ContentSource {
     /// StuffIt X streams several files share, decoded once.
     let solid: SolidStreams
     /// The password's bytes, for encrypted forks.
-    let password: [UInt8]?
+    let password: SecretBytes?
 
     /// A source for the files of `subset` (`nil`: every file), which are the only ones that share streams.
-    init(archive: StuffItArchive, writers: Int, password: [UInt8]?, subset: EntrySubset?) {
+    init(archive: StuffItArchive, writers: Int, password: SecretBytes?, subset: EntrySubset?) {
         self.archive = archive
         self.password = password
         let readsWhole = subset == nil

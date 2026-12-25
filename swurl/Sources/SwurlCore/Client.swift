@@ -1,5 +1,6 @@
 internal import Bytes
 internal import BytesCrypto
+internal import BytesSockets
 internal import BytesTLS
 internal import Darwin
 internal import HTTP1
@@ -185,6 +186,8 @@ public final class Client {
         handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
     ) throws(TransferError) {
         var expectations = expectations(of: url, options, writer, &reader)
+        // (They're the transfer's, and go with it.)
+        defer { if writer.authentication != nil { reader.authentication = nil } }
         writer.omitsExpect = false
         consumedStream = false
         retryDeadline = .none
@@ -197,6 +200,8 @@ public final class Client {
             mayBeEarly = false
             let (connection, isReused) = try takeConnection(url, options, deadline: deadline, handler: &handler, info: &info)
             expectations.isReused = isReused
+            // (Whoever answers has read it. What comes next may never be a request with credentials.)
+            defer { if writer.authentication != nil { clearHead(on: connection) } }
             let framing = try prepareRequest(url, options, &writer, on: connection, &expectations, handler: &handler, info: &info)
             let body = writer.sentBody(framing)
             reader.reset(expectations)
@@ -298,6 +303,13 @@ public final class Client {
         return framing
     }
 
+    /// Clears ``head``, which had credentials in it, and what `connection` has of it.
+    func clearHead(on connection: Connection) {
+        secureZero(&head)
+        // (A server without TLS behind the proxy's: its request was framed as it is.)
+        if let tunnel = connection.tunnel, connection.tls == nil { tunnel.frames.eraseFreeCapacity() }
+    }
+
     /// What a connection had carried when a request went out on it.
     enum ConnectionUse {
         case new
@@ -347,7 +359,7 @@ public final class Client {
     private static func cookieHost(_ url: borrowing HTTPURL, _ options: TransferOptions, _ trust: HopTrust) -> [UInt8] {
         guard trust.isFirstOrigin, let custom = options.request.header("host"), custom.kind == .field else { return [UInt8](copying: url.host) }
         let value = custom.line.span.bytes.extracting(droppingFirst: custom.nameByteCount &+ 1)
-        guard let host = try? HTTPHost(parsing: HTTPToken.trimmed(value)) else { return [UInt8](copying: url.host) }
+        guard let host = try? HTTPHost(parsing: value.trimmingASCIIBlanks()) else { return [UInt8](copying: url.host) }
         return [UInt8](copying: host.host)
     }
 
@@ -528,7 +540,7 @@ public final class Client {
         connection.makeNonblocking()
         connection.prepareToUpload(of: body.byteCount)
         defer { connection.finishSealingUpload() }
-        var upload = Upload(head: head.span.bytes, body: body, isChunked: framing.isChunked, observer: options.sentBody)
+        var upload = Upload(head: head.span.bytes, body: body, isChunked: framing.isChunked, isHeadSecret: options.authentication != nil, observer: options.sentBody)
         /// What sending failed with. The server may have said why before it stopped reading, so the response is read first.
         var failure: SocketFailure?
         var mayRead = true
@@ -1014,9 +1026,15 @@ public final class Client {
     ) throws(TransferError) -> Bool {
         tries &+= 1
         options.authentication?.prepareTunnel(to: route.tunnel.span.bytes)
-        var request = [UInt8]("CONNECT ".utf8)
-        request.append(contentsOf: route.tunnel)
         let proxy = options.proxy!
+        var request: [UInt8] = []
+        // (Enough for all of it: one that grew would leave the credentials where it was.)
+        request.reserveCapacity(proxy.headers.reduce(256 &+ route.tunnel.count &* 2 &+ (options.authentication?.proxy.value.count ?? 0) &+ options.request.userAgent.count) {
+            $0 &+ $1.line.count &+ 4
+        })
+        defer { secureZero(&request) }
+        request.append(contentsOf: "CONNECT ".utf8)
+        request.append(contentsOf: route.tunnel)
         request.append(contentsOf: proxy.kind == .http1_0 ? " HTTP/1.0\r\n".utf8 : " HTTP/1.1\r\n".utf8)
         if proxy.header("Host") == nil {
             request.append(contentsOf: "Host: ".utf8)

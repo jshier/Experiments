@@ -51,12 +51,7 @@ enum Fixtures {
         return iterations.map { FilePath(output.appending(path: "\(prefix)-\($0)-\(run)").path(percentEncoded: false)) }
     }
 
-    static func removeOutput() {
-        guard FileManager.default.fileExists(atPath: output.path) else { return }
-        if (try? FileManager.default.removeItem(at: output)) != nil { return }
-        _ = try? ExternalTool.run("/bin/chmod", ["-R", "u+w", output.path])
-        try? FileManager.default.removeItem(at: output)
-    }
+    static func removeOutput() { TemporaryDirectory.removeTree(at: output) }
 }
 
 // The benchmark tool launches this executable once to list the benchmarks and again for each one it runs, so

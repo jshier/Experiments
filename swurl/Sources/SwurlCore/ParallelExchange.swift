@@ -1,5 +1,6 @@
 internal import Bytes
 internal import BytesCrypto
+internal import BytesSockets
 internal import BytesTLS
 internal import Darwin
 internal import HTTP2

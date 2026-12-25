@@ -10,7 +10,7 @@ internal import Bytes
 ///
 /// Where the function is known when the code is written, the types are the ones to use (``SHA256``, ``HMAC``, ``PBKDF2``): this chooses among them once per
 /// call, with nothing allocated. Which functions are good enough for a purpose is its user's to say: a signature's are ``RSA/DigestAlgorithm``.
-public enum HashAlgorithm: Sendable, Hashable {
+public enum HashAlgorithm: Sendable, Hashable, BitwiseCopyable {
     /// MD5 (16 bytes). Broken: only for what already uses it.
     case md5
     /// SHA-1 (20 bytes). Weak: only for what already uses it.
@@ -70,6 +70,8 @@ public enum HashAlgorithm: Sendable, Hashable {
             var hash = H()
             hash.update(message)
             hash.finalize(into: &output)
+            // (The message may be a secret: a password's digest.)
+            secureZero(&hash)
         }
         switch self {
         case .md5: hash(MD5.self)
@@ -130,7 +132,9 @@ public enum HashAlgorithm: Sendable, Hashable {
     }
 
     /// A hash of a message that comes in parts.
-    public struct Hasher: Sendable {
+    ///
+    /// One of a secret (a password, a key's digest) has some of it, or a state made of it, in it: ``wipe()`` clears that.
+    public struct Hasher: Sendable, BitwiseCopyable {
         private enum State {
             case md5(MD5), sha1(SHA1), sha224(SHA224), sha256(SHA256), sha384(SHA384), sha512(SHA512), sha512_256(SHA512_256)
         }
@@ -154,32 +158,47 @@ public enum HashAlgorithm: Sendable, Hashable {
             }
         }
 
+        /// Clears the hash's state, with a store the optimizer keeps, and the stack its calls used (``eraseDeadStack(depth:)``). The hasher can't be used
+        /// afterwards; copies of it aren't reached.
+        public mutating func wipe() {
+            secureZero(&self)
+            eraseDeadStack()
+        }
+
         /// Adds `bytes` to the message.
         ///
         /// - Parameter bytes: The message's next bytes.
         public mutating func update(_ bytes: RawSpan) {
+            // (Each copy that's changed is cleared once it's been put back.)
             switch state {
             case var .md5(hash):
                 hash.update(bytes)
                 state = .md5(hash)
+                secureZero(&hash)
             case var .sha1(hash):
                 hash.update(bytes)
                 state = .sha1(hash)
+                secureZero(&hash)
             case var .sha224(hash):
                 hash.update(bytes)
                 state = .sha224(hash)
+                secureZero(&hash)
             case var .sha256(hash):
                 hash.update(bytes)
                 state = .sha256(hash)
+                secureZero(&hash)
             case var .sha384(hash):
                 hash.update(bytes)
                 state = .sha384(hash)
+                secureZero(&hash)
             case var .sha512(hash):
                 hash.update(bytes)
                 state = .sha512(hash)
+                secureZero(&hash)
             case var .sha512_256(hash):
                 hash.update(bytes)
                 state = .sha512_256(hash)
+                secureZero(&hash)
             }
         }
 
@@ -192,6 +211,7 @@ public enum HashAlgorithm: Sendable, Hashable {
                 var hash = hash, span = digest.storage.mutableSpan
                 var output = MutableRawSpan(mutating: &span)
                 hash.finalize(into: &output)
+                secureZero(&hash)
             }
             switch state {
             case let .md5(hash): finish(hash)

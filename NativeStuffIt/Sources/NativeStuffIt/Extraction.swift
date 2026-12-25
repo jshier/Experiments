@@ -1,5 +1,6 @@
 import Bytes
 import BytesCompression
+import BytesCrypto
 public import Disk
 #if canImport(Darwin)
 import Darwin
@@ -138,7 +139,7 @@ enum StuffItExtractor {
         // Clamped as Disk starts them, so the source's per-writer slots match.
         let settings = options.disk.scheduled(for: expected)
         settings.progress?.addExpected(expected)
-        let password = options.password.map(StuffItArchive.passwordBytes)
+        let password = options.password.map(StuffItArchive.secretPassword)
         let source = StuffItContentSource(archive: archive, writers: settings.writers, password: password, subset: options.subset)
         options.observesSolidStreams?(source.solid)
         var planFailures: [StuffItExtractionFailure] = []
@@ -149,13 +150,14 @@ enum StuffItExtractor {
             var blob = ExtendedAttributeBlob()
             // Links' targets are decoded here (StuffIt X's, rare): a reader made for the first.
             var links: ForkReader?
+            var dates = LocalTimeConverter()
             for position in entries.indices {
                 if Task.isCancelled { throw .cancelled }
                 // Not selected: not checked, planned, or announced (the walker builds a path whose folders it skipped from the top).
                 if let subset = options.subset, subset.membership(of: position) != .selected { continue }
                 walker.move(to: position, in: entries)
                 do throws(StuffItError) {
-                    try await plan(position, of: entries, path: walker.path, options: options, blob: &blob, links: &links, password: password, &planner)
+                    try await plan(position, of: entries, path: walker.path, options: options, blob: &blob, links: &links, dates: &dates, password: password, &planner)
                 } catch {
                     let entry = entries[position]
                     if options.disk.stops(for: error) { throw error.named(entry.path) }
@@ -176,14 +178,14 @@ enum StuffItExtractor {
     /// failure).
     static func plan(
         _ position: Int, of entries: StuffItEntries, path bytes: [UInt8], options: StuffItExtractionOptions, blob: inout ExtendedAttributeBlob,
-        links: inout ForkReader?,
-        password: [UInt8]?,
+        links: inout ForkReader?, dates: inout LocalTimeConverter,
+        password: SecretBytes?,
         _ planner: inout Planner<StuffItContentSource>
     ) async throws(StuffItError) {
         let isDirectory = entries.archive.records[position].isDirectory
         var metadata = EntryMetadata()
         if options.restoresTimestamps {
-            let (creation, modification) = entries.times(of: position)
+            let (creation, modification) = entries.times(of: position, &dates)
             metadata.times = EntryTimes(modification: modification, creation: creation)
         }
         let finderInfo = entries.finderInfo(of: position)
@@ -199,8 +201,7 @@ enum StuffItExtractor {
             var target: [UInt8] = []
             target.reserveCapacity(fork.size)
             try await links!.decode(fork, of: "", in: entries.archive, password: password) { (piece: RawSpan) throws(StuffItError) in
-                // Unsafe: the piece's bytes, copied. Safe: read during the call.
-                piece.withUnsafeBytes { unsafe target.append(contentsOf: $0) }
+                target.append(copying: piece)
             }
             _ = try rethrowing(as: { StuffItError($0) }) { () throws(DiskError) in
                 try planner.symbolicLink(EntryPath(validating: bytes.span.bytes), target: target.span.bytes, metadata: metadata, tag: position)
@@ -228,16 +229,19 @@ enum StuffItExtractor {
 
     /// Refuses a fork that can't be read: encrypted without the password (or in a way this can't decrypt), or a method
     /// without a decoder.
-    static func check(_ fork: StuffItFork?, in archive: StuffItArchive, password: [UInt8]?) throws(StuffItError) {
-        _ = try checkedCipher(fork, in: archive, password: password)
+    static func check(_ fork: StuffItFork?, in archive: StuffItArchive, password: SecretBytes?) throws(StuffItError) {
+        var cipher = try checkedCipher(fork, in: archive, password: password)
+        if cipher != nil { secureZero(&cipher) }
     }
 
     /// ``check(_:in:password:)``, returning an encrypted fork's cipher (`nil` for others), so a reader that goes on to
     /// decode the fork (the contents read) derives its key once.
-    static func checkedCipher(_ fork: StuffItFork?, in archive: StuffItArchive, password: [UInt8]?) throws(StuffItError) -> ForkCipher? {
+    static func checkedCipher(_ fork: StuffItFork?, in archive: StuffItArchive, password: SecretBytes?) throws(StuffItError) -> ForkCipher? {
         guard let fork else { return nil }
         if fork.isElsewhere { throw .otherVolume("") }
         var cipher: ForkCipher?
+        // What's returned is a copy.
+        defer { if cipher != nil { secureZero(&cipher) } }
         if fork.isEncrypted {
             if fork.stream >= 0 { throw .encrypted("") }
             cipher = try archive.cipher(for: fork, password: password, path: "")

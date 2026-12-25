@@ -27,7 +27,7 @@ public typealias Key32 = InlineArray<32, UInt8>
 /// The keys for one MACed (and, on encrypted profiles, encrypted) piece: HKDF's 80 bytes split into the HMAC key,
 /// the AES-256 key, and the counter-mode IV. On profile 0 only the MAC key is used (the first 32 bytes of HKDF's
 /// output are the same whatever its length).
-public struct DataKey: Sendable {
+public struct DataKey: BitwiseCopyable, Sendable {
     public var mac: Key32
     public var cipher: Key32
     public var iv: InlineArray<16, UInt8>

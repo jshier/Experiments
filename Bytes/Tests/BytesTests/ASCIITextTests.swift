@@ -85,6 +85,34 @@ private func areEqual(_ a: [UInt8], _ b: [UInt8]) -> Bool { a.span.bytes.equalsI
         #expect(ends("a.Example.COM", ".example.com") && ends("a", "") && !ends("com", ".com") && !ends("a.example.org", ".example.com"))
     }
 
+    /// As `printf` has them: exact halves go to the even digit, what's only nearly one doesn't.
+    @Test func `decimals after a point`() {
+        func text(_ number: Double, _ digits: Int) -> String {
+            var text: [UInt8] = []
+            text.append(asciiDecimal: number, fractionDigits: digits)
+            return String(decoding: text, as: UTF8.self)
+        }
+        func reference(_ number: Double, _ digits: Int) -> String { unsafe String(format: "%.\(digits)f", number) }
+        for number in [0, -0.0, 0.5, 1.5, 2.5, 0.25, 0.35, 6.25, 31.25, 0.0005, 0.1445, 1.0005, 99.95, 100, 1e9 + 0.125, -0.0004, -3.25, 1e12 / 3] {
+            for digits in 0...3 { #expect(text(number, digits) == reference(number, digits), "\(number)") }
+        }
+        // Every share of up to 100 packets, and round trips in every microsecond.
+        var wrong: [Double] = []
+        for sent in 1...100 {
+            for lost in 0...sent {
+                let share = Double(lost) * 100 / Double(sent)
+                if text(share, 1) != reference(share, 1) { wrong.append(share) }
+            }
+        }
+        var generator = SplitMix64(seed: 5)
+        for _ in 0..<5000 {
+            let number = Double(generator.next() >> 34) / 16384
+            if text(number, 3) != reference(number, 3) { wrong.append(number) }
+        }
+        #expect(wrong.isEmpty)
+        #expect(text(.nan, 3) == "nan" && text(-.infinity, 1) == "-inf" && text(1e300, 0) == "9223372036854775807")
+    }
+
     @Test func hexadecimal() {
         let bytes = (0...255).map { UInt8($0) }
         var lower: [UInt8] = [], upper: [UInt8] = []

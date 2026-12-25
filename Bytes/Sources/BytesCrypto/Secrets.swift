@@ -75,6 +75,14 @@ public final class SecretBytes: @unchecked Sendable {
     }
 }
 
+extension SecretBytes: Equatable {
+    /// Whether two secrets are the same: in constant time, but for their lengths.
+    public static func ==(a: SecretBytes, b: SecretBytes) -> Bool {
+        if a === b { return true }
+        return a.withBytes { a in b.withBytes { b in constantTimeEquals(a, b) } }
+    }
+}
+
 /// Clears `buffer` with a store the optimizer can't drop: clearing memory about to be freed or go out of scope is a
 /// dead store, so it goes through `memset_s` (C11, K.3.7.4.1) on Darwin and `explicit_bzero` with glibc.
 @unsafe

@@ -54,7 +54,7 @@ struct ContentsTests {
                 return beginAnswer(index)
             },
             piece: { bytes in
-                bytes.withUnsafeBytes { collected.bytes[current, default: []].append(contentsOf: $0) }
+                collected.bytes[current, default: []].append(copying: bytes)
                 collected.pieces[current, default: []].append(bytes.byteCount)
                 return pieceAnswer(current, collected.pieces[current]!.count)
             },

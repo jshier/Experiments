@@ -449,7 +449,7 @@ extension HTTP2ClientConnection {
 
     /// Queues exactly `byteCount` bytes, written by `body`.
     mutating func append(_ byteCount: Int, _ body: (inout BigEndianBytesWriter) throws(BytesError) -> Void) {
-        output.makeRoom(for: byteCount)
+        makeRoom(for: byteCount)
         output.withFreeCapacity(byteCount: byteCount) { span, written in
             Self.write(to: &span, body)
             written = byteCount

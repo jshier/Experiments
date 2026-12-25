@@ -220,6 +220,10 @@ package struct BLAKE2s: HashFunction {
         }
     }
 
+    /// Clears the hash, its key's block or the states made with it among it, with a store the optimizer keeps: for a keyed hash that's done, or that's given
+    /// up. It can't be used afterwards; copies of it aren't reached.
+    package mutating func wipe() { secureZero(&self) }
+
     /// Adds `bytes` to the message.
     ///
     /// - Parameter bytes: The next bytes of the message.
@@ -338,6 +342,10 @@ public struct BLAKE2sp: HashFunction {
         low = lows
         high = highs
     }
+
+    /// Clears the hash, its key and the states made with it among it, with a store the optimizer keeps: for a keyed hash that's done, or that's given up (a
+    /// short message's key is there until the end). It can't be used afterwards; copies of it aren't reached.
+    public mutating func wipe() { secureZero(&self) }
 
     /// Adds `bytes` to the message.
     ///

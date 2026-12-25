@@ -189,21 +189,17 @@ public extension ParallelDeflateDecoder {
             await unsafe output.withLentFreeCapacityAsync { target in
                 let result: Result<(consumed: Int, produced: Int), CancellableError<BytesError>> = await withTaskCancellationHandler {
                     await perform(on: queue) {
-                        var output = unsafe OutputRawSpan(buffer: target.buffer, initializedCount: 0)
-                        let result: Result<(consumed: Int, produced: Int), CancellableError<BytesError>>
                         do throws(BytesError) {
-                            // The whole decode in one call on the queue, which checks `stop` between its steps.
-                            if let consumed = try unsafe decoder.pointer.pointee.decompressAll(source.span, into: &output, stopping: stop) {
-                                result = .success((consumed, 0))
-                            } else {
-                                result = .failure(.cancelled)
+                            // Unsafe: the lent buffer. Safe: this closure's alone until it returns.
+                            let (produced, consumed) = try unsafe target.buffer.withOutputRawSpan { output throws(BytesError) in
+                                // The whole decode in one call on the queue, which checks `stop` between its steps.
+                                try unsafe decoder.pointer.pointee.decompressAll(source.span, into: &output, stopping: stop)
                             }
+                            guard let consumed else { return .failure(.cancelled) }
+                            return .success((consumed, produced))
                         } catch {
-                            result = .failure(.failed(error))
+                            return .failure(.failed(error))
                         }
-                        // Unsafe: checks `output` still covers the lent buffer. Safe: it was made over it.
-                        let produced = unsafe output.finalize(for: target.buffer)
-                        return result.map { ($0.consumed, produced) }
                     }
                 } onCancel: {
                     stop.stop()
@@ -293,18 +289,19 @@ extension UnsafeDecoder {
             }
             // Unsafe: an output span over the lent buffer, starting after the joined bytes. Safe: the buffer outlives it,
             // and the join initialized those bytes.
-            var output = unsafe OutputRawSpan(buffer: target.buffer, initializedCount: joined?.produced ?? 0)
-            let streamEnd: Int
-            if let joined {
-                streamEnd = joined.consumed
-            } else {
-                if stop.isStopped { return .failure(.cancelled) }
-                streamEnd = try unsafe pointer.pointee.decompressSequentially(source.span, into: &output)
+            let (produced, consumed) = try unsafe target.buffer.withOutputRawSpan(initializedCount: joined?.produced ?? 0) { output throws(BytesError) -> Int? in
+                let streamEnd: Int
+                if let joined {
+                    streamEnd = joined.consumed
+                } else {
+                    if stop.isStopped { return nil }
+                    streamEnd = try unsafe pointer.pointee.decompressSequentially(source.span, into: &output)
+                }
+                if unsafe pointer.pointee.membersFollow(source.span, after: streamEnd), stop.isStopped { return nil }
+                return try unsafe pointer.pointee.decompressMembers(source.span, after: streamEnd, into: &output)
             }
-            if unsafe pointer.pointee.membersFollow(source.span, after: streamEnd), stop.isStopped { return .failure(.cancelled) }
-            let consumed = try unsafe pointer.pointee.decompressMembers(source.span, after: streamEnd, into: &output)
-            // Unsafe: checks `output` still covers the lent buffer. Safe: it was made over it.
-            return .success((consumed, unsafe output.finalize(for: target.buffer)))
+            guard let consumed else { return .failure(.cancelled) }
+            return .success((consumed, produced))
         } catch {
             return .failure(.failed(error))
         }

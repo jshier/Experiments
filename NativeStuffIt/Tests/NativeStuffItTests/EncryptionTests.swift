@@ -153,7 +153,7 @@ enum ClassicEncryptor {
     /// The `MKey` `password` passes the verifier with: an IV of 1, 2, 3, 4 and the verifier's last 4 bytes, encrypted
     /// (the archive key decrypts it back).
     static func masterKey(password: [UInt8]) -> StuffItDES.Block {
-        let schedule = StuffItDES.schedule(StuffItDES.passwordKey(password))
+        let schedule = StuffItDES.schedule(StuffItDES.passwordKey(password.span.bytes))
         var verifier: StuffItDES.Block = [1, 2, 3, 4, 0, 0, 0, 4]
         StuffItDES.crypt(&verifier, schedule, encrypting: true)
         var key: StuffItDES.Block = [1, 2, 3, 4, verifier[4], verifier[5], verifier[6], verifier[7]]
@@ -184,7 +184,8 @@ enum ClassicEncryptor {
     /// `plain` and `padding` filler bytes enciphered (the state takes in the ciphertext, as deciphering does), then the
     /// 16-byte entry key.
     static func packedFork(_ plain: [UInt8], padding: Int, password: [UInt8], masterKey: StuffItDES.Block) throws -> [UInt8] {
-        let archiveKey = try #require(StuffItDES.archiveKey(password: password, masterKey: masterKey))
+        let derived = StuffItDES.archiveKey(password: password.span.bytes, masterKey: masterKey)
+        let archiveKey = try #require(derived)
         let entryKey = InlineArray<16, UInt8> { UInt8(0xA0 + $0) }
         let key = StuffItDES.forkKey(entryKey: entryKey, archive: archiveKey)
         func word(_ at: Int) -> UInt32 {

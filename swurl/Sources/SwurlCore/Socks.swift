@@ -1,4 +1,6 @@
 internal import Bytes
+internal import BytesCrypto
+internal import BytesSockets
 internal import Darwin
 internal import HTTPBytes
 
@@ -152,12 +154,17 @@ extension Connection {
     }
 
     private func sayWho(_ credentials: Credentials?, _ deadline: Deadline) throws(SocketFailure) {
-        let user = credentials?.user ?? [], password = credentials?.password ?? []
+        let user = credentials?.user ?? [], password = credentials?.password ?? SecretBytes(copying: RawSpan())
         guard user.count <= 255 else { throw Self.failure("Excessive username length for proxy auth") }
-        guard password.count <= 255 else { throw Self.failure("Excessive password length for proxy auth") }
-        var message: [UInt8] = [1]
-        message.append(sectionPrefixedBy: UInt8.self) { $0 += user }
-        message.append(sectionPrefixedBy: UInt8.self) { $0 += password }
+        guard password.byteCount <= 255 else { throw Self.failure("Excessive password length for proxy auth") }
+        var message: [UInt8] = []
+        message.reserveCapacity(3 + user.count + password.byteCount)
+        defer { secureZero(&message) }
+        message.append(1)
+        message.append(UInt8(user.count))
+        message += user
+        message.append(UInt8(password.byteCount))
+        password.withBytes { message.append(copying: $0) }
         try sendSocks(message, deadline)
         let answer = try receiveSocks(2, deadline)
         guard answer[1] == 0 else { throw Self.failure("User was rejected by the SOCKS5 server (\(answer[0]) \(answer[1])).") }

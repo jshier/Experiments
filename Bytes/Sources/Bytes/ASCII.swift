@@ -41,6 +41,11 @@ public extension UInt8 {
     @inlinable @inline(__always)
     var isASCIIWhitespace: Bool { self == 0x20 || self &- 0x09 < 5 }
 
+    /// Whether this is an ASCII blank, space or tab: the whitespace within a line (C's `isblank`, HTTP's optional
+    /// whitespace).
+    @inlinable @inline(__always)
+    var isASCIIBlank: Bool { self == 0x20 || self == 0x09 }
+
     /// The byte with an ASCII uppercase letter made lowercase; any other byte unchanged.
     @inlinable @inline(__always)
     var asciiLowercased: UInt8 { self &- 0x41 < 26 ? self | 0x20 : self }

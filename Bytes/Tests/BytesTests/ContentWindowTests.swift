@@ -14,8 +14,7 @@ import Testing
         while offset < count, outcome == .continue {
             let end = Swift.min(offset + chunk, count)
             outcome = window.give(entry.span.bytes.extracting(offset..<end)) { piece in
-                // Unsafe: the piece's bytes, copied for the call.
-                piece.withUnsafeBytes { unsafe given.append(contentsOf: $0) }
+                given.append(copying: piece)
                 return .continue
             }
             offset = end
@@ -77,8 +76,7 @@ import Testing
         window.skip(to: window.firstWantedOffset)
         var given: [UInt8] = []
         let outcome = window.give(entry.span.bytes.extracting(30..<50)) { piece in
-            // Unsafe: the piece's bytes, copied for the call.
-            piece.withUnsafeBytes { unsafe given.append(contentsOf: $0) }
+            given.append(copying: piece)
             return .continue
         }
         #expect(given == Array(30..<40))

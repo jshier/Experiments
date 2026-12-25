@@ -1,5 +1,6 @@
 internal import Bytes
 internal import BytesBase64
+internal import BytesCrypto
 public import HTTPBytes
 
 /// Which of the user's secrets and settings a hop gets: a redirect elsewhere doesn't take them along.
@@ -10,15 +11,21 @@ public struct HopTrust: Sendable {
     public var sendsSecrets = true
 }
 
-/// `Basic` and the credentials (RFC 7617).
-func basicAuthorization(user: [UInt8], password: [UInt8]) -> [UInt8] {
-    let pair = user + [UInt8(ascii: ":")] + password
-    var value = [UInt8](copying: ("Basic " as StaticString).bytes)
-    // Can't throw: exactly the room the characters need.
-    try! value.append(alignedByteCapacity: Base64.encodedByteCount(of: pair.count)) { writer throws(BytesError) in
-        try Base64.encode(pair.span.bytes, into: &writer)
+extension Credentials {
+    /// Appends `Basic` and the credentials (RFC 7617) to `value`, which is empty.
+    func appendBasicAuthorization(to value: inout [UInt8]) {
+        var pair: [UInt8] = []
+        pair.reserveCapacity(user.count &+ 1 &+ password.byteCount)
+        defer { secureZero(&pair) }
+        pair += user
+        pair.append(UInt8(ascii: ":"))
+        password.withBytes { pair.append(copying: $0) }
+        let byteCount = Base64.encodedByteCount(of: pair.count)
+        value.reserveCapacity(6 &+ byteCount)
+        value.append(ascii: "Basic ")
+        // Can't throw: exactly the room the characters need.
+        try! value.append(alignedByteCapacity: byteCount) { writer throws(BytesError) in try Base64.encode(pair.span.bytes, into: &writer) }
     }
-    return value
 }
 
 /// What a request head says about the body that follows it.
@@ -88,6 +95,8 @@ public struct RequestHeadWriter {
             appendTarget(url, to: &target)
             let method = options.customMethod ?? [UInt8](copying: Self.method(options, kind).bytes)
             authentication.prepare(method: method.span.bytes, target: target.span.bytes, reachesProxy: isProxied, hasBody: kind == .post || kind == .put)
+            // (All of it at once: a head that grew would leave the credentials where it was.)
+            head.reserveCapacity(512 &+ url.bytes.byteCount &* 2 &+ secretHeadByteCount(authentication, isProxied: isProxied))
         }
         // (Without its body, the request only asks what the server wants to know.)
         let isProbe = authentication?.isProbe ?? false, bodyByteCount = isProbe ? 0 : body.byteCount
@@ -189,6 +198,15 @@ public struct RequestHeadWriter {
 
     // MARK: Parts
 
+    /// How long a head with credentials may be, past what most need.
+    private func secretHeadByteCount(_ authentication: Authentication, isProxied: Bool) -> Int {
+        var count = authentication.server.value.count &+ authentication.proxy.value.count &+ cookies.count &+ referer.count &+ alternative.count
+        count &+= options.userAgent.count &+ options.range.count &+ options.condition.count &+ (options.customMethod?.count ?? 0) &+ (options.target?.count ?? 0)
+        for header in options.headers { count &+= header.line.count &+ 3 }
+        for header in isProxied ? proxy!.headers : [] { count &+= header.line.count &+ 3 }
+        return count
+    }
+
     /// What ``signature`` is about.
     private func signedSubject(_ url: borrowing HTTPURL) -> AWSSignature.Subject {
         var hostLine: [UInt8] = []
@@ -288,8 +306,9 @@ public extension Credentials {
     /// Those in a URL, decoded; `nil` if it has none.
     init?(in url: borrowing HTTPURL) {
         guard let user = url.user, user.byteCount > 0 || url.password != nil else { return nil }
-        self.init(user: HTTPPercentEncoding.decodedLeniently(user), password: [])
-        if let password = url.password { self.password = HTTPPercentEncoding.decodedLeniently(password) }
+        var password: [UInt8] = []
+        if let encoded = url.password { password = HTTPPercentEncoding.decodedLeniently(encoded) }
+        self.init(user: HTTPPercentEncoding.decodedLeniently(user), password: SecretBytes(clearing: &password))
     }
 }
 
@@ -302,6 +321,6 @@ public extension RequestOptions {
     /// The value the user gave a header of this name (in lowercase), or `nil`.
     func value(ofHeader name: StaticString) -> [UInt8]? {
         guard let custom = header(name), custom.kind == .field else { return nil }
-        return [UInt8](copying: HTTPToken.trimmed(custom.line.span.bytes.extracting(droppingFirst: custom.nameByteCount &+ 1)))
+        return [UInt8](copying: custom.line.span.bytes.extracting(droppingFirst: custom.nameByteCount &+ 1).trimmingASCIIBlanks())
     }
 }

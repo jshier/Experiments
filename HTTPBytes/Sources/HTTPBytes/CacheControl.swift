@@ -131,14 +131,14 @@ public enum HTTPCacheFields {
     /// `Age`'s seconds (at most 2³¹), or `nil` if it isn't delta-seconds (a cache then ignores the field).
     @inlinable
     public static func age(_ value: RawSpan) -> Int? {
-        HTTPCacheControl.seconds(FieldGrammar.trimmed(value))
+        HTTPCacheControl.seconds(value.trimmingASCIIBlanks())
     }
 
     /// `Expires`' date. A value that isn't an HTTP-date (`0` included) means "already expired" (§5.3): the earliest
     /// date there is.
     @inlinable
     public static func expires(_ value: RawSpan) -> HTTPDate {
-        (try? HTTPDate(parsing: FieldGrammar.trimmed(value))) ?? HTTPDate(secondsSince1970: .min)
+        (try? HTTPDate(parsing: value.trimmingASCIIBlanks())) ?? HTTPDate(secondsSince1970: .min)
     }
 }
 
@@ -155,7 +155,7 @@ public enum HTTPRetryAfter: Sendable, Hashable {
     /// - Throws: ``HTTPFieldValueError/invalidDate``.
     @inlinable
     public init(parsing value: RawSpan) throws(HTTPFieldValueError) {
-        let value = FieldGrammar.trimmed(value)
+        let value = value.trimmingASCIIBlanks()
         if let (seconds, end) = FieldGrammar.saturatingNumber(value, from: 0), end == value.byteCount {
             self = .seconds(seconds)
         } else {

@@ -77,16 +77,9 @@ enum Fixtures {
         return archives
     }
 
-    static func removeOutput() {
-        guard FileManager.default.fileExists(atPath: output.path) else { return }
-        // Removing takes about as long as extracting (2.2 s for the synthetic archive's 30,000 entries, 13 s for
-        // Xcode's 167,000), whatever the method: `rm -rf` on 4 or 8 subtrees at once saved 10–15%.
-        if (try? FileManager.default.removeItem(at: output)) != nil { return }
-        // Extracted directories can be read-only, which stops removing their entries: make those writable, then try
-        // again. (Only after a failure: walking Xcode's tree for them costs 2.8 s, and neither archive has any.)
-        _ = try? ExternalTool.run("/usr/bin/find", [output.path, "-type", "d", "!", "-perm", "-u+w", "-exec", "chmod", "u+w", "{}", "+"])
-        try? FileManager.default.removeItem(at: output)
-    }
+    /// Removing takes about as long as extracting (2.2 s for the synthetic archive's 30,000 entries, 13 s for Xcode's
+    /// 167,000), whatever the method: `rm -rf` on 4 or 8 subtrees at once saved 10–15%.
+    static func removeOutput() { TemporaryDirectory.removeTree(at: output) }
 }
 
 /// An archive to benchmark, and what the benchmarks need from it, each made on first use (from a benchmark's

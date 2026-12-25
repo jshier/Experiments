@@ -27,7 +27,12 @@ extension QUICClientConnection {
             receivedWhileClosing &+= 1
             if receivedWhileClosing & (receivedWhileClosing &- 1) == 0 { isClosePending = true }
             return
-        case .handshaking, .established: break
+        case .handshaking:
+            defer { eraseDeadStack(depth: handshakeStackDepth) }
+            receivePackets(&datagram, now: now)
+            receiveDeferred(now: now)
+            return
+        case .established: break
         }
         receivePackets(&datagram, now: now)
         receiveDeferred(now: now)
@@ -78,7 +83,7 @@ extension QUICClientConnection {
         // A short header's packet is the datagram's last. The client's ID is empty: the packet number is next.
         let count = bytes.byteCount
         guard first & 0x40 != 0 else { return count }
-        guard spaces[2].receiveKeys != nil else {
+        guard spaces[2].receiveKeys.value != nil else {
             deferPacket(bytes.bytes)
             return count
         }
@@ -117,7 +122,7 @@ extension QUICClientConnection {
         // RFC 9000, 7.2: the server's first ID is the one it keeps in long headers.
         if let peerSource, peerSource != source { return end }
         guard !spaces[level].isDiscarded else { return end }
-        guard spaces[level].receiveKeys != nil else {
+        guard spaces[level].receiveKeys.value != nil else {
             deferPacket(bytes.bytes.extracting(first: end))
             return end
         }
@@ -208,7 +213,7 @@ extension QUICClientConnection {
         _ packet: inout MutableRawSpan, numberOffset: Int, level: Int, now: UInt64
     ) throws(QUICConnectionError) -> Opened {
         // Header protection's sample is where it'd be if the packet number took 4 bytes.
-        guard packet.byteCount >= numberOffset &+ 4 &+ 16, let mask = spaces[level].receiveHeader?.mask(sample: packet.bytes.extracting((numberOffset &+ 4)..<(numberOffset &+ 20))) else {
+        guard packet.byteCount >= numberOffset &+ 4 &+ 16, let mask = spaces[level].receiveHeader.value?.mask(sample: packet.bytes.extracting((numberOffset &+ 4)..<(numberOffset &+ 20))) else {
             return .ignored
         }
         let first = packet.bytes.byte(at: 0) ^ (UInt8(truncatingIfNeeded: mask) & (level == 2 ? 0x1F : 0x0F))
@@ -224,7 +229,7 @@ extension QUICClientConnection {
 
         if likely(level != 2 || (first & 4 != 0) == receivePhase) {
             let isGenuine = withPacketParts(&packet, header: header, end: end) { header, payload, tag in
-                spaces[level].receiveKeys!.open(&payload, number: number, header: header, tag: tag)
+                spaces[level].receiveKeys.value!.open(&payload, number: number, header: header, tag: tag)
             }
             guard isGenuine else { return try countForgery(level) }
             if level == 2, number < receivePhaseStart { receivePhaseStart = number }
@@ -262,17 +267,17 @@ extension QUICClientConnection {
         _ packet: inout MutableRawSpan, header: Int, end: Int, number: UInt64, now: UInt64
     ) throws(QUICConnectionError) -> Bool {
         if number < receivePhaseStart {
-            guard previousReceiveKeys != nil else { return false }
+            guard previousReceiveKeys.value != nil else { return false }
             guard now < previousKeysDeadline else {
-                previousReceiveKeys = nil
+                dropPreviousKeys()
                 return false
             }
             return withPacketParts(&packet, header: header, end: end) { header, payload, tag in
-                previousReceiveKeys!.open(&payload, number: number, header: header, tag: tag)
+                previousReceiveKeys.value!.open(&payload, number: number, header: header, tag: tag)
             }
         }
-        guard nextReceiveKeys != nil, withPacketParts(&packet, header: header, end: end, { header, payload, tag in
-            nextReceiveKeys!.open(&payload, number: number, header: header, tag: tag)
+        guard nextReceiveKeys.value != nil, withPacketParts(&packet, header: header, end: end, { header, payload, tag in
+            nextReceiveKeys.value!.open(&payload, number: number, header: header, tag: tag)
         }) else { return false }
         // The server's keys are updated.
         if sendPhase == receivePhase {
@@ -280,22 +285,29 @@ extension QUICClientConnection {
             guard hasFirstSendKeys || spaces[2].nextNumber > sendPhaseStart else { throw .protocolError(.keyUpdateError) }
             updateSendKeys()
         }
-        guard let secret = serverSecret?.quicUpdated else { return false }
-        previousReceiveKeys = spaces[2].receiveKeys
         previousKeysDeadline = now &+ 3 &* (recovery.probeTimeout &+ peerAcknowledgementDelay)
-        spaces[2].receiveKeys = nextReceiveKeys
-        serverSecret = secret
-        nextReceiveKeys = QUICPacketKeys(secret: secret.quicUpdated)
+        erasingDeadStack { moveReceiveKeys() }
         receivePhase.toggle()
         receivePhaseStart = number
         return true
     }
 
+    private mutating func moveReceiveKeys() {
+        guard let secret = serverSecret.value?.quicUpdated else { return }
+        previousReceiveKeys.value = spaces[2].receiveKeys.value
+        spaces[2].receiveKeys.value = nextReceiveKeys.value
+        serverSecret.value = secret
+        nextReceiveKeys.value = QUICPacketKeys(secret: secret.quicUpdated)
+    }
+
     /// Moves this side to its next keys.
     mutating func updateSendKeys() {
-        guard let secret = clientSecret?.quicUpdated else { return }
-        clientSecret = secret
-        spaces[2].sendKeys = QUICPacketKeys(secret: secret)
+        guard clientSecret.value != nil else { return }
+        erasingDeadStack {
+            guard let secret = clientSecret.value?.quicUpdated else { return }
+            clientSecret.value = secret
+            spaces[2].sendKeys.value = QUICPacketKeys(secret: secret)
+        }
         sendPhase.toggle()
         hasFirstSendKeys = false
         // Acknowledgements alone are never acknowledged: something is needed that is, for the next update to be allowed.

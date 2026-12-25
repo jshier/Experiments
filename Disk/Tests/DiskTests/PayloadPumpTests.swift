@@ -46,7 +46,7 @@ import Testing
         var pieces = 0
         let crc = try await pump.pump(payload ?? fixture.payload, of: fixture.file, checksum: CRC32.self, overlaps: overlaps, failure: { .payload($0) }) {
             (piece: RawSpan) async throws(Failure) in
-            piece.withUnsafeBytes { bytes.append(contentsOf: $0) }
+            bytes.append(copying: piece)
             pieces += 1
         }
         return (bytes, crc, pieces)

@@ -93,4 +93,13 @@ BytesCrypto	static MLKEMScheme\.differenceMask\(	nobranch	cbn?z|tbn?z|b\.(lo|hs|
 BytesCrypto	static MLKEMScheme\.(select|store)\(	nobranch	cbn?z|tbn?z|b\.(ne|eq|hs|hi|ls|ge|gt|le)	ML-KEM's choice between the two secrets, and writing it: a mask; checks of the room (b.lo, b.lt) only
 BytesCrypto	P521Field\.(\*|squared)	none	^(?!___stack_chk_fail)	P-521's field product and square: nine 58-bit limbs, columns unrolled (rolled loops made ECDH 4.7 times slower), no calls
 BytesCrypto	P521(Field|Point|Scalar)\.|privatePower	none	swift_allocObject|swift_once|_checkIndex	No allocation, lazy global, or bounds check left as a call in P-521's arithmetic or RSA signing's exponentiation
+BytesCrypto	RSA\.PrivateKey\.keep\(	vector128,and.16b,orr.16b	bl,csel	RSA's PKCS #1 v1.5 decryption, the message or the one that stands for it: both read and masked (LLVM had chosen between their addresses, a csel)
+BytesCrypto	RSA\.PrivateKey\.keep\(	-	csel	The same, in the loops for what's left
 Bytes	RawSpan\.equalsIgnoringASCIICase\(	none	swift_|memcmp|byte	Text compared ignoring case: 8 bytes at a time, nothing called
+# JSON (2026-12-24)
+BytesJSON	JSONIndexer\.next\(	-	blr,umov.b,mov.b,ins.b,ld1.b,ldrb	JSON's index, every loop: 64 bytes classified by tbl, comparisons, addp, and pmull in the outer one (which require can't name: it isn't innermost), so no byte or lane by itself
+BytesJSON	JSONIndexer\.next\(	scalar,clz,strh	bl,blr	JSON's index, a mask as offsets: eight a pass, unrolled
+BytesJSON	JSONIndexer\.next\(	none	^(?!___stack_chk_fail|RawSpan.byteBlock)	JSON's index: nothing else called (the lookup was, eight times a block, as a nested function)
+BytesJSON	JSON(IndexReader|Number)	none	etadata|_allocateBufferUninitialized|swift_once|swift_allocObject|swift_retain	JSON's reader: no arrays allocated through generic code, no lazy tables
+BytesJSON	append\(jsonEscapingUTF8:	vector128,cmeq,cmhi,shrn	bl	JSON's strings written: 16 bytes a step up to the next one to escape
+Bytes	RawSpan\.trimmingASCIIBlanks\(	ldrb	bl,blr	Text trimmed of spaces and tabs (HTTP field values too): byte(at:) inline

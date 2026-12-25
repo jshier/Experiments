@@ -1,4 +1,6 @@
 internal import Bytes
+internal import BytesCrypto
+internal import BytesSockets
 internal import BytesTLS
 internal import Darwin
 internal import HTTPBytes
@@ -127,19 +129,7 @@ final class ConnectionMaker: @unchecked Sendable {
     }
 
     /// (Half a megabyte of stack: enough for a handshake in a debug build too.)
-    private func startThread() -> Bool {
-        var thread: pthread_t?
-        // Unsafe: a retained reference handed to the thread. Safe: it takes the reference back exactly once, or this does when there's no thread.
-        let context = unsafe Unmanaged.passRetained(self)
-        let isStarted = unsafe pthread_create(&thread, nil, { context in
-            unsafe Unmanaged<ConnectionMaker>.fromOpaque(context).takeRetainedValue().work()
-            return nil
-        }, context.toOpaque()) == 0
-        if !isStarted { unsafe context.release() }
-        // Unsafe: C's pointer to the thread. Safe: detached once, and not used after.
-        if let thread = unsafe thread { unsafe pthread_detach(thread) }
-        return isStarted
-    }
+    private func startThread() -> Bool { startDetachedThread { [self] in work() } }
 
     /// A helper thread's life: the jobs there are.
     private func work() {
@@ -185,7 +175,8 @@ struct ConnectionRecord: ResponseHandler, TransferObserver {
     private enum Event {
         case willConnect([UInt8], UInt16)
         case didConnect(TransferInfo)
-        case willSend([UInt8])
+        /// (A `CONNECT`, with the proxy's credentials.)
+        case willSend(SecretBytes)
         case didOpenTunnel([UInt8])
         case didSecure(String)
     }
@@ -197,7 +188,7 @@ struct ConnectionRecord: ResponseHandler, TransferObserver {
             switch event {
             case let .willConnect(host, port): observer.willConnect(to: host.span.bytes, port: port)
             case let .didConnect(info): observer.didConnect(info, isReused: false)
-            case let .willSend(head): observer.willSend(head.span.bytes)
+            case let .willSend(head): head.withBytes { observer.willSend($0) }
             case let .didOpenTunnel(head): observer.didOpenTunnel(head.span.bytes)
             case let .didSecure(summary): observer.didSecure(summary)
             }
@@ -206,7 +197,7 @@ struct ConnectionRecord: ResponseHandler, TransferObserver {
 
     mutating func willConnect(to host: RawSpan, port: UInt16) { events.append(.willConnect([UInt8](copying: host), port)) }
     mutating func didConnect(_ info: TransferInfo, isReused _: Bool) { events.append(.didConnect(info)) }
-    mutating func willSend(_ head: RawSpan) { events.append(.willSend([UInt8](copying: head))) }
+    mutating func willSend(_ head: RawSpan) { events.append(.willSend(SecretBytes(copying: head))) }
     mutating func didOpenTunnel(_ head: RawSpan) { events.append(.didOpenTunnel([UInt8](copying: head))) }
     mutating func didSecure(_ summary: String) { events.append(.didSecure(summary)) }
 

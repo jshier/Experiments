@@ -141,11 +141,16 @@ package enum Arguments {
     /// The same for `--out-null`.
     static let nothing = "\u{0}out-null"
 
-    /// The options whose values are secrets.
-    private static var secretNames: StaticString { "user proxy-user oauth2-bearer cert pass proxy-cert proxy-pass" }
+    /// The options whose values are secrets, each with its letter if it has one: curl's, all that's asked about them.
+    private static var secretNames: StaticString { "user:u proxy-user:U oauth2-bearer cert:E pass proxy-cert proxy-pass" }
 
-    /// Overwrites the secrets on the process's own command line, which any user can list (`ps`), as curl does: the values of `-u`,
-    /// `-U`, `--oauth2-bearer`, and the like. Called once they've been read.
+    /// Whether an option, `-u` or `--user`, has a secret for its value.
+    fileprivate static func isSecret(_ option: String) -> Bool {
+        let bytes = option.utf8
+        return bytes.count == 2 ? has(bytes.last!, in: secretNames) : find(bytes.dropFirst(2), in: secretNames) != nil
+    }
+
+    /// Overwrites the secrets on the process's own command line, which any user can list (`ps`), as curl does. Called once they've been read.
     static func hideSecrets() {
         // Unsafe: the C arguments, written over in place. Safe: each is a C string of the process's own, only bytes before its
         // end are touched, and nothing reads them any more (Swift's copies were made when the program started parsing).
@@ -179,7 +184,7 @@ package enum Arguments {
             for offset in 1..<length {
                 let letter = unsafe UInt8(bitPattern: argument[offset])
                 guard takesValue(letter: letter) else { continue }
-                let isSecret = letter == UInt8(ascii: "u") || letter == UInt8(ascii: "U") || letter == UInt8(ascii: "E"), isJoined = offset + 1 < length
+                let isSecret = has(letter, in: secretNames), isJoined = offset + 1 < length
                 if isSecret { hide(isJoined ? index : index + 1, from: isJoined ? offset + 1 : 0) }
                 if !isJoined { index += 1 }
                 break
@@ -192,10 +197,10 @@ package enum Arguments {
 
     /// The same for each part of a command line that `--next` divides.
     ///
-    /// - Parameter willReadFile: Called before a file is read, which can take any time.
-    package static func operations(_ arguments: some Collection<String>, willReadFile: @escaping () -> Void = {}) throws(ArgumentFailure) -> [[String]] {
+    /// - Parameter hideSecrets: Called if any of the arguments was a secret, and before a file is read, which can take any time.
+    package static func operations(_ arguments: some Collection<String>, hideSecrets: @escaping () -> Void = {}) throws(ArgumentFailure) -> [[String]] {
         var reader = ArgumentReader()
-        reader.willReadFile = willReadFile
+        reader.willReadFile = hideSecrets
         reader.output.reserveCapacity(arguments.count + 8)
         var iterator = arguments.makeIterator(), takesOptions = true, next = iterator.next()
         while let argument = next {
@@ -212,6 +217,7 @@ package enum Arguments {
             }
             if try reader.read(argument, value: next) { next = iterator.next() }
         }
+        if reader.hasSecrets { hideSecrets() }
         return reader.operations
     }
 
@@ -319,6 +325,8 @@ private struct ArgumentReader {
     /// Whether `--trace-config` was given.
     private var isTraceConfigured = false
     var willReadFile: () -> Void = {}
+    /// Whether a value was a secret.
+    private(set) var hasSecrets = false
     /// How many files deep options may name files of options (curl's).
     private static let maximumDepth = 5
 
@@ -507,6 +515,7 @@ private struct ArgumentReader {
     }
 
     private mutating func readValue(_ value: String, of option: String, said argument: String, depth: Int) throws(ArgumentFailure) {
+        if !hasSecrets, Arguments.isSecret(option) { hasSecrets = true }
         switch option {
         case "-K", "--config":
             guard depth < Self.maximumDepth else {

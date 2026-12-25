@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesSockets
 internal import Darwin
 internal import HTTP2
 internal import HTTP3
@@ -175,7 +176,7 @@ public final class ParallelClient {
                     receive(on: connection)
                 } else { didBecomeReadable(source: descriptor) }
             case let .writable(descriptor): if let connection = connection(descriptor) { continueSending(on: connection) }
-            case nil: break
+            case .signal, nil: break
             }
         }
         if !quicConnections.isEmpty {
@@ -546,9 +547,11 @@ public final class ParallelClient {
             openStream(for: transfer, framing, on: connection)
         } else {
             connection.transfer = transfer
+            // (The head goes with the handshake: `secureEarly`.)
             guard !connection.isSecuring else { return transfer.info.expectedUpload = 0 }
             sendRequest(of: transfer, framing, on: connection)
         }
+        if transfer.course.writer.authentication != nil { client.clearHead(on: connection.connection) }
         // (A server may have spoken first, and the socket have nothing more to tell.)
         if connection.connection.tunnel != nil, !connection.isLost, connection.connection.hasUnreadSecurely { receive(on: connection) }
     }

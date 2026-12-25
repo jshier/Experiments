@@ -19,6 +19,87 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2026-12-25: JSON read from an index (`BytesJSON`, `JSONBenchmarks`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+A reader after simdjson's: an index of the text's tokens, 64 bytes at a time, and the values built from it. Baseline `json-index`; "byte by byte" is the module's
+first form, still there as the reader that says what's wrong with a text, and measured in the same run. Other builds were running: go by the instructions, though
+JSONSerialization's parsing times moved by 7% at most from run to run. p50, per byte of the text read:
+
+| Parse | Byte by byte, instructions | Index | JSONSerialization | Byte by byte, MB/s | Index | JSONSerialization |
+|---|--:|--:|--:|--:|--:|--:|
+| iperf3's result, 301 B | 271 | **50** | 218 | 58 | **341** | 65 |
+| its intervals as cJSON writes them, 8 KB | 196 | **33** | 104 | 82 | **526** | 144 |
+| posts, 1.10 MB | 219 | **44** | 124 | 69 | **351** | 110 |
+| coordinates, 1.20 MB, half with 15 to 17 digits | 236 | **71** | 204 | 66 | **203** | 80 |
+| paragraphs, 1.38 MB, with escapes | 38 | **10** | 94 | 388 | **1,003** | 138 |
+
+The portable build (`./bench portable`: no lookups, no PMULL): 53, 36, 54, 74, and 20 instructions a byte, so it takes the index too.
+
+| Write | Before, instructions | After | JSONSerialization | Before, MB/s | After | JSONSerialization |
+|---|--:|--:|--:|--:|--:|--:|
+| 301 B | 80 | 73 | 210 | 191 | 217 | 72 |
+| 8 KB | not measured | 46 | 150 | not measured | 320 | 96 |
+| posts | 36 | **25** | 209 | 369 | 511 | 65 |
+| coordinates | 148 | 148 | 494 | 100 | 100 | 25 |
+| paragraphs | 24 | **6.4** | 148 | 539 | 1,320 | 92 |
+
+- The index (`JSONIndexer`): each 64 bytes (`ByteBlock`) become five masks (quotes, backslashes, control characters by comparisons; brackets with commas and
+  colons, and blanks, by two `tbl` lookups of the bytes' halves); escaped quotes by a subtraction that carries through runs of backslashes; strings by
+  the prefix XOR of the quotes (`UInt64.prefixXOR`, one `pmull`); then the tokens' offsets, eight stores at a time. Both quotes of a string are tokens, and the escapes in
+  it, so a string without any is known to be one without a look at it. A chunk of 448 bytes at a time, 1 KB on the stack at any size.
+- The reader (`JSONIndexReader`) makes each array at its size once, from a stack shared by all of a document's. `Array(unsafeUninitializedCapacity:)` allocated
+  through generic code that wasn't specialized, a metadata lookup per array; `reserveCapacity` and `append` are specialized.
+- UTF-8 is validated once for the whole text; strings are then copied without validation.
+- Numbers: eight digits a step (`RawSpan.asciiDigitRun(at:)`), then one operation on two exact doubles (Clinger; digits up to 2^53, 10^±22), or for 19 digits and
+  10^±27, an exact 128-bit product or quotient rounded once; the standard library reads the rest. The tests compare all three with it bit by bit.
+- A text that's wrong is read again byte by byte (`JSONScalarReader`, the first form) to say what stands first in it: an error costs both readings.
+- Writing: the next byte to escape is found 16 at a time (`firstByteOffset(where:)`), what's before it copied together. Numbers are as they were:
+  `Double.description`, a string each.
+- Allocations for a value: 6 for 301 bytes, 80 for 8 KB (`Thresholds/JSONBenchmarks.*`); escaping into an array with room, none.
+- The tests found one wrong number in the first form of this: `0e27` (the integer path shifts out leading zeros, and 0 has nothing else).
+
+## 2026-12-24: keys cleared (`BytesCrypto`, `BytesTLS`, `BytesQUIC`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+What `SecretScan` finds of an operation's secrets once it's over, in 8-byte words, searching all of the process's writable memory. The heap is clean everywhere now; "caller" is the frame that called the operation, which only the caller can
+clear (before, the scanner didn't tell it from the rest of the stack):
+
+| Operation | Before | After |
+|---|--:|--:|
+| QUIC connection | heap 176, stack 553 | 0 |
+| QUIC connection closed by its timeout, still there | not scanned | 0 |
+| TLS 1.3, AES-128 / AES-256 / ChaCha20 | 784 / 955 / 214 | 0 |
+| TLS 1.3, certificate refused | 334 | 0 |
+| TLS 1.2 | 775 | 0 |
+| TLS 1.2, handshake failed, connection still there | not scanned | 0 or 1 |
+| AES-GCM / CTR / CBC | 235 / 90 / 105 | 0, caller 68 / 30 / 0 |
+| ChaCha20-Poly1305 | 9 | 0, caller 1 |
+| HKDF / PBKDF2 / scrypt | 8 / 8 / 8 | 0, caller 8 / 0 / 0 |
+| ECDSA P-256 / P-384 / P-521 | 8 / 18 / 32 | 0, caller 8 / 12 / 32 |
+| ECDH P-256 / P-384 / P-521 / X25519 | 4 / 6 / 32 / 7 | 0, caller 8 / 12 / 32 / 8 |
+| Ed25519 | 4 | 0 |
+| RSA-2048 signing, PKCS #12, triple DES | not scanned | 0 |
+| RSA-2048 decryption (both paddings, right and wrong), encryption | new, 2026-12-24 | 0 |
+| HPKE, a key from PEM | not scanned | 0, caller 8 / 4 |
+| ML-KEM-768 | not scanned | stack 4, caller 4 |
+| QUIC header masks, alone (in a connection: 0) | 157 | stack 97, caller 30 |
+
+What it costs, before and after (p50):
+
+| | Instructions | Time |
+|---|--:|--:|
+| TLS 1.3 client handshake (X25519, P-256) | 957 K → 988 K (+3.2%) | 86 → 92 µs |
+| The same, RSA-2048 certificate | 652 K → 680 K (+4.3%) | 53 → 60 µs |
+| The same, X25519MLKEM768 | 1,087 K → 1,117 K (+2.8%) | 98 → 103 µs |
+| TLS 1.2 client handshake | 942 K → 975 K (+3.5%) | 83 → 90 µs |
+| HPKE open, P-256, 32 bytes | 472 K → 478 K (+1.3%) | 44 → 44 µs |
+| ECDSA sign, P-256 | 151 K → 154 K (+2.0%) | 14 → 14 µs |
+| ECDH, X25519 | 250 K → 252 K (+0.8%) | 23 → 23 µs |
+| QUIC client, 1 MB sent / received (AES-128-GCM) | 4,714 K → 4,686 K / 3,953 K → 3,946 K | the same |
+| TLS client, 4 MB sent / received | the same | the same |
+
+Before and after ran one after the other, with other builds going: go by the instructions. Making a cipher clears its locals: an AES key 1,979 → 2,130 instructions, a CBC decryptor 2,563 → 2,719, sealing with a new GCM key 6,169 → 6,496. Allocation
+thresholds, `codegen-gates.tsv` (79), and `ct-gates.tsv`: all as before. Reasons and design: `Writeups/Secret-Clearing-Plan-2026-12-24.md`.
+
 ## 2026-12-24: short TLS records (`BytesCrypto`; `short-before` → `short-after`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
 
 Sealing from one buffer into another copies first and takes `seal`'s path for short messages up to 64 bytes, opening `open`'s under 128. ns a record, p50 (rows `TLS seal|open N B …`, one 10,000th):

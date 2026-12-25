@@ -1,3 +1,4 @@
+internal import Bytes
 import Darwin
 
 /// A file of options (`-K`), as curl reads one: a line has an option, with or without its dashes, and its value after blanks,
@@ -17,20 +18,20 @@ package enum ConfigFile {
         var lines: [Line] = [], number = 0
         for bytes in text.split(separator: 0x0A, omittingEmptySubsequences: false) {
             number += 1
-            var rest = bytes.drop(while: isSpace)
+            var rest = bytes.drop(while: \.isASCIIWhitespace)
             guard let first = rest.first, first != UInt8(ascii: "#") else { continue }
             let hasDash = first == UInt8(ascii: "-")
             func isSeparator(_ byte: UInt8) -> Bool { !hasDash && (byte == UInt8(ascii: "=") || byte == UInt8(ascii: ":")) }
-            let option = rest.prefix { !isSpace($0) && !isSeparator($0) }
-            rest = rest[option.endIndex...].drop { isBlank($0) || isSeparator($0) }
+            let option = rest.prefix { !$0.isASCIIWhitespace && !isSeparator($0) }
+            rest = rest[option.endIndex...].drop { $0.isASCIIBlank || isSeparator($0) }
             var line = Line(number: number, option: String(decoding: option, as: UTF8.self))
             if rest.first == UInt8(ascii: "\"") {
                 line.value = String(decoding: unquoted(rest.dropFirst()), as: UTF8.self)
             } else {
                 line.startsWithSingleQuote = rest.first == UInt8(ascii: "'")
-                let value = rest.prefix { !isSpace($0) }
+                let value = rest.prefix { !$0.isASCIIWhitespace }
                 if !value.isEmpty { line.value = String(decoding: value, as: UTF8.self) }
-                let next = rest[value.endIndex...].dropFirst().drop(while: isBlank).first
+                let next = rest[value.endIndex...].dropFirst().drop(while: \.isASCIIBlank).first
                 line.hasMore = next.map { $0 != 0x0D && $0 != UInt8(ascii: "#") } ?? false
             }
             lines.append(line)
@@ -57,7 +58,4 @@ package enum ConfigFile {
         }
         return result
     }
-
-    private static func isBlank(_ byte: UInt8) -> Bool { byte == 0x20 || byte == 0x09 }
-    static func isSpace(_ byte: UInt8) -> Bool { byte == 0x20 || byte &- 0x09 < 5 }
 }

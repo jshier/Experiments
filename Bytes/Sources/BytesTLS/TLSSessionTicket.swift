@@ -176,9 +176,9 @@ extension TLSClientConfiguration {
 
 extension TLSClientHandshake {
     /// Keeps the resumption secret, for the tickets that may come: `transcript` is the whole handshake's, this side's Finished included.
-    mutating func prepareForTickets(_ schedule: TLSKeySchedule, _ transcript: TLSTranscript) {
+    mutating func prepareForTickets(_ transcript: TLSTranscript) {
         let hash = transcript.hash
-        var secret = schedule.secret("res master", transcriptHash: hash.bytes)
+        guard var secret = secrets.value.schedule?.secret("res master", transcriptHash: hash.bytes) else { return }
         resumptionSecret = SecretBytes(copying: secret.bytes)
         secret.clear()
     }
@@ -194,14 +194,16 @@ extension TLSClientHandshake {
         }
         guard let resumptionSecret, let suite = cipherSuite, fields.lifetime > 0, !fields.ticket.isEmpty, tickets.count < TLSSessionTicket.maximumPendingCount else { return }
         let nonce = fields.nonce
-        fields.key = resumptionSecret.withBytes { secret in
-            var secret = TLSSecret(secret, suite: suite)
-            var key = secret.derive("resumption", transcriptHash: nonce.span.bytes)
-            defer {
-                secret.clear()
-                key.clear()
+        fields.key = erasingDeadStack {
+            resumptionSecret.withBytes { secret in
+                var secret = TLSSecret(secret, suite: suite)
+                var key = secret.derive("resumption", transcriptHash: nonce.span.bytes)
+                defer {
+                    secret.clear()
+                    key.clear()
+                }
+                return SecretBytes(copying: key.bytes)
             }
-            return SecretBytes(copying: key.bytes)
         }
         tickets.append(fields)
     }

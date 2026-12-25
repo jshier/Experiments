@@ -104,8 +104,7 @@ public extension LhaArchive {
         bytes.reserveCapacity(min(fork == .data ? entry.size : entry.resourceForkSize, 1 << 24))
         var failure: LhaError?
         _ = try readContents(of: [(entry.index, fork)], begin: { _, _ in .continue }, piece: { piece in
-            // Unsafe: the piece's bytes, copied. Safe: read during the call.
-            piece.withUnsafeBytes { unsafe bytes.append(contentsOf: $0) }
+            bytes.append(copying: piece)
             return .continue
         }, end: { _, _, check in
             if case let .failed(error) = check { failure = error }

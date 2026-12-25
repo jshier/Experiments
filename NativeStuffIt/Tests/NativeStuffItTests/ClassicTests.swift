@@ -70,14 +70,11 @@ enum ClassicWriter {
     }
 
     static func put(_ value: UInt32, at offset: Int, in bytes: inout [UInt8]) {
-        for index in 0..<4 {
-            bytes[offset + index] = UInt8(truncatingIfNeeded: value >> UInt32(24 - 8 * index))
-        }
+        bytes.replaceSubrange(offset..<(offset + 4), with: big(value, 4))
     }
 
     static func put16(_ value: UInt16, at offset: Int, in bytes: inout [UInt8]) {
-        bytes[offset] = UInt8(value >> 8)
-        bytes[offset + 1] = UInt8(truncatingIfNeeded: value)
+        bytes.replaceSubrange(offset..<(offset + 2), with: big(value, 2))
     }
 }
 

@@ -144,6 +144,10 @@ serves TCP and QUIC.
   `Session` with its own options, over the `Client` of the one before.
 - **Files that options name are read up to 64 MB** (variables 1 GB): `-K /dev/zero` has no end.
 - Secrets are written over in the process's arguments before a file of options is read, which can take any time, and else after parsing.
+  Which those are is one list, `Arguments.secretNames`, and it's curl's: a password in a URL, `--key`, and `-H` lines stay in sight in both.
+- **What a client keeps for a long time has no credentials in it** (`SwurlCore`): passwords and tokens are `SecretBytes`, an `Authentication` clears the fields it made, a request's head and
+  the buffers it was sent from are cleared after the request, a proxy's URL loses its name and password, and HTTP/2 and HTTP/3 never index `Authorization`. The command's own
+  option strings aren't cleared: it ends with `_exit`.
 - **`--trace` is an observer of the same calls as `-v`** (`Trace`): it's given the bytes, and asks for nothing that a transfer without it would do. A chunked upload's frames are shown
   apart from their data; curl shows a chunk whole.
 - Launch is most of a small request, so nothing runs that wasn't asked for, Foundation comes only with the parser, and the program ends

@@ -1,6 +1,7 @@
 import ArchiveCommandLine
 import ArgumentParser
 import ArgumentParserMacros
+import Bytes
 import Disk
 import NativeAEA
 import NativeArchives
@@ -256,10 +257,10 @@ package struct ByteRange: Sendable, Hashable, ExpressibleByArgument {
         if shift > 0 { digits = digits.dropLast() }
         guard !digits.isEmpty else { return nil }
         var value = 0
-        for digit in digits {
-            guard digit >= UInt8(ascii: "0"), digit <= UInt8(ascii: "9") else { return nil }
+        for character in digits {
+            guard let digit = character.asciiDigitValue else { return nil }
             let (times10, overflow1) = value.multipliedReportingOverflow(by: 10)
-            let (sum, overflow2) = times10.addingReportingOverflow(Int(digit - UInt8(ascii: "0")))
+            let (sum, overflow2) = times10.addingReportingOverflow(Int(digit))
             guard !overflow1, !overflow2 else { return nil }
             value = sum
         }

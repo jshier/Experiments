@@ -85,11 +85,17 @@ public struct AES: Sendable, BitwiseCopyable {
         #if !(HardwareCrypto && arch(arm64) && !Portable)
         bitslicedKeys = AESBitsliced.roundKeys(keys, rounds: rounds)
         #endif
+        secureZero(&words)
+        secureZero(&keys)
     }
 
-    /// Clears the key schedule with a store the optimizer keeps: once the key is of no use any more. The cipher can't be
-    /// used afterwards; copies of it aren't reached.
-    public mutating func wipe() { secureZero(&self) }
+    /// Clears the key schedule with a store the optimizer keeps, and what the cipher's calls left of it on the stack
+    /// (``eraseDeadStack(depth:)``): once the key is of no use any more. The cipher can't be used afterwards; copies of it
+    /// aren't reached.
+    public mutating func wipe() {
+        secureZero(&self)
+        eraseDeadStack()
+    }
 
     /// The S-box applied to each byte of `word`, constant-time.
     ///

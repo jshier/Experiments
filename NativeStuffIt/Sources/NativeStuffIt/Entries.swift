@@ -72,8 +72,33 @@ public struct StuffItEntries: RandomAccessCollection, Sendable {
     public var endIndex: Int { archive.records.count }
 
     public subscript(position: Int) -> StuffItEntry {
+        var dates = LocalTimeConverter()
+        return entry(position, &dates)
+    }
+
+    public func makeIterator() -> Iterator { Iterator(entries: self) }
+
+    /// Goes through the entries in order, their dates read with one converter: it keeps the time zone from entry to entry.
+    public struct Iterator: IteratorProtocol {
+        let entries: StuffItEntries
+        private var position = 0
+        private var dates = LocalTimeConverter()
+
+        init(entries: StuffItEntries) {
+            self.entries = entries
+        }
+
+        public mutating func next() -> StuffItEntry? {
+            guard position < entries.endIndex else { return nil }
+            defer { position += 1 }
+            return entries.entry(position, &dates)
+        }
+    }
+
+    /// The entry, its dates read with `dates`.
+    private func entry(_ position: Int, _ dates: inout LocalTimeConverter) -> StuffItEntry {
         let record = archive.records[position]
-        let (creation, modification) = times(of: position)
+        let (creation, modification) = times(of: position, &dates)
         return StuffItEntry(
             index: position, path: path(of: position), kind: record.isDirectory ? .directory : record.isLink ? .symbolicLink : .file, dataFork: record.dataFork,
             resourceFork: record.resourceFork, finderInfo: finderInfo(of: position), creationTime: creation, modificationTime: modification,
@@ -91,11 +116,11 @@ public struct StuffItEntries: RandomAccessCollection, Sendable {
         return finderInfo
     }
 
-    /// The entry's creation and modification dates (local times).
-    func times(of position: Int) -> (creation: Timestamp?, modification: Timestamp?) {
+    /// The entry's creation and modification dates (local times, read with `dates`).
+    func times(of position: Int, _ dates: inout LocalTimeConverter) -> (creation: Timestamp?, modification: Timestamp?) {
         let record = archive.records[position]
         guard archive.format == .stuffItX else {
-            return (Timestamp(macLocal: UInt32(truncatingIfNeeded: record.created)), Timestamp(macLocal: UInt32(truncatingIfNeeded: record.modified)))
+            return (dates.timestamp(macLocal: UInt32(truncatingIfNeeded: record.created)), dates.timestamp(macLocal: UInt32(truncatingIfNeeded: record.modified)))
         }
         return (
             record.created == 0 ? nil : Timestamp(windowsFileTime: record.created),

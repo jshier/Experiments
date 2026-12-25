@@ -48,9 +48,9 @@ package struct HostIdentity: ~Escapable {
                 guard index > labelStart else { return false }
                 labelStart = index + 1
                 isNumber = true
-            case UInt8(ascii: "0")...UInt8(ascii: "9"):
+            case _ where byte.isASCIIDigit:
                 break
-            case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "-"), UInt8(ascii: "_"):
+            case _ where byte.isASCIILetter, UInt8(ascii: "-"), UInt8(ascii: "_"):
                 isNumber = false
             default:
                 return false

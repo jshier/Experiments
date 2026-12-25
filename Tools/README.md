@@ -316,6 +316,13 @@ build, longer for Portable):
 Tools/ct-check --gates Bytes/ct-gates.tsv -- Bytes/.build/release/CryptoTiming '{op}' --secret '{}' --iterations '{per}'
 ```
 
+**`swift run -c release SecretScan [--strict] [--addresses] [OPERATION…]`** (in `Bytes`; `Benchmarks/SecretScan`): what's left of a secret in memory once what used it is over. Each
+operation runs in a process of its own, on a thread of its own; the secret, and for a connection the server's recorded side, come from another process, masked, so that whatever is
+found is the operation's doing. Then all writable resident memory is searched for the secret's 8-byte words, and those of what's derived from it (round keys, traffic secrets, HMAC
+states). Rows of operation, phase (`connected`, where a connection's own keys are `held`, and `over`), secret, place (`stack`, `heap`, `other`), and words. Exit 1 for anything left on
+the heap; `--strict` counts the stack too; `--addresses` says how far from the stack's end each word is, which is how deep `erasingDeadStack(depth:)` has to go. macOS only, and in
+release: a debug build copies more. It can't see registers, or fewer than eight bytes in a row.
+
 **`Tools/runtime-count [--break SYM[@MODULE]]... [--who SYM=REG]... [--timeout S] -- PROGRAM ARGS`** — LLDB breakpoints
 that count and continue: `swift_task_switch@libswift_Concurrency.dylib` (executor hops), `swift_allocObject`,
 `malloc`, `swift_retain`. `--who swift_task_switch=x0` tallies which async function switched (several `--who` on one

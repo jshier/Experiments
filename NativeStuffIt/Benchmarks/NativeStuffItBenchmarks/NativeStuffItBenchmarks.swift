@@ -23,10 +23,7 @@ enum Samples {
         try FilePath(TestData.file(set: name == compactPro ? "compactpro-archives" : "stuffit-samples", name: name).path(percentEncoded: false))
     }
 
-    static func removeOutput() {
-        guard FileManager.default.fileExists(atPath: output.path) else { return }
-        try? FileManager.default.removeItem(at: output)
-    }
+    static func removeOutput() { TemporaryDirectory.removeTree(at: output) }
 }
 
 // The benchmark tool launches this executable once to list the benchmarks and again for each one it runs, so

@@ -7,9 +7,13 @@ before working in it.
 
 Where to look:
 
+- Moving bytes through sockets as fast as they go (`NOTE_LOWAT`, `sendmsg_x`), what `kqueue` doesn't see, parsing JSON 16 bytes a step, `mktime`'s repeated hours: "swerf, and
+  small items (2026-12-25)".
+- Replacing a small tool: feeding the reference's own function made-up inputs, what a signal has to interrupt, what launching costs: "swing: ping in Swift (2026-12-25)".
 - An HTTP client (comparing with curl by a table, state that outlives a response, deadlines against a busy peer, compiler hangs around
   `~Copyable`, Foundation linked unasked): "swurl: curl in Swift in a night (2026-12-23)"; racing QUIC and
   TCP, poll loops that spin, tests on the wrong path: "swurl on the internet…".
+- Clearing keys: what the compiler copies, cells that clear themselves, the dead stack, `deinit` in debug builds: "Clearing keys, and finding the copies nobody wrote (2026-12-24)".
 - Waiting for a batch without hanging, a test that a debug build can't fail, a survey's clone that wasn't one: "Batches over TLS, and files written when they change (2026-12-24)".
 - Beating hand-written assembly from Swift (µop fusion, the scheduler undoing an interleaving, empty `asm`): "AES-GCM past the
   assembly…".
@@ -4584,3 +4588,77 @@ Plan and outcome: `Writeups/Shared-API-Plan-2026-12-24.md`.
   `@export(implementation)` removed them.
 - **Wall-clock limits fail under load**: with several builds running, tests that pass alone failed, curl's own among them. Rerun alone,
   and compare with an unchanged clone before looking for a cause.
+
+## Clearing keys, and finding the copies nobody wrote (2026-12-24)
+
+Plan and audit: `Writeups/Secret-Clearing-Plan-2026-12-24.md`; before and after: `Bytes/Benchmarks/RESULTS.md`.
+
+- **Reading the source finds half of it.** Code that cleared every named key still left hundreds of words of them on the stack: a returned structure, a `guard let` of a stored optional,
+  a call that takes a large value are each a copy. Only a search of the process's memory shows them (`Bytes/Benchmarks/SecretScan`). The searcher must know the secret only masked, and get
+  it from another process, or it finds its own.
+- **A `~Copyable` structure can't clear itself**: its `deinit` can't change its fields. A field that can is a type with `@_rawLayout(like:)`, whose storage has an address even in `deinit`
+  (`SecretCell`). It costs nothing: no allocation, no copy on reading.
+- **An owner with a `deinit` defeats it in debug builds**: the whole value is moved into that `deinit`, the copy is cleared, and the original stays. What such a `deinit` would do goes in
+  the `deinit` of another field (`DeadStackEraser`). Found by a test that destroys the owner in memory it keeps; the release build had hidden it.
+- **`= nil` and assigning over an array clear nothing**: an optional may change only its tag. And an optional of all zero bytes may be *some* value of zeros, not `nil`: a cleared key that
+  reads as a zero key is worse than a crash, so `clear()` on an optional zeroes and then assigns `nil`. (Two generic overloads of `clear()`, one for `Value == Wrapped?`, picked the wrong
+  one, silently; a constraint on `ExpressibleByNilLiteral` picks right.)
+- **The dead stack is cleared from a frame below the caller**: the operation runs in an `@inline(never)` function, then another one overwrites as much as it used. How deep that is has to be
+  measured (`SecretScan --addresses`): 16 KB does for a signature, a TLS handshake's steps go down to 40 KB.
+- **Padding keeps what was there**: up to seven bytes after a `Bool`. A test that looks for a word of a random secret fails one run in a hundred, when the secret's byte equals the `Bool`'s.
+- **Optimized clients name another module's internal types** (Swift 6.4.4): BytesQUIC, destroying a `TLSClientHandshake` whose cell held an internal structure of BytesTLS, referred to that structure's type
+  descriptor, which isn't exported, and no release program with both linked. Debug builds and all the tests were fine. `package` on the type is enough. Link one release executable
+  (`swift build -c release --product SecretScan`) after giving a noncopyable type of another module a new generic field.
+- **Reserve a reused buffer to a total, not `count + n`**: a request's head buffer, reserved for what's there and what comes, grew on every request. (Room for all of it is needed at all
+  because an array that grows leaves the secret in the memory it frees.)
+- **A test that crashes prints no failure**: `swift test` ran six targets, five printed a summary, and the sixth (HTTPBytes' own) had ended with signal 11, one run in three, for who knows
+  how long. Count the summaries, and look for "unexpected signal". It was `try latin1(base.resolving(…).bytes)`: a span taken of a throwing call's result in the same expression, which a debug build
+  miscompiles (the bug report `28-swift-span-of-throwing-call-result-verifier-crash.md`): on the error's way out it releases the result that was never made. Bind the result first.
+
+## swerf, and small items (2026-12-25)
+
+iperf3 in Swift (`swerf/RESULTS.md`, `swerf/ARCHITECTURE.md`), and what the evening's survey had left (`Writeups/Small-Items-Plan-2026-12-24.md`).
+
+Sockets:
+
+- **Wake for a millisecond's worth of bytes, not for any** (`kqueue`'s `NOTE_LOWAT`, sized by the rate so far): each wake-up costs the receiver two calls and the sender an acknowledgement to handle. 1 ms rather than 300 µs gained up to 8%
+  and cost nothing. The mark must stay under a quarter of a buffer of fixed size (`SO_RCVBUF` for datagrams), or it's never reached.
+- **Receive into the same memory again and again** (one 64 KB piece named eight times in a `readv`) when the bytes aren't kept: it stays in the cache.
+- **`kevent` doesn't hear of what's written to a named pipe while it waits**, nor does `poll`; both see what's there when they begin. `select` does (`waitUntilReadable`). Anonymous pipes are fine. A test with a FIFO that hung found it.
+- **Whatever blocks without a descriptor to wait for** (`getaddrinfo`, `open` of a FIFO nobody reads) goes on a thread that's left behind when a signal comes, or the program can't be ended politely.
+- **Per-process CPU isn't the machine's**: loopback's receiving work is done on a kernel thread that neither end's numbers have. Compare builds with whole-machine counts too before calling something cheaper.
+- **A loopback benchmark's sender closes its connection**: a run needs a new one, and a time limit that isn't the test's own, or the next run waits for ever.
+- **Copy a reference tool's order of checks, not only its checks**: iperf3 and `ping` tell of the first wrong option as they reach it. A pass over the arguments before swift-argument-parser does that (`swerf`'s `Arguments`).
+
+JSON:
+
+- **Classify 16 bytes a step** (`cmeq`, `cmhi`, `shrn` to a 64-bit mask) for strings and whitespace; what's between needs no SIMD.
+- `Array(unsafeUninitializedCapacity:)` allocated through unspecialized generic code in an inlinable client; `reserveCapacity` and `append` specialized. A nested function in an `@inline(__always)` initializer stayed a call.
+
+Small items:
+
+- **`mktime` with `tm_isdst = -1` has no rule for an hour that comes twice**: it depends on the zone's history. `LocalTimeConverter` takes the first; and being ours, it costs 4,114 instructions instead of 31,568, and nothing when the next date is in the
+  same stretch between two changes.
+- **x86 call filters look for one byte in a hundred**: `ByteMatches.firstIndex` over 16-byte steps instead of a byte loop took BCJ from 14.5 to 2.4 instructions a byte; asking for the first index straight away, not `any` and then a bitmask, was
+  18–26% of that. A search that isn't inlined and takes a `withUnsafeBytes` closure stays a call.
+- `let x = optional ?? …` on a structure with arrays costs a retain for each.
+- **A symbolic link whose data fails its check must not be made**: its target is the data.
+- A test that parks as many lanes as it has workers hangs on a machine with fewer cores than the one it was written on (`jitteredWithWorkersParked`). Fixtures with local dates need their zone (`TZ=America/New_York` for NativeMacEncodings).
+
+## swing: ping in Swift (2026-12-25)
+
+macOS' ping (`swing/RESULTS.md`, `swing/ARCHITECTURE.md`).
+
+- **Build the reference's own function and give both a file of made-up inputs.** ping's `pr_pack`, compiled from Apple's source with a small `main`, and swing's printed the same 40,000 packets (half of them noise, cut, or with random IP options). That found
+  a route's address one byte beyond the header, and microseconds that wrap as C's do, neither of which any command line had shown. What still differs is then a list with reasons, not a guess.
+- **Published source isn't the installed program**: `ping.c` 741.100.2 has IPsec and lacks a check that the program makes. Run the program to know.
+- **Compare two runs of the reference first**: ping's `-t 1` sends a second packet in one run of six (its alarm and its timer come together).
+- **A mask that hides times can hide too much or change the line it's on**: the first comparison had 40 "differences", all from the order of two substitutions.
+- **`getprogname()` is the file's name, not `argv[0]`**, so a test can't rename a program by its arguments.
+- **What a peer says must not choose how long to wait, or index memory**: ping waits for twice a round trip that it reads from the answer; swing's first version crashed on an answer to a sweep that was longer than anything it had sent. Remember what was
+  sent, and clamp by what there is.
+- **An empty signal handler, not `SIG_IGN`, where a blocked `write` has to end**, and every loop that retries `EINTR` must look at the signals before it goes on: a full stderr pipe otherwise makes Control-C do nothing. (`EventQueue.watchSignal(_:interruptsCalls:)`.)
+- **`select` takes descriptors under 1,024 only**, and a program can be started with more than that open.
+- UDP over loopback isn't there yet when `send` returns: a test waits for it.
+- **swift-argument-parser is more than half of a small tool's launch**: 24 of 42 M instructions, Foundation included (ping: 10.7 M; an empty Swift program: 10.3 M).
+- SwiftFormat can break a file that a filtered build doesn't compile: build everything after the last formatting, as the rules say.

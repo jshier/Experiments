@@ -45,6 +45,14 @@ public struct ChaCha20Poly1305: Sendable, BitwiseCopyable {
             words[index] = try! reader.read(Byte4.self, .littleEndian) // Can't throw: 32 bytes, checked above.
         }
         self.key = words
+        secureZero(&words)
+    }
+
+    /// Clears the key with a store the optimizer keeps, and what the cipher's calls left of it on the stack (``eraseDeadStack(depth:)``): once it's of no
+    /// use any more. The cipher can't be used afterwards; copies of it aren't reached.
+    public mutating func wipe() {
+        secureZero(&self)
+        eraseDeadStack()
     }
 
     /// The nonce's three little-endian words.

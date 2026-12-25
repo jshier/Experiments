@@ -114,7 +114,6 @@ import Testing
         #expect(total > Int(UInt32.max))
         #expect(result.decoded == total)
         #expect(result.matched && result.finished)
-        let length = UInt32(truncatingIfNeeded: total)
-        #expect(result.tail.suffix(4).elementsEqual((0..<4).map { UInt8(truncatingIfNeeded: length >> (8 * $0)) }), "ISIZE")
+        #expect(result.tail.suffix(4).elementsEqual(little(total, 4)), "ISIZE")
     }
 }

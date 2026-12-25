@@ -428,21 +428,9 @@ extension ECPrivateKeyContainer {
 
     /// "EC PRIVATE KEY" (SEC 1) or "PRIVATE KEY" (PKCS #8) PEM.
     init(pem: String) throws(BytesError) {
-        // The DER bound to a local first: `.span` of a throwing call's result crashes the LLVM verifier at -Onone
-        // (~/Scratch/swift-bugs/28).
         // The decoded DER holds d: cleared once parsed (the PEM text, a `String`, can't be).
-        var documents = try PEM.decodeAll(pem, label: "EC PRIVATE KEY")
-        defer {
-            for index in documents.indices {
-                secureZero(&documents[index])
-            }
-        }
-        if let der = documents.first {
-            try self.init(sec1: der.span.bytes)
-        } else {
-            var der = try PEM.decode(pem, label: "PRIVATE KEY")
-            defer { secureZero(&der) }
-            try self.init(pkcs8: der.span.bytes)
+        self = try PEM.withSecret(pem, label: "EC PRIVATE KEY", or: "PRIVATE KEY") { der, isPKCS8 throws(BytesError) in
+            try isPKCS8 ? Self(pkcs8: der) : Self(sec1: der)
         }
     }
 

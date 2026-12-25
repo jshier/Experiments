@@ -1,13 +1,17 @@
 # ``BytesCrypto``
 
 Cryptography in Swift on Bytes' spans: authenticated ciphers on ARM's AES and PMULL instructions, archives' AES-CBC
-decryption, hashes and key derivation, elliptic-curve and RSA signatures, HPKE, TLS 1.3's key schedule and record layer, and DER, PEM, and X.509.
+decryption, hashes and key derivation, elliptic-curve and RSA signatures, RSA encryption, HPKE, TLS 1.3's key schedule and record layer, and DER, PEM, and X.509.
 
 ## Overview
 
 Every operation works on spans the caller owns: ciphers seal and open in place, hashes take `RawSpan`s, parsers borrow
 their input. Nothing measured here allocates per operation. Secret comparisons use ``constantTimeEquals(_:_:)``; a
-secret kept for long goes in ``SecretBytes``, cleared when freed.
+secret kept for long goes in ``SecretBytes`` or ``SecretBox``, cleared when freed, or in a ``SecretCell`` in a noncopyable owner.
+
+Operations with a private key or a password clear what they leave on the stack as they end; a cipher's `wipe()` clears its key and that. What a call returns (a
+shared secret, a key's bytes) is the caller's to clear, as are the copies in the caller's own frame: ``erasingDeadStack(depth:_:)`` runs a piece of work in a
+frame of its own and clears it afterwards. A secret in a `String` can't be cleared.
 
 ## Topics
 
@@ -46,8 +50,14 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 ### Secrets
 
 - ``SecretBytes``
+- ``SecretBox``
+- ``SecretCell``
 - ``secureZero(_:)-([UInt8])``
+- ``secureZero(_:)-([Element])``
 - ``secureZero(_:)-(MutableRawSpan)``
+- ``secureZero(_:)-(Value)``
+- ``eraseDeadStack(depth:)``
+- ``erasingDeadStack(depth:_:)``
 - ``PasswordEncoding``
 - ``KeyDerivationCache``
 
@@ -61,12 +71,17 @@ secret kept for long goes in ``SecretBytes``, cleared when freed.
 - ``MLKEM768``
 - ``RSA``
 
+### RSA encryption
+
+- ``RSA/PublicKey/encrypt(_:padding:)``
+- ``RSA/PrivateKey/decrypt(_:padding:)``
+- ``RSA/EncryptionPadding``
+
 ### TLS
 
 - ``TLSCipherSuite``
 - ``TLSKeySchedule``
 - ``TLSTrafficKeys``
-- ``TLSRecordProtection``
 - ``TLSRecordSealer``
 - ``TLSRecordOpener``
 - ``TLSSecret``

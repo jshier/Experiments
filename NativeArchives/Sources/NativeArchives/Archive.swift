@@ -206,8 +206,8 @@ public struct Archive: Sendable {
         case stream(StreamArchive)
         /// A classic Mac encoding: MacBinary, BinHex, uuencode, AppleSingle.
         case macEncoded(MacEncodedFile)
-        /// 7z, opened with the password it needs (if it's encrypted).
-        case sevenZip(SevenZipArchive, password: String?)
+        /// 7z, opened with the password it needs (if it's encrypted), which it keeps.
+        case sevenZip(SevenZipArchive)
         /// RAR (RAR5), any volume of a set opened as the set.
         case rar(RarArchive)
         /// StuffIt: the classic, StuffIt 5, and StuffIt X containers, and Windows self-extractors.
@@ -254,7 +254,7 @@ public struct Archive: Sendable {
         switch reader {
         // (Of the parts given them, those the archive is in.)
         case let .zip(zip, _): zip.volumePaths
-        case let .sevenZip(archive, _): archive.volumes
+        case let .sevenZip(archive): archive.volumes
         case let .rar(archive): parts?.paths ?? archive.volumePaths
         default: parts?.paths ?? macParts ?? [path]
         }
@@ -280,7 +280,7 @@ public struct Archive: Sendable {
         case let .stream(archive): AppleReading(archive: archive, format: ArchiveFormat(of: archive))
         case let .debian(package): AppleReading(archive: package, format: .debianPackage)
         case let .macEncoded(file): MacEncodedReading(file: file)
-        case let .sevenZip(archive, password): SevenZipReading(archive: archive, password: password)
+        case let .sevenZip(archive): SevenZipReading(archive: archive)
         case let .rar(archive): RarReading(archive: archive)
         case let .stuffIt(archive, password): StuffItReading(archive: archive, password: password)
         case let .lha(archive): LhaReading(archive: archive)

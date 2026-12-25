@@ -1,3 +1,4 @@
+internal import Bytes
 import Disk
 
 /// The files of a split archive, and where each starts.
@@ -149,7 +150,7 @@ final class ZipVolumes: Sendable {
         var digits = ext.dropFirst()
         let isExtended = digits.first == "x" || digits.first == "X"
         if isExtended { digits = digits.dropFirst() }
-        guard (2...9).contains(digits.count), digits.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }), let number = UInt32(digits), number > 0 else { return nil }
+        guard (2...9).contains(digits.count), digits.utf8.allSatisfy(\.isASCIIDigit), let number = UInt32(digits), number > 0 else { return nil }
         let names = isExtended ? ["zipx", "ZIPX"] : ["zip", "ZIP"]
         return ((letter == "z" ? names : names.reversed()).map { "\(stem).\($0)" }, number)
     }

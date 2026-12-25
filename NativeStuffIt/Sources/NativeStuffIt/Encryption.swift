@@ -19,13 +19,16 @@ enum ForkCipher {
     case rc4(RC4)
 
     /// Deciphers `bytes` in place, continuing the stream (classic: a multiple of 8 bytes).
+    /// (The copy worked on is cleared: `bytes` are a buffer's worth, the copy at most 258.)
     mutating func apply(_ bytes: UnsafeMutableRawBufferPointer) {
         switch self {
         case var .classic(cipher):
+            defer { secureZero(&cipher) }
             // Unsafe: the caller's buffer. Safe: deciphered within its bounds.
             unsafe cipher.apply(bytes)
             self = .classic(cipher)
         case var .rc4(cipher):
+            defer { secureZero(&cipher) }
             // Unsafe: the caller's buffer. Safe: deciphered within its bounds.
             unsafe cipher.apply(bytes)
             self = .rc4(cipher)
@@ -110,10 +113,16 @@ package enum StuffItDES {
 
     /// The archive's key and IV from the password (high bits cleared) and the `MKey` resource, or `nil` if the verifier
     /// says the password is wrong.
-    package static func archiveKey(password: [UInt8], masterKey: Block) -> (key: Block, iv: Block)? {
-        let key = passwordKey(password)
+    package static func archiveKey(password: RawSpan, masterKey: Block) -> (key: Block, iv: Block)? {
+        var key = passwordKey(password)
         var iv = masterKey
-        let schedule = schedule(key)
+        var schedule = schedule(key)
+        // What's returned is a copy.
+        defer {
+            secureZero(&key)
+            secureZero(&iv)
+            secureZero(&schedule)
+        }
         crypt(&iv, schedule, encrypting: false)
         var verifier: Block = [iv[0], iv[1], iv[2], iv[3], 0, 0, 0, 4]
         crypt(&verifier, schedule, encrypting: true)
@@ -127,13 +136,14 @@ package enum StuffItDES {
     /// zero-filled, high bits cleared), each XORed into the key and encrypted with the initial key's schedule: XADMaster
     /// since its PR #156, without its extra zero block for a password of exactly 8 bytes (which rejects the samples'
     /// "password").
-    package static func passwordKey(_ password: [UInt8]) -> Block {
+    package static func passwordKey(_ password: RawSpan) -> Block {
         let initial: Block = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF]
         let initialSchedule = schedule(initial)
         var key = initial
-        for start in stride(from: 0, to: max(1, password.count), by: 8) {
-            for index in 0..<8 where start + index < password.count {
-                key[index] ^= password[start + index] & 0x7F
+        defer { secureZero(&key) }
+        for start in stride(from: 0, to: max(1, password.byteCount), by: 8) {
+            for index in 0..<8 where start + index < password.byteCount {
+                key[index] ^= password.byte(at: start + index) & 0x7F
             }
             crypt(&key, initialSchedule, encrypting: true)
         }
@@ -143,6 +153,12 @@ package enum StuffItDES {
     /// A fork's 16-byte key and IV from its entry key (the packed fork's last 16 bytes) and the archive's.
     package static func forkKey(entryKey: InlineArray<16, UInt8>, archive: (key: Block, iv: Block)) -> InlineArray<16, UInt8> {
         var key = Block(repeating: 0), iv = Block(repeating: 0)
+        var result = InlineArray<16, UInt8>(repeating: 0)
+        defer {
+            secureZero(&key)
+            secureZero(&iv)
+            secureZero(&result)
+        }
         for index in 0..<8 {
             key[index] = entryKey[index]
             iv[index] = entryKey[8 + index]
@@ -152,7 +168,6 @@ package enum StuffItDES {
             key[index] ^= archive.iv[index]
         }
         crypt(&iv, schedule(key), encrypting: false)
-        var result = InlineArray<16, UInt8>(repeating: 0)
         for index in 0..<8 {
             result[index] = key[index]
             result[8 + index] = iv[index]
@@ -291,7 +306,7 @@ extension StuffItArchive {
     /// decomposes, and a password may come either way.
     package static func passwordBytes(_ password: String) -> [UInt8] {
         let password = password.precomposedStringWithCanonicalMapping
-        let utf8 = Array(password.utf8)
+        var utf8 = Array(password.utf8)
         guard utf8.contains(where: { $0 >= 0x80 }) else { return utf8 }
         var table: [Unicode.Scalar: UInt8] = [:]
         for byte in UInt8(0x80)...0xFF {
@@ -299,16 +314,26 @@ extension StuffItArchive {
             if let scalar = decoded?.unicodeScalars.first, decoded?.unicodeScalars.count == 1 { table[scalar] = byte }
         }
         var bytes: [UInt8] = []
+        // At most a byte for each of the UTF-8's: growing would leave the password in freed buffers.
+        bytes.reserveCapacity(utf8.count)
         for scalar in password.unicodeScalars {
             if scalar.isASCII {
                 bytes.append(UInt8(scalar.value))
             } else if let byte = table[scalar] {
                 bytes.append(byte)
             } else {
+                secureZero(&bytes)
                 return utf8
             }
         }
+        secureZero(&utf8)
         return bytes
+    }
+
+    /// ``passwordBytes(_:)`` kept for a read, an extraction, or a check, and cleared when it's over.
+    static func secretPassword(_ password: String) -> SecretBytes {
+        var bytes = passwordBytes(password)
+        return SecretBytes(clearing: &bytes)
     }
 
     /// The cipher for an encrypted fork, keyed by `password`.
@@ -316,26 +341,36 @@ extension StuffItArchive {
     /// - Throws: ``StuffItError/passwordRequired(_:)`` without a password; ``StuffItError/incorrectPassword(_:)`` when the
     ///   archive's verifier rejects it; ``StuffItError/encrypted(_:)`` for encryption this can't decrypt (StuffIt X's,
     ///   StuffIt 7's keys, a classic archive without its `MKey`); ``StuffItError/truncated(_:)`` for a key past the end.
-    func cipher(for fork: StuffItFork, password: [UInt8]?, path: String) throws(StuffItError) -> ForkCipher {
+    func cipher(for fork: StuffItFork, password: SecretBytes?, path: String) throws(StuffItError) -> ForkCipher {
+        // What deriving the keys left on the stack, schedules and digests, once for them all (0.4 µs a fork).
+        defer { eraseDeadStack() }
         switch format {
         case .classic:
             // A fork too short to hold its key is damage, as XADMaster says; without the `MKey`, it can't be decrypted.
             guard fork.keyCount == 16, fork.keyOffset >= 0 else { throw .invalidHeader("encryption of '\(path)'") }
             guard let masterKey else { throw .encrypted(path) }
             guard let password else { throw .passwordRequired(path) }
-            guard let archiveKey = StuffItDES.archiveKey(password: password, masterKey: masterKey) else { throw .incorrectPassword(path) }
+            guard var archiveKey = password.withBytes({ StuffItDES.archiveKey(password: $0, masterKey: masterKey) }) else { throw .incorrectPassword(path) }
+            defer {
+                secureZero(&archiveKey.key)
+                secureZero(&archiveKey.iv)
+            }
             let entryKey = try rethrowing(as: { _ in StuffItError.truncated("the key of '\(path)'") }) { () throws(BytesError) in
                 try file.bytes.extracting(..<range.upperBound).read(ClassicEntryKey.self, at: fork.keyOffset).bytes
             }
-            return .classic(ClassicCipher(StuffItDES.forkKey(entryKey: entryKey, archive: archiveKey)))
+            var key = StuffItDES.forkKey(entryKey: entryKey, archive: archiveKey)
+            defer { secureZero(&key) }
+            return .classic(ClassicCipher(key))
         case .stuffIt5:
             guard let passwordHash, fork.keyCount == 5, fork.keyOffset >= 0 else { throw .encrypted(path) }
             guard let password else { throw .passwordRequired(path) }
-            guard let archiveKey = Self.stuffIt5Key(password, matching: passwordHash) else { throw .incorrectPassword(path) }
+            guard var archiveKey = password.withBytes({ Self.stuffIt5Key($0, matching: passwordHash) }) else { throw .incorrectPassword(path) }
+            defer { secureZero(&archiveKey) }
             let entryKey = try rethrowing(as: { _ in StuffItError.truncated("the key of '\(path)'") }) { () throws(BytesError) in
                 try file.bytes.extracting(..<range.upperBound).read(StuffIt5EntryKey.self, at: fork.keyOffset).bytes
             }
-            var key = [UInt8](repeating: 0, count: 10)
+            var key = InlineArray<10, UInt8>(repeating: 0)
+            defer { secureZero(&key) }
             for index in 0..<5 {
                 key[index] = archiveKey[index]
                 key[5 + index] = entryKey[index]
@@ -347,15 +382,18 @@ extension StuffItArchive {
     }
 
     /// StuffIt 5's archive key (the password's MD5, its first 5 bytes) if its MD5 starts with `hash`.
-    static func stuffIt5Key(_ password: [UInt8], matching hash: InlineArray<5, UInt8>) -> InlineArray<5, UInt8>? {
-        let digest = MD5.hash(password.span.bytes)
+    static func stuffIt5Key(_ password: RawSpan, matching hash: InlineArray<5, UInt8>) -> InlineArray<5, UInt8>? {
+        var digest = MD5.hash(password)
         var key = InlineArray<5, UInt8>(repeating: 0)
-        var bytes: [UInt8] = []
+        // What's returned is a copy.
+        defer {
+            secureZero(&digest)
+            secureZero(&key)
+        }
         for index in 0..<5 {
             key[index] = digest[index]
-            bytes.append(digest[index])
         }
-        let check = MD5.hash(bytes.span.bytes)
+        let check = MD5.hash(key.span.bytes)
         for index in 0..<5 where check[index] != hash[index] {
             return nil
         }

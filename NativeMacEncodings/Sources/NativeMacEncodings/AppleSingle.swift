@@ -46,6 +46,7 @@ enum AppleSingle {
             throw .truncated("AppleSingle entry table")
         }
         var header = Header(isDouble: stored.kind == .double, version: version)
+        var dates = LocalTimeConverter()
         for entry in entries {
             guard let range = entry.range(within: input.byteCount) else { throw .truncated("AppleSingle entry \(entry.id)") }
             let bytes = input.extracting(range)
@@ -55,8 +56,8 @@ enum AppleSingle {
             case AppleSingleEntry.realName: header.name = [UInt8](copying: bytes)
             case AppleSingleEntry.fileInfo where version == 1 && range.count >= 8:
                 let (created, modified) = Self.dates(bytes)
-                header.created = Timestamp(macLocal: created)
-                header.modified = Timestamp(macLocal: modified)
+                header.created = dates.timestamp(macLocal: created)
+                header.modified = dates.timestamp(macLocal: modified)
             case AppleSingleEntry.fileDates where range.count >= 8:
                 let (created, modified) = Self.dates(bytes)
                 header.created = Timestamp(appleSingle: created)

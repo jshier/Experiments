@@ -531,14 +531,8 @@ package struct XMLScanner: ~Escapable {
         var value: UInt32 = 0
         for index in 0..<digits.byteCount {
             let byte = digits.byte(at: index)
-            let digit: UInt32
-            switch byte {
-            case 0x30...0x39: digit = UInt32(byte - 0x30)
-            case 0x61...0x66 where hexadecimal: digit = UInt32(byte - 0x61 + 10)
-            case 0x41...0x46 where hexadecimal: digit = UInt32(byte - 0x41 + 10)
-            default: return nil
-            }
-            value = value &* (hexadecimal ? 16 : 10) &+ digit
+            guard let digit = hexadecimal ? byte.asciiHexDigitValue : byte.asciiDigitValue else { return nil }
+            value = value &* (hexadecimal ? 16 : 10) &+ UInt32(digit)
         }
         guard !negative || value == 0 else { return nil }
         return Unicode.Scalar(value)

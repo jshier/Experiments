@@ -1,0 +1,285 @@
+internal import Bytes
+internal import BytesSockets
+internal import Darwin
+internal import SwingCore
+
+/// The program: a command line in, an exit code out.
+package enum SwingTool {
+    /// Runs the command line and ends the process.
+    package static func main() -> Never {
+        // Unsafe: C's text. Safe: it ends in a zero, and is copied.
+        let program = unsafe String(cString: getprogname())
+        func complain(_ text: String) { put(text, STDERR_FILENO) }
+        let arguments = unsafe Arguments(Array(CommandLine.arguments.dropFirst()), stopsAtOperand: getenv("POSIXLY_CORRECT") != nil, isRoot: Values.isRoot)
+        do throws(PingFailure) {
+            // (What's wrong before the end comes first.)
+            let options = try Options.parsed(arguments.options)
+            switch arguments.end {
+            case .complete: break
+            case let .failure(failure): throw failure
+            case let .unreadable(message):
+                complain("\(program): \(message)\n\(Arguments.usage(program))")
+                exit(EX_USAGE)
+            }
+            // (Until the loop takes it over it ends the process: a lookup can take longer.)
+            var end = Deadline.none
+            if let timeout = options.timeout {
+                alarm(timeout)
+                end = Deadline(after: UInt64(timeout) * 1_000_000_000, from: now())
+            }
+            var interfaceIndex: UInt32 = 0
+            if let interface = options.interface {
+                interfaceIndex = unsafe if_nametoindex(interface)
+                guard interfaceIndex != 0 else { throw PingFailure("bad interface name", 1) }
+            }
+            guard arguments.operands.count == 1 else {
+                complain(Arguments.usage(program))
+                exit(EX_USAGE)
+            }
+            var run = try PingRun(options, arguments.services, host: arguments.operands[0], interfaceIndex: interfaceIndex, until: end, isRoot: Values.isRoot, program: program)
+            exit(run.go())
+        } catch {
+            complain("\(program): \(error.message)\n")
+            exit(error.exitCode)
+        }
+    }
+
+    /// Writes all of a text, whatever comes of it.
+    static func put(_ text: String, _ descriptor: Int32) { put([UInt8](text.utf8), descriptor) }
+
+    static func put(_ bytes: [UInt8], _ descriptor: Int32) {
+        var written = 0
+        while written < bytes.count { if ![0, EINTR].contains(write(bytes, from: &written, to: descriptor)) { return } }
+    }
+
+    /// Writes as many bytes as go at once.
+    ///
+    /// - Parameter written: How many went before, and with this.
+    /// - Returns: 0, or the error: `EINTR` when a signal came first.
+    static func write(_ bytes: [UInt8], from written: inout Int, to descriptor: Int32) -> Int32 {
+        // Unsafe: `write` reads the bytes. Safe: it's told how many are left.
+        let count = bytes.withUnsafeBytes { unsafe Darwin.write(descriptor, $0.baseAddress! + written, $0.count - written) }
+        written += max(count, 0)
+        return count < 0 ? errno : 0
+    }
+}
+
+/// A run: the socket, the clock, and the signals of a ``PingSession``.
+struct PingRun: ~Copyable {
+    private var session: PingSession
+    private var socket: EchoSocket
+    private var names: Names
+    private let options: Options
+    /// `-t`'s. The alarm comes then too, but some milliseconds late: often after the next packet, which was due a moment later.
+    private let end: Deadline
+    private let isRoot: Bool
+    private let program: String
+    /// Signals have a queue of their own, for waits that packets don't end.
+    private var signals: EventQueue, queue: EventQueue
+    private var stopCount = 0
+    /// What's being written.
+    private var output: [UInt8] = []
+    private let ticks = MachTicks()
+
+    /// Checks everything, and asks for the host: in ping's order, so that what it says first is what this says.
+    init(_ options: Options, _ services: [Service], host: String, interfaceIndex: UInt32, until end: Deadline, isRoot: Bool, program: String) throws(PingFailure) {
+        var settings = options.settings(isRoot: isRoot)
+        self.options = options
+        self.end = end
+        self.isRoot = isRoot
+        self.program = program
+        if options.mask, options.timestamp { throw PingFailure("ICMP_TSTAMP and ICMP_MASKREQ are exclusive.") }
+        if settings.request != .echo, !settings.isQuiet { SwingTool.put(settings.request == .mask ? "ICMP_MASKREQ\n" : "ICMP_TSTAMP\n", STDOUT_FILENO) }
+        let largest = 65535 - 20 - 8 - settings.request.fieldByteCount
+        guard settings.byteCount <= largest else { throw PingFailure("packet size too large: \(settings.byteCount) > \(largest)") }
+        guard settings.sweep?.largest ?? 0 <= largest else { throw PingFailure("sweep max size too large") }
+        if let text = options.pattern {
+            let pattern = try Values.pattern(text)
+            settings.pattern = pattern
+            if !settings.isQuiet { SwingTool.put("PATTERN: 0x\(String(hexadecimal: pattern.span.bytes))\n", STDOUT_FILENO) }
+        }
+
+        let opened = EchoSocket(isRoot: isRoot), socketError = errno
+        let source = try options.source.map { text throws(PingFailure) in try Names.find(text) }
+        if let source { try opened?.bind(source.address) }
+        let destination = try Names.find(host), address = UInt32(bigEndian: destination.address.s_addr), isMulticast = address >> 28 == 0xE
+        if options.flood, options.interval != nil { throw PingFailure("-f and -i: incompatible options") }
+        if options.flood, isMulticast { throw PingFailure("-f flag cannot be used with multicast destination") }
+        if options.multicastInterface != nil || options.noLoop || options.multicastTTL != nil, !isMulticast { throw PingFailure("-I, -L, -T flags cannot be used with unicast destination") }
+        guard var socket = opened, let signals = EventQueue(), let queue = EventQueue() else { throw PingFailure("socket", EX_OSERR, systemError: socketError) }
+        try socket.configure(options, services, interfaceIndex: interfaceIndex, to: destination.address, from: source?.address, isRoot: isRoot) { SwingTool.put("\(program): \($0)\n", STDERR_FILENO) }
+        if let sweep = settings.sweep {
+            guard sweep.smallest < sweep.largest else { throw PingFailure("Maximum packet size must be greater than the minimum packet size") }
+            guard settings.byteCount == 56 else { throw PingFailure("Packet size and ping sweep are mutually exclusive") }
+        } else if options.sweepLargest != nil || options.sweepSmallest != nil || options.sweepStep != nil {
+            throw PingFailure("Maximum sweep size must be specified")
+        }
+        socket.setBuffers(isRoot: isRoot)
+
+        self.socket = socket
+        self.signals = signals
+        self.queue = queue
+        names = Names(isNumeric: options.numeric)
+        session = PingSession(
+            settings, host: destination.name, destination: address, identifier: UInt16(truncatingIfNeeded: getpid()), hidesDuplicates: isMulticast || Self.isBroadcast(destination.address),
+            zoneOffset: settings.showsTime ? Self.zoneOffset() : 0
+        )
+        session.appendGreeting(source: source?.name)
+    }
+
+    /// Whether it's everybody's address, here or on a network of this machine's.
+    private static func isBroadcast(_ address: in_addr) -> Bool {
+        if address.s_addr == INADDR_BROADCAST { return true }
+        var list: UnsafeMutablePointer<ifaddrs>?
+        // Unsafe: C's list of interfaces, read and freed here. Safe: an address of the family is the structure of that family, and the end is null.
+        guard unsafe getifaddrs(&list) == 0 else { return false }
+        defer { unsafe freeifaddrs(list) }
+        var next = unsafe list
+        while let entry = unsafe next {
+            unsafe next = entry.pointee.ifa_next
+            guard let own = unsafe entry.pointee.ifa_addr, unsafe own.pointee.sa_family == AF_INET, unsafe entry.pointee.ifa_flags & UInt32(IFF_BROADCAST) != 0,
+                  let broadcast = unsafe entry.pointee.ifa_dstaddr else { continue }
+            if unsafe UnsafeRawPointer(broadcast).loadUnaligned(as: sockaddr_in.self).sin_addr.s_addr == address.s_addr { return true }
+        }
+        return false
+    }
+
+    private static func zoneOffset() -> Int {
+        var time = Darwin.time(nil), local = unsafe tm()
+        // Unsafe: reads the time and fills the structure. Safe: they're of the types it takes.
+        return unsafe localtime_r(&time, &local) == nil ? 0 : local.tm_gmtoff
+    }
+
+    private static func wallTime() -> WallTime {
+        var time = timeval()
+        // Unsafe: fills the structure. Safe: it's the type it takes.
+        _ = unsafe gettimeofday(&time, nil)
+        return WallTime(seconds: time.tv_sec, microseconds: Int(time.tv_usec))
+    }
+
+    // MARK: The loop
+
+    /// Sends and receives until it's over.
+    ///
+    /// - Returns: The exit code.
+    mutating func go() -> Int32 {
+        flush()
+        // Whoever started this may have held signals back.
+        var none = sigset_t()
+        // Unsafe: C's sets. Safe: both calls take one of that type.
+        _ = unsafe sigemptyset(&none)
+        _ = unsafe sigprocmask(SIG_SETMASK, &none, nil)
+        for signal in [SIGINT, SIGQUIT, SIGINFO] { signals.watchSignal(signal, interruptsCalls: true) }
+        if options.timeout != nil { signals.watchSignal(SIGALRM, interruptsCalls: true) }
+        queue.watchReading(signals.pollDescriptor, true)
+        queue.watchReading(socket.descriptor, true)
+
+        var datagram = DatagramReceiver(byteCount: 65535)
+        for number in 0..<max(options.count.map { min($0, options.preload ?? 1) } ?? options.preload ?? 1, 1) where stopCount == 0 {
+            send()
+            // (There can be billions of them.)
+            if number & 63 == 63 { takeSignals() }
+        }
+        session.restart(at: now())
+        running: while stopCount == 0 {
+            guard flush() else { return session.exitCode }
+            for index in 0..<queue.wait(until: end.earlier(Deadline(time: session.due))) {
+                guard case let .readable(descriptor)? = queue.event(at: index) else { continue }
+                if descriptor != socket.descriptor {
+                    takeSignals()
+                } else {
+                    receive(&datagram)
+                    if session.isSatisfied { break running }
+                }
+            }
+            let time = now()
+            if !end.isNone, time >= end.time { break }
+            guard stopCount == 0, options.flood || time >= session.due else { continue }
+            switch session.turn() {
+            case .send: send()
+            case .wait: break
+            case .end: break running
+            }
+            session.endTurn(at: now(), Self.wallTime())
+        }
+        session.appendStatistics()
+        flush()
+        return session.exitCode
+    }
+
+    private mutating func send() {
+        let wallTime = Self.wallTime()
+        session.prepare(at: wallTime)
+        let time = now(), byteCount = socket.send(session.packet.message), error = errno
+        if byteCount < 0 {
+            if options.flood, error == ENOBUFS {
+                // The system has no room left: a little later it has.
+                usleep(20000)
+                return
+            }
+            flush()
+            warn("sendto: \(PingFailure.text(error))")
+        }
+        session.didSend(at: time, wallTime, byteCount: byteCount, failed: byteCount < 0)
+    }
+
+    private mutating func receive(_ datagram: inout DatagramReceiver) {
+        let error = datagram.receive(from: socket.descriptor)
+        guard error == 0 else {
+            if error == EAGAIN { return }
+            flush()
+            return warn("recvmsg: \(PingFailure.text(error))")
+        }
+        let time = now(), arrival = datagram.arrival == 0 ? time : ticks.nanoseconds(datagram.arrival), sender = UInt32(bigEndian: datagram.sender.s_addr)
+        let isWhole = session.receive(datagram.bytes, from: sender, arrival: arrival, now: time, Self.wallTime(), trafficClass: datagram.trafficClass) { names.describe($0, signals) }
+        guard !isWhole, options.verbose else { return }
+        var address: [UInt8] = []
+        address.append(address: sender)
+        flush()
+        warn("packet too short (\(datagram.bytes.byteCount) bytes) from \(String(decoding: address, as: UTF8.self)): \(PingFailure.text(errno))")
+    }
+
+    private mutating func takeSignals() {
+        for index in 0..<signals.wait(until: Deadline(time: 0)) {
+            guard case let .signal(signal)? = signals.event(at: index) else { continue }
+            if signal == SIGINFO {
+                flush()
+                complain(session.status)
+            } else {
+                stopCount += 1
+                // Whoever says it twice means it: what's still to be written may have nobody who reads it.
+                if stopCount > 1 { _exit(session.exitCode) }
+            }
+        }
+    }
+
+    private mutating func warn(_ message: String) { complain([UInt8]("\(program): \(message)\n".utf8)) }
+
+    /// Writes to the standard error, unless it takes nothing until the run is told to end.
+    private mutating func complain(_ text: [UInt8]) {
+        var written = 0
+        while written < text.count {
+            let error = SwingTool.write(text, from: &written, to: STDERR_FILENO)
+            if error == EINTR { takeSignals() }
+            if error != 0, error != EINTR || stopCount > 0 { return }
+        }
+    }
+
+    /// Writes what there is to say.
+    ///
+    /// - Returns: Whether somebody still reads.
+    @discardableResult
+    private mutating func flush() -> Bool {
+        guard !session.output.isEmpty else { return true }
+        // (Two arrays that take turns: neither is copied, and neither made anew.)
+        swap(&output, &session.output)
+        var written = 0, isRead = true
+        while written < output.count, isRead {
+            let error = SwingTool.write(output, from: &written, to: STDOUT_FILENO)
+            if error == EINTR { takeSignals() } else { isRead = error != EPIPE }
+            if error != 0, error != EINTR { break }
+        }
+        output.removeAll(keepingCapacity: true)
+        return isRead
+    }
+}

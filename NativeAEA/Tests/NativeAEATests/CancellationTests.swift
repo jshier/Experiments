@@ -235,12 +235,11 @@ import Testing
         let plain = directory.path("plain.aar")
         try ExternalTool.run("/usr/bin/aa", ["archive", "-a", "raw", "-d", source.path, "-o", plain.path])
         let bytes = try Array(Data(contentsOf: plain)) + testBytes(5_000_000, seed: 99, compressible: false)
-        func bigEndian(_ value: Int) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: value >> (8 * (7 - $0))) } }
         let blockSize = 2 << 20
-        var stream = Array("pbzz".utf8) + bigEndian(blockSize)
+        var stream = Array("pbzz".utf8) + big(blockSize, 8)
         for start in stride(from: 0, to: bytes.count, by: blockSize) {
             let block = bytes[start..<min(start + blockSize, bytes.count)]
-            stream += bigEndian(block.count) + bigEndian(block.count) + block
+            stream += big(block.count, 8) + big(block.count, 8) + block
         }
         let url = directory.path("large-blocks.pbz")
         try Data(stream).write(to: url)

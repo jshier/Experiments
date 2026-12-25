@@ -82,6 +82,7 @@ struct RarContentSource: ContentSource {
         let catalog = archive.catalog
         let data = catalog.data(index)
         var checksum = archive.checksum(index)
+        defer { checksum.wipe() }
         var left = catalog.size(index).map { Int(clamping: $0) } ?? data.packedSize
         for pieceIndex in data.pieces where left > 0 {
             let piece = catalog.pieces[pieceIndex]
@@ -114,6 +115,7 @@ struct RarContentSource: ContentSource {
         let slot = state.kits.slot(writer: writer)
         let buffer = slot.value.buffer
         var checksum = archive.checksum(index)
+        defer { checksum.wipe() }
         // A file of unknown size may fill its window: its share of the writers' budget first. (One of known size, at
         // most the buffer, touches no more of its window than its size and the decoder's last write-outs.) A PPMd
         // model (RAR 2.9's, up to 256 MiB) is taken from the budget whatever the size.
@@ -164,7 +166,9 @@ struct RarContentSource: ContentSource {
                 do throws(RarError) {
                     slot.value.reader.limitPPMd(to: model)
                     try slot.value.reader.start(index, continuing: false)
-                    try Self.skip(written, in: buffer, from: &slot.value.reader, matching: checksum, fresh: archive.checksum(index))
+                    var fresh = archive.checksum(index)
+                    defer { fresh.wipe() }
+                    try Self.skip(written, in: buffer, from: &slot.value.reader, matching: checksum, fresh: fresh)
                 } catch {
                     throw .source(error)
                 }
@@ -228,6 +232,7 @@ struct RarContentSource: ContentSource {
         _ index: Int, table: StreamTable, file: Int, to output: inout FileOutput
     ) async throws(EntryError<RarError>) {
         var checksum = state.archive.checksum(index)
+        defer { checksum.wipe() }
         let start = table.fileStarts[file], end = table.fileStarts[file + 1]
         var chunk = table.chunk(containing: start)
         var position = start

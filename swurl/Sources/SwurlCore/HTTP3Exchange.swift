@@ -1,5 +1,6 @@
 internal import Bytes
 internal import BytesQUIC
+internal import BytesSockets
 internal import BytesTLS
 internal import Darwin
 internal import HTTP3
@@ -342,6 +343,7 @@ extension Client {
     func openStream(_ state: HTTP3State, _ stream: QUICStreamID, _ url: borrowing HTTPURL, endStream: Bool) throws(ExchangeFailure) {
         // (A copy of the reference, whose memory the spans below borrow.)
         let head = head
+        defer { if state.fields.hasNeverIndexed { state.fields.clear() } }
         let text = head.span.bytes, parts = try StreamedRequestHead(text, fields: &state.fields)
         do {
             try state.connection.openStream(HTTP3StreamID(stream.rawValue), method: text.extracting(parts.method), scheme: url.scheme.name.bytes,

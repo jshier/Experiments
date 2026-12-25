@@ -42,6 +42,8 @@ let package = Package(
         .target(
             name: "SwurlCore",
             dependencies: [
+                // Sockets, their events, threads, and clocks.
+                .product(name: "BytesSockets", package: "Bytes"),
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesTLS", package: "Bytes"),
                 .product(name: "BytesQUIC", package: "Bytes"),
@@ -63,8 +65,10 @@ let package = Package(
             name: "SwurlCommand",
             dependencies: [
                 "SwurlCore",
+                .product(name: "BytesSockets", package: "Bytes"),
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesBase64", package: "Bytes"),
+                .product(name: "BytesCrypto", package: "Bytes"),
                 .product(name: "HTTPBytes", package: "HTTPBytes"),
                 .product(name: "FileBytes", package: "Bytes"),
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
@@ -83,7 +87,9 @@ let package = Package(
             name: "SwurlCoreTests",
             dependencies: [
                 "SwurlCore",
+                .product(name: "BytesSockets", package: "Bytes"),
                 .product(name: "Bytes", package: "Bytes"),
+                .product(name: "BytesCrypto", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesTesting", package: "Bytes"),
                 .product(name: "HTTPBytes", package: "HTTPBytes"),
@@ -96,6 +102,7 @@ let package = Package(
                 "SwurlCommand", "SwurlCore",
                 // The program itself, run beside curl (`Parity`).
                 "swurl",
+                .product(name: "BytesSockets", package: "Bytes"),
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesQUICTestSupport", package: "Bytes"),

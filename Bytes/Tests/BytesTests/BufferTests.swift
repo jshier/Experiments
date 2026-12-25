@@ -147,6 +147,84 @@ import Testing
         }
     }
 
+    @Test func outputSpanOverAnArrayKeepsWhatWasWrittenBeforeAnError() {
+        var buffer = [UInt8](repeating: 0, count: 4)
+        #expect(throws: BytesError.mismatch) {
+            try buffer.withOutputRawSpan(overwritingFrom: 1) { output throws(BytesError) in
+                output.append(copying: ([7, 8] as [UInt8]).span)
+                throw .mismatch
+            }
+        }
+        #expect(buffer == [0, 7, 8, 0])
+    }
+
+    /// What 8 bytes of 0xEE are after `body`.
+    private static func bytes(after body: (UnsafeMutableRawBufferPointer) -> Void) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0xEE, count: 8)
+        // Unsafe: the array's memory as a buffer pointer. Safe: used only within the closure.
+        bytes.withUnsafeMutableBytes { unsafe body($0) }
+        return bytes
+    }
+
+    @Test func outputSpanOverABufferPointer() {
+        // Unsafe, here and in the tests below: writes the helper's buffer. Safe: the closure's alone while it runs.
+        let bytes = unsafe Self.bytes { buffer in
+            let (count, room) = unsafe buffer.withOutputRawSpan { output in
+                let room = output.freeCapacity
+                output.append(copying: ([1, 2, 3] as [UInt8]).span)
+                return room
+            }
+            #expect(count == 3)
+            #expect(room == 8)
+        }
+        #expect(bytes == [1, 2, 3, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE])
+    }
+
+    @Test func outputSpanOverABufferPointerAfterInitializedBytes() {
+        let bytes = unsafe Self.bytes { buffer in
+            let (count, before) = unsafe buffer.withOutputRawSpan(initializedCount: 6) { output in
+                let before = output.byteCount
+                output.append(copying: ([1, 2] as [UInt8]).span)
+                return before
+            }
+            #expect(count == 8)
+            #expect(before == 6)
+            // Full from the start: no room, and everything counted.
+            let full = unsafe buffer.withOutputRawSpan(initializedCount: 8) { $0.freeCapacity }
+            #expect(full == (8, 0))
+        }
+        #expect(bytes == [0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 1, 2])
+    }
+
+    @Test func outputSpanOverAnEmptyBufferPointer() {
+        // Unsafe: a buffer with no memory. Safe: nothing is read or written.
+        let empty = unsafe UnsafeMutableRawBufferPointer(start: nil, count: 0)
+        let result = unsafe empty.withOutputRawSpan { $0.freeCapacity }
+        #expect(result == (0, 0))
+    }
+
+    @Test func outputSpanOverABufferPointerWhenItsBodyThrows() {
+        let bytes = unsafe Self.bytes { buffer in
+            var written = 0
+            // The error keeps its type; what was appended before it stays, and `body` can say how much that was.
+            do throws(BytesError) {
+                _ = try unsafe buffer.withOutputRawSpan { output throws(BytesError) in
+                    output.append(copying: ([1, 2, 3] as [UInt8]).span)
+                    written = output.byteCount
+                    throw .mismatch
+                }
+                Issue.record("nothing thrown")
+            } catch {
+                #expect(error == .mismatch)
+            }
+            #expect(written == 3)
+            // The memory takes another span at once.
+            let count = unsafe buffer.withOutputRawSpan { $0.append(9) }.count
+            #expect(count == 1)
+        }
+        #expect(bytes == [9, 2, 3, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE])
+    }
+
     // MARK: - ByteBuffer
 
     @Test func byteBufferFillsAndDrains() {

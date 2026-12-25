@@ -1379,8 +1379,7 @@ struct FanOutSink<Base: ContentSink & ~Copyable>: ContentSink, ~Copyable {
                 held = []
                 retry[entry] = Array(current.dropFirst())
             } else {
-                // Unsafe: the piece's bytes, copied within the call.
-                bytes.withUnsafeBytes { unsafe held.append(contentsOf: $0) }
+                held.append(copying: bytes)
             }
         }
         if !firstSkipped {

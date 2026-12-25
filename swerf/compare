@@ -1,0 +1,103 @@
+#!/bin/bash
+# Times swerf against iperf3 over loopback: client and server of the same program, one after the other, in turns.
+set -euo pipefail
+
+usage() {
+    cat <<USAGE
+Usage: ./compare [--rounds N] [--seconds N] [--server PROGRAM --client PROGRAM]... [CASE...]
+
+Prints, for each case and program, the medians of its rounds: Gbit/s received, milliseconds of processor time for each GB (10^9 bytes)
+at the client and at the server, datagrams lost, and the best round's Gbit/s.
+
+  --rounds N    rounds (default 5)
+  --seconds N   seconds of each test (default 1)
+  --programs L  a list of client:server pairs, by comma (default: iperf3 and .build's swerf, each with itself)
+  --list        the cases
+
+Environment: IPERF3, SWERF: the programs. A quiet machine matters: see Tools/machine.
+USAGE
+}
+
+here=$(cd "$(dirname "$0")" && pwd)
+iperf3=${IPERF3:-$(command -v iperf3 || true)}
+swerf=${SWERF:-$here/.build/out/Products/Release/swerf}
+rounds=5 seconds=1 programs="" names=()
+
+cases="tcp|
+tcp-reverse|-R
+tcp-4|-P 4
+tcp-8|-P 8
+tcp-bidir|--bidir
+tcp-zerocopy|-Z
+tcp-1k|-l 1K
+tcp-1g|-b 1G
+udp|-u -b 0
+udp-1400|-u -b 0 -l 1400
+udp-1400-4|-u -b 0 -l 1400 -P 4
+udp-1400-1g|-u -b 1G -l 1400"
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        --rounds) rounds=$2; shift 2 ;;
+        --seconds) seconds=$2; shift 2 ;;
+        --programs) programs=$2; shift 2 ;;
+        --list) echo "$cases" | tr '|' '\t'; exit ;;
+        -h | --help) usage; exit ;;
+        -*) usage >&2; exit 2 ;;
+        *) names+=("$1"); shift ;;
+    esac
+done
+[ -n "$programs" ] || programs="$iperf3:$iperf3,$swerf:$swerf"
+command -v jq > /dev/null || { echo "compare: jq is missing" >&2; exit 2; }
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/swerf-compare.XXXXXX")
+server=""
+trap '[ -z "$server" ] || kill "$server" 2> /dev/null; rm -r "$work"' EXIT
+
+# One test. Its server runs for it alone, and says when it listens.
+run() { # client, server, arguments
+    local client=$1 program=$2 port=$((20000 + RANDOM % 30000))
+    shift 2
+    "$program" -s -1 -p "$port" --forceflush > "$work/server" 2>&1 &
+    server=$!
+    until grep -q "Server listening" "$work/server" 2> /dev/null; do
+        kill -0 "$server" 2> /dev/null || { cat "$work/server" >&2; exit 1; }
+        perl -e 'select undef, undef, undef, 0.01'
+    done
+    "$client" -c 127.0.0.1 -p "$port" -t "$seconds" -i 0 -J "$@" > "$work/client" || {
+        echo "compare: ${client##*/}:${program##*/} $*: $(jq -r .error "$work/client")" >&2
+        kill "$server" 2> /dev/null || true
+        wait "$server" 2> /dev/null || true
+        server=""
+        return 1
+    }
+    wait "$server" || true
+    server=""
+    # Everything that was received, either way.
+    jq -r '.end as $e | [$e.sum_received, ($e.sum_received_bidir_reverse // {bytes: 0, seconds: 1})] as $r
+        | ([$r[].bytes] | add) as $bytes | $r[0].seconds as $s
+        | [$bytes * 8 / $s / 1e9, $e.cpu_utilization_percent.host_total * $s * 1e10 / $bytes, $e.cpu_utilization_percent.remote_total * $s * 1e10 / $bytes,
+           ($e.sum_received.lost_percent // 0)] | @tsv' "$work/client"
+}
+
+IFS=, read -r -a pairs <<< "$programs"
+printf 'case\tclient:server\tGbit/s\tclient ms/GB\tserver ms/GB\tboth ms/GB\tlost %%\tbest Gbit/s\n'
+while IFS='|' read -r name arguments <&3; do
+    if [ ${#names[@]} -gt 0 ]; then
+        wanted=""
+        for one in "${names[@]}"; do [ "$one" != "$name" ] || wanted=1; done
+        [ -n "$wanted" ] || continue
+    fi
+    for ((round = 0; round < rounds; round++)); do
+        for index in "${!pairs[@]}"; do
+            # shellcheck disable=SC2086 # (The case's arguments are words.)
+            run "${pairs[index]%%:*}" "${pairs[index]#*:}" $arguments >> "$work/$name.$index" || true
+        done
+    done
+    for index in "${!pairs[@]}"; do
+        label="$(basename "${pairs[index]%%:*}"):$(basename "${pairs[index]#*:}")"
+        perl -lane 'push @{$c[$_]}, $F[$_] for 0..3; $c[4][$.-1] = $F[1] + $F[2];
+            END { sub median { my @s = sort { $a <=> $b } @{$_[0]}; $s[$#s / 2] }
+            printf "%s\t%s\t%.2f\t%.1f\t%.1f\t%.1f\t%.2f\t%.2f\n", "'"$name"'", "'"$label"'", median($c[0]), median($c[1]), median($c[2]), median($c[4]), median($c[3]), (sort { $b <=> $a } @{$c[0]})[0] }' "$work/$name.$index"
+    done
+done 3<<< "$cases"

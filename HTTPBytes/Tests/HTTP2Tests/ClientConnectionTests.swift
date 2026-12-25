@@ -149,7 +149,7 @@ enum Server {
     static let preface = settings + settingsAcknowledgment
 
     static func setting(_ id: UInt8, _ value: UInt32) -> [UInt8] { [0, id] + word(value) }
-    static func word(_ value: UInt32) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: value >> (24 - 8 * $0)) } }
+    static func word(_ value: UInt32) -> [UInt8] { big(value, 4) }
     static func literal(_ name: String, _ value: String) -> [UInt8] {
         [0x00, UInt8(name.utf8.count)] + Array(name.utf8) + [UInt8(value.utf8.count)] + Array(value.utf8)
     }
@@ -205,6 +205,21 @@ enum Server {
         var harness = ClientHarness(options: options)
         harness.flush()
         #expect(try harness.sentFrames() == ["SETTINGS false 2=0,4=\(32 << 20),6=\(300 << 10),1=0,5=\(1 << 20)"])
+    }
+
+    /// A request with credentials is cleared once it's sent, and any other stays until something else takes its place.
+    @Test(arguments: [true, false]) func sentCredentials(areFlagged: Bool) throws {
+        var harness = ClientHarness(), fields = HTTPFieldStore()
+        try fields.append(.authorization, value: Array("Bearer secret".utf8).span.bytes, flags: areFlagged ? HTTPFieldStore.neverIndexed : 0)
+        _ = try harness.connection.openStream(
+            method: Array("GET".utf8).span.bytes, scheme: Array("http".utf8).span.bytes, authority: Array("h".utf8).span.bytes,
+            path: Array("/".utf8).span.bytes, fields: fields, endStream: true
+        )
+        // (An address that outlives its span: the connection keeps its memory.)
+        let secret = harness.connection.segment(at: 0).bytes.withUnsafeBytes { $0 }
+        #expect(secret.count > 10 && secret.contains { $0 != 0 })
+        harness.connection.didSend(secret.count)
+        #expect(secret.allSatisfy { $0 == 0 } == areFlagged)
     }
 
     // MARK: - Exchanges, however they arrive

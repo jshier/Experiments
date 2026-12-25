@@ -263,7 +263,7 @@ struct CompactProTests {
     @Test func hostileDirectories() async throws {
         func archive(_ entries: [UInt8], count: Int) -> [UInt8] {
             let covered = [UInt8(count >> 8), UInt8(count & 0xFF), 0] + entries
-            return [1, 1, 0, 0, 0, 0, 0, 8] + withUnsafeBytes(of: (~CRC32.checksum(covered.span.bytes)).bigEndian) { Array($0) } + covered
+            return [1, 1, 0, 0, 0, 0, 0, 8] + big(~CRC32.checksum(covered.span.bytes), 4) + covered
         }
         let file: [UInt8] = [1, 0x61, 1] + [UInt8](repeating: 0, count: 44)
         // A folder of 65,535 with a folder of 65,535 and a file; one of 1 whose folder claims the file after it.

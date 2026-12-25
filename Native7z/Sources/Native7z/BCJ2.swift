@@ -1,15 +1,16 @@
 internal import Bytes
+internal import BytesCompression
 
 /// The BCJ2 coder: x86 code whose call (E8) and jump (E9, 0F 8x) targets were moved to streams of their own, absolute
 /// and big-endian, with a range-coded bit per candidate saying whether it was moved (7-Zip's `Bcj2Dec_Decode`).
 ///
 /// Four inputs: the main stream (the code with targets taken out), the calls' targets, the jumps' targets, and the
 /// range coder's bits. The output interleaves them back, each moved target made relative to the byte after it again.
-final class BCJ2Stream: ByteStream {
-    let main = StreamInput()
-    let calls = StreamInput()
-    let jumps = StreamInput()
-    let rangeCoder = StreamInput()
+package final class BCJ2Stream: ByteStream {
+    package let main = StreamInput()
+    package let calls = StreamInput()
+    package let jumps = StreamInput()
+    package let rangeCoder = StreamInput()
 
     /// The bit models: index 0 for 0F 8x, 1 for E9, 2 + the previous byte for E8. In memory of their own, written
     /// through a pointer (an array here checked its uniqueness at every bit).
@@ -45,7 +46,9 @@ final class BCJ2Stream: ByteStream {
     private var markerPending: UInt8?
     private var remaining = 0
 
-    func reset(size: Int) {
+    package init() {}
+
+    package func reset(size: Int) {
         for index in 0..<(2 + 256) {
             setProbability(index, 1 << 10)
         }
@@ -99,7 +102,7 @@ final class BCJ2Stream: ByteStream {
         return true
     }
 
-    func read(into output: inout OutputRawSpan) throws(SevenZipError) -> Bool {
+    package func read(into output: inout OutputRawSpan) throws(SevenZipError) -> Bool {
         guard remaining > 0 else { return false }
         guard output.freeCapacity > 0 else { return true }
         if !started {
@@ -141,22 +144,16 @@ final class BCJ2Stream: ByteStream {
                 guard try main.fill() else { throw .decoding(.insufficientData, "") }
             }
             let limit = min(output.freeCapacity, remaining)
-            var last = previous
-            let (copied, marker) = try main.consume { span throws(SevenZipError) -> (consumed: Int, result: (Int, UInt8?)) in
-                let count = min(span.byteCount, limit)
-                var index = 0
-                var marker: UInt8?
-                while index < count {
-                    let byte = span.byte(at: index)
-                    index += 1
-                    if byte & 0xFE == 0xE8 || (last == 0x0F && byte & 0xF0 == 0x80) {
-                        marker = byte
-                        break
-                    }
-                    last = byte
-                }
-                output.append(copying: span.extracting(0..<index))
-                return (index, (index, marker))
+            let before = previous
+            let (copied, last, marker) = try main.consume { span throws(SevenZipError) -> (consumed: Int, result: (Int, UInt8, UInt8?)) in
+                let code = span.extracting(0..<min(span.byteCount, limit))
+                let run = X86Calls.nextBranch(in: code, after: before)
+                // The byte before the marker, or the last one without a marker.
+                let last = run > 0 ? code.byte(at: run - 1) : before
+                let marker = run < code.byteCount ? code.byte(at: run) : nil
+                let count = marker == nil ? run : run + 1
+                output.append(copying: code.extracting(0..<count))
+                return (count, (count, last, marker))
             }
             position &+= UInt32(truncatingIfNeeded: copied)
             remaining -= copied

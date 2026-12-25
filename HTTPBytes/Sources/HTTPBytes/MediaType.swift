@@ -21,7 +21,7 @@ public struct HTTPMediaType: ~Escapable {
     @inlinable
     @_lifetime(copy value)
     public init(parsing value: RawSpan) throws(HTTPFieldValueError) {
-        let value = FieldGrammar.trimmed(value)
+        let value = value.trimmingASCIIBlanks()
         let typeEnd = FieldGrammar.tokenEnd(value, from: 0)
         guard typeEnd > 0, typeEnd < value.byteCount, value.byte(at: typeEnd) == 0x2F else { throw .invalidMediaType }
         let subtypeEnd = FieldGrammar.tokenEnd(value, from: typeEnd &+ 1)

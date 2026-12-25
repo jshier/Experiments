@@ -140,8 +140,7 @@ struct OutputSink: ContentSink {
     mutating func piece(_ bytes: RawSpan) -> ContentFlow {
         if holding {
             if held.count + bytes.byteCount <= holdLimit {
-                // Unsafe: the piece's bytes, copied within the call.
-                bytes.withUnsafeBytes { unsafe held.append(contentsOf: $0) }
+                held.append(copying: bytes)
                 return .continue
             }
             // Past the limit: what's held goes out, and the rest streams.

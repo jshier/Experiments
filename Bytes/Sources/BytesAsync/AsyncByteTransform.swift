@@ -188,15 +188,13 @@ extension UnsafeStage where Base: ByteTransform & ~Copyable {
     /// - Returns: The stage's progress (what it wrote is the prefix of `target` it reports), or its error (then
     ///   nothing is counted written).
     func transform(_ source: LentBytes, into target: LentMutableBytes, flush: TransformFlush) -> Result<TransformProgress, Base.Failure> {
-        var output = unsafe OutputRawSpan(buffer: target.buffer, initializedCount: 0)
-        let result: Result<TransformProgress, Base.Failure>
         do throws(Base.Failure) {
-            result = try .success(unsafe pointer.pointee.transform(source.span, into: &output, flush: flush))
+            return try .success(unsafe target.buffer.withOutputRawSpan { output throws(Base.Failure) in
+                try unsafe pointer.pointee.transform(source.span, into: &output, flush: flush)
+            }.result)
         } catch {
-            result = .failure(error)
+            return .failure(error)
         }
-        _ = unsafe output.finalize(for: target.buffer)
-        return result
     }
 }
 

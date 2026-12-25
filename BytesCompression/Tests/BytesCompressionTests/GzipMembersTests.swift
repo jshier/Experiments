@@ -21,17 +21,12 @@ func gzipMember(
     if name != nil { flags |= 8 }
     if comment != nil { flags |= 16 }
     var header: [UInt8] = [0x1F, 0x8B, 8, flags]
-    header += littleEndian(modificationTime, count: 4) + [0, operatingSystem]
-    if let extra { header += littleEndian(UInt32(extra.count), count: 2) + extra }
+    header += little(modificationTime, 4) + [0, operatingSystem]
+    if let extra { header += little(extra.count, 2) + extra }
     if let name { header += Array(name.utf8) + [0] }
     if let comment { header += Array(comment.utf8) + [0] }
-    if headerCRC { header += littleEndian(CRC32.checksum(header.span.bytes), count: 2) }
-    return header + deflated + littleEndian(CRC32.checksum(payload.span.bytes), count: 4) + littleEndian(UInt32(truncatingIfNeeded: payload.count), count: 4)
-}
-
-/// `value`'s low `count` bytes, little-endian.
-func littleEndian(_ value: UInt32, count: Int) -> [UInt8] {
-    (0..<count).map { UInt8(truncatingIfNeeded: value >> UInt32(8 * $0)) }
+    if headerCRC { header += little(CRC32.checksum(header.span.bytes), 2) }
+    return header + deflated + little(CRC32.checksum(payload.span.bytes), 4) + little(payload.count, 4)
 }
 
 /// Bytes' gzip encoding of `data`.

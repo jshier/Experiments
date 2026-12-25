@@ -85,12 +85,9 @@ struct HeadReader: ~Copyable {
                 try decompressor!.decompress(packed, into: &bytes, historyCount: 0).produced
             case .lh1, .lzs, .lz5:
                 // Through the decoder's window, which it fills first.
-                try bytes.withUnsafeMutableBytes { buffer throws(BytesError) in
-                    // Unsafe: an output span over the array's bytes. Safe: finalized before the closure returns, and not used
-                    // after.
-                    var output = unsafe OutputRawSpan(buffer: buffer, initializedCount: 0)
+                try bytes.withOutputRawSpan { output throws(BytesError) in
                     _ = try decompressor!.decompress(packed, into: &output)
-                    return unsafe output.finalize(for: buffer)
+                    return output.byteCount
                 }
             }
             guard count == MacFile.headSize else { return nil }

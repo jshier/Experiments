@@ -13,6 +13,43 @@ swift package --traits SyscallCounting --scratch-path .build-syscalls --disable-
 Tools/bench-table Disk --metric 'wall|Disk syscalls|Malloc' syscalls disk-1
 ```
 
+## 2026-12-25: classic Mac dates without `mktime` (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7–17 from another agent: counts only)
+
+`LocalTimeConverter` (`LocalTimes.swift`) reads wall-clock seconds in the zone and keeps the zone's period around the last one: what
+`DOSTimeConverter` did for ZIP's fields, which now holds one. StuffIt's listing and extraction, MacBinary, AppleSingle, and StuffIt's split
+files keep one each; `Timestamp(macLocal:)` is the same code for a single date.
+
+| | Before | After |
+|---|--:|--:|
+| `Timestamp(macLocal:)`, one at a time, instructions | 31,568 | 4,114 |
+| 20,000 StuffIt entries with 2 dates each, `for entry in archive.entries` | 1,300 M | 53.3 M (39.7 M without dates) |
+| Mallocs of that | 20,000 | 20,000 |
+| `unwrap list` of that archive, the whole process | 1,434 M (the released app's) | 188 M (174.5 M without dates) |
+
+(A scratch program and `time -l`, best of 7 and of 3. The dates are over three years in no order, so most calls look the period up again: the worst
+case. `learn` looks the zone up in place: copying its rules out first took 56.7 M.)
+
+**What `mktime` did with the hours a transition skips or repeats**, against `TimeZoneRules`, at 492,457 wall times round the 28,963 offset
+changes of every zone Foundation names, 1904–2040 (each edge, a second either side, every 10 minutes between):
+
+| | Same | `mktime` later | Earlier | Fails (-1) |
+|---|--:|--:|--:|--:|
+| In no such hour | 202,699 | 42 | | |
+| Repeated | 85,354 | 58,224 | | |
+| Skipped | 138,316 | 1,532 | 428 | 5,862 |
+
+The 42 are Nuuk's (Godthab's) and Scoresbysund's after 2037, past their tables, whose rule libc gets wrong. `TimeZoneRules` agrees with
+`Calendar` at every one. For a repeated hour `mktime` takes the first or the second time depending on the year, in one zone: it stops at whichever its
+binary search meets. New York's, Los Angeles's, Berlin's, London's, and Sydney's skipped hours are all the same in both.
+
+**The reference tools have no rule to follow.** A MacBinary file dated in each hour: `macbinary` takes the first 01:30 of 2022-11-06 in New York and the
+second 02:15 of 2022-10-30 in Berlin; it reads the skipped 02:30 of 2023-03-12 in New York with daylight saving's offset, and Berlin's of 2023-03-26 with
+standard time's. unar gives every date today's offset. So Mac dates keep ZIP's rule (`Calendar`'s).
+
+**Dates that change**: in a repeated hour, those `mktime` took as the second time are now the first (an hour earlier, where the
+change is of an hour); in a skipped hour, those of the zones above where it failed (the wall time was then read as UTC) or chose the other offset.
+And the zone is `TimeZoneRules.current`'s: `TZ` set to a POSIX rule or a path, which `mktime` follows, is ignored, as for ZIP.
+
 ## 2026-12-22, late: sparse files written in stretches (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
 
 A sparse file's pieces with the holes up to 128 KiB between them go in one `pwritev` of up to 4 MiB, the holes as zeros, and are punched 16 to 32 MiB

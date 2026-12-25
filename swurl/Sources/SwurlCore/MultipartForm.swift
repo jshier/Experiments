@@ -477,7 +477,7 @@ private struct FieldParser {
                 var last = position
                 while let byte, byte != UInt8(ascii: ";"), byte != end {
                     position += 1
-                    if !Self.isBlank(byte) { last = position }
+                    if !byte.isASCIIBlank { last = position }
                 }
                 type = start..<last
             } else {
@@ -507,7 +507,7 @@ private struct FieldParser {
                 if byte == UInt8(ascii: "\"") {
                     var hasMore = false
                     while let byte = self.byte, byte != UInt8(ascii: ";"), byte != end {
-                        hasMore = hasMore || !(Self.isBlank(byte) || byte >= 0x0A && byte <= 0x0D)
+                        hasMore = hasMore || !byte.isASCIIWhitespace
                         position += 1
                     }
                     if hasMore { field.warnings.append(Array("Trailing data after quoted form parameter".utf8)) }
@@ -522,7 +522,7 @@ private struct FieldParser {
             position += 1
         }
         var last = position
-        while trimmed, last > start, Self.isBlank(argument[last - 1]) {
+        while trimmed, last > start, argument[last - 1].isASCIIBlank {
             last -= 1
         }
         return Array(argument[start..<last])
@@ -541,9 +541,9 @@ private struct FieldParser {
         do { try FileIO.readAll(file.descriptor, limit: 1 << 26, maximumLineByteCount: 8191, into: &contents) } catch { throw Self.unreadableHeaders }
         for line in contents.split(separator: 0x0A) {
             guard line.count < 8191 else { throw Self.unreadableHeaders }
-            guard let first = line.first(where: { !Self.isBlank($0) }), first != UInt8(ascii: "#") else { continue }
+            guard let first = line.first(where: { !$0.isASCIIBlank }), first != UInt8(ascii: "#") else { continue }
             var end = line.endIndex
-            while end > line.startIndex, Self.isBlank(line[end - 1]) || line[end - 1] == 0x0D {
+            while end > line.startIndex, line[end - 1].isASCIIBlank || line[end - 1] == 0x0D {
                 end -= 1
             }
             guard end > line.startIndex else { continue }
@@ -558,7 +558,7 @@ private struct FieldParser {
     private static var unreadableHeaders: TransferError { TransferError(.failedInitialization, "Failed to read field headers") }
 
     private mutating func skipBlanks() {
-        while let byte, Self.isBlank(byte) {
+        while let byte, byte.isASCIIBlank {
             position += 1
         }
     }
@@ -570,8 +570,6 @@ private struct FieldParser {
         position = end
         return true
     }
-
-    private static func isBlank(_ byte: UInt8) -> Bool { byte == 0x20 || byte == 0x09 }
 
     /// Whether `byte` can't be in `type/subtype`.
     private static func endsType(_ byte: UInt8) -> Bool {

@@ -13,9 +13,9 @@ public import Bytes
 //
 // Variable time: verification handles only public values (the key, the signature, the digest), so the arithmetic
 // branches on them freely (the exponent's bits, the final subtractions, comparisons). Signing has arithmetic of its
-// own, without such branches (RSASigning.swift).
+// own, without such branches (RSASigning.swift), and so has encryption (RSAEncryption.swift).
 
-/// RSA: keys and signatures, PKCS #1 v1.5's and PSS's.
+/// RSA: keys, signatures (PKCS #1 v1.5's and PSS's), and encryption (OAEP and PKCS #1 v1.5).
 ///
 /// ```swift
 /// let key = try RSA.PublicKey(derRepresentation: der)            // SubjectPublicKeyInfo or PKCS #1 RSAPublicKey
@@ -29,11 +29,11 @@ public import Bytes
 /// of factoring, and SHA-1 collisions are practical. Verification allocates nothing and isn't constant-time (it
 /// handles only public values). RSASSA-PSS verification is ``RSA/PublicKey/isValidPSSSignature(_:digest:parameters:)``
 /// (certificates signed with it verify through ``X509Certificate/isSigned(by:)``, as RSA PKCS #1 v1.5 ones do); signing
-/// is ``RSA/PrivateKey``'s. Encryption isn't implemented.
+/// is ``RSA/PrivateKey``'s. Encryption, ``RSA/PublicKey/encrypt(_:padding:)`` and ``RSA/PrivateKey/decrypt(_:padding:)``, is constant-time.
 public enum RSA {
-    /// The hash a PKCS #1 v1.5 signature's digest was made with: the DigestInfo the signature encodes.
+    /// The hash a PKCS #1 v1.5 signature's digest was made with (the DigestInfo the signature encodes), or PSS's, OAEP's, or MGF1's.
     public enum DigestAlgorithm: Sendable, Hashable, CaseIterable {
-        /// SHA-1 (20 bytes). Weak: accept it only for existing signatures.
+        /// SHA-1 (20 bytes). Weak: accept it only for existing signatures. (For OAEP and MGF1, which don't need what's broken, it's still sound.)
         case sha1
         /// SHA-224 (28 bytes).
         case sha224
@@ -378,6 +378,15 @@ package enum RSALimbs {
             words[index] = bytes.integer(at: 0, byteCount: end, .bigEndian)
         }
         return words
+    }
+
+    /// The low `byteCount` bytes of `words`, big-endian, into the start of `output`.
+    @inline(__always)
+    static func write<let n: Int>(_ words: InlineArray<n, UInt64>, byteCount: Int, into output: inout InlineArray<512, UInt8>) {
+        for index in 0..<byteCount {
+            let fromEnd = byteCount &- 1 &- index
+            output[index] = UInt8(truncatingIfNeeded: words[fromEnd &>> 3] &>> UInt64((fromEnd & 7) &* 8))
+        }
     }
 
     /// The limb count the arithmetic uses for a modulus of `bits` bits: the smallest specialization that holds it.
@@ -916,24 +925,24 @@ enum RSAModulus<let limbs: Int> {
     /// x^exponent, out of Montgomery form, into `accumulator`, for base = xR and `plain` = x, and an odd exponent of at
     /// least 3: left to right a bit at a time in Montgomery form, x^(exponent − 1)·R before the last bit, whose product
     /// with the plain x (Montgomery's, times R⁻¹) leaves the domain: no reduction after it (3% of a verification).
-    /// `t` is scratch of 2·`limbs` limbs.
+    /// `t` is scratch of 2·`limbs` limbs. It branches on the exponent, which is public; on x only as `finish` does (which gives values below n).
     @unsafe @inline(__always)
     static func power(_ base: UnsafePointer<UInt64>, plain: UnsafePointer<UInt64>, _ exponent: UInt64, _ modulus: UnsafePointer<UInt64>,
-                      _ inverse: UInt64, _ t: UnsafeMutablePointer<UInt64>, into accumulator: UnsafeMutablePointer<UInt64>) {
+                      _ inverse: UInt64, _ t: UnsafeMutablePointer<UInt64>, into accumulator: UnsafeMutablePointer<UInt64>, finish: RSALimbs.Finish) {
         // Unsafe (throughout): distinct workspace blocks of `limbs` limbs (`t` two of them); the products read their
         // operands before writing their result, so the accumulator is both.
         unsafe accumulator.update(from: base, count: limbs)
         var bit = 62 &- exponent.leadingZeroBitCount
         while bit >= 1 {
-            unsafe square(accumulator, modulus, inverse, t, into: accumulator, finish: .variableTime)
+            unsafe square(accumulator, modulus, inverse, t, into: accumulator, finish: finish)
             if (exponent &>> UInt64(bit)) & 1 == 1 {
-                unsafe multiply(accumulator, base, modulus, inverse, t, into: accumulator, finish: .variableTime)
+                unsafe multiply(accumulator, base, modulus, inverse, t, into: accumulator, finish: finish)
             }
             bit &-= 1
         }
         // Bit 0, set (the exponent is odd).
-        unsafe square(accumulator, modulus, inverse, t, into: accumulator, finish: .variableTime)
-        unsafe multiply(accumulator, plain, modulus, inverse, t, into: accumulator, finish: .variableTime)
+        unsafe square(accumulator, modulus, inverse, t, into: accumulator, finish: finish)
+        unsafe multiply(accumulator, plain, modulus, inverse, t, into: accumulator, finish: finish)
     }
 
     /// x·R mod n in place, R = 2^(64·limbs), for x below n: Montgomery form by long division, x·2⁶⁴ mod n `limbs`
@@ -1075,11 +1084,7 @@ enum RSAModulus<let limbs: Int> {
     @inline(never)
     static func raised(_ signature: RawSpan, _ key: borrowing RSA.PublicKey, into output: inout InlineArray<512, UInt8>) -> Bool {
         guard let result = raised(signature, key) else { return false }
-        let count = key.modulusByteCount
-        for index in 0..<count {
-            let fromEnd = count &- 1 &- index
-            output[index] = UInt8(truncatingIfNeeded: result[fromEnd &>> 3] &>> UInt64((fromEnd & 7) &* 8))
-        }
+        RSALimbs.write(result, byteCount: key.modulusByteCount, into: &output)
         return true
     }
 
@@ -1106,7 +1111,7 @@ enum RSAModulus<let limbs: Int> {
             for index in 0..<limbs {
                 unsafe factor[index] = s[index]
             }
-            unsafe power(base, plain: factor, exponent, n, inverse, t, into: x)
+            unsafe power(base, plain: factor, exponent, n, inverse, t, into: x, finish: .variableTime)
             var value = Limbs(repeating: 0)
             for index in 0..<limbs {
                 value[index] = unsafe x[index]

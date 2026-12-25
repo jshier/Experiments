@@ -17,15 +17,11 @@ struct TLS12Handshake {
     let hasExtendedMasterSecret: Bool
     /// Whether the server said that a CertificateStatus may come (RFC 6066, 8).
     var sendsStatus = false
-    /// The ECDHE secret and this side's public key, from ServerKeyExchange until the certificate is accepted.
-    var exchange: (secret: TLSClientHandshake.SharedSecret, publicKey: [UInt8])?
+    /// This side's public key, from ServerKeyExchange until the certificate is accepted. (The secrets are `TLSHandshakeSecrets`'.)
+    var publicKey: [UInt8]?
     /// The messages so far, for the client's CertificateVerify, which signs them with a hash of its own; nil without an identity, or once the
     /// server hasn't asked.
     var messages: [UInt8]?
-    /// Each side's keys, from this side's last flight on.
-    var keys: (client: TLSTrafficKeys, server: TLSTrafficKeys)?
-    /// What both Finished are made from, until the server's has come.
-    var secret: TLS12MasterSecret?
     /// The session's ID, if the server gave it one, and whether it said that a ticket comes; and that ticket.
     var serverSessionID: [UInt8] = []
     var givesTicket = false
@@ -208,9 +204,8 @@ extension TLSClientHandshake {
         var publicKey: [UInt8] = []
         publicKey.reserveCapacity(group.publicKeyByteCount)
         shares.appendPublicKey(group, to: &publicKey)
-        var secret = try sharedSecret(group, key)
-        tls12?.exchange = (secret, publicKey)
-        secret.clear()
+        secrets.value.sharedSecret12 = try sharedSecret(group, key)
+        tls12?.publicKey = publicKey
         shares.clear()
     }
 
@@ -260,7 +255,7 @@ extension TLSClientHandshake {
     /// This side's flight, once the certificate is accepted: Certificate if one was asked for, empty without one, ClientKeyExchange, and
     /// with a certificate CertificateVerify, all at `.initial`; then Finished, at `.handshake`.
     mutating func exchangeKeys12() throws(TLSAlert) {
-        guard var tls12, var transcript, var exchange = tls12.exchange else { preconditionFailure("ServerKeyExchange came before ServerHelloDone") }
+        guard var tls12, var transcript, let publicKey = tls12.publicKey, secrets.value.sharedSecret12 != nil else { preconditionFailure("ServerKeyExchange came before ServerHelloDone") }
         var flight: [UInt8] = []
         let chosen = chosenIdentity
         if certificateRequested {
@@ -272,17 +267,16 @@ extension TLSClientHandshake {
                 }
             }
         }
-        flight.appendMessage(.clientKeyExchange) { body in body.append(sectionPrefixedBy: UInt8.self) { $0.append(contentsOf: exchange.publicKey) } }
+        flight.appendMessage(.clientKeyExchange) { body in body.append(sectionPrefixedBy: UInt8.self) { $0.append(contentsOf: publicKey) } }
         transcript.add(flight.span.bytes)
         let hash = transcript.hash
-        var secret = tls12.hasExtendedMasterSecret
-            ? TLS12MasterSecret(sharedSecret: exchange.secret.bytes, sessionHash: hash.bytes, suite: tls12.suite)
-            : TLS12MasterSecret(sharedSecret: exchange.secret.bytes, clientRandom: clientRandom, serverRandom: tls12.serverRandom, suite: tls12.suite)
-        defer { secureZero(&secret) }
-        exchange.secret.clear()
-        tls12.exchange?.secret.clear()
-        self.tls12?.exchange?.secret.clear()
-        tls12.keys = secret.keys(clientRandom: clientRandom, serverRandom: tls12.serverRandom)
+        secrets.value.masterSecret12 = tls12.hasExtendedMasterSecret
+            ? TLS12MasterSecret(sharedSecret: secrets.value.sharedSecret12!.bytes, sessionHash: hash.bytes, suite: tls12.suite)
+            : TLS12MasterSecret(
+                sharedSecret: secrets.value.sharedSecret12!.bytes, clientRandom: clientRandom, serverRandom: tls12.serverRandom, suite: tls12.suite
+            )
+        forget(&secrets.value.sharedSecret12)
+        secrets.value.setKeys12(serverRandom: tls12.serverRandom, clientRandom: clientRandom)
         if let chosen, let messages = tls12.messages {
             // RFC 5246, 7.4.8: every message so far, these included. (The master secret's hash ends before it, RFC 7627, 3.)
             let start = flight.count, content = messages + flight
@@ -292,11 +286,10 @@ extension TLSClientHandshake {
         tls12.messages = nil
         var finished: [UInt8] = []
         let flightHash = transcript.hash
-        let verifyData = secret.verifyData(isClient: true, transcriptHash: flightHash.bytes)
+        let verifyData = secrets.value.masterSecret12!.verifyData(isClient: true, transcriptHash: flightHash.bytes)
         finished.appendMessage(.finished) { $0.append(copying: verifyData.span.bytes) }
         transcript.add(finished.span.bytes)
-        tls12.secret = secret
-        tls12.exchange = nil
+        tls12.publicKey = nil
         initialOutput.append(contentsOf: flight)
         handshakeOutput.append(contentsOf: finished)
         state = tls12.givesTicket ? .ticket12 : .finished12

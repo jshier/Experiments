@@ -1,4 +1,5 @@
 import Bytes
+import BytesTestSupport
 
 /// Hand-made RAR5 archives with valid header CRCs, and a tiny RAR5 encoder for runs of zeros (the review's probe,
 /// ported): what's built is what the tests say, with no data checked in.
@@ -12,17 +13,8 @@ enum RarBuilder {
         return out
     }
 
-    static func le32(_ value: UInt32) -> [UInt8] {
-        var out: [UInt8] = []
-        out.append(value, as: Byte4.self, .littleEndian)
-        return out
-    }
-
-    static func le64(_ value: UInt64) -> [UInt8] {
-        var out: [UInt8] = []
-        out.append(value, as: Byte8.self, .littleEndian)
-        return out
-    }
+    static func le32(_ value: UInt32) -> [UInt8] { little(value, 4) }
+    static func le64(_ value: UInt64) -> [UInt8] { little(value, 8) }
 
     /// A header: its CRC, size, type, flags, extra and data sizes, fields, extra area, then its data area (`nil`: none).
     static func header(type: UInt64, flags: UInt64 = 0, fields: [UInt8], extra: [UInt8] = [], data: [UInt8]? = nil) -> [UInt8] {

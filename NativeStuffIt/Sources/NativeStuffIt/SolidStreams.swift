@@ -1,4 +1,5 @@
 import BytesAsync
+package import BytesCrypto
 package import Disk
 import Synchronization
 
@@ -135,7 +136,7 @@ import Synchronization
     /// The stream of `fork`, decoded: by this writer with `reader` if no one has started it, else once the writer that
     /// did is done; `nil` if it isn't shared (the fork decodes alone).
     package nonisolated(nonsending) func decoded(
-        for fork: StuffItFork, in archive: StuffItArchive, reader: inout ForkReader, password: [UInt8]?
+        for fork: StuffItFork, in archive: StuffItArchive, reader: inout ForkReader, password: SecretBytes?
     ) async -> Decoded? {
         guard fork.stream >= 0 else { return nil }
         let index = Int(fork.stream)
@@ -187,7 +188,7 @@ import Synchronization
     }
 
     /// Decodes stream `index` whole into new memory, stopping at its first error.
-    nonisolated(nonsending) func decode(_ index: Int, in archive: StuffItArchive, reader: inout ForkReader, password: [UInt8]?) async -> Decoded {
+    nonisolated(nonsending) func decode(_ index: Int, in archive: StuffItArchive, reader: inout ForkReader, password: SecretBytes?) async -> Decoded {
         guard let whole = wholeStreams[index] else { return unsafe Decoded(base: nil, count: 0, error: .invalidHeader("a stream")) }
         // Unsafe: the stream's memory. Safe: `whole.size` bytes, filled below only up to that size; freed once, by the
         // stream's last file or the deinit.

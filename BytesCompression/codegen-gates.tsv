@@ -34,6 +34,8 @@ BytesCompression	LZXDecoder\.decodeRun\(	vector128,ldr,str	-	LZX match copies: 1
 BytesCompression	LZXDecoder\.decodeRun\(	-	blr	LZX symbol loop: no indirect calls
 BytesCompression	LZXDecoder\.swapWords\(	vector128,rev16.16b	bl	LZX frames' words swapped 16 bytes at a time
 BytesCompression	LZXDecoder\.restoreCalls\(	vector128,cmeq	-	LZX E8 translation: a 16-byte scan for the opcode bytes
+BytesCompression	X86Calls\.next\(	vector128,cmeq	bl,blr	7z's BCJ: a 16-byte scan for E8 and E9
+BytesCompression	X86Calls\.nextBranch\(	vector128,cmeq	bl,blr	7z's BCJ2: a 16-byte scan for E8, E9, and 0F 8x
 BytesCompression	QuantumDecoder\.decodeFrame\(	vector128,ldr,str	-	Quantum match copies: 16-byte moves (the model search, cmhi and addv, is in the outer loop, which a require can't check)
 BytesCompression	QuantumDecoder\.decodeFrame\(	-	blr	Quantum symbol loop: no indirect calls
 BytesCompression	CompactProDecoder\.decodeSymbols\(	vector128,ldr,str	-	Compact Pro match copies: 16-byte moves

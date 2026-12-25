@@ -510,10 +510,16 @@ public enum P521 {
         /// dG.
         public let publicKey: PublicKey
 
+        /// Clears d (and the public key with it) with a store the optimizer keeps: once the key is of no use any more. It can't be used afterwards; copies
+        /// of it aren't reached, so don't make any. What an operation with the key leaves on the stack is cleared by the operation.
+        public mutating func wipe() { secureZero(&self) }
+
         /// A random key from the system's secure generator.
         public init() {
-            var generator = SystemRandomNumberGenerator()
-            self.init(using: &generator)
+            self = erasingDeadStack {
+                var generator = SystemRandomNumberGenerator()
+                return Self(using: &generator)
+            }
         }
 
         static var curveIdentifier: ASN1ObjectIdentifier { .secp521r1 }
@@ -525,7 +531,9 @@ public enum P521 {
         ///
         /// - Parameter bytes: 66 bytes.
         /// - Throws: ``BytesError/invalidValue`` for another length, or d of 0 or n or more.
-        public init(rawRepresentation bytes: RawSpan) throws(BytesError) { try self.init(scalar: bytes) }
+        public init(rawRepresentation bytes: RawSpan) throws(BytesError) {
+            self = try erasingDeadStack { () throws(BytesError) in try Self(scalar: bytes) }
+        }
 
         init(scalar bytes: RawSpan) throws(BytesError) {
             let (scalar, point) = try withDataIndependentTiming { () throws(BytesError) -> (InlineArray<9, UInt64>, (x: P521Field, y: P521Field)) in
@@ -544,27 +552,31 @@ public enum P521 {
         /// - Parameter x963Representation: 199 bytes.
         /// - Throws: ``BytesError/invalidValue`` for another length, d out of range, or a point that isn't dG.
         public init(x963Representation: RawSpan) throws(BytesError) {
-            try self.init(x963: x963Representation)
+            self = try erasingDeadStack { () throws(BytesError) in try Self(x963: x963Representation) }
         }
 
         /// A key from DER: SEC 1's ECPrivateKey or PKCS #8's PrivateKeyInfo.
         ///
         /// - Parameter der: The DER.
         /// - Throws: ``BytesError`` for malformed DER, another curve, d out of range, or a mismatched public key.
-        public init(derRepresentation der: RawSpan) throws(BytesError) { try self.init(der: der) }
+        public init(derRepresentation der: RawSpan) throws(BytesError) {
+            self = try erasingDeadStack { () throws(BytesError) in try Self(der: der) }
+        }
 
         /// A key from PEM: an "EC PRIVATE KEY" or a "PRIVATE KEY" block.
         ///
         /// - Parameter pem: The PEM text.
         /// - Throws: ``BytesError`` for a missing block, bad Base64, or what ``init(derRepresentation:)`` throws.
-        public init(pemRepresentation pem: String) throws(BytesError) { try self.init(pem: pem) }
+        public init(pemRepresentation pem: String) throws(BytesError) {
+            self = try erasingDeadStack { () throws(BytesError) in try Self(pem: pem) }
+        }
 
         /// Throws unless `encoded` (an X9.63 point) is this key's public key.
         func checkPublicKey(_ encoded: RawSpan) throws(BytesError) {
             guard try PublicKey(x963Representation: encoded) == publicKey else { throw .invalidValue }
         }
 
-        /// d, big-endian: 66 bytes.
+        /// d, big-endian: 66 bytes: the caller's to clear (``secureZero(_:)-([UInt8])``).
         public var rawRepresentation: [UInt8] { raw }
 
         /// Calls `body` with d (66 bytes, big-endian) in a buffer cleared afterwards.
@@ -583,17 +595,21 @@ public enum P521 {
             return try body(output.bytes)
         }
 
-        /// SEC 1's ECPrivateKey DER, with the named curve and the public key.
-        public var derRepresentation: [UInt8] { sec1 }
+        /// SEC 1's ECPrivateKey DER, with the named curve and the public key: the caller's to clear.
+        public var derRepresentation: [UInt8] { erasingDeadStack { sec1 } }
 
-        /// An "EC PRIVATE KEY" PEM block of ``derRepresentation``.
-        public var pemRepresentation: String { pem }
+        /// An "EC PRIVATE KEY" PEM block of ``derRepresentation``. A `String`: nothing can clear it.
+        public var pemRepresentation: String { erasingDeadStack { pem } }
 
         /// ECDH: the x coordinate of d·Q. Constant-time in d. Allocates nothing.
         ///
         /// - Parameter publicKey: The other party's key.
-        /// - Returns: The shared secret: 66 bytes, big-endian.
+        /// - Returns: The shared secret: 66 bytes, big-endian, the caller's to clear.
         public func sharedSecret(with publicKey: PublicKey) -> InlineArray<66, UInt8> {
+            erasingDeadStack { product(with: publicKey) }
+        }
+
+        private func product(with publicKey: PublicKey) -> InlineArray<66, UInt8> {
             var secret = InlineArray<66, UInt8>(repeating: 0)
             var span = secret.mutableSpan
             var bytes = MutableRawSpan(mutating: &span)
@@ -638,6 +654,10 @@ public enum P521 {
         ///   - additionalData: Bytes mixed into the nonce.
         /// - Returns: The signature.
         public func signature<H: HashFunction>(digest: RawSpan, hashedWith hash: H.Type, additionalData: RawSpan = RawSpan()) -> Signature {
+            erasingDeadStack { signed(digest: digest, hashedWith: hash, additionalData: additionalData) }
+        }
+
+        private func signed<H: HashFunction>(digest: RawSpan, hashedWith _: H.Type, additionalData: RawSpan) -> Signature {
             let e = P521Encoding.digestScalar(digest)
             return withDataIndependentTiming {
                 var nonces = withRaw { x in DeterministicNonces<P521Scalar, H, 66>(privateKey: x, digest: e, additionalData: additionalData) }

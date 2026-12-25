@@ -334,6 +334,7 @@ extension ArchiveStorage {
             var bytes: [UInt8] = []
             bytes.reserveCapacity(catalog.size(index).map { Int(clamping: $0) } ?? 0)
             var checksum = plan.verifies ? checksum(index) : .none
+            defer { checksum.wipe() }
             var more = true
             while more {
                 if Task.isCancelled { throw .cancelled }
@@ -499,6 +500,7 @@ extension ArchiveStorage {
             window.skip(to: offset)
         }
         var checksum = plan.verifies && !sought ? checksum(source) : .none
+        defer { checksum.wipe() }
         var more = true
         var outcome = ContentWindow.Outcome.continue
         while more, outcome == .continue {

@@ -38,8 +38,7 @@ import Testing
 
         mutating func piece(_ piece: RawSpan) -> ContentFlow {
             if stopped { callsAfterStop.append("piece") }
-            // Unsafe: the piece's bytes, copied within the call.
-            piece.withUnsafeBytes { unsafe events[events.count - 1].bytes.append(contentsOf: $0) }
+            events[events.count - 1].bytes.append(copying: piece)
             return .continue
         }
 
@@ -319,8 +318,8 @@ extension ContentsLinkRegressionTests {
 
     /// A ZIP of `members` (stored, Unix modes: links are links); hard links aren't ZIP's.
     static func zip(_ members: [Member]) -> [UInt8] {
-        func le16(_ value: Int) -> [UInt8] { [UInt8(value & 0xFF), UInt8(value >> 8 & 0xFF)] }
-        func le32(_ value: UInt32) -> [UInt8] { (0..<4).map { UInt8(value >> ($0 * 8) & 0xFF) } }
+        func le16(_ value: Int) -> [UInt8] { little(value, 2) }
+        func le32(_ value: UInt32) -> [UInt8] { little(value, 4) }
         var out: [UInt8] = []
         var central: [UInt8] = []
         for member in members {

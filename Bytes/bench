@@ -15,7 +15,7 @@
 # builds change: CryptoBenchmarks' ciphers and hashes among them; the codecs' rows are BytesCompression's,
 # ../BytesCompression/bench) unless given a --filter of their own; `--filter '.*'` runs every row.
 # One suite: `--target CryptoBenchmarks` (or BytesBenchmarks, Base64Benchmarks).
-# Use this rather than plain `swift package --disable-sandbox benchmark`, which also runs CryptoTiming and fails.
+# Use this rather than plain `swift package --disable-sandbox benchmark`, which also runs CryptoTiming and SecretScan and fails.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -53,8 +53,9 @@ if [ "$build" != optimized ]; then
 fi
 
 # package-benchmark runs every executable target in Benchmarks/ as a suite: CryptoTiming (ct-check's driver, which
-# needs an operation) and CryptoTables (the curve tables' generator) aren't suites.
-skips=(--skip-target CryptoTiming --skip-target CryptoTables)
+# needs an operation), SecretScan (which searches memory for leftover secrets), and CryptoTables (the curve tables'
+# generator) aren't suites.
+skips=(--skip-target CryptoTiming --skip-target SecretScan --skip-target CryptoTables)
 
 # (Bash 3.2 calls an empty array unbound under `set -u`.)
 exec swift package ${options[@]+"${options[@]}"} --disable-sandbox benchmark "$@" "${skips[@]}" ${filters[@]+"${filters[@]}"}

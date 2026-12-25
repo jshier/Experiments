@@ -242,7 +242,7 @@ struct LZ4FrameDecoderTests {
         Self.fixDescriptorChecksum(&frame)
         for (bytes, stored) in blocks {
             let size = UInt32(bytes.count) | (stored ? 0x8000_0000 : 0)
-            frame += (0..<4).map { UInt8(truncatingIfNeeded: size >> (8 * $0)) } + bytes
+            frame += little(size, 4) + bytes
         }
         return frame + [0, 0, 0, 0]
     }

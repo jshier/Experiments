@@ -70,6 +70,7 @@ let package = Package(
                 .product(name: "BytesCompression", package: "BytesCompression"),
                 .product(name: "BytesCrypto", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
+                .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "MQTT", package: "MQTT"),
                 .product(name: "PlatformExecutors", package: "swift-platform-executors"),
             ],

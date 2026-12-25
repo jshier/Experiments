@@ -59,6 +59,9 @@ public enum FileIO {
     /// What tells a file from another, and from itself after someone wrote to it.
     public struct Identity: Equatable, Sendable {
         var device: Int64, inode: UInt64, size: Int64, seconds: Int, nanoseconds: Int
+
+        /// The file's size.
+        public var byteCount: Int64 { size }
     }
 
     /// The regular file at `path`, or `nil` if there's none.

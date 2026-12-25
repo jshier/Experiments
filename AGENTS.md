@@ -19,7 +19,7 @@ Independent experiments, each its own SwiftPM package (no root package):
 
 | Project | What | Record |
 |---|---|---|
-| `Bytes` | Span-based binary reading/writing (bit and byte cursors, bit fields, records), SIMD scanning (`ByteLanes`, NEON via `CBytesNEON`), checksums, buffers; `BytesBase64`; `BytesAsync` (async pipelines and the waiting primitives Disk, NativeAEA, NativeZip share); `BytesMacros`; `BytesFoundation`; `BytesCrypto` (AEADs on ARM's AES/PMULL, hashes, KDFs, TLS 1.3, P-256/P-384, HPKE, X25519, RSA, DER/PEM/X.509); `BytesTLS` (a TLS client without I/O, certificate validation) and `BytesQUIC` (a QUIC v1 client without I/O) | `Benchmarks/RESULTS.md`, `RESULTS-*.md` |
+| `Bytes` | Span-based binary reading/writing (bit and byte cursors, bit fields, records), SIMD scanning (`ByteLanes`, NEON via `CBytesNEON`), checksums, buffers; `BytesBase64`; `BytesAsync` (async pipelines and the waiting primitives Disk, NativeAEA, NativeZip share); `BytesMacros`; `BytesFoundation`; `BytesCrypto` (AEADs on ARM's AES/PMULL, hashes, KDFs, TLS 1.3, P-256/P-384, HPKE, X25519, RSA, DER/PEM/X.509); `BytesTLS` (a TLS client without I/O, certificate validation) and `BytesQUIC` (a QUIC v1 client without I/O); `BytesJSON` (JSON read from a vectorized index, and written); `BytesSockets` (kqueue, datagrams in batches, addresses, lookups, threads); `BytesCommandLine` (`getopt_long`'s reading, before swift-argument-parser's) | `Benchmarks/RESULTS.md`, `RESULTS-*.md` |
 | `BytesCompression` | The codecs: DEFLATE/zlib/gzip, Brotli, Zstandard (and encoding at levels 1–4), LZMA/LZMA2/xz/lzip, bzip2, RAR, LHA, PKZIP 1's (Shrink, Reduce, Implode), StuffIt's, Apple's LZFSE/LZVN/LZ4/LZBITMAP/LZRAVEN; containers' identifiers mapped to formats, `Compressor`, `ChunkedDecompressor`, `PBZ`; `BytesCompressionAsync` (`ParallelBlockDecoder`); `BytesReferenceCodecs` | `RESULTS.md`, `Benchmarks/RESULTS-*.md` |
 | `MQTT` | MQTT 5 packets on Bytes | `Benchmarks/RESULTS.md` |
 | `SocketStream` | MQTT over sockets with a PR toolchain's I/O, compressed and TLS-encrypted through Bytes pipelines | `RESULTS.md` |
@@ -37,6 +37,8 @@ Independent experiments, each its own SwiftPM package (no root package):
 | `Disk` | Writing extracted trees (contained paths, staging, writers, `decmpfs`, metadata, quarantine, progress), `MappedFile`/`InputFile`/`OutputFile`, explicit `close()` | `RESULTS.md`, `ARCHITECTURE.md` |
 | `HTTPBytes` | HTTP/1.1, HTTP/2, HTTP/3 framing and fields, no allocations per message; URLs as curl reads them (`HTTPURL`), HTTP/2 and HTTP/3 client connections without I/O; benchmarks are their own package | `RESULTS.md`, `WRITEUP.md` |
 | `swurl` | curl in Swift: HTTP/1.1, HTTP/2, HTTP/3, TLS 1.3 and 1.2 on HTTPBytes, BytesTLS, and BytesQUIC, with curl's command line, output, messages, and exit codes, compared case by case with brew's curl (`Tests/…/Parity*.swift`); tests on loopback, `mise run test` starts a Firewalk; `./compare` times it against both curls, wget, xh, and nscurl, `mise run libraries` its client against libcurl, URLSession, and AsyncHTTPClient (both on `./servers`' nginx); its argument-parser is NativeArchives' (a mirror to set on a new clone: `ARCHITECTURE.md`) | `RESULTS.md`, `ARCHITECTURE.md` |
+| `swerf` | iperf3 in Swift, client and server, speaking its protocol with its options, output, messages, and exit codes, on BytesSockets and BytesJSON; compared with brew's iperf3 in both roles by its tests; `mise run compare` times both over loopback, `mise run bench` checks the allocation gates (`Benchmarks`, its own package); argument-parser as swurl's | `RESULTS.md`, `ARCHITECTURE.md` |
+| `swing` | macOS' ping in Swift: its options, output, messages, and exit codes, compared line by line with `/sbin/ping` by its tests (`SWING_NETWORK=1` for those beyond loopback); a run without its socket is `SwingCore`'s `PingSession`; `mise run bench` checks that a packet allocates nothing | `RESULTS.md`, `ARCHITECTURE.md` |
 | `Unwrap` | macOS app (TCA26, Xcode project; Nunarchiver until 1.1) replacing Archive Utility, embedding the `unwrap` tool (`Contents/Helpers/unwrap`, installed from Settings); build, test, version, archive, notarize, measure, and draw its icons with its mise tasks (`Unwrap/mise.toml`: `mise run build`, `test`, `version`, `archive`, `notarize`, `publish`, `bench`, `icons`; notarizing uploads to Apple and publishing makes a public GitHub release on jshier/Unwrap and pushes the casks in jshier/homebrew-tap (`~/Code/Unwrap`, `~/Code/homebrew-tap`): both the user's call; `bench` and any launch of the app pass `--args -RevealsExpandedItems NO`, else a Finder window per archive) | `RESULTS.md`; `COMPARISONS.md` (`mise run compare`: the CLI against the release and every other tool) |
 | `BinaryParsingComparison` | Bytes vs swift-binary-parsing | `RESULTS.md`, `COMPARISON.md` |
 | `CryptoComparison` | BytesCrypto vs CryptoKit, Security, CommonCrypto, BoringSSL, swift-crypto on BoringSSL (with and without assembly) | `RESULTS.md` |
@@ -122,7 +124,8 @@ package's `.benchmarkBaselines/`, allocation thresholds in `Thresholds/`.
   change set, after tests pass; then only `swift build --build-tests` per package (and Unwrap's `mise run
   build`), no warnings. Never while another agent edits the tree. Agents format the files they changed before reporting. Known
   traps: `redundantParens` turns `!(unsafe f())` into unparseable `!unsafe f()` (write `unsafe !f()`); `redundantSelf`
-  can drop a TCA26 `@FeatureEnvironment` `self.` (`// swiftformat:disable:next redundantSelf`). Bug reports:
+  can drop a TCA26 `@FeatureEnvironment` `self.` (`// swiftformat:disable:next redundantSelf`);
+  `docCommentsBeforeModifiers` breaks an enum's `case a, required` with a documented case after it. Bug reports:
   `~/Scratch/swiftformat-bugs.noindex/`. The `isEmpty` rule is off: write `isEmpty` yourself where it's cheaper than
   `count == 0` (a collection whose `count` walks or computes), and measure when unsure.
 - **Edit/Write for file changes**, not `sed -i` or scripts; jq for JSON, yq for XML/YAML/TOML, no inline Python; never
@@ -198,6 +201,7 @@ One line each; the reference is `Tools/README.md`.
 | `swiftc-target PKG TARGET -- ARGS` | A target's exact `swiftc` command plus yours: SIL, IR, assembly with real flags |
 | `calls FILE\|--target … PATTERN [--callee REGEX] [--sum] [--branches \| --loads]` | Static call sites per caller and callee; exit 1 when nothing matches (that's the answer to "no `swift_retain`"); `--branches`: conditional branches and their direction, constant-time code's review list; `--loads`: loads whose address could depend on data (`table indexed`: a lookup table, the cache-timing leak counts can't see; gate with `--callee 'table indexed'`) |
 | `ct-check --variant V… -- PROGRAM ARGS`, `ct-check --gates FILE -- PROGRAM '{op}' … '{}' … '{per}'` | Constant time by counts: a program's retired instructions per secret (`{}` in ARGS), minimum of repeats, against the noise; Bytes' `CryptoTiming` is the driver; `--gates` runs a list (`Bytes/ct-gates.tsv`: every secret-key operation), exit 1 on any difference |
+| `SecretScan [--strict] [--addresses] [OPERATION…]` (Bytes: `swift run -c release SecretScan`) | What an operation leaves of its secrets in the process's memory, compiler's copies included; exit 1 for anything on the heap, with `--strict` on a dead stack too. A new operation on a secret gets a row |
 | `sil-trace` | SIL instructions matching MATCH after every pass that changed them |
 | `mca` | llvm-mca on the loop `loops` finds; a lower bound (Apple models derive from Cyclone) |
 | `bn` | Binary Ninja's MCP server from the shell; `loop-il` prints loops' IL |
@@ -341,7 +345,9 @@ without special cases. The decisions and their reasons: `BytesCompression/ARCHIT
   is Bytes' `BitRegister<MostSignificantFirst|LeastSignificantFirst>`, canonical Huffman codes with lenient lengths
   `HuffmanTable.CanonicalCode` (`.firstPlace` or `.invalid` for codes past the used symbols, as the reference tool
   does), with literal pairs `PairedCodeTable` (RAR's, LHA's, LZX's); CRCs of 64 bytes and up fold with Bytes' `CRCFold`;
-  secrets are cleared with BytesCrypto's `secureZero`, a hash chosen at run time is its `HashAlgorithm`, a certificate's key its
+  secrets are cleared with BytesCrypto's `secureZero`, and kept in what clears itself: `SecretBytes` (any length, shared), `SecretBox` (a value, shared),
+  `SecretCell` (a value in place in a `~Copyable` owner, which then has no `deinit`); an operation on a private key or password ends with `erasingDeadStack`, checked with Bytes'
+  `SecretScan`; a hash chosen at run time is its `HashAlgorithm`, a certificate's key its
   `VerificationKey`; whole files read, replaced, or listed on the calling thread Bytes' `FileBytes`; decimal, hexadecimal, and
   case-ignoring ASCII and `IPAddress` Bytes'; percent-encoding and host trimming HTTPBytes' `HTTPPercentEncoding` and `HTTPHost`;
   keys and checksums BytesCrypto's (BLAKE2 keyed, `AES.CBCDecryptor`, `PBKDF2.Chain`). A second copy of any of

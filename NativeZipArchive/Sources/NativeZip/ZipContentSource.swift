@@ -1,5 +1,6 @@
 internal import Bytes
 internal import BytesAsync
+internal import BytesCrypto
 import Disk
 
 /// One archive's part of an extraction, shared by its jobs: what a writer needs to decode an entry.
@@ -7,7 +8,8 @@ final class ArchiveJob: Sendable {
     let archive: ZipArchive
     /// The entries being extracted (the caller's selection): jobs name them by index.
     let entries: [ZipEntry]
-    let password: String?
+    /// The password's UTF-8, made once for the extraction and cleared when it's over.
+    let password: SecretBytes?
     /// Where the archive's entries go in the destination, with a trailing `/` (empty: the destination itself).
     let prefix: String
     /// ``ZipExtractionOptions/beforeWrite``.
@@ -18,7 +20,7 @@ final class ArchiveJob: Sendable {
     init(archive: ZipArchive, entries: [ZipEntry], password: String?, prefix: String, beforeWrite: (@Sendable (Int) async -> Void)? = nil) {
         self.archive = archive
         self.entries = entries
-        self.password = password
+        self.password = password.map(SecretBytes.init(utf8Of:))
         self.prefix = prefix
         self.beforeWrite = beforeWrite
         readsWhole = entries.count >= archive.entries.count
@@ -101,13 +103,14 @@ struct ZipContentSource: ContentSource {
         // The writer's own decoder (`WriterLocal`: no other writer touches its slot).
         let decoder = decoders.slot(for: output)
         decoder.value.readsWhole = job.readsWhole
+        if entry.isEncrypted { decoder.value.keptPassword = job.password }
         try rethrowing(as: { EntryError<ZipError>.source($0) }) { () throws(ZipError) in
             if let cut {
-                try decoder.value.beginEntry(cut, entry: entry, password: job.password)
+                try decoder.value.beginEntry(cut, entry: entry, password: nil)
             } else {
                 // The mapping outlives the entry: `job.archive` keeps it for the extraction (the job outlives the write: the
                 // queue holds it until `release`).
-                try decoder.value.beginEntry(of: part ?? archive.file, payload, entry: entry, password: job.password)
+                try decoder.value.beginEntry(of: part ?? archive.file, payload, entry: entry, password: nil)
             }
         }
         defer { decoder.value.endEntry() }

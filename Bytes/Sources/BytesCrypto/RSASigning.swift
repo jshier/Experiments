@@ -22,26 +22,36 @@ public extension RSA {
     /// ```swift
     /// let key = try RSA.PrivateKey(derRepresentation: der)       // PKCS #1 or PKCS #8
     /// let signature = try key.pssSignature(for: message, parameters: .init(digestAlgorithm: .sha256))
+    /// let message = try key.decrypt(ciphertext, padding: .oaep(hash: .sha256))
     /// ```
     ///
     /// Moduli of 2048 to 4096 bits, two primes of at most half the modulus' 64-bit limbs each.
+    ///
+    /// Copies share one allocation for what's secret, cleared when the last goes; what reading a key or signing leaves on the stack is cleared too.
     struct PrivateKey: Sendable {
+        /// The primes and what's computed from them.
+        struct Secret: BitwiseCopyable {
+            /// p, q, dp, dq, qinv (q⁻¹ mod p), R² mod p and R² mod q (R = 2^(64·primeLimbCount)), least significant limb
+            /// first.
+            let p: InlineArray<32, UInt64>
+            let q: InlineArray<32, UInt64>
+            let dp: InlineArray<32, UInt64>
+            let dq: InlineArray<32, UInt64>
+            let qInverse: InlineArray<32, UInt64>
+            let pRSquared: InlineArray<32, UInt64>
+            let qRSquared: InlineArray<32, UInt64>
+            /// −p⁻¹ and −q⁻¹ mod 2⁶⁴.
+            let pNegativeInverse: UInt64
+            let qNegativeInverse: UInt64
+            /// SHA-256 of d, in as many bytes as the modulus: what PKCS #1 v1.5's implicit rejection makes its messages from.
+            let exponentDigest: InlineArray<32, UInt8>
+        }
+
         /// (n, e).
         public let publicKey: PublicKey
         /// p's and q's limbs: 16, 24, or 32.
         let primeLimbCount: Int
-        /// p, q, dp, dq, qinv (q⁻¹ mod p), R² mod p and R² mod q (R = 2^(64·primeLimbCount)), least significant limb
-        /// first.
-        let p: InlineArray<32, UInt64>
-        let q: InlineArray<32, UInt64>
-        let dp: InlineArray<32, UInt64>
-        let dq: InlineArray<32, UInt64>
-        let qInverse: InlineArray<32, UInt64>
-        let pRSquared: InlineArray<32, UInt64>
-        let qRSquared: InlineArray<32, UInt64>
-        /// −p⁻¹ and −q⁻¹ mod 2⁶⁴.
-        let pNegativeInverse: UInt64
-        let qNegativeInverse: UInt64
+        let secret: SecretBox<Secret>
 
         /// A key from DER: PKCS #1's RSAPrivateKey, or PKCS #8's PrivateKeyInfo naming `rsaEncryption`.
         ///
@@ -49,7 +59,12 @@ public extension RSA {
         /// - Throws: ``BytesError`` for malformed DER, another algorithm, a multi-prime key, or values that don't make
         ///   a key this type supports (p·q ≠ n, exponents out of range, primes too large).
         public init(derRepresentation der: RawSpan) throws(BytesError) {
-            self = try parseDER(der, .sequence) { sequence throws(BytesError) in
+            self = try erasingDeadStack { () throws(BytesError) in try Self.read(der) }
+        }
+
+        /// The key in `der`. What this leaves on the stack is its caller's to clear.
+        private static func read(_ der: RawSpan) throws(BytesError) -> Self {
+            try parseDER(der, .sequence) { sequence throws(BytesError) in
                 let version = try sequence.readASN1SmallInteger()
                 if sequence.nextASN1Tag == .integer {
                     guard version == 0 else { throw .invalidValue }
@@ -79,26 +94,16 @@ public extension RSA {
         /// - Parameter pem: The PEM text.
         /// - Throws: What ``PEM`` and ``init(derRepresentation:)`` throw.
         public init(pemRepresentation pem: String) throws(BytesError) {
-            var documents = try PEM.decodeAll(pem, label: "RSA PRIVATE KEY")
-            defer {
-                for index in documents.indices {
-                    secureZero(&documents[index])
-                }
-            }
-            if let der = documents.first {
-                try self.init(derRepresentation: der.span.bytes)
-            } else {
-                var der = try PEM.decode(pem, label: "PRIVATE KEY")
-                defer { secureZero(&der) }
-                try self.init(derRepresentation: der.span.bytes)
+            self = try erasingDeadStack { () throws(BytesError) in
+                try PEM.withSecret(pem, label: "RSA PRIVATE KEY", or: "PRIVATE KEY") { der, _ throws(BytesError) in try Self.read(der) }
             }
         }
 
         /// RSAPrivateKey's integers after the version: n, e, d, p, q, dp, dq, qinv.
-        init(integers values: inout AlignedBytesReader) throws(BytesError) {
+        private init(integers values: inout AlignedBytesReader) throws(BytesError) {
             let n = try values.readASN1UnsignedInteger()
             let e = try values.readASN1UnsignedInteger()
-            _ = try values.readASN1UnsignedInteger() // d: the CRT values are used instead.
+            let d = try values.readASN1UnsignedInteger() // Only its digest is kept: the CRT values are used instead.
             let p = try values.readASN1UnsignedInteger()
             let q = try values.readASN1UnsignedInteger()
             let dp = try values.readASN1UnsignedInteger()
@@ -124,15 +129,28 @@ public extension RSA {
                   RSAPrimeArithmetic.equal(RSAPrimeArithmetic.product(pLimbs, qLimbs, half), publicKey.modulus) else { throw .invalidValue }
             self.publicKey = publicKey
             primeLimbCount = half
-            self.p = pLimbs
-            self.q = qLimbs
-            self.dp = dpLimbs
-            self.dq = dqLimbs
-            qInverse = qinvLimbs
-            pRSquared = RSAPrimeArithmetic.rSquared(pLimbs, half)
-            qRSquared = RSAPrimeArithmetic.rSquared(qLimbs, half)
-            pNegativeInverse = RSALimbs.negativeInverse(pLimbs[0])
-            qNegativeInverse = RSALimbs.negativeInverse(qLimbs[0])
+            secret = try SecretBox(Secret(
+                p: pLimbs, q: qLimbs, dp: dpLimbs, dq: dqLimbs, qInverse: qinvLimbs, pRSquared: RSAPrimeArithmetic.rSquared(pLimbs, half),
+                qRSquared: RSAPrimeArithmetic.rSquared(qLimbs, half), pNegativeInverse: RSALimbs.negativeInverse(pLimbs[0]),
+                qNegativeInverse: RSALimbs.negativeInverse(qLimbs[0]), exponentDigest: Self.digest(ofExponent: d, byteCount: publicKey.modulusByteCount)
+            ))
+        }
+
+        /// SHA-256 of d, big-endian in `byteCount` bytes.
+        private static func digest(ofExponent d: RawSpan, byteCount: Int) throws(BytesError) -> InlineArray<32, UInt8> {
+            var start = 0
+            while start < d.byteCount, d.byte(at: start) == 0 {
+                start &+= 1
+            }
+            let count = d.byteCount &- start
+            guard count <= byteCount else { throw .invalidValue }
+            var padded = InlineArray<512, UInt8>(repeating: 0)
+            defer { secureZero(&padded) }
+            for index in 0..<count {
+                padded[byteCount &- count &+ index] = d.byte(at: start &+ index)
+            }
+            let digest = HashAlgorithm.sha256.hash(padded.span.bytes.extracting(first: byteCount))
+            return inlineBytes { $0.copyBytes(from: digest.bytes, toByteOffset: 0) }
         }
 
         /// The RSASSA-PKCS1-v1_5 signature (RFC 8017, 8.2.1) of a message whose digest is `digest`.
@@ -209,12 +227,10 @@ public extension RSA {
             for index in 0..<saltCount {
                 em[start &+ dbLength &- saltCount &+ index] = salt.byte(at: index)
             }
-            var seed = InlineArray<68, UInt8>(repeating: 0)
             for index in 0..<hashCount {
-                seed[index] = h[index]
                 em[start &+ dbLength &+ index] = h[index]
             }
-            RSA.applyMGF1(parameters.maskDigestAlgorithm, seed: seed, seedCount: hashCount, to: &em, start: start, count: dbLength)
+            RSA.applyMGF1(parameters.maskDigestAlgorithm, seed: h.span.bytes.extracting(first: hashCount), to: &em, start: start, count: dbLength)
             em[start] &= UInt8(0xFF) &>> UInt8(8 &* emLength &- emBits)
             em[start &+ emLength &- 1] = 0xBC
             return try sign(em.span.bytes.extracting(first: k))
@@ -222,14 +238,26 @@ public extension RSA {
 
         /// m^d mod n for the encoded message m (k bytes, below n), checked against the public key.
         func sign(_ encoded: RawSpan) throws(BytesError) -> [UInt8] {
-            let m: InlineArray<64, UInt64> = RSALimbs.read(bigEndian: encoded)
-            let s = withDataIndependentTiming {
+            // (A faulty result among what's left on the stack: with a good one, or alone, it gives a prime away. The powers' tables and the copies of the
+            // primes beside them take more of it than other operations.)
+            try erasingDeadStack(depth: 48 << 10) { () throws(BytesError) in try signed(encoded) }
+        }
+
+        /// m^d mod n for m below n: a signature, or a decrypted block. Its caller checks it against the public key, and clears the stack
+        /// (``sign(_:)``, ``decrypt(_:padding:)``).
+        @inline(__always)
+        func privateOperation(_ m: InlineArray<64, UInt64>) -> InlineArray<64, UInt64> {
+            withDataIndependentTiming {
                 switch primeLimbCount {
-                case 16: RSAModulus<16>.crt(m, self)
-                case 24: RSAModulus<24>.crt(m, self)
-                default: RSAModulus<32>.crt(m, self)
+                case 16: RSAModulus<16>.crt(m, secret.value)
+                case 24: RSAModulus<24>.crt(m, secret.value)
+                default: RSAModulus<32>.crt(m, secret.value)
                 }
             }
+        }
+
+        private func signed(_ encoded: RawSpan) throws(BytesError) -> [UInt8] {
+            let s = privateOperation(RSALimbs.read(bigEndian: encoded))
             let k = publicKey.modulusByteCount
             var signature = [UInt8](repeating: 0, count: k)
             for index in 0..<k {
@@ -287,7 +315,7 @@ enum RSAPrimeArithmetic {
     }
 
     /// Whether a < b over the first `count` limbs.
-    static func isBelow(_ a: InlineArray<32, UInt64>, _ b: InlineArray<32, UInt64>, _ count: Int) -> Bool {
+    static func isBelow<let n: Int>(_ a: InlineArray<n, UInt64>, _ b: InlineArray<n, UInt64>, _ count: Int) -> Bool {
         var borrow: UInt64 = 0
         for index in 0..<count {
             borrow = borrowOut(a[index], b[index], borrow)
@@ -338,7 +366,7 @@ enum RSAPrimeArithmetic {
 extension RSAModulus {
     /// The signature m^d mod n by CRT, for a prime size of `limbs` limbs (n of 2·`limbs`): sp = m^dp mod p, sq = m^dq
     /// mod q, h = qinv·(sp − sq) mod p, s = sq + q·h. Constant time.
-    static func crt(_ m: InlineArray<64, UInt64>, _ key: RSA.PrivateKey) -> InlineArray<64, UInt64> {
+    static func crt(_ m: InlineArray<64, UInt64>, _ key: RSA.PrivateKey.Secret) -> InlineArray<64, UInt64> {
         var sp = InlineArray<32, UInt64>(repeating: 0), sq = InlineArray<32, UInt64>(repeating: 0)
         var wide = InlineArray<64, UInt64>(repeating: 0)
         for index in 0..<(2 &* limbs) {
@@ -378,7 +406,7 @@ extension RSAModulus {
 
     /// a·b mod p for b below p and any a of `limbs` limbs: a into Montgomery form (·R² then R⁻¹), then a Montgomery
     /// product with the plain b.
-    static func multiplyMod(_ a: InlineArray<32, UInt64>, _ b: InlineArray<32, UInt64>, _ key: RSA.PrivateKey) -> InlineArray<32, UInt64> {
+    static func multiplyMod(_ a: InlineArray<32, UInt64>, _ b: InlineArray<32, UInt64>, _ key: RSA.PrivateKey.Secret) -> InlineArray<32, UInt64> {
         var blocks = InlineArray<6, Limbs>(repeating: Limbs(repeating: 0))
         for index in 0..<limbs {
             blocks[0][index] = key.p[index]

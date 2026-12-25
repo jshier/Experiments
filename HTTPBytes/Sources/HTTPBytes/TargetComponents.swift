@@ -4,11 +4,7 @@ public import Bytes
 public enum HTTPPercentEncoding {
     /// The value of a hexadecimal digit, or 0xFF.
     @inlinable @inline(__always)
-    static func hexValue(_ byte: UInt8) -> UInt8 {
-        if byte &- 0x30 < 10 { return byte &- 0x30 }
-        let folded = byte | 0x20
-        return folded &- 0x61 < 6 ? folded &- 0x57 : 0xFF
-    }
+    static func hexValue(_ byte: UInt8) -> UInt8 { byte.asciiHexDigitValue ?? 0xFF }
 
     /// Writes `bytes` with each `%XX` decoded: the runs between escapes copied whole, the escapes found with 16-byte
     /// vector scans. (`+` is left alone: it's a space only in form data.)
@@ -334,7 +330,7 @@ public struct HTTPContentDisposition: ~Escapable {
     @inlinable
     @_lifetime(copy value)
     public init(parsing value: RawSpan) throws(HTTPFieldValueError) {
-        let value = FieldGrammar.trimmed(value)
+        let value = value.trimmingASCIIBlanks()
         let typeEnd = FieldGrammar.tokenEnd(value, from: 0)
         guard typeEnd > 0 else { throw .invalidToken }
         type = value.extracting(0..<typeEnd)

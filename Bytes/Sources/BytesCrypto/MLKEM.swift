@@ -52,7 +52,7 @@ public enum MLKEM768 {
 
         /// Makes a new shared secret, and the ciphertext that gives it to the private key's owner.
         ///
-        /// - Returns: The ciphertext to send, and the secret: 32 bytes, uniformly random.
+        /// - Returns: The ciphertext to send, and the secret: 32 bytes, uniformly random, the caller's to clear.
         public func encapsulate() -> (ciphertext: InlineArray<1088, UInt8>, sharedSecret: InlineArray<32, UInt8>) {
             encapsulate { MLKEMScheme.random(into: $0) }
         }
@@ -65,16 +65,18 @@ public enum MLKEM768 {
         /// The same with the message written by `fill` where the algorithm wants it, so that there is no other copy.
         @inline(__always)
         private func encapsulate(_ fill: (MLKEMMemory) -> Void) -> (ciphertext: InlineArray<1088, UInt8>, sharedSecret: InlineArray<32, UInt8>) {
-            var ciphertext = InlineArray<1088, UInt8>(repeating: 0)
-            var matrix = InlineArray<288, MLKEMLanes>(repeating: MLKEMLanes())
-            var row = InlineArray<96, MLKEMLanes>(repeating: MLKEMLanes())
-            var work = InlineArray<480, MLKEMLanes>(repeating: MLKEMLanes())
-            let secret: InlineArray<32, UInt8> = inlineBytes { output in
-                withDataIndependentTiming {
-                    MLKEMScheme.encapsulate(rawBytes.span.bytes, into: &ciphertext, &output, matrix: &matrix, row: &row, work: &work, message: fill)
+            erasingDeadStack {
+                var ciphertext = InlineArray<1088, UInt8>(repeating: 0)
+                var matrix = InlineArray<288, MLKEMLanes>(repeating: MLKEMLanes())
+                var row = InlineArray<96, MLKEMLanes>(repeating: MLKEMLanes())
+                var work = InlineArray<480, MLKEMLanes>(repeating: MLKEMLanes())
+                let secret: InlineArray<32, UInt8> = inlineBytes { output in
+                    withDataIndependentTiming {
+                        MLKEMScheme.encapsulate(rawBytes.span.bytes, into: &ciphertext, &output, matrix: &matrix, row: &row, work: &work, message: fill)
+                    }
                 }
+                return (ciphertext, secret)
             }
-            return (ciphertext, secret)
         }
 
         /// Whether two keys are the same bytes (public values: not constant-time).
@@ -164,11 +166,11 @@ public enum MLKEM768 {
         /// bytes only this key can compute. Constant-time in the key and in which of them it was. Allocates nothing.
         ///
         /// - Parameter ciphertext: 1,088 bytes.
-        /// - Returns: The shared secret: 32 bytes.
+        /// - Returns: The shared secret: 32 bytes, the caller's to clear.
         /// - Throws: ``BytesError/invalidValue`` for another length.
         public func decapsulate(_ ciphertext: RawSpan) throws(BytesError) -> InlineArray<32, UInt8> {
             guard ciphertext.byteCount == 1088 else { throw .invalidValue }
-            return inlineBytes { output in withDataIndependentTiming { storage.decapsulate(ciphertext, into: &output) } }
+            return erasingDeadStack { inlineBytes { output in withDataIndependentTiming { storage.decapsulate(ciphertext, into: &output) } } }
         }
     }
 

@@ -64,8 +64,8 @@ struct URLParts {
         if let portText, !portText.isEmpty {
             var number = 0
             for byte in portText {
-                guard byte &- 0x30 < 10 else { return nil }
-                number = number * 10 + Int(byte - 0x30)
+                guard let digit = byte.asciiDigitValue else { return nil }
+                number = number * 10 + Int(digit)
                 if number > 65535 { return nil }
             }
             port = []
@@ -89,7 +89,7 @@ struct URLParts {
     }
 
     private static func isSchemeByte(_ byte: UInt8) -> Bool {
-        (byte | 0x20) &- 0x61 < 26 || byte &- 0x30 < 10 || byte == 0x2B || byte == 0x2D || byte == 0x2E
+        byte.isASCIILetter || byte.isASCIIDigit || byte == 0x2B || byte == 0x2D || byte == 0x2E
     }
 
     private static func decoded(_ text: ArraySlice<UInt8>) -> [UInt8] {

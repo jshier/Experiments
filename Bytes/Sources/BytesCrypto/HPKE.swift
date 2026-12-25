@@ -7,6 +7,9 @@ public import Bytes
 //
 // Nothing allocates after the private key is parsed: the labeled HKDF inputs are fed to HMAC in pieces or built in
 // fixed buffers, and the AEADs work in place. Decapsulation is constant-time in the private key (ECDH).
+//
+// A context's secrets are kept in place in a `SecretCell`, cleared when it goes. The shared secrets and keys on the way to it are locals and compiler's
+// temporaries of functions that have returned: the stack is cleared below the public calls, once each.
 
 /// Hybrid public-key encryption (RFC 9180) in base mode, with DHKEM(P-256, HKDF-SHA256) and HKDF-SHA256.
 ///
@@ -21,7 +24,7 @@ public import Bytes
 /// ```
 ///
 /// Each context seals or opens a sequence of messages, each with the next nonce: open them in the order they were
-/// sealed.
+/// sealed. Its keys are cleared when it goes, or before with `wipe()`.
 public enum HPKE {
     /// The AEAD protecting messages (RFC 9180, 7.3).
     public enum AEAD: UInt16, Sendable, CaseIterable {
@@ -42,7 +45,7 @@ public enum HPKE {
     static var kdfIdentifier: UInt16 { 0x0001 }
 
     /// An encryption context's AEAD and nonces (RFC 9180, 5.2), shared by senders and recipients.
-    package struct Context: Sendable {
+    package struct Context: Sendable, BitwiseCopyable {
         /// `var` for `KeyedAEAD`'s in-place calls; never reassigned.
         var cipher: KeyedAEAD
         package let baseNonce: InlineArray<12, UInt8>
@@ -232,6 +235,10 @@ public enum HPKE {
     /// - Returns: The key.
     /// - Throws: ``BytesError/invalidValue`` in the (2⁻²⁵⁶ⁱˢʰ) case that 256 candidates all fail.
     public static func deriveKey(from ikm: RawSpan) throws(BytesError) -> P256.PrivateKey {
+        try erasingDeadStack { () throws(BytesError) in try P256.PrivateKey(core: derivedKey(from: ikm)) }
+    }
+
+    private static func derivedKey(from ikm: RawSpan) throws(BytesError) -> ECPrivateKeyCore<P256Curve> {
         var prk = InlineArray<32, UInt8>(repeating: 0)
         do {
             var span = prk.mutableSpan
@@ -247,15 +254,20 @@ public enum HPKE {
                 Suite.kem.labeledExpand(prk: prk.span.bytes, label: "candidate", info: info.span.bytes, into: &bytes)
             }
             // The bitmask for P-256 is 0xFF: all 32 bytes are used, and candidates of 0 or n and more are retried.
-            if let key = try? P256.PrivateKey(rawRepresentation: candidate.span.bytes) { return key }
+            if let key = try? ECPrivateKeyCore<P256Curve>(scalar: candidate.span.bytes) { return key }
         }
         throw .invalidValue
     }
 
     /// The receiving side of an HPKE context: decapsulates the sender's key, then opens messages. Not copyable: two
     /// copies would open with the same sequence of nonces.
+    ///
+    /// Its secrets are cleared when it goes, and what its calls left of them on the stack.
     public struct Recipient: ~Copyable, Sendable {
-        var context: Context
+        /// (Optional, so that a wiped one has no key, rather than one of zeros.)
+        package var context = SecretCell<Context?>(nil)
+        // (Not a `deinit`: ``SecretCell``.)
+        private let eraser = DeadStackEraser()
         /// The AEAD the context uses.
         public let aead: AEAD
 
@@ -270,10 +282,19 @@ public enum HPKE {
         /// - Throws: ``BytesError/invalidValue`` if `encapsulatedKey` isn't a valid uncompressed P-256 point.
         public init(privateKey: P256.PrivateKey, aead: AEAD, info: RawSpan, encapsulatedKey: RawSpan) throws(BytesError) {
             let ephemeral = try P256.PublicKey(x963Representation: encapsulatedKey)
-            let dh = privateKey.sharedSecret(with: ephemeral)
-            let secret = kemSharedSecret(dh: dh.span.bytes, encapsulatedKey: encapsulatedKey, recipientKey: privateKey.publicKey)
-            context = Context(aead: aead, sharedSecret: secret.span.bytes, info: info)
             self.aead = aead
+            erasingDeadStack {
+                let dh = privateKey.product(with: ephemeral)
+                let secret = kemSharedSecret(dh: dh.span.bytes, encapsulatedKey: encapsulatedKey, recipientKey: privateKey.publicKey)
+                context.value = Context(aead: aead, sharedSecret: secret.span.bytes, info: info)
+            }
+        }
+
+        /// Clears the context's secrets, and what its calls left of them on the stack: once the last message is open, for a context kept longer. It can't
+        /// open anything afterwards (that's a precondition).
+        public mutating func wipe() {
+            context.clear()
+            eraseDeadStack()
         }
 
         /// Checks `tag` and decrypts the next message in place.
@@ -283,8 +304,9 @@ public enum HPKE {
         ///   - aad: The associated data it was sealed with.
         ///   - tag: The 16-byte tag.
         /// - Throws: ``BytesError/mismatch`` if the tag doesn't match (a wrong key, info, order, or an altered message).
+        /// - Precondition: The context isn't wiped.
         public mutating func open(_ message: inout MutableRawSpan, authenticating aad: RawSpan, tag: RawSpan) throws(BytesError) {
-            try context.open(&message, authenticating: aad, tag: tag)
+            try context.value!.open(&message, authenticating: aad, tag: tag)
         }
 
         /// Opens the next message, sealed as ciphertext ‖ tag (HPKE's usual form).
@@ -302,7 +324,7 @@ public enum HPKE {
             var span = plaintext.mutableSpan
             var bytes = MutableRawSpan(mutating: &span)
             bytes.copyBytes(from: sealed.extracting(first: count), toByteOffset: 0)
-            try context.open(&bytes, authenticating: aad, tag: sealed.extracting(droppingFirst: count))
+            try context.value!.open(&bytes, authenticating: aad, tag: sealed.extracting(droppingFirst: count))
             return plaintext
         }
 
@@ -314,18 +336,23 @@ public enum HPKE {
         /// - Throws: ``BytesError/invalidValue`` if `output` is longer than 255 × 32 bytes (RFC 9180's limit for
         ///   HKDF-SHA256).
         package func exportSecret(context exporterContext: RawSpan, into output: inout MutableRawSpan) throws(BytesError) {
-            try context.exportSecret(context: exporterContext, into: &output, aead: aead)
+            try context.value!.exportSecret(context: exporterContext, into: &output, aead: aead)
         }
     }
 
     /// The sending side of an HPKE context: encapsulates a fresh key to the recipient, then seals messages. Not copyable:
     /// two copies would seal different messages with the same key and nonce, which breaks AES-GCM and ChaCha20-Poly1305.
+    ///
+    /// Its secrets are cleared when it goes, and what its calls left of them on the stack.
     public struct Sender: ~Copyable, Sendable {
-        package var context: Context
+        /// (Optional, so that a wiped one has no key, rather than one of zeros.)
+        package var context = SecretCell<Context?>(nil)
+        // (Not a `deinit`: ``SecretCell``.)
+        private let eraser = DeadStackEraser()
         /// The AEAD the context uses.
         public let aead: AEAD
         /// enc: the ephemeral public key (65 bytes, uncompressed) the recipient needs to open the messages.
-        package let encapsulatedKeyBytes: InlineArray<65, UInt8>
+        package private(set) var encapsulatedKeyBytes = InlineArray<65, UInt8>(repeating: 0)
 
         /// enc in an array: 65 bytes, uncompressed.
         public var encapsulatedKey: [UInt8] { [UInt8](copying: encapsulatedKeyBytes.span.bytes) }
@@ -337,17 +364,28 @@ public enum HPKE {
         ///   - aead: The AEAD to use.
         ///   - info: The application's context string.
         public init(recipientKey: P256.PublicKey, aead: AEAD, info: RawSpan) {
-            self.init(recipientKey: recipientKey, aead: aead, info: info, ephemeralKey: P256.PrivateKey())
+            self.aead = aead
+            erasingDeadStack { setUp(recipientKey, info, P256.PrivateKey(core: P256.PrivateKey.randomCore)) }
         }
 
         /// SetupBaseS with a chosen ephemeral key: for known-answer tests only (an ephemeral key must never be reused).
         package init(recipientKey: P256.PublicKey, aead: AEAD, info: RawSpan, ephemeralKey: P256.PrivateKey) {
-            let enc = ephemeralKey.publicKey.x963Bytes
-            let dh = ephemeralKey.sharedSecret(with: recipientKey)
-            let secret = kemSharedSecret(dh: dh.span.bytes, encapsulatedKey: enc.span.bytes, recipientKey: recipientKey)
-            context = Context(aead: aead, sharedSecret: secret.span.bytes, info: info)
             self.aead = aead
-            encapsulatedKeyBytes = enc
+            erasingDeadStack { setUp(recipientKey, info, ephemeralKey) }
+        }
+
+        private mutating func setUp(_ recipientKey: P256.PublicKey, _ info: RawSpan, _ ephemeralKey: P256.PrivateKey) {
+            encapsulatedKeyBytes = ephemeralKey.publicKey.x963Bytes
+            let dh = ephemeralKey.product(with: recipientKey)
+            let secret = kemSharedSecret(dh: dh.span.bytes, encapsulatedKey: encapsulatedKeyBytes.span.bytes, recipientKey: recipientKey)
+            context.value = Context(aead: aead, sharedSecret: secret.span.bytes, info: info)
+        }
+
+        /// Clears the context's secrets, and what its calls left of them on the stack: once the last message is sealed, for a context kept longer. It can't
+        /// seal anything afterwards (that's a precondition).
+        public mutating func wipe() {
+            context.clear()
+            eraseDeadStack()
         }
 
         /// Encrypts the next message in place and returns its tag.
@@ -356,10 +394,10 @@ public enum HPKE {
         ///   - message: The plaintext, replaced by the ciphertext.
         ///   - aad: Associated data to authenticate.
         /// - Returns: The 16-byte tag.
-        /// - Precondition: Fewer than 2⁶⁴ − 1 messages have been sealed.
+        /// - Precondition: Fewer than 2⁶⁴ − 1 messages have been sealed, and the context isn't wiped.
         public mutating func seal(_ message: inout MutableRawSpan, authenticating aad: RawSpan) -> InlineArray<16, UInt8> {
             do throws(BytesError) {
-                return try context.seal(&message, authenticating: aad)
+                return try context.value!.seal(&message, authenticating: aad)
             } catch {
                 preconditionFailure("HPKE context exhausted its sequence numbers")
             }
@@ -390,7 +428,7 @@ public enum HPKE {
         /// - Throws: ``BytesError/invalidValue`` if `output` is longer than 255 × 32 bytes (RFC 9180's limit for
         ///   HKDF-SHA256).
         package func exportSecret(context exporterContext: RawSpan, into output: inout MutableRawSpan) throws(BytesError) {
-            try context.exportSecret(context: exporterContext, into: &output, aead: aead)
+            try context.value!.exportSecret(context: exporterContext, into: &output, aead: aead)
         }
     }
 }

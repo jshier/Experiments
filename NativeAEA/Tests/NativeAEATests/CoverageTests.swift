@@ -1,3 +1,4 @@
+import BytesCrypto
 import BytesTesting
 import BytesTestSupport
 import Disk
@@ -45,7 +46,7 @@ enum Coverage {
         let decryption: AEADecryptionKey? = switch profile {
         case 1, 2: try AEADecryptionKey.symmetric(text: String(decoding: Data(contentsOf: file("symmetric.key")), as: UTF8.self))
         case 3, 4: try AEADecryptionKey.recipientPrivateKey(contentsOf: file("recipient.pem"))
-        case 5: try .password(Array(Data(contentsOf: file("password.txt"))))
+        case 5: try .password(SecretBytes(copying: Array(Data(contentsOf: file("password.txt"))).span.bytes))
         default: nil
         }
         return try AEAArchive(url: file(name), signingKey: signing, decryptionKey: decryption)

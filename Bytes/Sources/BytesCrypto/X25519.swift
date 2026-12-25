@@ -59,13 +59,19 @@ public enum X25519 {
         /// The public key.
         public let publicKey: PublicKey
 
+        /// Clears the key (and the public key with it) with a store the optimizer keeps: once it's of no use any more. It can't be used afterwards; copies
+        /// of it aren't reached, so don't make any. (The key is in the value itself, so that one made for a handshake allocates nothing. What an operation
+        /// with it leaves on the stack is cleared by the operation.)
+        public mutating func wipe() { secureZero(&self) }
+
         /// A random key from the system's secure generator.
         public init() {
-            var generator = SystemRandomNumberGenerator()
-            var bytes = InlineArray<32, UInt8>(repeating: 0)
-            defer { secureZero(&bytes) }
-            randomFill(&bytes, count: 32, using: &generator)
-            self.init(words: X25519.words(bytes.span.bytes))
+            self = erasingDeadStack {
+                var generator = SystemRandomNumberGenerator()
+                var bytes = InlineArray<32, UInt8>(repeating: 0)
+                randomFill(&bytes, count: 32, using: &generator)
+                return Self(words: X25519.words(bytes.span.bytes))
+            }
         }
 
         /// A key from its 32 bytes (CryptoKit's `rawRepresentation`). Any 32 bytes are a key: RFC 7748 fixes five of
@@ -75,7 +81,7 @@ public enum X25519 {
         /// - Throws: ``BytesError/invalidValue`` for another length.
         public init(rawRepresentation: RawSpan) throws(BytesError) {
             guard rawRepresentation.byteCount == 32 else { throw .invalidValue }
-            self.init(words: X25519.words(rawRepresentation))
+            self = erasingDeadStack { Self(words: X25519.words(rawRepresentation)) }
         }
 
         init(words: InlineArray<4, UInt64>) {
@@ -83,7 +89,7 @@ public enum X25519 {
             publicKey = PublicKey(words: withDataIndependentTiming { X25519.multiplyBase(by: words) })
         }
 
-        /// The key's 32 bytes, as they were given.
+        /// The key's 32 bytes, as they were given: the caller's to clear (``secureZero(_:)-([UInt8])``).
         public var rawRepresentation: [UInt8] { withRawRepresentation { [UInt8](copying: $0) } }
 
         /// Calls `body` with ``rawRepresentation``'s bytes in a buffer cleared afterwards: the key without a copy in an
@@ -104,13 +110,15 @@ public enum X25519 {
         /// Allocates nothing.
         ///
         /// - Parameter publicKey: The other party's key.
-        /// - Returns: The shared secret: 32 bytes. Derive keys from it (HKDF); don't use it as one.
+        /// - Returns: The shared secret: 32 bytes, the caller's to clear. Derive keys from it (HKDF); don't use it as one.
         /// - Throws: ``BytesError/invalidValue`` if the secret is all zeros: the peer's key is a point of small order,
         ///   which gives the same secret whatever the private key (RFC 7748, 6.1; RFC 8446, 7.4.2 requires the check).
         public func sharedSecret(with publicKey: PublicKey) throws(BytesError) -> InlineArray<32, UInt8> {
-            let secret = withDataIndependentTiming { X25519.multiply(publicKey.words, by: words) }
-            guard zeroMask(secret[0] | secret[1] | secret[2] | secret[3]) == 0 else { throw .invalidValue }
-            return X25519.bytes(secret)
+            try erasingDeadStack { () throws(BytesError) in
+                let secret = withDataIndependentTiming { X25519.multiply(publicKey.words, by: words) }
+                guard zeroMask(secret[0] | secret[1] | secret[2] | secret[3]) == 0 else { throw .invalidValue }
+                return X25519.bytes(secret)
+            }
         }
     }
 

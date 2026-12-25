@@ -3,6 +3,12 @@
 The plan and its progress: `Writeups/StuffIt-Plan-2026-12-12.md`. The codec's own numbers (method 13, memory to memory)
 are BytesCompression's (`BytesCompression/RESULTS.md`, "StuffIt method 13").
 
+## 2026-12-25: dates without `mktime` (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7–17 from another agent: counts only)
+
+The entries' iterator and extraction's planning keep a `LocalTimeConverter`. Going through 20,000 dated entries: 1,300 M → 53.3 M instructions (39.7 M
+undated), 20,000 mallocs both. `unwrap list` of them: 188 M, 7.7% over the same archive undated. Dates in an hour that clocks repeat may
+move by an hour: which, and why, in `Disk/RESULTS.md`, same date.
+
 ## 2026-12-22: Compact Pro (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 20–130 from other agents: counts only)
 
 A fourth container beside classic, StuffIt 5, and StuffIt X (`CompactPro.swift`), and its decoder in BytesCompression
@@ -112,7 +118,7 @@ found and fixed: a folder's Finder information is a `DInfo` (its first 8 bytes a
 zeros, as this now does); and, from the review, a file's method byte with bit 0x10 isn't encryption (XADMaster decodes
 the low 4 bits and treats only 0x80 as encryption), and a resource fork exists only with a non-zero size. Dates are local
 times in both, but unar applies today's offset from UTC to every date (`NSTimeZone.secondsFromGMT`), and this the offset
-in effect on the date (`mktime`, daylight saving included), as NativeMacEncodings reads MacBinary's: the comparison
+in effect on the date (`mktime` then, `LocalTimeConverter` since 2026-12-25; daylight saving included), as NativeMacEncodings reads MacBinary's: the comparison
 allows exactly an hour's difference
 since 1970 (before, the zone's history differs more: one file dated in January 1904, an unset date, is 32 min 11 s off,
 Detroit's Local Mean Time).

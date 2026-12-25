@@ -399,8 +399,8 @@ enum CollisionMatrix {
     static func zip(_ files: [CollisionEntry]) -> [UInt8] {
         var archive: [UInt8] = []
         var central: [UInt8] = []
-        func le16(_ value: Int, _ bytes: inout [UInt8]) { bytes += [UInt8(value & 0xFF), UInt8(value >> 8 & 0xFF)] }
-        func le32(_ value: UInt32, _ bytes: inout [UInt8]) { bytes += (0..<4).map { UInt8(value >> (8 * $0) & 0xFF) } }
+        func le16(_ value: Int, _ bytes: inout [UInt8]) { bytes += little(value, 2) }
+        func le32(_ value: UInt32, _ bytes: inout [UInt8]) { bytes += little(value, 4) }
         // 2026-01-01 12:00, MS-DOS form.
         let time = 12 << 11, date = (2026 - 1980) << 9 | 1 << 5 | 1
         for file in files {

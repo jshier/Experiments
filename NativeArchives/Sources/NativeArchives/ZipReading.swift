@@ -108,12 +108,16 @@ extension ZipReading {
             var target: [UInt8]?
             if entry.kind == .symlink, entry.uncompressedSize <= 4096, !entry.isEncrypted || password != nil {
                 var bytes: [UInt8] = []
-                // A link whose target can't be read is listed without one (reading it reports the failure).
-                try? zip.contents(of: entry, using: &decoder, password: password) { (chunk: RawSpan) throws(ZipError) in
-                    // Unsafe: the chunk's bytes, copied for the call.
-                    chunk.withUnsafeBytes { unsafe bytes.append(contentsOf: $0) }
+                do throws(ZipError) {
+                    try zip.contents(of: entry, using: &decoder, password: password) { (chunk: RawSpan) throws(ZipError) in
+                        // Unsafe: the chunk's bytes, copied for the call.
+                        chunk.withUnsafeBytes { unsafe bytes.append(contentsOf: $0) }
+                    }
+                    target = bytes
+                } catch {
+                    // Listed without a target, whatever came before the failure (a wrong CRC is found after the last
+                    // byte): the link leads nowhere, and reading it reports what's wrong.
                 }
-                target = bytes
             }
             let kind: ArchiveItem.Kind = switch entry.kind {
             case .file: .file
@@ -169,7 +173,8 @@ extension ZipReading {
                 return result
             }
             var verification = Verification.unchecked(.noContents)
-            if item.kind == .file {
+            // A link listed without a target is read as a file is, which gives its error.
+            if item.kind == .file || item.kind == .symbolicLink && item.linkTarget == nil {
                 let entry = entries[position]
                 var window = ContentWindow(range: request.range, size: Int(clamping: entry.uncompressedSize))
                 do throws(ZipContentsError<ContentRangeStop>) {

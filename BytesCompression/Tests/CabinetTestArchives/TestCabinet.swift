@@ -1,4 +1,5 @@
 import BytesReferenceCodecs
+import BytesTestSupport
 
 /// Writes cabinets for the tests, from the Cabinet SDK's "Microsoft Cabinet File Format": single ones and sets, with
 /// every field the readers must cope with the caller's to choose (gcab writes only plain MSZIP and stored cabinets).
@@ -150,10 +151,6 @@ public struct TestCabinet: Sendable {
         })
     }
 
-    static func little(_ value: Int, _ count: Int) -> [UInt8] {
-        (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
-    }
-
     /// The SDK's `CSUMCompute`.
     public static func checksum(_ bytes: [UInt8], seed: UInt32 = 0) -> UInt32 {
         var sum = seed
@@ -220,24 +217,24 @@ public struct TestCabinet: Sendable {
 
             let reserves = !headerReserve.isEmpty || folderReserve > 0 || dataReserve > 0
             var header: [UInt8] = []
-            header += Self.little((part > 0 ? 1 : 0) | (to != nil ? 2 : 0) | (reserves ? 4 : 0), 2)
-            header += Self.little(setID, 2) + Self.little(part, 2)
-            if reserves { header += Self.little(headerReserve.count, 2) + [UInt8(folderReserve), UInt8(dataReserve)] + headerReserve }
+            header += little((part > 0 ? 1 : 0) | (to != nil ? 2 : 0) | (reserves ? 4 : 0), 2)
+            header += little(setID, 2) + little(part, 2)
+            if reserves { header += little(headerReserve.count, 2) + [UInt8(folderReserve), UInt8(dataReserve)] + headerReserve }
             if part > 0 { header += Array(names[part - 1].utf8) + [0] + Array("Disk \(part)".utf8) + [0] }
             if to != nil { header += Array(names[part + 1].utf8) + [0] + Array("Disk \(part + 2)".utf8) + [0] }
             var entries: [UInt8] = []
             for (file, field) in listed {
-                entries += Self.little(file.size, 4) + Self.little(file.offset, 4) + Self.little(field, 2)
-                entries += Self.little(file.date, 2) + Self.little(file.time, 2) + Self.little(file.attributes, 2) + file.name + [0]
+                entries += little(file.size, 4) + little(file.offset, 4) + little(field, 2)
+                entries += little(file.date, 2) + little(file.time, 2) + little(file.attributes, 2) + file.name + [0]
             }
             let filesAt = 30 + header.count + present.count * (8 + folderReserve)
             var table: [UInt8] = [], data: [UInt8] = []
             for (index, pieces) in present {
-                table += Self.little(filesAt + entries.count + data.count, 4) + Self.little(pieces.count, 2)
-                table += Self.little(folders[index].type, 2) + [UInt8](repeating: 0xF0, count: folderReserve)
+                table += little(filesAt + entries.count + data.count, 4) + little(pieces.count, 2)
+                table += little(folders[index].type, 2) + [UInt8](repeating: 0xF0, count: folderReserve)
                 for piece in pieces {
                     let block = folders[index].blocks[piece.block], packed = Array(block.packed[piece.bytes])
-                    let sizes = Self.little(packed.count, 2) + Self.little(piece.isLast ? block.count : 0, 2)
+                    let sizes = little(packed.count, 2) + little(piece.isLast ? block.count : 0, 2)
                     let reserved = (0..<dataReserve).map { UInt8(truncatingIfNeeded: 0xA1 + $0) }
                     let sum = Self.checksum(packed)
                     let checksum: UInt32 = switch checksums {
@@ -246,11 +243,11 @@ public struct TestCabinet: Sendable {
                     case .wrong: Self.checksum(sizes + reserved, seed: sum) ^ 0x100
                     case .none: 0
                     }
-                    data += Self.little(Int(checksum), 4) + sizes + reserved + packed
+                    data += little(Int(checksum), 4) + sizes + reserved + packed
                 }
             }
-            var result = Array("MSCF".utf8) + Self.little(0, 4) + Self.little(filesAt + entries.count + data.count, 4) + Self.little(0, 4)
-            result += Self.little(filesAt, 4) + Self.little(0, 4) + [3, 1] + Self.little(present.count, 2) + Self.little(listed.count, 2)
+            var result = Array("MSCF".utf8) + little(0, 4) + little(filesAt + entries.count + data.count, 4) + little(0, 4)
+            result += little(filesAt, 4) + little(0, 4) + [3, 1] + little(present.count, 2) + little(listed.count, 2)
             return result + header + table + entries + data + trailer
         }
     }

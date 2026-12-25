@@ -391,7 +391,7 @@ public struct CookieJar: Sendable, KeptContents {
         if line.byteCount >= prefix.utf8CodeUnitCount,
            line.extracting(0..<prefix.utf8CodeUnitCount).equalsIgnoringASCIICase(prefix) {
             var start = prefix.utf8CodeUnitCount
-            while start < line.byteCount, line.byte(at: start) == 0x20 || line.byte(at: start) == 0x09 {
+            while start < line.byteCount, line.byte(at: start).isASCIIBlank {
                 start &+= 1
             }
             _ = receive(setCookie: line.extracting(droppingFirst: start), host: nil, path: RawSpan(), isTrusted: true, isLive: false, now: now)
@@ -583,7 +583,7 @@ public struct CookieJar: Sendable, KeptContents {
     /// The number `field` begins with, or `nil` without one or past what fits.
     private static func leadingNumber(_ field: RawSpan) -> Int? {
         var number = 0, offset = 0
-        while offset < field.byteCount, case let digit = field.byte(at: offset) &- 0x30, digit <= 9 {
+        while offset < field.byteCount, let digit = field.byte(at: offset).asciiDigitValue {
             let (product, overflowed) = number.multipliedReportingOverflow(by: 10)
             let (sum, carried) = product.addingReportingOverflow(Int(digit))
             guard !overflowed, !carried else { return nil }

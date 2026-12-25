@@ -1,6 +1,7 @@
 import Bytes
 public import BytesAsync
 import BytesCompression
+import BytesCrypto
 public import Disk
 #if canImport(Darwin)
 import Darwin
@@ -214,14 +215,14 @@ public struct StuffItArchive: Sendable {
     /// archive without its `MKey` (its forks can't be decrypted).
     public func passwordMatches(_ password: String) -> Bool? {
         guard hasEncryptedForks else { return nil }
-        let bytes = Self.passwordBytes(password)
+        let secret = Self.secretPassword(password)
         switch format {
         case .classic:
             guard let masterKey else { return nil }
-            return StuffItDES.archiveKey(password: bytes, masterKey: masterKey) != nil
+            return secret.withBytes { StuffItDES.archiveKey(password: $0, masterKey: masterKey) != nil }
         case .stuffIt5:
             guard let passwordHash else { return nil }
-            return Self.stuffIt5Key(bytes, matching: passwordHash) != nil
+            return secret.withBytes { Self.stuffIt5Key($0, matching: passwordHash) != nil }
         case .stuffItX, .compactPro:
             return nil
         }
@@ -250,17 +251,15 @@ public struct StuffItArchive: Sendable {
             // Both forks, for the CRC they share.
             do throws(StuffItError) {
                 try await reader.decodeFile(resourceFork: entry.resourceFork, dataFork: entry.dataFork, in: self) { (kind, piece: RawSpan) throws(StuffItError) in
-                    // Unsafe: the piece's bytes, copied. Safe: read during the call.
-                    if kind == fork { piece.withUnsafeBytes { unsafe bytes.append(contentsOf: $0) } }
+                    if kind == fork { bytes.append(copying: piece) }
                 }
             } catch {
                 throw error.named(entry.path)
             }
             return bytes
         }
-        try await reader.decode(stored, of: entry.path, in: self, password: password.map(Self.passwordBytes)) { (piece: RawSpan) throws(StuffItError) in
-            // Unsafe: the piece's bytes, copied. Safe: read during the call.
-            piece.withUnsafeBytes { unsafe bytes.append(contentsOf: $0) }
+        try await reader.decode(stored, of: entry.path, in: self, password: password.map(Self.secretPassword)) { (piece: RawSpan) throws(StuffItError) in
+            bytes.append(copying: piece)
         }
         return bytes
     }
@@ -275,7 +274,7 @@ public struct StuffItArchive: Sendable {
     /// - Returns: The forks that failed, in the archive's order (a file's resource fork first, as it's stored).
     /// - Throws: ``StuffItError/cancelled`` if cancelled before every fork was checked.
     public func verify(workers: Int = SystemResources.current.cores, password: String? = nil) async throws(StuffItError) -> [StuffItFailure] {
-        let checks = ForkChecks(archive: self, password: password.map(Self.passwordBytes))
+        let checks = ForkChecks(archive: self, password: password.map(Self.secretPassword))
         // Nothing per entry but its forks, read from its header: a path is made only for a failure.
         guard format == .stuffItX else {
             guard let failures = await checkEach(checks, workers: workers) else { throw .cancelled }
@@ -312,7 +311,7 @@ public struct StuffItArchive: Sendable {
 /// check, so one of them is the file's: the data fork, or the resource fork of a file whose data fork is empty.)
 private struct ForkChecks: ItemChecker {
     let archive: StuffItArchive
-    let password: [UInt8]?
+    let password: SecretBytes?
 
     var itemCount: Int { archive.records.count * 2 }
 

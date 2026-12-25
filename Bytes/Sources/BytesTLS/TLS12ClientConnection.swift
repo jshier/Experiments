@@ -7,8 +7,10 @@ import BytesCrypto
 /// Each direction's protection: the server's from its ChangeCipherSpec, the client's from its own.
 struct TLS12Records: ~Copyable, Sendable {
     /// Opens the server's Finished; then ``opener`` goes on from it.
-    var reading: TLS12RecordProtection?
-    var writing: TLS12RecordProtection?
+    var reading = SecretCell<TLS12RecordProtection?>(nil)
+    var writing = SecretCell<TLS12RecordProtection?>(nil)
+    /// What a record of `writing`'s has besides its content.
+    var overhead = 0
     /// Opens application data, once connected.
     var opener: TLS12RecordOpener?
     /// The warnings received during the handshake.
@@ -24,19 +26,19 @@ extension TLSClientConnection {
         let start: TLSRecordHeader?
         do throws(TLSAlert) { start = try TLSRecordHeader(tls12: input) } catch { throw .failed(error) }
         guard let header = start else { return nil }
-        guard header.byteCount <= records12.reading?.maximumEncrypted ?? TLSRecord.maximumPlaintext else { throw .failed(.recordOverflow) }
+        guard header.byteCount <= records12.reading.value?.maximumEncrypted ?? TLSRecord.maximumPlaintext else { throw .failed(.recordOverflow) }
         // Refused from its header: application data before the server's Finished, and ChangeCipherSpec anywhere but in its place.
         guard header.type != .applicationData,
-              header.type != .changeCipherSpec || (records12.reading == nil && handshake.expectsChangeCipherSpec) else { throw .failed(.unexpectedMessage) }
+              header.type != .changeCipherSpec || (records12.reading.value == nil && handshake.expectsChangeCipherSpec) else { throw .failed(.unexpectedMessage) }
         guard input.byteCount >= header.recordByteCount else { return nil }
         let body = input.extracting(5..<header.recordByteCount)
         if header.type == .changeCipherSpec {
             guard header.byteCount == 1, body.byte(at: 0) == 1 else { throw .failed(.illegalParameter) }
-            guard let keys = handshake.tls12?.keys else { throw .failed(.internalError) }
-            records12.reading = TLS12RecordProtection(keys: keys.server)
+            guard let keys = handshake.secrets.value.serverKeys12 else { throw .failed(.internalError) }
+            records12.reading.value = TLS12RecordProtection(keys: keys)
             return header.recordByteCount
         }
-        guard records12.reading != nil else {
+        guard records12.reading.value != nil else {
             try receiveContent12(header.type, body, at: .initial)
             return header.recordByteCount
         }
@@ -49,7 +51,7 @@ extension TLSClientConnection {
         do throws(TLSAlert) {
             var span = scratch.mutableSpan
             var raw = MutableRawSpan(mutating: &span)
-            count = try records12.reading?.open(header.type, body: body, into: &raw) ?? 0
+            count = try records12.reading.value?.open(header.type, body: body, into: &raw) ?? 0
         } catch {
             throw .failed(error)
         }
@@ -80,31 +82,33 @@ extension TLSClientConnection {
         // Records of TLS 1.3's compatibility mode, dropped before the server chose: in TLS 1.2 there's no such thing.
         guard ignoredRecordCount == 0 else { throw .failed(.unexpectedMessage) }
         let exchange = handshake.takeOutput(at: .initial), finished = handshake.takeOutput(at: .handshake)
-        if !finished.isEmpty, let keys = handshake.tls12?.keys {
+        if !finished.isEmpty, let keys = handshake.secrets.value.clientKeys12 {
             // (Nothing before it in a resumed one.)
             if !exchange.isEmpty { queuePlain(messages: exchange.span.bytes) }
             let one: InlineArray<1, UInt8> = [1]
             queuePlain(.changeCipherSpec, one.span.bytes)
-            records12.writing = TLS12RecordProtection(keys: keys.client, recordLimit: recordLimit)
+            records12.writing.value = TLS12RecordProtection(keys: keys, recordLimit: recordLimit)
+            records12.overhead = records12.writing.value!.size(content: 0)
             try queueSealed12(finished.span.bytes, .handshake)
         }
-        guard handshake.status == .complete, let reading = records12.reading else { return }
+        guard handshake.status == .complete, let reading = records12.reading.value else { return }
         records12.opener = TLS12RecordOpener(protection: reading)
-        records12.reading = nil
+        records12.reading.clear()
         handshake.forgetSecrets()
         scratch = []
     }
 
     /// Queues a record of at most 2¹⁴ bytes under this side's keys.
     mutating func queueSealed12(_ content: RawSpan, _ type: TLSContentType) throws(TLSClientError) {
-        guard let size = records12.writing?.size(content: content.byteCount) else { return }
+        guard records12.writing.value != nil else { return }
+        let size = records12.overhead &+ content.byteCount
         let start = pending.count
         pending.append(contentsOf: repeatElement(0, count: size))
         var span = pending.mutableSpan
         var raw = MutableRawSpan(mutating: &span)
         var room = raw._mutatingExtracting(droppingFirst: start)
         do throws(TLSAlert) {
-            _ = try records12.writing?.seal(content, type: type, into: &room)
+            _ = try records12.writing.value?.seal(content, type: type, into: &room)
         } catch {
             pending.removeSubrange(start...)
             throw .failed(error)
@@ -134,9 +138,9 @@ extension TLSClientConnection {
     /// Seals `plaintext` into `output`, a record at a time, each full or ending with `plaintext` or the output's room.
     mutating func writeData12(_ plaintext: RawSpan, into output: inout OutputRawSpan) throws(TLSClientError) -> TransformProgress {
         var consumed = 0, produced = 0
+        let overhead = records12.overhead
         while consumed < plaintext.byteCount {
             let available = min(plaintext.byteCount &- consumed, TLSRecord.maximumPlaintext)
-            let overhead = records12.writing!.size(content: 0)
             let room = output.freeCapacity &- overhead
             guard room >= min(available, Self.leastContentByteCount) else {
                 // A caller with more room to give gives it. One with none at all gets the record piece by piece.
@@ -155,7 +159,7 @@ extension TLSClientConnection {
             let content = plaintext.extracting(consumed..<(consumed &+ count))
             do throws(TLSAlert) {
                 try output.withFreeCapacity(byteCount: overhead &+ count) { span, written throws(TLSAlert) in
-                    written = try records12.writing!.seal(content, type: .applicationData, into: &span)
+                    written = try records12.writing.value!.seal(content, type: .applicationData, into: &span)
                 }
             } catch {
                 throw fail(.failed(error)) // Only a key at its limit.

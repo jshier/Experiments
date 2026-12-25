@@ -114,6 +114,22 @@ import Testing
         }
     }
 
+    /// More segments than the table had room for: each still its own.
+    @Test func segmentTableGrows() {
+        let table = SegmentTable(capacity: 1)
+        let checksum = [UInt8](repeating: 7, count: 32)
+        for index in 0..<100 {
+            let mac = [UInt8](repeating: UInt8(index), count: 32)
+            let key = AEAKeys.deriveDataKey(Key32(repeating: UInt8(index)), KeyInfo("AEA_SK", index: 0))
+            table.append(SegmentSecrets(key: key, mac: mac.span.bytes, checksum: checksum.span.bytes))
+        }
+        for index in 0..<100 {
+            let key = AEAKeys.deriveDataKey(Key32(repeating: UInt8(index)), KeyInfo("AEA_SK", index: 0))
+            let stored = table[index].key
+            #expect(stored.mac.span.bytes.withUnsafeBytes { Array($0) } == key.mac.span.bytes.withUnsafeBytes { Array($0) })
+        }
+    }
+
     // MARK: Memory
 
     // (The pool's activation test moved with the pool: BytesCompression's `BlockDecoderTests`.)

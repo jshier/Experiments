@@ -54,7 +54,7 @@ func lzvnReferenceEncode(_ data: [UInt8]) throws(BytesError) -> [UInt8] {
 func goldenDigest(_ streams: [[UInt8]]) -> String {
     var hash = SHA256()
     for stream in streams {
-        let length = withUnsafeBytes(of: UInt64(stream.count).littleEndian) { Array($0) }
+        let length = little(stream.count, 8)
         hash.update(length.span.bytes)
         hash.update(stream.span.bytes)
     }

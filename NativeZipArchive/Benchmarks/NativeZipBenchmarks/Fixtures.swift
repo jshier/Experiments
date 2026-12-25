@@ -251,8 +251,8 @@ enum Fixtures {
         try ExternalTool.run("/usr/bin/env", ["xz"] + format + ["-6", "-k", "-f"] + names.indices.map { "f\($0)" }, in: work)
         var output: [UInt8] = []
         var central: [UInt8] = []
-        func le16(_ value: Int) -> [UInt8] { [UInt8(truncatingIfNeeded: value), UInt8(truncatingIfNeeded: value >> 8)] }
-        func le32(_ value: Int) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) } }
+        func le16(_ value: Int) -> [UInt8] { little(value, 2) }
+        func le32(_ value: Int) -> [UInt8] { little(value, 4) }
         for (index, name) in names.enumerated() {
             let original = try [UInt8](Data(contentsOf: work.appending(path: "f\(index)")))
             let compressed = try [UInt8](Data(contentsOf: work.appending(path: "f\(index).\(method == .lzma ? "lzma" : "xz")")))

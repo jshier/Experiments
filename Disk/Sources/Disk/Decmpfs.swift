@@ -478,17 +478,14 @@ final class ChunkEncoders {
         let source = unsafe RawSpan(_unsafeStart: input, byteCount: count)
         // Unsafe: a buffer over the output. Safe: the caller's `capacity` writable bytes; local to this call.
         let buffer = unsafe UnsafeMutableRawBufferPointer(start: output, count: capacity)
-        // Unsafe: an output span over that buffer, none of it initialized. Safe: the buffer outlives the span, which
-        // is finalized against the same buffer below; the encoders write only through it, so within `capacity`.
-        var target = unsafe OutputRawSpan(buffer: buffer, initializedCount: 0)
         // Every `compressAll` starts a new stream (zlib's encoder resets itself once used); the encoder is chosen again
         // only when the format (the codec, or zlib's level) changes.
         // Disk's formats have valid parameters (zlib's level is 1–9: `StoragePolicy`): `reset(for:)` can't throw.
         if compressor.format != format { try? compressor.reset(for: format) }
-        let fits = (try? compressor.compressAll(source, into: &target)) != nil
-        // Unsafe: ends the output span, taking its count. Safe: `buffer` is the buffer the span was made over.
-        let written = unsafe target.finalize(for: buffer)
-        return fits ? written : 0
+        // Unsafe: an output span over that buffer. Safe: the caller's for the call; the encoders write only through the
+        // span, so within `capacity`.
+        let written = try? unsafe buffer.withOutputRawSpan { target throws(BytesError) in try compressor.compressAll(source, into: &target) }
+        return written?.count ?? 0
     }
 }
 

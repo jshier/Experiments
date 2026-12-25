@@ -146,7 +146,7 @@ final class SmallStreamsFixture {
     static func join(_ streams: [[UInt8]]) -> [UInt8] {
         var joined: [UInt8] = []
         for stream in streams {
-            joined += (0..<4).map { UInt8(truncatingIfNeeded: stream.count >> (8 * $0)) } + stream
+            joined += little(stream.count, 4) + stream
         }
         return joined
     }

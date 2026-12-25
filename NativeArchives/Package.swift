@@ -76,6 +76,8 @@ let package = Package(
                 .product(name: "Bytes", package: "Bytes"),
                 // Standard output and error, written whole.
                 .product(name: "FileBytes", package: "Bytes"),
+                // Typed passwords, cleared.
+                .product(name: "BytesCrypto", package: "Bytes"),
                 .product(name: "Disk", package: "Disk"),
             ],
             swiftSettings: strictSettings
@@ -87,6 +89,8 @@ let package = Package(
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "FileBytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
+                // Key and password files' bytes, cleared.
+                .product(name: "BytesCrypto", package: "Bytes"),
                 .product(name: "Disk", package: "Disk"),
                 .product(name: "NativeAEA", package: "NativeAEA"),
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),

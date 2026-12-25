@@ -36,7 +36,7 @@ package enum StructuredFieldScan {
     @inlinable @inline(__always)
     static func whitespaceEnd(_ bytes: RawSpan, from start: Int) -> Int {
         var position = start
-        while position < bytes.byteCount, case let byte = byte(bytes, position), byte == 0x20 || byte == 0x09 {
+        while position < bytes.byteCount, byte(bytes, position).isASCIIBlank {
             position &+= 1
         }
         return position

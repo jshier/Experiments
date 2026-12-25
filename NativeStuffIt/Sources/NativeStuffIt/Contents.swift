@@ -1,5 +1,6 @@
 public import Bytes
 import BytesCompression
+import BytesCrypto
 
 // Reading forks' contents into a consumer's bodies (Bytes' `ContentFlow`, `ContentCheck`, `ContentWindow`): the
 // primitive NativeArchives' StuffIt adapter takes to its sinks. Synchronous: it decodes with the same `ForkReader` steps
@@ -81,7 +82,7 @@ extension StuffItArchive {
             selected.append(SelectedFork(entry: entry, kind: kind, fork: fork))
         }
         selected.sort { $0.precedes($1) }
-        var reader = ContentReader(archive: self, range: range, verifies: verifies, password: password.map(Self.passwordBytes))
+        var reader = ContentReader(archive: self, range: range, verifies: verifies, password: password.map(Self.secretPassword))
         var cursor = 0
         while cursor < selected.count {
             let item = selected[cursor]
@@ -139,12 +140,12 @@ private struct ContentReader: ~Copyable {
     let archive: StuffItArchive
     let range: Range<Int>?
     let verifies: Bool
-    let password: [UInt8]?
+    let password: SecretBytes?
     var reader = ForkReader()
     /// A Compact Pro file's entry and its resource fork's CRC-32, once that's been decoded whole: for its data fork's check.
     var resourceFork: (entry: Int, crc: UInt32)?
 
-    init(archive: StuffItArchive, range: Range<Int>?, verifies: Bool, password: [UInt8]?) {
+    init(archive: StuffItArchive, range: Range<Int>?, verifies: Bool, password: SecretBytes?) {
         self.archive = archive
         self.range = range
         self.verifies = verifies
@@ -178,7 +179,9 @@ private struct ContentReader: ~Copyable {
                 )
             }
             // As extraction refuses it: encrypted without the password, a method without a decoder.
-            let cipher = try StuffItExtractor.checkedCipher(fork, in: archive, password: password)
+            var cipher = try StuffItExtractor.checkedCipher(fork, in: archive, password: password)
+            // (`read` below has a copy, and clears it.)
+            defer { if cipher != nil { secureZero(&cipher) } }
             if fork.size == 0 {
                 // The CRC-16 of no bytes is 0, and so is Compact Pro's CRC-32 of two empty forks (of one, the other fork's says more).
                 // StuffIt X's and Arsenic's aren't of the fork.
@@ -256,6 +259,7 @@ private struct ContentReader: ~Copyable {
         let buffer = unsafe reader.buffer
         do throws(StuffItError) {
             if var cipher {
+                defer { secureZero(&cipher) }
                 let packed = input.extracting(..<packedCount)
                 // Unsafe: the reader's buffer for deciphered bytes. Safe: it outlives this call (freed with the reader);
                 // reached only through the steps and the views below. Pointer copies in locals keep the views

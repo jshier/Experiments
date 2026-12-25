@@ -10,6 +10,12 @@ swift package --disable-sandbox benchmark baseline update NAME --no-progress
 ../Tools/slim-baselines . && ../Tools/bench-table . selection-before selection-after
 ```
 
+## 2026-12-25: a ZIP's symbolic link that can't be read has no target
+
+`ZipReading.catalog` kept whatever a link's data gave before it failed: with a wrong CRC, all of it. Such a link was then followed: `a -> x`
+damaged to `a -> y` gave `y/f` for `a/f`, checked and without a word. Its catalog entry now has no target, so it leads nowhere, and reading the link
+gives its error (before, "no contents"), as it does for a file. `UnreadableLinkTests`: a wrong CRC, a size past the data, another password.
+
 ## 2026-12-22: installer packages (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4; other agents building, so instructions, one run each, not times)
 
 `unwrap extract -d` against `pkgutil --expand-full`, release build, warm:

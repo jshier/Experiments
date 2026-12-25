@@ -40,10 +40,8 @@ extension TLSClientHandshake {
         // RFC 5246, 7.4.1.3, and RFC 7627, 5.3: the suite is the session's, and so is the extended master secret.
         guard var tls12, tls12.suite == session.tls12?.suite else { throw .illegalParameter }
         guard tls12.hasExtendedMasterSecret else { throw .handshakeFailure }
-        var secret = session.key.withBytes { TLS12MasterSecret($0, suite: tls12.suite) }
-        tls12.keys = secret.keys(clientRandom: clientRandom, serverRandom: tls12.serverRandom)
-        tls12.secret = secret
-        secureZero(&secret)
+        secrets.value.masterSecret12 = session.key.withBytes { TLS12MasterSecret($0, suite: tls12.suite) }
+        secrets.value.setKeys12(serverRandom: tls12.serverRandom, clientRandom: clientRandom)
         tls12.messages = nil
         self.tls12 = tls12
         resumedFrom = session.authenticatedAt
@@ -63,20 +61,19 @@ extension TLSClientHandshake {
 
     /// The server's Finished; and this side's, if the server's is the first.
     mutating func handleFinished12(_ message: RawSpan, _ body: RawSpan) throws(TLSAlert) {
-        guard var secret = tls12?.secret, var transcript else { throw .internalError }
-        defer { secureZero(&secret) }
+        guard secrets.value.masterSecret12 != nil, var transcript else { throw .internalError }
         guard body.byteCount == 12 else { throw .decodeError }
         let hash = transcript.hash
-        let expected = secret.verifyData(isClient: false, transcriptHash: hash.bytes)
+        let expected = secrets.value.masterSecret12!.verifyData(isClient: false, transcriptHash: hash.bytes)
         guard constantTimeEquals(body, expected.span.bytes) else { throw .decryptError }
         if isResumed {
             transcript.add(message)
             let hash = transcript.hash
-            let verifyData = secret.verifyData(isClient: true, transcriptHash: hash.bytes)
+            let verifyData = secrets.value.masterSecret12!.verifyData(isClient: true, transcriptHash: hash.bytes)
             handshakeOutput.appendMessage(.finished) { $0.append(copying: verifyData.span.bytes) }
         }
-        keepSession12(secret)
-        if tls12 != nil { forget(&tls12!.secret) }
+        keepSession12()
+        forget(&secrets.value.masterSecret12)
         tls12?.ticket = nil
         session12 = nil
         self.transcript = nil
@@ -84,15 +81,15 @@ extension TLSClientHandshake {
     }
 
     /// Has the session where ``takeTickets(at:)`` finds it, if it may be gone on with.
-    private mutating func keepSession12(_ secret: TLS12MasterSecret) {
-        guard configuration.requestsTickets, let tls12, tls12.hasExtendedMasterSecret else { return }
+    private mutating func keepSession12() {
+        guard configuration.requestsTickets, secrets.value.masterSecret12 != nil, let tls12, tls12.hasExtendedMasterSecret else { return }
         let ticket = tls12.ticket?.ticket ?? []
         if ticket.isEmpty, isResumed, let session12 {
             // Servers renew few of them: it's the same one, as old as it was.
             return tickets.append(TLSTicketFields(same: session12))
         }
         guard !ticket.isEmpty || !tls12.serverSessionID.isEmpty else { return }
-        var fields = TLSTicketFields(TLS12Session(suite: tls12.suite, id: ticket.isEmpty ? tls12.serverSessionID : []), SecretBytes(copying: secret.storage.span.bytes))
+        var fields = TLSTicketFields(TLS12Session(suite: tls12.suite, id: ticket.isEmpty ? tls12.serverSessionID : []), SecretBytes(copying: secrets.value.masterSecret12!.storage.span.bytes))
         fields.ticket = ticket
         if let lifetime = tls12.ticket?.lifetime, lifetime > 0 { fields.lifetime = min(lifetime, TLS12Session.maximumLifetime) }
         tickets.append(fields)

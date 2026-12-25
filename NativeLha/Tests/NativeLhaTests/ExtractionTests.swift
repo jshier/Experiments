@@ -35,7 +35,7 @@ import Testing
         let large = SampleBytes.mixed(5 << 20, seed: 11)
         var dated = TestEntry("a/dated", [1, 2, 3])
         dated.time = 1_000_000_001
-        dated.extended = [(0x50, TestEntry.le(0o100750, 2))]
+        dated.extended = [(0x50, little(0o100750, 2))]
         let entries = [
             TestEntry.folder("a", mode: 0o555), dated, .compressed("a/b/large", large), TestEntry("empty"), .link("link", to: "a/dated"),
             .compressed("small", Array("small".utf8), level: 1), TestEntry("stored", large, level: 3),
@@ -55,11 +55,10 @@ import Testing
 
     /// A MacBinary I header, then the forks: each padded to 128 bytes, or (as lhasa expects them) one after the other.
     static func macFile(name: String, data: [UInt8], resource: [UInt8], separate: Bool, modified: UInt32) -> [UInt8] {
-        func be(_ value: Int) -> [UInt8] { TestEntry.le(UInt64(value), 4).reversed() }
         func pad(_ bytes: [UInt8]) -> [UInt8] { bytes + [UInt8](repeating: 0, count: (128 - bytes.count % 128) % 128) }
         var header = [0, UInt8(name.utf8.count)] + Array(name.utf8) + [UInt8](repeating: 0, count: 63 - name.utf8.count)
-        header += Array("TEXTttxt".utf8) + [0x04, 0] + [0, 0, 0, 0, 0, 0] + [0, 0] + be(data.count) + be(resource.count)
-        header += be(Int(modified)) + be(Int(modified)) + [UInt8](repeating: 0, count: 29)
+        header += Array("TEXTttxt".utf8) + [0x04, 0] + [0, 0, 0, 0, 0, 0] + [0, 0] + big(data.count, 4) + big(resource.count, 4)
+        header += big(modified, 4) + big(modified, 4) + [UInt8](repeating: 0, count: 29)
         precondition(header.count == 128)
         return separate ? header + pad(data) + pad(resource) : pad(header + data + resource)
     }
@@ -269,7 +268,7 @@ enum LhaMethodNames {
                     bytes[entry] = []
                     return begin
                 }, piece: { piece in
-                    piece.withUnsafeBytes { bytes[current]!.append(contentsOf: $0) }
+                    bytes[current]!.append(copying: piece)
                     return flow
                 }, end: { entry, _, check in
                     checks[entry] = "\(check)"

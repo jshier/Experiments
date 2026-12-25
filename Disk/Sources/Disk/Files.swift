@@ -299,10 +299,7 @@ public final class MappedFile: Sendable {
         let mapping = unsafe mmap(nil, range.count, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
         guard unsafe mapping != MAP_FAILED, let mapping = unsafe mapping else { throw Errno(rawValue: errno) }
         // Unsafe: an output span over the mapping. Safe: exactly its bytes, written here, before anyone reads them.
-        let buffer = unsafe UnsafeMutableRawBufferPointer(start: mapping, count: range.count)
-        var output = unsafe OutputRawSpan(buffer: buffer, initializedCount: 0)
-        parts.copyBytes(range, into: &output)
-        _ = unsafe output.finalize(for: buffer)
+        _ = unsafe UnsafeMutableRawBufferPointer(start: mapping, count: range.count).withOutputRawSpan { parts.copyBytes(range, into: &$0) }
         // Unsafe: the mapping just filled. Safe: owned from here by `self`, and never written again.
         unsafe self.init(base: UnsafeRawPointer(mapping), count: range.count, lead: 0, isPrivateCopy: true)
     }

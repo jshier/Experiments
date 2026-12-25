@@ -29,7 +29,7 @@ public extension ZipArchive {
     ) async throws(ZipError) -> [ZipExtractionFailure] {
         // Directories have nothing to check. (`checkEach` sizes the workers and orders the entries by their sizes.)
         let selected = entries ?? self.entries
-        let checks = EntryChecks(archive: self, entries: selected, password: password, readsWhole: selected.count >= self.entries.count)
+        let checks = EntryChecks(archive: self, entries: selected, password: password.map(SecretBytes.init(utf8Of:)), readsWhole: selected.count >= self.entries.count)
         guard let failures = await checkEach(checks, workers: maxConcurrency) else {
             throw .cancelled
         }
@@ -42,8 +42,8 @@ public extension ZipArchive {
     /// Decodes an entry and checks it. The array and an index, out of line: the entry is then borrowed where it is, where a
     /// copy for it retains the mapping, a count that every worker writes (2,000 small files on every core: +17% CPU time).
     @inline(never)
-    fileprivate func check(_ entries: [ZipEntry], at index: Int, with decoder: inout ZipDecoder, password: String?) throws(ZipError) {
-        try contents(of: entries[index], using: &decoder, password: password) { _ in }
+    fileprivate func check(_ entries: [ZipEntry], at index: Int, with decoder: inout ZipDecoder) throws(ZipError) {
+        try contents(of: entries[index], using: &decoder) { _ in }
     }
 
     /// Whether `password` passes `entry`'s password check: the traditional cipher's check byte, or AES's
@@ -77,6 +77,7 @@ public extension ZipArchive {
         case .traditional:
             guard payload.byteCount >= TraditionalCipher.headerSize else { return false }
             var cipher = TraditionalCipher(password: key.span.bytes)
+            defer { secureZero(&cipher) }
             return cipher.checkByte(payload.extracting(0..<TraditionalCipher.headerSize)) == TraditionalCipher.checkByte(for: entry)
         case let .aes(bits, _):
             return WinZipAES.verify(payload, bits: bits, password: key.span.bytes)
@@ -90,7 +91,8 @@ public extension ZipArchive {
 private struct EntryChecks: ItemChecker {
     let archive: ZipArchive
     let entries: [ZipEntry]
-    let password: String?
+    /// The password's UTF-8, which every worker's decoder shares.
+    let password: SecretBytes?
     let readsWhole: Bool
 
     var itemCount: Int { entries.count }
@@ -100,12 +102,13 @@ private struct EntryChecks: ItemChecker {
     func makeState() -> ZipDecoder {
         var decoder = ZipDecoder()
         decoder.readsWhole = readsWhole
+        decoder.keptPassword = password
         return decoder
     }
 
     nonisolated(nonsending) func check(_ item: Int, with decoder: inout ZipDecoder) async -> ItemCheck<ZipError> {
         do throws(ZipError) {
-            try archive.check(entries, at: item, with: &decoder, password: password)
+            try archive.check(entries, at: item, with: &decoder)
             return .intact
         } catch {
             // A decoder stopped by the task's cancellation didn't check its entry (none throws `.cancelled` today; one that

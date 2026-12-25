@@ -1,6 +1,7 @@
 import Bytes
 import BytesCompression
 import BytesCompressionAsync
+import BytesTestSupport
 import Testing
 
 /// Streams whose sizes are forged: a corrupt block that would write past its maximum, a content size the input can't
@@ -58,7 +59,7 @@ import Testing
     /// ended (a cut frame looks the same), not a call for more room.
     @Test func zstdImpossibleContentSizeIsShortInput() throws {
         let claim: [UInt8] = [0x28, 0xB5, 0x2F, 0xFD, 0xC0, 0x50]
-            + (0..<8).map { UInt8(truncatingIfNeeded: (1 << 40) >> (8 * $0)) } + [0x01, 0x00, 0x00]
+            + little(1 << 40, 8) + [0x01, 0x00, 0x00]
         var decompressor = try Decompressor(for: .zstd())
         #expect(throws: BytesError.insufficientData) { _ = try decompressor.decompressAll(claim.span.bytes, maximumSize: 64 << 20) }
         var decoder = ZstdDecoder()
@@ -70,10 +71,7 @@ import Testing
 
     // MARK: xz
 
-    static func crc(_ bytes: [UInt8]) -> [UInt8] {
-        let value = CRC32.checksum(bytes.span.bytes)
-        return (0..<4).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
-    }
+    static func crc(_ bytes: [UInt8]) -> [UInt8] { little(CRC32.checksum(bytes.span.bytes), 4) }
 
     static func varint(_ value: UInt64) -> [UInt8] {
         var value = value
@@ -106,8 +104,7 @@ import Testing
         index += [UInt8](repeating: 0, count: (4 - index.count % 4) % 4)
         index += crc(index)
         file += index
-        let backward = UInt32(index.count / 4 - 1)
-        let footerFields: [UInt8] = (0..<4).map { UInt8(truncatingIfNeeded: backward >> (8 * $0)) } + flags
+        let footerFields = little(index.count / 4 - 1, 4) + flags
         return file + crc(footerFields) + footerFields + [0x59, 0x5A]
     }
 

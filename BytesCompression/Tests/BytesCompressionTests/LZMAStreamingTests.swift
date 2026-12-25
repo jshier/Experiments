@@ -173,7 +173,7 @@ struct LZMAStreamingTests {
         let filter = compressed[12..<headerEnd].firstRange(of: [0x21, 0x01, 8])! // LZMA2, one byte: 64 KiB.
         compressed[filter.upperBound - 1] = 37 // 3 << 29
         let crc = CRC32.checksum(compressed.span.bytes.extracting(12..<(headerEnd - 4)))
-        compressed.replaceSubrange((headerEnd - 4)..<headerEnd, with: withUnsafeBytes(of: crc.littleEndian, Array.init))
+        compressed.replaceSubrange((headerEnd - 4)..<headerEnd, with: little(crc, 4))
         var small = XZDecoder(maximumDictionarySize: 64 << 10)
         #expect(streamXZ(compressed, outputChunk: 4096, decoder: &small) == .success(data))
         // A dictionary that has to be kept past the limit.

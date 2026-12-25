@@ -1,6 +1,7 @@
 import Bytes
 import BytesCompression
 import BytesReferenceCodecs
+import BytesTestSupport
 import Testing
 
 // Every codec's whole-buffer call starts a new stream, whatever the value did before: a value used by a one-shot
@@ -242,7 +243,7 @@ import Testing
                        used: { input, output throws(BytesError) in _ = try used.decompressAll(input, properties: properties, into: &output) },
                        fresh: { input, output throws(BytesError) in _ = try fresh.decompressAll(input, properties: properties, into: &output) })
             // The same stream as a `.lzma` file: the properties, the dictionary size, and no stated size.
-            let file = [properties.byte] + littleEndian(UInt32(properties.dictionarySize), count: 4) + [UInt8](repeating: 0xFF, count: 8) + stream
+            let file = [properties.byte] + little(properties.dictionarySize, 4) + [UInt8](repeating: 0xFF, count: 8) + stream
             Self.check("LZMA file", before: Array(file.prefix(file.count / 2)), input: file, capacity: data.count, expected: data,
                        used: { input, output throws(BytesError) in _ = try used.decompressLZMAFile(input, into: &output) },
                        fresh: { input, output throws(BytesError) in _ = try fresh.decompressLZMAFile(input, into: &output) })

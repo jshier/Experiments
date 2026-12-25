@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesSockets
 internal import Darwin
 internal import HTTP2
 internal import HTTPBytes
@@ -164,6 +165,7 @@ extension Client {
     func openStream(_ state: HTTP2State, _ url: borrowing HTTPURL, endStream: Bool) throws(ExchangeFailure) -> HTTP2StreamID {
         // (A copy of the reference, whose memory the spans below borrow.)
         let head = head
+        defer { if state.fields.hasNeverIndexed { state.fields.clear() } }
         let text = head.span.bytes, parts = try StreamedRequestHead(text, fields: &state.fields)
         do {
             return try state.connection.openStream(method: text.extracting(parts.method), scheme: url.scheme.name.bytes, authority: text.extracting(parts.authority),
@@ -303,7 +305,9 @@ struct StreamedRequestHead {
                 if places.authority.isEmpty { authority = first..<last }
                 continue
             }
-            do { try fields.append(name: name, value: text.extracting(first..<last)) } catch {
+            // (Out of the tables that compress heads, where it would stay for as long as the connection does: as curl.)
+            let isSecret = name.equalsIgnoringASCIICase("authorization") || name.equalsIgnoringASCIICase("proxy-authorization")
+            do { try fields.append(name: name, value: text.extracting(first..<last), flags: isSecret ? HTTPFieldStore.neverIndexed : 0) } catch {
                 throw .transfer(TransferError(.sendError, "A header field HTTP doesn't allow"))
             }
         }

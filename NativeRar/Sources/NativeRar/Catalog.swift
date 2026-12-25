@@ -623,6 +623,7 @@ struct Catalog: Sendable {
         var decryption = FileDecryption.rar4(
             version: Int(fields.version), rar14: fields.rar14Checksum, parameters: parameters, password: password, cache: keys.cache
         )
+        defer { secureZero(&decryption) }
         let whole = data.byteCount / decryption.cipher.blockSize * decryption.cipher.blockSize
         var bytes = (0..<whole).map { data.byte(at: $0) }
         do {

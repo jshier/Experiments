@@ -84,6 +84,7 @@ public struct HMAC<H: HashFunction>: Sendable, BitwiseCopyable {
         var bytes = MutableRawSpan(mutating: &span)
         inner.finalize(into: &bytes)
         outer.update(digest.span.bytes.extracting(first: H.digestByteCount))
+        // (`digest` isn't cleared: without the outer key's state it gives away neither a key nor the MAC, and that's 4% of a short MAC's instructions.)
         outer.finalize(into: &mac)
     }
 
@@ -156,8 +157,18 @@ public enum PBKDF2 {
     ///   - iterations: The number of HMAC iterations per block, at least 1.
     ///   - key: Where the derived key goes; its length is the key's.
     /// - Precondition: `iterations` is at least 1.
+    ///
+    /// Everything made of the password on the way is cleared, the stack it used too (``eraseDeadStack(depth:)``).
     @export(implementation)
     public static func deriveKey<H: HashFunction>(
+        _ hash: H.Type, password: RawSpan, salt: RawSpan, iterations: Int, into key: inout MutableRawSpan
+    ) {
+        erasingDeadStack { derive(hash, password: password, salt: salt, iterations: iterations, into: &key) }
+    }
+
+    /// ``deriveKey(_:password:salt:iterations:into:)``, the stack left as it is: for a caller that clears it.
+    @export(implementation)
+    static func derive<H: HashFunction>(
         _ hash: H.Type, password: RawSpan, salt: RawSpan, iterations: Int, into key: inout MutableRawSpan
     ) {
         precondition(iterations >= 1, "PBKDF2 needs at least one iteration")
@@ -169,7 +180,7 @@ public enum PBKDF2 {
             chain.iterate(iterations &- 1)
             let take = min(H.digestByteCount, key.byteCount &- offset)
             key.copyBytes(from: chain.t.span.bytes.extracting(first: take), toByteOffset: offset)
-            chain.wipe()
+            chain.clear()
             offset &+= take
             block &+= 1
         }
@@ -270,13 +281,14 @@ public enum PBKDF2 {
             // Other hashes: an HMAC an iteration.
             let digestByteCount = H.digestByteCount
             // U and T in locals for the loop (stored, they'd be written back through `self` every iteration).
-            var u = u, t = t
+            var u = u, t = t, next = keyed
             for _ in 0..<count {
-                var next = keyed
+                next = keyed
                 next.update(u.span.bytes.extracting(first: digestByteCount))
                 var span = u.mutableSpan
                 var bytes = MutableRawSpan(mutating: &span)
                 next.finalize(into: &bytes)
+
                 for byte in 0..<digestByteCount {
                     t[byte] ^= u[byte]
                 }
@@ -284,6 +296,7 @@ public enum PBKDF2 {
             self.u = u
             self.t = t
             self.count &+= count
+            next.wipe()
             secureZero(&u)
             secureZero(&t)
         }
@@ -299,10 +312,17 @@ public enum PBKDF2 {
             output.copyBytes(from: t.span.bytes.extracting(first: output.byteCount), toByteOffset: 0)
         }
 
-        /// Clears the keyed HMAC and the chain's values, with stores the optimizer keeps: for a chain kept after its
-        /// last use. The chain can't be used afterwards.
+        /// Clears the keyed HMAC and the chain's values, with stores the optimizer keeps, and the stack its iterations
+        /// used (``eraseDeadStack(depth:)``): after its last use. The chain can't be used afterwards.
         @export(implementation)
         public mutating func wipe() {
+            clear()
+            eraseDeadStack()
+        }
+
+        /// ``wipe()``, the stack left as it is.
+        @export(implementation)
+        mutating func clear() {
             keyed.wipe()
             secureZero(&u)
             secureZero(&t)

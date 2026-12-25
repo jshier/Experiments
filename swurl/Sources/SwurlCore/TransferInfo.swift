@@ -1,10 +1,6 @@
+internal import BytesSockets
 internal import Darwin
 public import HTTPBytes
-
-/// Nanoseconds on the clock transfers are timed by: monotonic, stopped while the machine sleeps, read without a system
-/// call.
-@inline(__always)
-public func now() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
 
 /// What a transfer did, for `--write-out`, the progress meter, and `--retry`. Times are ``now()`` values, 0 for what didn't
 /// happen; counts cover the last request unless they say otherwise.

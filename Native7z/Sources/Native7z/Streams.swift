@@ -4,7 +4,7 @@ internal import Disk
 /// A stream of bytes in a folder's coder graph: a coder's output.
 ///
 /// Coders pull from their inputs a buffer at a time (an existential call per buffer, never per byte).
-protocol ByteStream: AnyObject {
+package protocol ByteStream: AnyObject {
     /// Appends the stream's next bytes to `output`: at least one while the stream has any and `output` has room.
     ///
     /// - Returns: `false` once the stream has nothing more (nothing was appended).
@@ -21,7 +21,7 @@ protocol ByteStream: AnyObject {
 /// Decoders that work a unit at a time (BytesCompression's: a unit is consumed only once all of it is there) get the
 /// unconsumed bytes back with the next ones after them: the staging buffer is compacted before each fill, and is
 /// larger than any decoder's unit (xz's 65,542 bytes the largest).
-final class StreamInput {
+package final class StreamInput {
     static let stagingCapacity = 256 << 10
 
     /// The mapping being read in place; `nil` while the staging buffer is read.
@@ -67,7 +67,7 @@ final class StreamInput {
     }
 
     /// Reads another coder's output.
-    func reset(upstream: any ByteStream) {
+    package func reset(upstream: any ByteStream) {
         file = nil
         mapped = 0..<0
         parts = nil

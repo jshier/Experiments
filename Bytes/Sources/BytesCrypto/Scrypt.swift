@@ -85,17 +85,25 @@ public enum Scrypt {
         let needed = try scratchByteCount(cost: n, blockSize: r, parallelism: p, lanes: lanes)
         guard scratch.byteCount >= needed else { throw .insufficientCapacity }
         guard key.byteCount <= Int(UInt32.max) &* 32 else { throw .invalidValue }
+        erasingDeadStack { derive(password: password, salt: salt, cost: n, blockSize: r, parallelism: p, lanes: lanes, scratch: &scratch, into: &key) }
+    }
+
+    /// The derivation, its parameters checked, and `scratch` as large as they need. (The stacks of other lanes' threads aren't cleared.)
+    private static func derive(
+        password: RawSpan, salt: RawSpan, cost n: Int, blockSize r: Int, parallelism p: Int, lanes: Int,
+        scratch: inout MutableRawSpan, into key: inout MutableRawSpan
+    ) {
         let lanes = max(1, min(lanes, p))
         let block = 128 &* r
         let blocksByteCount = p &* block
         // B = PBKDF2-HMAC-SHA256(P, S, 1, p × 128 × r), at the start of the scratch memory.
         do {
             var blocks = scratch._mutatingExtracting(0..<blocksByteCount)
-            PBKDF2.deriveKey(SHA256.self, password: password, salt: salt, iterations: 1, into: &blocks)
+            PBKDF2.derive(SHA256.self, password: password, salt: salt, iterations: 1, into: &blocks)
         }
         // Unsafe: the scratch memory lent to the lanes as a pointer. Safe: lane `l` reads and writes only block `i` of B
         // for `i ≡ l (mod lanes)` and its own table region (`(n + 2) × block` bytes from `blocksByteCount + l × (n + 2)
-        // × block`), all within `needed` bytes (checked above), and the pointer doesn't outlive the closure:
+        // × block`), all within the bytes the caller checked are there, and the pointer doesn't outlive the closure:
         // `concurrentPerform` returns once every lane is done.
         unsafe scratch.withLentBytes { memory in
             let laneByteCount = (n &+ 2) &* block
@@ -116,7 +124,7 @@ public enum Scrypt {
             }
         }
         // DK = PBKDF2-HMAC-SHA256(P, B, 1, dkLen).
-        PBKDF2.deriveKey(SHA256.self, password: password, salt: scratch.bytes.extracting(first: blocksByteCount), iterations: 1, into: &key)
+        PBKDF2.derive(SHA256.self, password: password, salt: scratch.bytes.extracting(first: blocksByteCount), iterations: 1, into: &key)
     }
 
     /// Derives `key.byteCount` bytes from `password` and `salt`, allocating the scratch memory: one buffer of

@@ -134,7 +134,7 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
     /// change of network, and a priority that's always 0.
     package func load(_ contents: [UInt8], now: Int) {
         for line in contents.split(separator: 0x0A) {
-            var line = line.drop { $0 == 0x20 || $0 == 0x09 }
+            var line = line.drop(while: \.isASCIIBlank)
             if line.last == 0x0D { line.removeLast() }
             var text = Text(Array(line))
             func service() -> Service? {
@@ -198,7 +198,7 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
             return true
         }
 
-        mutating func skipBlanks() { while position < bytes.count, bytes[position] == 0x20 || bytes[position] == 0x09 { position += 1 } }
+        mutating func skipBlanks() { while position < bytes.count, bytes[position].isASCIIBlank { position += 1 } }
 
         /// Up to one of `ends`, or the end; `nil` if that's here.
         mutating func word(until ends: String) -> [UInt8]? {
@@ -211,8 +211,8 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
         mutating func number(upTo maximum: Int) -> Int? {
             let start = position
             var number = 0
-            while position < bytes.count, bytes[position] &- 0x30 < 10 {
-                let (tens, isTooLarge) = number.multipliedReportingOverflow(by: 10), (sum, overflows) = tens.addingReportingOverflow(Int(bytes[position] &- 0x30))
+            while position < bytes.count, let digit = bytes[position].asciiDigitValue {
+                let (tens, isTooLarge) = number.multipliedReportingOverflow(by: 10), (sum, overflows) = tens.addingReportingOverflow(Int(digit))
                 guard !isTooLarge, !overflows, sum <= maximum else { return nil }
                 number = sum
                 position += 1
@@ -222,9 +222,8 @@ public final class AlternativeServices: @unchecked Sendable, KeptContents {
     }
 
     private static func trimmed(_ text: [UInt8]?) -> [UInt8] {
-        func isBlank(_ byte: UInt8) -> Bool { byte == 0x20 || byte == 0x09 }
-        guard let text, let last = text.lastIndex(where: { !isBlank($0) }) else { return [] }
-        return Array(text[...last].drop(while: isBlank))
+        guard let text else { return [] }
+        return [UInt8](copying: text.span.bytes.trimmingASCIIBlanks())
     }
 
     private static func isWord(_ text: [UInt8], _ word: StaticString) -> Bool { text.span.bytes.equalsIgnoringASCIICase(word) }

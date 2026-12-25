@@ -45,14 +45,14 @@ struct TestEntry {
         entry.method = "-lhd-"
         entry.name = []
         entry.extended = [(2, Array(name.utf8).map { $0 == 0x2F ? 0xFF : $0 } + [0xFF])]
-        if let mode { entry.extended.append((0x50, le(UInt64(mode | 0o040000), 2))) }
+        if let mode { entry.extended.append((0x50, little(UInt64(mode | 0o040000), 2))) }
         return entry
     }
 
     static func link(_ name: String, to target: String) -> TestEntry {
         var entry = TestEntry("\(name)|\(target)")
         entry.method = "-lhd-"
-        entry.extended = [(0x50, le(0o120777, 2))]
+        entry.extended = [(0x50, little(0o120777, 2))]
         return entry
     }
 
@@ -65,8 +65,6 @@ struct TestEntry {
         entry.packed = encoder.finished()
         return entry
     }
-
-    static func le(_ value: UInt64, _ count: Int) -> [UInt8] { (0..<count).map { UInt8(truncatingIfNeeded: value >> UInt64(8 * $0)) } }
 
     var bytes: [UInt8] {
         let data = packed ?? contents
@@ -81,17 +79,17 @@ struct TestEntry {
         var crcAt: Int?
         for (index, header) in extended.enumerated() {
             if header.type == 0 { crcAt = chain.count + lengthSize + 1 }
-            chain += Self.le(UInt64(header.data.count + 1 + lengthSize), lengthSize) + [header.type] + header.data
+            chain += little(UInt64(header.data.count + 1 + lengthSize), lengthSize) + [header.type] + header.data
             _ = index
         }
-        chain += Self.le(0, lengthSize)
+        chain += little(0, lengthSize)
 
         var header: [UInt8] = []
         switch level {
         case 0, 1:
             let stored = headerName ?? name
-            var body = Array(method.utf8) + Self.le(UInt64(data.count + (level == 1 ? chain.count - 2 : 0)), 4) + Self.le(UInt64(size), 4)
-            body += Self.le(UInt64(time), 4) + [0x20, level, UInt8(stored.count)] + stored + Self.le(UInt64(crc), 2)
+            var body = Array(method.utf8) + little(UInt64(data.count + (level == 1 ? chain.count - 2 : 0)), 4) + little(UInt64(size), 4)
+            body += little(UInt64(time), 4) + [0x20, level, UInt8(stored.count)] + stored + little(UInt64(crc), 2)
             body += level == 0 ? area : [system] + chain.prefix(2)
             let sum = body.reduce(0) { $0 &+ $1 } &+ (breaksSum ? 1 : 0)
             header = [UInt8(body.count), sum] + body
@@ -100,8 +98,8 @@ struct TestEntry {
                 header += chain.dropFirst(2)
             }
         default:
-            let start = Array(method.utf8) + Self.le(UInt64(truncatingIfNeeded: data.count) & 0xFFFF_FFFF, 4)
-                + Self.le(UInt64(truncatingIfNeeded: size) & 0xFFFF_FFFF, 4) + Self.le(UInt64(time), 4) + [0x20, level] + Self.le(UInt64(crc), 2) + [system]
+            let start = Array(method.utf8) + little(UInt64(truncatingIfNeeded: data.count) & 0xFFFF_FFFF, 4)
+                + little(UInt64(truncatingIfNeeded: size) & 0xFFFF_FFFF, 4) + little(UInt64(time), 4) + [0x20, level] + little(UInt64(crc), 2) + [system]
             let prefix = level == 2 ? 24 : 28
             var total = prefix + chain.count
             // A length whose first byte is 0 would read as the archive's end: writers add a byte.
@@ -110,13 +108,13 @@ struct TestEntry {
                 padding = [0]
                 total += 1
             }
-            header = level == 2 ? Self.le(UInt64(total - (system == UInt8(ascii: "K") ? 2 : 0)), 2) + start : [4, 0] + start + Self.le(UInt64(total), 4)
+            header = level == 2 ? little(UInt64(total - (system == UInt8(ascii: "K") ? 2 : 0)), 2) + start : [4, 0] + start + little(UInt64(total), 4)
             crcAt = crcAt.map { $0 + prefix }
             header += chain + padding
         }
         if let headerCRC, let crcAt {
             let value = CRC16ARC.checksum(header.span) &+ headerCRC
-            header.replaceSubrange(crcAt..<(crcAt + 2), with: Self.le(UInt64(value), 2))
+            header.replaceSubrange(crcAt..<(crcAt + 2), with: little(UInt64(value), 2))
         }
         return header + data
     }

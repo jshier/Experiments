@@ -2,6 +2,7 @@ import ArchiveCommandLine
 import ArgumentParser
 import Bytes
 import BytesAsync
+import BytesCrypto
 import Disk
 import FileBytes
 import Foundation
@@ -232,6 +233,8 @@ struct ArchiveRun: Sendable {
             if let password = options.password { credentials[.password] = password }
             if let passwordFile = options.passwordFile {
                 var bytes = try Self.contents(of: passwordFile)
+                // (The text made from it stays: `ArchiveCredentials` holds strings.)
+                defer { secureZero(&bytes) }
                 while let last = bytes.last, last == 0x0A || last == 0x0D {
                     bytes.removeLast()
                 }
@@ -241,14 +244,16 @@ struct ArchiveRun: Sendable {
             if let key = options.key { credentials[.key] = key }
             // The key's bytes, as the hex `Archive.open` reads.
             if let keyFile = options.keyFile {
-                let bytes = try Self.contents(of: keyFile)
+                var bytes = try Self.contents(of: keyFile)
+                defer { secureZero(&bytes) }
                 credentials[.key] = String(hexadecimal: bytes.span.bytes)
             }
             if let file = options.signerKeyFile { signerKey = try Self.contents(of: file) }
             if let file = options.recipientKeyFile {
                 // A PEM as its text; a raw 32-byte scalar as the hex `Archive.open` reads. (Kept as text, like a
                 // password: `ArchiveCredentials` holds strings, which can't be cleared.)
-                let bytes = try Self.contents(of: file)
+                var bytes = try Self.contents(of: file)
+                defer { secureZero(&bytes) }
                 if bytes.count == 32 {
                     credentials[.recipientPrivateKey] = String(hexadecimal: bytes.span.bytes)
                 } else {
@@ -272,7 +277,8 @@ struct ArchiveRun: Sendable {
 
         /// A secret file's text (a PEM).
         private static func text(of file: String) throws(ArchiveError) -> String {
-            let bytes = try contents(of: file)
+            var bytes = try contents(of: file)
+            defer { secureZero(&bytes) }
             guard let text = String(validating: bytes, as: UTF8.self) else { throw .option("\(file) isn’t UTF-8 text") }
             return text
         }
@@ -304,7 +310,7 @@ struct ArchiveRun: Sendable {
     private func decryptionKey(for source: ArchiveSource, credentials: ArchiveCredentials, secrets: Secrets) async throws -> AEADecryptionKey? {
         if let key = credentials[.key] { return try AEADecryptionKey.symmetric(text: key) }
         if let key = credentials[.recipientPrivateKey] { return try AEADecryptionKey.recipientPrivateKey(text: key) }
-        if let password = credentials[.password] { return .password(Array(password.utf8)) }
+        if let password = credentials[.password] { return .password(text: password) }
         if self.credentials.wkmsKeyFile != nil || self.credentials.fetchWkmsKey {
             let file = try source.openFile()
             defer { file.close() }
@@ -436,7 +442,7 @@ struct ArchiveRun: Sendable {
             emit("Debian package, \(package.size) bytes")
         case let .macEncoded(file):
             emit("\(file.format): \(file.files.map { "\($0.name) (data \($0.dataForkSize.map(String.init) ?? "?"), resource \($0.resourceForkSize))" }.joined(separator: ", "))")
-        case let .sevenZip(sevenZip, _):
+        case let .sevenZip(sevenZip):
             emit("7z, \(sevenZip.entries.count) entries in \(sevenZip.folderCount) folders\(volumes)\(sevenZip.hasEncryptedHeader ? ", header encrypted" : "")\(sevenZip.hasEncryptedData ? ", data encrypted" : "")")
         case let .rar(rar):
             emit("RAR5, \(rar.entries.count) entries\(volumes)\(rar.isSolid ? ", solid" : "")\(rar.isLocked ? ", locked" : "")")

@@ -15,6 +15,9 @@ internal import Glibc
 // The calls block their thread until every lane is done (`DispatchQueue.concurrentPerform`): from Swift concurrency,
 // that holds a cooperative-pool thread for the message's time (milliseconds a megabyte on one lane, much less on 8);
 // call them from a dedicated thread or offload them (`BytesAsync`'s `offloaded(to:)`) in async code.
+//
+// The caller's stack is cleared of the keys copied to it for the lanes (`erasingDeadStack`: nothing beside 128 KiB of message). What the other lanes'
+// threads, Dispatch's, keep on theirs isn't: it's there until they do something else.
 
 /// How a message of `count` bytes splits across up to `lanes` lanes: chunks of `chunkSize` bytes (a multiple of
 /// `unit`, at least `minimum`), the last one shorter.
@@ -64,16 +67,19 @@ public extension AES {
             counterMode(&bytes, counter: &counter)
             return
         }
-        let start = counter, aes = self
-        // Unsafe: the bytes lent to the lanes. Safe: lane `c` reads and writes only its own chunk (disjoint, within
-        // `count`), and `concurrentPerform` returns once every lane is done, inside the closure that lends them.
-        unsafe bytes.withLentBytes { lent in
-            DispatchQueue.concurrentPerform(iterations: chunks) { chunk in
-                let offset = chunk &* chunkSize
-                var piece = unsafe MutableRawSpan(_unsafeStart: lent.buffer.baseAddress! + offset, byteCount: min(chunkSize, count &- offset))
-                var laneCounter = start
-                laneCounter.advance(by: UInt64(offset &>> 4))
-                aes.counterMode(&piece, counter: &laneCounter)
+        let start = counter
+        erasingDeadStack {
+            let aes = self
+            // Unsafe: the bytes lent to the lanes. Safe: lane `c` reads and writes only its own chunk (disjoint, within
+            // `count`), and `concurrentPerform` returns once every lane is done, inside the closure that lends them.
+            unsafe bytes.withLentBytes { lent in
+                DispatchQueue.concurrentPerform(iterations: chunks) { chunk in
+                    let offset = chunk &* chunkSize
+                    var piece = unsafe MutableRawSpan(_unsafeStart: lent.buffer.baseAddress! + offset, byteCount: min(chunkSize, count &- offset))
+                    var laneCounter = start
+                    laneCounter.advance(by: UInt64(offset &>> 4))
+                    aes.counterMode(&piece, counter: &laneCounter)
+                }
             }
         }
         // Where the serial form leaves it: past every whole block, with the last partial block's keystream pending.
@@ -104,12 +110,14 @@ extension AESGCM {
         let (chunks, chunkSize) = parallelChunks(count, lanes: lanes, unit: 128, minimum: ParallelCiphers.minimumChunk)
         guard chunks > 1 else { return seal(&message, nonce: nonce, authenticating: aad) }
         precondition(count <= Self.maximumMessageByteCount, "AES-GCM messages are at most 2^36 - 32 bytes")
-        let (j0, counter) = Self.counterBlocks(nonce)
-        var hash = FieldElement.zero
-        absorb(aad, into: &hash)
-        let hashes = laneHashes(&message, chunks: chunks, chunkSize: chunkSize, counter: counter, sealing: true)
-        let y = combine(hash, hashes, chunks: chunks, chunkSize: chunkSize, count: count)
-        return finishTag(y, aadByteCount: aad.byteCount, ciphertextByteCount: count, j0: j0)
+        return erasingDeadStack {
+            let (j0, counter) = Self.counterBlocks(nonce)
+            var hash = FieldElement.zero
+            absorb(aad, into: &hash)
+            let hashes = laneHashes(&message, chunks: chunks, chunkSize: chunkSize, counter: counter, sealing: true)
+            let y = combine(hash, hashes, chunks: chunks, chunkSize: chunkSize, count: count)
+            return finishTag(y, aadByteCount: aad.byteCount, ciphertextByteCount: count, j0: j0)
+        }
     }
 
     /// ``open(_:nonce:authenticating:tag:)`` split across up to `lanes` cores for long messages. Each lane hashes and
@@ -126,17 +134,19 @@ extension AESGCM {
             return
         }
         guard tag.byteCount == 16, count <= Self.maximumMessageByteCount else { throw .invalidValue }
-        let (j0, counter) = Self.counterBlocks(nonce)
-        var hash = FieldElement.zero
-        absorb(aad, into: &hash)
-        let hashes = laneHashes(&message, chunks: chunks, chunkSize: chunkSize, counter: counter, sealing: false)
-        let y = combine(hash, hashes, chunks: chunks, chunkSize: chunkSize, count: count)
-        let expected = finishTag(y, aadByteCount: aad.byteCount, ciphertextByteCount: count, j0: j0)
-        guard constantTimeEquals(expected.span.bytes, tag) else {
-            // The same keystream again: the ciphertext, as it was.
-            var restoring = counter
-            aes.counterMode(&message, counter: &restoring, lanes: lanes)
-            throw .mismatch
+        try erasingDeadStack { () throws(BytesError) in
+            let (j0, counter) = Self.counterBlocks(nonce)
+            var hash = FieldElement.zero
+            absorb(aad, into: &hash)
+            let hashes = laneHashes(&message, chunks: chunks, chunkSize: chunkSize, counter: counter, sealing: false)
+            let y = combine(hash, hashes, chunks: chunks, chunkSize: chunkSize, count: count)
+            let expected = finishTag(y, aadByteCount: aad.byteCount, ciphertextByteCount: count, j0: j0)
+            guard constantTimeEquals(expected.span.bytes, tag) else {
+                // The same keystream again: the ciphertext, as it was.
+                var restoring = counter
+                aes.counterMode(&message, counter: &restoring, lanes: lanes)
+                throw .mismatch
+            }
         }
     }
 
@@ -247,13 +257,15 @@ extension ChaCha20Poly1305 {
         guard chunks > 1 else { return seal(&message, nonce: nonce, authenticating: aad) }
         precondition(count <= Self.maximumMessageByteCount, "ChaCha20-Poly1305 messages are at most 2^32 - 1 blocks")
         let nonceWords = Self.nonceWords(nonce)
-        let (r, s) = ChaCha20.keyBlock(key: key, counter: 0, nonce: nonceWords)
-        var mac = Poly1305(r: r, s: s)
-        mac.blocks(aad)
-        let partials = laneMACs(&message, chunks: chunks, chunkSize: chunkSize, nonce: nonceWords, mac: mac, sealing: true)
-        mac.combine(partials, chunks: chunks, chunkSize: chunkSize, count: count)
-        mac.lengths(aad: aad.byteCount, ciphertext: count)
-        return mac.tag()
+        return erasingDeadStack {
+            let (r, s) = ChaCha20.keyBlock(key: key, counter: 0, nonce: nonceWords)
+            var mac = Poly1305(r: r, s: s)
+            mac.blocks(aad)
+            let partials = laneMACs(&message, chunks: chunks, chunkSize: chunkSize, nonce: nonceWords, mac: mac, sealing: true)
+            mac.combine(partials, chunks: chunks, chunkSize: chunkSize, count: count)
+            mac.lengths(aad: aad.byteCount, ciphertext: count)
+            return mac.tag()
+        }
     }
 
     /// ``open(_:nonce:authenticating:tag:)`` split across up to `lanes` cores for long messages. Each lane
@@ -271,17 +283,19 @@ extension ChaCha20Poly1305 {
         }
         guard tag.byteCount == 16, count <= Self.maximumMessageByteCount else { throw .invalidValue }
         let nonceWords = Self.nonceWords(nonce)
-        let (r, s) = ChaCha20.keyBlock(key: key, counter: 0, nonce: nonceWords)
-        var mac = Poly1305(r: r, s: s)
-        mac.blocks(aad)
-        let partials = laneMACs(&message, chunks: chunks, chunkSize: chunkSize, nonce: nonceWords, mac: mac, sealing: false)
-        mac.combine(partials, chunks: chunks, chunkSize: chunkSize, count: count)
-        mac.lengths(aad: aad.byteCount, ciphertext: count)
-        let expected = mac.tag()
-        guard constantTimeEquals(expected.span.bytes, tag) else {
-            // XOR again with the same keystream, on the lanes: the ciphertext, as it was.
-            restore(&message, chunks: chunks, chunkSize: chunkSize, nonce: nonceWords)
-            throw .mismatch
+        try erasingDeadStack { () throws(BytesError) in
+            let (r, s) = ChaCha20.keyBlock(key: key, counter: 0, nonce: nonceWords)
+            var mac = Poly1305(r: r, s: s)
+            mac.blocks(aad)
+            let partials = laneMACs(&message, chunks: chunks, chunkSize: chunkSize, nonce: nonceWords, mac: mac, sealing: false)
+            mac.combine(partials, chunks: chunks, chunkSize: chunkSize, count: count)
+            mac.lengths(aad: aad.byteCount, ciphertext: count)
+            let expected = mac.tag()
+            guard constantTimeEquals(expected.span.bytes, tag) else {
+                // XOR again with the same keystream, on the lanes: the ciphertext, as it was.
+                restore(&message, chunks: chunks, chunkSize: chunkSize, nonce: nonceWords)
+                throw .mismatch
+            }
         }
     }
 

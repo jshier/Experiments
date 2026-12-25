@@ -19,14 +19,10 @@ enum Lzip {
         let options = lzmaOptions(preset: preset, dictionary: UInt32(dictionarySize(dictionaryByte)), lc: 3, lp: 0, pb: 2)
         let lzma = lzma1Compress(data, options: options, marker: true)
         var member = Array("LZIP".utf8) + [version, dictionaryByte] + lzma
-        member += littleEndian(UInt64(CRC32.checksum(data.span.bytes)), count: 4)
-        member += littleEndian(UInt64(data.count), count: 8)
-        if version > 0 { member += littleEndian(UInt64(member.count + 8), count: 8) }
+        member += little(CRC32.checksum(data.span.bytes), 4)
+        member += little(data.count, 8)
+        if version > 0 { member += little(member.count + 8, 8) }
         return member
-    }
-
-    static func littleEndian(_ value: UInt64, count: Int) -> [UInt8] {
-        (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
     }
 
     static let bsdtar = ExternalTool.locate("bsdtar")

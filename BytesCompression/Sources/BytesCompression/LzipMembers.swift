@@ -112,21 +112,16 @@ package extension LZMA2Decoder {
         guard let dictionary = try LzipDecoder.dictionarySize(header.read(UInt8.self)) else { throw .invalidValue }
         let properties = try LZMAProperties(dictionarySize: dictionary)
         let data = member.extracting(LzipDecoder.headerSize..<trailerStart)
-        // Unsafe: an output span over the caller's output, exactly the data size, the caller's for the call; `finalize`
-        // checks it was left in place.
-        var span = unsafe OutputRawSpan(buffer: output, initializedCount: 0)
-        let consumed: Int
+        let produced: Int, consumed: Int
         do throws(BytesError) {
-            consumed = try decompressAll(data, properties: properties, into: &span, decodedSize: output.count, endsWithMarker: true)
+            // Unsafe: writes the caller's output, exactly the data size. Safe: the caller's for the call.
+            (produced, consumed) = try unsafe output.withOutputRawSpan { span throws(BytesError) in
+                try decompressAll(data, properties: properties, into: &span, decodedSize: output.count, endsWithMarker: true)
+            }
         } catch .insufficientData {
             // The data runs into the trailer: the member is larger than its trailer says.
-            _ = unsafe span.finalize(for: output)
             throw .mismatch
-        } catch {
-            _ = unsafe span.finalize(for: output)
-            throw error
         }
-        let produced = unsafe span.finalize(for: output)
         guard produced == output.count, consumed == data.byteCount else { throw .mismatch }
         var trailer = LittleEndianBytesReader(member.extracting(trailerStart..<member.byteCount))
         // Unsafe: the decoded bytes, all of the output.

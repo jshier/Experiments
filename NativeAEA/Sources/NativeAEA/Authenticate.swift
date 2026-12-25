@@ -83,6 +83,11 @@ public extension AEAArchive {
         let secondJob = paired ? stage.block(index + 1) : nil
         var first = AEAKeys.startSegmentMAC(stage.archive.segmentSecrets[index].key.mac)
         var second = paired ? AEAKeys.startSegmentMAC(stage.archive.segmentSecrets[index + 1].key.mac) : nil
+        // (Finished ones are wiped already: on a failure before that.)
+        defer {
+            first.wipe()
+            second?.wipe()
+        }
         var secondFailure: AEAError?
         let end = max(firstJob.storedSize, secondJob?.storedSize ?? 0)
         var offset = 0
@@ -113,7 +118,7 @@ public extension AEAArchive {
         }
         if !stage.archive.macMatches(index, AEAKeys.finishSegmentMAC(&first)) { return (index, SegmentChecks.macFailure(index)) }
         if let secondFailure { return (index + 1, secondFailure) }
-        if var second, !stage.archive.macMatches(index + 1, AEAKeys.finishSegmentMAC(&second)) {
+        if second != nil, !stage.archive.macMatches(index + 1, AEAKeys.finishSegmentMAC(&second!)) {
             return (index + 1, SegmentChecks.macFailure(index + 1))
         }
         return nil

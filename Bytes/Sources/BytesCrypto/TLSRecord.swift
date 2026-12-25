@@ -83,14 +83,14 @@ extension KeyedAEAD {
 }
 
 /// One direction's record protection: the AEAD, the IV, and the record sequence, inside a ``TLSRecordSealer`` or
-/// ``TLSRecordOpener``. Publicly it reports the record ``sequence``.
-public struct TLSRecordProtection: Sendable, BitwiseCopyable {
+/// ``TLSRecordOpener``.
+package struct TLSRecordProtection: Sendable, BitwiseCopyable {
     /// The cipher suite.
     package let suite: TLSCipherSuite
     var aead: KeyedAEAD
     var iv: InlineArray<12, UInt8>
     /// The next record's sequence number.
-    public private(set) var sequence: UInt64 = 0
+    package private(set) var sequence: UInt64 = 0
     /// The traffic secret the keys came from, if known: needed to update them.
     package private(set) var secret: TLSSecret?
     /// The records one key may protect (``TLSCipherSuite/recordLimit``; lower in tests).
@@ -130,7 +130,12 @@ public struct TLSRecordProtection: Sendable, BitwiseCopyable {
     ///
     /// - Precondition: The protection was made from a secret.
     package mutating func update() {
-        guard var current = secret else { preconditionFailure("Updating keys needs the traffic secret") }
+        precondition(secret != nil, "Updating keys needs the traffic secret")
+        erasingDeadStack { moveToNextKeys() }
+    }
+
+    private mutating func moveToNextKeys() {
+        guard var current = secret else { return }
         var next = current.updated
         var keys = TLSTrafficKeys(secret: next)
         aead = KeyedAEAD(keys: keys)
@@ -234,7 +239,7 @@ public struct TLSRecordProtection: Sendable, BitwiseCopyable {
 /// Made from a traffic secret, it updates its keys itself before they reach their record limit (RFC 8446, 5.5),
 /// sending a KeyUpdate first. Failures throw ``BytesError``.
 public struct TLSRecordSealer: ~Copyable, Sendable {
-    var protection: TLSRecordProtection
+    var protection: SecretCell<TLSRecordProtection>
     /// Plaintext waiting to fill a record.
     var plaintext: ByteBuffer
     /// Sealed records waiting for room in the output: up to a KeyUpdate and a full record.
@@ -267,14 +272,16 @@ public struct TLSRecordSealer: ~Copyable, Sendable {
     }
 
     init(protection: TLSRecordProtection) {
-        self.protection = protection
+        self.protection = SecretCell(protection)
         // Each is filled from empty and emptied whole (or delivered to the end), so neither compacts.
         plaintext = ByteBuffer(capacity: TLSRecord.maximumPlaintext, compactingBelow: 0)
         sealed = ByteBuffer(capacity: 2 &* TLSRecord.size(content: TLSRecord.maximumPlaintext, padding: 0) &+ 256, compactingBelow: 0)
     }
 
-    /// The record protection: its next record's sequence number (``TLSRecordProtection/sequence``).
-    public var recordProtection: TLSRecordProtection { protection }
+    /// The next record's sequence number.
+    public var sequence: UInt64 { protection.value.sequence }
+    /// The traffic secret the keys are from, if it's known: a copy, for tests.
+    package var trafficSecret: TLSSecret? { protection.value.secret }
 
     /// Whether sealed records (an alert, a KeyUpdate, or data the output had no room for) wait for the next `transform`.
     package var hasSealedRecords: Bool { !sealed.isEmpty }
@@ -285,10 +292,10 @@ public struct TLSRecordSealer: ~Copyable, Sendable {
     /// - Parameter requested: Whether to ask the peer to update its keys as well.
     /// - Throws: ``TLSAlert/internalError`` if the sealer has no traffic secret.
     package mutating func updateKeys(requestingPeerUpdate requested: Bool = false) throws(TLSAlert) {
-        guard protection.secret != nil else { throw .internalError }
+        guard protection.value.secret != nil else { throw .internalError }
         let message = TLSRecord.keyUpdate(requested: requested)
         try sealRecord(message.span.bytes, type: .handshake)
-        protection.update()
+        protection.value.update()
     }
 
     /// Seals an alert record (`level` from the alert: warning for close_notify and user_canceled, fatal otherwise),
@@ -302,13 +309,13 @@ public struct TLSRecordSealer: ~Copyable, Sendable {
 
     /// Seals `content` into ``sealed``, updating the keys first if they're at their limit.
     mutating func sealRecord(_ content: RawSpan, type: TLSContentType) throws(TLSAlert) {
-        if protection.needsKeyUpdate {
-            guard protection.secret != nil else { alert = .internalError; throw .internalError }
+        if protection.value.needsKeyUpdate {
+            guard protection.value.secret != nil else { alert = .internalError; throw .internalError }
             let message = TLSRecord.keyUpdate(requested: false)
-            try Self.seal(message.span.bytes, type: .handshake, padding: 0, protection: &protection, into: &sealed)
-            protection.update()
+            try Self.seal(message.span.bytes, type: .handshake, padding: 0, protection: &protection.value, into: &sealed)
+            protection.value.update()
         }
-        try Self.seal(content, type: type, padding: padding, protection: &protection, into: &sealed)
+        try Self.seal(content, type: type, padding: padding, protection: &protection.value, into: &sealed)
     }
 
     /// Seals `content` as one record appended to `buffer`. (Static, taking what it needs: the content may be a span
@@ -326,13 +333,13 @@ public struct TLSRecordSealer: ~Copyable, Sendable {
 
     /// Seals the buffered plaintext into ``sealed``.
     mutating func sealBuffered() throws(TLSAlert) {
-        if protection.needsKeyUpdate {
-            guard protection.secret != nil else { alert = .internalError; throw .internalError }
+        if protection.value.needsKeyUpdate {
+            guard protection.value.secret != nil else { alert = .internalError; throw .internalError }
             let message = TLSRecord.keyUpdate(requested: false)
-            try Self.seal(message.span.bytes, type: .handshake, padding: 0, protection: &protection, into: &sealed)
-            protection.update()
+            try Self.seal(message.span.bytes, type: .handshake, padding: 0, protection: &protection.value, into: &sealed)
+            protection.value.update()
         }
-        try Self.seal(plaintext.unread, type: .applicationData, padding: padding, protection: &protection, into: &sealed)
+        try Self.seal(plaintext.unread, type: .applicationData, padding: padding, protection: &protection.value, into: &sealed)
         plaintext.removeAll()
     }
 
@@ -382,13 +389,13 @@ extension TLSRecordSealer: ResettableByteTransform {
                         // Several full records at once, each sealed straight into its place in the output.
                         let batch = min(
                             available / count, output.freeCapacity / size,
-                            Int(clamping: protection.recordLimit &- 1 &- min(protection.sequence, protection.recordLimit &- 1))
+                            Int(clamping: protection.value.recordLimit &- 1 &- min(protection.value.sequence, protection.value.recordLimit &- 1))
                         )
                         if batch >= Self.minimumParallelRecords {
                             let bytes = input.extracting(consumed..<(consumed &+ batch &* count))
                             let (padding, lanes) = (padding, sealingLanes)
                             output.withFreeCapacity(byteCount: batch &* size) { span, written in
-                                protection.sealInParallel(bytes, count: batch, padding: padding, lanes: lanes, into: &span)
+                                protection.value.sealInParallel(bytes, count: batch, padding: padding, lanes: lanes, into: &span)
                                 written = batch &* size
                             }
                             consumed &+= batch &* count
@@ -397,12 +404,12 @@ extension TLSRecordSealer: ResettableByteTransform {
                         }
                     }
                     if plaintext.isEmpty && (count == TLSRecord.maximumPlaintext &- padding || flush != .none)
-                        && output.freeCapacity >= size && !protection.needsKeyUpdate {
+                        && output.freeCapacity >= size && !protection.value.needsKeyUpdate {
                         // Straight into the output.
                         let bytes = input.extracting(consumed..<(consumed &+ count))
                         let padding = padding
                         try output.withFreeCapacity(byteCount: size) { span, written throws(TLSAlert) in
-                            written = try protection.seal(bytes, type: .applicationData, padding: padding, into: &span)
+                            written = try protection.value.seal(bytes, type: .applicationData, padding: padding, into: &span)
                         }
                         consumed &+= count
                         produced &+= size
@@ -444,7 +451,7 @@ extension TLSRecordSealer: ResettableByteTransform {
 /// completes, only handshake records may follow: anything else, the end of the input included, is an error. A KeyUpdate
 /// must end its record, so no message spans a key change.
 public struct TLSRecordOpener: ~Copyable, Sendable {
-    var protection: TLSRecordProtection
+    var protection: SecretCell<TLSRecordProtection>
     /// The start of a handshake message whose rest is in later records; empty (no storage) otherwise.
     var handshakeCarry: [UInt8] = []
     /// The alert for the last failure: to send, or ``receivedAlert`` when the peer sent it.
@@ -469,18 +476,18 @@ public struct TLSRecordOpener: ~Copyable, Sendable {
     ///
     /// - Parameter keys: The traffic keys.
     public init(keys: TLSTrafficKeys) {
-        protection = TLSRecordProtection(keys: keys)
+        protection = SecretCell(TLSRecordProtection(keys: keys))
     }
 
     /// Creates an opener for one direction's traffic secret, which follows the peer's KeyUpdates.
     ///
     /// - Parameter secret: The application traffic secret.
     package init(secret: TLSSecret) {
-        protection = TLSRecordProtection(secret: secret)
+        protection = SecretCell(TLSRecordProtection(secret: secret))
     }
 
-    /// The record protection: its suite and sequence number.
-    package var recordProtection: TLSRecordProtection { protection }
+    /// The traffic secret the keys are from, if it's known: a copy, for tests.
+    package var trafficSecret: TLSSecret? { protection.value.secret }
 
     /// Reads and clears ``peerRequestedKeyUpdate``.
     package mutating func takePeerKeyUpdateRequest() -> Bool {
@@ -557,8 +564,8 @@ public struct TLSRecordOpener: ~Copyable, Sendable {
                 // `update_not_requested` (0) or `update_requested` (1), ending the record: no message spans the key change.
                 guard let request = try? body.read(UInt8.self), body.isAtEnd, request <= 1 else { throw .decodeError }
                 // A message after it in the same record would span the key change (RFC 8446, 5.1: unexpected_message).
-                guard reader.isAtEnd, protection.secret != nil else { throw .unexpectedMessage }
-                protection.update()
+                guard reader.isAtEnd, protection.value.secret != nil else { throw .unexpectedMessage }
+                protection.value.update()
                 if request == 1 { peerRequestedKeyUpdate = true }
             case nil:
                 throw .unexpectedMessage
@@ -599,7 +606,7 @@ extension TLSRecordOpener: ResettableByteTransform {
     /// Expects the next record to have sequence number `sequence`: to open records again (a replay, in a
     /// benchmark or a test). TLS itself rejects replays by never going back.
     public mutating func reset(sequence: UInt64) {
-        protection.reset(sequence: sequence)
+        protection.value.reset(sequence: sequence)
     }
 
     /// Opens the whole records in `input` into `output`; a partial record stays unconsumed.
@@ -652,7 +659,7 @@ extension TLSRecordOpener: ResettableByteTransform {
                 }
                 // Opened in the output's free capacity; only authenticated application data is kept.
                 let (contentType, count) = try output.withFreeCapacity(byteCount: encryptedLength) { span, written throws(TLSAlert) in
-                    let opened = try protection.open(header: headerBytes, body: body, into: &span)
+                    let opened = try protection.value.open(header: headerBytes, body: body, into: &span)
                     // A handshake message split across records continues in the next record, before anything else.
                     guard opened.type == .handshake || handshakeCarry.isEmpty else { throw TLSAlert.unexpectedMessage }
                     written = opened.type == .applicationData ? opened.count : 0
@@ -723,15 +730,18 @@ extension TLSRecordProtection {
             unsafe output.withLentBytes { target in
                 DispatchQueue.concurrentPerform(iterations: min(lanes, count)) { lane in
                     let (input, output) = unsafe (source.buffer.baseAddress!, target.buffer.baseAddress!)
-                    var record = lane
-                    while record < count {
-                        var protection = template
-                        protection.sequence &+= UInt64(record)
-                        let plaintext = unsafe RawSpan(_unsafeStart: input + record &* content, byteCount: content)
-                        var destination = unsafe MutableRawSpan(_unsafeStart: output + record &* size, byteCount: size)
-                        // Can't throw: the sequence stays below the limit (checked above).
-                        _ = try! protection.seal(plaintext, type: .applicationData, padding: padding, into: &destination)
-                        record &+= lanes
+                    // Its copies of the key are on another thread's stack, which nothing else clears.
+                    erasingDeadStack {
+                        var record = lane
+                        while record < count {
+                            var protection = template
+                            protection.sequence &+= UInt64(record)
+                            let plaintext = unsafe RawSpan(_unsafeStart: input + record &* content, byteCount: content)
+                            var destination = unsafe MutableRawSpan(_unsafeStart: output + record &* size, byteCount: size)
+                            // Can't throw: the sequence stays below the limit (checked above).
+                            _ = try! protection.seal(plaintext, type: .applicationData, padding: padding, into: &destination)
+                            record &+= lanes
+                        }
                     }
                 }
             }

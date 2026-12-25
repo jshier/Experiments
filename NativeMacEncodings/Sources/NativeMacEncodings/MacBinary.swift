@@ -141,9 +141,10 @@ enum MacBinary {
         guard dataStart + dataLength <= input.byteCount else { throw .truncated("MacBinary data fork") }
         guard resourceLength == 0 || resourceStart + resourceLength <= input.byteCount else { throw .truncated("MacBinary resource fork") }
         let name = fields.name
+        var dates = LocalTimeConverter()
         return Header(
             version: version, name: [UInt8](copying: name.span.bytes.extracting(first: fields.nameLength)), finderInfo: finderInfo,
-            created: Timestamp(macLocal: fields.created), modified: Timestamp(macLocal: fields.modified),
+            created: dates.timestamp(macLocal: fields.created), modified: dates.timestamp(macLocal: fields.modified),
             data: dataStart..<(dataStart + dataLength), resource: resourceStart..<(resourceStart + resourceLength)
         )
     }

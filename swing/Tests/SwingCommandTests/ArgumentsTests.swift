@@ -1,0 +1,26 @@
+import SwingCommand
+import Testing
+
+struct ArgumentsTests {
+    private static func read(_ line: String, stopsAtOperand: Bool = false, isRoot: Bool = false) -> Arguments {
+        Arguments(line.split(separator: " ").map(String.init), stopsAtOperand: stopsAtOperand, isRoot: isRoot)
+    }
+
+    @Test func `spelled for the parser`() {
+        let arguments = Self.read("-qc4 host -i .5 -Rv -Pin --apple-t")
+        #expect(arguments.options == ["--quiet", "--count=4", "--interval=.5", "--verbose", "--apple-time"])
+        #expect(arguments.operands == ["host"] && arguments.end == .complete)
+        #expect(Self.read("host -q", stopsAtOperand: true).operands == ["host", "-q"])
+    }
+
+    @Test func `what only root may`() {
+        #expect(Self.read("-c4 -f -Z").end != .complete && Self.read("-c4 -f -Z").options == ["--count=4"])
+        #expect(Self.read("-c4 -f", isRoot: true).options == ["--count=4", "--flood"])
+    }
+
+    @Test func `the first thing that's wrong ends it`() {
+        #expect(Self.read("-q -Z -c4").end == .unreadable("invalid option -- Z"))
+        #expect(Self.read("-Mt -Mx -c4").options == ["--timestamp"])
+        #expect(Self.read("-k nope -c4").options.isEmpty)
+    }
+}

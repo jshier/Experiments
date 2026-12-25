@@ -1,5 +1,6 @@
 internal import Bytes
 internal import BytesQUIC
+internal import BytesSockets
 internal import Darwin
 internal import HTTP3
 internal import HTTPBytes

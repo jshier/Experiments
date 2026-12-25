@@ -215,6 +215,7 @@ public extension SevenZipArchive {
     /// other password.
     internal func storage(for options: SevenZipExtractionOptions) -> ArchiveStorage {
         guard let password = options.password else { return storage }
+        // Cleared when it goes: here, if it's the one the archive has, or with the last who holds the storage made for it.
         let bytes = AESProperties.passwordBytes(password)
         if bytes == storage.password { return storage }
         return ArchiveStorage(

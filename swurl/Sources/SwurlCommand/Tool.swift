@@ -21,8 +21,7 @@ public enum SwurlTool {
 
     static func run() -> Int32 {
         let operations: [Swurl]
-        do { operations = try Arguments.operations(CommandLine.arguments.dropFirst(), willReadFile: Arguments.hideSecrets).map(parse) } catch { return refuse(error) }
-        if operations.contains(where: { $0.user != nil || $0.proxyUser != nil || $0.bearer != nil }) { Arguments.hideSecrets() }
+        do { operations = try Arguments.operations(CommandLine.arguments.dropFirst(), hideSecrets: Arguments.hideSecrets).map(parse) } catch { return refuse(error) }
         // (The options for the whole command are in each.)
         let options = operations[0]
         if options.showsVersion {

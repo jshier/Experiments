@@ -105,10 +105,7 @@ enum StreamedFormatFixtures {
     static func lzip(_ data: [UInt8], key: String) -> [UInt8] {
         let lzma = Fixtures.cached("\(key).lzma1-5.8-6") { lzma1Encode(data) }
         var member = Array("LZIP".utf8) + [1, 0x17] + lzma
-        let fields = [UInt64(CRC32.checksum(data.span.bytes)), UInt64(data.count), UInt64(member.count + 20)]
-        for (field, count) in zip(fields, [4, 8, 8]) {
-            member += (0..<count).map { UInt8(truncatingIfNeeded: field >> (8 * $0)) }
-        }
+        member += little(CRC32.checksum(data.span.bytes), 4) + little(data.count, 8) + little(member.count + 20, 8)
         return member
     }
 

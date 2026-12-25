@@ -1,4 +1,4 @@
-internal import HTTPBytes
+internal import Bytes
 
 /// A date as curl reads one (`curl_getdate`): words and numbers in almost any order, the time and zone optional.
 ///
@@ -62,8 +62,8 @@ package enum LooseDate {
         var day: Int?, month: Int?, year: Int?, zone: Int?, time: (hour: Int, minute: Int, second: Int)?
         var hasWeekday = false, expectsYear = false
         var position = 0, part = 0
-        func isDigit(_ index: Int) -> Bool { index < text.count && text[index] &- 0x30 < 10 }
-        func isLetter(_ index: Int) -> Bool { index < text.count && (text[index] | 0x20) &- 0x61 < 26 }
+        func isDigit(_ index: Int) -> Bool { index < text.count && text[index].isASCIIDigit }
+        func isLetter(_ index: Int) -> Bool { index < text.count && text[index].isASCIILetter }
         while part < 6 {
             while position < text.count, !isDigit(position), !isLetter(position) { position += 1 }
             guard position < text.count else { break }
@@ -113,7 +113,8 @@ package enum LooseDate {
         }
         guard let day, let month, let year, year >= 1583, day <= 31, (1...12).contains(month) else { return nil }
         // (A day past its month's end is one of the next month, as with C's calendar.)
-        return secondsSince1970(year, month, day) + (time.map { ($0.hour * 60 + $0.minute) * 60 + $0.second } ?? 0) + (zone ?? 0)
+        let clock = time ?? (0, 0, 0)
+        return Int(UTCDateTime.secondsSince1970(year: year, month: month, day: day, hour: clock.hour, minute: clock.minute, second: clock.second)) + (zone ?? 0)
     }
 
     /// `H:MM`, `HH:MM:SS`, and the like.
@@ -121,11 +122,11 @@ package enum LooseDate {
         var position = start
         /// One or two digits, no more than `limit`.
         func number(_ limit: Int) -> Int? {
-            guard position < text.count, text[position] &- 0x30 < 10 else { return nil }
-            var value = Int(text[position] &- 0x30)
+            guard position < text.count, let first = text[position].asciiDigitValue else { return nil }
+            var value = Int(first)
             position += 1
-            if position < text.count, text[position] &- 0x30 < 10 {
-                value = value * 10 + Int(text[position] &- 0x30)
+            if position < text.count, let next = text[position].asciiDigitValue {
+                value = value * 10 + Int(next)
                 position += 1
             }
             return value <= limit ? value : nil
@@ -138,13 +139,5 @@ package enum LooseDate {
         position += 1
         guard let second = number(60) else { return ((hour, minute, 0), end) }
         return ((hour, minute, second), position)
-    }
-
-    /// Midnight of a day in the Gregorian calendar.
-    private static func secondsSince1970(_ year: Int, _ month: Int, _ day: Int) -> Int {
-        // Years from March, so that a leap day is the last.
-        let year = month > 2 ? year : year - 1, era = year / 400, yearOfEra = year - era * 400
-        let dayOfYear = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
-        return (era * 146_097 + yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear - 719_468) * 86400
     }
 }

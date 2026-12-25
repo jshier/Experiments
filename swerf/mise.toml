@@ -1,0 +1,20 @@
+# swerf's actions.
+
+# `-internalize-at-link`: as swurl's (its RESULTS.md, "Launching"): the linker can drop what nothing uses.
+[tasks.build]
+description = "Build the release program"
+run = "swift build -c release --product swerf -Xswiftc -Xfrontend -Xswiftc -internalize-at-link"
+
+[tasks.test]
+description = "Run the tests; those beside iperf3 (brew's) are skipped without it"
+run = "swift build --build-tests && swift test --skip-build --parallel"
+
+[tasks.compare]
+description = "Time the release program against iperf3 over loopback"
+depends = ["build"]
+run = "./compare"
+
+[tasks.bench]
+description = "Check the benchmarks' thresholds"
+dir = "{{config_root}}/Benchmarks"
+run = "swift package --disable-sandbox benchmark thresholds check"

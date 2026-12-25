@@ -1,4 +1,5 @@
 import Bytes
+internal import BytesSockets
 import Darwin
 import FileBytes
 import HTTPBytes

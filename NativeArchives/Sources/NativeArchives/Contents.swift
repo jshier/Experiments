@@ -1243,8 +1243,7 @@ struct CollectingSink: ContentSink {
             overLimit = true
             return .stop
         }
-        // Unsafe: the piece's bytes, copied for the call. Safe: valid within `withUnsafeBytes`.
-        piece.withUnsafeBytes { unsafe bytes.append(contentsOf: $0) }
+        bytes.append(copying: piece)
         return .continue
     }
 

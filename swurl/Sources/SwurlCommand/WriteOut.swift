@@ -411,8 +411,8 @@ private struct WriteOutWriter {
         context.info.headerLines.split(separator: 0x0A).compactMap { line in
             guard let colon = line.firstIndex(of: UInt8(ascii: ":")) else { return nil }
             var value = line[(colon + 1)...]
-            while let first = value.first, first == 0x20 || first == 0x09 { value.removeFirst() }
-            while let last = value.last, last == 0x20 || last == 0x09 || last == 0x0D { value.removeLast() }
+            while value.first?.isASCIIBlank == true { value.removeFirst() }
+            while let last = value.last, last.isASCIIBlank || last == 0x0D { value.removeLast() }
             return (line[line.startIndex..<colon], value)
         }
     }

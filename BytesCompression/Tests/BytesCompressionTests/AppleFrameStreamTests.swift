@@ -212,9 +212,7 @@ import Testing
         #expect(throws: BytesError.invalidValue) { _ = try StreamedDecoding.whole(stream, .lzfse, capacity: 1 << 20) }
     }
 
-    static func le32(_ value: Int) -> [UInt8] {
-        (0..<4).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
-    }
+    static func le32(_ value: Int) -> [UInt8] { little(value, 4) }
 }
 
 /// Large streams and every cut.

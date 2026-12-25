@@ -24,12 +24,12 @@ import Testing
     @Test(arguments: File.all) func reads(_ file: File) throws {
         let text = try file.text(), password = Array(file.password.utf8)
         let key = try file.password.isEmpty ? TLSClientIdentity.PrivateKey(pem: text.span.bytes) : TLSClientIdentity.PrivateKey(pem: text.span.bytes, password: password.span.bytes)
-        let publicKey: [UInt8] = switch key {
-        case let .p256(key): key.publicKey.derRepresentation
-        case let .p384(key): key.publicKey.derRepresentation
-        case let .p521(key): key.publicKey.derRepresentation
-        case let .ed25519(key): hex("302a300506032b6570032100") + key.publicKey.rawRepresentation
-        case let .rsa(key): key.publicKey.derRepresentation
+        let publicKey: [UInt8] = switch key.publicKey {
+        case let .p256(key): key.derRepresentation
+        case let .p384(key): key.derRepresentation
+        case let .p521(key): key.derRepresentation
+        case let .ed25519(key): hex("302a300506032b6570032100") + key.rawRepresentation
+        case let .rsa(key): key.derRepresentation
         }
         #expect(publicKey == file.publicKey)
         guard !file.password.isEmpty else { return }

@@ -86,7 +86,7 @@ import Testing
             }
             if random.next() % 2 == 0 {
                 let crc = CRC32.checksum(bytes.span.bytes.extracting(12..<32))
-                bytes.replaceSubrange(8..<12, with: HostileTests.little32(crc))
+                bytes.replaceSubrange(8..<12, with: little(crc, 4))
             }
             inputs.append(bytes)
         }

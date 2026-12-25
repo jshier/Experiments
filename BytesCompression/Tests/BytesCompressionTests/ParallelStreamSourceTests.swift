@@ -35,7 +35,7 @@ import Testing
 
     /// A skippable frame of `count` bytes.
     static func skippable(_ count: Int) -> [UInt8] {
-        [0x50, 0x2A, 0x4D, 0x18] + (0..<4).map { UInt8(truncatingIfNeeded: count >> (8 * $0)) } + [UInt8](repeating: 0xAB, count: count)
+        [0x50, 0x2A, 0x4D, 0x18] + little(count, 4) + [UInt8](repeating: 0xAB, count: count)
     }
 
     struct Fixture: Sendable, CustomTestStringConvertible {
@@ -931,9 +931,7 @@ extension ParallelStreamSourceTests {
         // 2026-12-12, which found it failing).
         for zeros in [0, 20] {
             var trailer: [UInt8] = [0x55, 0x66, 0x77, 0x88]
-            for (value, count) in [(120_000, 8), (sizes[2] + zeros + 20, 8)] {
-                trailer += (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
-            }
+            trailer += little(120_000, 8) + little(sizes[2] + zeros + 20, 8)
             let trailing = stream + [UInt8](repeating: 0, count: zeros) + trailer
             let source = ParallelStreamSource.parallel(
                 stage: Self.stage(trailing), format: .lzip, file: 0..<trailing.count, blockSize: 65_536, decoders: 4, extraBuffers: 2

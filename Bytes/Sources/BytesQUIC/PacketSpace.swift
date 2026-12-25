@@ -63,11 +63,11 @@ package struct PacketSpace: ~Copyable {
     /// (Kilobytes, asked at every step.)
     private let staysInPlace = StaysInPlace()
 
-    // Keys, once there are any and until they're discarded.
-    package var receiveKeys: QUICPacketKeys?
-    package var receiveHeader: QUICHeaderProtection?
-    package var sendKeys: QUICPacketKeys?
-    package var sendHeader: QUICHeaderProtection?
+    // Keys, once there are any and until they're discarded, or this goes.
+    package var receiveKeys = SecretCell<QUICPacketKeys?>(nil)
+    package var receiveHeader = SecretCell<QUICHeaderProtection?>(nil)
+    package var sendKeys = SecretCell<QUICPacketKeys?>(nil)
+    package var sendHeader = SecretCell<QUICHeaderProtection?>(nil)
     package var isDiscarded = false
 
     // What was received.
@@ -114,13 +114,26 @@ package struct PacketSpace: ~Copyable {
     package var expectedNumber: UInt64 { received.last?.upperBound ?? receivedFloor }
 
     package mutating func setKeys(receive: TLSSecret, send: TLSSecret) {
-        (receiveKeys, receiveHeader) = (QUICPacketKeys(secret: receive), QUICHeaderProtection(secret: receive))
-        (sendKeys, sendHeader) = (QUICPacketKeys(secret: send), QUICHeaderProtection(secret: send))
+        receiveKeys.value = QUICPacketKeys(secret: receive)
+        receiveHeader.value = QUICHeaderProtection(secret: receive)
+        setSendKeys(send)
     }
 
     /// For early data, which nothing is received in answer to.
-    package mutating func setSendKeys(_ secret: TLSSecret) { (sendKeys, sendHeader) = (QUICPacketKeys(secret: secret), QUICHeaderProtection(secret: secret)) }
-    package mutating func dropSendKeys() { (sendKeys, sendHeader) = (nil, nil) }
+    package mutating func setSendKeys(_ secret: TLSSecret) {
+        sendKeys.value = QUICPacketKeys(secret: secret)
+        sendHeader.value = QUICHeaderProtection(secret: secret)
+    }
+
+    package mutating func dropSendKeys() {
+        sendKeys.clear()
+        sendHeader.clear()
+    }
+
+    package mutating func dropReceiveKeys() {
+        receiveKeys.clear()
+        receiveHeader.clear()
+    }
 
     /// Forgets the packets sent, as if there had been none, but for their numbers; returns the bytes that were in flight.
     package mutating func forgetSent() -> Int {
@@ -135,7 +148,8 @@ package struct PacketSpace: ~Copyable {
     /// Forgets the keys and everything sent and received; returns the bytes that were in flight.
     package mutating func discard() -> Int {
         let bytes = forgetSent()
-        (receiveKeys, receiveHeader, sendKeys, sendHeader) = (nil, nil, nil, nil)
+        dropReceiveKeys()
+        dropSendKeys()
         isDiscarded = true
         (unacknowledgedCount, acknowledgementDeadline) = (0, .max)
         _ = cryptoOut.release()

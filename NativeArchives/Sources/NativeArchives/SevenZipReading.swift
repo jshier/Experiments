@@ -1,10 +1,9 @@
 import Disk
 import Native7z
 
-/// 7z behind ``ArchiveReading``: Native7z's archive, with the password it was opened with (if it's encrypted).
+/// 7z behind ``ArchiveReading``: Native7z's archive, which keeps the password it was opened with (if it's encrypted).
 struct SevenZipReading: ArchiveReading {
     let archive: SevenZipArchive
-    let password: String?
 
     var format: ArchiveFormat { .sevenZip }
     var knownEntryCount: Int? { archive.entries.count }
@@ -45,21 +44,20 @@ struct SevenZipReading: ArchiveReading {
             }
             if matches == false { throw .credential(CredentialRequest(kind: .password, isRetry: true)) }
         }
-        return .sevenZip(archive, password: password)
+        return .sevenZip(archive)
     }
 
     /// Disk's report as the summary. A password failure mid-way (traditional 7z can't tell a wrong password from
     /// damage before decoding) asks for the password again.
     @concurrent func extract(into destination: Destination, options: ArchiveOptions) async throws(ArchiveError) -> ArchiveSummary {
         var sevenZipOptions = options.sevenZipOptions
-        sevenZipOptions.password = password
         let chosen = try await chosenEntries(options)
         sevenZipOptions.subset = chosen?.subset
         let result: SevenZipSummary
         do throws(SevenZipError) {
             result = try await archive.extract(into: destination, options: sevenZipOptions)
         } catch {
-            if error.isPasswordFailure, password != nil { throw .credential(CredentialRequest(kind: .password, isRetry: true)) }
+            if error.isPasswordFailure, !archive.needsPassword { throw .credential(CredentialRequest(kind: .password, isRetry: true)) }
             throw .sevenZip(error)
         }
         var summary = ArchiveSummary(report: result.report, failures: result.failures.map { ArchiveFailure(path: $0.path.string, error: .sevenZip($0.error)) })
@@ -69,10 +67,8 @@ struct SevenZipReading: ArchiveReading {
 
     /// Every entry checked, each failure reported; a cancellation before the last folder is thrown.
     @concurrent func verify(options: ArchiveOptions) async throws(ArchiveError) -> [ArchiveFailure] {
-        var sevenZipOptions = options.sevenZipOptions
-        sevenZipOptions.password = password
         do throws(SevenZipError) {
-            return try await archive.verify(options: sevenZipOptions).map { ArchiveFailure(path: $0.path.string, error: .sevenZip($0.error)) }
+            return try await archive.verify(options: options.sevenZipOptions).map { ArchiveFailure(path: $0.path.string, error: .sevenZip($0.error)) }
         } catch {
             throw .sevenZip(error)
         }

@@ -9,7 +9,6 @@ import Testing
 @Suite(.diskLifetimes) struct SelfExtractorTests {
     /// A Windows program of one section holding one byte, then `overlay`.
     static func windowsProgram(overlay: [UInt8]) -> [UInt8] {
-        func little(_ value: Int, _ count: Int) -> [UInt8] { (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) } }
         let optionalSize = 224, sectionAt = 0x40 + 24 + optionalSize + 40
         var bytes = Array("MZ".utf8) + [UInt8](repeating: 0, count: 58) + little(0x40, 4)
         bytes += Array("PE\0\0".utf8) + little(0x14C, 2) + little(1, 2) + [UInt8](repeating: 0, count: 12) + little(optionalSize, 2) + little(0, 2)

@@ -1,5 +1,6 @@
 import ArgumentParser
 import ArgumentParserMacros
+import Bytes
 import SwurlCore
 
 /// A repeatable option's value and its place among those of other options: `-d a --data-urlencode b -d c` is one body, in that
@@ -656,13 +657,13 @@ struct Seconds: Sendable {
         var digits = 0, inFraction = false
         for byte in text.utf8 {
             if byte == UInt8(ascii: "."), !inFraction { inFraction = true; continue }
-            guard byte &- 0x30 < 10 else { throw ValidationError("expected a proper numerical parameter") }
+            guard let digit = byte.asciiDigitValue else { throw ValidationError("expected a proper numerical parameter") }
             digits += 1
             if inFraction {
                 scale /= 10
-                fraction += UInt64(byte &- 0x30) * scale
+                fraction += UInt64(digit) * scale
             } else {
-                whole = whole * 10 + UInt64(byte &- 0x30)
+                whole = whole * 10 + UInt64(digit)
                 // Centuries: enough, and no overflow below.
                 guard whole < 1 << 33 else { throw ValidationError("expected a proper numerical parameter") }
             }
@@ -682,7 +683,7 @@ struct TransferRate: Sendable {
         guard let count = Int(Substring(parts[0])), parts[0].first != UInt8(ascii: "+"), count >= 0 else { throw ValidationError("expected a proper numerical parameter") }
         var unit = 3600 * 1000, units = 1
         if parts.count > 1 {
-            let digits = parts[1].prefix { $0 &- 0x30 < 10 }
+            let digits = parts[1].prefix(while: \.isASCIIDigit)
             if !digits.isEmpty {
                 guard let number = Int(Substring(digits)), number < 1 << 32 else { throw ValidationError("too large number") }
                 units = number
@@ -714,16 +715,16 @@ struct ByteSize: Sendable {
         var value = 0, thousandths = 0, scale = 1000, digits = 0, inFraction = false, shift = 0, isEnded = false
         for byte in text.utf8 {
             guard !isEnded else { throw ValidationError("is badly used here") }
-            if byte &- 0x30 < 10 {
+            if let digit = byte.asciiDigitValue {
                 digits += 1
                 if inFraction {
                     scale /= 10
-                    thousandths += Int(byte &- 0x30) * scale
+                    thousandths += Int(digit) * scale
                     continue
                 }
                 let (product, overflow) = value.multipliedReportingOverflow(by: 10)
                 guard !overflow, product <= .max - 9 else { throw ValidationError("too large number") }
-                value = product + Int(byte &- 0x30)
+                value = product + Int(digit)
                 continue
             }
             if byte == UInt8(ascii: "."), !inFraction, digits > 0 {

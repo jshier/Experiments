@@ -31,3 +31,6 @@ TLS (seal|open) 4 MB .*\(1 lanes?\): Bytes
 
 # (CompressionBenchmarks, with its checksum and codec rows, moved with BytesCompression to its own package:
 # ../BytesCompression/Benchmarks/portable-subset.txt.)
+
+# JSON: the index by comparisons and shifts, without lookups or PMULL.
+Parse .*: (BytesJSON|byte by byte)

@@ -81,25 +81,25 @@ public extension RSA {
 }
 
 extension RSA {
-    /// XORs MGF1(seed, count) (RFC 8017, B.2.1) into `buffer[start..<start + count]`, `seed` being the first
-    /// `seedCount` bytes of `seed` (a digest: at most 64).
+    /// XORs MGF1(seed, count) (RFC 8017, B.2.1) into `buffer[start..<start + count]`: PSS's mask, of a digest, and OAEP's two, the second of nearly
+    /// a whole block (`seed` is at most 512 bytes). It takes the same time for any seed of the same length.
     ///
     /// For SHA-256, SHA-384 and SHA-512, when seed ‖ counter fits one block with its padding (up to 55 bytes for SHA-256,
-    /// 111 for the others: every seed but a SHA-384 or SHA-512 digest under MGF1-SHA-256), the padded block is built once and
+    /// 111 for the others: every digest but a SHA-384 or SHA-512 one under MGF1-SHA-256), the padded block is built once and
     /// compressed from the initial state for each counter, without a hash object's buffering and padding per block
     /// (a 4096-bit PSS verification's mask is 16 SHA-256 blocks).
-    static func applyMGF1(_ algorithm: DigestAlgorithm, seed: InlineArray<68, UInt8>, seedCount: Int,
-                          to buffer: inout InlineArray<512, UInt8>, start: Int, count: Int) {
+    static func applyMGF1(_ algorithm: DigestAlgorithm, seed: RawSpan, to buffer: inout InlineArray<512, UInt8>, start: Int, count: Int) {
         let maskCount = algorithm.digestByteCount
+        let seedCount = seed.byteCount
         let inputCount = seedCount &+ 4
         let fits = algorithm == .sha256 ? inputCount <= 55 : inputCount <= 111
         switch algorithm {
-        case .sha256 where fits, .sha512, .sha384:
+        case .sha256 where fits, .sha512 where fits, .sha384 where fits:
             let wide = algorithm != .sha256
             let blockCount = wide ? 128 : 64
             var block = InlineArray<128, UInt8>(repeating: 0)
             for index in 0..<seedCount {
-                block[index] = seed[index]
+                block[index] = seed.byte(at: index)
             }
             block[inputCount] = 0x80
             // The message's length in bits, big-endian, in the block's last bytes (it fits two).
@@ -129,8 +129,11 @@ extension RSA {
                 offset &+= maskCount
                 counter &+= 1
             }
-        case .sha1, .sha224, .sha256:
-            var input = seed
+        case .sha1, .sha224, .sha256, .sha384, .sha512:
+            var input = InlineArray<516, UInt8>(repeating: 0)
+            for index in 0..<seedCount {
+                input[index] = seed.byte(at: index)
+            }
             var counter: UInt32 = 0
             var offset = 0
             while offset < count {
@@ -192,11 +195,11 @@ public extension RSA.PublicKey {
         let topMask = UInt8(0xFF) &>> UInt8(8 &* emLength &- emBits)
         guard em[start] & ~topMask == 0 else { return false }
         // DB = maskedDB ⊕ MGF1(H, dbLen), in place; then its top bits cleared.
-        var seed = InlineArray<68, UInt8>(repeating: 0)
+        var seed = InlineArray<64, UInt8>(repeating: 0)
         for index in 0..<hashCount {
             seed[index] = em[start &+ dbLength &+ index]
         }
-        RSA.applyMGF1(parameters.maskDigestAlgorithm, seed: seed, seedCount: hashCount, to: &em, start: start, count: dbLength)
+        RSA.applyMGF1(parameters.maskDigestAlgorithm, seed: seed.span.bytes.extracting(first: hashCount), to: &em, start: start, count: dbLength)
         em[start] &= topMask
         // DB = PS (zeros) ‖ 0x01 ‖ salt.
         let zeros = dbLength &- saltCount &- 1

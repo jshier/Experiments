@@ -1,4 +1,5 @@
 import Bytes
+import BytesTestSupport
 import MQTT
 
 /// What a transfer sends: how many PUBLISH packets of what size, over how many connections, in what
@@ -104,7 +105,7 @@ public enum Fixtures {
     /// About 1 MB of JSON sensor readings, one per line: varied payloads for compressed transfers, which
     /// compress as telemetry does (the fixed payload, a 256-byte cycle, compresses to almost nothing).
     static let telemetry: [UInt8] = {
-        var generator = SplitMix64(state: 42)
+        var generator = SplitMix64(seed: 42)
         var text = ""
         var time = 1_731_661_200_000
         while text.utf8.count < 1 << 20 {
@@ -145,19 +146,6 @@ public struct Payloads: Sendable {
         guard bytes.count > size else { return 0..<size } // One payload: no division per packet.
         let start = (index &* 977) % (bytes.count &- size &+ 1)
         return start..<(start &+ size)
-    }
-}
-
-/// SplitMix64: a small deterministic generator for fixtures.
-struct SplitMix64: RandomNumberGenerator {
-    var state: UInt64
-
-    mutating func next() -> UInt64 {
-        state &+= 0x9E37_79B9_7F4A_7C15
-        var z = state
-        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-        return z ^ (z >> 31)
     }
 }
 

@@ -113,11 +113,12 @@ public struct QUICClientConnection: ~Copyable {
     var newToken: [UInt8] = []
 
     // Key updates (1-RTT packets only).
-    var clientSecret: TLSSecret?
-    var serverSecret: TLSSecret?
-    var nextReceiveKeys: QUICPacketKeys?
-    var previousReceiveKeys: QUICPacketKeys?
-    var previousKeysDeadline: UInt64 = 0
+    var clientSecret = SecretCell<TLSSecret?>(nil)
+    var serverSecret = SecretCell<TLSSecret?>(nil)
+    var nextReceiveKeys = SecretCell<QUICPacketKeys?>(nil)
+    var previousReceiveKeys = SecretCell<QUICPacketKeys?>(nil)
+    /// When the previous keys go: no packet that's that late counts (RFC 9001, 6.5). `.max` for none.
+    var previousKeysDeadline = UInt64.max
     var receivePhase = false
     var sendPhase = false
     /// Whether the send keys are still the handshake's.
@@ -218,6 +219,8 @@ public struct QUICClientConnection: ~Copyable {
     var receivedWhileClosing = 0
 
     var events = Ring(filler: QUICEvent.closed)
+    /// (The last: after everything that has keys.)
+    private let eraser = DeadStackEraser()
 
     /// Starts a connection: its first datagram is ready to be taken.
     ///
@@ -317,6 +320,10 @@ public struct QUICClientConnection: ~Copyable {
     /// - Precondition: `.certificateDecision` was the last thing the handshake said.
     public mutating func acceptCertificate(now: UInt64) {
         guard state == .handshaking else { return } // It ended meanwhile.
+        erasingDeadStack(depth: handshakeStackDepth) { goOn(now: now) }
+    }
+
+    private mutating func goOn(now: UInt64) {
         do throws(TLSClientError) {
             try tls.acceptCertificate()
         } catch {
@@ -344,7 +351,7 @@ public struct QUICClientConnection: ~Copyable {
         let hello = tls.takeOutput(at: .initial)
         if !hello.isEmpty { _ = spaces[0].cryptoOut.append(hello.span.bytes) }
         if isEarly, tls.isEarlyDataRefused { refuseEarlyData() }
-        if spaces[1].sendKeys == nil, !spaces[1].isDiscarded,
+        if spaces[1].sendKeys.value == nil, !spaces[1].isDiscarded,
            let client = tls.secret(.handshake, .client), let server = tls.secret(.handshake, .server) {
             spaces[1].setKeys(receive: server, send: client)
             hasNewKeys = true
@@ -383,9 +390,10 @@ public struct QUICClientConnection: ~Copyable {
         if let id = parameters.preferredConnectionID {
             peerIDs.append(PeerConnectionID(sequence: 1, id: id, resetToken: parameters.preferredResetToken))
         }
-        (clientSecret, serverSecret) = (client, server)
+        clientSecret.value = client
+        serverSecret.value = server
         spaces[2].setKeys(receive: server, send: client)
-        nextReceiveKeys = QUICPacketKeys(secret: server.quicUpdated)
+        nextReceiveKeys.value = QUICPacketKeys(secret: server.quicUpdated)
         tls.forgetSecrets()
         keyUpdateInterval = min(keyUpdateInterval, client.suite.quicConfidentialityLimit &- (1 << 16))
         hasNewKeys = true
@@ -451,7 +459,7 @@ public struct QUICClientConnection: ~Copyable {
         state = .closing
         self.error = error
         (deferred, deferredSizes) = ([], [])
-        tls.forgetSecrets()
+        forgetReceivingSecrets()
         events.append(.closed)
     }
 
@@ -461,8 +469,38 @@ public struct QUICClientConnection: ~Copyable {
             self.error = error
             events.append(.closed)
         }
-        tls.forgetSecrets()
+        forgetReceivingSecrets()
+        finish()
+    }
+
+    /// There's nothing more to send, either.
+    private mutating func finish() {
+        for level in 0..<spaces.count {
+            spaces[level].dropSendKeys()
+        }
         state = .ended
+        // What the last packets sealed with them left: the connection may be kept for a while yet.
+        eraseDeadStack()
+    }
+
+    mutating func dropPreviousKeys() {
+        previousReceiveKeys.clear()
+        previousKeysDeadline = .max
+    }
+
+    /// Whether the keys from before the last update are still there, for packets that come late: for tests.
+    package var hasPreviousKeys: Bool { previousReceiveKeys.value != nil }
+
+    /// Nothing more is received: what's left to send is that it's over, with the keys there are.
+    private mutating func forgetReceivingSecrets() {
+        tls.forgetSecrets()
+        clientSecret.clear()
+        serverSecret.clear()
+        nextReceiveKeys.clear()
+        dropPreviousKeys()
+        for level in 0..<spaces.count {
+            spaces[level].dropReceiveKeys()
+        }
     }
 
     /// Asks the server for an acknowledgement: something to keep the connection from timing out while it's idle.
@@ -494,7 +532,7 @@ public struct QUICClientConnection: ~Copyable {
         case .closing: return closeDeadline
         case .handshaking, .established: break
         }
-        var time = idleDeadline, lossTime = UInt64.max
+        var time = min(idleDeadline, previousKeysDeadline), lossTime = UInt64.max
         for level in 0..<3 {
             time = min(time, spaces[level].acknowledgementDeadline)
             lossTime = min(lossTime, spaces[level].lossTime)
@@ -513,7 +551,7 @@ public struct QUICClientConnection: ~Copyable {
             // Nothing in flight (but data that has no timer until the handshake is confirmed), but until the server knows this address is real it may be waiting for a datagram to be
             // allowed to answer.
             guard !hasHandshakeAcknowledgement, !isConfirmed else { return (.max, 0) }
-            return (lastActivity &+ duration, spaces[1].sendKeys != nil ? 1 : 0)
+            return (lastActivity &+ duration, spaces[1].sendKeys.value != nil ? 1 : 0)
         }
         var earliest = (time: UInt64.max, level: 0)
         for level in 0..<3 where spaces[level].ackElicitingInFlight > 0 {
@@ -536,7 +574,7 @@ public struct QUICClientConnection: ~Copyable {
         switch state {
         case .ended: return
         case .closing:
-            if now >= closeDeadline { state = .ended }
+            if now >= closeDeadline { finish() }
             return
         case .handshaking, .established: break
         }
@@ -544,6 +582,7 @@ public struct QUICClientConnection: ~Copyable {
             end(.idleTimeout)
             return
         }
+        if now >= previousKeysDeadline { dropPreviousKeys() }
         var hasLossTime = false
         for level in 0..<3 where spaces[level].lossTime != .max {
             hasLossTime = true
@@ -556,7 +595,7 @@ public struct QUICClientConnection: ~Copyable {
         // Two packets that want an answer, with what was sent longest ago in them if there's any (RFC 9002, 6.2.4).
         spaces[level].probeCount = spaces[level].ackElicitingInFlight > 0 ? 2 : 1
         repeatOldest(level)
-        if level < 2, spaces[1 &- level].sendKeys != nil, spaces[1 &- level].ackElicitingInFlight > 0 {
+        if level < 2, spaces[1 &- level].sendKeys.value != nil, spaces[1 &- level].ackElicitingInFlight > 0 {
             spaces[1 &- level].probeCount = 1
             repeatOldest(1 &- level)
         }

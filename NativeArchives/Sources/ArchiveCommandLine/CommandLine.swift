@@ -4,6 +4,7 @@ import Darwin
 import Glibc
 #endif
 package import Bytes
+import BytesCrypto
 package import Disk
 import Dispatch
 import FileBytes
@@ -150,7 +151,11 @@ package enum Console {
             _ = bytes.withUnsafeMutableBytes { unsafe systemWrite(terminal, $0.baseAddress!, $0.count) }
         }
         say(prompt)
-        var line: [UInt8] = []
+        // Room for the longest answer from the start: growing would leave what was typed in freed buffers. All of it is cleared at the end,
+        // what was erased from it too. (The `String` made from it can't be.)
+        var line = [UInt8](repeating: 0, count: 1_023)
+        var length = 0
+        defer { secureZero(&line) }
         var byte: UInt8 = 0
         reading: while true {
             let asked = ContinuousClock.now
@@ -178,18 +183,22 @@ package enum Console {
                 }
                 signal(SIGINT, SIG_DFL)
                 raise(SIGINT)
-            case 0x04 where line.isEmpty: // Ctrl-D: no answer.
+            case 0x04 where length == 0: // Ctrl-D: no answer.
                 restore()
                 say("\n")
                 return nil
-            case 0x08, 0x7F: if !line.isEmpty { line.removeLast() }
-            case 0x15: line.removeAll() // Ctrl-U
-            default: if line.count < 1_023 { line.append(byte) }
+            case 0x08, 0x7F: if length > 0 { length -= 1 }
+            case 0x15: length = 0 // Ctrl-U
+            default:
+                if length < line.count {
+                    line[length] = byte
+                    length += 1
+                }
             }
         }
         restore()
         say("\n")
-        return String(decoding: line, as: UTF8.self)
+        return String(decoding: line[..<length], as: UTF8.self)
     }
 
     /// Reads a line of input (a prompt's answer), Ctrl-C ending the process as at a password prompt; progress rows

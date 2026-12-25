@@ -34,7 +34,7 @@ final class TLSRoundTripFixture {
 /// Seals the plaintext into records (one lane), then opens them from the sealer's sequence number: the bytes opened.
 @inline(never)
 func tlsRoundTrip(_ f: TLSRoundTripFixture) -> Int {
-    let start = f.sealer.recordProtection.sequence
+    let start = f.sealer.sequence
     let plaintext = f.plaintext
     let sealed = f.records.withOutputRawSpan { span in
         _ = try! f.sealer.transform(plaintext.span.bytes, into: &span, flush: .flush)

@@ -20,13 +20,10 @@ struct HostileTests {
         return bytes
     }
 
-    static func little32(_ value: UInt32) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: value >> UInt32(8 * $0)) } }
-    static func little64(_ value: UInt64) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: value >> UInt64(8 * $0)) } }
-
     /// An archive: the signature header, `packed`, then `header`, with every CRC right.
     static func archive(packed: [UInt8], header: [UInt8]) -> [UInt8] {
-        let start = little64(UInt64(packed.count)) + little64(UInt64(header.count)) + little32(CRC32.checksum(header.span.bytes))
-        return [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 4] + little32(CRC32.checksum(start.span.bytes)) + start + packed + header
+        let start = little(packed.count, 8) + little(header.count, 8) + little(CRC32.checksum(header.span.bytes), 4)
+        return [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 4] + little(CRC32.checksum(start.span.bytes), 4) + start + packed + header
     }
 
     /// A plain header with one folder of `coders` (each `(id, inputs)`), its bindings and packed inputs, one pack

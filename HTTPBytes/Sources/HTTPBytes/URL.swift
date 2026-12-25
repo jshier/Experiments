@@ -111,8 +111,8 @@ public struct HTTPURL: Sendable, Hashable {
     }
 
     // Offsets into `storage`, all set by `Layout`: at most three times `maximumByteCount` and a little.
-    let storage: [UInt8]
-    let layout: Layout
+    private(set) var storage: [UInt8]
+    private(set) var layout: Layout
 
     /// Where the parts are.
     struct Layout: Sendable, Hashable {
@@ -293,6 +293,38 @@ public extension HTTPURL {
     func writeWithoutUserInfo(to writer: inout AlignedBytesWriter) throws(BytesError) {
         try writer.write(bytes.extracting(first: scheme.byteCount &+ 3))
         try writer.write(bytes.extracting(droppingFirst: Int(layout.authorityHostStart)))
+    }
+}
+
+public extension HTTPURL {
+    /// Takes the user name and password out, if there are any: for a URL that's kept for longer than they're needed.
+    ///
+    /// They're written over where they were, unless something else has the same URL: that keeps them. (As does the text it was parsed from.)
+    @inline(never)
+    mutating func removeUserInfo() {
+        let start = scheme.byteCount &+ 3, end = Int(layout.authorityHostStart), count = end &- start
+        guard count > 0 else { return }
+        for index in start..<end { storage[index] = 0 }
+        storage.removeSubrange(start..<end)
+        layout.moveHost(by: count)
+    }
+}
+
+private extension HTTPURL.Layout {
+    /// What's after the user information, once `count` bytes of it are gone.
+    mutating func moveHost(by count: Int) {
+        let count = UInt32(count)
+        hasPassword = false
+        authorityHostStart -= count
+        userEnd = authorityHostStart
+        hostStart -= count
+        hostEnd -= count
+        // (0 without one.)
+        if zoneStart > 0 { zoneStart -= count }
+        authorityHostEnd -= count
+        pathStart -= count
+        pathEnd -= count
+        queryEnd -= count
     }
 }
 

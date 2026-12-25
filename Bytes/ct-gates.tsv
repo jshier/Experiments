@@ -96,3 +96,9 @@ ed25519-public-key	1,2,low-ones,top,random:1,random:2,random:3	3000
 # final subtractions vary (up to 1,250 instructions at 2048 bits; without the check, the least counts agree within 135).
 rsa2048-sign	1,2,low-ones,top,random:1	20	2500
 rsa4096-sign	1,2,low-ones,top,random:1	4	5000
+# RSA decryption: the block, right or wrong, and the key as for signing. The fault check is constant-time here, but for R² mod n, which is made anew from the
+# public modulus by a variable-time division (it differs with the key), and a message's length isn't hidden: the tolerance is for those.
+rsa2048-decrypt-oaep	1,2,low-ones,top,random:1	20	500
+rsa4096-decrypt-oaep	1,2,low-ones,top,random:1	4	1000
+rsa2048-decrypt-pkcs1	1,2,low-ones,top,random:1	20	500
+rsa2048-encrypt	1,2,low-ones,top,random:1	500	50

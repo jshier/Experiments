@@ -83,8 +83,8 @@ public struct PortableExecutable: ~Escapable {
         guard let count = try? bytes.read(Byte2.self, .littleEndian, at: start), Int(count) == name.utf8.count else { return false }
         for (index, character) in name.utf8.enumerated() {
             guard let unit = try? bytes.read(Byte2.self, .littleEndian, at: start + 2 + 2 * index) else { return false }
-            let isLetter = (0x61...0x7A).contains(character | 0x20)
-            guard isLetter ? unit | 0x20 == UInt16(character) | 0x20 : unit == UInt16(character) else { return false }
+            let isSame = character.isASCIILetter ? unit | 0x20 == UInt16(character) | 0x20 : unit == UInt16(character)
+            if !isSame { return false }
         }
         return true
     }

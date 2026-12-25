@@ -218,13 +218,9 @@ public extension MutableRawSpan {
     ) throws(E) -> R {
         precondition(offset >= 0 && offset <= byteCount, "An output span starting outside a span")
         // Unsafe: an output span over these bytes. Safe: it covers `offset...` (checked above) and ends with the
-        // closure; `finalize` checks that `body` left it in place.
+        // closure.
         return try withUnsafeMutableBytes { buffer throws(E) -> R in
-            let region = unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[offset...])
-            var output = unsafe OutputRawSpan(buffer: region, initializedCount: 0)
-            let result = try body(&output)
-            _ = unsafe output.finalize(for: region)
-            return result
+            try unsafe UnsafeMutableRawBufferPointer(rebasing: buffer[offset...]).withOutputRawSpan(body).result
         }
     }
 }
@@ -244,6 +240,51 @@ public extension MutableSpan where Element == UInt8 {
     ) throws(E) -> R {
         var bytes = MutableRawSpan(mutating: &self)
         return try bytes.withOutputRawSpan(overwritingFrom: offset, body)
+    }
+}
+
+// MARK: - Buffer pointers
+
+public extension UnsafeMutableRawBufferPointer {
+    /// Runs `body` with an output span over this memory, and says how many bytes it holds then: for a decoder that
+    /// writes into a buffer its owner allocated.
+    ///
+    /// ```swift
+    /// // Unsafe: writes the buffer. Safe: it's this reader's, and nothing else uses it meanwhile.
+    /// let (count, progress) = try unsafe buffer.withOutputRawSpan { output throws(BytesError) in
+    ///     try decoder.transform(input, into: &output, flush: .finish)
+    /// }
+    /// ```
+    ///
+    /// The span is finalized however `body` ends. When `body` throws, only its error arrives: the bytes it appended
+    /// stay in the memory, but nothing counts them, so treat the memory past `initializedCount` as uninitialized. A
+    /// caller that needs their number keeps the span's `byteCount` in `body` before it throws.
+    ///
+    /// Unsafe: the memory must be valid, and this call's alone, until it returns.
+    ///
+    /// - Parameters:
+    ///   - initializedCount: How many bytes at the start are initialized already: the span starts with them, and `body`
+    ///     appends after them.
+    ///   - body: Receives the output span.
+    /// - Returns: The initialized bytes at the memory's start, `initializedCount` included, and what `body` returns.
+    /// - Throws: What `body` throws.
+    /// - Precondition: `initializedCount` is 0 through `count`, and `body` leaves the output span it was given in place.
+    @unsafe @export(implementation) @inline(__always)
+    func withOutputRawSpan<R, E: Error>(
+        initializedCount: Int = 0, _ body: (inout OutputRawSpan) throws(E) -> R
+    ) throws(E) -> (count: Int, result: R) {
+        precondition(initializedCount >= 0 && initializedCount <= count, "More bytes initialized than a buffer has")
+        // Unsafe: an output span over this memory. Safe: the caller's for the call; `finalize` checks that `body` left
+        // the span in place, on both ways out.
+        var output = unsafe OutputRawSpan(buffer: self, initializedCount: initializedCount)
+        let result: R
+        do throws(E) {
+            result = try body(&output)
+        } catch {
+            _ = unsafe output.finalize(for: self)
+            throw error
+        }
+        return unsafe (output.finalize(for: self), result)
     }
 }
 
@@ -385,12 +426,12 @@ public extension [UInt8] {
         var result: R?
         try append(addingCapacity: byteCount) { (span: inout OutputSpan<UInt8>) throws(E) in
             // Unsafe: an output span over the array's new capacity. Safe: it covers only the uninitialized part and
-            // ends with the closure; `finalize` checks `body` left it in place, and only what it wrote is counted.
+            // ends with the closure, and only what `body` wrote is counted.
             try unsafe span.withUnsafeMutableBufferPointer { buffer, initializedCount throws(E) in
                 let free = unsafe UnsafeMutableRawBufferPointer(rebasing: UnsafeMutableRawBufferPointer(buffer)[initializedCount...])
-                var output = unsafe OutputRawSpan(buffer: free, initializedCount: 0)
-                result = try body(&output)
-                initializedCount &+= unsafe output.finalize(for: free)
+                let written = try unsafe free.withOutputRawSpan(body)
+                result = written.result
+                initializedCount &+= written.count
             }
         }
         return result!

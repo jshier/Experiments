@@ -128,7 +128,8 @@ public struct Protection: Sendable, Hashable, CustomStringConvertible {
         let server = Curve25519.KeyAgreement.PrivateKey()
         let shared = try! client.sharedSecretFromKeyAgreement(with: server.publicKey)
         // Unsafe: the secret's bytes, copied out. Safe: the buffer is valid for the closure, which copies it.
-        let secret = unsafe shared.withUnsafeBytes { unsafe [UInt8]($0) }
+        var secret = unsafe shared.withUnsafeBytes { unsafe [UInt8]($0) }
+        defer { secureZero(&secret) }
         return TLSKeySchedule.applicationKeys(sharedSecret: secret.span.bytes, suite: suite).client
     }
 }

@@ -133,7 +133,7 @@ let hasSystemCodePages = false
         var damages: [TNEFError?] = []
         for codePage: UInt32? in [nil, 1252] {
             var writer = W(codePage: codePage)
-            writer.attribute(1, 0x0006_9003, W.le(1, 4) + W.le(0xFB, 2) + W.le(0x3FF0, 2) + W.le(1, 4))
+            writer.attribute(1, 0x0006_9003, little(1, 4) + little(0xFB, 2) + little(0x3FF0, 2) + little(1, 4))
             writer.attachment(title: "k", data: [1])
             try await withArchive(writer.bytes) { damages.append($0.damage) }
         }
@@ -157,7 +157,7 @@ let hasSystemCodePages = false
         var bytes: [UInt8] = [0x78, 0x9F, 0x3E, 0x22, 1, 0]
         var writer = W()
         writer.bytes = bytes
-        writer.attribute(1, 0x0008_9006, W.le(0x20000, 4))
+        writer.attribute(1, 0x0008_9006, little(0x20000, 4))
         bytes = writer.bytes
         await #expect(throws: TNEFError.unsupportedVersion(0x20000)) { try await withArchive(bytes) { _ in } }
         var outer = W()

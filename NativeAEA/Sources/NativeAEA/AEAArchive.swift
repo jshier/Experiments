@@ -22,8 +22,9 @@ public final class AEAArchive: Sendable {
     /// The archive file.
     public let path: FilePath
 
-    /// Each segment's keys, stored MAC, and checksum: one table, so opening allocates one rather than three.
-    let segmentSecrets: [SegmentSecrets]
+    /// Each segment's keys, stored MAC, and checksum: one table, so opening allocates one rather than three. Cleared when the archive
+    /// goes.
+    let segmentSecrets: SegmentTable
     /// Whether segments (and headers) are encrypted: every profile but 0.
     public let isEncrypted: Bool
     /// The archive file, open for reading (Disk's `InputFile`).
@@ -70,6 +71,8 @@ public final class AEAArchive: Sendable {
         // Closed by `close()`, or here if `init` throws.
         self.file = file
         self.path = path
+        // What the derivations leave on the stack: once, after the last of them, or what failed.
+        defer { eraseDeadStack() }
         do throws(AEAError) {
             let fileSize = file.count
             let prologue = try Self.readPrologue(file)
@@ -97,7 +100,8 @@ public final class AEAArchive: Sendable {
             }
             signer = signing
 
-            let rootKey = AEAKeys.deriveDataKey(mainKey, KeyInfo("AEA_RHEK"))
+            var rootKey = AEAKeys.deriveDataKey(mainKey, KeyInfo("AEA_RHEK"))
+            defer { secureZero(&rootKey) }
             let rootMAC = AEAKeys.mac(
                 rootKey.mac,
                 associatedData: prologue.firstClusterMAC, prologue.authData,
@@ -132,8 +136,8 @@ public final class AEAArchive: Sendable {
             let segmentCount = min(promised, fileSize / (8 + checksumCount + 32 + 1))
             var segments: [AEASegment] = []
             segments.reserveCapacity(segmentCount)
-            var secrets: [SegmentSecrets] = []
-            secrets.reserveCapacity(segmentCount)
+            // (Its own to clear, also when what follows throws.)
+            let secrets = SegmentTable(capacity: segmentCount)
             var expectedMAC = Key32(repeating: 0)
             for index in 0..<32 {
                 expectedMAC[index] = prologue.firstClusterMAC.byte(at: index)
@@ -152,7 +156,8 @@ public final class AEAArchive: Sendable {
                 var clusterKey = KeyExpander(derived)
                 secureZero(&derived)
                 defer { clusterKey.wipe() }
-                let headerKey = AEAKeys.expandDataKey(clusterKey, KeyInfo("AEA_CHEK"))
+                var headerKey = AEAKeys.expandDataKey(clusterKey, KeyInfo("AEA_CHEK"))
+                defer { secureZero(&headerKey) }
                 do {
                     let headerSpan = header.span.bytes
                     let nextMAC = headerSpan.extracting(infoCount..<(infoCount + 32))
@@ -192,8 +197,10 @@ public final class AEAArchive: Sendable {
                         index: segments.count, cluster: cluster, indexInCluster: index, fileOffset: offset,
                         compressedSize: compressed, rawOffset: rawOffset, rawSize: raw
                     ))
+                    var key = AEAKeys.expandDataKey(clusterKey, KeyInfo("AEA_SK", index: UInt32(index)))
+                    defer { secureZero(&key) }
                     secrets.append(SegmentSecrets(
-                        key: AEAKeys.expandDataKey(clusterKey, KeyInfo("AEA_SK", index: UInt32(index))),
+                        key: key,
                         mac: macs.extracting((index * 32)..<(index * 32 + 32)), checksum: checksum
                     ))
                     // Read buffers hold compressed segments only: a stored one (its sizes equal) goes to its output.
@@ -312,15 +319,42 @@ public final class AEAArchive: Sendable {
     }
 }
 
+/// An archive's segments' keys, by segment: filled as it's opened, cleared when it goes, or when opening it fails halfway.
+package final class SegmentTable: @unchecked Sendable {
+    // @unchecked: `secrets` is changed only by `append`, before the archive it's made for is anyone's, and by `deinit`, when there's no
+    // other reference.
+    private var secrets: [SegmentSecrets] = []
+
+    /// Room for `capacity` segments.
+    package init(capacity: Int) { secrets.reserveCapacity(capacity) }
+
+    deinit { secureZero(&secrets) }
+
+    package func append(_ segment: SegmentSecrets) {
+        if secrets.count == secrets.capacity {
+            // More segments than the root header promised (each may be smaller than the segment size). Moved here, not by the array:
+            // that would leave the keys in the memory it frees.
+            var grown: [SegmentSecrets] = []
+            grown.reserveCapacity(max(secrets.count * 2, 4))
+            grown.append(contentsOf: secrets)
+            secureZero(&secrets)
+            secrets = grown
+        }
+        secrets.append(segment)
+    }
+
+    package subscript(segment: Int) -> SegmentSecrets { secrets[segment] }
+}
+
 /// A segment's keys and what its bytes must match, kept together: an archive's one table for all three.
-struct SegmentSecrets: Sendable {
-    var key: DataKey
+package struct SegmentSecrets: BitwiseCopyable, Sendable {
+    package var key: DataKey
     /// The MAC stored in its cluster's header.
     var mac: Key32
     /// Its checksum, in the first `rootHeader.checksum.byteCount` bytes (at most 32: SHA-256's).
     var checksum: InlineArray<32, UInt8>
 
-    init(key: DataKey, mac: RawSpan, checksum: RawSpan) {
+    package init(key: DataKey, mac: RawSpan, checksum: RawSpan) {
         self.key = key
         self.mac = Key32(repeating: 0)
         self.checksum = InlineArray(repeating: 0)

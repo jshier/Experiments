@@ -174,14 +174,13 @@ func compressed(_ data: [UInt8], _ format: CompressionFormat) throws -> [UInt8] 
 
 /// A `pbz` stream of `data` in blocks of `blockSize`, compressed with zlib (`z`); incompressible blocks are stored.
 func pbzStream(_ data: [UInt8], blockSize: Int) throws -> [UInt8] {
-    func bigEndian(_ value: Int) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: value >> (8 * (7 - $0))) } }
-    var stream = Array("pbzz".utf8) + bigEndian(blockSize)
+    var stream = Array("pbzz".utf8) + big(blockSize, 8)
     var start = 0
     while start < data.count {
         let block = Array(data[start..<min(start + blockSize, data.count)])
         let packed = try compressed(block, .deflate(.zlib, level: 6))
         let stored = packed.count < block.count ? packed : block
-        stream += bigEndian(block.count) + bigEndian(stored.count) + stored
+        stream += big(block.count, 8) + big(stored.count, 8) + stored
         start += block.count
     }
     return stream

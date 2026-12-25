@@ -260,6 +260,7 @@ public struct AESGCM: Sendable, BitwiseCopyable {
             bytes[index] = h[index]
         }
         let element = FieldElement(bytes.span.bytes, at: 0)
+        secureZero(&bytes)
         hashKey = element
         #if HardwareCrypto && arch(arm64) && !Portable
         // Powers with the high half in lane 0, as `HashSums` takes a block and gives a hash.
@@ -280,7 +281,17 @@ public struct AESGCM: Sendable, BitwiseCopyable {
         }
         crossPowers = cross
         directPowers = direct
+        secureZero(&powers)
+        secureZero(&cross)
+        secureZero(&direct)
         #endif
+    }
+
+    /// Clears the key's schedule and the hash's powers, with a store the optimizer keeps, and what the cipher's calls left of them on the stack
+    /// (``eraseDeadStack(depth:)``): once the key is of no use any more. The cipher can't be used afterwards; copies of it aren't reached.
+    public mutating func wipe() {
+        secureZero(&self)
+        eraseDeadStack()
     }
 
     // MARK: Sealing and opening

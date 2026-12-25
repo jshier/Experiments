@@ -23,6 +23,10 @@ public enum PrivateKeyPEM {
     /// - Throws: ``BytesError/insufficientData`` if there's no private key; ``BytesError/mismatch`` if it needs a password, or another one;
     ///   ``BytesError/invalidValue`` for one that's malformed, or encrypted in a way this doesn't know.
     public static func decode(_ text: RawSpan, password: RawSpan?) throws(BytesError) -> [UInt8] {
+        try erasingDeadStack { () throws(BytesError) in try read(text, password: password) }
+    }
+
+    private static func read(_ text: RawSpan, password: RawSpan?) throws(BytesError) -> [UInt8] {
         var offset = 0
         while let block = try PEM.block(in: text, from: &offset) {
             let label = text.extracting(block.label)
@@ -32,7 +36,7 @@ public enum PrivateKeyPEM {
             let body = text.extracting(block.body)
             guard !isEncrypted else {
                 let der = try PEM.decodeBase64(body)
-                return try decrypt(der.span.bytes, password: password)
+                return try decryptInfo(der.span.bytes, password: password)
             }
             // RFC 1421's headers, up to an empty line; Base64 has no colon.
             guard body.firstByteOffset(of: ":".utf8Span.span.bytes) != nil else { return try PEM.decodeBase64(body) }
@@ -49,6 +53,10 @@ public enum PrivateKeyPEM {
     /// - Returns: The DER: a secret.
     /// - Throws: As ``decode(_:password:)``.
     public static func decrypt(_ der: RawSpan, password: RawSpan?) throws(BytesError) -> [UInt8] {
+        try erasingDeadStack { () throws(BytesError) in try decryptInfo(der, password: password) }
+    }
+
+    private static func decryptInfo(_ der: RawSpan, password: RawSpan?) throws(BytesError) -> [UInt8] {
         guard let password else { throw .mismatch }
         var secret = PasswordEncryption.Password(password)
         defer { secret.clear() }
@@ -85,8 +93,8 @@ public enum PrivateKeyPEM {
         guard digits.byteCount == 2 &* ivByteCount else { throw .invalidValue }
         var iv = InlineArray<16, UInt8>(repeating: 0)
         for index in 0..<(2 &* ivByteCount) {
-            guard let digit = Character(UnicodeScalar(digits.byte(at: index))).hexDigitValue else { throw .invalidValue }
-            iv[index / 2] = iv[index / 2] << 4 | UInt8(digit)
+            guard let digit = digits.byte(at: index).asciiHexDigitValue else { throw .invalidValue }
+            iv[index / 2] = iv[index / 2] << 4 | digit
         }
         // EVP_BytesToKey with one iteration: each digest over the one before, the password, and the salt.
         var key = InlineArray<48, UInt8>(repeating: 0)

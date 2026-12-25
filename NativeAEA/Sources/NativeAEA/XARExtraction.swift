@@ -198,18 +198,15 @@ struct XARStepper {
             }
             // Unsafe: the reader's buffer. Safe: it outlives this step; only spans below use it.
             let buffer = unsafe reader.buffer
-            // Unsafe: an output span over the buffer. Safe: the buffer outlives it; it's finalized before the piece is read.
-            var output = unsafe OutputRawSpan(buffer: buffer, initializedCount: 0)
-            let progress: TransformProgress
+            let count: Int, progress: TransformProgress
             do throws(BytesError) {
-                progress = try reader.decompressor.transform(input.extracting(consumed...), into: &output, flush: .finish)
+                // Unsafe: writes the buffer. Safe: this reader's alone; the piece is read after.
+                (count, progress) = try unsafe buffer.withOutputRawSpan { output throws(BytesError) in
+                    try reader.decompressor.transform(input.extracting(consumed...), into: &output, flush: .finish)
+                }
             } catch {
-                // Unsafe: ends the span's use of the buffer. Safe: the span was made over it above.
-                _ = unsafe output.finalize(for: buffer)
                 throw .decoding(error, "")
             }
-            // Unsafe: ends the span's use of the buffer. Safe: the span was made over it above.
-            let count = unsafe output.finalize(for: buffer)
             consumed += progress.consumed
             switch progress.status {
             case .finished: finished = true

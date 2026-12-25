@@ -21,12 +21,12 @@ public struct AuthenticationSchemes: OptionSet, Sendable {
 /// nonce first, sends a request without credentials (and without its body, if it has one), then the request again. Several are chosen from once the
 /// server has said what it takes.
 ///
-/// A class: the request's writer and the response's reader share it. It's one transfer's, which one thread at a time works on (hence `@unchecked`).
+/// A class: the request's writer and the response's reader share it, and the fields it made are cleared with it. It's one transfer's, which one thread at a time works on (hence `@unchecked`).
 final class Authentication: @unchecked Sendable {
     /// One end that may want to know: the server, or the proxy.
     struct Party {
         var credentials: Credentials?
-        var bearer: [UInt8] = []
+        var bearer: SecretBytes?
         var wanted = AuthenticationSchemes.basic
         /// The user's own header takes this one's place.
         var isOverridden = false
@@ -41,13 +41,19 @@ final class Authentication: @unchecked Sendable {
         /// This response has had a Digest challenge.
         private var hasReadDigest = false
 
+        /// Clears what ``value`` was made of.
+        mutating func clear() {
+            secureZero(&value)
+            value.removeAll(keepingCapacity: true)
+        }
+
         /// Makes the request's field.
         ///
         /// - Returns: Whether the other end is still to be asked for its nonce.
         mutating func prepare(method: RawSpan, target: RawSpan) -> Bool {
-            value.removeAll(keepingCapacity: true)
+            clear()
             hasReadDigest = false
-            guard credentials != nil || !bearer.isEmpty else {
+            guard credentials != nil || bearer != nil else {
                 isDone = true
                 return false
             }
@@ -59,10 +65,14 @@ final class Authentication: @unchecked Sendable {
                 if isDone { digest.writeAnswer(credentials, method: method, target: target, to: &value) }
                 return !isDone
             case .basic:
-                if let credentials, !isOverridden { value = basicAuthorization(user: credentials.user, password: credentials.password) }
+                if let credentials, !isOverridden { credentials.appendBasicAuthorization(to: &value) }
                 isDone = true
             case .bearer:
-                if !isOverridden, !bearer.isEmpty { value = [UInt8]("Bearer ".utf8) + bearer }
+                if !isOverridden, let bearer {
+                    value.reserveCapacity(7 &+ bearer.byteCount)
+                    value.append(ascii: "Bearer ")
+                    bearer.withBytes { value.append(copying: $0) }
+                }
                 isDone = true
             default: break
             }
@@ -105,7 +115,7 @@ final class Authentication: @unchecked Sendable {
             guard text.byteCount >= count, text.extracting(first: count).equalsIgnoringASCIICase(name.bytes) else { return false }
             guard text.byteCount > count else { return true }
             let next = text.byte(at: count)
-            return (next | 0x20) &- 0x61 >= 26 && next &- 0x30 >= 10
+            return !next.isASCIILetter && !next.isASCIIDigit
         }
 
         /// After the next comma that isn't in quotes, and the blanks that follow it.
@@ -117,7 +127,7 @@ final class Authentication: @unchecked Sendable {
                 case UInt8(ascii: "\""): isQuoted.toggle()
                 case UInt8(ascii: ",") where !isQuoted:
                     position += 1
-                    while position < field.byteCount, field.byte(at: position) == 0x20 || field.byte(at: position) == 0x09 { position += 1 }
+                    while position < field.byteCount, field.byte(at: position).isASCIIBlank { position += 1 }
                     return position
                 default: break
                 }
@@ -133,7 +143,7 @@ final class Authentication: @unchecked Sendable {
             let usable = offered.intersection(wanted)
             offered = []
             hasReadDigest = false
-            if usable.contains(.bearer), !bearer.isEmpty { picked = .bearer
+            if usable.contains(.bearer), bearer != nil { picked = .bearer
             } else if usable.contains(.digest), credentials != nil { picked = .digest
             } else if usable.contains(.basic), credentials != nil { picked = .basic
             } else {
@@ -144,22 +154,28 @@ final class Authentication: @unchecked Sendable {
         }
 
         /// Another server's hop: its own credentials, and nothing of the last one's challenge.
-        mutating func change(credentials: Credentials?, bearer: [UInt8], isSameOrigin: Bool) {
+        mutating func change(credentials: Credentials?, bearer: SecretBytes?, isSameOrigin: Bool) {
             if !isSameOrigin || self.credentials != credentials { digest = DigestChallenge() }
             self.credentials = credentials
             self.bearer = bearer
         }
 
-        var isEmpty: Bool { credentials == nil && bearer.isEmpty }
+        var isEmpty: Bool { credentials == nil && bearer == nil }
     }
 
     var server = Party(), proxy = Party()
+
     /// What was sent wasn't right: nothing is tried again.
     private(set) var hasProblem = false
     /// The request goes without its body: its answer is the challenge.
     private(set) var isProbe = false
     /// The response's request is to be made again, with what it said.
     private(set) var asksAgain = false
+
+    deinit {
+        server.clear()
+        proxy.clear()
+    }
 
     /// Makes the fields for a request.
     ///
@@ -273,7 +289,7 @@ struct DigestChallenge {
 
     /// The next `name=value`, the value with or without quotes; `nil` at the end, or at what isn't one.
     private static func parameter(in text: RawSpan, _ position: inout Int) -> (name: [UInt8], value: [UInt8])? {
-        while position < text.byteCount, text.byte(at: position) == 0x20 || text.byte(at: position) == 0x09 || text.byte(at: position) == UInt8(ascii: ",") { position += 1 }
+        while position < text.byteCount, text.byte(at: position).isASCIIBlank || text.byte(at: position) == UInt8(ascii: ",") { position += 1 }
         let start = position
         while position < text.byteCount, text.byte(at: position) != UInt8(ascii: "=") { position += 1 }
         guard position < text.byteCount, position > start else { return nil }
@@ -314,14 +330,28 @@ struct DigestChallenge {
         count.append(contentsOf: repeatElement(UInt8(ascii: "0"), count: Swift.max(8 - digits.count, 0)))
         count.append(contentsOf: digits)
 
-        var key = hash(credentials.user + colon + realm + colon + credentials.password)
-        if isSession { key = hash(key + colon + nonce + colon + clientNonce) }
+        // (What the password is in, and what's as good as the password: each in room made for all of it, and cleared.)
+        var secret: [UInt8] = []
+        secret.reserveCapacity(credentials.user.count &+ realm.count &+ credentials.password.byteCount &+ 2)
+        secret += credentials.user
+        secret += colon
+        secret += realm
+        secret += colon
+        credentials.password.withBytes { secret.append(copying: $0) }
+        var key = hash(secret)
+        secureZero(&secret)
+        defer { secureZero(&key) }
+        if isSession {
+            var session = Self.joined([key, nonce, clientNonce])
+            secureZero(&key)
+            key = hash(session)
+            secureZero(&session)
+        }
         var request = [UInt8](copying: method) + colon + target
         // (The body's hash would be of all of it, before any is sent: as curl, an empty one's.)
         if protection.count > 4 { request += colon + hash([]) }
-        var proof = key + colon + nonce + colon
-        if hasProtection { proof += count + colon + clientNonce + colon + protection + colon }
-        proof += hash(request)
+        var proof = Self.joined(hasProtection ? [key, nonce, count, clientNonce, protection, hash(request)] : [key, nonce, hash(request)])
+        defer { secureZero(&proof) }
 
         output.append(ascii: "Digest username=\"")
         Self.appendQuoted(hidesUser ? hash(credentials.user + colon + realm) : credentials.user, to: &output)
@@ -354,6 +384,17 @@ struct DigestChallenge {
             output += algorithmName
         }
         if hidesUser { output.append(ascii: ", userhash=true") }
+    }
+
+    /// `parts` with a colon between them, in one allocation: nothing is left of what it would have grown out of.
+    private static func joined(_ parts: [[UInt8]]) -> [UInt8] {
+        var result: [UInt8] = []
+        result.reserveCapacity(parts.reduce(parts.count) { $0 &+ $1.count })
+        for (index, part) in parts.enumerated() {
+            if index > 0 { result.append(UInt8(ascii: ":")) }
+            result += part
+        }
+        return result
     }
 
     /// `bytes`' hash in hexadecimal.

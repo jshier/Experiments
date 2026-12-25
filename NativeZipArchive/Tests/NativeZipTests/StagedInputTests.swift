@@ -111,4 +111,25 @@ import Testing
             }
         }
     }
+
+    /// An entry that fails once its keys are derived (the password right, the method unknown) leaves none in the decoder, which may be
+    /// kept for a long time: `contents` whose `body` has errors of its own starts entries as extraction does, a chunk at a time.
+    @Test func aFailedStartKeepsNoKeys() throws {
+        struct Stop: Error {}
+        let temporary = try TemporaryDirectory(prefix: "FailedStart")
+        defer { temporary.remove() }
+        let data = SampleBytes.random(100, seed: 3)
+        let crc = UInt32(data.withUnsafeBufferPointer { crc32(0, $0.baseAddress, uInt($0.count)) })
+        let url = try HostileSizeTests.archive([
+            HostileSizeTests.Entry(name: "unknown", data: data, flags: 1, method: 97, payload: Self.zipCrypto(data, password: "secret", crc: crc)),
+        ], in: temporary.url)
+        let archive = try ZipArchive(url: url)
+        let entry = try #require(archive.entries.first)
+        var decoder = ZipDecoder()
+        #expect(throws: ZipContentsError<Stop>.self) {
+            try archive.contents(of: entry, using: &decoder, password: "secret") { (_: RawSpan) throws(Stop) in }
+        }
+        let holdsKeys = decoder.holdsKeys
+        #expect(!holdsKeys)
+    }
 }

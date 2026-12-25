@@ -17,7 +17,7 @@ public struct HTTPTokenList: ~Escapable {
     @inlinable
     @_lifetime(copy value)
     public init(_ value: RawSpan) {
-        let trimmed = FieldGrammar.trimmed(value)
+        let trimmed = value.trimmingASCIIBlanks()
         isAny = trimmed.byteCount == 1 && trimmed.byte(at: 0) == 0x2A
         elements = HTTPListElements(value)
     }
@@ -127,7 +127,7 @@ public struct HTTPHost: ~Escapable {
     @inlinable
     @_lifetime(copy value)
     public init(parsing value: RawSpan) throws(HTTPFieldValueError) {
-        let value = FieldGrammar.trimmed(value)
+        let value = value.trimmingASCIIBlanks()
         let count = value.byteCount
         var hostEnd: Int
         if count > 0, value.byte(at: 0) == 0x5B {
@@ -155,7 +155,7 @@ public struct HTTPHost: ~Escapable {
             let name = value.extracting(0..<hostEnd)
             guard Self.isRegisteredName(name) else { throw .invalidHost }
             // An IPv4 address starts with a digit; most names don't, and skip the test.
-            let digitFirst = hostEnd > 0 && name.byte(at: 0) &- 0x30 < 10
+            let digitFirst = hostEnd > 0 && name.byte(at: 0).isASCIIDigit
             kind = digitFirst && IPAddress(ipv4: name) != nil ? .ipv4 : .registeredName
             host = name
         }
@@ -167,9 +167,6 @@ public struct HTTPHost: ~Escapable {
         }
         port = number
     }
-
-    @inlinable
-    static func isHexDigit(_ byte: UInt8) -> Bool { byte &- 0x30 < 10 || (byte | 0x20) &- 0x61 < 6 }
 
     /// A registered name's characters: a request target's (``HTTPRequestTarget/uriCharacters``) less `:`, `@`, `/`,
     /// `?`, `[`, `]`. One set's test instead of the target's and six comparisons.
@@ -186,8 +183,8 @@ public struct HTTPHost: ~Escapable {
         while position < name.byteCount {
             let byte = name.byte(at: position)
             if byte == 0x25 {
-                guard position &+ 2 < name.byteCount, isHexDigit(name.byte(at: position &+ 1)),
-                      isHexDigit(name.byte(at: position &+ 2)) else { return false }
+                guard position &+ 2 < name.byteCount, name.byte(at: position &+ 1).isASCIIHexDigit,
+                      name.byte(at: position &+ 2).isASCIIHexDigit else { return false }
                 position &+= 3
                 continue
             }
@@ -211,7 +208,7 @@ public struct HTTPHost: ~Escapable {
     @inlinable
     static func isIPFuture(_ text: RawSpan) -> Bool {
         var position = 1
-        while position < text.byteCount, isHexDigit(text.byte(at: position)) {
+        while position < text.byteCount, text.byte(at: position).isASCIIHexDigit {
             position &+= 1
         }
         guard position > 1, position < text.byteCount, text.byte(at: position) == 0x2E else { return false }

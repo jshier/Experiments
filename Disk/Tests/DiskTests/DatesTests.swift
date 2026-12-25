@@ -135,6 +135,102 @@ import Glibc
         #expect(compared > 1_000_000, "\(compared) times compared")
     }
 
+    // MARK: Classic Mac dates
+
+    /// The wall times (seconds since 1904) a second either side of each edge of every hour the zone's transitions skip or
+    /// repeat, every 10 minutes in it, and a day before and after it, from 1904 to a Mac date's end in 2040; with each,
+    /// whether it's in such an hour.
+    static func macTransitionTimes(_ rules: TimeZoneRules) -> [(seconds: UInt32, isAmbiguous: Bool)] {
+        let last = Int64(UInt32.max) - Timestamp.macEpochOffset
+        var times: [(UInt32, Bool)] = []
+        var period = rules.period(containingLocal: -Timestamp.macEpochOffset + 1)
+        while period.local.upperBound < last {
+            let end = period.local.upperBound
+            let next = rules.period(containingLocal: end)
+            let start = end - Int64(abs(next.offset - period.offset))
+            period = next
+            var walls = Array(stride(from: start, to: end, by: 600))
+            walls += [start - 86_400, start - 1, start, start + 1, end - 1, end, end + 1, end + 86_400]
+            for wall in walls {
+                let seconds = wall + Timestamp.macEpochOffset
+                guard seconds > 0, seconds <= Int64(UInt32.max) else { continue }
+                times.append((UInt32(seconds), wall >= start && wall < end))
+            }
+        }
+        return times
+    }
+
+    /// `seconds` since 1904 on the zone's wall clock, as a Gregorian `Calendar` in the zone reads it.
+    static func reference(mac seconds: UInt32, _ calendar: Calendar) throws -> Int64? {
+        let wall = try UTCDateTime(secondsSince1970: Int64(seconds) - Timestamp.macEpochOffset)
+        let components = DateComponents(year: wall.year, month: wall.month, day: wall.day, hour: wall.hour, minute: wall.minute, second: wall.second)
+        return calendar.date(from: components).map { Int64($0.timeIntervalSince1970.rounded()) }
+    }
+
+    static func macMismatches(in zoneName: String) throws -> (failures: [String], compared: Int) {
+        let calendar = calendar(TimeZone(identifier: zoneName)!)
+        guard var converter = LocalTimeConverter(timeZoneIdentifier: zoneName), let rules = TimeZoneRules(identifier: zoneName) else {
+            return (["\(zoneName): no converter"], 0)
+        }
+        var random = SplitMix64(seed: 0x1904)
+        let times = macTransitionTimes(rules).map(\.seconds) + [1, .max] + (0..<200).map { _ in UInt32(truncatingIfNeeded: random.next() | 1) }
+        var failures: [String] = []
+        for seconds in times {
+            let expected = try reference(mac: seconds, calendar), actual = converter.timestamp(macLocal: seconds)?.seconds
+            if expected != actual, failures.count < 20 {
+                failures.append("\(zoneName) \(seconds): \(String(describing: actual)), expected \(String(describing: expected))")
+            }
+        }
+        return (failures, times.count)
+    }
+
+    /// A Mac date reads as `Calendar` reads it, times a transition skips or repeats included: ZIP's rule.
+    @Test(arguments: zones.filter(isComparable)) func macDatesMatchCalendar(zoneName: String) throws {
+        #expect(try Self.macMismatches(in: zoneName).failures == [])
+    }
+
+    @Test(.bulk) func everyZoneMacDatesMatchCalendar() throws {
+        var compared = 0
+        for name in TimeZone.knownTimeZoneIdentifiers where Self.isComparable(name) {
+            let (failures, count) = try Self.macMismatches(in: name)
+            compared += count
+            #expect(failures == [])
+        }
+        #expect(compared > 100_000, "\(compared) dates compared")
+    }
+
+    /// Against `mktime`, which read them before 2026-12-25, in the process's zone: the same but in the hours a transition
+    /// skips or repeats, where it takes the first or second of a repeated hour's times (this always the first). To the end of 2037: past
+    /// the zones' tables, `mktime` gets Nuuk's rule wrong.
+    @Test func macDatesMatchMktimeButInAmbiguousHours() {
+        var converter = LocalTimeConverter()
+        var times = Self.macTransitionTimes(.current).filter { !$0.isAmbiguous }.map(\.seconds)
+        times += stride(from: 1, to: UInt32.max - 1_000_000, by: 1_000_003).map(\.self)
+        let ambiguous = Set(Self.macTransitionTimes(.current).filter(\.isAmbiguous).map(\.seconds))
+        var failures: [String] = []
+        for seconds in times where !ambiguous.contains(seconds) && seconds < 4_228_761_600 {
+            var wall = time_t(Int64(seconds) - Timestamp.macEpochOffset)
+            var fields = tm()
+            gmtime_r(&wall, &fields)
+            fields.tm_isdst = -1
+            let expected = Int64(mktime(&fields)), actual = converter.timestamp(macLocal: seconds)?.seconds
+            if actual != expected { failures.append("\(seconds): \(String(describing: actual)), mktime's \(expected)") }
+            #expect(Timestamp(macLocal: seconds)?.seconds == actual)
+        }
+        #expect(failures == [])
+        #expect(converter.timestamp(macLocal: 0) == nil && Timestamp(macLocal: 0) == nil)
+    }
+
+    /// The hours that differ, by name: New York's repeated 01:30 is its first, daylight saving's; its skipped 02:30 reads with
+    /// standard time.
+    @Test func macDatesInAmbiguousHours() throws {
+        var newYork = try #require(LocalTimeConverter(timeZoneIdentifier: "America/New_York"))
+        for (year, month, day, hour, offset) in [(2022, 11, 6, 1, -4), (2023, 3, 12, 2, -5), (2022, 11, 6, 2, -5), (2023, 3, 12, 3, -4), (1995, 10, 29, 1, -4)] {
+            let wall = try UTCDateTime(year: year, month: month, day: day, hour: hour, minute: 30, second: 0).secondsSince1970
+            #expect(newYork.timestamp(macLocal: UInt32(wall + Timestamp.macEpochOffset))?.seconds == wall - Int64(offset) * 3600)
+        }
+    }
+
     /// Instants every ~4 months, 1970–2096: where two zones' offsets are compared.
     static let instants = stride(from: Int64(0), to: 4_000_000_000, by: 10_000_000).map(\.self)
 

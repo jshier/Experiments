@@ -8,6 +8,22 @@ its experimental ones, and extraction through Disk. M1 Max, macOS 27.2, Xcode 27
 cores), so walls moved 2x between identical runs. Instructions, CPU time, mallocs, and the comparisons with 7-Zip's
 output are what this record stands on; the times are to be taken again on an idle machine.
 
+## 2026-12-25: x86's filters look for opcodes 16 bytes at a time (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7–17 from another agent: counts only)
+
+BCJ finds its next E8 or E9 with BytesCompression's `X86Calls.next`, and BCJ2 its next marker with `X86Calls.nextBranch`, then copies the run up to it
+whole. BCJ's two small tables are a bit mask and a count of leading zeros. `verify` of 190,732,496 bytes of x86_64 system programs, packed by 7zz 26 with
+BCJ and BCJ2 over Copy (so the figures include the copy and the CRC), best of 3:
+
+| Per byte | Before | After |
+|---|--:|--:|
+| BCJ, instructions | 14.54 | 2.36 |
+| BCJ, cycles | 2.54 | 1.03 |
+| BCJ2, instructions | 25.26 | 12.65 |
+| BCJ2, cycles | 4.29 | 2.88 |
+
+Mallocs as before (17 and 27). `next` over a buffer's pointer (`withUnsafeBytes`) left its closure a second call for each opcode: 2.64. What's left of BCJ2
+is per marker: its bit, and the coders' `consume`s.
+
 ## What's there
 
 | Part | Files | Notes |
@@ -127,7 +143,7 @@ Thresholds (`Thresholds/Native7zBenchmarks.Extract-*`): mallocs at the 1,000- an
   own written through pointers (`RawTable`), `Tools/calls` finds no call in `decodeSymbol`, `updateModel`, `rescale`,
   or `createSuccessors` but each other and `memmove` (units moved). 1.26x 7-Zip's instructions on the sample tree.
 - Filters: `Tools/loops`: ARM64's loop is vectorized by LLVM (128-bit with lane moves), the x86 converter's scan for
-  E8/E9 is 14 instructions a byte (a vector scan is left for later: BCJ isn't on any default path).
+  E8/E9 is `X86Calls`' (2026-12-25; 7zz 26 uses BCJ by default for x86 programs).
 - The extraction paths: no `swift_allocObject` in planning, a writer's decode, or a chunk's write in the steady state
   (the benchmarks' mallocs); the coder objects of a folder like the last are reused, properties read in place, 7zAES's
   key and decryptor kept for a folder with the same properties. BCJ2's bit models moved out of an array the same way
@@ -439,7 +455,6 @@ short; the new coders against 7-Zip-zstd's trees, chunk headers that lie, wrong 
 - Malloc thresholds per machine, or scaled by the workers (the extraction rows' values are an M3 Ultra's, with 24
   writers; 2026-12-11 sweep).
 - PPMd at 1.26x 7-Zip's instructions; raw LZMA's streaming decoder at 1.3x on random bytes (BytesCompression's).
-- x86's BCJ scan: a vector search for E8/E9.
 - Large files are written through Disk's streamed writes, not `beginLargeFile` pieces: a piece source has no way to
   fail its file after the last piece (the CRC), which a whole-file job's `write` has.
 - The pool's reservation order has no test that fails without it (the race needs a preemption between a worker's claim

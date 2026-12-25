@@ -37,10 +37,10 @@ public struct HTTPCookies: ~Escapable {
             let rest = bytes.extracting(droppingFirst: position)
             let length = rest.firstByteOffset(where: { $0.matching(0x3B) }) ?? rest.byteCount
             position &+= length &+ 1
-            let pair = FieldGrammar.trimmed(rest.extracting(0..<length))
+            let pair = rest.extracting(0..<length).trimmingASCIIBlanks()
             guard let equals = pair.firstByteOffset(where: { $0.matching(0x3D) }), equals > 0 else { continue }
-            let name = FieldGrammar.trimmed(pair.extracting(0..<equals))
-            var value = FieldGrammar.trimmed(pair.extracting(droppingFirst: equals &+ 1))
+            let name = pair.extracting(0..<equals).trimmingASCIIBlanks()
+            var value = pair.extracting(droppingFirst: equals &+ 1).trimmingASCIIBlanks()
             if value.byteCount >= 2, value.byte(at: 0) == 0x22, value.byte(at: value.byteCount &- 1) == 0x22 {
                 value = value.extracting(1..<value.byteCount &- 1)
             }
@@ -199,8 +199,8 @@ public extension HTTPSetCookie {
     init?(parsing value: RawSpan) {
         // The name and value, then the attributes.
         guard let (pairEnd, equals) = Self.pair(in: value, from: 0), let equals else { return nil }
-        let name = FieldGrammar.trimmed(value.extracting(0..<equals))
-        let text = FieldGrammar.trimmed(value.extracting(equals &+ 1..<pairEnd))
+        let name = value.extracting(0..<equals).trimmingASCIIBlanks()
+        let text = value.extracting(equals &+ 1..<pairEnd).trimmingASCIIBlanks()
         guard name.byteCount > 0, name.byteCount &+ text.byteCount <= 4096, !Self.hasControl(name), !Self.hasControl(text) else {
             return nil
         }
@@ -208,8 +208,8 @@ public extension HTTPSetCookie {
         var position = pairEnd &+ 1
         while position < value.byteCount {
             guard let (end, equals) = Self.pair(in: value, from: position) else { break }
-            let attribute = FieldGrammar.trimmed(value.extracting(position..<(equals ?? end)))
-            let text = FieldGrammar.trimmed(value.extracting(min((equals ?? end) &+ 1, end)..<end))
+            let attribute = value.extracting(position..<(equals ?? end)).trimmingASCIIBlanks()
+            let text = value.extracting(min((equals ?? end) &+ 1, end)..<end).trimmingASCIIBlanks()
             position = end &+ 1
             guard !Self.hasControl(attribute), !Self.hasControl(text) else { return nil }
             // By length first: most attributes are told apart by it.

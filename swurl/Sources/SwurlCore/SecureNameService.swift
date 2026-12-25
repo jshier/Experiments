@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesSockets
 internal import Darwin
 public import HTTPBytes
 

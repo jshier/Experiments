@@ -1,4 +1,6 @@
 internal import Bytes
+internal import BytesCrypto
+internal import BytesSockets
 internal import BytesTLS
 internal import Darwin
 internal import HTTP2
@@ -272,6 +274,8 @@ extension Client {
         let tunnel = ProxyTunnel(), proxyTLS = connection.tls!, authority = String(decoding: route.tunnel, as: UTF8.self)
         connection.makeNonblocking()
         connection.prepareToUpload(of: 0)
+        // (Its credentials were among them.)
+        defer { tunnel.frames.eraseFreeCapacity() }
         while true {
             tries &+= 1
             options.authentication?.prepareTunnel(to: route.tunnel.span.bytes)
@@ -304,8 +308,21 @@ extension Client {
     /// - Returns: `false` if the connection takes no more streams.
     private static func sendConnect(_ tunnel: ProxyTunnel, _ route: Route, _ options: TransferOptions) throws(TransferError) -> Bool {
         let proxy = options.proxy!
-        var text = [UInt8]("CONNECT * HTTP/2\r\n".utf8), fields = HTTPFieldStore()
-        func append(_ name: String, _ value: [UInt8]) { text += [UInt8](name.utf8) + value + [0x0D, 0x0A] }
+        var text: [UInt8] = [], fields = HTTPFieldStore()
+        // (Enough for all of it: one that grew would leave the credentials where it was.)
+        let byteCount = proxy.headers.reduce(256 &+ (options.authentication?.proxy.value.count ?? 0) &+ options.request.userAgent.count) { $0 &+ $1.line.count &+ 4 }
+        text.reserveCapacity(byteCount)
+        fields = HTTPFieldStore(byteCapacity: byteCount, fieldCapacity: proxy.headers.count &+ 2)
+        defer {
+            secureZero(&text)
+            fields.clear()
+        }
+        text += "CONNECT * HTTP/2\r\n".utf8
+        func append(_ name: String, _ value: [UInt8]) {
+            text += name.utf8
+            text += value
+            text += [0x0D, 0x0A]
+        }
         if let authorization = options.authentication?.proxy.value, !authorization.isEmpty { append("Proxy-Authorization: ", authorization) }
         if !options.request.userAgent.isEmpty, proxy.header("User-Agent") == nil { append("User-Agent: ", options.request.userAgent) }
         for header in proxy.headers where header.kind != .removal { header.append(to: &text) }

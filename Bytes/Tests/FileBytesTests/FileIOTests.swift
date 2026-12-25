@@ -51,6 +51,18 @@ struct FileIOTests {
         #expect(read == Array("one\ntwo\n".utf8))
     }
 
+    @Test func `A file's identity tells its size, and changes when it does`() throws {
+        let file = path("file")
+        #expect(FileIO.identity(file) == nil && FileIO.identity(Array(folder.url.path.utf8)) == nil)
+        let bytes = [UInt8](repeating: 1, count: 12345)
+        try FileIO.replace(file, with: bytes.span.bytes)
+        let first = FileIO.identity(file)
+        #expect(first?.byteCount == 12345 && first == FileIO.identity(file))
+        let nothing: [UInt8] = []
+        try FileIO.replace(file, with: nothing.span.bytes)
+        #expect(FileIO.identity(file)?.byteCount == 0 && FileIO.identity(file) != first)
+    }
+
     @Test func `Failures say why`() {
         #expect(throws: FileError.system(ENOENT)) { _ = try FileIO.contents(of: path("nothing")) }
         #expect(throws: FileError.system(ENOENT)) { _ = try FileIO.contents(of: path("a") + [0]) }

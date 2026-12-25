@@ -42,7 +42,8 @@ public import HTTPBytes
 /// close. Then every call throws it again, and the open streams are lost.
 ///
 /// **Memory** is allocated when the connection is made, and grows to the largest header block and the most streams it has
-/// had: nothing per frame, nor per request after the first few.
+/// had: nothing per frame, nor per request after the first few. A field flagged ``HTTPFieldStore/neverIndexed`` (credentials) stays out of HPACK's
+/// table, and what it was encoded to is cleared once it's sent.
 public struct HTTP2ClientConnection: ~Copyable {
     /// (Kilobytes, asked at every step.)
     private let staysInPlace = StaysInPlace()
@@ -157,6 +158,8 @@ public struct HTTP2ClientConnection: ~Copyable {
     var splicedStream: UInt32 = 0
     /// How many of `output`'s bytes answer the server.
     var replyByteCount = 0
+    /// Whether a request with credentials was written into `output` since it was last empty: it's cleared then.
+    var hasSecretOutput = false
 
     /// A connection with its preface, SETTINGS, and window waiting to be sent (RFC 9113 §3.4): open a stream before
     /// sending, and the first request goes along with them.
@@ -236,7 +239,8 @@ public struct HTTP2ClientConnection: ~Copyable {
         // No string is written longer than it is, and no integer in more than six bytes, three to a field.
         let bound = byteCount + 18 * (fields.count + 5)
         let limit = Int(peerSettings.maxFrameSize)
-        output.makeRoom(for: 9 + bound + 9 * (bound / limit))
+        if fields.hasNeverIndexed { hasSecretOutput = true }
+        makeRoom(for: 9 + bound + 9 * (bound / limit))
         Self.appendHeaders(to: &output, encoder: &encoder, bound: bound, limit: limit, stream: id, endStream: endStream) { encoder, output throws(HPACKError) in
             try encoder.encode(.pseudoMethod, value: method, into: &output)
             if !isConnect { try encoder.encode(.pseudoScheme, value: scheme, into: &output) }
@@ -319,6 +323,11 @@ public struct HTTP2ClientConnection: ~Copyable {
 
     // MARK: - Output
 
+    /// Makes room for `byteCount` more bytes in ``output``.
+    mutating func makeRoom(for byteCount: Int) {
+        if hasSecretOutput { output.makeRoomClearing(for: byteCount) } else { output.makeRoom(for: byteCount) }
+    }
+
     /// Whether anything waits to be sent.
     public var hasOutput: Bool { !output.isEmpty || spliceCount > 0 }
 
@@ -365,6 +374,10 @@ public struct HTTP2ClientConnection: ~Copyable {
         precondition(left == 0 || spliceCount == 0, "sent more than there was")
         output.consume(left)
         replyByteCount = Swift.min(replyByteCount, output.unreadByteCount)
+        if hasSecretOutput, output.isEmpty {
+            output.clear()
+            hasSecretOutput = false
+        }
         return body
     }
 

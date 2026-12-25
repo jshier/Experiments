@@ -71,6 +71,34 @@ enum RAR4Cipher: Equatable {
     }
 }
 
+/// A password as an archive keeps it: only what the key derivations take, each cleared when the last who has it goes. Two are
+/// equal when every derivation takes the same from them.
+///
+/// One object for the three, so that reading the archive's in every worker counts one reference.
+final class RarPassword: Sendable, Equatable {
+    /// RAR 2.9–4.x's (``RAR3Key/passwordBytes(_:)``).
+    let rar3: SecretBytes
+    /// RAR5's (``RAR5Key/passwordBytes(_:)``).
+    let rar5: SecretBytes
+    /// The ciphers' before AES (``DataCipher/passwordBytes(_:)``).
+    let legacy: SecretBytes
+
+    /// `password`'s; `nil` for none, which an empty one is too, as in unrar.
+    init?(_ password: String?) {
+        guard let password, !password.isEmpty else { return nil }
+        var bytes = RAR3Key.passwordBytes(password)
+        rar3 = SecretBytes(clearing: &bytes)
+        bytes = RAR5Key.passwordBytes(password)
+        rar5 = SecretBytes(clearing: &bytes)
+        bytes = DataCipher.passwordBytes(password)
+        legacy = SecretBytes(clearing: &bytes)
+    }
+
+    static func ==(a: RarPassword, b: RarPassword) -> Bool {
+        a === b || (a.rar3 == b.rar3 && a.rar5 == b.rar5 && a.legacy == b.legacy)
+    }
+}
+
 /// A password's keys for one salt: the AES key schedule (as a CBC decryptor whose IV each file resets), and RAR 2.9–4.x's
 /// IV or RAR5's hash key and password check.
 struct DerivedKeys: Sendable {
@@ -125,21 +153,22 @@ struct KeyCache: Sendable {
     var derivations: Int { cache.derivationCount }
 
     /// RAR5's keys for `parameters`, derived on the first call for their salt and iteration count.
-    func rar5(password: String, _ parameters: EncryptionParameters) -> DerivedKeys {
+    func rar5(password: RarPassword, _ parameters: EncryptionParameters) -> DerivedKeys {
         keys(for: Key(parameters.salt, count: 16, scheme: Int(parameters.roundsLog2))) {
-            RAR5Key.derive(password: password, salt: parameters.salt, roundsLog2: parameters.roundsLog2)
+            RAR5Key.derive(password: password.rar5, salt: parameters.salt, roundsLog2: parameters.roundsLog2)
         }
     }
 
     /// RAR 2.9–4.x's keys for `parameters`' salt (or none), derived on the first call for it.
-    func rar3(password: String, _ parameters: EncryptionParameters) -> DerivedKeys {
+    func rar3(password: RarPassword, _ parameters: EncryptionParameters) -> DerivedKeys {
         keys(for: Key(parameters.salt, count: parameters.hasSalt ? 8 : 0, scheme: parameters.hasSalt ? -1 : -2)) {
-            RAR3Key.derive(password: password, salt: parameters.hasSalt ? (0..<8).map { parameters.salt[$0] } : [])
+            RAR3Key.derive(password: password.rar3, salt: parameters.hasSalt ? (0..<8).map { parameters.salt[$0] } : [])
         }
     }
 
     private func keys(for key: Key, derive: () -> DerivedKeys) -> DerivedKeys {
-        cache.keys(for: key, derive: derive)
+        // (A derivation takes milliseconds: clearing the stack it used costs nothing beside it.)
+        cache.keys(for: key) { erasingDeadStack(derive) }
     }
 }
 
@@ -164,15 +193,13 @@ enum RAR3Key {
     }
 
     /// The AES-128 key and IV for `password` and `salt` (8 bytes or none).
-    static func derive(password: String, salt: [UInt8]) -> DerivedKeys {
-        var bytes = passwordBytes(password)
+    static func derive(password: SecretBytes, salt: [UInt8]) -> DerivedKeys {
         // Password and salt in one buffer reserved for both, so appending never reallocates (a reallocation would leave
-        // the password in the freed buffer); the encoding's own array cleared once copied.
+        // the password in the freed buffer).
         var raw: [UInt8] = []
-        raw.reserveCapacity(bytes.count + salt.count)
-        raw.append(contentsOf: bytes)
+        raw.reserveCapacity(password.byteCount + salt.count)
+        password.withBytes { raw.append(copying: $0) }
         raw.append(contentsOf: salt)
-        secureZero(&bytes)
         var (key, iv) = derive(raw: &raw)
         // The password's bytes, cleared before they're dropped.
         secureZero(&raw)
@@ -300,11 +327,8 @@ enum RAR5Key {
         return bytes
     }
 
-    static func derive(password: String, salt: InlineArray<16, UInt8>, roundsLog2: UInt8) -> DerivedKeys {
-        var bytes = passwordBytes(password)
-        var chain = PBKDF2.Chain<SHA256>(password: bytes.span.bytes, salt: salt.span.bytes)
-        // The password's bytes, cleared once the chain has keyed itself.
-        secureZero(&bytes)
+    static func derive(password: SecretBytes, salt: InlineArray<16, UInt8>, roundsLog2: UInt8) -> DerivedKeys {
+        var chain = password.withBytes { PBKDF2.Chain<SHA256>(password: $0, salt: salt.span.bytes) }
         var key = InlineArray<32, UInt8>(repeating: 0)
         var hashKey = InlineArray<32, UInt8>(repeating: 0)
         var check = InlineArray<32, UInt8>(repeating: 0)
@@ -344,16 +368,21 @@ struct FileDecryption {
 
     /// A RAR 1.5–4.x (or 1.4) file's decryption: the cipher its unpack version selects (RAR 1.4's files: 1.3's), AES
     /// keyed from `cache`.
-    static func rar4(version: Int, rar14: Bool, parameters: EncryptionParameters, password: String, cache: KeyCache) -> FileDecryption {
+    static func rar4(version: Int, rar14: Bool, parameters: EncryptionParameters, password: RarPassword, cache: KeyCache) -> FileDecryption {
         let cipher = rar14 ? RAR4Cipher.rar13 : RAR4Cipher(unpackVersion: version)
         switch cipher {
-        case .rar13: return FileDecryption(cipher: .rar13(DataCipher.keyed(password, RAR13Cipher.init)), hashKey: nil)
-        case .rar15: return FileDecryption(cipher: .rar15(DataCipher.keyed(password, RAR15Cipher.init)), hashKey: nil)
-        case .rar20: return FileDecryption(cipher: .rar20(DataCipher.keyed(password, RAR20Cipher.init)), hashKey: nil)
+        case .rar13: return FileDecryption(cipher: .rar13(DataCipher.keyed(password.legacy, RAR13Cipher.init)), hashKey: nil)
+        case .rar15: return FileDecryption(cipher: .rar15(DataCipher.keyed(password.legacy, RAR15Cipher.init)), hashKey: nil)
+        case .rar20: return FileDecryption(cipher: .rar20(DataCipher.keyed(password.legacy, RAR20Cipher.init)), hashKey: nil)
         case .aes: break
         }
-        let keys = cache.rar3(password: password, parameters)
+        var keys = cache.rar3(password: password, parameters)
         var decryptor = keys.decryptor
+        // This copy of the cache's, and the one given to the result.
+        defer {
+            secureZero(&keys)
+            secureZero(&decryptor)
+        }
         decryptor.reset(iv: keys.initializationVector)
         return FileDecryption(cipher: .aes(decryptor), hashKey: nil)
     }
@@ -369,7 +398,8 @@ extension ArchiveStorage {
         // RAR 1.5–4.x: no check value; a wrong password shows in the data's checksum.
         if Catalog.rar4Version(record) != nil { return nil }
         guard let parameters, parameters.isKnown else { return .unsupportedFeature("an unknown encryption of '\(name)'") }
-        let keys = keyCache.rar5(password: password, parameters)
+        var keys = keyCache.rar5(password: password, parameters)
+        defer { secureZero(&keys) }
         if !parameters.accepts(passwordCheck: keys.passwordCheck) { return .passwordIncorrect(name) }
         // A check value that matches proves the password.
         if parameters.passwordCheck != nil, !isPasswordVerified { verifyPassword() }
@@ -384,8 +414,13 @@ extension ArchiveStorage {
         if let version = Catalog.rar4Version(record) {
             return .rar4(version: version, rar14: record.flags.contains(.rar14Checksum), parameters: parameters, password: password, cache: keyCache)
         }
-        let keys = keyCache.rar5(password: password, parameters)
+        var keys = keyCache.rar5(password: password, parameters)
         var decryptor = keys.decryptor
+        // This copy of the cache's, and the one given to the result.
+        defer {
+            secureZero(&keys)
+            secureZero(&decryptor)
+        }
         decryptor.reset(iv: parameters.initializationVector.span.bytes)
         return FileDecryption(cipher: .aes(decryptor), hashKey: parameters.macsChecksums ? keys.hashKey : nil)
     }
@@ -430,13 +465,15 @@ extension ArchiveStorage {
         guard record.flags.contains(.encrypted), Catalog.rar4Version(record) == nil, let password,
               let parameters = catalog.encryption(record), parameters.macsChecksums, parameters.isKnown
         else { return DataChecksum(catalog, index) }
-        return DataChecksum(catalog, index, hashKey: keyCache.rar5(password: password, parameters).hashKey)
+        var keys = keyCache.rar5(password: password, parameters)
+        defer { secureZero(&keys) }
+        return DataChecksum(catalog, index, hashKey: keys.hashKey)
     }
 }
 
 /// The password and key cache reading encrypted headers needs (`nil` password: they can't be read).
 struct HeaderKeys: Sendable {
-    let password: String?
+    let password: RarPassword?
     let cache: KeyCache
 }
 
@@ -444,7 +481,7 @@ struct HeaderKeys: Sendable {
 /// catalog read names and fields where they'd be unencrypted (a buffer of the volume's size, only the headers' pages of
 /// it touched). The data stays in the mapping.
 struct HeaderCrypt {
-    let password: String
+    let password: RarPassword
     let cache: KeyCache
     let shadow: RawStorage
     /// Where the encrypted headers start: after RAR5's encryption header, or RAR 1.5–4.x's main header.
@@ -476,6 +513,7 @@ struct HeaderCrypt {
     /// - Returns: The header's length after the IV, padded to 16 bytes.
     mutating func decryptRAR5(_ raw: RawSpan, at position: Int) throws(RarError) -> Int {
         guard var decryptor = rar5 else { throw .invalidHeader("header at offset \(position) (encrypted without a key)") }
+        defer { secureZero(&decryptor) }
         guard position + 32 <= raw.byteCount else { throw .truncated("the header at offset \(position)") }
         let start = position + 16
         decryptor.reset(iv: raw.extracting(position..<start))
@@ -513,10 +551,15 @@ struct HeaderCrypt {
         for index in 0..<8 {
             parameters.salt[index] = raw.byte(at: position + index)
         }
-        let keys = cache.rar3(password: password, parameters)
+        var keys = cache.rar3(password: password, parameters)
         var decryptor = keys.decryptor
         decryptor.reset(iv: keys.initializationVector)
         var first = decryptor
+        defer {
+            secureZero(&keys)
+            secureZero(&decryptor)
+            secureZero(&first)
+        }
         decrypt(raw, start, count: 16, with: &first)
         let storage = shadow
         func byte(_ offset: Int) -> Int { Int(storage.bytes(start..<(start + 16)).byte(at: offset)) }

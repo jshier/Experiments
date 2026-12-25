@@ -576,10 +576,9 @@ final class PendingBytes: Sendable {
 struct UnwrapLhaDamageTests {
     /// A stored level 0 file, its header's sum off by `damage`.
     static func entry(_ name: String, _ contents: String, method: String = "-lh0-", damage: UInt8 = 0) -> [UInt8] {
-        func le(_ value: Int, _ count: Int) -> [UInt8] { (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) } }
         let data = Array(contents.utf8)
-        var body = Array(method.utf8) + le(data.count, 4) + le(data.count, 4) + le(0, 4) + [0x20, 0, UInt8(name.utf8.count)] + Array(name.utf8)
-        body += le(Int(CRC16ARC.checksum(data.span)), 2)
+        var body = Array(method.utf8) + little(data.count, 4) + little(data.count, 4) + little(0, 4) + [0x20, 0, UInt8(name.utf8.count)] + Array(name.utf8)
+        body += little(CRC16ARC.checksum(data.span), 2)
         return [UInt8(body.count), body.reduce(damage, &+)] + body + data
     }
 

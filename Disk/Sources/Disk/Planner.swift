@@ -1288,9 +1288,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             return
         }
         let targetOffset = arena.count
-        // Unsafe: appends the closure's raw buffer to the arena. Safe: the target span's own bytes, valid inside
-        // `withUnsafeBytes`; the array copies them before the closure returns.
-        target.withUnsafeBytes { unsafe arena.append(contentsOf: $0) }
+        arena.append(copying: target)
         arena.append(0)
         links[reservation.record].target = targetOffset
     }
@@ -1660,9 +1658,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             range = range.lowerBound..<arena.count
         }
         let start = range.isEmpty ? arena.count : range.lowerBound
-        // Unsafe: appends the closure's raw buffer to the arena. Safe: the blob span's own bytes, valid inside
-        // `withUnsafeBytes`; the array copies them before the closure returns.
-        blob.withUnsafeBytes { unsafe arena.append(contentsOf: $0) }
+        arena.append(copying: blob)
         range = start..<arena.count
         if isACL { deferred[index].accessControlList = range } else { deferred[index].extendedAttributes = range }
         lastBlob = (index, isACL, arena.count)

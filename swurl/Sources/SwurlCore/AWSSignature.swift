@@ -80,7 +80,7 @@ struct AWSSignature {
         }
         var timestamp = UTCTime(time).compact, dateLine: [UInt8] = []
         if let given = Self.value(of: "\(prefix)-date", in: subject.headers) ?? Self.value(of: "date", in: subject.headers) {
-            timestamp = Array(given.prefix { ($0 | 0x20) &- 0x61 < 26 || $0 &- 0x30 < 10 })
+            timestamp = Array(given.prefix { $0.isASCIILetter || $0.isASCIIDigit })
             if timestamp.count != 16 { timestamp = [] }
         } else {
             let name = Self.text(headerProvider).lowercased()
@@ -127,8 +127,16 @@ struct AWSSignature {
         let algorithm = Array(Self.text(provider).uppercased().utf8) + Array("4".utf8)
         let scope = [date, region, service, kind].joined(separator: [UInt8(ascii: "/")])
         let subject = [algorithm + Array("-HMAC-SHA256".utf8), timestamp, Array(scope), Self.hash(Array(request))].joined(separator: [0x0A])
-        var key = algorithm + credentials.password
-        for part in [date, region, service, kind, Array(subject)] { key = Self.code(part, key: key) }
+        // (Each key as good as the first, for a day at least, but the last, which is the signature.)
+        var key: [UInt8] = []
+        key.reserveCapacity(algorithm.count &+ credentials.password.byteCount)
+        key += algorithm
+        credentials.password.withBytes { key.append(copying: $0) }
+        for part in [date, region, service, kind, Array(subject)] {
+            let next = Self.code(part, key: key)
+            secureZero(&key)
+            key = next
+        }
 
         var result = Array("Authorization: ".utf8) + algorithm + Array("-HMAC-SHA256 Credential=".utf8)
         HTTPPercentEncoding.append(credentials.user.span.bytes, to: &result)
@@ -183,7 +191,7 @@ struct AWSSignature {
 
     /// Without blanks around it, and one where there were several.
     private static func collapsed(_ value: ArraySlice<UInt8>) -> [UInt8] {
-        Array(value.split { $0 == 0x20 || $0 == 0x09 }.joined(separator: [0x20]))
+        Array(value.split(whereSeparator: \.isASCIIBlank).joined(separator: [0x20]))
     }
 
     private static func lowercased(_ text: ArraySlice<UInt8>) -> [UInt8] { text.map(\.asciiLowercased) }
@@ -192,8 +200,8 @@ struct AWSSignature {
     /// The value of the first of the user's headers of that name.
     private static func value(of name: String, in headers: [CustomHeader]) -> [UInt8]? {
         for header in headers where header.kind != .removal && !header.hasBlankBeforeColon && lowercased(header.line[..<header.nameByteCount]).elementsEqual(name.utf8) {
-            return header.kind == .empty ? [] : Array(header.line[(header.nameByteCount + 1)...].drop { $0 == 0x20 || $0 == 0x09 }.reversed()
-                .drop { $0 == 0x20 || $0 == 0x09 }.reversed())
+            guard header.kind != .empty else { return [] }
+            return [UInt8](copying: header.line.span.bytes.extracting(droppingFirst: header.nameByteCount + 1).trimmingASCIIBlanks())
         }
         return nil
     }

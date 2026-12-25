@@ -292,7 +292,7 @@ import Security
         func header(_ blobs: [UInt64]) -> [UInt8] {
             var fields: [UInt8] = []
             for size in blobs {
-                fields += Array("XATC".utf8) + (0..<8).map { UInt8(truncatingIfNeeded: size >> (8 * UInt64($0))) }
+                fields += Array("XATC".utf8) + little(size, 8)
             }
             let count = 6 + fields.count
             return Array("AA01".utf8) + [UInt8(count & 0xFF), UInt8(count >> 8)] + fields

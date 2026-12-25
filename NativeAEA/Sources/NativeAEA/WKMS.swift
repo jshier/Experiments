@@ -42,16 +42,19 @@ public enum WKMS {
     }
 
     /// Opens the wrapped key with the published private key (PEM).
+    ///
+    /// The key is cleared when its last copy goes; `privateKeyPEM`, a `String`, can't be.
     public static func key(_ request: Request, privateKeyPEM: String) throws(AEAError) -> AEADecryptionKey {
-        guard let privateKey = try? P256.PrivateKey(pemRepresentation: privateKeyPEM) else {
+        guard var privateKey = try? P256.PrivateKey(pemRepresentation: privateKeyPEM) else {
             throw .missingKey("a P-256 private key (PEM) for the WKMS request")
         }
+        defer { privateKey.wipe() }
         // BytesCrypto's HPKE: DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-256-GCM, empty info and associated data.
         guard var recipient = try? HPKE.Recipient(
             privateKey: privateKey, aead: .aes256GCM, info: RawSpan(), encapsulatedKey: request.encapsulatedKey.span.bytes
-        ), let key = try? recipient.open(request.wrappedKey.span.bytes, authenticating: RawSpan())
+        ), var key = try? recipient.open(request.wrappedKey.span.bytes, authenticating: RawSpan())
         else { throw .missingKey("the private key that opens this archive's WKMS request") }
-        return .symmetric(key)
+        return .symmetric(SecretBytes(clearing: &key))
     }
 }
 

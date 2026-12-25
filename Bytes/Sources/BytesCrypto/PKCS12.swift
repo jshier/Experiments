@@ -25,6 +25,16 @@ public struct PKCS12: Sendable {
     /// - Throws: ``BytesError/mismatch`` if the password is wrong, or the file damaged; ``BytesError/limitExceeded`` for over ten million iterations, all its keys' together;
     ///   ``BytesError/invalidValue`` or ``BytesError/insufficientData`` for what's malformed, or protected in a way this doesn't know (a public key).
     public init(_ der: RawSpan, password: RawSpan?) throws(BytesError) {
+        self = try erasingDeadStack { () throws(BytesError) in
+            var file = Self()
+            try file.open(der, password)
+            return file
+        }
+    }
+
+    private init() {}
+
+    private mutating func open(_ der: RawSpan, _ password: RawSpan?) throws(BytesError) {
         var secret = if let password { PasswordEncryption.Password(password) } else { PasswordEncryption.Password(RawSpan()) }
         defer { secret.clear() }
         do throws(BytesError) {

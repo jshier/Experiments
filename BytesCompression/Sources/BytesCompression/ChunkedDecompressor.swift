@@ -280,10 +280,10 @@ public struct ChunkedDecompressor: ~Copyable {
         switch mode {
         case let .whole(size):
             // Unsafe: spans over this decompressor's buffer (all of it: a decoder may write past the content, into free
-            // capacity) and the pending input (see `pendingInput`); the output span is finalized before return.
-            var span = unsafe OutputRawSpan(buffer: output, initializedCount: 0)
-            _ = try unsafe decompressor.decompressAll(RawSpan(_unsafeBytes: pendingInput), into: &span, decodedSize: size)
-            let produced = unsafe span.finalize(for: output)
+            // capacity) and the pending input (see `pendingInput`).
+            let produced = try unsafe output.withOutputRawSpan { span throws(BytesError) in
+                try unsafe decompressor.decompressAll(RawSpan(_unsafeBytes: pendingInput), into: &span, decodedSize: size)
+            }.count
             return unsafe .chunk(UnsafeRawBufferPointer(rebasing: output[..<produced]), finished: true)
         case let .history(historySize):
             return try unsafe historyStep(into: index, output, historySize: historySize)
@@ -381,31 +381,36 @@ public struct ChunkedDecompressor: ~Copyable {
             precondition(openBuffer == index, "an unfinished chunk continues in its own buffer")
             start = openEnd
         }
-        // Unsafe: an output span over this decompressor's buffer. Safe: it covers exactly `output`, whose first `start`
-        // bytes this stream wrote, and is finalized before the call returns.
-        var span = unsafe OutputRawSpan(buffer: output, initializedCount: start)
         var finished = resumesAtFinalEnd()
-        while !finished, span.freeCapacity > 0 {
+        // Unsafe: an output span over this decompressor's buffer. Safe: it covers exactly `output`, whose first `start`
+        // bytes this stream wrote.
+        let (produced, needsInput) = try unsafe output.withOutputRawSpan(initializedCount: start) { span throws(BytesError) in
+            guard !finished, span.freeCapacity > 0 else { return false }
             // Unsafe: the pending input, used before it's consumed or refilled (see `pendingInput`).
             let source = unsafe RawSpan(_unsafeBytes: pendingInput)
             let progress = try decompressor.decompress(source, into: &span)
             consumeInput(progress.consumed)
-            if progress.status == .needsOutput { break }
+            if progress.status == .needsOutput { return false }
             if progress.status == .finished {
                 // Unsafe: only the pending input's count is read.
-                if endIsFinal(unconsumed: unsafe pendingInput.count) { finished = true; break }
+                if endIsFinal(unconsumed: unsafe pendingInput.count) {
+                    finished = true
+                    return false
+                }
                 atTentativeEnd = true
                 unconsumedAtEnd = unsafe pendingInput.count // Unsafe: only the count is read.
             } else {
                 // Needs input: the caller stages more, or the stream was cut short.
                 guard isStaged, !inputEnded else { throw .insufficientData }
             }
+            return true
+        }
+        if needsInput {
             openBuffer = index
-            openEnd = unsafe span.finalize(for: output)
+            openEnd = produced
             return unsafe .needsInput
         }
         openBuffer = -1
-        let produced = unsafe span.finalize(for: output)
         return unsafe .chunk(UnsafeRawBufferPointer(rebasing: output[..<produced]), finished: finished)
     }
 }

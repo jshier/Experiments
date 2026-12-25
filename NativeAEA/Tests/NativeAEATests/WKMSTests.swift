@@ -97,7 +97,7 @@ import Testing
             Issue.record("not a symmetric key: \(key)")
             return
         }
-        #expect(opened == symmetric)
+        #expect(opened == SecretBytes(copying: symmetric.span.bytes))
 
         let archive = try AEAArchive(url: url, decryptionKey: key)
         defer { archive.close() }

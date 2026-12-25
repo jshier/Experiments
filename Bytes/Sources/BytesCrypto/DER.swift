@@ -176,6 +176,10 @@ extension DERWriter {
 ///
 /// Strict: every block, whatever its label, needs an end line with the same label, and its Base64 may hold only the
 /// alphabet and whitespace, with the padding RFC 4648 requires and zero padding bits. Text between blocks is ignored.
+///
+/// A block may be a private key: what's decoded and not returned (a block before one that's no good, or that nobody asked for) is cleared. What's
+/// returned is the caller's to clear (``secureZero(_:)-([UInt8])``), as is the text. A `String` can't be, nor the copy of one that isn't in UTF-8 already:
+/// read a key from bytes, with ``PrivateKeyPEM``.
 public enum PEM {
     /// Each block labeled `label` in `text`, decoded, in order. Blocks with other labels are skipped (`openssl ecparam
     /// -genkey` writes an "EC PARAMETERS" block before the key).
@@ -188,8 +192,20 @@ public enum PEM {
     ///   whose Base64 is malformed.
     public static func decodeAll(_ text: RawSpan, label: String) throws(BytesError) -> [[UInt8]] {
         var documents: [[UInt8]] = []
-        try decode(text, label: label, into: &documents)
+        do {
+            try decode(text, label: label, into: &documents)
+        } catch {
+            clear(&documents)
+            throw error
+        }
         return documents
+    }
+
+    /// Writes over each block of `documents`.
+    static func clear(_ documents: inout [[UInt8]]) {
+        for index in documents.indices {
+            secureZero(&documents[index])
+        }
     }
 
     /// Adds each block labeled `label` in `text` to `documents`, decoded, in order: those before a block that's no good stay.
@@ -241,8 +257,27 @@ public enum PEM {
     /// - Throws: ``BytesError/insufficientData`` if there's no block with that label, and what
     ///   ``decodeAll(_:label:)-(RawSpan,_)`` throws.
     public static func decode(_ text: String, label: String) throws(BytesError) -> [UInt8] {
-        guard let first = try decodeAll(text, label: label).first else { throw .insufficientData }
+        var documents = try decodeAll(text, label: label)
+        guard !documents.isEmpty else { throw .insufficientData }
+        // (Taken out, not copied: the rest are cleared.)
+        var first: [UInt8] = []
+        swap(&first, &documents[0])
+        clear(&documents)
         return first
+    }
+
+    /// Calls `body` with the first block in `text` labeled `label`, or, if there's none, the first labeled `other`, and which of them it was; then clears it.
+    ///
+    /// - Throws: ``BytesError/insufficientData`` if there's neither, what ``decodeAll(_:label:)-(RawSpan,_)`` throws, and what `body` does.
+    static func withSecret<R>(
+        _ text: String, label: String, or other: String, _ body: (RawSpan, _ isOther: Bool) throws(BytesError) -> R
+    ) throws(BytesError) -> R {
+        var documents = try decodeAll(text, label: label)
+        let isOther = documents.isEmpty
+        if isOther { documents = try decodeAll(text, label: other) }
+        defer { clear(&documents) }
+        guard let der = documents.first else { throw .insufficientData }
+        return try body(der.span.bytes, isOther)
     }
 
     /// `der` as a PEM block: Base64 in lines of 64 characters between the boundary lines, each line ending in a
@@ -279,12 +314,22 @@ public enum PEM {
 
     /// Strict Base64 (RFC 4648, 4, the standard alphabet) with whitespace ignored: padding only at the end and only
     /// as much as the last group needs, and the padding bits zero. BytesBase64's decoder; every way the text can be
-    /// wrong is ``BytesError/invalidValue`` here, as PEM's errors say.
+    /// wrong is ``BytesError/invalidValue`` here, as PEM's errors say. What was decoded before the error is cleared: it may be a key's.
     package static func decodeBase64(_ text: RawSpan) throws(BytesError) -> [UInt8] {
-        do throws(LocatedBytesError) {
-            return try Base64.decodedBytes(ignoringWhitespaceIn: text)
-        } catch {
+        var isValid = true
+        var bytes = [UInt8](alignedByteCapacity: Base64.maximumDecodedByteCount(of: text.byteCount)) { writer in
+            do {
+                try Base64.decode(ignoringWhitespaceIn: text, into: &writer)
+            } catch {
+                isValid = false
+                // The writer's back at its start, before what was decoded: that goes. (Can't throw: it's the room there is.)
+                try! writer.write(repeating: 0, count: writer.remainingByteCount)
+            }
+        }
+        guard isValid else {
+            secureZero(&bytes)
             throw .invalidValue
         }
+        return bytes
     }
 }

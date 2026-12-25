@@ -1,6 +1,7 @@
 internal import Bytes
 internal import BytesCrypto
 internal import BytesQUIC
+internal import BytesSockets
 internal import BytesTLS
 internal import Darwin
 internal import FileBytes
@@ -154,10 +155,10 @@ struct TrustedRoots {
         var paths: [[UInt8]] = []
         try? FileIO.forEachEntry(of: directory) { name in
             let name = [UInt8](copying: name)
-            let isHash = name.count > 9 && name[8] == UInt8(ascii: ".") && name[..<8].allSatisfy { UInt8(ascii: "0")...UInt8(ascii: "9") ~= $0 || UInt8(ascii: "a")...UInt8(ascii: "f") ~= $0 }
+            let isHash = name.count > 9 && name[8] == UInt8(ascii: ".") && name[..<8].allSatisfy { $0.isASCIIDigit || UInt8(ascii: "a")...UInt8(ascii: "f") ~= $0 }
             guard isHash, (name[9] == UInt8(ascii: "r")) == areLists else { return true }
             let number = name[(areLists ? 10 : 9)...]
-            if !number.isEmpty, number.allSatisfy({ UInt8(ascii: "0")...UInt8(ascii: "9") ~= $0 }) { paths.append(directory + [UInt8(ascii: "/")] + name) }
+            if !number.isEmpty, number.allSatisfy(\.isASCIIDigit) { paths.append(directory + [UInt8(ascii: "/")] + name) }
             return true
         }
         return paths

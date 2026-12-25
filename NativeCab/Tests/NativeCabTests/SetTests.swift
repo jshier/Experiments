@@ -294,7 +294,6 @@ import Testing
 
     /// A program with a resource directory (type 10, `name`, one language) for `resource`, and `overlay` after it.
     static func program(name: String = "CABINET", resource: [UInt8]?, overlay: [UInt8] = [], wide: Bool = false) -> [UInt8] {
-        func little(_ value: Int, _ count: Int) -> [UInt8] { (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) } }
         func directory(named: Int, _ identifier: Int, _ target: Int) -> [UInt8] {
             [UInt8](repeating: 0, count: 12) + little(named, 2) + little(1 - named, 2) + little(identifier, 4) + little(target, 4)
         }

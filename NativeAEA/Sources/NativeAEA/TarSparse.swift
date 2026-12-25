@@ -92,10 +92,10 @@ struct TarSparse {
     }
 
     @inline(__always)
-    private static func appending(_ digit: UInt8, to value: Int) throws(AEAError) -> Int {
-        guard digit >= 0x30, digit <= 0x39 else { throw invalid("whose map isn't numbers") }
+    private static func appending(_ character: UInt8, to value: Int) throws(AEAError) -> Int {
+        guard let digit = character.asciiDigitValue else { throw invalid("whose map isn't numbers") }
         let (tens, overflowed) = value.multipliedReportingOverflow(by: 10)
-        let (sum, overflowedToo) = tens.addingReportingOverflow(Int(digit - 0x30))
+        let (sum, overflowedToo) = tens.addingReportingOverflow(Int(digit))
         guard !overflowed, !overflowedToo else { throw invalid("with a number past 63 bits") }
         return sum
     }

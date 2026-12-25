@@ -724,13 +724,13 @@ enum StreamWorkers {
                         // Unsafe: the temporary buffer, cut to the bytes still to decode (the reader stops exactly at
                         // `target`). Safe: it lives for this closure, and only these bytes are written to it.
                         let room = unsafe UnsafeMutableRawBufferPointer(rebasing: scratch[0..<min(scratch.count, target - at)])
-                        var space = unsafe OutputRawSpan(buffer: room, initializedCount: 0)
-                        var more = true
-                        while space.freeCapacity > 0, more {
-                            more = try reader.read(into: &space)
+                        let (produced, more) = try unsafe room.withOutputRawSpan { space throws(RarError) in
+                            var more = true
+                            while space.freeCapacity > 0, more {
+                                more = try reader.read(into: &space)
+                            }
+                            return more
                         }
-                        // Unsafe: the bytes just decoded. Safe: `finalize` says how many the span initialized.
-                        let produced = unsafe space.finalize(for: room)
                         // The part of them still in the chunk's buffer, compared.
                         let from = max(at, chunkStart)
                         if from < at + produced {

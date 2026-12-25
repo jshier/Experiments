@@ -1,4 +1,6 @@
 import Bytes
+import BytesCrypto
+internal import BytesSockets
 import Darwin
 import FileBytes
 import HTTPBytes
@@ -124,12 +126,12 @@ final class Session {
     static func usage(_ message: String) -> TransferError { TransferError(.failedInitialization, message) }
 
     /// `-E`'s value: a file, and after a colon that no backslash escapes, a password.
-    static func certificateFile(_ text: [UInt8]) -> (file: [UInt8], password: [UInt8]?) {
+    static func certificateFile(_ text: [UInt8]) -> (file: [UInt8], password: SecretBytes?) {
         var file: [UInt8] = [], index = 0
         while index < text.count {
             let byte = text[index]
             index += 1
-            if byte == UInt8(ascii: ":") { return (file, index < text.count ? Array(text[index...]) : nil) }
+            if byte == UInt8(ascii: ":") { return (file, index < text.count ? SecretBytes(copying: text.span.bytes.extracting(droppingFirst: index)) : nil) }
             if byte == UInt8(ascii: "\\"), index < text.count {
                 // (Before any other character it's itself.)
                 if text[index] != byte, text[index] != UInt8(ascii: ":") { file.append(byte) }
@@ -228,7 +230,7 @@ final class Session {
         for line in options.headers { try addHeader(line, "-H", to: &request.headers) }
         try prepareCookies(&request)
         // A token comes before a name and password.
-        if let bearer = options.bearer { request.bearer = [UInt8](bearer.utf8) }
+        if let bearer = options.bearer, !bearer.isEmpty { request.bearer = SecretBytes(bearer) }
         if let user = options.user, user != ":" { request.credentials = try credentials(user, whose: "host") }
         request.signing = options.signing.map { [UInt8]($0.utf8) }
         if options.anyAuthentication {
@@ -348,15 +350,17 @@ final class Session {
 
     /// `user:password`, the password asked for when it isn't there.
     private func credentials(_ text: String, whose: String) throws(TransferError) -> Credentials {
-        let bytes = [UInt8](text.utf8)
-        if let colon = bytes.firstIndex(of: UInt8(ascii: ":")) { return Credentials(user: Array(bytes[..<colon]), password: Array(bytes[(colon + 1)...])) }
+        if let credentials = Credentials(text) { return credentials }
         var buffer = [CChar](repeating: 0, count: 1024)
+        // (What was typed is nowhere else.)
+        defer { secureZero(&buffer) }
         // Unsafe: `readpassphrase` fills the buffer with a C string. Safe: it's given the buffer's size.
         let read = buffer.withUnsafeMutableBufferPointer { buffer in
             unsafe readpassphrase("Enter \(whose) password for user '\(text)':", buffer.baseAddress!, buffer.count, RPP_ECHO_OFF) != nil
         }
         guard read else { throw Self.usage("Failed to read the password") }
-        return Credentials(user: bytes, password: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)))
+        let byteCount = buffer.firstIndex(of: 0) ?? buffer.count
+        return Credentials(user: [UInt8](text.utf8), password: SecretBytes(copying: buffer.span.bytes.extracting(first: byteCount)))
     }
 
     private func prepareBody(_ request: inout RequestOptions) throws(TransferError) {
@@ -446,7 +450,7 @@ final class Session {
         connection.keepaliveSeconds = options.noKeepalive ? 0 : Int32(clamping: options.keepaliveTime ?? 60)
         connection.keepaliveCount = Int32(clamping: options.keepaliveCount ?? 0)
         if let name = options.trafficClass {
-            guard let value = ConnectionOptions.trafficClass([UInt8](name.utf8)) else { throw Self.usage("option --ip-tos: \(name.utf8.allSatisfy { $0 &- 0x30 < 10 } ? "too large number" : "expected a proper numerical parameter")") }
+            guard let value = ConnectionOptions.trafficClass([UInt8](name.utf8)) else { throw Self.usage("option --ip-tos: \(name.utf8.allSatisfy(\.isASCIIDigit) ? "too large number" : "expected a proper numerical parameter")") }
             connection.trafficClass = value
         }
         if let address = options.announcedAddress { connection.announcement = ClientAnnouncement(address: [UInt8](address.utf8)) } else if options.announces {
@@ -632,9 +636,7 @@ final class Session {
         }
         var credentials = Credentials(in: withPort)
         if credentials == nil, !isFirst, let user = options.proxyUser {
-            let bytes = [UInt8](user.utf8)
-            let colon = bytes.firstIndex(of: UInt8(ascii: ":")) ?? bytes.count
-            credentials = Credentials(user: Array(bytes[..<colon]), password: Array(bytes.dropFirst(colon + 1)))
+            credentials = Credentials(user) ?? Credentials(user: [UInt8](user.utf8), password: SecretBytes(copying: RawSpan()))
         }
         var proxy = ProxyOptions(url: withPort, credentials: credentials, schemes: options.proxyAnyAuthentication ? .any : options.proxyDigest ? .digest : .basic)
         proxy.kind = kind
@@ -673,7 +675,7 @@ final class Session {
         if let type { certificate.type = type }
         if let keyType { certificate.keyType = keyType }
         // (curl takes whichever came last; a password joined to the file is the likelier meant.)
-        certificate.password = password ?? keyPassword.map { [UInt8]($0.utf8) }
+        certificate.password = password ?? keyPassword.map(SecretBytes.init)
         return certificate
     }
 
@@ -1148,5 +1150,21 @@ final class Session {
         let deadline = Deadline(after: nanoseconds, from: now())
         // (Without descriptors it only waits; a signal ends the wait early.)
         while deadline.pollTimeout > 0 { poll(nil, 0, deadline.pollTimeout) }
+    }
+}
+
+extension SecretBytes {
+    /// An option's text. (Its own bytes stay: the command has them, a `String`, until it ends.)
+    convenience init(_ text: String) {
+        var bytes = [UInt8](text.utf8)
+        self.init(clearing: &bytes)
+    }
+}
+
+extension Credentials {
+    /// `user:password`; `nil` without a colon.
+    init?(_ text: String) {
+        guard let colon = text.utf8.firstIndex(of: UInt8(ascii: ":")) else { return nil }
+        self.init(user: [UInt8](text.utf8[..<colon]), password: SecretBytes(String(text[text.utf8.index(after: colon)...])))
     }
 }

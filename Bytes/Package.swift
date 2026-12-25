@@ -89,6 +89,12 @@ let package = Package(
         // Whole files on the calling thread, for tools whose launch pays for every library: no Foundation, System, or Dispatch.
         // (Here rather than in Disk, whose dependencies a client would resolve: swift-system.)
         .library(name: "FileBytes", targets: ["FileBytes"]),
+        // JSON values, read and written (`JSONValue`).
+        .library(name: "BytesJSON", targets: ["BytesJSON"]),
+        // Sockets on macOS: addresses, `kqueue`, batches of datagrams, deadlines, threads.
+        .library(name: "BytesSockets", targets: ["BytesSockets"]),
+        // Command lines read as `getopt_long` reads them, for tools that replace one written with it (swerf, swing).
+        .library(name: "BytesCommandLine", targets: ["BytesCommandLine"]),
         // Test and benchmark support (above).
         .library(name: "BytesTestSupport", targets: ["BytesTestSupport"]),
         .library(name: "BytesTesting", targets: ["BytesTesting"]),
@@ -191,6 +197,22 @@ let package = Package(
             dependencies: ["FileBytes", "BytesTestSupport"],
             swiftSettings: commonSettings
         ),
+        // JSON (RFC 8259) for messages and reports: values in memory, read strictly, written compactly or as cJSON does.
+        .target(name: "BytesJSON", dependencies: ["Bytes"], swiftSettings: strictSettings + portableSwiftSettings),
+        .testTarget(
+            name: "BytesJSONTests",
+            dependencies: ["Bytes", "BytesJSON", "BytesTestSupport", "BytesTesting"],
+            swiftSettings: commonSettings + portableSwiftSettings
+        ),
+        // What programs with sockets of their own share (swurl, swerf). macOS only: `kqueue`, `sendmsg_x`.
+        .target(name: "BytesSockets", dependencies: ["Bytes"], swiftSettings: strictSettings),
+        .target(name: "BytesCommandLine", swiftSettings: strictSettings),
+        .testTarget(name: "BytesCommandLineTests", dependencies: ["BytesCommandLine"], swiftSettings: commonSettings),
+        .testTarget(
+            name: "BytesSocketsTests",
+            dependencies: ["Bytes", "BytesSockets", "BytesTestSupport", "BytesTesting"],
+            swiftSettings: commonSettings
+        ),
         .testTarget(
             name: "BytesBase64Tests",
             dependencies: ["Bytes", "BytesBase64", "BytesTestSupport"],
@@ -211,7 +233,7 @@ let package = Package(
             ],
             // `import Builtin`, for carry chains written as LLVM's own overflow intrinsics (ECField's `addWithCarry` and
             // `subtractWithBorrow`, which P256Field, Residue, and RSA's limb loops use).
-            swiftSettings: strictSettings + portableSwiftSettings + [.enableExperimentalFeature("BuiltinModule")]
+            swiftSettings: strictSettings + portableSwiftSettings + [.enableExperimentalFeature("BuiltinModule"), .enableExperimentalFeature("RawLayout")]
         ),
         .testTarget(
             name: "BytesCryptoTests",
@@ -309,9 +331,20 @@ let package = Package(
             dependencies: [
                 "Bytes",
                 "BytesCrypto",
+                "BytesTestSupport",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
             path: "Benchmarks/CryptoTiming",
+            swiftSettings: commonSettings + portableSwiftSettings
+        ),
+        // Searches its own memory for what an operation left of its secrets.
+        .executableTarget(
+            name: "SecretScan",
+            dependencies: [
+                "Bytes", "BytesCrypto", "BytesQUIC", "BytesQUICTestSupport", "BytesTestSupport", "BytesTLS", "BytesTLSTestSupport",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ],
+            path: "Benchmarks/SecretScan",
             swiftSettings: commonSettings + portableSwiftSettings
         ),
         // Writes BytesCrypto's precomputed curve tables (ECGeneratorTables.swift) from its own arithmetic.
@@ -320,6 +353,20 @@ let package = Package(
             dependencies: ["BytesCrypto"],
             path: "Benchmarks/CryptoTables",
             swiftSettings: commonSettings + portableSwiftSettings
+        ),
+        // BytesJSON against JSONSerialization.
+        .executableTarget(
+            name: "JSONBenchmarks",
+            dependencies: [
+                "Bytes",
+                "BytesJSON",
+                "BytesTestSupport",
+                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
+                .product(name: "Benchmark", package: "benchmark"),
+            ],
+            path: "Benchmarks/JSONBenchmarks",
+            swiftSettings: commonSettings + portableSwiftSettings,
+            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
         // Named as when Base64 was its own package, so its thresholds and baselines still match.
         .executableTarget(

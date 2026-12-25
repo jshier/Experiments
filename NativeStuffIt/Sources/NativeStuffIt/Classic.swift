@@ -69,9 +69,8 @@ enum Classic {
         if bytes.hasPrefix(Byte4(ascii: "SIT!")) { return true }
         guard bytes.hasPrefix(Byte2(ascii: "ST")), let installer = try? bytes.read(Byte2.self, .bigEndian, at: 2) else { return false }
         let third = UInt8(truncatingIfNeeded: installer >> 8), fourth = UInt8(truncatingIfNeeded: installer)
-        let digits = UInt8(ascii: "0")...UInt8(ascii: "9")
-        if third == UInt8(ascii: "i") { return fourth == UInt8(ascii: "n") || digits.contains(fourth) }
-        return digits.contains(third) && digits.contains(fourth)
+        if third == UInt8(ascii: "i") { return fourth == UInt8(ascii: "n") || fourth.isASCIIDigit }
+        return third.isASCIIDigit && fourth.isASCIIDigit
     }
 
     /// Reads every entry header, as XADMaster reads them: while a whole header fits before the archive header's total

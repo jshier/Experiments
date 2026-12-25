@@ -183,3 +183,21 @@ From v1 to final: verification −24% instructions, −36% cycles (2048 bits) an
 - Karatsuba for the square's cross products would save about 8% of a 2048-bit verification's products at the cost
   of additions and temporaries; not tried. Nor a 2-column product scan (each loaded limb used twice).
 - RSA-PSS: not implemented (nothing here needs it).
+
+## Encryption (2026-12-24; `RSAEncryption.swift`)
+
+OAEP and PKCS #1 v1.5, on Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1, Swift 6.4.4, under load: instructions only (`CryptoTiming`, the least of 15 runs).
+
+| Operation | Instructions | Spread between secrets |
+|---|---|---|
+| sign 2048 / 4096, for comparison | 7,327 K / 50,559 K | 633 / 2,100 (its fault check is verification's, on a public value) |
+| decrypt 2048 / 4096, OAEP, refused | 7,346 K / 50,779 K | 48 / 794 |
+| encrypt 2048, OAEP with SHA-256 | 226 K | 15 (5 runs) |
+
+- **Decryption's fault check can't be signing's**: that raises the signature with verification's variable-time arithmetic, and here what's raised is the
+  message. `RSAModulus.raisedInConstantTime` does it, for encryption too, with R² mod n from two long divisions of public values.
+- **PKCS #1 v1.5 rejects implicitly** (draft-irtf-cfrg-rsa-guidance, OpenSSL since 3.2), with the same messages as OpenSSL. One error in constant time would still be
+  Bleichenbacher's oracle wherever a caller lets it be seen, by what it answers or how soon.
+- **LLVM undid the masked choice between the two messages**: it knew the mask to be all ones or 0, and turned `(a & m) | (b & ~m)` in a loop into a `csel` between
+  the two addresses and a load of one, which instruction counts can't see and the cache can. The mask goes through a function it can't see into (`@_optimize(none)`), and
+  `codegen-gates.tsv` forbids the `csel`.

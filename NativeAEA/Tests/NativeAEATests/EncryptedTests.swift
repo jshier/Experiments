@@ -49,9 +49,9 @@ import Testing
 
         func decryptionKey(_ profile: Int) throws -> AEADecryptionKey {
             switch profile {
-            case 1, 2: .symmetric(symmetric)
+            case 1, 2: .symmetric(SecretBytes(copying: symmetric.span.bytes))
             case 3, 4: try AEADecryptionKey.recipientPrivateKey(contentsOf: recipientPrivate)
-            default: .password(Array(password.utf8))
+            default: .password(text: password)
             }
         }
     }
@@ -353,7 +353,7 @@ import Testing
                 Issue.record("not a symmetric key: \(text)")
                 continue
             }
-            #expect(decoded == key, "\(text)")
+            #expect(decoded == SecretBytes(copying: key.span.bytes), "\(text)")
         }
         // 32 bytes: 43 characters and one "=", the last character's low 2 bits unused. Setting one: Foundation
         // decodes it to the same key, BytesBase64 rejects it.
@@ -425,9 +425,9 @@ import Testing
         let url = try encrypt(input, profile: profile, keys: keys, in: directory)
         #expect(throws: AEAError.self) { _ = try AEAArchive(url: url) }
         let wrong: AEADecryptionKey = switch profile {
-        case 1: .symmetric([UInt8](repeating: 1, count: 32))
+        case 1: .symmetric(SecretBytes(copying: [UInt8](repeating: 1, count: 32).span.bytes))
         case 3: .recipientPrivateKey(SecretBytes(copying: Array(testBytes(32, seed: 9, compressible: false)).span.bytes))
-        default: .password(Array("wrong".utf8))
+        default: .password(text: "wrong")
         }
         if profile == 3 {
             // Random bytes needn't be a P-256 scalar: a key that doesn't parse fails before any MAC.
@@ -455,7 +455,7 @@ import Testing
         try writer.write(to: stream)
         let url = try encrypt(stream, profile: 1, keys: keys, in: directory, compression: "lzma")
         let destination = directory.path("out")
-        let opened = try AEAArchive(url: url, decryptionKey: .symmetric(keys.symmetric))
+        let opened = try AEAArchive(url: url, decryptionKey: .symmetric(SecretBytes(copying: keys.symmetric.span.bytes)))
         defer { opened.close() }
         let statistics = try await opened.extract(to: FilePath(destination.path))
         #expect(statistics.unreleasedBuffers == 0)

@@ -22,8 +22,7 @@ import Testing
 
         mutating func piece(_ piece: RawSpan) -> ContentFlow {
             var bytes: [UInt8] = []
-            // Unsafe: the piece's bytes, copied for the call.
-            piece.withUnsafeBytes { unsafe bytes.append(contentsOf: $0) }
+            bytes.append(copying: piece)
             lines.append("piece \(String(decoding: bytes, as: UTF8.self))")
             return .continue
         }
@@ -174,8 +173,7 @@ import Testing
         }
 
         mutating func piece(_ piece: RawSpan) -> ContentFlow {
-            // Unsafe: the piece's bytes, copied for the call.
-            piece.withUnsafeBytes { unsafe bytes[current, default: []].append(contentsOf: $0) }
+            bytes[current, default: []].append(copying: piece)
             return .continue
         }
 

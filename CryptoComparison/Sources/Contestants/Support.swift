@@ -1,4 +1,5 @@
 internal import BytesCrypto
+internal import BytesTestSupport
 public import Foundation
 
 /// The lanes Bytes' multi-core rows use: the performance cores.
@@ -22,18 +23,7 @@ public enum Implementation: String, CaseIterable, Sendable {
 }
 
 /// Bytes from a fixed seed: SplitMix64's.
-public func seededBytes(_ count: Int, seed: UInt64) -> [UInt8] {
-    var state = seed
-    var bytes = [UInt8](repeating: 0, count: count)
-    for index in 0..<count {
-        state &+= 0x9E37_79B9_7F4A_7C15
-        var z = state
-        z = (z ^ (z &>> 30)) &* 0xBF58_476D_1CE4_E5B9
-        z = (z ^ (z &>> 27)) &* 0x94D0_49BB_1331_11EB
-        bytes[index] = UInt8(truncatingIfNeeded: z ^ (z &>> 31))
-    }
-    return bytes
-}
+public func seededBytes(_ count: Int, seed: UInt64) -> [UInt8] { SampleBytes.random(count, seed: seed) }
 
 /// Memory for one fixture's lifetime: inputs copied in once, outputs written by every implementation.
 public final class Buffer: @unchecked Sendable {

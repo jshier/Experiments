@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesCrypto
 internal import Darwin
 internal import FileBytes
 internal import HTTP1
@@ -29,6 +30,8 @@ struct Upload: ~Copyable {
     private var partDescriptor: Int32 = -1
     /// Bytes ready to go: the head at first, then what was read from a source.
     private var staged: ByteBuffer
+    /// There are credentials in the head: it's cleared once it's sent.
+    private var isHeadSecret: Bool
     private var isStreamEnded = false
     /// Whether any of the body was taken from a source that can't be read again.
     private(set) var consumedStream = false
@@ -47,7 +50,8 @@ struct Upload: ~Copyable {
     /// How much of a body in memory `observer` has seen.
     private var shownCount = 0
 
-    init(head: RawSpan, body: RequestBody, isChunked: Bool, observer: any SentBodyObserver? = nil) {
+    init(head: RawSpan, body: RequestBody, isChunked: Bool, isHeadSecret: Bool = false, observer: any SentBodyObserver? = nil) {
+        self.isHeadSecret = isHeadSecret
         self.observer = observer
         self.body = body
         self.isChunked = isChunked
@@ -114,7 +118,7 @@ struct Upload: ~Copyable {
         guard !staged.isEmpty else { return .done }
         let count = try connection.sendAvailable(staged.unread, RawSpan())
         guard count >= 0 else { return try Self.failed() }
-        staged.consume(count)
+        consumeStaged(count)
         return staged.isEmpty ? .done : .progress
     }
 
@@ -145,7 +149,7 @@ struct Upload: ~Copyable {
             let count = try connection.sendAvailable(staged.unread, bytes.span.bytes.extracting(range))
             guard count >= 0 else { return try Self.failed() }
             let fromHead = Swift.min(count, headCount)
-            staged.consume(fromHead)
+            consumeStaged(fromHead)
             advance(count &- fromHead)
             return .progress
         case let .file(descriptor, offset, count):
@@ -162,6 +166,13 @@ struct Upload: ~Copyable {
         case .stream: return staged.isEmpty ? .needsSource : try sendStaged(on: connection)
         case .end: return staged.isEmpty ? try Self.finished(on: connection) : try sendStaged(on: connection)
         }
+    }
+
+    private mutating func consumeStaged(_ count: Int) {
+        staged.consume(count)
+        guard isHeadSecret, staged.isEmpty else { return }
+        staged.eraseFreeCapacity()
+        isHeadSecret = false
     }
 
     private mutating func advance(_ count: Int) {
@@ -268,6 +279,18 @@ struct Upload: ~Copyable {
         staged.reserveCapacity(bytes.byteCount &+ Self.chunkOverhead)
         var chunker = HTTP1Chunker()
         staged.fill { output in _ = chunker.transform(bytes, into: &output, flush: flush) }
+    }
+}
+
+extension ByteBuffer {
+    /// Clears all of the buffer but its unread bytes: what was sent is still there.
+    mutating func eraseFreeCapacity() {
+        // (All that's free is at the end then.)
+        compact()
+        withFreeCapacity { span, written in
+            secureZero(&span)
+            written = 0
+        }
     }
 }
 

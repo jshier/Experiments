@@ -36,8 +36,7 @@ struct ContentsRecorder {
                 return answer("begin", recorder.forks.count)
             },
             piece: { piece in
-                // Unsafe: the piece's bytes, copied. Safe: read during the call.
-                piece.withUnsafeBytes { unsafe recorder.forks[recorder.forks.count - 1].bytes.append(contentsOf: $0) }
+                recorder.forks[recorder.forks.count - 1].bytes.append(copying: piece)
                 return answer("piece", recorder.forks.count)
             },
             end: { entry, kind, check in

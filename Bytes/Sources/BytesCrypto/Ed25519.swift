@@ -105,23 +105,31 @@ public enum Ed25519 {
     }
 
     /// A private key: a 32-byte seed, with its public key.
+    ///
+    /// Copies share one allocation, cleared when the last goes.
     public struct PrivateKey: Sendable {
-        /// The seed as four little-endian words.
-        let seed: InlineArray<4, UInt64>
-        /// The secret scalar: the first half of the seed's SHA-512, clamped, mod L.
-        let scalar: Scalar
-        /// The second half, which nonces are made from.
-        let prefix: InlineArray<4, UInt64>
+        /// What's secret of a key.
+        struct Secret: BitwiseCopyable {
+            /// The seed as four little-endian words.
+            let seed: InlineArray<4, UInt64>
+            /// The secret scalar: the first half of the seed's SHA-512, clamped, mod L.
+            let scalar: Scalar
+            /// The second half, which nonces are made from.
+            let prefix: InlineArray<4, UInt64>
+        }
+
+        let secret: SecretBox<Secret>
         /// The public key.
         public let publicKey: PublicKey
 
         /// A random key from the system's secure generator.
         public init() {
-            var generator = SystemRandomNumberGenerator()
-            var bytes = InlineArray<32, UInt8>(repeating: 0)
-            defer { secureZero(&bytes) }
-            randomFill(&bytes, count: 32, using: &generator)
-            self.init(seed: bytes.span.bytes)
+            self = erasingDeadStack {
+                var generator = SystemRandomNumberGenerator()
+                var bytes = InlineArray<32, UInt8>(repeating: 0)
+                randomFill(&bytes, count: 32, using: &generator)
+                return Self(seed: bytes.span.bytes)
+            }
         }
 
         /// A key from its 32-byte seed (RFC 8032's private key, and CryptoKit's `rawRepresentation`). Any 32 bytes are
@@ -131,7 +139,7 @@ public enum Ed25519 {
         /// - Throws: ``BytesError/invalidValue`` for another length.
         public init(rawRepresentation: RawSpan) throws(BytesError) {
             guard rawRepresentation.byteCount == 32 else { throw .invalidValue }
-            self.init(seed: rawRepresentation)
+            self = erasingDeadStack { Self(seed: rawRepresentation) }
         }
 
         /// A key from PKCS #8 (RFC 8410, 7; RFC 5958), as `openssl genpkey -algorithm ED25519` writes it.
@@ -158,25 +166,22 @@ public enum Ed25519 {
             }
         }
 
-        /// The key of a seed of 32 bytes.
-        init(seed bytes: RawSpan) {
+        /// The key of a seed of 32 bytes. What this leaves on the stack is its caller's to clear.
+        private init(seed bytes: RawSpan) {
             // All of it with data-independent timing: the scalar's reduction as well as aB.
-            (seed, scalar, prefix, publicKey) = withDataIndependentTiming {
+            (secret, publicKey) = withDataIndependentTiming {
                 var hash = SHA512()
                 hash.update(bytes)
-                var expanded = hash.finalize()
-                defer {
-                    secureZero(&hash)
-                    secureZero(&expanded)
-                }
+                let expanded = hash.finalize()
                 let scalar = Scalar(reducing: X25519.clamped(X25519.words(expanded.span.bytes.extracting(0..<32))))
                 let point = Ed25519.multiplyBase(by: scalar.canonicalWords)
                 let (x, words) = point.encoding
-                return (X25519.words(bytes), scalar, X25519.words(expanded.span.bytes.extracting(32..<64)), PublicKey(words: words, x: x))
+                let secret = Secret(seed: X25519.words(bytes), scalar: scalar, prefix: X25519.words(expanded.span.bytes.extracting(32..<64)))
+                return (SecretBox(secret), PublicKey(words: words, x: x))
             }
         }
 
-        /// The key's 32-byte seed.
+        /// The key's 32-byte seed: the caller's to clear (``secureZero(_:)-([UInt8])``).
         public var rawRepresentation: [UInt8] { withRawRepresentation { [UInt8](copying: $0) } }
 
         /// Calls `body` with ``rawRepresentation``'s bytes in a buffer cleared afterwards: the seed without a copy in an
@@ -186,7 +191,7 @@ public enum Ed25519 {
         /// - Returns: What `body` returns.
         /// - Throws: What `body` throws.
         public func withRawRepresentation<R, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
-            var bytes = X25519.bytes(seed)
+            var bytes = X25519.bytes(secret.value.seed)
             defer { secureZero(&bytes) }
             return try body(bytes.span.bytes)
         }
@@ -197,26 +202,22 @@ public enum Ed25519 {
         /// - Parameter message: The message.
         /// - Returns: The signature, R ‖ S.
         public func signature(for message: RawSpan) -> InlineArray<64, UInt8> {
-            withDataIndependentTiming {
-                var hash = SHA512()
-                var prefix = X25519.bytes(prefix)
-                hash.update(prefix.span.bytes)
-                hash.update(message)
-                var digest = hash.finalize()
-                defer {
-                    secureZero(&hash)
-                    secureZero(&prefix)
-                    secureZero(&digest)
-                }
-                let nonce = Scalar(reducing: digest)
-                let r = Ed25519.multiplyBase(by: nonce.canonicalWords).encoding.words
-                let k = Ed25519.challenge(r: r, publicKey: publicKey.words, message: message)
-                let s = (nonce + k * scalar).canonicalWords
-                return inlineBytes { output in
-                    for index in 0..<4 {
-                        output.storeBytes(of: r[index].littleEndian, toByteOffset: 8 &* index, as: UInt64.self)
-                        output.storeBytes(of: s[index].littleEndian, toByteOffset: 32 &+ 8 &* index, as: UInt64.self)
-                    }
+            erasingDeadStack { withDataIndependentTiming { signed(message) } }
+        }
+
+        /// The signature. What this leaves on the stack is its caller's to clear.
+        private func signed(_ message: RawSpan) -> InlineArray<64, UInt8> {
+            var hash = SHA512()
+            hash.update(X25519.bytes(secret.value.prefix).span.bytes)
+            hash.update(message)
+            let nonce = Scalar(reducing: hash.finalize())
+            let r = Ed25519.multiplyBase(by: nonce.canonicalWords).encoding.words
+            let k = Ed25519.challenge(r: r, publicKey: publicKey.words, message: message)
+            let s = (nonce + k * secret.value.scalar).canonicalWords
+            return inlineBytes { output in
+                for index in 0..<4 {
+                    output.storeBytes(of: r[index].littleEndian, toByteOffset: 8 &* index, as: UInt64.self)
+                    output.storeBytes(of: s[index].littleEndian, toByteOffset: 32 &+ 8 &* index, as: UInt64.self)
                 }
             }
         }

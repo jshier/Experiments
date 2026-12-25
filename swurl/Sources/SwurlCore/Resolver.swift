@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesSockets
 internal import Darwin
 internal import HTTPBytes
 
@@ -83,11 +84,15 @@ enum Resolver {
             }
         }
         if let service { return try service() }
-        let name = host.map(CChar.init(bitPattern:)) + [0]
         let family = switch options.family { case .any: AF_UNSPEC; case .v4: AF_INET; case .v6: AF_INET6 }
-        guard let found = deadline.isNone ? lookUp(name, port: port, family: family)
-            : try lookUpOnThread(name, port: port, family: family, deadline: deadline) else { throw .notFound }
-        return found
+        do {
+            return try NameLookup.addresses(of: host, port: port, family: family, deadline: deadline)
+        } catch {
+            switch error {
+            case .notFound: throw .notFound
+            case .timedOut: throw .timedOut
+            }
+        }
     }
 
     private static func allows(_ address: SocketAddress, _ family: ConnectionOptions.Family) -> Bool {
@@ -107,89 +112,6 @@ enum Resolver {
 
     /// The address `host` is in a form that takes the system to read: with a zone (`fe80::1%en0`), whose number is the system's.
     static func numericAddress(_ host: borrowing [UInt8], port: UInt16) -> SocketAddress? {
-        var name = host.map { CChar(bitPattern: $0) }
-        name.append(0)
-        return lookUp(name, port: port, family: AF_UNSPEC, flags: AI_NUMERICHOST)?.first
-    }
-
-    /// `getaddrinfo`, blocking; `nil` when it finds nothing.
-    private static func lookUp(_ name: [CChar], port: UInt16, family: Int32, flags: Int32 = 0) -> [SocketAddress]? {
-        // Unsafe: a structure with pointers, all nil. Safe: `getaddrinfo` reads only the fields set here.
-        var hints = unsafe addrinfo()
-        unsafe hints.ai_flags = flags
-        unsafe hints.ai_family = family
-        unsafe hints.ai_socktype = SOCK_STREAM
-        var list: UnsafeMutablePointer<addrinfo>?
-        // Unsafe: C's list of addresses, read and freed here. Safe: the name ends in a zero, and each entry's address is as
-        // long as the entry says.
-        guard name.withUnsafeBufferPointer({ unsafe getaddrinfo($0.baseAddress!, nil, &hints, &list) }) == 0 else { return nil }
-        defer { unsafe freeaddrinfo(list) }
-        var found: [SocketAddress] = []
-        var next = unsafe list
-        while let entry = unsafe next {
-            if let address = unsafe entry.pointee.ai_addr {
-                found.append(unsafe SocketAddress(address, byteCount: entry.pointee.ai_addrlen, port: port))
-            }
-            unsafe next = entry.pointee.ai_next
-        }
-        return found.isEmpty ? nil : found
-    }
-
-    /// A lookup another thread makes, which outlives the wait when that ends first.
-    private final class Lookup: @unchecked Sendable {
-        let name: [CChar], port: UInt16, family: Int32
-        /// Written by the thread before it closes the pipe's writing end, and read only after `poll` has seen that: the pipe
-        /// orders them (hence `@unchecked`; a `Mutex` would load another library on every launch).
-        var result: [SocketAddress]?
-        /// A pipe's ends: the thread closes the writing one when it's done, which `poll` on the other sees.
-        let readEnd: Int32, writeEnd: Int32
-
-        init?(_ name: [CChar], port: UInt16, family: Int32) {
-            var ends: (Int32, Int32) = (-1, -1)
-            // Unsafe: `pipe` writes two descriptors. Safe: a pair of `Int32` is that array.
-            guard withUnsafeMutableBytes(of: &ends, { unsafe pipe($0.baseAddress!.assumingMemoryBound(to: Int32.self)) }) == 0 else { return nil }
-            (readEnd, writeEnd) = ends
-            self.name = name
-            self.port = port
-            self.family = family
-        }
-
-        deinit { close(readEnd) }
-    }
-
-    private static func lookUpOnThread(_ name: [CChar], port: UInt16, family: Int32, deadline: Deadline) throws(Failure) -> [SocketAddress]? {
-        guard let lookup = Lookup(name, port: port, family: family) else { return lookUp(name, port: port, family: family) }
-        var thread: pthread_t?
-        // Unsafe: hands the thread a retained reference. Safe: it takes the reference back exactly once, or this does when
-        // the thread wasn't made.
-        let context = unsafe Unmanaged.passRetained(lookup)
-        let failed = unsafe pthread_create(&thread, nil, { context in
-            let lookup = unsafe Unmanaged<Lookup>.fromOpaque(context).takeRetainedValue()
-            let found = Resolver.lookUp(lookup.name, port: lookup.port, family: lookup.family)
-            lookup.result = found
-            close(lookup.writeEnd)
-            return nil
-        }, context.toOpaque())
-        guard failed == 0 else {
-            unsafe context.release()
-            close(lookup.writeEnd)
-            return lookUp(name, port: port, family: family)
-        }
-        if let thread = unsafe thread { unsafe pthread_detach(thread) }
-        guard waitUntilReady(lookup.readEnd, for: Int16(POLLIN), deadline) != 0 else { throw .timedOut }
-        return lookup.result
-    }
-}
-
-/// Waits for `events` on a descriptor.
-///
-/// - Returns: The events that came (`POLLHUP` and `POLLERR` too), 0 when the deadline passed first.
-func waitUntilReady(_ descriptor: Int32, for events: Int16, _ deadline: Deadline) -> Int16 {
-    var entry = pollfd(fd: descriptor, events: events, revents: 0)
-    while true {
-        // Unsafe: `poll` reads and writes the one entry given. Safe: its count is 1.
-        let count = unsafe poll(&entry, 1, deadline.pollTimeout)
-        if count > 0 { return entry.revents }
-        if count == 0 || errno != EINTR { return 0 }
+        try? NameLookup.addresses(of: host, port: port, isNumeric: true).first
     }
 }

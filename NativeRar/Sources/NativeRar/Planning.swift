@@ -858,6 +858,7 @@ enum RarVerifier {
                 if let error = ExtractionLayout.failure(archive, index, options: options, alone: alone) { throw error }
                 try reader.start(index, continuing: index != files.first)
                 var checksum = archive.checksum(index)
+                defer { checksum.wipe() }
                 var more = true
                 while more {
                     if Task.isCancelled { return nil }

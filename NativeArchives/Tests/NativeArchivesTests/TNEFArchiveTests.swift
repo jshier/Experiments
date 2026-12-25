@@ -12,15 +12,14 @@ import Testing
     /// Two attachments, the second with `sum` added to its checksum.
     static func message(damage sum: UInt16 = 0) -> Data {
         var bytes: [UInt8] = [0x78, 0x9F, 0x3E, 0x22, 1, 0]
-        func le(_ value: Int, _ count: Int) -> [UInt8] { (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) } }
         func attribute(_ id: Int, _ data: [UInt8], adding: UInt16 = 0) {
             bytes.append(2)
-            bytes += le(id, 4)
-            bytes += le(data.count, 4) + data
-            bytes += le(Int(data.reduce(0) { $0 &+ UInt16($1) } &+ adding), 2)
+            bytes += little(id, 4)
+            bytes += little(data.count, 4) + data
+            bytes += little(Int(data.reduce(0) { $0 &+ UInt16($1) } &+ adding), 2)
         }
         for (name, contents, wrong) in [("one.txt", "first", UInt16(0)), ("two.txt", "second", sum)] {
-            attribute(0x0006_9002, le(1, 2) + le(-1, 4) + le(0, 8))
+            attribute(0x0006_9002, little(1, 2) + little(-1, 4) + little(0, 8))
             attribute(0x0001_8010, Array(name.utf8) + [0])
             attribute(0x0006_800F, Array(contents.utf8), adding: wrong)
         }

@@ -1,14 +1,13 @@
-public import Bytes
+internal import Bytes
 
 /// MS-DOS dates and times as seconds since 1970, read as local time the way a Gregorian `Calendar` in the time zone
-/// reads them, for one parse of an archive's directory (ZIP's central directory, RAR 1.5–4.x's file headers). No
-/// Foundation: the zone is Bytes' ``TimeZoneRules``, from the system's files.
+/// reads them, for one parse of an archive's directory (ZIP's central directory, RAR 1.5–4.x's file headers): the fields
+/// as a wall-clock time, which a ``LocalTimeConverter`` reads in the zone.
 ///
 /// The fields are normalized as `Calendar` normalizes them (month 13 is the next January, day 0 the previous month's
 /// last, hour 24 the next day, second 60 the next minute: months carried into years, then a linear sum), then read in
-/// the zone: a time a transition skips or repeats resolves as `Calendar.date(from:)` resolves it. The zone's period
-/// around the last time is kept, so a directory's times (mostly close together) cost about 40 instructions each after
-/// the first; tested against `Calendar` across gaps, overlaps, and offset changes, after 2037 included.
+/// the zone: a time a transition skips or repeats resolves as `Calendar.date(from:)` resolves it. Times close together, as a
+/// directory's mostly are, cost about 40 instructions each after the first; tested against `Calendar` across gaps, overlaps, and offset changes, after 2037 included.
 ///
 /// Before 2026-12-15 this asked `Calendar` itself for times it hadn't learned (4,500–6,500 instructions a call), and
 /// before 2026-12-06 `Calendar.current`, which read the DOS year as a non-Gregorian calendar's when one was chosen in the
@@ -17,20 +16,20 @@ public import Bytes
 /// The time zone is ``TimeZoneRules/current`` (read once per process), taken at the first time that needs it
 /// (archives whose entries all have extended timestamps never do).
 public struct DOSTimeConverter {
-    private var zone: TimeZoneRules?
-    /// The local times around the last one, and their offset.
-    private var period = TimeZoneRules.LocalPeriod(local: 0..<0, offset: 0)
+    private var times: LocalTimeConverter
 
     /// A converter for the time zone with `identifier` (tests' fixed zones); `nil` if there's no such zone.
     ///
     /// - Parameter identifier: The zone's name (`America/New_York`).
     public init?(timeZoneIdentifier identifier: String) {
-        guard let zone = TimeZoneRules(identifier: identifier) else { return nil }
-        self.zone = zone
+        guard let times = LocalTimeConverter(timeZoneIdentifier: identifier) else { return nil }
+        self.times = times
     }
 
     /// A converter for the current time zone, read when first needed.
-    public init() {}
+    public init() {
+        times = LocalTimeConverter()
+    }
 
     /// The date and time of the raw MS-DOS fields (the date: years since 1980 in bits 9–15, month 5–8, day 0–4; the
     /// time: hour 11–15, minute 5–10, seconds / 2 0–4) as seconds since 1970, read in local time.
@@ -49,17 +48,6 @@ public struct DOSTimeConverter {
         ) &+ Int64(date & 0x1F) &- 1
         let local = days &* 86_400 &+ Int64(time &>> 11) &* 3_600 &+ Int64(time &>> 5 & 0x3F) &* 60
             &+ Int64(time & 0x1F) &* 2
-        if !period.local.contains(local) {
-            learn(local)
-        }
-        return local &- Int64(period.offset)
-    }
-
-    /// The zone's period around `local` (reading the zone the first time).
-    @inline(never)
-    private mutating func learn(_ local: Int64) {
-        let zone = zone ?? .current
-        self.zone = zone
-        period = zone.period(containingLocal: local)
+        return times.utc(local)
     }
 }

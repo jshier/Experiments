@@ -151,8 +151,7 @@ struct LocatedFeed {
             let target = location.headerOffset + reads[next].headerTarget
             let high = min(target, offset + chunk.byteCount)
             guard low < high else { return false }
-            // The span's bytes, copied during the call: safe.
-            chunk.extracting((low - offset)..<(high - offset)).withUnsafeBytes { unsafe header.append(contentsOf: $0) }
+            header.append(copying: chunk.extracting((low - offset)..<(high - offset)))
             reads[next].position = high
             guard high == target else { return false }
             // Examined before the buffer changes: a copy alive across `removeAll` would be copied on write.

@@ -12,29 +12,62 @@ public import BytesCrypto
 /// It's sent only when the server asks during the handshake, and signs with an algorithm the server named; without one in common the server gets
 /// no certificate, and decides. (A server that asks after the handshake gets no answer: `post_handshake_auth` isn't offered.)
 public struct TLSClientIdentity: Sendable {
-    /// A private key, of a kind that signs in TLS.
-    public enum PrivateKey: Sendable {
-        case p256(P256.PrivateKey)
-        case p384(P384.PrivateKey)
-        case p521(P521.PrivateKey)
-        case ed25519(Ed25519.PrivateKey)
-        case rsa(RSA.PrivateKey)
+    /// A private key, of a kind that signs in TLS. Its copies share the one there is, which is cleared when the last of them goes.
+    public struct PrivateKey: Sendable {
+        enum Kind: Sendable {
+            case p256(SecretBox<P256.PrivateKey>)
+            case p384(SecretBox<P384.PrivateKey>)
+            case p521(SecretBox<P521.PrivateKey>)
+            // (These two share theirs themselves.)
+            case ed25519(Ed25519.PrivateKey)
+            case rsa(RSA.PrivateKey)
+        }
+
+        let kind: Kind
+
+        /// P-256's, for ECDSA. (`key` itself is the caller's to clear, as with the other curves'.)
+        public static func p256(_ key: P256.PrivateKey) -> PrivateKey { PrivateKey(kind: .p256(SecretBox(key))) }
+        /// P-384's, for ECDSA.
+        public static func p384(_ key: P384.PrivateKey) -> PrivateKey { PrivateKey(kind: .p384(SecretBox(key))) }
+        /// P-521's, for ECDSA.
+        public static func p521(_ key: P521.PrivateKey) -> PrivateKey { PrivateKey(kind: .p521(SecretBox(key))) }
+        /// Ed25519's.
+        public static func ed25519(_ key: Ed25519.PrivateKey) -> PrivateKey { PrivateKey(kind: .ed25519(key)) }
+        /// RSA's, for PSS, and PKCS #1 v1.5 in TLS 1.2.
+        public static func rsa(_ key: RSA.PrivateKey) -> PrivateKey { PrivateKey(kind: .rsa(key)) }
+
+        private init(kind: Kind) { self.kind = kind }
+
+        /// The public key that goes with it.
+        package var publicKey: VerificationKey {
+            switch kind {
+            case let .p256(key): .p256(key.value.publicKey)
+            case let .p384(key): .p384(key.value.publicKey)
+            case let .p521(key): .p521(key.value.publicKey)
+            case let .rsa(key): .rsa(key.publicKey)
+            case let .ed25519(key): .ed25519(key.publicKey)
+            }
+        }
 
         /// A key from DER, whichever kind it is: PKCS #8, SEC 1 for a curve's, or PKCS #1 for RSA's.
         ///
         /// - Throws: ``BytesError/invalidValue`` for something else, or a kind that isn't here.
         public init(derRepresentation der: RawSpan) throws(BytesError) {
+            self = try erasingDeadStack(depth: 1 << 15) { () throws(BytesError) in try Self.parse(der) }
+        }
+
+        private static func parse(_ der: RawSpan) throws(BytesError) -> PrivateKey {
             // Each refuses the others' by the algorithm it names.
             if let key = try? P256.PrivateKey(derRepresentation: der) {
-                self = .p256(key)
+                .p256(key)
             } else if let key = try? P384.PrivateKey(derRepresentation: der) {
-                self = .p384(key)
+                .p384(key)
             } else if let key = try? Ed25519.PrivateKey(derRepresentation: der) {
-                self = .ed25519(key)
+                .ed25519(key)
             } else if let key = try? P521.PrivateKey(derRepresentation: der) {
-                self = .p521(key)
+                .p521(key)
             } else if let key = try? RSA.PrivateKey(derRepresentation: der) {
-                self = .rsa(key)
+                .rsa(key)
             } else {
                 throw .invalidValue
             }
@@ -67,22 +100,15 @@ public struct TLSClientIdentity: Sendable {
         // (A message has 24 bits for them all; a server takes far less.)
         guard let own = certificateChain.first, certificateChain.reduce(4, { $0 + $1.count + 5 }) < 1 << 24 else { throw .invalidValue }
         let certificate = try X509Certificate(derEncoded: own.span.bytes)
-        let publicKey: VerificationKey = switch key {
-        case let .p256(key): .p256(key.publicKey)
-        case let .p384(key): .p384(key.publicKey)
-        case let .p521(key): .p521(key.publicKey)
-        case let .rsa(key): .rsa(key.publicKey)
-        case let .ed25519(key): .ed25519(key.publicKey)
-        }
         // (Not a key that signs only with PSS: its schemes aren't among this one's.)
-        guard certificate.publicKeyAlgorithm != .rsassaPSS, VerificationKey(certificate: certificate) == publicKey else { throw .invalidValue }
+        guard certificate.publicKeyAlgorithm != .rsassaPSS, VerificationKey(certificate: certificate) == key.publicKey else { throw .invalidValue }
         self.certificateChain = certificateChain
         self.key = key
     }
 
     /// The schemes the key signs with, most wanted first. (In TLS 1.2 a curve goes with any hash, but nobody asks for only another's.)
     private func schemes(_ version: TLSVersion) -> [TLSSignatureScheme] {
-        switch key {
+        switch key.kind {
         case .p256: [.ecdsaP256SHA256]
         case .p384: [.ecdsaP384SHA384]
         case .p521: [.ecdsaP521SHA512]
@@ -98,13 +124,13 @@ public struct TLSClientIdentity: Sendable {
 
     /// The signature of `content` as CertificateVerify has it.
     func signature(for content: RawSpan, _ scheme: TLSSignatureScheme) throws(BytesError) -> [UInt8] {
-        switch key {
+        switch key.kind {
         case let .p256(key):
-            return key.signature(for: content).derRepresentation
+            return key.value.signature(for: content).derRepresentation
         case let .p384(key):
-            return key.signature(for: content).derRepresentation
+            return key.value.signature(for: content).derRepresentation
         case let .p521(key):
-            return key.signature(for: content).derRepresentation
+            return key.value.signature(for: content).derRepresentation
         case let .rsa(key):
             return scheme.isPKCS1
                 ? try key.signature(for: content, digestAlgorithm: scheme.digestAlgorithm)

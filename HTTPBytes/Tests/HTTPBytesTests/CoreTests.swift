@@ -147,6 +147,23 @@ func text(_ span: RawSpan) -> String {
         }
     }
 
+    /// Fields with a secret among them are written over, and the memory is used again.
+    @Test func clearedFields() throws {
+        var store = HTTPFieldStore(byteCapacity: 256, fieldCapacity: 4)
+        try store.append(.accept, value: bytes("*/*").span.bytes)
+        #expect(!store.hasNeverIndexed)
+        try store.append(.authorization, value: bytes("Bearer secret").span.bytes, flags: HTTPFieldStore.neverIndexed)
+        #expect(store.hasNeverIndexed)
+        // (An address that outlives its span: the store keeps its memory.)
+        let secret = store.field(at: 1).value.withUnsafeBytes { $0 }
+        #expect(secret.elementsEqual("Bearer secret".utf8))
+        store.clear()
+        #expect(secret.allSatisfy { $0 == 0 })
+        #expect(store.isEmpty && store.byteCount == 0 && !store.hasNeverIndexed)
+        try store.append(.host, value: bytes("a").span.bytes)
+        #expect(store.count == 1 && store.flags(at: 0) == 0)
+    }
+
     @Test func invalidFieldsAreRejected() {
         var store = HTTPFieldStore()
         #expect(throws: HTTPFieldError.invalidName) { try store.append(name: bytes("").span.bytes, value: bytes("a").span.bytes) }

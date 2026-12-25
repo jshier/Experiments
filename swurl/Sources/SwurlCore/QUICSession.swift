@@ -1,5 +1,6 @@
 internal import Bytes
 internal import BytesQUIC
+internal import BytesSockets
 internal import BytesTLS
 internal import Darwin
 

@@ -47,6 +47,8 @@ public struct HTTPFieldStore: Sendable {
     @usableFromInline var entries: [Entry] = []
     /// Each field's ``HTTPFieldName/index``, or 0xFF for a name HTTPBytes doesn't know.
     @usableFromInline var knownNames: [UInt8] = []
+    /// Every field's flags together.
+    @usableFromInline var allFlags: UInt8 = 0
 
     /// The flag for a field that must never be added to a compression table (HPACK's and QPACK's never-indexed
     /// literals, RFC 7541 §6.2.3: values like credentials, which an intermediary must forward the same way).
@@ -77,12 +79,28 @@ public struct HTTPFieldStore: Sendable {
     @inlinable
     public var byteCount: Int { bytes.count }
 
+    /// Whether a field is flagged ``neverIndexed``: a secret, for ``clear()``.
+    @inlinable
+    public var hasNeverIndexed: Bool { allFlags & Self.neverIndexed != 0 }
+
+    /// Removes every field, writing zeros over them, and keeps the memory: for fields that had credentials among them, once they're sent.
+    /// (``removeAll(keepingCapacity:)`` leaves them where they were until others take their place.)
+    ///
+    /// It's for a store that goes on being used: about to be freed, its zeros may be left out by the compiler if it sees both.
+    @inline(never)
+    public mutating func clear() {
+        // Unsafe: zeros over the array's own bytes, within its count.
+        bytes.withUnsafeMutableBytes { _ = unsafe $0.initializeMemory(as: UInt8.self, repeating: 0) }
+        removeAll()
+    }
+
     /// Removes every field, keeping the memory by default (for the next message).
     @inlinable
     public mutating func removeAll(keepingCapacity: Bool = true) {
         bytes.removeAll(keepingCapacity: keepingCapacity)
         entries.removeAll(keepingCapacity: keepingCapacity)
         knownNames.removeAll(keepingCapacity: keepingCapacity)
+        allFlags = 0
     }
 
     /// Appends a parsed field. Its value is checked for NUL, CR, and LF whatever parsed it: a view from an HPACK or QPACK
@@ -131,6 +149,7 @@ public struct HTTPFieldStore: Sendable {
         entries.append(Entry(start: UInt32(truncatingIfNeeded: start), valueCount: UInt32(truncatingIfNeeded: value.byteCount),
                              nameCount: UInt16(truncatingIfNeeded: name.byteCount), flags: flags))
         knownNames.append(knownName?.index ?? 0xFF)
+        allFlags |= flags
     }
 
     /// The field at `index` (in the order appended).

@@ -257,9 +257,7 @@ extension ParallelStreamSourceTests {
 
     // MARK: Frames built block by block
 
-    static func le32(_ value: Int) -> [UInt8] {
-        (0..<4).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
-    }
+    static func le32(_ value: Int) -> [UInt8] { little(value, 4) }
 
     /// One block (its size word and bytes) of `chunk`, from `lz4 -B4 --no-frame-crc`.
     static func lz4Block(_ chunk: [UInt8]) -> [UInt8] {

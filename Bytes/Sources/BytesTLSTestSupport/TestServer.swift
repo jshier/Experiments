@@ -181,6 +181,8 @@ package struct TestServer {
     package var options: Options
     package var transcript: TLSTranscript
     package var schedule: TLSKeySchedule
+    /// The key exchange's, for `SecretScan`.
+    package private(set) var sharedSecret: [UInt8] = []
     package var clientHandshake: TLSSecret?
     package var serverHandshake: TLSSecret?
     /// What protects the client's early data, if it resumed a session.
@@ -329,6 +331,7 @@ package struct TestServer {
             }
         }
         let keyMaterial = secret // A span of a `let` set in a switch doesn't compile.
+        sharedSecret = secret
         schedule.addSharedSecret(keyMaterial.span.bytes)
         let hash = transcript.hash
         clientHandshake = schedule.secret("c hs traffic", transcriptHash: hash.bytes)

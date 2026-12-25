@@ -1,8 +1,8 @@
-import Bytes
-import BytesCrypto
-import BytesTLS
-import Darwin
-import FileBytes
+internal import Bytes
+public import BytesCrypto
+internal import BytesTLS
+internal import Darwin
+internal import FileBytes
 
 /// `-E`, `--key`, `--pass`: where the client's own certificate and its key are.
 public struct ClientCertificate: Sendable, Equatable {
@@ -11,8 +11,8 @@ public struct ClientCertificate: Sendable, Equatable {
     public var keyFile: [UInt8] = []
     /// `--cert-type`, `--key-type`: `PEM`, `DER`, or `P12` (PKCS #12: both in one file).
     public var type = "PEM", keyType = "PEM"
-    /// What the key is encrypted with.
-    public var password: [UInt8]?
+    /// What the key is encrypted with. (Cleared when the last copy of this goes: every connection made with it has one.)
+    public var password: SecretBytes?
 
     public init(file: [UInt8]) { self.file = file }
 
@@ -23,7 +23,9 @@ public struct ClientCertificate: Sendable, Equatable {
         guard type.uppercased() == "PEM" || type.uppercased() == "DER" else { throw TransferError(.badArgument, "not supported file type '\(type)' for certificate") }
         let kind = type.uppercased() == "PEM" ? "PEM" : "ASN1"
         var chain: [[UInt8]] = []
-        let contents = Self.contents(of: file)
+        var contents = Self.contents(of: file)
+        // (The key may be in it, in the clear; in DER it can't be.)
+        defer { if kind == "PEM", contents != nil { secureZero(&contents!) } }
         if let contents, kind == "PEM" { chain = (try? X509Certificate.decodePEM(contents.span.bytes)) ?? [] } else if let contents { chain = [contents] }
         guard let own = chain.first, (try? X509Certificate(derEncoded: own.span.bytes)) != nil else {
             let reason = contents == nil ? "\(name) can't be read" : "no certificate"
@@ -46,7 +48,7 @@ public struct ClientCertificate: Sendable, Equatable {
             if keyType.uppercased() == "DER" {
                 key = try TLSClientIdentity.PrivateKey(derRepresentation: bytes.span.bytes)
             } else if let password {
-                key = try TLSClientIdentity.PrivateKey(pem: bytes.span.bytes, password: password.span.bytes)
+                key = try password.withBytes { password throws(BytesError) in try TLSClientIdentity.PrivateKey(pem: bytes.span.bytes, password: password) }
             } else {
                 key = try TLSClientIdentity.PrivateKey(pem: bytes.span.bytes)
             }
@@ -65,7 +67,11 @@ public struct ClientCertificate: Sendable, Equatable {
         defer { secureZero(&contents) }
         var bundle: PKCS12
         do throws(BytesError) {
-            bundle = if let password { try PKCS12(contents.span.bytes, password: password.span.bytes) } else { try PKCS12(contents.span.bytes, password: nil) }
+            if let password {
+                bundle = try password.withBytes { password throws(BytesError) in try PKCS12(contents.span.bytes, password: password) }
+            } else {
+                bundle = try PKCS12(contents.span.bytes, password: nil)
+            }
         } catch {
             guard error == .mismatch else { throw TransferError(.certificateProblem, "error reading PKCS12 file '\(name)'") }
             throw TransferError(.certificateProblem, "could not parse PKCS12 file, check password, OpenSSL error error:11800071:PKCS12 routines::mac verify failure")

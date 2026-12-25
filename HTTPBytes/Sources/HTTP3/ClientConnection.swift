@@ -49,7 +49,8 @@ public import HTTPBytes
 /// throws it again, and the open requests are lost.
 ///
 /// **Memory** is allocated when the connection is made, and grows to the largest field sections and the most requests it has had
-/// at once: nothing per frame, nor per request after the first few.
+/// at once: nothing per frame, nor per request after the first few. A field flagged ``HTTPFieldStore/neverIndexed`` (credentials) stays out of
+/// QPACK's table, and what it was encoded to is cleared once it's written.
 public struct HTTP3ClientConnection: ~Copyable {
     /// (Kilobytes, asked at every step.)
     private let staysInPlace = StaysInPlace()
@@ -65,6 +66,8 @@ public struct HTTP3ClientConnection: ~Copyable {
         var hasEnd = false
         /// Whether the transport took less than there was.
         var isFull = false
+        /// Whether a request with credentials was written into `bytes`, and not yet cleared.
+        var isSecret = false
 
         init(id: UInt64, capacity: Int) {
             self.id = id
@@ -91,13 +94,19 @@ public struct HTTP3ClientConnection: ~Copyable {
             let body = byteCount &- own
             precondition(byteCount >= 0 && body <= bodyByteCount, "sent more than there was")
             bytes.consume(own)
+            if isSecret, bytes.isEmpty { clear() }
             bodyByteCount &-= body
             if bytes.isEmpty, bodyByteCount == 0 { hasEnd = false } else { isFull = true }
             return body
         }
 
+        private mutating func clear() {
+            bytes.clear()
+            isSecret = false
+        }
+
         mutating func removeAll() {
-            bytes.removeAll()
+            if isSecret { clear() } else { bytes.removeAll() }
             bodyByteCount = 0
             hasEnd = false
             isFull = false
@@ -320,6 +329,7 @@ public struct HTTP3ClientConnection: ~Copyable {
         streams[slot].hasSentEnd = endStream
         // No string is written longer than it is, and no integer in more than six bytes, three to a field; and the prefix.
         let bound = byteCount + 18 * (fields.count + 4) + 20
+        if fields.hasNeverIndexed { streams[slot].output.isSecret = true }
         Self.appendHeaders(to: &streams[slot].output.bytes, instructions: &encoderOutput.bytes, encoder: &encoder, bound: bound) {
             encoder, section, instructions throws(QPACKError) in
             try encoder.encodeRequest(method: method, scheme: scheme, authority: authority, path: path, fields: fields, stream: stream.rawValue,

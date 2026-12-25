@@ -84,8 +84,8 @@ func lzfseBlockAsV1(_ block: ArraySlice<UInt8>) -> [UInt8] {
         accumulated -= length
     }
     var header: [UInt8] = []
-    func append32(_ value: Int) { header += (0..<4).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) } }
-    func append16(_ value: Int) { header += (0..<2).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) } }
+    func append32(_ value: Int) { header += little(value, 4) }
+    func append16(_ value: Int) { header += little(value, 2) }
     let literalPayload = field(v0, 20, 20), lmdPayload = field(v1, 40, 20)
     header += Array("bvx1".utf8)
     append32(Int(bytes[4]) | Int(bytes[5]) << 8 | Int(bytes[6]) << 16 | Int(bytes[7]) << 24)
@@ -357,7 +357,7 @@ enum LZVNOp {
                 var corrupt = stream
                 corrupt[Int(generator.next() % UInt64(stream.count - 8))] ^= UInt8(truncatingIfNeeded: generator.next() | 1)
                 if case let .success(bytes) = lzvnDecode(corrupt, capacity: sample.count + 300) {
-                    decoded.append(withUnsafeBytes(of: UInt64(index).littleEndian, Array.init) + bytes)
+                    decoded.append(little(index, 8) + bytes)
                 }
             }
         }

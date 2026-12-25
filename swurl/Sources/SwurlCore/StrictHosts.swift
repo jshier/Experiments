@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesSockets
 internal import Darwin
 internal import FileBytes
 internal import HTTPBytes
@@ -68,8 +69,7 @@ public final class StrictHosts: @unchecked Sendable, KeptContents {
     /// The seconds and `includeSubDomains`; `nil` if there are no seconds, or anything is there twice.
     private static func parse(_ field: RawSpan) -> (age: Int, includesSubdomains: Bool)? {
         var position = 0, age: Int?, includesSubdomains = false
-        func isBlank(_ byte: UInt8) -> Bool { byte == 0x20 || byte == 0x09 }
-        func skipBlanks() { while position < field.byteCount, isBlank(field.byte(at: position)) { position += 1 } }
+        func skipBlanks() { while position < field.byteCount, field.byte(at: position).isASCIIBlank { position += 1 } }
         /// Up to one of `ends`; `nil` if that's here.
         func word(until ends: StaticString) -> Range<Int>? {
             let start = position
@@ -103,8 +103,8 @@ public final class StrictHosts: @unchecked Sendable, KeptContents {
             if let value, field.extracting(name).equalsIgnoringASCIICase("max-age") {
                 guard age == nil else { return nil }
                 var seconds = 0, end = value.lowerBound
-                while end < value.upperBound, field.byte(at: end) &- 0x30 < 10 {
-                    seconds = Swift.min(seconds * 10 + Int(field.byte(at: end) &- 0x30), maximumAge)
+                while end < value.upperBound, let digit = field.byte(at: end).asciiDigitValue {
+                    seconds = Swift.min(seconds * 10 + Int(digit), maximumAge)
                     end += 1
                 }
                 guard end > value.lowerBound else { return nil }
@@ -131,7 +131,7 @@ public final class StrictHosts: @unchecked Sendable, KeptContents {
     /// `host "20301231 10:00:00"` a line, the host with a dot before it if its subdomains are meant too.
     package func load(_ contents: [UInt8], now: Int) {
         for line in contents.split(separator: 0x0A) {
-            let line = line.drop { $0 == 0x20 || $0 == 0x09 }
+            let line = line.drop(while: \.isASCIIBlank)
             guard line.first != UInt8(ascii: "#"), let space = line.firstIndex(of: 0x20), space > line.startIndex, space - line.startIndex <= Self.maximumHostByteCount else { continue }
             let date = line[(space + 1)...]
             guard date.first == UInt8(ascii: "\""), let end = date.dropFirst().firstIndex(of: UInt8(ascii: "\"")) else { continue }

@@ -240,11 +240,11 @@ func openRecord(_ protection: inout TLSRecordProtection, _ record: [UInt8]) thro
             sent += piece
             _ = try sealer.transform(piece.span.bytes, appending: &wire, flush: .flush)
         }
-        #expect(sealer.recordProtection.sequence < 3)
+        #expect(sealer.sequence < 3)
         var received: [UInt8] = []
         _ = try opener.transform(wire.span.bytes, appending: &received, flush: .none)
         #expect(received == sent)
-        #expect(opener.recordProtection.secret?.array == sealer.recordProtection.secret?.array)
+        #expect(opener.trafficSecret?.array == sealer.trafficSecret?.array)
 
         // Requested by the peer: the opener reports it, and the sealer updates on request.
         var requester = TLSRecordSealer(secret: secret)

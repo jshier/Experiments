@@ -39,7 +39,7 @@ import Testing
         entry.extended = [
             (2, Array("a/b".utf8).map { $0 == 0x2F ? 0xFF : $0 }), // No separator at the end, as the Amiga's LhA 1.22 left out.
             (0x3F, Array("a comment".utf8)), (0x50, [0xED, 0x81]), (0x51, [1, 0, 2, 0]), (0x99, [1, 2, 3]), (0x7F, []),
-            (0x54, TestEntry.le(1_234_567_890, 4)),
+            (0x54, little(1_234_567_890, 4)),
         ]
         entry.headerCRC = 0
         try await withArchive(archiveBytes([entry, TestEntry("after", [1], level: level)])) { (archive: LhaArchive) async throws in
@@ -51,8 +51,8 @@ import Testing
         }
         // Windows' times win over the others; sizes of 64 bits over 32.
         entry.extended = [
-            (0x41, TestEntry.le(116_444_736_000_000_000, 8) + TestEntry.le(116_444_736_100_000_005, 8) + TestEntry.le(0, 8)),
-            (0x42, TestEntry.le(11, 8) + TestEntry.le(11, 8)), (0x54, TestEntry.le(7, 4)),
+            (0x41, little(116_444_736_000_000_000, 8) + little(116_444_736_100_000_005, 8) + little(0, 8)),
+            (0x42, little(11, 8) + little(11, 8)), (0x54, little(7, 4)),
         ]
         entry.size = 0
         try await withArchive(archiveBytes([entry, TestEntry("after", [1], level: level)])) { (archive: LhaArchive) async throws in
@@ -67,7 +67,7 @@ import Testing
     /// Unix's bytes after a level 0 header; other bytes there are passed over.
     @Test func level0Area() async throws {
         var entry = TestEntry("dir/x", Self.text, level: 0)
-        entry.area = [UInt8(ascii: "U"), 0] + TestEntry.le(1_111_111_111, 4) + [0xA4, 0x81, 0xE8, 3, 0xE8, 3]
+        entry.area = [UInt8(ascii: "U"), 0] + little(1_111_111_111, 4) + [0xA4, 0x81, 0xE8, 3, 0xE8, 3]
         var other = TestEntry("dir\\y", Self.text, level: 0)
         other.area = [1, 2, 3, 4, 5]
         try await withArchive(archiveBytes([entry, other])) { (archive: LhaArchive) async throws in

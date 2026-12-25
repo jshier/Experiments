@@ -5,7 +5,7 @@ import Bytes
 // not in BytesQUIC, for the key schedule's and ciphers' internals (ChaCha20's blocks, the AEAD chosen in place).
 
 /// One direction's packet protection keys: the AEAD and the IV.
-package struct QUICPacketKeys: Sendable {
+package struct QUICPacketKeys: Sendable, BitwiseCopyable {
     var aead: KeyedAEAD
     var iv = InlineArray<12, UInt8>(repeating: 0)
 
@@ -68,7 +68,7 @@ package struct QUICPacketKeys: Sendable {
 /// var protection = QUICHeaderProtection(key: headerKey, suite: .aes128GCMSHA256)
 /// let mask = protection.mask(sample: packet.extracting(sampleRange))
 /// ```
-public struct QUICHeaderProtection: Sendable {
+public struct QUICHeaderProtection: Sendable, BitwiseCopyable {
     // Both ciphers' keys, not optionals or an enum: a mask is about 30 cycles of AES, and finding which case an optional holds, or
     // copying the key schedule out of it, was as long again.
     private let isAES: Bool

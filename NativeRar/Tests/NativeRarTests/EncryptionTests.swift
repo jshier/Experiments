@@ -245,6 +245,28 @@ struct EncryptionBulkTests {
     }
 }
 
+/// What a reader leaves in memory.
+struct ReaderKeysTests {
+    private typealias Build = RarBuilder
+
+    /// A reader that goes in the middle of an encrypted entry takes the entry's keys with it. (With a `deinit` of its own, it doesn't in a debug
+    /// build: `DataReader.cipher`.)
+    @Test func aReaderTakesItsKeysWithIt() throws {
+        let directory = try TemporaryDirectory(prefix: "NativeRarKeys")
+        defer { directory.remove() }
+        // RAR5's encryption record: version 0, no check value, 2^0 rounds, a salt and an IV.
+        let encryption = Build.extraRecord(1, Build.vint(0) + Build.vint(0) + [0] + [UInt8](repeating: 0x11, count: 16) + [UInt8](repeating: 0x22, count: 16))
+        let url = directory.path("encrypted.rar")
+        let file = Build.fileHeader("secret", size: 32, extra: encryption, data: [UInt8](repeating: 0x5A, count: 32))
+        try Data(Build.archive([file], solid: false)).write(to: url)
+        let archive = try RarArchive(path: FilePath(url.path(percentEncoded: false)), password: "secret")
+        defer { archive.close() }
+        let words = try RarTestEncryption.keyWords(startingEntry: 0, of: archive)
+        #expect(words.reading >= 10)
+        #expect(words.gone == 0)
+    }
+}
+
 /// Passwords cut as WinRAR cuts them: 127 UTF-16 units (its `MAXPASSWORD` less the terminator), and a surrogate pair cut
 /// at the 127th dropped whole (never half of a character, in RAR 2.9–4.x's UTF-16 or RAR5's UTF-8).
 struct PasswordTruncationTests {

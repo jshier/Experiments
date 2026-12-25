@@ -137,7 +137,7 @@ func sendRoundTrips<Encoder: ResettableByteTransform & ~Copyable, Decoder: Reset
     _ count: Int, _ send: inout Pipeline<Encoder, TLSRecordSealer>, _ receive: inout Pipeline<TLSRecordOpener, Decoder>,
     input: [UInt8], wire: inout [UInt8], plain: inout [UInt8], batch: Int = 16_384
 ) -> Bool where Encoder.Failure == BytesError, Decoder.Failure == BytesError {
-    let start = send.second.recordProtection.sequence
+    let start = send.second.sequence
     let sent = pipelineSend(&send, input, batch: batch, into: &wire)
     let stream = Array(wire.prefix(sent))
     receive.first.reset(sequence: start)

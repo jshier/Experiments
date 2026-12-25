@@ -244,16 +244,16 @@ public struct BlockContext: ~Copyable {
             return
         }
         guard decompressor.format != nil else { throw .notCompressed(block: block) }
-        // `output` is the block's room in a buffer this task holds until it publishes the block.
-        var span = unsafe OutputRawSpan(buffer: output, initializedCount: 0)
-        let consumed: Int
+        let written: Int, consumed: Int
         do throws(BytesError) {
-            // Exactly the block's size (anything else throws); returns the input it took.
-            consumed = try unsafe decompressor.decompressAll(RawSpan(_unsafeBytes: input), into: &span, decodedSize: output.count)
+            // Unsafe: `output` is the block's room in a buffer this task holds until it publishes the block.
+            (written, consumed) = try unsafe output.withOutputRawSpan { span throws(BytesError) in
+                // Exactly the block's size (anything else throws); returns the input it took.
+                try unsafe decompressor.decompressAll(RawSpan(_unsafeBytes: input), into: &span, decodedSize: output.count)
+            }
         } catch {
             throw .decoding(error, block: block, kind: kind)
         }
-        let written = unsafe span.finalize(for: output)
         lastCheck = decompressor.dataCheckVerified.map { $0 ? .verified : .unverified } ?? .unknown
         guard written == output.count, consumed == input.count else {
             throw .decoding(written == output.count ? .trailingData : .mismatch, block: block, kind: kind)

@@ -1,9 +1,4 @@
 public import Bytes
-#if canImport(Darwin)
-import Darwin
-#elseif canImport(Glibc)
-import Glibc
-#endif
 
 /// A file's Finder information as the `com.apple.FinderInfo` extended attribute holds it: 32 bytes, the classic `FInfo`
 /// (type, creator, flags, location, folder) then `FXInfo` (icon, script, extended flags, comment, put-away folder),
@@ -149,19 +144,12 @@ public extension Timestamp {
     /// A classic Mac OS date: seconds since 1904-01-01 00:00 in the local time zone (MacBinary's, AppleSingle version
     /// 1's, StuffIt's; Apple's `macbinary` and unar read them as local time), with the zone's offset at that date
     /// (daylight saving included). 0 is no date: `nil`.
+    ///
+    /// For one date or two; an archive's keep a ``LocalTimeConverter``, whose ``LocalTimeConverter/timestamp(macLocal:)`` this is.
     init?(macLocal seconds: UInt32) {
-        guard seconds != 0 else { return nil }
-        // The local wall-clock time, then the zone's offset at that moment (`mktime` with daylight saving unknown).
-        var wall = time_t(Int64(seconds) - Self.macEpochOffset)
-        // Unsafe (the next three): `tm` holds a pointer (its zone's name). Safe: zeroed here, then filled by `gmtime_r`
-        // with a static string or `nil`; only its integer fields are read or set.
-        var fields = unsafe tm()
-        // Unsafe (both calls): pointers to locals, for the calls. Safe: each writes or reads one `tm`/`time_t` it's
-        // given, during the call.
-        guard unsafe gmtime_r(&wall, &fields) != nil else { return nil }
-        unsafe fields.tm_isdst = -1
-        let utc = unsafe mktime(&fields)
-        self.init(seconds: Int64(utc == -1 ? wall : utc))
+        var times = LocalTimeConverter()
+        guard let date = times.timestamp(macLocal: seconds) else { return nil }
+        self = date
     }
 
     /// AppleSingle version 2's date: signed seconds since 2000-01-01 00:00 UTC; 0x8000_0000 is no date: `nil`.

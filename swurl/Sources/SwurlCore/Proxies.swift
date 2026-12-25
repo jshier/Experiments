@@ -18,8 +18,9 @@ public struct ProxyOptions: Sendable {
         public var isSocks: Bool { self != .http && self != .http1_0 && self != .https }
     }
 
-    /// Where it is, written as an `http` URL whatever it speaks.
-    public var url: HTTPURL
+    /// Where it is, written as an `http` URL whatever it speaks. A name and password in the one it's made with aren't kept here:
+    /// ``Credentials/init(in:)`` reads them.
+    public private(set) var url: HTTPURL
     public var kind = Kind.http
     /// `-p`: a tunnel for `http` URLs too.
     public var tunnels = false
@@ -31,7 +32,8 @@ public struct ProxyOptions: Sendable {
     /// How an `https` proxy is judged, and told who's there: nothing of the server's.
     public var tls = TLSOptions()
 
-    public init(url: HTTPURL, credentials: Credentials? = nil, schemes: AuthenticationSchemes = .basic) {
+    public init(url: consuming HTTPURL, credentials: Credentials? = nil, schemes: AuthenticationSchemes = .basic) {
+        url.removeUserInfo()
         self.url = url
         self.credentials = credentials
         self.schemes = schemes
@@ -63,7 +65,7 @@ public struct ProxySettings: Sendable {
     }
 
     private func bypasses(_ host: [UInt8]) -> Bool {
-        for entry in bypassed.split(whereSeparator: { $0 == UInt8(ascii: ",") || $0 == 0x20 || $0 == 0x09 }) {
+        for entry in bypassed.split(whereSeparator: { $0 == UInt8(ascii: ",") || $0.isASCIIBlank }) {
             var name = Array(entry)
             if name == [UInt8(ascii: "*")] { return true }
             if let matches = Self.block(name, contains: host) {

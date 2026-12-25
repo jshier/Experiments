@@ -66,9 +66,10 @@ enum StuffItSplit {
         // As Apple's decoders keep them (no Apple tool reads split files).
         finderInfo.flags = fields.flags & FinderInfo.keptFlags
         let name = fields.name
+        var dates = LocalTimeConverter()
         return MacBinary.Header(
             version: 0, name: [UInt8](copying: name.span.bytes.extracting(first: fields.nameLength)), finderInfo: finderInfo,
-            created: Timestamp(macLocal: fields.created), modified: Timestamp(macLocal: fields.modified),
+            created: dates.timestamp(macLocal: fields.created), modified: dates.timestamp(macLocal: fields.modified),
             data: fields.resourceLength..<(fields.resourceLength + fields.dataLength), resource: 0..<fields.resourceLength
         )
     }

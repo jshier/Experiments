@@ -34,6 +34,24 @@ import Testing
             .map { Field(name: Array($0.0.utf8), value: Array($0.1.utf8)).description })
     }
 
+    /// A request with credentials is cleared once it's sent, and any other stays until something else takes its place.
+    @Test(arguments: [true, false]) func sentCredentials(areFlagged: Bool) throws {
+        var harness = ClientHarness(), fields = HTTPFieldStore()
+        // (The settings, and QPACK's streams, go first.)
+        harness.flush()
+        try fields.append(.authorization, value: Array("Bearer secret".utf8).span.bytes, flags: areFlagged ? HTTPFieldStore.neverIndexed : 0)
+        let stream = HTTP3StreamID(0)
+        try harness.connection.openStream(
+            stream, method: Array("GET".utf8).span.bytes, scheme: Array("https".utf8).span.bytes, authority: Array("h".utf8).span.bytes,
+            path: Array("/".utf8).span.bytes, fields: fields, endStream: true
+        )
+        // (An address that outlives its span: the connection keeps its memory.)
+        let secret = harness.connection.nextSegment!.bytes.withUnsafeBytes { $0 }
+        #expect(secret.count > 10 && secret.contains { $0 != 0 })
+        harness.connection.didSend(secret.count, on: stream)
+        #expect(secret.allSatisfy { $0 == 0 } == areFlagged)
+    }
+
     // MARK: - Exchanges, however they arrive
 
     struct Exchange: Sendable, CustomTestStringConvertible {

@@ -25,14 +25,11 @@ enum FieldGrammar {
     @inlinable @inline(__always)
     static func isEscapable(_ byte: UInt8) -> Bool { byte == 0x09 || byte >= 0x20 && byte != 0x7F }
 
-    @inlinable @inline(__always)
-    static func isWhitespace(_ byte: UInt8) -> Bool { byte == 0x20 || byte == 0x09 }
-
     /// The offset after spaces and tabs from `start`.
     @inlinable
     static func whitespaceEnd(_ bytes: RawSpan, from start: Int) -> Int {
         var position = start
-        while position < bytes.byteCount, isWhitespace(bytes.byte(at: position)) {
+        while position < bytes.byteCount, bytes.byte(at: position).isASCIIBlank {
             position &+= 1
         }
         return position
@@ -72,20 +69,6 @@ enum FieldGrammar {
             position &+= 2
         }
         throw .invalidQuotedString
-    }
-
-    /// `bytes` without leading and trailing spaces and tabs.
-    @inlinable
-    @_lifetime(copy bytes)
-    static func trimmed(_ bytes: RawSpan) -> RawSpan {
-        var start = 0, end = bytes.byteCount
-        while start < end, isWhitespace(bytes.byte(at: start)) {
-            start &+= 1
-        }
-        while end > start, isWhitespace(bytes.byte(at: end &- 1)) {
-            end &-= 1
-        }
-        return bytes.extracting(start..<end)
     }
 
     /// Whether `bytes` are all token characters, and at least one.
@@ -345,7 +328,7 @@ public struct HTTPListElements: ~Escapable {
     public mutating func next() throws(HTTPFieldValueError) -> RawSpan? {
         let count = bytes.byteCount
         // Empty elements and the whitespace before an element.
-        while position < count, case let byte = bytes.byte(at: position), byte == 0x2C || FieldGrammar.isWhitespace(byte) {
+        while position < count, case let byte = bytes.byte(at: position), byte == 0x2C || byte.isASCIIBlank {
             position &+= 1
         }
         guard position < count else { return nil }
@@ -361,7 +344,7 @@ public struct HTTPListElements: ~Escapable {
             position = try FieldGrammar.quotedStringEnd(bytes, from: position).end
         }
         var end = position
-        while end > start, FieldGrammar.isWhitespace(bytes.byte(at: end &- 1)) {
+        while end > start, bytes.byte(at: end &- 1).isASCIIBlank {
             end &-= 1
         }
         if position < count { position &+= 1 }
@@ -392,11 +375,4 @@ public enum HTTPWeight {
         if first == 0x31 { return value == 0 ? 1000 : nil }
         return value
     }
-}
-
-public extension HTTPToken {
-    /// `bytes` without the spaces and tabs around them, as a field's value is read (RFC 9110 §5.5).
-    @inlinable
-    @_lifetime(copy bytes)
-    static func trimmed(_ bytes: RawSpan) -> RawSpan { FieldGrammar.trimmed(bytes) }
 }

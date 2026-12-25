@@ -447,6 +447,13 @@ enum HeaderParser {
         // Unsafe: the shadow's bytes, which only this volume's parse writes. Safe: `from` is within the volume.
         unsafe shadow.withMutableBytes(0..<from) { bytes in bytes.copyBytes(from: file.bytes.extracting(0..<from), toByteOffset: 0) }
         var crypt: HeaderCrypt? = HeaderCrypt(password: password, cache: keys.cache, shadow: shadow, from: from)
+        // The headers' key: nothing after them needs it.
+        defer {
+            if crypt?.rar5 != nil {
+                secureZero(&crypt!.rar5)
+                crypt!.rar5 = nil
+            }
+        }
         var headers = try volume(HeaderBytes(file: file, shadow: shadow).bytes, raw: file.bytes, index: index, crypt: &crypt, into: &visitor)
         headers.headersDecrypted = true
         return headers
@@ -554,7 +561,8 @@ enum HeaderParser {
                 // Everything after it is encrypted: nothing more can be read without the key.
                 guard let current = crypt else { return headers }
                 guard parameters.isKnown else { throw .unsupportedFeature("an unknown encryption of the headers") }
-                let keys = current.cache.rar5(password: current.password, parameters)
+                var keys = current.cache.rar5(password: current.password, parameters)
+                defer { secureZero(&keys) }
                 if !parameters.accepts(passwordCheck: keys.passwordCheck) { throw .passwordIncorrect("headers") }
                 crypt?.rar5 = keys.decryptor
                 crypt?.proven = parameters.passwordCheck != nil

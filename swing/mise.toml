@@ -1,0 +1,15 @@
+# swing's actions.
+
+# `-internalize-at-link`: as swurl's (its RESULTS.md, "Launching"): the linker can drop what nothing uses.
+[tasks.build]
+description = "Build the release program"
+run = "swift build -c release --product swing -Xswiftc -Xfrontend -Xswiftc -internalize-at-link"
+
+[tasks.test]
+description = "Run the tests, beside /sbin/ping; with SWING_NETWORK=1 those beyond this machine too"
+run = "swift build --build-tests && swift test --skip-build --parallel"
+
+[tasks.bench]
+description = "Check the benchmarks' thresholds"
+dir = "{{config_root}}/Benchmarks"
+run = "swift package --disable-sandbox benchmark thresholds check"

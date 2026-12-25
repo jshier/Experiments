@@ -111,7 +111,7 @@ public enum CodePage932 {
                 let isUserDefined = (0xF0...0xF9).contains(byte)
                 if !isUserDefined && (trail >= 0x80 || byte == 0x81 || byte == 0x83) {
                     supporting &+= 1
-                } else if isUserDefined || (0x41...0x5A).contains(trail) || (0x61...0x7A).contains(trail) {
+                } else if isUserDefined || trail.isASCIILetter {
                     opposing &+= 1
                 }
                 hasRun = hasRun || previousWasDouble

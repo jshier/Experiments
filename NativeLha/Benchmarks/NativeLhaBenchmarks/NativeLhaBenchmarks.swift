@@ -13,23 +13,19 @@ enum Samples {
     static func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path(percentEncoded: false)) }
     static func path(_ url: URL) -> FilePath { FilePath(url.path(percentEncoded: false)) }
 
-    static func removeOutput() {
-        guard exists(output) else { return }
-        try? FileManager.default.removeItem(at: output)
-    }
+    static func removeOutput() { TemporaryDirectory.removeTree(at: output) }
 
     /// An archive of `count` stored files of 5 bytes in 20 folders, written once per process: the same work an entry whatever
     /// the count, for what must not grow with it.
     static func stored(_ count: Int) throws -> FilePath {
         let url = output.appending(path: "stored-\(count).lzh")
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        func le(_ value: Int, _ count: Int) -> [UInt8] { (0..<count).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) } }
         var bytes: [UInt8] = []
         for index in 0..<count {
             let name = Array("f\(index)".utf8), folder = Array("d\(index % 20)".utf8) + [0xFF]
-            let chain = le(name.count + 3, 2) + [1] + name + le(folder.count + 3, 2) + [2] + folder + [0, 0]
+            let chain = little(name.count + 3, 2) + [1] + name + little(folder.count + 3, 2) + [2] + folder + [0, 0]
             // The CRC-16 of "hello".
-            bytes += le(24 + chain.count, 2) + Array("-lh0-".utf8) + le(5, 4) + le(5, 4) + le(1_000_000_000, 4) + [0x20, 2] + le(0x34D2, 2)
+            bytes += little(24 + chain.count, 2) + Array("-lh0-".utf8) + little(5, 4) + little(5, 4) + little(1_000_000_000, 4) + [0x20, 2] + little(0x34D2, 2)
             bytes += [UInt8(ascii: "U")] + chain + Array("hello".utf8)
         }
         try Data(bytes + [0]).write(to: url)

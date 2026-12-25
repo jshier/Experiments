@@ -57,17 +57,17 @@ package struct AESProperties: Hashable, Sendable {
 
     /// 7-Zip's key: SHA-256 over 2^`cyclesPower` copies of the salt, the password (UTF-16LE), and a 64-bit counter
     /// (little-endian), all in one hash; or, with power 63, the salt and password themselves, zero-padded.
-    func key(password: [UInt8]) -> [UInt8] {
+    func key(password: RawSpan) -> [UInt8] {
         if cyclesPower == 0x3F {
             var key: [UInt8] = []
             // Reserved whole: growing would leave the password in a freed buffer.
             key.reserveCapacity(32)
             key.append(contentsOf: salt.prefix(32))
-            key.append(contentsOf: password.prefix(32 - key.count))
+            key.append(copying: password.extracting(first: 32 - key.count))
             key.append(contentsOf: repeatElement(0, count: 32 - key.count))
             return key
         }
-        let unitSize = salt.count + password.count + 8
+        let unitSize = salt.count + password.byteCount + 8
         // Many units hashed per update (7-Zip unrolls 64): the counter's low 32 bits set in each.
         let unroll = 1 << min(cyclesPower, 6)
         var units = [UInt8](repeating: 0, count: unitSize * unroll)
@@ -76,8 +76,8 @@ package struct AESProperties: Hashable, Sendable {
             for index in 0..<salt.count {
                 units[base + index] = salt[index]
             }
-            for index in 0..<password.count {
-                units[base + salt.count + index] = password[index]
+            for index in 0..<password.byteCount {
+                units[base + salt.count + index] = password.byte(at: index)
             }
         }
         var hash = SHA256()
@@ -91,7 +91,7 @@ package struct AESProperties: Hashable, Sendable {
         while round < rounds {
             for copy in 0..<unroll {
                 let counter = UInt32(truncatingIfNeeded: round + copy)
-                let base = copy * unitSize + salt.count + password.count
+                let base = copy * unitSize + salt.count + password.byteCount
                 units[base] = UInt8(truncatingIfNeeded: counter)
                 units[base + 1] = UInt8(truncatingIfNeeded: counter >> 8)
                 units[base + 2] = UInt8(truncatingIfNeeded: counter >> 16)
@@ -109,9 +109,10 @@ package struct AESProperties: Hashable, Sendable {
         return key
     }
 
-    /// A password as 7-Zip hashes it: UTF-16LE.
-    static func passwordBytes(_ password: String) -> [UInt8] {
-        PasswordEncoding.utf16LittleEndian(password)
+    /// A password as 7-Zip hashes it: UTF-16LE. Cleared when its last owner goes.
+    static func passwordBytes(_ password: String) -> SecretBytes {
+        var bytes = PasswordEncoding.utf16LittleEndian(password)
+        return SecretBytes(clearing: &bytes)
     }
 }
 
@@ -125,17 +126,19 @@ final class KeyCache: Sendable {
     /// How many keys were derived (for tests).
     var derivations: Int { cache.derivationCount }
 
-    func key(for properties: AESProperties, password: [UInt8]) -> [UInt8] {
+    func key(for properties: AESProperties, password: SecretBytes) -> [UInt8] {
         let id = AESProperties.KeyID(cyclesPower: properties.cyclesPower, salt: properties.salt, password: password)
-        return cache.keys(for: id) { properties.key(password: password) }
+        // (A derivation takes milliseconds: clearing the stack it used costs nothing beside it.)
+        return cache.keys(for: id) { erasingDeadStack { password.withBytes { properties.key(password: $0) } } }
     }
 }
 
 extension AESProperties {
-    struct KeyID: Hashable, Sendable {
+    struct KeyID: Equatable, Sendable {
         var cyclesPower: Int
         var salt: [UInt8]
-        var password: [UInt8]
+        /// The archive's, or the extraction's it came with: shared, not a copy.
+        var password: SecretBytes
     }
 }
 
@@ -211,6 +214,7 @@ final class AESStream: ByteStream {
         }
         let limit = min(output.freeCapacity, remaining) & ~15
         var chain = decryptor!
+        defer { chain.wipe() }
         let decrypted = try input.consume { span throws(SevenZipError) -> (consumed: Int, result: Int) in
             let count = min(span.byteCount & ~15, limit)
             output.withFreeCapacity(byteCount: count) { space, written in
@@ -220,7 +224,6 @@ final class AESStream: ByteStream {
             return (count, count)
         }
         decryptor = chain
-        chain.wipe()
         remaining -= decrypted
         return true
     }

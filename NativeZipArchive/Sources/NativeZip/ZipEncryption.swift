@@ -101,6 +101,8 @@ enum WinZipAES {
         var bytes = MutableRawSpan(mutating: &span)
         var used = bytes._mutatingExtracting(0..<(2 * (bits / 8) + verifierSize))
         PBKDF2.deriveKey(SHA1.self, password: password, salt: salt, iterations: 1000, into: &used)
+        // (Beside a thousand iterations, clearing the stack they used costs nothing.)
+        eraseDeadStack()
         return derived
     }
 
@@ -146,12 +148,12 @@ enum WinZipAES {
             throw .badPassword
         }
         var mac = HMAC<SHA1>(key: keys.extracting(keyBytes..<(2 * keyBytes)))
+        defer { mac.wipe() }
         authenticate(ciphertext, &mac)
         var digest = InlineArray<20, UInt8>(repeating: 0)
         var span = digest.mutableSpan
         var bytes = MutableRawSpan(mutating: &span)
         mac.finalize(into: &bytes)
-        mac.wipe()
         guard constantTimeEquals(digest.span.bytes.extracting(0..<macSize), tail) else {
             throw .authenticationFailed
         }
@@ -199,13 +201,25 @@ struct PayloadDecryptor {
     @inline(__always)
     private mutating func decrypt(_ piece: RawSpan, into output: inout MutableRawSpan) {
         switch cipher {
+        // The copies worked on are cleared: `piece` is a buffer's worth, they at most 250 bytes.
         case var .traditional(traditional):
+            defer { secureZero(&traditional) }
             traditional.decrypt(piece, into: &output)
             cipher = .traditional(traditional)
-        case .aes(let aes, var counter):
+        case var .aes(aes, counter):
+            defer { secureZero(&aes) }
             aes.counterMode(piece, into: &output, counter: &counter)
             cipher = .aes(aes, counter)
         }
         position += piece.byteCount
+    }
+}
+
+extension SecretBytes {
+    /// A password's UTF-8, as both encryptions take it.
+    convenience init(utf8Of password: String) {
+        // One allocation, of the UTF-8's size: nothing is left behind by growing.
+        var bytes = Array(password.utf8)
+        self.init(clearing: &bytes)
     }
 }

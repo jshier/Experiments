@@ -96,8 +96,7 @@ func sample() -> [UInt8] {
             #expect(archive.entries[0].modificationTime?.seconds == Int64(expected.timeIntervalSince1970))
             var given: [UInt8] = []
             let stopped = try archive.readContents(of: [0], range: 1..<3, begin: { _ in .continue }, piece: { piece in
-                // Unsafe: copied during the call.
-                piece.withUnsafeBytes { unsafe given.append(contentsOf: $0) }
+                given.append(copying: piece)
                 return .continue
             }, end: { _, check in
                 if case .partialRange = check {} else { Issue.record("\(check)") }
@@ -247,10 +246,10 @@ func sample() -> [UInt8] {
 
     @Test(.ownThreads(timeLimit: .minutes(1))) func lyingCounts() async throws {
         for list in [
-            W.le(0xFFFF_FFFF, 4), W.le(1, 4) + W.le(0x1001, 2) + W.le(0x3001, 2) + W.le(0xFFFF_FFFF, 4),
-            W.le(1, 4) + W.le(0x101E, 2) + W.le(0x3001, 2) + W.le(0xFFFF_FFFF, 4),
-            W.le(1, 4) + W.le(0x1048, 2) + W.le(0x3001, 2) + W.le(0xFFFF_FFFF, 4),
-            W.le(1, 4) + W.le(0x001F, 2) + W.le(0x3707, 2) + W.le(1, 4) + W.le(0xFFFF_FFFF, 4),
+            little(0xFFFF_FFFF, 4), little(1, 4) + little(0x1001, 2) + little(0x3001, 2) + little(0xFFFF_FFFF, 4),
+            little(1, 4) + little(0x101E, 2) + little(0x3001, 2) + little(0xFFFF_FFFF, 4),
+            little(1, 4) + little(0x1048, 2) + little(0x3001, 2) + little(0xFFFF_FFFF, 4),
+            little(1, 4) + little(0x001F, 2) + little(0x3707, 2) + little(1, 4) + little(0xFFFF_FFFF, 4),
         ] {
             var writer = W()
             writer.attachment(title: "a", data: [1])

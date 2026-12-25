@@ -1,4 +1,5 @@
 internal import Bytes
+public import BytesCrypto
 public import HTTPBytes
 
 /// A header given by the user (`-H`): the line as given, split.
@@ -24,7 +25,7 @@ public struct CustomHeader: Sendable {
     /// `nil` for a line without a `:` or `;` (curl ignores it).
     public init?(_ line: [UInt8]) {
         guard let separator = line.firstIndex(where: { $0 == UInt8(ascii: ":") || $0 == UInt8(ascii: ";") }) else { return nil }
-        let isBlank = line[(separator + 1)...].allSatisfy { $0 == 0x20 || $0 == 0x09 }
+        let isBlank = line[(separator + 1)...].allSatisfy(\.isASCIIBlank)
         if line[separator] == UInt8(ascii: ":") {
             kind = isBlank ? .removal : .field
         } else {
@@ -106,8 +107,8 @@ public struct RequestOptions: Sendable {
     public var cookies: [UInt8] = []
     /// `-u`.
     public var credentials: Credentials?
-    /// `--oauth2-bearer`'s token, or empty.
-    public var bearer: [UInt8] = []
+    /// `--oauth2-bearer`'s token.
+    public var bearer: SecretBytes?
     /// The ways of saying who's asking that may be used: one alone at once, more once the server has said which it takes.
     public var schemes = AuthenticationSchemes.basic
     /// `--aws-sigv4`: the request is signed instead, by this provider, region, and service (empty for Amazon's).

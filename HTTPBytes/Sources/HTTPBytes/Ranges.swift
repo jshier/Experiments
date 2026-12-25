@@ -68,9 +68,9 @@ public struct HTTPRangeSet: ~Escapable {
     @inlinable
     @_lifetime(copy value)
     public init(parsing value: RawSpan) throws(HTTPFieldValueError) {
-        let value = FieldGrammar.trimmed(value)
+        let value = value.trimmingASCIIBlanks()
         guard value.byteCount > 6, value.extracting(0..<6).equalsIgnoringASCIICase("bytes="), case let rest = value.extracting(droppingFirst: 6),
-              rest.byteCount > 0, !FieldGrammar.isWhitespace(rest.byte(at: 0)) else { throw .invalidRange }
+              rest.byteCount > 0, !rest.byte(at: 0).isASCIIBlank else { throw .invalidRange }
         elements = HTTPListElements(rest)
     }
 
@@ -171,7 +171,7 @@ public struct HTTPContentRange: Sendable, Hashable {
     /// - Throws: ``HTTPFieldValueError/invalidRange``, including for a range past the length.
     @inlinable
     public init(parsing value: RawSpan) throws(HTTPFieldValueError) {
-        let value = FieldGrammar.trimmed(value)
+        let value = value.trimmingASCIIBlanks()
         let count = value.byteCount
         guard count > 6, value.extracting(0..<6).equalsIgnoringASCIICase("bytes ") else { throw .invalidRange }
         var position = 6

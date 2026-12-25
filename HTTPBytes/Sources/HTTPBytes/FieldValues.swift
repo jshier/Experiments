@@ -28,14 +28,8 @@ public enum HTTPList {
                 end &+= 1
             }
             end = Swift.min(end, count)
-            var first = start, last = end
-            while first < last, case let byte = value.byte(at: first), byte == 0x20 || byte == 0x09 {
-                first &+= 1
-            }
-            while last > first, case let byte = value.byte(at: last &- 1), byte == 0x20 || byte == 0x09 {
-                last &-= 1
-            }
-            if last > first { body(value.extracting(first..<last)) }
+            let element = value.extracting(start..<end).trimmingASCIIBlanks()
+            if element.byteCount > 0 { body(element) }
             start = end &+ 1
         }
     }
@@ -51,7 +45,7 @@ public enum HTTPToken {
         while end < bytes.byteCount, bytes.byte(at: end) != delimiter {
             end &+= 1
         }
-        while end > 0, case let byte = bytes.byte(at: end &- 1), byte == 0x20 || byte == 0x09 {
+        while end > 0, bytes.byte(at: end &- 1).isASCIIBlank {
             end &-= 1
         }
         return bytes.extracting(0..<end)

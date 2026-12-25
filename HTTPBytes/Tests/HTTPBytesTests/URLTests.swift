@@ -36,7 +36,9 @@ private func parse(
 @inline(never)
 private func resolve(_ base: HTTPURL, _ reference: String, options: HTTPURL.Options = []) throws(HTTPURLError) -> String {
     let bytes = latin1(reference)
-    return try latin1(base.resolving(bytes.span.bytes, options: options).bytes)
+    // (Bound first: without optimization, Swift 6.4 releases the unfinished result of a throwing call whose span is taken in the same expression.)
+    let url = try base.resolving(bytes.span.bytes, options: options)
+    return latin1(url.bytes)
 }
 
 /// What `body` writes, which must be exactly `count` bytes.
@@ -127,6 +129,24 @@ private struct CurlParts {
 }
 
 @Suite struct URLTests {
+    /// Without its name and password a URL is as if it never had any.
+    @Test(arguments: [
+        ("http://u:p@h", "http://h"), ("https://u@h:8443/a?b#c", "https://h:8443/a?b#c"), ("http://:p@h/", "http://h/"), ("http://@h/", "http://h/"),
+        ("http://u:a-long-password-longer-than-the-rest@h", "http://h"), ("http://u:p@[fe80::1%25en0]:81/x", "http://[fe80::1%25en0]:81/x"),
+        ("http://u:p@127.1/x?y", "http://127.1/x?y"), ("http://h/u:p@x", "http://h/u:p@x"),
+    ])
+    func userInfoRemoved(_ given: String, _ expected: String) throws {
+        var url = try parse(given)
+        let original = url
+        url.removeUserInfo()
+        #expect(try url == parse(expected))
+        #expect(latin1(optional: url.user) == nil && latin1(optional: url.password) == nil)
+        // (A copy keeps its own.)
+        #expect(try original == parse(given))
+        let target = try requestTarget(url), name = try host(url)
+        #expect(try target == requestTarget(original) && name == host(original))
+    }
+
     // MARK: Published cases
 
     /// curl's URLs, by their parts and whole.

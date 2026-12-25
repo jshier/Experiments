@@ -35,21 +35,19 @@ struct OpenedVolume {
 }
 
 enum VolumeNames {
-    static func isDigit(_ byte: UInt8) -> Bool { byte >= 0x30 && byte <= 0x39 }
-
     /// unrar's `GetVolNumPos`: the last digit of the volume number in a file name (0 if there's none).
     static func numberPosition(_ name: [UInt8]) -> Int {
         guard !name.isEmpty else { return 0 }
         var position = name.count - 1
-        while !isDigit(name[position]), position > 0 {
+        while !name[position].isASCIIDigit, position > 0 {
             position -= 1
         }
         var number = position
-        while isDigit(name[number]), number > 0 {
+        while name[number].isASCIIDigit, number > 0 {
             number -= 1
         }
         while number > 0, name[number] != UInt8(ascii: ".") {
-            if isDigit(name[number]) {
+            if name[number].isASCIIDigit {
                 if let dot = name.firstIndex(of: UInt8(ascii: ".")), dot < number { position = number }
                 break
             }
@@ -67,7 +65,7 @@ enum VolumeNames {
     static func isOldNumbered(_ name: [UInt8]) -> Bool {
         guard let dot = extensionDot(name), name.count - dot == 4 else { return false }
         let letter = name[dot + 1] | 0x20
-        return letter >= UInt8(ascii: "a") && letter <= UInt8(ascii: "z") && isDigit(name[dot + 2]) && isDigit(name[dot + 3])
+        return letter >= UInt8(ascii: "a") && letter <= UInt8(ascii: "z") && name[dot + 2].isASCIIDigit && name[dot + 3].isASCIIDigit
     }
 
     /// The first volume's name in new numbering (unrar's `VolNameToFirstName`): the number's rightmost digit 1, the
@@ -85,9 +83,9 @@ enum VolumeNames {
     /// Sets the volume number's digits to 0 and its rightmost to `lastDigit`; `false` when the name has no number.
     private static func setNumber(_ name: inout [UInt8], lastDigit: UInt8) -> Bool {
         var position = numberPosition(name)
-        guard position > 0, isDigit(name[position]) else { return false }
+        guard position > 0, name[position].isASCIIDigit else { return false }
         var digit = lastDigit
-        while position > 0, isDigit(name[position]) {
+        while position > 0, name[position].isASCIIDigit {
             name[position] = digit
             digit = UInt8(ascii: "0")
             position -= 1
@@ -120,14 +118,14 @@ enum VolumeNames {
     static func makeNextNew(_ name: inout [UInt8]) -> Bool {
         makeVolumeExtension(&name)
         var position = numberPosition(name)
-        guard position > 0, isDigit(name[position]) else { return false }
+        guard position > 0, name[position].isASCIIDigit else { return false }
         while true {
             name[position] += 1
             guard name[position] == UInt8(ascii: "9") + 1 else { break }
             name[position] = UInt8(ascii: "0")
             if position == 0 { break }
             position -= 1
-            if !isDigit(name[position]) {
+            if !name[position].isASCIIDigit {
                 name.insert(UInt8(ascii: "1"), at: position + 1)
                 break
             }
@@ -146,7 +144,7 @@ enum VolumeNames {
         if ext.elementsEqual("rar".utf8) {
             // `name.partN.rar`: digits, then `part`, then a dot.
             var position = dot
-            while position > 0, isDigit(name[position - 1]) {
+            while position > 0, name[position - 1].isASCIIDigit {
                 position -= 1
             }
             let part = Array(".part".utf8)
@@ -158,7 +156,7 @@ enum VolumeNames {
             return (name, Array(name[..<dot]), false)
         }
         // Old numbering: a letter from `r` to `z` and two digits.
-        guard ext.count == 3, ext[0] >= UInt8(ascii: "r"), ext[0] <= UInt8(ascii: "z"), isDigit(ext[1]), isDigit(ext[2]) else { return nil }
+        guard ext.count == 3, ext[0] >= UInt8(ascii: "r"), ext[0] <= UInt8(ascii: "z"), ext[1].isASCIIDigit, ext[2].isASCIIDigit else { return nil }
         makeFirstOld(&first)
         return (first, Array(name[..<dot]), false)
     }
@@ -166,7 +164,7 @@ enum VolumeNames {
     /// The next volume's name in old numbering: `rar` → `r00`, `r99` → `s00`, ….
     static func makeNextOld(_ name: inout [UInt8]) {
         makeVolumeExtension(&name)
-        guard let dot = extensionDot(name), name.count - dot >= 4, isDigit(name[dot + 2]), isDigit(name[dot + 3]) else {
+        guard let dot = extensionDot(name), name.count - dot >= 4, name[dot + 2].isASCIIDigit, name[dot + 3].isASCIIDigit else {
             // The extension's first letter kept, its digits 00 (`.rar` → `.r00`).
             if let dot = extensionDot(name), dot + 1 < name.count { name.removeSubrange((dot + 2)...) }
             name.append(contentsOf: "00".utf8)

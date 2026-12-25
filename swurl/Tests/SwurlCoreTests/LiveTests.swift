@@ -1,4 +1,5 @@
 import Bytes
+import BytesCrypto
 import BytesTesting
 import Foundation
 import HTTPBytes
@@ -71,7 +72,7 @@ enum Firewalk {
     @Test func credentials() throws {
         #expect(try Firewalk.fetch("/basic-auth/user/password").status == 401)
         let response = try Firewalk.fetch("/basic-auth/user/password") {
-            $0.request.credentials = Credentials(user: Array("user".utf8), password: Array("password".utf8))
+            $0.request.credentials = Credentials(user: Array("user".utf8), password: SecretBytes(copying: Array("password".utf8).span.bytes))
         }
         #expect(response.status == 200)
     }

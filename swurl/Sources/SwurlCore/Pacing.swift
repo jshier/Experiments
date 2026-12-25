@@ -1,3 +1,5 @@
+internal import BytesSockets
+
 /// `--limit-rate`, `-Y`, and `-y`: how fast a transfer may go, and how slowly.
 public struct PacingOptions: Sendable, Equatable {
     /// Bytes a second, or 0 for no limit.

@@ -113,7 +113,7 @@ enum Crafted {
             if crcs.contains(where: { $0 != nil }) {
                 header += [0x0A, 0x00] + bits(crcs.map { $0 != nil })
                 for crc in crcs.compactMap(\.self) {
-                    header += HostileTests.little32(crc)
+                    header += little(crc, 4)
                 }
             }
             header += [0x00, 0x00]
@@ -133,7 +133,7 @@ enum Crafted {
         if entries.contains(where: { $0.attributes != nil }) {
             var data: [UInt8] = [0x00] + bits(entries.map { $0.attributes != nil }) + [0x00]
             for attributes in entries.compactMap(\.attributes) {
-                data += HostileTests.little32(attributes)
+                data += little(attributes, 4)
             }
             header += property(0x15, data)
         }

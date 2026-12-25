@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesSockets
 internal import Darwin
 
 /// curl 8.24's default progress meter, as text to write to standard error.
