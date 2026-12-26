@@ -60,6 +60,42 @@ struct TransferWorkerTests {
         #expect(control.isDone)
     }
 
+    /// What a stream that breaks had still to send the others do, and all of the block it was in.
+    @Test func `a broken stream's share`() throws {
+        guard let queue = EventQueue() else { throw Missing() }
+        let control = TransferControl(waking: queue.waker), counters = [StreamCounters(), StreamCounters()], blocks = 100, block = 100_000
+        var pairs = try (0..<2).map { _ in try #require(Socket.pair()) }
+        control.begin(sending: blocks, receiving: nil, afterOmission: false)
+        var plan = TransferPlan()
+        plan.blockByteCount = block
+        let worker = try #require(TransferWorker(zip(pairs, counters).map { TransferStream(descriptor: $0.0.descriptor, counters: $1) }, sends: true, plan, control))
+        #expect(worker.start())
+        // Both have begun, and are full in the middle of a block.
+        while counters.contains(where: { $0.byteCount == 0 }) { sched_yield() }
+        let (_, other) = pairs[1], broken = pairs[0].0
+        pairs.removeFirst()
+        while counters[0].failure == 0 { sched_yield() }
+        let sent = counters[0].byteCount
+        #expect(sent % block != 0)
+        #expect(other.receive().count == (blocks - sent / block) * block)
+        #expect(worker.join(until: Deadline(after: 20_000_000_000, from: now())) && control.isDone)
+        withExtendedLifetime(broken) {}
+    }
+
+    /// A stream that can always go on (`/dev/null`) doesn't keep one waiting that was full, and has room again.
+    @Test func `streams take turns`() throws {
+        guard let queue = EventQueue() else { throw Missing() }
+        let (sender, receiver) = try #require(Socket.pair()), sink = Socket(owning: open("/dev/null", O_WRONLY)), control = TransferControl(waking: queue.waker), counters = [StreamCounters(), StreamCounters()]
+        let worker = try #require(TransferWorker(zip([sender, sink], counters).map { TransferStream(descriptor: $0.descriptor, counters: $1) }, sends: true, TransferPlan(), control))
+        #expect(worker.start())
+        // Much more than there's ever room for at once.
+        #expect(receiver.receive(64 << 20).count == 64 << 20)
+        control.stop()
+        worker.wake()
+        #expect(worker.join(until: Deadline(after: 20_000_000_000, from: now())))
+        #expect(counters.allSatisfy { $0.byteCount >= 64 << 20 && $0.failure == 0 })
+    }
+
     /// A receiver publishes packets and errors together: whoever reads while it writes sees both of one moment.
     @Test func `counters are of one moment`() throws {
         guard var queue = EventQueue() else { throw Missing() }

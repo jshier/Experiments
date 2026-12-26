@@ -223,6 +223,54 @@ package struct LZMA2Decoder: ~Copyable {
         }
     }
 
+    /// What a match may write past the bytes ``decompressStart(_:dictionarySize:count:into:)`` was asked for.
+    package static var startSlack: Int { LZMALoop.outputMargin }
+
+    /// Decodes the first bytes of a raw LZMA2 stream, from its first chunk (which must reset the dictionary) alone: `count` and up to ``startSlack`` more, or
+    /// fewer where the chunk or `input` ends first. A chunk is otherwise decoded whole: 2 MiB, for its first few bytes.
+    ///
+    /// Nothing is checked beyond what's decoded.
+    ///
+    /// - Throws: ``BytesError/insufficientData`` for an input that ends in the chunk's header; ``BytesError/insufficientCapacity`` for an output without room for
+    ///   `count` and ``startSlack`` bytes; ``BytesError/invalidValue`` for corrupt data.
+    package mutating func decompressStart(_ input: RawSpan, dictionarySize: Int, count: Int, into output: inout OutputRawSpan) throws(BytesError) {
+        guard input.byteCount > 0 else { throw .insufficientData }
+        let control = Byte(input.byte(at: 0))
+        guard control != 0 else { throw .invalidValue }
+        _ = try LZMA2ChunkHeader.headerSize(control: control, needsDictionaryReset: true, needsProperties: true)
+        let header = try LZMA2ChunkHeader(input)
+        let data = input.extracting(header.headerSize..<min(input.byteCount, header.headerSize &+ header.packed))
+        guard count >= 0, output.freeCapacity >= count, output.freeCapacity &- count >= Self.startSlack else { throw .insufficientCapacity }
+        guard header.isLZMA else {
+            output.append(copying: data.extracting(0..<min(count, data.byteCount)))
+            return
+        }
+        guard data.byteCount >= 5 else { throw .insufficientData }
+        let model = try LZMAModel(properties: header.properties(dictionarySize: dictionarySize))
+        var registers = LZMARegisters()
+        resetState(&registers, model)
+        try output.withFreeCapacity { span, written throws(BytesError) in
+            try span.withUnsafeMutableBytes { outputBuffer throws(BytesError) in
+                try data.withUnsafeBytes { inputBuffer throws(BytesError) in
+                    // Unsafe: the input's and output's base addresses, neither empty (checked above), and the range decoder's first five bytes (also). The loop
+                    // checks every input byte against `end`, and every match against `limit`, which the output has room for.
+                    let bytes = unsafe inputBuffer.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                    guard unsafe bytes[0] == 0 else { throw .invalidValue }
+                    let code = unsafe UInt32(bytes[1]) &<< 24 | UInt32(bytes[2]) &<< 16 | UInt32(bytes[3]) &<< 8 | UInt32(bytes[4])
+                    let end = unsafe bytes + inputBuffer.count
+                    var decoder = unsafe LZMARangeDecoder(range: 0xFFFF_FFFF, code: code, input: bytes + 5, end: end, probabilities: workspace.base, careful: true)
+                    _ = try unsafe LZMALoop.careful(
+                        &registers, &decoder, dictionary: outputBuffer.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                        limit: min(header.unpacked, count &+ Self.startSlack), stop: min(header.unpacked, count), inputLimit: end, model: model, allowsEndMarker: false,
+                        overrun: .invalidValue
+                    )
+                    // Past the input's end, the last symbol was made of nothing: one symbol, 273 bytes at most.
+                    written = unsafe decoder.input > end ? max(0, registers.position &- Self.startSlack) : registers.position
+                }
+            }
+        }
+    }
+
     /// Decodes LZMA2 chunks from `input` into `output` from offset `start`.
     ///
     /// - Returns: The input consumed, through the end marker, and the output's new end.

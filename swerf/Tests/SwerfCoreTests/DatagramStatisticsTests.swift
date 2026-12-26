@@ -99,14 +99,12 @@ struct DatagramStatisticsTests {
         for (count, uses64Bits) in [(0, false), (11, false), (15, true)] {
             #expect(DatagramHeader.read([UInt8](repeating: 1, count: count), uses64Bits: uses64Bits) == nil)
         }
-        // Any number at all, a hostile one too, is one that can be counted with.
-        var statistics = DatagramStatistics()
-        for _ in 0..<2 {
-            for bytes in [[UInt8](repeating: 0xFF, count: 16), [UInt8](repeating: 0, count: 16)] {
-                guard let header = DatagramHeader.read(bytes, uses64Bits: true) else { continue }
-                statistics.count(header.number, sent: header.sent, arrived: 0)
-            }
+        // A number that no test gets to isn't one: the numbers of 256 streams can be added up.
+        #expect(DatagramHeader.read([UInt8](repeating: 0xFF, count: 16), uses64Bits: true) == nil)
+        for (number, isRead) in [(0, true), (1 << 54, true), (1 << 54 + 1, false), (.max, false)] {
+            DatagramHeader.write(number, sent: 0, uses64Bits: true, to: &room)
+            #expect(DatagramHeader.read(room, uses64Bits: true)?.number == (isRead ? number : nil))
         }
-        #expect(statistics.packetCount == .max)
+        #expect(!DatagramHeader.largestNumber.multipliedReportingOverflow(by: 2 * TestSettings.Limits.streamCount).overflow)
     }
 }

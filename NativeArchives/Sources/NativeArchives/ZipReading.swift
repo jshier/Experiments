@@ -110,8 +110,7 @@ extension ZipReading {
                 var bytes: [UInt8] = []
                 do throws(ZipError) {
                     try zip.contents(of: entry, using: &decoder, password: password) { (chunk: RawSpan) throws(ZipError) in
-                        // Unsafe: the chunk's bytes, copied for the call.
-                        chunk.withUnsafeBytes { unsafe bytes.append(contentsOf: $0) }
+                        bytes.append(copying: chunk)
                     }
                     target = bytes
                 } catch {
@@ -135,6 +134,11 @@ extension ZipReading {
         return catalog
     }
 
+    /// Whether an entry's data is decoded for a read: a file's, and that of a link listed without a target, which gives its error.
+    private static func isDecoded(_ kind: ArchiveItem.Kind, hasTarget: @autoclosure () -> Bool) -> Bool {
+        kind == .file || kind == .symbolicLink && !hasTarget()
+    }
+
     /// Each selected entry decoded alone (the central directory says where each is), into one reused decoder.
     @concurrent func read<Sink: ContentSink & ~Copyable>(
         _ request: ContentRequest, options: ContentOptions, into sink: inout Sink
@@ -153,7 +157,10 @@ extension ZipReading {
         let progress = options.progress?.slot(0)
         options.progress?.setExpected(
             entries: selected.indices.count,
-            bytes: selected.indices.reduce(0) { $0 &+ (catalog.kinds[$1] == .file ? Int(clamping: entries[catalog.locations[$1].primary].uncompressedSize) : 0) }
+            bytes: selected.indices.reduce(0) { sum, index in
+                guard Self.isDecoded(catalog.kinds[index], hasTarget: catalog[index].linkTarget != nil) else { return sum }
+                return sum.addingSaturating(Int(clamping: entries[catalog.locations[index].primary].uncompressedSize))
+            }
         )
         var decoder = ZipDecoder()
         for index in selected.indices {
@@ -173,8 +180,7 @@ extension ZipReading {
                 return result
             }
             var verification = Verification.unchecked(.noContents)
-            // A link listed without a target is read as a file is, which gives its error.
-            if item.kind == .file || item.kind == .symbolicLink && item.linkTarget == nil {
+            if Self.isDecoded(item.kind, hasTarget: item.linkTarget != nil) {
                 let entry = entries[position]
                 var window = ContentWindow(range: request.range, size: Int(clamping: entry.uncompressedSize))
                 do throws(ZipContentsError<ContentRangeStop>) {

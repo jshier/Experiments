@@ -231,6 +231,51 @@ import Testing
         }
     }
 
+    /// A stream's first bytes alone: at least as many as asked for from all of it, and nothing but the stream's from any part; the decompressor decodes on as
+    /// before.
+    @Test func startsOfStreams() throws {
+        let text = Array(String(repeating: "the start of a stream, looked at and given up; ", count: 2_000).utf8), random = SampleBytes.random(70_000, seed: 7)
+        var streams: [(format: DecompressionFormat, stream: [UInt8], data: [UInt8])] = Self.encodings.filter { [.brotli, .lzma2(dictionarySize: 1 << 23)].contains($0.format) }
+        #expect(streams.count >= 2)
+        streams += [(.brotli, googleBrotliCompress(text), text), (.brotli, googleBrotliCompress(random), random)]
+        // Stored: LZMA2's chunk 1.
+        streams.append((.lzma2(dictionarySize: 1 << 16), [1, 0x0F, 0xFF] + random.prefix(4096) + [0], Array(random.prefix(4096))))
+        var decompressor = Decompressor()
+        for (format, stream, data) in streams {
+            try decompressor.reset(for: format)
+            func start(_ input: ArraySlice<UInt8>, _ count: Int) throws(BytesError) -> [UInt8] {
+                var output = [UInt8](repeating: 0, count: count + Decompressor.startSlack)
+                let input = Array(input)
+                let produced = try output.withOutputRawSpan { span throws(BytesError) in
+                    try decompressor.decompressStart(input.span.bytes, count: count, into: &span)
+                    return span.byteCount
+                }
+                return Array(output.prefix(produced))
+            }
+            for count in [0, 1, 4, 300, 4_000] {
+                let found = try start(stream[...], count)
+                #expect(found.count >= min(count, data.count) && data.starts(with: found), "\(format), \(count): \(found.count)")
+            }
+            for cut in Array(0..<min(400, stream.count)) + [stream.count / 2, stream.count - 1] {
+                guard let found = try? start(stream[..<cut], 4_000) else { continue }
+                #expect(data.starts(with: found), "\(format) cut at \(cut): \(found.count)")
+            }
+            #expect(throws: BytesError.insufficientCapacity) {
+                var output = [UInt8](repeating: 0, count: 4 + Decompressor.startSlack - 1)
+                try output.withOutputRawSpan { span throws(BytesError) in try decompressor.decompressStart(stream.span.bytes, count: 4, into: &span) }
+            }
+            decompressor.reset()
+            var whole = [UInt8](repeating: 0, count: data.count)
+            let progress = try whole.withOutputRawSpan { span throws(BytesError) in try decompressor.transform(stream.span.bytes, into: &span, flush: .finish) }
+            #expect(progress.produced == data.count && whole == data, "\(format)")
+        }
+        try decompressor.reset(for: .zstd())
+        #expect(throws: BytesError.unsupported) {
+            var output = [UInt8](repeating: 0, count: 400)
+            try output.withOutputRawSpan { span throws(BytesError) in try decompressor.decompressStart(RawSpan(), count: 1, into: &span) }
+        }
+    }
+
     /// DEFLATE and Deflate64 into 128 KB buffers, the history moved to each one's front, as NativeZip decodes.
     @Test func afterHistory() throws {
         var decompressor = Decompressor()

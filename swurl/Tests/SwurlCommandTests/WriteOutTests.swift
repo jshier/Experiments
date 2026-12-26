@@ -44,6 +44,18 @@ private let response = "X-A: 1\r\nX-B:  two \"q\" \r\nx-a: 3\r\nContent-Type: te
         #expect(expand("%{url.scheme} %{url.host} %{url.port} %{url.path} %{url.query} %{url.fragment}", context(url)) == expected)
     }
 
+    /// A field's name is written small, as far as it's ASCII; a byte that isn't part of UTF-8 as its number, whose digits are small anyway.
+    @Test func `JSON of text that isn't`() {
+        let value = context { $0.headerLines = Array("X-É".utf8) + [0xFF, 0xE2, 0x82, 0x7F] + Array("\"Q: A\\É\t€".utf8) + [0xC3, 0x01, 0xED, 0xA0, 0x80] + Array("Z\r\n".utf8) }
+        #expect(expand("%{header_json}", value) == #"{"x-É\u00ff\u00e2\u0082"# + "\u{7F}" + #"\"q":["A\\É\t€\u00c3\u0001\u00ed\u00a0\u0080Z"]"# + "\n}")
+    }
+
+    /// (curl's room for a time is 256 bytes.)
+    @Test func `times in formats`() {
+        #expect(expand("[%time{}][%time{%z %Z %%}][%time{%Y", context()) == "[][+0000 UTC %][%time{%Y")
+        #expect(expand("%time{\(String(repeating: "a", count: 255))}", context()).utf8.count == 255 && expand("%time{\(String(repeating: "a", count: 256))}", context()) == "")
+    }
+
     @Test func errorsAndUnknowns() {
         #expect(expand("[%{errormsg}][%{exitcode}]", context(exit: 7)) == "[boom][7]")
         #expect(expand("[%{errormsg}]", context()) == "[]")

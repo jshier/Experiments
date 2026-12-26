@@ -68,6 +68,8 @@ import Testing
         #expect(objects.count == 7, "\(result.output)")
         let byPath = Dictionary(objects.map { (($0["path"] as? String) ?? "", $0) }) { first, _ in first }
         #expect(byPath["d/a.txt"]?["size"] as? Int == 6)
+        // The members' order.
+        #expect(lines.contains { $0.hasPrefix(#"{"path":"d/a.txt","kind":"file","size":6,"storedSize":"#) }, "\(result.output)")
         #expect(byPath["d/a.txt"]?["kind"] as? String == "file")
         #expect(byPath["d/link"]?["target"] as? String == "a.txt")
         #expect(byPath["d"]?["kind"] as? String == "directory" || byPath["d/"]?["kind"] as? String == "directory", "\(byPath.keys)")

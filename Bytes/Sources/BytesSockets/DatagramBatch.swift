@@ -204,11 +204,7 @@ public struct DatagramBatch: ~Copyable {
     ///
     /// - Returns: Whether it will.
     @discardableResult
-    public static func enableArrivalTimes(_ descriptor: Int32) -> Bool {
-        var isOn: Int32 = 1
-        // Unsafe: `setsockopt` reads the value. Safe: it's given its size.
-        return unsafe setsockopt(descriptor, SOL_SOCKET, SO_TIMESTAMP_MONOTONIC, &isOn, socklen_t(MemoryLayout<Int32>.size)) == 0
-    }
+    public static func enableArrivalTimes(_ descriptor: Int32) -> Bool { SocketOptions.set(descriptor, SOL_SOCKET, SO_TIMESTAMP_MONOTONIC, true) }
 
     // MARK: Sending
 

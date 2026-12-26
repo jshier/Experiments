@@ -1,74 +1,101 @@
 public import Bytes
 
-public extension JSONValue {
-    /// What a reader makes of a string that isn't UTF-8.
-    enum InvalidText: Sendable {
-        /// The text is refused.
-        case rejected
-        /// U+FFFD takes the place of what can't be read.
-        case repaired
+/// Reads JSON where it is: finds a text's values, and makes only the ones that are asked for.
+///
+/// ```swift
+/// var reader = JSONReader()
+/// let post = try reader.read(text)
+/// if let likes = post["likes"]?.integer { … }
+/// ```
+///
+/// The whole text is checked first (RFC 8259's grammar, and UTF-8), at 2 GB/s and more, so nothing that's read from it later can turn out to be wrong. What's kept is 8 bytes for
+/// each value and name; numbers are converted and escapes replaced when they're asked for.
+///
+/// The memory is the reader's, and used again for the next text: a reader for many small ones allocates once. So a text's ``JSONView`` ends where the next one is read.
+@safe public struct JSONReader: ~Copyable {
+    /// The most arrays and objects inside each other that ``maximumDepth`` may be.
+    public static var greatestDepth: Int { JSONIndexer.maximumDepth }
+
+    /// How many arrays and objects may be inside each other.
+    public let maximumDepth: Int
+
+    private var nodes: UnsafeMutablePointer<JSONNode>?
+    private var capacity = 0
+
+    /// Creates a reader, which allocates when it's used.
+    ///
+    /// - Precondition: `maximumDepth` is 0 through ``greatestDepth``.
+    public init(maximumDepth: Int = 128) {
+        precondition((0...Self.greatestDepth).contains(maximumDepth), "A depth that JSONReader can't check")
+        self.maximumDepth = maximumDepth
+        unsafe nodes = nil
     }
 
-    /// Reads one value, and nothing after it but blanks.
+    deinit {
+        // Unsafe: frees memory behind a pointer. Safe: nothing else has it, and no view outlives the reader.
+        if let nodes = unsafe nodes { unsafe JSONNodeNotes.deallocate(nodes) }
+    }
+
+    /// Checks a text and finds its values.
     ///
-    /// RFC 8259's grammar and no more: no comments, no trailing commas, no leading zeros, no control characters in strings, surrogates only in pairs. A
-    /// name that comes twice is kept twice.
-    ///
-    /// The text is read as simdjson reads it: checked as UTF-8 once, its tokens found 64 bytes at a time, and the values built from those.
-    ///
-    /// - Parameters:
-    ///   - text: The JSON text.
-    ///   - maximumDepth: How many arrays and objects may be inside each other.
-    ///   - maximumValueCount: How many values the text may have: each array and object is one, and so is everything in them. A value takes 24 bytes and
-    ///     more, one or two of text, so a limit is for text from strangers.
-    ///   - invalidText: What becomes of strings that aren't UTF-8.
-    /// - Throws: ``Bytes/BytesError/insufficientData`` if the text ends early, ``Bytes/BytesError/invalidValue`` for what isn't JSON,
-    ///   ``Bytes/BytesError/limitExceeded`` past `maximumDepth` or `maximumValueCount`, and ``Bytes/BytesError/trailingData`` for bytes after the value.
-    init(parsing text: RawSpan, maximumDepth: Int = 128, maximumValueCount: Int = .max, invalidText: InvalidText = .rejected) throws(BytesError) {
-        do throws(BytesError) {
-            self = try JSONValue(indexing: text, maximumDepth: maximumDepth, maximumValueCount: maximumValueCount, invalidText: invalidText)
-        } catch .limitExceeded {
-            throw .limitExceeded
-        } catch {
-            // Something's wrong with the text. What comes first, and so which error it is, only a reader that goes byte by byte knows.
-            self = try JSONValue(scanning: text, maximumDepth: maximumDepth, maximumValueCount: maximumValueCount, invalidText: invalidText)
+    /// - Returns: The value that the text is.
+    /// - Throws: ``Bytes/BytesError/insufficientData`` if the text ends early, ``Bytes/BytesError/invalidValue`` for what isn't JSON, or isn't UTF-8,
+    ///   ``Bytes/BytesError/limitExceeded`` past ``maximumDepth`` and for texts of 2 GiB and more, and ``Bytes/BytesError/trailingData`` for bytes after the value.
+    @_lifetime(&self, copy text)
+    public mutating func read(_ text: RawSpan) throws(BytesError) -> JSONView {
+        guard text.byteCount <= JSONIndexer.maximumByteCount else { throw .limitExceeded }
+        let nodes = unsafe room(for: JSONIndexer.capacity(forByteCount: text.byteCount, maximumDepth: maximumDepth))
+        // Unsafe, here: nodes behind a pointer. Safe: there's the room the indexer asks for, and the memory stays while the view does, which this reader's next use ends.
+        if let characters = UTF8Span(validating: text) {
+            if unsafe JSONIndexer.index(text, maximumDepth: maximumDepth, maximumNodeCount: .max, into: nodes) != nil {
+                return unsafe JSONView(text: text, isASCII: characters.isKnownASCII, nodes: nodes, index: 0)
+            }
         }
+        // What's wrong with it, if it isn't a number, a string, or a word by itself.
+        unsafe try nodes.initialize(to: JSONNode(scalar: text, maximumDepth: maximumDepth))
+        return unsafe JSONView(text: text, isASCII: false, nodes: nodes, index: 0)
+    }
+
+    /// Frees the memory; the next text allocates it again.
+    public mutating func releaseMemory() {
+        // Unsafe: as in `deinit`; no view is left, since this changes the reader.
+        if let nodes = unsafe nodes { unsafe JSONNodeNotes.deallocate(nodes) }
+        unsafe nodes = nil
+        capacity = 0
+    }
+
+    private mutating func room(for count: Int) -> UnsafeMutablePointer<JSONNode> {
+        if let nodes = unsafe nodes, capacity >= count {
+            // Unsafe: as in `deinit`; what was noted is about the last text.
+            unsafe JSONNodeNotes.forget(nodes)
+            return unsafe nodes
+        }
+        releaseMemory()
+        let nodes = unsafe JSONNodeNotes.allocate(capacity: count)
+        unsafe self.nodes = nodes
+        capacity = count
+        return unsafe nodes
+    }
+
+    /// Checks that a text is JSON, and UTF-8, and keeps nothing: at 2.5 GB/s and more.
+    ///
+    /// - Throws: As ``read(_:)``, but texts may have any size and depth.
+    public static func validate(_ text: RawSpan, maximumDepth: Int = 128) throws(BytesError) {
+        if maximumDepth > 0, UTF8Span(validating: text) != nil, JSONIndexer.isValid(text, maximumDepth: min(maximumDepth, JSONIndexer.maximumDepth)) { return }
+        _ = try JSONValue(scanning: text, maximumDepth: maximumDepth, maximumValueCount: .max, invalidText: .rejected)
     }
 }
 
-package extension JSONValue {
-    /// Reads a value from the text's index (`JSONIndexer`).
-    ///
-    /// - Throws: ``Bytes/BytesError/limitExceeded`` past a limit with nothing wrong before it; any other error says only that the text is wrong somewhere.
-    init(indexing text: RawSpan, maximumDepth: Int, maximumValueCount: Int, invalidText: InvalidText) throws(BytesError) {
-        // The whole text at once, blanks and all: outside strings only ASCII is JSON.
-        let encoding: JSONIndexReader.Encoding
-        if let characters = UTF8Span(validating: text) {
-            encoding = characters.isKnownASCII ? .ascii : .utf8
-        } else if case .repaired = invalidText {
-            encoding = .unknown
-        } else {
-            throw .invalidValue
-        }
-        // 1 KB: on the stack.
-        let result = withUnsafeTemporaryAllocation(of: UInt16.self, capacity: JSONIndexer.capacity) { entries -> Result<JSONValue, BytesError> in
-            // Unsafe: a reader over a pointer. Safe: the allocation has the capacity the indexer asks for, outlives the reader, and isn't used otherwise.
-            var reader = unsafe JSONIndexReader(text: text, encoding: encoding, maximumValueCount: maximumValueCount, entries: entries.baseAddress!)
-            do throws(BytesError) {
-                let value = try reader.value(depth: maximumDepth)
-                return try reader.isAtEnd() ? .success(value) : .failure(.trailingData)
-            } catch {
-                return .failure(error)
-            }
-        }
-        self = try result.get()
-    }
-
-    /// Reads a value byte by byte (`JSONScalarReader`).
-    init(scanning text: RawSpan, maximumDepth: Int, maximumValueCount: Int, invalidText: InvalidText) throws(BytesError) {
-        var reader = JSONScalarReader(text: text, maximumValueCount: maximumValueCount, invalidText: invalidText)
-        self = try reader.value(depth: maximumDepth)
-        reader.skipBlanks()
-        guard reader.offset == text.byteCount else { throw .trailingData }
+extension JSONNode {
+    /// The node of a text that's a number, a string, or a word; throws what's wrong if it isn't JSON.
+    init(scalar text: RawSpan, maximumDepth: Int) throws(BytesError) {
+        _ = try JSONValue(scanning: text, maximumDepth: maximumDepth, maximumValueCount: .max, invalidText: .rejected)
+        // (It's JSON, and so it isn't empty.)
+        var first = 0, end = text.byteCount
+        while text.byte(at: first).isJSONBlank { first &+= 1 }
+        while text.byte(at: end &- 1).isJSONBlank { end &-= 1 }
+        self.init(start: UInt32(first), end: UInt32(end))
+        guard text.byte(at: first) == UInt8(ascii: "\"") else { return }
+        self.end = UInt32(end &- 1) | (text.extracting(first..<end).containsByte(where: { $0.matching(UInt8(ascii: "\\")) }) ? Self.hasEscapes : 0)
     }
 }

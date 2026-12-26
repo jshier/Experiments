@@ -42,17 +42,26 @@ public struct JSONObject: Sendable, Hashable {
 
     public init() {}
 
-    /// The first member of that name. Setting it replaces that member's value, or adds one at the end; `nil` removes it.
+    /// The first member of that name, compared as it's written: `é` as one character isn't `é` as two. Setting it replaces that member's value, or adds one at the
+    /// end; `nil` removes it.
     public subscript(name: String) -> JSONValue? {
-        get { members.first { $0.name == name }?.value }
+        get { index(of: name).map { members[$0].value } }
         set {
-            switch (members.firstIndex { $0.name == name }, newValue) {
+            switch (index(of: name), newValue) {
             case let (index?, value?): members[index].value = value
             case let (index?, nil): members.remove(at: index)
             case let (nil, value?): members.append(Member(name: name, value: value))
             case (nil, nil): break
             }
         }
+    }
+
+    private func index(of name: String) -> Int? {
+        let bytes = name.utf8.span.bytes
+        for index in members.indices where members[index].name.utf8.span.bytes.bytesEqual(bytes) {
+            return index
+        }
+        return nil
     }
 
     /// Adds a member at the end, without looking for another of that name.

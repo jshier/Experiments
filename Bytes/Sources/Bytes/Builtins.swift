@@ -124,3 +124,35 @@ public extension FixedWidthInteger {
         return overflow ? (other > 0 ? .max : .min) : sum
     }
 }
+
+// MARK: - Arrays made in place
+
+public extension Array {
+    /// Creates an array of exactly `count` elements, each made where it stays.
+    ///
+    /// ```swift
+    /// let values = [JSONValue](exactCount: count) { index in value(at: index) }
+    /// ```
+    ///
+    /// One allocation, without room to spare, and no check for each element. `init(unsafeUninitializedCapacity:initializingWith:)` allocates through code that isn't specialized
+    /// (Swift 6.4): it looks up the storage's metadata, and asks the allocator how much more it gave, each time. For small arrays that's more than the allocation itself. This one
+    /// allocates as an array literal does.
+    ///
+    /// - Parameters:
+    ///   - count: How many elements there are.
+    ///   - element: Makes the element at an index; called once for each, in order.
+    /// - Precondition: `count` isn't negative.
+    @export(implementation) @inline(__always)
+    init(exactCount count: Int, element: (Int) -> Element) {
+        precondition(count >= 0, "A negative count")
+        guard count > 0 else {
+            self = []
+            return
+        }
+        // Unsafe: an array whose elements aren't there yet. Safe: all of them are stored before it's seen by anyone, and nothing can be thrown on the way.
+        let (array, pointer): ([Element], _) = _allocateUninitializedArray(count._builtinWordValue)
+        let elements = unsafe UnsafeMutablePointer<Element>(pointer)
+        for index in 0..<count { unsafe (elements + index).initialize(to: element(index)) }
+        self = array
+    }
+}

@@ -74,10 +74,10 @@ enum RevocationParity {
             }
         }
         let common = ["-q", "-sS", "--resolve", "*:\(port):127.0.0.1", "--resolve", "*:\(port + 1):127.0.0.1"]
-        let result = try ParityProcess.run(program, common + arguments, in: folder, input: nil, environment: ["HOME": folder], timeout: 20_000)
-        let errors = String(decoding: result.errors, as: UTF8.self).replacing("swurl", with: "curl").replacing(" or 'curl --manual'", with: "")
+        let result = try Program.run(program, common + arguments, environment: ["HOME": folder], isWholeEnvironment: true, directory: folder, timeout: .seconds(20))
+        let errors = result.errors.replacing("swurl", with: "curl").replacing(" or 'curl --manual'", with: "")
             .replacing("openssl: ", with: "").replacing(#/after [0-9]+ /#, with: "after N ")
-        return (String(decoding: result.output, as: UTF8.self), errors, result.exitCode)
+        return (result.output, errors, result.exitCode)
     }
 }
 

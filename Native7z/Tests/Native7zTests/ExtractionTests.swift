@@ -1,4 +1,5 @@
 import Bytes
+import BytesAsync
 import BytesTesting
 import BytesTestSupport
 import Disk
@@ -43,7 +44,7 @@ struct ExtractionTests {
     /// Small chunks, a segment per LZMA2 block, several workers, and a pool smaller than what they want: the segments
     /// reserve in order, so the earliest always has its buffers and the writers always progress (out of order, they
     /// deadlock).
-    @Test(.timeLimit(.minutes(1)), arguments: [(2, 2), (4, 3), (8, 8)])
+    @Test(.ownThreads(timeLimit: .minutes(5)), arguments: [(2, 2), (4, 3), (8, 8)])
     func segmentsReserveInOrder(chunks: Int, decoders: Int) async throws {
         let directory = try TemporaryDirectory(prefix: "Native7zTests")
         defer { directory.remove() }
@@ -58,6 +59,50 @@ struct ExtractionTests {
             #expect(summary.failures.isEmpty)
             let differences = try Fixtures.differences(Fixtures.items(of: root), Fixtures.manifest(name))
             #expect(differences.isEmpty, "\(name): \(differences.prefix(10).joined(separator: "\n"))")
+        }
+    }
+
+    /// The runs, stages, workers and memory chosen for other machines, from one core with 1 GB to a guess at an M5 Ultra: each with room for what it does, whatever this one is.
+    @Test(.ownThreads(timeLimit: .minutes(5)), arguments: [
+        SystemResources(coreLevels: [.init(.performance, count: 1)], memory: 1 << 30),
+        SystemResources(coreLevels: [.init(.performance, count: 4, clusterCores: 4), .init(.efficiency, count: 4)], memory: 8 << 30),
+        SystemResources(coreLevels: [.init(.performance, count: 12, clusterCores: 6), .init(.performance, count: 24, clusterCores: 6, speed: 0.7)], memory: 512 << 30),
+    ])
+    func otherMachines(resources: SystemResources) async throws {
+        let directory = try TemporaryDirectory(prefix: "Native7zTests")
+        defer { directory.remove() }
+        for name in ["aes-blocks-bcj", "aes-blocks-bcj2", "aes-blocks-delta4"] {
+            let archive = try Fixtures.archive(name, password: Fixtures.password)
+            let options = SevenZipExtractionOptions(resources: resources)
+            #expect(try await archive.verify(options: options).isEmpty, "\(name)")
+            let (summary, _) = try await Fixtures.extract(archive, into: directory, name: name, options: options)
+            #expect(summary.failures.isEmpty, "\(name): \(summary.failures)")
+        }
+    }
+
+    /// Every filter over blocks decoded side by side: written, and checked, as 7-Zip's extraction, with the least runs, pools and memory, and one decoder.
+    @Test(.ownThreads(timeLimit: .minutes(5)), arguments: Fixtures.blockFilters, ["blocks", "aes-blocks"])
+    func filteredBlocks(filter: String, kind: String) async throws {
+        let directory = try TemporaryDirectory(prefix: "Native7zTests")
+        defer { directory.remove() }
+        let name = "\(kind)-\(filter)"
+        let archive = try Fixtures.archive(name, password: kind == "blocks" ? nil : Fixtures.password)
+        // Those that can't start in the middle keep their folder in one piece, and only what they read is cut.
+        #expect((archive.independentRunCounts()[0] > 1) == !["delta4", "delta7", "bcj2"].contains(filter))
+        #expect(archive.stagedRunCounts().contains { $0 > 1 } == ["delta4", "delta7", "bcj2"].contains(filter))
+        // (Debug builds, where each takes seconds: one of the two for each kind.)
+        for decoders in isOptimizedBuild ? [1, 5] : kind == "blocks" ? [5] : [1] {
+            var options = SevenZipExtractionOptions()
+            options.maxDecoders = decoders
+            options.minimumSegment = 0
+            options.chunkSize = decoders == 1 ? 64 << 10 : 3 << 20
+            options.decodingMemory = decoders == 1 ? 1 : options.decodingMemory
+            options.decoderMemory = decoders == 1 ? 1 : options.decoderMemory
+            let (summary, root) = try await Fixtures.extract(archive, into: directory, name: "\(decoders)", options: options)
+            #expect(summary.failures.isEmpty)
+            let differences = try Fixtures.differences(Fixtures.items(of: root), Fixtures.manifest(name))
+            #expect(differences.isEmpty, "\(differences.prefix(10).joined(separator: "\n"))")
+            #expect(try await archive.verify(options: options).isEmpty)
         }
     }
 
@@ -109,14 +154,14 @@ struct ExtractionTests {
         #expect(archive.keyDerivations == 2)
     }
 
+    @Test(arguments: Fixtures.compared)
+    func verifiesEveryFixture(fixture: (name: String, password: String?)) async throws {
+        #expect(try await Fixtures.archive(fixture.name, password: fixture.password).verify().isEmpty)
+    }
+
+    /// A run per LZMA2 block, with one worker and several: entries' CRCs combined across runs.
     @Test
-    func verifiesEveryFixture() async throws {
-        for (name, password) in Fixtures.compared {
-            let archive = try Fixtures.archive(name, password: password)
-            let failures = try await archive.verify()
-            #expect(failures.isEmpty, "\(name): \(failures)")
-        }
-        // A run per LZMA2 block, with one worker and several: entries' CRCs combined across runs.
+    func verifiesRuns() async throws {
         var options = SevenZipExtractionOptions()
         options.minimumSegment = 0
         for name in ["lzma2-blocks", "solid-blocks", "lzma2"] {
@@ -211,7 +256,7 @@ struct ExtractionTests {
     /// decodes alone (the most held is one share) and everything is still extracted, with small pools and several
     /// decoders; with room for two shares, never more than the budget. Block segments take the folder workers' budget
     /// (`lzma2-blocks`, `solid-blocks`), folders of one file the writers' (`lzma2-nonsolid`, every model budgeted here).
-    @Test(.timeLimit(.minutes(1)), arguments: ["lzma2-blocks", "solid-blocks", "lzma2-nonsolid"])
+    @Test(.ownThreads(timeLimit: .minutes(5)), arguments: ["lzma2-blocks", "solid-blocks", "lzma2-nonsolid"])
     func decoderMemoryIsBounded(name: String) async throws {
         let directory = try TemporaryDirectory(prefix: "Native7zTests")
         defer { directory.remove() }
@@ -250,7 +295,7 @@ struct ExtractionTests {
     /// Cancelling verification throws `cancelled` (until 2026-12-10 it returned the failures found so far, and the
     /// folders not checked looked intact): between folders, with one worker and several, and inside a folder (the one
     /// folder of `lzma2`, cancelled before its first megabyte).
-    @Test(.timeLimit(.minutes(1)), arguments: [("many-nonsolid", 1), ("many-nonsolid", 4), ("lzma2", 1)])
+    @Test(.ownThreads(timeLimit: .minutes(5)), arguments: [("many-nonsolid", 1), ("many-nonsolid", 4), ("lzma2", 1)])
     func verificationThrowsWhenCancelled(name: String, decoders: Int) async throws {
         let archive = try Fixtures.archive(name)
         let (started, continuation) = AsyncStream<Void>.makeStream()

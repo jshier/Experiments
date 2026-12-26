@@ -10,7 +10,7 @@ struct ParityTests {
     /// (`h` isn't a host: what's wrong comes before anybody looks for it.)
     private static let refused: [String] = [
         // Values.
-        "-c 0 h", "-c x -f h", "-f h", "-c 1 -f h", "-i 0.001 h", "-i 1x h", "-l 3 h", "-l x h", "-M q h", "-m 256 h", "-T 300 h", "-t 0 h", "-t 4000 h", "-t 5x -c1 127.0.0.1", "-W x h", "-W inf h",
+        "-c 0 h", "-c x -f h", "-f h", "-c 1 -f h", "-i 0.001 h", "-i 1x h", "-l 3 h", "-l x h", "-M q h", "-M '' h", "-c '' h", "-m 256 h", "-T 300 h", "-t 0 h", "-t 4000 h", "-t 5x -c1 127.0.0.1", "-W x h", "-W inf h",
         "-i nan h", "-i -inf h", "-z foo h", "-z 256 h", "-k foo h", "-K foo h", "-k 5x h", "-s x h", "-s 1e3 h", "-h 0 h", "-h x h", "-c -1 h", "-I x h",
         // Sizes.
         "-s 70000 127.0.0.1", "-s 65508 127.0.0.1", "-G 5 -g 9 127.0.0.1", "-g 9 127.0.0.1", "-h 3 127.0.0.1", "-G 9 -s 8 127.0.0.1", "-G 65508 127.0.0.1", "-M t -s 65500 127.0.0.1",
@@ -55,8 +55,9 @@ struct ParityTests {
     /// Bells are written past ping's buffer, and so before the text that they belong to.
     private static func split(_ text: String) -> (text: String, bells: Int) { (text.filter { $0 != "\u{7}" }, text.count { $0 == "\u{7}" }) }
 
+    /// - Parameter line: Arguments with spaces between them; `''` is an empty one.
     private static func compare(_ line: String) throws {
-        let arguments = line.split(separator: " ").map(String.init)
+        let arguments = line.split(separator: " ").map { $0 == "''" ? "" : String($0) }
         let ping = try Program(Self.ping, arguments), swing = try Program(#require(swing), arguments)
         let expected = ping.finish(), result = swing.finish()
         #expect(result.exitCode == expected.exitCode && result.exitCode != Program.hung)
@@ -90,6 +91,15 @@ struct ParityTests {
     @Test func `nobody reads`() throws {
         let result = try Program.run("/bin/sh", ["-c", "'\(#require(Self.swing))' -i 0.01 127.0.0.1 | head -1"])
         #expect(result.output == "PING 127.0.0.1 (127.0.0.1): 56 data bytes\n" && result.exitCode == 0)
+    }
+
+    @Test func `what the system doesn't give is what's told of`() throws {
+        // The fourth descriptor is the socket's, the next two are the queues'. (With three no program starts.)
+        for limit in [4, 5] {
+            let result = try Program.run("/bin/sh", ["-c", "ulimit -n \(limit); exec '\(#require(Self.swing))' -c 1 127.0.0.1"])
+            #expect(result.errors == "swing: kqueue: Too many open files\n" && result.output == "" && result.exitCode == EX_OSERR)
+        }
+        #expect(try Program.run("/bin/sh", ["-c", "ulimit -n 6; exec '\(#require(Self.swing))' -c 1 127.0.0.1"]).exitCode == 0)
     }
 
     @Test func `options end at the host`() throws {

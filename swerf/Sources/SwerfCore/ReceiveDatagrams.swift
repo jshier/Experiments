@@ -7,8 +7,9 @@ extension TransferWorker {
     /// Counts datagrams. (Waiting until many have come loses nothing: when each came is the kernel's to say.)
     func receiveDatagrams() {
         let block = plan.blockByteCount, uses64Bits = plan.uses64BitCounters, ticks = MachTicks()
-        let maximumCapacity = max(min(Self.batchByteCount / block, 256), 4)
-        var batch = DatagramBatch(capacity: min(maximumCapacity, 32), maximumCapacity: maximumCapacity, slotByteCount: block, receivesTimes: true)
+        let capacity = max(min(Self.batchByteCount / block, 256), 4)
+        // (All of its room from the start: a stream that comes fast enough fills any less, and whether one does is up to the scheduler.)
+        var batch = DatagramBatch(capacity: capacity, maximumCapacity: capacity, slotByteCount: block, receivesTimes: true)
         var statistics = streams.map { _ in DatagramStatistics() }
         var byteCounts = [Int](repeating: 0, count: streams.count)
         var restartCount: UInt32 = 0

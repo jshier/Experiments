@@ -1,6 +1,8 @@
 import ArchiveCommandLine
 import ArgumentParser
 import Bytes
+import BytesBase64
+import BytesJSON
 import Disk
 import Foundation
 import NativeArchives
@@ -289,7 +291,7 @@ extension Unwrap.List {
                     matched[selector] = true
                 }
                 if command.json {
-                    lines.append(Self.jsonLine(item, archive: command.archives.count > 1 ? name : nil))
+                    lines.append(Self.jsonLine(item, archive: command.archives.count > 1 ? name : nil).span.bytes)
                 } else if command.long {
                     lines.append(Self.longLine(item, zone: zone))
                 } else {
@@ -327,15 +329,11 @@ extension Unwrap.List {
     /// `-j`'s line: one JSON object per entry (jq reads the stream). A name that isn't UTF-8 is given as text with
     /// U+FFFD for the bytes that aren't, and whole in `pathBase64`, which `cat --paths-from` takes back as
     /// `base64:…`.
-    static func jsonLine(_ item: ArchiveItem, archive: String?) -> String {
-        var line = "{"
-        if let archive { line += "\"archive\":\(jsonString(archive))," }
-        line += "\"path\":\(jsonString(item.path.description))"
-        if item.path.validatedString == nil {
-            // Unsafe: the name's bytes, read within the call.
-            let bytes = item.path.bytes.withUnsafeBytes { unsafe Data($0) }
-            line += ",\"pathBase64\":\"\(bytes.base64EncodedString())\""
-        }
+    static func jsonLine(_ item: ArchiveItem, archive: String?) -> [UInt8] {
+        var line = JSONObject()
+        if let archive { line.append("archive", .string(archive)) }
+        line.append("path", .string(item.path.description))
+        if item.path.validatedString == nil { line.append("pathBase64", .string(Base64.encodedString(item.path.bytes))) }
         let kind = switch item.kind {
         case .file: "file"
         case .directory: "directory"
@@ -343,36 +341,17 @@ extension Unwrap.List {
         case .hardLink: "hardLink"
         case .other: "other"
         }
-        line += ",\"kind\":\"\(kind)\""
-        if let size = item.size { line += ",\"size\":\(size)" }
-        if let stored = item.storedSize { line += ",\"storedSize\":\(stored)" }
+        line.append("kind", .string(kind))
+        if let size = item.size { line.append("size", .integer(Int64(size))) }
+        if let stored = item.storedSize { line.append("storedSize", .integer(Int64(stored))) }
         if let time = item.modificationTime {
             let date = Date(timeIntervalSince1970: Double(time.seconds) + Double(time.nanoseconds) / 1e9)
-            line += ",\"modified\":\"\(date.formatted(.iso8601))\""
+            line.append("modified", .string(date.formatted(.iso8601)))
         }
-        if let mode = item.mode { line += ",\"mode\":\"0\(String(mode, radix: 8))\"" }
-        if let target = item.linkTarget { line += ",\"target\":\(jsonString(target.description))" }
-        if item.isEncrypted { line += ",\"encrypted\":true" }
-        return line + "}"
-    }
-
-    /// `text` as a JSON string: quotes, backslashes, and control characters escaped.
-    static func jsonString(_ text: String) -> String {
-        var result = "\""
-        for scalar in text.unicodeScalars {
-            switch scalar {
-            case "\"": result += "\\\""
-            case "\\": result += "\\\\"
-            case "\n": result += "\\n"
-            case "\r": result += "\\r"
-            case "\t": result += "\\t"
-            case _ where scalar.value < 0x20:
-                let hex = String(scalar.value, radix: 16)
-                result += "\\u" + String(repeating: "0", count: 4 - hex.count) + hex
-            default: result.unicodeScalars.append(scalar)
-            }
-        }
-        return result + "\""
+        if let mode = item.mode { line.append("mode", .string("0\(String(mode, radix: 8))")) }
+        if let target = item.linkTarget { line.append("target", .string(target.description)) }
+        if item.isEncrypted { line.append("encrypted", true) }
+        return JSONValue.object(line).text()
     }
 }
 

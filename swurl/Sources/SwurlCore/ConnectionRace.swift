@@ -58,9 +58,8 @@ struct ConnectionRace: ~Copyable {
                 lastError = Connection.bindingError
                 continue
             }
-            _ = fcntl(descriptor, F_SETFL, O_NONBLOCK)
-            // Unsafe: `connect` reads the address. Safe: it's given its size.
-            if unsafe address.withAddress({ unsafe Darwin.connect(descriptor, $0, $1) }) == 0 {
+            SocketOptions.setNonblocking(descriptor, true)
+            if address.connect(descriptor) {
                 win(descriptor)
             } else if errno == EINPROGRESS || errno == EINTR {
                 attempts.append(descriptor)
@@ -103,7 +102,7 @@ struct ConnectionRace: ~Copyable {
         precondition(isConnected, "Nothing has connected")
         let descriptor = connected
         connected = -1
-        if deadline.isNone { _ = fcntl(descriptor, F_SETFL, 0) }
+        if deadline.isNone { SocketOptions.setNonblocking(descriptor, false) }
         return Connection(descriptor: descriptor, isNonblocking: !deadline.isNone, route: route)
     }
 }

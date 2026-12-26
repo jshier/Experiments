@@ -1,9 +1,14 @@
 import Bytes
 import BytesJSON
+import BytesSockets
 import BytesTesting
+import BytesTestSupport
 import Darwin
+import Dispatch
+import Foundation
 import SwerfCore
 import SwerfTestSupport
+import Synchronization
 import Testing
 
 /// Others that hang up, lie, or say nothing. After each the server takes the next test.
@@ -65,20 +70,25 @@ struct HostilePeerTests {
         ]
     }
 
+    /// A test that's soon over.
+    private static let small: TestSettings = {
+        var settings = TestSettings()
+        settings.duration = 0
+        settings.byteCount = 1000
+        settings.blockByteCount = 1000
+        return settings
+    }()
+
     /// Has `body` misbehave, and then somebody else do a whole test.
     ///
     /// - Returns: How the first one ended, and what the server said of it.
     private func afterwards(_ change: (inout ServerOptions) -> Void = { _ in }, _ body: (Int) throws -> Void) throws -> (Result<Server.Outcome, TestFailure>, [String]) {
         let server = try RunningServer(tests: 2, change), client = Recorder()
         try body(server.port)
-        var settings = TestSettings()
-        settings.duration = 0
-        settings.byteCount = 1000
-        settings.blockByteCount = 1000
         // (While the server is still busy with the first one's end, it sends others away.)
         while true {
             do throws(TestFailure) {
-                try runClient(server.port, settings, client)
+                try runClient(server.port, Self.small, client)
                 break
             } catch { guard error.code == .accessDenied else { throw error } }
         }
@@ -96,8 +106,7 @@ struct HostilePeerTests {
             let peer = try Peer(port, to: stage)
             guard resets else { return }
             // Without a goodbye.
-            var option = linger(l_onoff: 1, l_linger: 0)
-            for socket in [peer.control] + peer.streams { setsockopt(socket.descriptor, SOL_SOCKET, SO_LINGER, &option, socklen_t(MemoryLayout<linger>.size)) }
+            for socket in [peer.control] + peer.streams { SocketOptions.setValue(socket.descriptor, SOL_SOCKET, SO_LINGER, bytesOf: linger(l_onoff: 1, l_linger: 0)) }
         }
         let expected: [TestFailure.Code] = switch stage {
         case .connected: [.receivingCookie]
@@ -161,8 +170,7 @@ struct HostilePeerTests {
     @Test func `trickled messages`() throws {
         let (result, _) = try afterwards { port in
             let peer = try Peer(port, to: .connected)
-            var isOn: Int32 = 1
-            setsockopt(peer.control.descriptor, IPPROTO_TCP, TCP_NODELAY, &isOn, 4)
+            SocketOptions.set(peer.control.descriptor, IPPROTO_TCP, TCP_NODELAY, true)
             for byte in Self.cookie { peer.control.send([byte]) }
             #expect(peer.control.receive(1) == Self.bytes(.exchangingParameters))
             for byte in Self.message(Self.parameters) { peer.control.send([byte]) }
@@ -230,6 +238,220 @@ struct HostilePeerTests {
             answer = peer.control.receive()
         }
         #expect(result == .failure(TestFailure(.nothingReceived)) && Self.code(answer) == TestFailure.Code.nothingReceived.rawValue)
+    }
+
+    /// Its stream ends early, and it keeps quiet about it: once the server has nothing left to send either, it waits as long as for one that stalls.
+    @Test(arguments: [false, true]) func `a client that ends its stream and says nothing`(isBidirectional: Bool) throws {
+        let parameters: JSONValue = [
+            "tcp": true, "bidirectional": .bool(isBidirectional), "omit": 0, "time": 0, "num": 100_000, "blockcount": 0, "parallel": 1, "len": 1000, "client_version": "3.22.2",
+        ]
+        var received = 0, answer: [UInt8] = []
+        let (result, _) = try afterwards({ $0.local.receiveTimeout = 200_000_000 }) { port in
+            let control = try #require(Socket.connected(SOCK_STREAM, to: UInt16(port)))
+            control.send(Self.cookie)
+            #expect(control.receive(1) == Self.bytes(.exchangingParameters))
+            control.send(Self.message(parameters))
+            #expect(control.receive(1) == Self.bytes(.creatingStreams))
+            let streams = try (0..<(isBidirectional ? 2 : 1)).map { _ in
+                let stream = try #require(Socket.connected(SOCK_STREAM, to: UInt16(port)))
+                stream.send(Self.cookie)
+                return stream
+            }
+            #expect(control.receive(2) == Self.bytes(.start, .running))
+            streams[0].send([UInt8](repeating: 0, count: 1000))
+            shutdown(streams[0].descriptor, SHUT_WR)
+            if isBidirectional { received = streams[1].receive(100_000).count }
+            answer = control.receive()
+        }
+        #expect(received == (isBidirectional ? 100_000 : 0))
+        #expect(result == .failure(TestFailure(.nothingReceived)) && Self.code(answer) == TestFailure.Code.nothingReceived.rawValue)
+    }
+
+    /// Datagrams are sent to somebody whose sockets are gone: the streams end, and the server is free for the next test.
+    @Test(arguments: [1, 2]) func `a client that vanishes`(streamCount: Int) throws {
+        let areOver = DispatchSemaphore(value: 0), server = try RunningServer(tests: 2, prepare: { recorder, index in
+            guard index == 0 else { return }
+            recorder.onEvent = { name, _ in if name == "warning" { areOver.signal() } }
+        })
+        let control = try #require(Socket.connected(SOCK_STREAM, to: UInt16(server.port)))
+        control.send(Self.cookie)
+        #expect(control.receive(1) == Self.bytes(.exchangingParameters))
+        // (At a rate: without one the loopback interface would be so full that others' greetings get lost.)
+        control.send(Self.message([
+            "udp": true, "reverse": true, "omit": 0, "time": 30, "num": 0, "blockcount": 0, "parallel": .integer(Int64(streamCount)), "len": 1000, "bandwidth": 10_000_000,
+            "client_version": "3.22.2",
+        ]))
+        #expect(control.receive(1) == Self.bytes(.creatingStreams))
+        var streams = try (0..<streamCount).map { _ in
+            let stream = try #require(Socket.connected(SOCK_DGRAM, to: UInt16(server.port)))
+            // The greeting, and its answer.
+            stream.send([0x39, 0x38, 0x37, 0x36])
+            // (Which the first of the server's datagrams can overtake.)
+            #expect(stream.receive(4).count == 4)
+            return stream
+        }
+        #expect(control.receive(2) == Self.bytes(.start, .running))
+        streams.removeAll()
+        // (The control connection is still there: only the streams can tell.)
+        for _ in 0..<streamCount { #expect(areOver.wait(timeout: .now() + 20) == .success) }
+        control.send(Self.bytes(.clientTerminates))
+        _ = control.receive()
+        try runClient(server.port, Self.small, Recorder())
+        server.finish()
+        #expect(server.results.last == .success(.finished))
+        #expect(server.recorders[0].warnings.allSatisfy { $0.hasSuffix("failed: \(TestFailure.describe(ECONNREFUSED))") })
+    }
+
+    // MARK: One direction over long before the other
+
+    /// 40 blocks at 1 Mbit/s, a third of a second, and a timeout of a tenth.
+    private static let slowly: TestSettings = {
+        var settings = small
+        (settings.byteCount, settings.blockCount) = (0, 40)
+        settings.rate = 1_000_000
+        settings.direction = .bidirectional
+        return settings
+    }()
+
+    private static let shortTimeout: UInt64 = 100_000_000
+
+    /// Nothing more is to come from a stream that has ended, and that's no failure while the server still sends.
+    @Test func `a client that's done, and a server that isn't`() throws {
+        let server = try RunningServer { $0.local.receiveTimeout = Self.shortTimeout }
+        let control = try #require(Socket.connected(SOCK_STREAM, to: UInt16(server.port)))
+        control.send(Self.cookie)
+        #expect(control.receive(1) == Self.bytes(.exchangingParameters))
+        control.send(Self.message(Self.slowly.message))
+        #expect(control.receive(1) == Self.bytes(.creatingStreams))
+        let streams = try (0..<2).map { _ in
+            let stream = try #require(Socket.connected(SOCK_STREAM, to: UInt16(server.port)))
+            stream.send(Self.cookie)
+            return stream
+        }
+        #expect(control.receive(2) == Self.bytes(.start, .running))
+        shutdown(streams[0].descriptor, SHUT_WR)
+        // The server sends what was asked for, and then waits: neither its stream nor the test has ended.
+        #expect(streams[1].receive(40000).count == 40000)
+        control.send(Self.bytes(.end))
+        #expect(control.receive(1) == Self.bytes(.exchangingResults))
+        control.send(Self.message([
+            "cpu_util_total": 1, "cpu_util_user": 1, "cpu_util_system": 0, "sender_has_retransmits": 0,
+            "streams": .array([1, 3].map { ["id": $0, "bytes": 1000, "retransmits": 0, "jitter": 0, "errors": 0, "packets": 0, "start_time": 0, "end_time": 1] }),
+        ]))
+        let size = control.receive(4).reduce(0) { $0 << 8 | Int($1) }
+        #expect(control.receive(size + 1).last == Self.bytes(.displayingResults)[0])
+        control.send(Self.bytes(.done))
+        #expect(streams[1].receive().isEmpty)
+        server.finish()
+        #expect(server.results == [.success(.finished)] && server.recorders[0].streams.first { $0.isSender }?.sent == 40000)
+    }
+
+    /// What was asked for has come, or its stream has ended, and the client still sends.
+    @Test(arguments: [40000, 1000, 0]) func `a server that's done, and a client that isn't`(byteCount: Int) throws {
+        let listener = try #require(Socket.bound(SOCK_STREAM)), descriptor = listener.descriptor, client = Recorder()
+        #expect(listen(descriptor, 8) == 0)
+        let received = Atomic(0)
+        let finish = try #require(startThread {
+            let control = Socket(owning: accept(descriptor, nil, nil))
+            _ = control.receive(37)
+            control.send(Self.bytes(.exchangingParameters))
+            _ = control.receive(control.receive(4).reduce(0) { $0 << 8 | Int($1) })
+            control.send(Self.bytes(.creatingStreams))
+            let streams = (0..<2).map { _ in Socket(owning: accept(descriptor, nil, nil)) }
+            for stream in streams { _ = stream.receive(37) }
+            control.send(Self.bytes(.start, .running))
+            streams[1].send([UInt8](repeating: 0, count: byteCount))
+            // (One that has everything is told by its size, the others by the end.)
+            if byteCount < 40000 { shutdown(streams[1].descriptor, SHUT_WR) }
+            received.store(streams[0].receive().count, ordering: .relaxed)
+            guard control.receive(1) == Self.bytes(.end) else { return }
+            control.send(Self.bytes(.exchangingResults))
+            _ = control.receive(control.receive(4).reduce(0) { $0 << 8 | Int($1) })
+            control.send(Self.message([
+                "cpu_util_total": 1, "cpu_util_user": 1, "cpu_util_system": 0, "sender_has_retransmits": 0,
+                "streams": .array([1, 3].map { ["id": $0, "bytes": 40000, "retransmits": 0, "jitter": 0, "errors": 0, "packets": 0, "start_time": 0, "end_time": 1] }),
+            ]) + Self.bytes(.displayingResults))
+            _ = control.receive(1)
+        })
+        var code: TestFailure.Code?
+        do throws(TestFailure) { try runClient(Int(listener.port), Self.slowly, client) { $0.local.receiveTimeout = Self.shortTimeout } } catch { code = error.code }
+        finish()
+        // (There are results, but not of what was asked for.)
+        #expect(code == (byteCount < 40000 ? .streamClosed : nil) && client.hasResults)
+        #expect(received.load(ordering: .relaxed) == 40000 && client.streams.first { !$0.isSender }?.received == byteCount)
+    }
+
+    /// A stream that breaks takes what was under way with it: nothing is waited for that can't come.
+    ///
+    /// The results that were agreed on are there, but the test has failed.
+    @Test func `a server whose stream breaks`() throws {
+        let listener = try #require(Socket.bound(SOCK_STREAM)), descriptor = listener.descriptor, client = Recorder()
+        #expect(listen(descriptor, 8) == 0)
+        let hasEnded = Atomic(false)
+        let finish = try #require(startThread {
+            let control = Socket(owning: accept(descriptor, nil, nil))
+            _ = control.receive(37)
+            control.send(Self.bytes(.exchangingParameters))
+            _ = control.receive(control.receive(4).reduce(0) { $0 << 8 | Int($1) })
+            control.send(Self.bytes(.creatingStreams))
+            var streams = (0..<2).map { _ in Socket(owning: accept(descriptor, nil, nil)) }
+            for stream in streams { _ = stream.receive(37) }
+            control.send(Self.bytes(.start, .running))
+            SocketOptions.setValue(streams[1].descriptor, SOL_SOCKET, SO_LINGER, bytesOf: linger(l_onoff: 1, l_linger: 0))
+            // The other one stays, and says nothing.
+            streams.removeLast()
+            guard control.receive(1) == Self.bytes(.end) else { return }
+            hasEnded.store(true, ordering: .relaxed)
+            control.send(Self.bytes(.exchangingResults))
+            _ = control.receive(control.receive(4).reduce(0) { $0 << 8 | Int($1) })
+            control.send(Self.message([
+                "cpu_util_total": 1, "cpu_util_user": 1, "cpu_util_system": 0, "sender_has_retransmits": 0,
+                "streams": .array([1, 3].map { ["id": $0, "bytes": 0, "retransmits": 0, "jitter": 0, "errors": 0, "packets": 0, "start_time": 0, "end_time": 1] }),
+            ]) + Self.bytes(.displayingResults))
+            _ = control.receive(1)
+            withExtendedLifetime(streams) {}
+        })
+        var settings = Self.small
+        settings.direction = .reverse
+        settings.streamCount = 2
+        let error = failure { () throws(TestFailure) in try runClient(Int(listener.port), settings, client) }
+        finish()
+        #expect(error == TestFailure(.streamRead, systemError: ECONNRESET) && client.warnings.count == 1 && client.hasResults && hasEnded.load(ordering: .relaxed))
+    }
+
+    /// A file that's written to is no goal: a test by time goes on with the streams that are left.
+    @Test func `a stream that breaks, and a file`() throws {
+        let directory = try TemporaryDirectory(prefix: "swerf")
+        defer { directory.remove() }
+        let listener = try #require(Socket.bound(SOCK_STREAM)), descriptor = listener.descriptor, isEarly = Atomic(false), client = Recorder()
+        #expect(listen(descriptor, 8) == 0)
+        // (The client tells of the broken stream, and only then would it see that it's done.)
+        let isBroken = DispatchSemaphore(value: 0)
+        client.onEvent = { name, _ in if name == "warning" { isBroken.signal() } }
+        let finish = try #require(startThread {
+            let control = Socket(owning: accept(descriptor, nil, nil))
+            _ = control.receive(37)
+            control.send(Self.bytes(.exchangingParameters))
+            _ = control.receive(control.receive(4).reduce(0) { $0 << 8 | Int($1) })
+            control.send(Self.bytes(.creatingStreams))
+            var streams = (0..<2).map { _ in Socket(owning: accept(descriptor, nil, nil)) }
+            for stream in streams { _ = stream.receive(37) }
+            let start = now()
+            control.send(Self.bytes(.start, .running))
+            SocketOptions.setValue(streams[1].descriptor, SOL_SOCKET, SO_LINGER, bytesOf: linger(l_onoff: 1, l_linger: 0))
+            streams.removeLast()
+            #expect(isBroken.wait(timeout: .now() + 20) == .success)
+            #expect(control.receive(1) == Self.bytes(.end))
+            isEarly.store(now() - start < 900_000_000, ordering: .relaxed)
+            withExtendedLifetime(streams) {}
+        })
+        var settings = TestSettings()
+        settings.duration = 1
+        settings.direction = .reverse
+        settings.streamCount = 2
+        let error = failure { () throws(TestFailure) in try runClient(Int(listener.port), settings, client) { $0.local.file = directory.path("file").path } }
+        finish()
+        #expect(error.code == .controlClosed && !isEarly.load(ordering: .relaxed))
     }
 
     // MARK: Servers

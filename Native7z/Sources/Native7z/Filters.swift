@@ -371,15 +371,24 @@ package struct Filter {
         let size = bytes.byteCount
         guard size > 0 else { return 0 }
         // `history` holds the last `distance` decoded bytes, oldest first, at 0..<distance.
-        for index in 0..<min(distance, size) {
-            let value = bytes.load(fromByteOffset: index, as: UInt8.self) &+ history[index]
-            bytes.storeBytes(of: value, toByteOffset: index, as: UInt8.self)
+        var position = 0
+        switch distance {
+        case 1: position = sums(&bytes, distance: distance, doublings: 4, history: history)
+        case 2...3: position = sums(&bytes, distance: distance, doublings: 3, history: history)
+        case 4...7: position = sums(&bytes, distance: distance, doublings: 2, history: history)
+        case 8...15: position = sums(&bytes, distance: distance, doublings: 1, history: history)
+        default: break
         }
-        if size > distance {
-            for index in distance..<size {
-                let value = bytes.load(fromByteOffset: index, as: UInt8.self) &+ bytes.load(fromByteOffset: index - distance, as: UInt8.self)
-                bytes.storeBytes(of: value, toByteOffset: index, as: UInt8.self)
-            }
+        while position < min(distance, size) {
+            let value = bytes.load(fromByteOffset: position, as: UInt8.self) &+ history[position]
+            bytes.storeBytes(of: value, toByteOffset: position, as: UInt8.self)
+            position += 1
+        }
+        if distance >= 16 { position = distantSums(&bytes, distance: distance, from: position) }
+        while position < size {
+            let value = bytes.load(fromByteOffset: position, as: UInt8.self) &+ bytes.load(fromByteOffset: position - distance, as: UInt8.self)
+            bytes.storeBytes(of: value, toByteOffset: position, as: UInt8.self)
+            position += 1
         }
         // The new history: the last `distance` bytes of the stream so far.
         if size >= distance {
@@ -397,6 +406,51 @@ package struct Filter {
         return size
     }
 
+    /// Delta's sums, 16 bytes at a time, for a `distance` under 16: each block's own first (every byte with those `distance`, 2 × `distance`, … before it in the
+    /// block, in `doublings` steps), then the last `distance` bytes decoded before it, which repeat across it. Only that last step waits for the block before:
+    /// a byte at a time waited for every `distance`th.
+    ///
+    /// - Returns: How many bytes are done: all but the last few.
+    @inline(__always)
+    private static func sums(_ bytes: inout MutableRawSpan, distance: Int, doublings: Int, history: [UInt8]) -> Int {
+        // Lookups: a byte from `shift` places before (none, past the start), and the byte of the 16 before that a sum goes on from.
+        func shifted(by shift: Int) -> SIMD16<UInt8> {
+            var places = SIMD16<UInt8>(repeating: 0xFF)
+            for index in 0..<16 where index >= shift { places[index] = UInt8(index - shift) }
+            return places
+        }
+        let first = shifted(by: distance), second = shifted(by: 2 * distance), third = shifted(by: 4 * distance), fourth = shifted(by: 8 * distance)
+        var last = SIMD16<UInt8>(repeating: 0), decoded = last
+        for index in 0..<16 { last[index] = UInt8(16 - distance + index % distance) }
+        for index in 0..<distance { decoded[16 - distance + index] = history[index] }
+        let end = bytes.byteCount & ~15
+        var position = 0
+        while position < end {
+            var block = bytes.load(fromByteOffset: position, as: SIMD16<UInt8>.self)
+            block &+= ByteLanes(first).lookup(in: block)
+            if doublings > 1 { block &+= ByteLanes(second).lookup(in: block) }
+            if doublings > 2 { block &+= ByteLanes(third).lookup(in: block) }
+            if doublings > 3 { block &+= ByteLanes(fourth).lookup(in: block) }
+            decoded = block &+ ByteLanes(last).lookup(in: decoded)
+            bytes.storeBytes(of: decoded, toByteOffset: position, as: SIMD16<UInt8>.self)
+            position &+= 16
+        }
+        return position
+    }
+
+    /// Delta's sums from `start` on for a `distance` of 16 or more: whole blocks, each with the one `distance` before.
+    ///
+    /// - Returns: Where they end.
+    private static func distantSums(_ bytes: inout MutableRawSpan, distance: Int, from start: Int) -> Int {
+        var position = start
+        while position <= bytes.byteCount &- 16 {
+            let sum = bytes.load(fromByteOffset: position, as: SIMD16<UInt8>.self) &+ bytes.load(fromByteOffset: position &- distance, as: SIMD16<UInt8>.self)
+            bytes.storeBytes(of: sum, toByteOffset: position, as: SIMD16<UInt8>.self)
+            position &+= 16
+        }
+        return position
+    }
+
     /// Each 2- or 4-byte group reversed.
     static func swap(_ bytes: inout MutableRawSpan, width: Int) -> Int {
         let size = bytes.byteCount & ~(width - 1)
@@ -412,5 +466,104 @@ package struct Filter {
             position += width
         }
         return size
+    }
+}
+
+// MARK: Starting in the middle
+
+package extension Filter.Kind {
+    /// Whether the filter can start in the middle of its data with nothing kept from before. Delta can't: each byte needs the one decoded before it.
+    var canStartAfresh: Bool {
+        if case .delta = self { false } else { true }
+    }
+
+    /// For a filter of units side by side: how far from `position` of its data the next one starts. `nil` for those whose data decides
+    /// (``freshStart(in:at:)``).
+    func alignedStart(from position: Int) -> Int? {
+        let unit = switch self {
+        case .arm, .arm64, .ppc, .sparc, .swap4: 4
+        case .ia64: 16
+        case .swap2: 2
+        case .x86, .armThumb, .riscv, .delta: 0
+        }
+        return unit == 0 ? nil : -position & (unit - 1)
+    }
+
+    /// Where in `bytes` (`position` bytes into the filter's data, not converted yet) one of the filters whose data decides can start afresh: no instruction
+    /// it converts goes over the place, nor does what it remembers. `nil` for nowhere before the end.
+    func freshStart(in bytes: RawSpan, at position: Int) -> Int? {
+        switch self {
+        case .x86:
+            // An instruction is 5 bytes, and an opcode counts for the 3 bytes after it: 4 without one.
+            var clear = 0
+            for index in 0..<bytes.byteCount {
+                if clear == 4 { return index }
+                clear = bytes.byte(at: index) & 0xFE == 0xE8 ? 0 : clear + 1
+            }
+        case .armThumb:
+            // Pairs of halfwords: any place after a halfword that isn't a pair's first.
+            var index = 2 + position & 1
+            while index < bytes.byteCount {
+                if bytes.byte(at: index - 1) & 0xF8 != 0xF0 { return index }
+                index += 2
+            }
+        case .riscv:
+            // At most 8 bytes from a halfword that may start one: 3 that don't.
+            var clear = 0, index = position & 1
+            while index + 1 < bytes.byteCount {
+                if clear == 3 { return index }
+                let halfword = UInt32(UInt16(littleEndian: bytes.load(fromByteOffset: index, as: UInt16.self)))
+                clear = ((halfword ^ 0x10) &+ 1) & 0x77 == 0 ? 0 : clear + 1
+                index += 2
+            }
+        case .arm, .arm64, .ppc, .sparc, .ia64, .swap2, .swap4, .delta: break
+        }
+        return nil
+    }
+}
+
+extension Filter {
+    /// Whether `method` is one of these filters'.
+    static func isFilter(_ method: UInt64) -> Bool {
+        switch method {
+        case Coder.Method.delta, Coder.Method.x86, Coder.Method.arm, Coder.Method.armThumb, Coder.Method.arm64, Coder.Method.ppc, Coder.Method.sparc,
+             Coder.Method.ia64, Coder.Method.riscv, Coder.Method.swap2, Coder.Method.swap4: true
+        default: false
+        }
+    }
+
+    /// Counts `count` bytes as converted (a start in the middle, which ``Kind/canStartAfresh``).
+    package mutating func advance(by count: Int) {
+        pc &+= UInt32(truncatingIfNeeded: count)
+    }
+
+    /// The filter of a coder.
+    init(method: UInt64, properties: ArraySlice<UInt8>) throws(SevenZipError) {
+        @inline(__always) func byte(_ index: Int) -> UInt8 { properties[properties.startIndex + index] }
+        if method == Coder.Method.delta {
+            guard properties.count == 1 else { throw .unsupportedFeature("Delta properties") }
+            self.init(kind: .delta(distance: Int(byte(0)) + 1), startOffset: 0)
+            return
+        }
+        var start: UInt32 = 0
+        if !properties.isEmpty {
+            // The start offset: 32 bits, little-endian, and nothing else.
+            guard properties.count == 4 else { throw .unsupportedFeature("\(Coder.name(of: method) ?? "filter") properties") }
+            var reader = AlignedBytesReader(properties.span.bytes)
+            start = try! reader.read(Byte4.self, .littleEndian) // Can't fail: 4 bytes (checked).
+        }
+        let kind: Kind = switch method {
+        case Coder.Method.x86: .x86
+        case Coder.Method.arm: .arm
+        case Coder.Method.armThumb: .armThumb
+        case Coder.Method.arm64: .arm64
+        case Coder.Method.ppc: .ppc
+        case Coder.Method.sparc: .sparc
+        case Coder.Method.ia64: .ia64
+        case Coder.Method.riscv: .riscv
+        case Coder.Method.swap2: .swap2
+        default: .swap4
+        }
+        self.init(kind: kind, startOffset: start)
     }
 }

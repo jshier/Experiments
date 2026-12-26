@@ -8,6 +8,28 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-25: LZMA's literals start before the byte before them ends (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+LZMA was level with or 3–7% behind 7-Zip 26.06's assembly loop. Cycles a byte in a probe of the old and new loops side by side, one core:
+
+| | Before | After |
+|---|--:|--:|
+| Text | 26.0 | **22.3** (−14%) |
+| Random bytes | 82 | **72** (−12%) |
+| Programs | **10.5** | 10.7 (+2%) |
+
+Whole archives (`Native7z/RESULTS.md`, same date): 0.93–0.97 of `7zz`'s speed before, 1.02–1.05 now.
+
+- The range decoder is one chain: shift, multiply, subtract, select, about 6 cycles a bit, and nothing else matters while it's the longest. What was on it and needn't be:
+  - The next literal's tree is chosen by the last byte's three high bits (lc 3), which are known after its third bit. Taken there, the next tree's address doesn't wait for the last five.
+  - After a match, the byte before the next literal is read from where the match was copied from, not from what was just stored.
+  - Whether to normalize is a branch at the next step's start (taken once in several bits, and predicted), not a select on the chain.
+- LLVM folded `code - bound` back into the comparison and made it wait for the select. An empty `asm` statement (`optimizerBarrier`, Bytes) hides the value: no instruction, one cycle a bit.
+- No gain, not kept: trees unrolled bit by bit, normalizing after every bit, a first copy of 32 bytes, the state by `max`.
+- `Decompressor.decompressStart(_:count:into:)`: the first bytes of a raw LZMA2 or Brotli stream, without the 2 MiB (a chunk) or 256 KiB (the window's room) the other calls decode at
+  least, 1.4 to 1.7 ms. Native7z looks at the start of every block a filter follows: 48 ms before anything was decoded in an archive of 36 Brotli chunks, whose whole test went from
+  97 to 49 ms.
+
 ## 2026-12-25: `X86Calls` finds opcodes for 7z too (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7–17 from another agent: counts only)
 
 `X86Calls.next` (E8, E9) and `nextBranch` (0F 8x too) are public, for Native7z; RAR's and LZX's `forEach` goes from one `next` to the next. E8 and E9 are

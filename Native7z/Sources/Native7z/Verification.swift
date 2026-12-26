@@ -10,7 +10,7 @@ enum SevenZipVerifier {
     struct Worker {
         let decoder: FolderDecoder
         /// The decoder for a split folder's runs.
-        let block = RunDecoder(readsWhole: true)
+        let block: RunDecoder
         let buffer = RawStorage(byteCount: 1 << 20)
         var failures: [SevenZipExtractionFailure] = []
         /// The runs' results, for ``combine(_:items:pieces:pieceCRCs:index:archive:)``.
@@ -37,11 +37,13 @@ enum SevenZipVerifier {
         /// The folder's entries (indices into ``FolderEntries/all``) with bytes in the run: all of a whole folder's.
         let entries: Range<Int>
         /// How a run is decoded.
-        let format: RunFormat?
+        let chain: RunChain?
         /// The decoder memory it takes from the budget: 0 for a model small enough to keep.
         let budgeted: Int
         /// The folder's first item (``SevenZipExtractionOptions/beforeVerify`` is called once a folder).
         let isFirst: Bool
+        /// For a staged folder: its index in ``Plan/staged``, and the feeds of the ``Stages`` made of them.
+        var stage: Int?
     }
 
     /// A run's result: the CRC of each of its entries' bytes in it, in order, up to the error that stopped it (its
@@ -58,26 +60,34 @@ enum SevenZipVerifier {
     @concurrent
     static func verify(_ archive: ArchiveStorage, options: SevenZipExtractionOptions) async throws(SevenZipError) -> [SevenZipExtractionFailure] {
         let index = FolderEntries(archive)
-        let (items, splitFolders) = plan(archive, index: index, options: options)
+        let (items, splitFolders, staged) = plan(archive, index: index, options: options)
+        let stages = Stages(staged, archive, options: options, into: .memory)
         // Models too large to keep take their share first (in the workers' arrival order: each item decodes alone, so
         // no order is owed), and are freed after their item. Made only if an item needs it.
-        let budget = items.contains { $0.budgeted > 0 } ? AsyncByteBudget(capacity: options.decoderMemory) : nil
+        let budget = stages != nil || items.contains { $0.budgeted > 0 } ? AsyncByteBudget(capacity: options.decoderMemory / (stages == nil ? 1 : 2)) : nil
         let beforeVerify = options.beforeVerify
         // Workers by the work: no more than the items, nor one per MiB they decode to (each worker makes its own coders
         // and a 1 MiB buffer). One per 256 KiB halved small archives' wall time for 44–47% more CPU and 3.4x the
         // syscalls: declined (RESULTS.md, 2026-12-12).
         let memory = items.reduce(0) { $0 + $1.budgeted }
         let workers = min(options.decoders(into: .memory, items: items.count, memory: memory), max(1, items.count), 1 + index.bytes >> 20)
+        async let firstStage: Void? = stages?.run(archive, options: options, readsWhole: true)
         let results = await forEachClaimed(
-            items.count, workers: workers, state: { Worker(decoder: FolderDecoder(archive: archive, readsWhole: true)) },
-            onCancel: { budget?.close() }
+            items.count, workers: workers, state: { Worker(decoder: FolderDecoder(archive: archive, readsWhole: true), block: RunDecoder(archive: archive, readsWhole: true)) },
+            onCancel: {
+                budget?.close()
+                stages?.stop()
+            }
         ) { position, worker in
+            let item = items[position]
+            let feed = item.stage.map { stages!.feeds[$0] }
+            // Whatever becomes of the item, the runs it reads don't wait for it.
+            defer { feed?.finish() }
             // Every item is claimed after cancellation too: each one left is noted unchecked, at once.
             guard !Task.isCancelled else {
                 worker.cancelled = true
                 return
             }
-            let item = items[position]
             if item.isFirst, let beforeVerify { await beforeVerify(item.folder) }
             if item.budgeted > 0, let budget {
                 guard await budget.acquire(bytes: item.budgeted) else {
@@ -86,7 +96,7 @@ enum SevenZipVerifier {
                     return
                 }
             }
-            if !verify(item, at: position, index: index, archive: archive, worker: &worker) { worker.cancelled = true }
+            if await !verify(item, at: position, feed: feed, budget: budget, index: index, archive: archive, worker: &worker) { worker.cancelled = true }
             if item.budgeted > 0, let budget {
                 worker.releaseMemory()
                 budget.release(item.budgeted)
@@ -94,7 +104,8 @@ enum SevenZipVerifier {
         } finish: { worker in
             (failures: worker.failures, pieces: worker.pieces, pieceCRCs: worker.pieceCRCs, cancelled: worker.cancelled)
         }
-        options.decoderMemoryHeld?(budget?.largestHeld ?? 0)
+        await firstStage
+        options.decoderMemoryHeld?((budget?.largestHeld ?? 0) + (stages?.largestHeld ?? 0))
         guard !results.contains(where: \.cancelled) else { throw .cancelled }
         var failures: [SevenZipExtractionFailure] = []
         for result in results {
@@ -120,11 +131,14 @@ enum SevenZipVerifier {
     }
 
     /// The items, in archive order, and the ranges of them that are split folders' runs (one range a folder).
-    static func plan(_ archive: ArchiveStorage, index: FolderEntries, options: SevenZipExtractionOptions) -> (items: [Item], splitFolders: [Range<Int>]) {
+    static func plan(_ archive: ArchiveStorage, index: FolderEntries, options: SevenZipExtractionOptions) -> (
+        items: [Item], splitFolders: [Range<Int>], staged: [(index: Int, staged: ExtractionLayout.Staged)]
+    ) {
         let database = archive.database
         let keptMemory = options.keptMemory
         var items: [Item] = []
         var splitFolders: [Range<Int>] = []
+        var staged: [(index: Int, staged: ExtractionLayout.Staged)] = []
         items.reserveCapacity(index.foldersWithData)
         // A folder no entry reads (a hostile header's) isn't decoded.
         for folderIndex in database.folders.indices where index.count(folderIndex) > 0 {
@@ -139,11 +153,17 @@ enum SevenZipVerifier {
             } catch {
                 decodable = false
             }
-            guard decodable, let split = ExtractionLayout.independentRuns(folder, in: archive, size: size, minimumSegment: options.minimumSegment) else {
-                let memory = FolderDecoder.memory(of: folder, in: archive)
+            guard decodable, let split = ExtractionLayout.independentRuns(folder, in: archive, size: size, minimumSegment: options.leastRun(of: size, into: .memory)) else {
+                // Staged, unless its other coders take a share of the budget: one waiting for it could keep the runs of another from being read.
+                let found = decodable ? ExtractionLayout.stagedRuns(folder, in: archive, end: size, minimumSegment: options.leastRun(of: size, into: .memory)) : nil
+                let rest = found.map { FolderDecoder.memory(of: folder, in: archive, except: $0.coder) }
+                let isStaged = rest.map { $0.model <= keptMemory } ?? false
+                let memory = isStaged ? rest! : FolderDecoder.memory(of: folder, in: archive)
+                let stage = isStaged ? staged.count : nil
+                if isStaged { staged.append((folderIndex, found!)) }
                 items.append(Item(
-                    folder: folderIndex, run: ExtractionLayout.Run(output: 0..<size, packed: nil), entries: entries, format: nil,
-                    budgeted: memory.model > keptMemory ? memory.total : 0, isFirst: true
+                    folder: folderIndex, run: ExtractionLayout.Run(output: 0..<size, packed: nil), entries: entries, chain: nil,
+                    budgeted: memory.model > keptMemory ? memory.total : 0, isFirst: true, stage: stage
                 ))
                 continue
             }
@@ -167,13 +187,13 @@ enum SevenZipVerifier {
                 }
                 let memory = FolderDecoder.memory(of: folder, in: archive, output: run.output.count)
                 items.append(Item(
-                    folder: folderIndex, run: run, entries: first..<max(first, last), format: split.format,
+                    folder: folderIndex, run: run, entries: first..<max(first, last), chain: split.chain,
                     budgeted: memory.model > keptMemory ? memory.total : 0, isFirst: number == 0
                 ))
             }
             splitFolders.append(firstItem..<items.count)
         }
-        return (items, splitFolders)
+        return (items, splitFolders, staged)
     }
 
     /// Where an entry's bytes end in its folder's output.
@@ -185,7 +205,9 @@ enum SevenZipVerifier {
     /// ``combine(_:items:pieces:pieceCRCs:index:archive:)``.
     ///
     /// - Returns: `false` if the task was cancelled before the item was checked (its results so far are dropped).
-    private static func verify(_ item: Item, at position: Int, index: FolderEntries, archive: ArchiveStorage, worker: inout Worker) -> Bool {
+    private nonisolated(nonsending) static func verify(
+        _ item: Item, at position: Int, feed: StageFeed?, budget: AsyncByteBudget?, index: FolderEntries, archive: ArchiveStorage, worker: inout Worker
+    ) async -> Bool {
         // Taken from the worker, so the array has one reference and keeps its capacity.
         var crcs: [UInt32] = []
         swap(&crcs, &worker.crcs)
@@ -193,15 +215,35 @@ enum SevenZipVerifier {
         crcs.removeAll(keepingCapacity: true)
         var error: SevenZipError?
         do throws(SevenZipError) {
-            let stream: any ByteStream = if let packed = item.run.packed, let format = item.format {
-                try worker.block.start(format, archive.parts, packed: packed, size: item.run.output.count)
+            let runs = feed.map { RunFeed($0) }
+            let stream: FolderStream = if let chain = item.chain {
+                try worker.block.start(chain, item.run)
             } else {
-                try worker.decoder.start(item.folder)
+                try worker.decoder.start(item.folder, feed: runs.map { (feed!.coder, $0) })
             }
-            try checksum(item, stream: stream, index: index, archive: archive, buffer: worker.buffer, into: &crcs)
+            try await checksum(item, stream: stream, runs: runs, index: index, archive: archive, buffer: worker.buffer, into: &crcs)
         } catch let stopped {
             if stopped == .cancelled { return false }
             error = stopped
+            if let feed, let budget {
+                // What a run decoded before what stopped it went with its chunk, up to 2 MiB of files that are intact: decoded again in one piece, to say which
+                // aren't. (Waiting for the budget here is safe: whoever has some waits for nothing.)
+                feed.finish()
+                let memory = FolderDecoder.memory(of: archive.database.folders[item.folder], in: archive).total
+                guard await budget.acquire(bytes: memory) else { return false }
+                defer {
+                    worker.releaseMemory()
+                    budget.release(memory)
+                }
+                crcs.removeAll(keepingCapacity: true)
+                error = nil
+                do throws(SevenZipError) {
+                    try await checksum(item, stream: worker.decoder.start(item.folder), runs: nil, index: index, archive: archive, buffer: worker.buffer, into: &crcs)
+                } catch let stopped {
+                    if stopped == .cancelled { return false }
+                    error = stopped
+                }
+            }
         }
         if item.run.packed != nil {
             let start = worker.pieceCRCs.count
@@ -229,9 +271,9 @@ enum SevenZipVerifier {
     /// order.
     ///
     /// - Throws: What stopped it (``SevenZipError/cancelled`` included): the entries from `crcs.count` on are unchecked.
-    private static func checksum(
-        _ item: Item, stream: any ByteStream, index: FolderEntries, archive: ArchiveStorage, buffer: RawStorage, into crcs: inout [UInt32]
-    ) throws(SevenZipError) {
+    private nonisolated(nonsending) static func checksum(
+        _ item: Item, stream: FolderStream, runs: RunFeed?, index: FolderEntries, archive: ArchiveStorage, buffer: RawStorage, into crcs: inout [UInt32]
+    ) async throws(SevenZipError) {
         var position = item.run.output.lowerBound
         for slot in item.entries {
             let entry = archive.entries[index.all[slot]]
@@ -246,9 +288,10 @@ enum SevenZipVerifier {
                 // A buffer at a time: a large folder stops soon after its task is cancelled.
                 if Task.isCancelled { throw .cancelled }
                 let count = min(remaining, buffer.byteCount)
+                await runs?.prepare(count)
                 // Unsafe: the buffer's bytes, to decode into. Safe: `count` is within it, and the worker owns it.
                 let read = try unsafe buffer.withOutputRawSpan(overwriting: 0..<count) { output throws(SevenZipError) -> Int in
-                    while output.freeCapacity > 0, try stream.read(into: &output) {}
+                    try stream.fill(&output)
                     return output.byteCount
                 }
                 guard read == count else { throw .decoding(.insufficientData, "") }
@@ -350,14 +393,14 @@ enum SevenZipVerifier {
 
     /// Decodes `count` bytes of `stream` into `buffer` and drops them (also the contents reads' way past unselected
     /// entries).
-    static func skip(_ count: Int, stream: any ByteStream, buffer: RawStorage) throws(SevenZipError) {
+    static func skip(_ count: Int, stream: FolderStream, buffer: RawStorage) throws(SevenZipError) {
         var remaining = count
         while remaining > 0 {
             if Task.isCancelled { throw .cancelled }
             let chunk = min(remaining, buffer.byteCount)
             // Unsafe: the buffer's bytes, to decode into. Safe: `chunk` is within it, and the worker owns it.
             let read = try unsafe buffer.withOutputRawSpan(overwriting: 0..<chunk) { output throws(SevenZipError) -> Int in
-                while output.freeCapacity > 0, try stream.read(into: &output) {}
+                try stream.fill(&output)
                 return output.byteCount
             }
             guard read == chunk else { throw .decoding(.insufficientData, "") }

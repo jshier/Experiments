@@ -86,6 +86,27 @@ struct InteropTests {
         }
     }
 
+    /// `-n` and `-k` where the server sends: swerf's sends exactly what iperf3's does over one stream, whole blocks. (Over several iperf3's sends a few more, as each of
+    /// its threads looks for itself.)
+    @Test(arguments: ["-n 10000001 -l 3000", "-n 4M", "-k 1000 -l 3000"].flatMap { goal in ["-R", "-R -P 4", "--bidir", "--bidir -P 4"].map { "\(goal) \($0)" } }, Pair.allCases)
+    func `so many, sent by the server`(command: String, pair: Pair) throws {
+        let (client, server) = try pair.paths(), isWhole = command.contains("-n 4M"), block: Int64 = isWhole ? 128 << 10 : 3000
+        let expected: Int64 = isWhole ? 4 << 20 : command.contains("-n") ? 10_002_000 : 3_000_000
+        let outcome = try run(client, server, command.split(separator: " ").map(String.init))
+        #expect(outcome.client.exitCode == 0 && outcome.server.exitCode == 0 && outcome.json["error"] == nil)
+        let end = try #require(outcome.json["end"]), isBidirectional = command.contains("--bidir")
+        let sent = try #require(end[isBidirectional ? "sum_sent_bidir_reverse" : "sum_sent"]?["bytes"]?.integer)
+        let received = try #require(end[isBidirectional ? "sum_received_bidir_reverse" : "sum_received"]?["bytes"]?.integer)
+        // (iperf3's client ends once either direction is done.)
+        if pair == .iperf3ToSwerf, isBidirectional { #expect(sent <= expected) } else if pair == .swerfToIperf3 { #expect(sent >= expected && sent <= expected + 128 * block) } else { #expect(sent == expected) }
+        // (swerf's is done with the last byte that was asked for, iperf3's with a whole block.)
+        #expect(received <= sent && (received > expected - block || pair == .iperf3ToSwerf && isBidirectional), "\(received) of \(sent)")
+        if isBidirectional {
+            let own = try #require(end["sum_sent"]?["bytes"]?.integer)
+            #expect(pair == .iperf3ToSwerf ? own <= expected + 128 * block : own == expected)
+        }
+    }
+
     // MARK: Reports as JSON
 
     /// The paths of every value there is: `end.streams[].sender.bytes`, with its kind.
@@ -232,6 +253,31 @@ struct InteropTests {
     }
 
     // MARK: Interrupted
+
+    /// `^C` with somebody who reads: the whole report is there, as JSON too, which is written after the signal.
+    @Test(arguments: [true, false]) func `interrupted, as JSON`(isClient: Bool) throws {
+        let swerf = try #require(Programs.swerf), port = try #require(Socket.freePort()), told = ["-i", "0.1", "--forceflush"]
+        let server = try Program(swerf, ["-s", "-p", "\(port)"] + (isClient ? told : ["-J"]))
+        // (One that reports as JSON doesn't say when it listens: until then nobody's there.)
+        if isClient { try #require(server.wait(for: "Server listening")) } else { while Socket.connected(SOCK_STREAM, to: UInt16(port)) == nil {} }
+        let command = ["-c", "127.0.0.1", "-p", "\(port)", "-t", "60", "-b", "10M", "-P", "20"] + (isClient ? ["-J"] : told)
+        var client = try Program(swerf, command)
+        // The other one says when it's running. (A server may be busy still with whoever asked whether it's there.)
+        while !(isClient ? server : client).wait(for: "bits/sec", count: 2) {
+            try #require(!isClient && client.finish().errors.contains("busy"))
+            client = try Program(swerf, command)
+        }
+        (isClient ? client : server).send(SIGINT)
+        let result = (isClient ? client : server).finish()
+        #expect(result.exitCode == 0)
+        if isClient { server.send(SIGINT) }
+        _ = (isClient ? server : client).finish()
+        // (A server's first report is about whoever asked.)
+        let text = result.output.range(of: "\n{\n", options: .backwards).map { String(result.output[$0.lowerBound...]) } ?? result.output
+        let report = try JSONValue(parsing: Array(text.utf8).span.bytes)
+        #expect(report["end"]?["streams"]?.array?.count == 20)
+        #expect(report["error"]?.string?.hasSuffix("has terminated by signal Interrupt: 2(2)") == true)
+    }
 
     /// `^C` at either end: both tell what there is, and why.
     @Test(arguments: Pair.allCases, [true, false]) func interrupted(pair: Pair, isClient: Bool) throws {

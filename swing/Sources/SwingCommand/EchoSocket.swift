@@ -3,7 +3,7 @@ internal import Darwin
 internal import SwingCore
 
 /// The socket that packets go through: ICMP's own kind for everybody, or a raw one for root.
-struct EchoSocket: ~Copyable {
+package struct EchoSocket: ~Copyable {
     let descriptor: Int32
     private var destination = SocketAddress(v4: in_addr(), port: 0)
     private var isConnected = false
@@ -13,28 +13,27 @@ struct EchoSocket: ~Copyable {
     private var control: [UInt32] = []
 
     /// - Returns: `nil` with `errno`.
-    init?(isRoot: Bool) {
-        descriptor = socket(AF_INET, isRoot ? SOCK_RAW : SOCK_DGRAM, IPPROTO_ICMP)
-        guard descriptor >= 0 else { return nil }
+    package init?(isRoot: Bool) {
+        // (Not in `descriptor` until it's one: `deinit` would close it, and `errno` would tell of that.)
+        let opened = Darwin.socket(AF_INET, isRoot ? SOCK_RAW : SOCK_DGRAM, IPPROTO_ICMP)
+        guard opened >= 0 else { return nil }
+        descriptor = opened
     }
 
     deinit { close(descriptor) }
 
     @discardableResult
-    private func set<Value>(_ level: Int32, _ option: Int32, _ value: Value) -> Bool {
-        withUnsafeBytes(of: value) { bytes in
-            // Unsafe: `setsockopt` reads the value. Safe: it's given its size.
-            unsafe setsockopt(descriptor, level, option, bytes.baseAddress!, socklen_t(bytes.count)) == 0
-        }
+    private func set(_ level: Int32, _ option: Int32, _ value: Int32) -> Bool { SocketOptions.set(descriptor, level, option, value) }
+
+    private func require(_ isDone: Bool, _ name: String) throws(PingFailure) {
+        guard isDone else { throw .system("setsockopt\(name)") }
     }
 
-    private func require<Value>(_ level: Int32, _ option: Int32, _ value: Value, _ name: String) throws(PingFailure) {
-        guard set(level, option, value) else { throw .system("setsockopt\(name)") }
-    }
+    /// An option of IP's that isn't an `int`.
+    private func setIP(_ option: Int32, bytesOf value: some BitwiseCopyable) -> Bool { SocketOptions.setValue(descriptor, IPPROTO_IP, option, bytesOf: value) }
 
     func bind(_ source: in_addr) throws(PingFailure) {
-        // Unsafe: `bind` reads the address. Safe: it comes with its size.
-        guard unsafe SocketAddress(v4: source, port: 0).withAddress({ unsafe Darwin.bind(descriptor, $0, $1) }) == 0 else { throw .system("bind", 1) }
+        guard SocketAddress(v4: source, port: 0).bind(descriptor) else { throw .system("bind", 1) }
     }
 
     /// Sets the socket up as the options say, in ping's order.
@@ -44,8 +43,8 @@ struct EchoSocket: ~Copyable {
         self.destination = SocketAddress(v4: destination, port: 0)
         let isOn: Int32 = 1
         set(SOL_SOCKET, DatagramReceiver.SystemOption.receivesFromAnyInterface, isOn)
-        if interfaceIndex != 0 { try require(IPPROTO_IP, IP_BOUND_IF, interfaceIndex, "(IP_BOUND_IF)") }
-        if options.noCellular { try require(IPPROTO_IP, DatagramReceiver.SystemOption.excludesCellular, isOn, "(IP_NO_IFT_CELLULAR)") }
+        if interfaceIndex != 0 { try require(SocketOptions.bind(descriptor, AF_INET, toInterface: interfaceIndex), "(IP_BOUND_IF)") }
+        if options.noCellular { try require(set(IPPROTO_IP, DatagramReceiver.SystemOption.excludesCellular, isOn), "(IP_NO_IFT_CELLULAR)") }
         if options.debug { set(SOL_SOCKET, SO_DEBUG, isOn) }
         if options.dontRoute { set(SOL_SOCKET, SO_DONTROUTE, isOn) }
         try setServices(services, warn)
@@ -53,16 +52,15 @@ struct EchoSocket: ~Copyable {
             try header = makeHeader(options, to: destination, from: source)
             set(IPPROTO_IP, IP_HDRINCL, isOn)
         }
-        if options.dontFragment, !isRoot { try require(IPPROTO_IP, IP_DONTFRAG, isOn, " IP_DONTFRAG") }
-        if let ttl = options.ttl { try require(IPPROTO_IP, IP_TTL, ttl, " IP_TTL") }
-        if options.noLoop { try require(IPPROTO_IP, IP_MULTICAST_LOOP, UInt8(0), " IP_MULTICAST_LOOP") }
-        if let ttl = options.multicastTTL { try require(IPPROTO_IP, IP_MULTICAST_TTL, UInt8(ttl), " IP_MULTICAST_TTL") }
-        if let interface = options.multicastInterface { try require(IPPROTO_IP, IP_MULTICAST_IF, interface, " IP_MULTICAST_IF") }
+        if options.dontFragment, !isRoot { try require(set(IPPROTO_IP, IP_DONTFRAG, isOn), " IP_DONTFRAG") }
+        if let ttl = options.ttl { try require(set(IPPROTO_IP, IP_TTL, ttl), " IP_TTL") }
+        if options.noLoop { try require(setIP(IP_MULTICAST_LOOP, bytesOf: UInt8(0)), " IP_MULTICAST_LOOP") }
+        if let ttl = options.multicastTTL { try require(setIP(IP_MULTICAST_TTL, bytesOf: UInt8(ttl)), " IP_MULTICAST_TTL") }
+        if let interface = options.multicastInterface { try require(setIP(IP_MULTICAST_IF, bytesOf: interface), " IP_MULTICAST_IF") }
         // (By the clock that nobody sets, unlike ping's `SO_TIMESTAMP`.)
         guard DatagramBatch.enableArrivalTimes(descriptor) else { throw .system("setsockopt SO_TIMESTAMP") }
         if options.connect {
-            // Unsafe: `connect` reads the address. Safe: it comes with its size.
-            guard unsafe self.destination.withAddress({ unsafe Darwin.connect(descriptor, $0, $1) }) == 0 else { throw .system("connect") }
+            guard self.destination.connect(descriptor) else { throw .system("connect") }
             isConnected = true
         }
     }
@@ -79,7 +77,7 @@ struct EchoSocket: ~Copyable {
         for service in services {
             switch service {
             case .sendsWithMessage: isWithMessage = true
-            case .receivesWithMessage: set(SOL_SOCKET, DatagramReceiver.SystemOption.receivesTrafficClass, Int32(1))
+            case .receivesWithMessage: set(SOL_SOCKET, DatagramReceiver.SystemOption.receivesTrafficClass, 1)
             case let .trafficClass(value): trafficClass = value
             // (Instead of the class that's there without being asked for; `-k` after it counts again.)
             case let .serviceType(value): (serviceType, trafficClass) = (value, -1)

@@ -61,15 +61,17 @@ extension TransferWorker {
         // somebody gave its size.)
         var gathering = GatheredReceiving(limits: streams.map { stream in
             guard plan.isDatagrams || plan.windowByteCount > 0 else { return GatheredReceiving.largest }
-            return min((Sockets.get(stream.descriptor, SOL_SOCKET, SO_RCVBUF) ?? 0) / 4, GatheredReceiving.largest)
+            return min(Int(SocketOptions.value(stream.descriptor, SOL_SOCKET, SO_RCVBUF) ?? 0) / 4, GatheredReceiving.largest)
         })
-        var isOpen = [Bool](repeating: true, count: streams.count)
+        var isOpen = [Bool](repeating: true, count: streams.count), openCount = streams.count
         for stream in streams { queue.watchReading(stream.descriptor, true) }
 
         func serve(_ index: Int, wasFull: Bool) {
             guard isOpen[index] else { return }
             guard let byteCount = take(index) else {
                 isOpen[index] = false
+                openCount -= 1
+                if openCount == 0 { control.finishWorker() }
                 queue.watchReading(streams[index].descriptor, false)
                 // (Nothing is waited for any more.)
                 _ = gathering.didServe(index, byteCount: 0, wasFull: wasFull, at: now())

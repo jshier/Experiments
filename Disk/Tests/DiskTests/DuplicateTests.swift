@@ -728,6 +728,32 @@ import Testing
         #expect(report.duplicatesDropped == 1 && report.failures.count == 1, "\(report.failures)")
     }
 
+    /// A target that's too long is an error that names the link, listed or thrown (where nothing else says which it was).
+    @Test(arguments: [false, true]) func aTargetThatIsTooLong(stopsOnFirstFailure: Bool) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let destination = try Destination(directory.filePath("out"))
+        defer { destination.close() }
+        var settings = duplicateSettings(.keepLast)
+        settings.stopsOnFirstFailure = stopsOnFirstFailure
+        let expected = DiskError.invalidMetadata("a link target of 5000 bytes, d/link")
+        do {
+            let report = try await Extraction.run(into: destination, source: GatedSource([]), settings: settings) { (planner: inout Planner<GatedSource>) throws(DiskError) in
+                try withPath("d/link") { path throws(DiskError) in _ = try planner.symbolicLink(path, target: Array(repeating: 0x61 as UInt8, count: 5_000).span.bytes) }
+            }
+            #expect(!stopsOnFirstFailure)
+            let failure = try #require(report.failures.first)
+            #expect(report.failures.count == 1 && failure.path == "d/link")
+            guard case .disk(expected) = failure.error else {
+                Issue.record("\(failure.error)")
+                return
+            }
+        } catch {
+            // (Wrapped, as the error of the extraction.)
+            #expect(stopsOnFirstFailure && "\(error)".contains("\(expected)"), "\(error)")
+        }
+    }
+
     // Injected failures: debug builds only.
     #if DEBUG
     /// The probe directory made but not opened (out of descriptors) is removed, and its failure names the destination,

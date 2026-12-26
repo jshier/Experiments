@@ -48,7 +48,7 @@ public struct SystemResources: Sendable, Hashable {
             self.speed = speed
         }
 
-        /// An efficiency core's speed: on an M3 Ultra its 8 add what 3.1 (LZMA) to 3.5 (RAR5) performance cores do.
+        /// An efficiency core's speed: on an M3 Ultra its 8 add what 3.1 (LZMA) to 3.5 (RAR5) performance cores do; on an M1 Max its 2 what 1 does (LZMA2).
         static let efficiencySpeed = 0.4
         /// A performance core's below the fastest level (an M5 Pro's or Max's). Assumed, not measured.
         static let secondPerformanceSpeed = 0.7

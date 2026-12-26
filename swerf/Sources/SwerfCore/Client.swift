@@ -40,6 +40,7 @@ package final class Client {
         do throws(TestFailure) {
             try connect()
             try converse()
+            if let failure = test.failure { throw failure }
         } catch {
             if error.code == .interrupted {
                 finishEarly()
@@ -64,7 +65,7 @@ package final class Client {
         test.cookie = ControlConnection.makeCookie()
         try control.write(test.cookie, .sendingCookie)
 
-        let segment = Sockets.get(descriptor, IPPROTO_TCP, TCP_MAXSEG) ?? 0
+        let segment = Int(SocketOptions.value(descriptor, IPPROTO_TCP, TCP_MAXSEG) ?? 0)
         if 1...65507 ~= segment { test.segmentByteCount = segment } else { test.tell(.warning("Ignoring nonsense TCP MSS \(segment)")) }
         // What the control connection's path takes in one packet, a datagram's does too.
         if test.settings.isDatagrams, test.settings.blockByteCount == 0 {
@@ -163,6 +164,7 @@ package final class Client {
     /// The test is over, by time or by what's been moved.
     private func end(_ control: ControlConnection) throws(TestFailure) {
         test.stopTimers()
+        test.failure = test.shortfall
         test.stopWorkers(senders: true, receivers: false)
         // Of a number of bytes, every one is to be counted at the other end too.
         let isCounted = test.settings.byteCount > 0 || test.settings.blockCount > 0 || options.local.file != nil

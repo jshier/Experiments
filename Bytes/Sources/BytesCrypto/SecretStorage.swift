@@ -115,10 +115,15 @@ public final class SecretBox<Value: BitwiseCopyable & Sendable>: @unchecked Send
 public func eraseDeadStack(depth: Int = 1 << 14) {
     // What's further down first, from another frame below this one. (Then this one's room, so that it isn't a tail call, which would come back to it.)
     if depth > 1 << 14 { eraseDeadStack(depth: depth &- (1 << 14)) }
-    // (Vectors: in a debug build an array of bytes would take a while to fill.)
-    var room = InlineArray<1024, SIMD16<UInt8>>(repeating: SIMD16(repeating: 0))
-    // As far as the compiler knows this reads it: what's written above stays.
-    secureZero(&room)
+    // The room is written once, by a store the optimizer has to keep. (An array of zeros given to `secureZero` was written twice.)
+    let room = InlineArray<1024, SIMD16<UInt8>> { output in
+        // Unsafe: the array's own memory. Safe: used within the closure, all of it written, and zeros are vectors.
+        unsafe output.withUnsafeMutableBufferPointer { buffer, count in
+            unsafe secureZero(UnsafeMutableRawBufferPointer(buffer))
+            count = buffer.count
+        }
+    }
+    _ = room
 }
 
 /// Calls `body`, then clears the stack it used, also when it throws: for an operation on a secret, as its outermost call.

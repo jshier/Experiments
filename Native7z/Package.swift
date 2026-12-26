@@ -63,6 +63,8 @@ let package = Package(
                 // `.diskLifetimes`.
                 .product(name: "DiskTesting", package: "Disk"),
                 .product(name: "Bytes", package: "Bytes"),
+                // Machines described to it.
+                .product(name: "BytesAsync", package: "Bytes"),
                 .product(name: "BytesCrypto", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesTesting", package: "Bytes"),
@@ -70,6 +72,12 @@ let package = Package(
             // The generator and its notes (the archives are in TestData/native7z-formats).
             exclude: ["Fixtures"],
             swiftSettings: testSettings
+        ),
+        // Native7z as a program, timed against `7zz` (`./compare`).
+        .executableTarget(
+            name: "SevenZipDriver",
+            dependencies: ["Native7z", .product(name: "Disk", package: "Disk")],
+            swiftSettings: [.swiftLanguageMode(.v6), .enableUpcomingFeature("NonisolatedNonsendingByDefault")]
         ),
         .executableTarget(
             name: "Native7zBenchmarks",

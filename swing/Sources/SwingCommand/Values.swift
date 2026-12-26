@@ -1,20 +1,11 @@
+internal import BytesCommandLine
+internal import BytesSockets
 internal import Darwin
 
 /// Options' values as ping reads them: with C's functions, and so with all that those take (` 5`, `+5`, `0x10`, `010`, `-1` as the largest number).
 enum Values {
-    /// Reads a number, and says whether that's all there was.
-    private static func read<Number>(_ text: String, _ convert: (UnsafePointer<CChar>, inout UnsafeMutablePointer<CChar>?) -> Number) -> (number: Number, isWhole: Bool) {
-        text.withCString { start in
-            var end: UnsafeMutablePointer<CChar>?
-            let number = unsafe convert(start, &end)
-            // Unsafe: C tells where the number ends. Safe: that's within the text, which has a zero after it.
-            guard let end = unsafe end else { return (number, false) }
-            return unsafe (number, end != UnsafeMutablePointer(mutating: start) && end.pointee == 0)
-        }
-    }
-
-    // Unsafe: C reads the text. Safe: it ends in a zero.
-    private static func unsigned(_ text: String) -> (number: UInt, isWhole: Bool) { unsafe read(text) { unsafe strtoul($0, &$1, 0) } }
+    /// A number, and whether that's all there was.
+    private static func unsigned(_ text: String) -> (number: UInt, isWhole: Bool) { CNumber.unsigned(text, base: 0).map { ($0.value, $0.rest.isEmpty) } ?? (0, false) }
 
     static func count(_ text: String) throws(PingFailure) -> Int {
         let (number, isWhole) = unsigned(text)
@@ -58,9 +49,7 @@ enum Values {
     }
 
     static func milliseconds(_ text: String, scale: Double) throws(PingFailure) -> Int32 {
-        // Unsafe: as above.
-        let (number, isWhole) = unsafe read(text) { unsafe strtod($0, &$1) }
-        guard isWhole, !(number * scale > Double(Int32.max)) else { throw PingFailure("invalid timing interval: `\(text)'") }
+        guard let (number, rest) = CNumber.double(text), rest.isEmpty, !(number * scale > Double(Int32.max)) else { throw PingFailure("invalid timing interval: `\(text)'") }
         // (As the processor converts: what isn't a number is 0, what's too small the smallest.)
         return number.isNaN ? 0 : Int32(max(number * scale, Double(Int32.min)))
     }
@@ -106,9 +95,7 @@ enum Values {
     private static func number(_ text: String, _ names: [(String, Int32)], _ kind: String) throws(PingFailure) -> Int32 {
         let name = text.lowercased()
         if let known = names.first(where: { $0.0 == name }) { return known.1 }
-        // Unsafe: as above. (`strtol`, and what isn't a number at all is refused for what's after it.)
-        let (number, isWhole) = unsafe read(text) { unsafe strtol($0, &$1, 0) }
-        guard isWhole else { throw PingFailure("bad \(kind): `\(text)'") }
+        guard let (number, rest) = CNumber.signed(text, base: 0), rest.isEmpty else { throw PingFailure("bad \(kind): `\(text)'") }
         return Int32(truncatingIfNeeded: number)
     }
 
@@ -117,15 +104,12 @@ enum Values {
 
     /// The IP header's byte: a DSCP by its name, or any number up to 255.
     static func typeOfService(_ text: String) throws(PingFailure) -> UInt8 {
-        let name = Array(text.lowercased().utf8)
         switch text.lowercased() {
         case "df": return 0
-        case "ef": return 46 << 2
         case "va": return 44 << 2
         default: break
         }
-        if name.count == 3, name.starts(with: "cs".utf8), 0x30...0x37 ~= name[2] { return (name[2] - 0x30) << 5 }
-        if name.count == 4, name.starts(with: "af".utf8), 0x31...0x34 ~= name[2], 0x31...0x33 ~= name[3] { return ((name[2] - 0x30) << 3 | (name[3] - 0x30) << 1) << 2 }
+        if let known = DifferentiatedServices.trafficClass(named: text) { return known }
         let (number, isWhole) = unsigned(text)
         guard isWhole, number <= 255 else { throw PingFailure("invalid TOS: `\(text)'") }
         return UInt8(number)

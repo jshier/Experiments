@@ -100,6 +100,23 @@ import Testing
         #expect(try FileManager.default.contentsOfDirectory(atPath: out.path) == ["z"])
     }
 
+    /// The link's bytes, read for its error, are among those expected: progress ends at its total at most.
+    @Test(arguments: [Damage.wrongCRC, .cutShort]) func isInTheProgressTotal(_ damage: Damage) async throws {
+        let directory = try TemporaryDirectory(prefix: "UnreadableLink", resolvingSymbolicLinks: true)
+        defer { directory.remove() }
+        let archive = try Self.archive(damage, in: directory)
+        defer { archive.close() }
+        var options = ContentOptions()
+        let progress = ExtractionProgress()
+        options.progress = progress
+        var recorder = ContentsLinkRegressionTests.Recorder()
+        try await archive.read(ContentRequest(.selection(.all)), options: options, into: &recorder)
+        // Four files of a byte each, and the target's size as recorded.
+        #expect(progress.expectedBytes == (damage == .wrongCRC ? 5 : 13))
+        #expect(progress.bytes <= progress.expectedBytes, "\(progress.bytes) of \(progress.expectedBytes) bytes")
+        #expect(progress.entries == progress.expectedEntries)
+    }
+
     /// The same archive undamaged: the link is followed.
     @Test func isFollowedWhenItCanBeRead() async throws {
         let directory = try TemporaryDirectory(prefix: "UnreadableLink", resolvingSymbolicLinks: true)

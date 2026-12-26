@@ -184,7 +184,7 @@ extension Parity {
         let expected = exception?.parts ?? []
         let parts = swurl.differences(from: curl)
         // Alike in that neither ended is no success.
-        let isHung = curl.exitCode == ParityProcess.hung || swurl.exitCode == ParityProcess.hung
+        let isHung = curl.exitCode == Program.hung || swurl.exitCode == Program.hung
         let allowsFewer = allowsFewer || exception?.isOccasional ?? false
         guard isHung || (allowsFewer ? !parts.isSubset(of: expected) : parts != expected) else { return }
         var text = "\(name): \(arguments.map { $0.contains(" ") || $0.isEmpty ? "'\($0)'" : $0 }.joined(separator: " "))"
@@ -245,9 +245,9 @@ extension Parity {
         }
 
         // `-q`: no ~/.curlrc, whatever is at home.
-        let result = try ParityProcess.run(
-            program, ["-q"] + arguments.map { fill($0) }, in: "\(root)/work", input: input.map { fill($0) },
-            environment: ["HOME": "\(root)/home", "PATH": "/usr/bin:/bin"].merging(environment.mapValues { fill($0) }) { $1 }, timeout: timeout
+        let result = try Program.run(
+            program, ["-q"] + arguments.map { fill($0) },
+            environment: ["HOME": "\(root)/home", "PATH": "/usr/bin:/bin"].merging(environment.mapValues { fill($0) }) { $1 }, isWholeEnvironment: true, input: input.map { fill($0) }, directory: "\(root)/work", timeout: .milliseconds(timeout)
         )
 
         var outcome = ParityOutcome()
@@ -265,8 +265,8 @@ extension Parity {
             outcome.connections.append(connections.count)
             outcome.requests.append(connections.map { normal(Self.judgingDigests(Self.requests(in: $0, headsOnly: quirks.contains { if case .unreadBody = $0 { true } else { false } }))) })
         }
-        outcome.output = result.output.count < 1 << 16 ? bytes(normal(String(decoding: result.output, as: UTF8.self))) : result.output
-        outcome.messages = messages(normal(Self.judgingDigests(String(decoding: result.errors, as: UTF8.self))))
+        outcome.output = result.outputBytes.count < 1 << 16 ? bytes(normal(result.output)) : result.outputBytes
+        outcome.messages = messages(normal(Self.judgingDigests(result.errors)))
         outcome.files = try Self.tree(root, normal, times: quirks.contains { if case .times = $0 { true } else { false } })
         outcome.exitCode = result.exitCode
         if quirks.contains(where: { if case .unordered = $0 { true } else { false } }) {
@@ -376,90 +376,5 @@ extension Parity {
             let text = contents.count > 1 << 16 ? "\(contents.count) bytes, hash \(contents.hashValue)" : normal(String(decoding: contents, as: UTF8.self))
             return "\(path) \(String(information.st_mode & 0o777, radix: 8))\(times ? " \(information.st_mtimespec.tv_sec)" : ""): \(text)"
         }
-    }
-}
-
-// MARK: - A process
-
-/// Runs a program with its own folder and environment, `posix_spawn`ed: descriptors other tests have open aren't inherited, and
-/// one thread moves all three streams.
-enum ParityProcess {
-    struct Result { var output: [UInt8] = [], errors: [UInt8] = [], exitCode: Int32 = 0 }
-    struct Failure: Error { var call: String, code: Int32 }
-    /// The exit code of a program that had to be stopped.
-    static let hung: Int32 = -9
-
-    /// - Parameter timeout: Milliseconds without a byte in or out after which it's hung, and killed: exit code ``hung``.
-    static func run(_ program: String, _ arguments: [String], in directory: String, input: [UInt8]?, environment: [String: String], timeout: Int32) throws -> Result {
-        var standardInput: [Int32] = [-1, -1], output: [Int32] = [-1, -1], errors: [Int32] = [-1, -1]
-        guard pipe(&output) == 0, pipe(&errors) == 0, input == nil || pipe(&standardInput) == 0 else { throw Failure(call: "pipe", code: errno) }
-        var actions: posix_spawn_file_actions_t?
-        posix_spawn_file_actions_init(&actions)
-        defer { posix_spawn_file_actions_destroy(&actions) }
-        if input == nil { posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0) } else { posix_spawn_file_actions_adddup2(&actions, standardInput[0], 0) }
-        posix_spawn_file_actions_adddup2(&actions, output[1], 1)
-        posix_spawn_file_actions_adddup2(&actions, errors[1], 2)
-        posix_spawn_file_actions_addchdir(&actions, directory)
-        var attributes: posix_spawnattr_t?
-        posix_spawnattr_init(&attributes)
-        defer { posix_spawnattr_destroy(&attributes) }
-        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF))
-        var signals = sigset_t()
-        sigfillset(&signals)
-        posix_spawnattr_setsigdefault(&attributes, &signals)
-
-        var argumentPointers = ([program] + arguments).map { strdup($0) } + [nil]
-        var environmentPointers = environment.map { strdup("\($0)=\($1)") } + [nil]
-        defer { for pointer in argumentPointers + environmentPointers { free(pointer) } }
-        var identifier: pid_t = 0
-        let code = posix_spawn(&identifier, program, &actions, &attributes, &argumentPointers, &environmentPointers)
-        close(output[1])
-        close(errors[1])
-        if input != nil { close(standardInput[0]) }
-        guard code == 0 else { throw Failure(call: "posix_spawn", code: code) }
-
-        var result = Result(), sent = 0, isKilled = false
-        var entries = [
-            pollfd(fd: output[0], events: Int16(POLLIN), revents: 0), pollfd(fd: errors[0], events: Int16(POLLIN), revents: 0),
-            pollfd(fd: standardInput[1], events: Int16(POLLOUT), revents: 0),
-        ]
-        if input != nil {
-            _ = fcntl(standardInput[1], F_SETFL, O_NONBLOCK)
-            _ = fcntl(standardInput[1], F_SETNOSIGPIPE, 1)
-        }
-        while entries[0].fd >= 0 || entries[1].fd >= 0 {
-            if poll(&entries, 3, timeout) == 0 {
-                kill(identifier, SIGKILL)
-                isKilled = true
-            }
-            if entries[2].fd >= 0, entries[2].revents != 0, let input {
-                let count = input[sent...].withUnsafeBytes { write(entries[2].fd, $0.baseAddress, $0.count) }
-                if count > 0 { sent += count }
-                if sent == input.count || count < 0 && errno != EAGAIN {
-                    close(entries[2].fd)
-                    entries[2].fd = -1
-                }
-            }
-            if !read(&entries[0], &result.output) { entries[0].fd = -1 }
-            if !read(&entries[1], &result.errors) { entries[1].fd = -1 }
-        }
-        if entries[2].fd >= 0 { close(entries[2].fd) }
-        close(output[0])
-        close(errors[0])
-        var state: Int32 = 0
-        while waitpid(identifier, &state, 0) < 0, errno == EINTR {}
-        result.exitCode = isKilled ? hung : state & 0x7F == 0 ? state >> 8 & 0xFF : -(state & 0x7F)
-        return result
-    }
-
-    private static func read(_ entry: inout pollfd, _ bytes: inout [UInt8]) -> Bool {
-        guard entry.fd >= 0, entry.revents != 0 else { return true }
-        let room = 64 << 10
-        var isOpen = false
-        bytes += [UInt8](unsafeUninitializedCapacity: room) { buffer, count in
-            count = max(Darwin.read(entry.fd, buffer.baseAddress, room), 0)
-            isOpen = count > 0
-        }
-        return isOpen
     }
 }

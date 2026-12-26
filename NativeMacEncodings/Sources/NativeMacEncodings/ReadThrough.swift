@@ -102,11 +102,8 @@ public extension MacEncodedFile {
         var total = 0
         while decoder.dataRemaining > 0 {
             try checkCancellation()
-            // Unsafe: an output span over the piece buffer. Safe: the buffer outlives it; finalized before it's read.
-            var output = unsafe OutputRawSpan(buffer: piece, initializedCount: 0)
-            let read = try decoder.readData(into: &output, count: pieceSize)
-            // Unsafe: ends the span's use of the buffer. Safe: made over it above.
-            _ = unsafe output.finalize(for: piece)
+            // Unsafe: writes the piece buffer. Safe: it's this call's, and nothing else uses it meanwhile.
+            let read = try unsafe piece.withOutputRawSpan { output throws(MacEncodingError) in try decoder.readData(into: &output, count: pieceSize) }.result
             do {
                 // Unsafe: the bytes just decoded, to `write`. Safe: `read` bytes initialized, the buffer this call's.
                 _ = try unsafe descriptor.writeAll(toAbsoluteOffset: Int64(total), UnsafeRawBufferPointer(rebasing: piece[..<read]))

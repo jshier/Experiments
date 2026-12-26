@@ -7,8 +7,11 @@ before working in it.
 
 Where to look:
 
+- Checking a grammar with 64-bit masks, bit planes, what compiles to lane moves, digits that wrap, generic code that a harness kept from being specialized: "The fastest JSON (2026-12-25)".
+- 7z: cutting a stream that a cipher or a filter is over, planning that runs alone, what a range decoder waits for: "7z against 7-Zip…".
 - Moving bytes through sockets as fast as they go (`NOTE_LOWAT`, `sendmsg_x`), what `kqueue` doesn't see, parsing JSON 16 bytes a step, `mktime`'s repeated hours: "swerf, and
   small items (2026-12-25)".
+- What a review of new network code found (starving streams, hostile numbers, output nobody reads), number parsing that aborts: "The review's fixes (2026-12-25)".
 - Replacing a small tool: feeding the reference's own function made-up inputs, what a signal has to interrupt, what launching costs: "swing: ping in Swift (2026-12-25)".
 - An HTTP client (comparing with curl by a table, state that outlives a response, deadlines against a busy peer, compiler hangs around
   `~Copyable`, Foundation linked unasked): "swurl: curl in Swift in a night (2026-12-23)"; racing QUIC and
@@ -4662,3 +4665,100 @@ macOS' ping (`swing/RESULTS.md`, `swing/ARCHITECTURE.md`).
 - UDP over loopback isn't there yet when `send` returns: a test waits for it.
 - **swift-argument-parser is more than half of a small tool's launch**: 24 of 42 M instructions, Foundation included (ping: 10.7 M; an empty Swift program: 10.3 M).
 - SwiftFormat can break a file that a filtered build doesn't compile: build everything after the last formatting, as the rules say.
+
+## The review's fixes (2026-12-25)
+
+What a review of the week's network and JSON code found, and fixing it (`Writeups/Review-Fixes-Plan-2026-12-25.md`).
+
+Sockets:
+
+- **One stream that never blocks starves the others** if `kevent` is only asked once all are blocked: `-P 4` gave one stream 19 MB and the rest 5,000. Ask in every round, without waiting; it costs nothing measurable. The total had looked right: print each
+  stream's share.
+- **A number from a packet goes into no sum before it's bounded**: two datagrams numbered 2^63 − 1 ended the server.
+- **`poll` calls a named pipe writable when a write to it would still block** (92 bytes free, 100 to write). `O_NONBLOCK` belongs to everybody who has the file open, so a blocked `write` is interrupted instead: a timer with an empty handler and no `SA_RESTART`.
+- **An interrupted `write` that had written something returns a short count, not `EINTR`**: a loop that only looks at signals after `EINTR` misses them.
+- **A connection that was reset before `accept` refuses `setsockopt`** (`EINVAL`), `SO_NOSIGPIPE` too: set it on the listener, whose sockets inherit it.
+- **`setsockopt` given an `Int` passes 8 bytes**, which some options refuse and nobody notices: `SocketOptions.set` takes an `Int32`.
+- **Shutting a stream down early makes iperf3's client spin** until it's killed: leave it open.
+- Set what workers share before the first of them starts.
+- **A buffer that grows on demand makes an allocation gate depend on the scheduler** (22 or 26). Where its largest size is small, start with it.
+
+Numbers and text:
+
+- **`Double(_: String)` isn't safe for a peer's text** (Swift 6.4.4): it stops the process at some valid numbers, halves some near 2^-1021, misrounds ties followed by many zeros, and refuses about 16,384 characters and more. macOS' `strtod` stops too, rarer. BytesJSON
+  has its own exact reader. (No bug report written yet.)
+- Test rounding with expected values that are exact by construction (what's halfway between two doubles), not with another function that has its own faults.
+- **Importing a module for one function links its other types' conformances**: swurl launched 0.3 M instructions slower for BytesJSON's string escaping, which is in Bytes now.
+- Subscripting another value's `InlineArray` in a loop copied all of it each time; a span doesn't.
+
+Secrets:
+
+- **Clear the stack before an `await`, not at the stream's end**: the next stretch may run on another thread, and the first one's stack keeps the keys.
+- `InlineArray(initializingWith:)` with `secureZero` as the initializer clears once; an array of zeros cleared afterwards is written twice.
+
+Measuring:
+
+- `/usr/bin/time -l gtimeout …` counts `gtimeout`'s instructions, not the program's.
+- An estimate isn't a result: clearing 7z's stack less often was to save 20% for many small files, and saves 4%.
+
+## 7z against 7-Zip on everything it writes (2026-12-25; `Native7z/RESULTS.md`, `BytesCompression/RESULTS.md`)
+
+- **Time what a tool writes by default, not only each coder.** Every coder alone was level or faster; 7-Zip's default for a large folder of programs (a filter over LZMA2 blocks) took
+  5 to 6 times 7-Zip's time, because folders were split only when they had one coder. `Native7z/compare` now has every coder plain, encrypted, behind filters, and in blocks.
+- **CBC decryption is random access** (a block needs only the ciphertext before it), so a cipher before a compressor is no reason to decode on one core.
+- **A filter with memory can start anywhere it provably has none.** Aligned ones start at their unit; x86's BCJ after 4 bytes without E8 or E9, Thumb's after a halfword that can't begin a
+  pair, RISC-V's after three. The bytes before that place in a block belong to the run before, which carries them. Test it as a property: any such cut, any bytes, the same output.
+- **Delta and BCJ2 can't**, so what's before them is decoded side by side and they read it in order. Workers of their own, a pool of their own, and folders taken in order keep that free
+  of deadlocks: nobody who holds what another waits for waits for something later.
+- **CPU that adds up and a wall time that doesn't means something runs alone.** Print when each item starts: planning took 45 ms of 155 (the first bytes of each block, whose decoders
+  decode 256 KiB to 2 MiB at the least). `Decompressor.decompressStart` decodes only those.
+- **A chain of dependent instructions is the whole cost of a range decoder.** Look for what waits on its end without needing it: a literal's context is known three bits into the byte.
+  LLVM merges a comparison and a subtraction it finds equal, which puts one on the chain; an empty `asm` (`optimizerBarrier`) keeps them apart.
+- **`time -l` has 10 ms steps**: programs of 50 ms need a clock around them (`Tools/compare-runs` has one now).
+- `span ?? other` doesn't compile with a span in the autoclosure, nor `map` over one's bytes: a loop does. A class's stored `RawStorage` must be bound to a local before its `bytes(_:)`
+  can be kept.
+- **What reads in order is the ceiling on a big machine.** Delta a byte at a time was 0.7 GB/s, invisible with one core and nearly the whole time with ten. Time the in-order part alone (behind Copy), not only the total.
+- **Size units by what the cores do together and by the slowest of them**, not by their count: `SystemResources.decodingUnit(of:decoders:)`. A last unit on an efficiency core takes two and a half times as long.
+- **A test may need more cores than the machine has.** `concurrentPerform` runs at most one iteration a core: a gate waiting for 11 parked workers hung forever on 10 cores (it had only run on 32). Take the count from `Machine.cores`.
+- **A pool that a reader holds parts of needs room for the most it can hold plus the next reservation.** Count with the shortest pieces, not the usual ones: a run's last chunk can be one byte. The hang needed uneven blocks and one or two decoders.
+- **A failure found in a larger unit must be narrowed before it's reported**: a damaged 2 MiB chunk made intact files "corrupt". Decode again in one piece where something failed; good archives pay nothing.
+- One-minute limits fail on a slower machine's full run: async tests take `.ownThreads(timeLimit: .minutes(5))`, and a debug sweep leaves out what has its own test.
+- `find -exec … {} + -exec … {} +` runs the last one first on macOS.
+
+## The fastest JSON (2026-12-25; `JSONComparison/RESULTS.md`, `Writeups/JSON-Plan-2026-12-25.md`)
+
+Speed:
+
+- **A grammar can be checked by masks alone, all tokens of 64 bytes at once.** simdjson finds tokens and then branches on each one. Following runs by an addition (`RunScan`: digits to their end, blanks to the next token) and comparing what's there with
+  what may be there has no branch for a token, so numbers and short strings, which mispredict most, cost the same as anything else. That is the difference between 1.4 and 3 GB/s.
+- **More than about ten masks of a block: transpose it into bit planes** (`InterleavedByteBlock.bitPlanes`) and make each class by logic on 64-bit words. LLVM pushes the operations back through the `uzp`s and ends lane by lane, unless an
+  `optimizerBarrier` on the vectors stands *before* the `uzp`s.
+- **`replacing(with:where:)` and array-literal vectors are made lane by lane** (Swift 6.4.4): masks with `&` and `~`, and `Byte16` literals. That was a third of the time of making values.
+- **`Array(unsafeUninitializedCapacity:)` looks up metadata and asks `malloc` for the size each time**: `Array(exactCount:element:)` allocates as a literal does.
+- **A harness can keep generic code from being specialized.** Types handed over as `any P.Type` made swift-serialization's generated code run through witness tables, at half to a third of its speed. Name the concrete type where it's decoded, as a program would.
+- Measure every use, not the one that looks best: finding values was level with simdjson, reading them all afterwards (`walk`) 30% behind, since simdjson converts while it parses.
+
+Wrong answers that the usual texts never showed:
+
+- **A number that is 0 modulo 2^64 isn't 0**: 60 and more zeros after a digit wrap to it. Test the digits for zero, not the product.
+- **Smart shifts change direction for a negative count**: `~0 << (offset - block)` lost backslashes late in a block. Clamp the count, or use masking shifts.
+- **A small string made from raw bits must be valid UTF-8**, also in a mode that repairs text: repair all of it first, then make strings.
+- **Reading a whole number by way of a `Double` changes it past 2^53** (`123456789012345678.0`), and rounding to `Double` and then to `Float` can round twice, for subnormal floats at other bits than for the rest.
+- **`-0` is a double of its own** even where integers have a fast path.
+- Compare with a second implementation by behaviour, errors and their paths included, and list what differs with the reason. JSONDecoder (macOS 27.3) accepts `[1,]`, refuses `0e5` as a `Double`, and reads `1e-400` as the integer 0.
+- `"\r\n"` is one `Character`: replacing `"\n"` in a test's `String` leaves it. Work on bytes.
+
+Time that grows with the square of the text, which every test and benchmark missed and a review found in six places:
+
+- **A shortcut that's right for usual texts needs a budget.** Looking for a member from the last one found is fastest in order, and one name written twice turned it into a search from the start for each. Count what searches pass; past the size of
+  the text, make a table. Usual texts never get there, and the worst ones take no longer than a table for everything would.
+- **What's only "for errors" is called for every element** by a type that tries one thing and then another, or by a library that asks for the path before it reads. The same budget, then a table of parents.
+- **Look for `count` that walks, `removeSubrange` at the front, and a copy of everything for a part of it** (3,000 kept decoders had 921 MB). `append` moves what's left only once it's the smaller half.
+- **A stream's error that stays makes a loop that skips bad values endless.** Each error once, then the end.
+- Test it with 50,000 elements and a time limit: linear is well under a second, square is minutes.
+
+Swift:
+
+- A `~Escapable` view of two of a structure's own parts (a buffer and a reader) needs the span detached with `_overrideLifetime(_:copying: ())` first; the method's `@_lifetime(&self)` then says what's true. Find places first, and make the view last.
+- A view can't depend on a variable that a closure captures: pass it `inout` to a function.
+- `Decodable`'s cost is the runtime's: generic metadata, existentials, `Array.init(from:)` that nobody specializes. Asking for `[Double]`, `[String]`, and `[Int]` by type before calling `init(from:)` avoids the worst of it.

@@ -1,3 +1,4 @@
+internal import Bytes
 internal import BytesJSON
 internal import BytesSockets
 internal import Darwin
@@ -91,7 +92,7 @@ package final class Reporter: TestObserver {
         case .ended: summarize(test)
         case .finished:
             if !hasSummary { summarize(test) }
-            if test.isClient, test.state == .displayingResults, test.hasResults, json == nil {
+            if test.isClient, test.state == .displayingResults, test.hasResults, test.failure == nil, json == nil {
                 output.report("")
                 output.report("swerf Done.")
             }
@@ -131,11 +132,9 @@ package final class Reporter: TestObserver {
         self.test = test
         let settings = test.settings
         if !test.isClient, settings.getsServerOutput, json == nil { output.kept = "" }
-        var time = timeval()
-        // Unsafe: `gettimeofday` fills the structure. Safe: it's the type it takes.
-        _ = unsafe gettimeofday(&time, nil)
-        guard json == nil else { return json!.agreed(test, milliseconds: time.tv_sec * 1000 + Int(time.tv_usec) / 1000) }
-        if options.isVerbose { output.report("Time: \(Self.timeText(time.tv_sec))") }
+        let time = Timestamp.now
+        guard json == nil else { return json!.agreed(test, milliseconds: Int(time.seconds) * 1000 + Int(time.nanoseconds) / 1_000_000) }
+        if options.isVerbose { output.report("Time: \(Self.timeText(Int(time.seconds)))") }
         if test.isClient {
             output.report("Connecting to host \(test.peerName), port \(test.port)")
             if settings.direction == .reverse { output.report("Reverse mode, remote host \(test.peerName) is sending") }

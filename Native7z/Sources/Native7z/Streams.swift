@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesCrypto
 internal import Disk
 
 /// A stream of bytes in a folder's coder graph: a coder's output.
@@ -9,6 +10,37 @@ package protocol ByteStream: AnyObject {
     ///
     /// - Returns: `false` once the stream has nothing more (nothing was appended).
     func read(into output: inout OutputRawSpan) throws(SevenZipError) -> Bool
+}
+
+/// Whether keys may be on the stack below: what an AES stream's calls leave there. One per ``FolderDecoder``, shared with its AES streams.
+package final class KeyResidue {
+    package internal(set) var isThere = false
+
+    package init() {}
+}
+
+/// A folder's data: its main coder's output.
+package struct FolderStream {
+    let stream: any ByteStream
+    /// The folder decoder's; `nil` where it has never decrypted anything.
+    let residue: KeyResidue?
+
+    package init(stream: any ByteStream, residue: KeyResidue?) {
+        self.stream = stream
+        self.residue = residue
+    }
+
+    /// Decodes into `output` until it's full or the stream ends, then clears what decrypting left on the stack. Each time, and not once at the stream's end: a
+    /// caller that suspends before the next call may make it on another thread, and this one's stack would stay as it is.
+    package func fill(_ output: inout OutputRawSpan) throws(SevenZipError) {
+        defer {
+            if let residue, residue.isThere {
+                eraseDeadStack()
+                residue.isThere = false
+            }
+        }
+        while output.freeCapacity > 0, try stream.read(into: &output) {}
+    }
 }
 
 /// Where a coder reads its input: a pack stream in the mapped archive (all of it available at once, read in place),
@@ -36,6 +68,8 @@ package final class StreamInput {
     private var start = 0
     private var end = 0
     private var upstreamDone = false
+    /// What comes after the upstream's output, a few KiB at most; empty once it's staged.
+    private var tail: [UInt8] = []
     /// The place in the mapping from which there's more to ask the kernel for (`MappedFile.readAhead`), and within what.
     private var next = 0
     private var within: Range<Int> = 0..<0
@@ -66,8 +100,9 @@ package final class StreamInput {
         upstreamDone = rest.isEmpty
     }
 
-    /// Reads another coder's output.
-    package func reset(upstream: any ByteStream) {
+    /// Reads another coder's output, then `tail`, which the staging buffer holds.
+    package func reset(upstream: any ByteStream, tail: [UInt8] = []) {
+        self.tail = tail
         file = nil
         mapped = 0..<0
         parts = nil
@@ -188,6 +223,18 @@ package final class StreamInput {
                 return more
             }
             if !more {
+                // The tail once there's room for it: else at the next fill, whose upstream has nothing more either.
+                guard storage.byteCount - end >= tail.count else { break }
+                if !tail.isEmpty {
+                    let tail = tail
+                    // Unsafe: the staging buffer's bytes, written. Safe: within it (above), this input its only user.
+                    unsafe storage.withOutputRawSpan(overwriting: end..<(end + tail.count)) { output in
+                        let span = tail.span
+                        output.append(copying: span.bytes)
+                    }
+                    end += tail.count
+                    self.tail = []
+                }
                 upstreamDone = true
                 break
             }

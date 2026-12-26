@@ -1,3 +1,4 @@
+import BytesTestSupport
 import Foundation
 import Testing
 
@@ -8,9 +9,9 @@ private let earlyDataPort = ProcessInfo.processInfo.environment["SWURL_EARLY_DAT
 struct EarlyDataTests {
     private func run(_ program: String?, _ line: String) throws -> String {
         let port = try #require(earlyDataPort), line = "-q -sSk " + line.replacing("{}", with: "https://localhost:\(port)").replacing("{-}", with: "https://localhost:\(port + 1)")
-        let result = try ParityProcess.run(#require(program), line.split(separator: " ").map(String.init), in: "/tmp", input: nil, environment: [:], timeout: 20000)
+        let result = try Program.run(#require(program), line.split(separator: " ").map(String.init), isWholeEnvironment: true, directory: "/tmp", timeout: .seconds(20))
         #expect(result.errors.isEmpty)
-        return String(decoding: result.output, as: UTF8.self)
+        return result.output
     }
 
     /// What the server saw of it. Where swurl sends none, curl doesn't either. (Where both do, curl now and then makes another connection for it.)
@@ -55,10 +56,10 @@ struct EarlyDataTests {
         // (The second lets the third wait for the first, and ends once the third has gone early.)
         let line = "-q -Z --parallel-max 2 -sSk -m 10 --tls-earlydata --http3 \(report) \(url) --next -sS -m 10 \(report) http://127.0.0.1:\(filler.port)/"
             + " --next -sSk -m 10 --tls-earlydata --http3 \(report) \(url) --next -sSk -m 10 --http2 \(report) -o /dev/null \(url) \(url)"
-        let result = try ParityProcess.run(#require(ParityPrograms.swurl), line.split(separator: " ").map(String.init), in: "/tmp", input: nil, environment: [:], timeout: 20000)
+        let result = try Program.run(#require(ParityPrograms.swurl), line.split(separator: " ").map(String.init), isWholeEnvironment: true, directory: "/tmp", timeout: .seconds(20))
         _ = filler.stop()
-        #expect(result.exitCode == 0 && result.errors.isEmpty, "\(String(decoding: result.errors, as: UTF8.self))")
-        #expect(String(decoding: result.output, as: UTF8.self).split(separator: ",").sorted() == ["1.1:200", "2:200", "2:200", "2:200", "3:200"])
+        #expect(result.exitCode == 0 && result.errors.isEmpty, "\(result.errors)")
+        #expect(result.output.split(separator: ",").sorted() == ["1.1:200", "2:200", "2:200", "2:200", "3:200"])
     }
 
     @Test func manyParallel() throws {

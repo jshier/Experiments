@@ -130,7 +130,7 @@ every API follows. The general mechanism of package traits and builds is [OPTIMI
 | Encodings | `X509Certificate` and its parts, `ASN1ObjectIdentifier`, `X509Time`, `PEM` | certificates parsed in place, PEM |
 | Revocation | `X509RevocationList`, `OCSPResponse` | revocation lists and status responses parsed in place |
 | Key files | `PrivateKeyPEM`, `PKCS12` | read private keys, encrypted ones too, and `.p12` files |
-| Secrets | `SecretBytes`, `secureZero(_:)`, `constantTimeEquals(_:_:)`, `PasswordEncoding` | wiping, comparison, password forms |
+| Secrets | `SecretCell`, `SecretBox`, `SecretBytes`, `erasingDeadStack(depth:_:)`, `secureZero(_:)`, `constantTimeEquals(_:_:)`, `PasswordEncoding` | wiping, comparison, password forms |
 <!-- src: public declarations in Bytes/Sources/BytesCrypto -->
 
 Inside the module, the parts build on each other like this (one arrow for each use; the multi-core forms use the two
@@ -203,8 +203,8 @@ with a chosen nonce) stay inside the package.
 <!-- src: CryptoComparison/RESULTS.md "2026-12-21: API surface (A1, S1, A2)" -->
 
 **What is not here**, so you don't look for it: AES decryption for the AEADs (counter mode and GCM never run the inverse
-cipher; the inverse cipher and CBC decryption exist for archives and encrypted key files), AES-CBC encryption, RSA
-encryption, HPKE over anything but P-256, Argon2, and writing key files. Triple DES and RC2 only decrypt old key files,
+cipher; the inverse cipher and CBC decryption exist for archives and encrypted key files), AES-CBC encryption,
+HPKE over anything but P-256, Argon2, and writing key files. Triple DES and RC2 only decrypt old key files,
 inside `PrivateKeyPEM` and `PKCS12`, and are not public. X.509 path validation (`isSigned(by:)` checks one signature),
 revocation checking, and a TLS client's handshake messages are in the package's BytesTLS module, not in BytesCrypto;
 nothing fetches revocation data.
@@ -1000,14 +1000,14 @@ What closed P-256's gap on the M1 Max, and where BoringSSL is still ahead inside
 
 ### 2.6 RSA and RSA-PSS
 
-**What it is.** RSA keys, signature verification, and signing: PKCS #1 v1.5 and RSASSA-PSS (RFC 8017), moduli of 1,024 to
-4,096 bits, public exponents odd, at least 3, and below 2⁶⁴. Verification handles only public values, so it runs in
+**What it is.** RSA keys, signature verification and signing (PKCS #1 v1.5 and RSASSA-PSS), and encryption and decryption (OAEP and
+PKCS #1 v1.5), all from RFC 8017, with moduli of 1,024 to 4,096 bits, public exponents odd, at least 3, and below 2⁶⁴. Verification handles only public values, so it runs in
 variable time, and it allocates nothing. PKCS #1 v1.5 verification builds the encoding the signature should decrypt to
 and compares it byte for byte, so no malformed variant of the padding can pass. A key that came as `id-RSASSA-PSS`
-verifies PSS signatures only, with its own parameters. `RSA.PrivateKey` signs in both paddings, with moduli of 2,048 to 4,096 bits and two primes. It exists for TLS client
-certificates. Signing runs in constant time in the private key
+verifies PSS signatures only, with its own parameters. `RSA.PrivateKey` signs in both paddings, with moduli of 2,048 to 4,096 bits and two primes. Signing is there for TLS client
+certificates. Signing and decryption run in constant time in the private key
 ([CRYPTO-FOUNDATIONS.md §7.7](CRYPTO-FOUNDATIONS.md#77-rsa-signing-and-the-chinese-remainder-theorem)). Encryption is
-not implemented ([CRYPTO-FOUNDATIONS.md §7.2](CRYPTO-FOUNDATIONS.md#72-padding-pkcs-1-v15-and-pss)).
+[CRYPTO-FOUNDATIONS.md §7.10](CRYPTO-FOUNDATIONS.md#710-rsa-encryption-and-padding-oracles).
 <!-- src: Bytes/Sources/BytesCrypto/RSASigning.swift header and PrivateKey doc comment; RSA.swift doc comment -->
 <!-- src: RSA.swift (header and RSA doc comment, PublicKey.isValidSignature(_:digest:digestAlgorithm:)); RSAPSS.swift -->
 
@@ -1040,6 +1040,23 @@ Parsing checks that p and q are odd, that the CRT values are in range, and that 
 (`id-RSASSA-PSS`), a multi-prime key, and a modulus under 2,048 bits are refused. Every signature is checked against the
 public key before it is returned, and signing throws `.invalidValue` if the check fails.
 <!-- src: RSASigning.swift: init(integers:), init(derRepresentation:) doc comment, sign(_:) -->
+
+Encryption takes the public key, and decryption gives the message back as a `SecretBytes`, which clears itself
+([§2.10](#210-secrets)):
+
+```swift
+let ciphertext = try key.publicKey.encrypt(message.span.bytes, padding: .oaep(hash: .sha256))      // [UInt8], random each time
+let opened = try key.decrypt(ciphertext.span.bytes, padding: .oaep(hash: .sha256))                 // SecretBytes
+opened.withBytes { bytes in … }
+```
+<!-- src: RSAEncryption.swift: encrypt(_:padding:), decrypt(_:padding:) and their doc comments -->
+
+A message is short: at most 190 bytes for a 2048-bit key with OAEP and SHA-256, 214 with SHA-1, 245 with PKCS #1 v1.5. To encrypt more,
+encrypt a random key and use that with an AEAD, or use [HPKE](#27-hpke). OAEP is the padding to use. `.pkcs1v15` is there
+for what already speaks it, and a wrongly padded ciphertext is **not an error** there: `decrypt` returns a random-looking message
+instead, always the same one for that key and ciphertext. An error would let an attacker decrypt messages by asking often enough. So check what the
+message says, and refuse a wrong one as you refuse any other.
+<!-- src: RSAEncryption.swift: EncryptionPadding, encrypt and decrypt doc comments; 256 − 2 · 32 − 2 = 190, 256 − 2 · 20 − 2 = 214, 256 − 11 = 245 -->
 
 **Without it.**
 
@@ -1099,8 +1116,6 @@ library's time at 2048 bits, 0.89 at 3072, and 0.94 at 4096; with PSS it takes 0
 | `DigestAlgorithm.digestByteCount` | property | 20, 28, 32, 48, 64 |
 | `DigestAlgorithm.init?(signatureAlgorithm:)` | initializer | from an X.509 `sha…WithRSAEncryption` identifier |
 | `RSA.PublicKey` | struct, `Sendable`, `Equatable` | (n, e); an `id-RSASSA-PSS` key isn't equal to the same n and e as `rsaEncryption` |
-| `RSA.PrivateKey` | `signature`, `pssSignature` |
-| `P521`, `X25519`, `Ed25519` keys, `MLKEM768.PublicKey` | `rawRepresentation` and the encodings (P-521: X9.63, DER) |
 | `init(derRepresentation:)` | initializer, `throws(BytesError)` | SubjectPublicKeyInfo (`rsaEncryption` or `id-RSASSA-PSS`) or PKCS #1 |
 | `init(pemRepresentation:)` | initializer, `throws(BytesError)` | "PUBLIC KEY" or "RSA PUBLIC KEY" |
 | `init(certificate:)` | initializer, `throws(BytesError)` | a certificate's RSA key |
@@ -1110,6 +1125,8 @@ library's time at 2048 bits, 0.89 at 3072, and 0.94 at 4096; with PSS it takes 0
 | `isValidSignature(_:for:digestAlgorithm:)` | method | PKCS #1 v1.5 over a message |
 | `isValidPSSSignature(_:digest:parameters:)` | method | RSASSA-PSS over a digest |
 | `isValidPSSSignature(_:for:parameters:)` | method | RSASSA-PSS over a message |
+| `encrypt(_:padding:)` | method, `throws(BytesError)` | a message, as `[UInt8]` of the modulus' length; not with a key restricted to PSS |
+| `RSA.EncryptionPadding` | enum, `Sendable`, `Hashable` | `.oaep(hash:maskHash:label:)` or `.pkcs1v15` |
 | `RSA.PSSParameters` | struct, `Sendable`, `Hashable` | the hash, MGF1's hash, the salt length; the trailer is always `0xBC` |
 | `digestAlgorithm`, `maskDigestAlgorithm`, `saltByteCount` | properties | the three parameters |
 | `PSSParameters.init(digestAlgorithm:maskDigestAlgorithm:saltByteCount:)` | initializer | MGF1 over the same hash and a digest-long salt unless given |
@@ -1122,7 +1139,8 @@ library's time at 2048 bits, 0.89 at 3072, and 0.94 at 4096; with PSS it takes 0
 | `signature(for:digestAlgorithm:)` | method, `throws(BytesError)` | PKCS #1 v1.5 over a message |
 | `pssSignature(digest:parameters:)` | method, `throws(BytesError)` | RSASSA-PSS over a digest, with a random salt of at most 512 bytes |
 | `pssSignature(for:parameters:)` | method, `throws(BytesError)` | RSASSA-PSS over a message |
-<!-- src: RSA.swift and RSASigning.swift public declarations -->
+| `decrypt(_:padding:)` | method, `throws(BytesError)` | the message, as `SecretBytes`; bad OAEP padding is always `.mismatch`, bad PKCS #1 v1.5 padding no error |
+<!-- src: RSA.swift, RSASigning.swift, and RSAEncryption.swift public declarations -->
 
 ### 2.7 HPKE
 
@@ -1448,9 +1466,19 @@ are secrets to clear, and the old ciphers inside them (triple DES, RC2) are slow
 **What it is.** `SecretBytes` holds a secret on the heap and clears it before its memory is freed: for the rare secret
 something keeps for a long time, such as the private key an archive holds while it's open. It is an immutable
 `final class`: copies share the storage, and the last one to go clears it with `memset_s` in `deinit`.
-`secureZero(_:)` clears an array the same way. Short-lived secrets (cipher states, TLS's traffic secrets, HPKE's
-contexts) stay inline in their values instead: putting them in `SecretBytes` would allocate per message.
-<!-- src: Secrets.swift (SecretBytes doc comment, deinit, secureZero) -->
+`secureZero(_:)` clears an array the same way.
+
+Three more tools cover what `SecretBytes` doesn't:
+
+- **`SecretBox`** holds one value of a fixed size, such as a private key's scalar or a pair of primes, and is shared by its copies like `SecretBytes`.
+  Ed25519's and RSA's private keys keep their secrets in one.
+- **`SecretCell`** holds a value *in place*, inside a `~Copyable` structure, and clears it when the structure goes. It allocates nothing, so it suits what must not: a
+  cipher's keys, a connection's traffic secrets.
+- **`erasingDeadStack`** runs an operation, then clears the stack it used. This is for copies that nobody wrote: the compiler spills keys to stack frames,
+  and a frame stays as it was after its function returns.
+
+What each of them found and costs is in [§4.6](#46-wiping-secrets).
+<!-- src: Secrets.swift (SecretBytes doc comment, deinit, secureZero); SecretStorage.swift (SecretCell, SecretBox, erasingDeadStack doc comments); Ed25519.swift, RSASigning.swift stored properties -->
 
 **Using it.**
 
@@ -1460,13 +1488,27 @@ kept.withBytes { scalar in … }                                             // 
 ```
 <!-- src: Secrets.swift doc comment; NISTCurves.swift withRawRepresentation; co-a's probe (examples.swift bytesSecret) -->
 
+A decoder that owns a cipher keeps it in a `SecretCell`:
+
+```swift
+struct Reader: ~Copyable {
+    var decryptor = SecretCell<AES.CBCDecryptor?>(nil)
+    mutating func begin(_ key: RawSpan, _ iv: RawSpan) { decryptor.value = AES.CBCDecryptor(key: key, iv: iv) }
+    mutating func end() { decryptor.clear() }          // not `= nil`, which may change only the tag that says "nothing here"
+}                                                      // cleared here too, whichever way the reader goes
+```
+<!-- src: SecretStorage.swift, SecretCell doc comment -->
+
+Two rules come with it. The owner must not have a `deinit` of its own: in a debug build the value is moved to be given to that `deinit`, and what is cleared is the
+other copy. And moving the owner copies the bytes without clearing the old place, so make it where it stays.
+
 `init(clearing:)` takes an array, copies it, and clears the array's storage. A secret read as text (PEM) leaves that
 `String` to the allocator: strings can't be cleared.
 
 **Why not `~Copyable`.** A non-copyable secret makes everything that holds it non-copyable: an archive's key enum, its
 credentials, and the app's state would all have changed, pattern matches turning into consuming switches, for one
-wiped key. A class wipes the same bytes once, when the last reference goes. Where something hot or allocation-free
-holds a secret, keep it inline and clear what lives long ([§4.6](#46-wiping-secrets)).
+wiped key. A class wipes the same bytes once, when the last reference goes. Where the owner is `~Copyable` already, as decoders
+and connections are, `SecretCell` does it without the allocation.
 <!-- src: LESSONS.md "A `~Copyable` secret spreads to whatever holds it" -->
 
 **Without it.** A `Data` or `[UInt8]` holding a key is freed with the key still in it, and a loop that zeroes it just
@@ -1483,6 +1525,12 @@ the store stays; `secureZero` is the module's one place that calls them.
 | `SecretBytes.init(clearing:)` | convenience initializer | copies an array, then clears and empties it |
 | `SecretBytes.byteCount` | property | the secret's length |
 | `SecretBytes.withBytes(_:)` | method | lends the bytes to a closure |
+| `SecretBox<Value>` | final class, `Sendable` | one plain value on the heap, read through `value`, cleared when the last reference goes |
+| `SecretCell<Value>` | struct, `~Copyable`, `Sendable` | one plain value in place, read and changed through `value`, cleared with its owner |
+| `SecretCell.clear()` | method | clears it now; an optional becomes `nil` |
+| `erasingDeadStack(depth:_:)` | function | runs a closure and clears the stack it used, 16 KB unless told otherwise, also when it throws |
+| `eraseDeadStack(depth:)` | function | clears the stack below the caller |
+| `wipe()` on the ciphers, MACs, and curve private keys | methods | clear a value kept as a plain variable |
 | `secureZero(_:)` | function | clears an array's bytes, or a `MutableRawSpan`'s, with a store the optimizer keeps |
 | `PasswordEncoding.utf16Units(_:maximumUnitCount:)`, `utf16LittleEndian(_:maximumUnitCount:)` | static methods | a password as archive key derivations take it (7-Zip's 7zAES, RAR 2.9 to 4.x): UTF-16 code units or their little-endian bytes, a surrogate pair the limit would cut dropped whole |
 | `KeyDerivationCache<ID, Keys>` | final class, `Sendable` | derived keys kept by ID, at most `capacity` (8 by default), the oldest ready one dropped first |
@@ -1559,7 +1607,7 @@ figures for RSA signing and for SHA-384 and SHA-512 are from another run
 | `HPKE` | CryptoKit `HPKE` | 0 against 151 | open 53 µs against 136 | seal 0.92; open 0.97, a tie |
 | `TLSKeySchedule`, `TLSRecord…` | HKDF-Expand-Label and `AES.GCM` by hand | (no competitor row) | records on 8 lanes ([§2.8](#28-tls-13), M3 Ultra) | |
 | `X509Certificate` | Security `SecCertificate` | 0 against 10–33 | parse 0.12–0.25 of Security's time | parse 0.24 (P-384), 0.12 (RSA-4096) |
-| `SecretBytes`, `secureZero` | a `Data` left to the allocator | one allocation, by design | the store the optimizer keeps | |
+| `SecretBytes`, `SecretBox`, `SecretCell`, `secureZero` | a `Data` left to the allocator | one allocation, by design (`SecretCell` none) | the store the optimizer keeps | |
 | `SHA3_224` to `SHA3_512`, `SHAKE128`, `SHAKE256` | CryptoKit `SHA3_256` and its siblings (no SHAKE) | not measured | not in those runs | SHA-3 0.46–0.47 at 64 B, 0.93–0.94 at 1 MB; SHAKE not compared |
 | `X25519` | CryptoKit `Curve25519.KeyAgreement` | 0 (ECDH) | not in those runs | public key 0.60, shared secret 0.69 |
 | `Ed25519` | CryptoKit `Curve25519.Signing` | not measured | not in those runs | sign 0.59, verify 0.62 |
@@ -1752,9 +1800,9 @@ The signing row includes BoringSSL's deterministic signing among the others.
 | `signature(for:)` | method | R ‖ S, `InlineArray<64, UInt8>` |
 | `withRawRepresentation(_:)`, `rawRepresentation` | method, property | the seed |
 
-The private keys hold their bytes inline in the value. The temporary buffers used to make and use them are cleared, and
-the value itself is not; keep a key that lives long in `SecretBytes` ([§2.10](#210-secrets)).
-<!-- src: X25519.swift and Ed25519.swift (stored properties of PrivateKey: inline words, no deinit; secureZero and wipe calls; withRawRepresentation doc comments) -->
+An `Ed25519.PrivateKey` keeps its seed in a `SecretBox`, which clears it when the last copy of the key goes. An `X25519.PrivateKey` holds its
+bytes inline: call `wipe()` when you are done with it, or keep it in a `SecretBox` yourself ([§2.10](#210-secrets)).
+<!-- src: X25519.swift (inline words, wipe()) and Ed25519.swift (SecretBox) stored properties of PrivateKey -->
 
 ### 2.15 P-521
 
@@ -5310,9 +5358,9 @@ bits, and without the check the least counts agree within 135.
 
 There is **no blinding**, the randomizing of the input before exponentiation that some libraries add as a second defence.
 The code relies on having no branch and no index that depends on a secret. Parsing a key is not constant time (its checks
-say only whether the key is well formed), and the encodings handle only the public digest and salt. The key's primes and
-exponents are stored inline in the `RSA.PrivateKey` value, which does not clear them when it goes.
-<!-- src: RSASigning.swift header; PrivateKey stored properties (no deinit); CryptoComparison/RESULTS.md "2026-12-24: every other method", "Not done: blinding, a cheaper way into Montgomery's form" -->
+say only whether the key is well formed), and the encodings handle only the public digest and salt. The primes and
+exponents are in a `SecretBox`, cleared when the last copy of the key goes.
+<!-- src: RSASigning.swift header; PrivateKey stored properties (SecretBox); CryptoComparison/RESULTS.md "2026-12-24: every other method", "Not done: blinding, a cheaper way into Montgomery's form" -->
 
 The instruction-count check signs with two fixed keys of each size that differ in the secret's last bit, and varies the
 digest. The build also checks that no allocation, lazy global, or bounds check is left as a call in the exponentiation,
@@ -5330,8 +5378,29 @@ fewer at 4096. Karatsuba's method for the squares was rejected by arithmetic onl
 and three of 16 limbs with their sums would be over 600.
 <!-- src: RSASigning.swift header; CryptoComparison/RESULTS.md "2026-12-24: RSA signing and short SHA-512", "Rejected" -->
 
-**When not to.** `RSA.PrivateKey` is for signing with a client certificate's key. It does not decrypt, generate keys, or
-take moduli under 2,048 bits.
+#### Decrypting: hiding whether the padding was right
+
+Decryption is the same exponentiation, checked against the public key in the same way, except that here the check is in constant time too: a decrypted
+block isn't public, as a finished signature is. The rest of the work is the padding, and there **the answer to "was it right?" is the secret**
+([CRYPTO-FOUNDATIONS.md §7.10](CRYPTO-FOUNDATIONS.md#710-rsa-encryption-and-padding-oracles)).
+
+- **OAEP** has several things to check: the first byte, the label's hash, the zeros, and the `01` before the message. All of them are computed
+  on every ciphertext and combined into one mask, and one branch at the very end throws one error.
+- **PKCS #1 v1.5** has no error to throw. A second message is made for every ciphertext, from the key and the ciphertext, with a random-looking length. The mask then chooses
+  between the two, byte by byte and for the length.
+
+**The compiler undid the choice once.** Written as `(a & mask) | (b & ~mask)`, the selection of a byte was turned into a selection of an *address* (`csel`)
+and one load from it. The number of instructions is the same for both answers, so the count check passed, but which memory is read depended on the secret. The
+mask now goes through a function marked `@_optimize(none)`, which leaves the optimizer nothing to conclude from it, and a rule of the
+build's code check looks for the address selection.
+<!-- src: RSAEncryption.swift: decodeOAEP, decodePKCS1, keep(_:where:else:), raisedInConstantTime -->
+
+Decryption was compared with OpenSSL, including what each returns for wrongly padded ciphertexts at 2048, 2050, and 4096 bits, and with
+Wycheproof's OAEP vectors. It has been counted, not yet timed against other libraries.
+<!-- src: Tests/BytesCryptoTests RSA encryption tests; Bytes/Benchmarks/RESULTS.md, the RSA encryption section -->
+
+**When not to.** `RSA.PrivateKey` does not generate keys or take moduli under 2,048 bits. For new designs, use X25519 or P-256 with an AEAD, or
+[HPKE](#27-hpke): the keys are smaller, and there is no padding to get wrong.
 <!-- src: RSASigning.swift header, PrivateKey doc comment, init(integers:) -->
 
 ## 4. Constant time in practice
@@ -5513,14 +5582,15 @@ and after a measured loop, after an unmeasured warm-up pass, is enough. Choose s
 2, the group order minus 1 and minus 2, all low bits set, only the top bit set, and a few random values. Run every
 operation whose secret is a key, a scalar, a password, or the data a cipher or hash takes: signing with a given or a
 derived nonce, ECDH, public-key derivation, AEAD seal and open, AES key scheduling, counter mode and CBC, the MACs,
-HKDF, TLS's key schedule, PBKDF2, scrypt, BLAKE2, MD5, and the tag comparison. The list has 57 such cases. When it had 39,
+HKDF, TLS's key schedule, PBKDF2, scrypt, BLAKE2, MD5, and the tag comparison. The list has 62 such cases. When it had 39,
 all of them ran in the hardware build and in the portable one.
 
 The check covers the newer secrets too: P-521's nonce and private key, X25519's private key, Ed25519's seed, ML-KEM's
 noise seed, message, private seed, and ciphertext (one valid and others that are rejected), a key hashed by SHA-3, and
-RSA's key. RSA signing alone needs a tolerance, for the variable-time public check of the finished signature
+RSA's key. RSA decryption is counted over ciphertexts too, padded right and wrong in different ways, and RSA encryption over messages. RSA's
+rows alone need a tolerance: for signing, because the check of the finished signature is variable-time and public
 ([§3.18](#318-rsa-signing)).
-<!-- src: Bytes/ct-gates.tsv, rows p521-*, x25519*, ed25519-*, mlkem768-*, sha3-key, rsa2048-sign, rsa4096-sign -->
+<!-- src: Bytes/ct-gates.tsv, rows p521-*, x25519*, ed25519-*, mlkem768-*, sha3-key, rsa2048-sign, rsa4096-sign, rsa2048-decrypt-oaep, rsa4096-decrypt-oaep, rsa2048-decrypt-pkcs1, rsa2048-encrypt -->
 
 **The traps.** Kernel work billed to the process only adds instructions, so each secret's count is its minimum over
 several runs, and the noise is the largest gap between a secret's two smallest runs (the widest spread of any secret's
@@ -5531,7 +5601,7 @@ dependence inside the operation repeats with every operation, so it still shows.
 depending on the secret: give every secret's arguments the same length (they sit at the top of the stack, and a shorter
 name moves the buffers), fill test data with a byte that is never zero (`memset` of zeros uses `dc zva` and retires
 fewer instructions), and don't branch on the result of the comparison under test.
-<!-- src: Tools/ct-check (`--gates`, `--floor`); Bytes/ct-gates.tsv (57 rows); CryptoComparison/RESULTS.md "2026-12-21: gates (G1, G2)" and "wave 3 gate fixes"; LESSONS.md "Noise as the widest spread lets one outlier hide the signal" -->
+<!-- src: Tools/ct-check (`--gates`, `--floor`); Bytes/ct-gates.tsv (62 rows); CryptoComparison/RESULTS.md "2026-12-21: gates (G1, G2)" and "wave 3 gate fixes"; LESSONS.md "Noise as the widest spread lets one outlier hide the signal" -->
 
 **What it finds.** On an idle M3 Ultra, the P-384 operations (about 2 million instructions each) spread by 12–24
 instructions between secrets against noise of 17–21, the AEAD rows keyed by the secret by 0.1 or less an operation, and
@@ -5609,9 +5679,9 @@ clears secrets in one place, `secureZero`, which calls `memset_s` (C11, K.3.7.4.
 glibc. It is used for scrypt's scratch, `SecretBytes`' storage in its `deinit`, `withRawRepresentation`'s stack buffer,
 HMAC's padded key and keyed states, PBKDF2's intermediate words, RFC 6979's K, V, and candidate T, the private-key
 candidates of key generation, and the decoded DER of a PEM private key; for X25519 and Ed25519, random seeds and temporary buffers; P-521's nonce state
-and candidates; ML-KEM's work areas, and a private key's storage in its `deinit`; and RSA signing's workspaces. The
-private-key values of `P256`, `P384`, `P521`, X25519, Ed25519, and RSA hold their key inline and are not cleared when
-they go. Clearing HMAC's padded key costs about 60
+and candidates; ML-KEM's work areas, and a private key's storage in its `deinit`; and RSA's workspaces. Ed25519's and RSA's private keys
+clear themselves. `P256`, `P384`, `P521`, and X25519 keys hold their scalar inline and have a `wipe()`; a TLS client identity keeps such a key in a
+`SecretBox`. Clearing HMAC's padded key costs about 60
 instructions a MAC made: +4.8% on HMAC-SHA256 over 64-byte messages, +5.2% on HKDF (M1 Max), and we pay it.
 <!-- src: Bytes/Sources/BytesCrypto/Secrets.swift (`secureZero`), call sites in KeyDerivation.swift, ECDSASigning.swift, ECKeys.swift, Scrypt.swift, X25519.swift, Ed25519.swift, P521.swift, MLKEM.swift, MLKEMScheme.swift, RSASigning.swift; ECKeys.swift ECPrivateKeyCore (an InlineArray, no deinit); Bytes/Benchmarks/RESULTS.md "2026-11-28, latest" ("HMAC clears its padded key"), M1 Max -->
 
@@ -5620,6 +5690,66 @@ after `SecretBytes` takes its copy. BytesCrypto clears the DER it decodes from a
 your own buffers the same way (`secureZero(_:)` is public). A `String` cannot be cleared: a private key read as PEM text
 leaves that text to the allocator, as the `SecretBytes` documentation says. Why `SecretBytes` is a class and not a
 `~Copyable` value is [§2.10](#210-secrets).
+
+#### Looking for what was missed
+
+All of that was written by reading the code: find each buffer, clear it. Then a program was made to look. It runs one operation in a child process that never sees the
+secret in the clear, stops, and searches its own heap and stack for the secret's bytes, eight at a time. The parent, which knows the secret, gives it only in masked
+form, or the search would find its own copy.
+
+Reading had found about half. The stack was full of copies that no line of Swift names: a key returned from a function, passed to another, or kept in memory across a
+call is written to a stack frame, and the frame stays after the function returns.
+
+| 8-byte words of the secret left on the dead stack | Before | After |
+|---|---:|---:|
+| TLS 1.3 connection, AES-128-GCM | 784 | 0 |
+| TLS 1.3 connection, AES-256-GCM | 955 | 0 |
+| TLS 1.3 connection, ChaCha20-Poly1305 | 214 | 0 |
+| TLS 1.2 connection | 775 | 0 |
+| QUIC connection | 553 | 0 |
+| AES-GCM, one message | 235 | 0 |
+| AES-CBC decryption | 105 | 0 |
+| ECDSA signature, P-256 / P-384 / P-521 | 8 / 18 / 32 | 0 |
+| ECDH, P-256 / P-384 / P-521 / X25519 | 4 / 6 / 32 / 7 | 0 |
+| Ed25519 signature | 4 | 0 |
+| HKDF, PBKDF2, scrypt | 8 each | 0 |
+| ML-KEM-768 | not scanned | 4 |
+
+QUIC's connection also had 176 words left on the heap, and now has none; the heap is clean after every operation scanned. What's left can be in the frame of the function that *called* the operation, which
+only that function can clear: up to 32 words after a signature or a key agreement, and 68 after an AES-GCM call. (M1 Max.)
+<!-- src: Bytes/Benchmarks/RESULTS.md, the table of SecretScan's findings before and after; Bytes SecretScan --strict -->
+
+**The fix is to clear the frames, not the copies.** Every private-key operation, and every step of a handshake, runs in `erasingDeadStack`: the work goes in a
+function of its own, and when that returns, the 16 KB of stack below it are cleared (48 KB for RSA, whose workspaces are larger). It takes about
+0.4 µs. That is little beside a signature and too much beside one record, so records don't do it: a connection clears its keys and the
+dead stack once, when it closes.
+
+| Instructions, M1 Max | Before | After | Change |
+|---|---:|---:|---:|
+| TLS 1.3 handshake, X25519 and a P-256 certificate | 957 K | 988 K | +3.2% |
+| TLS 1.3 handshake, RSA-2048 certificate | 652 K | 680 K | +4.3% |
+| TLS 1.3 handshake, X25519MLKEM768 | 1,087 K | 1,117 K | +2.8% |
+| TLS 1.2 handshake | 942 K | 975 K | +3.5% |
+| HPKE open | 472 K | 478 K | +1.3% |
+| ECDSA signature, P-256 | 151 K | 154 K | +2.0% |
+| ECDH, X25519 | 250 K | 252 K | +0.8% |
+| Making an AES-GCM key and sealing one message | 6,169 | 6,496 | +5.3% |
+| 1 MB received over QUIC | 3,953 K | 3,946 K | none |
+
+Instructions, because the machine was busy when this was measured. Bulk encryption costs the same as before.
+<!-- src: Bytes/Benchmarks/RESULTS.md, the cost table of the same section; SecretStorage.swift eraseDeadStack -->
+
+**What went wrong on the way**, since each of these looks right when read:
+
+- Setting an optional to `nil` may change only its tag. The key stays in the bytes behind it.
+- In a debug build, a value is moved to be handed to its owner's `deinit`. The `deinit` clears the new place, and the old one keeps the key.
+- An array that grows leaves its old storage to the allocator, uncleared. Reserve the whole size first.
+- The padding between a structure's fields keeps up to seven old bytes when a value is copied over it.
+
+**What this doesn't promise.** Copies that your own code makes, other threads' stacks, saved registers, and a process that is killed before it clears
+anything are all outside of it. A heap box for every key, clearing after each record, and `mlock` were considered and left out: the first two cost too much for what they
+add, and the last protects against swapping, not against reading.
+<!-- src: LESSONS.md, the sections on the memory scanner and SecretCell; Bytes/Benchmarks/RESULTS.md "decided against" -->
 
 ### 4.7 What is variable time, deliberately
 
@@ -6829,8 +6959,8 @@ Each was measured and lost, or was not pursued for a stated reason.
 Two Swift proposals that [OPTIMIZATION.md §3.13](OPTIMIZATION.md#313-smaller-gaps) covers touch this module:
 
 - **SE-0544**, mutation and consumption in a noncopyable type's `deinit`: accepted, not in Swift 6.4.4 ("'self' is
-  immutable" in a `deinit`). It would let a `~Copyable` value wipe a secret in its `deinit` without a heap holder; today
-  `SecretBytes` is a class for that reason.
+  immutable" in a `deinit`). It would let a `~Copyable` value wipe a secret in its `deinit`. Until then
+  `SecretCell` does it with a raw layout (`@_rawLayout`), whose storage is reached by address and so can be changed in a `deinit`.
 - **SE-0543**, `InlineArray` `==` and `Hashable`: implemented for Swift 6.5, not 6.4.4. A tag comparison would still go
   through `constantTimeEquals`: `==` is free to stop at the first difference.
 <!-- src: https://github.com/swiftlang/swift-evolution/blob/main/proposals/0544-mutate-or-consume-in-deinit.md, https://github.com/swiftlang/swift-evolution/blob/main/proposals/0543-inline-array-hashable.md -->
@@ -7054,6 +7184,10 @@ GHASH, the comb, product scanning), it says what BytesCrypto does with it.
 - **Scratch (scrypt's)**: the caller's memory for ROMix's tables, sized by `Scrypt.scratchByteCount(…, lanes:)` (one
   table region per lane); `deriveKey(…, scratch:into:)` then allocates nothing, and the caller clears it
   ([§3.7](#37-scrypt-memory-and-a-chain-that-stays-scalar)).
+- **`SecretBox`, `SecretCell`**: a secret value on the heap, shared by its copies; and one in place in a `~Copyable` owner. Both clear themselves
+  ([§2.10](#210-secrets)).
+- **Dead stack**: the stack below the running function, where frames of functions that returned still hold what they held, copies of keys included;
+  `erasingDeadStack` clears it after an operation ([§4.6](#46-wiping-secrets)).
 - **`SecretBytes`, `secureZero`**: a heap secret in an immutable `final class` whose last reference clears it before
   it is freed; and a clear the optimizer keeps (`memset_s`, or `explicit_bzero` with glibc), the module's one place
   that calls them ([§2.10](#210-secrets), [§4.6](#46-wiping-secrets)).

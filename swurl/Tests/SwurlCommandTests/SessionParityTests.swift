@@ -1,3 +1,4 @@
+import BytesTestSupport
 import Testing
 
 /// TLS sessions that a command's next connection asks to go on with: when curl does, swurl does.
@@ -21,7 +22,7 @@ struct SessionParityTests {
     }
 
     private func notes(_ program: String?, _ line: String) throws -> [Substring] {
-        let result = try ParityProcess.run(#require(program), line.split(separator: " ").map(String.init), in: "/tmp", input: nil, environment: [:], timeout: 20000)
-        return String(decoding: result.errors, as: UTF8.self).split(separator: "\n").filter { $0.hasPrefix("* SSL reusing") }
+        let result = try Program.run(#require(program), line.split(separator: " ").map(String.init), isWholeEnvironment: true, directory: "/tmp", timeout: .seconds(20))
+        return result.errors.split(separator: "\n").filter { $0.hasPrefix("* SSL reusing") }
     }
 }

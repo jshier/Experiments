@@ -58,7 +58,7 @@ public final class TransferWorker: @unchecked Sendable {
     /// The thread's work, for a thread that's there already.
     public func run() {
         defer { close(endWriter) }
-        for stream in streams { _ = fcntl(stream.descriptor, F_SETFL, fcntl(stream.descriptor, F_GETFL) | O_NONBLOCK) }
+        for stream in streams { SocketOptions.setNonblocking(stream.descriptor, true) }
         switch (plan.isDatagrams, sends) {
         case (false, true): sendBytes()
         case (false, false): receiveBytes()

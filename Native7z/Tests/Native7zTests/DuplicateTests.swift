@@ -1,4 +1,5 @@
 import Bytes
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
@@ -120,7 +121,7 @@ enum Duplicates {
     }
 }
 
-@Suite(.diskLifetimes, .timeLimit(.minutes(1))) struct DuplicateTests {
+@Suite(.diskLifetimes, .ownThreads(timeLimit: .minutes(5))) struct DuplicateTests {
     static let policies: [DuplicatePolicy] = [.keepFirst, .keepLast, .fail]
 
     /// Two colliding files (one name twice, names that clean to one path, a case pair, an NFC/NFD pair, a pair in a

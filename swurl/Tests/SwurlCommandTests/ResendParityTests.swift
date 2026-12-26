@@ -1,4 +1,5 @@
 import BytesTesting
+import BytesTestSupport
 import Testing
 
 /// A request on a kept connection that breaks before any byte of an answer is made again on another, whatever its method, if its body can be sent again: curl's
@@ -45,7 +46,7 @@ struct ResendParityTests {
         let options = "-s -w '%{urlnum}:%{exitcode}:%{http_code}\\n'" + (test.isHTTP2 ? " --http2-prior-knowledge" : "") + (test.isParallel ? " -Z --parallel-max 1" : "")
         let parity = Parity(test.testDescription, "\(options) \(test.arguments)", Self.script(test), input: test.arguments.contains("-T -") ? bytes("some text") : nil, files: ["f": bytes("text")])
         let curl = try parity.run(#require(ParityPrograms.curl), timeout: 10000), swurl = try parity.run(#require(ParityPrograms.swurl), timeout: 10000)
-        #expect(curl.exitCode != ParityProcess.hung)
+        #expect(curl.exitCode != Program.hung)
         if test.isHTTP2, test.loss == .end || test.loss == .endAfterHead {
             // curl never makes a request again after a clean end of HTTP/2 (16), whatever its method, though it does over HTTP/1.1. Here one that can be done
             // twice is; and an answer that stops in the middle is 18, as over HTTP/1.1.

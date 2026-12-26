@@ -136,6 +136,17 @@ BYTES_INLINE bytes_u8x16 bytes_opaque(bytes_u8x16 v) {
     return v;
 }
 
+/// `bytes_opaque` for a general register (`"+r"`): `optimizerBarrier(_:)`.
+BYTES_INLINE uint32_t bytes_opaque_u32(uint32_t v) {
+    __asm__("" : "+r"(v));
+    return v;
+}
+
+BYTES_INLINE uint64_t bytes_opaque_u64(uint64_t v) {
+    __asm__("" : "+r"(v));
+    return v;
+}
+
 /// Four vectors, imported into Swift as a struct of four `SIMD16<UInt8>`s.
 typedef struct { bytes_u8x16 v0, v1, v2, v3; } bytes_u8x16x4;
 
@@ -148,6 +159,26 @@ BYTES_INLINE bytes_u8x16x4 bytes_opaque4(bytes_u8x16 a, bytes_u8x16 b, bytes_u8x
     __asm__("" : "+w"(a), "+w"(b), "+w"(c), "+w"(d));
     bytes_u8x16x4 result = { a, b, c, d };
     return result;
+}
+
+/// `ld4`: 64 bytes in four vectors, byte i in lane i / 4 of vector i % 4.
+BYTES_INLINE bytes_u8x16x4 bytes_load4(const void *_Nonnull bytes) {
+    uint8x16x4_t v = vld4q_u8((const uint8_t *)bytes);
+    bytes_u8x16x4 result = { (bytes_u8x16)v.val[0], (bytes_u8x16)v.val[1], (bytes_u8x16)v.val[2], (bytes_u8x16)v.val[3] };
+    return result;
+}
+
+/// `sri` by 1, 2, and 4: `b` shifted right into the bits below `a`'s highest 1, 2, or 4 of each lane.
+BYTES_INLINE bytes_u8x16 bytes_sri1(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vsriq_n_u8((uint8x16_t)a, (uint8x16_t)b, 1); }
+BYTES_INLINE bytes_u8x16 bytes_sri2(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vsriq_n_u8((uint8x16_t)a, (uint8x16_t)b, 2); }
+BYTES_INLINE bytes_u8x16 bytes_sri4(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vsriq_n_u8((uint8x16_t)a, (uint8x16_t)b, 4); }
+
+/// `sli` by 4: `b`'s low half of each lane shifted left into the bits above `a`'s.
+BYTES_INLINE bytes_u8x16 bytes_sli4(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vsliq_n_u8((uint8x16_t)a, (uint8x16_t)b, 4); }
+
+/// `shrn` by 4: the middle eight bits of each 16-bit lane, as one word.
+BYTES_INLINE uint64_t bytes_shrn4(bytes_u8x16 v) {
+    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8((uint8x16_t)v), 4)), 0);
 }
 
 #endif // BYTES_NEON

@@ -62,6 +62,23 @@ public extension SystemResources {
         return bytes > 0 ? min(count, max(performanceCores, budget / bytes)) : count
     }
 
+    /// The least a decoder should take at a time of `bytes` of output that can be cut in many places, when `decoders` share it: at least 1.
+    ///
+    /// All of them are done when the last unit is, and the worst case is the slowest core starting one as the others run out. The unit is
+    /// what that core decodes in a third of the time they need together, so it depends on how many cores there are and how unlike: a 42nd of
+    /// the output on an M1 (4 performance cores and 4 efficiency ones), a 24th on 8 equal cores, a 204th on an M3 Ultra. (Measured on an M1 Max,
+    /// whose is a 66th: finer ones take the same time, a 40th 6% longer, a 10th 14%, an 8th 39%.)
+    func decodingUnit(of bytes: Int, decoders: Int) -> Int {
+        var left = max(1, decoders), together = 0.0, slowest = 1.0
+        for level in coreLevels where left > 0 {
+            let count = min(left, level.count)
+            together += Double(count) * level.speed
+            slowest = min(slowest, level.speed)
+            left -= count
+        }
+        return max(1, Int(Double(max(0, bytes)) * slowest / (3 * together)))
+    }
+
     /// Bytes of decoded chunks such an archive's decoders may have waiting for the writers: 32 MiB a performance core,
     /// at least 256 MiB, and at most a sixteenth of the memory.
     var decodedChunkMemory: Int {

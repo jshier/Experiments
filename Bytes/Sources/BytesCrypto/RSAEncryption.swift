@@ -156,12 +156,15 @@ public extension RSA.PrivateKey {
         let c: InlineArray<64, UInt64> = RSALimbs.read(bigEndian: ciphertext)
         guard RSAPrimeArithmetic.isBelow(c, publicKey.modulus, publicKey.limbCount) else { throw .invalidValue }
         return try erasingDeadStack(depth: 48 << 10) { () throws(BytesError) in
-            var block = InlineArray<512, UInt8>(repeating: 0)
-            defer { secureZero(&block) }
-            try decryptBlock(c, ciphertext, into: &block)
-            return switch padding {
-            case let .oaep(hash, maskHash, label): try decodeOAEP(&block, hash, maskHash ?? hash, label.span.bytes)
-            case .pkcs1v15: decodePKCS1(&block, ciphertext)
+            // (The padding as well as the exponentiation: which bytes of it are what is what Bleichenbacher's attack asks.)
+            try withDataIndependentTiming { () throws(BytesError) in
+                var block = InlineArray<512, UInt8>(repeating: 0)
+                defer { secureZero(&block) }
+                try decryptBlock(c, ciphertext, into: &block)
+                return switch padding {
+                case let .oaep(hash, maskHash, label): try decodeOAEP(&block, hash, maskHash ?? hash, label.span.bytes)
+                case .pkcs1v15: decodePKCS1(&block, ciphertext)
+                }
             }
         }
     }

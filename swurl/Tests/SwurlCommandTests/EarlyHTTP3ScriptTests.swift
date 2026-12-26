@@ -1,4 +1,5 @@
 import BytesQUICTestSupport
+import BytesTestSupport
 import Testing
 
 /// `--tls-earlydata` over HTTP/3 against servers that take it, or don't, or say other things than before: two requests, the second with the first's ticket.
@@ -18,8 +19,8 @@ import Testing
         if !answersLast { scripts[1].removeLast() }
         let server = try ScriptedQUICServer(scripts, options: options), url = "https://127.0.0.1:\(server.port)/"
         let line = "-q -sSk --http3-only --tls-earlydata \(arguments) -w ,%{tls_earlydata}, \(url) \(url)"
-        let result = try ParityProcess.run(#require(ParityPrograms.swurl), line.split(separator: " ").map(String.init), in: "/tmp", input: nil, environment: [:], timeout: 10000)
-        return (result.exitCode, String(decoding: result.output, as: UTF8.self).split(separator: ",").map(String.init), server.stop())
+        let result = try Program.run(#require(ParityPrograms.swurl), line.split(separator: " ").map(String.init), isWholeEnvironment: true, directory: "/tmp", timeout: .seconds(10))
+        return (result.exitCode, result.output.split(separator: ",").map(String.init), server.stop())
     }
 
     @Test(arguments: ["", "-Z --parallel-max 1"]) func taken(_ arguments: String) throws {

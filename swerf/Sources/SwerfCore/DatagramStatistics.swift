@@ -61,7 +61,10 @@ package enum DatagramHeader {
         }
     }
 
-    /// - Returns: `nil` for a datagram too short to have one.
+    /// Numbers past it are nobody's: no test gets there, and sums of them would overflow. (Results have the same limit.)
+    package static let largestNumber = 1 << 54
+
+    /// - Returns: `nil` for a datagram too short to have one, or with a number past ``largestNumber``.
     @inline(__always)
     package static func read(_ datagram: RawSpan, uses64Bits: Bool) -> (number: Int, sent: UInt64)? {
         guard datagram.byteCount >= (uses64Bits ? 16 : 12) else { return nil }
@@ -69,7 +72,8 @@ package enum DatagramHeader {
             // Unsafe: a load at an offset. Safe: the header's bytes are there, as was just seen.
             unsafe UInt64(UInt32(bigEndian: datagram.unsafeLoadUnaligned(fromByteOffset: offset, as: UInt32.self)))
         }
-        let sent = word(0) &* 1_000_000_000 &+ word(4) &* 1000
-        return (uses64Bits ? Int((word(8) & 0x7FFF_FFFF) << 32 | word(12)) : Int(word(8)), sent)
+        let number = uses64Bits ? Int((word(8) & 0x7FFF_FFFF) << 32 | word(12)) : Int(word(8))
+        guard number <= largestNumber else { return nil }
+        return (number, word(0) &* 1_000_000_000 &+ word(4) &* 1000)
     }
 }

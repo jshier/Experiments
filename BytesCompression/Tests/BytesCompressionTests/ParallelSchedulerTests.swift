@@ -81,7 +81,11 @@ final class HeldBatch: Sendable {
 ///
 /// 2 MB in 32 KB chunks is 64 chunks, more than the slots (`lanes + max(2, lanes / 2)`) plus the other workers' chunks
 /// that wait, so every worker but chunk 0's parks.
-@Suite struct ParallelSchedulerTests {
+@Suite(.enabled(if: Machine.cores > 1, "parks one worker while another runs"))
+struct ParallelSchedulerTests {
+    /// Workers that are parked at once: `concurrentPerform` runs no more than there are cores, and the gate would wait for the rest forever.
+    static let lanes = min(8, Machine.cores), manyLanes = min(12, Machine.cores)
+
     /// Text-like input that compresses: `count` bytes.
     static func input(_ count: Int, seed: UInt64 = 7) -> [UInt8] {
         var rng = SplitMix64(seed: seed)
@@ -128,14 +132,14 @@ final class HeldBatch: Sendable {
     @Test(.ownThreads(timeLimit: .minutes(6)))
     func deliversWithWorkersParked() async throws {
         let data = Self.input(2 << 20)
-        var reference = ParallelDeflateEncoder(format: .gzip, level: 1, chunkSize: 32 << 10, lanes: 8)
+        var reference = ParallelDeflateEncoder(format: .gzip, level: 1, chunkSize: 32 << 10, lanes: Self.lanes)
         let expected = try parallelEncodeAll(&reference, data)
         #expect(zlibDecompress(expected, format: .gzip) == .decoded(data))
-        var encoder = ParallelDeflateEncoder(format: .gzip, level: 1, chunkSize: 32 << 10, lanes: 8)
+        var encoder = ParallelDeflateEncoder(format: .gzip, level: 1, chunkSize: 32 << 10, lanes: Self.lanes)
         var output = [UInt8](repeating: 0, count: expected.count + 1024)
         let pointer = output.withUnsafeMutableBytes { $0 }
         for form in 0..<3 {
-            let gate = ParkGate(needed: 7)
+            let gate = ParkGate(needed: Self.lanes - 1)
             encoder.schedulerHooks = gate.hooks
             var span = OutputRawSpan(buffer: pointer, initializedCount: 0)
             switch form {
@@ -144,19 +148,19 @@ final class HeldBatch: Sendable {
             default: try await encoder.compressAll(data.span.bytes, into: &span, on: DispatchQueue(label: "test"))
             }
             #expect(Array(output[..<span.finalize(for: pointer)]) == expected, "form \(form)")
-            #expect(gate.parks >= 7, "form \(form)")
+            #expect(gate.parks >= Self.lanes - 1, "form \(form)")
             let quiescent = encoder.schedulerIsQuiescent
             #expect(quiescent, "form \(form)")
         }
 
-        var brotliReference = ParallelBrotliEncoder(quality: 1, chunkSize: 32 << 10, historySize: 32 << 10, lanes: 8)
+        var brotliReference = ParallelBrotliEncoder(quality: 1, chunkSize: 32 << 10, historySize: 32 << 10, lanes: Self.lanes)
         let brotliExpected = try Self.encode(&brotliReference, data)
         #expect(googleBrotliDecompress(brotliExpected) == .decoded(data))
-        var brotli = ParallelBrotliEncoder(quality: 1, chunkSize: 32 << 10, historySize: 32 << 10, lanes: 8)
-        let gate = ParkGate(needed: 7)
+        var brotli = ParallelBrotliEncoder(quality: 1, chunkSize: 32 << 10, historySize: 32 << 10, lanes: Self.lanes)
+        let gate = ParkGate(needed: Self.lanes - 1)
         brotli.schedulerHooks = gate.hooks
         #expect(try Self.encode(&brotli, data) == brotliExpected)
-        #expect(gate.parks >= 7)
+        #expect(gate.parks >= Self.lanes - 1)
         let quiescent = brotli.schedulerIsQuiescent
         #expect(quiescent)
     }
@@ -166,11 +170,11 @@ final class HeldBatch: Sendable {
     @Test(.timeLimit(.minutes(2)))
     func outputTooSmallWithWorkersParked() throws {
         let data = Self.input(2 << 20)
-        var reference = ParallelDeflateEncoder(format: .gzip, level: 1, chunkSize: 32 << 10, lanes: 8)
+        var reference = ParallelDeflateEncoder(format: .gzip, level: 1, chunkSize: 32 << 10, lanes: Self.lanes)
         let expected = try parallelEncodeAll(&reference, data)
-        var encoder = ParallelDeflateEncoder(format: .gzip, level: 1, chunkSize: 32 << 10, lanes: 8)
+        var encoder = ParallelDeflateEncoder(format: .gzip, level: 1, chunkSize: 32 << 10, lanes: Self.lanes)
         for capacity in [12, 100, expected.count / 3, expected.count - 9] {
-            let gate = ParkGate(needed: 7)
+            let gate = ParkGate(needed: Self.lanes - 1)
             encoder.schedulerHooks = gate.hooks
             var output = [UInt8](repeating: 0, count: capacity)
             output.withUnsafeMutableBytes { buffer in
@@ -178,15 +182,15 @@ final class HeldBatch: Sendable {
                 #expect(throws: BytesError.insufficientCapacity) { try encoder.compressAll(data.span.bytes, into: &span) }
                 _ = span.finalize(for: buffer)
             }
-            #expect(gate.parks >= 7, "capacity \(capacity)")
+            #expect(gate.parks >= Self.lanes - 1, "capacity \(capacity)")
             let quiescent = encoder.schedulerIsQuiescent
             #expect(quiescent, "capacity \(capacity)")
         }
         encoder.schedulerHooks = ChunkSchedulerHooks()
         #expect(try parallelEncodeAll(&encoder, data) == expected)
 
-        var brotli = ParallelBrotliEncoder(quality: 1, chunkSize: 32 << 10, lanes: 8)
-        let gate = ParkGate(needed: 7)
+        var brotli = ParallelBrotliEncoder(quality: 1, chunkSize: 32 << 10, lanes: Self.lanes)
+        let gate = ParkGate(needed: Self.lanes - 1)
         brotli.schedulerHooks = gate.hooks
         var output = [UInt8](repeating: 0, count: 100)
         output.withUnsafeMutableBytes { buffer in
@@ -194,7 +198,7 @@ final class HeldBatch: Sendable {
             #expect(throws: BytesError.insufficientCapacity) { try brotli.compressAll(data.span.bytes, into: &span) }
             _ = span.finalize(for: buffer)
         }
-        #expect(gate.parks >= 7)
+        #expect(gate.parks >= Self.lanes - 1)
         let quiescent = brotli.schedulerIsQuiescent
         #expect(quiescent)
     }
@@ -204,29 +208,29 @@ final class HeldBatch: Sendable {
     @Test(.timeLimit(.minutes(2)))
     func stoppedWithWorkersParked() throws {
         let data = Self.input(2 << 20)
-        var encoder = ParallelDeflateEncoder(format: .gzip, level: 1, chunkSize: 32 << 10, lanes: 8)
-        let gate = ParkGate(needed: 7, stops: true)
+        var encoder = ParallelDeflateEncoder(format: .gzip, level: 1, chunkSize: 32 << 10, lanes: Self.lanes)
+        let gate = ParkGate(needed: Self.lanes - 1, stops: true)
         encoder.schedulerHooks = gate.hooks
         let delivery = try Self.stoppedBatch(&encoder, data) { batch in gate.batch.withLock { $0 = batch } }
         #expect(delivery.cancelled && !delivery.failed)
-        #expect(gate.parks >= 7)
+        #expect(gate.parks >= Self.lanes - 1)
         let quiescent = encoder.schedulerIsQuiescent
         #expect(quiescent)
         encoder.schedulerHooks = ChunkSchedulerHooks()
-        var fresh = ParallelDeflateEncoder(format: .gzip, level: 1, chunkSize: 32 << 10, lanes: 8)
+        var fresh = ParallelDeflateEncoder(format: .gzip, level: 1, chunkSize: 32 << 10, lanes: Self.lanes)
         #expect(try parallelEncodeAll(&encoder, data) == parallelEncodeAll(&fresh, data))
     }
 
-    /// Jittered: on 12 lanes, chunk 0 held until 11 workers wait, chunks and registrations delayed by varying numbers of
+    /// Jittered: on up to 12 lanes, chunk 0 held until the others wait, chunks and registrations delayed by varying numbers of
     /// yields, and a delay between clearing a registration and signalling it; every call the plain stream, quiescent.
     @Test(.timeLimit(.minutes(2)))
     func jitteredWithWorkersParked() throws {
         let data = Self.input(2 << 20, seed: 11)
-        var reference = ParallelDeflateEncoder(format: .raw, level: 1, chunkSize: 32 << 10, lanes: 12)
+        var reference = ParallelDeflateEncoder(format: .raw, level: 1, chunkSize: 32 << 10, lanes: Self.manyLanes)
         let expected = try parallelEncodeAll(&reference, data)
-        var encoder = ParallelDeflateEncoder(format: .raw, level: 1, chunkSize: 32 << 10, lanes: 12)
+        var encoder = ParallelDeflateEncoder(format: .raw, level: 1, chunkSize: 32 << 10, lanes: Self.manyLanes)
         for round in 0..<4 {
-            let gate = ParkGate(needed: 11)
+            let gate = ParkGate(needed: Self.manyLanes - 1)
             let jitter = Jitter(seed: UInt64(round))
             encoder.schedulerHooks = ChunkSchedulerHooks(
                 willCompress: { chunk in
@@ -240,7 +244,7 @@ final class HeldBatch: Sendable {
                 willSignal: { worker in jitter.yields(for: worker) }
             )
             #expect(try parallelEncodeAll(&encoder, data) == expected, "round \(round)")
-            #expect(gate.parks >= 11, "round \(round)")
+            #expect(gate.parks >= Self.manyLanes - 1, "round \(round)")
             let quiescent = encoder.schedulerIsQuiescent
             #expect(quiescent, "round \(round)")
         }

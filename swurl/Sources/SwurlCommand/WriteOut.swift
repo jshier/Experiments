@@ -1,5 +1,5 @@
 internal import Bytes
-internal import Darwin
+internal import BytesCommandLine
 internal import HTTPBytes
 public import SwurlCore
 
@@ -402,7 +402,7 @@ private struct WriteOutWriter {
     /// A JSON string: controls and bytes that aren't UTF-8 as `\u00XX`.
     mutating func writeQuoted(_ text: ArraySlice<UInt8>, lowercased: Bool = false) {
         out.append(UInt8(ascii: "\""))
-        appendJSON(text, lowercased: lowercased, to: &out)
+        out.append(jsonEscaping: (lowercased ? text.map(\.asciiLowercased)[...] : text).span.bytes)
         out.append(UInt8(ascii: "\""))
     }
 
@@ -521,21 +521,7 @@ private struct WriteOutWriter {
                 i += 1
             }
         }
-        if !pattern.isEmpty {
-            pattern.append(0)
-            var seconds = Int(now.seconds)
-            var parts = unsafe tm()
-            // Both point to locals for the call's duration.
-            _ = unsafe gmtime_r(&seconds, &parts)
-            var buffer = [UInt8](repeating: 0, count: 256)
-            let written = buffer.withUnsafeMutableBytes { output in
-                pattern.withUnsafeBytes { input in
-                    // `input` ends in NUL, and `strftime` writes at most `output.count` bytes.
-                    unsafe strftime(output.baseAddress!.assumingMemoryBound(to: CChar.self), output.count, input.baseAddress!.assumingMemoryBound(to: CChar.self), &parts)
-                }
-            }
-            out += buffer[..<written]
-        }
+        out += CTime.text(Int(now.seconds), pattern, isUTC: true)
         return close + 1
     }
 }
@@ -547,43 +533,4 @@ private func equals(_ bytes: ArraySlice<UInt8>, _ text: StaticString) -> Bool {
 
 private func matches(_ bytes: [UInt8], at index: Int, _ text: StaticString) -> Bool {
     index + text.utf8CodeUnitCount <= bytes.count && equals(bytes[index..<(index + text.utf8CodeUnitCount)], text)
-}
-
-/// What a JSON string has between its quotes for `text`.
-func appendJSON(_ text: some RandomAccessCollection<UInt8>, lowercased: Bool = false, to output: inout [UInt8]) {
-    let text = ArraySlice(text)
-    var index = text.startIndex
-    while index < text.endIndex {
-        let byte = text[index]
-        let escape: UInt8 = switch byte {
-        case UInt8(ascii: "\\"), UInt8(ascii: "\""): byte
-        case 0x08: UInt8(ascii: "b")
-        case 0x0C: UInt8(ascii: "f")
-        case 0x0A: UInt8(ascii: "n")
-        case 0x0D: UInt8(ascii: "r")
-        case 0x09: UInt8(ascii: "t")
-        default: 0
-        }
-        if escape != 0 {
-            output += [UInt8(ascii: "\\"), escape]
-        } else if byte >= 0x80, let length = utf8Length(text[index...]) {
-            output += text[index..<(index + length)]
-            index += length
-            continue
-        } else if byte < 32 || byte >= 0x80 {
-            output += [UInt8]("\\u00".utf8)
-            output.append(asciiHexadecimalOf: CollectionOfOne(byte).span.bytes)
-        } else {
-            output.append(lowercased ? byte.asciiLowercased : byte)
-        }
-        index += 1
-    }
-}
-
-/// The length of the UTF-8 sequence `bytes` starts with, or `nil`.
-private func utf8Length(_ bytes: ArraySlice<UInt8>) -> Int? {
-    var iterator = bytes.prefix(4).makeIterator()
-    var decoder = UTF8()
-    guard case let .scalarValue(scalar) = decoder.decode(&iterator) else { return nil }
-    return UTF8.width(scalar)
 }

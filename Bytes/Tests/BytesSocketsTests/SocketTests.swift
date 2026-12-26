@@ -100,6 +100,19 @@ struct SocketAddressTests {
         for isV6 in [false, true] { #expect(SocketAddress.loopback(v6: isV6, port: 9).isLoopback && SocketAddress.loopback(v6: isV6, port: 9).port == 9) }
         // All of 127.0.0.0/8, and an IPv6 address that only ends like the loopback one.
         #expect(SocketAddress(numeric: Array("127.200.3.4".utf8), port: 1)?.isLoopback == true && SocketAddress(numeric: Array("2001:db8::1".utf8), port: 1)?.isLoopback == false)
+        for (text, isLoopback) in [
+            ("::1", true), ("1:2:3:4::1", false), ("fe80::1", false), ("::2", false), ("::101", false), ("::", false), ("::ffff:127.0.0.1", true), ("::ffff:127.255.3.4", true),
+            ("::ffff:128.0.0.1", false), ("::127.0.0.1", false), ("1::ffff:127.0.0.1", false), ("126.0.0.1", false), ("1.0.0.127", false),
+        ] {
+            #expect(try #require(SocketAddress(numeric: Array(text.utf8), port: 1)).isLoopback == isLoopback, "\(text)")
+        }
+    }
+
+    /// One link-local address is another machine's on every link.
+    @Test func `a scope is part of an address`() throws {
+        let scoped = try #require(SocketAddress(numeric: Array("fe80::1%lo0".utf8), port: 1)), again = try #require(SocketAddress(numeric: Array("fe80::1%lo0".utf8), port: 2))
+        let other = try #require(SocketAddress(numeric: Array("fe80::1".utf8), port: 1))
+        #expect(scoped.isSame(as: again) && other.isSame(as: other) && !scoped.isSame(as: other) && scoped.bytes == other.bytes)
     }
 
     @Test func `paths`() throws {

@@ -143,8 +143,10 @@ extension AESProperties {
 }
 
 /// The 7zAES coder: AES-256-CBC over its input, a key derived from the password.
-final class AESStream: ByteStream {
-    let input = StreamInput()
+package final class AESStream: ByteStream {
+    package let input = StreamInput()
+    /// Told of every read that decrypts: ``FolderStream/fill(_:)`` clears the stack after them.
+    private let residue: KeyResidue
     /// The keys and the chaining value.
     private var decryptor: AES.CBCDecryptor?
     private var remaining = 0
@@ -155,14 +157,16 @@ final class AESStream: ByteStream {
     private var properties: [UInt8] = []
     private var initialIV = SIMD16<UInt8>.zero
 
+    package init(residue: KeyResidue) { self.residue = residue }
+
     deinit {
         decryptor?.wipe()
         secureZero(&pending)
     }
 
-    func reset(key: [UInt8], iv: SIMD16<UInt8>, size: Int, properties: ArraySlice<UInt8>) {
-        decryptor?.wipe()
-        decryptor = AES.CBCDecryptor(key: key.span.bytes, iv: iv)
+    package func reset(key: [UInt8], iv: SIMD16<UInt8>, size: Int, properties: ArraySlice<UInt8>) {
+        secureZero(&decryptor)
+        erasingDeadStack { decryptor = AES.CBCDecryptor(key: key.span.bytes, iv: iv) }
         self.properties = Array(properties)
         initialIV = iv
         restart(size: size)
@@ -175,13 +179,18 @@ final class AESStream: ByteStream {
         return true
     }
 
+    /// Goes on as after the ciphertext block `block`: a start in the middle of a stream, after a reset or restart.
+    func chain(from block: SIMD16<UInt8>) {
+        decryptor?.reset(iv: block)
+    }
+
     private func restart(size: Int) {
         decryptor?.reset(iv: initialIV)
         remaining = size
         pendingCount = 0
     }
 
-    func read(into output: inout OutputRawSpan) throws(SevenZipError) -> Bool {
+    package func read(into output: inout OutputRawSpan) throws(SevenZipError) -> Bool {
         guard remaining > 0 else { return false }
         guard output.freeCapacity > 0 else { return true }
         guard decryptor != nil else { return false }
@@ -198,6 +207,7 @@ final class AESStream: ByteStream {
             _ = try input.fill()
             guard input.availableCount >= 16 else { throw .decoding(.insufficientData, "") }
         }
+        residue.isThere = true
         if output.freeCapacity < 16 || remaining < 16 {
             // One block into `pending`, handed on in parts.
             var block = try input.consume { span throws(SevenZipError) -> (consumed: Int, result: InlineArray<16, UInt8>) in
@@ -213,17 +223,15 @@ final class AESStream: ByteStream {
             return try read(into: &output)
         }
         let limit = min(output.freeCapacity, remaining) & ~15
-        var chain = decryptor!
-        defer { chain.wipe() }
         let decrypted = try input.consume { span throws(SevenZipError) -> (consumed: Int, result: Int) in
             let count = min(span.byteCount & ~15, limit)
             output.withFreeCapacity(byteCount: count) { space, written in
-                chain.decrypt(span.extracting(0..<count), into: &space)
+                // (In place: a copy of the keys would have to be cleared after each read.)
+                decryptor!.decrypt(span.extracting(0..<count), into: &space)
                 written = count
             }
             return (count, count)
         }
-        decryptor = chain
         remaining -= decrypted
         return true
     }

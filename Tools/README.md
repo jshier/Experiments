@@ -187,7 +187,7 @@ mca.
 ### Dynamic: what the program did
 
 **`Tools/compare-runs [--rounds N] [--keep-output] NAME=COMMAND...`** — whole programs against each other, interleaved
-(the order rotated each round), from `/usr/bin/time -l`: wall time (min and max), CPU time, instructions retired,
+(the order rotated each round), from `/usr/bin/time -l` and, for wall time, a clock around it (`time` has 10 ms steps): wall time (min and max), CPU time, instructions retired,
 cycles, and peak memory footprint per process, no attaching. For a driver against reference tools that
 package-benchmark can't run (RAR5: `rar5drive` against `7zz t -mmt1` and `unrar t -mt1`). Each COMMAND runs under
 `/bin/bash -c` (one argument; globs work), its output discarded; a non-zero exit stops the tool (exit 1). Counts

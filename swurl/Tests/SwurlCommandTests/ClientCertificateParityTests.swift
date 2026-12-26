@@ -17,8 +17,8 @@ enum ClientCertificateParity {
     private static func makeFiles() throws -> TemporaryDirectory {
         let directory = try TemporaryDirectory(prefix: "swurl"), path = directory.url.path(percentEncoded: false)
         func openssl(_ line: String) throws {
-            let result = try ParityProcess.run(#require(openSSL), line.split(separator: " ").map(String.init), in: path, input: nil, environment: [:], timeout: 20_000)
-            try #require(result.exitCode == 0, "\(line): \(String(decoding: result.errors, as: UTF8.self))")
+            let result = try Program.run(#require(openSSL), line.split(separator: " ").map(String.init), isWholeEnvironment: true, directory: path, timeout: .seconds(20))
+            try #require(result.exitCode == 0, "\(line): \(result.errors)")
         }
         try Data("[req]\ndistinguished_name = dn\n[dn]\n".utf8).write(to: directory.url.appending(path: "cnf"))
         for (name, algorithm) in kinds {
@@ -103,13 +103,13 @@ struct ClientCertificateParityTests {
         let arguments = line.split(separator: " ", omittingEmptySubsequences: false).map {
             String($0).replacing("{}", with: "https://localhost:\(port)").replacing("{r}", with: "https://localhost:\(required)")
         }
-        let result = try ParityProcess.run(program, ["-q", "-sSk"] + arguments, in: path, input: nil, environment: ["HOME": path], timeout: 20_000)
+        let result = try Program.run(program, ["-q", "-sSk"] + arguments, environment: ["HOME": path], isWholeEnvironment: true, directory: path, timeout: .seconds(20))
         // (OpenSSL's reasons are its own.)
-        let errors = String(decoding: result.errors, as: UTF8.self).replacing("swurl", with: "curl").replacing(" or 'curl --manual'", with: "")
+        let errors = result.errors.replacing("swurl", with: "curl").replacing(" or 'curl --manual'", with: "")
             .replacing(#/certificate from (\S+), .*, \(no key/#) { "certificate from \($0.1), (no key" }
             .replacing(#/OpenSSL error .*/#, with: "OpenSSL error")
             .replacing(#/after [0-9]+ /#, with: "after N ")
             .replacing(#/\((35|56)\) [^\n]*/#) { "(\($0.1))" }
-        return [String(decoding: result.output, as: UTF8.self), errors, "\(result.exitCode)"]
+        return [result.output, errors, "\(result.exitCode)"]
     }
 }

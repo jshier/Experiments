@@ -110,6 +110,15 @@ private func areEqual(_ a: [UInt8], _ b: [UInt8]) -> Bool { a.span.bytes.equalsI
             if text(number, 3) != reference(number, 3) { wrong.append(number) }
         }
         #expect(wrong.isEmpty)
+        // Up to 2^53 units, the limit documented: numbers around it, and the largest ones below.
+        wrong = []
+        for digits in [0, 1, 2, 3, 6, 9, 15] {
+            let scale = pow(10, Double(digits)), limit = 0x1p53 / scale
+            var numbers = [limit.nextDown, limit.nextDown.nextDown, limit / 2, (limit / 2).nextDown, (limit / 2).nextUp, limit / 4, (limit / 4).nextUp]
+            for _ in 0..<500 { numbers.append(limit * (1 - Double(generator.next() >> 12) * 0x1p-53)) }
+            wrong += numbers.filter { $0 < limit && text($0, digits) != reference($0, digits) }
+        }
+        #expect(wrong.isEmpty)
         #expect(text(.nan, 3) == "nan" && text(-.infinity, 1) == "-inf" && text(1e300, 0) == "9223372036854775807")
     }
 

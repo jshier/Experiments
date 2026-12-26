@@ -7,8 +7,8 @@ else, the program is right (it has no IPsec: `-P` is taken, and nothing else).
 
 | Piece | Module |
 |---|---|
-| Waiting (`EventQueue`: packets, timers, signals), one datagram with what the system says about it (`DatagramReceiver`), a call left behind when a signal comes first (`BlockingCall`) | Bytes: BytesSockets |
-| `getopt_long`'s reading of a command line (`CommandLineReader`), the first wrong value (`ValueFailures`); swerf uses both too | Bytes: BytesCommandLine |
+| Waiting (`EventQueue`: packets, timers, signals), one datagram with what the system says about it (`DatagramReceiver`), a call left behind when a signal comes first (`BlockingCall`), options and addresses of sockets (`SocketOptions`, `SocketAddress`), names of classes of service (`DifferentiatedServices`), broadcast addresses (`NetworkInterfaces`) | Bytes: BytesSockets |
+| `getopt_long`'s reading of a command line (`CommandLineReader`), the first wrong value (`ValueFailures`), numbers as `strtoul`, `strtol`, and `strtod` read them (`CNumber`); swerf uses them too | Bytes: BytesCommandLine |
 | The checksum (`InternetChecksum`), numbers with C's rounding | Bytes |
 | Packets, what's counted, what's said, and when: `PingSession`, which is given the time and the packets and does no I/O | `SwingCore` |
 | Options, the socket, names, the loop, exit codes | `SwingCommand` |
@@ -29,6 +29,8 @@ It's read twice. `Arguments` reads it as `getopt_long` would (letters joined, lo
 options' types. So the first mistake in the line is the one told of, as in ping. `-k` and `-K` depend on each other's order and are kept beside it.
 
 Then everything is checked in ping's order, part of it after the host has been looked up: with two mistakes it's the same one that's told of.
+
+What the system doesn't give is told of as the call that failed: `socket` as in ping, `kqueue` for the waiting, where ping has nothing to say because it uses `select`.
 
 ## Signals
 

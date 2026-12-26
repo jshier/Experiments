@@ -33,7 +33,7 @@ struct SubsetTests {
     }
 
     @Test(
-        .fixtures, .ownThreads(timeLimit: .minutes(1)),
+        .fixtures, .ownThreads(timeLimit: .minutes(5)),
         arguments: [("lzma2", 1 << 30), ("lzma2-nonsolid", 1 << 30), ("solid-blocks", 0), ("lzma2-blocks", 0), ("copy", 1 << 30), ("times", 1 << 30)]
     )
     func subsetIsTheFullTreeRestricted(name: String, minimumSegment: Int) async throws {
@@ -116,6 +116,7 @@ struct SubsetTests {
         )
         let archive = try Crafted.open(Crafted.archive([folder], [.file("a"), .file("c"), .file("b")]), named: "broken-tail.7z", in: directory)
         var options = SevenZipExtractionOptions()
+        options.minimumSegment = 1 << 24
         options.disk.stopsOnFirstFailure = false
         let (whole, _) = try await Fixtures.extract(archive, into: directory, name: "full", options: options)
         #expect(whole.failures.map(\.entry.index) == [0, 1, 2])

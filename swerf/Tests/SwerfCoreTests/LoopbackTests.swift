@@ -50,13 +50,52 @@ struct LoopbackTests {
         }
         let sending = client.streams.filter(\.isSender), receiving = client.streams.filter { !$0.isSender }
         if direction == .forward { #expect(client.sent == 3_001_000 && client.received == 3_001_000) }
-        if direction == .reverse { #expect(receiving.reduce(0) { $0 + $1.received } >= 3_000_001 && client.sent >= client.received) }
-        if direction == .bidirectional {
-            #expect(!sending.isEmpty && sending.count == receiving.count)
-            // Whichever direction comes first to the end.
-            let sent = sending.reduce(0) { $0 + $1.sent }, received = receiving.reduce(0) { $0 + $1.received }
-            #expect(max(sent, received) >= 3_000_001 && sent <= 3_001_000)
+        #expect(sending.count == (direction == .reverse ? 0 : streamCount) && receiving.count == (direction == .forward ? 0 : streamCount))
+        // The server sends as much as the client would, and no more. (The client is there with the last byte asked for, in the middle of a block.)
+        if direction != .forward { #expect(receiving.reduce(0) { $0 + $1.sent } == 3_001_000 && 3_000_001...3_001_000 ~= receiving.reduce(0) { $0 + $1.received }) }
+        if direction == .bidirectional { #expect(sending.allSatisfy { $0.sent == $0.received } && sending.reduce(0) { $0 + $1.sent } == 3_001_000) }
+    }
+
+    /// Both ways, with a thread for each of many streams: what the first of them have taken when the last are started isn't given out again.
+    @Test(arguments: 0..<4) func `both ways, exactly`(_: Int) throws {
+        let (client, server) = try run(Self.settings {
+            $0.blockCount = 400
+            $0.streamCount = 8
+            $0.direction = .bidirectional
+        }, client: { $0.local.threadCount = 8 }, server: { $0.local.threadCount = 8 })
+        for recorder in [client, server] {
+            for isSender in [true, false] {
+                let own = recorder.streams.filter { $0.isSender == isSender }
+                #expect(own.reduce(0) { $0 + $1.sent } == 400 * 128 << 10 && own.reduce(0) { $0 + $1.received } == 400 * 128 << 10)
+            }
         }
+    }
+
+    /// Streams that can go on don't keep the others waiting: none has less than half of its share.
+    @Test(arguments: [TestSettings.Direction.forward, .reverse]) func `every stream has its turn`(direction: TestSettings.Direction) throws {
+        let (client, _) = try run(Self.settings {
+            $0.duration = 1
+            $0.streamCount = 16
+            $0.direction = direction
+        }), counts = client.streams.map(\.received)
+        #expect(counts.min()! >= client.received / 32, "\(counts)")
+    }
+
+    /// A server's file that's shorter than what was asked for: with its end no more can come, which is an error, with results.
+    @Test func `less than so many bytes`() throws {
+        let directory = try TemporaryDirectory(prefix: "swerf")
+        defer { directory.remove() }
+        let file = directory.path("short")
+        try Data(count: 300_000).write(to: file)
+        let server = try RunningServer { $0.local.file = file.path }, client = Recorder()
+        let error = failure { () throws(TestFailure) in
+            try runClient(server.port, Self.settings {
+                $0.byteCount = 1 << 30
+                $0.direction = .reverse
+            }, client)
+        }
+        server.finish()
+        #expect(error.code == .streamClosed && client.hasResults && client.received == 300_000 && server.recorders[0].sent == 300_000)
     }
 
     /// `-n` and `-k` with more than one thread end when every one of them is done, not the first.

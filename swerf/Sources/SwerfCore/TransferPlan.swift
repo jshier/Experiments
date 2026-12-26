@@ -16,6 +16,11 @@ public struct TransferPlan: Sendable {
     public var start: UInt64 = 0
     /// The most datagrams in one call.
     public var maximumBatch = 64
+    /// The most that unpaced datagrams take in one call.
+    public var unpacedBatchByteCount = 256 << 10
+    /// Whether a stream stays open when its share of what's to be sent has gone. (A server's: iperf3's
+    /// client reads a stream that has ended over and over, and doesn't end itself.)
+    public var keepsStreamsOpen = false
     /// The sockets' buffers, where somebody asked for a size; 0 for the system's.
     public var windowByteCount = 0
 

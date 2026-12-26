@@ -106,7 +106,7 @@ final class Connection {
 
     func makeNonblocking() {
         guard !isNonblocking else { return }
-        _ = fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK)
+        SocketOptions.setNonblocking(descriptor, true)
         isNonblocking = true
     }
 
@@ -116,12 +116,9 @@ final class Connection {
     ///
     /// - Parameter byteCount: The body's size, if it's known.
     func prepareToUpload(of byteCount: Int?) {
-        var on: Int32 = 1
-        let size = socklen_t(MemoryLayout<Int32>.size)
-        // Unsafe: `setsockopt` reads the option's value. Safe: it's told the value's own size. (A Unix socket refuses the first,
-        // which costs nothing.)
-        _ = unsafe setsockopt(descriptor, IPPROTO_TCP, TCP_NODELAY, &on, size)
-        _ = unsafe setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &on, size)
+        // (A Unix socket refuses the first, which costs nothing.)
+        SocketOptions.set(descriptor, IPPROTO_TCP, TCP_NODELAY, true)
+        SocketOptions.set(descriptor, SOL_SOCKET, SO_NOSIGPIPE, true)
         prepareToSealUpload(of: byteCount)
     }
 
@@ -297,8 +294,7 @@ extension Connection {
         if deadline.isNone, addresses.count == 1 {
             let address = addresses[0]
             let descriptor = try open(address, options)
-            let result = unsafe address.withAddress { unsafe Darwin.connect(descriptor, $0, $1) }
-            if result == 0 || errno == EINTR && finishConnecting(descriptor) == 0 {
+            if address.connect(descriptor) || errno == EINTR && finishConnecting(descriptor) == 0 {
                 return Connection(descriptor: descriptor, isNonblocking: false, route: route)
             }
             let error = errno
@@ -314,15 +310,11 @@ extension Connection {
         // Keepalive probes, as curl sends them: a server that vanished ends the transfer. Not to this machine, whose
         // kernel says so itself.
         if options.keepaliveSeconds > 0, address.family != AF_UNIX, !address.isLoopback {
-            var on: Int32 = 1, seconds = options.keepaliveSeconds
-            let size = socklen_t(MemoryLayout<Int32>.size)
-            // Unsafe: `setsockopt` reads each value. Safe: it's told their size. A refusal only means no probes.
-            _ = unsafe setsockopt(descriptor, SOL_SOCKET, SO_KEEPALIVE, &on, size)
-            _ = unsafe setsockopt(descriptor, IPPROTO_TCP, TCP_KEEPALIVE, &seconds, size)
-            _ = unsafe setsockopt(descriptor, IPPROTO_TCP, TCP_KEEPINTVL, &seconds, size)
-            var count = options.keepaliveCount
-            // Unsafe and safe as above.
-            if count > 0 { _ = unsafe setsockopt(descriptor, IPPROTO_TCP, TCP_KEEPCNT, &count, size) }
+            // A refusal only means no probes.
+            SocketOptions.set(descriptor, SOL_SOCKET, SO_KEEPALIVE, true)
+            SocketOptions.set(descriptor, IPPROTO_TCP, TCP_KEEPALIVE, options.keepaliveSeconds)
+            SocketOptions.set(descriptor, IPPROTO_TCP, TCP_KEEPINTVL, options.keepaliveSeconds)
+            if options.keepaliveCount > 0 { SocketOptions.set(descriptor, IPPROTO_TCP, TCP_KEEPCNT, options.keepaliveCount) }
         }
         options.setTrafficClass(descriptor, address.family)
         if let localEnd = options.localEnd, address.family != AF_UNIX, !localEnd.bind(descriptor, to: address) {
@@ -339,9 +331,7 @@ extension Connection {
     }
 
     static func connectionError(_ descriptor: Int32) -> Int32 {
-        var error: Int32 = 0, size = socklen_t(MemoryLayout<Int32>.size)
-        // Unsafe: `getsockopt` writes the value. Safe: it's told its size.
-        guard unsafe getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &error, &size) == 0 else { return errno }
+        let error = SocketOptions.takeError(descriptor)
         errno = error
         return error
     }

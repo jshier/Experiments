@@ -747,6 +747,34 @@ public struct Decompressor: ~Copyable {
         return consumed
     }
 
+    /// What ``decompressStart(_:count:into:)`` may write past the bytes it was asked for.
+    public static var startSlack: Int { LZMA2Decoder.startSlack }
+
+    /// Decodes the first bytes of a stream of the current format, raw LZMA2 or Brotli: `count` and up to ``startSlack`` more, or fewer where `input`, or
+    /// LZMA2's first chunk, ends before. The other calls decode ahead of what they're asked for, up to 2 MiB, which is a lot to look at a few bytes.
+    ///
+    /// Nothing is checked beyond what's decoded. It discards any stream being decoded, as ``decompressAll(_:into:decodedSize:)`` does.
+    ///
+    /// - Parameters:
+    ///   - input: The stream from its start (for LZMA2, or from any chunk that resets the dictionary), and as much of it as there is.
+    ///   - count: The bytes wanted.
+    ///   - output: Where to append them.
+    /// - Throws: ``BytesError/unsupported`` for another format; ``BytesError/insufficientData`` for an LZMA2 stream that ends in the chunk's header;
+    ///   ``BytesError/insufficientCapacity`` for an output without room for `count` and ``startSlack`` bytes; ``BytesError/invalidValue`` for corrupt data.
+    public mutating func decompressStart(_ input: RawSpan, count: Int, into output: inout OutputRawSpan) throws(BytesError) {
+        guard count >= 0, output.freeCapacity >= count, output.freeCapacity &- count >= Self.startSlack else { throw .insufficientCapacity }
+        streamPending = true
+        switch format {
+        case let .lzma2(dictionarySize, _):
+            if lzma2 == nil { lzma2 = LZMA2Decoder() }
+            try lzma2!.decompressStart(input, dictionarySize: dictionarySize, count: count, into: &output)
+        case .brotli:
+            try brotli!.decompressStart(input, count: count &+ Self.startSlack, into: &output)
+        default:
+            throw .unsupported
+        }
+    }
+
     /// Decodes a whole stream into a new array, as ``decompressAll(_:into:decodedSize:)`` decodes into a buffer: at most
     /// `maximumSize` bytes, and exactly `decodedSize` when the container records it.
     ///

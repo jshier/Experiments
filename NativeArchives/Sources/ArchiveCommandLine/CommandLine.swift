@@ -4,7 +4,7 @@ import Darwin
 import Glibc
 #endif
 package import Bytes
-import BytesCrypto
+import BytesTerminal
 package import Disk
 import Dispatch
 import FileBytes
@@ -13,12 +13,6 @@ import Synchronization
 
 // What unwrap and nunzip share: unbuffered output, prompts that Ctrl-C ends cleanly, Ctrl-C cancelling the work
 // (a second one exits at once), progress rows, and the notes for what a volume couldn't hold.
-
-/// `write(2)`, under a name Console's own `write` members don't shadow.
-private func systemWrite(_ descriptor: Int32, _ bytes: UnsafeRawPointer, _ count: Int) -> Int {
-    // Unsafe: the caller's bytes. Safe: the caller passes a valid range.
-    unsafe write(descriptor, bytes, count)
-}
 
 /// Unbuffered output, so prompts and progress interleave correctly with input and binary output.
 ///
@@ -90,13 +84,16 @@ package enum Console {
             bytes.reserveCapacity(capacity + 4_096)
         }
 
-        package func append(_ line: String) {
+        package func append(_ line: String) { append(line.utf8.span.bytes) }
+
+        /// The same for a line's bytes.
+        package func append(_ line: RawSpan) {
             // Nothing more reaches a closed standard output (counted: how far a walk went on after it closed).
             guard Console.outputFailure == nil else {
                 Console.droppedLineCount.add(1, ordering: .relaxed)
                 return
             }
-            bytes.append(contentsOf: line.utf8)
+            bytes.append(copying: line)
             bytes.append(0x0A)
             if bytes.count >= capacity { flush() }
         }
@@ -112,93 +109,31 @@ package enum Console {
     /// Reads a password from the terminal without echoing it; `nil` for no terminal, nothing entered, or Ctrl-C. Progress
     /// rows are erased and not drawn until the answer.
     ///
-    /// `readpassphrase(prompt, …, RPP_REQUIRE_TTY)` done here (glibc has none, and on macOS its own `read` isn't
-    /// interrupted by a Ctrl-C another thread takes): the prompt to `/dev/tty` and a line read from it with echo off, a
-    /// byte at a time (not canonical, no signals from the terminal), so Ctrl-C arrives as a byte and restores the terminal
-    /// first. Then, where interrupts cancel the work (``Interrupts/onInterrupt(_:)``: unwrap, whose other archives may be
-    /// expanding meanwhile), it cancels the work as any first Ctrl-C does, so what they staged is removed; elsewhere it
-    /// ends the process as `SIGINT` does (status 130). A Ctrl-C signal from elsewhere (`kill -INT`) is seen within
-    /// 0.2 s and ends the prompt the same way. Backspace and Ctrl-U edit; Ctrl-D on an empty line, or no terminal, is
-    /// `nil`. At most 1,023 bytes are kept, as `readpassphrase` into a 1,024-byte buffer.
+    /// The prompt is `BytesTerminal`'s, to `/dev/tty`: a line read with echo off, a byte at a time, so Ctrl-C arrives as a byte and
+    /// restores the terminal first. Then, where interrupts cancel the work (``Interrupts/onInterrupt(_:)``: unwrap, whose
+    /// other archives may be expanding meanwhile), it cancels the work as any first Ctrl-C does, so what they staged is
+    /// removed; elsewhere it ends the process as `SIGINT` does (status 130). A Ctrl-C signal from elsewhere (`kill -INT`)
+    /// is seen within 0.2 s and ends the prompt the same way. Ctrl-D on an empty line, or no terminal, is `nil`.
+    ///
+    /// (What's typed is cleared after it; the `String` made of it can't be.)
     package static func readPassword(_ prompt: String) -> String? {
-        ProgressLine.suspended { Interrupts.forPasswordPrompt { readTerminalPassword(prompt) } }
-    }
-
-    private static func readTerminalPassword(_ prompt: String) -> String? {
-        // Unsafe: the path's C string to `open`. Safe: a literal's, valid for the call.
-        let terminal = unsafe open("/dev/tty", O_RDWR | O_CLOEXEC | O_NOCTTY)
-        guard terminal >= 0 else { return nil }
-        defer { close(terminal) }
-        var saved = termios()
-        // Unsafe: `tcgetattr` fills a local. Safe: `saved` is valid for the call.
-        guard unsafe tcgetattr(terminal, &saved) == 0 else { return nil }
-        var raw = saved
-        raw.c_lflag &= ~tcflag_t(ECHO | ECHONL | ICANON | ISIG | IEXTEN)
-        // Unsafe: the control characters' tuple as bytes. Safe: `VMIN` and `VTIME` index within it (`NCCS`).
-        withUnsafeMutableBytes(of: &raw.c_cc) { characters in
-            // A read returns a byte, or nothing after 0.2 s: the loop then looks for a Ctrl-C signal from elsewhere (`poll`
-            // doesn't work on macOS's terminal devices: it says ready, and `read` blocks).
-            unsafe characters[Int(VMIN)] = 0
-            unsafe characters[Int(VTIME)] = 2
-        }
-        // Unsafe (the `tcsetattr` calls): read a local. Safe: valid for each call.
-        guard unsafe tcsetattr(terminal, TCSAFLUSH, &raw) == 0 else { return nil }
-        let restore = { _ = unsafe tcsetattr(terminal, TCSAFLUSH, &saved) }
-        func say(_ text: String) {
-            var bytes = Array(text.utf8)
-            guard !bytes.isEmpty else { return }
-            // Unsafe: the bytes to `write`. Safe: the array's own, non-empty, valid for the call.
-            _ = bytes.withUnsafeMutableBytes { unsafe systemWrite(terminal, $0.baseAddress!, $0.count) }
-        }
-        say(prompt)
-        // Room for the longest answer from the start: growing would leave what was typed in freed buffers. All of it is cleared at the end,
-        // what was erased from it too. (The `String` made from it can't be.)
-        var line = [UInt8](repeating: 0, count: 1_023)
-        var length = 0
-        defer { secureZero(&line) }
-        var byte: UInt8 = 0
-        reading: while true {
-            let asked = ContinuousClock.now
-            // Unsafe: `read` one byte into a local. Safe: valid for the call.
-            let count = unsafe read(terminal, &byte, 1)
-            if count < 0, errno == EINTR { continue }
-            if count == 0 {
-                // Nothing at once: the terminal went away.
-                if ContinuousClock.now - asked < .milliseconds(100) { break }
-                // Nothing for 0.2 s. Interrupted by a signal rather than the keyboard: the work is being cancelled.
-                guard Interrupts.wasInterrupted, Interrupts.isRouted else { continue }
-                restore()
-                say("\n")
-                return nil
-            }
-            guard count == 1 else { break }
-            switch byte {
-            case 0x0A, 0x0D: break reading
-            case 0x03: // Ctrl-C: the terminal back, then the work cancelled, or the signal's default (status 130).
-                restore()
-                say("\n")
-                if Interrupts.isRouted {
-                    Interrupts.interruptFromPrompt()
+        ProgressLine.suspended {
+            Interrupts.forPasswordPrompt {
+                // (Interrupted by a signal rather than the keyboard: the work is being cancelled.)
+                switch PasswordPrompt.read(prompt, isInterrupted: { Interrupts.wasInterrupted && Interrupts.isRouted }) {
+                case let .text(password): return password.withBytes { String(decoding: $0, as: UTF8.self) }
+                case .none, .interrupted: return nil
+                case .interruptedByKey:
+                    if Interrupts.isRouted {
+                        Interrupts.interruptFromPrompt()
+                    } else {
+                        signal(SIGINT, SIG_DFL)
+                        raise(SIGINT)
+                    }
                     return nil
                 }
-                signal(SIGINT, SIG_DFL)
-                raise(SIGINT)
-            case 0x04 where length == 0: // Ctrl-D: no answer.
-                restore()
-                say("\n")
-                return nil
-            case 0x08, 0x7F: if length > 0 { length -= 1 }
-            case 0x15: length = 0 // Ctrl-U
-            default:
-                if length < line.count {
-                    line[length] = byte
-                    length += 1
-                }
             }
         }
-        restore()
-        say("\n")
-        return String(decoding: line[..<length], as: UTF8.self)
     }
 
     /// Reads a line of input (a prompt's answer), Ctrl-C ending the process as at a password prompt; progress rows

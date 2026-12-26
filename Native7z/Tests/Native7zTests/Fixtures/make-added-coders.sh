@@ -2,7 +2,7 @@
 # Builds the fixtures of 7-Zip's added coders (Zstandard, Brotli, LZ4) for Native7z's tests and benchmarks into OUTPUT_DIR
 # (default: the repository's TestData/native7z-zstd, where `Tools/test-data fetch native7z-zstd` puts them), with 7-Zip-zstd
 # (mcmilk/7-Zip-zstd, built from the native7z-zstd-source set: OUTPUT_DIR/7zz-zstd, kept as the tool to compare with) and
-# py7zr, which writes the same coder IDs otherwise. Needs Xcode's clang and uv (py7zr goes in a virtual environment that's
+# py7zr, which writes the same coder IDs otherwise. Needs Xcode's clang and python3 (py7zr goes in a virtual environment that's
 # removed). Each archive has 7-Zip-zstd's listing (NAME.slt) and extracted tree (NAME.manifest), as native7z-formats' have.
 #
 # It writes and deletes only inside the repository's TestData/.
@@ -59,6 +59,10 @@ for coder in zstd brotli lz4; do
     make_archive "$coder" sample "" -- "-m0=$coder"
     make_archive "$coder-nonsolid" sample "" -- "-m0=$coder" -ms=off
     make_archive "$coder-aes" sample secret -- "-m0=$coder" -mhe=on
+    make_archive "$coder-sizes" sizes "" -- "-m0=$coder" -ms=off
+    # Behind AES: a filter too, and a folder for each file, of every size around a block of the cipher's.
+    make_archive "$coder-aes-bcj" sample secret -- -mf=BCJ "-m0=$coder" -mhe=on
+    make_archive "$coder-aes-sizes" sizes secret -- "-m0=$coder" -ms=off
     make_archive "$coder-bcj" sample "" -- -mf=BCJ "-m0=$coder"
     make_archive "$coder-small" small "" -- "-m0=$coder" -mhc=off
     # The benchmarks': 1,000 small files, solid.
@@ -88,11 +92,15 @@ for coder in zstd brotli lz4; do
     in_testdata "$out/large-$coder.7z"
     rm -f "$out/large-$coder.7z"
     (cd "$work" && "$sevenzip" a -bd "-m0=$coder" "$out/large-$coder.7z" text.txt > /dev/null)
+    in_testdata "$out/large-$coder-aes.7z"
+    rm -f "$out/large-$coder-aes.7z"
+    (cd "$work" && "$sevenzip" a -bd "-m0=$coder" -psecret "$out/large-$coder-aes.7z" text.txt > /dev/null)
 done
 
 # py7zr's: Zstandard as 7-Zip-zstd writes it, Brotli as one bare stream, which 7-Zip-zstd doesn't read.
-uv venv -q --python 3.13 "$work/venv"
-uv pip install -q --python "$work/venv/bin/python" py7zr==1.0.0
+# (`python3`'s own: nothing else to install.)
+python3 -m venv "$work/venv"
+"$work/venv/bin/python" -m pip install -q --disable-pip-version-check py7zr==1.0.0
 (cd "$work/small" && "$work/venv/bin/python" -I -c '
 import os, py7zr, sys
 out = sys.argv[1]

@@ -1,0 +1,3 @@
+# Machine-code gates (Tools/codegen-gates Native7z): target, Tools/loops pattern, required ops, forbidden ops, reason.
+Native7z	Filter\.delta\(	vector128,tbl	bl	Delta under 16 bytes apart: 16 sums at a time; the one core that reads a folder's blocks in order
+Native7z	distantSums	vector128	bl	Delta 16 bytes apart or more: 16 sums at a time

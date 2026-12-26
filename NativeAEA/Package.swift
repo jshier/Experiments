@@ -39,6 +39,8 @@ let package = Package(
                 .product(name: "BytesCompressionAsync", package: "BytesCompression"),
                 // HKDF, HMAC-SHA256, and SHA-256 for the archive's MACs and checksums.
                 .product(name: "BytesCrypto", package: "Bytes"),
+                // A disk image's WKMS response (WKMS.swift).
+                .product(name: "BytesJSON", package: "Bytes"),
                 // `@BinaryRecord` for the formats' fixed records (AEARecords.swift).
                 .product(name: "BytesMacros", package: "Bytes"),
                 // The certificates in a xip's table of contents (XAR.swift), and Base64 keys (AEADecryption.swift,

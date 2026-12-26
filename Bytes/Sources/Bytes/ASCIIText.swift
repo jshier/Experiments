@@ -57,7 +57,8 @@ public extension [UInt8] {
     /// line.append(asciiDecimal: 0.1445, fractionDigits: 3) // 0.144
     /// ```
     ///
-    /// It isn't for numbers of any size: from 2^63 / 10^`fractionDigits` on, it's the largest that is.
+    /// It isn't for numbers of any size. It rounds as C does up to about 2^53 / 10^`fractionDigits` (9 × 10^12 with three digits); past that the last digits may
+    /// differ from C's, and from 2^63 / 10^`fractionDigits` on, it's the largest that is.
     ///
     /// - Parameters:
     ///   - number: The number to append; `nan` and `inf` if it's that.

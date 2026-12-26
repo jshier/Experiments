@@ -10,7 +10,9 @@ Decisions and their reasons. The plan they came from, and its review: `../Writeu
 | HTTP/1 heads and bodies; HTTP/2 and HTTP/3 connections; content codings: no I/O in any | HTTPBytes: HTTP1, HTTP2, HTTP3, HTTPPayload |
 | The TLS 1.3 and 1.2 handshakes and records, certificate validation: no I/O | Bytes: BytesTLS |
 | QUIC: packets, streams, loss, congestion: no I/O, and no clock but the one it's given | Bytes: BytesQUIC |
-| Sockets, resolving, exchanges, redirects, cookies' jar, forms | `SwurlCore` |
+| Sockets' addresses, options, and waiting, name lookups, interfaces, DSCP names | Bytes: BytesSockets |
+| `-w`'s times (`strftime`) and JSON strings | Bytes: BytesCommandLine (`CTime`), Bytes (`append(jsonEscaping:)`) |
+| Connections, resolving, exchanges, redirects, cookies' jar, forms | `SwurlCore` |
 | Options, output, `-w`, messages, retries, exit codes | `SwurlCommand` |
 
 **Protocols have no I/O; one driver each moves bytes.** Their tests cut input at every byte without a server, and the same handshake

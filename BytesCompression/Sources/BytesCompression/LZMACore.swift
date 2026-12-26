@@ -179,40 +179,29 @@ struct LZMARangeDecoder {
         }
     }
 
-    /// Decodes a bit of a tree with probability `p`, without adapting it: the bit is 1 when `one`, and
-    /// `difference` is `code - bound` in 64 bits (its high half all ones for a 0).
+    /// Decodes a bit of a tree with probability `p`, without adapting it.
     ///
-    /// The bit is taken arithmetically, from the borrow of `code - bound`: as `one ? 1 : 0`, LLVM made it a
-    /// branch, which mispredicts on half of a literal's bits. In the fast loop, the normalization after a bit
-    /// is deferred to the next one, which computes its bound from the range shifted or not while deciding
-    /// whether to shift: the shift is off the chain from one bit to the next. ``finishSteps()`` does the last bit's normalization.
+    /// The bit selects (`csel`), never branches: it would mispredict on half of a literal's. What's left of the code after a 1 goes through
+    /// `optimizerBarrier`: in sight of the subtraction, LLVM rewrites the selection as subtracting the bound or 0, and then subtracts again for the
+    /// comparison, eight instructions a bit more in all (27 against 19).
+    ///
+    /// In the fast loop, the normalization after a bit is deferred to the next one's start; ``finishSteps()`` does the last bit's. (After every bit, as in
+    /// careful mode, took 5–9% more cycles.) It's a branch, which predicts well: selecting instead lengthens the chain from one bit to the next.
     @inline(always)
-    mutating func step(_ p: UInt32) -> (one: Bool, difference: UInt64) {
-        if careful {
-            let bound = (range &>> 11) &* p
-            let difference = UInt64(code) &- UInt64(bound)
-            let one = code >= bound
-            range = one ? range &- bound : bound
-            code = one ? code &- bound : code
-            normalize()
-            return (one, difference)
+    mutating func step(_ p: UInt32) -> Bool {
+        if !careful, range < top {
+            // Unsafe: reads the next input byte. Safe: the fast loop runs only while `LZMALoop.inputMargin` bytes remain.
+            code = code &<< 8 | UInt32(unsafe input.pointee)
+            range &<<= 8
+            unsafe input += 1
         }
-        // Unsafe: reads the next input byte. Safe: the fast loop runs only while `LZMALoop.inputMargin` bytes
-        // remain.
-        let byte = UInt32(unsafe input.pointee)
-        let needs = range < top
-        // `(range << 8) >> 11` is `range >> 3` when the range is below 2^24, so the shift is chosen without
-        // waiting for the shifted range. LLVM makes `needs` a branch, which predicts well: selecting constant
-        // shifts instead (no branch) took 10% more cycles.
-        let bound = (needs ? range &>> 3 : range &>> 11) &* p
-        let normalizedRange = needs ? range &<< 8 : range
-        let normalizedCode = needs ? code &<< 8 | byte : code
-        unsafe input += needs ? 1 : 0
-        let difference = UInt64(normalizedCode) &- UInt64(bound)
-        let one = normalizedCode >= bound
-        range = one ? normalizedRange &- bound : bound
-        code = one ? normalizedCode &- bound : normalizedCode
-        return (one, difference)
+        let bound = (range &>> 11) &* p
+        let rest = optimizerBarrier(code &- bound)
+        let one = code >= bound
+        range = one ? range &- bound : bound
+        code = one ? rest : code
+        if careful { normalize() }
+        return one
     }
 
     /// Completes a run of ``step(_:)``s: the last bit's normalization.
@@ -228,9 +217,9 @@ struct LZMARangeDecoder {
     /// differ, the plain tree's. Both candidates for the next bit's probability are loaded while a bit is
     /// decoded, as in `literal`.
     ///
-    /// - Returns: The byte, in the low 8 bits.
+    /// - Returns: The byte, in the low 8 bits of `symbol`, and its three high bits.
     @inline(always)
-    mutating func matchedLiteral(_ base: Int, matchByte: Int) -> Int {
+    mutating func matchedLiteral(_ base: Int, matchByte: Int) -> (symbol: Int, high: Int) {
         // Unsafe: probability loads and stores. Safe: `base` starts a literal context's 0x300 probabilities;
         // an index is an offset (0, 0x100, or 0x200) plus a node below 0x100, or, for the candidates loaded
         // during the last bit, an offset of 0 or 0x100 plus a node below 0x200: below 0x300.
@@ -245,6 +234,7 @@ struct LZMARangeDecoder {
         unsafe matchedStep(literals, base, matchByte, 0, &state)
         unsafe matchedStep(literals, base, matchByte, 1, &state)
         unsafe matchedStep(literals, base, matchByte, 2, &state)
+        let high = state.index & 7
         unsafe matchedStep(literals, base, matchByte, 3, &state)
         unsafe matchedStep(literals, base, matchByte, 4, &state)
         unsafe matchedStep(literals, base, matchByte, 5, &state)
@@ -252,7 +242,7 @@ struct LZMARangeDecoder {
         unsafe matchedStep(literals, base, matchByte, 7, &state)
         finishSteps()
         // The index after the last bit: an offset (a multiple of 0x100) plus 0x100 + the byte.
-        return state.index
+        return (state.index, high)
     }
 
     /// Bit `bit` of `matchByte` (0 the most significant, 0 past the last) as a mask: all ones or 0.
@@ -298,8 +288,8 @@ struct LZMARangeDecoder {
         let index10 = matched1 & offsetAfter0 &+ node &+ 2
         let index11 = matched1 & offsetAfter1 &+ node &+ 3
 
-        let (one, difference) = step(p)
-        adapt(base &+ index, p, difference)
+        let one = step(p)
+        adapt(base &+ index, p, one)
         p = one ? p1 : p0
         index = one ? index1 : index0
         index0 = one ? index10 : index00
@@ -361,20 +351,20 @@ struct LZMARangeDecoder {
     mutating func treeStep(_ raw: UnsafeRawPointer, _ base: Int, _ node: inout Int, _ p: inout UInt32) {
         // Unsafe: the children's load. Safe: as `tree`.
         let children = unsafe raw.loadUnaligned(fromByteOffset: node &<< 2, as: UInt32.self)
-        // The child selected by the comparison (LLVM: `cset` and `bfi`) rather than built from the borrow in
-        // `difference` (`mvn` and `extr`): 2–4% fewer cycles on Silesia's dickens, mozilla, samba, and xml, no
-        // change on x-ray, though more instructions (2026-11-22).
         let node0 = node &<< 1
         let node1 = node0 | 1
-        let (one, difference) = step(p)
-        adapt(base &+ node, p, difference)
+        let one = step(p)
+        adapt(base &+ node, p, one)
         node = one ? node1 : node0
         p = one ? children &>> 16 : children & 0xFFFF
     }
 
-    /// `tree(base, count: 8)` written out: a literal.
+    /// `tree(base, count: 8)` written out: a literal, and its three high bits.
+    ///
+    /// Those are the next literal's context at lc 3, and known here five bits before the literal is: the next one's first probability is loaded without
+    /// waiting for this one's last bit (12% fewer cycles on literals alone).
     @inline(always)
-    mutating func literal(_ base: Int) -> Int {
+    mutating func literal(_ base: Int) -> (symbol: Int, high: Int) {
         var node = 1
         // Unsafe: as `tree`: a literal context's 0x300 probabilities hold the children of its last level.
         var p = UInt32(unsafe probabilities[base &+ 1])
@@ -382,20 +372,21 @@ struct LZMARangeDecoder {
         unsafe treeStep(raw, base, &node, &p)
         unsafe treeStep(raw, base, &node, &p)
         unsafe treeStep(raw, base, &node, &p)
+        let high = node & 7
         unsafe treeStep(raw, base, &node, &p)
         unsafe treeStep(raw, base, &node, &p)
         unsafe treeStep(raw, base, &node, &p)
         unsafe treeStep(raw, base, &node, &p)
         unsafe treeStep(raw, base, &node, &p)
         finishSteps()
-        return node
+        return (node, high)
     }
 
-    /// Stores probability `p` at `index`, adapted to the bit whose `difference` `step` returned.
+    /// Stores probability `p` at `index`, adapted to the bit decoded with it.
     @inline(always)
-    func adapt(_ index: Int, _ p: UInt32, _ difference: UInt64) {
+    func adapt(_ index: Int, _ p: UInt32, _ one: Bool) {
         // `p - ((p - target) >> 5)`, signed: `p + (2048 - p) >> 5` toward 2048 for a 0, `p - p >> 5` for a 1.
-        let target = Int32(truncatingIfNeeded: difference &>> 32) & ((1 << 11) - 31)
+        let target: Int32 = one ? 0 : (1 << 11) - 31
         let signed = Int32(bitPattern: p)
         // Unsafe: a probability store. Safe: callers pass indices within the model.
         unsafe probabilities[index] = UInt16(truncatingIfNeeded: signed &- ((signed &- target) &>> 5))
@@ -412,9 +403,9 @@ struct LZMARangeDecoder {
         let raw = unsafe UnsafeRawPointer(probabilities + base)
         for index in 0..<count {
             let children = unsafe raw.loadUnaligned(fromByteOffset: node &<< 2, as: UInt32.self)
-            let (one, difference) = step(p)
-            adapt(base &+ node, p, difference)
-            let bit = Int(truncatingIfNeeded: difference &>> 63) ^ 1
+            let one = step(p)
+            adapt(base &+ node, p, one)
+            let bit = one ? 1 : 0
             node = node &<< 1 | bit
             symbol |= bit &<< index
             p = one ? children &>> 16 : children & 0xFFFF
@@ -423,16 +414,16 @@ struct LZMARangeDecoder {
         return symbol
     }
 
-    /// `count` bits at a fixed probability of one half, most significant first.
+    /// `count` bits at a fixed probability of one half, most significant first: two cycles each, a comparison and a selection.
     @inline(always)
     mutating func directBits(_ count: Int) -> Int {
         var result: UInt32 = 0
         for _ in 0..<count {
             range &>>= 1
-            code &-= range
-            let mask = 0 &- (code &>> 31) // All ones if the code was below the range: a 0.
-            code &+= range & mask
-            result = result &<< 1 &+ (mask &+ 1)
+            let rest = optimizerBarrier(code &- range)
+            let one = code >= range
+            code = one ? rest : code
+            result = result &<< 1 | (one ? 1 : 0)
             normalize()
         }
         return Int(result)
@@ -455,7 +446,9 @@ struct LZMARangeDecoder {
     mutating func distance(length: Int) -> Int {
         // `min(length, 3) << 6` selects one of the four slot trees; `distance - slot` is at most 83 for slots
         // 4 to 13, whose trees reach 31 nodes past it.
-        let lengthState = length < 3 ? length : 3
+        // By a branch (the barrier keeps it one), which mostly goes one way: the slot's first probability then doesn't wait for the length.
+        var lengthState = 3
+        if length < 3 { lengthState = optimizerBarrier(length) }
         let slot = tree(LZMAProbabilities.posSlot &+ lengthState &<< 6, count: 6)
         if slot < 4 { return slot }
         let count = slot &>> 1 &- 1
@@ -509,24 +502,29 @@ enum LZMALoop {
         // checked when decoded (positions only grow, and a dictionary reset comes with a state reset, which
         // sets them to 1); a repeat at position 0 is rejected in careful mode, and the fast loop starts at
         // position 1 or later.
+        // The previous byte's high lc bits: a literal's context. In careful mode, loaded where it's needed.
+        var high = 0
+        // Unsafe and safe as below: the fast loop starts at position 1 or later.
+        if !careful { high = Int(unsafe dictionary[position &- 1]) &>> (8 &- lc) }
         while unsafe position < stop && rc.hasInput(before: inputLimit) {
             let positionState = position & positionMask
             if !rc.decision(P.isMatch &+ state &<< 4 &+ positionState) {
                 // A literal, in one of `1 << (lc + lp)` contexts: the position's low lp bits and the previous
                 // byte's high lc bits.
-                let previous = careful && position == 0 ? 0 : Int(unsafe dictionary[position &- 1])
-                let context = (position & literalPositionMask) &<< lc &+ previous &>> (8 &- lc)
+                if careful { high = position == 0 ? 0 : Int(unsafe dictionary[position &- 1]) &>> (8 &- lc) }
+                let context = (position & literalPositionMask) &<< lc &+ high
                 let literals = P.literal &+ 0x300 &* context
                 var symbol = 1
                 if state < 7 {
-                    symbol = rc.literal(literals)
+                    (symbol, high) = rc.literal(literals)
                     state = state < 4 ? 0 : state &- 3
                 } else {
                     // After a match: the byte at rep0 guides the probabilities.
-                    symbol = rc.matchedLiteral(literals, matchByte: Int(unsafe dictionary[position &- rep0]))
+                    (symbol, high) = rc.matchedLiteral(literals, matchByte: Int(unsafe dictionary[position &- rep0]))
                     state = state < 10 ? state &- 3 : state &- 6
                 }
                 unsafe dictionary[position] = UInt8(truncatingIfNeeded: symbol)
+                if !careful, lc != 3 { high = (symbol & 0xFF) &>> (8 &- lc) }
                 position &+= 1
                 continue
             }
@@ -555,7 +553,9 @@ enum LZMALoop {
                     if !rc.decision(P.isRep0Long &+ state &<< 4 &+ positionState) {
                         // One byte from rep0.
                         state = state < 7 ? 9 : 11
-                        unsafe dictionary[position] = dictionary[position &- rep0]
+                        let byte = unsafe dictionary[position &- rep0]
+                        unsafe dictionary[position] = byte
+                        high = Int(byte) &>> (8 &- lc)
                         position &+= 1
                         continue
                     }
@@ -595,6 +595,7 @@ enum LZMALoop {
                 unsafe ZstdCopy.overlapping(UnsafeMutableRawPointer(destination), offset: rep0, count: length)
             }
             position &+= length
+            if !careful { high = Int(unsafe dictionary[position &- 1 &- rep0]) &>> (8 &- lc) }
         }
 
         registers.state = state

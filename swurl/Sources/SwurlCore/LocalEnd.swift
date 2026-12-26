@@ -69,8 +69,7 @@ public struct LocalEnd: Sendable, Equatable {
         guard var address = address(for: peer) else { return false }
         for offset in 0..<portCount {
             address.setPort(port &+ UInt16(offset))
-            // Unsafe: `bind` reads the address. Safe: it's given its size.
-            if unsafe address.withAddress({ unsafe Darwin.bind(descriptor, $0, $1) }) == 0 { return true }
+            if address.bind(descriptor) { return true }
         }
         return false
     }
@@ -93,20 +92,12 @@ public struct LocalEnd: Sendable, Equatable {
 
     /// An interface's address of `peer`'s family, one of the same reach (link-local or not) for IPv6; and whether there's such an interface.
     private static func address(ofInterface name: [UInt8], for peer: SocketAddress) -> (SocketAddress?, isInterface: Bool) {
-        var list: UnsafeMutablePointer<ifaddrs>?
-        // Unsafe: C's list of interfaces, read and freed here. Safe: each entry's name ends in a zero, and its address is as long as
-        // it says.
-        guard unsafe getifaddrs(&list) == 0 else { return (nil, false) }
-        defer { unsafe freeifaddrs(list) }
-        var isInterface = false, next = unsafe list
-        while let entry = unsafe next {
-            unsafe next = entry.pointee.ifa_next
-            guard unsafe String(cString: entry.pointee.ifa_name).utf8.elementsEqual(name) else { continue }
+        var isInterface = false
+        let found = NetworkInterfaces.first { entry in
+            guard entry.name.utf8.elementsEqual(name) else { return false }
             isInterface = true
-            guard let address = unsafe entry.pointee.ifa_addr, unsafe Int32(address.pointee.sa_family) == peer.family else { continue }
-            let found = unsafe SocketAddress(address, byteCount: socklen_t(address.pointee.sa_len), port: 0)
-            if found.isLinkLocal == peer.isLinkLocal { return (found, true) }
+            return entry.address.map { $0.family == peer.family && $0.isLinkLocal == peer.isLinkLocal } ?? false
         }
-        return (nil, isInterface)
+        return (found?.address, isInterface)
     }
 }

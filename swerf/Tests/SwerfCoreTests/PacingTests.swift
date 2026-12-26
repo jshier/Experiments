@@ -3,6 +3,13 @@ import Testing
 
 /// When a stream may send. Times are given, not taken.
 struct PacingTests {
+    /// Intervals end where they would have without a stall, whose own are left out.
+    @Test func `intervals keep to their grid`() {
+        func end(_ time: UInt64) -> UInt64 { Tested.intervalEnd(after: 1000, every: 100, notBefore: time) }
+        for time in [0, 1000, 1001, 1099] as [UInt64] { #expect(end(time) == 1100) }
+        for (time, next) in [(1100, 1200), (1101, 1200), (1199, 1200), (1200, 1300), (1950, 2000)] as [(UInt64, UInt64)] { #expect(end(time) == next, "\(time)") }
+    }
+
     /// A sender that's always there when more is due.
     @Test(arguments: [1_000_000, 100_000_000, 1_000_000_000, 5_000_000_000] as [UInt64], [100, 1448, 8192, 65507]) func `the rate is kept, and never gone ahead of`(rate: UInt64, block: Int) {
         let start: UInt64 = 77_000_000_000, pacing = Pacing(bitsPerSecond: rate, start: start, blockByteCount: block, burst: 0, maximumBatch: 64)

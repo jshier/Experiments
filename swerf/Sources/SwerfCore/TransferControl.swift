@@ -34,8 +34,14 @@ public final class TransferControl: Sendable {
         @inline(__always) get { restarts.load(ordering: .relaxed) }
     }
 
-    /// Whether everything that was to be sent, or received, has been.
+    /// Whether everything that was to be sent, or received, has been, or no more can be.
     package var isDone: Bool { _isDone.load(ordering: .acquiring) }
+
+    /// Whether something is left to send, or missing of what was to be received.
+    var isShort: Bool {
+        let left = budget.load(ordering: .relaxed), goal = goal.load(ordering: .relaxed)
+        return left != Self.unlimited && left > 0 || goal != Self.unlimited && received.load(ordering: .relaxed) < goal
+    }
 
     // MARK: The main thread's side
 
@@ -98,7 +104,7 @@ public final class TransferControl: Sendable {
         if !_isDone.exchange(true, ordering: .acquiringAndReleasing) { waker.wake() }
     }
 
-    /// One of the threads has nothing left to send.
+    /// One of the threads has nothing left to send, or no stream that something could still come from.
     func finishWorker() {
         if workersLeft.subtract(1, ordering: .acquiringAndReleasing).newValue <= 0 { finish() }
     }

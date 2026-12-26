@@ -146,7 +146,7 @@ struct Variables {
         case "trim": return Array(value.drop(while: \.isASCIIWhitespace).reversed().drop(while: \.isASCIIWhitespace).reversed())
         case "json":
             var quoted: [UInt8] = []
-            appendJSON(value, to: &quoted)
+            quoted.append(jsonEscaping: value.span.bytes)
             return quoted
         case "url":
             var encoded: [UInt8] = []

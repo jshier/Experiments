@@ -2,6 +2,43 @@
 
 `./compare` makes the first table (`mise run compare`), `mise run bench` checks the gates. How it's built: [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## 2026-12-25: after the review
+
+**Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1 (26C91), Swift 6.4.4, load 40–110 from other builds: counts, not times. Loopback; "before" is `786f71f`.
+
+| What | Before | After | iperf3 3.22.2 |
+|---|---|---|---|
+| Two streams of datagrams numbered 2^63 − 1 | the server crashes (exit 133) | not counted, the test goes on | |
+| `-t 1 -P 8`, MB each stream received | 5, then 7 × 870 | 692–702 | 816–916 |
+| `-t 1 -P 16` | 37–578 | 374–387 | 390–450 |
+| `-t 1 -P 8 -R` | 152–1,480 | 771–778 | 781–907 |
+| `--bidir -k 400 -P 8 --threads 8`, client's blocks sent (four runs) | 400, 400, 408, 408 | 400 each time | |
+| … server's blocks sent | 5,396–7,208 | 400 each time | |
+| A client of `-u -R -b 0 -P 2` that vanishes: the server's processor time in the next 12 s | 5.9 s | 0.5 s, idle after 2 | |
+| Output that nobody reads: `^C`, then `SIGTERM` | goes on after both | ends within 2 s of `^C` | |
+| A client that ends its stream early and says nothing, `--rcv-timeout 1000`: when the server gives up | after 2 s | after 2 s | after 2 s |
+
+**`-n` and `-k` where the server sends**, every pair of the two programs, `-R` and `--bidir`, `-P 1` and `4`, whole and broken numbers of blocks (30 combinations, each with a limit; none hung). swerf's server sends exactly the whole blocks asked for, with
+either client: `-R -n 10000001 -l 3000` is 10,002,000 bytes, as from iperf3's server over one stream. Over four, iperf3's own server sends 3 or 4 blocks too many (10,011,000).
+
+A receiving stream that breaks under `-n` (`-R -n 1000000 -P 2`) ends the test at once, with its results, "unable to read from stream socket", and exit code 1.
+
+**Turns for every stream cost nothing**: the client's instructions before and after (`Tools/compare-runs`, lowest of 5) are 9.5 G and 9.7 G for `-n 20G`, 16.9 G and 16.6 G with `-P 8`, 11.4 G and 11.4 G for `-u -b 0 -l 1400 -n 1G -P 8`.
+
+**The batch of an unpaced UDP sender** (`TransferPlan.unpacedBatchByteCount`) is 256 KB now, not 64. The client's cycles for each GB and the rate of `-u -b 0 -n 2G`, medians of three on the quiet machine, with as many datagrams a call as the size has room for:
+
+| Datagrams | 64 KB | 256 KB | 1 MB |
+|---|--:|--:|--:|
+| 1,400 bytes | 5.48 G, 4.50 Gbit/s | 5.50 G, 4.50 | 5.70 G, 4.34 |
+| 16,332 bytes | 0.63 G, 39.5 Gbit/s | 0.51 G, 47.9 | 0.51 G, 48.9 |
+
+For small ones it makes no difference: the kernel's work for each datagram is nearly all there is (so `maximumBatch` stays at 64). Nothing was lost but 0.45% in one run at 64 KB.
+
+**Before and after, whole** (`./compare --rounds 15`, quiet, 1 s each): `-P 8` 52.5 and 54.7 Gbit/s, 211 ms/GB both; `--bidir` 58.3 and 58.0 Gbit/s, 113 and 114 ms/GB. Even turns are free.
+
+**Allocations**: 9 for a UDP sender, 11 and 15 over TCP, as before. The UDP receiver made its batch larger the first time one came full, which the scheduler decided: 22 or 26. It has all of its room from the start now: 18 always (the
+thresholds are lowered to that), and as fast at 1, 5, and 45 Gbit/s.
+
 ## 2026-12-25: against iperf3 3.22.2, over loopback
 
 **Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1 (26C91), Swift 6.4.4. Client and server of the same program, five rounds of a second each in turns, medians; milliseconds of processor time for each GB received, as each program counts its own

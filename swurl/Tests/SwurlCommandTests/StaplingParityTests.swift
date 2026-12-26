@@ -47,9 +47,9 @@ enum StaplingParity {
             default: arguments.append(word)
             }
         }
-        let result = try ParityProcess.run(program, arguments, in: folder, input: nil, environment: ["HOME": folder], timeout: 20_000)
-        let errors = String(decoding: result.errors, as: UTF8.self).replacing("swurl", with: "curl").replacing(#/after [0-9]+ /#, with: "after N ")
-        return (String(decoding: result.output, as: UTF8.self), errors, result.exitCode)
+        let result = try Program.run(program, arguments, environment: ["HOME": folder], isWholeEnvironment: true, directory: folder, timeout: .seconds(20))
+        let errors = result.errors.replacing("swurl", with: "curl").replacing(#/after [0-9]+ /#, with: "after N ")
+        return (result.output, errors, result.exitCode)
     }
 }
 

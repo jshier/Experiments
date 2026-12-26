@@ -23,7 +23,7 @@ enum SecureParity {
 
     private static func answers(_ options: String, _ port: UInt16) -> Bool {
         let arguments = options.split(separator: " ").map(String.init) + ["-m", "2", "https://127.0.0.1:\(port)/get"]
-        guard let curl = ParityPrograms.curl, let result = try? ParityProcess.run(curl, arguments, in: "/tmp", input: nil, environment: [:], timeout: 5000) else {
+        guard let curl = ParityPrograms.curl, let result = try? Program.run(curl, arguments, isWholeEnvironment: true, directory: "/tmp", timeout: .seconds(5)) else {
             return false
         }
         return result.exitCode == 0
@@ -126,8 +126,8 @@ enum SecureParity {
 
     private static func makeIdentity() throws -> Identity {
         func run(_ program: String, _ arguments: [String], _ input: [UInt8]? = nil) throws -> (output: [UInt8], errors: String) {
-            let result = try ParityProcess.run(program, arguments, in: "/tmp", input: input, environment: [:], timeout: 5000)
-            return (result.output, String(decoding: result.errors, as: UTF8.self))
+            let result = try Program.run(program, arguments, isWholeEnvironment: true, input: input, directory: "/tmp", timeout: .seconds(5))
+            return (result.outputBytes, result.errors)
         }
         let answer = try run(#require(ParityPrograms.curl), ["-skv", "-o", "/dev/null", "-w", "%{certs}", "--pinnedpubkey", "sha256//x", "https://127.0.0.1:\(port)/get"])
         let pin = try #require(answer.errors.firstMatch(of: #/sha256\/\/\S+/#)).output
@@ -240,13 +240,14 @@ struct SecureParityTests {
             String($0).replacing("{n}", with: "https://a.name.test:\(port)").replacing("{3}", with: "https://localhost:\(SecureParity.http3Port)").replacing("{l}", with: "https://localhost:\(port)").replacing("{L}", with: "http://localhost:\(port)").replacing("{}", with: "https://127.0.0.1:\(port)").replacing("{x}", with: "https://127.0.0.1:\(SecureParity.expiredPort)")
         }
         let input: [UInt8]? = line.contains("-T -") ? Array(repeating: 0x62, count: 100_000) : nil
-        let result = try ParityProcess.run(program, ["-q"] + arguments, in: directory.url.path(percentEncoded: false), input: input,
-                                           environment: ["HOME": directory.url.path(percentEncoded: false)], timeout: 20000)
+        let result = try Program.run(
+            program, ["-q"] + arguments, environment: ["HOME": directory.url.path(percentEncoded: false)], isWholeEnvironment: true, input: input, directory: directory.url.path(percentEncoded: false), timeout: .seconds(20)
+        )
         let out = (try? Data(contentsOf: directory.url.appending(path: "out"))).map {
             // (The minute can change between two programs.)
             line.contains("--hsts") || line.contains("--alt-svc") ? String(decoding: $0, as: UTF8.self).replacing(#/:\d\d:\d\d"/#, with: "") : "\($0.count) bytes in out"
         } ?? "no file"
-        return [normalized(String(decoding: result.output, as: UTF8.self)), normalized(String(decoding: result.errors, as: UTF8.self)), out, "\(result.exitCode)"]
+        return [normalized(result.output), normalized(result.errors), out, "\(result.exitCode)"]
     }
 
     /// Without what differs between two runs of one program, or names it. (Firewalk's JSON has its keys in any order.)
@@ -293,8 +294,8 @@ struct HTTP3FallbackTests {
 
     private func version(_ options: String, _ port: UInt16, _ query: String = "") throws -> (output: String, exitCode: Int32) {
         let arguments = ["-q", "-sk", "-o", "/dev/null", "-w", "%{http_version}"] + options.split(separator: " ").map(String.init) + ["https://127.0.0.1:\(port)/get\(query)"]
-        let result = try ParityProcess.run(#require(ParityPrograms.swurl), arguments, in: "/tmp", input: nil, environment: [:], timeout: 20000)
-        return (String(decoding: result.output, as: UTF8.self), result.exitCode)
+        let result = try Program.run(#require(ParityPrograms.swurl), arguments, isWholeEnvironment: true, directory: "/tmp", timeout: .seconds(20))
+        return (result.output, result.exitCode)
     }
 
     @Test func refusedByUDP() throws {

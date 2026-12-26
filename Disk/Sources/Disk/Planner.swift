@@ -1280,9 +1280,9 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             // Nothing will be there: a later entry at its path isn't a duplicate (unless a later entry replaced it).
             let claim = reservation.claim
             if claim >= 0, claims[claim].kind == .symbolicLink, Int(claims[claim].index) == reservation.record { claims[claim].kind = .vacant }
-            let error = DiskError.invalidMetadata("a link target of \(target.byteCount) bytes")
             // Unsafe: the link's path, from the arena. Safe: `storePath`'s NUL-terminated copy.
             let name = arena.withUnsafeBytes { unsafe PathRef(cString: $0.baseAddress!.advanced(by: link.path).assumingMemoryBound(to: CChar.self)).string }
+            let error = DiskError.invalidMetadata("a link target of \(target.byteCount) bytes, \(name)")
             context.fail(.disk(error), path: name, tag: link.tag)
             if context.options.stopsOnFirstFailure { throw error }
             return

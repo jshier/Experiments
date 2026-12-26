@@ -36,6 +36,33 @@ import Testing
         #expect(Self.rates.map { SystemResourcesTests.m5Max.decoders(decodingAt: $0, into: .oneFile) } == [5, 7, 8, 11, 18])
     }
 
+    /// Units sized by what the cores do together: claimed one after another by all of them, the last is done within half again of the ideal time (which
+    /// the slowest core starting last would cost), and there are no more units than that takes.
+    @Test func unitsFollowTheCores() {
+        for system in Self.machines {
+            for decoders in 1...(system.cores + 2) {
+                var speeds: [Double] = []
+                for level in system.coreLevels { speeds += [Double](repeating: level.speed, count: level.count) }
+                speeds = Array(speeds.prefix(decoders))
+                let bytes = 1 << 30, unit = system.decodingUnit(of: bytes, decoders: decoders)
+                let ideal = Double(bytes) / speeds.reduce(0, +)
+                // Each unit goes to whoever is free first: the slowest of them, to be as bad as it can.
+                var free = [Double](repeating: 0, count: speeds.count), left = bytes
+                while left > 0 {
+                    let next = free.indices.min { (free[$0], speeds[$0]) < (free[$1], speeds[$1]) }!
+                    free[next] += Double(min(unit, left)) / speeds[next]
+                    left -= unit
+                }
+                #expect(free.max()! < 1.34 * ideal, "\(system.coreLevels), \(decoders) decoders")
+                #expect(bytes / unit <= 3 * decoders * 3, "\(system.coreLevels), \(decoders) decoders")
+            }
+            #expect(system.decodingUnit(of: 0, decoders: 0) == 1)
+        }
+        #expect(SystemResourcesTests.m1.decodingUnit(of: 42 << 20, decoders: 8) == 1 << 20)
+        #expect(SystemResourcesTests.m1.decodingUnit(of: 12 << 20, decoders: 4) == 1 << 20)
+        #expect(SystemResourcesTests.m3Ultra.decodingUnit(of: 204 << 20, decoders: 32) == 1 << 20)
+    }
+
     /// From one core to all of them, more for more output's worth of work, and never more for a slower disk.
     @Test func staysWithinTheMachine() {
         for system in Self.machines {

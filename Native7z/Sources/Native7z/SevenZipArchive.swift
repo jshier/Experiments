@@ -197,8 +197,8 @@ public struct SevenZipArchive: Sendable {
                 let stream = try decoder.start(firstDecodable)
                 let scratch = RawStorage(byteCount: 64)
                 // Unsafe: the scratch storage's bytes, to decode into. Safe: within its 64 bytes, and it outlives the call.
-                _ = try unsafe scratch.withOutputRawSpan(overwriting: 0..<64) { output throws(SevenZipError) -> Bool in
-                    try stream.read(into: &output)
+                try unsafe scratch.withOutputRawSpan(overwriting: 0..<64) { output throws(SevenZipError) in
+                    try stream.fill(&output)
                 }
                 return true
             }
@@ -210,7 +210,7 @@ public struct SevenZipArchive: Sendable {
                 let count = min(scratch.byteCount, proof.size - read)
                 // Unsafe: the scratch storage's bytes, to decode into. Safe: `count` is within it, and it outlives the call.
                 let decoded = try unsafe scratch.withOutputRawSpan(overwriting: 0..<count) { output throws(SevenZipError) -> Int in
-                    while output.freeCapacity > 0, try stream.read(into: &output) {}
+                    try stream.fill(&output)
                     return output.byteCount
                 }
                 guard decoded == count else { throw .decoding(.insufficientData, "") }
@@ -248,6 +248,14 @@ public struct SevenZipArchive: Sendable {
         }
     }
 
+    /// How many runs feed each folder's last coder (0: not decoded so), for tests.
+    package func stagedRunCounts() -> [Int] {
+        storage.database.folders.map { folder in
+            guard !folder.coders.isEmpty else { return 0 }
+            return ExtractionLayout.stagedRuns(folder, in: storage, end: folder.unpackSize(in: storage.database), minimumSegment: 1)?.runs.count ?? 0
+        }
+    }
+
     /// How many 7zAES keys this archive and its copies derived (for tests): one per salt and password.
     package var keyDerivations: Int { storage.keys.derivations }
 
@@ -272,7 +280,7 @@ public struct SevenZipArchive: Sendable {
             while skipped < entry.folderOffset {
                 let count = min(scratch.byteCount, entry.folderOffset - skipped)
                 let read = try unsafe scratch.withOutputRawSpan(overwriting: 0..<count) { output throws(SevenZipError) -> Int in
-                    while output.freeCapacity > 0, try stream.read(into: &output) {}
+                    try stream.fill(&output)
                     return output.byteCount
                 }
                 guard read == count else { throw .decoding(.insufficientData, "") }
@@ -285,7 +293,7 @@ public struct SevenZipArchive: Sendable {
                 let chunk = min(size - bytes.count, 1 << 20)
                 let before = bytes.count
                 try bytes.append(writingUpTo: chunk) { (output: inout OutputRawSpan) throws(SevenZipError) in
-                    while output.freeCapacity > 0, try stream.read(into: &output) {}
+                    try stream.fill(&output)
                 }
                 guard bytes.count - before == chunk else { throw .decoding(.insufficientData, "") }
             }
@@ -442,7 +450,7 @@ final class ArchiveStorage: Sendable {
                 let chunk = min(size - bytes.count, 1 << 20)
                 let before = bytes.count
                 try bytes.append(writingUpTo: chunk) { (output: inout OutputRawSpan) throws(SevenZipError) in
-                    while output.freeCapacity > 0, try stream.read(into: &output) {}
+                    try stream.fill(&output)
                 }
                 guard bytes.count - before == chunk else { throw .decoding(.insufficientData, "") }
             }

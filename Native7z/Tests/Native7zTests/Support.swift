@@ -11,6 +11,12 @@ import Testing
 enum Fixtures {
     static let set = "native7z-formats"
     static let password = "secret"
+    /// `aes-password`'s: long, and beyond ASCII and 16 bits.
+    static let longPassword = "pässwörd 日本語 😀 Ελληνικά, forty-odd characters of it"
+    static let coders = ["copy", "lzma", "lzma2", "ppmd", "bzip2", "deflate", "deflate64"]
+    /// The filters over several LZMA2 blocks: `blocks-…`, and behind AES `aes-blocks-…`.
+    static let blockFilters = filters + ["bcj2", "delta7"]
+    static let filters = ["bcj", "arm", "armt", "arm64", "ppc", "sparc", "ia64", "riscv", "delta4", "swap2", "swap4"]
 
     static var directory: URL { TestData.directory(set: set) }
 
@@ -40,11 +46,15 @@ enum Fixtures {
         ("filter-swap2", nil), ("filter-swap4", nil), ("filter-bcj-lzma", nil), ("filter-bcj2-ppmd", nil),
         ("aes", password), ("aes-header", password), ("aes-nonsolid", password), ("aes-data-nonsolid", password), ("aes-copy", password), ("aes-ppmd", password),
         ("aes-bcj2", password), ("lzma2-blocks", nil), ("empty", nil),
-    ]
+        ("aes-lzma", password), ("aes-bzip2", password), ("aes-deflate", password), ("aes-deflate64", password), ("aes-lzma2-blocks", password),
+        ("aes-password", longPassword),
+    ] + filters.map { ("aes-filter-\($0)", password) } + blockFilters.flatMap { [("blocks-\($0)", nil), ("aes-blocks-\($0)", password)] }
+        + coders.flatMap { [("sizes-\($0)", nil), ("aes-sizes-\($0)", password)] }
 
-    /// The archives a debug build takes long to decode (PPMd and bzip2 over 5 MB: tens of seconds each): left to
-    /// optimized builds' runs, as the extraction comparison's arguments.
-    static let slowInDebug: Set<String> = ["ppmd", "ppmd-order32", "aes-ppmd", "filter-bcj2-ppmd", "bzip2", "bzip2-mt"]
+    /// The archives a debug build takes long to decode (PPMd and bzip2 over 5 MB: tens of seconds each; the filters over blocks, 26 of 8 MB, which
+    /// have their own test): left to optimized builds' runs, as the extraction comparison's arguments.
+    static let slowInDebug: Set<String> = Set(["ppmd", "ppmd-order32", "aes-ppmd", "filter-bcj2-ppmd", "bzip2", "bzip2-mt", "aes-bzip2"])
+        .union(blockFilters.flatMap { ["blocks-\($0)", "aes-blocks-\($0)"] })
 
     /// ``extracted``, less ``slowInDebug`` in a debug build.
     static var compared: [(name: String, password: String?)] {

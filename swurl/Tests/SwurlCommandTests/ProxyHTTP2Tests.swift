@@ -12,7 +12,7 @@ enum ProxyHTTP2 {
 
     static let isRunning = port != 0 && SecureParity.isRunning && ParityPrograms.curl.map { curl in
         let arguments = ["-sk", "--proxy-insecure", "--proxy-http2", "-x", "https://127.0.0.1:\(port)", "-m", "5", "https://127.0.0.1:\(SecureParity.port)/get"]
-        return (try? ParityProcess.run(curl, arguments, in: "/tmp", input: nil, environment: [:], timeout: 10000))?.exitCode == 0
+        return (try? Program.run(curl, arguments, isWholeEnvironment: true, directory: "/tmp", timeout: .seconds(10)))?.exitCode == 0
     } ?? false
 
     /// The options for the proxy, reached by a name that says how it's to behave.
@@ -182,13 +182,13 @@ struct ProxyHTTP2Tests {
         filled = filled.replacing(#/\{X:([a-z]+)\}/#) { ProxyHTTP2.options(String($0.1)) }
         let input: [UInt8]? = line.contains("-T -") ? Array(repeating: 0x62, count: 100_000) : nil
         let folder = directory.url.path(percentEncoded: false)
-        let result = try ParityProcess.run(program, ["-q"] + filled.split(separator: " ").map(String.init), in: folder, input: input, environment: ["HOME": folder], timeout: 20000)
+        let result = try Program.run(program, ["-q"] + filled.split(separator: " ").map(String.init), environment: ["HOME": folder], isWholeEnvironment: true, input: input, directory: folder, timeout: .seconds(20))
         return [normalized(result.output), normalized(result.errors), "\(result.exitCode)"]
     }
 
     /// Without the ports, the time, and the program's name.
-    private func normalized(_ bytes: [UInt8]) -> String {
-        var text = String(decoding: bytes, as: UTF8.self).replacing("swurl", with: "curl").replacing(#/curl(\\?)/[0-9.]+/#, with: "UA").replacing(#/date: [^\r\n]*/#.ignoresCase(), with: "date:")
+    private func normalized(_ text: String) -> String {
+        var text = text.replacing("swurl", with: "curl").replacing(#/curl(\\?)/[0-9.]+/#, with: "UA").replacing(#/date: [^\r\n]*/#.ignoresCase(), with: "date:")
             .replacing(#/127\.0\.0\.1:[0-9]+/#, with: "ADDRESS").replacing(#/after [0-9]+ /#, with: "after N ").replacing(#/-{20,}[A-Za-z0-9]{22}/#, with: "BOUNDARY")
         // (Firewalk's JSON has an object's keys in any order.)
         if let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), let value = try? JSONSerialization.jsonObject(with: Data(text[start...end].utf8)),

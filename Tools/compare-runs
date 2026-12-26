@@ -46,15 +46,28 @@ done
 work="$(mktemp -d "${TMPDIR:-/tmp}/compare-runs.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
+# timed COMMAND: runs it under `time -l`, with the wall time by a finer clock than its 10 ms (`time` itself, about 1 ms, is
+# in every command's).
+timed() {
+    perl -MTime::HiRes=time -e '
+        my ($file, $command) = @ARGV;
+        my $start = time;
+        my $status = system("/usr/bin/time", "-l", "-o", $file, "/bin/bash", "-c", $command);
+        my $wall = time - $start;
+        open my $out, ">>", $file or die; printf $out "%.6f wall\n", $wall;
+        exit($status & 127 ? 128 + ($status & 127) : $status >> 8);
+    ' "$work/time" "$1"
+}
+
 count=${#commands[@]}
 for ((round = 0; round < rounds; round++)); do
     for ((step = 0; step < count; step++)); do
         index=$(((step + round) % count))
         note "round $((round + 1))/$rounds: ${names[$index]}"
         if [[ -n "$keep" ]]; then
-            /usr/bin/time -l -o "$work/time" /bin/bash -c "${commands[$index]}" >&2 && rc=0 || rc=$?
+            timed "${commands[$index]}" >&2 && rc=0 || rc=$?
         else
-            /usr/bin/time -l -o "$work/time" /bin/bash -c "${commands[$index]}" > "$work/output" 2>&1 && rc=0 || rc=$?
+            timed "${commands[$index]}" > "$work/output" 2>&1 && rc=0 || rc=$?
         fi
         if [[ "$rc" != 0 ]]; then
             [[ -n "$keep" ]] || cat "$work/output" >&2
@@ -63,6 +76,7 @@ for ((round = 0; round < rounds; round++)); do
         perl -ne '
             our ($real, $cpu, $instructions, $cycles, $peak);
             if (/^\s*([\d.]+) real\s+([\d.]+) user\s+([\d.]+) sys/) { ($real, $cpu) = ($1, $2 + $3) }
+            $real = $1 if /^([\d.]+) wall$/;
             $instructions = $1 if /^\s*(\d+)\s+instructions retired/;
             $cycles = $1 if /^\s*(\d+)\s+cycles elapsed/;
             $peak = $1 if /^\s*(\d+)\s+peak memory footprint/;

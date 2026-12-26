@@ -91,6 +91,17 @@ public struct BrotliDecoder: ~Copyable {
         }
     }
 
+    /// Decodes the first `count` bytes of a stream, or fewer where `input` ends before: a new stream, given up after.
+    ///
+    /// - Precondition: `output` has room for them.
+    mutating func decompressStart(_ input: RawSpan, count: Int, into output: inout OutputRawSpan) throws(BytesError) {
+        reset()
+        defer { reset() }
+        try output.withFreeCapacity(byteCount: count) { span, written throws(BytesError) in
+            written = try stream.run(input, from: 0, into: &span, at: 0, inputIsFinal: true).end
+        }
+    }
+
     /// Decodes as much of `input` as it can, appending to `output`, continuing the current stream.
     ///
     /// ``TransformProgress/consumed`` says how much of `input` was used; pass the rest again, followed by more,

@@ -10,6 +10,16 @@ swift package --disable-sandbox benchmark baseline update NAME --no-progress
 ../Tools/slim-baselines . && ../Tools/bench-table . selection-before selection-after
 ```
 
+## 2026-12-25: `list -j` on BytesJSON, the prompt on BytesTerminal (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, under load: counts only)
+
+`unwrap list -j` of a tar of 40,000 entries: 1,843 M → 1,352 M instructions (−27%). The lines are the same, byte for byte, but for `\b` and `\f`, which were `\u0008` and `\u000c`
+(compared on names with every escape, names that aren't UTF-8, links, and two archives at once).
+
+The password prompt is `BytesTerminal`'s `PasswordPrompt`. Driven in a terminal by `expect`, `unwrap` ends as it did with a right password, an edited one, a wrong one and then the
+right one, Ctrl-C (130), Ctrl-D (1), and `kill -INT` (130).
+
+A ZIP's link listed without a target is read for its error, and its bytes are now among those progress expects.
+
 ## 2026-12-25: a ZIP's symbolic link that can't be read has no target
 
 `ZipReading.catalog` kept whatever a link's data gave before it failed: with a wrong CRC, all of it. Such a link was then followed: `a -> x`

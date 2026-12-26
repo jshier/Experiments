@@ -67,6 +67,33 @@ import Testing
     ] as [(Double, String)])
     func `numbers are written`(_ number: Double, _ text: String) { #expect(write(.double(number)) == text) }
 
+    /// The standard library's digits, but for a whole number's `.0`.
+    @Test func `numbers are written as the standard library writes them`() {
+        var random = SplitMix64(seed: 5), numbers: [Double] = [-0.0, 0x1p53, 0x1p54, 0x1p63, -0x1p63, 0x1p64, 1e16, 1e17, 1e19, 1e20, 1e21, 1e22, .greatestFiniteMagnitude, .leastNonzeroMagnitude]
+        for _ in 0..<2000 {
+            numbers += [Double(bitPattern: random.next()), Double(random.next() >> (random.next() % 64)), Double(Int64(bitPattern: random.next())) / 1000]
+        }
+        for number in numbers where number.isFinite {
+            let text = number.description
+            let expected = Int64(exactly: number).map(String.init) ?? (text.hasSuffix(".0") ? String(text.dropLast(2)) : text)
+            #expect(write(.double(number)) == expected)
+        }
+    }
+
+    @Test func `names are compared as they're written`() throws {
+        // é as one scalar and as two: the same `String`, but not the same name.
+        var object = try #require(try parse("{\"e\\u0301\":1,\"\\u00e9\":2}").object)
+        #expect(object["\u{e9}"] == 2)
+        #expect(object["e\u{301}"] == 1)
+        object["\u{e9}"] = 3
+        #expect(object.members.map(\.value) == [1, 3])
+        object["\u{e9}"] = nil
+        #expect(object["\u{e9}"] == nil)
+        object["\u{e9}"] = 4
+        #expect(object.members.map(\.value) == [1, 4])
+        #expect(object[""] == nil)
+    }
+
     @Test func `strings are escaped, and bytes that aren't text can still be read`() {
         #expect(write("a\"\\\n\u{1}é😀\u{7F}") == #""a\"\\\n\u0001é😀"# + "\u{7F}\"")
         var output: [UInt8] = []

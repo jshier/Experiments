@@ -1,4 +1,5 @@
 import Bytes
+import BytesTesting
 import BytesTestSupport
 import Disk
 import DiskTesting
@@ -19,6 +20,8 @@ enum Crafted {
         var substreams: [UInt64]?
         /// Their CRCs: computed from `packed` (the Copy coder's data is its packed bytes) unless given; `nil` none.
         var crcs: [UInt32]??
+        /// A filter after the coder.
+        var filter: (method: [UInt8], properties: [UInt8])?
 
         var unpackSize: UInt64 { size ?? UInt64(packed.count) }
         var substreamSizes: [UInt64] { substreams ?? [unpackSize] }
@@ -74,13 +77,19 @@ enum Crafted {
             header += [0x00]
             header += [0x07, 0x0B] + number(UInt64(folders.count)) + [0x00]
             for folder in folders {
-                let flags = UInt8(folder.method.count) | (folder.properties.isEmpty ? 0 : 0x20)
-                header += number(1) + [flags] + folder.method
-                if !folder.properties.isEmpty { header += number(UInt64(folder.properties.count)) + folder.properties }
+                let coders = (folder.filter.map { [$0] } ?? []) + [(method: folder.method, properties: folder.properties)]
+                header += number(UInt64(coders.count))
+                for coder in coders {
+                    header += [UInt8(coder.method.count) | (coder.properties.isEmpty ? 0 : 0x20)] + coder.method
+                    if !coder.properties.isEmpty { header += number(UInt64(coder.properties.count)) + coder.properties }
+                }
+                // The filter's input is the coder's output.
+                if coders.count > 1 { header += [0, 1] }
             }
             header += [0x0C]
             for folder in folders {
                 header += number(folder.unpackSize)
+                if folder.filter != nil { header += number(folder.unpackSize) }
             }
             header += [0x00]
             header += [0x08, 0x0D]
@@ -154,10 +163,10 @@ enum Crafted {
     }
 
     /// LZMA2's uncompressed chunks of `pieces`, each resetting the dictionary, and the end marker.
-    static func lzma2(_ pieces: [[UInt8]]) -> [UInt8] {
+    static func lzma2(_ pieces: [[UInt8]], startsBlock: (Int) -> Bool = { _ in true }) -> [UInt8] {
         var bytes: [UInt8] = []
-        for piece in pieces {
-            bytes += [0x01, UInt8((piece.count - 1) >> 8), UInt8(truncatingIfNeeded: piece.count - 1)] + piece
+        for (index, piece) in pieces.enumerated() {
+            bytes += [startsBlock(index) ? 0x01 : 0x02, UInt8((piece.count - 1) >> 8), UInt8(truncatingIfNeeded: piece.count - 1)] + piece
         }
         return bytes + [0x00]
     }
@@ -273,6 +282,114 @@ struct CraftedTests {
             options.minimumSegment = minimumSegment
             let failures = try await archive.verify(options: options)
             #expect(failures.map(\.entry.path) == ["e"], "\(minimumSegment): \(failures)")
+        }
+    }
+
+    /// ``filtersOverTinyBlocks(decoders:)``'s archive, what's in it, and the filters.
+    static let filtered: (packed: [UInt8], expected: [[UInt8]], kinds: [Filter.Kind]) = {
+        var random = SplitMix64(seed: 5)
+        let filters: [(kind: Filter.Kind, method: [UInt8], properties: [UInt8])] = [
+            (.x86, [3, 3, 1, 3], []), (.delta(distance: 3), [3], [2]), (.arm, [3, 3, 5, 1], []), (.armThumb, [3, 3, 7, 1], []), (.riscv, [0x0B], []),
+            (.delta(distance: 256), [3], [255]), (.arm64, [0x0A], []), (.ia64, [3, 3, 4, 1], []), (.x86, [3, 3, 1, 3], [0x10, 0, 0, 0]), (.swap4, [2, 3, 4], []),
+        ]
+        var folders: [Crafted.Folder] = [], entries: [Crafted.Entry] = [], expected: [[UInt8]] = []
+        // Delta's again, large, for the runs of 1 MiB it's given: blocks of 24 chunks, then 33 (2 MiB and a little: a chunk of the pool's and a short one) and 17 in turn. With room for 4 chunks, verifying waits forever.
+        let large = filters.filter { !$0.kind.canStartAfresh }, all = filters + large, starts: Set = [0, 24, 57, 74, 107]
+        for (number, filter) in all.enumerated() {
+            let isLarge = number >= filters.count
+            let raw = isLarge ? (0..<134).flatMap { _ in FreshStartTests.bytes(1_000, &random) + [UInt8](repeating: 1, count: 64_533) } : FreshStartTests.bytes(30_000, &random)
+            var blocks: [[UInt8]] = [], start = 0
+            while start < raw.count {
+                let end = min(raw.count, start + (isLarge ? 65_533 : 1 + Int(random.next() % 3_000)))
+                blocks.append(Array(raw[start..<end]))
+                start = end
+            }
+            let offset: UInt32 = filter.properties == [0x10, 0, 0, 0] ? 16 : 0
+            let data = FreshStartTests.converted(raw[...], filter.kind, at: 0, startOffset: offset)
+            folders.append(Crafted.Folder(
+                method: [0x21], properties: [16], packed: Crafted.lzma2(blocks) { !isLarge || starts.contains($0) }, size: UInt64(data.count),
+                crcs: [CRC32.checksum(data.span.bytes)],
+                filter: (filter.method, filter.properties)
+            ))
+            entries.append(.file("\(number)"))
+            expected.append(data)
+        }
+        return (Crafted.archive(folders, entries), expected, all.map(\.kind))
+    }()
+
+    /// Folders of every filter in one archive, over blocks of 1 byte to 3 KB and of 1 and 2 MB, cut wherever they can be, with no more memory than the least and with
+    /// much: written and checked right, whatever order their runs are read in; and stopped anywhere, nothing waits for what won't come.
+    @Test(.ownThreads(timeLimit: .minutes(5)), arguments: [1, 2, 6])
+    func filtersOverTinyBlocks(decoders: Int) async throws {
+        let directory = try TemporaryDirectory(prefix: "Native7zTests")
+        defer { directory.remove() }
+        let (packed, expected, kinds) = Self.filtered
+        let archive = try Crafted.open(packed, named: "filters.7z", in: directory)
+        #expect(archive.independentRunCounts().contains { $0 > 2 } && archive.stagedRunCounts().contains { $0 > 1 })
+        var options = SevenZipExtractionOptions()
+        options.maxDecoders = decoders
+        options.minimumSegment = 0
+        options.chunkSize = 64 << 10
+        for memory in [1, 64 << 20] {
+            options.decodingMemory = memory
+            options.decoderMemory = memory
+            #expect(try await archive.verify(options: options).isEmpty)
+            let (summary, root) = try await Fixtures.extract(archive, into: directory, name: "\(memory)", options: options)
+            #expect(summary.failures.isEmpty, "\(summary.failures)")
+            for (number, data) in expected.enumerated() {
+                #expect(try Data(contentsOf: root.appending(path: "\(number)")) == Data(data), "\(kinds[number])")
+            }
+            // Only some of them: the rest's runs aren't waited for.
+            options.subset = EntrySubset(selected: [1, 11])
+            let (some, _) = try await Fixtures.extract(archive, into: directory, name: "\(memory)-some", options: options)
+            #expect(some.failures.isEmpty)
+            options.subset = nil
+        }
+        let configured = options
+        for folder in [0, 1, 10, 11] {
+            let task = Task {
+                var options = configured
+                options.beforeVerify = { index in if index == folder { withUnsafeCurrentTask { $0?.cancel() } } }
+                return try await archive.verify(options: options)
+            }
+            _ = await task.result
+            let cancelled = Task { try await archive.verify(options: configured) }
+            cancelled.cancel()
+            _ = await cancelled.result
+        }
+    }
+
+    /// Damage in a folder whose runs feed Delta: the files it says are damaged are those it says decoded in one piece, none of the intact ones that shared a
+    /// chunk with it.
+    @Test func damageBehindDelta() async throws {
+        let directory = try TemporaryDirectory(prefix: "Native7zTests")
+        defer { directory.remove() }
+        var random = SplitMix64(seed: 3)
+        let raw = FreshStartTests.bytes(1 << 16, &random) + [UInt8](repeating: 1, count: 63 << 16)
+        let data = FreshStartTests.converted(raw[...], .delta(distance: 4), at: 0, startOffset: 0)
+        let blocks = (0..<64).map { Array(raw[($0 << 16)..<(($0 + 1) << 16)]) }
+        // Block 2 of 32 chunks: its 12th is an LZMA chunk whose range coder doesn't start with 0.
+        let damaged = 44
+        let packed = Array(Crafted.lzma2(Array(blocks[..<damaged])) { $0 % 32 == 0 }.dropLast()) + [0xC0, 0xFF, 0xFF, 0x00, 0x09, 0x5D, 0xFF] + [UInt8](repeating: 0, count: 9)
+            + Crafted.lzma2(Array(blocks[(damaged + 1)...])) { _ in false }
+        let size = 128 << 10
+        let folder = Crafted.Folder(
+            method: [0x21], properties: [24], packed: packed, size: UInt64(data.count), substreams: [UInt64](repeating: UInt64(size), count: 32),
+            crcs: (0..<32).map { CRC32.checksum(Array(data[($0 * size)..<(($0 + 1) * size)]).span.bytes) }, filter: ([3], [3])
+        )
+        let archive = try Crafted.open(Crafted.archive([folder], (0..<32).map { .file("\($0)") }), named: "damaged.7z", in: directory)
+        #expect(archive.stagedRunCounts() == [2])
+        var options = SevenZipExtractionOptions()
+        options.minimumSegment = 1 << 40
+        let whole = try await archive.verify(options: options)
+        let first = try #require(whole.first.flatMap { Int($0.entry.path) })
+        // (Whole, too, a little before the damage: what the filter had taken in.)
+        #expect((damaged / 2 - 4...damaged / 2).contains(first), "\(first)")
+        options.minimumSegment = 0
+        for decoders in [1, 4] {
+            options.maxDecoders = decoders
+            let staged = try await archive.verify(options: options)
+            #expect(staged.map(\.entry.path) == whole.map(\.entry.path) && staged.map(\.error) == whole.map(\.error))
         }
     }
 

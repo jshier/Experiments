@@ -76,8 +76,8 @@ let package = Package(
                 .product(name: "Bytes", package: "Bytes"),
                 // Standard output and error, written whole.
                 .product(name: "FileBytes", package: "Bytes"),
-                // Typed passwords, cleared.
-                .product(name: "BytesCrypto", package: "Bytes"),
+                // The password prompt.
+                .product(name: "BytesTerminal", package: "Bytes"),
                 .product(name: "Disk", package: "Disk"),
             ],
             swiftSettings: strictSettings
@@ -89,6 +89,9 @@ let package = Package(
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "FileBytes", package: "Bytes"),
                 .product(name: "BytesAsync", package: "Bytes"),
+                // `list -j`.
+                .product(name: "BytesBase64", package: "Bytes"),
+                .product(name: "BytesJSON", package: "Bytes"),
                 // Key and password files' bytes, cleared.
                 .product(name: "BytesCrypto", package: "Bytes"),
                 .product(name: "Disk", package: "Disk"),

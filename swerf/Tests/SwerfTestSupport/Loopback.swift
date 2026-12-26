@@ -9,11 +9,9 @@ package final class Socket {
     package init(owning descriptor: Int32) {
         self.descriptor = descriptor
         // A read that nothing answers is a failure, not a hang.
-        var limit = timeval(tv_sec: 20, tv_usec: 0)
-        setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
+        SocketOptions.setValue(descriptor, SOL_SOCKET, SO_RCVTIMEO, bytesOf: timeval(tv_sec: 20, tv_usec: 0))
         // A closed connection is an error to see, not the end of the tests.
-        var isOn: Int32 = 1
-        setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &isOn, 4)
+        SocketOptions.set(descriptor, SOL_SOCKET, SO_NOSIGPIPE, true)
     }
 
     deinit { close(descriptor) }
@@ -36,13 +34,13 @@ package final class Socket {
     /// One that has a port of 127.0.0.1's; the system's choice for 0. `nil` if it's taken.
     package static func bound(_ type: Int32, port: UInt16 = 0) -> Socket? {
         let own = Socket(owning: Darwin.socket(AF_INET, type, 0))
-        guard SocketAddress.loopback(v6: false, port: port).withAddress({ bind(own.descriptor, $0, $1) }) == 0 else { return nil }
+        guard SocketAddress.loopback(v6: false, port: port).bind(own.descriptor) else { return nil }
         return own
     }
 
     package static func connected(_ type: Int32, to port: UInt16) -> Socket? {
         let own = Socket(owning: Darwin.socket(AF_INET, type, 0))
-        guard SocketAddress.loopback(v6: false, port: port).withAddress({ connect(own.descriptor, $0, $1) }) == 0 else { return nil }
+        guard SocketAddress.loopback(v6: false, port: port).connect(own.descriptor) else { return nil }
         return own
     }
 
@@ -57,7 +55,7 @@ package final class Socket {
     package static func datagramPair() -> (Socket, Socket)? {
         guard let first = bound(SOCK_DGRAM), let second = bound(SOCK_DGRAM) else { return nil }
         for (own, other) in [(first, second), (second, first)] {
-            guard SocketAddress.loopback(v6: false, port: other.port).withAddress({ connect(own.descriptor, $0, $1) }) == 0 else { return nil }
+            guard SocketAddress.loopback(v6: false, port: other.port).connect(own.descriptor) else { return nil }
         }
         return (first, second)
     }

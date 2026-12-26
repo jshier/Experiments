@@ -120,21 +120,17 @@ struct JSONScalarReader: ~Copyable, ~Escapable {
         if has(UInt8(ascii: "-"), UInt8(ascii: "-")) { offset &+= 1 }
         if try next() == UInt8(ascii: "0") { offset &+= 1 } else { try digits() }
         guard offset == text.byteCount || !text.byte(at: offset).isASCIIDigit else { throw .invalidValue }
-        var isInteger = true
         if has(UInt8(ascii: "."), UInt8(ascii: ".")) {
             offset &+= 1
             try digits()
-            isInteger = false
         }
         if has(UInt8(ascii: "e"), UInt8(ascii: "E")) {
             offset &+= 1
             if has(UInt8(ascii: "+"), UInt8(ascii: "-")) { offset &+= 1 }
             try digits()
-            isInteger = false
         }
         // (The grammar has been checked.)
-        guard let value = JSONNumber.value(of: text.extracting(start..<offset), isInteger: isInteger) else { throw .invalidValue }
-        return value
+        return JSONNumber.value(of: text.extracting(start..<offset))
     }
 
     // MARK: Strings

@@ -95,11 +95,45 @@ make aes-copy sample secret -- -m0=Copy -mhe=on
 make aes-ppmd sample secret -- -m0=PPMd -mhe=off
 make aes-bcj2 exe secret -- -mf=BCJ2 -mhe=on
 
+# Every other coder behind AES, and every filter: the cipher gives each its input in other pieces than a file does.
+make aes-lzma sample secret -- -m0=LZMA -mhe=on
+make aes-bzip2 sample secret -- -m0=BZip2 -mmt=4 -mhe=on
+make aes-deflate sample secret -- -m0=Deflate -mhe=on
+make aes-deflate64 sample secret -- -m0=Deflate64 -mhe=on
+for filter in BCJ ARM ARMT ARM64 PPC SPARC IA64 RISCV Delta:4; do
+    name=$(echo "$filter" | tr '[:upper:]' '[:lower:]' | tr -d ':')
+    make "aes-filter-$name" exe secret -- "-mf=$filter" -mhe=on
+done
+make aes-filter-swap2 exe secret -- -m0=Swap2 -m1=LZMA2 -mhe=on
+make aes-filter-swap4 exe secret -- -m0=Swap4 -m1=LZMA2 -mhe=on
+# A folder per file, of every size around a block of the cipher's: what's packed ends anywhere in the last one.
+for coder in Copy LZMA LZMA2 PPMd BZip2 Deflate Deflate64; do
+    name=$(echo "$coder" | tr '[:upper:]' '[:lower:]')
+    make "sizes-$name" sizes "" -- "-m0=$coder" -ms=off
+    make "aes-sizes-$name" sizes secret -- "-m0=$coder" -ms=off -mhe=off
+done
+# A long password beyond ASCII and beyond 16 bits (`Fixtures.longPassword`): the key is made from its UTF-16.
+long_password='pässwörd 日本語 😀 Ελληνικά, forty-odd characters of it'
+LC_ALL=en_US.UTF-8 make aes-password small "$long_password" -- -mhe=on
+
 # LZMA2 in several dictionary-reset blocks (7-Zip's multithreaded encoder): 1 MiB dictionary, 4 threads.
 mkdir -p "$work/blocks"
 cat "$work/sample/text/odd.txt" "$work/sample/binary/random.bin" "$work/sample/text/odd.txt" "$work/sample/text/odd.txt" \
     "$work/sample/text/lorem.txt" > "$work/blocks/mixed.bin"
 make lzma2-blocks blocks "" -- -md=1m -mmt=4
+make aes-lzma2-blocks blocks secret -- -md=1m -mmt=4 -mhe=on
+
+# Every filter over several such blocks (256 KiB dictionary, 1 MiB blocks), alone and behind AES.
+for filter in BCJ BCJ2 ARM ARMT ARM64 PPC SPARC IA64 RISCV Delta:4 Delta:7; do
+    name=$(echo "$filter" | tr '[:upper:]' '[:lower:]' | tr -d ':')
+    make "blocks-$name" dense "" -- "-mf=$filter" -m0=LZMA2:d=256k:c=1m -mmt=4
+    make "aes-blocks-$name" dense secret -- "-mf=$filter" -m0=LZMA2:d=256k:c=1m -mmt=4 -mhe=on
+done
+for filter in Swap2 Swap4; do
+    name=$(echo "$filter" | tr '[:upper:]' '[:lower:]')
+    make "blocks-$name" dense "" -- "-m0=$filter" -m1=LZMA2:d=256k:c=1m -mmt=4
+    make "aes-blocks-$name" dense secret -- "-m0=$filter" -m1=LZMA2:d=256k:c=1m -mmt=4 -mhe=on
+done
 
 # An update archive with an anti item (7-Zip's deletion marker): two.txt was in the base, not on disk.
 mkdir -p "$work/anti"

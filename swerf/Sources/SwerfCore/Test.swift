@@ -110,6 +110,8 @@ package final class Test {
     package internal(set) var sendersCountRetransmits = false, remoteCountsRetransmits = false
     package internal(set) var congestionUsed: String?, remoteCongestionUsed: String?
     package internal(set) var serverOutput: TestOutput?
+    /// Why the client's test is over without what was asked for having been moved; it has results nonetheless.
+    package internal(set) var failure: TestFailure?
 
     let signals: SignalWatch
     var queue: EventQueue
@@ -127,6 +129,8 @@ package final class Test {
     private var intervalDue = UInt64.max, omissionDue = UInt64.max, progressDue = UInt64.max
     var endDue = UInt64.max
     private var lastProgress: UInt64 = 0, lastProgressByteCount = -1
+    /// Whether this end was seen to have nothing left to send, once nothing more could come.
+    private var hasFinishedSending = false
 
     init(_ settings: TestSettings, _ options: LocalOptions, isClient: Bool, port: Int, _ signals: SignalWatch, _ observer: any TestObserver?) throws(TestFailure) {
         guard let queue = EventQueue() else { throw .system(.testInitialization) }
@@ -162,8 +166,8 @@ package final class Test {
             throw error
         }
         if streams.isEmpty {
-            sendBufferByteCount = Sockets.get(descriptor, SOL_SOCKET, SO_SNDBUF) ?? 0
-            receiveBufferByteCount = Sockets.get(descriptor, SOL_SOCKET, SO_RCVBUF) ?? 0
+            sendBufferByteCount = Int(SocketOptions.value(descriptor, SOL_SOCKET, SO_SNDBUF) ?? 0)
+            receiveBufferByteCount = Int(SocketOptions.value(descriptor, SOL_SOCKET, SO_RCVBUF) ?? 0)
         }
         let stream = TestStream(descriptor, id: streams.isEmpty ? 1 : streams.count + 2, isSender: isSender, file: file)
         streams.append(stream)
@@ -219,13 +223,16 @@ package final class Test {
         plan.start = streams.first?.fixedStart ?? 0
         plan.maximumBatch = options.maximumBatch
         plan.windowByteCount = settings.hasOwnWindow ? 0 : settings.windowByteCount
-        for sends in [true, false] {
-            let own = streams.filter { $0.isSender == sends }
-            guard !own.isEmpty else { continue }
-            let count = max(min(options.threadCount, own.count), 1)
-            let control = TransferControl(waking: queue.waker, workerCount: count)
-            if sends { sending = control } else { receiving = control }
-            if !isOmitting { setGoal(afterOmission: false) }
+        plan.keepsStreamsOpen = !isClient
+        func threadCount(_ streams: [TestStream]) -> Int { max(min(options.threadCount, streams.count), 1) }
+        let senders = streams.filter(\.isSender), receivers = streams.filter { !$0.isSender }
+        if !senders.isEmpty { sending = TransferControl(waking: queue.waker, workerCount: threadCount(senders)) }
+        if !receivers.isEmpty { receiving = TransferControl(waking: queue.waker, workerCount: threadCount(receivers)) }
+        // Once, before any thread runs: what one has taken already would be given out again.
+        if !isOmitting { setGoal(afterOmission: false) }
+        for (own, sends, control) in [(senders, true, sending), (receivers, false, receiving)] {
+            guard let control else { continue }
+            let count = threadCount(own)
             for index in 0..<count {
                 let part = stride(from: index, to: own.count, by: count).map { TransferStream(descriptor: own[$0].descriptor, file: own[$0].file, counters: own[$0].counters) }
                 guard let worker = TransferWorker(part, sends: sends, plan, control), worker.start() else { throw .system(.threadCreation) }
@@ -234,29 +241,61 @@ package final class Test {
         }
     }
 
-    /// `-n` and `-k`, which are the client's to keep: a server goes on until it's told.
-    private func setGoal(afterOmission: Bool) {
-        let block = settings.blockByteCount
-        var blocks: Int?, bytes: Int?
-        if isClient, settings.byteCount > 0 {
-            // (Rounded up: only whole blocks are sent.)
-            blocks = (settings.byteCount - 1) / block + 1
-            bytes = settings.byteCount
-        } else if isClient, settings.blockCount > 0 {
-            blocks = settings.blockCount
-            bytes = settings.blockCount.multipliedReportingOverflow(by: block).overflow ? Int.max - 1 : settings.blockCount * block
+    /// The blocks that `-n` and `-k` make; `nil` without them. (Rounded up: only whole ones are sent.)
+    private var blockGoal: Int? {
+        if settings.byteCount > 0 { return (settings.byteCount - 1) / settings.blockByteCount + 1 }
+        return settings.blockCount > 0 ? settings.blockCount : nil
+    }
+
+    /// The bytes that they are.
+    private var byteGoal: Int? {
+        guard settings.byteCount == 0 else { return settings.byteCount }
+        return blockGoal.map { count in
+            let (result, overflows) = count.multipliedReportingOverflow(by: settings.blockByteCount)
+            return overflows ? Int.max - 1 : result
         }
+    }
+
+    /// Whether this end sends no more than `-n` or `-k` says.
+    ///
+    /// A server's goes on until it's told where the client would wait for ever: for datagrams that got lost, or for what was sent before the client's omitted part
+    /// was over, and the server's already was.
+    private var keepsSendGoal: Bool { isClient || (!settings.isDatagrams && settings.omission == 0) }
+
+    /// `-n` and `-k`: when that has come is the client's to say.
+    private func setGoal(afterOmission: Bool) {
+        let blocks = keepsSendGoal ? blockGoal : nil, bytes = isClient ? byteGoal : nil
         sending?.begin(sending: blocks, receiving: nil, afterOmission: afterOmission)
         receiving?.begin(sending: nil, receiving: bytes, afterOmission: afterOmission)
     }
 
     /// Whether the test is about so much, and not only so long.
-    private var hasGoal: Bool { settings.byteCount > 0 || settings.blockCount > 0 || options.file != nil }
+    private var hasGoal: Bool { blockGoal != nil || options.file != nil }
 
     /// Whether as much was sent and received as the test is about, or no more can be. (Not while what's moved doesn't count.)
     ///
     /// Both ways, both: iperf3's rule is either, but it looks so seldom that the other is done as well.
-    var hasReachedGoal: Bool { !isOmitting && hasGoal && (sending?.isDone ?? true) && (receiving?.isDone ?? true) }
+    var hasReachedGoal: Bool { !isOmitting && hasGoal && (sending?.isDone ?? true) && hasReceivedAll }
+
+    /// Whether what's to be received has been, or won't be: what a broken stream had under way is lost, and nobody sends it again. (Only `-n` and `-k` say how much
+    /// that is: a file that's written takes what comes, for as long as the test goes on.)
+    private var hasReceivedAll: Bool {
+        guard let receiving else { return true }
+        return blockGoal != nil && (receiving.isDone || streams.contains { !$0.isSender && $0.counters.failure != 0 })
+    }
+
+    /// Why less was moved than `-n` or `-k` says, once ``hasReachedGoal`` is true: a stream broke, or all that were to bring it have ended. `nil` if it wasn't less.
+    var shortfall: TestFailure? {
+        guard blockGoal != nil else { return nil }
+        func failure(ofSenders: Bool) -> Int32 { streams.first { $0.isSender == ofSenders && $0.counters.failure != 0 }?.counters.failure ?? 0 }
+        if receiving?.isShort == true {
+            let error = failure(ofSenders: false)
+            return error == 0 ? TestFailure(.streamClosed) : TestFailure(.streamRead, systemError: error)
+        }
+        // (A file that's at its end is all there is to send.)
+        let error = failure(ofSenders: true)
+        return error != 0 && sending?.isShort == true ? TestFailure(.streamWrite, systemError: error) : nil
+    }
 
     private var toldFailures: Set<Int> = []
 
@@ -280,7 +319,7 @@ package final class Test {
         if time >= intervalDue {
             moved = measure(at: time)
             tell(.interval)
-            // From when it was due, so that they don't drift; a machine that slept leaves the missed ones out.
+            // From when it was due, so that they don't drift.
             scheduleInterval(after: intervalBase, notBefore: time)
         }
         if time >= omissionDue {
@@ -290,6 +329,12 @@ package final class Test {
             for stream in streams { stream.restart(at: time, restartCount(stream), countsRetransmits: sendersCountRetransmits) }
             tell(.omissionEnded)
             scheduleInterval(after: time)
+        }
+        // Once it's all there, or every stream has ended, nothing more is to come while this end still sends: the timeout counts from the end of that.
+        if progressDue != .max, receiving?.isDone == true, let sending, !hasFinishedSending {
+            hasFinishedSending = sending.isDone
+            lastProgress = time
+            progressDue = time &+ min(options.receiveTimeout, 1_000_000_000)
         }
         if time >= progressDue {
             let byteCount = streams.reduce(0) { $1.isSender ? $0 : $0 + $1.counters.byteCount }
@@ -306,11 +351,22 @@ package final class Test {
     private func scheduleInterval(after base: UInt64, notBefore time: UInt64 = 0) {
         guard options.interval > 0 else { return }
         let interval = UInt64(options.interval * 1e9)
-        intervalBase = max(base &+ interval, time)
+        intervalBase = Self.intervalEnd(after: base, every: interval, notBefore: time)
         intervalDue = intervalBase
         guard !isClient, settings.duration > 0 else { return }
         let end = streams[0].fixedStart &+ UInt64(settings.omission + settings.duration) * 1_000_000_000, wait = interval / 10
         if intervalBase &+ wait > end, intervalBase < end &+ wait { intervalDue = end &+ wait }
+    }
+
+    /// The next interval's end: the first that's still to come, those that a stall has missed being left out.
+    ///
+    /// - Parameters:
+    ///   - base: The last one's, or the beginning.
+    ///   - time: Now.
+    package static func intervalEnd(after base: UInt64, every interval: UInt64, notBefore time: UInt64) -> UInt64 {
+        let next = base &+ interval
+        guard next <= time, interval > 0 else { return next }
+        return base &+ ((time &- base) / interval &+ 1) &* interval
     }
 
     private func restartCount(_ stream: TestStream) -> UInt32 { (stream.isSender ? sending : receiving)?.restartCount ?? 0 }
@@ -367,7 +423,7 @@ package final class Test {
         // Their last acknowledgements leave nothing to wait for with `kevent`: asked again, and seldom more than once.
         var least = Int.max, deadline = UInt64.max
         while true {
-            let left = sending.reduce(0) { $0 + (Sockets.get($1.descriptor, SOL_SOCKET, SO_NWRITE) ?? 0) }, time = now()
+            let left = sending.reduce(0) { $0 + Int(SocketOptions.value($1.descriptor, SOL_SOCKET, SO_NWRITE) ?? 0) }, time = now()
             guard left > 0, time < deadline else { return }
             // (A slow link takes as long as it needs, but not one where nothing moves.)
             if left < least { (least, deadline) = (left, time &+ 10_000_000_000) }

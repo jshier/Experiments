@@ -8,6 +8,135 @@ its experimental ones, and extraction through Disk. M1 Max, macOS 27.2, Xcode 27
 cores), so walls moved 2x between identical runs. Instructions, CPU time, mallocs, and the comparisons with 7-Zip's
 output are what this record stands on; the times are to be taken again on an idle machine.
 
+## 2026-12-25: everything 7-Zip writes, timed against it (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3–5)
+
+`./compare` on `TestData/native7z-speed` (`make-speed.sh`): every coder and filter, plain and behind 7zAES. `large-` is three files (64 MB of text, 48 MB of programs, 16 MB of random bytes) in one
+folder, `files-` 3,000 small ones, `code-` a program behind a filter in one block, `blocks-` `large-`'s files in blocks of 4 MB or less (what 7-Zip writes by default with several threads). Zstandard, Brotli,
+and LZ4 are timed against 7-Zip-zstd's `7zz`. Milliseconds, Native7z / 7-Zip (7-Zip's over Native7z's: above 1, Native7z is faster), the least of 3 rounds, of 11 for the near-ties.
+
+| Archive | Test | Extract | Test, one thread |
+|---|--:|--:|--:|
+| `blocks-arm64` | 136 / 153 (1.12) | 140 / 163 (1.16) | 836 / 846 (1.01) |
+| … AES | 132 / 155 (1.17) | 140 / 164 (1.17) | 839 / 833 (0.99) |
+| `blocks-bcj` | 133 / 150 (1.13) | 133 / 157 (1.18) | 817 / 878 (1.07) |
+| … AES | 132 / 153 (1.16) | 142 / 163 (1.15) | 830 / 878 (1.06) |
+| `blocks-bcj2` | 131 / 164 (1.25) | 141 / 171 (1.21) | 788 / 836 (1.06) |
+| … AES | 133 / 170 (1.28) | 144 / 183 (1.27) | 798 / 831 (1.04) |
+| `blocks-brotli-bcj` | 54 / 68 (1.26) | 66 / 83 (1.26) | 305 / 321 (1.05) |
+| … AES | 59 / 73 (1.24) | 76 / 96 (1.26) | 315 / 333 (1.06) |
+| `blocks-delta4` | 232 / 289 (1.25) | 236 / 304 (1.29) | 1470 / 1526 (1.04) |
+| … AES | 240 / 295 (1.23) | 247 / 308 (1.25) | 1481 / 1529 (1.03) |
+| `blocks-lz4-bcj` | 26 / 58 (2.23) | 46 / 76 (1.65) | 82 / 123 (1.50) |
+| … AES | 33 / 63 (1.91) | 53 / 82 (1.55) | 94 / 136 (1.45) |
+| `blocks-plain` | 123 / 138 (1.12) | 128 / 149 (1.16) | 803 / 837 (1.04) |
+| … AES | 134 / 145 (1.08) | 138 / 154 (1.12) | 812 / 843 (1.04) |
+| `blocks-zstd-bcj` | 119 / 142 (1.19) | 124 / 161 (1.30) | 118 / 142 (1.20) |
+| … AES | 134 / 155 (1.16) | 132 / 173 (1.31) | 127 / 153 (1.20) |
+| `code-arm64` | 190 / 200 (1.05) | 193 / 208 (1.08) | 189 / 186 (0.98) |
+| … AES | 194 / 206 (1.06) | 200 / 215 (1.07) | 195 / 190 (0.97) |
+| `code-bcj` | 180 / 200 (1.11) | 184 / 208 (1.13) | 180 / 199 (1.11) |
+| … AES | 186 / 205 (1.10) | 190 / 215 (1.13) | 186 / 205 (1.10) |
+| `code-bcj2` | 187 / 205 (1.10) | 192 / 214 (1.11) | 188 / 175 (0.93) |
+| … AES | 193 / 211 (1.09) | 198 / 221 (1.12) | 193 / 181 (0.94) |
+| `code-delta4` | 244 / 308 (1.26) | 255 / 317 (1.24) | 244 / 254 (1.04) |
+| … AES | 251 / 315 (1.25) | 255 / 323 (1.27) | 250 / 259 (1.04) |
+| `files-brotli` | 21 / 448 (21.33) | 243 / 782 (3.22) | 47 / 47 (1.00) |
+| … AES | 36 / 518 (14.39) | 258 / 816 (3.16) | 68 / 89 (1.31) |
+| `files-bzip2` | 21 / 114 (5.43) | 243 / 530 (2.18) | 62 / 114 (1.84) |
+| … AES | 31 / 159 (5.13) | 270 / 599 (2.22) | 76 / 160 (2.11) |
+| `files-copy` | 17 / 20 (1.18) | 234 / 424 (1.81) | 15 / 19 (1.27) |
+| … AES | 29 / 63 (2.17) | 241 / 496 (2.06) | 31 / 67 (2.16) |
+| `files-deflate` | 17 / 54 (3.18) | 247 / 475 (1.92) | 30 / 54 (1.80) |
+| … AES | 29 / 98 (3.38) | 245 / 530 (2.16) | 43 / 97 (2.26) |
+| `files-lz4` | 18 / 465 (25.83) | 232 / 786 (3.39) | 20 / 28 (1.40) |
+| … AES | 38 / 525 (13.82) | 245 / 823 (3.36) | 39 / 67 (1.72) |
+| `files-lzma` | 25 / 96 (3.84) | 252 / 513 (2.04) | 94 / 96 (1.02) |
+| … AES | 34 / 140 (4.12) | 256 / 578 (2.26) | 107 / 140 (1.31) |
+| `files-lzma2` | 26 / 98 (3.77) | 241 / 513 (2.13) | 89 / 96 (1.08) |
+| … AES | 41 / 148 (3.61) | 262 / 598 (2.28) | 107 / 139 (1.30) |
+| `files-ppmd` | 67 / 438 (6.54) | 253 / 866 (3.42) | 408 / 438 (1.07) |
+| … AES | 75 / 483 (6.44) | 279 / 956 (3.43) | 421 / 484 (1.15) |
+| `files-zstd` | 18 / 33 (1.83) | 231 / 439 (1.90) | 31 / 32 (1.03) |
+| … AES | 39 / 75 (1.92) | 251 / 524 (2.09) | 51 / 74 (1.45) |
+| `large-brotli` | 52 / 52 (1.00) | 65 / 68 (1.05) | 292 / 292 (1.00) |
+| … AES | 56 / 57 (1.02) | 74 / 71 (0.96) | 301 / 304 (1.01) |
+| `large-bzip2` | 355 / 1175 (3.31) | 360 / 1189 (3.30) | 669 / 1779 (2.66) |
+| … AES | 362 / 1174 (3.24) | 369 / 1191 (3.23) | 677 / 1781 (2.63) |
+| `large-copy` | 18 / 32 (1.78) | 35 / 57 (1.63) | 23 / 32 (1.39) |
+| … AES | 28 / 52 (1.86) | 42 / 76 (1.81) | 38 / 52 (1.37) |
+| `large-deflate` | 105 / 456 (4.34) | 108 / 492 (4.56) | 156 / 456 (2.92) |
+| … AES | 112 / 462 (4.12) | 116 / 499 (4.30) | 166 / 462 (2.78) |
+| `large-deflate64` | 87 / 440 (5.06) | 91 / 469 (5.15) | 137 / 441 (3.22) |
+| … AES | 94 / 446 (4.74) | 98 / 474 (4.84) | 147 / 445 (3.03) |
+| `large-lz4` | 20 / 27 (1.35) | 40 / 47 (1.18) | 65 / 94 (1.45) |
+| … AES | 26 / 36 (1.38) | 46 / 52 (1.13) | 76 / 106 (1.39) |
+| `large-lzma` | 1002 / 1027 (1.02) | 1007 / 1054 (1.05) | 989 / 1023 (1.03) |
+| … AES | 1005 / 1028 (1.02) | 1030 / 1064 (1.03) | 1007 / 1042 (1.03) |
+| `large-lzma2` | 638 / 664 (1.04) | 648 / 689 (1.06) | 640 / 656 (1.02) |
+| … AES | 649 / 679 (1.05) | 660 / 701 (1.06) | 650 / 658 (1.01) |
+| `large-zstd` | 108 / 109 (1.01) | 109 / 126 (1.16) | 104 / 105 (1.01) |
+| … AES | 113 / 116 (1.03) | 118 / 140 (1.19) | 113 / 116 (1.03) |
+
+`large-ppmd` (one stream, 10.4 s): 1.07 with and without AES, 2 rounds.
+
+- **Faster on all of it with every core, but for what's level**: large files in Zstandard (one frame, so one decoder: 1.00–1.01 tested, 1.16 extracted) and in Brotli (0.96–1.05, by the run).
+- **With one thread, filters in front of one block are 2 to 7% slower than 7-Zip's `-mmt1`** (`code-arm64`, `code-bcj2`; `blocks-arm64-aes` 1%): it runs the filter on a second thread there all the same. In processor time Native7z is 4 to
+  18% ahead on each of them.
+- `files-zstd` takes more processor time than 7-Zip's (10 workers for 18 ms of work), as do others of the smallest.
+
+What changed (before: 7-Zip's default for programs, a filter over blocks, 0.16–0.18; blocks behind AES as slow; blocks alone 0.86):
+
+- **Folders split at their blocks behind AES and before a filter** (`Runs.swift`): CBC decrypts from any place, and a branch filter starts afresh where it provably remembers nothing.
+- **Delta and BCJ2, which can't, read runs decoded side by side** (`Stages.swift`), with workers, a pool and a budget of their own.
+- **Delta 16 bytes at a time** (0.18 to 0.03 s of processor time for 128 MB): it's what one core does in order while the others decode, so its rate is the ceiling on a machine with many. It was 0.7 GB/s, which 10 cores nearly
+  reach; now about 4.
+- **LZMA's loop** (`BytesCompression/RESULTS.md`): 12 to 14% fewer cycles on text and random bytes, which took `large-lzma` and `large-lzma2` from 0.93–0.97 to 1.02–1.05.
+
+### For other machines
+
+Nothing above is a number for this Mac: decoders, memory and the size of a run come from `SystemResources` (cores by level with each level's speed, cores to a cluster, memory, the disk's rate). New: `decodingUnit(of:decoders:)`,
+the least a decoder takes at a time, from what the cores do together and how slow the slowest is.
+
+| Machine | Cores | Worth, in its fastest cores | Run of a 128 MB folder | of 1 GB |
+|---|---|--:|--:|--:|
+| M1 | 4P + 4E | 5.6 | 3.0 MB | 16 MiB (the most) |
+| M1 Max | 8P + 2E | 8.8 | 1.9 MB | 15 MB |
+| M3 Ultra | 24P + 8E | 27.2 | 1 MiB (the least) | 4.9 MB |
+| M5 Ultra, a guess | 12 + 24 at 0.7 | 28.8 | 1.04 MB | 8.1 MB |
+
+Measured here, on 128 MB in blocks of 256 KB (tested, ms):
+
+| Decoders | 1 | 2 | 4 | 6 | 8 | 9 | 10 |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| | 1,105 | 577 | 304 | 210 | 165 | 154 | 146 |
+
+| Least run, MB | 0.25 | 1 | 2 | 3 | 4 | 6 | 12 | 16 | 32 |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| | 144 | 149 | 148 | 157 | 154 | 164 | 166 | 203 | 386 |
+
+Eight performance cores do the work of 6.7; the two efficiency cores add about one more, half a core each (the model says 0.4, from an M3 Ultra). **Only this Mac was measured**: the other rows are what the rule chooses, checked by tests that
+decode with those machines described (`otherMachines`, `DecodingResourcesTests`), not timed. The M5's second level (0.7) is an assumption. `./compare` on an M1 and an Ultra would settle both.
+
+### Tests
+
+New: blocks behind every filter, plain and encrypted (26 archives, `make-fixtures.sh`), fresh starts as a property, tiny and uneven blocks with the least memory, damage behind Delta, Delta against its definition at all 256 distances. A review
+found a deadlock (uneven blocks, one or two decoders) and intact files called damaged in a damaged Delta folder; both have a test that failed before the fix. Full suite in debug and with `BULK_TESTS` in release; thresholds hold.
+
+## 2026-12-25: 7zAES clears the stack a stretch at a time (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 60–120 from other agents: counts only)
+
+`AESStream.read` copied the keys for each call, and cleared the copy and 16 KB of stack after it; `reset` cleared 16 KB more. Now it decrypts with the keys where they are, and
+`FolderStream.fill` clears the stack once after a stretch of reads that decrypted: before its caller can suspend and go on on another thread, which would leave this one's as it is.
+3,000 files of 100 to 999 random bytes, `7zz a -mx0 -ppass` (a folder each), whole `unwrap` processes, the least of 5:
+
+| Instructions | Before | After |
+|---|--:|--:|
+| `unwrap test` | 207.2 M | 198.5 M (−4.2%, 2,900 a file) |
+| `unwrap extract` | 3,585 M | 3,583 M |
+| `unwrap test`, the same files in one LZMA2 folder | 117.5 M | 117.0 M |
+
+Half of it is BytesCrypto's `eraseDeadStack`, which writes its room once now. `KeyResidueTests` reads one stream on two threads by turns and looks through both stacks for the round keys: none, and as many as
+581 words of 8 bytes on each without the clearing.
+
 ## 2026-12-25: x86's filters look for opcodes 16 bytes at a time (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7–17 from another agent: counts only)
 
 BCJ finds its next E8 or E9 with BytesCompression's `X86Calls.next`, and BCJ2 its next marker with `X86Calls.nextBranch`, then copies the run up to it

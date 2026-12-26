@@ -57,6 +57,12 @@
 #                         bodies, keep-alive, and URLs it expects, and its malformed lines.
 #   h2o                   h2o/h2o's source tarball (MIT, at d3e43fc), kept packed: h2o-http1-corpus takes its
 #                         fuzz/http1-corpus from it.
+#   json-corpus           simdjson/simdjson-data (at 4197c42): the texts JSON parsers are measured with (jsonexamples: twitter,
+#                         canada, citm_catalog, …), and jsonchecker's 1,780 right and wrong ones (minefield is nst/JSONTestSuite's,
+#                         MIT). BytesJSON's tests and benchmarks, JSONComparison.
+#   simdjson, yyjson, glaze, sonic-rs
+#                         The JSON parsers JSONComparison measures BytesJSON against, as source: simdjson v5.5.0 (Apache-2.0),
+#                         yyjson 0.13.0 (MIT), glaze v9.1.0 (MIT), sonic-rs v0.5.12 (Apache-2.0).
 #   cursed-http           public/cursed-http (MIT): fbparse.h and fbresp.h, SIMD HTTP/1 head parsers (a C reference for
 #                         HTTPBytes' benchmarks), and tests/top1k, real requests and responses from the Tranco top 1,000.
 #   swift-crypto          apple/swift-crypto 5.2.0 (Apache-2.0, at b0b1963), unpacked: the source swift-crypto-boring
@@ -150,7 +156,10 @@
 #   native7z-zstd         7z archives with 7-Zip-zstd's added coders (Zstandard, Brotli, LZ4): solid and not, encrypted,
 #                         filtered, at the highest levels, 100 MB of text in each, and py7zr's; and the 7-Zip-zstd that
 #                         wrote them, built from native7z-zstd-source, to compare with (Native7z/Tests/Native7zTests/
-#                         Fixtures/make-added-coders.sh; needs uv, which fetches py7zr).
+#                         Fixtures/make-added-coders.sh; pip fetches py7zr).
+#   native7z-speed        128 MB of text, code, and random bytes, and 4,000 small files, with every coder 7-Zip and
+#                         7-Zip-zstd have, plain and encrypted, for timing Native7z against both
+#                         (Native7z/compare; Native7z/Benchmarks/Fixtures/make-speed.sh; 2 GB, only by name)
 #   native7z-large        One 192 MiB file (the start of rar-corpora's VTK mesh) as a single LZMA folder from `7zz a
 #                         -mmt=1` (about 50 MB packed: one stream no worker splits), for Native7z's large-folder
 #                         benchmarks and cold reads (Native7z/Benchmarks/Fixtures; needs rar-corpora and
@@ -367,6 +376,11 @@ llhttp https://github.com/nodejs/llhttp/archive/ef74aca5c673d6f682214a63ec9f5d23
 llhttp-tests https://github.com/nodejs/llhttp/archive/51a7cb1fbc1426ff4c3528d771e0563d3c9a17f7.tar.gz 11e8657550b31ef330a54321e4c38eacf384aaf70513097f87d13deea1122030 llhttp-v9.5.0-51a7cb1.unpack.tar.gz
 ls-hpack https://github.com/litespeedtech/ls-hpack/archive/604c00f2f6a5c5c3ce796d6024b45975fd31b5fe.tar.gz 0d9ee44749bdad35778fef0f45fe82bc1e30e4763440f5c182a2a9b8644583f7 ls-hpack-604c00f.unpack.tar.gz
 ls-qpack https://github.com/litespeedtech/ls-qpack/archive/a80aaa1a0292c1bc6c47259b29828a3cf1e67120.tar.gz 86daa11dcaef9a44175e44eb95cb05057dc5d04114098ad86d8cb71613d815d7 ls-qpack-v2.7.1.unpack.tar.gz
+json-corpus https://github.com/simdjson/simdjson-data/archive/4197c425e857f0ec38e89822fdd0bd9ea21f4daf.tar.gz e814e65fab791beff196210b4fed47f95afd1c7f1ccb8d14427ac008f403f0f0 simdjson-data-4197c42.unpack.tar.gz
+simdjson https://github.com/simdjson/simdjson/archive/refs/tags/v5.5.0.tar.gz 303efabe8349b54ff0cb01e2b90d95a5df818680aaa203961d71b0d99a4673ea simdjson-5.5.0.unpack.tar.gz
+yyjson https://github.com/ibireme/yyjson/archive/refs/tags/0.13.0.tar.gz 34e0f62a2bc11ab20d601e8ca1cc2b2079503aa45119a19133d89d19b94a0fae yyjson-0.13.0.unpack.tar.gz
+glaze https://github.com/stephenberry/glaze/archive/refs/tags/v9.1.0.tar.gz 55f8a675397c505f9bee6c160e1c26b0085868f185d04d7a7727531fdbff4bd4 glaze-9.1.0.unpack.tar.gz
+sonic-rs https://github.com/cloudwego/sonic-rs/archive/refs/tags/v0.5.12.tar.gz 179bd1d2ff1dd1f33453325de362d058c7843d364bb1eb655b7f9822b7c9fda3 sonic-rs-0.5.12.unpack.tar.gz
 cursed-http https://github.com/public/cursed-http/archive/5e10ca8a31c04868a4c74d8cd901dbad941e03eb.tar.gz 65b6a17d7de90c7249f983eb87512e3b7f8e3df71dd21c58b4769b34f0eaa696 cursed-http-5e10ca8.unpack.tar.gz
 http-garden https://raw.githubusercontent.com/narfindustries/http-garden/b417e806c1b15e8ea0b9312f81a91fbdcbc7a83e/TROPHIES.md 2dd921d89f1b14d977408c568abba66a40c2c6b87a2ebb72bc7573ea516598ea TROPHIES.md
 httparse https://raw.githubusercontent.com/seanmonstar/httparse/a0fa552e4e0fa9a5914a736ef3a556748fef709b/src/lib.rs 0db3bde8cd474b0bc0493fdf1c03a478f9e08b88cbd096fb5407674ed3dfdb36 lib.rs
@@ -430,7 +444,7 @@ for list in $DOWNLOAD_LISTS; do
     DOWNLOADS="$DOWNLOADS$(perl -ne 'print unless /^\s*(#|$)/' "$EXPERIMENTS_DIR/$list")"$'\n'
 done
 # Sets a `fetch` naming no set leaves out (space-separated): large downloads, fetched only by name.
-ON_REQUEST="rar-corpora native7z-large lha-unix-source lha-large cabinet-packages cabinet-samples cabinet-large installer-packages-large bulk-trees tls-chains"
+ON_REQUEST="rar-corpora native7z-large native7z-speed lha-unix-source lha-large cabinet-packages cabinet-samples cabinet-large installer-packages-large bulk-trees tls-chains"
 GENERATED="
 swift-help-lz4 BinaryParsingComparison/TestDataGenerators/make-swift-help-lz4.sh - lz4
 nativezip-formats NativeZipArchive/Tests/NativeZipTests/Fixtures/formats/make-fixtures.sh - python3,xz,zstd,macos
@@ -450,8 +464,9 @@ linux-packages NativeAEA/Fixtures/linux-packages/make-packages.sh - dpkg-deb,rpm
 linux-packages-real NativeAEA/Fixtures/linux-packages/make-real.sh linux-packages-real-downloads dpkg-deb,rpm2cpio,macos
 mac-encodings NativeMacEncodings/Tests/NativeMacEncodingsTests/Fixtures/make-fixtures.sh - unar,perl,macos
 native7z-formats Native7z/Tests/Native7zTests/Fixtures/make-fixtures.sh - 7zz,macos
-native7z-zstd Native7z/Tests/Native7zTests/Fixtures/make-added-coders.sh native7z-zstd-source clang,uv,macos
+native7z-zstd Native7z/Tests/Native7zTests/Fixtures/make-added-coders.sh native7z-zstd-source clang,python3,macos
 native7z-large Native7z/Benchmarks/Fixtures/make-large.sh rar-corpora,rar-references 7zz
+native7z-speed Native7z/Benchmarks/Fixtures/make-speed.sh native7z-zstd 7zz,macos
 sdk-shaped NativeArchives/Fixtures/sdk-shaped/make-sdk-shaped.sh,Disk/Fixtures/archive-coverage/manifest.py - python3,7zz,macos,sdk
 sdk-compressed NativeArchives/Fixtures/sdk-compressed/make-sdk-compressed.sh sdk-shaped xz,zstd,lz4,brotli,macos
 swift-crypto-boring CryptoComparison/TestDataGenerators/make-swift-crypto-boring.sh swift-crypto -

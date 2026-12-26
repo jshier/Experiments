@@ -2,6 +2,7 @@ import Bytes
 import BytesJSON
 import BytesTesting
 import BytesTestSupport
+import Foundation
 import Testing
 
 /// The reader that works from an index of the text (`JSONValue(indexing:…)`) against the one that goes byte by byte (`JSONValue(scanning:…)`): the same value for
@@ -34,20 +35,31 @@ enum Differential {
         let scanned = Outcome { () throws(BytesError) in
             try JSONValue(scanning: text.span.bytes, maximumDepth: maximumDepth, maximumValueCount: maximumValueCount, invalidText: invalidText)
         }
-        let indexed = Outcome { () throws(BytesError) in
-            try JSONValue(indexing: text.span.bytes, maximumDepth: maximumDepth, maximumValueCount: maximumValueCount, invalidText: invalidText)
-        }
+        let indexed = JSONValue(indexing: text.span.bytes, maximumDepth: maximumDepth, maximumValueCount: maximumValueCount, invalidText: invalidText)
         let read = Outcome { () throws(BytesError) in
             try JSONValue(parsing: text.span.bytes, maximumDepth: maximumDepth, maximumValueCount: maximumValueCount, invalidText: invalidText)
         }
+        // (Numbers, strings, and words by themselves are left to the other.)
         let isRight: Bool = switch (scanned, indexed) {
-        case (.success, .success), (.failure(.limitExceeded), .failure(.limitExceeded)): areEqual(scanned, indexed)
-        // It only has to refuse the text, and not for a limit.
-        case let (.failure, .failure(error)): error != .limitExceeded
-        default: false
+        case let (.success(scanned), indexed?): areEqual(scanned, indexed)
+        case let (.success(scanned), nil): scanned.array == nil && scanned.object == nil
+        case (.failure, nil): true
+        case (.failure, _?): false
         }
-        guard !isRight || !areEqual(scanned, read) else { return nil }
-        return "\(String(decoding: text, as: UTF8.self).debugDescription): scanned \(scanned), indexed \(indexed), read \(read)"
+        // Without values, and with those that are asked for: the same texts, the same errors.
+        var isChecked = true
+        if case .rejected = invalidText, maximumValueCount == .max {
+            let checked = Outcome { () throws(BytesError) in
+                try JSONReader.validate(text.span.bytes, maximumDepth: maximumDepth)
+                return try scanned.get()
+            }
+            var reader = JSONReader(maximumDepth: maximumDepth)
+            let viewed = Outcome { () throws(BytesError) in try reader.read(text.span.bytes).value }
+            isChecked = areEqual(checked, scanned) && areEqual(viewed, scanned)
+        }
+        guard !isRight || !areEqual(scanned, read) || !isChecked else { return nil }
+        return isRight && !isChecked ? "\(String(decoding: text, as: UTF8.self).debugDescription): checked or viewed otherwise than it's read, \(scanned)" :
+            "\(String(decoding: text, as: UTF8.self).debugDescription): scanned \(scanned), indexed \(String(describing: indexed)), read \(read)"
     }
 
     static func problem(_ text: String) -> String? { problem(Array(text.utf8)) }
@@ -235,6 +247,85 @@ struct Documents {
 
 // MARK: - Numbers
 
+/// A number above 0 in decimal: 0.`digits` × 10^`exponent`, the first digit and the last not 0; none for 0.
+private struct Decimal: Comparable {
+    var digits: [UInt8], exponent: Int
+
+    init(digits: some Sequence<UInt8>, exponent: Int) {
+        var kept = Array(digits)
+        let zeros = kept.prefix { $0 == UInt8(ascii: "0") }.count
+        kept.removeFirst(zeros)
+        while kept.last == UInt8(ascii: "0") { kept.removeLast() }
+        (self.digits, self.exponent) = (kept, kept.isEmpty ? .min : exponent - zeros)
+    }
+
+    /// What a JSON number's text says, without its sign.
+    init(_ text: String) {
+        var bytes = Array(text.utf8), exponent = 0
+        if bytes.first == UInt8(ascii: "-") { bytes.removeFirst() }
+        if let mark = bytes.firstIndex(where: { $0 == UInt8(ascii: "e") || $0 == UInt8(ascii: "E") }) {
+            // (`Int` refuses what's too long: then it's out of every range, but not of `Int`'s once the digits are added.)
+            let power = String(decoding: bytes[(mark + 1)...], as: UTF8.self)
+            exponent = Int(power) ?? (power.hasPrefix("-") ? -1 << 60 : 1 << 60)
+            bytes.removeSubrange(mark...)
+        }
+        let point = bytes.firstIndex(of: UInt8(ascii: ".")) ?? bytes.count
+        self.init(digits: bytes.filter { $0 != UInt8(ascii: ".") }, exponent: point + exponent)
+    }
+
+    /// `number` × 2^`power`, exactly.
+    init(_ number: UInt64, timesTwoToThe power: Int) {
+        // number × 2^-n is number × 5^n × 10^-n. Least significant first, nine digits each.
+        var parts = [number % 1_000_000_000, number / 1_000_000_000 % 1_000_000_000, number / 1_000_000_000_000_000_000]
+        let (base, step) = power < 0 ? (5 as UInt64, 13) : (2, 30)
+        var left = power.magnitude
+        while left > 0 {
+            let factor = (0..<min(Int(left), step)).reduce(1 as UInt64) { product, _ in product * base }
+            var carry: UInt64 = 0
+            for index in parts.indices {
+                let product = parts[index] * factor + carry
+                (parts[index], carry) = (product % 1_000_000_000, product / 1_000_000_000)
+            }
+            while carry > 0 {
+                parts.append(carry % 1_000_000_000)
+                carry /= 1_000_000_000
+            }
+            left -= UInt(min(Int(left), step))
+        }
+        var digits: [UInt8] = []
+        for part in parts.reversed() {
+            var scale: UInt64 = 100_000_000
+            while scale > 0 {
+                digits.append(UInt8(ascii: "0") + UInt8(part / scale % 10))
+                scale /= 10
+            }
+        }
+        self.init(digits: digits, exponent: digits.count + min(power, 0))
+    }
+
+    /// Halfway between the `Double` of these bits, not negative, and the next, or what would be the next after the last one.
+    init(halfAbove bits: UInt64) {
+        let field = Int(bits >> 52), significand = bits & (1 << 52 - 1) | (field == 0 ? 0 : 1 << 52)
+        self.init(2 * significand + 1, timesTwoToThe: max(field, 1) - 1076)
+    }
+
+    static func <(first: Decimal, second: Decimal) -> Bool {
+        first.exponent == second.exponent ? first.digits.lexicographicallyPrecedes(second.digits) : first.exponent < second.exponent
+    }
+
+    /// Whether `number` is the nearest `Double` to this, the even one if two are.
+    func isNearest(to number: Double) -> Bool {
+        let bits = number.magnitude.bitPattern, isEven = bits % 2 == 0
+        if number.isFinite {
+            let above = Decimal(halfAbove: bits)
+            guard self < above || isEven && self == above else { return false }
+        }
+        guard bits > 0 else { return true }
+        let below = Decimal(halfAbove: bits - 1)
+        return below < self || isEven && self == below
+    }
+}
+
 @Suite struct JSONNumberTests {
     static let hard = [
         // Halfway between two doubles, and next to it.
@@ -242,7 +333,7 @@ struct Documents {
         "1.00000000000000011102230246251565404236316680908203125", "1.00000000000000011102230246251565404236316680908203124", "1.00000000000000011102230246251565404236316680908203126", "9.5367431640625e-07",
         "4503599627370496.5", "4503599627370497.5", "1125899906842624.125", "1125899906842624.375", "18014398509481985.0", "18014398509481987e0", "36028797018963971.0", "0.500000000000000166533453693773481063544750213623046875",
         // The ends of what a double holds.
-        "5e-324", "2.4703282292062327e-324", "2.4703282292062328e-324", "4.9406564584124654e-324", "2.2250738585072011e-308", "2.2250738585072012e-308", "2.2250738585072014e-308", "1.7976931348623157e308",
+        "5e-324", "2.4703282292062327e-324", "2.4703282292062328e-324", "4.9406564584124654e-324", "2.2250738585072011e-308", "2.2250738585072012e-308", "2.2250738585072014e-308", "4.4501477170144025199e-308", "-0.44501477170144025199e-307", "1.7976931348623157e308",
         "1.7976931348623158e308", "1.7976931348623159e308", "1e308", "1e309", "1e400", "-1e400", "1e-400", "-1e-400", "0e400", "0.0e-400", "0e999999999999999999999999", "1e999999999999999999999999", "1e-999999999999999999999999",
         // Where the paths change.
         "1e22", "1e23", "1e27", "1e28", "1e-22", "1e-23", "1e-27", "1e-28", "9007199254740991e22", "9007199254740992e22", "9007199254740993e22", "9007199254740991e-22", "9007199254740993e-22", "9999999999999999999e27",
@@ -251,21 +342,139 @@ struct Documents {
         "1234567.12345678", "12345678.1", "12345678", "123456789", "1234567890123456", "12345678901234567", "7.2057594037927933e16", "8.5e-5", "6.62607015e-34", "6.02214076e23", "3.1415926535897932384626433832795028841971",
     ]
 
-    /// The number as the standard library reads it, by itself, as an element, and before the text's end.
+    /// What's wrong with how the number is read by itself, as an element, and before the text's end. The nearest double is found by comparing every digit with what's
+    /// halfway to its neighbours, not by the standard library, nor by C: both stop the process at some numbers. (Up to 17 digits, the standard library has to agree; it refuses
+    /// texts of more than about 16,000 bytes.)
     private static func problem(_ text: String) -> String? {
-        let isInteger = !text.contains { ".eE".contains($0) }
-        let expected: JSONValue = isInteger ? Int64(text).map { .integer($0) } ?? .double(Double(text)!) : .double(Double(text)!)
-        for (before, after) in [("", ""), ("[", ",1]"), ("[1, ", " ]")] {
-            guard let value = try? JSONValue(indexing: Array((before + text + after).utf8).span.bytes, maximumDepth: 2, maximumValueCount: 9, invalidText: .rejected) else { return "\(text): refused" }
+        let isInteger = !text.utf8.contains { ".eE".utf8.contains($0) }, integer = isInteger ? Int64(text) : nil, decimal = Decimal(text)
+        // (The last away from both ends, where most numbers are and wide loads fit.)
+        for (before, after) in [("", ""), ("[", ",1]"), ("[1, ", " ]"), ("[1,                 ", "         ]")] {
+            guard let value = try? JSONValue(parsing: Array((before + text + after).utf8).span.bytes, maximumDepth: 2, maximumValueCount: 9) else { return "\(text): refused" }
             let number = value.array.map { before.count == 1 ? $0[0] : $0[1] } ?? value
-            guard Differential.areEqual(number, expected) else { return "\(text): \(number), not \(expected)" }
+            let isRight: Bool = switch number {
+            case let .integer(number): number == integer
+            // (The same for all three.)
+            case let .double(number) where before.isEmpty:
+                integer == nil && (number.sign == .minus) == text.hasPrefix("-") && decimal.isNearest(to: number) && (decimal.digits.count > 17 || text.utf8.count > 100 || number == Double(text))
+            case .double: integer == nil && Differential.problem(before + text + after) == nil
+            default: false
+            }
+            guard isRight else { return "\(text.prefix(60))… (\(text.utf8.count)): \(number)" }
         }
         return Differential.problem(text)
     }
 
     @Test(arguments: hard) func `hard numbers`(_ text: String) { #expect(Self.problem(text) == nil) }
 
+    /// Digits, a point, and an exponent at every place: what a reader of many digits at once has to notice in any of them.
+    @Test func `a point and an exponent at every place`() {
+        let digits = "9182736455463728190123", prefix = "[1,                 "
+        var problems: [String] = []
+        for count in 1...22 {
+            for point in 1...count {
+                for exponent in point...count {
+                    for sign in ["", "-"] {
+                        let all = Array(digits.prefix(count)), whole = String(all[..<point]), fraction = String(all[point..<exponent]), power = String(all[exponent...].prefix(3))
+                        for whole in [whole, point == 1 ? "0" : whole] {
+                            let number = sign + whole + (fraction.isEmpty ? "" : "." + fraction) + (power.isEmpty ? "" : "e" + all[exponent...]), text = Array("\(prefix)\(number)         ]".utf8)
+                            guard case let .double(value)? = JSONValue(indexing: text.span.bytes, maximumDepth: 2, maximumValueCount: 9, invalidText: .rejected)?.array?[1] else {
+                                if !fraction.isEmpty || !power.isEmpty { problems.append("\(number): not a double") }
+                                continue
+                            }
+                            if value.bitPattern != strtod(number, nil).bitPattern { problems.append("\(number): \(value)") }
+                        }
+                    }
+                }
+            }
+        }
+        #expect(problems.prefix(3).isEmpty)
+    }
+
     @Test func `random numbers are the nearest doubles`() { #expect(Self.problems(count: 3000, seed: 1).prefix(3).isEmpty) }
+
+    private static func zeros(_ count: Int) -> String { String(repeating: "0", count: count) }
+
+    /// Numbers of any length, both sides of how many digits are looked at one by one (770).
+    @Test(arguments: [18, 19, 20, 21, 505, 506, 507, 508, 509, 510, 511, 512, 513, 768, 769, 770, 771, 772, 16382, 16383, 16384, 16385, 16386, 40000])
+    func `no number is too long`(_ count: Int) {
+        let zeros = Self.zeros(count), sevens = String(repeating: "7", count: count), nines = String(repeating: "9", count: count)
+        let texts = [
+            sevens, "-\(sevens)", nines, "1\(zeros)", "0.\(sevens)", "0.\(nines)", "-0.1\(zeros)", "0.1\(zeros)1", "7.\(sevens)e3", "1e\(zeros)1", "1e-\(zeros)22", "1E+\(zeros)308", "1e\(zeros)", "0.\(zeros)", "-0.\(zeros)", "0.\(zeros)e9", "0e\(sevens)",
+            // The exponent takes the zeros back.
+            "0.\(zeros)1e\(count + 1)", "0.\(zeros)1234567890123456789e\(count)", "1\(zeros)e-\(count)", "123\(zeros).5e-\(count)", "\(sevens)e-\(count)", "\(sevens).\(sevens)e-\(count)", "0.\(zeros)\(sevens)e\(count)",
+            // Out of range by the exponent, whatever the digits, and by the digits.
+            "\(sevens)e999999999999999999999999", "0.\(sevens)e-999999999999999999999999", "0.\(zeros)1", "\(sevens)e400",
+        ]
+        #expect(texts.compactMap(Self.problem).prefix(3).isEmpty)
+    }
+
+    /// Leading zeros of a fraction, which take no part in its digits.
+    @Test func `zeros before the digits`() {
+        var random = SplitMix64(seed: 3), problems: [String] = []
+        for count in 0...30 {
+            for digits in 1...21 {
+                let text = String(String((0..<4).map { _ in String(random.next() | 1 << 63) }.joined().prefix(digits)))
+                for exponent in ["", "e\(count)", "e-3", "e+25"] {
+                    problems += ["0.\(Self.zeros(count))\(text)\(exponent)", "-0.\(Self.zeros(count))\(text)\(exponent)"].compactMap(Self.problem)
+                }
+            }
+        }
+        #expect(problems.prefix(3).isEmpty)
+    }
+
+    /// Exactly halfway between two doubles, with zeros after it, a digit above that, and one below, for some doubles of a binade: 52 of them for the subnormal ones, by their
+    /// first bit, and 2,046 more. The two doubles are what it was made from.
+    static func problems(halvesOfBinade binade: Int) throws -> [String] {
+        var random = SplitMix64(seed: UInt64(binade)), problems: [String] = []
+        let first: UInt64 = binade < 52 ? 1 << UInt64(binade): UInt64(binade - 51) << 52, count : UInt64 = binade < 52 ? first : 1 << 52
+        // (The first one's half below, where doubles become half as dense, is the last one's of the binade before.)
+        for bits in [first, first + random.next() % count, first + count - 1] {
+            let half = Decimal(halfAbove: bits), even = bits % 2 == 0 ? bits : bits + 1
+            // (A digit more has to be less than from here to either double: not so for one of a few digits, 521059184118740000 without its zeros.)
+            let least = max(0, 20 - half.digits.count)
+            for zeros in [least, 200, 900] {
+                let exact = half.digits + Array(repeating: UInt8(ascii: "0"), count: zeros), power = half.exponent - exact.count
+                // One less in a digit more: the last that isn't 0 is one less, and nines after it.
+                var below = half.digits + Array(repeating: UInt8(ascii: "9"), count: zeros + 1)
+                below[half.digits.count - 1] -= 1
+                for (digits, power, expected) in [(exact, power, even), (exact + [UInt8(ascii: "1")], power - 1, bits + 1), (below, power - 1, bits)] {
+                    let text = digits + Array("e\(power)".utf8), element = Array("[         ".utf8) + text + Array("]".utf8)
+                    for value in try [JSONValue(parsing: element.span.bytes).array?.first, JSONValue(scanning: text.span.bytes, maximumDepth: 1, maximumValueCount: 1, invalidText: .rejected)] {
+                        if case let .double(number)? = value, number.bitPattern == expected { continue }
+                        problems.append("\(String(describing: value)), not \(Double(bitPattern: expected)): \(String(decoding: text, as: UTF8.self))")
+                    }
+                }
+            }
+        }
+        return problems
+    }
+
+    /// The first and last binades, and some between them. (All of them: the bulk suite.)
+    @Test(arguments: [0, 1, 2, 50, 51, 52, 53, 54, 1000, 1070, 1073, 1074, 1075, 1100, 1137, 1138, 2095, 2096, 2097] + Array(stride(from: 60, to: 2090, by: 97)))
+    func `halves, and next to them, however far behind`(_ binade: Int) throws { #expect(try Self.problems(halvesOfBinade: binade).first == nil) }
+
+    /// `Double(_:)` stops the process at the first of these (Swift 6.4.4).
+    @Test func `numbers the standard library stops at, and like them`() {
+        var problems: [String] = []
+        for first in ["9516908214257811074", "9516908214257811073", "9516908214257811075"] {
+            for zeros in [0, 1, 100, 380, 403, 404, 405, 748, 749, 750, 751, 752, 1000] {
+                for last in ["", "1", "9"] {
+                    problems += [-138 - 1, -138, -138 + 1, -zeros, -zeros - 300].compactMap { Self.problem("\(first)\(Self.zeros(zeros))\(last)e\($0)") }
+                }
+            }
+        }
+        #expect(problems.prefix(3).isEmpty)
+    }
+
+    /// 17 to 19 digits, where a guess from fewer bits would do for most, at every exponent.
+    @Test func `every exponent`() {
+        var random = SplitMix64(seed: 5), problems: [String] = []
+        for exponent in -345...312 {
+            let digits = String(random.next() | 1 << 63)
+            problems += ["\(digits.prefix(17))e\(exponent)", "\(digits.prefix(19))e\(exponent)", "\(digits)7e\(exponent)", "1e\(exponent)", "-9.999999999999999999e\(exponent)"].compactMap(Self.problem)
+        }
+        #expect(problems.prefix(3).isEmpty)
+    }
 
     static func problems(count: Int, seed: UInt64) -> [String] {
         var random = SplitMix64(seed: seed), problems: [String] = []
@@ -290,6 +499,13 @@ struct Documents {
     @Test(arguments: JSONDifferentialTests.samples) func `every byte changed to every other`(_ sample: String) {
         for start in [0, 30, 63] {
             #expect(JSONDifferentialTests.changed(String(repeating: " ", count: start) + sample, to: Array(0...255)).prefix(3).isEmpty)
+        }
+    }
+
+    @Test(arguments: 0..<16) func `halves of every binade`(_ part: Int) throws {
+        for binade in stride(from: part, to: 52 + 2046, by: 16) {
+            let problems = try JSONNumberTests.problems(halvesOfBinade: binade)
+            #expect(problems.isEmpty, "binade \(binade): \(problems.first ?? "")")
         }
     }
 

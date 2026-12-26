@@ -68,6 +68,8 @@ let package = Package(
                 .product(name: "BytesSockets", package: "Bytes"),
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesBase64", package: "Bytes"),
+                // `strftime`'s formats, in `-w`.
+                .product(name: "BytesCommandLine", package: "Bytes"),
                 .product(name: "BytesCrypto", package: "Bytes"),
                 .product(name: "HTTPBytes", package: "HTTPBytes"),
                 .product(name: "FileBytes", package: "Bytes"),

@@ -1,3 +1,4 @@
+import Bytes
 import BytesCrypto
 import BytesTesting
 import BytesTestSupport
@@ -7,12 +8,12 @@ import Foundation
 import NativeAEA
 import Testing
 
-/// The strict JSON reader WKMS's auth data is parsed with, and a WKMS request end to end: an archive `aea` encrypts
+/// The JSON WKMS's auth data has, an object of strings, and a WKMS request end to end: an archive `aea` encrypts
 /// with the request in its auth data, opened with the key the request wraps.
 @Suite(.diskLifetimes) struct WKMSTests {
     private func members(_ text: String) throws -> [String: String] {
         let bytes = Array(text.utf8)
-        return try JSON.stringMembers(bytes.span.bytes)
+        return try WKMS.stringMembers(bytes.span.bytes)
     }
 
     /// The response's shape (`{"enc-request": "<base64>", "wrapped-key": "<base64>"}`), compact and spaced out.
@@ -54,8 +55,16 @@ import Testing
     @Test func rejectsInvalidUTF8() {
         for bytes: [UInt8] in [[0xFF], [0xC3], [0xC0, 0xAF], [0xED, 0xA0, 0x80], [0xF8, 0x88, 0x80, 0x80, 0x80]] {
             let text = Array(#"{"a":""#.utf8) + bytes + Array(#""}"#.utf8)
-            #expect(throws: (any Error).self, "\(bytes)") { _ = try JSON.stringMembers(text.span.bytes) }
+            #expect(throws: (any Error).self, "\(bytes)") { _ = try WKMS.stringMembers(text.span.bytes) }
         }
+    }
+
+    /// Far more members than a response has, or anything nested, is refused before it takes memory.
+    @Test func limitsTheText() throws {
+        func object(_ count: Int) -> String { "{" + (0..<count).map { "\"\($0)\":\"\"" }.joined(separator: ",") + "}" }
+        #expect(try members(object(64)).count == 64)
+        #expect(throws: BytesError.limitExceeded) { _ = try members(object(65)) }
+        #expect(throws: BytesError.limitExceeded) { _ = try members(String(repeating: "{\"a\":", count: 100_000)) }
     }
 
     /// A profile 1 archive with a WKMS request in its auth data, as an IPSW's disk image has: the request read from the

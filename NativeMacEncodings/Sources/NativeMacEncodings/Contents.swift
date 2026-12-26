@@ -170,11 +170,8 @@ public extension MacEncodedFile {
     ) throws(MacEncodingError) -> ContentWindow.Outcome {
         while true {
             try checkCancellation()
-            // Unsafe: an output span over the scratch buffer. Safe: the buffer outlives it; finalized before it's read.
-            var output = unsafe OutputRawSpan(buffer: scratch, initializedCount: 0)
-            let read = try fill(&output)
-            // Unsafe: ends the span's use of the buffer. Safe: made over it above.
-            _ = unsafe output.finalize(for: scratch)
+            // Unsafe: writes the scratch buffer. Safe: it's this call's, and nothing else uses it meanwhile.
+            let read = try unsafe scratch.withOutputRawSpan(fill).result
             guard let read else { return .continue }
             if read == 0 { continue }
             // Unsafe: the bytes just decoded, as a span. Safe: `read` bytes of the scratch are initialized and it's
@@ -256,11 +253,8 @@ public extension MacEncodedFile {
         guard !finished else { return }
         while decoder.dataRemaining > 0 {
             try checkCancellation()
-            // Unsafe: an output span over the scratch buffer. Safe: the buffer outlives it; finalized right after.
-            var output = unsafe OutputRawSpan(buffer: scratch, initializedCount: 0)
-            _ = try decoder.readData(into: &output, count: scratch.count)
-            // Unsafe: ends the span's use of the buffer. Safe: made over it above.
-            _ = unsafe output.finalize(for: scratch)
+            // Unsafe: writes the scratch buffer. Safe: it's this call's, and nothing else uses it meanwhile.
+            _ = try unsafe scratch.withOutputRawSpan { output throws(MacEncodingError) in try decoder.readData(into: &output, count: scratch.count) }
         }
         _ = try decoder.finishDataReportingMismatch()
         finished = true

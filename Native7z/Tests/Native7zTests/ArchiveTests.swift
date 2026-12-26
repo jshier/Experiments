@@ -29,7 +29,7 @@ struct ArchiveTests {
     }
 
     /// Each entry read alone (a solid folder decoded from its start every time: a few entries each).
-    @Test(arguments: ["lzma2", "ppmd-order32", "filter-bcj2", "lzma2-nonsolid"])
+    @Test(arguments: ["lzma2", "ppmd-order32", "sizes-ppmd", "filter-bcj2", "lzma2-nonsolid"].filter { isOptimizedBuild || !Fixtures.slowInDebug.contains($0) })
     func readsEntries(name: String) throws {
         let archive = try Fixtures.archive(name)
         for entry in archive.entries.filter({ $0.kind == .file }).prefix(4) {

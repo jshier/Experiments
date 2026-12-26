@@ -1,3 +1,6 @@
+internal import Bytes
+internal import BytesCrypto
+internal import BytesTerminal
 internal import Darwin
 internal import FileBytes
 internal import SwerfCore
@@ -48,12 +51,11 @@ package enum SwerfTool {
             descriptor = FileIO.open([UInt8](path.utf8), O_WRONLY | O_CREAT | O_APPEND)
             guard descriptor >= 0 else { return fail("error - \(TestFailure(.logFile, systemError: errno).message)") }
         }
-        let output = Output(descriptor, errors: invocation.logFile == nil ? STDERR_FILENO : descriptor, timestampFormat: invocation.report.timestampFormat)
+        let output = Output(descriptor, errors: invocation.logFile == nil ? STDERR_FILENO : descriptor, timestampFormat: invocation.report.timestampFormat, endingWith: terminating)
         if let path = invocation.processFile, let message = writeProcessFile(path) { return fail(message) }
         defer { if let path = invocation.processFile { unsafe unlink(path) } }
 
         let reporter = Reporter(output, invocation.report)
-        for signal in terminating { Darwin.signal(signal, SIG_IGN) }
         switch invocation.role {
         case let .client(options, settings, credentials): return runClient(options, settings, credentials, reporter)
         case let .server(options, authorization): return runServer(options, authorization, reporter, invocation)
@@ -182,18 +184,31 @@ package enum SwerfTool {
         return failure == 0 ? nil : "error - \(TestFailure(.processFile, systemError: failure).message)"
     }
 
-    /// `IPERF3_PASSWORD`, or what somebody types.
+    /// `IPERF3_PASSWORD`, or what somebody types, where there's somebody at standard input.
     private static func password() -> String? {
         // Unsafe: C's text. Safe: it ends in a zero, and is copied.
         if let text = unsafe getenv("IPERF3_PASSWORD") { return unsafe String(cString: text) }
-        var old = termios()
-        // Unsafe: the calls fill and read the structure. Safe: it's the type they take.
-        guard unsafe tcgetattr(STDIN_FILENO, &old) == 0 else { return nil }
-        var new = old
-        new.c_lflag &= ~tcflag_t(ECHO)
-        guard unsafe tcsetattr(STDIN_FILENO, TCSAFLUSH, &new) == 0 else { return nil }
-        defer { _ = unsafe tcsetattr(STDIN_FILENO, TCSAFLUSH, &old) }
-        put("Password: ")
-        return readLine()
+        guard isatty(STDIN_FILENO) == 1 else { return nil }
+        // (Signals wait until the terminal is as it was, and then do what they would have.)
+        let signals = SignalWatch(terminating)
+        var ending: Int32?
+        func isInterrupted() -> Bool {
+            do throws(TestFailure) { try signals.check() } catch { ending = error.signal }
+            return ending != nil
+        }
+        let answer = PasswordPrompt.read("Password: ", isInterrupted: isInterrupted)
+        if case .interruptedByKey = answer { ending = SIGINT }
+        if ending != nil || isInterrupted() { end(by: ending!) }
+        for signal in terminating { Darwin.signal(signal, SIG_DFL) }
+        guard case let .text(password) = answer else { return nil }
+        // Unsafe: the password's bytes. Safe: they're copied.
+        return password.withBytes { bytes in bytes.withUnsafeBytes { unsafe String(decoding: $0, as: UTF8.self) } }
+    }
+
+    /// Ends the process as a signal does that nobody catches.
+    private static func end(by signal: Int32) -> Never {
+        Darwin.signal(signal, SIG_DFL)
+        raise(signal)
+        _exit(128 + signal)
     }
 }

@@ -74,17 +74,16 @@ final class QUICSession {
     static func open(_ address: SocketAddress, from localEnd: LocalEnd?, _ options: ConnectionOptions) -> Int32? {
         let descriptor = socket(address.family, SOCK_DGRAM, 0)
         guard descriptor >= 0 else { return nil }
-        var size = socketBufferByteCount
-        // Unsafe: `setsockopt` reads the value. Safe: it's told its size. Less is what a refusal leaves.
-        _ = unsafe setsockopt(descriptor, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+        // Less is what a refusal leaves.
+        SocketOptions.set(descriptor, SOL_SOCKET, SO_RCVBUF, socketBufferByteCount)
         options.setTrafficClass(descriptor, address.family)
-        _ = fcntl(descriptor, F_SETFL, O_NONBLOCK)
+        SocketOptions.setNonblocking(descriptor, true)
         if let localEnd, !localEnd.bind(descriptor, to: address) {
             Darwin.close(descriptor)
             errno = Connection.bindingError
             return nil
         }
-        guard unsafe address.withAddress({ unsafe Darwin.connect(descriptor, $0, $1) }) == 0 else {
+        guard address.connect(descriptor) else {
             let error = errno
             Darwin.close(descriptor)
             errno = error

@@ -1,0 +1,70 @@
+#!/bin/bash
+# compare: Native7z timed against 7-Zip on every coder, plain and encrypted (TestData/native7z-speed:
+# `Tools/test-data fetch native7z-speed`): `7zz`, or 7-Zip-zstd's for Zstandard, Brotli, and LZ4.
+#
+# usage: Native7z/compare [--rounds N] [--mode test|one|extract] [REGEX]
+#
+#   test      (default) test the archives with every core: decoding and CRCs, nothing written
+#   one       the same with one thread (`-mmt1`; one decoder)
+#   extract   extract them, each into a new directory
+#
+# REGEX chooses archives by name (`large-.*-aes`, `files-`). The programs take turns (Tools/compare-runs), 3 rounds
+# unless said. A line for each archive, tab-separated: name, wall time of each in ms, 7-Zip's over Native7z's (above 1:
+# Native7z is faster), then the same for CPU time and for cycles. Exits with 1 if Native7z's wall time is longer
+# anywhere. With DRIVER set to a built SevenZipDriver, that one is timed.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/.." && pwd)
+rounds=3 mode=test pattern=.
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --rounds) rounds="$2"; shift ;;
+        --mode) mode="$2"; shift ;;
+        -h | --help) sed -n '2,/^set/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+        -*) echo "error: unknown option $1" >&2; exit 2 ;;
+        *) pattern="$1" ;;
+    esac
+    shift
+done
+data="$root/TestData/native7z-speed" added="$root/TestData/native7z-zstd/7zz-zstd"
+[[ -d "$data" ]] || { echo "error: no $data (Tools/test-data fetch native7z-speed)" >&2; exit 2; }
+sevenzip=$(command -v 7zz) || { echo "error: 7zz isn't installed" >&2; exit 2; }
+driver="${DRIVER:-}"
+if [[ -z "$driver" ]]; then
+    swift build --package-path "$here" -c release --product SevenZipDriver > /dev/null
+    driver="$(swift build --package-path "$here" -c release --show-bin-path)/SevenZipDriver"
+fi
+work=$(mktemp -d "${TMPDIR:-/tmp}/native7z-compare.XXXXXX")
+trap 'chmod -R u+w "$work" && rm -rf "$work" "$work.log"' EXIT
+"$root/Tools/machine" --line >&2
+
+slower=0
+printf 'archive\tnative ms\t7-Zip ms\tratio\tnative CPU\t7-Zip CPU\tratio\tnative Gcycles\t7-Zip Gcycles\tratio\n'
+for archive in "$data"/*.7z; do
+    name=$(basename "$archive" .7z)
+    [[ "$name" =~ $pattern ]] || continue
+    tool="$sevenzip"
+    case "$name" in *-zstd* | *-brotli* | *-lz4*) tool="$added" ;; esac
+    case "$mode" in
+        test) native="exec '$driver' t '$archive'" other="exec '$tool' t -psecret '$archive'" ;;
+        one) native="exec '$driver' t '$archive' 1" other="exec '$tool' t -mmt1 -psecret '$archive'" ;;
+        extract)
+            native="exec '$driver' x '$archive' \$(mktemp -d '$work/XXXXXX')/out"
+            other="exec '$tool' x -y -psecret -o\$(mktemp -d '$work/XXXXXX')/out '$archive'"
+            ;;
+        *) echo "error: no mode $mode" >&2; exit 2 ;;
+    esac
+    line=$("$root/Tools/compare-runs" --rounds "$rounds" "native=$native" "tool=$other" 2> "$work.log" | perl -F'\t' -ane '
+        chomp @F; next unless $F[0] =~ /^(native|tool)$/;
+        my ($count, $unit) = $F[6] =~ /([\d.]+)\s*([GM]?)/; $count /= 1000 if $unit eq "M";
+        $r{$F[0]} = [$F[2] * 1000, $F[4] * 1000, $count];
+        END { print join "\t", map { my ($n, $t) = ($r{native}[$_], $r{tool}[$_]); sprintf($_ == 2 ? "%.2f\t%.2f\t%.2f" : "%.0f\t%.0f\t%.2f", $n, $t, $n ? $t / $n : 0) } 0 .. 2 }')
+    printf '%s\t%s\n' "$name" "$line"
+    awk -F "\t" "{ exit !(\$3 > 1) }" <<< "$line" || slower=1
+    if [[ $mode == extract ]]; then
+        # (Two commands: `find` runs its last `+` first.)
+        chmod -R u+w "$work"
+        find "$work" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+    fi
+done
+exit "$slower"

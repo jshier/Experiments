@@ -1,5 +1,14 @@
+import Darwin
 import SwingCommand
 import Testing
+
+struct EchoSocketTests {
+    /// (A raw socket is root's.)
+    @Test(.enabled(if: getuid() != 0, "root may have any socket")) func `a socket that isn't given says why`() {
+        let isThere = EchoSocket(isRoot: true) != nil, error = errno
+        #expect(!isThere && error == EPERM)
+    }
+}
 
 struct ArgumentsTests {
     private static func read(_ line: String, stopsAtOperand: Bool = false, isRoot: Bool = false) -> Arguments {

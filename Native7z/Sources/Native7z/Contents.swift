@@ -191,7 +191,7 @@ private struct ContentReader {
                         let count = min(remaining, buffer.byteCount)
                         // Unsafe: the buffer's bytes, to decode into. Safe: `count` is within it, and this read owns it.
                         let read = try unsafe buffer.withOutputRawSpan(overwriting: 0..<count) { output throws(SevenZipError) -> Int in
-                            while output.freeCapacity > 0, try stream.read(into: &output) {}
+                            try stream.fill(&output)
                             return output.byteCount
                         }
                         guard read == count else { throw .decoding(.insufficientData, "") }

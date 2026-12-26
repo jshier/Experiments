@@ -137,8 +137,7 @@ package final class Server {
             guard [EAGAIN, EINTR, ECONNABORTED].contains(errno) else { throw .system(code) }
             return -1
         }
-        _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
-        Sockets.set(descriptor, SOL_SOCKET, SO_NOSIGPIPE, 1)
+        SocketOptions.setCloseOnExec(descriptor)
         return descriptor
     }
 
@@ -221,7 +220,7 @@ package final class Server {
     private func acceptStream(_ test: Test) throws(TestFailure) -> Int32 {
         let descriptor = try accept(.streamAccepting)
         guard descriptor >= 0 else { return -1 }
-        _ = fcntl(descriptor, F_SETFL, O_NONBLOCK)
+        SocketOptions.setNonblocking(descriptor, true)
         var cookie = [UInt8](repeating: 0, count: ControlConnection.cookieByteCount), received = 0
         let deadline = Deadline(after: ControlConnection.messageNanoseconds, from: now())
         while received < cookie.count {

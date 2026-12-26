@@ -147,6 +147,61 @@ Swift's SIMD can't express a 64-byte movemask, which on NEON is an `addp` reduct
 bytes tested into one 64-bit mask, with `bytes_movemask64` in its CBytesNEON C module (portable fallback: four 16-byte
 bitmasks). With 16-byte masks in Swift alone the index ran 0.87 cycles a byte.
 
+### The walk, line by line
+
+What the parser does with one block, on a head of 58 bytes and the first 6 of the next request (`r` and `n` stand for CR and
+LF):
+
+```text
+GET /a HTTP/1.1rnHost: example.comrnAccept: */*rnTE: xrnrnGET /b
+...............11.................11...........11.....1111......  stops: controls and DEL
+```
+
+All 64 bytes were tested at once, with two comparisons and an OR for each 16, and the answer is one register. (The first design
+left tabs out of the stops. Now every control is one, and a line with a tab takes the slow, exact way.) From
+here on, finding the end of a line is a shift and a count of zeros:
+
+```swift
+mutating func nextStop(_ bytes: RawSpan, from start: Int) -> Int {
+    let block = start & ~63
+    if block != blockStart || count > blockLimit { stops = Self.stopMask(bytes, block: block); … }
+    let bits = stops &>> UInt64(start & 63)
+    if bits != 0 { return min(start &+ bits.trailingZeroBitCount, count) }
+    …   // no stop left in this block: a long line, followed out of line
+}
+```
+
+A field line then goes like this, with `Host`, which starts at byte 17:
+
+1. **Its end.** The mask shifted right by 17 has its lowest bit at 17, so the stop is at byte 34. Two bytes loaded there and
+   compared with `0x0A0D` say that it is CR LF. If the stop is the line's own first byte, that's the empty line, and the head
+   is over (byte 56 here).
+2. **Its name.** 16 bytes from byte 17 on are looked up in the table of token characters, 16 at once. The first that isn't one is
+   byte 21, which has to be the colon. Nearly every name is shorter than 16, so this is one step without a loop.
+3. **Its value.** One space after the colon is skipped, and spaces at either end are trimmed with one comparison a byte. Nothing else in
+   the value is looked at: it has no control characters, because the line's end was the first one.
+4. **The next line** starts at the stop plus two.
+
+**Why this is fast isn't the number of instructions.** Step 4 needs only step 1's result, and step 1 only the mask. So the CPU goes on
+to the next line's end, and the one after, while it is still checking this line's name: consecutive lines overlap. And the one
+branch that depends on the data is taken where a line crosses into the next block, not at each line's end. Scanning each line
+for its delimiters takes fewer instructions and waits for a mispredicted exit every 30 bytes.
+
+**The first line** is made of known words. `GET `, `POST`, and the like are compared as one 32-bit word, ` HTTP/1.1` as a
+64-bit one, and the target between them is scanned once for characters it can't have. That scan sees the block's bytes anyway, so it
+builds the first mask of stops on the way.
+
+**The last block** usually isn't whole. Reading past the end isn't allowed, and copying 64 bytes is slow, so when there are 64 bytes
+before the end, the block that *ends* there is tested, and its mask is shifted into place. Bits past the end are set, so every
+scan stops there by itself.
+
+**Anything unusual leaves the walk.** A bare LF, a tab, a name with a space, a line cut off by the end of the input: the walk
+doesn't decide any of these. It calls one function, out of line, that reads the line again by the letter of the RFC and gives the exact
+result or the exact error. The fast path stays small enough to live in registers, and there is one place where the rules are written down in full.
+
+JSON is read the same way, with more masks: [Vectorized JSON in Swift](../Bytes/JSON.md).
+<!-- src: Sources/HTTP1/HeadScanner.swift: nextStop, fieldLine, walkedField, tokenEnd, blockMask, exactFieldLine; the mask computed by a script -->
+
 ### Getting a library to the prototype's speed, then past cursed-http
 
 The first library version ran 1.12 cycles a byte, the prototype 0.62. The gap was inlining and memory, not the
@@ -653,6 +708,61 @@ from 1 to 16 MiB as the path needs it, a server's NEW_TOKEN is kept for the next
 
 Not there: migration and preferred addresses, ECN marks, and acting as a server. After a fallback to 1,200-byte
 datagrams, larger sizes are probed again, but only below the size that failed.
+
+## How a transfer runs on the networking
+
+The parsers and connections above have no I/O. swurl's client puts them on sockets, with BytesSockets, BytesTLS, and BytesQUIC below, and this
+is the way a request and its response take through all of them. [Fast networking in Swift](../Bytes/NETWORKING.md)
+describes those layers for themselves.
+
+### A small request
+
+`socket`, `connect`, `send`, `recv`, `write`: five calls, and with TLS a `send` and a `recv` or two more for the handshake, whose last
+message leaves together with the request. The head is written into one buffer that the client keeps. The response's head is parsed in
+the receive buffer, and the body's bytes, which usually came with it, are written from there.
+
+### A large response, buffer by buffer
+
+| | Received into | Decrypted | Framing | Written from | Copies |
+|---|---|---|---|---|---|
+| HTTP/1.1 | the receive buffer | | `Content-Length` or chunks: slices of the buffer | the receive buffer | none |
+| HTTP/1.1, TLS | a ciphertext buffer, 64 to 256 KB | into the receive buffer | the same | the receive buffer | none |
+| HTTP/2, TLS | the same | the same | DATA payloads, slices of the buffer; a field section is copied once | the receive buffer | none for the body |
+| HTTP/3 | datagram slots, up to a batch a call | in the slot | DATA payloads, slices of the stream's ring | the ring | one, slot to ring |
+
+**One reader for three protocols.** `ResponseReader` takes HTTP/1.1's bytes itself. For HTTP/2 and HTTP/3 it's given events: a status, fields, data, an
+end. Everything after that (redirects, limits, decompression, what's shown) is the same code.
+
+**One rule makes it safe not to copy.** The output may keep the addresses of the slices it was given, and gather them for one `writev`. So it's
+flushed before the buffer they are in is received into, grown, or left, on every path, errors too. Over HTTP/3 the
+ring's bytes are given back to QUIC only after the flush, since then the server may fill them again.
+
+**The wait before a receive is part of the design.** Parsing takes microseconds; what costs is waking up. Over TLS the client waits until about a
+millisecond's worth of bytes is there, but only for bytes that must come: the rest of a `Content-Length`, or more of a body that has
+already passed 1 MB. That is something only the HTTP layer knows, so the reader tells the connection how much is still
+expected. Over HTTP/3 the wait is for as many datagrams as one acknowledgement covers.
+
+### A large request
+
+| | The body comes from | On its way | Calls |
+|---|---|---|---|
+| HTTP/1.1, a file | the file | not through the program | `sendfile` |
+| HTTP/1.1, memory | where it is | sent with the head | one `sendmsg` for both |
+| TLS, HTTP/1.1 or HTTP/2 | a file is read into the window it's sent from | sealed from there into records, with HTTP/2's frame header a record of its own | `send`, 128 to 512 KB each |
+| HTTP/3 | the same window | copied into the stream's ring, encrypted from there into datagrams | `sendmsg_x`, a batch each |
+
+The client never waits on the socket alone while it sends. A server may answer before it has read everything, or send back what it gets, and
+two programs that both only write wait for each other for ever.
+
+With HTTP/2, an upload can also be stopped by a shut flow-control window. Then the thing to wait for is something to *receive*, a WINDOW_UPDATE, and
+not room in the socket.
+
+### Credentials on the way
+
+A request's head may hold a password or a token. It's cleared once it has gone, along with what the
+connection's buffers had of it. In HTTP/2 and HTTP/3 `Authorization` and `Proxy-Authorization` are marked never-indexed, as curl does, since a
+compression table would keep them for as long as the connection lives.
+<!-- src: swurl/ARCHITECTURE.md "The engine"; SwurlCore: Upload.swift, Client.swift (receiveBytes, prepareToReceiveMore), ReceiveBatching.swift (stillExpected), HTTP3Exchange.swift (read), QUICSession.swift, SecureConnection.swift -->
 
 ## In a real client: swurl
 

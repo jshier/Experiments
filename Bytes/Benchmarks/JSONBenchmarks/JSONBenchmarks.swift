@@ -112,6 +112,70 @@ enum Texts {
     }
 }
 
+/// A value taken apart into what a writer of known types has at hand: its strings and numbers, and what's between them as bytes that are known beforehand.
+struct Pieces {
+    enum Kind { case known, string, integer, double }
+
+    private var kinds: [(kind: Kind, start: Int, end: Int, bits: UInt64)] = []
+    private var bytes: [UInt8] = []
+
+    init(_ value: JSONValue) {
+        add(value)
+        // Neighbours that are known beforehand are one: `,"name":`.
+        var joined: [(kind: Kind, start: Int, end: Int, bits: UInt64)] = []
+        for piece in kinds {
+            if let last = joined.last, last.kind == .known, piece.kind == .known { joined[joined.count - 1].end = piece.end } else { joined.append(piece) }
+        }
+        kinds = joined
+    }
+
+    private mutating func add(_ text: some Collection<UInt8>, _ kind: Kind = .known) {
+        let start = bytes.count
+        bytes += text
+        kinds.append((kind, start, bytes.count, 0))
+    }
+
+    private mutating func add(_ value: JSONValue) {
+        switch value {
+        case .null, .bool: add(value.text())
+        case let .integer(number): kinds.append((.integer, 0, 0, UInt64(bitPattern: number)))
+        case let .double(number): kinds.append((.double, 0, 0, number.bitPattern))
+        case let .string(text):
+            add("\"".utf8)
+            add(text.utf8, .string)
+            add("\"".utf8)
+        case let .array(elements):
+            add("[".utf8)
+            for (index, element) in elements.enumerated() {
+                if index > 0 { add(",".utf8) }
+                add(element)
+            }
+            add("]".utf8)
+        case let .object(object):
+            add("{".utf8)
+            for (index, member) in object.members.enumerated() {
+                if index > 0 { add(",".utf8) }
+                add(JSONValue.string(member.name).text())
+                add(":".utf8)
+                add(member.value)
+            }
+            add("}".utf8)
+        }
+    }
+
+    func write(to output: inout [UInt8]) {
+        let bytes = bytes.span.bytes
+        for piece in kinds {
+            switch piece.kind {
+            case .known: output.append(copying: bytes.extracting(piece.start..<piece.end))
+            case .string: output.append(jsonEscaping: bytes.extracting(piece.start..<piece.end))
+            case .integer: output.append(asciiDecimal: Int(Int64(bitPattern: piece.bits)))
+            case .double: output.append(JSONValue.double(Double(bitPattern: piece.bits)))
+            }
+        }
+    }
+}
+
 /// Each text's fixture, made in the setup of the benchmarks that use it.
 let fixtures: [(label: String, fixture: Lazy<Fixture>)] = [
     ("300 B", Lazy { Fixture(Texts.small) }),
@@ -120,6 +184,39 @@ let fixtures: [(label: String, fixture: Lazy<Fixture>)] = [
     ("numbers", Lazy { Fixture(Texts.numbers()) }),
     ("strings", Lazy { Fixture(Texts.strings()) }),
 ]
+
+/// Reads all of a value: its strings' lengths and its numbers.
+func walk(_ view: borrowing JSONView) -> Double {
+    var total = 0.0
+    switch view.kind {
+    case .array:
+        var elements = view.elements
+        while let element = elements.next() { total += walk(element) }
+    case .object:
+        var members = view.members
+        while let member = members.next() { total += walk(member.name) + walk(member.value) }
+    case .string: total = Double(view.utf8Count ?? 0)
+    case .number: total = view.double ?? 0
+    case .bool, .null: total = 1
+    }
+    return total
+}
+
+/// (Functions, not the closures themselves: a view can't depend on a variable that's captured.)
+func walk(_ text: RawSpan, with reader: inout JSONReader) -> Double { walk(try! reader.read(text)) }
+
+private let lineFeed: [UInt8] = [0x0A]
+
+func walk(lines count: Int, from stream: inout JSONStream) -> Double {
+    let fixture = fixtures[0].fixture.value
+    var total = 0.0
+    for _ in 0..<count {
+        stream.append(fixture.text.span.bytes)
+        stream.append(lineFeed.span.bytes)
+        while let line = try! stream.next() { total += walk(line) }
+    }
+    return total
+}
 
 // MARK: - Benchmarks
 
@@ -176,6 +273,44 @@ let benchmarks: @Sendable () -> Void = {
             }
         }, setup: { _ = lazy.value })
     }
+    // The parts of reading and writing, one at a time: the most that reading into types, or writing from them, could reach. Reading: the check for UTF-8 alone, the
+    // text checked, and its values found (`JSONReader`), without making any. Writing: strings and numbers with what's between them known
+    // beforehand, to an array that has the room.
+    for (label, lazy) in fixtures {
+        for (stage, body) in [
+            ("UTF-8", { @Sendable (text: RawSpan) in blackHole(UTF8Span(validating: text) != nil) }),
+            ("validated", { @Sendable (text: RawSpan) in try! JSONReader.validate(text) }),
+            ("found", { @Sendable (text: RawSpan) in
+                var reader = JSONReader()
+                blackHole(try! reader.read(text).kind)
+            }),
+        ] as [(String, @Sendable (RawSpan) -> Void)] {
+            Benchmark("Parse \(label): \(stage)", configuration: timed, closure: { (benchmark: Benchmark) in
+                let fixture = lazy.value
+                for _ in benchmark.scaledIterations {
+                    for _ in 0..<fixture.repetitions { body(fixture.text.span.bytes) }
+                }
+            }, setup: { _ = lazy.value })
+        }
+        let pieces = Lazy { Pieces(lazy.value.value) }
+        Benchmark("Write \(label): pieces", configuration: timed, closure: { (benchmark: Benchmark) in
+            let fixture = lazy.value, pieces = pieces.value
+            var output: [UInt8] = []
+            output.reserveCapacity(fixture.text.count * 2)
+            benchmark.startMeasurement()
+            for _ in benchmark.scaledIterations {
+                for _ in 0..<fixture.repetitions {
+                    output.removeAll(keepingCapacity: true)
+                    pieces.write(to: &output)
+                    blackHole(output)
+                }
+            }
+        }, setup: {
+            var output: [UInt8] = []
+            pieces.value.write(to: &output)
+            precondition(output == lazy.value.value.text(), "\(label): the pieces are another text")
+        })
+    }
     // What a message costs in allocations: its arrays, each once at its size, the two stacks they are read on, and strings past 15 bytes. Growing arrays an
     // element at a time took more for each. (No spaces in the names: ordo-one/benchmark#373.)
     let gates = Benchmark.Configuration(
@@ -191,6 +326,22 @@ let benchmarks: @Sendable () -> Void = {
             }
         }, setup: { _ = lazy.value })
     }
+    // Read where it is, by a reader that has read it before, and lines from a stream that has: nothing.
+    nonisolated(unsafe) var reader = JSONReader()
+    Benchmark("Allocations:JSON_read_in_place", configuration: gates, closure: { (benchmark: Benchmark) in
+        let fixture = fixtures[1].fixture.value
+        for _ in benchmark.scaledIterations {
+            blackHole(walk(fixture.text.span.bytes, with: &reader))
+        }
+    }, setup: {
+        // (By a variable: a span can't borrow what a getter returns.)
+        let fixture = fixtures[1].fixture.value
+        _ = walk(fixture.text.span.bytes, with: &reader)
+    })
+    nonisolated(unsafe) var stream = JSONStream(.lines)
+    Benchmark("Allocations:JSON_lines", configuration: gates, closure: { (benchmark: Benchmark) in
+        for _ in benchmark.scaledIterations { blackHole(walk(lines: 10, from: &stream)) }
+    }, setup: { _ = walk(lines: 10, from: &stream) })
     // Escaping into an array with room for it.
     nonisolated(unsafe) var output: [UInt8] = []
     let text = Array(String(repeating: "a line of text, \"quoted\"\n", count: 100).utf8)

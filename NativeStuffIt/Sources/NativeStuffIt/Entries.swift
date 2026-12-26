@@ -65,6 +65,9 @@ public struct StuffItFork: Sendable, Hashable {
 }
 
 /// A StuffIt archive's entries, made from its catalog's records.
+///
+/// Go through them with an iterator (`for entry in archive.entries`) rather than by index: it reads all their dates with one time zone converter, and the
+/// subscript makes one for each entry.
 public struct StuffItEntries: RandomAccessCollection, Sendable {
     let archive: StuffItArchive
 

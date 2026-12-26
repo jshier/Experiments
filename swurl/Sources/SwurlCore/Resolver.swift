@@ -109,9 +109,4 @@ enum Resolver {
         guard count >= 9, name.extracting(droppingFirst: count - 9).equalsIgnoringASCIICase("localhost") else { return false }
         return count == 9 || name.byte(at: count - 10) == UInt8(ascii: ".")
     }
-
-    /// The address `host` is in a form that takes the system to read: with a zone (`fe80::1%en0`), whose number is the system's.
-    static func numericAddress(_ host: borrowing [UInt8], port: UInt16) -> SocketAddress? {
-        try? NameLookup.addresses(of: host, port: port, isNumeric: true).first
-    }
 }

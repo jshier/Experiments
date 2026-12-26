@@ -91,10 +91,14 @@ let package = Package(
         .library(name: "FileBytes", targets: ["FileBytes"]),
         // JSON values, read and written (`JSONValue`).
         .library(name: "BytesJSON", targets: ["BytesJSON"]),
+        // Foundation's types as `JSONDecoder` reads them, for BytesJSON's `JSONTextDecoder`.
+        .library(name: "BytesJSONFoundation", targets: ["BytesJSONFoundation"]),
         // Sockets on macOS: addresses, `kqueue`, batches of datagrams, deadlines, threads.
         .library(name: "BytesSockets", targets: ["BytesSockets"]),
         // Command lines read as `getopt_long` reads them, for tools that replace one written with it (swerf, swing).
         .library(name: "BytesCommandLine", targets: ["BytesCommandLine"]),
+        // Passwords asked for at the terminal (`unwrap`, swerf).
+        .library(name: "BytesTerminal", targets: ["BytesTerminal"]),
         // Test and benchmark support (above).
         .library(name: "BytesTestSupport", targets: ["BytesTestSupport"]),
         .library(name: "BytesTesting", targets: ["BytesTesting"]),
@@ -204,10 +208,21 @@ let package = Package(
             dependencies: ["Bytes", "BytesJSON", "BytesTestSupport", "BytesTesting"],
             swiftSettings: commonSettings + portableSwiftSettings
         ),
+        // Dates, `Data`, `URL`, and `Decimal` for `JSONTextDecoder`, apart so BytesJSON needn't depend on Foundation.
+        .target(name: "BytesJSONFoundation", dependencies: ["Bytes", "BytesBase64", "BytesJSON"], swiftSettings: strictSettings),
+        .testTarget(name: "BytesJSONFoundationTests", dependencies: ["BytesJSON", "BytesJSONFoundation"], swiftSettings: commonSettings),
         // What programs with sockets of their own share (swurl, swerf). macOS only: `kqueue`, `sendmsg_x`.
         .target(name: "BytesSockets", dependencies: ["Bytes"], swiftSettings: strictSettings),
         .target(name: "BytesCommandLine", swiftSettings: strictSettings),
         .testTarget(name: "BytesCommandLineTests", dependencies: ["BytesCommandLine"], swiftSettings: commonSettings),
+        .testTarget(name: "BytesTestSupportTests", dependencies: ["BytesTestSupport"], swiftSettings: commonSettings),
+        // Apart from BytesCommandLine, which so stays without BytesCrypto.
+        .target(name: "BytesTerminal", dependencies: ["Bytes", "BytesCrypto"], swiftSettings: strictSettings + portableSwiftSettings),
+        .testTarget(
+            name: "BytesTerminalTests",
+            dependencies: ["Bytes", "BytesCrypto", "BytesTerminal", "BytesTesting"],
+            swiftSettings: commonSettings + portableSwiftSettings
+        ),
         .testTarget(
             name: "BytesSocketsTests",
             dependencies: ["Bytes", "BytesSockets", "BytesTestSupport", "BytesTesting"],

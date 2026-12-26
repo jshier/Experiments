@@ -97,9 +97,10 @@ BytesCrypto	RSA\.PrivateKey\.keep\(	vector128,and.16b,orr.16b	bl,csel	RSA's PKCS
 BytesCrypto	RSA\.PrivateKey\.keep\(	-	csel	The same, in the loops for what's left
 Bytes	RawSpan\.equalsIgnoringASCIICase\(	none	swift_|memcmp|byte	Text compared ignoring case: 8 bytes at a time, nothing called
 # JSON (2026-12-24)
-BytesJSON	JSONIndexer\.next\(	-	blr,umov.b,mov.b,ins.b,ld1.b,ldrb	JSON's index, every loop: 64 bytes classified by tbl, comparisons, addp, and pmull in the outer one (which require can't name: it isn't innermost), so no byte or lane by itself
-BytesJSON	JSONIndexer\.next\(	scalar,clz,strh	bl,blr	JSON's index, a mask as offsets: eight a pass, unrolled
-BytesJSON	JSONIndexer\.next\(	none	^(?!___stack_chk_fail|RawSpan.byteBlock)	JSON's index: nothing else called (the lookup was, eight times a block, as a nested function)
-BytesJSON	JSON(IndexReader|Number)	none	etadata|_allocateBufferUninitialized|swift_once|swift_allocObject|swift_retain	JSON's reader: no arrays allocated through generic code, no lazy tables
-BytesJSON	append\(jsonEscapingUTF8:	vector128,cmeq,cmhi,shrn	bl	JSON's strings written: 16 bytes a step up to the next one to escape
+BytesJSON	JSONIndexer\.(index|isValid)\(	-	blr,umov.b,mov.b,ins.b,ld1.b	JSON's index and its check, every loop: 64 bytes as bit planes and masks, so no lane by itself, and nothing called by pointer
+BytesJSON	JSONIndexer\.index\(	scalar,clz,str	bl,blr	JSON's index, a mask as nodes: eight a pass, unrolled
+BytesJSON	JSONIndexer\.(index|isValid)\(	none	^(?!___stack_chk_fail|_memmove|JSONClasses\.escapes\.getter)	JSON's index: nothing else called but the copy of the last block and the check of escapes, where there are any
+BytesJSON	JSON(NodeReader|Number)	none	etadata|swift_once|_swift_retain|swift_getGeneric	JSON's values: no arrays allocated through generic code, no lazy tables
+BytesJSON	JSONEscapes\.unescape\(	none	^(?!___stack_chk_fail|_memmove|_memcpy|specialized static JSONEscapes)	JSON's escapes replaced: nothing called
+Bytes	append\(jsonEscapingUTF8:	vector128,cmeq,cmhi,shrn	bl	JSON's strings written: 16 bytes a step up to the next one to escape
 Bytes	RawSpan\.trimmingASCIIBlanks\(	ldrb	bl,blr	Text trimmed of spaces and tabs (HTTP field values too): byte(at:) inline

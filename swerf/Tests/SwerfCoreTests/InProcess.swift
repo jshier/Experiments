@@ -31,7 +31,7 @@ final class Recorder: TestObserver, @unchecked Sendable {
     private(set) var processorUse = ProcessorUse()
     /// What the server is to say for `--get-server-output`.
     var ownOutput: TestOutput?
-    /// Called for every event, on the test's thread, before it goes on.
+    /// Called for every event and every warning, on the test's thread, before it goes on.
     var onEvent: ((String, Tested) -> Void)?
 
     private func add(_ name: String, _ test: Tested) {
@@ -70,7 +70,9 @@ final class Recorder: TestObserver, @unchecked Sendable {
                 )
             }
             add("finished", test)
-        case let .warning(text): warnings.append(text)
+        case let .warning(text):
+            warnings.append(text)
+            onEvent?("warning", test)
         case let .error(text): messages.append(text)
         case .message, .stateChanged: break
         }

@@ -111,6 +111,7 @@ Each section cites the standard it follows by section number.
   - [7.7 RSA signing and the Chinese remainder theorem](#77-rsa-signing-and-the-chinese-remainder-theorem)
   - [7.8 ML-KEM: key encapsulation on lattices](#78-ml-kem-key-encapsulation-on-lattices)
   - [7.9 QUIC packet and header protection](#79-quic-packet-and-header-protection)
+  - [7.10 RSA encryption and padding oracles](#710-rsa-encryption-and-padding-oracles)
 - [8. The hardware: ARMv8's cryptography instructions](#8-the-hardware-armv8s-cryptography-instructions)
   - [8.1 What the CPU provides, and how code asks](#81-what-the-cpu-provides-and-how-code-asks)
   - [8.2 AES: `aese`, `aesmc`, and why twelve blocks](#82-aes-aese-aesmc-and-why-twelve-blocks)
@@ -189,9 +190,9 @@ The rest of this section introduces one role at a time. The table is the map:
 | Key agreement | a shared secret from each side's public key | `P256.PrivateKey.sharedSecret(with:)`, `P384`'s, `P521`'s, `X25519`'s; HPKE | [§6.6](#66-ecdh), [§6.8](#68-curve25519-and-x25519) |
 | Key encapsulation | a fresh shared secret, sent to a public key, that quantum computers are not known to recover | `MLKEM768` | [§7.8](#78-ml-kem-key-encapsulation-on-lattices) |
 | Signature | proof that the holder of a private key approved a message | ECDSA (`P256`, `P384`, `P521`); RSA PKCS #1 v1.5 and PSS; `Ed25519` (all sign and verify) | [§6.7](#67-ecdsa-and-its-nonces), [§6.9](#69-edwards-curves-and-ed25519), [§6.10](#610-p-521), [§7.1](#71-rsa), [§7.7](#77-rsa-signing-and-the-chinese-remainder-theorem) |
-| Public-key encryption | encrypt to a public key | `HPKE` (RSA encryption is not implemented) | [§7.4](#74-hpke-rfc-9180-base-mode) |
+| Public-key encryption | encrypt to a public key | `HPKE`; `RSA.PublicKey.encrypt` | [§7.4](#74-hpke-rfc-9180-base-mode), [§7.10](#710-rsa-encryption-and-padding-oracles) |
 | Certificate | a public key bound to a name by a signature | `X509Certificate`, `isSigned(by:)` | [§7.5](#75-der-pem-and-x509) |
-<!-- src: Bytes/Sources/BytesCrypto: MD5.swift, BLAKE2.swift, AESDecryption.swift (AES.decrypt, AES.CBCDecryptor), ChaCha20Poly1305.swift (`enum ChaCha20` has no access modifier: internal), SHA.swift (public SHA1, SHA224, SHA256, SHA384, SHA512), KeyDerivation.swift (public HMAC, PBKDF2, HKDF), Scrypt.swift, NISTCurves.swift (sharedSecret(with:), signature(for:), isValidSignature), RSA.swift lines 30–32 ("RSASSA-PSS verification is isValidPSSSignature …; signing and encryption aren't implemented"), HPKE.swift, X509Certificate.swift -->
+<!-- src: Bytes/Sources/BytesCrypto: MD5.swift, BLAKE2.swift, AESDecryption.swift (AES.decrypt, AES.CBCDecryptor), ChaCha20Poly1305.swift (`enum ChaCha20` has no access modifier: internal), SHA.swift (public SHA1, SHA224, SHA256, SHA384, SHA512), KeyDerivation.swift (public HMAC, PBKDF2, HKDF), Scrypt.swift, NISTCurves.swift (sharedSecret(with:), signature(for:), isValidSignature), RSA.swift, RSASigning.swift, RSAEncryption.swift, HPKE.swift, X509Certificate.swift -->
 
 ### 1.2 Confidentiality: block ciphers, stream ciphers, modes
 
@@ -398,7 +399,6 @@ flowchart TD
 
 What BytesCrypto does not implement, so that you do not look for it:
 
-- **RSA encryption.** RSA is for signatures.
 - **HPKE over X25519.** `HPKE` uses P-256 only.
 - **X.509 path validation.** `isSigned(by:)` checks one link. `CertificateVerifier`, in the package's BytesTLS module,
   validates a server's chain to a trust store. It checks revocation only when you ask, against revocation lists you give
@@ -413,7 +413,7 @@ What BytesCrypto does not implement, so that you do not look for it:
   is not implemented; triple DES and RC2 are there only to decrypt, inside those two types.
 - **Argon2.**
 - **ML-KEM-512 and ML-KEM-1024, and post-quantum signatures.** `MLKEM768` is the only post-quantum primitive.
-<!-- src: Bytes/Sources/BytesCrypto/AESDecryption.swift header (CBC decryption only); RSA.swift doc comment ("Encryption isn't implemented"); HPKE.swift header (DHKEM(P-256) only); TLS.swift; BytesTLS/CertificateVerifier.swift doc comment and revocationLists; BytesTLS/CertificateStatus.swift verifyStatus; BytesTLS/TLS12ClientConnection.swift; BytesCrypto/PrivateKeyPEM.swift, PKCS12.swift, PasswordEncryption.swift header, LegacyCiphers.swift; MLKEM.swift (only MLKEM768); CryptoComparison/RESULTS.md "2026-12-24" ("ML-KEM-1024 isn't there"); no Argon2 in BytesCrypto -->
+<!-- src: Bytes/Sources/BytesCrypto/AESDecryption.swift header (CBC decryption only); HPKE.swift header (DHKEM(P-256) only); TLS.swift; BytesTLS/CertificateVerifier.swift doc comment and revocationLists; BytesTLS/CertificateStatus.swift verifyStatus; BytesTLS/TLS12ClientConnection.swift; BytesCrypto/PrivateKeyPEM.swift, PKCS12.swift, PasswordEncryption.swift header, LegacyCiphers.swift; MLKEM.swift (only MLKEM768); CryptoComparison/RESULTS.md "2026-12-24" ("ML-KEM-1024 isn't there"); no Argon2 in BytesCrypto -->
 
 Each API is documented with examples, and the code it replaces, in [CRYPTO-OPTIMIZATION
 §2](CRYPTO-OPTIMIZATION.md#2-the-apis-one-primitive-at-a-time).
@@ -2801,8 +2801,8 @@ hash of the message (section 7.2), and real moduli have 2048 bits or more.
 
 Verification uses only public values: the key, the signature, and the message. So it may run in variable time, branching
 on the exponent's bits and on comparisons, and BytesCrypto's does. Signing uses d, so it has to run in constant time
-(section 9). BytesCrypto signs with moduli of 2048 to 4096 bits, and does not implement RSA encryption. To verify, it
-accepts moduli of 1024 to 4096 bits (`RSA.PublicKey.minimumModulusBitCount`, `maximumModulusBitCount`) and odd exponents from 3 to 2⁶⁴ − 1
+(section 9). BytesCrypto signs and decrypts with moduli of 2048 to 4096 bits (encryption is section
+[7.10](#710-rsa-encryption-and-padding-oracles)). To verify, it accepts moduli of 1024 to 4096 bits (`RSA.PublicKey.minimumModulusBitCount`, `maximumModulusBitCount`) and odd exponents from 3 to 2⁶⁴ − 1
 (`RSA.PublicKey.init(modulus:publicExponent:)`).
 
 **Why e = 65537.** Verification costs one squaring per bit of e below its top bit, plus one multiplication per 1 bit
@@ -3571,6 +3571,61 @@ The sample is the encryption of the payload's first 16 bytes, `060040f1010000ed0
 
 The API is [CRYPTO-OPTIMIZATION §2.8](CRYPTO-OPTIMIZATION.md#28-tls-13).
 
+### 7.10 RSA encryption and padding oracles
+
+Encryption runs section [7.1](#71-rsa) the other way round: c = mᵉ mod n with the public key, m = cᵈ mod n with the private one. As with
+signatures, the bare operation is insecure. The same message always gives the same c, so an attacker who can guess m can check the guess, and c · 2ᵉ
+is an encryption of 2m that the owner would decrypt without noticing anything. So the message is padded into a block with random bytes first. And
+decryption has a danger that signing doesn't: **what it reveals about the padding**.
+
+**RSAES-PKCS1-v1_5** (RFC 8017 §7.2) is the older padding, for a modulus of k bytes:
+
+```text
+EM = 00 02 ‖ PS ‖ 00 ‖ M          PS: k − |M| − 3 random bytes, none of them 00 (at least 8)
+```
+
+A random block starts with `00 02` about once in 65,536 times. That is often enough for **Bleichenbacher's attack** (1998). The attacker takes a ciphertext c they
+want to read, sends c · sᵉ for many values of s, and looks at whether the owner reports a padding error. Each "no error" says that m · s mod n begins with
+`00 02`, which confines m to a set of intervals. Each answer makes them narrower, and after some thousands or millions of questions one number is left: m. The
+owner has become an **oracle**, something that answers one yes-or-no question about a secret. The answer needs no error message: a different
+response time will do.
+
+**RSAES-OAEP** (RFC 8017 §7.1), *optimal asymmetric encryption padding*, spreads a random seed over the whole block, with the MGF1 of section
+[7.2](#72-padding-pkcs-1-v15-and-pss) and a hash of h bytes:
+
+```text
+DB         = Hash(label) ‖ PS ‖ 01 ‖ M            PS: zero bytes, so that DB has k − h − 1 bytes
+maskedDB   = DB ⊕ MGF1(seed)                      seed: h random bytes
+maskedSeed = seed ⊕ MGF1(maskedDB)
+EM         = 00 ‖ maskedSeed ‖ maskedDB
+```
+
+For a 2048-bit key and SHA-256 that is 1 + 32 + 223 bytes, and at most 223 − 32 − 1 = 190 of message. To undo it, a receiver needs all of
+maskedDB to get the seed, and the seed to get DB: change one bit of the ciphertext and all of DB is noise, whose first 32 bytes match the label's hash with a
+chance of 2⁻²⁵⁶. An attacker can't make ciphertexts that are sometimes valid.
+
+One question remains. **Manger's attack** (2001) needs to know only whether the block's *first* byte was 00, and finds m in about a thousand questions for a 1024-bit key.
+So a decoder mustn't say which of its checks failed. BytesCrypto's computes all of them for every
+ciphertext, combines them into one mask, and throws one error at the end.
+
+**When the padding can't be fixed.** PKCS #1 v1.5 is still used, and there even one uniform error is the oracle. The remedy is **implicit rejection**: don't
+report the failure. A wrongly padded ciphertext decrypts to a *synthetic* message, whose length and bytes come from an HMAC keyed with a hash of the private key, over
+the ciphertext:
+
+```text
+key      = HMAC-SHA256(SHA-256(d), c)
+message′ = the last bytes of PRF(key, "message")            how many: from PRF(key, "length")
+```
+
+It has to come from the ciphertext and not from a random generator, or asking twice would show the difference. And both messages are made each time, the real one and the
+synthetic one, and chosen by a mask, or the time would show it. ML-KEM does the same for the same reason (section
+[7.8](#78-ml-kem-key-encapsulation-on-lattices)). `RSA.PrivateKey.decrypt(_:padding: .pkcs1v15)` works this way and gives the same bytes as
+OpenSSL, which has done so since version 3.2.
+
+The caller has a part in it: the message that comes back must be treated like any other wrong message. A program that answers "decryption failed" when it doesn't look
+right, and something else when it does, has built the oracle again.
+<!-- src: RFC 8017 §7.1, §7.2; Bytes/Sources/BytesCrypto/RSAEncryption.swift (decodeOAEP, decodePKCS1, doc comments); draft-irtf-cfrg-rsa-guidance; Bleichenbacher, CRYPTO '98; Manger, CRYPTO 2001 -->
+
 ## 8. The hardware: ARMv8's cryptography instructions
 
 Sections 3 to 6 defined the computations; this section is about the machine that runs them. ARMv8 has instructions for
@@ -4204,7 +4259,9 @@ them leaks nothing secret (section 9.4).
 is about to be freed or go out of scope is a **dead store**, which the optimizer may delete, so `secureZero` calls
 `memset_s` (C11, which may not be elided) on Darwin and `explicit_bzero` with glibc. It clears scrypt's own scratch
 buffer (a scratch buffer the caller passes is the caller's to clear), `SecretBytes`, `withRawRepresentation`'s stack
-buffer, and HMAC's padded key. Wiping one copy is only as good as the copies on the way: a key read from a file is also
+buffer, and HMAC's padded key. Copies that the compiler makes have no name to clear them by: a key kept across a call is written to the
+stack, and stays there after the function returns. So each private-key operation runs in a function of its own, and the stack below it is
+cleared when it's done (`erasingDeadStack`). Wiping one copy is only as good as the copies on the way: a key read from a file is also
 in the file's bytes and in PEM's decoded DER, and a `String` cannot be cleared at all (CRYPTO-OPTIMIZATION
 [§4.6](CRYPTO-OPTIMIZATION.md#46-wiping-secrets)). The same holds for a cache of derived keys: binding a cached array to
 a variable and clearing that shares the storage, so `secureZero` copies it, clears the copy, and the write-back frees
@@ -4321,8 +4378,8 @@ it as differing.
 
 The check is now a list that runs as a gate. It names each operation whose secret is a key, a scalar, a password, or the
 data a cipher or hash takes, the newer ones included: P-521's signing, ECDH, and public key; X25519; Ed25519 signing and
-public key; ML-KEM-768's three operations; RSA-2048 and RSA-4096 signing; and SHA-3 with a secret input. RSA's rows carry
-a tolerance, because the fault check of §7.7 is verification's variable-time code, run on a public value.
+public key; ML-KEM-768's three operations; RSA-2048 and RSA-4096 signing and decryption, and RSA encryption; and SHA-3 with a secret input. RSA's rows carry
+a tolerance: for signing, because the fault check of §7.7 is verification's variable-time code, run on a public value.
 <!-- src: Bytes/ct-gates.tsv (rows and its comments) -->
 <!-- src: Bytes/Benchmarks/RESULTS.md "2026-11-28, latest: ECDSA signing, RSA-PSS, SHA-224, and constant time checked (M1 Max)" ("5 repeats, 8 secrets: 1, 2, n−1, n−2, 2^(bits−1)−1, 2^(bits−1), two random"; "spreads 92–221 instructions against noise of 55–315 per 1.9–8.3 M"; "the positive control … differs by 3,459 against noise 63"); Bytes/Benchmarks/CryptoTiming/CryptoTiming.swift secret menu (1, 2, n-1, n-2, low-ones, top, random:SEED, hex) -->
 
@@ -4343,6 +4400,12 @@ then 1, and the result is `tst w9, #0xff; cset w0, eq`. It is `@inlinable`, and 
 functions were not inspected one by one.
 <!-- src: listings/constant-time-equals.txt (xcrun objdump --disassemble-symbols of $s11BytesCrypto18constantTimeEqualsySbs7RawSpanV_ADtF, release object of BytesCrypto, Xcode 27.3, Swift 6.4.4); listings/README.md "constantTimeEquals standalone" -->
 
+**By searching memory.** Whether secrets are wiped can be checked too. A program runs an operation, then searches its own heap and dead stack for the
+secret's bytes, eight at a time. It gets the secret masked, from another process, so that it doesn't find its own copy. The first run found 784 such
+words on the stack after a TLS 1.3 connection; now it finds none, and it runs as a check
+(CRYPTO-OPTIMIZATION [§4.6](CRYPTO-OPTIMIZATION.md#46-wiping-secrets)).
+<!-- src: Bytes SecretScan; Bytes/Benchmarks/RESULTS.md, the table of its findings (M1 Max) -->
+
 **Codegen as an aid.** A script disassembles the hot functions of a release build and checks what their machine code must
 hold: the comb's scan must contain `cmeq.2d`, `and.16b`, `orr.16b` and no calls, and the hot functions must call none of
 `_checkIndex`, `swift_allocObject`, or `swift_once`. A "no branch" rule goes further than a required instruction: it
@@ -4356,6 +4419,7 @@ changing what was checked by reading.
 | branch listing (static) | every conditional branch, whatever the path lengths | memory addresses; instruction timing; code reached through calls it does not list |
 | `constantTimeEquals` listing | the standalone function's branches | its inlined copies |
 | codegen rules | required instructions present, forbidden calls and branches absent | anything not listed |
+| memory search | copies of the secret left on the heap and the dead stack | registers; other threads' stacks; pieces under 8 bytes |
 | DIT | operand-dependent instruction timing, for the instructions it covers | branches, addresses, speculation |
 <!-- src: Tools/README.md (ct-check: "The exact check is static (Tools/calls --branches); this one catches a secret-dependent loop or path of different length"); LESSONS.md "Instruction counts from proc_pid_rusage…" ("Counts catch paths of different length; equal-length secret branches need the static list"); CryptoComparison/codegen.txt -->
 
@@ -4481,6 +4545,8 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
   [§6.2](#62-p-256-and-p-384)).
 - **Dead store, `secureZero`**: a store to memory about to be freed or go out of scope, which the optimizer may delete;
   BytesCrypto wipes secrets with `secureZero`, which calls `memset_s` or `explicit_bzero` ([§9.2](#92-techniques)).
+- **Dead stack**: the frames of functions that have returned, which keep what was in them, keys included, until something is written over them
+  ([§9.2](#92-techniques)).
 - **Decompression**: recovering a point's y from x and y's parity, as a square root of x³ − 3x + b
   ([§6.2](#62-p-256-and-p-384)).
 - **DER, BER**: ASN.1's Distinguished Encoding Rules, which give every value exactly one encoding, and the Basic
@@ -4687,6 +4753,8 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
   Granlund) ([§7.3](#73-rsa-in-montgomery-form-and-entering-it-by-division)).
 - **Number-theoretic transform (NTT)**: a Fourier transform over integers modulo a prime, which turns polynomial
   multiplication into many small independent products ([§7.8](#78-ml-kem-key-encapsulation-on-lattices)).
+- **OAEP**: RSA's encryption padding that masks the whole block with a random seed, so that a changed ciphertext is always
+  noticed ([§7.10](#710-rsa-encryption-and-padding-oracles)).
 - **OBJECT IDENTIFIER (OID)**: a path of numbers naming an algorithm or attribute, each in base-128 digits, the first
   two packed as 40·a + b ([§7.5](#75-der-pem-and-x509)).
 - **OCSP response, stapling**: a signed statement that a certificate is good, revoked, or unknown; a TLS server sending
@@ -4697,6 +4765,8 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
 - **Order**: of a group, its number of elements (on a curve, its points with ∞, n); of an element, the smallest k > 0
   with gᵏ = 1, or with k·P = ∞ for a point, which divides the group's order
   ([§2.1](#21-modular-arithmetic-groups-and-fields), [§6.1](#61-the-group-law)).
+- **Padding oracle, implicit rejection**: anything that tells an attacker whether a ciphertext was padded right; and the remedy of
+  returning a made-up message in place of an error ([§7.10](#710-rsa-encryption-and-padding-oracles)).
 - **Partial products**: the n² limb products aⱼ·bᵢ of a schoolbook product, each two limbs wide, belonging at limb
   position i + j ([§2.2](#22-big-integers-as-limbs)).
 - **Partly reduced**: kept congruent to the true value modulo p but not always below p, with the full reduction left to

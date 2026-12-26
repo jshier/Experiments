@@ -99,14 +99,15 @@ struct PingRun: ~Copyable {
             if !settings.isQuiet { SwingTool.put("PATTERN: 0x\(String(hexadecimal: pattern.span.bytes))\n", STDOUT_FILENO) }
         }
 
-        let opened = EchoSocket(isRoot: isRoot), socketError = errno
+        let opened = EchoSocket(isRoot: isRoot), socketError = opened == nil ? errno : 0
         let source = try options.source.map { text throws(PingFailure) in try Names.find(text) }
         if let source { try opened?.bind(source.address) }
         let destination = try Names.find(host), address = UInt32(bigEndian: destination.address.s_addr), isMulticast = address >> 28 == 0xE
         if options.flood, options.interval != nil { throw PingFailure("-f and -i: incompatible options") }
         if options.flood, isMulticast { throw PingFailure("-f flag cannot be used with multicast destination") }
         if options.multicastInterface != nil || options.noLoop || options.multicastTTL != nil, !isMulticast { throw PingFailure("-I, -L, -T flags cannot be used with unicast destination") }
-        guard var socket = opened, let signals = EventQueue(), let queue = EventQueue() else { throw PingFailure("socket", EX_OSERR, systemError: socketError) }
+        guard var socket = opened else { throw PingFailure("socket", EX_OSERR, systemError: socketError) }
+        guard let signals = EventQueue(), let queue = EventQueue() else { throw .system("kqueue") }
         try socket.configure(options, services, interfaceIndex: interfaceIndex, to: destination.address, from: source?.address, isRoot: isRoot) { SwingTool.put("\(program): \($0)\n", STDERR_FILENO) }
         if let sweep = settings.sweep {
             guard sweep.smallest < sweep.largest else { throw PingFailure("Maximum packet size must be greater than the minimum packet size") }
@@ -130,18 +131,8 @@ struct PingRun: ~Copyable {
     /// Whether it's everybody's address, here or on a network of this machine's.
     private static func isBroadcast(_ address: in_addr) -> Bool {
         if address.s_addr == INADDR_BROADCAST { return true }
-        var list: UnsafeMutablePointer<ifaddrs>?
-        // Unsafe: C's list of interfaces, read and freed here. Safe: an address of the family is the structure of that family, and the end is null.
-        guard unsafe getifaddrs(&list) == 0 else { return false }
-        defer { unsafe freeifaddrs(list) }
-        var next = unsafe list
-        while let entry = unsafe next {
-            unsafe next = entry.pointee.ifa_next
-            guard let own = unsafe entry.pointee.ifa_addr, unsafe own.pointee.sa_family == AF_INET, unsafe entry.pointee.ifa_flags & UInt32(IFF_BROADCAST) != 0,
-                  let broadcast = unsafe entry.pointee.ifa_dstaddr else { continue }
-            if unsafe UnsafeRawPointer(broadcast).loadUnaligned(as: sockaddr_in.self).sin_addr.s_addr == address.s_addr { return true }
-        }
-        return false
+        let wanted = SocketAddress(v4: address, port: 0)
+        return NetworkInterfaces.first { $0.address?.family == AF_INET && $0.broadcastAddress?.isSame(as: wanted) == true } != nil
     }
 
     private static func zoneOffset() -> Int {

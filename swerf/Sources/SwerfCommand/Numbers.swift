@@ -1,4 +1,5 @@
-package import Darwin
+internal import BytesCommandLine
+internal import Darwin
 
 /// Numbers as C's `printf` writes them, which reports are laid out by.
 package enum Numbers {
@@ -40,14 +41,8 @@ package enum Numbers {
         return "\(fixed(value, value < 9.995 ? 2 : value < 99.95 ? 1 : 0, width: 4)) \(prefix)\(isBytes ? "Byte" : "bit")"
     }
 
-    /// The time in a format of `strftime`'s.
-    package static func time(_ seconds: time_t, _ format: String, isUTC: Bool) -> String {
-        var seconds = seconds, parts = unsafe tm()
-        return withUnsafeTemporaryAllocation(of: CChar.self, capacity: 100) { room in
-            // Unsafe: C reads the time and the format, and fills the parts and the room. Safe: each is the type it takes, and the room's size is told.
-            _ = unsafe isUTC ? gmtime_r(&seconds, &parts) : localtime_r(&seconds, &parts)
-            guard unsafe strftime(room.baseAddress!, room.count, format, &parts) > 0 else { return "" }
-            return unsafe String(cString: room.baseAddress!)
-        }
+    /// The time in a format of `strftime`'s, in as much room as iperf3 has for it.
+    package static func time(_ seconds: Int, _ format: String, isUTC: Bool) -> String {
+        String(decoding: CTime.text(seconds, Array(format.utf8), isUTC: isUTC, capacity: 100), as: UTF8.self)
     }
 }

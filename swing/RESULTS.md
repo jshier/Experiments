@@ -17,8 +17,9 @@
 
 - **A packet costs the same**, and nearly all of it is the kernel's: of 86,500 instructions swing's own are 4,000 (`Benchmarks`), and none is a malloc. System calls (`Tools/syscalls`, 201 packets): 201 `sendmsg`, 201 `recvmsg`, 202 `write`, 406 `kevent`; ping
   201, 201, 203, and 401 `select`. A large packet is cheaper because its checksum is made once and what comes back is compared 16 bytes at a time.
-- **Launching costs four times as much, and that's the argument parser**: the same program without it (a scratch copy that reads `--count` and `--interval` by hand) took 18.1 M instructions, 820 KB, and no Foundation. An empty Swift program takes 10.3 M: ping's 10.7 M can only
-  be neared, not beaten. (This Mac has a stand-in for the parser's `unwrap` branch, whose `@DirectParsing` does nothing; with the real one it should be less. Not measured.)
+- **Launching costs four times as much, and that's having the argument parser, more than using it**: the same program without it (a scratch copy that reads `--count` and `--interval` by hand) took 18.1 M instructions, 820 KB, and no Foundation. Of the 43 M, parsing the
+  command line is about 5.3 M, loading Foundation, which only the parser needs, about 12 M, and linking the parser about 10 M. So a faster way of parsing (`@DirectParsing`, which does nothing in this Mac's stand-in for the parser's `unwrap` branch) can save a part of the
+  5.3 M; the rest goes only with Foundation out of the parser. An empty Swift program takes 10.3 M: ping's 10.7 M can only be neared, not beaten.
 
 ## Gates
 

@@ -18,11 +18,12 @@ package final class SignalWatch {
     package init(_ signals: [Int32] = []) {
         guard !signals.isEmpty else { return }
         queue = EventQueue()
-        for signal in signals { queue?.watchSignal(signal) }
+        // (They end calls that block: a report to somebody who has stopped reading, above all.)
+        for signal in signals { queue?.watchSignal(signal, interruptsCalls: true) }
     }
 
-    /// Readable when a signal has come; -1 if none is watched.
-    var descriptor: Int32 {
+    /// Readable when a signal has come, until ``check()`` has told of it; -1 if none is watched.
+    package var descriptor: Int32 {
         switch queue {
         case let .some(queue): queue.pollDescriptor
         case .none: -1
@@ -30,7 +31,7 @@ package final class SignalWatch {
     }
 
     /// Throws ``TestFailure/Code/interrupted`` if one has come.
-    func check() throws(TestFailure) {
+    package func check() throws(TestFailure) {
         guard queue != nil else { return }
         for index in 0..<queue!.wait(until: Deadline(time: 0)) {
             if case let .signal(signal)? = queue!.event(at: index) { throw TestFailure(.interrupted, signal: signal) }
@@ -76,9 +77,9 @@ package final class ControlConnection {
     package init(_ descriptor: Int32, _ signals: SignalWatch) {
         self.descriptor = descriptor
         self.signals = signals
-        _ = fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK)
-        Sockets.set(descriptor, IPPROTO_TCP, TCP_NODELAY, 1)
-        Sockets.set(descriptor, SOL_SOCKET, SO_NOSIGPIPE, 1)
+        SocketOptions.setNonblocking(descriptor, true)
+        SocketOptions.set(descriptor, IPPROTO_TCP, TCP_NODELAY, true)
+        SocketOptions.set(descriptor, SOL_SOCKET, SO_NOSIGPIPE, true)
     }
 
     deinit { close() }

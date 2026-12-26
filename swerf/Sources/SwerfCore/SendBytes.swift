@@ -127,12 +127,13 @@ extension TransferWorker {
                     next = min(next, states[index].due)
                     continue
                 }
-                var state = states[index]
+                var state = states[index], isSpent = false
                 let stream = streams[index]
                 if state.pending == 0 {
                     let wanted = pacing.map { $0.batch(at: time, after: state.byteCount) } ?? turnBlockCount
                     state.pending = control.claim(wanted) &* block
-                    if state.pending == 0 { state.isFinished = true }
+                    isSpent = state.pending == 0
+                    state.isFinished = isSpent
                 }
                 var callCount = 0
                 sending: while state.pending > 0, callCount < Self.turnCallCount {
@@ -171,8 +172,8 @@ extension TransferWorker {
                     if count < 0, !Self.isPassing(errno) {
                         stream.counters.setFailure(errno)
                         control.tellFailure()
-                        // (The others send its share.)
-                        control.giveBack(state.pending / block)
+                        // (The others send its share, and all of a block that went in part.)
+                        control.giveBack((state.pending &+ block &- 1) / block)
                         state.isFinished = true
                         break
                     }
@@ -180,14 +181,16 @@ extension TransferWorker {
                 if state.isFinished {
                     unfinishedCount -= 1
                     // The other end counts whole blocks, unless it's told that nothing follows (and iperf3's server drops what it hasn't read when the test ends).
-                    shutdown(stream.descriptor, SHUT_WR)
+                    if !isSpent || !plan.keepsStreamsOpen { shutdown(stream.descriptor, SHUT_WR) }
                 } else if !state.isBlocked, !state.awaitsFile {
                     state.due = state.pending > 0 ? time : pacing?.due(after: state.byteCount) ?? 0
                     next = min(next, state.due)
                 }
                 states[index] = state
             }
-            guard next > time || next == .max, unfinishedCount > 0 else { continue }
+            guard unfinishedCount > 0 else { continue }
+            // (Those that can go on don't keep the ones waiting that can again: the queue is asked every time.)
+            if next <= time, !states.contains(where: { $0.isBlocked || $0.awaitsFile }) { continue }
             let deadline = next == .max ? Deadline.none : Deadline(time: next), awaitsFiles = states.contains { $0.awaitsFile }
             var count = queue.wait(until: awaitsFiles ? Deadline(time: 0) : deadline)
             if awaitsFiles, count == 0 {

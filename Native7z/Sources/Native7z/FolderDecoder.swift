@@ -12,6 +12,8 @@ final class FolderDecoder {
     private let readsWhole: Bool
     /// Coders by their position in the folder.
     private var coders: [CoderObject] = []
+    /// Shared with the AES streams, from the first of them on.
+    private var residue: KeyResidue?
 
     private enum CoderObject {
         case copy(CopyStream)
@@ -185,10 +187,14 @@ final class FolderDecoder {
 
     /// The memory decoding `folder` takes, its coders' outputs capped at `output` bytes if given (a segment of one
     /// independent run; otherwise each coder's own unpack size). Run after ``check(_:in:hasPassword:)``.
-    static func memory(of folder: Folder, in archive: ArchiveStorage, output: Int? = nil) -> Memory {
+    ///
+    /// - Parameters:
+    ///   - only: The one coder to count.
+    ///   - except: The one not to.
+    static func memory(of folder: Folder, in archive: ArchiveStorage, output: Int? = nil, only: Int? = nil, except: Int? = nil) -> Memory {
         let database = archive.database
         var memory = Memory()
-        for position in 0..<folder.coders.count {
+        for position in 0..<folder.coders.count where position != except && only.map({ $0 == position }) ?? true {
             let coder = database.coders[folder.coders.lowerBound + position]
             let properties = database.properties[coder.properties]
             let size = min(database.unpackSizes[folder.unpackSizes.lowerBound + position], output ?? .max)
@@ -225,12 +231,18 @@ final class FolderDecoder {
         min(dictionary &+ min(dictionary, lzmaRoom), output)
     }
 
-    /// Wires folder `index`'s coders and returns the stream of its data.
-    func start(_ index: Int) throws(SevenZipError) -> any ByteStream {
+    /// Wires folder `index`'s coders and returns the stream of its data. `feed` stands for one of them, and those before it.
+    func start(_ index: Int, feed: (coder: Int, stream: RunFeed)? = nil) throws(SevenZipError) -> FolderStream {
         let database = archive.database
         let folder = database.folders[index]
         try Self.check(folder, in: database, hasPassword: archive.password != nil)
         let count = folder.coders.count
+        /// Whether coder `position` isn't used: the one `feed` stands for, or the one before it.
+        func isFed(_ position: Int) -> Bool {
+            guard let feed else { return false }
+            let before = database.inputSources[folder.inputSources.lowerBound + database.coders[folder.coders.lowerBound + feed.coder].firstInput]
+            return position == feed.coder || position == Int(before)
+        }
         // The objects: reused where the method's kind is the same as last time at this position.
         for position in 0..<count {
             let coder = database.coders[folder.coders.lowerBound + position]
@@ -241,13 +253,13 @@ final class FolderDecoder {
             case .decoder: .decoder(DecoderStream(minimumWindowSize: archive.lzmaWindowHint))
             case .brotli: .brotli(BrotliStream())
             case .filter: .filter(FilterStream())
-            case .aes: .aes(AESStream())
+            case .aes: .aes(aesStream())
             case .bcj2: .bcj2(BCJ2Stream())
             }
             if position < coders.count { coders[position] = object } else { coders.append(object) }
         }
         // Each coder's parameters: its method's properties and output size.
-        for position in 0..<count {
+        for position in 0..<count where !isFed(position) {
             let coder = database.coders[folder.coders.lowerBound + position]
             let size = database.unpackSizes[folder.unpackSizes.lowerBound + position]
             let properties = database.properties[coder.properties]
@@ -255,13 +267,15 @@ final class FolderDecoder {
             try configure(coders[position], method: coder.method, properties: properties, size: size, window: window)
         }
         // Each input's source: another coder's output, or a pack stream.
-        for position in 0..<count {
+        for position in 0..<count where !isFed(position) {
             let coder = database.coders[folder.coders.lowerBound + position]
             for input in 0..<coder.inputCount {
                 let folderInput = coder.firstInput + input
                 let source = Int(database.inputSources[folder.inputSources.lowerBound + folderInput])
                 let target = coders[position].input(input)
-                if source >= 0 {
+                if let feed, source == feed.coder {
+                    target.reset(upstream: feed.stream)
+                } else if source >= 0 {
                     target.reset(upstream: coders[source].stream)
                 } else {
                     guard let packed = folder.packedInputs.firstIndex(where: { database.packedInputs[$0] == Int32(folderInput) }) else {
@@ -272,7 +286,13 @@ final class FolderDecoder {
                 }
             }
         }
-        return coders[folder.mainCoder].stream
+        return FolderStream(stream: coders[folder.mainCoder].stream, residue: residue)
+    }
+
+    private func aesStream() -> AESStream {
+        let residue = residue ?? KeyResidue()
+        self.residue = residue
+        return AESStream(residue: residue)
     }
 
     private static func kind(of object: CoderObject) -> Kind {
@@ -326,7 +346,7 @@ final class FolderDecoder {
                 try stream.reset(format: .bzip2, size: size)
             }
         case let .filter(stream):
-            try stream.reset(Self.filter(method: method, properties: properties), size: size)
+            try stream.reset(Filter(method: method, properties: properties), size: size)
         case let .aes(stream):
             guard let password = archive.password else { throw .passwordRequired("") }
             // The same properties as the last folder's (one salt and IV for every folder, as 7-Zip writes them): the
@@ -337,33 +357,5 @@ final class FolderDecoder {
         case let .bcj2(stream):
             stream.reset(size: size)
         }
-    }
-
-    private static func filter(method: UInt64, properties: ArraySlice<UInt8>) throws(SevenZipError) -> Filter {
-        @inline(__always) func byte(_ index: Int) -> UInt8 { properties[properties.startIndex + index] }
-        if method == Coder.Method.delta {
-            guard properties.count == 1 else { throw .unsupportedFeature("Delta properties") }
-            return Filter(kind: .delta(distance: Int(byte(0)) + 1), startOffset: 0)
-        }
-        var start: UInt32 = 0
-        if !properties.isEmpty {
-            // The start offset: 32 bits, little-endian, and nothing else.
-            guard properties.count == 4 else { throw .unsupportedFeature("\(Coder.name(of: method) ?? "filter") properties") }
-            var reader = AlignedBytesReader(properties.span.bytes)
-            start = try! reader.read(Byte4.self, .littleEndian) // Can't fail: 4 bytes (checked).
-        }
-        let kind: Filter.Kind = switch method {
-        case Coder.Method.x86: .x86
-        case Coder.Method.arm: .arm
-        case Coder.Method.armThumb: .armThumb
-        case Coder.Method.arm64: .arm64
-        case Coder.Method.ppc: .ppc
-        case Coder.Method.sparc: .sparc
-        case Coder.Method.ia64: .ia64
-        case Coder.Method.riscv: .riscv
-        case Coder.Method.swap2: .swap2
-        default: .swap4
-        }
-        return Filter(kind: kind, startOffset: start)
     }
 }

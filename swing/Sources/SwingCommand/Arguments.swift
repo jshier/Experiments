@@ -70,12 +70,12 @@ package struct Arguments: Equatable {
         }
     }
 
-    /// `-M`: the first letter counts.
+    /// `-M`: the first letter counts. (Where there's none, ping's line ends there: it writes C's zero for it.)
     private static func message(_ text: String) throws(PingFailure) -> String {
         switch text.first {
         case "m", "M": "--mask"
         case "t", "T": "--timestamp"
-        case let letter: throw PingFailure("invalid message: `\(letter.map { String($0) } ?? "")'")
+        case let letter: throw PingFailure("invalid message: `\(letter.map { "\($0)'" } ?? "")")
         }
     }
 

@@ -7,7 +7,7 @@ extension TransferWorker {
 
     func sendDatagrams() {
         let block = plan.blockByteCount, isPaced = plan.rate > 0, uses64Bits = plan.uses64BitCounters
-        let capacity = max(min(plan.maximumBatch, Pacing.batchByteCount / block), 1)
+        let capacity = max(min(plan.maximumBatch, (isPaced ? Pacing.batchByteCount : plan.unpacedBatchByteCount) / block), 1)
         let pacing = isPaced ? Pacing(bitsPerSecond: plan.rate, start: plan.start, blockByteCount: block, burst: plan.burst, maximumBatch: capacity) : nil
         // Every slot has the payload from the start; only the headers are written for each datagram.
         var batch = DatagramBatch(capacity: capacity, maximumCapacity: capacity, slotByteCount: block)
@@ -55,10 +55,8 @@ extension TransferWorker {
                         // (The socket has room even so: `kevent` would say so at once.)
                         state.due = now() &+ Self.retryNanoseconds
                         next = min(next, state.due)
-                    } else if error == ECONNREFUSED {
-                        // Said about an earlier one.
-                        continue
                     } else {
+                        // (`ECONNREFUSED` too: whoever greeted this stream had a socket, and has none any more.)
                         stream.counters.setFailure(error)
                         control.tellFailure()
                         control.giveBack(state.pending)
@@ -72,7 +70,9 @@ extension TransferWorker {
                 }
                 states[index] = state
             }
-            guard next > time || next == .max, unfinishedCount > 0 else { continue }
+            guard unfinishedCount > 0 else { continue }
+            // (Those that can go on don't keep the ones waiting that can again: the queue is asked every time.)
+            if next <= time, !states.contains(where: \.isBlocked) { continue }
             for index in 0..<queue.wait(until: next == .max ? .none : Deadline(time: next)) {
                 if case let .writable(descriptor)? = queue.event(at: index), let index = self.index(of: descriptor) { states[index].isBlocked = false }
             }

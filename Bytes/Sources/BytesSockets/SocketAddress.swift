@@ -9,17 +9,16 @@ public struct SocketAddress: Sendable {
 
     public var family: Int32 { Int32(storage.ss_family) }
 
-    /// 127.0.0.0/8 or ::1.
+    /// 127.0.0.0/8, also as IPv6 has it (`::ffff:127.0.0.1`), or `::1`.
     public var isLoopback: Bool {
-        unsafe withAddress { address, _ in
-            // Unsafe: reads the structure the family names. Safe: `storage` is as large as any.
+        // Unsafe: the address's place in the structure of its family. Safe: the storage is as large as any structure, and initialized.
+        withUnsafeBytes(of: storage) { storage in
             switch family {
-            case AF_INET:
-                unsafe UnsafeRawPointer(address).load(as: sockaddr_in.self).sin_addr.s_addr & 0xFF == 127
+            case AF_INET: return unsafe storage[4] == 127
             case AF_INET6:
-                unsafe UnsafeRawPointer(address).load(as: sockaddr_in6.self).sin6_addr.__u6_addr.__u6_addr8.15 == 1
-                    && UnsafeRawPointer(address).load(fromByteOffset: 8, as: UInt64.self) == 0
-            default: false
+                let value = unsafe UInt128(bigEndian: storage.loadUnaligned(fromByteOffset: 8, as: UInt128.self))
+                return value == 1 || value >> 24 == 0xFFFF_7F
+            default: return false
             }
         }
     }
@@ -142,8 +141,31 @@ public struct SocketAddress: Sendable {
         withUnsafeBytes(of: storage) { unsafe body($0.baseAddress!.assumingMemoryBound(to: sockaddr.self), byteCount) }
     }
 
-    /// Whether both are one machine's. (Not a word of the port.)
-    public func isSame(as other: SocketAddress) -> Bool { family == other.family && bytes == other.bytes }
+    /// `bind`: gives a socket this address.
+    ///
+    /// - Returns: Whether it has it; `errno` says why not.
+    public func bind(_ descriptor: Int32) -> Bool {
+        // Unsafe: `bind` reads the address. Safe: it's told its size.
+        unsafe withAddress { unsafe Darwin.bind(descriptor, $0, $1) } == 0
+    }
+
+    /// `connect`: gives a socket this address for its other end.
+    ///
+    /// - Returns: Whether it's connected; `errno` says why not, or that it's under way (`EINPROGRESS`).
+    public func connect(_ descriptor: Int32) -> Bool {
+        // Unsafe: `connect` reads the address. Safe: it's told its size.
+        unsafe withAddress { unsafe Darwin.connect(descriptor, $0, $1) } == 0
+    }
+
+    /// Whether both are one machine's, on the same link where the address says which (`fe80::1%en0`). (Not a word of the port.)
+    public func isSame(as other: SocketAddress) -> Bool { family == other.family && bytes == other.bytes && scope == other.scope }
+
+    /// The number of the interface that an IPv6 address counts on, or 0.
+    private var scope: UInt32 {
+        guard family == AF_INET6 else { return 0 }
+        // Unsafe: the scope's place in `sockaddr_in6`. Safe: the storage is as large as any structure, and initialized.
+        return withUnsafeBytes(of: storage) { unsafe $0.load(fromByteOffset: 24, as: UInt32.self) }
+    }
 
     /// The address alone, as it goes over a network: 4 bytes or 16; empty for a socket's path.
     public var bytes: [UInt8] {

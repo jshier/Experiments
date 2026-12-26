@@ -106,7 +106,7 @@ struct SevenZipContentSource: ContentSource {
             let stream = try decoder.start(entry.folder)
             buffer.reuse(size)
             decoded = try unsafe buffer.withOutputRawSpan(overwriting: 0..<size) { space throws(SevenZipError) -> Int in
-                while space.freeCapacity > 0, try stream.read(into: &space) {}
+                try stream.fill(&space)
                 return space.byteCount
             }
         } catch {

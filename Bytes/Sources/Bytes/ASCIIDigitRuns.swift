@@ -47,4 +47,27 @@ public extension RawSpan {
         }
         return (value, end)
     }
+
+    /// The number that the `count` bytes before `end` spell, or `nil` if one of them isn't a digit: for digits whose place is known already.
+    ///
+    /// No loop, and one branch, on whether there are more than eight.
+    ///
+    /// - Precondition: `count` is 1 through 16, and the span has 8 bytes before `end`, 16 if `count` is above 8.
+    @inlinable @inline(__always)
+    func asciiDigits(before end: Int, count: Int) -> UInt64? {
+        precondition(count >= 1 && count <= 16 && end >= (count > 8 ? 16 : 8) && end <= byteCount, "Digits outside the span")
+        // Unsafe, both: unchecked loads. Safe: 8 or 16 bytes before `end` are there (just checked).
+        var last = unsafe Load.little(UInt64.self, from: self, at: end &- 8) ^ 0x3030_3030_3030_3030
+        guard count > 8 else {
+            // What's before the digits is shifted out, and in again as zeros.
+            let shift = UInt64(64 &- 8 &* count)
+            last = (last &>> shift) &<< shift
+            guard ((last &+ 0x7676_7676_7676_7676) | last) & 0x8080_8080_8080_8080 == 0 else { return nil }
+            return GenericBytesReader<ByteAligned>._combineASCIIDigits(last)
+        }
+        let shift = UInt64(128 &- 8 &* count)
+        let first = unsafe ((Load.little(UInt64.self, from: self, at: end &- 16) ^ 0x3030_3030_3030_3030) &>> shift) &<< shift
+        guard ((last &+ 0x7676_7676_7676_7676) | last | (first &+ 0x7676_7676_7676_7676) | first) & 0x8080_8080_8080_8080 == 0 else { return nil }
+        return GenericBytesReader<ByteAligned>._combineASCIIDigits(first) &* 100_000_000 &+ GenericBytesReader<ByteAligned>._combineASCIIDigits(last)
+    }
 }

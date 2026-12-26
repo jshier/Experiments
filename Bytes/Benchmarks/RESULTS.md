@@ -19,6 +19,80 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2026-12-25: JSON checked by masks, and read in place, from pieces, and into types (`BytesJSON`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+The tables, against simdjson, yyjson, glaze, sonic-rs, serde_json, JSONDecoder, swift-serialization, and direct-json, are in `JSONComparison/RESULTS.md`; the reader that the sections below measure is gone.
+Geometric means over 17 texts, GB/s: validated 1.43 → 3.00, `JSONValue` 0.59 → 0.70, all values found without making them (`JSONReader`, new) 2.16, JSON Lines from pieces (`JSONStream`, new) 1.78, `Decodable`
+types (`JSONTextDecoder`, new) 0.46, where JSONDecoder has 0.13.
+
+Allocations (`Thresholds/JSONBenchmarks.*`), all lowered or new: `JSONValue` of 300 bytes 6 → 5, of 8 KB 80 → 78; a text read in place by a reader that has read one, 0; lines from a stream, 0.
+
+## 2026-12-25: how fast JSON can be read and written (`BytesJSON`, `JSONBenchmarks`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+One thread, p50, GB of text a second: the stages a reader is made of, each measured alone (rows `Parse …: UTF-8`, `index`, `without values`, and `Write …: pieces`), so what a
+reader into Swift's own types could reach is known before there is one.
+
+| Read | UTF-8 checked | Index of the tokens | All of it checked, nothing kept | `JSONValue` | JSONSerialization |
+|---|--:|--:|--:|--:|--:|
+| Records (1.1 MB) | 55 | 3.5 | **1.5** | 0.36 | 0.12 |
+| Numbers (1.2 MB) | 80 | 4.2 | **0.46** | 0.21 | 0.08 |
+| Strings (1.4 MB) | 23 | 4.1 | **2.4** | 1.07 | 0.14 |
+| 8 KB | 90 | 3.9 | **1.4** | 0.55 | 0.15 |
+| 300 bytes | 42 | 3.0 | **1.0** | 0.36 | 0.07 |
+
+| Write | Pieces of known structure | `JSONValue` | JSONSerialization |
+|---|--:|--:|--:|
+| Records | **1.4** | 0.5 | 0.07 |
+| Numbers | **0.2** | 0.18 | 0.03 |
+| Strings | **1.3** | 1.35 | 0.09 |
+
+- "Nothing kept" is the ceiling for decoding into types: the index, the grammar, every string's escapes looked at, and every number converted, without an array, a dictionary, or a
+  string made (`JSONValue.check`). Three quarters of the time `JSONValue` takes on records is making its values.
+- "Pieces" is the ceiling for encoding: the structure's punctuation and names as literals, strings escaped and numbers formatted into one buffer.
+- Numbers are the limit in both directions: shortest digits (`description`) for writing, 17-digit conversions for reading. This text is all numbers of 15 to 17 digits.
+
+## 2026-12-25: JSON's numbers, names, and the dead stack (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4; other builds running: instructions only)
+
+Instructions a call, from a probe (`proc_pid_rusage`, the least of 7 rounds of 5,000 calls), before and after:
+
+| | Before | After |
+|---|--:|--:|
+| Read `0.0012345678901234567` (zeros after the point, then 17 digits) | 2,659 | 1,060 |
+| Read `0.12345678901234567` | 985 | 991 |
+| Read `12.034517` | 858 | 864 |
+| Read `1.2345678901234567e-45` | 2,721 | 1,109 |
+| Read `1234567890.123456789e100` (19 digits) | 2,757 | 1,154 |
+| Read `1e300` | 1,975 | 1,012 |
+| Read `2.2250738585072014e-308` | 5,910 | 1,132 |
+| Read `3.141592653589793238462` (22 digits) | 2,960 | 1,677 |
+| Read `12345678901234567890` | 3,105 | 1,310 |
+| Read 54 digits, next to a tie | 5,153 | 3,744 |
+| Read 301 digits | 7,679 | 5,786 |
+| Read a tie of 767 digits and 200 zeros (every digit compared) | 106,094 | 15,959 |
+| Write 0.1 | 1,709 | 821 |
+| Write 12.034517 | 1,900 | 816 |
+| Write 1/3 | 2,695 | 1,263 |
+| Write 1e300 | 2,460 | 916 |
+| An object's fourth member by name | 268 | 243 |
+| A member whose name isn't ASCII | 951 | 308 |
+| `eraseDeadStack()`, 16 KB | 2,677 | 1,376 |
+| `eraseDeadStack(depth: 48 << 10)` | 8,013 | 4,115 |
+
+- Zeros before the first digit that isn't one don't count among the 19 the fast path takes.
+- The standard library doesn't read JSON's numbers any more. `Double(_:)` (Swift 6.4.4, Xcode 27.3) stops the process at some valid numbers
+  (`9516908214257811074`, 404 zeros, `1e-138`: `FloatingPointFromString.swift:1210: Assertion failed`), halves those of 20 digits and more that round up to 2^-1021
+  (`4.4501477170144025199e-308`), rounds a tie wrong that zeros follow past about 768 digits, and refuses texts from about 16,384 bytes; macOS' `strtod` stops as well,
+  next to some ties at a binade's edge.
+- What's outside ±27 or has more than 19 digits is taken from 19 digits × a power of ten in 128 bits (28 powers of five in 64 bits, 25 more in 128) with a known error. When both
+  ends of what that leaves round to one double, that's it; else all digits, up to 770, are compared with what's halfway, as whole numbers of 2,624 bits on the stack. Nothing is
+  allocated for any number.
+- The tests' expected values are exact and need neither function: halves of all 2,098 binades with 0, 200, and 900 zeros after them, a digit above, and one below (bulk; 40 of them in the
+  fast set), and for any other text a comparison, digit by digit, with what's halfway to the result's neighbours.
+- A number is written from `description`'s bytes. Its `.0` needn't be looked for: whole numbers are written as `Int64`, and those too large for that have an exponent.
+- Names are compared by their bytes: `é` in one scalar and in two are two names.
+- `eraseDeadStack` made an array of zeros and then cleared it; now `secureZero` is what fills it (`InlineArray`'s `initializingWith:`): one `memset_s` of 16,384 bytes at the
+  frame's end, in the disassembly too. `SecretScan --strict` finds what it found before in every operation once it's over.
+
 ## 2026-12-25: JSON read from an index (`BytesJSON`, `JSONBenchmarks`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
 
 A reader after simdjson's: an index of the text's tokens, 64 bytes at a time, and the values built from it. Baseline `json-index`; "byte by byte" is the module's
@@ -51,10 +125,10 @@ The portable build (`./bench portable`: no lookups, no PMULL): 53, 36, 54, 74, a
   through generic code that wasn't specialized, a metadata lookup per array; `reserveCapacity` and `append` are specialized.
 - UTF-8 is validated once for the whole text; strings are then copied without validation.
 - Numbers: eight digits a step (`RawSpan.asciiDigitRun(at:)`), then one operation on two exact doubles (Clinger; digits up to 2^53, 10^±22), or for 19 digits and
-  10^±27, an exact 128-bit product or quotient rounded once; the standard library reads the rest. The tests compare all three with it bit by bit.
+  10^±27, an exact 128-bit product or quotient rounded once. (The standard library read the rest; since then it reads none: the section above.)
 - A text that's wrong is read again byte by byte (`JSONScalarReader`, the first form) to say what stands first in it: an error costs both readings.
-- Writing: the next byte to escape is found 16 at a time (`firstByteOffset(where:)`), what's before it copied together. Numbers are as they were:
-  `Double.description`, a string each.
+- Writing: the next byte to escape is found 16 at a time (`firstByteOffset(where:)`), what's before it copied together. Numbers are
+  `Double.description`, a string each (its bytes since the section above).
 - Allocations for a value: 6 for 301 bytes, 80 for 8 KB (`Thresholds/JSONBenchmarks.*`); escaping into an array with room, none.
 - The tests found one wrong number in the first form of this: `0e27` (the integer path shifts out leading zeros, and 0 has nothing else).
 

@@ -14,7 +14,8 @@ import Testing
     static let set = "native7z-zstd"
     static let coders = ["zstd", "brotli", "lz4"]
     static let extracted: [(name: String, password: String?)] = coders.flatMap { coder in
-        [(coder, nil), ("\(coder)-nonsolid", nil), ("\(coder)-aes", Fixtures.password), ("\(coder)-bcj", nil), ("\(coder)-small", nil)]
+        [(coder, nil), ("\(coder)-nonsolid", nil), ("\(coder)-aes", Fixtures.password), ("\(coder)-bcj", nil), ("\(coder)-small", nil), ("\(coder)-sizes", nil),
+         ("\(coder)-aes-bcj", Fixtures.password), ("\(coder)-aes-sizes", Fixtures.password)]
     } + [("zstd-max", nil), ("brotli-max", nil), ("lz4-single", nil)]
 
     static func path(_ name: String) throws -> FilePath { try FilePath(TestData.file(set: set, name: "\(name).7z").path(percentEncoded: false)) }
@@ -34,8 +35,8 @@ import Testing
     }
 
     /// Volumes and tiny parts: headers, chunks, and frames cut anywhere, in chunks decoded apart and in one stream.
-    @Test(arguments: extracted.map(\.name), [777, 70_001]) func inParts(name: String, size: Int) async throws {
-        let password = name.hasSuffix("aes") ? Fixtures.password : nil
+    @Test(arguments: extracted, [777, 70_001]) func inParts(fixture: (name: String, password: String?), size: Int) async throws {
+        let (name, password) = fixture
         let file = try MappedFile(path: Self.path(name))
         try await SplitTests.check(SplitTests.parts(file, size: size), like: Self.archive(name, password: password), password: password, contents: false, "\(name), \(size)")
     }
@@ -59,9 +60,9 @@ import Testing
         }
     }
 
-    /// Brotli's and LZ4's chunks decode apart; one frame, an unmarked one, and what's behind another coder don't.
+    /// Brotli's and LZ4's chunks decode apart; behind 7zAES or before a filter too; one frame and an unmarked one don't.
     @Test func runs() throws {
-        for (name, isSplit) in [("large-brotli", true), ("large-lz4", true), ("large-zstd", false), ("lz4-single", false), ("brotli-aes", false), ("lz4-bcj", false)] {
+        for (name, isSplit) in [("large-brotli", true), ("large-lz4", true), ("large-zstd", false), ("lz4-single", false), ("brotli-aes", true), ("lz4-bcj", true)] {
             let counts = try Self.archive(name, password: name.hasSuffix("aes") ? Fixtures.password : nil).independentRunCounts()
             #expect(counts.contains { $0 > 1 } == isSplit, "\(name): \(counts)")
         }

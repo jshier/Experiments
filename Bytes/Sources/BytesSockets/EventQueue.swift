@@ -39,15 +39,22 @@ public struct EventQueue: ~Copyable {
     /// Readable while there are events, for whoever waits with `poll` or another queue.
     public var pollDescriptor: Int32 { descriptor }
 
-    /// `nil` when the process has no descriptor left.
+    /// `nil` with `errno`: when the process has no descriptor left.
     public init?() {
-        descriptor = kqueue()
-        unsafe events = Array(repeating: Self.event(0, 0, 0), count: 64)
-        guard descriptor >= 0 else { return nil }
+        // (Not in `descriptor` until all is well: `deinit` would close what isn't one, and `errno` would tell of that.)
+        let queue = kqueue()
+        guard queue >= 0 else { return nil }
         // At once, not with the first wait: a wake before that would find nothing to wake, and be lost.
         var event = unsafe Self.event(0, EVFILT_USER, EV_ADD | EV_CLEAR)
         // Unsafe: `kevent` reads one change. Safe: it's given one.
-        guard unsafe kevent(descriptor, &event, 1, nil, 0, nil) == 0 else { return nil }
+        guard unsafe kevent(queue, &event, 1, nil, 0, nil) == 0 else {
+            let error = errno
+            close(queue)
+            errno = error
+            return nil
+        }
+        descriptor = queue
+        unsafe events = Array(repeating: Self.event(0, 0, 0), count: 64)
     }
 
     deinit { close(descriptor) }
