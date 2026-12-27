@@ -24,8 +24,7 @@ let scryptKnownAnswer14: [UInt8] = [
 /// A 32-byte scrypt key, allocating its scratch: setups' reference.
 func scryptKey(_ password: [UInt8], _ salt: [UInt8], cost: Int, parallelism: Int) -> [UInt8] {
     var key = [UInt8](repeating: 0, count: 32)
-    var span = key.mutableSpan
-    var bytes = MutableRawSpan(mutating: &span)
+    var bytes = key.mutableBytes
     try! Scrypt.deriveKey(password: password.span.bytes, salt: salt.span.bytes, cost: cost, blockSize: 8, parallelism: parallelism, into: &bytes)
     return key
 }
@@ -49,10 +48,8 @@ func registerScryptBenchmarks() {
         var scratchKey = [UInt8](repeating: 0, count: 32)
         Benchmark("scrypt N=2^\(log2N) r=8 p=1: Bytes, scratch", configuration: configuration) { benchmark in
             for _ in benchmark.scaledIterations {
-                var keySpan = scratchKey.mutableSpan
-                var keyBytes = MutableRawSpan(mutating: &keySpan)
-                var scratchSpan = scryptScratch.mutableSpan
-                var scratchBytes = MutableRawSpan(mutating: &scratchSpan)
+                var keyBytes = scratchKey.mutableBytes
+                var scratchBytes = scryptScratch.mutableBytes
                 try! Scrypt.deriveKey(password: password.span.bytes, salt: salt.span.bytes, cost: n, blockSize: 8, parallelism: 1,
                                       scratch: &scratchBytes, into: &keyBytes)
             }
@@ -60,10 +57,8 @@ func registerScryptBenchmarks() {
         } setup: {
             if scryptScratch.count < needed { scryptScratch = [UInt8](repeating: 0, count: needed) }
             if log2N == 14 {
-                var keySpan = scratchKey.mutableSpan
-                var keyBytes = MutableRawSpan(mutating: &keySpan)
-                var scratchSpan = scryptScratch.mutableSpan
-                var scratchBytes = MutableRawSpan(mutating: &scratchSpan)
+                var keyBytes = scratchKey.mutableBytes
+                var scratchBytes = scryptScratch.mutableBytes
                 try! Scrypt.deriveKey(password: password.span.bytes, salt: salt.span.bytes, cost: n, blockSize: 8, parallelism: 1,
                                       scratch: &scratchBytes, into: &keyBytes)
                 precondition(scratchKey == scryptKnownAnswer14, "scrypt: wrong result")
@@ -74,8 +69,7 @@ func registerScryptBenchmarks() {
         var allocatingKey = [UInt8](repeating: 0, count: 32)
         Benchmark("scrypt N=2^\(log2N) r=8 p=1: Bytes, allocating", configuration: configuration) { benchmark in
             for _ in benchmark.scaledIterations {
-                var keySpan = allocatingKey.mutableSpan
-                var keyBytes = MutableRawSpan(mutating: &keySpan)
+                var keyBytes = allocatingKey.mutableBytes
                 try! Scrypt.deriveKey(password: password.span.bytes, salt: salt.span.bytes, cost: n, blockSize: 8, parallelism: 1,
                                       into: &keyBytes)
             }
@@ -92,20 +86,16 @@ func registerScryptBenchmarks() {
         var scratch: [UInt8] = []
         Benchmark("scrypt N=2^14 r=8 p=4: Bytes, \(lanes) lanes", configuration: configuration) { benchmark in
             for _ in benchmark.scaledIterations {
-                var keySpan = key.mutableSpan
-                var keyBytes = MutableRawSpan(mutating: &keySpan)
-                var scratchSpan = scratch.mutableSpan
-                var scratchBytes = MutableRawSpan(mutating: &scratchSpan)
+                var keyBytes = key.mutableBytes
+                var scratchBytes = scratch.mutableBytes
                 try! Scrypt.deriveKey(password: password.span.bytes, salt: salt.span.bytes, cost: 1 << 14, blockSize: 8, parallelism: 4,
                                       lanes: lanes, scratch: &scratchBytes, into: &keyBytes)
             }
             blackHole(key[0])
         } setup: {
             scratch = [UInt8](repeating: 0, count: try! Scrypt.scratchByteCount(cost: 1 << 14, blockSize: 8, parallelism: 4, lanes: lanes))
-            var keySpan = key.mutableSpan
-            var keyBytes = MutableRawSpan(mutating: &keySpan)
-            var scratchSpan = scratch.mutableSpan
-            var scratchBytes = MutableRawSpan(mutating: &scratchSpan)
+            var keyBytes = key.mutableBytes
+            var scratchBytes = scratch.mutableBytes
             try! Scrypt.deriveKey(password: password.span.bytes, salt: salt.span.bytes, cost: 1 << 14, blockSize: 8, parallelism: 4,
                                   lanes: lanes, scratch: &scratchBytes, into: &keyBytes)
             precondition(key == scryptKey(password, salt, cost: 1 << 14, parallelism: 4), "scrypt: wrong result")
@@ -117,10 +107,8 @@ func registerScryptBenchmarks() {
     var smallScratch: [UInt8] = [] // Made by setup.
     Benchmark("Allocations:Scrypt_N1024_r8_p2_scratch", configuration: allocationConfiguration) { benchmark in
         for _ in benchmark.scaledIterations {
-            var keySpan = smallKey.mutableSpan
-            var keyBytes = MutableRawSpan(mutating: &keySpan)
-            var scratchSpan = smallScratch.mutableSpan
-            var scratchBytes = MutableRawSpan(mutating: &scratchSpan)
+            var keyBytes = smallKey.mutableBytes
+            var scratchBytes = smallScratch.mutableBytes
             try! Scrypt.deriveKey(password: password.span.bytes, salt: salt.span.bytes, cost: 1 << 10, blockSize: 8, parallelism: 2,
                                   scratch: &scratchBytes, into: &keyBytes)
         }

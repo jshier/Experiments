@@ -104,8 +104,7 @@ public enum AEASignature {
                 throw .incorrectKey("signature")
             }
             var field = InlineArray<128, UInt8>(repeating: 0)
-            var fieldSpan = field.mutableSpan
-            var output = MutableRawSpan(mutating: &fieldSpan)
+            var output = field.mutableBytes
             signatureKey.crypt(stored.extracting(0..<128), into: &output)
             parsed = try? P256.Signature(derRepresentation: field.span.bytes, allowingZeroPadding: true)
         } else {

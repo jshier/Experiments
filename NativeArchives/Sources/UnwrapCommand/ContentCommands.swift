@@ -342,8 +342,8 @@ extension Unwrap.List {
         case .other: "other"
         }
         line.append("kind", .string(kind))
-        if let size = item.size { line.append("size", .integer(Int64(size))) }
-        if let stored = item.storedSize { line.append("storedSize", .integer(Int64(stored))) }
+        if let size = item.size { line.append("size", size) }
+        if let stored = item.storedSize { line.append("storedSize", stored) }
         if let time = item.modificationTime {
             let date = Date(timeIntervalSince1970: Double(time.seconds) + Double(time.nanoseconds) / 1e9)
             line.append("modified", .string(date.formatted(.iso8601)))
@@ -351,7 +351,7 @@ extension Unwrap.List {
         if let mode = item.mode { line.append("mode", .string("0\(String(mode, radix: 8))")) }
         if let target = item.linkTarget { line.append("target", .string(target.description)) }
         if item.isEncrypted { line.append("encrypted", true) }
-        return JSONValue.object(line).text()
+        return JSONValue.object(line).json()
     }
 }
 

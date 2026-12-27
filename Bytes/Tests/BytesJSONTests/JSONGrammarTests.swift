@@ -111,7 +111,7 @@ private struct Comparison: ~Copyable {
     mutating func check(_ text: [UInt8]) {
         let grammar = Grammar(text), bytes = text.span.bytes
         var isRead = false, isSame = true
-        let indexed = JSONValue(indexing: bytes, maximumDepth: 1000, maximumValueCount: .max, invalidText: .rejected)
+        let indexed = JSONValue(visiting: bytes, maximumDepth: 1000, maximumValueCount: .max, invalidText: .rejected)
         // (Values deeper than that take more of a thread's stack than there is.)
         if grammar.depth <= 200 {
             let scanned = try? JSONValue(scanning: bytes, maximumDepth: 1000, maximumValueCount: .max, invalidText: .rejected)
@@ -269,8 +269,7 @@ private struct Pieces {
         #expect(comparison.problems.isEmpty)
     }
 
-    /// (On a thread with a stack for it: what's wrong with a text, a reader finds that takes 3 KB a level in a debug build.)
-    @Test(.ownThreads(timeLimit: .minutes(2)), arguments: [999, 1000, 1001]) func `the deepest there is`(_ depth: Int) throws {
+    @Test(arguments: [999, 1000, 1001]) func `the deepest there is`(_ depth: Int) throws {
         let text = Array((String(repeating: "[", count: depth) + String(repeating: "]", count: depth)).utf8)
         var reader = JSONReader(maximumDepth: 1000)
         if depth <= 1000 {
@@ -280,6 +279,14 @@ private struct Pieces {
             #expect(throws: BytesError.limitExceeded) { try JSONReader.validate(text.span.bytes, maximumDepth: 1000) }
             #expect(throws: BytesError.limitExceeded) { _ = try reader.read(text.span.bytes) }
         }
+    }
+
+    /// A text deeper than any stack is checked all the same; a value of one isn't made, whatever is asked for.
+    @Test func `deeper than a stack`() throws {
+        let text = Array((String(repeating: "[", count: 100_000) + String(repeating: "]", count: 100_000)).utf8)
+        try JSONReader.validate(text.span.bytes, maximumDepth: .max)
+        #expect(throws: BytesError.insufficientData) { try JSONReader.validate(text.span.bytes.extracting(..<150_000), maximumDepth: .max) }
+        #expect { try JSONValue(json: text, maximumDepth: .max) } throws: { ($0 as? JSONReadingError)?.reason == .text(.limitExceeded) && ($0 as? JSONReadingError)?.offset == 1000 }
     }
 
     /// Escapes far apart and close together, before and after the 64 bytes that are looked at at once, in a text that goes on and one that ends.
@@ -293,7 +300,7 @@ private struct Pieces {
                         let string = parts.joined(separator: character), escaped = parts.joined(separator: escape)
                         for end in ["\"]", "\"" + String(repeating: " ", count: 90) + "]"] {
                             let text = Array("[\"\(escaped)\(end)".utf8)
-                            guard try JSONValue(parsing: text.span.bytes) == [.string(string)], try reader.read(text.span.bytes).value == [.string(string)] else {
+                            guard try JSONValue(json: text.span.bytes) == [.string(string)], try reader.read(text.span.bytes).value == [.string(string)] else {
                                 Issue.record("\(escape) at \(first) and \(second) after it")
                                 return
                             }
@@ -310,7 +317,7 @@ private struct Pieces {
             for count in 0..<40 {
                 let string = String(repeating: "y", count: count % 3) + String(repeating: character, count: count)
                 for (before, after) in [("[", "]"), ("[", ",1,2,3,4,5,6,7,8,9]"), ("[ \"\\n\", ", "]"), (String(repeating: " ", count: 60) + "[", "]")] {
-                    let text = Array("\(before)\"\(string)\"\(after)".utf8), values = try #require(JSONValue(parsing: text.span.bytes).array)
+                    let text = Array("\(before)\"\(string)\"\(after)".utf8), values = try #require(JSONValue(json: text.span.bytes).array)
                     let read = values[before.contains("n") ? 1 : 0].string
                     #expect(read == string)
                     // Its own representation, too: a string that's equal but isn't the library's own would show here.
@@ -324,7 +331,7 @@ private struct Pieces {
     @Test func `names that repeat`() throws {
         let names = (0..<600).map { "the_first_part_\(String(repeating: "\($0 % 7)", count: $0 % 40))_and_the_last" }
         let text = Array(("[" + names.map { "{\"\($0)\":1,\"another_name_that_is_long\":2}" }.joined(separator: ",") + "]").utf8)
-        let values = try #require(JSONValue(parsing: text.span.bytes).array)
+        let values = try #require(JSONValue(json: text.span.bytes).array)
         #expect(values.compactMap { $0.object?.members.first?.name } == names)
         #expect(values.allSatisfy { $0["another_name_that_is_long"] == 2 })
     }
@@ -372,7 +379,7 @@ private struct Pieces {
         }
         for _ in 0..<500 {
             let numbers = (0..<1000).map { _ in number() }, text = Array("[\(numbers.joined(separator: ","))]".utf8)
-            let values = try #require(JSONValue(parsing: text.span.bytes).array)
+            let values = try #require(JSONValue(json: text.span.bytes).array)
             for (number, value) in zip(numbers, values) {
                 let isRight = switch value {
                 case let .integer(integer): Int64(number) == integer

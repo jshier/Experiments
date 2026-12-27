@@ -55,8 +55,7 @@ func counterModeMatches(_ aes: BytesCrypto.AES, _ input: [UInt8], _ output: [UIn
 @inline(__always)
 func into32(_ body: (inout MutableRawSpan) -> Void) -> InlineArray<32, UInt8> {
     var result = InlineArray<32, UInt8>(repeating: 0)
-    var span = result.mutableSpan
-    var raw = MutableRawSpan(mutating: &span)
+    var raw = result.mutableBytes
     body(&raw)
     return result
 }
@@ -91,8 +90,7 @@ func registerPrimitiveBenchmarks() {
         var hash = BytesCrypto.SHA512()
         hash.update(f.message.span.bytes)
         var digest = InlineArray<64, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = digest.mutableBytes
         hash.finalize(into: &raw)
         return digest
     }
@@ -191,8 +189,7 @@ func registerPrimitiveBenchmarks() {
             var copy = mac
             copy.update(f.message.span.bytes)
             var tag = InlineArray<20, UInt8>(repeating: 0)
-            var span = tag.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = tag.mutableBytes
             copy.finalize(into: &raw)
             blackHole(tag[0])
         }
@@ -202,8 +199,7 @@ func registerPrimitiveBenchmarks() {
         var mac = BytesCrypto.HMAC<SHA1>(key: f.key.span.bytes)
         mac.update(f.message.span.bytes)
         var tag = InlineArray<20, UInt8>(repeating: 0)
-        var span = tag.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = tag.mutableBytes
         mac.finalize(into: &raw)
         let reference = Array(CryptoKit.HMAC<Insecure.SHA1>.authenticationCode(for: f.data, using: SymmetricKey(data: f.key)))
         precondition((0..<20).map { tag[$0] } == reference, "HMAC-SHA1: wrong result")
@@ -230,8 +226,7 @@ func registerPrimitiveBenchmarks() {
             let cipher = f[keyPath: aes]
             for _ in benchmark.scaledIterations {
                 var counter = BytesCrypto.AES.Counter(littleEndianFrom: 1)
-                var span = output.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = output.mutableBytes
                 cipher.counterMode(f.message.span.bytes, into: &raw, counter: &counter)
             }
             blackHole(output[0])
@@ -239,8 +234,7 @@ func registerPrimitiveBenchmarks() {
             let f = fixture.value
             output = [UInt8](repeating: 0, count: f.message.count)
             var counter = BytesCrypto.AES.Counter(littleEndianFrom: 1)
-            var span = output.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = output.mutableBytes
             f[keyPath: aes].counterMode(f.message.span.bytes, into: &raw, counter: &counter)
             precondition(counterModeMatches(f[keyPath: aes], f.message, output), "AES-CTR: wrong result")
         }
@@ -276,8 +270,7 @@ func registerPrimitiveBenchmarks() {
             let cipher = f[keyPath: aes]
             for _ in benchmark.scaledIterations {
                 var decryptor = BytesCrypto.AES.CBCDecryptor(cipher, iv: iv.span.bytes)
-                var span = output.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = output.mutableBytes
                 decryptor.decrypt(f.message.span.bytes, into: &raw)
             }
             blackHole(output[0])
@@ -285,8 +278,7 @@ func registerPrimitiveBenchmarks() {
             let f = fixture.value
             output = [UInt8](repeating: 0, count: f.message.count)
             var decryptor = BytesCrypto.AES.CBCDecryptor(f[keyPath: aes], iv: iv.span.bytes)
-            var span = output.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = output.mutableBytes
             decryptor.decrypt(f.message.span.bytes, into: &raw)
             #if canImport(CommonCrypto)
             let key = bits == 128 ? f.key : f.key256
@@ -317,8 +309,7 @@ func registerPrimitiveBenchmarks() {
         for _ in benchmark.scaledIterations {
             for start in stride(from: 0, to: f.message.count, by: 64) {
                 decryptor.reset(iv: ivBlock)
-                var span = output.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = output.mutableBytes
                 decryptor.decrypt(f.message.span.bytes.extracting(start..<(start + 64)), into: &raw)
             }
         }
@@ -349,16 +340,14 @@ func registerPrimitiveBenchmarks() {
     Benchmark("PBKDF2-HMAC-SHA1 x1000, 34 bytes: Bytes") { benchmark in
         let f = fixture.value
         for _ in benchmark.scaledIterations {
-            var span = derived.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = derived.mutableBytes
             PBKDF2.deriveKey(SHA1.self, password: f.password.span.bytes, salt: f.salt.span.bytes, iterations: 1000, into: &raw)
         }
         blackHole(derived[0])
     } setup: {
         let f = fixture.value
         derived = [UInt8](repeating: 0, count: 34)
-        var span = derived.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = derived.mutableBytes
         PBKDF2.deriveKey(SHA1.self, password: f.password.span.bytes, salt: f.salt.span.bytes, iterations: 1000, into: &raw)
         #if canImport(CommonCrypto)
         precondition(derived == commonCryptoPBKDF2SHA1(f.password, f.salt, iterations: 1000, count: 34), "PBKDF2: wrong result")

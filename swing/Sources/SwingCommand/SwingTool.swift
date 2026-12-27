@@ -5,6 +5,9 @@ internal import SwingCore
 
 /// The program: a command line in, an exit code out.
 package enum SwingTool {
+    /// The release's (`Tools/release-cli` asks the program for it).
+    package static let version = "1.0.0"
+
     /// Runs the command line and ends the process.
     package static func main() -> Never {
         // Unsafe: C's text. Safe: it ends in a zero, and is copied.
@@ -16,6 +19,12 @@ package enum SwingTool {
             let options = try Options.parsed(arguments.options)
             switch arguments.end {
             case .complete: break
+            case .help:
+                put(Help.text(program), STDOUT_FILENO)
+                exit(EX_OK)
+            case .version:
+                put("swing \(version)\n", STDOUT_FILENO)
+                exit(EX_OK)
             case let .failure(failure): throw failure
             case let .unreadable(message):
                 complain("\(program): \(message)\n\(Arguments.usage(program))")
@@ -49,7 +58,29 @@ package enum SwingTool {
 
     static func put(_ bytes: [UInt8], _ descriptor: Int32) {
         var written = 0
-        while written < bytes.count { if ![0, EINTR].contains(write(bytes, from: &written, to: descriptor)) { return } }
+        while written < bytes.count {
+            switch write(bytes, from: &written, to: descriptor) {
+            case 0, EINTR: break
+            case EAGAIN: _ = waitForRoom(in: descriptor)
+            default: return
+            }
+        }
+    }
+
+    /// Waits until a descriptor that somebody has set not to block takes more, as a write to any other does.
+    ///
+    /// (`/sbin/ping` doesn't, and loses what doesn't fit.)
+    ///
+    /// - Parameter signals: A queue whose events end the wait too, one that came before it as well.
+    /// - Returns: Whether that has any.
+    static func waitForRoom(in descriptor: Int32, orSignalIn signals: Int32 = -1) -> Bool {
+        // (`poll` leaves out a descriptor below 0.)
+        var entries = [pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0), pollfd(fd: signals, events: Int16(POLLIN), revents: 0)]
+        // Unsafe: `poll` reads and writes the entries. Safe: it's given their number.
+        guard unsafe poll(&entries, nfds_t(entries.count), -1) > 0 else { return false }
+        // (Some devices can't be waited for: `/dev/tty` by that name.)
+        if entries[0].revents & Int16(POLLNVAL) != 0 { usleep(10000) }
+        return entries[1].revents != 0
     }
 
     /// Writes as many bytes as go at once.
@@ -251,9 +282,15 @@ struct PingRun: ~Copyable {
         var written = 0
         while written < text.count {
             let error = SwingTool.write(text, from: &written, to: STDERR_FILENO)
-            if error == EINTR { takeSignals() }
-            if error != 0, error != EINTR || stopCount > 0 { return }
+            if hasWaited(after: error, STDERR_FILENO) ? stopCount > 0 : error != 0 { return }
         }
+    }
+
+    /// Takes the signals that ended a write, or waits for room or for one where there was none; any other error is for the caller.
+    private mutating func hasWaited(after error: Int32, _ descriptor: Int32) -> Bool {
+        guard error == EINTR || error == EAGAIN else { return false }
+        if error == EINTR || SwingTool.waitForRoom(in: descriptor, orSignalIn: signals.pollDescriptor) { takeSignals() }
+        return true
     }
 
     /// Writes what there is to say.
@@ -265,10 +302,12 @@ struct PingRun: ~Copyable {
         // (Two arrays that take turns: neither is copied, and neither made anew.)
         swap(&output, &session.output)
         var written = 0, isRead = true
-        while written < output.count, isRead {
+        while written < output.count {
             let error = SwingTool.write(output, from: &written, to: STDOUT_FILENO)
-            if error == EINTR { takeSignals() } else { isRead = error != EPIPE }
-            if error != 0, error != EINTR { break }
+            guard error == 0 || hasWaited(after: error, STDOUT_FILENO) else {
+                isRead = error != EPIPE
+                break
+            }
         }
         output.removeAll(keepingCapacity: true)
         return isRead

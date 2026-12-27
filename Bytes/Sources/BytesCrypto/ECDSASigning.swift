@@ -47,8 +47,7 @@ struct DeterministicNonces<Scalar: NonceScalar, H: HashFunction, let capacity: I
         var octets = InlineArray<capacity, UInt8>(repeating: 0)
         defer { secureZero(&octets) }
         do {
-            var span = octets.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = octets.mutableBytes
             digest.write(bigEndianTo: &raw, at: 0)
         }
         let h = octets.span.bytes.extracting(first: Scalar.byteCount)
@@ -73,8 +72,7 @@ struct DeterministicNonces<Scalar: NonceScalar, H: HashFunction, let capacity: I
 
     /// Finishes a MAC keyed with K (or holding x) into `output`, and clears the MAC's states.
     static func finish(_ mac: inout HMAC<H>, into output: inout InlineArray<64, UInt8>) {
-        var span = output.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = output.mutableBytes
         mac.finalize(into: &raw)
         mac.wipe()
     }
@@ -122,8 +120,7 @@ extension ECPrivateKeyCore {
         hash.update(message)
         var digest = InlineArray<64, UInt8>(repeating: 0)
         do {
-            var span = digest.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = digest.mutableBytes
             hash.finalize(into: &raw)
         }
         return signature(
@@ -218,8 +215,7 @@ extension ECPrivateKeyCore {
         for _ in 0..<count {
             let k = nonces.next()
             var bytes = [UInt8](repeating: 0, count: C.byteCount)
-            var span = bytes.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = bytes.mutableBytes
             k.write(bigEndianTo: &raw, at: 0)
             sequence.append(bytes)
         }

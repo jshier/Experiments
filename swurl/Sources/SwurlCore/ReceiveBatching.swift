@@ -13,7 +13,7 @@ extension TransferInfo {
 
 extension Connection {
     /// Whether receives may wait for more than there is: the socket's bytes are this connection's own TLS, and none wait here already.
-    private var mayBatch: Bool { proxyTLS == nil && tunnel == nil && !hasEarlyAnswer && !hasWholeRecord }
+    var mayBatch: Bool { proxyTLS == nil && tunnel == nil && !hasEarlyAnswer && !hasWholeRecord }
 
     /// How many bytes the next receive should wait for, when `expected` more are sure to come; 1 for any.
     func receiveMark(expecting expected: Int, assumedRate: Int) -> Int {

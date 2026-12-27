@@ -1,9 +1,13 @@
-import ArgumentParser
 import Bytes
+import BytesCommandLine
 import BytesCrypto
 import BytesTestSupport
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Musl)
+import Musl
+#else
+import Glibc
 #endif
 
 // Runs one of BytesCrypto's secret-handling operations many times with a chosen secret and prints what the loop
@@ -12,12 +16,24 @@ import Darwin
 // branch or loop. (Decision 3 of Writeups/Codecs-Crypto-Plan-2026-11-28.md.)
 
 @main
-struct CryptoTiming: ParsableCommand {
-    static let configuration = CommandConfiguration(
-        abstract: "Runs a BytesCrypto operation with a chosen secret, printing the instructions and cycles it retired."
-    )
+struct CryptoTiming {
+    // Read without swift-argument-parser, which a package's clients would all depend on, with the traits it asks for.
+    static let usage = """
+    Runs a BytesCrypto operation with a chosen secret, printing the instructions and cycles it retired.
+    usage: CryptoTiming OPERATION --secret SECRET [--iterations N] [--dit]
+      OPERATION       \(Operation.allCases.map(\.rawValue).joined(separator: ", "))
+      --secret        1, 2, n-1, n-2, low-ones (2^(bits-1) - 1), top (2^(bits-1)), random:SEED, or hex
+      --iterations    how many times to run the operation (1000)
+      --dit           set PSTATE.DIT (data-independent timing) around the loops, to measure what it costs
+    """
 
-    enum Operation: String, ExpressibleByArgument, CaseIterable {
+    struct UsageError: Error {
+        let message: String
+
+        init(_ message: String) { self.message = message }
+    }
+
+    enum Operation: String, CaseIterable {
         /// ECDSA signing with a given nonce k (the secret), the key fixed.
         case p256Sign = "p256-sign", p384Sign = "p384-sign"
         /// P-521: signing with a given nonce (the secret), ECDH and a public key with d the secret, the key and peer
@@ -185,17 +201,50 @@ struct CryptoTiming: ParsableCommand {
         }
     }
 
-    @Argument(help: "The operation: \(Operation.allCases.map(\.rawValue).joined(separator: ", ")).")
-    var operation: Operation
-
-    @Option(help: "The secret: 1, 2, n-1, n-2, low-ones (2^(bits-1) - 1), top (2^(bits-1)), random:SEED, or hex.")
-    var secret: String
-
-    @Option(help: "How many times to run the operation.")
+    let operation: Operation
+    let secret: String
     var iterations = 1000
-
-    @Flag(inversion: .prefixedNo, help: "Set PSTATE.DIT (data-independent timing) around the loops, to measure what it costs.")
     var dit = false
+
+    static func main() throws {
+        do {
+            try CryptoTiming(CommandLine.arguments.dropFirst())?.run()
+        } catch let error as UsageError {
+            // Unsafe: `write` reads the bytes. Safe: it's told how many there are.
+            _ = Array("Error: \(error.message)\n\(usage)\n".utf8).withUnsafeBytes { unsafe write(STDERR_FILENO, $0.baseAddress, $0.count) }
+            exit(64)
+        }
+    }
+
+    /// `nil` when asked for help, which it prints.
+    init?(_ arguments: ArraySlice<String>) throws {
+        var reader = CommandLineReader(
+            Array(arguments), [.init("secret", nil, .required), .init("iterations", nil, .required), .init("dit"), .init("no-dit"), .init("help", "h")]
+        )
+        var operation: Operation?, secret: String?
+        while let item = reader.next() {
+            switch item {
+            case let .operand(name):
+                guard operation == nil, let known = Operation(rawValue: name) else { throw UsageError("'\(name)' isn't an operation, or is a second one") }
+                operation = known
+            case let .option(option, value):
+                switch option.name {
+                case "secret": secret = value
+                case "iterations":
+                    guard let count = value.flatMap(Int.init), count >= 0 else { throw UsageError("--iterations takes a number") }
+                    iterations = count
+                case "help":
+                    print(Self.usage)
+                    return nil
+                default: dit = option.name == "dit"
+                }
+            case let .unreadable(message): throw UsageError(message)
+            }
+        }
+        guard let operation, let secret else { throw UsageError("an operation and --secret are needed") }
+        self.operation = operation
+        self.secret = secret
+    }
 
     /// The group orders, big-endian.
     static let p256Order = "FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551"
@@ -205,7 +254,7 @@ struct CryptoTiming: ParsableCommand {
     func run() throws {
         let count = operation.secretByteCount
         if operation.rsaBytes > 0 || operation.isCounting || operation.isAEADKey, secret == "n-1" || secret == "n-2" {
-            throw ValidationError("n-1 and n-2 are the curves' secrets; the RSA, hash, and AEAD operations take 1, 2, low-ones, top, random:SEED, or hex")
+            throw UsageError("n-1 and n-2 are the curves' secrets; the RSA, hash, and AEAD operations take 1, 2, low-ones, top, random:SEED, or hex")
         }
         let value = operation.rsaBytes > 0 || operation.isAEADKey
             ? try Self.secretBytes(secret, count: count, order: "")
@@ -225,7 +274,7 @@ struct CryptoTiming: ParsableCommand {
         }
         if dit { precondition(DataIndependentTiming.isSet, "PSTATE.DIT didn't set") }
         #else
-        if dit { throw ValidationError("--dit needs the HardwareCrypto trait on ARM64, on Darwin") }
+        if dit { throw UsageError("--dit needs the HardwareCrypto trait on ARM64, on Darwin") }
         #endif
         // A warm-up pass first, unmeasured: page faults and first-use costs land there, not in the counts.
         for (index, iterations) in [max(iterations / 10, 1), iterations].enumerated() {
@@ -351,15 +400,13 @@ struct CryptoTiming: ParsableCommand {
             if isGCM {
                 let gcm = AESGCM(key: key.span.bytes)
                 for _ in 0..<iterations {
-                    var span = message.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = message.mutableBytes
                     sink ^= gcm.seal(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes)[0]
                 }
             } else {
                 let chacha = ChaCha20Poly1305(key: key.span.bytes)
                 for _ in 0..<iterations {
-                    var span = message.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = message.mutableBytes
                     sink ^= chacha.seal(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes)[0]
                 }
             }
@@ -369,8 +416,7 @@ struct CryptoTiming: ParsableCommand {
             var ciphertext = [UInt8](repeating: fillByte(value), count: 64)
             let tag: InlineArray<16, UInt8>
             do {
-                var span = ciphertext.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = ciphertext.mutableBytes
                 tag = gcm.seal(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes)
             }
             var message = ciphertext
@@ -378,8 +424,7 @@ struct CryptoTiming: ParsableCommand {
                 for index in 0..<64 {
                     message[index] = ciphertext[index]
                 }
-                var span = message.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = message.mutableBytes
                 try gcm.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
                 sink ^= message[0]
             }
@@ -391,21 +436,18 @@ struct CryptoTiming: ParsableCommand {
             var message = [UInt8](repeating: fillByte(value), count: operation.messageByteCount)
             if operation.rawValue.contains("seal") {
                 for _ in 0..<iterations {
-                    var span = message.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = message.mutableBytes
                     sink ^= gcm.seal(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes)[0]
                 }
             } else {
                 var ciphertext = message
                 let tag: InlineArray<16, UInt8>
                 do {
-                    var span = ciphertext.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = ciphertext.mutableBytes
                     tag = gcm.seal(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes)
                 }
                 for _ in 0..<iterations {
-                    var span = message.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = message.mutableBytes
                     raw.copyBytes(from: ciphertext.span.bytes, toByteOffset: 0)
                     try gcm.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
                     sink ^= message[0]
@@ -420,8 +462,7 @@ struct CryptoTiming: ParsableCommand {
             var message = plaintext
             if operation.rawValue.hasSuffix("seal-key") {
                 for _ in 0..<iterations {
-                    var span = message.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = message.mutableBytes
                     raw.copyBytes(from: plaintext.span.bytes, toByteOffset: 0)
                     sink ^= isGCM
                         ? AESGCM(key: key).seal(&raw, nonce: nonce, authenticating: aad.span.bytes)[0]
@@ -432,15 +473,13 @@ struct CryptoTiming: ParsableCommand {
                 var ciphertext = plaintext
                 let tag: InlineArray<16, UInt8>
                 do {
-                    var span = ciphertext.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = ciphertext.mutableBytes
                     tag = isGCM
                         ? AESGCM(key: key).seal(&raw, nonce: nonce, authenticating: aad.span.bytes)
                         : ChaCha20Poly1305(key: key).seal(&raw, nonce: nonce, authenticating: aad.span.bytes)
                 }
                 for _ in 0..<iterations {
-                    var span = message.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = message.mutableBytes
                     raw.copyBytes(from: ciphertext.span.bytes, toByteOffset: 0)
                     if isGCM {
                         try AESGCM(key: key).open(&raw, nonce: nonce, authenticating: aad.span.bytes, tag: tag.span.bytes)
@@ -460,8 +499,7 @@ struct CryptoTiming: ParsableCommand {
             var plaintext = [UInt8](repeating: 0, count: ciphertext.count)
             for _ in 0..<iterations {
                 var chain = decryptor
-                var span = plaintext.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = plaintext.mutableBytes
                 chain.decrypt(ciphertext.span.bytes, into: &raw)
                 sink ^= plaintext[0]
             }
@@ -476,8 +514,7 @@ struct CryptoTiming: ParsableCommand {
             for _ in 0..<iterations {
                 var chain = PBKDF2.Chain<SHA256>(password: value.span.bytes, salt: salt.span.bytes)
                 chain.iterate(999)
-                var span = key.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = key.mutableBytes
                 chain.value(into: &raw)
                 sink ^= key[0]
             }
@@ -487,8 +524,7 @@ struct CryptoTiming: ParsableCommand {
             for _ in 0..<iterations {
                 var chain = PBKDF2.Chain<SHA1>(password: value.span.bytes, salt: salt.span.bytes)
                 chain.iterate(999)
-                var span = key.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = key.mutableBytes
                 chain.value(into: &raw)
                 sink ^= key[0]
             }
@@ -505,8 +541,7 @@ struct CryptoTiming: ParsableCommand {
             let message = [UInt8](repeating: 0x6D, count: 64)
             var mac = InlineArray<32, UInt8>(repeating: 0)
             for _ in 0..<iterations {
-                var span = mac.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = mac.mutableBytes
                 HMAC<SHA256>.authenticationCode(for: message.span.bytes, key: value.span.bytes, into: &raw)
                 sink ^= mac[0]
             }
@@ -514,8 +549,7 @@ struct CryptoTiming: ParsableCommand {
             let salt = [UInt8](repeating: 0x53, count: 32), info = [UInt8](repeating: 0x69, count: 10)
             var key = InlineArray<42, UInt8>(repeating: 0)
             for _ in 0..<iterations {
-                var span = key.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = key.mutableBytes
                 HKDF<SHA256>.Expander(salt: salt.span.bytes, inputKeyMaterial: value.span.bytes).expand(info: info.span.bytes, into: &raw)
                 sink ^= key[0]
             }
@@ -524,10 +558,8 @@ struct CryptoTiming: ParsableCommand {
             var scratch = try [UInt8](repeating: 0, count: Scrypt.scratchByteCount(cost: 64, blockSize: 2, parallelism: 1))
             var key = InlineArray<32, UInt8>(repeating: 0)
             for _ in 0..<iterations {
-                var scratchSpan = scratch.mutableSpan
-                var scratchRaw = MutableRawSpan(mutating: &scratchSpan)
-                var span = key.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var scratchRaw = scratch.mutableBytes
+                var raw = key.mutableBytes
                 try Scrypt.deriveKey(password: value.span.bytes, salt: salt.span.bytes, cost: 64, blockSize: 2, parallelism: 1,
                                      scratch: &scratchRaw, into: &raw)
                 sink ^= key[0]
@@ -572,8 +604,7 @@ struct CryptoTiming: ParsableCommand {
             var message = plaintext
             for _ in 0..<iterations {
                 var counter = AES.Counter(bigEndian32BitCounterIn: iv.span.bytes)
-                var span = message.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = message.mutableBytes
                 raw.copyBytes(from: plaintext.span.bytes, toByteOffset: 0)
                 AES(key: value.span.bytes).counterMode(&raw, counter: &counter)
                 sink ^= message[0]
@@ -595,8 +626,7 @@ struct CryptoTiming: ParsableCommand {
             var message = [UInt8](repeating: fillByte(value), count: 1024)
             for _ in 0..<iterations {
                 var counter = AES.Counter(bigEndian32BitCounterIn: iv.span.bytes)
-                var span = message.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = message.mutableBytes
                 aes.counterMode(&raw, counter: &counter)
                 sink ^= message[0]
             }
@@ -622,8 +652,7 @@ struct CryptoTiming: ParsableCommand {
             var output = InlineArray<200, UInt8>(repeating: 0)
             for _ in 0..<iterations {
                 sink ^= SHA3_256.hash(value.span.bytes)[0] ^ SHA3_512.hash(value.span.bytes)[0]
-                var span = output.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = output.mutableBytes
                 SHAKE256.hash(value.span.bytes, into: &raw)
                 sink ^= output[0]
             }
@@ -658,8 +687,7 @@ struct CryptoTiming: ParsableCommand {
                     var hash = SHA512()
                     hash.update(message.span.bytes)
                     var digest = InlineArray<64, UInt8>(repeating: 0)
-                    var span = digest.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = digest.mutableBytes
                     hash.finalize(into: &raw)
                     sink ^= digest[0]
                 }
@@ -682,8 +710,7 @@ struct CryptoTiming: ParsableCommand {
         var sum = UInt8(0)
         for count in [0, 16, 64, 200] {
             var message = InlineArray<200, UInt8>(repeating: 5)
-            var span = message.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = message.mutableBytes
             var used = raw._mutatingExtracting(0..<count)
             let tag = aead.seal(&used, nonce: nonce, authenticating: aad.span.bytes)
             try aead.open(&used, nonce: nonce, authenticating: aad.span.bytes, tag: tag.span.bytes)
@@ -755,7 +782,7 @@ struct CryptoTiming: ParsableCommand {
                 bytes[0] &= 0x7F // Below n.
             } else {
                 bytes = hex(name)
-                guard bytes.count == count else { throw ValidationError("a hex secret is \(count) bytes") }
+                guard bytes.count == count else { throw UsageError("a hex secret is \(count) bytes") }
             }
         }
         return bytes
@@ -841,7 +868,7 @@ extension CryptoTiming {
         if isPKCS1, value[0] == 0 {
             block = [0, 2] + [UInt8](repeating: 0xFF, count: value.count - 35) + [0] + value.suffix(32)
         }
-        guard let ciphertext = key.publicKey.publicOperation(block.span.bytes) else { throw ValidationError("the block isn't below the modulus") }
+        guard let ciphertext = key.publicKey.publicOperation(block.span.bytes) else { throw UsageError("the block isn't below the modulus") }
         for _ in 0..<iterations {
             if isPKCS1 {
                 sink ^= try UInt8(truncatingIfNeeded: key.decrypt(ciphertext.span.bytes, padding: .pkcs1v15).byteCount)

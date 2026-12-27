@@ -56,8 +56,7 @@ func decodeWithHistory(_ decoder: inout DeflateDecoder, _ input: [UInt8], into o
     decoder.reset()
     let historySize = decoder.historySize
     let span = input.span.bytes
-    var bytes = output.mutableSpan
-    var raw = MutableRawSpan(mutating: &bytes)
+    var raw = output.mutableBytes
     var consumed = 0
     var history = 0
     var total = 0

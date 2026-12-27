@@ -41,6 +41,11 @@ let macroTargets: [Target] = [
         swiftSettings: commonSettings
     ),
     .target(
+        name: "BytesJSONMacros",
+        dependencies: ["BytesJSON", "BytesMacrosPlugin"],
+        swiftSettings: strictSettings + portableSwiftSettings
+    ),
+    .target(
         name: "BytesMacros",
         dependencies: ["Bytes", "BytesMacrosPlugin"],
         swiftSettings: strictSettings + portableSwiftSettings
@@ -49,9 +54,14 @@ let macroTargets: [Target] = [
         name: "BytesMacrosTests",
         dependencies: [
             "Bytes",
+            "BytesJSON",
+            "BytesJSONMacros",
             "BytesMacros",
             "BytesMacrosPlugin",
             .product(name: "MacroTesting", package: "swift-macro-testing"),
+            // (`MacroSpec`: expansions that are only made where the conformance is missing.)
+            .product(name: "SwiftSyntaxBuilder", package: "swift-syntax"),
+            .product(name: "SwiftSyntaxMacroExpansion", package: "swift-syntax"),
         ],
         swiftSettings: commonSettings + portableSwiftSettings
     ),
@@ -84,6 +94,8 @@ let package = Package(
         .library(name: "BytesQUIC", targets: ["BytesQUIC"]),
         .library(name: "BytesAsync", targets: ["BytesAsync"]),
         .library(name: "BytesMacros", targets: ["BytesMacros"]),
+        // `@JSONRecord`: structs and enums that read themselves from JSON and write themselves as it.
+        .library(name: "BytesJSONMacros", targets: ["BytesJSONMacros"]),
         .library(name: "BytesFoundation", targets: ["BytesFoundation"]),
         .library(name: "BytesBase64", targets: ["BytesBase64"]),
         // Whole files on the calling thread, for tools whose launch pays for every library: no Foundation, System, or Dispatch.
@@ -91,6 +103,8 @@ let package = Package(
         .library(name: "FileBytes", targets: ["FileBytes"]),
         // JSON values, read and written (`JSONValue`).
         .library(name: "BytesJSON", targets: ["BytesJSON"]),
+        // JSON Lines and large arrays read over several cores.
+        .library(name: "BytesJSONAsync", targets: ["BytesJSONAsync"]),
         // Foundation's types as `JSONDecoder` reads them, for BytesJSON's `JSONTextDecoder`.
         .library(name: "BytesJSONFoundation", targets: ["BytesJSONFoundation"]),
         // Sockets on macOS: addresses, `kqueue`, batches of datagrams, deadlines, threads.
@@ -133,8 +147,6 @@ let package = Package(
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
         // `BenchmarkLimit`: five seconds a benchmark, setup included.
         .package(path: "../BytesBenchmarking"),
-        // CryptoTiming's options (benchmark already depends on it).
-        .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.8.2"),
         // Through 604 (Swift 6.4's), as TCA26, swift-case-paths, and swift-macro-testing allow it.
         .package(url: "https://github.com/swiftlang/swift-syntax", "603.0.0"..<"605.0.0"),
         .package(url: "https://github.com/pointfreeco/swift-macro-testing", from: "0.6.5"),
@@ -208,6 +220,9 @@ let package = Package(
             dependencies: ["Bytes", "BytesJSON", "BytesTestSupport", "BytesTesting"],
             swiftSettings: commonSettings + portableSwiftSettings
         ),
+        // Apart, so that BytesJSON needn't depend on concurrency.
+        .target(name: "BytesJSONAsync", dependencies: ["BytesAsync", "BytesJSON"], swiftSettings: strictSettings),
+        .testTarget(name: "BytesJSONAsyncTests", dependencies: ["BytesAsync", "BytesJSON", "BytesJSONAsync", "BytesTesting", "BytesTestSupport"], swiftSettings: commonSettings),
         // Dates, `Data`, `URL`, and `Decimal` for `JSONTextDecoder`, apart so BytesJSON needn't depend on Foundation.
         .target(name: "BytesJSONFoundation", dependencies: ["Bytes", "BytesBase64", "BytesJSON"], swiftSettings: strictSettings),
         .testTarget(name: "BytesJSONFoundationTests", dependencies: ["BytesJSON", "BytesJSONFoundation"], swiftSettings: commonSettings),
@@ -345,9 +360,9 @@ let package = Package(
             name: "CryptoTiming",
             dependencies: [
                 "Bytes",
+                "BytesCommandLine",
                 "BytesCrypto",
                 "BytesTestSupport",
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
             path: "Benchmarks/CryptoTiming",
             swiftSettings: commonSettings + portableSwiftSettings
@@ -356,8 +371,7 @@ let package = Package(
         .executableTarget(
             name: "SecretScan",
             dependencies: [
-                "Bytes", "BytesCrypto", "BytesQUIC", "BytesQUICTestSupport", "BytesTestSupport", "BytesTLS", "BytesTLSTestSupport",
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                "Bytes", "BytesCommandLine", "BytesCrypto", "BytesQUIC", "BytesQUICTestSupport", "BytesTestSupport", "BytesTLS", "BytesTLSTestSupport",
             ],
             path: "Benchmarks/SecretScan",
             swiftSettings: commonSettings + portableSwiftSettings
@@ -375,6 +389,8 @@ let package = Package(
             dependencies: [
                 "Bytes",
                 "BytesJSON",
+                "BytesJSONAsync",
+                "BytesJSONMacros",
                 "BytesTestSupport",
                 .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),

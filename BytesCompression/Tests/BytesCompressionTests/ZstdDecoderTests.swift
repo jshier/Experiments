@@ -313,6 +313,42 @@ enum ZstdFrames {
         return [UInt8(value & 0xFF), UInt8((value >> 8) & 0xFF), UInt8(value >> 16)]
     }
 
+    /// A compressed block's content: raw literals and `count` equal sequences (their codes in RLE mode, so only the extra
+    /// bits are in the bitstream).
+    ///
+    /// - Parameters:
+    ///   - literals: `count * literalLength` bytes, and what follows the last match; fewer than 4,096.
+    ///   - literalLength: At most 17.
+    ///   - offset: At least 1.
+    ///   - matchLength: 3 to 34, or 47 to 50.
+    static func sequences(count: Int, literals: [UInt8], literalLength: Int, offset: Int, matchLength: Int) -> [UInt8] {
+        precondition(count < 128 && literals.count < 4_096 && literalLength <= 17)
+        precondition(3...34 ~= matchLength || 47...50 ~= matchLength)
+        let offsetCode = (offset + 3).bitWidth - 1 - (offset + 3).leadingZeroBitCount
+        // The code's base and its extra bits: literal lengths 16 and 17 share code 16, match lengths 47 to 50 code 37.
+        let literalCode = min(literalLength, 16)
+        let matchCode = matchLength < 35 ? matchLength - 3 : 37
+        // Read from the last bit to the first: a set bit, then each sequence's offset, match, and literal bits.
+        var bits = [true]
+        func append(_ value: Int, _ width: Int) {
+            for bit in stride(from: width - 1, through: 0, by: -1) {
+                bits.append(value >> bit & 1 == 1)
+            }
+        }
+        for _ in 0..<count {
+            append(offset + 3 - 1 << offsetCode, offsetCode)
+            append(matchCode == 37 ? matchLength - 47 : 0, matchCode == 37 ? 2 : 0)
+            append(literalLength - literalCode, literalCode == 16 ? 1 : 0)
+        }
+        var stream = [UInt8](repeating: 0, count: (bits.count + 7) / 8)
+        for (index, bit) in bits.reversed().enumerated() where bit {
+            stream[index / 8] |= 1 << UInt8(index % 8)
+        }
+        let literalsHeader = little(literals.count << 4 | 1 << 2, 2) // Raw, its size in 12 bits.
+        return literalsHeader + literals
+            + [UInt8(count), 0x54, UInt8(literalCode), UInt8(offsetCode), UInt8(matchCode)] + stream
+    }
+
     /// The low 32 bits of the XXH64 of `content`, little-endian: a frame's checksum.
     static func checksum(_ content: [UInt8]) -> [UInt8] { little(XXHash64.hash(content.span.bytes), 4) }
 
@@ -391,6 +427,46 @@ struct ZstdDecoderTests {
             for (chunk, outputChunk) in [(1 << 16, 1 << 16), (999, 333)] {
                 let decoded = zstdDecodeStreaming(compressed, chunk: chunk, outputChunk: outputChunk, decoder: &decoder)
                 #expect(decoded == .success(data), "window log \(windowLog), pieces \(chunk)")
+            }
+        }
+    }
+
+    /// The copies in a wrapped window write up to 31 bytes past their end, over old history. The window has just enough
+    /// room that none of it can be reached any more (`ZstdDecoder.decodeBlock`): here blocks fill a fresh decoder's window
+    /// to exactly the byte at which it wraps, and then come short copies, each followed by a match a whole window back.
+    /// (With 32 bytes less in the window's `reserve`, this fails.)
+    @Test func copiesInAWrappedWindowKeepWhatMatchesReach() {
+        for mantissa in 0..<3 {
+            let windowSize = 1_024 + 128 * mantissa
+            for (filler, literalLength, matchLength) in [(33, 0, 17), (33, 1, 17), (33, 17, 3), (33, 17, 17), (33, 2, 49), (32, 0, 17), (40, 0, 18)] {
+                var content = SampleBytes.random(windowSize, seed: UInt64(mantissa))
+                var frame = ZstdFrames.header(contentSize: nil, fieldSize: 0, singleSegment: false, window: UInt8(mantissa))
+                frame += ZstdFrames.blockHeader(type: 0, size: windowSize, last: false) + content
+                // A byte a block, so that the window wraps as soon as it may.
+                for index in 0..<filler {
+                    frame += ZstdFrames.blockHeader(type: 0, size: 1, last: false) + [UInt8(index)]
+                    content.append(UInt8(index))
+                }
+                for block in 0..<40 {
+                    let literals = SampleBytes.random(literalLength * 5, seed: UInt64(block))
+                    let compressed = ZstdFrames.sequences(
+                        count: 5, literals: literals, literalLength: literalLength, offset: windowSize, matchLength: matchLength
+                    )
+                    frame += ZstdFrames.blockHeader(type: 2, size: compressed.count, last: block == 39) + compressed
+                    for sequence in 0..<5 {
+                        content += literals[(sequence * literalLength)..<((sequence + 1) * literalLength)]
+                        for _ in 0..<matchLength {
+                            content.append(content[content.count - windowSize])
+                        }
+                    }
+                }
+                let label = "window \(windowSize), \(filler) bytes past it, literals \(literalLength), matches \(matchLength)"
+                #expect(zstdReferenceDecompress(frame, capacity: content.count) == .decoded(content), "libzstd, \(label)")
+                for (chunk, outputChunk) in [(1 << 16, 1 << 16), (7, 5)] {
+                    var decoder = ZstdDecoder()
+                    let decoded = zstdDecodeStreaming(frame, chunk: chunk, outputChunk: outputChunk, decoder: &decoder)
+                    #expect(decoded == .success(content), "\(label), pieces \(chunk)")
+                }
             }
         }
     }

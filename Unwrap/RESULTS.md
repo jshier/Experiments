@@ -67,6 +67,32 @@ frame's 8.3 ms, but over a third of it: "Continuous zoom" below).
 - With several archives, `expand`'s published names (`X`, `X 2`) follow which finishes first, as in the app; tool rows
   count East Asian ambiguous characters as one column; off a terminal, notes come in the order archives finish.
 
+## 2026-12-26: `@DirectParsing` written again, and help made when it's shown
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4. The parser's `combined` branch at 22cff63 and at f07909c with `@DirectParsing` on every command and
+option group (`NativeArchives/ARCHITECTURE.md`, "The argument-parser branch"). Release builds with `-internalize-at-link`; user and kernel instructions of the process alone, millions, fewest of
+15 launches (so about 12 M below what `Tools/compare-runs` says of the same launch).
+
+| Launch | Before | After |
+|---|--:|--:|
+| `unwrap --version` | 58.2 | **52.3** |
+| `unwrap list x.zip` | 58.5 | **53.5** |
+| `unwrap test -q x.zip` | 58.1 | **53.5** |
+| `unwrap list --nope x.zip` (refused) | 70.8 | **55.6** |
+| `unwrap extract --help` | 75.4 | **56.5** |
+| `unwrap --generate-completion-script zsh` | 136.1 | **77.9** |
+| `swurl --version` | 43.7 | **32.2** |
+| `swurl -s -o /dev/null file://…` | 44.3 | **33.0** |
+| `swurl --nope` (refused) | 50.7 | **35.9** |
+| `swing --version` | 29.9 | **26.0** |
+| `swing -c 1 127.0.0.1` | 31.0 | **27.8** |
+| `swerf --version` | 35.5 | **30.0** |
+
+- **About 50 M of `unwrap`'s launch comes before the first argument is read** (the loader, Foundation). Parsing `list x.zip` and opening it is about 1 M more than `--version`.
+- **The other Mac's version** (2026-12-22, below) had `list` at 55.3 M, a refused line at 54.8, help at 55.6, and completions at 63.1, on the M3 Ultra: parsing costs about the same, completions more here.
+  Which of the two is faster has to be measured on one machine.
+- The same 4,416 command lines of the four tools (every option alone, with a good and a bad value, twice, each help screen, completions for three shells) give the same output and exit status before and after.
+
 ## 2026-12-22: 1.4.0's app (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, quiet)
 
 `mise run bench`, one round, the app's logged seconds: the SDK tree in 17 formats 0.155 (tar.gz) to 0.270 (tar.lz), archive-coverage's nine 0.063–0.099,

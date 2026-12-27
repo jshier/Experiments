@@ -97,8 +97,7 @@ enum WinZipAES {
     /// 2-byte password verifier, at most 66 bytes (for 256-bit keys).
     static func deriveKeys(salt: RawSpan, bits: Int, password: RawSpan) -> InlineArray<66, UInt8> {
         var derived = InlineArray<66, UInt8>(repeating: 0)
-        var span = derived.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = derived.mutableBytes
         var used = bytes._mutatingExtracting(0..<(2 * (bits / 8) + verifierSize))
         PBKDF2.deriveKey(SHA1.self, password: password, salt: salt, iterations: 1000, into: &used)
         // (Beside a thousand iterations, clearing the stack they used costs nothing.)
@@ -151,8 +150,7 @@ enum WinZipAES {
         defer { mac.wipe() }
         authenticate(ciphertext, &mac)
         var digest = InlineArray<20, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = digest.mutableBytes
         mac.finalize(into: &bytes)
         guard constantTimeEquals(digest.span.bytes.extracting(0..<macSize), tail) else {
             throw .authenticationFailed

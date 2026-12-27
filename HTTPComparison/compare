@@ -1,0 +1,18 @@
+#!/bin/bash
+# Usage: HTTPComparison/compare [ARGS…]
+#
+# Builds the references and `http-compare` in release and runs it with ARGS (`--help` lists them).
+set -euo pipefail
+cd "$(dirname "$0")"
+RUSTFLAGS="-C target-cpu=native" cargo build -j 8 --quiet --release --target-dir .build-rust --manifest-path Rust/Cargo.toml
+mkdir -p .build-zig/release
+# hparse is written for a Zig before 0.17, which made `std.meta.Int` the builtin `@Int`: nothing else of it changes.
+sed 's/std\.meta\.Int(/@Int(/' ../TestData/hparse/src/root.zig > .build-zig/hparse.zig
+(cd .build-zig/release && zig build-lib -OReleaseFast -target aarch64-macos.27.0 -mcpu=native -static --name zig_references \
+    --dep hparse -Mroot=../../Zig/hparse_references.zig -Mhparse=../hparse.zig)
+# (The package manager doesn't look at the libraries it links: without the program, it links again.)
+for library in .build-rust/release/libhttp_references.a .build-zig/release/libzig_references.a; do
+    if [[ $library -nt .build/release/http-compare ]]; then rm -f .build/release/http-compare; fi
+done
+swift build -c release -j 8 --quiet --product http-compare
+exec .build/release/http-compare "$@"

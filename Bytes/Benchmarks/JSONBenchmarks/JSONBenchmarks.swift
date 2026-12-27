@@ -20,7 +20,7 @@ struct Fixture: Sendable {
         self.text = bytes
         data = Data(bytes)
         // The fixture is JSON: `Texts` writes it, and the setup compares it with JSONSerialization's reading.
-        value = try! JSONValue(parsing: bytes.span.bytes)
+        value = try! JSONValue(json: bytes.span.bytes)
         repetitions = max(1, bytesPerIteration / bytes.count)
     }
 
@@ -137,7 +137,7 @@ struct Pieces {
 
     private mutating func add(_ value: JSONValue) {
         switch value {
-        case .null, .bool: add(value.text())
+        case .null, .bool: add(value.json())
         case let .integer(number): kinds.append((.integer, 0, 0, UInt64(bitPattern: number)))
         case let .double(number): kinds.append((.double, 0, 0, number.bitPattern))
         case let .string(text):
@@ -155,7 +155,7 @@ struct Pieces {
             add("{".utf8)
             for (index, member) in object.members.enumerated() {
                 if index > 0 { add(",".utf8) }
-                add(JSONValue.string(member.name).text())
+                add(JSONValue.string(member.name).json())
                 add(":".utf8)
                 add(member.value)
             }
@@ -229,13 +229,13 @@ let benchmarks: @Sendable () -> Void = {
             let fixture = lazy.value
             for _ in benchmark.scaledIterations {
                 for _ in 0..<fixture.repetitions {
-                    blackHole(try! JSONValue(parsing: fixture.text.span.bytes))
+                    blackHole(try! JSONValue(json: fixture.text.span.bytes))
                 }
             }
         }, setup: {
             let fixture = lazy.value
             // As Foundation reads it: its own writing of both, names sorted.
-            let written = try JSONSerialization.jsonObject(with: Data(fixture.value.text()))
+            let written = try JSONSerialization.jsonObject(with: Data(fixture.value.json()))
             precondition((written as! NSObject).isEqual(fixture.reference), "\(label): read otherwise than JSONSerialization does")
         })
         // The reader without the index, which says what's wrong with a text: the module's first form.
@@ -259,7 +259,7 @@ let benchmarks: @Sendable () -> Void = {
             let fixture = lazy.value
             for _ in benchmark.scaledIterations {
                 for _ in 0..<fixture.repetitions {
-                    blackHole(fixture.value.text())
+                    blackHole(fixture.value.json())
                 }
             }
         }, setup: { _ = lazy.value })
@@ -308,7 +308,7 @@ let benchmarks: @Sendable () -> Void = {
         }, setup: {
             var output: [UInt8] = []
             pieces.value.write(to: &output)
-            precondition(output == lazy.value.value.text(), "\(label): the pieces are another text")
+            precondition(output == lazy.value.value.json(), "\(label): the pieces are another text")
         })
     }
     // What a message costs in allocations: its arrays, each once at its size, the two stacks they are read on, and strings past 15 bytes. Growing arrays an
@@ -322,7 +322,7 @@ let benchmarks: @Sendable () -> Void = {
         Benchmark("Allocations:JSON_parse_\(name)", configuration: gates, closure: { (benchmark: Benchmark) in
             let fixture = lazy.value
             for _ in benchmark.scaledIterations {
-                blackHole(try! JSONValue(parsing: fixture.text.span.bytes))
+                blackHole(try! JSONValue(json: fixture.text.span.bytes))
             }
         }, setup: { _ = lazy.value })
     }
@@ -351,5 +351,6 @@ let benchmarks: @Sendable () -> Void = {
             output.append(jsonEscaping: text.span.bytes)
         }
     }, setup: { output.reserveCapacity(text.count * 2) })
+    registerTypes(timed: timed, gates: gates)
     BenchmarkLimit.enforce()
 }

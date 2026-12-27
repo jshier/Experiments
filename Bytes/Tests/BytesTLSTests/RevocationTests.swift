@@ -72,10 +72,10 @@ private struct World {
     /// What's trusted: the root, or other certificates.
     var trustsRoot = true, trustsMiddle = false, trustsServer = false
 
-    static func certificate(_ subject: String, _ key: P256.PrivateKey, _ serial: [UInt8], by issuer: String, _ issuerKey: P256.PrivateKey, end: String, _ extensions: [[UInt8]]) -> [UInt8] {
+    static func certificate(_ subject: String, _ key: P256.PrivateKey, _ serial: [UInt8], by issuer: String, _ issuerKey: P256.PrivateKey, start: String = "260101000000Z", end: String, _ extensions: [[UInt8]]) -> [UInt8] {
         DER.signed(DER.sequence(
             DER.element(0xA0, DER.integer([2])), DER.integer(serial), DER.ecdsaWithSHA256, DER.name(issuer),
-            DER.sequence(DER.time("260101000000Z"), DER.time(end)), DER.name(subject), key.publicKey.derRepresentation, DER.element(0xA3, DER.sequence(extensions.flatMap(\.self)))
+            DER.sequence(DER.time(start), DER.time(end)), DER.name(subject), key.publicKey.derRepresentation, DER.element(0xA3, DER.sequence(extensions.flatMap(\.self)))
         ), by: issuerKey)
     }
 
@@ -108,6 +108,28 @@ private func verdict(_ chain: [[UInt8]], _ store: TrustStore, _ lists: Revocatio
         try verifier.verify(chain: chain, host: name.span.bytes, unixTime: time)
         return nil
     } catch { return error }
+}
+
+/// How long a chain is good (what ``CertificateVerifier/verify(chain:host:unixTime:)`` returns), where each certificate of its path has other dates, the trusted one
+/// the narrowest; and where another path was tried first, to an issuer nobody trusts, whose dates are narrower still.
+struct ChainValidityTests {
+    @Test(arguments: [false, true]) func everyCertificateCounts(hasDeadEnd: Bool) throws {
+        let authority = [DER.authority, DER.keyUsage(0x06)]
+        let names = [DER.keyUsage(0x80), DER.extension(17, DER.sequence(DER.element(0x82, Array("a.test".utf8))))]
+        func middle(by issuer: String, _ key: P256.PrivateKey, start: String, end: String) -> [UInt8] {
+            World.certificate("middle", World.middleKey, [0x42], by: issuer, key, start: start, end: end, authority)
+        }
+        let server = World.certificate("server", World.serverKey, World.serial, by: "middle", World.middleKey, end: "350101000000Z", names)
+        let deadEnds = hasDeadEnd ? [
+            middle(by: "other", World.otherKey, start: "261201000000Z", end: "270201000000Z"),
+            World.certificate("other", World.otherKey, [0x43], by: "nobody", World.otherKey, start: "261201000000Z", end: "270201000000Z", authority),
+        ] : []
+        let root = World.certificate("root", World.rootKey, [0x01], by: "root", World.rootKey, start: "260301000000Z", end: "300101000000Z", authority)
+        let chain = [server] + deadEnds + [middle(by: "root", World.rootKey, start: "260101000000Z", end: "310101000000Z")]
+        let verifier = try CertificateVerifier(trustStore: TrustStore(der: [root])), host = Array("a.test".utf8)
+        // 2026-03-01 to 2030-01-01, the root's.
+        #expect(try verifier.verify(chain: chain, host: host.span.bytes, unixTime: time) == 1_772_323_200...1_893_456_000)
+    }
 }
 
 struct RevocationCase: CustomTestStringConvertible {

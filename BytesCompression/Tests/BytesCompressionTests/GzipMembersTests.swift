@@ -131,8 +131,7 @@ func feedWithHistory(_ data: [UInt8], cuts: [Int], room: Int, decoder: inout Def
     while true {
         let progress: TransformProgress
         do throws(BytesError) {
-            var span = buffer.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = buffer.mutableBytes
             progress = try decoder.decompress(data.span.bytes.extracting(consumed..<ends[piece]), into: &raw, historyCount: history)
         } catch {
             return .failure(error)

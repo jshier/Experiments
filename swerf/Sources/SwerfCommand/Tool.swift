@@ -7,8 +7,11 @@ internal import SwerfCore
 
 /// The program: a command line in, an exit code out.
 package enum SwerfTool {
-    /// iperf3's version comes along for whoever looks for it in a report.
-    package static let version = "swerf 0.1.0 (iperf \(TestSettings.protocolVersion))"
+    /// The release's (`Tools/release-cli` asks the program for it).
+    package static let version = "1.0.0"
+
+    /// Name and version, as reports have them. iperf3's version comes along for whoever looks for it there.
+    package static let title = "swerf \(version) (iperf \(TestSettings.protocolVersion))"
 
     /// `uname -a`, as iperf3 has it.
     package static let system: String = {
@@ -137,7 +140,7 @@ package enum SwerfTool {
         case .complete: return 0
         case .version:
             put("""
-            \(version)
+            \(title)
             \(system)
             Optional features available: sendfile / zerocopy, socket pacing, authentication, bind to device, support IPv4 don't fragment, POSIX threads
 

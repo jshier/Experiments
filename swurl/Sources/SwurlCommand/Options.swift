@@ -28,14 +28,16 @@ struct Ordered: Sendable {
 /// definitions the command line names; otherwise it makes every one of them at every launch (RESULTS.md, "Launching").
 /// `Arguments` sees to joined values, `--no-`, and which of several versions counts; a flag that's on unless told otherwise is
 /// declared by its `--no-` form.
+///
+/// (Only the needed definitions with `@DirectParsing`: NativeArchives/ARCHITECTURE.md,
+/// "The argument-parser branch".)
 @DirectParsing
 struct Swurl: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "swurl",
         abstract: "Transfer data to and from HTTP servers.",
         usage: "swurl [options...] <url>",
-        discussion: "Options are curl's, --no- forms of the flags included. ~/.curlrc isn't read. Exit codes are curl's too (man curl, EXIT CODES).",
-        version: SwurlTool.version
+        discussion: "Options are curl's, --no- forms of the flags included. ~/.curlrc isn't read. Exit codes are curl's too (man curl, EXIT CODES)."
     )
 
     @Argument(help: "What to request.")
@@ -90,7 +92,7 @@ struct Swurl: ParsableCommand {
     @Flag(name: [.customShort("I"), .customLong("head")], help: "Request the headers only.")
     var head = false
 
-    @Option(name: [.customShort("T"), .customLong("upload-file")], parsing: .unconditionalSingleValue, help: "A file to PUT; - is standard input.")
+    @Option(name: [.customShort("T"), .customLong("upload-file")], parsing: .unconditionalSingleValue, help: "A file to PUT; - is standard input.", completion: .file())
     var uploads: [String] = []
 
     @Option(name: [.customShort("A"), .customLong("user-agent")], parsing: .unconditional, help: "The User-Agent; empty sends none.")
@@ -121,20 +123,20 @@ struct Swurl: ParsableCommand {
     @Flag(name: .customLong("netrc-optional"), help: "The same, after a URL's, if there's such a file.")
     var netrcOptional = false
 
-    @Option(name: .customLong("netrc-file"), parsing: .unconditional, help: "The file to take them from.")
+    @Option(name: .customLong("netrc-file"), parsing: .unconditional, help: "The file to take them from.", completion: .file())
     var netrcFile: String?
 
     @Option(name: [.customShort("b"), .customLong("cookie")], parsing: .unconditionalSingleValue,
-            help: "Cookies to send ('a=b; c=d'), or a file to read them from.")
+            help: "Cookies to send ('a=b; c=d'), or a file to read them from.", completion: .file())
     var cookies: [String] = []
 
-    @Option(name: .customLong("alt-svc"), parsing: .unconditionalSingleValue, help: "A file of where else servers can be asked, kept up to date.")
+    @Option(name: .customLong("alt-svc"), parsing: .unconditionalSingleValue, help: "A file of where else servers can be asked, kept up to date.", completion: .file())
     var alternativeServices: [String] = []
 
-    @Option(name: .customLong("hsts"), parsing: .unconditional, help: "A file of hosts only asked over TLS, kept up to date.")
+    @Option(name: .customLong("hsts"), parsing: .unconditional, help: "A file of hosts only asked over TLS, kept up to date.", completion: .file())
     var hsts: String?
 
-    @Option(name: [.customShort("c"), .customLong("cookie-jar")], parsing: .unconditional, help: "Write the cookies here at the end; - is standard output.")
+    @Option(name: [.customShort("c"), .customLong("cookie-jar")], parsing: .unconditional, help: "Write the cookies here at the end; - is standard output.", completion: .file())
     var cookieJar: String?
 
     @Flag(name: [.customShort("j"), .customLong("junk-session-cookies")], help: "Drop session cookies read from a file.")
@@ -150,10 +152,10 @@ struct Swurl: ParsableCommand {
             help: "Only what changed after this date, or after this file did; with a dash before it, only what didn't.")
     var timeCondition: String?
 
-    @Option(name: .customLong("etag-compare"), parsing: .unconditional, help: "Only what no longer has the ETag in this file.")
+    @Option(name: .customLong("etag-compare"), parsing: .unconditional, help: "Only what no longer has the ETag in this file.", completion: .file())
     var etagCompare: String?
 
-    @Option(name: .customLong("etag-save"), parsing: .unconditional, help: "Write the response's ETag here; - is standard output.")
+    @Option(name: .customLong("etag-save"), parsing: .unconditional, help: "Write the response's ETag here; - is standard output.", completion: .file())
     var etagSave: String?
 
     @Flag(name: .customLong("compressed"), help: "Ask for a compressed response, and decompress it.")
@@ -240,7 +242,7 @@ struct Swurl: ParsableCommand {
     // MARK: Output
 
     @Option(name: [.customShort("o"), .customLong("output")], parsing: .unconditionalSingleValue,
-            help: "Write the body here instead of to standard output, once for each URL.", transform: Ordered.parse)
+            help: "Write the body here instead of to standard output, once for each URL.", completion: .file(), transform: Ordered.parse)
     var outputs: [Ordered] = []
 
     /// Never set: `Arguments` writes it as an `-o`, whose place among the others counts.
@@ -261,7 +263,7 @@ struct Swurl: ParsableCommand {
     @Flag(name: [.customShort("J"), .customLong("remote-header-name")], help: "With -O, use the file name the server gives.")
     var remoteHeaderName = false
 
-    @Option(name: .customLong("output-dir"), parsing: .unconditional, help: "The folder for -o and -O.")
+    @Option(name: .customLong("output-dir"), parsing: .unconditional, help: "The folder for -o and -O.", completion: .directory)
     var outputDirectory: String?
 
     /// curl's, for the files SFTP and the like make: checked, and nothing more.
@@ -292,7 +294,7 @@ struct Swurl: ParsableCommand {
     @Flag(name: [.customShort("i"), .customLong("show-headers")], help: "Show the response's headers before its body (or --include).")
     var showHeaders = false
 
-    @Option(name: [.customShort("D"), .customLong("dump-header")], parsing: .unconditional, help: "Write the response's headers here; - is standard output, % standard error.")
+    @Option(name: [.customShort("D"), .customLong("dump-header")], parsing: .unconditional, help: "Write the response's headers here; - is standard output, % standard error.", completion: .file())
     var dumpHeader: String?
 
     @Flag(name: .customLong("no-styled-output"), help: "No bold header names on a terminal.")
@@ -351,10 +353,10 @@ struct Swurl: ParsableCommand {
     @Flag(name: [.customShort("v"), .customLong("verbose")], help: "Show the connection, and the headers both ways.")
     var verbose = false
 
-    @Option(name: .customLong("trace"), parsing: .unconditional, help: ArgumentHelp("Write all that's sent and received here, as numbers and text; - is standard output, % standard error.", valueName: "file"))
+    @Option(name: .customLong("trace"), parsing: .unconditional, help: ArgumentHelp("Write all that's sent and received here, as numbers and text; - is standard output, % standard error.", valueName: "file"), completion: .file())
     var trace: String?
 
-    @Option(name: .customLong("trace-ascii"), parsing: .unconditional, help: ArgumentHelp("The same without the numbers.", valueName: "file"))
+    @Option(name: .customLong("trace-ascii"), parsing: .unconditional, help: ArgumentHelp("The same without the numbers.", valueName: "file"), completion: .file())
     var traceASCII: String?
 
     @Flag(name: .customLong("trace-time"), help: "With the time in front.")
@@ -363,10 +365,11 @@ struct Swurl: ParsableCommand {
     @Flag(name: .customLong("trace-ids"), help: "With the transfer's and the connection's numbers in front.")
     var traceIDs = false
 
-    @Option(name: .customLong("stderr"), parsing: .unconditional, help: "Write errors and progress here; - is standard output.")
+    @Option(name: .customLong("stderr"), parsing: .unconditional, help: "Write errors and progress here; - is standard output.", completion: .file())
     var standardError: String?
 
-    @Flag(name: [.customShort("V"), .customLong("show-version")], help: ArgumentHelp("The version.", visibility: .hidden))
+    /// (Not the parser's own `--version`, which says the number and nothing else.)
+    @Flag(name: [.customShort("V"), .customLong("version")], help: "Show the version, and what this one speaks.")
     var showsVersion = false
 
     // MARK: The connection
@@ -401,7 +404,7 @@ struct Swurl: ParsableCommand {
     @Option(name: .customLong("connect-to"), parsing: .unconditionalSingleValue, help: "Connect elsewhere: host:port:other:port.")
     var connectTo: [String] = []
 
-    @Option(name: .customLong("unix-socket"), parsing: .unconditional, help: "Connect through this socket.")
+    @Option(name: .customLong("unix-socket"), parsing: .unconditional, help: "Connect through this socket.", completion: .file())
     var unixSocket: String?
 
     @Flag(name: .customLong("no-keepalive"), help: "Send no TCP keepalive probes.")
@@ -526,22 +529,22 @@ struct Swurl: ParsableCommand {
     @Flag(name: [.customShort("k"), .customLong("insecure")], help: "Don't check the server's certificate.")
     var insecure = false
 
-    @Option(name: .customLong("cacert"), parsing: .unconditional, help: "The trusted roots, a PEM file (macOS's own roots).")
+    @Option(name: .customLong("cacert"), parsing: .unconditional, help: "The trusted roots, a PEM file (macOS's own unless given).", completion: .file())
     var caCertificates: String?
 
-    @Option(name: .customLong("capath"), parsing: .unconditional, help: "A folder of trusted roots, prepared with openssl rehash.")
+    @Option(name: .customLong("capath"), parsing: .unconditional, help: "A folder of trusted roots, prepared with openssl rehash.", completion: .directory)
     var caDirectory: String?
 
-    @Option(name: .customLong("crlfile"), parsing: .unconditional, help: "Check that no certificate is revoked, by the lists in this PEM file: one from every issuer.")
+    @Option(name: .customLong("crlfile"), parsing: .unconditional, help: "Check that no certificate is revoked, by the lists in this PEM file: one from every issuer.", completion: .file())
     var revocationLists: String?
 
-    @Option(name: [.customShort("E"), .customLong("cert")], parsing: .unconditional, help: "The client's certificate, a file, and :password for its key.")
+    @Option(name: [.customShort("E"), .customLong("cert")], parsing: .unconditional, help: "The client's certificate, a file, and :password for its key.", completion: .file())
     var certificate: String?
 
-    @Option(name: .customLong("cert-type"), parsing: .unconditional, help: "The certificate file's type: PEM (the default) or DER.")
+    @Option(name: .customLong("cert-type"), parsing: .unconditional, help: "The certificate file's type: PEM (the default), DER, or P12.")
     var certificateType: String?
 
-    @Option(name: .customLong("key"), parsing: .unconditional, help: "The certificate's private key, a file; without it, it's in the certificate's.")
+    @Option(name: .customLong("key"), parsing: .unconditional, help: "The certificate's private key, a file; without it, it's in the certificate's.", completion: .file())
     var privateKey: String?
 
     @Option(name: .customLong("ciphers"), parsing: .unconditional, help: ArgumentHelp("TLS 1.2's ciphers to offer, as OpenSSL lists them.", valueName: "list"))
@@ -635,7 +638,7 @@ struct Swurl: ParsableCommand {
     var noBuffer = false
 
     // (These two are used up before the parser: `ArgumentReader`.)
-    @Option(name: [.customShort("K"), .customLong("config")], parsing: .unconditional, help: "Read options from this file, one on a line; - is standard input.")
+    @Option(name: [.customShort("K"), .customLong("config")], parsing: .unconditional, help: "Read options from this file, one on a line; - is standard input.", completion: .file())
     var configuration: String?
 
     @Option(name: .customLong("variable"), parsing: .unconditional, help: "Set name=text, name@file or %NAME, for {{name}} in the value of any --expand-OPTION.")

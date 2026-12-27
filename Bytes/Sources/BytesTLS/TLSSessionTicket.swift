@@ -102,8 +102,7 @@ struct TLSTicketOffer {
         }
         let hash = transcript.hash
         let binder = binderKey.finishedKey.verifyData(transcriptHash: hash.bytes)
-        var span = hello.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = hello.mutableBytes
         raw.copyBytes(from: binder.bytes, toByteOffset: raw.byteCount &- hashByteCount)
     }
 }

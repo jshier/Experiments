@@ -6,6 +6,50 @@ M1 Max (8 performance and 2 efficiency cores), macOS 27.2, Swift 6.4 (Xcode 27.3
 HTTP/3 traffic as HTTP/1 heads: 401 requests, 580 B average; 383 responses, 953 B average). References: picohttpparser
 (dd573d8) and llhttp (release 9.4.4), built -O3 with NDEBUG from `Tools/test-data fetch picohttpparser llhttp`.
 
+## 2026-12-27: every hot path against the fastest libraries (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+What was slower than some library in the first comparison (`../HTTPComparison/RESULTS.md`), and everything on the way. Cycles, with instructions in parentheses, the least of 9 to 15 interleaved rounds of `../HTTPComparison` or of a program with the old and the new sources in it, while other builds ran: cycles and instructions hold then, times don't.
+
+| Work | Before | After | The fastest other |
+|---|--:|--:|--:|
+| HTTP/2 client: an exchange | 1,003 (6,530) | **706** (4,766) | cursed-http 746 |
+| HTTP/2: a 16 KB DATA frame received | 61 (422) | 28 (159) | cursed-http 27.5 (148) |
+| HTTP/2: a 16 KB DATA frame sent | 52 (345) | **49** (334) | nghttp2 97 |
+| HTTP/3 client: an exchange | 960 (6,349) | **842** (5,583) | nghttp3 1,767 (10,134) |
+| HTTP/3: the same with a dynamic table | 983 (6,272) | **871** (5,563) | nghttp3 1,555 (8,787) |
+| HTTP/3: a 16 KB DATA frame received | 60 (411) | **31.5** (109) | nghttp3 37.1 (199) |
+| HPACK, 401 requests written from text | 2,018 | **765** | nghttp2 1,286 |
+| HPACK, 383 responses written from text | 2,828 | **1,330** | nghttp2 3,215 |
+| QPACK, 401 requests from text | 2,466 | **1,152** | cursed-http 1,492 |
+| QPACK, 383 responses from text | 3,318 | **1,722** | cursed-http 2,402 |
+| Chunked body: chunks of 64 B; 1 KB; 4 KB | 11.1; 11.9; 11.6 | **6.8; 8.4; 7.3** | httparse's size loop alone 16; 24; 22 |
+| Chunks of 16 B to 4 KB, varied | 52.7 | 36.6 (89) | httparse's size loop alone 31.4 (97), llhttp 77 |
+| Response heads, 383 | 434 (2,110) | **371** (1,755) | cursed-http 371–436 |
+| Request heads, 401 | 267 | **234** | cursed-http 278 |
+| Request heads, top 1,000 sites (3,533) | 692 | **623** | cursed-http 771 |
+| Response heads, top 1,000 sites (2,054) | 1,068 | **961** | cursed-http 988 |
+| A URL, the usual kind | 529 | **161** | ada 246 |
+| `Priority` | 86 | **50** (9 with `HTTPPriority(parsing:)`) | libsfv 69 |
+| A structured dictionary; a list | 602; 428 | **404; 297** | libsfv 613; 398 |
+
+(The heads' rows are from the old and the new scanner in one program: compared with each other. Tiny requests of 38 bytes are the one kind where another library is ahead, hparse with 41 cycles to 50: it checks less. URLs of 65 to 512 bytes: ada 185 and 237, HTTPBytes 210 and 247. Requests written from a field store made for each one, text to store to HPACK: 2,058 → 1,681, nghttp2 1,286, which checks nothing.)
+
+The package's own rows from before and after are the baselines `perf-1227-before` and `perf-1227-after`: 10 to 86% fewer instructions in the hot paths changed, 1.5 to 5% more for heads of 38 bytes.
+
+What did it:
+
+- **`takeData`**: more of a DATA frame that's already begun is answered before anything else is looked at. HTTP/3's `next` is an inlinable choice between that and an out-of-line `nextEvent`; HTTP/2's stays whole, since there the call cost exchanges more than it saved frames.
+- **A frame's header read as one word** (`HTTP2FrameHeader`), its usual kind (HEADERS, whole) recognised by one comparison.
+- **Plain fields** (`HTTPResponseSection.takesPlainly`): a field whose name the tables know, that no rule is about, and whose characters are known to be good goes straight to the caller.
+- **Fields a request always has are written at once** (`encodeRequest`, `encodePseudo`), and `encode(stream:into:instructions:fields:)` writes field by field from the caller's text, without a store.
+- **Chunk sizes by their number of digits, with branches the predictor gets right**, rather than one computation for all: a chain of dependent instructions became a guess that's checked. The last size line is remembered: a body of equal chunks compares 8 bytes.
+- **Heads**: names and lengths found from the block's masks while the next block loads (`walkedField`).
+- **URLs as they stand** (`URLAsItStands.swift`): 64 bytes at a time, all of the delimiters and everything that needs rewriting in one pass; only what has something to rewrite takes the old way.
+
+Tried and not kept: reading a head's lines with one unaligned 64-byte load each; the masks of the block ahead; selects instead of branches in the walk; a walk that chooses by what the last head was like; chunk digits with halves and letters apart (37.7 cycles for 36.6); an out-of-line `nextEvent` in HTTP/2.
+
+The same behaviour: 808,000 rounds of both HTTP/2's and HTTP/3's mutators through the old and the new code, 420,577 different outcomes, no difference; the bulk sweeps in both. `codegen-gates.tsv` has the hot paths now, and every threshold is met as it was.
+
 ## 2026-12-23: an HTTP/3 client connection (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, under load)
 
 `HTTP3ClientConnection` (HTTP3): requests and responses by stream, the control stream, QPACK's two streams and blocked responses,
@@ -1026,3 +1070,92 @@ Instructions; the field-value rows (`Writeups/Bytes-API-Review-2026-12-15.md`, "
 `imfFixdate` turned a date into seconds, then divided them by 86,400 to find the day whose name it checks. It now checks
 the day it already had: Date, Last-Modified 800 → **750 K** (781 K before the native date code of 2026-12-16, whose
 +2.4% this repays).
+
+## 2026-12-27: WebSocket beside sockudo-ws and fastwebsockets (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 10 to 14)
+
+The module `WebSocket` (RFC 6455, without I/O or compression) beside sockudo-ws 3.2.0 and fastwebsockets 0.10.0 (Rust, `target-cpu=native`), the same bytes in one process
+each: whole messages one after another in a buffer, and messages queued one after another. ns and (instructions) a message, the least of 5 interleaved rounds of 7. The
+machine was in use: instructions are exact, times good to some 10%.
+
+| Work | Size | HTTPBytes | sockudo-ws | fastwebsockets |
+|---|--:|--:|--:|--:|
+| Client receives, binary | 16 B | **5.1** (35) | 14.3 (145) | 18.5 (276) |
+| | 125 B | **5.1** (35) | 14.5 (145) | 22.5 (316) |
+| | 1 KB | **5.3** (44) | 17.3 (155) | 50.3 (682) |
+| | 16 KB | **5.2** (56) | 60.0 (173) | 469 (4,956) |
+| | 1 MB | **22** (527) | 29 (600) | 63.0 K (500 K) |
+| Client receives, ASCII text | 16 B | **5.8** (89) | 19.2 (256) | 19.9 (383) |
+| | 125 B | **5.6** (83) | 18.4 (247) | 25.7 (414) |
+| | 1 KB | **13.9** (248) | 27.8 (363) | 56.6 (886) |
+| | 16 KB | **198** (2,900) | 277 (3,021) | 583 (7,800) |
+| | 1 MB | **12.7 K** (173 K) | 17.5 K (181 K) | 76.9 K (680 K) |
+| Client receives, Cyrillic text | 16 B | **9.7** (200) | 22.2 (332) | 25.8 (459) |
+| | 1 KB | **87** (1,553) | 108 (1,523) | 144 (2,046) |
+| | 1 MB | **83.5 K** (1,410 K) | 96.5 K (1,361 K) | 159 K (1,860 K) |
+| Server receives, binary | 16 B | **5.9** (64) | 16.2 (226) | 19.2 (360) |
+| | 125 B | **7.0** (82) | 20.1 (289) | 24.5 (449) |
+| | 1 KB | **24.4** (254) | 40.1 (448) | 68.7 (906) |
+| | 16 KB | **328** (2,553) | 337 (3,177) | 736 (7,580) |
+| | 1 MB | 21.0 K (156 K) | 21.3 K (181 K) | 37.9 K (363 K) |
+| Server receives, ASCII text | 16 B | **5.6** (78) | 22.4 (336) | 25.1 (467) |
+| | 125 B | **6.5** (117) | 24.7 (390) | 33.5 (547) |
+| | 1 KB | **24.4** (317) | 52.7 (655) | 74.6 (1,110) |
+| | 16 KB | **330** (3,516) | 481 (6,024) | 870 (10,424) |
+| | 1 MB | **20.9 K** (218 K) | 33.9 K (361 K) | 50.8 K (543 K) |
+| Client sends | 16 B | 4.0 (85) | **3.3** (81) | 32.8 (661) |
+| | 125 B | 5.8 (108) | **5.1** (125) | 36.8 (729) |
+| | 1 KB | 24.1 (294) | **22.6** (244) | 59.2 (1,011) |
+| | 16 KB | **304** (2,567) | 343 (2,412) | 431 (6,291) |
+| | 1 MB | **24.9 K** (156 K) | 29.6 K (148 K) | 36.3 K (361 K) |
+| Client sends, keys that cost nothing | 16 B | 3.3 (71) | | |
+| | 125 B | 5.0 (94) | | |
+| | 1 KB | 23.3 (281) | | |
+| Client sends, keys by AES-CTR (now) | 16 B | 3.5 (73) | | |
+| | 125 B | 5.4 (96) | | |
+| | 1 KB | 24.6 (282) | | |
+| Server sends | 16 B | **2.6** (53) | 4.4 (58) | 6.1 (118) |
+| | 125 B | **4.3** (68) | 4.9 (78) | 6.0 (133) |
+| | 1 KB | 22.8 (286) | 23.3 (251) | **17.8** (315) |
+| | 16 KB | 204 (3,178) | 224 (3,140) | **198** (3,203) |
+| | 1 MB | 14.9–18.3 K (197 K) | 14.8 K (197 K) | 17.2 K (197 K) |
+
+- **A client's short frames were 0.7 ns behind** (1.5 at 1 KB), and at 16 and 125 B that was the keys: `arc4random_buf` costs 1.2 ns a key by 1,024 at once, and no less by more.
+  sockudo-ws draws them from `fastrand` by default, a generator that isn't cryptographic and is seeded from the clock, where RFC 6455 §5.3 and §10.3 want keys nobody can
+  predict. Now a batch is AES-128-CTR's keystream (BytesCrypto) under a key drawn from the system for that batch alone: two instructions a key instead of fourteen, and
+  just as unpredictable. Measured by itself later that day against 4.1 ns (85) for the old keys in the same run, so not beside sockudo-ws. (In BytesCrypto's portable builds AES is
+  bitsliced: not measured there.)
+- **1 MB sent by a server** is one `memmove` everywhere, with the same instructions. Which row is faster is the allocation's doing: the same code on a second connection took
+  14.9 K where the first took 18.3, and `memmove` alone in C ranged over 17 to 22 K by the buffer. `sendInPlace` doesn't copy at all.
+- fastwebsockets writes each frame over the last in one small buffer, which stays in the L1 cache; the other two fill a queue of 256 KB. That's its lead at 1 and 16 KB sent.
+- Cyrillic text takes 2 to 5% more instructions than sockudo-ws' simdutf8 from 1 KB on, in less time.
+- Other work, 125 B of text: in fragments 17.4 (350) each, with a ping before each 17.5 (374), received 1,460 B at a time 9.4 (148), 50 B at a time 77 (1,418).
+- No allocations once warm (`Allocations:WebSocket_…`).
+- Autobahn's 517 cases, and seven more libraries in memory and over sockets: `../WebSocketComparison/RESULTS.md`. Its case 2.10 wants a pong for each of ten pings that come at
+  once, which RFC 6455 §5.5.3 doesn't: the first and the last were answered. Now each is, up to 2 KB of pongs that wait, and past those the latest.
+
+What the others don't do, from their sources: sockudo-ws has no limit for frames that carry nothing. fastwebsockets doesn't check that a length is written as short as it can be,
+nor that a client's frames are masked and a server's aren't, and checks text only in a message's last frame unless a `FragmentCollector` is put around it; its reads go through
+its own buffer, a copy that's in its rows.
+
+What made sending faster (16 B from a client 278 instructions at first, 110 after one check of room for header and payload, now 85): one path without a call for what's shorter
+than 126 bytes, its header one word; keys taken from the end of a batch by one counter; payloads up to 128 bytes in vectors from both ends, without a loop. Longer ones have the
+same path with another header.
+
+## 2026-12-27: tunnels reviewed, and WebTransport's session (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 6)
+
+The module `WebTransport` is a client's session without I/O over an `HTTP3ClientConnection`'s extended CONNECT: draft-ietf-webtrans-http3-17, 15 and 16, and the older settings.
+Per datagram or stream of 1,000 bytes, on a session with limits both ways, so that its capsules are made, too (instructions exact, times good to some 10%):
+
+| Work | ns | Instructions |
+|---|--:|--:|
+| A datagram received: whose it is, its payload where it lies | 2.4 | 36 |
+| A datagram sent: its header, and a copy as QUIC's queue makes one | 21 | 239 |
+| A stream opened: its beginning, a write and an end counted | 8.0 | 185 |
+| A stream accepted: its beginning read by HTTP/3, a read and an end counted, the limits raised | 45 | 886 |
+
+No allocations once warm (`Allocations:WebTransport_…`), and none of a stream's bytes pass through the session.
+
+What the review of the tunnels changed costs an exchange nearly nothing (instructions, the code before and after in one program): HTTP/2 4,757 → 4,763, a stream opened and sent
+2,210 → 2,220, a DATA frame in 159 → 159, out 338 → 339; HTTP/3 5,585 → 5,588, with the table 5,564 → 5,568, a frame in 114, out 568. Two things cost over 1% of an HTTP/3
+exchange until they were put right: `advancePeerStream` inlined into `nextEvent` once it had grown (now `@inline(never)`), and a payload of 33 bytes in one case of the internal
+`Step`, which every step then carried (now a property).

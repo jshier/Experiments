@@ -129,7 +129,7 @@ enum LocatedArchive {
 
     static func tar(_ flags: String, name: String, format: [String] = [], in directory: TemporaryDirectory) throws -> URL {
         let output = directory.path(name)
-        try ExternalTool.run(bsdtar, ["-c\(flags)f", output.path] + format + ["-C", fixture.get().path, "."])
+        try ExternalTool.run(bsdtar, ["-c\(flags)f", output.path] + format + ["-C", fixture.get().path, "."], environment: ExternalTool.withoutMacMetadata)
         return output
     }
 

@@ -160,9 +160,11 @@ Decisions:
   plus 1 MiB), granted in stream order (as the chunk pool's reservations); one needing more than the budget runs alone.
   Writers' files of unknown size take theirs from a second budget of the same size (a writer waiting on the workers'
   could hold up the files they need written).
-- **Known issue**: a file skipped as an existing item (`existingItems = .skip`) still has its stream decoded: Disk's
-  `FileOutput` takes the writes as no-ops without telling the source. Proposed: `FileOutput.isSkipped` (or `write`
-  throwing a skip), so a source can stop. Recorded as a known issue in `RobustnessTests.abandonedStream`.
+- **Known issue, fixed 2026-12-26**: a file skipped as an existing item (`existingItems = .skip`) still had its stream
+  decoded, as Disk's `FileOutput` took the writes as no-ops without telling the source. `FileOutput.isSkipped` says so
+  after a write: `ContentSource` stops reading a skipped file's data there, and a stream whose files are all skipped or
+  done isn't decoded further (`RobustnessTests.abandonedStream`, `exists-skip`; what later files need of a solid stream
+  still is: `skippedInASolidStream`). Such a file's checksum wasn't checked, so it doesn't prove a password.
 
 Tests fixed: header flips recompute the header's CRC (the old ones never got past it); `packedChecksum` expects only
 `packedChecksumMismatch` for the damaged volume; `cancellation` requires the extraction to fail with `cancelled`

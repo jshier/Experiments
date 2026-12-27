@@ -215,8 +215,7 @@ func hpkeOpen(_ key: BytesCrypto.P256.PrivateKey, _ enc: [UInt8], _ sealed: [UIn
     var recipient = try! BytesCrypto.HPKE.Recipient(privateKey: key, aead: .aes256GCM, info: empty.span.bytes, encapsulatedKey: enc.span.bytes)
     var buffer = InlineArray<64, UInt8>(repeating: 0)
     let count = sealed.count - 16
-    var span = buffer.mutableSpan
-    var bytes = MutableRawSpan(mutating: &span)
+    var bytes = buffer.mutableBytes
     bytes.copyBytes(from: sealed.span.bytes.extracting(first: count), toByteOffset: 0)
     var message = bytes._mutatingExtracting(0..<count)
     try! recipient.open(&message, authenticating: empty.span.bytes, tag: sealed.span.bytes.extracting(droppingFirst: count))

@@ -1,4 +1,3 @@
-import ArgumentParser
 import Bytes
 import BytesCrypto
 import BytesQUIC
@@ -8,7 +7,7 @@ import BytesTLS
 import BytesTLSTestSupport
 import Foundation
 
-enum Operation: String, CaseIterable, ExpressibleByArgument {
+enum Operation: String, CaseIterable {
     case tls13, tls13AES256 = "tls13-aes256", tls13ChaCha = "tls13-chacha", tls13Unread = "tls13-refused", tls12, tls12Failed = "tls12-failed", quic, quicClosed = "quic-closed"
     case hmac, hkdf, pbkdf2, scrypt, blake2s, blake2sp
     case gcm, chacha, ctr, cbc, quicMask = "quic-mask"
@@ -411,14 +410,12 @@ extension Operation {
         var key = InlineArray<32, UInt8>(repeating: 0), sink: UInt8 = 0
         let message = [UInt8](repeating: 0x6D, count: 1024), nonce = [UInt8](repeating: 9, count: 12), iv = [UInt8](repeating: 7, count: 16)
         func derived(_ body: (inout MutableRawSpan) -> Void) {
-            var span = key.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = key.mutableBytes
             body(&raw)
         }
         func inPlace(_ body: (inout MutableRawSpan) -> Void) {
             var message = message
-            var span = message.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = message.mutableBytes
             body(&raw)
         }
         ProcessScan.markCaller()
@@ -429,8 +426,7 @@ extension Operation {
         case .scrypt:
             var scratch = try! [UInt8](repeating: 0, count: Scrypt.scratchByteCount(cost: 64, blockSize: 2, parallelism: 1))
             derived { output in
-                var span = scratch.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = scratch.mutableBytes
                 try! Scrypt.deriveKey(password: secret, salt: salt.span.bytes, cost: 64, blockSize: 2, parallelism: 1, scratch: &raw, into: &output)
             }
         case .blake2s:

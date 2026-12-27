@@ -37,7 +37,7 @@ struct InteropTests {
         try #require(listening.wait(for: "Server listening on \(port)"))
         let result = try Program.run(client, ["-c", "127.0.0.1", "-p", "\(port)"] + (isJSON ? ["-J"] : []) + arguments, environment: environment)
         var outcome = Outcome(client: result, server: listening.finish())
-        if isJSON { outcome.json = try JSONValue(parsing: Array(result.output.utf8).span.bytes) }
+        if isJSON { outcome.json = try JSONValue(json: Array(result.output.utf8).span.bytes) }
         return outcome
     }
 
@@ -146,7 +146,7 @@ struct InteropTests {
             let streamed = try run(program, program, ["-t", "1", "-b", "10M", "--json-stream"], isJSON: false)
             var names: [String] = [], paths: Set<String> = []
             for line in streamed.client.output.split(separator: "\n") {
-                let event = try JSONValue(parsing: Array(line.utf8).span.bytes)
+                let event = try JSONValue(json: Array(line.utf8).span.bytes)
                 names.append(event["event"]?.string ?? "")
                 paths.formUnion(Self.paths(event).map { "\(names.last!) \($0)" })
             }
@@ -156,7 +156,7 @@ struct InteropTests {
             // A server that reports as JSON doesn't say when it listens: its client is told that nobody's there until then.
             let port = try #require(Socket.freePort()), server = try Program(program, ["-s", "-1", "-J", "-p", "\(port)"])
             while try Program.run(program, ["-c", "127.0.0.1", "-p", "\(port)", "-t", "1", "-b", "10M"]).errors.contains("Connection refused") {}
-            try own.append(Self.paths(JSONValue(parsing: Array(server.finish().output.utf8).span.bytes)))
+            try own.append(Self.paths(JSONValue(json: Array(server.finish().output.utf8).span.bytes)))
             found.append(own)
         }
         for (expected, own) in zip(found[0], found[1]) {
@@ -274,7 +274,7 @@ struct InteropTests {
         _ = (isClient ? server : client).finish()
         // (A server's first report is about whoever asked.)
         let text = result.output.range(of: "\n{\n", options: .backwards).map { String(result.output[$0.lowerBound...]) } ?? result.output
-        let report = try JSONValue(parsing: Array(text.utf8).span.bytes)
+        let report = try JSONValue(json: Array(text.utf8).span.bytes)
         #expect(report["end"]?["streams"]?.array?.count == 20)
         #expect(report["error"]?.string?.hasSuffix("has terminated by signal Interrupt: 2(2)") == true)
     }

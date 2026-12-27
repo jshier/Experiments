@@ -9,10 +9,9 @@ struct JSONReport {
 
     init(_ options: ReportOptions) {
         self.options = options
-        start = ["connected": [], "version": .string(SwerfTool.version), "system_info": .string(SwerfTool.system)]
+        start = ["connected": [], "version": .string(SwerfTool.title), "system_info": .string(SwerfTool.system)]
     }
 
-    private static func integer(_ value: Int) -> JSONValue { .integer(Int64(value)) }
     private static func flag(_ value: Bool) -> JSONValue { value ? 1 : 0 }
 
     /// Everything so far, as one object.
@@ -43,37 +42,37 @@ struct JSONReport {
     mutating func agreed(_ test: Test, milliseconds: Int) {
         let settings = test.settings
         start.append("timestamp", [
-            "time": .string(Reporter.timeText(milliseconds / 1000)), "timesecs": Self.integer(milliseconds / 1000), "timemillisecs": Self.integer(milliseconds),
+            "time": .string(Reporter.timeText(milliseconds / 1000)), "timesecs": JSONValue(milliseconds / 1000), "timemillisecs": JSONValue(milliseconds),
         ])
         start.append(test.isClient ? "connecting_to" : "accepted_connection", [
-            "host": .string(test.isClient ? test.peerName : test.plainPeerAddress), "port": Self.integer(test.isClient ? test.port : test.peerPort),
+            "host": .string(test.isClient ? test.peerName : test.plainPeerAddress), "port": JSONValue(test.isClient ? test.port : test.peerPort),
         ])
         start.append("cookie", .string(test.cookieText))
         if !settings.isDatagrams {
-            if settings.segmentByteCount > 0 { start.append("tcp_mss", Self.integer(settings.segmentByteCount)) } else { start.append("tcp_mss_default", Self.integer(test.segmentByteCount)) }
+            if settings.segmentByteCount > 0 { start.append("tcp_mss", settings.segmentByteCount) } else { start.append("tcp_mss_default", test.segmentByteCount) }
         }
-        start.append("target_bitrate", .integer(Int64(clamping: settings.rate)))
-        start.append("fq_rate", .integer(Int64(clamping: settings.pacingRate)))
+        start.append("target_bitrate", Int64(clamping: settings.rate))
+        start.append("fq_rate", Int64(clamping: settings.pacingRate))
     }
 
     mutating func connected(_ stream: TestStream) {
         connected.append([
-            "socket": .integer(Int64(stream.descriptor)), "local_host": .string(stream.localAddress), "local_port": Self.integer(stream.localPort),
-            "remote_host": .string(stream.remoteAddress), "remote_port": Self.integer(stream.remotePort),
+            "socket": JSONValue(stream.descriptor), "local_host": .string(stream.localAddress), "local_port": JSONValue(stream.localPort),
+            "remote_host": .string(stream.remoteAddress), "remote_port": JSONValue(stream.remotePort),
         ])
     }
 
     /// - Returns: The whole start, for a stream of events.
     mutating func started(_ test: Test) -> JSONValue {
         let settings = test.settings, offload = Self.flag(settings.usesSegmentationOffload)
-        start.append("sock_bufsize", Self.integer(settings.windowByteCount))
-        start.append("sndbuf_actual", Self.integer(test.sendBufferByteCount))
-        start.append("rcvbuf_actual", Self.integer(test.receiveBufferByteCount))
+        start.append("sock_bufsize", settings.windowByteCount)
+        start.append("sndbuf_actual", test.sendBufferByteCount)
+        start.append("rcvbuf_actual", test.receiveBufferByteCount)
         start.append("test_start", [
-            "protocol": settings.isDatagrams ? "UDP" : "TCP", "num_streams": Self.integer(settings.streamCount), "blksize": Self.integer(settings.blockByteCount),
-            "omit": Self.integer(settings.omission), "duration": Self.integer(settings.duration), "bytes": Self.integer(settings.byteCount), "blocks": Self.integer(settings.blockCount),
-            "reverse": Self.flag(settings.direction == .reverse), "tos": Self.integer(settings.trafficClass), "target_bitrate": .integer(Int64(clamping: settings.rate)),
-            "bidir": Self.flag(settings.direction == .bidirectional), "fqrate": .integer(Int64(clamping: settings.pacingRate)), "interval": .double(test.options.interval),
+            "protocol": settings.isDatagrams ? "UDP" : "TCP", "num_streams": JSONValue(settings.streamCount), "blksize": JSONValue(settings.blockByteCount),
+            "omit": JSONValue(settings.omission), "duration": JSONValue(settings.duration), "bytes": JSONValue(settings.byteCount), "blocks": JSONValue(settings.blockCount),
+            "reverse": Self.flag(settings.direction == .reverse), "tos": JSONValue(settings.trafficClass), "target_bitrate": JSONValue(Int64(clamping: settings.rate)),
+            "bidir": Self.flag(settings.direction == .bidirectional), "fqrate": JSONValue(Int64(clamping: settings.pacingRate)), "interval": .double(test.options.interval),
             "gso": offload, "gro": offload,
         ])
         return .object(startObject)
@@ -84,14 +83,14 @@ struct JSONReport {
     /// What each measurement begins with.
     private static func measured(_ from: Double, _ to: Double, _ seconds: Double, _ byteCount: Int) -> JSONObject {
         [
-            "start": .double(from), "end": .double(to), "seconds": .double(seconds), "bytes": integer(byteCount), "bits_per_second": .double(Summary.rate(byteCount, seconds) * 8),
+            "start": .double(from), "end": .double(to), "seconds": .double(seconds), "bytes": JSONValue(byteCount), "bits_per_second": .double(Summary.rate(byteCount, seconds) * 8),
         ]
     }
 
     private static func appendLoss(_ jitter: Double, _ lost: Int, _ count: Int, _ percent: Double, to object: inout JSONObject) {
         object.append("jitter_ms", .double(jitter * 1000))
-        object.append("lost_packets", integer(lost))
-        object.append("packets", integer(count))
+        object.append("lost_packets", JSONValue(lost))
+        object.append("packets", JSONValue(count))
         object.append("lost_percent", .double(percent))
     }
 
@@ -108,19 +107,19 @@ struct JSONReport {
         for sum in sums {
             for stream in sum.streams {
                 let interval = stream.interval
-                var object: JSONObject = ["socket": .integer(Int64(stream.descriptor))]
+                var object: JSONObject = ["socket": JSONValue(stream.descriptor)]
                 object.members += measured(interval, interval.byteCount).members
                 if !isDatagrams, sum.isSender, test.sendersCountRetransmits {
-                    object.append("retransmits", Self.integer(interval.retransmitCount))
-                    object.append("snd_cwnd", Self.integer(interval.congestionWindow))
-                    object.append("snd_wnd", Self.integer(interval.sendWindow))
-                    object.append("rtt", Self.integer(interval.roundTripTime))
-                    object.append("rttvar", Self.integer(interval.roundTripVariance))
+                    object.append("retransmits", interval.retransmitCount)
+                    object.append("snd_cwnd", interval.congestionWindow)
+                    object.append("snd_wnd", interval.sendWindow)
+                    object.append("rtt", interval.roundTripTime)
+                    object.append("rttvar", interval.roundTripVariance)
                     // (Not to be had from the system: -1, as iperf3 has them.)
                     object.append("pmtu", -1)
                     object.append("reorder", -1)
                 } else if isDatagrams, sum.isSender {
-                    object.append("packets", Self.integer(interval.packetCount))
+                    object.append("packets", interval.packetCount)
                 } else if isDatagrams {
                     Self.appendLoss(interval.jitter, interval.errorCount, interval.packetCount, interval.lostPercent, to: &object)
                 }
@@ -130,9 +129,9 @@ struct JSONReport {
             }
             var object = measured(sum.interval, sum.byteCount)
             if !isDatagrams, sum.isSender, test.sendersCountRetransmits {
-                object.append("retransmits", Self.integer(sum.retransmitCount))
+                object.append("retransmits", sum.retransmitCount)
             } else if isDatagrams, sum.isSender {
-                object.append("packets", Self.integer(sum.packetCount))
+                object.append("packets", sum.packetCount)
             } else if isDatagrams {
                 Self.appendLoss(sum.jitter, sum.lost, sum.packetCount, IntervalMeasurement.lostPercent(sum.lost, of: sum.packetCount), to: &object)
             }
@@ -159,31 +158,31 @@ struct JSONReport {
         for isSender in directions {
             let summary = Summary(test, isSender: isSender), sender = JSONValue.bool(isSender)
             for stream in summary.streams {
-                let socket: JSONObject = ["socket": .integer(Int64(stream.stream.descriptor))]
+                let socket: JSONObject = ["socket": JSONValue(stream.stream.descriptor)]
                 var sent = socket, object = JSONObject()
                 sent.members += Self.measured(0, summary.senderSeconds, summary.senderSeconds, stream.sent).members
                 if isDatagrams {
                     Self.appendLoss(stream.stream.jitter, stream.lost ?? 0, stream.packetCount, stream.lostOfSent, to: &sent)
-                    sent.append("out_of_order", Self.integer(stream.outOfOrder))
+                    sent.append("out_of_order", stream.outOfOrder)
                     sent.append("sender", sender)
                     object.append("udp", .object(sent))
                 } else {
                     if summary.countsRetransmits {
-                        sent.append("retransmits", Self.integer(stream.stream.retransmitCount))
+                        sent.append("retransmits", stream.stream.retransmitCount)
                         sent.append("reorder", isSender ? -1 : 0)
-                        sent.append("max_snd_cwnd", Self.integer(stream.stream.maximumCongestionWindow))
-                        sent.append("max_snd_wnd", Self.integer(stream.stream.maximumSendWindow))
-                        sent.append("max_rtt", Self.integer(stream.stream.maximumRoundTripTime))
-                        sent.append("min_rtt", Self.integer(stream.stream.minimumRoundTripTime))
-                        sent.append("mean_rtt", Self.integer(stream.stream.meanRoundTripTime))
+                        sent.append("max_snd_cwnd", stream.stream.maximumCongestionWindow)
+                        sent.append("max_snd_wnd", stream.stream.maximumSendWindow)
+                        sent.append("max_rtt", stream.stream.maximumRoundTripTime)
+                        sent.append("min_rtt", stream.stream.minimumRoundTripTime)
+                        sent.append("mean_rtt", stream.stream.meanRoundTripTime)
                     }
                     sent.append("sender", sender)
                     object.append("sender", .object(sent))
                 }
                 if let path = test.options.file, let size = stream.stream.fileByteCount {
-                    func percent(_ count: Int) -> JSONValue { Self.integer(size > 0 ? Int(Double(count) / Double(size) * 100) : 100) }
+                    func percent(_ count: Int) -> JSONValue { JSONValue(size > 0 ? Int(Double(count) / Double(size) * 100) : 100) }
                     object.append("diskfile", [
-                        "sent": Self.integer(stream.sent), "received": Self.integer(stream.received), "size": Self.integer(size), "percent_sent": percent(stream.sent),
+                        "sent": JSONValue(stream.sent), "received": JSONValue(stream.received), "size": JSONValue(size), "percent_sent": percent(stream.sent),
                         "percent_received": percent(stream.received), "filename": .string(path),
                     ])
                 }
@@ -192,7 +191,7 @@ struct JSONReport {
                     // (`seconds` is this end's time, not the receiver's: iperf3's way.)
                     received.members += [
                         .init(name: "start", value: 0), .init(name: "end", value: .double(summary.receiverSeconds)), .init(name: "seconds", value: .double(summary.seconds)),
-                        .init(name: "bytes", value: Self.integer(stream.received)), .init(name: "bits_per_second", value: .double(Summary.rate(stream.received, summary.receiverSeconds) * 8)),
+                        .init(name: "bytes", value: JSONValue(stream.received)), .init(name: "bits_per_second", value: .double(Summary.rate(stream.received, summary.receiverSeconds) * 8)),
                         .init(name: "sender", value: sender),
                     ]
                     object.append("receiver", .object(received))
@@ -219,7 +218,7 @@ struct JSONReport {
         if test.settings.isDatagrams {
             // The oldest of the three: what was sent, in the receiver's time.
             var sum: JSONObject = [
-                "start": 0, "end": .double(summary.receiverSeconds), "seconds": .double(summary.receiverSeconds), "bytes": Self.integer(summary.sent),
+                "start": 0, "end": .double(summary.receiverSeconds), "seconds": .double(summary.receiverSeconds), "bytes": JSONValue(summary.sent),
                 "bits_per_second": .double(Summary.rate(summary.sent, summary.senderSeconds) * 8),
             ]
             Self.appendLoss(summary.jitter, summary.lost, summary.packetCount, summary.lostPercent, to: &sum)
@@ -230,7 +229,7 @@ struct JSONReport {
             Self.appendLoss(summary.jitter, summary.lost, summary.receiverPacketCount, summary.lostPercent, to: &received)
             received.append("sender", false)
         } else {
-            if summary.countsRetransmits { sent.append("retransmits", Self.integer(summary.retransmitCount)) }
+            if summary.countsRetransmits { sent.append("retransmits", summary.retransmitCount) }
             sent.append("sender", .bool(summary.isSender))
             received.append("sender", .bool(summary.isSender))
         }

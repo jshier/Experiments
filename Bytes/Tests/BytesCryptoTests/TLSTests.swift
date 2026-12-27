@@ -20,8 +20,7 @@ extension TLSSecret {
 /// Seals `content` as one record with `protection`.
 func sealRecord(_ protection: inout TLSRecordProtection, _ content: [UInt8], type: TLSContentType, padding: Int = 0) throws -> [UInt8] {
     var record = [UInt8](repeating: 0, count: TLSRecord.size(content: content.count, padding: padding))
-    var span = record.mutableSpan
-    var raw = MutableRawSpan(mutating: &span)
+    var raw = record.mutableBytes
     _ = try protection.seal(content.span.bytes, type: type, padding: padding, into: &raw)
     return record
 }
@@ -29,8 +28,7 @@ func sealRecord(_ protection: inout TLSRecordProtection, _ content: [UInt8], typ
 /// Opens one whole record with `protection`.
 func openRecord(_ protection: inout TLSRecordProtection, _ record: [UInt8]) throws -> (TLSContentType, [UInt8]) {
     var plaintext = [UInt8](repeating: 0, count: record.count)
-    var span = plaintext.mutableSpan
-    var raw = MutableRawSpan(mutating: &span)
+    var raw = plaintext.mutableBytes
     let (type, count) = try protection.open(header: record.span.bytes.extracting(0..<5), body: record.span.bytes.extracting(5...), into: &raw)
     return (type, Array(plaintext.prefix(count)))
 }
@@ -439,15 +437,13 @@ func openRecord(_ protection: inout TLSRecordProtection, _ record: [UInt8]) thro
                     for outputLength in [0, 12, 32, 48, 300] {
                         var ours = [UInt8](repeating: 0, count: outputLength)
                         do {
-                            var span = ours.mutableSpan
-                            var raw = MutableRawSpan(mutating: &span)
+                            var raw = ours.mutableBytes
                             secret.expandLabel(label, context: context.span.bytes, into: &raw)
                         }
                         let info = [UInt8(outputLength >> 8), UInt8(outputLength & 0xFF), UInt8(6 + labelBytes.count)]
                             + Array("tls13 ".utf8) + labelBytes + [UInt8(contextLength)] + context
                         var expected = [UInt8](repeating: 0, count: outputLength)
-                        var span = expected.mutableSpan
-                        var raw = MutableRawSpan(mutating: &span)
+                        var raw = expected.mutableBytes
                         if suite == .aes256GCMSHA384 {
                             HKDF<SHA384>.expand(pseudorandomKey: secret.bytes, info: info.span.bytes, into: &raw)
                         } else {

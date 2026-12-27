@@ -12,6 +12,7 @@ struct BytesMacrosPlugin: CompilerPlugin {
         BinaryRecordMacro.self,
         FieldMarkerMacro.self,
         ASCIISetMacro.self,
+        JSONRecordMacro.self,
     ]
 }
 
@@ -58,9 +59,9 @@ struct MacroError: Error, DiagnosticMessage {
 }
 
 extension MacroExpansionContext {
-    /// Runs a member expansion, reporting an error about a property at the property (errors about the
+    /// Runs an expansion, reporting an error about a property at the property (errors about the
     /// attribute are reported there by the caller).
-    func reportingAtProperties(_ body: () throws -> [DeclSyntax]) throws -> [DeclSyntax] {
+    func reportingAtProperties<Declaration>(_ body: () throws -> [Declaration]) throws -> [Declaration] {
         do {
             return try body()
         } catch let error as MacroError {

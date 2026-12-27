@@ -9,8 +9,7 @@ import Testing
 func bytesSeal(_ plaintext: [UInt8], key: [UInt8], nonce: [UInt8], aad: [UInt8]) -> (ciphertext: [UInt8], tag: [UInt8]) {
     let aead = ChaCha20Poly1305(key: key.span.bytes)
     var message = plaintext
-    var span = message.mutableSpan
-    var raw = MutableRawSpan(mutating: &span)
+    var raw = message.mutableBytes
     let tag = aead.seal(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes)
     return (message, (0..<16).map { tag[$0] })
 }
@@ -37,8 +36,7 @@ func bytesSeal(_ plaintext: [UInt8], key: [UInt8], nonce: [UInt8], aad: [UInt8])
             var forged = ours.tag
             forged[Int.random(in: 0..<16, using: &rng)] ^= 1
             do {
-                var span = message.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = message.mutableBytes
                 #expect(throws: BytesError.mismatch) {
                     try aead.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: forged.span.bytes)
                 }
@@ -63,8 +61,7 @@ func bytesSeal(_ plaintext: [UInt8], key: [UInt8], nonce: [UInt8], aad: [UInt8])
             #expect(ours.ciphertext == [UInt8](reference.ciphertext), "\(label)")
             #expect(ours.tag == [UInt8](reference.tag), "\(label)")
             var message = ours.ciphertext
-            var span = message.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = message.mutableBytes
             var forged = ours.tag
             forged[15] ^= 0x80
             #expect(throws: BytesError.mismatch, "\(label)") {

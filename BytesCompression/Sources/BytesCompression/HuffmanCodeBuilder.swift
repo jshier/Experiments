@@ -94,7 +94,7 @@ enum HuffmanCodeBuilder {
     }
 
     /// Sorts `array[start..<end]` in place, ascending.
-    private static func heapSort(_ array: inout MutableSpan<UInt32>, from start: Int, to end: Int) {
+    static func heapSort(_ array: inout MutableSpan<UInt32>, from start: Int, to end: Int) {
         let count = end &- start
         guard count > 1 else { return }
         func siftDown(_ root: Int, _ size: Int) {
@@ -127,7 +127,7 @@ enum HuffmanCodeBuilder {
     /// frequency. Afterwards entry `i < count - 1` is internal node `i` (the root is `count - 2`): its
     /// frequency, then its parent's index, in the bits above the symbol, which stays in place so the
     /// sorted symbol order survives.
-    private static func buildTree(_ nodes: inout MutableSpan<UInt32>, _ count: Int) {
+    static func buildTree(_ nodes: inout MutableSpan<UInt32>, _ count: Int) {
         let frequencyMask = ~symbolMask
         let last = count &- 1
         var leaf = 0 // Next unused leaf.
@@ -159,7 +159,7 @@ enum HuffmanCodeBuilder {
 
     /// Counts the leaves at each depth, limiting depth to `maximumLength`, from the tree's internal nodes
     /// (each internal node at depth `d` turns one slot at `d` into two at `d + 1`).
-    private static func computeLengthCounts(
+    static func computeLengthCounts(
         _ nodes: inout MutableSpan<UInt32>, root: Int, _ lengthCounts: inout InlineArray<16, Int>, _ maximumLength: Int
     ) {
         lengthCounts[1] = 2

@@ -295,7 +295,7 @@ struct Claim {
     static var listed: UInt8 { 1 }
     static var linked: UInt8 { 2 }
     static var quarantined: UInt8 { 4 }
-    /// A file whose source writes its resource fork (``Planner/file(_:size:contents:metadata:storage:attachments:hardLinked:resourceForkSize:tag:)``):
+    /// A file whose source writes its resource fork (``Planner/file(_:size:contents:metadata:storage:attachments:extendedAttributes:hardLinked:resourceForkSize:tag:)``):
     /// a fork in attachments given for it by path is passed over.
     static var forked: UInt8 { 8 }
 

@@ -18,8 +18,9 @@
 # without which it holds the whole body in memory, except compressed ones, which -d doesn't ask for.
 #
 # The servers are ./servers', stopped at the end if they weren't running. Build swurl first: mise run build.
-set -euo pipefail
-cd "$(dirname "$0")"
+# shellcheck source-path=SCRIPTDIR source=../Tools/lib/common.sh
+source "$(dirname "$0")/../Tools/lib/common.sh" || exit 2
+cd "$(dirname "$0")" || exit 2
 root="$(cd .. && pwd)"
 work="$HOME/Scratch/swurl.noindex/nginx"
 swurl="${SWURL:-$PWD/.build/release/swurl}"
@@ -28,10 +29,10 @@ ca="$work/ca/ca.pem"
 rounds=5 check='' tools="swurl curl brew wget xh nscurl"
 while [[ "${1:-}" == -* ]]; do
     case "$1" in
-        --rounds) rounds="$2"; shift 2 ;;
-        --tools) tools="$2"; shift 2 ;;
+        --rounds) need_value "$@"; need_number "$1" "$2"; rounds="$2"; shift 2 ;;
+        --tools) need_value "$@"; tools="$2"; shift 2 ;;
         --check) check=1; shift ;;
-        -h|--help) sed -n '2,23s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        -h|--help) usage ;;
         *) echo "compare: unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -41,7 +42,7 @@ rows=("$@")
 
 started="$(./servers start ${check:+--log})"
 out="$(mktemp -d "$work/tmp/out.XXXXXX")"
-trap '[[ -z "$started" ]] || ./servers stop; rm -f "$out"/{body,stdout}; rmdir "$out"' EXIT
+trap '[[ -z "$started" ]] || ./servers stop; rm -f "$out"/{body,stdout,log}; rmdir "$out"' EXIT
 
 path() {
     case "$1" in
@@ -185,9 +186,15 @@ for row in "${rows[@]}"; do
         fi
     done
     [[ -z "$check" ]] || continue
+    [[ ${#commands[@]} -gt 0 ]] || { note "compare: none of the tools does $row"; continue; }
     # (The small ones vary more, and take no time.)
     count=$rounds
     [[ "$row" != *small ]] || count=$((rounds * 5))
-    "$root/Tools/compare-runs" --rounds "$count" "${commands[@]}" 2> /dev/null
+    "$root/Tools/compare-runs" --rounds "$count" "${commands[@]}" 2> "$out/log" || {
+        rc=$?
+        # Which tool failed, and what it said, without the notes on the rounds.
+        grep -v '^round ' "$out/log" >&2 || true
+        exit "$rc"
+    }
 done
 [[ -z "$failed" ]]

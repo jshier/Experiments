@@ -312,6 +312,27 @@ public struct HTTP2FrameParser: Sendable {
     }
 }
 
+/// A frame's header, for the frames a connection sees most.
+struct HTTP2FrameHeader {
+    /// The payload's length, the type, the flags, and the stream but for its last byte.
+    private let word: UInt64
+    let stream: UInt32
+
+    /// The header at the start of `bytes`: nine of them at least.
+    @inline(__always)
+    init(_ bytes: RawSpan) {
+        word = UInt64(bigEndian: bytes.load(fromByteOffset: 0, as: UInt64.self))
+        stream = UInt32(truncatingIfNeeded: word &<< 8) & 0x7FFF_FF00 | UInt32(bytes.byte(at: 8))
+    }
+
+    @inline(__always) var length: Int { Int(truncatingIfNeeded: word &>> 40) }
+    @inline(__always) var endsStream: Bool { word & 0x0100_0000 != 0 }
+    /// DATA, with no flag but END_STREAM.
+    @inline(__always) var isPlainData: Bool { word & 0xFF_FE00_0000 == 0 }
+    /// HEADERS with END_HEADERS, and no other flag but END_STREAM.
+    @inline(__always) var isWholeHeaders: Bool { word & 0xFF_FE00_0000 == 0x01_0400_0000 }
+}
+
 /// What ``HTTP2FrameParser/beginData(in:consumed:)`` found.
 @frozen
 public enum HTTP2DataFrameStart: Sendable, Hashable {

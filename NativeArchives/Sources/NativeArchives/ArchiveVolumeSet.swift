@@ -50,6 +50,21 @@ public struct ArchiveVolumeSet: Hashable, Sendable {
         name = part.wholeName
     }
 
+    /// Whether the file at `path` is one of a set's. `NAME.rar` and `NAME.zip`, which are whole archives' names too, are when
+    /// the set's next file is beside them: `NAME.r00`, `NAME.z01`.
+    static func isVolume(_ path: FilePath) -> Bool {
+        if let stem = path.stem, let fileExtension = path.extension {
+            // The extension's first letter as it's written, as RAR names the next volume.
+            let next: String? = switch fileExtension.lowercased() {
+            case "rar" where RarArchive.volumeSet(ofFileNamed: stem + "." + fileExtension)?.isNewNumbering != true: "\(fileExtension.prefix(1))00"
+            case "zip": "\(fileExtension.prefix(1))01"
+            default: nil
+            }
+            if let next { return exists(path.removingLastComponent().appending(stem + "." + next)) }
+        }
+        return ArchiveVolumeSet(of: path) != nil
+    }
+
     /// Whether the files at `first` and `second` are one archive: the same file, or volumes of one set.
     package static func isSame(_ first: FilePath, _ second: FilePath) -> Bool {
         first == second || archiveIdentity(first) == archiveIdentity(second)

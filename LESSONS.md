@@ -7,6 +7,14 @@ before working in it.
 
 Where to look:
 
+- Waiting for events that come once, locks many tasks share, sending in bursts, noncopyable types that crash the compiler: "One session for many tasks… (2026-12-27)".
+- A stored type that isn't frozen and its metadata, fast paths without calls, when to move a queue, aligning stores, the same code measured twice: "WebSocket's frames and masks (2026-12-27)".
+- Branches against latency, remembering a value to break a chain, `inout` in hot loops, splitting an entry point: "HTTP past the fastest libraries (2026-12-27)".
+- Prebuilt swift-syntax, settings for one package in every build: "swift-syntax, built once (2026-12-27)".
+- Deadlines looked at after the work, a control before an explanation, tests that show a cache is used, comparing a rewrite by its machine code, `com.apple.provenance` and time zones in fixtures: "Waiting for small responses… (2026-12-26)".
+- What a launch costs and how to see it, text by bytes and by characters, testing that an optimization changes nothing: "`@DirectParsing`, written again (2026-12-26)".
+- Where exactly a text is wrong, recursion over input, traits that a dependency turns on, output that somebody set not to block: "The survey's bugs and quick wins (2026-12-26)".
+- Reading JSON into types and writing it (perfect hashes for names, texts that flatter a predictor, room after a value): "Typed JSON and writing it… (2026-12-26)".
 - Checking a grammar with 64-bit masks, bit planes, what compiles to lane moves, digits that wrap, generic code that a harness kept from being specialized: "The fastest JSON (2026-12-25)".
 - 7z: cutting a stream that a cipher or a filter is over, planning that runs alone, what a range decoder waits for: "7z against 7-Zip…".
 - Moving bytes through sockets as fast as they go (`NOTE_LOWAT`, `sendmsg_x`), what `kqueue` doesn't see, parsing JSON 16 bytes a step, `mktime`'s repeated hours: "swerf, and
@@ -4762,3 +4770,163 @@ Swift:
 - A `~Escapable` view of two of a structure's own parts (a buffer and a reader) needs the span detached with `_overrideLifetime(_:copying: ())` first; the method's `@_lifetime(&self)` then says what's true. Find places first, and make the view last.
 - A view can't depend on a variable that a closure captures: pass it `inout` to a function.
 - `Decodable`'s cost is the runtime's: generic metadata, existentials, `Array.init(from:)` that nobody specializes. Asking for `[Double]`, `[String]`, and `[Int]` by type before calling `init(from:)` avoids the worst of it.
+
+## Typed JSON and writing it, past direct-json and glaze (2026-12-26; `JSONComparison/RESULTS.md`, `Writeups/JSON-Typed-Plan-2026-12-25.md`)
+
+What made it fast:
+
+- **To read everything, read once.** An index of the text first is the fastest way to check it or to read a little of it; for whole types, values, and visitors one pass that converts as it goes won everywhere (`JSONScanner`).
+- **Names are told apart by a perfect hash the macro finds**: one multiplication of the first bytes and the length, a `switch` on a few bits, one comparison. Trying members in the order they're declared is as fast on texts in that order, and
+  that's what every public benchmark has: with members shuffled (`TestData/json-varied`) it falls behind. The branch predictor learns a text that's repeated, so measure with varied ones too.
+- **Go past a value with the validator, not the reader**: 64 bytes a step by masks (`JSONIndexer.containerEnd`), errors after the value's end masked away.
+- **Escapes by masks too**: checking and writing them 64 bytes at a time, not a branch for each, took texts full of them to a half or a third of the time. The same for `true`, `false`, and `null` was slower: the masks no longer fit in registers.
+- **The writer's place lives in a register**, given to each function and given back; room is made by constants, once for a member's name, value, and comma.
+- **A stack for a builder starts in the caller's temporary memory** (1 KB): small texts then allocate only what they return.
+
+What the compiler does:
+
+- LLVM turns a selection into a branch, or into lane-by-lane work, when it thinks it sees through the condition: `optimizerBarrier` on the *condition* stops it.
+- `copy value` of a structure with a span, and iterating over a span, bring retains; a structure of up to four words is passed in registers, a larger one isn't.
+- `@export(implementation)` bodies that change don't rebuild their clients in an incremental build: touch the clients (tests, benchmarks), or old code is what's tested.
+- `x &* m &>> n` is `x &* (m &>> n)`. This came up in a macro and in the code it has to agree with, which hid it from the test that compared the two.
+
+Measuring:
+
+- **A solo run reads higher than an interleaved one** (3.08 against 2.36 GB/s for the same code): the predictor and the caches hold only this parser's work. Compare only what took turns.
+- **Name what a competitor checks.** glaze by default accepts invalid UTF-8 and sonic-rs' and serde_json's way to "validate" isn't the whole grammar: a differential over 1,430 damaged texts shows it in a minute.
+
+What the review found, after every test had passed:
+
+- **Room made for "the next byte" has to be made again by whatever ends with one.** Each array's `]` used the comma's room, so many arrays closing together wrote past the memory. Say in one place what's true after every value (`roomAfter`), and test
+  with every capacity.
+- **`reserveCapacity(max(count * 2, …))` before every append reallocates every time**, since `count * 2` grows with each: only when there isn't room. An array of `Int` hid it (`realloc` in place); one of strings or records showed it.
+- **A failure kept beside copies of a cursor needs a rule for the copies that are dropped.** Here: success counts, and a cursor that can still go on replaces what's noted. Whatever else the copies share (the depth) leaks, so offer the
+  look-ahead that puts it back.
+- **A macro pastes expressions: parenthesize them** (`?? (default)`), or their operators bind to yours.
+- **A large tuple is expensive to compile.** Region isolation asks whether it's `Sendable` at every use, and each time asks all of its elements: 300 members took 248 s, the same in a nested struct 37 s. (`sample` on `swift-frontend` found
+  it in a minute, after two wrong guesses.) For up to about 48 the tuple makes better code: the struct cost 7% of reading speed.
+
+## The survey's bugs and quick wins (2026-12-26; `Writeups/Survey-Fixes-Plan-2026-12-26.md`)
+
+- **Where a text is wrong is one byte: the first with which it can't be right any more.** With that as the rule there's an oracle for it that isn't the reader: cut the text there and some ending makes it valid, one byte later none does.
+  A reader has to look at a byte before it goes past it, or its place is one too far.
+- **Recursion over input is a stack limit that nobody wrote down.** The byte-by-byte JSON reader needed 1.1 MB for 1,000 arrays in a debug build, on threads that have 512 KB. It was only reached when such a text was wrong too, so no test had. With a stack of its own it also knows the way to
+  the error for nothing.
+- **A path noted by a fast reader stops where that reader gives up**: in half of 400,000 damaged texts it was shorter than the way to the error. Take reason, place, and path from the same reader.
+- **SwiftPM adds up the traits that anyone in the graph asks for, built or not.** A package that depends on another only for its benchmark program turns that one's default traits on for all of its clients, and `traits: []` in the client does nothing. And
+  SwiftPM checks `traits:` against the version that's checked out, before it updates to the one that has them.
+- **An `Encoder` of one's own costs launch time**: 157 more symbols to bind and 2.4 M instructions, used or not. A mapping by hand costs neither.
+- **A write to a descriptor that somebody else set not to block isn't an error, it's a wait**: `O_NONBLOCK` belongs to the open file, which a parent or a sibling may share. Without waiting swing lost the end of its output and said 0. To see in a test that a program *is* waiting, ask it something
+  it answers on another channel until the answer stands still.
+- **bash's `IFS=$'\t' read` merges empty fields**, since a tab is white space: every later field moves one to the left, silently. Print `-` for nothing.
+- **A tool that reads results through another tool's report pays for that tool** (83 s, for its build): `bench-table` reads the files itself in 0.13 s. What made that safe was comparing all 1,090 saved baselines with the old output, and a test found the one difference.
+
+## `@DirectParsing`, written again (2026-12-26; `NativeArchives/ARCHITECTURE.md`, "The argument-parser branch")
+
+- **Read the instruction counter inside the process to see where a launch goes** (`proc_pid_rusage`, `ri_instructions`, printed at points through the
+  code): a launch is over before a sampler has seen anything, and 1 M of 50 M shows. It counts the first touch of code and of types too, so what a
+  step costs changes with what ran before it: move the points, and compare whole launches (fewest of 15) before believing a saving.
+- **What's described for people is made for nobody most of the time.** Default values, possible values, and completions were turned into text for
+  every option of every launch. As closures they cost nothing until help asks.
+- **`Character` is dear where every byte is a character.** Escaping, wrapping, and indenting ASCII text by bytes took a completion script from 128 M
+  instructions to 78 M. The way by characters stays for the rest, and is the test's oracle: the same text with one letter that isn't ASCII has to give
+  the same result.
+- **An optimization that must change nothing is tested by declaring everything twice**, with and without it, and sending both the same made-up command
+  lines; and by every option of the real programs, old build against new, output and exit status (4,400 lines in under a minute).
+- **Look at whether a comparison compared anything**: three of the four tools don't have the hidden help dump the script took the options from, and "0
+  differ" of 13 lines looks as good as of 1,888. A failed build looks good too: the tests ran the build before it.
+
+## Waiting for small responses, remembered chains, and tests on another Mac (2026-12-26; `Writeups/Survey-Items-9-12-Plan-2026-12-26.md`)
+
+- **A deadline that's looked at after the work it was for has always passed.** The wait for a batch ended full, using the batch took longer than the wait may last, and the same turn of the loop then counted it as expired: batching backed off on a busy
+  machine, where it was needed most. Every test passed and the gate was met; counters of real and false expiries showed it.
+- **Before explaining a difference, compare the old program with a copy of itself.** 7% more wall time at 1 ms of delay had two rounds of explanation and a back-off written for it; 31 runs in turn with a control showed 244.6, 246.3, 245.3 ms.
+- **A cache's test has to show that it's used**, not only that its answers are right: with the lookup taken out everything passed. Put something in it that no check would accept, and see it accepted.
+- **Fixtures that agree with each other hide what isn't looked at**: every issuer in the certificates' fixtures had the same dates, so leaving the root's out of an interval would have shown nowhere. Give each part another value.
+- **To show that a rewrite changes nothing, compare the machine code function by function**, relocations and addresses aside: 5,907 functions the same and 29 to read took three minutes to build and one to compare; timing 253 changed places couldn't have
+  said it at all.
+- **Files made by a program macOS tracks carry `com.apple.provenance`**, which can't be removed, and every process it starts passes it on: `tar` then writes `._` entries, and `xar` and bsdtar can't extract some of their own archives. Tests that run them say `COPYFILE_DISABLE=1`
+  (`ExternalTool.withoutMacMetadata`) and don't expect a tree without attributes.
+- **MacBinary holds local time**: fixtures made in one time zone fail in another. Make them with `TZ=UTC`, and convert what's expected to the zone the test runs in.
+- **What a record was also used for goes when the record does.** Files whose attributes their writers set need no record for the pass after them; attributes given later by path had taken from that record whether the file was made, and landed on the user's own file. Before
+  leaving a record out, look for everyone who reads it.
+- **Test every kind of entry over something that's already there**, not one kind: the test for a kept file, given a link, a copy, a FIFO, and a path no entry has, never ended: `open` on a FIFO waits for a writer (`O_NONBLOCK` for any path that an archive chose).
+- **The same sources built in two folders made programs 1–4% apart** in instructions. Compare programs built, or copied, into one folder.
+- **After breaking code on purpose, build again once it's restored**: `--skip-build` ran the broken program and failed 28 times.
+
+## swift-syntax, built once (2026-12-27; `Tools/swift-syntax-prebuilt`)
+
+- **A missing prebuilt is silent.** SwiftPM asks swift.org for one named after the exact compiler and SDK (`swiftlang-6.4.4.3.6-macosx27.3`), gets
+  a 404, leaves an empty directory in `.build/prebuilts`, never asks again, and compiles swift-syntax: half of a clean release build here. `swift build -v`
+  says so at the `info:` level; an empty `.build/prebuilts/swift-syntax/VERSION` says it too.
+- **The hidden options are supported ones**: `--experimental-prebuilts-download-url` (a `file:` URL works) and `--experimental-prebuilts-root-cert`; in
+  Xcode the defaults `IDEPackagePrebuiltsDownloadURL` and `IDEPackagePrebuiltsRootCert`, which xcodebuild also takes as `-KEY=VALUE`.
+- **A global xcconfig wasn't the answer** (`XCODE_XCCONFIG_FILE`, or the default `OverridingXCConfigPath`; `$(SETTING_OF_$(PROJECT_NAME:c99extidentifier):default=$(inherited))`
+  picks out one package's targets): swift-syntax at `-O` by whole modules took Unwrap's clean build from 66 to 214 s, file by file to 75 s, and
+  either way an app-only rebuild won 1 s.
+- **The first build after resolving doesn't use the prebuilt**, the next ones do. Measuring only the first said it did nothing.
+- **SwiftPM uses it only if every host-only target can**: one macro test target that also uses the package's library turns it off for the whole
+  graph (Bytes).
+
+## HTTP past the fastest libraries (2026-12-27; `HTTPBytes/RESULTS.md`, `HTTPComparison/RESULTS.md`)
+
+- **A chain of dependent instructions costs its latency, a branch that's guessed right costs nothing.** Chunk sizes took 24 cycles a chunk computed without
+  branches (load, classify, shift, combine, then the next line's address) and 7 with a branch on the number of digits: the address is guessed, and the digits are
+  read meanwhile. Branch-free is for what can't be predicted.
+- **Remembering the last value breaks the same chain**: compare the next size line with the last one, and go on as if it's equal.
+- **A variable passed `inout` anywhere lives in memory everywhere**: its store has to be forwarded to the next load (4 to 5 cycles a round). Give the slow path a
+  variable of its own and copy.
+- **Split a hot entry point by an inlinable choice, not by a call**: `next` inlinable, asking `takeData` and else calling an out-of-line `nextEvent`, made HTTP/3
+  frames 40% cheaper. The same split made HTTP/2's exchanges dearer, where most calls go the long way. Measure both kinds of caller.
+- **`_fastPath` moves spills**: it says which side may have the registers. Worth trying where a rare call's saves show in the hot path.
+- **Do the usual thing first, whole**: a header read as one word and compared with the usual kind's bits replaces six tests that all say yes.
+- **A comparison needs the job each library is really given.** "HTTPBytes encodes from its store" was first in every table and "from text" was last: the store had to be made. A way to encode from text without it was the missing API.
+- **A noncopyable type in a public generic container needs its metadata**: `UniqueArray<Stream>` with a private `Stream` fails to link or crashes the compiler in other modules: `package` or internal.
+- **Two implementations of one rule are each other's test**: every QPACK round trip now also writes each section field by field and wants the same bytes.
+- **Measure from a snapshot while others edit** (`rsync` of the packages, the unfinished one as committed): builds that fail in someone else's file cost more
+  time than the copy.
+
+## One session for many tasks, and QUIC in bursts (2026-12-27; `swurl/ARCHITECTURE.md`, "WebSockets and WebTransport", `WebTransportComparison/RESULTS.md`)
+
+- **An event that comes once has to be waited for by a count, not by a condition.** "Is there room? No: sleep until writable" hangs when another task has used up the event in between, and so does looking again before sleeping. Whoever tries in vain takes a counter of all
+  events with the lock, and only sleeps if it's the same (an eventcount). Tests with one task never showed it; 100 tasks did in seconds.
+- **A contended lock is made cheaper by visiting it less.** Spinning for it made it worse (36 → 47 µs of CPU a stream), and moving the system calls out of it gained nothing; fewer visits for each operation did (38 → 31 µs). Whoever can't have it leaves word for who has it.
+- **The thread that sees an event should do the work**, if the lock is free: waking a task to do it costs a hop (22 → 17 µs a trip).
+- **An acknowledged packet is a bad reason to send one.** With a full congestion window each acknowledgement opened it by a packet or two, and with a pacer each packet had a timer: 39,561 system calls for 64 MB. Waiting for an eighth of the window (8 datagrams at most), and pacing by
+  half a millisecond's worth, took uploads from 5.4 to 2.2 µs of CPU a KB, and on 100 streams from 10.9 to 5.7. The first of the two alone did nothing for the async client: count who sends the small packets, and why, before the second guess.
+- **macOS**: datagrams get to an unconnected loopback socket about ten times slower than to a connected one; `connect` of a UDP socket costs 32 µs back to back, and 345 µs when calls are far apart.
+- **A look before the lock has to be repeated with it.** `while isDue, !isDriving, lockIfFree()`: between the look and the lock the session's task had been called to take over, and the turn that came late took back the call. The session was deaf for good. No test
+  met it; two pauses of up to 1 ms, put in at the two places, met it within minutes (three of four runs; with the second look none of four, 130 such meetings caught). To test a hand-over, put pauses where a thread may be taken off its core.
+- **What a call causes itself, no socket tells of.** A stream stopped, reset, or ended by one task while another waited on it; room that a reset gave back to the others; a violation that one reader found: nobody was woken, and a turn every 25 ms hid the last. One place asks after
+  every call whether there's news (letting go of the lock), rather than each call remembering to.
+- **Who's told that there's room needs room worth being told of**, on every path that tells: the connection's buffer had a threshold, but a stream's own acknowledgements told its writer past it, 38,192 times for 40 MB, a packet's room each (now 561).
+- **What the window holds back may be what opens it.** A lost Finished waited for room in a window full of data that the server couldn't read without it: 40 seconds, then the idle timeout. Handshake data doesn't wait for the window.
+- **A test server that's kinder than the rules hides defects.** Ours acknowledged data from before the client's Finished, and didn't count a reset's bytes: both hid findings. The best of the review is kept as a test: whole connections at random (`SendingSimulationTests`), whose counts are
+  counted again after every step.
+- **A failure of one direction isn't the end of the other.** A send that failed ended the whole WebSocket, and with it messages that had come already, and the server's reason for closing. The same mistake was made in three places that day (a session's datagrams, a refused socket's last
+  datagrams, a stream's last bytes). The end is told once there's nothing left to read, and only by who reads.
+- **Somebody has to answer when nobody receives.** TCP's kernel acknowledges for a busy program; QUIC in the process does it only if it's called. The task that had its message was away, and the server heard nothing for 15 s.
+- **`shutdown` of a UDP socket isn't an error for who reads it**: `recvmsg_x` returns 0, at once and for ever, and `poll` says readable. 0 datagrams without an error is the end (a connect that was cancelled used a core for 30 s).
+- **Never undo a fix in the tree to see its test fail while anything else uses the tree**: two such scripts at once put one file's text into another. In a copy, with a lock (`mkdir`), one at a time.
+- **Another field, or a second caller, can turn an inlined function into calls**: one more field in `encodeRequest` made 24 calls of `byteCount`. LLVM merges closures alike into one function with a parameter: 10 instructions a frame. The gates on machine code found both; the tests can't.
+- **Swift 6.4.4, noncopyable types**: an initializer can't throw once every property is set (write a static function); `#expect` takes no noncopyable value and no `inout` call; a method reference on a noncopyable value crashes the compiler (write a closure); so does changing `UniqueBox.value`
+  through an optional.
+- **A script that measures must stop if the build failed.** Twice an "improvement" was the old program's noise.
+
+## WebSocket's frames and masks (2026-12-27; `HTTPBytes/RESULTS.md`, `Bytes/Benchmarks/RESULTS.md`)
+
+- **One stored property of a type that isn't frozen makes the whole layout a run-time matter.** A `ContinuousClock.Instant?` in `WebSocketConnection` put a call of its
+  metadata accessor into every function that touches the connection, `send` and `next` among them. All tests passed; the codegen gate that forbids `etadata` failed.
+  Store what's frozen: a `Duration` since `ContinuousClock().systemEpoch`.
+- **A fast path has no call but tail positions, and asks its callee's own questions.** `send` for a short message has one path without a call: no registers saved, 110
+  instructions → 85. It works because the test for room is the same expression that the inlined append makes, so that one falls away with its slow call. The same tests
+  merged into one sign bit, to save branches, no longer implied it: the call came back, and 12 to 14 instructions with it.
+- **Compact a queue only once as much was taken out as remains.** "Compact if what's free would do" moves a long queue for every frame when its reader is slow: quadratic. The
+  price is a queue of up to four times the most that waited.
+- **Aligning stores pays for long payloads** that begin anywhere (after a header): unmasking in place, −37% time at 16 KB and −27% at 1 MB. At 1 KB the kernel alone said
+  −24%, whole frames 1 to 3% one way and 2% the other: choose a threshold in the work it serves. The last block is loaded just before the end, not first of all: far ahead of the
+  loop it cost more than it saved.
+- **Write a number down from its measurement, not from memory.** This section first said −12% at 16 KB; nothing had measured that.
+- **Two rows of the same code, before a row is explained.** A 1 MB copy took 15 to 20 µs with the same `memmove` and the same instructions, by where the allocation lay. A
+  row that repeats another on a second object shows how much of a difference is that.
+- **Unmasking in place is its own inverse**: a harness that runs its work twice on one buffer gives masked text the second time. Use a key that keeps text ASCII, or fresh copies.

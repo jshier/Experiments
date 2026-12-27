@@ -2,6 +2,81 @@
 
 `mise run compare` makes the first tables, `mise run libraries` the second, and `mise run bench` checks the gates. How it's built: [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## 2026-12-27: a request's head, after `HTTPURL` changed
+
+A URL of up to 64 bytes keeps them in itself now, so each read of a part first asks where they are: writing a request's head went from 2,825 instructions to 2,929 (`Allocations:Request_head`, a thousand
+a row), and the gate said so. The value of `Host` is now copied in one piece (`HTTPURL.hostWithPort`) instead of measured and then written in parts: 2,890. A field (name, value, line end) is one append
+instead of three: **2,662**. Reading a response went from 5,961 to **5,485** with HTTPBytes' new scanner. Both gates are lowered to that. They had no tolerance, and failed on a difference of 0.01% one way or the
+other: they have 1% now.
+
+## 2026-12-27: against Rust's clients in one process
+
+**Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1 (26C91), Swift 6.4.4, against `./servers`' nginx on the loopback interface. `Benchmarks` has them beside libcurl, URLSession, and AsyncHTTPClient (`Benchmarks/Rust`, behind a C interface): hyper, reqwest, and ureq for
+HTTP/1.1 and HTTP/2; hyperium's `h3` on quinn, and reqwest, for HTTP/3. quinn is tuned (a receive buffer of 4 MB, windows of 32 and 64 MB, datagrams of 9,216 bytes, as swurl's own on this interface), reqwest has its defaults.
+
+Instructions, swurl's divided by the best Rust client's: less than 1 is less work.
+
+| HTTP/1.1 | | HTTP/2 | | TLS | |
+|---|--:|---|--:|---|--:|
+| 13 B | 0.69 | 13 B | 0.69 | 13 B | 0.68 |
+| 2 KB | 0.68 | 10 KB | 0.62 | 100 MB | 0.55 |
+| POST 1 KB | 0.71 | 100 KB | 0.60 | POST 100 MB | 0.79 |
+| 100 MB | 0.90 | 100 MB | 0.49 | | |
+| chunked | 0.86 | POST 20 MB | 0.73 | | |
+| gzip | 0.30 | 13 B, 16 at once | 0.65 (hyper) | | |
+| POST 100 MB | **1.22** | 13 B, 100 at once | 0.69 (hyper) | | |
+
+HTTP/3, millions of instructions for the whole row:
+
+| Case | swurl | `h3` | | Case | swurl | `h3` |
+|---|--:|--:|---|---|--:|--:|
+| 13 B | 90 | 177 | | 13 B, 16 at once | 79 | 121 |
+| 2 KB | 106 | 239 | | 13 B, 100 at once | 104 | 148 |
+| 10 KB, 1,000 times | 159 | 318 | | 10 KB, 16 at once | 151 | 231 |
+| 100 KB | 104 | 184 | | 100 KB, 16 at once | 137 | 235 |
+| 500 KB | 210 | 332 | | 500 KB, 16 at once | 303 | 530 |
+| 100 MB | 366 | 888 | | POST 1 KB, 16 at once | 141 | 193 |
+| POST 1 KB | 30 | 51 | | POST 100 KB, 16 at once | 182 | 1,052 |
+| POST 20 MB | 106 | 671 | | | | |
+
+A 100 MB download over HTTP/3 takes swurl 114 ms and `h3` 704.
+
+Where a Rust client is ahead: ureq's wall time for 100 MB over HTTP/1.1 (16 ms to 22; why wasn't looked into), and `h3`'s for 13 B 100 at once (47 ms to 50) and for POST 1 KB, 200 times (56 ms to 70). A POST of 100 MB over HTTP/1.1 takes swurl more instructions than
+the best Rust client and less CPU time (17 ms to 19) and wall time (17 ms to 21).
+
+## 2026-12-26: many small responses at once, and certificates checked once
+
+**Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1 (26C91), Swift 6.4.4, the release program before and after in turn, against `./servers`' nginx on the loopback interface, with other builds running. Least instructions, cycles, and wall time of 5 or 7 runs.
+
+`-Z` over HTTP/2 waits for a few small responses together, 0.2 ms at most (`ARCHITECTURE.md`):
+
+| Case | M instructions | M cycles | Wall, ms |
+|---|--:|--:|--:|
+| 10,000 × 13 bytes, 50 at once | 1,230 → 1,020 | 627 → **399** | 253 → 233 |
+| 5,000 × 13 bytes, 16 at once | 630 → 531 | 276 → **200** | 120 → 116 |
+| 5,000 × 13 bytes, 8 at once | 636 → 534 | 273 → **201** | 123 → 122 |
+| 4,000 × 2 KB, 50 at once | 637 → 520 | 291 → **202** | 114 → 109 |
+| 3,000 × 10 KB, 50 at once | 623 → 583 | 223 → 210 | 86 → 85 |
+| 200 × 500 KB, 16 at once | 506 → 509 | 167 → 168 | 103 → 109 |
+| 2,000 × 13 bytes, 4, 2, 1 at once | 294, 293, 333 → 294, 288, 332 | 135, 141, 166 → 137, 139, 166 | 65, 99, 138 → 64, 98, 141 |
+| 3,000 × 13 bytes, HTTP/1.1; HTTP/3 | 474; 320 → 449; 320 | 244; 105 → 240; 108 | 68; 63 → 69; 65 |
+
+A first version counted a wait that had brought everything as expired too if using it took longer than the wait may last, and so turned itself off on a busy machine (a review's counters: 35 to 42 times in 10,000 requests, against 3 to 6 that did expire).
+
+Through a relay that holds everything back for 0.5 ms each way, 1,000 × 13 bytes, 8 at once, 31 runs in turn with a second copy of the old program as the control: 244.6, 246.3 (the control), and 245.3 ms (medians). Waits of 0.1 ms saved half as much; 0.3 ms no more than 0.2 but for the
+smallest responses.
+
+A chain of certificates that was found good isn't checked again for five minutes. Against a server that gives no tickets, so that each of 500 connections has a whole handshake (one signature to check in its chain, P-256; public servers have two or three):
+
+| Case | M instructions | M cycles |
+|---|--:|--:|
+| one after another | 1,070 → **798** | 457 → 373 |
+| 8 at once | 1,150 → **928** | 636 → 630 |
+| a single connection | 50.1 → 50.4 | 19.6 → 19.6 |
+| the same with `-k`, nothing to check | 49.1 → 49.4 | 18.6 → 18.7 |
+
+The 0.3 M more of a single one is launching: the program has another 16 KB. The check is what it was (1.0 M).
+
 ## 2026-12-24: TLS downloads in batches, and less work a request
 
 **Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1 (26C91), Swift 6.4.4, the release program before and after in turn, against `./servers`' nginx on the loopback interface. Least instructions and cycles of 5 runs (`-Z` × 8: 15), median wall time, largest peak memory. The wall time varies by 20% and more.
@@ -658,4 +733,4 @@ Without effect, or not done:
 - Leaving out the `urls` argument, or `--data-ascii`: within the noise.
 - `HTTPContentDecoder` holds BytesCompression's `Decompressor`, and so every codec: megabytes, but only some eight imports of their own. Not changed.
 - Foundation, which only the parser needs: the same small program with 90 options takes 36.0 M with the parser as it is and 22.8 M with a copy of the
-  parser that has no Foundation, 13.2 M less.
+  parser that has no Foundation, 13.2 M less. (Done on 2026-12-26: `../swing/RESULTS.md`, "without Foundation".)

@@ -68,7 +68,7 @@ Found by running both over the same command lines; everything else is meant to b
 
 | | iperf3 | swerf |
 |---|---|---|
-| Name and version | `iperf 3.22.2` | `swerf 0.1.0 (iperf 3.22.2)`, "swerf Done.", `swerf: error - …` |
+| Name and version | `iperf 3.22.2` | `swerf 1.0.0 (iperf 3.22.2)`, "swerf Done.", `swerf: error - …` |
 | Threads | one a stream | one a direction; `--threads N` |
 | `-n`, `-k`, `-F` | the end found at the next timer, up to a second late | at once, and 100 ms for the reader; rates are those of the bytes |
 | Datagrams | one a call | up to 64 a call; `--batch N`, 1 for evenly spaced ones |

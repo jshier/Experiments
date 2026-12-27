@@ -34,7 +34,7 @@ package final class Reporter: TestObserver {
         text = TextReport(output, options)
         output.kept = nil
         if options.json != nil { json = JSONReport(options) } else if options.isVerbose {
-            output.report(SwerfTool.version)
+            output.report(SwerfTool.title)
             output.report(SwerfTool.system)
         }
     }

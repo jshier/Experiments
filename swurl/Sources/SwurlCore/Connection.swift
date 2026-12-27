@@ -53,7 +53,7 @@ struct Route: Equatable {
 /// `socket`, `connect`, `send`, `recv`. It's made non-blocking, and waited for with `poll`, only when there's a deadline, two
 /// addresses to race, or a body to send while a response may already be coming.
 @safe
-final class Connection {
+package final class Connection {
     let descriptor: Int32
     private(set) var isNonblocking: Bool
     /// Received and unused: the response's next bytes.
@@ -70,6 +70,8 @@ final class Connection {
     var proxyTLS: SecureState?
     /// The stream of that proxy's HTTP/2 connection that everything goes through (ProxyTunnel.swift).
     var tunnel: ProxyTunnel?
+    /// The stream of ``http3`` that everything goes through, a WebSocket's.
+    var http3Tunnel: HTTP3Tunnel?
     /// The session its server was asked to go on with, and where the tickets it gives go.
     var offeredSession: ResumedSession?, sessionKeeper: SessionKeeper?
     /// Whether its TLS handshake waits for the first request, to take it along.
@@ -122,6 +124,11 @@ final class Connection {
         prepareToSealUpload(of: byteCount)
     }
 
+    /// What `send` is told besides `MSG_NOSIGNAL`: `MSG_DONTWAIT`, for a socket whose receives wait and whose sends don't.
+    var sendFlags: Int32 = 0
+    /// Whether what's sent and received is the socket's: no TLS, no tunnel through a proxy's HTTP/2.
+    var isPlain: Bool { tls == nil && proxyTLS == nil && tunnel == nil && http3Tunnel == nil }
+
     /// Whether the connection is there and silent, as one between requests must be: a byte that comes before the next request
     /// is sent answers something else, and an end is an end.
     var isQuiet: Bool {
@@ -141,6 +148,7 @@ final class Connection {
     func receive(until deadline: Deadline) throws(SocketFailure) -> Int {
         if tls != nil { return try receiveSecure(until: deadline) }
         if tunnel != nil { return try receiveByTunnel(until: deadline) }
+        if http3Tunnel != nil { return try receive(until: deadline) { receiveNow() } }
         return try receive(until: deadline) { receiveAvailable() }
     }
 
@@ -172,28 +180,19 @@ final class Connection {
     }
 
     /// One `recv` into a buffer's free space; -1 with `errno`.
-    private func receiveAvailable() -> Int { Self.receive(from: descriptor, into: &received, 0) }
+    private func receiveAvailable() -> Int { received.receive(from: descriptor) }
     /// What there is, without waiting; -1 with `EAGAIN` when there's nothing.
     func receiveNow() -> Int {
         if let tunnel, let proxyTLS { return receiveThroughTunnel(tunnel, proxyTLS, into: &received) }
-        return Self.receive(from: descriptor, into: &received, MSG_DONTWAIT)
+        if let http3Tunnel { return http3Tunnel.receive(into: &received) }
+        return received.receive(from: descriptor, MSG_DONTWAIT)
     }
 
     func receiveEncryptedAvailable(_ flags: Int32) -> Int {
         if let proxyTLS { return receiveThroughProxy(proxyTLS) }
-        let count = Self.receive(from: descriptor, into: &tls!.encrypted, flags)
+        let count = tls!.encrypted.receive(from: descriptor, flags)
         if count > 0 { tls!.receivedByteCount &+= count }
         return count
-    }
-
-    static func receive(from descriptor: Int32, into buffer: inout ByteBuffer, _ flags: Int32) -> Int {
-        var result = 0
-        buffer.withFreeCapacity { span, written in
-            // Unsafe: `recv` writes at most the span's size into it. Safe: that's the size it's given.
-            result = span.withUnsafeMutableBytes { unsafe recv(descriptor, $0.baseAddress!, $0.count, flags) }
-            written = Swift.max(result, 0)
-        }
-        return result
     }
 
     // MARK: Sending
@@ -225,28 +224,8 @@ final class Connection {
         let head = head.extracting(droppingFirst: headStart)
         let body = body.extracting(droppingFirst: offset &- headStart)
         if let tunnel, let proxyTLS { return sendThroughTunnel(tunnel, proxyTLS, head, body) }
-        let descriptor = descriptor
-        guard body.byteCount > 0 else {
-            // Unsafe: `send` reads the span. Safe: it's given the span's size.
-            return head.withUnsafeBytes { unsafe Darwin.send(descriptor, $0.baseAddress, $0.count, MSG_NOSIGNAL) }
-        }
-        return head.withUnsafeBytes { head in
-            body.withUnsafeBytes { body in
-                var vectors = (
-                    unsafe iovec(iov_base: UnsafeMutableRawPointer(mutating: head.baseAddress), iov_len: head.count),
-                    unsafe iovec(iov_base: UnsafeMutableRawPointer(mutating: body.baseAddress), iov_len: body.count)
-                )
-                // Unsafe: `sendmsg` reads both spans through the vectors. Safe: each has its span's size, there are two,
-                // and all of it is alive inside these closures. It never writes through them.
-                return withUnsafeMutablePointer(to: &vectors) { vectors in
-                    unsafe vectors.withMemoryRebound(to: iovec.self, capacity: 2) { vectors in
-                        var message = unsafe msghdr(msg_name: nil, msg_namelen: 0, msg_iov: vectors, msg_iovlen: 2,
-                                                    msg_control: nil, msg_controllen: 0, msg_flags: 0)
-                        return unsafe sendmsg(descriptor, &message, MSG_NOSIGNAL)
-                    }
-                }
-            }
-        }
+        if let http3Tunnel { return http3Tunnel.send(head, body) }
+        return SocketCalls.send(head, body, to: descriptor, sendFlags)
     }
 
     /// Sends some of both without waiting, by TLS if there is any; -1 with `errno`.

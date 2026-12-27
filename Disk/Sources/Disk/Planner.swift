@@ -87,8 +87,6 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     private var redirects: [Int: Int] = [:]
     /// Earlier items later entries set aside (``DuplicatePolicy/keepLast``): a few per archive at most.
     var asides: [PendingAside] = []
-    /// File jobs pushed (each job's `order`).
-    private var filesPushed = 0
     /// Files displaced by a later entry (``DuplicatePolicy/keepLast``) after their writers started them: their
     /// sequence numbers, and the hidden name each was kept under (-1: removed). A displaced file its source deferred
     /// is written under that name, or dropped, when it's queued again (``requeueDeferred(_:)``).
@@ -194,7 +192,8 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         var previous = -1
         /// The file's slot in ``FileIdentities``, or -1 (attachments by path to a file planned without them).
         var identity = -1
-        /// Attachments by path: the path (in the arena) of the file planned there, for the links made to it; or -1.
+        /// Attachments by path: the path (in the arena) of the file planned there, for the links made to it and whether it was made
+        /// (``ExtractionContext/notMade``); or -1 (a directory, or not resolved yet: ``resolveAttachmentTargets()``).
         var file = -1
         /// The file's source writes its resource fork: a fork among these attributes is passed over (a duplicate).
         var forked = false
@@ -904,7 +903,14 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     ///   - contents: What the source's ``ContentSource/write(_:to:)`` is given to write it.
     ///   - metadata: Its mode, times, flags, and owner.
     ///   - storage: Plain, or APFS-compressed by a policy.
-    ///   - attachments: Extended attributes or an ACL will be added: the file's mode, times, and flags wait for them.
+    ///   - attachments: Extended attributes or an ACL will be added (``addExtendedAttributes(_:to:)``,
+    ///     ``addAccessControlList(_:to:)``): the file is finished after the writers, opened again, and its mode, times, and
+    ///     flags wait for that.
+    ///   - extendedAttributes: Its extended attributes (an `XAT` blob, ``ExtendedAttributeBlob``), copied. Give them here
+    ///     where they're known: its writer sets them on the file it has open, four calls a file fewer than `attachments`.
+    ///     What a writer can't set (a resource fork, more than ``ExtendedAttributeBlob/maximumWriterByteCount``, any with
+    ///     `attachments` too, a hard-linked file with locking flags) is set after the writers, with the same result. One
+    ///     that can't be set is the entry's failure; the file stays, without it.
     ///   - hardLinked: Other names will be linked to it (``hardLink(_:to:tag:)``).
     ///   - resourceForkSize: The size of the resource fork the source writes (``FileOutput/writeResourceFork(_:)``),
     ///     0 for none, at most `UInt32.max` (the fork's offsets are 32-bit). A file with a fork is stored plain: setting
@@ -916,7 +922,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     @discardableResult
     public mutating func file(
         _ entry: EntryPath, size: Int?, contents: Source.Contents, metadata: EntryMetadata = .init(), storage: Storage = .plain,
-        attachments: Bool = false, hardLinked: Bool = false, resourceForkSize: Int = 0, tag: Int = 0
+        attachments: Bool = false, extendedAttributes: RawSpan = RawSpan(), hardLinked: Bool = false, resourceForkSize: Int = 0, tag: Int = 0
     ) async throws(DiskError) -> EntryToken {
         do throws(DiskError) {
             try checkStopped()
@@ -995,7 +1001,8 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         }
         let stored = storePath(count)
         var token = EntryToken.none
-        let defers = attachments || (hardLinked && metadata.flags & Self.lockingFlags != 0)
+        let locksLinks = hardLinked && metadata.flags & Self.lockingFlags != 0
+        let defers = attachments || locksLinks || !Self.writerSets(extendedAttributes)
         var deferredIndex = -1
         // A file the deferred pass reopens by path: its writer records what it made (where the volume's inodes are
         // stable). A hard-link target that isn't deferred records nothing: only a copy for a link the volume refuses
@@ -1006,10 +1013,12 @@ public struct Planner<Source: ContentSource>: ~Copyable {
                 deferred.append(DeferredEntry(kind: .file, path: stored, count: count, metadata: metadata, tag: tag, identity: identity))
                 deferred[deferred.count - 1].forked = resourceForkSize > 0
                 deferredIndex = deferred.count - 1
+                if extendedAttributes.byteCount > 0 { appendBlob(extendedAttributes, to: deferredIndex, isACL: false) }
             }
             token = EntryToken(deferred: deferredIndex, path: hardLinked ? stored : -1, identity: identity)
         }
         var job = WriteJob<Source.Contents>(kind: .file, contents: contents)
+        if !defers, extendedAttributes.byteCount > 0 { job.attributes = context.attributeBlobs.add(extendedAttributes) }
         job.identity = identity
         job.directory = resolved.directory
         job.leaf = resolved.leaf
@@ -1022,8 +1031,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         job.count = resourceForkSize
         job.deferred = defers
         job.tag = tag
-        job.order = filesPushed
-        filesPushed += 1
+        job.order = stored
         if !hidden {
             if let states = context.jobStates { job.sequence = states.next() }
             var claim = Claim(hash: hash, start: stored, count: count, kind: .file, index: job.sequence)
@@ -1060,6 +1068,12 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         return token
     }
 
+    /// Whether a file's writer sets `blob` (or there's nothing to set), not the pass after the writers: no resource fork
+    /// (it decompresses a file, which the pass counts), and no more than a writer's blob may hold.
+    private static func writerSets(_ blob: RawSpan) -> Bool {
+        blob.byteCount == 0 || (blob.byteCount <= ExtendedAttributeBlob.maximumWriterByteCount && !EntryAttributes.setsResourceFork(blob))
+    }
+
     /// Queues a file under a hidden name in the destination's probe directory, at no entry's path: an unselected entry
     /// that selected ones link to or copy (an ``EntrySubset``'s source). Its token names it to
     /// ``hardLink(_:to:tag:)`` and ``fileCopy(_:of:metadata:tag:)``; the hidden name goes with the probe directory,
@@ -1075,7 +1089,8 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     ///   - metadata: Its mode, times, flags, and owner (what its hard links share).
     ///   - storage: Plain, or APFS-compressed by a policy.
     ///   - attachments: Whether extended attributes or an ACL will be added to its token
-    ///     (``addExtendedAttributes(_:to:)``), as for ``file(_:size:contents:metadata:storage:attachments:hardLinked:resourceForkSize:tag:)``.
+    ///     (``addExtendedAttributes(_:to:)``), as for ``file(_:size:contents:metadata:storage:attachments:extendedAttributes:hardLinked:resourceForkSize:tag:)``.
+    ///   - extendedAttributes: Its extended attributes, known now, as for that method.
     ///   - resourceForkSize: The size of the resource fork its writer writes (`FileOutput.writeResourceFork(_:)`), 0 for
     ///     none.
     ///   - tag: The caller's tag for failures.
@@ -1086,7 +1101,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     @discardableResult
     public mutating func hiddenFile(
         size: Int?, contents: Source.Contents, metadata: EntryMetadata = .init(), storage: Storage = .plain, attachments: Bool = false,
-        resourceForkSize: Int = 0, tag: Int = 0
+        extendedAttributes: RawSpan = RawSpan(), resourceForkSize: Int = 0, tag: Int = 0
     ) async throws(DiskError) -> EntryToken {
         let place: (count: Int, directory: Int32, leaf: Int)
         do throws(DiskError) {
@@ -1108,15 +1123,17 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         let stored = storePath(place.count)
         // Deferred as a file planned `hardLinked` is: flags that stop `link` wait until its links are made; and for its
         // attachments, as any file's.
-        let defers = attachments || metadata.flags & Self.lockingFlags != 0
+        let defers = attachments || metadata.flags & Self.lockingFlags != 0 || !Self.writerSets(extendedAttributes)
         let identity = defers && destination.identifiesFiles ? context.identities.next() : -1
         var deferredIndex = -1
         if defers {
             deferred.append(DeferredEntry(kind: .file, path: stored, count: place.count, metadata: metadata, tag: tag, identity: identity))
             deferred[deferred.count - 1].forked = resourceForkSize > 0
             deferredIndex = deferred.count - 1
+            if extendedAttributes.byteCount > 0 { appendBlob(extendedAttributes, to: deferredIndex, isACL: false) }
         }
         var job = WriteJob<Source.Contents>(kind: .file, contents: contents)
+        if !defers, extendedAttributes.byteCount > 0 { job.attributes = context.attributeBlobs.add(extendedAttributes) }
         job.identity = identity
         job.directory = place.directory
         job.leaf = place.leaf
@@ -1127,8 +1144,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         job.count = resourceForkSize
         job.deferred = defers
         job.tag = tag
-        job.order = filesPushed
-        filesPushed += 1
+        job.order = stored
         // Unsafe: a buffer over the path buffer's first `count` bytes, to `push`, across its waits. Safe: the hidden
         // name (`setHiddenPath`), in the planner's own buffer, which nothing changes until `push` returns (the planner is
         // suspended in this call); the queue copies the bytes into its ring before then.
@@ -1137,7 +1153,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     }
 
     /// Records a copy of the file a token names under a hidden name in the probe directory, at no entry's path, as
-    /// ``hiddenFile(size:contents:metadata:storage:attachments:resourceForkSize:tag:)`` writes a file: an unselected file copy that a selected hard
+    /// ``hiddenFile(size:contents:metadata:storage:attachments:extendedAttributes:resourceForkSize:tag:)`` writes a file: an unselected file copy that a selected hard
     /// link links (an ``EntrySubset`` source), with its own `metadata`. Made with the other copies, after the writers and
     /// before the hard links; its token names it to ``hardLink(_:to:tag:)``.
     ///
@@ -1162,7 +1178,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         return EntryToken(deferred: -1, path: stored)
     }
 
-    /// Records a copy of the file a token names (one planned `hardLinked`, or ``hiddenFile(size:contents:metadata:storage:attachments:resourceForkSize:tag:)``),
+    /// Records a copy of the file a token names (one planned `hardLinked`, or ``hiddenFile(size:contents:metadata:storage:attachments:extendedAttributes:resourceForkSize:tag:)``),
     /// as ``fileCopy(_:ofPath:metadata:tag:)`` records one of a path: a file of its own at `entry` with the file's data
     /// and `metadata`, made after the writers and before the hard links. The duplicate policy and
     /// ``DestinationOptions/existingItems`` apply to its own path.
@@ -1332,8 +1348,10 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     /// Adds extended attributes (Disk's blob form) and an ACL to an entry planned earlier without attachments, by its
     /// path: what an archive's AppleDouble entry after its file carries (`ditto`'s cpio writes `._NAME` after `NAME`).
     /// Applied after the writers, with the other deferred files' attachments; the entry's mode, times, and flags are
-    /// left as they were made. An entry that isn't there by then (not extracted, or failed) is passed over; one dropped
-    /// as a duplicate just before, or replaced later, takes its attachments with it.
+    /// left as they were made. Only what the extraction made is given them: an entry that failed or was skipped is passed
+    /// over, whatever is at its path (an item of the user's, kept), and so is a path no entry has, a symbolic link, or a
+    /// special file (neither holds them). One dropped as a duplicate just before, or replaced later, takes its attachments
+    /// with it.
     public mutating func addAttachments(attributes: RawSpan, accessControlList: RawSpan, toPath entry: EntryPath, tag: Int = 0) throws(DiskError) {
         try checkStopped()
         let count = setPath(entry)
@@ -1370,31 +1388,61 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         deferred.append(record)
     }
 
-    /// Once the plan is complete: attachments by path recorded before anything was planned at their path (a tar's
-    /// `._NAME` before a later, not adjoining `NAME`) take the file planned there since, as if it had come first (its
-    /// identity checked, and the names linked to it allowed: without them, a hard-linked file looked replaced, and its
-    /// attachments were refused). Attachments by the path of a hard link (a tar's `._l` for a link `l` to `f`) take the
-    /// link's file, the inode they share (they were refused the same way: the file had more names than the record
-    /// allowed). Records whose path still names nothing are applied by path, as before.
+    /// Once the plan is complete: what each attachments-by-path record without a file yet goes to.
+    ///
+    /// Those recorded before anything was planned at their path (a tar's `._NAME` before a later, not adjoining `NAME`) take
+    /// the file planned there since, as if it had come first (its identity checked, and the names linked to it allowed:
+    /// without them, a hard-linked file looked replaced, and its attachments were refused). Those by the path of a hard link (a
+    /// tar's `._l` for a link `l` to `f`) go to the link's file through its own path: the inode they share, whether or not the
+    /// link is made. The rest have nothing the extraction makes to go to (no entry at the path, a link to a file it didn't make,
+    /// a symbolic link, a special file) and are struck: what's at their path by then is the user's.
     mutating func resolveAttachmentTargets() throws(DiskError) {
         for index in 0..<deferred.count where deferred[index].attachmentsOnly && deferred[index].file < 0 && !deferred[index].struck {
             var count = setPath(stored: deferred[index].path)
             var found = try findClaim(count, hash: fold(count))
             // A hard link's file: its target's claim, through links to links (bounded, as a file system bounds links).
+            var target = -1
             var steps = 0
             while found >= 0, claims[found].kind == .hardLink, steps < 32 {
                 let link = hardLinks[Int(claims[found].index)]
-                guard !link.struck, !link.isFileCopy, !link.toLink else { break }
-                count = setPath(stored: link.target)
+                if link.isFileCopy { break }
+                target = link.target
+                deferred[index].identity = link.targetIdentity
+                count = setPath(stored: target)
                 found = try findClaim(count, hash: fold(count))
                 steps += 1
             }
-            guard found >= 0, claims[found].kind == .file || claims[found].kind == .largeFile else { continue }
-            deferred[index].file = claims[found].start
-            deferred[index].metadata.times.modification = claims[found].modification
-            deferred[index].forked = claims[found].flags & Claim.forked != 0
-            if claims[found].deferred >= 0 { deferred[index].identity = deferred[Int(claims[found].deferred)].identity }
+            if target >= 0 {
+                deferred[index].path = target
+                deferred[index].count = count
+            }
+            guard found >= 0 else {
+                // Kept under a hidden name for its links: no claim, and the extraction's all the same.
+                if target >= 0, isHidden(target) { deferred[index].file = target } else { deferred[index].struck = true }
+                continue
+            }
+            let claim = claims[found]
+            switch claim.kind {
+            case .file, .largeFile:
+                deferred[index].forked = claim.flags & Claim.forked != 0
+                if claim.deferred >= 0 { deferred[index].identity = deferred[Int(claim.deferred)].identity }
+            case .hardLink where hardLinks[Int(claim.index)].isFileCopy: break
+            case .directory: continue
+            default:
+                deferred[index].struck = true
+                continue
+            }
+            deferred[index].file = claim.start
+            deferred[index].metadata.times.modification = claim.modification
         }
+    }
+
+    /// Whether the path at `offset` in the arena is one of the probe directory's hidden names.
+    private func isHidden(_ offset: Int) -> Bool {
+        let name = context.probe.name
+        guard !name.isEmpty, arena.count - offset > name.count else { return false }
+        let bytes = arena.span.bytes
+        return bytes.byte(at: offset + name.count) == 0x2F && bytes.extracting(offset..<(offset + name.count)).bytesEqual(name.span.bytes)
     }
 
     /// Records another name for the entry at `target`, an earlier entry's path (a tar archive's hard links name their
@@ -1649,6 +1697,11 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         let index = entry.deferred
         // A dropped or replaced entry's: nothing to keep.
         if deferred[index].struck { return }
+        appendBlob(blob, to: index, isACL: isACL)
+    }
+
+    /// Adds `blob` to deferred record `index`, after what it has.
+    private mutating func appendBlob(_ blob: RawSpan, to index: Int, isACL: Bool) {
         var range = isACL ? deferred[index].accessControlList : deferred[index].extendedAttributes
         if !range.isEmpty, !(lastBlob.entry == index && lastBlob.isACL == isACL && lastBlob.end == arena.count) {
             // Not contiguous with the earlier part: move that to the end first (blobs are self-delimiting entries).
@@ -1848,6 +1901,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
         if isKept {
             // As a writer leaves a small file it skips: planned (its links link what's there), not made, done. Its pieces go nowhere.
             context.counters.count(.skipped, bytes: 0)
+            context.noteNotMade(stored)
             progress?.add(entries: 1, bytes: bytes)
             if state.sequence >= 0 { context.jobStates?.finish(state.sequence, made: false) }
             context.freeLargeFiles.release(index)
@@ -1926,7 +1980,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
     }
 
     /// Queues the next piece of a large file: `count` bytes at `fileOffset` (pieces in order, the last ending at the
-    /// file's size). Takes `contents`, as ``file(_:size:contents:metadata:storage:attachments:hardLinked:resourceForkSize:tag:)`` does.
+    /// file's size). Takes `contents`, as ``file(_:size:contents:metadata:storage:attachments:extendedAttributes:hardLinked:resourceForkSize:tag:)`` does.
     ///
     /// Each piece starts where the last ended (the first at 0), holds at least a byte (a streamed file's last may be
     /// empty), and ends within the file's size: one that doesn't fails the file (``DiskError/invalidMetadata(_:)``:
@@ -2058,6 +2112,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
                 job = try WriteJob(kind: .file, contents: contents(parked.tag))
             } catch {
                 if parked.sequence >= 0 { context.jobStates?.finish(parked.sequence, made: false) }
+                context.noteNotMade(parked.order)
                 context.fail(error, path: String(decoding: parked.path, as: UTF8.self), tag: parked.tag)
                 continue
             }
@@ -2070,6 +2125,7 @@ public struct Planner<Source: ContentSource>: ~Copyable {
             job.tag = parked.tag
             job.identity = parked.identity
             job.count = parked.resourceForkSize
+            job.attributes = parked.attributes
             job.order = parked.order
             var path = parked.path
             if let hidden {

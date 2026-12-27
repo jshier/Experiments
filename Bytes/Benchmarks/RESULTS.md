@@ -19,6 +19,67 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2026-12-27: QUIC's sending in bursts (`BytesQUIC`, `BytesSockets`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+What a transfer costs beside its packets: waking up, and system calls. Measured with WebTransport uploads to quinn's server (`WebTransportComparison`).
+
+| | Before | Now |
+|---|--:|--:|
+| Times the sender woke for 40 MB | 38,192 | 561 |
+| Upload, one stream, CPU a KB | 5.4 µs | 2.0 to 2.2 |
+| Upload, 100 streams at once, CPU a KB | 10.9 µs | 2.4 to 3.6 |
+
+- **The connection buffers what's sent**, 4 MB at first and doubled up to 64 MB while the network takes it faster than it comes (`connectionSendBuffer`, `maximumConnectionSendBuffer`), and tells its writers of room in large pieces.
+- **A window that opened by a packet isn't used by a packet**: sending waits until a batch fits, and the pacer rests for a batch too. An acknowledgement for each packet had sent a packet for each: 39,561 system calls for 64 MB.
+- **`SocketReadiness.wake()`** keeps its own flag, so that waking a waiting thread isn't taken for the socket being ready.
+- What the rules cost the small rows (instructions, the fewest of a run, against the table below): 1 MB sent 4,638 K → 4,670 K, 1,000 streams 10 at a time 2,474 K → 2,562 K, all at once 2,062 K → 2,147 K, 10,000 datagrams 7,781 K → 7,874 K.
+  Receiving is within 0.8% either way. Still no mallocs and no system calls in `Allocations:QUIC_client_*`.
+- swurl's transfers over HTTP/3, its committed version and today's in turn (9 rounds, nginx): 20 MB up 122 and 121 ms, 181 M and 170 M instructions; 100 MB down 266 and 263 ms, 611 M and 598 M.
+
+## 2026-12-27: a stream a message, datagrams, reliable resets (`BytesQUIC`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, other agents building)
+
+For WebTransport (`Writeups/HTTP-WebSocket-WebTransport-Plan-2026-12-27.md`, 3a). `CryptoBenchmarks`' QUIC rows, with AES-128-GCM unless they say otherwise: the fewest instructions of
+a run's iterations; the old code ran the new stream rows in a copy of the package. No times: the machine was at work.
+
+| Row | Before | Now |
+|---|--:|--:|
+| Receive 1 MB | 3,945 K instructions | 3,934 K |
+| Receive 1 MB, ChaCha20-Poly1305 | 10,798 K | 10,787 K |
+| Send 1 MB | 4,684 K | 4,638 K |
+| Send 1 MB, ChaCha20-Poly1305 | 11,637 K | 11,591 K |
+| Receive 1,000 streams of 90 B, 11 at a time | 2,308 K | 2,179 K |
+| Receive 1,000 streams, all at once | 7,503 K | 2,039 K |
+| Send 1,000 streams of 90 B, 10 at a time | 2,478 K | 2,474 K |
+| Send 1,000 streams, all at once | 4,593 K | 2,062 K |
+| Mallocs, 1,000 streams each way at once | 744 | 0 |
+| Receive 10,000 datagrams of 100 B | – | 9,359 K |
+| Send 10,000 datagrams of 100 B | – | 7,781 K |
+
+- A stream costs the same however many others are open: found by a hash table of its ID, sent for in the order of a queue (each stream was visited for each packet), its memory a 1 KB
+  ring from a pool (16 KB before).
+- The queues, the pool, and the tables are `UniqueArray`s: as arrays, whose every append checks whether they're shared, the two 10-at-a-time rows were 2,679 K and 2,912 K, and sending a
+  megabyte 4,723 K. With only the IDs and the free places still arrays, and a stream (323 bytes) changed before it was stored, which copied it twice, they were 2,341 K and 2,626 K.
+- Datagrams go through one buffer each way, made with the first. Gates: `Allocations:QUIC_client_streams`, `Allocations:QUIC_client_datagrams` (0 mallocs, 0 system calls);
+  `QUIC_client_packets` allocates nothing in any iteration now (one in the first with a limit raised, before). The time each datagram carries for its maximum age, and what's
+  asked before one is taken, cost about 5 instructions to receive one and 17 to send it.
+- A datagram that needs a packet of its own isn't kept waiting by acknowledgements: one that isn't due waits for another packet, and one that is has the datagram owed the next. (An
+  acknowledgement in front each time, a driver that sends once for each packet that comes never sent a datagram of 1,170 bytes, nor a stream's data behind it.)
+- A server can't choose stream IDs that meet in the table: 47 bits of its multiplier are the connection's. Inserting 200,000 chosen for a multiplier it knows wasn't
+  done after 100 s (debug build); with the connection's it takes 0.3 s. The rows above have it.
+
+## 2026-12-26: `mutableBytes`, the same machine code (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+`owner.mutableBytes` is the bytes of an `[UInt8]`, `ContiguousArray`, `ArraySlice`, or `InlineArray` as a `MutableRawSpan`, in place of `var span = owner.mutableSpan; var bytes = span.mutableBytes`; it's used at 282 places. Checked by comparing release builds
+function by function, before and after, addresses aside: BytesCrypto 3,587 the same and 19 not, BytesTLS 1,063 and 8, BytesQUIC 1,257 and 2; the 29 are cold code, no cipher, hash, or curve.
+
+## 2026-12-26: JSON types and visitors in one pass, writing, and all cores (`BytesJSON`, `BytesJSONMacros`, `BytesJSONAsync`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+The tables, against every other parser and writer, are in `JSONComparison/RESULTS.md`. Geometric means there, GB/s: types read 1.39 (`@JSONRecord`; swift-serialization's from the index 0.81, `Decodable` 0.37), written 4.09; `JSONValue` read
+0.70 → 0.75, written 2.90; everything visited 1.29 → 1.99 (`JSONVisitor`); JSON Lines 2.49 on one core, 18.2 on all ten.
+
+`JSONBenchmarks` has a row for each hot path (`TypeBenchmarks.swift`: records, visitors, and the writer, lines on one core and all). Allocations (`Thresholds/JSONBenchmarks.*`): `JSONValue` of 300 bytes 5 → 4; new, all 0:
+visiting, checking lines, reading a record without strings or arrays, writing a value, records, and 300 bytes; an array of 100,000 numbers 9. Machine code: seven new rows in `codegen-gates.tsv`.
+
 ## 2026-12-25: JSON checked by masks, and read in place, from pieces, and into types (`BytesJSON`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
 
 The tables, against simdjson, yyjson, glaze, sonic-rs, serde_json, JSONDecoder, swift-serialization, and direct-json, are in `JSONComparison/RESULTS.md`; the reader that the sections below measure is gone.
@@ -4881,3 +4942,21 @@ steps are now written out, each guarded by `index < count`, which folds where th
 AES-192 and 256 at 1,350 bytes with the key schedule: open 1,537 → 1,404 and 2,276 → 2,133 cycles, seal 1,545 → 1,417
 and 2,272 → 2,163. The regression this repays was 727 → 806 at 1,350 bytes, open, from the same day's batch loops; tails
 of 81–127 bytes had copied the tables since 2026-11-29. Constant-time gates 39 of 39; the suites pass in all three builds.
+
+## WebSocket's masks: a repeating four-byte key (2026-12-27; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 10 to 14)
+
+`MutableRawSpan.xor(repeating:from:)`, `xorFindingASCII(repeating:from:)`, and `update(copying:xoringRepeating:from:)` over 256 KB in pieces that begin one byte further each,
+as frames do. µs and (thousands of instructions), medians; no allocations (`Allocations:Masking:…`).
+
+| Pieces | In place | In place, finding ASCII | Copied |
+|---|--:|--:|--:|
+| 16 B | 20 (428) | 30 (707) | 25 (575) |
+| 125 B | 8.5 (98) | 9.1 (180) | 10 (127) |
+| 1 KB | 7.7 (56) | 7.5 (72) | 8.5 (58) |
+| 64 KB | 5.9 (41) | 5.9 (56) | 7.3 (41) |
+
+- Up to 128 bytes: one, two, or four vectors from each end, which overlap, and no loop. Longer: 256 bytes a step, then 64, then the last 64, for which `codegen-gates.tsv` has
+  four rows.
+- Whether all of it is ASCII costs instructions, but from 1 KB on no time: UTF-8 needn't be checked in a second pass then.
+- From 2,048 bytes on vectors are stored on their own alignment. The kernel alone, in place, from any other place in a line than its start: −28% time at 2 KB, −37% at 16 KB,
+  −43% at 64 KB, −27% at 1 MB, by the same instructions and a few. At 1 KB it's −24% alone, but in whole frames 1 to 3% less received and 2% more sent: hence not from there.

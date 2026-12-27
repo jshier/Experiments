@@ -86,8 +86,7 @@ typealias P521 = BytesCrypto.P521
 
     static func bytes(_ field: P521Field) -> [UInt8] {
         var output = [UInt8](repeating: 0, count: 66)
-        var span = output.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = output.mutableBytes
         field.write(bigEndianTo: &raw, at: 0)
         return output
     }

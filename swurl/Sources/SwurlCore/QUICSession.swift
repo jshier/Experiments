@@ -54,10 +54,11 @@ final class QUICSession {
 
     /// - Parameter descriptor: A socket ``open(_:)`` made, which stays the caller's to close.
     /// - Parameter isLoopback: Whether it leads to this machine, whose datagrams needn't fit Ethernet's.
-    init(descriptor: Int32, isLoopback: Bool, _ configuration: TLSClientConfiguration, keeping sessionKeeper: SessionKeeper? = nil) {
+    init(descriptor: Int32, isLoopback: Bool, _ configuration: TLSClientConfiguration, _ quicConfiguration: QUICConfiguration = QUICConfiguration(),
+         keeping sessionKeeper: SessionKeeper? = nil) {
         self.descriptor = descriptor
         self.sessionKeeper = sessionKeeper
-        var settings = QUICConfiguration()
+        var settings = quicConfiguration
         if let sessionKeeper { settings.addressToken = sessionKeeper.store.takeToken(for: sessionKeeper.route) }
         // (QUIC finds out what the path carries, up to this. The server is told what there's room for here.)
         if isLoopback {
@@ -178,6 +179,9 @@ final class QUICSession {
 
     // For whoever has other sockets too: these never wait.
 
+    /// Whether the last look at the socket took all there was.
+    var isDrained: Bool { incoming.isDrained }
+
     /// Whether datagrams wait for room in the socket.
     var isBlocked: Bool { isUnsent }
 
@@ -246,8 +250,9 @@ final class QUICSession {
         var taken = 0
         repeat {
             let count = incoming.receive(from: descriptor)
-            guard count >= 0 else {
-                let error = errno
+            guard count > 0 else {
+                // (None at all, and no error: the socket was shut down, by whoever cancelled this. It says so at once each time it's asked.)
+                let error = count == 0 ? ECONNABORTED : errno
                 if error == EAGAIN { break }
                 // A server that ends right after its last word refuses what's sent to it from then on: the word comes first.
                 guard taken > 0 else { throw .system(error) }

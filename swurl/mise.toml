@@ -21,7 +21,9 @@ servers=$!
 data=$(mktemp -d)
 trap 'kill $servers; rm -r "${data:?}"' EXIT
 if command -v caddy > /dev/null; then
-    SWURL_CADDY_DATA="$data" HOME="$data" caddy run --adapter caddyfile --config Tests/Servers/Caddyfile > /dev/null 2>&1 &
+    # (Go keeps extended CONNECT, WebSockets over HTTP/2, to itself unless it's asked.)
+    export SWURL_HTTP2_WEBSOCKET_PORT=$SWURL_HTTP3_PORT
+    GODEBUG=http2xconnect=1 SWURL_CADDY_DATA="$data" HOME="$data" caddy run --adapter caddyfile --config Tests/Servers/Caddyfile > /dev/null 2>&1 &
     servers="$servers $!"
     until nc -z 127.0.0.1 $SWURL_HTTP3_PORT 2> /dev/null; do kill -0 $!; done
 fi
@@ -72,17 +74,22 @@ description = "Compare the release program with curl on real servers, by every p
 depends = ["build"]
 run = "./internet"
 
+[tasks.release]
+description = "Release it: `mise run release build`, then `notarize`, then `publish` (each but `build` with --dry-run too; Tools/release-cli --help)"
+run = "../Tools/release-cli swurl"
+
 [tasks.bench]
 description = "Check the benchmarks' thresholds"
 dir = "{{config_root}}/Benchmarks"
 run = "swift package --disable-sandbox benchmark thresholds check --target SwurlBenchmarks"
 
 [tasks.libraries]
-description = "Measure swurl against libcurl, URLSession, and AsyncHTTPClient in one process, then those with a connection for each request: `mise run libraries [NAME [ARGS]]`, NAME the baseline to save"
+description = "Measure swurl against libcurl, URLSession, AsyncHTTPClient, and (with cargo) Rust's clients in one process, then those with a connection for each request: `mise run libraries [NAME [ARGS]]`, NAME the baseline to save"
 dir = "{{config_root}}/Benchmarks"
 run = '''
 #!/bin/bash
 set -euo pipefail
+! command -v cargo > /dev/null || Rust/build
 started=$(../servers start)
 trap '[[ -z "$started" ]] || ../servers stop' EXIT
 swift package --disable-sandbox benchmark baseline update "${1:-current}" --no-progress --target LibraryBenchmarks --skip '.*new connections.*' "${@:2}"

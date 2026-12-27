@@ -49,7 +49,8 @@ let benchmarks: @Sendable () -> Void = {
 
     let engine = Benchmark.Configuration(
         metrics: [.mallocCountTotal, .instructions, .syscalls], warmupIterations: 1, scalingFactor: .kilo, maxDuration: .seconds(1), maxIterations: 100,
-        thresholds: [.mallocCountTotal: .init(absolute: [.p90: 0]), .syscalls: .init(absolute: [.p90: 0])]
+        // (Instructions vary by a hundredth of a percent from run to run.)
+        thresholds: [.mallocCountTotal: .init(absolute: [.p90: 0]), .syscalls: .init(absolute: [.p90: 0]), .instructions: .init(relative: [.p90: 1])]
     )
     let exchange = Lazy<EngineExchange>()
     Benchmark("Allocations:Response", configuration: engine) { benchmark in
@@ -95,7 +96,7 @@ final class EngineExchange {
 
     init() {
         var options = RequestOptions()
-        options.userAgent = Array("swurl/0.1.0".utf8)
+        options.userAgent = Array("swurl/1.0.0".utf8)
         options.headers = [CustomHeader(Array("X-Custom: value".utf8))!, CustomHeader(Array("Accept: application/json".utf8))!]
         writer = RequestHeadWriter(options: options, kind: .get, body: .none)
     }

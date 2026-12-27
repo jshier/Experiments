@@ -200,6 +200,13 @@ public struct HTTPParameter: ~Escapable {
         self.value = value
     }
 
+    /// Whether there's a value: always, except from ``HTTPParameters/init(allowingNamesAlone:)``, whose value for a name alone is an empty token (which no value is).
+    @inlinable
+    public var hasValue: Bool {
+        if case let .token(token) = value { return token.byteCount > 0 }
+        return true
+    }
+
     /// Whether the name is `name`, ignoring case on both sides (parameter names are case-insensitive).
     @inlinable
     public func isNamed(_ name: StaticString) -> Bool { self.name.equalsIgnoringASCIICase(name.bytes) }
@@ -219,6 +226,8 @@ public struct HTTPParameters: ~Escapable {
     /// Whether the first parameter may come without a `;` before it (`Forwarded`'s pairs).
     @usableFromInline var firstNeedsNoSeparator: Bool
     @usableFromInline let isPairs: Bool
+    /// Whether a parameter may be a name alone.
+    @usableFromInline var allowsNamesAlone = false
 
     /// The parameters in `bytes`, which start with optional whitespace and a `;` (or are empty).
     @inlinable
@@ -238,10 +247,23 @@ public struct HTTPParameters: ~Escapable {
         isPairs = true
     }
 
+    /// The parameters in `bytes`, of which some may be a name alone, without `=` or a value (``HTTPParameter/hasValue``): as `Sec-WebSocket-Extensions` has them
+    /// (RFC 6455 §9.1), and RFC 9110's grammar doesn't. Empty ones aren't skipped, but errors (RFC 6455's grammar has none).
+    @inlinable
+    @_lifetime(copy bytes)
+    public init(allowingNamesAlone bytes: RawSpan) {
+        self.init(bytes)
+        allowsNamesAlone = true
+    }
+
     /// The same parameters from the start.
     @inlinable
     @_lifetime(copy self)
-    func restarted() -> HTTPParameters { isPairs ? HTTPParameters(pairs: bytes) : HTTPParameters(bytes) }
+    func restarted() -> HTTPParameters {
+        var start = isPairs ? HTTPParameters(pairs: bytes) : HTTPParameters(bytes)
+        start.allowsNamesAlone = allowsNamesAlone
+        return start
+    }
 
     /// The next parameter, or `nil` at the end.
     ///
@@ -260,11 +282,18 @@ public struct HTTPParameters: ~Escapable {
                 firstNeedsNoSeparator = false
                 guard bytes.byte(at: position) == 0x3B else { throw .invalidParameter }
                 position = FieldGrammar.whitespaceEnd(bytes, from: position &+ 1)
-                if position == count || bytes.byte(at: position) == 0x3B { continue }
+                if position == count || bytes.byte(at: position) == 0x3B {
+                    guard !allowsNamesAlone else { throw .invalidParameter }
+                    continue
+                }
             }
             let nameStart = position
             position = FieldGrammar.tokenEnd(bytes, from: position)
-            guard position > nameStart, position < count, bytes.byte(at: position) == 0x3D else { throw .invalidParameter }
+            guard position > nameStart, position < count, bytes.byte(at: position) == 0x3D else {
+                // (What follows a name that's alone is looked at by the next call.)
+                guard allowsNamesAlone, position > nameStart else { throw .invalidParameter }
+                return HTTPParameter(name: bytes.extracting(nameStart..<position), value: .token(RawSpan()))
+            }
             let name = bytes.extracting(nameStart..<position)
             position &+= 1
             guard position < count else { throw .invalidParameter }

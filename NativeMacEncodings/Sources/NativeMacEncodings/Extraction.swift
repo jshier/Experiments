@@ -526,8 +526,7 @@ extension MacEncodedFile {
         var forks = DecodedForks(data: [], resourceFork: [])
         var chunk = [UInt8](repeating: 0, count: 1000)
         while decoder.dataRemaining > 0 {
-            var span = chunk.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = chunk.mutableBytes
             let read = try bytes.withOutputRawSpan { output throws(MacEncodingError) -> Int in
                 try decoder.readData(into: &output, count: 1000)
             }
@@ -553,8 +552,7 @@ extension MacEncodedFile {
             var decoder = unsafe UUDecoder(input: UnsafeRawBufferPointer(input), section: section, staging: staging)
             var data: [UInt8] = []
             while !decoder.finished {
-                var span = chunk.mutableSpan
-                var bytes = MutableRawSpan(mutating: &span)
+                var bytes = chunk.mutableBytes
                 let read = try bytes.withOutputRawSpan { output throws(MacEncodingError) -> Int in
                     try decoder.read(into: &output)
                 }

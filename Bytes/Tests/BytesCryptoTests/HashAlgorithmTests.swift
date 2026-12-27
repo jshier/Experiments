@@ -12,8 +12,7 @@ import Testing
             let message = rng.bytes(count), key = rng.bytes(count / 2)
             func output(_ byteCount: Int = H.digestByteCount, _ body: (inout MutableRawSpan) -> Void) -> [UInt8] {
                 var bytes = [UInt8](repeating: 0, count: byteCount)
-                var span = bytes.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = bytes.mutableBytes
                 body(&raw)
                 return bytes
             }

@@ -82,8 +82,7 @@ func unwrapArchiveKey(privateKeyPEM: String, encRequest: [UInt8], wrappedKey: [U
             }
             for export in exports {
                 var secret = [UInt8](repeating: 0, count: export.L)
-                var span = secret.mutableSpan
-                var bytes = MutableRawSpan(mutating: &span)
+                var bytes = secret.mutableBytes
                 try recipient.exportSecret(context: hex(export.exporter_context).span.bytes, into: &bytes)
                 #expect(secret == hex(export.exported_value))
             }
@@ -160,8 +159,7 @@ func unwrapArchiveKey(privateKeyPEM: String, encRequest: [UInt8], wrappedKey: [U
         #expect(one == two)
         #expect(one != [UInt8](repeating: 0, count: 100))
         var tooLong = [UInt8](repeating: 0, count: 255 * 32 + 1)
-        var tooLongSpan = tooLong.mutableSpan
-        var tooLongBytes = MutableRawSpan(mutating: &tooLongSpan)
+        var tooLongBytes = tooLong.mutableBytes
         #expect(throws: BytesError.invalidValue) { try recipient.exportSecret(context: context.span.bytes, into: &tooLongBytes) }
     }
 

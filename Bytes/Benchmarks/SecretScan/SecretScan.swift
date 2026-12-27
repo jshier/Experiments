@@ -1,5 +1,5 @@
 #if canImport(Darwin)
-import ArgumentParser
+import BytesCommandLine
 import Darwin
 import Foundation
 
@@ -9,20 +9,60 @@ import Foundation
 // made by another process, and come here masked, so that what's found is the operation's doing.
 
 @main
-struct SecretScan: ParsableCommand {
-    static let configuration = CommandConfiguration(
-        abstract: "Finds what an operation leaves of its secrets in memory.",
-        discussion: "Prints operation, phase, secret, place, and how many 8-byte words of it are there, tab-separated. Exits 1 if there's anything on the heap, or with --strict on the stack the library used. (\"caller\": copies in the frame of this program that called it.)"
-    )
+struct SecretScan {
+    // Read without swift-argument-parser, as CryptoTiming's.
+    static let usage = """
+    Finds what an operation leaves of its secrets in memory.
+    usage: SecretScan [--strict] [--addresses] [OPERATION...]
+    Prints operation, phase, secret, place, and how many 8-byte words of it are there, tab-separated. Exits 1 if there's anything on the heap,
+    or with --strict on the stack the library used. ("caller": copies in the frame of this program that called it.)
+      OPERATION      all by default: \(Operation.allCases.map(\.rawValue).joined(separator: ", "))
+      --strict       count what's left on dead stacks as a failure too
+      --addresses    list addresses; on the stack, the distance from its end
+    """
 
-    @Argument(help: "The operations; all by default.") var operations: [Operation] = []
-    @Flag(help: "Count what's left on dead stacks as a failure too.") var strict = false
-    @Flag(help: "List addresses; on the stack, the distance from its end.") var addresses = false
-    @Option(help: .hidden) var prepare: Operation?
+    var operations: [Operation] = []
+    var strict = false
+    var addresses = false
+    /// Only given by this program to itself.
+    var prepare: Operation?
+
+    static func main() throws {
+        var command = SecretScan()
+        var reader = CommandLineReader(
+            Array(CommandLine.arguments.dropFirst()), [.init("strict"), .init("addresses"), .init("prepare", nil, .required), .init("help", "h")]
+        )
+        while let item = reader.next() {
+            switch item {
+            case let .operand(name): command.operations.append(operation(name))
+            case let .option(option, value):
+                switch option.name {
+                case "strict": command.strict = true
+                case "addresses": command.addresses = true
+                case "prepare": command.prepare = operation(value ?? "")
+                default:
+                    print(usage)
+                    return
+                }
+            case let .unreadable(message): refuse(message)
+            }
+        }
+        try command.run()
+    }
+
+    private static func operation(_ name: String) -> Operation {
+        guard let operation = Operation(rawValue: name) else { refuse("'\(name)' isn't an operation") }
+        return operation
+    }
+
+    private static func refuse(_ message: String) -> Never {
+        FileHandle.standardError.write(Data("Error: \(message)\n\(usage)\n".utf8))
+        exit(64)
+    }
 
     func run() throws {
         if let prepare { return try Preparation(prepare).write() }
-        guard operations.count != 1 else { throw try ExitCode(Self.scan(operations[0], strict: strict, addresses: addresses) ? 0 : 1) }
+        if operations.count == 1 { try exit(Self.scan(operations[0], strict: strict, addresses: addresses) ? 0 : 1) }
         // Each in a process of its own.
         var isClean = true
         for operation in operations.isEmpty ? Operation.allCases : operations {
@@ -33,7 +73,7 @@ struct SecretScan: ParsableCommand {
             process.waitUntilExit()
             if process.terminationStatus != 0 { isClean = false }
         }
-        throw ExitCode(isClean ? 0 : 1)
+        exit(isClean ? 0 : 1)
     }
 
     static func scan(_ operation: Operation, strict: Bool, addresses: Bool) throws -> Bool {
@@ -44,7 +84,7 @@ struct SecretScan: ParsableCommand {
         try process.run()
         let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw ExitCode(2) }
+        guard process.terminationStatus == 0 else { exit(2) }
         var needles = Needles(), inputs: [[UInt8]] = []
         // Which phase each secret has to be gone by: "held" ones may be there while the connection is.
         var isHeld: [Bool] = []

@@ -236,9 +236,17 @@ extension ZstdBlockDecoder {
     ) throws(BytesError) {
         guard literalLength <= literalEnd &- literal else { throw .invalidValue }
         guard literalLength &+ matchLength <= limit &- position else { throw .insufficientCapacity }
-        // Unsafe: copies within the output and literal buffers. Safe: the literals are within theirs, and the
-        // whole sequence fits before `limit` (both checked above); match sources are checked below.
-        unsafe (output + position).copyMemory(from: literals + literal, byteCount: literalLength)
+        // Unsafe: copies within the output and literal buffers. Safe: the literals are within theirs (with the literal
+        // storage's 32 bytes of slack after them), and the whole sequence fits before `limit` (both checked above); match
+        // sources are checked below. A copy that ends at `e` with 32 bytes to `limit` may write to `e + 31`, in a wrapped
+        // window over old history: none a match can still reach, whose oldest byte at `e` is `dictionaryEnd - (windowSize
+        // - e)`, `e + 33` or later, as a window only wraps with `dictionaryEnd >= windowSize + 33`
+        // (`ZstdDecoder.decodeBlock`).
+        if position &+ literalLength &+ Zstd.wildCopyOverrun <= limit {
+            unsafe ZstdCopy.wild16(output + position, literals + literal, literalLength)
+        } else {
+            unsafe (output + position).copyMemory(from: literals + literal, byteCount: literalLength)
+        }
         var destination = position &+ literalLength
         var count = matchLength
         let prefixLength = destination &- history.prefixStart
@@ -249,7 +257,14 @@ extension ZstdBlockDecoder {
                 throw .invalidValue
             }
             let first = min(count, back)
-            unsafe (output + destination).copyMemory(from: output + (history.dictionaryEnd &- back), byteCount: first)
+            let source = history.dictionaryEnd &- back
+            if destination &+ first &+ Zstd.wildCopyOverrun <= limit {
+                // The source is 33 bytes or more ahead (the sum above, at `destination`), so each step reads before the
+                // copy gets there; reading past `dictionaryEnd` stays in the buffer, which has 32 bytes after it.
+                unsafe ZstdCopy.wild16(output + destination, output + source, first)
+            } else {
+                unsafe (output + destination).copyMemory(from: output + source, byteCount: first)
+            }
             destination &+= first
             count &-= first
             guard count > 0 else { return }

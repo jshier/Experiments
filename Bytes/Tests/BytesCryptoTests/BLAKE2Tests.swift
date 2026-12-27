@@ -1,3 +1,4 @@
+import Bytes
 import BytesCrypto
 import BytesTestSupport
 import Testing
@@ -67,8 +68,7 @@ extension BLAKE2sp: BLAKE2Variant {}
             start = split
         }
         var digest = [UInt8](repeating: 0, count: count)
-        var span = digest.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = digest.mutableBytes
         hash.finalize(into: &raw)
         return digest
     }
@@ -153,8 +153,7 @@ extension BLAKE2sp: BLAKE2Variant {}
         for count in [1, 16, 20, 31, 32] {
             for sp in [false, true] {
                 var output = [UInt8](repeating: 0xEE, count: 40)
-                var span = output.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = output.mutableBytes
                 if sp {
                     var hash = BLAKE2sp(digestByteCount: count)
                     hash.update(message.span.bytes)
@@ -287,8 +286,7 @@ extension BLAKE2sp: BLAKE2Variant {}
     @Test func hkdf() {
         let ikm = [UInt8](repeating: 0x0B, count: 22), salt = hex("000102030405060708090a0b0c"), info = hex("f0f1f2f3f4f5f6f7f8f9")
         var prk = [UInt8](repeating: 0, count: 32)
-        var prkSpan = prk.mutableSpan
-        var prkRaw = MutableRawSpan(mutating: &prkSpan)
+        var prkRaw = prk.mutableBytes
         HKDF<BLAKE2s>.extract(salt: salt.span.bytes, inputKeyMaterial: ikm.span.bytes, into: &prkRaw)
         #expect(hex(prk) == "57e878130679f9ea85900980b52df2643d043b82f290eb7dd62175dbb04cca4e")
         let expander = HKDF<BLAKE2s>.Expander(salt: salt.span.bytes, inputKeyMaterial: ikm.span.bytes)

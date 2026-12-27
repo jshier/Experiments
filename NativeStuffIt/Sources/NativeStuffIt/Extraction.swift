@@ -210,19 +210,17 @@ enum StuffItExtractor {
         }
         try await rethrowingAsync(as: { StuffItError($0) }) { () throws(DiskError) in
             let path = try EntryPath(validating: bytes.span.bytes)
-            let token = if isDirectory {
-                try planner.directory(path, metadata: metadata, attachments: hasFinderInfo, tag: position)
+            blob.removeAll(keepingCapacity: true)
+            if hasFinderInfo { blob.append(finderInfo) }
+            if isDirectory {
+                let token = try planner.directory(path, metadata: metadata, attachments: hasFinderInfo, tag: position)
+                if hasFinderInfo { try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token) }
             } else {
                 try await planner.file(
                     path, size: forks.data?.size ?? 0,
                     contents: StuffItContentSource.Contents(entry: Int32(position), resourceFork: forks.resource, dataFork: forks.data),
-                    metadata: metadata, attachments: hasFinderInfo, resourceForkSize: forks.resource?.size ?? 0, tag: position
+                    metadata: metadata, extendedAttributes: blob.bytes.span.bytes, resourceForkSize: forks.resource?.size ?? 0, tag: position
                 )
-            }
-            if hasFinderInfo {
-                blob.removeAll(keepingCapacity: true)
-                blob.append(finderInfo)
-                try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token)
             }
         }
     }

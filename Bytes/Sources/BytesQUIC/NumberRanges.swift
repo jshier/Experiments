@@ -61,22 +61,23 @@ package struct NumberRanges: Equatable, Sendable {
     package mutating func remove(_ range: Range<UInt64>) {
         guard range.lowerBound < range.upperBound, !ranges.isEmpty else { return }
         var index = firstIndex(endingAtOrAfter: range.lowerBound &+ 1)
-        while index < ranges.count, ranges[index].lowerBound < range.upperBound {
-            let current = ranges[index]
-            if current.lowerBound < range.lowerBound, current.upperBound > range.upperBound {
-                ranges[index] = current.lowerBound..<range.lowerBound
-                ranges.insert(range.upperBound..<current.upperBound, at: index &+ 1)
+        guard index < ranges.count else { return }
+        let first = ranges[index]
+        if first.lowerBound < range.lowerBound {
+            ranges[index] = first.lowerBound..<range.lowerBound
+            index &+= 1
+            if first.upperBound > range.upperBound {
+                ranges.insert(range.upperBound..<first.upperBound, at: index)
                 return
-            } else if current.lowerBound < range.lowerBound {
-                ranges[index] = current.lowerBound..<range.lowerBound
-                index &+= 1
-            } else if current.upperBound > range.upperBound {
-                ranges[index] = range.upperBound..<current.upperBound
-                return
-            } else {
-                ranges.remove(at: index)
             }
         }
+        // Those that are gone altogether, all at once: a peer can make thousands of them.
+        var end = index
+        while end < ranges.count, ranges[end].upperBound <= range.upperBound {
+            end &+= 1
+        }
+        if end < ranges.count, ranges[end].lowerBound < range.upperBound { ranges[end] = range.upperBound..<ranges[end].upperBound }
+        if end > index { ranges.removeSubrange(index..<end) }
     }
 
     /// Removes every number below `bound`.

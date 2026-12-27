@@ -17,13 +17,34 @@ package struct HTTPResponseSection: Sendable {
 
     @usableFromInline package var validator: HTTPFieldSectionValidator
     /// Whether the section's first event (a head's status, trailers' beginning) is due no more.
-    package var hasBegun = false
+    @usableFromInline package var hasBegun = false
     @usableFromInline package var status = HTTPStatus.ok
     @usableFromInline package var contentLength: Int?
 
     package init(isTrailers: Bool) { validator = HTTPFieldSectionValidator(isTrailers ? .trailers : .response) }
 
     @inlinable package var isTrailers: Bool { validator.section == .trailers }
+
+    /// Takes a field whose characters are valid if there's nothing else to ask of it: the section has begun, and the field isn't a
+    /// pseudo-header field, `content-length`, `te`, or one of a connection's. Most aren't, and the rest are for
+    /// ``judge(name:value:knownName:charactersChecked:)``.
+    ///
+    /// - Parameter knownName: Its ``HTTPFieldName/index``, or 0xFF.
+    @inlinable @inline(always)
+    package mutating func takesPlainly(_ knownName: UInt8) -> Bool {
+        guard hasBegun, Self.isPlain(knownName) else { return false }
+        validator.sawRegularField = true
+        return true
+    }
+
+    @inlinable @inline(always)
+    static func isPlain(_ knownName: UInt8) -> Bool {
+        switch knownName {
+        case HTTPFieldName.connection.index, HTTPFieldName.keepAlive.index, HTTPFieldName.proxyConnection.index,
+             HTTPFieldName.transferEncoding.index, HTTPFieldName.upgrade.index, HTTPFieldName.te.index, HTTPFieldName.contentLength.index: false
+        default: knownName > HTTPFieldName.pseudoProtocol.index
+        }
+    }
 
     /// Judges the next field: its characters too, unless they're known to be valid (``HTTPFieldSectionValidator``).
     package mutating func judge(name: RawSpan, value: RawSpan, knownName: HTTPFieldName?, charactersChecked: Bool) -> Verdict {

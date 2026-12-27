@@ -24,8 +24,7 @@ import Testing
         for count in [0, 1, 12, 31, 32, 33, 48, 49, 96, expected.count] {
             for split in [0, 5, seed.count] {
                 var output = [UInt8](repeating: 0, count: count)
-                var span = output.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = output.mutableBytes
                 TLS12PRF.derive(secret.span.bytes, "test label", seed.span.bytes.extracting(first: split), seed.span.bytes.extracting(droppingFirst: split),
                                 suite: suite, into: &raw)
                 #expect(output == Array(expected.prefix(count)), "\(count) bytes")
@@ -41,8 +40,7 @@ import Testing
 
     private static func seal(_ protection: inout TLS12RecordProtection, _ content: [UInt8], _ type: TLSContentType = .applicationData) throws(TLSAlert) -> [UInt8] {
         var record = [UInt8](repeating: 0, count: protection.size(content: content.count))
-        var span = record.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = record.mutableBytes
         let count = try protection.seal(content.span.bytes, type: type, into: &raw)
         #expect(count == record.count)
         return record

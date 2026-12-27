@@ -1,3 +1,4 @@
+import Bytes
 import BytesQUIC
 import BytesTLSTestSupport
 import Darwin
@@ -19,6 +20,8 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         case waitForStreamEnd(UInt64)
         /// Waits until the client has everything sent so far.
         case waitForDelivery
+        /// Waits until the client allows a stream of the server's to be opened.
+        case waitForRoom(UInt64)
         case send([UInt8], on: UInt64, isFinal: Bool)
         /// Refuses what's sent on a stream from here on (STOP_SENDING).
         case stopSending(UInt64, code: UInt8)
@@ -26,8 +29,23 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         case close(code: UInt8)
         /// Frames as they are, in a packet of their own.
         case frames([UInt8])
+        /// Sends a datagram.
+        case datagram([UInt8])
+        /// Waits until so many datagrams have come.
+        case waitForDatagrams(Int)
+        /// Resets a stream, with any code; its first `reliableSize` bytes, all sent already, arrive nonetheless.
+        case reset(on: UInt64, code: UInt64, reliableSize: Int?)
+        /// Refuses what's sent on a stream from here on, with any code.
+        case stop(on: UInt64, code: UInt64)
+        /// Waits until the client has reset a stream.
+        case waitForReset(on: UInt64)
+        /// From here on, sends back what comes: datagrams as they are, and on each stream the client opened after its first request that goes both ways, what comes on it,
+        /// less its first `skipping` bytes.
+        case echo(skipping: Int)
         /// Neither hears nor says anything from here on.
         case vanish
+        /// Calls this on the server's thread, for a test that waits until the script has come so far.
+        case call(@Sendable () -> Void)
         /// A ticket for later connections, which allows early data.
         case giveTicket
     }
@@ -42,6 +60,10 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         public var laterStreamWindow: UInt64?
         /// What becomes of a ticket it gave, and the early data that comes with it.
         public var earlyData = EarlyData.taken
+        /// Takes datagrams of any size, and resets that leave bytes to arrive: what WebTransport needs.
+        public var takesDatagrams = false
+        /// How many streams that go one way the client may open.
+        public var unidirectionalStreamCount: UInt64?
 
         public enum EarlyData: Sendable { case taken, refused, forgotten }
 
@@ -57,6 +79,17 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         public var closeCode: UInt64?
         /// How many 0-RTT packets came.
         public var earlyPacketCount = 0
+        /// All it sent, by stream, and its datagrams.
+        public var streams: [UInt64: Stream] = [:]
+        public var datagrams: [[UInt8]] = []
+        /// What it did that QUIC forbids.
+        public var violations: [String] = []
+
+        public struct Stream: Sendable {
+            public var received: [UInt8]
+            public var isComplete: Bool
+            public var resetCode: UInt64?, reliableSize: Int?, stopCode: UInt64?
+        }
     }
 
     public struct Failure: Error { public var call: String, code: Int32 }
@@ -75,6 +108,10 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         let address: sockaddr_in
         var steps: ArraySlice<Step>
         var hasVanished = false
+        /// What's sent back: how many bytes of each stream aren't, and how far it has come.
+        var skippedByteCount: Int?
+        var echoed: [UInt64: Int] = [:]
+        var echoedDatagramCount = 0
         var session: TestSession?
 
         init(_ address: sockaddr_in, _ options: QUICTestServer.Options, _ steps: [Step]) {
@@ -86,6 +123,7 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         /// Takes the steps that needn't wait any more.
         func advance() {
             guard server.isHandshakeComplete else { return }
+            defer { if let skippedByteCount { echo(skipping: skippedByteCount) } }
             while let step = steps.first {
                 switch step {
                 case .waitForRequest: guard server.streams[0]?.received.isEmpty == false else { return }
@@ -93,17 +131,41 @@ public final class ScriptedQUICServer: @unchecked Sendable {
                 case let .waitForStream(id): guard server.streams[id]?.received.isEmpty == false else { return }
                 case let .waitForStreamEnd(id): guard server.streams[id]?.isComplete == true else { return }
                 case .waitForDelivery: guard server.hasDelivered else { return }
+                case let .waitForRoom(id): guard server.streamLimits[Int(id >> 1 & 1)] > id >> 2 else { return }
                 case let .send(bytes, id, isFinal): server.send(bytes, on: id, isFinal: isFinal)
                 case let .stopSending(id, code): server.inject([0x05, UInt8(id), 0x41, code]) // Integers of two bytes: 0x100 + code.
                 case let .close(code): server.inject([0x1D, 0x41, code, 0])
                 case let .frames(bytes): server.inject(bytes)
+                case let .datagram(bytes): server.sendDatagram(bytes)
+                case let .waitForDatagrams(count): guard server.receivedDatagrams.count >= count else { return }
+                case let .reset(id, code, reliableSize): server.reset(id, code: code, reliableSize: reliableSize)
+                case let .stop(id, code):
+                    var frame: [UInt8] = [0x05]
+                    frame.append(id, as: .quic)
+                    frame.append(code, as: .quic)
+                    server.inject(frame)
+                case let .waitForReset(id): guard server.streams[id]?.resetCode != nil else { return }
+                case let .echo(count): skippedByteCount = count
                 case .vanish: hasVanished = true
+                case let .call(body): body()
                 case .giveTicket:
                     var ticket = TestServer.Ticket()
                     ticket.earlyData = .max
                     session = server.give(ticket)
                 }
                 steps.removeFirst()
+            }
+        }
+
+        private func echo(skipping count: Int) {
+            for datagram in server.receivedDatagrams[echoedDatagramCount...] { server.sendDatagram(datagram) }
+            echoedDatagramCount = server.receivedDatagrams.count
+            for (id, stream) in server.streams where id & 3 == 0 && id > 0 {
+                let done = echoed[id] ?? count
+                // (`.max` for one whose end was sent.)
+                guard done < .max, stream.received.count > done || stream.isComplete else { continue }
+                server.send(Array(stream.received.dropFirst(done)), on: id, isFinal: stream.isComplete)
+                echoed[id] = stream.isComplete ? .max : stream.received.count
             }
         }
     }
@@ -145,8 +207,14 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         Darwin.close(wake.read)
         Darwin.close(descriptor)
         return peers.map { peer in
-            Connection(request: peer.server.streams[0]?.received ?? [], isRequestComplete: peer.server.streams[0]?.isComplete ?? false,
-                       closeCode: peer.server.closed?.code, earlyPacketCount: peer.server.earlyPacketCount)
+            var connection = Connection(request: peer.server.streams[0]?.received ?? [], isRequestComplete: peer.server.streams[0]?.isComplete ?? false,
+                                        closeCode: peer.server.closed?.code, earlyPacketCount: peer.server.earlyPacketCount)
+            connection.streams = peer.server.streams.mapValues {
+                Connection.Stream(received: $0.received, isComplete: $0.isComplete, resetCode: $0.resetCode, reliableSize: $0.reliableSize, stopCode: $0.stopCode)
+            }
+            connection.datagrams = peer.server.receivedDatagrams
+            connection.violations = peer.server.violations
+            return connection
         }
     }
 
@@ -222,6 +290,13 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         result.editParameters = { parameters in
             if let count = options.streamCount { parameters.initialMaximumStreamsBidirectional = count }
             if let window { parameters.initialMaximumStreamDataBidirectionalRemote = window }
+            if let count = options.unidirectionalStreamCount { parameters.initialMaximumStreamsUnidirectional = count }
+            // (Streams the server opens take as much as the others.)
+            parameters.initialMaximumStreamDataBidirectionalLocal = parameters.initialMaximumStreamDataBidirectionalRemote
+            if options.takesDatagrams {
+                parameters.maximumDatagramFrameSize = 65535
+                parameters.reliableResets = [.current]
+            }
         }
         return result
     }

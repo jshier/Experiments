@@ -34,13 +34,17 @@ root="$(dirname "$here")"
 trees=("$root"/TestData/*/tree.tsv)
 [[ -f "${trees[0]}" ]] || { echo "bulk-tests: no TestData/*/tree.tsv: Tools/test-data fetch bulk-trees zip-legacy tar-sparse …" >&2; exit 2; }
 export BULK_TESTS=1
+# swift-syntax in release mode costs each package's clean build a minute and a half: the prebuilt, where there's one for this compiler.
+read -r -a prebuilt <<< "$("$here/swift-syntax-prebuilt" flags 2> /dev/null)"
 failed=0
 
 # run PACKAGE FILTER SCRATCH: builds, then runs, printing failures and the summary.
 run() {
-    local package=$1 filter=$2 options=(-c release --scratch-path "$3") log started=$SECONDS
+    local package=$1 filter=$2 options=(-c release --scratch-path "$3" ${prebuilt[@]+"${prebuilt[@]}"}) log started=$SECONDS
     log="$(mktemp -t bulk-tests)" || return 1
     cd "$root/$package" || return 1
+    # (An empty directory: a lookup that failed, which SwiftPM wouldn't repeat.)
+    [[ ${#prebuilt[@]} -eq 0 ]] || rmdir "$3"/prebuilts/swift-syntax/* 2> /dev/null
     if [[ -n "$build" ]] && ! swift build --build-tests "${options[@]}" > "$log" 2>&1; then
         grep -E 'error:' "$log" | sort -u | head -20
         echo "$package: the build failed ($log)"

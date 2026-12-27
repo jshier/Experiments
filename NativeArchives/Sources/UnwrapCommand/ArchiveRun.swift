@@ -49,6 +49,52 @@ struct ArchiveRun: Sendable {
         try await run(archives, together: together, inTurnsWhereTheyMeet: false) { archive, _ async throws(ArchiveError) in try await body(archive) }
     }
 
+    /// ``run(_:together:_:)`` for a `body` that only reads (`test`): as many archives at once as the machine's cores and memory
+    /// take (``ReadingAdmission``), and what they print, on both outputs, as if in turn (``OrderedOutput``). One archive, or
+    /// `--decoders 1`, takes the way of ``run(_:together:_:)``.
+    ///
+    /// After Ctrl-C, what the archives that were done had found is still printed.
+    func runReading(_ archives: [String], _ body: @escaping @Sendable (Archive) async throws(ArchiveError) -> Bool) async throws {
+        let admission = ReadingAdmission(options: options)
+        guard archives.count > 1, admission.shares > 1 else { return try await run(archives, body) }
+        let run = self
+        try await perform(archives) { archives, secrets async -> Int32 in
+            let output = OrderedOutput(count: archives.count)
+            return await withTaskGroup(of: Bool.self) { group in
+                for (index, path) in archives.enumerated() {
+                    // Before it's opened, and in the command line's order.
+                    let shares = await admission.admit(path)
+                    if Task.isCancelled {
+                        admission.release(shares)
+                        break
+                    }
+                    group.addTask {
+                        let place = output.place(index)
+                        defer {
+                            admission.release(shares)
+                            place.end()
+                        }
+                        return await Console.$place.withValue(place) {
+                            await run.process(path, secrets: secrets) { archive async throws(ArchiveError) in
+                                try await admission.withMemory(for: archive) { () async throws(ArchiveError) in try await body(archive) }
+                            }
+                        }
+                    }
+                }
+                return await Self.status(of: &group)
+            }
+        }
+    }
+
+    /// 1 if any of the group's archives failed, else 0.
+    private static func status(of group: inout TaskGroup<Bool>) async -> Int32 {
+        var status: Int32 = 0
+        for await succeeded in group where !succeeded {
+            status = 1
+        }
+        return status
+    }
+
     /// The archives `paths` name: a set of volumes is one, whichever of its files are given (`backup.7z.*`).
     static func distinct(_ paths: [String]) -> [String] {
         ArchiveVolumeSet.unique(paths.map { FilePath($0) }).map(\.string)
@@ -61,6 +107,34 @@ struct ArchiveRun: Sendable {
         _ archives: [String], together: Bool, inTurnsWhereTheyMeet: Bool,
         _ body: @escaping @Sendable (Archive, ExtractionTurns.Turn?) async throws(ArchiveError) -> Bool
     ) async throws {
+        let run = self
+        try await perform(archives) { archives, secrets async -> Int32 in
+            if together, archives.count > 1 {
+                let turns = inTurnsWhereTheyMeet ? ExtractionTurns(count: archives.count) : nil
+                return await withTaskGroup(of: Bool.self) { group in
+                    for (index, path) in archives.enumerated() {
+                        let turn = turns.map { ExtractionTurns.Turn(index: index, turns: $0) }
+                        group.addTask {
+                            // However it ends (it never opened, too): those after it that wait on it go on.
+                            defer { turns?.end(index) }
+                            return await run.process(path, secrets: secrets) { archive async throws(ArchiveError) in try await body(archive, turn) }
+                        }
+                    }
+                    return await Self.status(of: &group)
+                }
+            }
+            var status: Int32 = 0
+            for path in archives {
+                if Task.isCancelled { break }
+                if await !run.process(path, secrets: secrets, { archive async throws(ArchiveError) in try await body(archive, nil) }) { status = 1 }
+            }
+            return status
+        }
+    }
+
+    /// The archives' run: the secrets read, `work` with the distinct archives, interrupts and standard output's end handled; throws
+    /// the exit status `work` gives.
+    private func perform(_ archives: [String], _ work: @escaping @Sendable (_ archives: [FilePath], _ secrets: Secrets) async -> Int32) async throws {
         let secrets: Secrets
         do throws(ArchiveError) {
             secrets = try Secrets(credentials)
@@ -74,32 +148,8 @@ struct ArchiveRun: Sendable {
             Console.onOutputFailure {}
         }
         let archives = Self.distinct(archives).map { FilePath($0) }
-        let run = self
         let status = await Interrupts.run { @concurrent () async -> Int32 in
-            if together, archives.count > 1 {
-                let turns = inTurnsWhereTheyMeet ? ExtractionTurns(count: archives.count) : nil
-                return await withTaskGroup(of: Bool.self) { group in
-                    for (index, path) in archives.enumerated() {
-                        let turn = turns.map { ExtractionTurns.Turn(index: index, turns: $0) }
-                        group.addTask {
-                            // However it ends (it never opened, too): those after it that wait on it go on.
-                            defer { turns?.end(index) }
-                            return await run.process(path, secrets: secrets) { archive async throws(ArchiveError) in try await body(archive, turn) }
-                        }
-                    }
-                    var status: Int32 = 0
-                    for await succeeded in group where !succeeded {
-                        status = 1
-                    }
-                    return status
-                }
-            }
-            var status: Int32 = 0
-            for path in archives {
-                if Task.isCancelled { break }
-                if await !run.process(path, secrets: secrets, { archive async throws(ArchiveError) in try await body(archive, nil) }) { status = 1 }
-            }
-            return status
+            await work(archives, secrets)
         } then: {
             // A failed or stopped expansion's tree is removed in the background: waited for, or it's left hidden beside
             // the archive (gigabytes, for a `.xip`) until the next expansion there sweeps it.
@@ -126,7 +176,10 @@ struct ArchiveRun: Sendable {
         } catch {
             // Stopped by Ctrl-C, whatever it failed with (a prompt Ctrl-C ended reads as a missing password): the run says
             // so with its status.
-            if Interrupts.wasInterrupted { return false }
+            if Interrupts.wasInterrupted {
+                Console.place?.discard()
+                return false
+            }
             if error.isCancellation {
                 // Standard output, the product, lost its reader: not a failure of this archive's (only then is a
                 // cancellation not an interrupt's).
@@ -287,8 +340,11 @@ struct ArchiveRun: Sendable {
     /// Prompts one at a time: archives opened together may each need a password.
     private static let prompts = AsyncLimiter(1)
 
-    /// ``prompt(for:archive:)`` once no other archive's prompt is under way.
+    /// ``prompt(for:archive:)`` once no other archive's prompt is under way, and, where the archives' output is in the command
+    /// line's order (``runReading(_:_:)``), once all before it are done and printed.
     private func promptInTurn(for request: CredentialRequest, archive: FilePath) async -> String? {
+        guard request.kind == .password, isatty(STDIN_FILENO) != 0 else { return nil }
+        await Console.place?.waitForTurn()
         await Self.prompts.acquire()
         defer { Self.prompts.release() }
         // Cancelled while another archive's prompt was up.
@@ -296,10 +352,8 @@ struct ArchiveRun: Sendable {
         return prompt(for: request, archive: archive)
     }
 
-    /// Asks for a password on the terminal (only a password: keys come from options), or `nil` (no terminal, or
-    /// nothing entered).
+    /// Asks for a password on the terminal, or `nil` (nothing entered).
     private func prompt(for request: CredentialRequest, archive: FilePath) -> String? {
-        guard request.kind == .password, isatty(STDIN_FILENO) != 0 else { return nil }
         let name = archive.lastComponent?.string ?? archive.string
         let answer = Console.readPassword(request.isRetry ? "Wrong password for \(name); try again: " : "Password for \(name): ")
         return answer?.isEmpty == false ? answer : nil

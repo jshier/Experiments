@@ -11,31 +11,31 @@ import Testing
 /// The JSON WKMS's auth data has, an object of strings, and a WKMS request end to end: an archive `aea` encrypts
 /// with the request in its auth data, opened with the key the request wraps.
 @Suite(.diskLifetimes) struct WKMSTests {
-    private func members(_ text: String) throws -> [String: String] {
+    private func members(_ text: String) -> [String: String]? {
         let bytes = Array(text.utf8)
-        return try WKMS.stringMembers(bytes.span.bytes)
+        return WKMS.stringMembers(bytes.span.bytes)
     }
 
     /// The response's shape (`{"enc-request": "<base64>", "wrapped-key": "<base64>"}`), compact and spaced out.
-    @Test func readsTheResponseShape() throws {
+    @Test func readsTheResponseShape() {
         let compact = #"{"enc-request":"BHJlcXVlc3Q=","wrapped-key":"a2V5"}"#
-        #expect(try members(compact) == ["enc-request": "BHJlcXVlc3Q=", "wrapped-key": "a2V5"])
+        #expect(members(compact) == ["enc-request": "BHJlcXVlc3Q=", "wrapped-key": "a2V5"])
         let spaced = "\r\n\t{ \"enc-request\" :\n \"BHJlcXVlc3Q=\" ,\t\"wrapped-key\": \"a2V5\" }\n "
-        #expect(try members(spaced) == ["enc-request": "BHJlcXVlc3Q=", "wrapped-key": "a2V5"])
-        #expect(try members("{}") == [:])
-        #expect(try members(" { } ") == [:])
-        #expect(try members(#"{"":""}"#) == ["": ""])
+        #expect(members(spaced) == ["enc-request": "BHJlcXVlc3Q=", "wrapped-key": "a2V5"])
+        #expect(members("{}") == [:])
+        #expect(members(" { } ") == [:])
+        #expect(members(#"{"":""}"#) == ["": ""])
     }
 
-    @Test func unescapesStrings() throws {
+    @Test func unescapesStrings() {
         // Every short escape, and `\"` and `\\` at the ends of the runs between quotes.
         let text = #"{"a":"\"\\\/\b\f\n\r\t","b":"x\"","c":"\\","d":"\"\"","e":"\\\"\\"}"#
-        #expect(try members(text) == ["a": "\"\\/\u{8}\u{C}\n\r\t", "b": "x\"", "c": "\\", "d": "\"\"", "e": "\\\"\\"])
+        #expect(members(text) == ["a": "\"\\/\u{8}\u{C}\n\r\t", "b": "x\"", "c": "\\", "d": "\"\"", "e": "\\\"\\"])
         // `\u` escapes in either case, below and above U+0800, a surrogate pair, and UTF-8 as is.
         let unicode = #"{"u":"\u0041\u00e9\u20AC\ud83d\ude00\u0000","é":"€😀"}"#
-        #expect(try members(unicode) == ["u": "Aé€😀\u{0}", "é": "€😀"])
+        #expect(members(unicode) == ["u": "Aé€😀\u{0}", "é": "€😀"])
         // Names are unescaped too.
-        #expect(try members(#"{"enc\u002drequest":"x"}"#) == ["enc-request": "x"])
+        #expect(members(#"{"enc\u002drequest":"x"}"#) == ["enc-request": "x"])
     }
 
     @Test(arguments: [
@@ -49,22 +49,22 @@ import Testing
         "\u{B}{}", "\u{C}{}", "\u{A0}{}", // Whitespace JSON doesn't have.
     ])
     func rejectsMalformedText(_ text: String) {
-        #expect(throws: (any Error).self, "\(text.debugDescription)") { _ = try members(text) }
+        #expect(members(text) == nil, "\(text.debugDescription)")
     }
 
     @Test func rejectsInvalidUTF8() {
         for bytes: [UInt8] in [[0xFF], [0xC3], [0xC0, 0xAF], [0xED, 0xA0, 0x80], [0xF8, 0x88, 0x80, 0x80, 0x80]] {
             let text = Array(#"{"a":""#.utf8) + bytes + Array(#""}"#.utf8)
-            #expect(throws: (any Error).self, "\(bytes)") { _ = try WKMS.stringMembers(text.span.bytes) }
+            #expect(WKMS.stringMembers(text.span.bytes) == nil, "\(bytes)")
         }
     }
 
     /// Far more members than a response has, or anything nested, is refused before it takes memory.
-    @Test func limitsTheText() throws {
+    @Test func limitsTheText() {
         func object(_ count: Int) -> String { "{" + (0..<count).map { "\"\($0)\":\"\"" }.joined(separator: ",") + "}" }
-        #expect(try members(object(64)).count == 64)
-        #expect(throws: BytesError.limitExceeded) { _ = try members(object(65)) }
-        #expect(throws: BytesError.limitExceeded) { _ = try members(String(repeating: "{\"a\":", count: 100_000)) }
+        #expect(members(object(64))?.count == 64)
+        #expect(members(object(65)) == nil)
+        #expect(members(String(repeating: "{\"a\":", count: 100_000)) == nil)
     }
 
     /// A profile 1 archive with a WKMS request in its auth data, as an IPSW's disk image has: the request read from the

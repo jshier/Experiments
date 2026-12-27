@@ -30,6 +30,8 @@ when made and not again.
 - ``DeflateFormat``
 - ``DeflateEncoder``
 - ``DeflateDecoder``
+- ``DeflateMessageEncoder``
+- ``DeflateMessageDecoder``
 - ``ParallelDeflateEncoder``
 - ``ParallelDeflateDecoder``
 - ``GzipHeader``

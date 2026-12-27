@@ -98,8 +98,7 @@ public enum PrivateKeyPEM {
         }
         // EVP_BytesToKey with one iteration: each digest over the one before, the password, and the salt.
         var key = InlineArray<48, UInt8>(repeating: 0)
-        var span = key.mutableSpan
-        var whole = MutableRawSpan(mutating: &span)
+        var whole = key.mutableBytes
         defer { secureZero(&whole) }
         var offset = 0
         while offset < keyByteCount {

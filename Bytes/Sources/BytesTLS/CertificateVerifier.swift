@@ -58,9 +58,12 @@ public struct CertificateVerifier: Sendable {
     ///   - host: The host asked for: a DNS name (ASCII; an internationalized one in its `xn--` form), an IPv4 address of four
     ///     decimal numbers, or an IPv6 address, in brackets or not, without a zone.
     ///   - unixTime: The time, in seconds since 1970.
+    /// - Returns: The times, `unixTime` among them, at which each certificate of the path found is valid, the trusted one's too: for whoever remembers that the
+    ///   chain was good. (``revocationLists`` have times of their own, which aren't in it.)
     /// - Throws: ``CertificateError``. Of several problems, the path's come first (a missing issuer before any other), then
     ///   the server certificate's own, then the host's, as OpenSSL and curl report them.
-    public func verify(chain: [[UInt8]], host: RawSpan, unixTime: Int) throws(CertificateError) {
+    @discardableResult
+    public func verify(chain: [[UInt8]], host: RawSpan, unixTime: Int) throws(CertificateError) -> ClosedRange<Int> {
         guard let first = chain.first else { throw .malformed }
         let leaf: X509Certificate
         do throws(BytesError) {
@@ -70,14 +73,16 @@ public struct CertificateVerifier: Sendable {
         }
         let time = Int64(unixTime)
         let leafProblem = Self.problem(withServer: leaf, at: time)
+        var validity: ClosedRange<Int64>?
         if !trustStore.contains(leaf) || (revocationLists != nil && !leaf.isSelfSigned) {
-            var search = PathSearch(chain: chain, trustStore: trustStore, time: time, needsRoot: revocationLists != nil)
+            var search = PathSearch(chain: chain, leaf: leaf, trustStore: trustStore, time: time, needsRoot: revocationLists != nil)
             if !search.reachesTrustedCertificate(from: leaf, count: 1, intermediates: 0) {
                 switch search.failure {
                 case .unableToGetLocalIssuer, .unableToGetIssuer, .selfSigned, .selfSignedInChain: throw search.failure
                 default: throw leafProblem ?? search.failure
                 }
             }
+            validity = search.foundValidity
             if let revocationLists {
                 // (OpenSSL's order: a revoked certificate's dates say nothing more.)
                 switch leafProblem {
@@ -88,11 +93,14 @@ public struct CertificateVerifier: Sendable {
             }
         }
         if let leafProblem { throw leafProblem }
+        // (Each was found valid at this time, so none of these is empty.)
+        guard let validity = validity ?? leaf.validity, validity.contains(time) else { throw .expired }
 
         // (A version 1 or 2 certificate has no extensions, so it ends here.)
         guard let names = leaf.extension(.subjectAlternativeName) else { throw .hostNameMismatch }
         let identity = try HostIdentity(host)
         guard try identity.isNamed(in: names.value) else { throw .hostNameMismatch }
+        return Int(validity.lowerBound)...Int(validity.upperBound)
     }
 
     /// What's wrong with the server's certificate by itself, but for its names; nil if nothing is.
@@ -118,6 +126,8 @@ struct PathSearch {
     private let needsRoot: Bool
     /// The path so far, the server's certificate first: indices in `chain`, and those of the store's entries as their complements (`~index`).
     private var path = InlineArray<8, Int>(repeating: 0)
+    /// When each of those is valid.
+    private var validities = InlineArray<8, ClosedRange<Int64>?>(repeating: nil)
     /// How many certificates the path found has, the trusted one included.
     private var pathCount = 0
     private var signatureChecks = CertificateVerifier.maximumSignatureChecks
@@ -126,7 +136,8 @@ struct PathSearch {
     private(set) var failure = CertificateError.unableToGetLocalIssuer
     private var failureCount = 0
 
-    init(chain: [[UInt8]], trustStore: TrustStore, time: Int64, needsRoot: Bool) {
+    init(chain: [[UInt8]], leaf: borrowing X509Certificate, trustStore: TrustStore, time: Int64, needsRoot: Bool) {
+        validities[0] = leaf.validity
         self.chain = chain
         self.trustStore = trustStore
         self.time = time
@@ -145,6 +156,16 @@ struct PathSearch {
     /// The path found, once ``reachesTrustedCertificate(from:count:intermediates:isTrusted:)`` said there's one.
     var foundPath: CertificatePath {
         CertificatePath(certificates: (0..<pathCount).map { certificate(path[$0]) ?? [] })
+    }
+
+    /// The times at which every certificate of ``foundPath`` is valid; nil if there are none.
+    var foundValidity: ClosedRange<Int64>? {
+        var times = Int64.min...Int64.max
+        for position in 0..<pathCount {
+            guard let own = validities[position], own.overlaps(times) else { return nil }
+            times = own.clamped(to: times)
+        }
+        return times
     }
 
     /// The DER of one of ``path``'s.
@@ -172,6 +193,7 @@ struct PathSearch {
                 continue
             }
             path[count] = ~(index - 1)
+            validities[count] = issuer.validity
             if !needsRoot || issuer.isSelfSigned {
                 pathCount = count + 1
                 return true
@@ -197,6 +219,7 @@ struct PathSearch {
                 continue
             }
             path[count] = index
+            validities[count] = issuer.validity
             usable &= ~(1 << UInt32(index)) // Once in a path.
             if reachesTrustedCertificate(from: issuer, count: count + 1, intermediates: intermediates + (issuer.isSelfIssued ? 0 : 1)) {
                 return true
@@ -290,6 +313,12 @@ extension X509Certificate {
     var allowsServerAuthentication: Bool {
         guard let purposes = extendedKeyUsage else { return true }
         return purposes.contains(.serverAuthentication)
+    }
+
+    /// From its first second to its last; nil if that's before the first.
+    var validity: ClosedRange<Int64>? {
+        let first = notBefore.secondsSince1970, last = notAfter.secondsSince1970
+        return first <= last ? first...last : nil
     }
 
     func validityProblem(at time: Int64) -> CertificateError? {

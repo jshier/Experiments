@@ -100,8 +100,14 @@ descriptor:
   `VOL_CAP_FMT_PERSISTENTOBJECTIDS`: not exFAT or FAT, whose inode numbers changed after a file was written) and
   checked when it's reopened, with its link count (no more names than the plan made: the check attachments by path to
   a file planned without them get alone). A mismatch is refused
-  (`.refused`, "replaced after it was written"); a deferred file its writer didn't make (`.skip` kept what was there)
-  is left alone.
+  (`.refused`, "replaced after it was written").
+- **Attributes go only to what the extraction made.** A file or copy that wasn't made (`.skip` or `.fail` kept what was
+  there) is listed as such (`ExtractionContext.notMade`, by its path in the planner's arena: nothing for the files that are
+  made), and the pass leaves its path alone. Attachments by path go to the file planned there, or a hard link's file through
+  that file's own path; with no entry at the path, or a link, FIFO, or device, they're dropped
+  (`resolveAttachmentTargets`). Before, those were set on whatever was at the path: a tar's `._NAME` on the user's own `NAME`
+  that was kept (`KeptItemTests`). Files are reopened with `O_NONBLOCK`: `open` waited for a writer on an archive's own FIFO
+  that had a `._NAME`, and the extraction never ended.
 - **Symbolic links within the destination** (`.withinDestination`): a target is followed as the kernel follows it
   (`LinkResolution`), a component at a time, and a component that names another link is replaced by that link's
   target (32 at most, `MAXSYMLINKS`): checked lexically, `a/b -> ..` then `a/escape -> b/..` left the destination.
@@ -239,7 +245,24 @@ stored, but not as `StoredForm.resourceFork` or the report's `forkFiles`, which 
 `ExtractionReport.resourceForkBytes` counts them, `fileBytes` stays data only, and clients add forks' sizes to
 `ExpectedWork` themselves. Mallocs: none per forked file (`Single-writer-2000-forked-files`, threshold).
 
-Files with extended attributes or an ACL (`attachments: true`), and hard-link targets with locking flags, are left
+**Extended attributes known when a file is planned** (`Planner.file` and `hiddenFile`'s `extendedAttributes`) are set by
+its writer, on the descriptor it made the file with, after the quarantine and before the one call for its mode, times,
+and flags (`WriterCore.finish`): nothing is opened again. The planner copies the blob into the extraction's
+`AttributeBlobs` (64 KB chunks that never move, freed with the extraction; nothing is allocated without attributes),
+and the job carries a pointer to it. The planner chooses, callers don't: a blob over
+`ExtendedAttributeBlob.maximumWriterByteCount` (64 KB), one with a resource fork (it decompresses the file), a file
+planned with `attachments` too (an ACL, or attributes its caller only knows later), a hard-linked file with locking
+flags, and large, streamed, and sparse files (`beginLargeFile` …) get theirs in the pass after the writers, as if
+added with `addExtendedAttributes`. Whoever sets them, **an attribute, mode, or time that can't be set never costs the
+file**: it's finished with the rest, counted as made, and the entry's failure recorded once. Only a compressed file
+whose `UF_COMPRESSED` can't be set either is removed (it would read as empty), and one whose quarantine can't be set.
+An archive's `com.apple.decmpfs` is never set: on a file Disk compressed it replaced the contents. Tests:
+`WriterAttributeTests` (item by item against the pass).
+
+A writer tells a source its file is skipped (`FileOutput.isSkipped`, after a write: something at the path is kept):
+the source may return without the rest; `complete()` counts the file as skipped whatever was given.
+
+Files with other extended attributes or an ACL (`attachments: true`), and hard-link targets with locking flags, are left
 owner-writable with only `UF_COMPRESSED` set (`fchflags`); the pass after the writers applies the blobs, then the rest
 in one call, so their times are set after the flags (`DestinationTests.flagsAloneThenTimes`). It reopens each by path
 and checks it's the file its writer made (§2). Attachments given by path come to a file its writer already finished:
@@ -592,9 +615,9 @@ pieces come later): it fails (a link or special file can: it sets the file aside
   with (a lane's `run` takes an `UnsafeContinuation` in debug too: its job resumes it exactly once).
 - One cancellation handler per operation.
 - Writer counts and widths from a description of the machine (BytesAsync's `SystemResources`, given to
-  `ExtractionSettings(resources:)`; `DiskDefaults`): writers = performance cores of every level, width = a quarter of
-  them, 2 to 5 (6 before lanes; RESULTS.md, "Lanes, width 5 (the default now)"), the later passes = one cluster's.
-  Measured on this M3 Ultra; configurable.
+  `ExtractionSettings(resources:)`; `DiskDefaults`): writers = performance cores of every level, width = half of
+  them and at most one cluster's, 2 to 5 (RESULTS.md, "Lanes, width 5 (the default now)" for the M3 Ultra's 5, and
+  2026-12-26 for an M1 Max's 4), the later passes = one cluster's. Configurable.
 - A container's speed is found from the writes extractions make (`WriteRateMeter`, in `VolumeSlots`): bytes over the
   time any write of 1 MiB or more was in flight, per GiB, the latest standing. `Destination.storage` gives it to
   whoever chooses decoders; nothing is written to find it, so a process's first GiB on a volume goes without.

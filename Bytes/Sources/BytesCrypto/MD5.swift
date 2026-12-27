@@ -1,4 +1,4 @@
-import Bytes
+public import Bytes
 
 // MARK: - MD5
 
@@ -46,8 +46,7 @@ public struct MD5: HashFunction {
     @inlinable
     public mutating func finalize() -> InlineArray<16, UInt8> {
         var digest = InlineArray<16, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = digest.mutableBytes
         finalize(into: &bytes)
         return digest
     }

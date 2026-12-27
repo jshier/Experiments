@@ -19,6 +19,7 @@
 #   reason   why the gate exists (shown with a failure)
 #   forbid-operand  optional sixth field: a Perl regex no instruction's operands may match (Tools/loops'
 #            --forbid-operand: `\[sp` for spills and reloads), or `-`; rows of five fields have none
+# An empty field but the target and the pattern counts as `-`.
 # A row needs a require, a forbid, or a forbid-operand. With a require, Tools/loops' rule: every function the pattern
 # matches needs an innermost loop with every required op, no forbidden one, and no forbidden operand (ops are
 # mnemonics, or a verdict: `vector128`, `vector64`, `scalar`). Without a require, no loop of any matching function,
@@ -35,12 +36,14 @@
 #
 # Output, tab-separated, one line per gate in file order: ok|FAIL, target, pattern, reason. On a failure, the tool's
 # own lines for it go to stderr (Tools/loops', or the offending calls or branches). Exit status: 0 every gate passed, 1
-# any failed, 2 bad usage, a malformed row, or a build that failed.
+# any failed, 2 bad usage, a malformed row, or a build that failed. The targets are built first, one after the other;
+# then the rows are checked side by side, on half the performance cores, and printed when all are done.
 #
 # examples:
 #   Tools/codegen-gates BytesCompression
 #   Tools/codegen-gates BytesCompression --filter 'RAR4|PPMd'
 source "$(dirname "$0")/lib/common.sh" || exit 2
+source "$TOOLS_DIR/lib/stoppable.sh" || exit 2
 
 [[ $# -ge 1 && ( "$1" == "-h" || "$1" == "--help" ) ]] && usage
 [[ $# -ge 1 ]] || usage 2
@@ -69,13 +72,16 @@ fi
 rows="$(perl -F'\t' -lane '
     next if /^\s*(#|$)/;
     die "row $.: want 5 or 6 tab-separated fields (target, pattern, require, forbid, reason[, forbid-operand]), got " . scalar(@F) . "\n" if @F != 5 && @F != 6;
-    $F[5] = "-" if @F == 5 || $F[5] eq "";
+    die "row $.: no target or no pattern\n" if $F[0] eq "" || $F[1] eq "";
+    $F[5] = "-" if @F == 5;
+    # (No field stays empty: tabs are white space to the `read` below, which takes two of them for one.)
+    for (@F[2 .. 5]) { $_ = "-" if $_ eq "" }
     if ($F[2] eq "none" || $F[2] eq "nobranch") {
-        die "row $.: a $F[2] row needs a forbid regex\n" if $F[3] eq "-" || $F[3] eq "";
+        die "row $.: a $F[2] row needs a forbid regex\n" if $F[3] eq "-";
         die "row $.: the forbid is not a Perl regex: $F[3]\n" unless eval { qr/$F[3]/ };
         die "row $.: a $F[2] row has no forbid-operand\n" if $F[5] ne "-";
     }
-    die "row $.: neither a require, a forbid, nor a forbid-operand\n" if ($F[2] eq "-" || $F[2] eq "") && ($F[3] eq "-" || $F[3] eq "") && $F[5] eq "-";
+    die "row $.: neither a require, a forbid, nor a forbid-operand\n" if $F[2] eq "-" && $F[3] eq "-" && $F[5] eq "-";
     die "row $.: the forbid-operand is not a Perl regex: $F[5]\n" if $F[5] ne "-" && !eval { qr/$F[5]/ };
     print join("\t", $., @F);
 ' "$gates" 2>&1)" || die "$gates: $rows"
@@ -92,8 +98,10 @@ object_for() {
     done
     target_object "$package" "$target"
 }
+
+scratch_dir
 built_targets=() built_files=()
-failures=0
+count=0
 while IFS=$'\t' read -r line target pattern require forbid reason operand; do
     object=""
     for index in ${built_targets[@]+"${!built_targets[@]}"}; do
@@ -103,11 +111,20 @@ while IFS=$'\t' read -r line target pattern require forbid reason operand; do
         object="$(object_for "$target" < /dev/null)" || exit 2
         built_targets+=("$target"); built_files+=("$object")
     fi
+    count=$((count + 1))
+    printf '%s\n' "$object" > "$SCRATCH/$count.object"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$line" "$target" "$pattern" "$require" "$forbid" "$reason" "$operand" > "$SCRATCH/$count.row"
+done <<< "$rows"
+
+# check_row N: row N's gate, its line in N.out, and what a failure says in N.err.
+check_row() {
+    local object line target pattern require forbid reason operand args rc output tsv_args
+    IFS= read -r object < "$SCRATCH/$1.object"
+    IFS=$'\t' read -r line target pattern require forbid reason operand < "$SCRATCH/$1.row"
     args=("$object" "$pattern")
-    [[ "$require" != "-" && -n "$require" ]] && args+=(--require "$require")
-    [[ "$forbid" != "-" && -n "$forbid" ]] && args+=(--forbid "$forbid")
-    [[ "$operand" != "-" && -n "$operand" ]] && args+=(--forbid-operand "$operand")
-    # (stdin from /dev/null: the rows come in on this loop's.)
+    [[ "$require" != "-" ]] && args+=(--require "$require")
+    [[ "$forbid" != "-" ]] && args+=(--forbid "$forbid")
+    [[ "$operand" != "-" ]] && args+=(--forbid-operand "$operand")
     rc=0
     if [[ "$require" == "none" ]]; then
         # Tools/calls exits 0 when a call matches (the failure), 1 when none does or no function matches (told apart by
@@ -133,11 +150,11 @@ while IFS=$'\t' read -r line target pattern require forbid reason operand; do
                 END { exit $bad }
             ' "$forbid")" || rc=$?
         fi
-    elif [[ "$require" == "-" || -z "$require" ]]; then
+    elif [[ "$require" == "-" ]]; then
         # Forbid only: no loop of any matching function (outer loops too, where a decoder's calls are) has the ops, or
         # an instruction whose operands match the forbid-operand (Tools/loops' 13th --tsv column counts them).
         tsv_args=(--tsv)
-        [[ "$operand" != "-" && -n "$operand" ]] && tsv_args+=(--forbid-operand "$operand")
+        [[ "$operand" != "-" ]] && tsv_args+=(--forbid-operand "$operand")
         output="$("$TOOLS_DIR/loops" "$object" "$pattern" "${tsv_args[@]}" 2>&1 < /dev/null)" || rc=$?
         # With a forbid-operand, Tools/loops also checks its innermost rule and exits 1 when it fails: the lines
         # below decide, with every loop's count in hand.
@@ -153,22 +170,47 @@ while IFS=$'\t' read -r line target pattern require forbid reason operand; do
                 }
                 if ($operand ne "-" && ($F[12] // 0) > 0) { print "$F[0] $F[1]: $F[12] with operands matching /$operand/"; $bad = 1 }
                 END { print "no loops in functions matching the pattern" unless $n; exit($bad || !$n ? 1 : 0) }
-            ' "$forbid" "${operand:--}")" || rc=$?
+            ' "$forbid" "$operand")" || rc=$?
         fi
     else
         output="$("$TOOLS_DIR/loops" "${args[@]}" 2>&1 < /dev/null)" || rc=$?
     fi
     if [[ $rc -eq 0 ]]; then
-        printf 'ok\t%s\t%s\t%s\n' "$target" "$pattern" "$reason"
+        printf 'ok\t%s\t%s\t%s\n' "$target" "$pattern" "$reason" > "$SCRATCH/$1.out"
     else
-        failures=$((failures + 1))
-        printf 'FAIL\t%s\t%s\t%s\n' "$target" "$pattern" "$reason"
         case "$require" in
-            none|nobranch) note "== row $line ($target $pattern): the $require check failed (Tools/calls)" ;;
-            *) note "== row $line ($target $pattern): Tools/loops exit $rc" ;;
-        esac
-        note "$output"
+            none|nobranch) echo "== row $line ($target $pattern): the $require check failed (Tools/calls)" ;;
+            *) echo "== row $line ($target $pattern): Tools/loops exit $rc" ;;
+        esac > "$SCRATCH/$1.err"
+        printf '%s\n' "$output" >> "$SCRATCH/$1.err"
+        printf 'FAIL\t%s\t%s\t%s\n' "$target" "$pattern" "$reason" > "$SCRATCH/$1.out"
     fi
-done <<< "$rows"
+}
+
+# Each worker takes the next row no other has (`set -C`: a file is created once), so a slow row holds up one worker.
+check_rows() {
+    local row
+    for ((row = 1; row <= count; row++)); do
+        (set -C; : > "$SCRATCH/$row.claimed") 2> /dev/null || continue
+        check_row "$row"
+    done
+}
+cores="$(sysctl -n hw.perflevel0.physicalcpu 2> /dev/null || sysctl -n hw.physicalcpu)"
+workers=$((cores / 2))
+[[ $workers -ge 1 ]] || workers=1
+[[ $workers -le $count ]] || workers=$count
+# (A background command of a script ignores Ctrl-C: from here on a signal stops the workers too.)
+stop_on_signals
+for ((worker = 0; worker < workers; worker++)); do check_rows < /dev/null & done
+wait
+
+failures=0
+for ((row = 1; row <= count; row++)); do
+    [[ -s "$SCRATCH/$row.out" ]] || die "row $row of ${count} wasn't checked"
+    cat "$SCRATCH/$row.out"
+    [[ -f "$SCRATCH/$row.err" ]] || continue
+    failures=$((failures + 1))
+    (cat "$SCRATCH/$row.err" >&2) || true
+done
 [[ $failures -eq 0 ]] || { note "$failures gate(s) failed"; exit 1; }
 exit 0

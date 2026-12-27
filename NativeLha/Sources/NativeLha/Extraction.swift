@@ -153,16 +153,12 @@ enum LhaExtractor {
                 _ = try planner.symbolicLink(path, target: archive.names.span.bytes.extracting(record.target), metadata: metadata, tag: position)
             case .file:
                 let mac = record.mac >= 0 ? archive.macFiles[Int(record.mac)] : nil
-                let hasFinderInfo = mac.map { !$0.finderInfo.isZero } ?? false
-                let token = try await planner.file(
-                    path, size: mac?.data.count ?? record.size, contents: Int32(position), metadata: metadata, attachments: hasFinderInfo,
-                    resourceForkSize: mac?.resource.count ?? 0, tag: position
+                blob.removeAll(keepingCapacity: true)
+                if let mac, !mac.finderInfo.isZero { blob.append(mac.finderInfo) }
+                try await planner.file(
+                    path, size: mac?.data.count ?? record.size, contents: Int32(position), metadata: metadata,
+                    extendedAttributes: blob.bytes.span.bytes, resourceForkSize: mac?.resource.count ?? 0, tag: position
                 )
-                if hasFinderInfo, let mac {
-                    blob.removeAll(keepingCapacity: true)
-                    blob.append(mac.finderInfo)
-                    try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token)
-                }
             }
         }
     }

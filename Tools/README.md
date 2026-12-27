@@ -84,8 +84,9 @@ Tools/loops --target Bytes BytesCrypto 'AESGCM\.sealBatches\(' --require pmull -
 **`Tools/codegen-gates PACKAGE_DIR [--filter REGEX] [--object TARGET=FILE]... [--file GATES]`** — a package's
 machine-code gates, the `--require`/`--forbid`/`--forbid-operand` checks above kept in `PACKAGE_DIR/codegen-gates.tsv`
 so they run together and fail: one row per gate (target, pattern, require, forbid, reason, and an optional sixth field,
-the forbid-operand regex; `-` for none, `#` comments), each target
-built once (release, as `--target`). A row with a require follows `Tools/loops`' rule (every matching function has an
+the forbid-operand regex; `-` or nothing for none, `#` comments). Each target is
+built once (release, as `--target`), one after the other; then the rows are checked side by side, on half the performance
+cores, and printed in the file's order when all are done. A row with a require follows `Tools/loops`' rule (every matching function has an
 innermost loop with every required op, no forbidden one, and no forbidden operand); a row without a require checks
 every loop of every matching function, outer loops included (`blr` in a decoder's symbol loop, which isn't innermost;
 a reload from the stack in an outer loop). A pattern that
@@ -406,11 +407,28 @@ saves the empty recording). `profile`, `counters`, `tasks`, and `syscalls` say s
 
 **`Tools/bench-table PKG [--metric R] [--filter R] [--percentile p50] BASELINE...`** — baselines side by side
 with change, units normalized (counts unscaled from K–P, times in µs from ns–Ms). A benchmark name used in two
-benchmark targets is shown as `TARGET: NAME`. Values are the markdown's 3–4 significant digits.
+benchmark targets is shown as `TARGET: NAME`. It reads the saved `results.json` files itself, so nothing is built, with
+package-benchmark's percentiles, units, and rounding: values are the markdown's 3–4 significant digits (compared on
+2026-12-26 with `baseline read`'s for all 1,090 saved baselines, at every percentile). A target no longer in the package
+is shown too.
 
 **`Tools/slim-baselines [--check] [--min-size SIZE] PATH...`** — shrinks saved baselines (`results.json`) about 9x
 (the repository's 421: 4.4 GB → 477 MB; the largest, 405 MB → 5.7 MB) without changing anything they report: each metric's HDR histogram is rebased to start at its smallest recorded
-value and end at its largest, with every bin keeping its bounds. Run it after every `baseline update`.
+value and end at its largest, with every bin keeping its bounds (one with zeros beside other values keeps its start). Run it
+after every `baseline update`. Which files need it is checked in batches, four at once (all 1,132 in 10–20 s); one that jq
+can't read is named and skipped.
+
+**`Tools/release-cli swurl|swing|swerf build [--jobs N] | notarize [--identity NAME] [--profile NAME] | cask | publish [--notes FILE]`**
+(all with `--output DIR`, `--tap DIR`; all but `build` with `--dry-run`, which sends nothing and asks nobody) — a
+command-line tool's release, as `mise run release COMMAND` in its package. `build` runs the package's `build` task and
+keeps, in `~/Scratch/cli-release.noindex/TOOL-VERSION`, the stripped program, its dSYM, swurl's completions, and an unsigned
+zip; it fails on a path of this machine in the program, a library that isn't macOS's, or another minimum macOS than the
+cask's. The version is what `TOOL --version` says (`static let version` in each package's `Tool.swift`, swing's
+`SwingTool.swift`: the only place). The rest takes the newest version in that folder, so it can be copied to the Mac that
+signs. `notarize` signs with a Developer ID Application certificate from the keychain
+(Unwrap's cloud-managed one never gets there), and the zip it submits is the one to distribute: a bare program can't be
+stapled, so Gatekeeper asks Apple. `publish` makes the release `vVERSION`, downloads it back, and commits and pushes the
+one cask. Where releases go is `release_repo` at its top; the casks' `url` and `homepage` are written from it.
 
 **`Tools/debuggable PROGRAM`** — prints `PROGRAM-debuggable`, signed with `get-task-allow`.
 
@@ -466,6 +484,17 @@ existing ancestor (a dangling link at its target's), except under a volume in /V
 spelling, `/System/Volumes/Data/Volumes` too), which is refused (exit 2); a note says which. Only APFS has purgeable space: on exFAT, FAT, and HFS+ volumes both "available"
 figures are the free space. `--check GB` exits 1 when less than GB is available or the volume is read-only (only a
 note when just "free now" is short); run it before extracting or generating anything large, instead of `df`.
+
+**`Tools/swift-syntax-prebuilt build [--version V] [--arch A]…|status|flags [--xcode]|install|uninstall`** — swift-syntax built once in
+release mode as the prebuilt library SwiftPM and Xcode link macros against. swift.org publishes them per compiler, and has one for Swift
+6.4.0's but none for 6.4.1's to 6.4.4's, so every `.build` and DerivedData compiled swift-syntax again. `build` clones the version,
+builds one static library of its targets (about 3 minutes for both architectures), zips it as SwiftPM's own `swift-build-prebuilts`
+does, and signs the manifest with a key made here (`~/Scratch/swift-syntax-prebuilts.noindex/signing`; SwiftPM refuses it unless told to
+trust its certificate). `swift build $(Tools/swift-syntax-prebuilt flags) …` uses it; without one for the compiler in use `flags` prints
+nothing on stdout, and swift-syntax is compiled as ever. Unwrap's `mise run build`/`test` and `Tools/bulk-tests` pass the options themselves.
+`install` sets Xcode's defaults instead (every project on this Mac: the user's call). Again after each Xcode or swift-syntax update. Measured
+on the M1 Max (`LESSONS.md`, 2026-12-27): NativeCab's clean release build with tests 233 → 118 s, debug 47 → 39 s; Unwrap's clean Debug
+build 66 → 56 s, the app alone 15.9 → 13.8 s. Not used in Bytes itself: its macro tests also use the library, and SwiftPM doesn't mix the two.
 
 **`Tools/untracked [--timeout S] [--keep DIR] -- COMMAND ARGS`** — runs COMMAND as a launchd job (`launchctl submit`,
 a unique label, removed after), outside this provenance-tracked process tree: in a tracked process (anything started
@@ -639,7 +668,8 @@ Tool honor it), and never on PATH (the shell profile doesn't add them).
   user before removing a toolchain this work didn't install.
 - **`Tools/toolchain list`** shows each entry (installed or missing, used by which packages), plus
   unregistered installed toolchains and broken links (a `swift-latest` symlink to a deleted snapshot is
-  typical). `Tools/doctor` reports the same problems.
+  typical). No field is empty: `-` stands for none. `Tools/doctor` reports the same problems, and which packages lack the
+  SwiftPM mirror that their branch of swift-argument-parser needs (`packages` rows; `NativeArchives/ARCHITECTURE.md`).
 - **Installing:** `Tools/toolchain install NAME` (swiftly, or download, check, and extract; PR builds are
   ~3 GB: ask the user first). A tarball is checked against the entry's optional `"sha256"` (`register NAME --url URL
   --sha256 SUM`) and refused before extraction if any path is outside `Library/Developer/Toolchains` or has a `..`

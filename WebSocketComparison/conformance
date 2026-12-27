@@ -1,0 +1,57 @@
+#!/bin/bash
+# Usage: WebSocketComparison/conformance [client] [server]
+#
+# Autobahn's testsuite, all 517 cases, against swurl's client and its loop's server, in its container image through Apple's `container`: the service must run
+# (`container system start`), and `./compare` have built ws-ours. Reports go to .build-autobahn. README.md says what to expect.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+jobs=()
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        client | server) jobs+=("$1"); shift ;;
+        --help | -h) sed -n '2,5s/^# //p' "$0"; exit 0 ;;
+        *) echo "unknown: $1 (--help)" >&2; exit 2 ;;
+    esac
+done
+[[ ${#jobs[@]} -gt 0 ]] || jobs=(client server)
+
+image=docker.io/crossbario/autobahn-testsuite:latest reports=$PWD/.build-autobahn ours=.build/release/ws-ours name=ws-conformance-$$
+mkdir -p "$reports"
+# (wstest keeps everything it sends and receives: a container of 1 GB, the default, is too small for one run.)
+options=(--name "$name" --memory 14G --platform linux/amd64 -v "$PWD/Autobahn:/config" -v "$reports:/reports")
+server=
+trap '[[ -z $server ]] || kill "$server" 2> /dev/null || true; container rm --force "$name" > /dev/null 2>&1 || true' EXIT
+
+# The cases by what was thought of them, and those that failed.
+told() {
+    echo "$1:"
+    jq -r '.swurl | [.[] | .behavior] | group_by(.)[] | "  \(.[0]) \(length)"' "$2"
+    jq -r '.swurl | to_entries[] | select((.value.behavior | IN("FAILED", "WRONG CODE", "UNCLEAN")) or (.value.behaviorClose | IN("FAILED", "WRONG CODE", "UNCLEAN")))
+        | "  \(.key): \(.value.behavior), closing \(.value.behaviorClose)"' "$2"
+}
+
+for job in "${jobs[@]}"; do
+    if [[ $job == client ]]; then
+        # Through a Unix socket: a program without the Local Network permission can't connect to the container's address, nor `container` to it for a published port.
+        container run -d --publish-socket "$reports/ws.sock:/tmp/ws.sock" "${options[@]}" "$image" \
+            sh -c 'python /config/relay.py /tmp/ws.sock 127.0.0.1:9001 & exec python -u /opt/pypy/bin/wstest -m fuzzingserver -s /config/fuzzingserver.json' > /dev/null
+        for _ in {1..60}; do
+            if curl -s -m 5 -o /dev/null --unix-socket "$reports/ws.sock" http://localhost/; then break; fi
+            sleep 1
+        done
+        "$ours" cases ws://127.0.0.1:9001 swurl "$reports/ws.sock"
+        told "The client" "$reports/clients/index.json"
+    else
+        # The address the host has on the containers' network, which is there once one runs.
+        container run -d "${options[@]}" "$image" sh -c 'sleep 5; exec python -u /opt/pypy/bin/wstest -m fuzzingclient -s /config/fuzzingclient.json' > /dev/null
+        sleep 1
+        "$ours" judged 192.168.64.1 9100 > /dev/null &
+        server=$!
+        while [[ $(container ls) == *"$name"* ]]; do sleep 2; done
+        { kill "$server" && wait "$server"; } 2> /dev/null || true
+        server=
+        told "The server" "$reports/servers/index.json"
+    fi
+    container rm --force "$name" > /dev/null 2>&1 || true
+done

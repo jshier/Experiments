@@ -117,7 +117,7 @@ public extension CertificateVerifier {
         if trustStore.contains(certificate), revocationLists == nil || certificate.isSelfSigned {
             return CertificatePath(certificates: [der])
         }
-        var search = PathSearch(chain: others, trustStore: trustStore, time: time, needsRoot: revocationLists != nil)
+        var search = PathSearch(chain: others, leaf: certificate, trustStore: trustStore, time: time, needsRoot: revocationLists != nil)
         guard search.reachesTrustedCertificate(from: certificate, count: 1, intermediates: 0) else { return nil }
         return search.foundPath
     }

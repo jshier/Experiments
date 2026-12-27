@@ -287,8 +287,7 @@ import Testing
             var consumed = 0
             var history = 0
             while true {
-                var span = buffer.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = buffer.mutableBytes
                 let progress = try decompressor.decompress(stream.span.bytes.extracting(consumed...), into: &raw, historyCount: history)
                 consumed += progress.consumed
                 output += buffer[history..<(history + progress.produced)]
@@ -353,8 +352,7 @@ import Testing
             }
             if format.historySize == nil {
                 #expect(throws: BytesError.unsupported, "\(format)") {
-                    var span = output.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = output.mutableBytes
                     _ = try decompressor.decompress(stream.span.bytes, into: &raw, historyCount: 0)
                 }
             }

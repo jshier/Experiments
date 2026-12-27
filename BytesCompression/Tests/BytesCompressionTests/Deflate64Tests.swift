@@ -166,8 +166,7 @@ import Testing
         let stream = writer.finish()
         var decoder = DeflateDecoder(variant: .deflate64)
         var buffer = [UInt8](repeating: 0x61, count: 300)
-        var span = buffer.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = buffer.mutableBytes
         let progress = try decoder.decompress(stream.span.bytes, into: &raw, historyCount: 3)
         #expect(progress.status == .finished && progress.produced == 3)
         decoder.reset()
@@ -347,8 +346,7 @@ private func decodeWithHistory(
     while true {
         let progress: TransformProgress
         do {
-            var span = buffer.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = buffer.mutableBytes
             progress = try decoder.decompress(data.span.bytes.extracting(consumed..<available), into: &raw, historyCount: history)
         } catch {
             return .failed

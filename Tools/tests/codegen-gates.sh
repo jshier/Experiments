@@ -243,3 +243,75 @@ check "none with a forbid-operand: malformed" "$?" 2
 printf 'T\t^_checked$\tnone\t_check_index\tcall\nT\t^_flat$\tnobranch\tcbz\tbranch\nT\t^_vector_add$\tvector128\tbl\tloop\n' > "$work/pkg/codegen-gates.tsv"
 out="$("$gates" "$work/pkg" --object "T=$work/functions.o" 2> /dev/null)"
 check "mixed kinds: statuses in file order" "$(cut -f1 <<< "$out" | tr '\n' ' ')" "FAIL FAIL FAIL "
+
+# An empty field counts as `-`, in its place: with an empty require, the forbid isn't read as one.
+printf 'T\t^_vector_add$\t\tstr\tforbids its store\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/cases.o" > /dev/null 2>&1
+check "an empty require: the forbid is a forbid" "$?" 1
+printf 'T\t^_vector_add$\tstr\t\t\t\\[sp\n' > "$work/pkg/codegen-gates.tsv"
+out="$("$gates" "$work/pkg" --object "T=$work/cases.o" 2> /dev/null)"
+check "an empty forbid and reason, with a forbid-operand" "$?/$out" "0/ok${tab}T${tab}^_vector_add\$${tab}-"
+printf 'T\t^_vector_add$\t\t\tno check\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/cases.o" > /dev/null 2>&1
+check "an empty require and forbid: no check" "$?" 2
+printf 'T\t\tstr\t-\tno pattern\n' > "$work/pkg/codegen-gates.tsv"
+"$gates" "$work/pkg" --object "T=$work/cases.o" > /dev/null 2>&1
+check "an empty pattern" "$?" 2
+
+# More rows than workers, of two targets by turns, every third failing: the lines and the notes in the file's order. A
+# stand-in `swift` "builds" the targets: each once, one after the other.
+mkdir -p "$work/bin" "$work/two"
+touch "$work/two/Package.swift"
+{
+    echo '#!/bin/bash'
+    echo 'target="${@: -1}"'
+    echo "echo \"start \$target\" >> '$work/builds'"
+    echo "mkdir -p '$work/two/.build/release/'\"\$target.build\""
+    echo "cp '$work/cases.o' '$work/two/.build/release/'\"\$target.build/cases.o\""
+    echo "echo \"end \$target\" >> '$work/builds'"
+} > "$work/bin/swift"
+chmod +x "$work/bin/swift"
+wanted='' notes=''
+for row in {1..30}; do
+    target=One
+    [[ $((row % 2)) == 0 ]] || target=Two
+    if [[ $((row % 3)) == 0 ]]; then
+        printf '%s\t^_vector_add$\tstr\tldr\trow %s\n' "$target" "$row"
+        wanted+="FAIL${tab}row $row"$'\n' notes+="== row $row "$'\n'
+    else
+        printf '%s\t^_vector_add$\tstr\tbl\trow %s\n' "$target" "$row"
+        wanted+="ok${tab}row $row"$'\n'
+    fi
+done > "$work/two/codegen-gates.tsv"
+out="$(PATH="$work/bin:$PATH" "$gates" "$work/two" 2> "$work/err")"
+check "side by side: exit" "$?" 1
+check "side by side: the lines in the file's order" "$(cut -f1,4 <<< "$out")" "${wanted%$'\n'}"
+check "side by side: the notes in the file's order" "$(grep -o '^== row [0-9]* ' "$work/err")" "${notes%$'\n'}"
+check "side by side: the count" "$(tail -1 "$work/err")" "10 gate(s) failed"
+check "each target built once, one after the other" "$(tr '\n' ' ' < "$work/builds")" "start Two end Two start One end One "
+
+# A TERM ends the rows under way too, and leaves no scratch directory. (A `loops` that waits stands in.)
+mkdir -p "$work/tools/lib" "$work/tmp"
+cp "$gates" "$work/tools/codegen-gates"
+cp "$here/../lib/common.sh" "$here/../lib/stoppable.sh" "$work/tools/lib/"
+printf '#!/bin/bash\necho $$ >> "%s/loops-running"\nexec sleep 300\n' "$work" > "$work/tools/loops"
+chmod +x "$work/tools/loops"
+: > "$work/loops-running"
+TMPDIR="$work/tmp" "$work/tools/codegen-gates" "$work/two" --object "One=$work/cases.o" --object "Two=$work/cases.o" > /dev/null 2>&1 &
+running=$!
+for _ in {1..200}; do
+    [[ ! -s "$work/loops-running" ]] || break
+    sleep 0.05
+done
+kill -TERM "$running"
+wait "$running" 2> /dev/null
+check "TERM: status" "$?" 143
+left=0
+while read -r pid; do
+    if kill -0 "$pid" 2> /dev/null; then
+        left=$((left + 1))
+        kill "$pid"
+    fi
+done < "$work/loops-running"
+check "TERM: no row still runs" "$left" 0
+check "TERM: no scratch directory" "$(ls "$work/tmp")" ""

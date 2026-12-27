@@ -1,4 +1,4 @@
-internal import Bytes
+public import Bytes
 
 /// Numbers from their digits, always the `Double` nearest to what's written.
 @usableFromInline enum JSONNumber {
@@ -31,6 +31,10 @@ internal import Bytes
         }
         return scaledApart(digits, exponent: exponent)
     }
+
+    /// The same as a call, for where numbers are read in place.
+    @usableFromInline @inline(never)
+    static func magnitude(of digits: UInt64, exponent: Int) -> Double { double(digits, exponent: exponent) }
 
     @inline(never)
     private static func scaledApart(_ digits: UInt64, exponent: Int) -> Double { scaled(digits, exponent: exponent) }
@@ -442,5 +446,60 @@ internal import Bytes
         if exponent > binaryExponent { number.shiftLeft(by: exponent &- binaryExponent) } else { other.shiftLeft(by: binaryExponent &- exponent) }
         let order = number.order(to: other)
         return order == 0 && hasRest ? 1 : order
+    }
+}
+
+extension JSONNumber {
+    /// The number from `start` to `end`, whose grammar has been checked, by all of its digits: by way of a `Double`, those past 2^53 would change. `nil` if it has a fraction or
+    /// does not fit.
+    @export(implementation) @inline(never)
+    static func integer<T: FixedWidthInteger>(_: T.Type, in text: RawSpan, from start: Int, to end: Int) -> T? {
+        let number = text.extracting(start..<end), isNegative = number.byte(at: 0) == UInt8(ascii: "-")
+        // Zeros count once a digit follows them, or an exponent says that they do.
+        var value: T = 0, zeroCount = 0, fractionCount = 0, exponent = 0, isFraction = false, index = isNegative ? 1 : 0
+
+        func multiply(_ power: Int) -> Bool {
+            for _ in 0..<power {
+                let (product, isOver) = value.multipliedReportingOverflow(by: 10)
+                guard !isOver else { return false }
+                value = product
+            }
+            return true
+        }
+
+        while index < number.byteCount {
+            let byte = number.byte(at: index)
+            index &+= 1
+            if byte == UInt8(ascii: ".") {
+                isFraction = true
+                continue
+            }
+            guard byte.isASCIIDigit else { break }
+            fractionCount &+= isFraction ? 1 : 0
+            guard byte != UInt8(ascii: "0") else {
+                zeroCount &+= 1
+                continue
+            }
+            if value != 0 {
+                guard multiply(zeroCount &+ 1) else { return nil }
+            }
+            zeroCount = 0
+            let digit = T(truncatingIfNeeded: byte &- 0x30), (sum, isOver) = isNegative ? value.subtractingReportingOverflow(digit) : value.addingReportingOverflow(digit)
+            guard !isOver else { return nil }
+            value = sum
+        }
+        guard value != 0 else { return 0 }
+        if index < number.byteCount {
+            let sign = number.byte(at: index), isBelow = sign == UInt8(ascii: "-")
+            if isBelow || sign == UInt8(ascii: "+") { index &+= 1 }
+            while index < number.byteCount {
+                // (Cut where no text is long enough to take it back.)
+                if exponent < 1 << 56 { exponent = exponent &* 10 &+ Int(number.byte(at: index) &- 0x30) }
+                index &+= 1
+            }
+            if isBelow { exponent = 0 &- exponent }
+        }
+        let power = exponent &- fractionCount &+ zeroCount
+        return power >= 0 && multiply(power) ? value : nil
     }
 }

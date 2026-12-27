@@ -132,7 +132,7 @@ package struct WriteTuning: ParsableArguments, Sendable {
     @Option(help: "Writers (tasks) compressing and writing files. Default: one per performance core (\(DiskDefaults.writers) here).")
     var writers: Int?
 
-    @Option(help: "Writers in file system calls at once. Default: a quarter of the performance cores, 2 to 5 (\(DiskDefaults.fileSystemWidth) here).")
+    @Option(help: "Writers in file system calls at once. Default: half the performance cores and at most one cluster's, 2 to 5 (\(DiskDefaults.fileSystemWidth) here).")
     var fileSystemWidth: Int?
 
     @Option(help: "Threads in the passes after the writers (hard links, copies, metadata, directories). Default: the performance cores of one cluster (\(DiskDefaults.passWidth) here).")

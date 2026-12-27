@@ -221,11 +221,11 @@ extension ParallelClient {
                 case let .streamFinished(id):
                     connection.transfer(on: id)?.isStreamFinished = true
                     try read(id, isFinished: true, state, connection)
-                case let .streamReset(id, code):
+                case let .streamReset(id, code, _):
                     if let reset = try state.connection.didReset(HTTP3StreamID(id.rawValue), code: HTTP3ErrorCode(rawValue: code)), let transfer = connection.transfer(on: id) {
                         didReset(transfer, reset, id)
                     }
-                case let .streamStopped(id, code):
+                case let .streamStopped(id, code, _):
                     try state.connection.didStopSending(HTTP3StreamID(id.rawValue))
                     guard let transfer = connection.transfer(on: id) else { break }
                     // No more of the body is wanted; a response may still come.
@@ -235,7 +235,7 @@ extension ParallelClient {
                 case let .streamWritable(id): state.connection.didBecomeWritable(HTTP3StreamID(id.rawValue))
                 case .streamsAvailable: releaseWaiting(for: connection)
                 case .closed: return didClose(state, connection)
-                case .certificateDecision, .established, .confirmed: break
+                case .certificateDecision, .established, .confirmed, .streamDiscarded: break
                 }
             }
         } catch {

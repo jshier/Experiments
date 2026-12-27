@@ -8,6 +8,103 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-27: messages, for WebSocket's permessage-deflate (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 17–41, other agents building: instructions and sizes are the firm numbers)
+
+`DeflateMessageEncoder` and `DeflateMessageDecoder` (RFC 7692): one of each a connection, a message a call or in pieces, with the history kept between
+messages ("history", context takeover) or each on its own ("alone"). Baselines `msgs-before` → `msgs-after`: no instruction count of the existing
+Deflate, Inflate, and Inflate64 rows went up.
+
+JSON-like messages (`MessageInputs.json`: trades, chat lines, presence), up to 2,000 a size, by one loop in one process: mean size, the least time of seven rounds a
+message, and instructions. zlib is Apple's, zlib-ng 2.3.3 Homebrew's, zlib-rs 0.6.10 built from its crate, libdeflate the package's. The three zlibs are used as WebSocket
+libraries use them: a stream a direction, `memLevel` 8, `Z_SYNC_FLUSH`, and `deflateReset` after each message that stands alone (it clears the hash table: most of a
+small message's time). libdeflate has no streams, so only messages alone, whose final block RFC 7692 has followed by a byte.
+
+Encoding (the number is the level):
+
+| Message | Bytes 1 | Bytes 3 | zlib 1 | zlib 3 | zlib-ng 1 | zlib-rs 1 | libdeflate 1 |
+|---|---|---|---|---|---|---|---|
+| 16 B, alone | 18 B, 28.0 ns, 628 | 18 B, 33.3 ns, 720 | 18 B, 2.13 µs, 24.0 K | 18 B, 2.14 µs, 24.0 K | 18 B, 1.38 µs, 12.1 K | 18 B, 1.79 µs, 14.5 K | 22 B, 5.90 ns, 110 |
+| 64 B, alone | 60.8 B, 121 ns, 2125 | 60.8 B, 156 ns, 2653 | 60.7 B, 4.29 µs, 38.7 K | 60.7 B, 4.35 µs, 38.7 K | 65 B, 2.24 µs, 17.7 K | 65 B, 2.54 µs, 20.3 K | 63.8 B, 4.72 µs, 41.0 K |
+| 125 B, alone | 97 B, 1.59 µs, 20.9 K | 96.6 B, 1.74 µs, 22.4 K | 97.9 B, 6.60 µs, 52.9 K | 97.9 B, 6.67 µs, 52.9 K | 106 B, 2.59 µs, 22.6 K | 106 B, 2.79 µs, 25.3 K | 99.5 B, 5.06 µs, 45.6 K |
+| 250 B, alone | 155 B, 2.35 µs, 28.7 K | 154 B, 2.70 µs, 32.2 K | 156 B, 9.22 µs, 71.6 K | 156 B, 9.28 µs, 71.7 K | 181 B, 3.29 µs, 31.0 K | 181 B, 3.29 µs, 34.1 K | 156 B, 5.56 µs, 51.8 K |
+| 1 KB, alone | 410 B, 4.91 µs, 54.5 K | 398 B, 7.48 µs, 72.4 K | 421 B, 15.5 µs, 115 K | 411 B, 15.7 µs, 116 K | 512 B, 4.70 µs, 46.9 K | 512 B, 4.77 µs, 51.9 K | 410 B, 7.60 µs, 75.0 K |
+| 4 KB, alone | 1182 B, 13.3 µs, 138 K | 1108 B, 28.0 µs, 241 K | 1236 B, 29.5 µs, 233 K | 1178 B, 32.4 µs, 239 K | 1526 B, 11.7 µs, 104 K | 1526 B, 11.8 µs, 116 K | 1174 B, 15.3 µs, 151 K |
+| 16 KB, alone | 3980 B, 47.9 µs, 464 K | 3550 B, 126 µs, 981 K | 4256 B, 78.1 µs, 652 K | 3847 B, 97.2 µs, 684 K | 5285 B, 38.4 µs, 309 K | 5285 B, 37.5 µs, 346 K | 3946 B, 44.8 µs, 442 K |
+| 1 MB, alone | 229.2 KB, 3.06 ms, 28.3 M | 198.5 KB, 8.61 ms, 67.8 M | 246.4 KB, 4.78 ms, 48.1 M | 205.8 KB, 6.83 ms, 52.4 M | 307.0 KB, 2.50 ms, 16.9 M | 307.0 KB, 2.35 ms, 19.2 M | 225.6 KB, 2.61 ms, 25.5 M |
+| 16 B, history | 4.9 B, 36.9 ns, 676 | 4.1 B, 63.7 ns, 989 | 5.4 B, 1.08 µs, 13.3 K | 4 B, 1.04 µs, 12.7 K | 5.4 B, 70.8 ns, 988 | 5.4 B, 74.3 ns, 1221 | – |
+| 64 B, history | 18.1 B, 136 ns, 1555 | 16.2 B, 285 ns, 2864 | 19.1 B, 1.81 µs, 18.3 K | 15.6 B, 1.79 µs, 17.6 K | 19.6 B, 196 ns, 2022 | 19.6 B, 193 ns, 2414 | – |
+| 125 B, history | 35.2 B, 308 ns, 2801 | 31.3 B, 607 ns, 5586 | 37.2 B, 2.63 µs, 23.8 K | 30.8 B, 2.62 µs, 22.7 K | 38.4 B, 392 ns, 3467 | 38.4 B, 360 ns, 4061 | – |
+| 250 B, history | 70.1 B, 619 ns, 5291 | 62.9 B, 1.25 µs, 11.1 K | 74.2 B, 3.89 µs, 33.4 K | 62.2 B, 4.17 µs, 32.2 K | 76.1 B, 755 ns, 6322 | 76.1 B, 701 ns, 7323 | – |
+| 1 KB, history | 254 B, 4.33 µs, 44.7 K | 225 B, 9.69 µs, 83.5 K | 273 B, 9.13 µs, 79.8 K | 230 B, 11.1 µs, 82.1 K | 309 B, 2.66 µs, 19.0 K | 309 B, 2.46 µs, 21.7 K | – |
+| 4 KB, history | 941 B, 13.1 µs, 131 K | 823 B, 35.0 µs, 287 K | 1013 B, 23.8 µs, 226 K | 850 B, 32.9 µs, 242 K | 1227 B, 10.1 µs, 68.2 K | 1227 B, 9.35 µs, 77.7 K | – |
+| 16 KB, history | 3710 B, 50.9 µs, 489 K | 3232 B, 137 µs, 1.11 M | 3961 B, 78.8 µs, 793 K | 3316 B, 117 µs, 860 K | 4908 B, 39.4 µs, 265 K | 4908 B, 37.0 µs, 302 K | – |
+| 1 MB, history | 229.0 KB, 3.07 ms, 28.4 M | 198.3 KB, 8.37 ms, 68.0 M | 246.0 KB, 4.66 ms, 48.4 M | 205.3 KB, 6.89 ms, 52.8 M | 306.7 KB, 2.48 ms, 16.9 M | 306.7 KB, 2.35 ms, 19.2 M | – |
+
+Decoding what zlib writes at level 6:
+
+| Message | Bytes | zlib | zlib-ng | zlib-rs | libdeflate |
+|---|---|---|---|---|---|
+| 16 B, alone | 56.4 ns, 802 | 186 ns, 2391 | 137 ns, 1913 | 98.8 ns, 1653 | 41.2 ns, 662 |
+| 64 B, alone | 221 ns, 2215 | 480 ns, 5115 | 436 ns, 3738 | 318 ns, 3659 | 342 ns, 3468 |
+| 125 B, alone | 937 ns, 8855 | 1.52 µs, 12.6 K | 1.58 µs, 10.8 K | 1.15 µs, 11.4 K | 1.05 µs, 10.3 K |
+| 250 B, alone | 1.50 µs, 13.9 K | 2.35 µs, 18.7 K | 2.49 µs, 16.6 K | 1.82 µs, 18.6 K | 1.35 µs, 12.4 K |
+| 1 KB, alone | 2.48 µs, 20.8 K | 3.45 µs, 26.9 K | 3.89 µs, 26.3 K | 3.35 µs, 32.6 K | 2.31 µs, 19.3 K |
+| 4 KB, alone | 4.87 µs, 36.8 K | 6.17 µs, 49.1 K | 7.78 µs, 51.5 K | 7.01 µs, 67.3 K | 4.71 µs, 38.2 K |
+| 16 KB, alone | 12.4 µs, 88.3 K | 14.9 µs, 123 K | 20.3 µs, 119 K | 18.3 µs, 160 K | 10.5 µs, 100 K |
+| 1 MB, alone | 560 µs, 3.82 M | 627 µs, 5.35 M | 886 µs, 4.83 M | 796 µs, 6.65 M | 384 µs, 4.02 M |
+| 16 B, history | 33.2 ns, 754 | 53.1 ns, 949 | 50.8 ns, 865 | 46.4 ns, 942 | – |
+| 64 B, history | 69.0 ns, 1016 | 164 ns, 1822 | 147 ns, 1611 | 105 ns, 1467 | – |
+| 125 B, history | 121 ns, 1387 | 327 ns, 3111 | 242 ns, 2270 | 182 ns, 1994 | – |
+| 250 B, history | 224 ns, 2150 | 481 ns, 4209 | 401 ns, 3146 | 324 ns, 2880 | – |
+| 1 KB, history | 1.69 µs, 15.8 K | 2.56 µs, 19.7 K | 2.85 µs, 19.3 K | 2.11 µs, 19.4 K | – |
+| 4 KB, history | 4.11 µs, 33.2 K | 5.04 µs, 37.1 K | 6.64 µs, 42.8 K | 5.65 µs, 45.5 K | – |
+| 16 KB, history | 14.4 µs, 97.9 K | 14.9 µs, 103 K | 21.7 µs, 120 K | 18.6 µs, 137 K | – |
+| 1 MB, history | 562 µs, 3.85 M | 608 µs, 5.33 M | 887 µs, 4.83 M | 798 µs, 6.63 M | – |
+
+Where we're behind: libdeflate stores 16 bytes (22 B for 18) in 6 ns; zlib-ng and zlib-rs at level 1 are faster from 1 KB on (one probe a position), with
+messages 22–34% larger; libdeflate's level 1 is 8–15% faster from 16 KB on, and its decoder from 250 B on (at 1 MB
+as many instructions, but 1.4 times the speed). At level 3 with history, zlib 3 makes 16–250 B messages 1–4% smaller, in 3–16 times the time.
+
+What made the difference:
+
+- **Nothing is cleared.** The match finder's 16-bit positions are virtual and run on from message to message; one at or below a floor belongs to an earlier message. They
+  are moved down once in 32 KB of messages.
+- **Small messages are written as they're parsed**, with the fixed codes (up to 100 bytes alone, 256 with history), literals eight at a time: their fixed codes are
+  `0x30 + literal` with the bits reversed, one addition and `rbit`, `rev` for eight.
+- **Alone, a short message hashes 3 bytes**, not 4: 64 B went from 64.9 to 60.8 B, 125 B from 106 to 100 B, and with a dynamic code from 100 bytes on to 97 B.
+- **A dynamic block's codes are built over its used symbols** (`MessageCodes`), not over the 316 of the alphabets several times: a 125 B message from 35.4 K to
+  21.3 K instructions, 1 KB from 70.9 K to 58.6 K. The decoder's tables likewise (`MessageTables`): 125 B from 11.1 K to 8.9 K, 1415 to 940 ns.
+- **Level 1 enters every other position of a match**: 7–17% fewer instructions from 1 KB on, for sizes 0.3–0.9% larger.
+
+Tried and dropped: a root of 9 bits for short blocks and 11 for long ones (no difference to 10).
+
+Memory of a connection, in bytes allocated (`allocatedByteCount`; `holdsLittleMemory` checks them):
+
+| | Before its first message | Small messages, alone | Any message, alone | With history | Released, idle |
+|---|--:|--:|--:|--:|--:|
+| Encoder | 0 KB | 32 KB | 52 KB | 92 KB (60 KB besides the window) | 0 KB |
+| Decoder | 0.4 KB | 0.4 KB | 9 KB | 41 KB | 32 KB, or 0.4 KB without history |
+
+A warm connection allocates nothing, whatever the message (`Allocations:Message_*`). zlib's encoder takes some 260 KB at `memLevel` 8.
+
+## 2026-12-26: Zstandard's copies into a wrapped window (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7–8)
+
+A streaming window holds little more than its own size, so once it has wrapped, matches into its older segment, and sequences near its end, take
+`executeCarefully`, which copied with `memmove` (6% of the samples on `silesia19.tar.zst`). Literals and the older segment's bytes are now copied in 16-byte steps where 32
+bytes of room follow; the proof that the bytes written past a copy's end are out of every match's reach is beside the code.
+
+`unwrap test` of the Silesia corpus' tar, one frame, seven alternated runs, the least of each (about 23 M instructions and 10 M cycles are the shell's):
+
+| | Cycles, before | After | `zstd -t` | Instructions, before | After | `zstd -t` |
+|---|--:|--:|--:|--:|--:|--:|
+| Level 3, 64 KiB window | 615 M | **614 M** | 647 M | 2,165 M | **2,164 M** | 2,248 M |
+| Level 3, 256 KiB window | 674 M | **622 M** (−8%) | 658 M | 2,287 M | **2,232 M** | 2,291 M |
+| Level 3 | 634 M | **605 M** (−5%) | 640 M | 2,210 M | **2,176 M** | 2,268 M |
+| Level 19 | 654 M | **638 M** (−2%) | 661 M | 2,128 M | **2,081 M** | 2,159 M |
+
+`copiesInAWrappedWindowKeepWhatMatchesReach`: windows of 1 KiB and up that wrap at every offset near the least distance the proof needs, checked against
+what the sequences say. It passes with `memmove` too, and fails when the window's room is 32 bytes less.
+
 ## 2026-12-25: LZMA's literals start before the byte before them ends (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
 
 LZMA was level with or 3–7% behind 7-Zip 26.06's assembly loop. Cycles a byte in a probe of the old and new loops side by side, one core:

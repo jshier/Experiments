@@ -122,8 +122,7 @@ struct HKDFVectors: Decodable {
         let nonce = [UInt8](repeating: 1, count: 12)
         for tagCount in [0, 15, 17, 32] {
             var message = [UInt8](repeating: 3, count: 20)
-            var span = message.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = message.mutableBytes
             let tag = [UInt8](repeating: 0, count: tagCount)
             let result = Result { () throws(BytesError) in
                 try aead.open(&raw, nonce: nonce.span.bytes, authenticating: RawSpan(), tag: tag.span.bytes)
@@ -151,8 +150,7 @@ struct HKDFVectors: Decodable {
                 let ciphertext = hex(vector.ct), tag = hex(vector.tag)
                 // Opening: the valid ones open to the message, the invalid ones throw and leave the ciphertext.
                 var opened = ciphertext
-                var span = opened.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = opened.mutableBytes
                 let result = Result { () throws(BytesError) in
                     try aead.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
                 }
@@ -164,8 +162,7 @@ struct HKDFVectors: Decodable {
                     #expect(opened == plaintext, "\(file) #\(vector.tcId)")
                     // Sealing: the same ciphertext and tag.
                     var sealed = plaintext
-                    var sealSpan = sealed.mutableSpan
-                    var sealRaw = MutableRawSpan(mutating: &sealSpan)
+                    var sealRaw = sealed.mutableBytes
                     let sealedTag = aead.seal(&sealRaw, nonce: nonce.span.bytes, authenticating: aad.span.bytes)
                     #expect(sealed == ciphertext && sealedTag.array == tag, "\(file) #\(vector.tcId)")
                 }
@@ -210,12 +207,10 @@ struct HKDFVectors: Decodable {
                     continue
                 }
                 var prk = [UInt8](repeating: 0, count: H.digestByteCount)
-                var prkSpan = prk.mutableSpan
-                var prkRaw = MutableRawSpan(mutating: &prkSpan)
+                var prkRaw = prk.mutableBytes
                 BytesCrypto.HKDF<H>.extract(salt: hex(vector.salt).span.bytes, inputKeyMaterial: hex(vector.ikm).span.bytes, into: &prkRaw)
                 var okm = [UInt8](repeating: 0, count: vector.size)
-                var okmSpan = okm.mutableSpan
-                var okmRaw = MutableRawSpan(mutating: &okmSpan)
+                var okmRaw = okm.mutableBytes
                 BytesCrypto.HKDF<H>.expand(pseudorandomKey: prk.span.bytes, info: hex(vector.info).span.bytes, into: &okmRaw)
                 #expect((okm == hex(vector.okm)) == (vector.result == "valid"), "\(file) #\(vector.tcId)")
                 tested += 1

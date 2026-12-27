@@ -1,0 +1,9 @@
+{
+  "name": "wt-rivals",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@fails-components/webtransport": "1.6.14",
+    "@fails-components/webtransport-transport-http3-quiche": "1.6.14"
+  }
+}

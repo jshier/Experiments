@@ -65,8 +65,7 @@ public enum HashAlgorithm: Sendable, Hashable, BitwiseCopyable {
     /// Hashes `message` into the start of `digest`.
     func hash(_ message: RawSpan, into digest: inout InlineArray<64, UInt8>) {
         func hash<H: HashFunction>(_: H.Type) {
-            var span = digest.mutableSpan
-            var output = MutableRawSpan(mutating: &span)
+            var output = digest.mutableBytes
             var hash = H()
             hash.update(message)
             hash.finalize(into: &output)
@@ -93,8 +92,7 @@ public enum HashAlgorithm: Sendable, Hashable, BitwiseCopyable {
     public func authenticationCode(for message: RawSpan, key: RawSpan) -> Digest {
         var code = Digest(byteCount: digestByteCount)
         func authenticate<H: HashFunction>(_: H.Type) {
-            var span = code.storage.mutableSpan
-            var output = MutableRawSpan(mutating: &span)
+            var output = code.storage.mutableBytes
             var hmac = HMAC<H>(key: key)
             hmac.update(message)
             hmac.finalize(into: &output)

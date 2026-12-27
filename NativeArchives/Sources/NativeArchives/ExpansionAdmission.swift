@@ -417,7 +417,12 @@ public final class ExpansionAdmission: Sendable {
     /// What an expansion of `archive` needs, roughly: its format's decoding memory as configured, and Disk's per
     /// writer buffers (its plan, ~250 bytes an entry, is 40 MB for Xcode's 167 K: left out).
     package static func estimate(for archive: Archive, options: ArchiveOptions) -> Int {
-        let decoding = switch archive.format {
+        decodingEstimate(for: archive, options: options) + max(1, options.disk.writers) * (8 << 20)
+    }
+
+    /// The decoding's part of ``estimate(for:options:)``: all of it when nothing is written (``ReadingAdmission``).
+    static func decodingEstimate(for archive: Archive, options: ArchiveOptions) -> Int {
+        switch archive.format {
         // AEA's extraction buffer budget.
         case .appleEncryptedArchive, .appleArchive, .xip, .installerPackage: options.read.bufferBudget ?? options.read.defaultBufferBudget
         // Their decoded chunks, and the dictionary budgets of the stream workers and of the writers.
@@ -427,7 +432,6 @@ public final class ExpansionAdmission: Sendable {
         case .tnef: 0
         default: 256 << 20
         }
-        return decoding + max(1, options.disk.writers) * (8 << 20)
     }
 
     #if canImport(os)

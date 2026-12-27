@@ -622,7 +622,8 @@ enum Server {
         try decoder.decode(block.block, into: &store)
         #expect(store.count == 7)
         #expect(ClientHarness.text(store.field(at: 6).value) == value + "2")
-        #expect(block.count == (block.block.byteCount + 16_383) / 16_384)
+        let fragmentCount = block.count, blockByteCount = block.block.byteCount
+        #expect(fragmentCount == (blockByteCount + 16_383) / 16_384)
     }
 
     // MARK: - Sending bodies

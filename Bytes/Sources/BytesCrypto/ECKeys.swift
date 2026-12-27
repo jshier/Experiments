@@ -47,8 +47,7 @@ func leftPad(_ magnitude: RawSpan, to count: Int, into output: inout MutableRawS
 @inline(__always)
 func inlineBytes<let count: Int>(_ write: (inout MutableRawSpan) -> Void) -> InlineArray<count, UInt8> {
     var bytes = InlineArray<count, UInt8>(repeating: 0)
-    var span = bytes.mutableSpan
-    var raw = MutableRawSpan(mutating: &span)
+    var raw = bytes.mutableBytes
     write(&raw)
     return bytes
 }
@@ -59,8 +58,7 @@ package func randomFill<let size: Int, G: RandomNumberGenerator>(
     _ bytes: inout InlineArray<size, UInt8>, count: Int, using generator: inout G
 ) {
     precondition(count % 8 == 0 && count <= size)
-    var span = bytes.mutableSpan
-    var raw = MutableRawSpan(mutating: &span)
+    var raw = bytes.mutableBytes
     for offset in stride(from: 0, to: count, by: 8) {
         raw.storeBytes(of: generator.next().littleEndian, toByteOffset: offset, as: UInt64.self)
     }
@@ -91,8 +89,7 @@ struct ECPublicKeyCore<C: PrimeCurve>: Sendable, BitwiseCopyable {
     /// The uncompressed X9.63 form.
     var x963: [UInt8] {
         var bytes = [UInt8](repeating: 0, count: 1 &+ 2 &* C.byteCount)
-        var span = bytes.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = bytes.mutableBytes
         point.writeX963(to: &raw)
         return bytes
     }
@@ -121,8 +118,7 @@ struct ECPublicKeyCore<C: PrimeCurve>: Sendable, BitwiseCopyable {
     /// The compressed X9.63 form.
     var compressed: [UInt8] {
         var bytes = [UInt8](repeating: 0, count: 1 &+ C.byteCount)
-        var span = bytes.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = bytes.mutableBytes
         point.writeCompressed(to: &raw)
         return bytes
     }
@@ -135,8 +131,7 @@ struct ECPublicKeyCore<C: PrimeCurve>: Sendable, BitwiseCopyable {
         var padded = InlineArray<48, UInt8>(repeating: 0)
         do {
             let take = min(digest.byteCount, count)
-            var span = padded.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = padded.mutableBytes
             raw.copyBytes(from: digest.extracting(first: take), toByteOffset: count &- take)
         }
         return C.Scalar(reducingBigEndian: padded.span.bytes.extracting(first: count))
@@ -157,8 +152,7 @@ struct ECPublicKeyCore<C: PrimeCurve>: Sendable, BitwiseCopyable {
         hash.update(message)
         var digest = InlineArray<64, UInt8>(repeating: 0)
         do {
-            var span = digest.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = digest.mutableBytes
             hash.finalize(into: &raw)
         }
         return isValid(signature, digest: digest.span.bytes.extracting(first: C.Hash.digestByteCount))
@@ -181,8 +175,7 @@ struct ECSignatureCore<C: PrimeCurve>: Sendable {
     static func scalar(_ magnitude: RawSpan) throws(BytesError) -> C.Scalar {
         var padded = InlineArray<48, UInt8>(repeating: 0)
         do {
-            var span = padded.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = padded.mutableBytes
             try leftPad(magnitude, to: C.byteCount, into: &raw)
         }
         guard let value = C.Scalar(bigEndian: padded.span.bytes.extracting(first: C.byteCount)), value.zeroMask == 0 else {
@@ -217,8 +210,7 @@ struct ECSignatureCore<C: PrimeCurve>: Sendable {
 
     var raw: [UInt8] {
         var bytes = [UInt8](repeating: 0, count: 2 &* C.byteCount)
-        var span = bytes.mutableSpan
-        var output = MutableRawSpan(mutating: &span)
+        var output = bytes.mutableBytes
         writeRaw(to: &output)
         return bytes
     }
@@ -297,8 +289,7 @@ struct ECPrivateKeyCore<C: PrimeCurve>: ECPrivateKeyContainer, Sendable, Bitwise
         // 48 bytes: P-384's; a longer curve (P-521's 66) needs a larger buffer.
         precondition(C.byteCount <= 48, "withRaw's buffer holds scalars of up to 48 bytes")
         var bytes = InlineArray<48, UInt8>(repeating: 0)
-        var span = bytes.mutableSpan
-        var output = MutableRawSpan(mutating: &span)
+        var output = bytes.mutableBytes
         writeRaw(to: &output)
         defer { secureZero(&output) }
         return try body(output.bytes.extracting(first: C.byteCount))
@@ -375,8 +366,7 @@ extension ECPrivateKeyContainer {
         var padded = InlineArray<72, UInt8>(repeating: 0)
         defer { secureZero(&padded) }
         do {
-            var span = padded.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = padded.mutableBytes
             guard secret.byteCount <= Self.scalarByteCount else { throw .invalidValue }
             try leftPad(secret, to: Self.scalarByteCount, into: &raw)
         }

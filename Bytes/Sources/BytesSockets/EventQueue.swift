@@ -40,7 +40,9 @@ public struct EventQueue: ~Copyable {
     public var pollDescriptor: Int32 { descriptor }
 
     /// `nil` with `errno`: when the process has no descriptor left.
-    public init?() {
+    ///
+    /// - Parameter eventCapacity: The most events one wait gives.
+    public init?(eventCapacity: Int = 64) {
         // (Not in `descriptor` until all is well: `deinit` would close what isn't one, and `errno` would tell of that.)
         let queue = kqueue()
         guard queue >= 0 else { return nil }
@@ -54,7 +56,7 @@ public struct EventQueue: ~Copyable {
             return nil
         }
         descriptor = queue
-        unsafe events = Array(repeating: Self.event(0, 0, 0), count: 64)
+        unsafe events = Array(repeating: Self.event(0, 0, 0), count: eventCapacity)
     }
 
     deinit { close(descriptor) }

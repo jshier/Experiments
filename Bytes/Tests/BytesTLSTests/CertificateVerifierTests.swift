@@ -91,6 +91,22 @@ struct CertificateVerifierTests {
         }
     }
 
+    /// The times a good chain is good for, to the second, for whoever remembers it: at the first and the last it's good, and a second before and after it isn't (or,
+    /// where there's another path, is by that one, whose times are others).
+    @Test(arguments: CertificateCase.all.filter { $0.expected == "ok" }) func validity(_ item: CertificateCase) throws {
+        let chain = try Fixture.chain(item.name), store = try Fixture.store(item.name), name = Array(item.host.utf8)
+        func validity(at time: Int) throws -> ClosedRange<Int> { try CertificateVerifier(trustStore: store).verify(chain: chain, host: name.span.bytes, unixTime: time) }
+        let times = try validity(at: item.time)
+        #expect(times.contains(item.time))
+        #expect(try validity(at: times.lowerBound).contains(times.lowerBound) && validity(at: times.upperBound).contains(times.upperBound))
+        for (time, problem) in [(times.lowerBound - 1, CertificateError.notYetValid), (times.upperBound + 1, .expired)] {
+            do {
+                let others = try validity(at: time)
+                #expect(others.contains(time) && !others.contains(item.time) || others != times)
+            } catch { #expect(error as? CertificateError == problem) }
+        }
+    }
+
     @Test func emptyChainAndStore() throws {
         #expect(try verdict([], Fixture.store("valid")) == .malformed)
         #expect(verdict([[]], TrustStore()) == .malformed)

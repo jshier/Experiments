@@ -489,8 +489,7 @@ package struct TestRecords {
 
     package mutating func seal(_ content: [UInt8], _ type: TLSContentType = .applicationData, padding: Int = 0) -> [UInt8] {
         var record = [UInt8](repeating: 0, count: TLSRecord.size(content: content.count, padding: padding))
-        var span = record.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = record.mutableBytes
         _ = try! protection.seal(content.span.bytes, type: type, padding: padding, into: &raw)
         return record
     }
@@ -499,8 +498,7 @@ package struct TestRecords {
     package mutating func open(_ bytes: inout [UInt8]) throws -> (type: TLSContentType, content: [UInt8]) {
         let size = 5 + Int(bytes[3]) << 8 + Int(bytes[4])
         var output = [UInt8](repeating: 0, count: size)
-        var span = output.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = output.mutableBytes
         let record = Array(bytes[..<size])
         let opened = try protection.open(header: record.span.bytes.extracting(first: 5), body: record.span.bytes.extracting(droppingFirst: 5), into: &raw)
         bytes.removeFirst(size)

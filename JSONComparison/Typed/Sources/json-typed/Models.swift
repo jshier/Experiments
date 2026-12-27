@@ -1,3 +1,4 @@
+import BytesJSONMacros
 import Serialization
 import SerializationJSON
 #if DIRECT_JSON
@@ -10,17 +11,23 @@ import DirectJSON
 
 #if DIRECT_JSON
 @DirectJSONDecodable
+@DirectJSONEncodable
 #endif
 @JSONDeserializable
-struct Timeline: Decodable, Equatable {
+@JSONSerializable
+@JSONRecord
+struct Timeline: Codable, Equatable {
     let statuses: [Status]
 }
 
 #if DIRECT_JSON
 @DirectJSONDecodable
+@DirectJSONEncodable
 #endif
 @JSONDeserializable
-struct Status: Decodable, Equatable {
+@JSONSerializable
+@JSONRecord
+struct Status: Codable, Equatable {
     let created_at: String
     let id: Int
     let text: String
@@ -36,9 +43,12 @@ struct Status: Decodable, Equatable {
 
 #if DIRECT_JSON
 @DirectJSONDecodable
+@DirectJSONEncodable
 #endif
 @JSONDeserializable
-struct User: Decodable, Equatable {
+@JSONSerializable
+@JSONRecord
+struct User: Codable, Equatable {
     let id: Int
     let name: String
     let screen_name: String
@@ -57,27 +67,36 @@ struct User: Decodable, Equatable {
 
 #if DIRECT_JSON
 @DirectJSONDecodable
+@DirectJSONEncodable
 #endif
 @JSONDeserializable
-struct FeatureCollection: Decodable, Equatable {
+@JSONSerializable
+@JSONRecord
+struct FeatureCollection: Codable, Equatable {
     let type: String
     let features: [Feature]
 }
 
 #if DIRECT_JSON
 @DirectJSONDecodable
+@DirectJSONEncodable
 #endif
 @JSONDeserializable
-struct Feature: Decodable, Equatable {
+@JSONSerializable
+@JSONRecord
+struct Feature: Codable, Equatable {
     let type: String
     let geometry: Geometry
 }
 
 #if DIRECT_JSON
 @DirectJSONDecodable
+@DirectJSONEncodable
 #endif
 @JSONDeserializable
-struct Geometry: Decodable, Equatable {
+@JSONSerializable
+@JSONRecord
+struct Geometry: Codable, Equatable {
     let type: String
     let coordinates: [[[Double]]]
 }
@@ -86,9 +105,12 @@ struct Geometry: Decodable, Equatable {
 
 #if DIRECT_JSON
 @DirectJSONDecodable
+@DirectJSONEncodable
 #endif
 @JSONDeserializable
-struct Catalog: Decodable, Equatable {
+@JSONSerializable
+@JSONRecord
+struct Catalog: Codable, Equatable {
     let areaNames: [String: String]
     let events: [String: Event]
     let performances: [Performance]
@@ -96,9 +118,12 @@ struct Catalog: Decodable, Equatable {
 
 #if DIRECT_JSON
 @DirectJSONDecodable
+@DirectJSONEncodable
 #endif
 @JSONDeserializable
-struct Event: Decodable, Equatable {
+@JSONSerializable
+@JSONRecord
+struct Event: Codable, Equatable {
     let id: Int
     let logo: String?
     let name: String
@@ -108,9 +133,12 @@ struct Event: Decodable, Equatable {
 
 #if DIRECT_JSON
 @DirectJSONDecodable
+@DirectJSONEncodable
 #endif
 @JSONDeserializable
-struct Performance: Decodable, Equatable {
+@JSONSerializable
+@JSONRecord
+struct Performance: Codable, Equatable {
     let eventId: Int
     let id: Int
     let logo: String?
@@ -122,9 +150,12 @@ struct Performance: Decodable, Equatable {
 
 #if DIRECT_JSON
 @DirectJSONDecodable
+@DirectJSONEncodable
 #endif
 @JSONDeserializable
-struct Price: Decodable, Equatable {
+@JSONSerializable
+@JSONRecord
+struct Price: Codable, Equatable {
     let amount: Int
     let audienceSubCategoryId: Int
     let seatCategoryId: Int
@@ -132,18 +163,24 @@ struct Price: Decodable, Equatable {
 
 #if DIRECT_JSON
 @DirectJSONDecodable
+@DirectJSONEncodable
 #endif
 @JSONDeserializable
-struct SeatCategory: Decodable, Equatable {
+@JSONSerializable
+@JSONRecord
+struct SeatCategory: Codable, Equatable {
     let areas: [Area]
     let seatCategoryId: Int
 }
 
 #if DIRECT_JSON
 @DirectJSONDecodable
+@DirectJSONEncodable
 #endif
 @JSONDeserializable
-struct Area: Decodable, Equatable {
+@JSONSerializable
+@JSONRecord
+struct Area: Codable, Equatable {
     let areaId: Int
     let blockIds: [Int]
 }

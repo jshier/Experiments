@@ -387,13 +387,18 @@ public enum DiskDefaults {
     /// Writers: one per performance core, whatever its level (compression is CPU work; queue-fed workers gain from more).
     static func writers(on system: SystemResources) -> Int { system.performanceCores }
 
-    /// File system lanes (threads in file system calls at once): a quarter of the performance cores, from 2 to 5. Measured
-    /// on the M3 Ultra (24 performance cores) extracting Xcode with the lanes (2026-12-05, Disk/RESULTS.md): system time
+    /// File system lanes (threads in file system calls at once): half the performance cores and at most one cluster's
+    /// (`SystemResources.clusterCores`), from 2 to 5. Measured on two machines. On the M1 Max (8 performance cores, 4 to a
+    /// cluster), 4 lanes extract an SDK's 6,649 entries in 4 to 23% less time than 2, as fast as 5 and 6, and large files
+    /// as fast as 2 (2026-12-26, Disk/RESULTS.md); half of the cores, so that a machine with 4 keeps two for its
+    /// decoders. On the M3 Ultra (24 performance cores) extracting Xcode (2026-12-05, Disk/RESULTS.md): system time
     /// grows with every lane (plain: 15.9 s at 4, 21.1 s at 6, 36.1 s at 12), and 5 is the fastest or equal to it plain,
     /// compressed, and quarantined (compressed: 4: 7.62 s, 5: 7.36 s, 6: 7.51 s, 8: 7.97 s). Before the lanes, with a
     /// permit for each call, 6 was (4: 11.2 s, 6: 9.9 s, 8: 10.5 s). Other machines aren't measured: set
     /// ``ExtractionSettings/fileSystemWidth`` to tune.
-    static func fileSystemWidth(on system: SystemResources) -> Int { min(5, max(2, system.performanceCores / 4)) }
+    static func fileSystemWidth(on system: SystemResources) -> Int {
+        max(2, min(5, system.clusterCores ?? 5, system.performanceCores / 2))
+    }
 
     /// Workers in the passes after the writers (``ExtractionSettings/passWidth``): the performance cores of one cluster
     /// (`SystemResources.clusterCores`), at least 2; ``fileSystemWidth`` where the system doesn't say. Measured on the M3

@@ -1,0 +1,305 @@
+#!/bin/bash
+# release-cli — build, sign, notarize, and publish one of the command-line tools (swurl, swing, swerf) as a GitHub
+# release and a Homebrew cask. Each tool's mise.toml calls it: `mise run release COMMAND …`.
+#
+# usage: Tools/release-cli TOOL build [--jobs N]
+#        Tools/release-cli TOOL notarize [--identity NAME] [--profile NAME] [--dry-run]
+#        Tools/release-cli TOOL cask [--dry-run]
+#        Tools/release-cli TOOL publish [--notes FILE] [--dry-run]
+#   every command: [--output DIR] (default ~/Scratch/cli-release.noindex) [--tap DIR] (default ~/Code/homebrew-tap)
+#
+# build     The package's own `mise run build`, then in DIR/TOOL-VERSION: the stripped program, its dSYM, its completions
+#           if it has any, and TOOL-VERSION-unsigned.zip, to look at. VERSION is what the program says it is. Fails if
+#           the program has a path of this machine in it, needs a library that isn't macOS's, or needs another macOS
+#           than the cask says. (The folder can be copied to another Mac, for the rest to be done there: the newest version
+#           in DIR is what the other commands take.)
+# notarize  Signs the program (Developer ID, Hardened Runtime, a secure timestamp) and makes TOOL-VERSION.zip, the file to
+#           distribute; submits it to Apple, waits, and checks the ticket online. (A bare program can't have one
+#           stapled: Gatekeeper asks Apple the first time it runs.)
+# cask      Writes the version, that zip's SHA-256, and where it's downloaded from into the tap's Casks/TOOL.rb.
+# publish   Makes the GitHub release vVERSION with the zip, downloads it back to check it, then commits that cask alone and
+#           pushes the tap. Run again after a failure, it goes on from where it stopped.
+#
+# --dry-run sends nothing, changes nothing outside DIR, and asks nobody: it does what can be done here (with the unsigned zip where
+# there's no signed one), and says what it would do and what it couldn't check.
+#
+# notarize needs a "Developer ID Application" certificate with its key in the keychain. (Unwrap's releases don't: Xcode
+# signs exported apps with one that Apple keeps, which `codesign` can't use.) Make one in Xcode, Settings, Accounts,
+# Manage Certificates, +. The notarytool profile is Unwrap's: --profile, else $UNWRAP_NOTARY_PROFILE, else "unwrap".
+source "$(dirname "$0")/lib/common.sh" || exit 2
+
+# Where a tool's releases go, for everything here and for the cask's url and homepage.
+release_repo() { echo "jshier/$1"; }
+TAP_REPO=jshier/homebrew-tap
+TAP_BRANCH=main
+
+[[ "${1:-}" == -h || "${1:-}" == --help ]] && usage
+[[ $# -ge 2 ]] || usage 2
+tool="$1" command="$2"
+shift 2
+case "$tool" in swurl | swing | swerf) ;; *) die "no tool named $tool (swurl, swing, or swerf)" ;; esac
+case "$command" in build | notarize | cask | publish) ;; *) die "no command named $command (build, notarize, cask, or publish)" ;; esac
+
+out="$HOME/Scratch/cli-release.noindex" tap="$HOME/Code/homebrew-tap" jobs='' identity='' notes=''
+profile="${UNWRAP_NOTARY_PROFILE:-unwrap}" dry_run=false
+# mise runs tasks in the package: a relative path is the caller's.
+from_caller() { case "$1" in /*) echo "$1" ;; *) echo "${MISE_ORIGINAL_CWD:-$PWD}/$1" ;; esac; }
+only_for() { [[ "$command" == "$1" ]] || die "$2 is for $1"; }
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --output) need_value "$@"; out="$(from_caller "$2")"; shift ;;
+        --tap) need_value "$@"; tap="$(from_caller "$2")"; shift ;;
+        --jobs) need_value "$@"; only_for build "$1"; need_number "$1" "$2"; jobs="$2"; shift ;;
+        --identity) need_value "$@"; only_for notarize "$1"; identity="$2"; shift ;;
+        --profile) need_value "$@"; only_for notarize "$1"; profile="$2"; shift ;;
+        --notes) need_value "$@"; only_for publish "$1"; notes="$(from_caller "$2")"; shift ;;
+        --dry-run) [[ "$command" != build ]] || die "build sends nothing: it has no --dry-run"; dry_run=true ;;
+        -h | --help) usage ;;
+        *) die "unknown argument $1" ;;
+    esac
+    shift
+done
+package="$EXPERIMENTS_DIR/$tool" cask="$tap/Casks/$tool.rb"
+scratch_dir
+
+# The version a program says it is: the second word of `--version` ("swurl 1.0.0 (…").
+version_of() {
+    local version
+    # (All of it is read: a pipe closed early would be a failure here.)
+    version="$("$1" --version | perl -ne 'print $1 if $. == 1 && /^\S+ (\d+\.\d+\.\d+)(?: |$)/')"
+    [[ -n "$version" ]] || fail "$1 --version doesn't begin with its name and MAJOR.MINOR.PATCH"
+    echo "$version"
+}
+
+sha_of() { shasum -a 256 "$1" | cut -d' ' -f1; }
+
+# A cask's first `version` or `sha256`.
+cask_field() { FIELD="$2" perl -ne 'if (/^\s*$ENV{FIELD} "([^"]*)"/) { print $1; exit }' "$1"; }
+
+# version_lt A B: whether A is an earlier version than B.
+version_lt() { [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" == "$1" ]]; }
+
+# The folder of the newest version that `build` made, here or on another Mac.
+staged() {
+    local dir
+    dir="$(find "$out" -maxdepth 1 -type d -name "$tool-[0-9]*" 2> /dev/null | sort -V | tail -1)"
+    [[ -n "$dir" && -x "$dir/$tool" ]] || die "no $tool in $out: Tools/release-cli $tool build"
+    [[ "$dir" == "$out/$tool-$(version_of "$dir/$tool")" ]] || fail "$dir/$tool is another version"
+    echo "$dir"
+}
+
+# make_zip DIR ZIP: the program at the zip's root, and its completions, as the cask has them.
+make_zip() {
+    local contents="$SCRATCH/contents"
+    mkdir "$contents"
+    ditto "$1/$tool" "$contents/$tool"
+    if [[ -d "$1/completions" ]]; then ditto "$1/completions" "$contents/completions"; fi
+    ditto -c -k --norsrc --noextattr --noacl "$contents" "$SCRATCH/$tool.zip"
+    mv -f "$SCRATCH/$tool.zip" "$2"
+}
+
+# What a release's program must be, whoever signs it.
+check_program() {
+    local program="$1" minimum wanted other
+    [[ "$(lipo -archs "$program")" == arm64 ]] || fail "$program isn't for arm64 alone: $(lipo -archs "$program")"
+    other="$(otool -L "$program" | perl -ne 'print "$1\n" if $. > 1 && m{^\s+(\S+)} && $1 !~ m{^(?:/usr/lib|/System/Library)/}')"
+    [[ -z "$other" ]] || fail "$program needs libraries that aren't macOS's: $other"
+    other="$(strings -a "$program" | perl -ne 'print if m{/Users/|\Q$ENV{HOME}\E}' | sort -u)"
+    [[ -z "$other" ]] || fail "$program has paths of this machine in it: $other"
+    minimum="$(vtool -show-build "$program" | perl -ne 'print $1 if /minos (\S+)/')"
+    if [[ -f "$cask" ]]; then
+        # The cask names a macOS; Homebrew knows its number.
+        wanted="$(NAME="$(perl -ne 'print $1 if /^\s*depends_on macos: :(\w+)/' "$cask")" perl -ne 'print $1 if /^\s*\Q$ENV{NAME}\E:\s*"([^"]+)"/' "$(brew --repository)/Library/Homebrew/macos_version.rb")"
+        [[ "$minimum" == "$wanted" || "$minimum" == "$wanted.0" ]] || fail "$program needs macOS $minimum, but $cask says ${wanted:-nothing Homebrew knows}"
+    fi
+    echo "$tool: macOS $minimum or later, arm64, $(stat -f %z "$program") bytes, only macOS's libraries, no paths of this machine"
+}
+
+# Whether Apple vouches for a program, signed with a Developer ID (asked online).
+is_notarized() {
+    codesign --verify --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$1" 2> /dev/null &&
+        codesign --verify --strict --check-notarization -R='notarized' "$1" 2> /dev/null
+}
+
+build() {
+    local developer built version dir shell name
+    developer="${DEVELOPER_DIR:-$(xcode-select -p)}"
+    [[ ! -f "$developer/../Resources/BetaVersion.plist" ]] || die "$developer is a beta: name a release Xcode in DEVELOPER_DIR"
+    have mise || die "needs mise"
+    mise -C "$package" run build ${jobs:+--jobs "$jobs"} >&2 || fail "$tool doesn't build"
+    built="$package/.build/release/$tool"
+    version="$(version_of "$built")"
+    dir="$out/$tool-$version"
+    # (A signed zip there is another build's: its program would be this one.)
+    [[ ! -e "$dir/$tool-$version.zip" ]] || die "$dir/$tool-$version.zip is there: remove it if it wasn't published, or raise the version"
+    mkdir -p "$dir"
+    dsymutil "$built" -o "$dir/$tool.dSYM"
+    strip -o "$dir/$tool" "$built" 2> "$SCRATCH/strip.txt" || { cat "$SCRATCH/strip.txt" >&2; fail "couldn't strip $built"; }
+    # (Stripping undoes the linker's signature, without which nothing runs here.)
+    codesign --force --sign - "$dir/$tool" 2> /dev/null
+    [[ "$(dwarfdump --uuid "$dir/$tool" | cut -d' ' -f2)" == "$(dwarfdump --uuid "$dir/$tool.dSYM" | cut -d' ' -f2)" ]] || fail "$dir/$tool.dSYM isn't the program's"
+    check_program "$dir/$tool"
+    "$dir/$tool" --help > /dev/null || fail "$tool --help fails"
+    # swurl's options are the parser's; the others read theirs as the originals do, and the parser doesn't know them.
+    if [[ "$tool" == swurl ]]; then
+        mkdir -p "$dir/completions"
+        for shell in bash zsh fish; do
+            case "$shell" in bash) name="$tool.bash" ;; zsh) name="_$tool" ;; fish) name="$tool.fish" ;; esac
+            "$dir/$tool" --generate-completion-script "$shell" > "$dir/completions/$name"
+        done
+    fi
+    make_zip "$dir" "$dir/$tool-$version-unsigned.zip"
+    echo "$tool $version: $dir"
+}
+
+notarize() {
+    local dir version zip count id state
+    dir="$(staged)"
+    version="${dir##*-}" zip="$dir/$tool-${dir##*-}.zip"
+    check_program "$dir/$tool"
+    if [[ -f "$zip" ]] && is_notarized "$dir/$tool"; then
+        echo "$tool $version: notarized already: $zip"
+        return
+    fi
+    if [[ -z "$identity" ]]; then
+        security find-identity -v -p codesigning | perl -ne 'print "$1\n" if /"(Developer ID Application: [^"]+)"/' | sort -u > "$SCRATCH/identities.txt"
+        count="$(wc -l < "$SCRATCH/identities.txt" | tr -d ' ')"
+        [[ "$count" -le 1 ]] || die "$count Developer ID Application certificates: choose one with --identity"
+        identity="$(cat "$SCRATCH/identities.txt")"
+    fi
+    if [[ "$dry_run" == true ]]; then
+        echo "dry run: nothing signed, nothing sent. Would sign $dir/$tool as com.jonshier.$tool with ${identity:-a Developer ID Application certificate (there is none in this keychain)}, zip it as $zip, and submit that with the profile \"$profile\""
+        return
+    fi
+    [[ -n "$identity" ]] || die "no Developer ID Application certificate in the keychain: make one in Xcode, Settings, Accounts, Manage Certificates (Tools/release-cli --help)"
+    xcrun notarytool history --keychain-profile "$profile" > /dev/null 2>&1 ||
+        die "the keychain profile \"$profile\" doesn't work: xcrun notarytool store-credentials $profile --apple-id APPLE_ID --team-id TEAM"
+    codesign --force --options runtime --timestamp --identifier "com.jonshier.$tool" --sign "$identity" "$dir/$tool" || fail "couldn't sign $dir/$tool"
+    codesign --verify --strict "$dir/$tool" || fail "$dir/$tool's signature isn't valid"
+    # (With the Hardened Runtime on now.)
+    [[ "$(version_of "$dir/$tool")" == "$version" ]] || fail "$dir/$tool doesn't run signed"
+    make_zip "$dir" "$SCRATCH/$tool-$version.zip"
+    note "submitting $tool-$version.zip to Apple"
+    xcrun notarytool submit "$SCRATCH/$tool-$version.zip" --keychain-profile "$profile" --wait --timeout 2h --output-format json > "$dir/notary-submit.json" || true
+    id="$(jq -r '.id // empty' "$dir/notary-submit.json" 2> /dev/null || true)" state="$(jq -r '.status // empty' "$dir/notary-submit.json" 2> /dev/null || true)"
+    [[ -n "$id" ]] || { cat "$dir/notary-submit.json" >&2; fail "nothing was submitted"; }
+    xcrun notarytool log "$id" --keychain-profile "$profile" "$dir/notary-log.json" > /dev/null 2>&1 || note "no log yet: xcrun notarytool log $id --keychain-profile $profile"
+    [[ "$state" == Accepted ]] || fail "submission $id: ${state:-no status} ($dir/notary-log.json says why)"
+    is_notarized "$dir/$tool" || fail "accepted ($id), but Apple doesn't vouch for $dir/$tool yet: run this again in a minute"
+    mv "$SCRATCH/$tool-$version.zip" "$zip"
+    echo "$tool $version: notarized ($id): $zip, SHA-256 $(sha_of "$zip")"
+}
+
+# release_zip DIR: the zip to publish, checked; for a dry run without one, the unsigned one.
+release_zip() {
+    local dir="$1" version="${1##*-}" zip
+    zip="$dir/$tool-$version.zip"
+    if [[ ! -f "$zip" ]]; then
+        [[ "$dry_run" == true ]] || die "no $zip: Tools/release-cli $tool notarize"
+        note "no signed zip: the unsigned one stands for it in this dry run"
+        echo "$dir/$tool-$version-unsigned.zip"
+        return
+    fi
+    mkdir "$SCRATCH/opened"
+    ditto -x -k "$zip" "$SCRATCH/opened"
+    [[ "$(version_of "$SCRATCH/opened/$tool")" == "$version" ]] || fail "$zip holds another version"
+    if [[ "$dry_run" != true ]]; then is_notarized "$SCRATCH/opened/$tool" || fail "$zip's program isn't notarized"; fi
+    echo "$zip"
+}
+
+# new_cask VERSION SHA: the tap's cask with these, in $SCRATCH/Casks (`brew style` takes a file for a cask only there).
+new_cask() {
+    local new="$SCRATCH/Casks/$tool.rb" listed
+    [[ -f "$cask" ]] || die "no $cask"
+    have brew || die "needs brew"
+    mkdir "$SCRATCH/Casks"
+    REPO="$(release_repo "$tool")" TOOL="$tool" VERSION="$1" SHA="$2" perl -pe '
+        $n += s/^(\s*version )"[^"]*"/$1"$ENV{VERSION}"/;
+        $n += s/^(\s*sha256 )"[^"]*"/$1"$ENV{SHA}"/;
+        $n += s/^(\s*url )"[^"]*"/$1"https:\/\/github.com\/$ENV{REPO}\/releases\/download\/v#{version}\/$ENV{TOOL}-#{version}.zip"/;
+        $n += s/^(\s*homepage )"[^"]*"/$1"https:\/\/github.com\/$ENV{REPO}"/;
+        END { $? = $n == 4 ? 0 : 1 }' "$cask" > "$new" || fail "$cask doesn't have one version, sha256, url, and homepage each"
+    # Every file the cask links is in the zip.
+    zipinfo -1 "$3" > "$SCRATCH/listed.txt"
+    while IFS= read -r listed; do
+        grep -Fxq "$listed" "$SCRATCH/listed.txt" || fail "$cask links $listed, which isn't in $3"
+    done < <(perl -ne 'print "$1\n" if /^\s*(?:binary|\w+_completion) "([^"]+)"/' "$new")
+    # (HOMEBREW_DEVELOPER: else `brew style` turns developer mode on, for good.)
+    HOMEBREW_DEVELOPER=1 HOMEBREW_NO_AUTO_UPDATE=1 brew style "$new" > "$SCRATCH/style.txt" 2>&1 || { cat "$SCRATCH/style.txt" >&2; fail "brew style refuses the cask"; }
+}
+
+show_cask_change() { diff -u --label "$cask" --label "$cask, new" "$cask" "$SCRATCH/Casks/$tool.rb" || true; }
+
+write_cask() {
+    local dir version zip
+    dir="$(staged)"
+    version="${dir##*-}"
+    zip="$(release_zip "$dir")"
+    new_cask "$version" "$(sha_of "$zip")" "$zip"
+    show_cask_change
+    if [[ "$dry_run" == true ]]; then echo "dry run: $cask is as it was"; else cp "$SCRATCH/Casks/$tool.rb" "$cask"; fi
+}
+
+# Whether the release's zip downloads from where the cask looks for it, as it is here.
+is_published() { [[ "$(curl -fsSL "https://github.com/$1/releases/download/v$2/$tool-$2.zip" 2> /dev/null | shasum -a 256 | cut -d' ' -f1)" == "$3" ]]; }
+
+publish() {
+    local dir version zip sha repo current
+    dir="$(staged)"
+    version="${dir##*-}" repo="$(release_repo "$tool")"
+    zip="$(release_zip "$dir")"
+    sha="$(sha_of "$zip")"
+    [[ -z "$notes" || -f "$notes" ]] || die "no notes file $notes"
+    if [[ "$dry_run" != true ]]; then
+        # All that can be checked, before anything is sent.
+        have gh || die "needs gh"
+        gh auth status > /dev/null 2>&1 || die "gh isn't logged in (gh auth login)"
+        gh repo view "$repo" --json name > /dev/null 2>&1 || die "there's no repository $repo: make it first, public and with a first commit (gh repo create $repo --public --add-readme)"
+        [[ "$(git -C "$tap" symbolic-ref -q --short HEAD)" == "$TAP_BRANCH" ]] || die "$tap isn't on $TAP_BRANCH, which Homebrew reads"
+        git -C "$tap" fetch -q origin || fail "couldn't fetch $tap's origin"
+        git -C "$tap" merge-base --is-ancestor "origin/$TAP_BRANCH" HEAD || die "$tap is behind its origin, or beside it: git -C $tap pull --rebase"
+        git -C "$tap" push -q --dry-run origin "$TAP_BRANCH" || fail "$TAP_REPO takes no pushes from here"
+    fi
+    new_cask "$version" "$sha" "$zip"
+    current="$(git -C "$tap" show "HEAD:Casks/$tool.rb" 2> /dev/null > "$SCRATCH/current.rb" && cask_field "$SCRATCH/current.rb" version || true)"
+    if [[ -n "$current" ]]; then
+        ! version_lt "$version" "$current" || fail "$version is older than the tap's $current"
+        [[ "$version" != "$current" || "$(cask_field "$SCRATCH/current.rb" sha256)" == "$sha" || "$dry_run" == true ]] || fail "the tap has $version already, with another file: raise the version"
+    fi
+    if [[ -z "$notes" ]]; then
+        notes="$SCRATCH/notes.md"
+        echo "$tool $version, for macOS $(vtool -show-build "$dir/$tool" | perl -ne 'print $1 if /minos (\S+)/') or later on Apple silicon. Signed with a Developer ID and notarized." > "$notes"
+    fi
+    if [[ "$dry_run" == true ]]; then
+        echo "dry run: nothing sent. Would make the release v$version on $repo with $(basename "$zip") and these notes:"
+        sed 's/^/  /' "$notes"
+        echo "and commit and push this change to $TAP_REPO:"
+        show_cask_change
+        echo "Not checked: whether $repo is there, gh's login, the tap's origin."
+        return
+    fi
+
+    if gh release view "v$version" --repo "$repo" > /dev/null 2>&1; then
+        is_published "$repo" "$version" "$sha" || fail "v$version is on $repo with another file, or as a draft: look at it (gh release view v$version --repo $repo)"
+    else
+        gh release create "v$version" "$zip" --repo "$repo" --title "$tool $version" --notes-file "$notes" --latest || fail "couldn't make the release"
+        is_published "$repo" "$version" "$sha" || fail "v$version is on $repo, but doesn't download with this SHA-256: is the repository public?"
+    fi
+    echo "https://github.com/$repo/releases/tag/v$version (downloads with SHA-256 $sha)"
+
+    cp "$SCRATCH/Casks/$tool.rb" "$cask"
+    if [[ -n "$(git -C "$tap" status --porcelain -- "Casks/$tool.rb")" ]]; then
+        git -C "$tap" add -- "Casks/$tool.rb" || fail "couldn't add $cask"
+        git -C "$tap" commit -q -m "$tool $version" -- "Casks/$tool.rb" || fail "couldn't commit $cask"
+    fi
+    git -C "$tap" push -q origin "$TAP_BRANCH" || fail "couldn't push $tap: run this again to finish (the release is made)"
+    echo "$TAP_REPO has $tool $version"
+    [[ -z "$(git -C "$tap" status --porcelain)" ]] || note "$tap has other changes, not committed: $(git -C "$tap" status --porcelain | tr '\n' ' ')"
+}
+
+case "$command" in
+    build) build ;;
+    notarize) notarize ;;
+    cask) write_cask ;;
+    publish) publish ;;
+esac

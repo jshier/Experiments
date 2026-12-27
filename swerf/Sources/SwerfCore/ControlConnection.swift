@@ -207,7 +207,7 @@ package final class ControlConnection {
         let bytes = try read(count, code)
         do {
             // (cJSON takes text of any encoding, so what isn't UTF-8 is repaired, not refused.)
-            return try JSONValue(parsing: bytes.span.bytes, maximumDepth: 32, invalidText: .repaired)
+            return try JSONValue(json: bytes.span.bytes, maximumDepth: 32, invalidText: .repaired)
         } catch {
             throw TestFailure(code)
         }

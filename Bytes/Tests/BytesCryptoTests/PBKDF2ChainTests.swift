@@ -13,16 +13,14 @@ import CommonCrypto
 @Suite struct PBKDF2ChainTests {
     static func derive<H: HashFunction>(_ hash: H.Type, _ password: [UInt8], _ salt: [UInt8], _ iterations: Int, _ count: Int) -> [UInt8] {
         var key = [UInt8](repeating: 0, count: count)
-        var span = key.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = key.mutableBytes
         PBKDF2.deriveKey(H.self, password: password.span.bytes, salt: salt.span.bytes, iterations: iterations, into: &raw)
         return key
     }
 
     static func value<H: HashFunction>(_ chain: PBKDF2.Chain<H>, count: Int = H.digestByteCount) -> [UInt8] {
         var bytes = [UInt8](repeating: 0xEE, count: count)
-        var span = bytes.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = bytes.mutableBytes
         chain.value(into: &raw)
         return bytes
     }

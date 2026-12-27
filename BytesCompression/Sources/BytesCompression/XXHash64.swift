@@ -154,8 +154,8 @@ package struct XXHash64: Sendable {
         var index = 0
         if bufferedCount > 0 {
             // Top up the partial round, a byte at a time (at most 31 bytes).
-            var stash = buffer.mutableSpan
-            var raw = MutableRawSpan(mutating: &stash)
+            var span = buffer.mutableSpan
+            var raw = MutableRawSpan(mutating: &span)
             while bufferedCount < 32, index < count {
                 raw.storeBytes(of: bytes.byte(at: index), toByteOffset: bufferedCount, as: UInt8.self)
                 bufferedCount &+= 1
@@ -176,8 +176,8 @@ package struct XXHash64: Sendable {
             rest = rest.extracting(droppingFirst: rest.byteCount & ~31)
         }
         if rest.byteCount > 0 {
-            var stash = buffer.mutableSpan
-            var raw = MutableRawSpan(mutating: &stash)
+            var span = buffer.mutableSpan
+            var raw = MutableRawSpan(mutating: &span)
             raw.copyBytes(from: rest, toByteOffset: 0)
             bufferedCount = rest.byteCount
         }

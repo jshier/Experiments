@@ -1,13 +1,13 @@
 {
-  "originHash" : "1b7914036e3b688c7298843005e93908d86de0a753050aa0493000654f2c660d",
+  "originHash" : "0be4e155cf914a51cd2b3938ef0ddf1929647b1578d39e3892a448c5a6993572",
   "pins" : [
     {
       "identity" : "swift-argument-parser",
       "kind" : "localSourceControl",
       "location" : "https://github.com/apple/swift-argument-parser",
       "state" : {
-        "branch" : "unwrap",
-        "revision" : "c8db78ee50b873b8f8d1539de7edbe5cb54e7a18"
+        "branch" : "combined",
+        "revision" : "f07909c1cc2afb2a286f3b2f2eff704b93d883f5"
       }
     },
     {

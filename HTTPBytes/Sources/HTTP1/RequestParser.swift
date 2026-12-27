@@ -194,7 +194,7 @@ public struct HTTP1RequestParser: Sendable {
                     if options.validatesTargets { try validateTarget(bytes.slice(targetStart, targetEnd), method: method) }
                     position = versionStart &+ 10
                     startLineDone = true
-                    scanner.seed(block: block, stops: stops, count: count)
+                    scanner.seed(block: block, stops: stops)
                     return .requestLine(HTTP1RequestLine(
                         method: bytes.slice(start, methodEnd), target: bytes.slice(targetStart, targetEnd),
                         version: version == 0x312E_312F_5054_5448 ? .http1_1 : .http1_0

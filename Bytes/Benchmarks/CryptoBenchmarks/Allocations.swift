@@ -54,8 +54,7 @@ func aeadRoundTrip(
     _ message: inout [UInt8], seal: (inout MutableRawSpan) -> InlineArray<16, UInt8>,
     open: (inout MutableRawSpan, RawSpan) throws(BytesError) -> Void
 ) -> Bool {
-    var span = message.mutableSpan
-    var raw = MutableRawSpan(mutating: &span)
+    var raw = message.mutableBytes
     let tag = seal(&raw)
     return (try? open(&raw, tag.span.bytes)) != nil
 }
@@ -85,8 +84,7 @@ final class GateFixture {
 /// `body` on `array`'s bytes, in place.
 @inline(__always)
 func withMutableBytes<R>(_ array: inout [UInt8], _ body: (inout MutableRawSpan) -> R) -> R {
-    var span = array.mutableSpan
-    var raw = MutableRawSpan(mutating: &span)
+    var raw = array.mutableBytes
     return body(&raw)
 }
 
@@ -136,8 +134,7 @@ func registerCryptoAllocationBenchmarks() {
         var sha512 = BytesCrypto.SHA512()
         sha512.update(message)
         var digest = InlineArray<64, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = digest.mutableBytes
         sha512.finalize(into: &raw)
         sum &+= Int(digest[0])
         sum &+= Int(into32 { BytesCrypto.HMAC<BytesCrypto.SHA256>.authenticationCode(for: message, key: f.key.span.bytes, into: &$0) }[0])
@@ -146,8 +143,7 @@ func registerCryptoAllocationBenchmarks() {
     }
     register("Allocations:PBKDF2_SHA1", configuration: configuration, primitives) { f in
         var derived = InlineArray<34, UInt8>(repeating: 0)
-        var span = derived.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = derived.mutableBytes
         PBKDF2.deriveKey(SHA1.self, password: f.password.span.bytes, salt: f.salt.span.bytes, iterations: 1000, into: &raw)
         return derived[0]
     }

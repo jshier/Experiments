@@ -26,8 +26,8 @@ let package = Package(
         .library(name: "SwingCore", targets: ["SwingCore"]),
     ],
     dependencies: [
-        // As swurl's: the fork's local `unwrap` branch, through a mirror (NativeArchives/ARCHITECTURE.md, "The argument-parser branch").
-        .package(url: "https://github.com/apple/swift-argument-parser", branch: "unwrap", traits: ["Macros"]),
+        // As swurl's: the fork's local `combined` branch, through a mirror (NativeArchives/ARCHITECTURE.md, "The argument-parser branch").
+        .package(url: "https://github.com/apple/swift-argument-parser", branch: "combined", traits: ["Macros"]),
         .package(path: "../Bytes"),
     ],
     targets: [

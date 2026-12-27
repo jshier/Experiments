@@ -60,9 +60,17 @@
 #   json-corpus           simdjson/simdjson-data (at 4197c42): the texts JSON parsers are measured with (jsonexamples: twitter,
 #                         canada, citm_catalog, …), and jsonchecker's 1,780 right and wrong ones (minefield is nst/JSONTestSuite's,
 #                         MIT). BytesJSON's tests and benchmarks, JSONComparison.
+#   json-varied           Messages whose numbers, strings, and members' order vary, and json-corpus' twitter and citm_catalog with
+#                         their members in another order: what a CPU can't learn by heart (Tools/test-data-generators/json-varied/
+#                         make-varied.sh). JSONComparison.
 #   simdjson, yyjson, glaze, sonic-rs
 #                         The JSON parsers JSONComparison measures BytesJSON against, as source: simdjson v5.5.0 (Apache-2.0),
 #                         yyjson 0.13.0 (MIT), glaze v9.1.0 (MIT), sonic-rs v0.5.12 (Apache-2.0).
+#   nghttp2, nghttp3, ada, hparse, quiche
+#                         What HTTPComparison measures HTTPBytes against, as source: nghttp2 v1.72.0 and nghttp3 v1.20.0 (MIT, their
+#                         release tarballs, which have the generated version headers and sfparse), the URL parser ada v4.1.1
+#                         (Apache-2.0/MIT), the Zig HTTP/1 parser hparse at 4fb3d83
+#                         (MIT), and the crate quiche 0.30.2 (BSD-2-Clause), for its QPACK.
 #   cursed-http           public/cursed-http (MIT): fbparse.h and fbresp.h, SIMD HTTP/1 head parsers (a C reference for
 #                         HTTPBytes' benchmarks), and tests/top1k, real requests and responses from the Tranco top 1,000.
 #   swift-crypto          apple/swift-crypto 5.2.0 (Apache-2.0, at b0b1963), unpacked: the source swift-crypto-boring
@@ -381,6 +389,11 @@ simdjson https://github.com/simdjson/simdjson/archive/refs/tags/v5.5.0.tar.gz 30
 yyjson https://github.com/ibireme/yyjson/archive/refs/tags/0.13.0.tar.gz 34e0f62a2bc11ab20d601e8ca1cc2b2079503aa45119a19133d89d19b94a0fae yyjson-0.13.0.unpack.tar.gz
 glaze https://github.com/stephenberry/glaze/archive/refs/tags/v9.1.0.tar.gz 55f8a675397c505f9bee6c160e1c26b0085868f185d04d7a7727531fdbff4bd4 glaze-9.1.0.unpack.tar.gz
 sonic-rs https://github.com/cloudwego/sonic-rs/archive/refs/tags/v0.5.12.tar.gz 179bd1d2ff1dd1f33453325de362d058c7843d364bb1eb655b7f9822b7c9fda3 sonic-rs-0.5.12.unpack.tar.gz
+nghttp2 https://github.com/nghttp2/nghttp2/releases/download/v1.72.0/nghttp2-1.72.0.tar.gz 443b05d6cae9ffe934257d350c6fb93a68d0a082503f09030a08f4b32d798dcd nghttp2-1.72.0.unpack.tar.gz
+nghttp3 https://github.com/ngtcp2/nghttp3/releases/download/v1.20.0/nghttp3-1.20.0.tar.gz ecc01ef634268eddc7a6e817466aa919cb9b7695606ab2aaf5f19d67da38fdd7 nghttp3-1.20.0.unpack.tar.gz
+ada https://github.com/ada-url/ada/archive/refs/tags/v4.1.1.tar.gz ed818cfe260ec063e1f1d93fdafca4d158162ba515369bef085adc366a03a41c ada-4.1.1.unpack.tar.gz
+hparse https://github.com/nikneym/hparse/archive/4fb3d836e804eab0469bb128f521ad00b1085731.tar.gz b894cbc5c70759d737af34c21c9dfb152f5a20ef835a7b2ab1aba514534d3553 hparse-4fb3d83.unpack.tar.gz
+quiche https://static.crates.io/crates/quiche/quiche-0.30.2.crate 33a0ad317bb10dfd300574a429f47c9b8e887fe26912721d86b0e0affe31b488 quiche-0.30.2.unpack.tar.gz
 cursed-http https://github.com/public/cursed-http/archive/5e10ca8a31c04868a4c74d8cd901dbad941e03eb.tar.gz 65b6a17d7de90c7249f983eb87512e3b7f8e3df71dd21c58b4769b34f0eaa696 cursed-http-5e10ca8.unpack.tar.gz
 http-garden https://raw.githubusercontent.com/narfindustries/http-garden/b417e806c1b15e8ea0b9312f81a91fbdcbc7a83e/TROPHIES.md 2dd921d89f1b14d977408c568abba66a40c2c6b87a2ebb72bc7573ea516598ea TROPHIES.md
 httparse https://raw.githubusercontent.com/seanmonstar/httparse/a0fa552e4e0fa9a5914a736ef3a556748fef709b/src/lib.rs 0db3bde8cd474b0bc0493fdf1c03a478f9e08b88cbd096fb5407674ed3dfdb36 lib.rs
@@ -452,6 +465,7 @@ nativezip-split NativeZipArchive/Tests/NativeZipTests/Fixtures/split/make-fixtur
 nativezip-lzma NativeZipArchive/Tests/NativeZipTests/Fixtures/lzma/make-lzma-vectors.sh - python3,xz
 nativeaea-synthetic NativeAEA/Benchmarks/Fixtures/make-archive.sh - python3,openssl,macos
 http-corpus HTTPBytes/Fixtures/corpus/make-corpus.sh qifs -
+json-varied Tools/test-data-generators/json-varied/make-varied.sh json-corpus perl
 llhttp-cases HTTPBytes/Fixtures/llhttp/make-cases.sh llhttp-tests -
 cursed-http-cases HTTPBytes/Fixtures/cursed-http/make-cases.sh cursed-http,llhttp-tests,http-garden,picohttpparser,httparse python3
 httparse-cases HTTPBytes/Fixtures/httparse/make-cases.sh httparse -

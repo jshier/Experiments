@@ -1,0 +1,381 @@
+internal import Darwin
+internal import Synchronization
+
+/// Lets tasks wait for a socket that doesn't block, without a thread each: one thread for all of them waits, and does little else.
+///
+/// ```swift
+/// guard let readiness = SocketReadiness(descriptor) else { … }
+/// while true {
+///     let count = recv(descriptor, …)          // by the task itself: no other thread touches the bytes
+///     if count >= 0 { return count }
+///     guard errno == EAGAIN else { throw … }
+///     guard await readiness.waitUntilReadable() == .ready else { throw … }
+/// }
+/// ```
+///
+/// That something came is told once for each time that it does, whether a task waits or not. So a task that waits has to have read all there was before; a `recv` that gave
+/// less than there was room for has, and needn't be repeated. And it isn't told at all if somebody has read it by the time the thread looks: whoever reads more than it
+/// uses while others wait tells them itself (``wake()``).
+///
+/// Sending is its owner's: what the system doesn't take goes when ``Call/ready`` says that there's room (``watchWriting()``), and tasks that wait for that are told by
+/// whoever sent it (``wakeSenders()``), which may be another of them.
+public final class SocketReadiness: Sendable {
+    /// How a wait ended.
+    public enum Outcome: Sendable {
+        /// Something may have come. (Or may not: whoever is told tries, and waits again.)
+        case ready
+        case timedOut
+        /// The task was cancelled.
+        case cancelled
+    }
+
+    /// What the shared thread calls for. It has to be done briefly.
+    public enum Call: Sendable {
+        /// There's room after ``watchWriting()``, or something came after ``watchReading()``.
+        case ready
+        /// The time given to ``call(at:)`` has come.
+        case time
+    }
+
+    /// Safe: a continuation has to be resumed exactly once. It's kept in one list, with the lock, and whoever takes it out resumes it.
+    @safe
+    private struct Waiter {
+        private let continuation: UnsafeContinuation<Outcome, Never>
+        let deadline: Deadline
+
+        init(_ continuation: UnsafeContinuation<Outcome, Never>, _ deadline: Deadline) {
+            unsafe self.continuation = continuation
+            self.deadline = deadline
+        }
+
+        func resume(_ outcome: Outcome) { unsafe continuation.resume(returning: outcome) }
+    }
+
+    private struct State {
+        /// Something came that nobody waited for.
+        var isReadable = false
+        /// Somebody called ``SocketReadiness/wake()`` when nobody waited. Apart from the above, which a sender may take that watches reading.
+        var isWoken = false
+        /// The other side has ended, or the connection has: reading never waits any more. (Sending may: whoever sends no more can still be sent to.)
+        var hasEnded = false
+        /// It's watched no longer: nothing waits.
+        var isOver = false
+        /// Writing, or the next arrival, is watched, for one call.
+        var watchesWriting = false, watchesReading = false
+        /// When a call was asked for.
+        var callTime = UInt64.max
+        /// How often senders were woken.
+        var sendingTurn: UInt = 0
+        var readers: [Waiter] = [], senders: [Waiter] = []
+    }
+
+    fileprivate let descriptor: Int32, identifier: UInt
+    private let poller: SocketPoller
+    private let state = Mutex(State())
+    private let onCall: @Sendable (Call) -> Void
+
+    /// - Parameters:
+    ///   - descriptor: A socket that doesn't block. It stays the caller's, who calls ``end()`` before closing it.
+    ///   - onCall: Called on the shared thread when that was asked for.
+    /// - Returns: `nil` with `errno` if it can't be watched: the process has no descriptor or no thread left. (Nothing would ever be told then, not even deadlines.)
+    public convenience init?(_ descriptor: Int32, onCall: @escaping @Sendable (Call) -> Void = { _ in }) { self.init(descriptor, by: .shared, onCall: onCall) }
+
+    package init?(_ descriptor: Int32, by poller: SocketPoller, onCall: @escaping @Sendable (Call) -> Void = { _ in }) {
+        self.descriptor = descriptor
+        self.poller = poller
+        self.onCall = onCall
+        identifier = poller.nextIdentifier.add(1, ordering: .relaxed).newValue
+        guard poller.add(self) else { return nil }
+    }
+
+    /// Watches no longer; whoever waits, or will, is told ``Outcome/ready``.
+    public func end() {
+        poller.remove(self)
+        state.withLock { state in
+            (state.hasEnded, state.isOver) = (true, true)
+            Self.wake(&state.readers, .ready)
+            Self.wake(&state.senders, .ready)
+        }
+    }
+
+    // MARK: - Waiting
+
+    /// Waits until something has come since the last wait, or the connection has ended.
+    public func waitUntilReadable(until deadline: Deadline = .none) async -> Outcome {
+        await wait(until: deadline) { state in
+            if state.hasEnded { return false }
+            // (A task that waits takes it: it reads all there is.)
+            defer { (state.isReadable, state.isWoken) = (false, false) }
+            return !state.isReadable && !state.isWoken
+        } in: { $0.readers.append($1) }
+    }
+
+    /// Which turn it is for ``waitForSending(since:until:)``. Asked before looking at what's left to send, or with the lock that sending takes.
+    public var sendingTurn: UInt { state.withLock { $0.sendingTurn } }
+
+    /// Waits until ``wakeSenders()`` is called, or was since `turn`.
+    public func waitForSending(since turn: UInt, until deadline: Deadline = .none) async -> Outcome {
+        await wait(until: deadline) { !$0.isOver && $0.sendingTurn == turn } in: { $0.senders.append($1) }
+    }
+
+    /// Tells the tasks that wait for sending to look again.
+    public func wakeSenders() {
+        state.withLock { state in
+            state.sendingTurn &+= 1
+            Self.wake(&state.senders, .ready)
+        }
+    }
+
+    /// Ends the waits of ``waitUntilReadable(until:)`` as if something had come, or the next one at once if nobody waits: it's never lost. For what a task has to look at
+    /// that no event tells of: something another has received, a time that's earlier now.
+    ///
+    /// From any thread. It's no system call of its own.
+    public func wake() {
+        state.withLock { state in
+            state.isWoken = state.readers.isEmpty
+            Self.wake(&state.readers, .ready)
+        }
+    }
+
+    /// - Parameters:
+    ///   - waits: Whether there's something to wait for, asked with the lock.
+    ///   - list: Where to put whoever waits.
+    private func wait(until deadline: Deadline, if waits: (inout State) -> Bool, in list: (inout State, Waiter) -> Void) async -> Outcome {
+        await withTaskCancellationHandler {
+            // Unsafe: as ``Waiter`` says. Safe: it's put in a list, or resumed here.
+            await unsafe withUnsafeContinuation { (continuation: UnsafeContinuation<Outcome, Never>) in
+                let outcome: Outcome? = state.withLock { state in
+                    // (Asked with the lock: a cancellation before this isn't told to the handler's list, and one after it is.)
+                    if Task.isCancelled { return .cancelled }
+                    guard waits(&state) else { return .ready }
+                    list(&state, unsafe Waiter(continuation, deadline))
+                    return nil
+                }
+                if let outcome { return unsafe continuation.resume(returning: outcome) }
+                if !deadline.isNone { poller.look(at: deadline.time) }
+            }
+        } onCancel: {
+            // (Which of several tasks isn't known: the others are told that they may try, and wait again.)
+            state.withLock { state in
+                Self.wake(&state.readers, .cancelled)
+                Self.wake(&state.senders, .cancelled)
+            }
+        }
+    }
+
+    private static func wake(_ waiters: inout [Waiter], _ outcome: Outcome) {
+        for waiter in waiters { waiter.resume(outcome) }
+        waiters.removeAll(keepingCapacity: true)
+    }
+
+    private static func arrive(_ state: inout State) {
+        state.isReadable = state.readers.isEmpty
+        wake(&state.readers, .ready)
+    }
+
+    // MARK: - Calls
+
+    /// Has the shared thread call once there's room to send.
+    public func watchWriting() {
+        let isNew = state.withLock { state in
+            defer { state.watchesWriting = true }
+            return !state.watchesWriting && !state.isOver
+        }
+        if isNew { poller.watchWriting(self) }
+    }
+
+    /// Has the shared thread call once something comes: for a sender who waits for something to be received, and may be the only one to do it.
+    ///
+    /// - Returns: `false` if something came already since it was last waited for: the caller has to look itself, and ask again.
+    public func watchReading() -> Bool {
+        state.withLock { state in
+            if state.isReadable || state.hasEnded {
+                state.isReadable = false
+                return false
+            }
+            state.watchesReading = true
+            return true
+        }
+    }
+
+    /// Has the shared thread call at `time`, or a little later. One call at a time: of several times asked for before it, the first counts.
+    public func call(at time: UInt64) {
+        let isNew = state.withLock { state in
+            guard time < state.callTime, !state.isOver else { return false }
+            state.callTime = time
+            return true
+        }
+        if isNew { poller.look(at: time) }
+    }
+
+    // MARK: - Events
+
+    fileprivate func readable(hasEnded: Bool) {
+        let calls = state.withLock { state in
+            if hasEnded { state.hasEnded = true }
+            Self.arrive(&state)
+            defer { state.watchesReading = false }
+            return state.watchesReading
+        }
+        if calls { onCall(.ready) }
+    }
+
+    fileprivate func writable() {
+        state.withLock { $0.watchesWriting = false }
+        onCall(.ready)
+    }
+
+    /// Ends the waits that have taken too long, and makes the call that's due.
+    ///
+    /// - Returns: When there's something to do next.
+    fileprivate func expire(at time: UInt64) -> UInt64 {
+        let (next, calls) = state.withLock { state in
+            var next = UInt64.max
+            func expire(_ waiters: inout [Waiter]) {
+                waiters.removeAll { waiter in
+                    guard !waiter.deadline.isNone else { return false }
+                    guard waiter.deadline.time <= time else {
+                        next = min(next, waiter.deadline.time)
+                        return false
+                    }
+                    waiter.resume(.timedOut)
+                    return true
+                }
+            }
+            expire(&state.readers)
+            expire(&state.senders)
+            let calls = state.callTime <= time
+            if calls { state.callTime = .max }
+            return (min(next, state.callTime), calls)
+        }
+        if calls { onCall(.time) }
+        return next
+    }
+}
+
+/// The thread that waits for all.
+package final class SocketPoller: Sendable {
+    package static let shared = SocketPoller()
+
+    private struct State {
+        /// Each descriptor's.
+        var watched: [SocketReadiness?] = []
+        /// When deadlines are looked at next.
+        var nextLook = UInt64.max
+    }
+
+    fileprivate let nextIdentifier = Atomic<UInt>(0)
+    private let state = Mutex(State())
+    /// -1 until somebody needs it, and as long as there's none to be had.
+    private let queue = Atomic<Int32>(-1)
+    private let makeQueue: @Sendable () -> Int32
+
+    /// - Parameter makeQueue: What `kqueue` does, for a test of what happens when it can't.
+    package init(makingQueue makeQueue: @escaping @Sendable () -> Int32 = { kqueue() }) { self.makeQueue = makeQueue }
+
+    /// Makes the queue and its thread, if there aren't any.
+    ///
+    /// - Returns: `false` with `errno` if they can't be made now. The next one who needs them tries again.
+    private func start() -> Bool {
+        state.withLock { _ in
+            guard queue.load(ordering: .relaxed) < 0 else { return true }
+            let made = makeQueue()
+            guard made >= 0 else { return false }
+            guard Self.change(made, 0, EVFILT_USER, EV_ADD | EV_CLEAR), startDetachedThread(quality: QOS_CLASS_USER_INITIATED, { [self] in run(made) }) else {
+                let error = errno
+                close(made)
+                errno = error == 0 ? EAGAIN : error
+                return false
+            }
+            queue.store(made, ordering: .releasing)
+            return true
+        }
+    }
+
+    /// - Returns: `false` with `errno` if it can't be watched.
+    fileprivate func add(_ readiness: SocketReadiness) -> Bool {
+        guard queue.load(ordering: .acquiring) >= 0 || start() else { return false }
+        let index = Int(readiness.descriptor)
+        state.withLock { state in
+            if index >= state.watched.count { state.watched.append(contentsOf: repeatElement(nil, count: max(index + 1 - state.watched.count, state.watched.count))) }
+            state.watched[index] = readiness
+        }
+        // Once for each arrival (`EV_CLEAR`), so that nothing need be asked for again.
+        if change(UInt(index), EVFILT_READ, EV_ADD | EV_CLEAR, readiness.identifier) { return true }
+        let error = errno
+        state.withLock { $0.watched[index] = nil }
+        errno = error
+        return false
+    }
+
+    fileprivate func watchWriting(_ readiness: SocketReadiness) { _ = change(UInt(readiness.descriptor), EVFILT_WRITE, EV_ADD | EV_ONESHOT, readiness.identifier) }
+
+    fileprivate func remove(_ readiness: SocketReadiness) {
+        let isWatched = state.withLock { state in
+            let index = Int(readiness.descriptor)
+            guard index < state.watched.count, state.watched[index] === readiness else { return false }
+            state.watched[index] = nil
+            return true
+        }
+        if isWatched { _ = change(UInt(readiness.descriptor), EVFILT_READ, EV_DELETE) }
+    }
+
+    /// Has the thread look at deadlines at `time` at the latest.
+    fileprivate func look(at time: UInt64) {
+        let isSooner = state.withLock { state in
+            guard time < state.nextLook else { return false }
+            state.nextLook = time
+            return true
+        }
+        if isSooner { _ = change(0, EVFILT_USER, 0, 0, UInt32(NOTE_TRIGGER)) }
+    }
+
+    private func change(_ identifier: UInt, _ filter: Int32, _ flags: Int32, _ data: UInt = 0, _ filterFlags: UInt32 = 0) -> Bool {
+        Self.change(queue.load(ordering: .relaxed), identifier, filter, flags, data, filterFlags)
+    }
+
+    private static func change(_ queue: Int32, _ identifier: UInt, _ filter: Int32, _ flags: Int32, _ data: UInt = 0, _ filterFlags: UInt32 = 0) -> Bool {
+        var event = unsafe Self.event(identifier, filter, flags, data, filterFlags)
+        // Unsafe: `kevent` reads one change. Safe: it's given one.
+        return unsafe kevent(queue, &event, 1, nil, 0, nil) == 0
+    }
+
+    /// (The number goes along as if it were a pointer; nobody follows it.)
+    private static func event(_ identifier: UInt, _ filter: Int32, _ flags: Int32, _ data: UInt, _ filterFlags: UInt32) -> kevent {
+        unsafe kevent(ident: identifier, filter: Int16(filter), flags: UInt16(flags), fflags: filterFlags, data: 0, udata: UnsafeMutableRawPointer(bitPattern: data))
+    }
+
+    private func run(_ queue: Int32) {
+        var events = unsafe Array(repeating: Self.event(0, 0, 0, 0, 0), count: 256)
+        while true {
+            let next = state.withLock { $0.nextLook }
+            let current = now(), left = next > current ? min(next - current, 86400 * 1_000_000_000) : 0
+            var time = timespec(tv_sec: Int(left / 1_000_000_000), tv_nsec: Int(left % 1_000_000_000))
+            // Unsafe: `kevent` writes as many events as it's told there's room for, and reads the time. Safe: both stay for the call.
+            let count = events.withUnsafeMutableBufferPointer { events in
+                withUnsafePointer(to: &time) { unsafe kevent(queue, nil, 0, events.baseAddress, Int32(events.count), next == .max ? nil : $0) }
+            }
+            for index in 0..<max(Int(count), 0) {
+                let event = unsafe events[index], filter = unsafe Int32(event.filter)
+                guard filter != EVFILT_USER, unsafe event.flags & UInt16(EV_ERROR) == 0 else { continue }
+                let watched = state.withLock { state in unsafe Int(event.ident) < state.watched.count ? state.watched[Int(event.ident)] : nil }
+                // (One that's told late may be of a descriptor's former owner.)
+                guard let watched, unsafe watched.identifier == UInt(bitPattern: event.udata) else { continue }
+                if filter == EVFILT_READ { unsafe watched.readable(hasEnded: event.flags & UInt16(EV_EOF) != 0) } else { watched.writable() }
+            }
+            if now() >= next { expire() }
+        }
+    }
+
+    private func expire() {
+        // (Set first: a wait that begins from now on asks for its own.)
+        let watched = state.withLock { state in
+            state.nextLook = .max
+            return state.watched
+        }
+        var next = UInt64.max
+        let time = now()
+        for readiness in watched { if let readiness { next = min(next, readiness.expire(at: time)) } }
+        if next != .max { look(at: next) }
+    }
+}

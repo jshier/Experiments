@@ -162,7 +162,7 @@ extension ParallelExtractionTests {
             try Data(contents.utf8).write(to: file)
         }
         let tar = directory.url.appending(path: "first.tar").path(percentEncoded: false)
-        _ = try ExternalTool.run("/usr/bin/tar", ["-cf", tar, "shared.txt", "t"], in: tree)
+        _ = try ExternalTool.run("/usr/bin/tar", ["-cf", tar, "shared.txt", "t"], in: tree, environment: ExternalTool.withoutMacMetadata)
         let zip = try Self.zip("second", ["shared.txt": "zip"], in: directory.url).path(percentEncoded: false)
         let other = try Self.zip("other", ["other/only.txt": "o"], in: directory.url).path(percentEncoded: false)
         for round in 0..<3 {

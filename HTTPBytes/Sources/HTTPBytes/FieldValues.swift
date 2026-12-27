@@ -77,6 +77,7 @@ public enum HTTPToken {
     /// take that for the number); `nil` for anything else, an empty list included (ignoring one would leave a message framed
     /// differently here than by an intermediary).
     public static func contentLength(_ value: RawSpan) -> Int? {
+        if let length = decimal(value) { return length }
         var length: Int?
         var isValid = true
         HTTPList.forEachElement(of: value) { element in

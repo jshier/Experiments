@@ -7,6 +7,32 @@ and `aea-2` (both decoders, the synthetic archive and Xcode's: `NATIVEAEA_ARCHIV
 synthetic archive is `Tools/test-data fetch nativeaea-synthetic`. The 2026-11-19 section compares these numbers with an
 M1 Max's (baseline `m1max`).
 
+## 2026-12-26: which limits this Mac exceeds (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+Mallocs at p90, over limits recorded on the M3 Ultra. The committed sources (08389e8) exceed them as much on this Mac, and Disk's four lanes instead of two add 2 to 9, so nothing was raised:
+
+| Row | Limit | Committed | Now, 2 lanes | Now, 4 lanes |
+|---|--:|--:|--:|--:|
+| `SDK-aar-8P2E` | 333 | 388 | 380 | 389 |
+| `SDK-tar-gz-8P2E` | 299 | 352 | 353 | 355 |
+| `StreamArchive-tar-1000files-8P2E` | 173 | 182 | 178 | 181 |
+| NativeArchives' `Package-gzip` | 163 | 179 | | 178 |
+| NativeArchives' `Package-latest-12` | 162 | 177 | | 176 |
+
+`-8P2E` describes only the cores, so a row's count still follows the machine it runs on.
+
+Again in the evening, with the extended attributes set by the writers, committed against current in turn: 384 and 393, 355 and 358, 182 and 182; `StreamArchive-tar-4000files-8P2E` (limit 183) 192 and 192.
+
+The suite keeps this Mac's ten cores busy for 90 s (debug), so eight tests went over their minute in full runs (one of them takes 7 s alone): their limits, there to catch a hang, are five minutes now, on threads of their own.
+
+## 2026-12-26: a package's large file at its later names (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+A package stores a file over 8 GB in members of 1 GiB, one after another. Extracted without its first name but with a later hard link to it
+(`unwrap extract PACKAGE -- LINK`; only where the first name alone has the data: `pkgbuild` gives it to every name), it lost what followed the first member, and nothing said so: the second walk, which
+makes such a file, went by the first member's size. The first walk now notes where a refused file's data ends, so the second knows its size, and progress and the
+statistics say it too; it's stored plain, as the first walk stores such a file. `makesALargeFileAtItsLaterNames`: every form of payload, sizes at and around the members' ends, one
+and two later names, three storage modes. Without the change it fails wherever there's more than one member (contents, `fileBytes`, `expectedBytes`, `bytes`).
+
 ## 2026-12-22: one writer for one file (Apple M3 Ultra (24P+8E, 256 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 8–47)
 
 A single compressed file's pieces are written in order, each in its turn, and up to 5 writers (a file system lane's count) started to do it: one whenever none waited as

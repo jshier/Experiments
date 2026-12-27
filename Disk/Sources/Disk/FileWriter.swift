@@ -359,20 +359,57 @@ struct WriterCore: ~Copyable {
         }
     }
 
-    /// The quarantine and the one call that sets times, owner, mode, and flags; or, for a file finished after the
-    /// writers (`deferred`), only `UF_COMPRESSED`.
-    func finish(_ descriptor: Int32, metadata: EntryMetadata, mode final: mode_t, compressed: Bool, deferred: Bool) throws(DiskError) {
+    /// The quarantine, the extended attributes (`attributes`), and the one call that sets times, owner, mode, and flags;
+    /// or, for a file finished after the writers (`deferred`, which has no `attributes` here), only `UF_COMPRESSED`.
+    ///
+    /// - Returns: For a file with `attributes`, what kept one of them, or its mode, times, and flags, from being set: the
+    ///   file stays, with the rest (as the pass after the writers leaves one), and its entry's failure is the caller's to
+    ///   record. What would leave it unreadable or without its quarantine is thrown.
+    func finish(
+        _ descriptor: Int32, metadata: EntryMetadata, mode final: mode_t, compressed: Bool, deferred: Bool, attributes blob: AttributeBlob
+    ) throws(DiskError) -> DiskError? {
         if deferred {
             try destination.quarantine(descriptor, path: pathRef)
             if compressed {
                 var flags = AttributeList(times: EntryTimes(), owner: nil, mode: nil, flags: UInt32(UF_COMPRESSED))
                 if flags.apply(descriptor) != 0 { throw .system("setattrlist", path: pathRef, code: errno) }
             }
-            return
+            return nil
         }
         let created = destination.createdMode(destination.creationMode(final))
         var attributes = destination.attributes(metadata, mode: final, created: created, compressed: compressed)
+        if !blob.isEmpty { return try finish(descriptor, setting: blob, &attributes, compressed: compressed) }
         try destination.finish(descriptor, attributes: &attributes, path: pathRef)
+        return nil
+    }
+
+    /// ``finish(_:metadata:mode:compressed:deferred:attributes:)`` for a file with extended attributes: out of line, most
+    /// have none.
+    @inline(never)
+    private func finish(
+        _ descriptor: Int32, setting blob: AttributeBlob, _ attributes: inout AttributeList, compressed: Bool
+    ) throws(DiskError) -> DiskError? {
+        try destination.quarantine(descriptor, path: pathRef)
+        var failure: DiskError?
+        do throws(DiskError) {
+            // (No resource fork among them: the planner leaves those to the pass after the writers.)
+            try EntryAttributes.applyExtendedAttributes(
+                descriptor, blob.bytes, path: pathRef, skippingQuarantine: destination.options.quarantine != nil, destination: destination
+            )
+        } catch {
+            failure = error
+        }
+        do throws(DiskError) {
+            try destination.apply(&attributes, descriptor, path: pathRef)
+        } catch {
+            if compressed {
+                // Without the flag a compressed file reads as empty: that alone, or the file goes.
+                var flags = AttributeList(times: EntryTimes(), owner: nil, mode: nil, flags: UInt32(UF_COMPRESSED))
+                if flags.apply(descriptor) != 0 { throw error }
+            }
+            if failure == nil { failure = error }
+        }
+        return failure
     }
 
     /// Sets `count` bytes of the resource fork a source wrote (``FileOutput/writeResourceFork(_:)``) at `position`, of a
@@ -573,7 +610,7 @@ package struct FileWriter: ~Copyable {
                     default: stored = .plain
                     }
                 }
-                try core.finish(descriptor, metadata: metadata, mode: final, compressed: compressed, deferred: false)
+                _ = try core.finish(descriptor, metadata: metadata, mode: final, compressed: compressed, deferred: false, attributes: .none)
                 Sys.close(descriptor)
                 return stored
             } catch {

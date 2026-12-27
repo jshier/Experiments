@@ -1,3 +1,4 @@
+import Bytes
 import BytesCrypto
 import DiskTesting
 import NativeAEA
@@ -82,17 +83,14 @@ import Testing
         let info = KeyInfo("AEA_SK", index: 0x0102_0304)
 
         var pseudorandom = Key32(repeating: 0)
-        var prkSpan = pseudorandom.mutableSpan
-        var prk = MutableRawSpan(mutating: &prkSpan)
+        var prk = pseudorandom.mutableBytes
         HKDF<SHA256>.extract(salt: RawSpan(), inputKeyMaterial: key.span.bytes, into: &prk)
         var expected = [UInt8](repeating: 0, count: length)
-        var expectedSpan = expected.mutableSpan
-        var expectedBytes = MutableRawSpan(mutating: &expectedSpan)
+        var expectedBytes = expected.mutableBytes
         info.withBytes { HKDF<SHA256>.expand(pseudorandomKey: pseudorandom.span.bytes, info: $0, into: &expectedBytes) }
 
         var output = [UInt8](repeating: 0, count: length)
-        var outputSpan = output.mutableSpan
-        var outputBytes = MutableRawSpan(mutating: &outputSpan)
+        var outputBytes = output.mutableBytes
         let expander = KeyExpander(key)
         info.withBytes { expander.expand(info: $0, into: &outputBytes) }
         #expect(output == expected)

@@ -80,6 +80,12 @@ func register(_ name: String, _ type: any AsyncClient.Type, _ exchange: Exchange
     }
 }
 
+/// (Threads only where there's more than one request at a time.)
+private let rustClients: [(String, RustClient.Type)] = [
+    ("hyper", RustClient.self), ("hyper (threads)", HyperThreads.self), ("reqwest", Reqwest.self), ("reqwest (threads)", ReqwestThreads.self),
+    ("ureq", Ureq.self), ("h3", H3.self), ("h3 (threads)", H3Threads.self),
+]
+
 let benchmarks: @Sendable () -> Void = {
     for exchange in Exchange.all {
         let configuration = Benchmark.Configuration(
@@ -94,6 +100,13 @@ let benchmarks: @Sendable () -> Void = {
         register("swurl", Swurl.self, exchange, configuration)
         if exchange.transport != .http3 { register("libcurl", Curl.self, exchange, configuration) }
         register("libcurl (brew)", BrewCurl.self, exchange, configuration)
+        for (name, type) in rustClients where type.canDo(exchange) && (exchange.width > 1 || !type.hasThreads) {
+            if exchange.width > 1 {
+                register(name, type as any Batch.Type, exchange, configuration)
+            } else {
+                register(name, type as any BlockingClient.Type, exchange, configuration)
+            }
+        }
         // (These two keep their connections; ending the client to close one is more than a request's work.)
         if exchange.isFresh { continue }
         register("URLSession", Session.self, exchange, configuration)

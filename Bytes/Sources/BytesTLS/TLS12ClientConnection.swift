@@ -49,8 +49,7 @@ extension TLSClientConnection {
         if scratch.isEmpty { scratch = [UInt8](repeating: 0, count: TLSRecord.maximumPlaintext) }
         var count = 0
         do throws(TLSAlert) {
-            var span = scratch.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = scratch.mutableBytes
             count = try records12.reading.value?.open(header.type, body: body, into: &raw) ?? 0
         } catch {
             throw .failed(error)
@@ -104,8 +103,7 @@ extension TLSClientConnection {
         let size = records12.overhead &+ content.byteCount
         let start = pending.count
         pending.append(contentsOf: repeatElement(0, count: size))
-        var span = pending.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = pending.mutableBytes
         var room = raw._mutatingExtracting(droppingFirst: start)
         do throws(TLSAlert) {
             _ = try records12.writing.value?.seal(content, type: type, into: &room)

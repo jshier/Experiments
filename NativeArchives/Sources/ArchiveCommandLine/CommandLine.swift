@@ -26,22 +26,31 @@ package enum Console {
     private static let failure = Atomic<Int32>(0)
     private static let failureHandler = Mutex<(@Sendable () -> Void)?>(nil)
 
+    /// Where the current task's output goes when several archives are read at once: kept until those before it have ended
+    /// (``OrderedOutput``). `nil`: written at once.
+    @TaskLocal package static var place: OrderedOutput.Place?
+
     /// A line on standard output, above any progress rows (``ProgressBoard``).
     package static func out(_ line: String, terminator: String = "\n") {
         let text = line + terminator
-        write(output: text.utf8.span.bytes)
+        out(bytes: text.utf8.span.bytes)
     }
 
     /// Bytes on standard output, as given.
     package static func out(bytes: RawSpan) {
-        write(output: bytes)
+        if let place { place.write(bytes, toError: false) } else { write(output: bytes) }
     }
 
     /// A line on standard error, above any progress rows (``ProgressBoard``). Its failures are dropped (there's
     /// nowhere to say so).
     package static func error(_ line: String, terminator: String = "\n") {
         let text = line + terminator
-        ProgressBoard.note(text)
+        if let place { place.write(text.utf8.span.bytes, toError: true) } else { ProgressBoard.note(text) }
+    }
+
+    /// Writes `bytes` at once to standard output, or standard error, whatever the current task's ``place``.
+    static func write(_ bytes: RawSpan, toError: Bool) {
+        if toError { ProgressBoard.note(String(decoding: [UInt8](copying: bytes), as: UTF8.self)) } else { write(output: bytes) }
     }
 
     /// Runs `handler` once, when a write to standard output first fails (from whichever thread wrote).

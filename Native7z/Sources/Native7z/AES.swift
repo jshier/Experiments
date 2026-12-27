@@ -214,8 +214,7 @@ package final class AESStream: ByteStream {
                 (16, InlineArray { span.byte(at: $0) })
             }
             do {
-                var span = block.mutableSpan
-                var bytes = MutableRawSpan(mutating: &span)
+                var bytes = block.mutableBytes
                 decryptor!.decrypt(&bytes)
             }
             pending = block

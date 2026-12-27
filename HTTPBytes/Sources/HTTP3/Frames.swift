@@ -30,6 +30,12 @@ public struct HTTP3ErrorCode: Sendable, Hashable, RawRepresentable, CustomString
     /// QPACK_DECODER_STREAM_ERROR.
     @inlinable public static var qpackDecoderStreamError: Self { Self(rawValue: 0x202) }
 
+    /// H3_DATAGRAM_ERROR (RFC 9297 §5.2).
+    @inlinable public static var datagramError: Self { Self(rawValue: 0x33) }
+
+    /// WT_BUFFERED_STREAM_REJECTED (draft-ietf-webtrans-http3-17 §9.5).
+    @inlinable public static var webTransportBufferedStreamRejected: Self { Self(rawValue: 0x3994_BD84) }
+
     public var description: String { "0x\(String(rawValue, radix: 16))" }
 }
 
@@ -96,6 +102,8 @@ public struct HTTP3Settings: Sendable, Hashable {
     public var enableConnectProtocol = false
     /// SETTINGS_H3_DATAGRAM.
     public var h3Datagram = false
+    /// WebTransport's, of any draft.
+    public var webTransport = HTTP3WebTransportSettings()
 
     @inlinable
     public init() {}
@@ -128,11 +136,11 @@ public struct HTTP3SettingsPayload: ~Escapable {
     }
 
     /// Applies the settings (RFC 9114 §7.2.4): a repeated identifier, or one of HTTP/2's (0x2–0x5), is
-    /// H3_SETTINGS_ERROR; unknown identifiers (reserved ones included) are ignored; ENABLE_CONNECT_PROTOCOL and
-    /// H3_DATAGRAM must be 0 or 1.
+    /// H3_SETTINGS_ERROR; unknown identifiers (reserved ones included) are ignored; ENABLE_CONNECT_PROTOCOL,
+    /// H3_DATAGRAM, and WT_ENABLED (draft-ietf-webtrans-http3-17 §3.1; not the older drafts') must be 0 or 1.
     @inlinable
     public func apply(to settings: inout HTTP3Settings) throws(HTTP3Error) {
-        var seen: InlineArray<8, UInt64> = .init(repeating: .max)
+        var seen: InlineArray<8, UInt64> = .init(repeating: .max), seenWebTransport: UInt8 = 0
         var seenCount = 0
         var updated = settings
         try forEach { id, value throws(HTTP3Error) in
@@ -145,6 +153,10 @@ public struct HTTP3SettingsPayload: ~Escapable {
                 seen[seenCount] = id.rawValue
                 seenCount &+= 1
             default:
+                if let bit = updated.webTransport.take(id, value) {
+                    guard seenWebTransport & bit == 0, id != .webTransportEnabled || value <= 1 else { throw .connection(.settingsError) }
+                    seenWebTransport |= bit
+                }
                 return
             }
             switch id {
@@ -184,6 +196,8 @@ public struct HTTP3UnidirectionalStreamType: Sendable, Hashable, RawRepresentabl
     @inlinable public static var push: Self { Self(rawValue: 0x01) }
     @inlinable public static var qpackEncoder: Self { Self(rawValue: 0x02) }
     @inlinable public static var qpackDecoder: Self { Self(rawValue: 0x03) }
+    /// A WebTransport session's (draft-ietf-webtrans-http3-17 §4.2).
+    @inlinable public static var webTransport: Self { Self(rawValue: 0x54) }
 }
 
 /// A frame, as parsed: values and views of the payload.
@@ -277,6 +291,9 @@ public struct HTTP3FrameParser: Sendable {
     public mutating func finalHeadersReceived() {
         if message == MessageState.head { message = MessageState.body }
     }
+
+    /// Whether DATA may follow the final head, and has nothing to change.
+    @inline(__always) var isInBody: Bool { message == MessageState.body }
 
     /// Takes a frame's header, for a caller that takes its payload itself, at any size and cut: checks the type, and moves the
     /// stream's state as if the frame had been handed out. Not to be mixed with ``next(in:consumed:)`` on one stream.
@@ -440,10 +457,11 @@ public enum HTTP3FrameWriter {
         try writer.write(payload)
     }
 
-    /// SETTINGS with the given pairs.
+    /// SETTINGS with the given pairs, and `byteCount` bytes more of them that the caller writes next.
     @inlinable
-    public static func writeSettings(_ settings: [(HTTP3SettingID, UInt64)], to writer: inout BigEndianBytesWriter) throws(BytesError) {
-        var length = 0
+    public static func writeSettings(_ settings: [(HTTP3SettingID, UInt64)], followedBy byteCount: Int = 0,
+                                     to writer: inout BigEndianBytesWriter) throws(BytesError) {
+        var length = byteCount
         for (id, value) in settings {
             guard let idLength = QUICVarint().byteCount(of: id.rawValue), let valueLength = QUICVarint().byteCount(of: value) else {
                 throw .invalidValue

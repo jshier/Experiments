@@ -354,8 +354,7 @@ enum RAR5Key {
     }
 
     private static func value(_ chain: borrowing PBKDF2.Chain<SHA256>, into output: inout InlineArray<32, UInt8>) {
-        var span = output.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = output.mutableBytes
         chain.value(into: &bytes)
     }
 }

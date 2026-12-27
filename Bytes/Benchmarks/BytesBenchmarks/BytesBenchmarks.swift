@@ -57,6 +57,7 @@ let benchmarks: @Sendable () -> Void = {
     registerBuildersAndSectionsBenchmarks()
     registerASCIIBenchmarks()
     registerScanBenchmarks()
+    registerMaskingBenchmarks()
     registerParsingAdditionsBenchmarks()
     registerTypedCursorBenchmarks()
     registerCoreAdditionsBenchmarks()
@@ -179,7 +180,7 @@ let benchmarks: @Sendable () -> Void = {
         ("ByteBuffer: 64 MB through 256 KB", { blackHole(streamThroughByteBuffer(byteBufferFixture.value)) }),
     ] + runsAndCopiesWorkloads().map { workload in
         (workload.name, { blackHole(workload.run()) })
-    })
+    } + maskingWorkloads())
 
     // The limit's own check (Tools/tests/benchmark-limit.sh): one that never gets past its setup.
     if ProcessInfo.processInfo.environment["BENCHMARK_LIMIT_CHECK"] != nil {

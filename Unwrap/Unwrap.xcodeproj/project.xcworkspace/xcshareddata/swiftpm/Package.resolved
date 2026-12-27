@@ -6,8 +6,8 @@
       "kind" : "localSourceControl",
       "location" : "https://github.com/apple/swift-argument-parser.git",
       "state" : {
-        "branch" : "unwrap",
-        "revision" : "c8db78ee50b873b8f8d1539de7edbe5cb54e7a18"
+        "branch" : "combined",
+        "revision" : "f07909c1cc2afb2a286f3b2f2eff704b93d883f5"
       }
     },
     {

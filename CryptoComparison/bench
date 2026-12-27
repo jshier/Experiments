@@ -38,13 +38,14 @@ check-references)
     echo "check-references: $checked objects, $( [ $found = 0 ] && echo "none calls" || echo "some call" ) Apple's crypto"
     exit $found
     ;;
--h | --help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+-h | --help) sed -n '2,16p' "${0##*/}" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 
 reference=asm
 if [ "${1:-}" = --reference ]; then
     reference=${2:-}
-    shift 2
+    shift
+    [ $# -eq 0 ] || shift
 fi
 
 case $build in

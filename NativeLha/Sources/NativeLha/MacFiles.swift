@@ -77,8 +77,7 @@ struct HeadReader: ~Copyable {
         if decompressor == nil { decompressor = Decompressor() }
         do throws(BytesError) {
             try decompressor!.reset(for: .lha(coding, decodedSize: record.size))
-            var span = head.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = head.mutableBytes
             let count: Int = switch coding {
             case .lh5, .lh6, .lh7, .lhx, .lhark:
                 // The room is the 128 bytes: decoding stops there.

@@ -391,11 +391,13 @@ public enum Extractor {
         }
         // The extraction's own descriptor (opened or reopened for it): its last use was Disk's last pass.
         target.close()
-        var statistics = try outcome.get()
-        statistics.seconds = MonotonicClock.seconds(since: started)
-        statistics.unreleasedBuffers = source.pools.reduce(0) { $0 + $1.buffersInUse }
+        let unreleasedBuffers = source.pools.reduce(0) { $0 + $1.buffersInUse }
             + (package?.control?.pools.reduce(0) { $0 + $1.buffersInUse } ?? 0)
             + (package?.lateControl?.pools.reduce(0) { $0 + $1.buffersInUse } ?? 0)
+        options.read.onEnd?(unreleasedBuffers)
+        var statistics = try outcome.get()
+        statistics.seconds = MonotonicClock.seconds(since: started)
+        statistics.unreleasedBuffers = unreleasedBuffers
         return statistics
     }
 
@@ -661,7 +663,10 @@ struct FilterState {
     /// A refused file's entry: where its header starts in the decoded stream, and its data's size.
     struct Refused {
         var headerOffset: Int
+        /// Its data's size: once its entry ends, all of it (``AAEntryHeader/mayContinue``).
         var size: Int
+        /// The size its header gives, by which the second walk knows it again: ``size``, except for a file that went on.
+        let headerSize: Int
         /// The bytes stored of it: its size, or a sparse file's without its holes.
         var storedByteCount: Int
     }
@@ -692,6 +697,8 @@ struct FilterState {
     var nextHeaderOffset = -1
     /// The current entry is a selected hard link made after the walk: its late file, for its blobs.
     var currentLate = -1
+    /// The current entry is a refused file that may go on past its entry's size: where its data ended so far.
+    var continuedEnd: Int?
     /// The current entry's name was selected before (a duplicate): as a late file's link, its blobs aren't added to the
     /// file, since Disk may drop the name (keeping the first) after the file has taken them.
     var currentIsDuplicate = false
@@ -825,6 +832,13 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
     private var largeFile: LargeFileToken?
     /// A small file whose first range has arrived, waiting for its second (its reference held).
     private var pending: SegmentContents.Contents?
+    /// A whole file in one buffer, waiting for the extended attributes after its data (its reference held): planned with
+    /// them when the entry ends, so its writer sets them (Disk's `Planner.file`'s `extendedAttributes`).
+    ///
+    /// One buffer, as `pending`; the walk may hold another beside it (the block before the one it's in), which the smallest
+    /// pools have room for: whatever else is out is the writers', and theirs come back without the walk. A file across two
+    /// buffers isn't held but planned at once (its attributes are set after the writers): two would be one more than they have.
+    private var held: SegmentContents.Contents?
     /// The current entry, to add its blobs to.
     private var token = EntryToken.none
     /// The current entry's blobs, gathered until it ends (a file is planned only when its data arrives, and blobs can
@@ -902,6 +916,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
     /// totals if the walk got to the end, and hands the planner back.
     consuming func finish(walked: Bool) -> Planner<SegmentContents> {
         if let pending { holder.release(pending) }
+        if let held { holder.release(held) }
         if let lastPiece { holder.release(lastPiece.contents) }
         if walked, let progress {
             let bytes = planned.bytes.addingSaturating(continuedBytes)
@@ -1079,7 +1094,18 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
         }
     }
 
-    /// Queues the current file, whose contents are `contents` (their references taken: the planner owns them now).
+    /// Whether the current file's extended attributes are all here (or it has none).
+    private var hasEveryAttribute: Bool { extendedAttributes.count == entry.extendedAttributes?.count ?? 0 }
+
+    /// Whether the current file, whole in one buffer, waits for the extended attributes that come after its data: not
+    /// with an ACL, or more of them than a writer sets (it's finished after the writers anyway).
+    private var waitsForAttributes: Bool {
+        acceptsBlobs && !hasEveryAttribute && entry.accessControlList?.count ?? 0 == 0
+            && entry.extendedAttributes?.count ?? 0 <= ExtendedAttributeBlob.maximumWriterByteCount
+    }
+
+    /// Queues the current file, whose contents are `contents` (their references taken: the planner owns them now), with
+    /// its extended attributes if they're all here and it has no ACL; else they're added when the entry ends.
     private nonisolated(nonsending) mutating func planFile(size: Int, contents: SegmentContents.Contents) async throws(DiskError) {
         let pathStorage = path
         let entryPath: EntryPath
@@ -1089,15 +1115,28 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
             holder.release(contents)
             throw error
         }
-        token = try await planner.file(
-            entryPath, size: size, contents: contents, metadata: metadata, storage: storage, attachments: attachments,
-            hardLinked: cluster != nil, tag: tag
-        )
+        if attachments, hasEveryAttribute, entry.accessControlList?.count ?? 0 == 0 {
+            // Its attributes go with it: nothing is left to add.
+            acceptsBlobs = false
+            token = try await planner.file(
+                entryPath, size: size, contents: contents, metadata: metadata, storage: storage,
+                extendedAttributes: blobs.span.bytes.extracting(extendedAttributes), hardLinked: cluster != nil, tag: tag
+            )
+        } else {
+            token = try await planner.file(
+                entryPath, size: size, contents: contents, metadata: metadata, storage: storage, attachments: attachments,
+                hardLinked: cluster != nil, tag: tag
+            )
+        }
         if let cluster { hardLinkTargets[cluster] = token }
     }
 
     nonisolated(nonsending) mutating func data(_ bytes: RawSpan, offset: Int, fileOffset: Int, buffer: Int, segment: Int) async throws(AEAError) {
-        guard entry.type == .regularFile, !skipContents, let data = entry.data else { return }
+        guard entry.type == .regularFile, let data = entry.data else { return }
+        guard !skipContents else {
+            if filtering?.continuedEnd != nil { filtering!.continuedEnd = fileOffset + bytes.byteCount }
+            return
+        }
         let size = data.count
         let count = bytes.byteCount
         if var contents = pending {
@@ -1120,7 +1159,12 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
             if fileOffset == 0, count == size, !entry.mayContinue {
                 // The whole file in one buffer: one job.
                 pool.retain(buffer)
-                try await planFile(size: size, contents: SegmentContents.Contents(buffer: named(buffer), offset: offset, count: count))
+                let contents = SegmentContents.Contents(buffer: named(buffer), offset: offset, count: count)
+                if waitsForAttributes {
+                    held = contents
+                    return
+                }
+                try await planFile(size: size, contents: contents)
                 return
             }
             if fileOffset == 0, size <= smallSpanLimit, !entry.mayContinue {
@@ -1216,6 +1260,7 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
         let headerOffset = filtering!.nextHeaderOffset
         filtering!.nextHeaderOffset = -1
         filtering!.currentLate = -1
+        filtering!.continuedEnd = nil
         let ordinal = filtering!.ordinal
         filtering!.ordinal += 1
         let linkTarget = entry.hardLinkTarget.map { FilterState.normalized(header.extracting($0.offset..<($0.offset + $0.count))) }
@@ -1240,9 +1285,14 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                 }
             } else if headerOffset >= 0 {
                 // A file's entry (empty or not), walked again if a selected link needs it.
-                let refused = FilterState.Refused(headerOffset: headerOffset, size: size, storedByteCount: entry.storedDataByteCount)
+                let refused = FilterState.Refused(
+                    headerOffset: headerOffset, size: size, headerSize: size, storedByteCount: entry.storedDataByteCount
+                )
                 if let id = entry.hardLinkCluster {
-                    if filtering!.refusedClusters[id] == nil { filtering!.refusedClusters[id] = refused }
+                    if filtering!.refusedClusters[id] == nil {
+                        filtering!.refusedClusters[id] = refused
+                        if entry.mayContinue { filtering!.continuedEnd = size }
+                    }
                 } else if filtering!.linksByPath {
                     filtering!.refusedFiles[FilterState.normalized(name)] = refused
                 }
@@ -1408,12 +1458,23 @@ public struct ExtractionSink: ArchiveSink, ~Copyable {
                 // An empty file: no data callbacks came.
                 try await planFile(size: 0, contents: SegmentContents.Contents())
             }
+            if let contents = held {
+                // A file that waited for its attributes.
+                held = nil
+                try await planFile(size: contents.count, contents: contents)
+            }
             if let last = lastPiece, let largeFile {
                 lastPiece = nil
                 let more = last.fileOffset + last.contents.count - (entry.data?.count ?? 0)
                 statistics.fileBytes += more
                 continuedBytes = continuedBytes.addingSaturating(more)
                 try await planner.piece(last.contents, of: largeFile, at: last.fileOffset, count: last.contents.count, isLast: true)
+            }
+            if let end = filtering?.continuedEnd, let id = entry.hardLinkCluster {
+                // A refused file that may have gone on: its whole size, before a later name can ask for it.
+                filtering!.continuedEnd = nil
+                filtering!.refusedClusters[id]!.size = end
+                filtering!.refusedClusters[id]!.storedByteCount = end
             }
             if filtering != nil, filtering!.currentLate >= 0 {
                 // A selected hard link made after the walk: its own blobs go to its file.
@@ -1462,6 +1523,8 @@ struct LateFileSink: ArchiveSink, ~Copyable {
     private var storage = Storage.plain
     private var largeFile: LargeFileToken?
     private var isSparse = false
+    /// It may be in several members (``AAEntryHeader/mayContinue``): in more than two ranges, whatever its size.
+    private var isContinued = false
     private var pending: SegmentContents.Contents?
     private var token = EntryToken.none
     private var blobs: [UInt8] = []
@@ -1532,12 +1595,14 @@ struct LateFileSink: ArchiveSink, ~Copyable {
         walkedEntries += 1
         guard let index = byHeader[offset] else { return }
         let file = files[index]
-        guard entry.type == .regularFile, (entry.data?.count ?? 0) == file.refused.size, let range = entry.path else {
+        guard entry.type == .regularFile, (entry.data?.count ?? 0) == file.refused.headerSize, let range = entry.path else {
             throw .invalidArchive("a hard link's file walked again is another entry")
         }
         current = index
         metadata = ExtractionSink.metadata(entry, owner: restoresOwnership)
-        storage = mode.storage(entry.diskCompression)
+        // A file in several members is stored plain, as the first walk stores one: its pieces end where the members do.
+        isContinued = entry.mayContinue
+        storage = isContinued ? .plain : mode.storage(entry.diskCompression)
         diskCompression.count(entry.diskCompression)
         largeFile = nil
         token = .none
@@ -1623,7 +1688,7 @@ struct LateFileSink: ArchiveSink, ~Copyable {
                 try await planFile(size: size, contents: SegmentContents.Contents(buffer: named(buffer), offset: offset, count: count))
                 return
             }
-            if fileOffset == 0, size <= smallSpanLimit {
+            if fileOffset == 0, size <= smallSpanLimit, !isContinued {
                 pool.retain(buffer)
                 pending = SegmentContents.Contents(buffer: named(buffer), offset: offset, count: count)
                 return

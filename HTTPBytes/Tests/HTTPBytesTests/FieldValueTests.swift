@@ -81,6 +81,22 @@ func written(_ body: (inout AlignedBytesWriter) throws(HTTPFieldValueError) -> V
         #expect(Self.parameters("; a=\"é\"") == ["a=é"], "obs-text")
     }
 
+    /// Names alone only where they're allowed, empty parameters only where they aren't.
+    @Test func namesAlone() {
+        func names(_ value: String) -> [String]? {
+            let bytes = b(value)
+            var parameters = HTTPParameters(allowingNamesAlone: bytes.span.bytes)
+            var result: [String] = []
+            do throws(HTTPFieldValueError) {
+                while let parameter = try parameters.next() { result.append(text(parameter.name) + (parameter.hasValue ? "=" : "")) }
+            } catch { return nil }
+            return result
+        }
+        #expect(names("; a; b=1 ;c;d=\"\"; e") == ["a", "b=", "c", "d=", "e"])
+        #expect(names("") == [])
+        for wrong in ["; a =1", "; a b", "; a=", ";;a", "; a;", ";", "; =1", "; a@"] { #expect(names(wrong) == nil, "\(wrong)") }
+    }
+
     @Test func weights() {
         let cases: [(String, Int?)] = [("1", 1000), ("1.", 1000), ("1.000", 1000), ("0", 0), ("0.5", 500), ("0.25", 250),
                                        ("0.125", 125), ("0.001", 1), ("1.001", nil), ("2", nil), (".5", nil), ("0.1234", nil),

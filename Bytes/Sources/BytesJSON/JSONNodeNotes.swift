@@ -53,8 +53,8 @@ internal import Bytes
     ///
     /// Found by going past what comes before it, and once that has been as much as the whole text, from a table of all places: a path for every element takes no longer than the text
     /// is long, in any order.
-    func path(to view: borrowing JSONView, from root: Int) -> [JSONView.PathStep] {
-        var path: [JSONView.PathStep] = []
+    func path(to view: borrowing JSONView, from root: Int) -> [JSONPathComponent] {
+        var path: [JSONPathComponent] = []
         if places.isEmpty, passedCount > view.view(at: 0).nextIndex { findPlaces(view.view(at: 0)) }
         guard places.isEmpty else {
             var index = view.index

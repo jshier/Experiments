@@ -115,8 +115,7 @@ public final class AEAArchive: Sendable {
             if encrypted {
                 // Decrypted on the stack (its 48 bytes), the prologue's bytes left as stored.
                 var rootBytes = InlineArray<48, UInt8>(repeating: 0)
-                var rootSpan = rootBytes.mutableSpan
-                var output = MutableRawSpan(mutating: &rootSpan)
+                var output = rootBytes.mutableBytes
                 rootKey.crypt(prologue.rootHeaderBytes, into: &output)
                 root = try AEARootHeader(parsing: rootBytes.span.bytes)
             } else {
@@ -171,8 +170,7 @@ public final class AEAArchive: Sendable {
                 // The segment infos, decrypted in place on encrypted profiles (MACed as stored); the MACs after them
                 // stay as stored.
                 if encrypted {
-                    var span = header.mutableSpan
-                    var bytes = MutableRawSpan(mutating: &span)
+                    var bytes = header.mutableBytes
                     var infoBytes = bytes._mutatingExtracting(0..<infoCount)
                     headerKey.crypt(&infoBytes)
                 }
@@ -274,8 +272,7 @@ public final class AEAArchive: Sendable {
     static func readHead(_ file: InputFile) throws(AEAError) -> AEAPrologue.Head {
         guard file.count >= AEAPrologue.fixedByteCount else { throw .notAnAEAFile }
         var fixed = InlineArray<12, UInt8>(repeating: 0)
-        var span = fixed.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = fixed.mutableBytes
         try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in try file.read(at: 0, into: &bytes) }
         return try AEAPrologue.Head(parsing: fixed.span.bytes)
     }
@@ -287,8 +284,7 @@ public final class AEAArchive: Sendable {
 
     /// Fills `buffer` from `offset`, with as many positioned reads as it takes.
     static func read(_ file: InputFile, at offset: Int, into buffer: inout [UInt8]) throws(AEAError) {
-        var span = buffer.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = buffer.mutableBytes
         try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in try file.read(at: offset, into: &bytes) }
     }
 

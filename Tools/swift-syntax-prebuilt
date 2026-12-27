@@ -1,0 +1,217 @@
+#!/bin/bash
+# swift-syntax-prebuilt — build swift-syntax once, in release mode, as the prebuilt library SwiftPM and Xcode link macros
+# against, for a compiler swift.org publishes none for (it has one for Swift 6.4.0's and none for 6.4.1's to 6.4.4's).
+# Without one every package's `.build` and every DerivedData compiles swift-syntax again, unoptimized.
+#
+# usage: Tools/swift-syntax-prebuilt build [--version V] [--arch ARCH]...   build and sign it for the compiler in use
+#        Tools/swift-syntax-prebuilt status                                what there is, and what Xcode is set to use
+#        Tools/swift-syntax-prebuilt flags [--xcode]                       the options that make `swift` (or xcodebuild) use it
+#        Tools/swift-syntax-prebuilt install | uninstall                   set or delete Xcode's two defaults for it
+#
+#   --version V   swift-syntax's version (default: 604.0.0, what the packages here resolve)
+#   --arch ARCH   an architecture to build (default: arm64 and x86_64, as swift.org's; each doubles the work)
+#
+# `build` takes minutes and is needed again after each new Xcode or swift-syntax version: a prebuilt's name holds the
+# compiler's version, the SDK's, and swift-syntax's, and one that doesn't match is ignored (swift-syntax is then compiled
+# as before: nothing breaks). `install` writes `IDEPackagePrebuiltsDownloadURL` and `IDEPackagePrebuiltsRootCert` for
+# Xcode and xcodebuild, every project's builds; `swift` commands take the options `flags` prints instead (nothing, and exit 1, when
+# there is no prebuilt for the compiler in use, so `swift build $(Tools/swift-syntax-prebuilt flags)` always builds). The first command
+# after a package is resolved still compiles swift-syntax: `swift package resolve` with the options first, in a clean checkout.
+#
+# SwiftPM uses a prebuilt only where nothing but macros needs swift-syntax: not in a package whose macro tests also use its library
+# (Bytes itself; the packages that depend on it are fine).
+#
+# While they're set, no prebuilt is looked for at swift.org. SwiftPM remembers a lookup that failed as an empty
+# `.build/prebuilts/swift-syntax/VERSION` directory and doesn't look again: `rmdir` it, once, in an older checkout.
+#
+# A prebuilt's manifest must be signed. The key is made here on the first `build` and stays in the store
+# (~/Scratch/swift-syntax-prebuilts.noindex, or $SWIFT_SYNTAX_PREBUILTS), readable by you alone; its certificate is
+# trusted by nothing but SwiftPM and Xcode, for this, when told to by the options or defaults above.
+source "$(dirname "$0")/lib/common.sh" || exit 2
+
+STORE="${SWIFT_SYNTAX_PREBUILTS:-$HOME/Scratch/swift-syntax-prebuilts.noindex}"
+ROOT_CERT="$STORE/signing/root.cer"
+URL_KEY=IDEPackagePrebuiltsDownloadURL
+CERT_KEY=IDEPackagePrebuiltsRootCert
+LIBRARY=MacroSupport
+# LibreSSL's, always present: Homebrew's differs between versions.
+OPENSSL=/usr/bin/openssl
+
+# The name SwiftPM looks for: the compiler's tag, and for Xcode's compilers the SDK's name.
+prebuilt_name() {
+    local tag sdk
+    tag=$(xcrun swift -print-target-info | jq -r '.swiftCompilerTag // empty')
+    [[ "$tag" == swiftlang-* ]] || die "only for Xcode's compilers (this one's tag: '${tag:-none}')"
+    sdk=$(jq -r '.CanonicalName' "$(xcrun --sdk macosx --show-sdk-path)/SDKSettings.json")
+    echo "$tag-$sdk"
+}
+
+# A root certificate and, signed by it, the one that signs manifests: SwiftPM requires code signing's extended key usage.
+make_certificates() {
+    local dir="$STORE/signing"
+    [[ -f "$ROOT_CERT" && -f "$dir/key.pem" && -f "$dir/leaf.cer" ]] && return
+    note "making the signing key and certificates in $dir"
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+    cat > "$dir/openssl.cnf" <<'EOF'
+[req]
+distinguished_name = name
+prompt = no
+[name]
+CN = Local swift-syntax prebuilts
+[root]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign
+subjectKeyIdentifier = hash
+[leaf]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = codeSigning
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+EOF
+    (
+        umask 077
+        cd "$dir"
+        "$OPENSSL" req -x509 -newkey rsa:3072 -nodes -sha256 -days 3650 -config openssl.cnf -extensions root \
+            -keyout root-key.pem -out root.pem
+        "$OPENSSL" req -new -newkey rsa:3072 -nodes -sha256 -config openssl.cnf -subj "/CN=Local swift-syntax prebuilts signer" \
+            -keyout key.pem -out leaf.csr
+        "$OPENSSL" x509 -req -sha256 -days 3650 -in leaf.csr -CA root.pem -CAkey root-key.pem -set_serial 2 \
+            -extfile openssl.cnf -extensions leaf -out leaf.pem
+        "$OPENSSL" x509 -in leaf.pem -outform DER -out leaf.cer
+        "$OPENSSL" x509 -in root.pem -outform DER -out root.cer
+        # Nothing else is ever signed with the root's key.
+        rm root-key.pem leaf.csr
+    ) 2> "$dir/openssl.log" || die "openssl failed: $dir/openssl.log"
+}
+
+base64url() { "$OPENSSL" base64 -A | tr '+/' '-_' | tr -d '='; }
+
+# Swift's JSONEncoder's form (sorted keys, two spaces, ` : `), which SwiftPM encodes again and compares byte for byte.
+swift_json() { jq -S . | perl -0pe 's/^(\s*"[^"\n]+"): /$1 : /mg; s/\n\z//'; }
+
+# sign UNSIGNED SIGNED: the manifest with its JWS signature (RS256, the certificates in the header).
+sign() {
+    local header payload signature
+    header=$(jq -n --arg leaf "$("$OPENSSL" base64 -A -in "$STORE/signing/leaf.cer")" \
+        --arg root "$("$OPENSSL" base64 -A -in "$ROOT_CERT")" '{alg: "RS256", x5c: [$leaf, $root]}' | base64url)
+    payload=$(swift_json < "$1" | base64url)
+    signature=$(printf '%s.%s' "$header" "$payload" | "$OPENSSL" dgst -sha256 -sign "$STORE/signing/key.pem" | base64url)
+    jq --arg jws "$header.$payload.$signature" '{
+        manifest: .,
+        signature: {
+            signature: $jws,
+            certificate: {
+                subject: {commonName: "Local swift-syntax prebuilts signer"},
+                issuer: {commonName: "Local swift-syntax prebuilts"}
+            }
+        }
+    }' "$1" > "$2"
+}
+
+build() {
+    local version=604.0.0 archs=() name work out src products arch flags=() bin checksum
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --version) need_value "$@"; version="$2"; shift ;;
+            --arch) need_value "$@"; archs+=("$2"); shift ;;
+            *) die "unknown option $1" ;;
+        esac
+        shift
+    done
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--version needs MAJOR.MINOR.PATCH, not '$version'"
+    [[ ${#archs[@]} -gt 0 ]] || archs=(arm64 x86_64)
+    for arch in "${archs[@]}"; do flags+=(--arch "$arch"); done
+    name=$(prebuilt_name)
+    out="$STORE/swift-syntax/$version"
+    mkdir -p "$out"
+    make_certificates
+    work=$(mktemp -d "$STORE/build.XXXXXX")
+    # shellcheck disable=SC2064 # This run's directory, now.
+    trap "rm -rf '$work'" EXIT
+    src="$work/swift-syntax"
+    git clone -q --depth 1 --branch "$version" -c advice.detachedHead=false \
+        https://github.com/swiftlang/swift-syntax.git "$src" || die "no swift-syntax $version"
+    products=$(xcrun swift package --package-path "$src" describe --type json 2> /dev/null | jq -c '[.products[].name]')
+    # One static library of every library target, as swift.org's prebuilts.
+    cat >> "$src/Package.swift" <<EOF
+
+package.products += [
+  .library(
+    name: "$LIBRARY",
+    type: .static,
+    targets: package.targets.filter { \$0.type == .regular && \$0.name != "_SwiftSyntaxTestSupport" }.map(\\.name)
+  )
+]
+EOF
+    note "building swift-syntax $version for $name (${archs[*]}): minutes"
+    flags+=(--package-path "$src" -c release -debug-info-format none --product "$LIBRARY")
+    xcrun swift build "${flags[@]}" > "$out/$name.log" 2>&1 || die "the build failed: $out/$name.log"
+    bin=$(xcrun swift build "${flags[@]}" --show-bin-path 2> /dev/null)
+    mkdir -p "$work/content/lib" "$work/content/Modules"
+    cp "$bin/lib$LIBRARY.a" "$work/content/lib/"
+    cp -R "$bin"/*.swiftmodule "$work/content/Modules/"
+    rm -f "$out/$name-$LIBRARY.zip"
+    (cd "$work/content" && zip -qry "$out/$name-$LIBRARY.zip" lib Modules)
+    checksum=$(shasum -a 256 "$out/$name-$LIBRARY.zip" | cut -d' ' -f1)
+    jq -n --arg library "$LIBRARY" --arg checksum "$checksum" --argjson products "$products" \
+        --argjson includes "$(cd "$src" && find Sources -type d -name include | sort | jq -R . | jq -sc .)" \
+        '{libraries: [{name: $library, checksum: $checksum, products: $products, includePath: $includes}]}' \
+        > "$work/manifest.json"
+    sign "$work/manifest.json" "$out/$name.json"
+    rm "$out/$name.log"
+    printf 'built\t%s\n' "$out/$name.json"
+}
+
+xcode_default() { defaults read com.apple.dt.Xcode "$1" 2> /dev/null || true; }
+
+command="${1:-}"
+[[ $# -gt 0 ]] && shift
+case "$command" in
+    build) build "$@" ;;
+    flags)
+        name=$(prebuilt_name)
+        compgen -G "$STORE/swift-syntax/*/$name.json" > /dev/null || { note "no prebuilt for $name: Tools/swift-syntax-prebuilt build"; exit 1; }
+        case "${1:-}" in
+            '') printf -- '--experimental-prebuilts-download-url file://%s --experimental-prebuilts-root-cert %s\n' "$STORE" "$ROOT_CERT" ;;
+            --xcode) printf -- '-%s=file://%s -%s=%s\n' "$URL_KEY" "$STORE" "$CERT_KEY" "$ROOT_CERT" ;;
+            *) die "unknown option $1" ;;
+        esac
+        ;;
+    status)
+        name=$(prebuilt_name)
+        printf 'looked for\t%s\n' "$name"
+        found=1
+        for manifest in "$STORE"/swift-syntax/*/*.json; do
+            [[ -f "$manifest" ]] || continue
+            version=${manifest%/*}
+            use=older
+            if [[ "${manifest##*/}" == "$name.json" ]]; then use=current found=0; fi
+            printf '%s\tswift-syntax %s\t%s\n' "$use" "${version##*/}" "$manifest"
+        done
+        for key in "$URL_KEY" "$CERT_KEY"; do
+            value=$(xcode_default "$key")
+            printf 'Xcode\t%s\t%s\n' "$key" "${value:-not set}"
+        done
+        exit "$found"
+        ;;
+    install)
+        name=$(prebuilt_name)
+        compgen -G "$STORE/swift-syntax/*/$name.json" > /dev/null || die "none for $name: Tools/swift-syntax-prebuilt build"
+        old=$(xcode_default "$URL_KEY")
+        [[ -z "$old" || "$old" == "file://$STORE" ]] || die "Xcode's $URL_KEY is already set, to $old"
+        defaults write com.apple.dt.Xcode "$URL_KEY" -string "file://$STORE"
+        defaults write com.apple.dt.Xcode "$CERT_KEY" -string "$ROOT_CERT"
+        note "set for Xcode and xcodebuild (restart Xcode); undo: Tools/swift-syntax-prebuilt uninstall"
+        ;;
+    uninstall)
+        old=$(xcode_default "$URL_KEY")
+        [[ -z "$old" || "$old" == "file://$STORE" ]] || die "Xcode's $URL_KEY isn't this tool's: $old"
+        for key in "$URL_KEY" "$CERT_KEY"; do defaults delete com.apple.dt.Xcode "$key" 2> /dev/null || true; done
+        note "Xcode's defaults deleted"
+        ;;
+    -h|--help) usage ;;
+    '') usage 2 ;;
+    *) die "unknown command $command (--help)" ;;
+esac

@@ -40,7 +40,8 @@ public enum HTTPURLError: Error, Sendable, Hashable {
     case invalidFragment
 }
 
-/// An `http` or `https` URL, normalized, in one array of bytes: making one allocates once, reading its parts doesn't.
+/// An `http` or `https` URL, normalized, its bytes in one piece: making one allocates once at most (not at all for a text of up to
+/// 64 bytes that is such a URL already, without user information), reading its parts doesn't.
 ///
 /// It reads what people type and servers send, as curl's URL API does (compared with libcurl 8.24.0's): a missing scheme,
 /// one to three slashes, `127.1`, percent-encoded hosts, a query straight after the host. ``bytes`` is then
@@ -53,7 +54,7 @@ public enum HTTPURLError: Error, Sendable, Hashable {
 /// ```
 ///
 /// The host keeps its case, as curl's does: compare without case (``hasSameOrigin(as:)``).
-public struct HTTPURL: Sendable, Hashable {
+public struct HTTPURL: Sendable {
     /// The longest text that's parsed: 8,000,000 bytes, as curl.
     public static let maximumByteCount = 8_000_000
 
@@ -110,39 +111,86 @@ public struct HTTPURL: Sendable, Hashable {
         public static let redirect: Options = [.allowsSpaces, .percentEncodes, .dropsEmptyParts]
     }
 
-    // Offsets into `storage`, all set by `Layout`: at most three times `maximumByteCount` and a little.
-    private(set) var storage: [UInt8]
-    private(set) var layout: Layout
+    /// The bytes, unless they're in `short`: then it's empty.
+    @export(implementation) private(set) var storage: [UInt8]
+    /// The bytes of a URL of up to 64 that `init(parsing:)` found normal, `shortCount` of them, and zeros. (Never one with user information, which mustn't
+    /// be left behind wherever a copy was.)
+    @export(implementation) private(set) var short: InlineArray<64, UInt8>
+    @export(implementation) private(set) var shortCount: UInt8
+    // Offsets into the bytes, all set by `Layout`: at most three times `maximumByteCount` and a little.
+    @export(implementation) private(set) var layout: Layout
+
+    /// The most bytes that are kept in `short`.
+    static var shortByteCount: Int { 64 }
 
     /// Where the parts are.
+    @usableFromInline
     struct Layout: Sendable, Hashable {
-        var scheme = HTTPURL.Scheme.http
-        var hostKind = HTTPHost.Kind.registeredName
-        var hasPassword = false
-        var pathIsNormalized = true
+        @usableFromInline var scheme = HTTPURL.Scheme.http
+        @usableFromInline var hostKind = HTTPHost.Kind.registeredName
+        @usableFromInline var hasPassword = false
+        @usableFromInline var pathIsNormalized = true
         /// The port, or the scheme's default.
-        var port: UInt16 = 0
+        @usableFromInline var port: UInt16 = 0
         /// The user name's end: `:` or `@`, or the authority's start if there's no user information.
-        var userEnd: UInt32 = 0
+        @usableFromInline var userEnd: UInt32 = 0
         /// Where the host starts, its bracket included: after `@`, if there is one.
-        var authorityHostStart: UInt32 = 0
+        @usableFromInline var authorityHostStart: UInt32 = 0
         /// The host without brackets or a zone.
-        var hostStart: UInt32 = 0
-        var hostEnd: UInt32 = 0
+        @usableFromInline var hostStart: UInt32 = 0
+        @usableFromInline var hostEnd: UInt32 = 0
         /// The zone's start and the end of the host with its bracket; the zone ends before the bracket.
-        var zoneStart: UInt32 = 0
-        var authorityHostEnd: UInt32 = 0
+        @usableFromInline var zoneStart: UInt32 = 0
+        @usableFromInline var authorityHostEnd: UInt32 = 0
         /// Where the path starts: after the port.
-        var pathStart: UInt32 = 0
+        @usableFromInline var pathStart: UInt32 = 0
         /// Where the path ends: `?`, `#`, or the end.
-        var pathEnd: UInt32 = 0
+        @usableFromInline var pathEnd: UInt32 = 0
         /// Where the query ends: `#`, or the end.
-        var queryEnd: UInt32 = 0
+        @usableFromInline var queryEnd: UInt32 = 0
     }
 
     init(storage: [UInt8], layout: Layout) {
         self.storage = storage
+        short = InlineArray(repeating: 0)
+        shortCount = 0
         self.layout = layout
+    }
+
+    /// (Out of line, for the registers of those who don't need it.)
+    @inline(never)
+    private static func copy(_ text: RawSpan) -> [UInt8] { [UInt8](copying: text) }
+
+    /// `text`, which has 8 to 64 bytes, and zeros after it.
+    @inline(__always)
+    private static func shortBytes(_ text: RawSpan) -> InlineArray<64, UInt8> {
+        precondition(8...shortByteCount ~= text.byteCount, "Text that doesn't fit where it's kept")
+        var short = InlineArray<64, UInt8>(repeating: 0)
+        var span = short.mutableSpan, output = span.mutableBytes
+        let bytes = UncheckedRawSpan(text), count = text.byteCount
+        if likely(count >= 16) {
+            // Vectors that overlap, each of them ending with the text at the latest.
+            let last = count &- 16, second = min(16, last), third = min(32, last), fourth = min(48, last)
+            // Unsafe: unchecked loads. Safe: they start from 0 through `count - 16`.
+            output.storeBytes(of: unsafe bytes.sixteenBytes(at: 0), toByteOffset: 0, as: SIMD16<UInt8>.self)
+            output.storeBytes(of: unsafe bytes.sixteenBytes(at: second), toByteOffset: second, as: SIMD16<UInt8>.self)
+            output.storeBytes(of: unsafe bytes.sixteenBytes(at: third), toByteOffset: third, as: SIMD16<UInt8>.self)
+            output.storeBytes(of: unsafe bytes.sixteenBytes(at: fourth), toByteOffset: fourth, as: SIMD16<UInt8>.self)
+        } else {
+            // Unsafe and safe as above, with 8.
+            output.storeBytes(of: unsafe bytes.eightBytes(at: 0).littleEndian, toByteOffset: 0, as: UInt64.self)
+            output.storeBytes(of: unsafe bytes.eightBytes(at: count &- 8).littleEndian, toByteOffset: count &- 8, as: UInt64.self)
+        }
+        return short
+    }
+}
+
+extension HTTPURL: Hashable {
+    public static func ==(a: Self, b: Self) -> Bool { a.layout == b.layout && a.bytes.bytesEqual(b.bytes) }
+
+    public func hash(into hasher: inout Hasher) {
+        // Unsafe: the bytes as a buffer. Safe: it's only read, and within the closure. (Where the parts are follows from the bytes.)
+        bytes.withUnsafeBytes { buffer in unsafe hasher.combine(bytes: buffer) }
     }
 }
 
@@ -150,12 +198,27 @@ public struct HTTPURL: Sendable, Hashable {
 
 public extension HTTPURL {
     /// The whole URL, user information and fragment included.
+    @inlinable
     var bytes: RawSpan {
         @_lifetime(borrow self)
-        get { storage.span.bytes }
+        get {
+            // Unsafe: an unchecked sub-span. Safe: `shortCount` is at most `short`'s 64 bytes.
+            if shortCount > 0 { return unsafe short.span.bytes.extracting(unchecked: 0..<Int(shortCount)) }
+            return storage.span.bytes
+        }
+    }
+
+    /// Those of a URL's `bytes` from `start` to `end`, two of its layout's offsets.
+    @inlinable @inline(__always)
+    @_lifetime(copy bytes)
+    internal static func part(_ bytes: RawSpan, _ start: UInt32, _ end: UInt32) -> RawSpan {
+        assert(start <= end && Int(end) <= bytes.byteCount, "A URL's part outside it")
+        // Unsafe: an unchecked sub-span. Safe: whoever made `layout` put its offsets in order and in the bytes.
+        return unsafe bytes.extracting(unchecked: Range(uncheckedBounds: (Int(start), Int(end))))
     }
 
     /// The scheme.
+    @inlinable
     var scheme: Scheme { layout.scheme }
 
     /// The user name, still percent-encoded (``HTTPPercentEncoding/decodeLeniently(_:to:)`` decodes it as curl does):
@@ -180,12 +243,14 @@ public extension HTTPURL {
 
     /// The host: a name, an IPv4 address in four decimal octets, or an IPv6 address without its brackets and zone.
     /// Never empty.
+    @inlinable
     var host: RawSpan {
         @_lifetime(borrow self)
-        get { bytes.extracting(Int(layout.hostStart)..<Int(layout.hostEnd)) }
+        get { Self.part(bytes, layout.hostStart, layout.hostEnd) }
     }
 
     /// The host's kind: `.registeredName`, `.ipv4`, or `.ipv6`.
+    @inlinable
     var hostKind: HTTPHost.Kind { layout.hostKind }
 
     /// An IPv6 address's zone (`eth0` in `[fe80::1%25eth0]`), if it has one.
@@ -198,31 +263,35 @@ public extension HTTPURL {
     }
 
     /// The port to connect to: the URL's, or the scheme's default.
+    @inlinable
     var port: UInt16 { layout.port }
 
     /// Whether the URL names its port (even the default).
     var hasExplicitPort: Bool { layout.pathStart > layout.authorityHostEnd }
 
     /// The path: `/` at least.
+    @inlinable
     var path: RawSpan {
         @_lifetime(borrow self)
-        get { bytes.extracting(Int(layout.pathStart)..<Int(layout.pathEnd)) }
+        get { Self.part(bytes, layout.pathStart, layout.pathEnd) }
     }
 
     /// What follows `?`, if there's one.
+    @inlinable
     var query: RawSpan? {
         @_lifetime(borrow self)
         get {
             guard layout.queryEnd > layout.pathEnd else { return nil }
-            return bytes.extracting(Int(layout.pathEnd) &+ 1..<Int(layout.queryEnd))
+            return Self.part(bytes, layout.pathEnd &+ 1, layout.queryEnd)
         }
     }
 
     /// What follows `#`, if there's one.
+    @inlinable
     var fragment: RawSpan? {
         @_lifetime(borrow self)
         get {
-            guard Int(layout.queryEnd) < storage.count else { return nil }
+            guard Int(layout.queryEnd) < bytes.byteCount else { return nil }
             return bytes.extracting(droppingFirst: Int(layout.queryEnd) &+ 1)
         }
     }
@@ -248,7 +317,7 @@ public extension HTTPURL {
         @_lifetime(borrow self)
         get {
             guard layout.pathIsNormalized else { return nil }
-            return bytes.extracting(Int(layout.pathStart)..<Int(layout.queryEnd))
+            return Self.part(bytes, layout.pathStart, layout.queryEnd)
         }
     }
 
@@ -264,6 +333,15 @@ public extension HTTPURL {
         if let requestTarget { return try writer.write(requestTarget) }
         try HTTPPercentEncoding.normalize(path, to: &writer)
         try writer.write(bytes.extracting(Int(layout.pathEnd)..<Int(layout.queryEnd)))
+    }
+
+    /// The value of `Host` (and of `:authority`) where it can be sent as it's stored: `nil` if there's a zone, which isn't sent, when ``writeHost(to:)`` gives it.
+    var hostWithPort: RawSpan? {
+        @_lifetime(borrow self)
+        get {
+            guard layout.zoneStart == 0 else { return nil }
+            return Self.part(bytes, layout.authorityHostStart, port == scheme.defaultPort ? layout.authorityHostEnd : layout.pathStart)
+        }
     }
 
     /// How many bytes ``writeHost(to:)`` writes.
@@ -287,7 +365,7 @@ public extension HTTPURL {
     }
 
     /// How many bytes ``writeWithoutUserInfo(to:)`` writes.
-    var byteCountWithoutUserInfo: Int { storage.count &- (Int(layout.authorityHostStart) &- scheme.byteCount &- 3) }
+    var byteCountWithoutUserInfo: Int { bytes.byteCount &- (Int(layout.authorityHostStart) &- scheme.byteCount &- 3) }
 
     /// Writes the URL without its user name and password: what can be shown or logged.
     func writeWithoutUserInfo(to writer: inout AlignedBytesWriter) throws(BytesError) {
@@ -304,6 +382,7 @@ public extension HTTPURL {
     mutating func removeUserInfo() {
         let start = scheme.byteCount &+ 3, end = Int(layout.authorityHostStart), count = end &- start
         guard count > 0 else { return }
+        // (`storage`, then: `short` has none.)
         for index in start..<end { storage[index] = 0 }
         storage.removeSubrange(start..<end)
         layout.moveHost(by: count)
@@ -340,17 +419,36 @@ public extension HTTPURL {
     ///   - options: How it's read.
     /// - Throws: ``HTTPURLError``.
     init(parsing text: RawSpan, defaultScheme: Scheme? = .http, options: Options = []) throws(HTTPURLError) {
+        if let layout = Layout(ofNormal: text, options) {
+            self.layout = layout
+            let count = text.byteCount
+            if count <= Self.shortByteCount {
+                storage = []
+                short = Self.shortBytes(text)
+                shortCount = UInt8(truncatingIfNeeded: count)
+            } else {
+                storage = Self.copy(text)
+                short = InlineArray(repeating: 0)
+                shortCount = 0
+            }
+        } else {
+            self = try Self.normalizing(text, defaultScheme, options)
+        }
+    }
+
+    /// What ``init(parsing:defaultScheme:options:)`` gives for any text.
+    @inline(never)
+    private static func normalizing(_ text: RawSpan, _ defaultScheme: Scheme?, _ options: Options) throws(HTTPURLError) -> HTTPURL {
         guard text.byteCount > 0 else { throw .empty }
-        guard text.byteCount <= Self.maximumByteCount else { throw .tooLong }
-        let schemeCount = Self.schemeByteCount(text, needsSlash: defaultScheme != nil)
+        guard text.byteCount <= maximumByteCount else { throw .tooLong }
+        let schemeCount = schemeByteCount(text, needsSlash: defaultScheme != nil)
         guard schemeCount > 0 else {
             guard let defaultScheme else { throw .missingScheme }
-            self = try Self.build(defaultScheme, text, hasScheme: false, isRelative: false, options)
-            return
+            return try build(defaultScheme, text, hasScheme: false, isRelative: false, options)
         }
         guard let scheme = Scheme(text.extracting(first: schemeCount)) else { throw .unsupportedScheme }
-        let rest = try Self.afterSlashes(text.extracting(droppingFirst: schemeCount &+ 1))
-        self = try Self.build(scheme, rest, hasScheme: true, isRelative: false, options)
+        let rest = try afterSlashes(text.extracting(droppingFirst: schemeCount &+ 1))
+        return try build(scheme, rest, hasScheme: true, isRelative: false, options)
     }
 
     /// The scheme `text` starts with, of any kind, if it has one that a slash follows: for the message after
@@ -370,7 +468,7 @@ public extension HTTPURL {
     ///
     /// - Throws: ``HTTPURLError``.
     func resolving(_ reference: RawSpan, options: Options = []) throws(HTTPURLError) -> HTTPURL {
-        guard reference.byteCount <= Self.maximumByteCount, storage.count <= Self.maximumByteCount else { throw .tooLong }
+        guard reference.byteCount <= Self.maximumByteCount, bytes.byteCount <= Self.maximumByteCount else { throw .tooLong }
         if Self.schemeByteCount(reference, needsSlash: false) > 0 {
             return try HTTPURL(parsing: reference, defaultScheme: nil, options: options)
         }
@@ -459,7 +557,7 @@ extension HTTPURL {
             if tail.path.byte(at: 0) == 0x2F {
                 kept = start
             } else {
-                while storage[kept &- 1] != 0x2F {
+                while bytes.byte(at: kept &- 1) != 0x2F {
                     kept &-= 1
                 }
             }

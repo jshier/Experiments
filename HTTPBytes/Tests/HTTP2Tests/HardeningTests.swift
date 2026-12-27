@@ -280,7 +280,8 @@ import Testing
 
     @Test func fragmentsAreLimited() throws {
         var buffer = HTTP2FieldBlockBuffer()
-        #expect(buffer.isEmpty)
+        let startsEmpty = buffer.isEmpty
+        #expect(startsEmpty)
         let fragment: [UInt8] = [0x82]
         for _ in 0..<64 {
             try buffer.append(fragment.span.bytes)
@@ -290,7 +291,8 @@ import Testing
         // Empty fragments count: an endless run of empty CONTINUATION frames is a flood too.
         let empty: [UInt8] = []
         try buffer.append(empty.span.bytes)
-        #expect(!buffer.isEmpty && buffer.count == 1)
+        let holdsOne = !buffer.isEmpty && buffer.count == 1
+        #expect(holdsOne)
         for _ in 1..<64 {
             try buffer.append(empty.span.bytes)
         }
@@ -301,7 +303,8 @@ import Testing
         try small.append(fragment.span.bytes)
         #expect(throws: HTTP2Error.connection(.enhanceYourCalm)) { try small.append(empty.span.bytes) }
         small.removeAll()
-        #expect(small.isEmpty)
+        let isEmpty = small.isEmpty
+        #expect(isEmpty)
         try small.append(fragment.span.bytes)
     }
 }

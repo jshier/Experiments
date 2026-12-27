@@ -27,8 +27,7 @@ public extension MacEncodedFile {
             try stagingSpan.withUnsafeMutableBytes { buffer throws(MacEncodingError) in
                 // Unsafe: the decoder over the mapping and this frame's staging. Safe: both outlive it (it ends here).
                 var decoder = try unsafe BinHexDecoder(text: mapped.buffer(textStart..<mapped.count), staging: buffer)
-                var span = prefix.mutableSpan
-                var bytes = MutableRawSpan(mutating: &span)
+                var bytes = prefix.mutableBytes
                 _ = try bytes.withOutputRawSpan { output throws(MacEncodingError) -> Int in
                     try decoder.readData(into: &output, count: wanted)
                 }

@@ -29,7 +29,7 @@ public enum WKMS {
         // Strict Base64 (BytesBase64): padded, unused bits zero. (Foundation's `Data(base64Encoded:)`, used before,
         // also took nonzero unused bits.)
         let json = Array(response.value.prefix { $0 != 0 })
-        guard let members = try? stringMembers(json.span.bytes),
+        guard let members = stringMembers(json.span.bytes),
               let encRequest = members["enc-request"], let wrappedKey = members["wrapped-key"],
               let encapsulated = try? Base64.decodedBytes(encRequest),
               let wrapped = try? Base64.decodedBytes(wrappedKey)
@@ -45,14 +45,13 @@ public enum WKMS {
     ///
     /// The object has two members; no more than 64 are read, so that a stranger's can't take much memory.
     ///
-    /// - Throws: As ``BytesJSON/JSONValue/init(parsing:maximumDepth:maximumValueCount:invalidText:)`` for what isn't JSON or UTF-8, another value than a
-    ///   string in the object, or too many; ``BytesError/invalidValue`` for anything but an object of strings, and for a name that comes twice.
-    package static func stringMembers(_ text: RawSpan) throws(BytesError) -> [String: String] {
+    /// - Returns: `nil` for anything else: another value than a string in it, a name that comes twice, more members, and what isn't JSON or UTF-8.
+    package static func stringMembers(_ text: RawSpan) -> [String: String]? {
         // (The object is a value itself.)
-        guard let object = try JSONValue(parsing: text, maximumDepth: 1, maximumValueCount: 1 + 64).object else { throw .invalidValue }
+        guard let object = try? JSONValue(json: text, maximumDepth: 1, maximumValueCount: 1 + 64).object else { return nil }
         var members: [String: String] = [:]
         for member in object.members {
-            guard let value = member.value.string, members.updateValue(value, forKey: member.name) == nil else { throw .invalidValue }
+            guard let value = member.value.string, members.updateValue(value, forKey: member.name) == nil else { return nil }
         }
         return members
     }

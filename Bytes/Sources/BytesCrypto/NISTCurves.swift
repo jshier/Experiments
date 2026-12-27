@@ -245,8 +245,7 @@ public enum P256 {
         /// ``sharedSecret(with:)``, the stack left as it is: for a caller that clears it.
         func product(with publicKey: PublicKey) -> InlineArray<32, UInt8> {
             var secret = InlineArray<32, UInt8>(repeating: 0)
-            var span = secret.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = secret.mutableBytes
             core.sharedSecret(with: publicKey.core, into: &bytes)
             return secret
         }
@@ -548,8 +547,7 @@ public enum P384 {
         /// ``sharedSecret(with:)``, the stack left as it is: for a caller that clears it.
         func product(with publicKey: PublicKey) -> InlineArray<48, UInt8> {
             var secret = InlineArray<48, UInt8>(repeating: 0)
-            var span = secret.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = secret.mutableBytes
             core.sharedSecret(with: publicKey.core, into: &bytes)
             return secret
         }

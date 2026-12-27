@@ -627,8 +627,7 @@ struct Catalog: Sendable {
         let whole = data.byteCount / decryption.cipher.blockSize * decryption.cipher.blockSize
         var bytes = (0..<whole).map { data.byte(at: $0) }
         do {
-            var span = bytes.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = bytes.mutableBytes
             decryption.cipher.decrypt(&raw)
         }
         return appendTarget(bytes.span.bytes, crc: header.crc, into: &names)

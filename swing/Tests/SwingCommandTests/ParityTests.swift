@@ -1,6 +1,7 @@
 import BytesTesting
 import BytesTestSupport
 import Darwin
+import SwingCommand
 import Testing
 
 /// Command lines given to ping and to swing: the same text, the same errors, the same exit code. Only times and the numbers of processes differ.
@@ -17,7 +18,7 @@ struct ParityTests {
         // What doesn't go together, or isn't there.
         "-I 1.2.3.4 127.0.0.1", "-L 127.0.0.1", "-T 3 127.0.0.1", "-b nope h", "-S 1.2.3.4 127.0.0.1", "-M t -M m 127.0.0.1", "-p xyz 127.0.0.1", "::1",
         // The command line itself.
-        "", "--apple h", "--apple-print h", "--nope h", "--apple-time=3 h", "--help", "-c", "a b", "-Z h", "-q- 127.0.0.1", "-qZ h", "127.0.0.1 -c",
+        "", "--apple h", "--apple-print h", "--nope h", "--apple-time=3 h", "-c", "a b", "-Z h", "-q- 127.0.0.1", "-qZ h", "127.0.0.1 -c",
     ]
 
     private static let answered: [String] = [
@@ -70,6 +71,17 @@ struct ParityTests {
     @Test(arguments: unanswered) func `no answers`(line: String) throws { try Self.compare(line) }
     @Test(.enabled(if: getenv("SWING_NETWORK") != nil, "SWING_NETWORK=1 to use the network"), arguments: far) func `the world`(line: String) throws { try Self.compare(line) }
 
+    /// swing's own: ping refuses both.
+    @Test func `help and version`() throws {
+        let program = try #require(Self.swing)
+        for (arguments, output) in [(["--version"], "swing \(SwingTool.version)\n"), (["-q", "h", "--version", "-Z"], "swing \(SwingTool.version)\n"), (["--help"], "Usage: swing [options] host\n")] {
+            let result = try Program.run(program, arguments)
+            #expect(result.exitCode == 0 && result.errors.isEmpty && result.output.hasPrefix(output))
+        }
+        // What's wrong before it comes first.
+        #expect(try Program.run(program, ["-c", "x", "--version"]).exitCode == EX_USAGE)
+    }
+
     @Test func signals() throws {
         let program = try Program(#require(Self.swing), ["-i", "0.01", "127.0.0.1"])
         #expect(program.wait(for: "icmp_seq=3 "))
@@ -91,6 +103,40 @@ struct ParityTests {
     @Test func `nobody reads`() throws {
         let result = try Program.run("/bin/sh", ["-c", "'\(#require(Self.swing))' -i 0.01 127.0.0.1 | head -1"])
         #expect(result.output == "PING 127.0.0.1 (127.0.0.1): 56 data bytes\n" && result.exitCode == 0)
+    }
+
+    /// An output that has been set not to block, and is full: what's written waits, signals are taken, and nothing is lost.
+    @Test func `an output that doesn't block`() throws {
+        let script = #"""
+        use strict; use Fcntl;
+        pipe(my $output, my $full) or die; pipe(my $errors, my $error) or die;
+        fcntl($full, F_SETFL, fcntl($full, F_GETFL, 0) | O_NONBLOCK) or die;
+        1 while syswrite($full, "." x 4096);
+        my $isRun = $ARGV[1] eq "-i";
+        sysread($output, my $room, 4096) if $isRun;
+        my $swing = fork;
+        if (!$swing) { open(STDOUT, ">&", $full); open(STDERR, ">&", $error); exec @ARGV or die }
+        close $error; close $full;
+        # Its count stands still once it waits. (Until the run begins it doesn't hear.)
+        for (my ($count, $last) = (0, ""); $isRun && $count < 300;) {
+            kill INFO => $swing;
+            vec(my $set = "", fileno $errors, 1) = 1;
+            select($set, undef, undef, 0.001) or next;
+            sysread($errors, my $said, 4096) or die "it's over";
+            $count = $said eq $last ? $count + 1 : 0;
+            $last = $said;
+        }
+        kill INT => $swing if $isRun;
+        while (sysread($output, my $bytes, 65536)) { print $bytes }
+        waitpid $swing, 0;
+        exit $? >> 8;
+        """#
+        let result = try Program.run("/usr/bin/perl", ["-e", script, #require(Self.swing), "-i", "0.002", "-c", "300", "127.0.0.1"])
+        let replies = result.output.matches(of: #/icmp_seq=(\d+) /#).compactMap { Int($0.output.1) }, count = result.output.firstMatch(of: #/, (\d+) packets received/#).flatMap { Int($0.output.1) }
+        #expect(result.exitCode == 0 && result.errors.isEmpty && replies.count > 40 && replies == Array(0..<replies.count) && replies.count == count)
+        // And before there's a run.
+        let help = try Program.run("/usr/bin/perl", ["-e", script, #require(Self.swing), "--help"])
+        #expect(try help.exitCode == 0 && help.output.drop { $0 == "." } == Program.run(#require(Self.swing), ["--help"]).output)
     }
 
     @Test func `what the system doesn't give is what's told of`() throws {

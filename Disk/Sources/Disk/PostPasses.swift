@@ -270,9 +270,11 @@ extension Planner {
                     counter.add()
                 } else {
                     skipped.add()
+                    context.noteNotMade(link.path)
                 }
                 progress?.add(entries: 1, bytes: 0)
             } catch {
+                context.noteNotMade(link.path)
                 // Unsafe: the copy's path, from the arena, to `record`. Safe: the same NUL-terminated string.
                 try unsafe Self.record(context, error, path: arena.cString(link.path), tag: link.tag)
             }
@@ -378,12 +380,20 @@ extension Planner {
 
     /// Files that waited for the writers: extended attributes and ACLs, then mode, times, owner, and flags in one call.
     /// Attachments given by path come after the rest (one may name a file another record finishes).
+    ///
+    /// Only what a file's writer couldn't set (``WriterCore/finish(_:metadata:mode:compressed:deferred:attributes:)``, with no
+    /// file opened again): attributes unknown when the file was planned, a resource fork or more than 64 KB of them, an
+    /// ACL, a large file's, and a hard-linked file's locking flags. A file whose attributes can't be set is finished as
+    /// its writer finishes one: it stays, with its mode, times, and flags, and the entry's failure is recorded once.
     private func deferredPass(_ arena: SharedArena, width: Int) async throws(DiskError) {
         // Indices, not filtered copies: `filter` on these records runs unspecialized and boxes every element (about
         // four mallocs a file for the two passes).
         var full: [Int] = []
         var attachmentsOnly: [Int] = []
+        // What's at the path of a file not made isn't the extraction's.
+        let notMade = context.notMade.withLock { $0.isEmpty ? nil : Set($0) }
         for index in 0..<deferred.count where deferred[index].kind == .file && !deferred[index].struck {
+            if let notMade, notMade.contains(deferred[index].attachmentsOnly ? deferred[index].file : deferred[index].path) { continue }
             if deferred[index].attachmentsOnly {
                 attachmentsOnly.append(index)
             } else {
@@ -444,7 +454,7 @@ extension Planner {
                 // A folder's link count is its subfolders' (APFS: its items'), and it has no other names: one given attachments by
                 // path is itself. One where a file was planned isn't.
                 let isDirectory = info.st_mode & S_IFMT == S_IFDIR
-                replaced = replaced || (isDirectory ? !entry.attachmentsOnly || entry.file >= 0 : Int(info.st_nlink) > allowedNames[index])
+                replaced = replaced || (isDirectory ? !entry.attachmentsOnly || entry.file >= 0 : info.st_mode & S_IFMT != S_IFREG || Int(info.st_nlink) > allowedNames[index])
                 guard made, !replaced else {
                     if let lentRead { Self.restoreMode(descriptor, lentRead) }
                     // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated, in the arena; read at once, into the error.
@@ -464,6 +474,8 @@ extension Planner {
                 // Its stored bytes as the writer counted them, for the progress if the kernel decompresses it: two
                 // calls, for such a file only.
                 let storedBefore = forkDecompresses && context.options.progress != nil ? Self.storedByteCount(descriptor, inline: wasInline) : 0
+                // What couldn't be set: thrown once the file is finished without it.
+                var failure: DiskError?
                 do throws(DiskError) {
                     if !entry.extendedAttributes.isEmpty {
                         // Unsafe: `path` as a `PathRef`, to `applyExtendedAttributes`. Safe: as above; read while it runs.
@@ -484,8 +496,7 @@ extension Planner {
                         #endif
                     }
                 } catch {
-                    if let lent { _ = Self.restoreWriting(descriptor, lent) }
-                    throw error
+                    failure = error
                 }
                 var compressed = compressedBefore
                 if forkDecompresses {
@@ -507,21 +518,29 @@ extension Planner {
                         let code = errno
                         if let lent { _ = Self.restoreWriting(descriptor, lent) }
                         // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated, in the arena; read at once, into the error.
-                        throw .system("setattrlist", path: unsafe PathRef(cString: path), code: code)
+                        throw failure ?? .system("setattrlist", path: unsafe PathRef(cString: path), code: code)
                     }
                 }
                 if let lent, !Self.restoreWriting(descriptor, lent) {
                     // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated, in the arena; read at once, into the error.
-                    throw .system("setattrlist", path: unsafe PathRef(cString: path), code: errno)
+                    throw failure ?? .system("setattrlist", path: unsafe PathRef(cString: path), code: errno)
                 }
                 // An entry finished by its writer, given attachments afterwards: nothing more.
-                if entry.attachmentsOnly { return }
+                if entry.attachmentsOnly {
+                    if let failure { throw failure }
+                    return
+                }
                 // The writer set `UF_COMPRESSED` if it compressed the file.
                 let final = destination.finalMode(entry.metadata.mode, default: 0o644)
                 // The mode always: the file was made owner-writable.
                 var attributes = destination.attributes(entry.metadata, mode: final, created: ~final, compressed: compressed)
-                // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated, in the arena; read only during the call.
-                try destination.apply(&attributes, descriptor, path: unsafe PathRef(cString: path))
+                do throws(DiskError) {
+                    // Unsafe: `path` as a `PathRef`. Safe: NUL-terminated, in the arena; read only during the call.
+                    try destination.apply(&attributes, descriptor, path: unsafe PathRef(cString: path))
+                } catch {
+                    throw failure ?? error
+                }
+                if let failure { throw failure }
             } catch {
                 // Unsafe: `path` to `record`. Safe: the same NUL-terminated string; `record` reads it at once.
                 try unsafe Self.record(context, error, path: path, tag: entry.tag)
@@ -540,10 +559,12 @@ extension Planner {
     /// denies both (0o000), read-only after lending its owner read by path (`fchmodat`, no link followed), the mode
     /// it had returned to be restored.
     ///
+    /// Without waiting: a FIFO put at the path since would hold the extraction until someone wrote to it.
+    ///
     /// - Returns: -1 if nothing is there (or, for attachments by path, a symbolic link is): passed over.
     private static func openForMetadata(_ destination: Destination, _ path: UnsafePointer<CChar>, attachmentsOnly: Bool) throws(DiskError) -> (descriptor: Int32, lentRead: mode_t?) {
         // The caller's contract: `path` NUL-terminated, valid for the call.
-        let flags = O_NOFOLLOW_ANY | O_CLOEXEC | destination.openBeneath
+        let flags = O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC | destination.openBeneath
         // Unsafe (the calls below): `path` to `openat`, `fstatat`, and `fchmodat`, and as a `PathRef`. Safe: as above;
         // read only during each call.
         var descriptor = unsafe Sys.openat(destination.root, path, O_RDONLY | flags)

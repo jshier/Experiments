@@ -108,13 +108,31 @@ struct EncodedSection {
 /// Encodes `fields` as stream `stream`'s section.
 func encodeSection(_ encoder: inout QPACKEncoder, _ fields: borrowing HTTPFieldStore, stream: UInt64,
                    indexing: QPACKIndexingStrategy = .automatic) throws(QPACKError) -> EncodedSection {
+    try encodeSection { section, instructions throws(QPACKError) in
+        try encoder.encode(fields, stream: stream, indexing: indexing, into: &section, instructions: &instructions)
+    }
+}
+
+/// The same from `fields` themselves, whose names are lowercase.
+func encodeSection(_ encoder: inout QPACKEncoder, _ fields: [Field], stream: UInt64, indexing: QPACKIndexingStrategy) throws(QPACKError) -> EncodedSection {
+    try encodeSection { section, instructions throws(QPACKError) in
+        try encoder.encode(stream: stream, into: &section, instructions: &instructions) { append in
+            for field in fields {
+                let name = field.name.span.bytes
+                append(HTTPFieldName(lowercase: name), name, field.value.span.bytes, field.neverIndexed ? .disable : indexing)
+            }
+        }
+    }
+}
+
+private func encodeSection(_ encode: (inout OutputRawSpan, inout OutputRawSpan) throws(QPACKError) -> Void) throws(QPACKError) -> EncodedSection {
     var section = [UInt8](repeating: 0, count: 1 << 17)
     var instructions = [UInt8](repeating: 0, count: 1 << 17)
     var instructionCount = 0
     let sectionCount = try section.withOutputRawSpan { sectionSpan throws(QPACKError) -> Int in
         try instructions.withOutputRawSpan { instructionSpan throws(QPACKError) -> Int in
             defer { instructionCount = instructionSpan.byteCount }
-            try encoder.encode(fields, stream: stream, indexing: indexing, into: &sectionSpan, instructions: &instructionSpan)
+            try encode(&sectionSpan, &instructionSpan)
             return sectionSpan.byteCount
         }
     }

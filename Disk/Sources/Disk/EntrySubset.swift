@@ -3,7 +3,7 @@
 ///
 /// - `selected` entries are extracted as usual, at their paths.
 /// - `sources` are unselected entries a selected one needs: the file a hard link or a file copy by path names. A format
-///   writes each under a hidden name in the destination's probe directory (``Planner/hiddenFile(size:contents:metadata:storage:attachments:resourceForkSize:tag:)``)
+///   writes each under a hidden name in the destination's probe directory (``Planner/hiddenFile(size:contents:metadata:storage:attachments:extendedAttributes:resourceForkSize:tag:)``)
 ///   and makes the links and copies from its token; the hidden name goes with the probe directory.
 ///
 /// Everything else isn't checked, planned, or announced: a format skips it before Disk sees it, and stops decoding a

@@ -45,6 +45,11 @@ public struct FileOutput: ~Copyable {
     let metadata: EntryMetadata
     let storage: Storage
     let deferred: Bool
+    /// Its extended attributes, set when it's finished.
+    let attributes: AttributeBlob
+    /// What kept one of `attributes` from being set: the file is made without it, its entry's failure recorded by the
+    /// writer.
+    private(set) var attributesFailure: DiskError?
     let finalMode: mode_t
     let stagingCapacity: Int
     /// Where the file's device and inode are recorded when it's made (a file the passes reopen), or `nil`.
@@ -57,6 +62,13 @@ public struct FileOutput: ~Copyable {
 
     /// The size the planner gave (`nil`: unknown).
     let expectedSize: Int?
+    /// Whether Disk skips the file: something is there, and it's kept (``ExistingItemPolicy/skip``). What's written is
+    /// taken and dropped, and a source with more to decode may return without writing it: the file is done.
+    ///
+    /// Known once Disk has tried to make the file, with no call to look first: from the first write of a file it streams
+    /// (over ``ExtractionSettings/stagingCapacity``, or of unknown size); `false` until a smaller one is all written.
+    public var isSkipped: Bool { result == .skipped }
+
     /// Bytes written so far.
     private(set) var bytesWritten = 0
     /// The resource fork's size the planner gave (0: none), at most `UInt32.max`.
@@ -115,7 +127,7 @@ public struct FileOutput: ~Copyable {
     init(
         scratch: WriterScratch, lanes: FileSystemLanes, timings: WorkTimings?, progress: ExtractionProgress.Slot?,
         directory: Int32, leaf: Int, pathCount: Int, size: Int?, metadata: EntryMetadata, storage: Storage, deferred: Bool,
-        stagingCapacity: Int, writerIndex: Int = 0, identities: FileIdentities? = nil, identity: Int = -1, prepares: Bool = false,
+        attributes: AttributeBlob = .none, stagingCapacity: Int, writerIndex: Int = 0, identities: FileIdentities? = nil, identity: Int = -1, prepares: Bool = false,
         resourceForkSize: Int = 0
     ) {
         // A forked file is plain and made by itself: never prepared (`Writer.preparesFile`).
@@ -135,6 +147,7 @@ public struct FileOutput: ~Copyable {
         self.metadata = metadata
         self.storage = storage
         self.deferred = deferred
+        self.attributes = attributes
         self.stagingCapacity = stagingCapacity
         self.writerIndex = writerIndex
         finalMode = scratch.core.destination.finalMode(metadata.mode, default: 0o644)
@@ -179,8 +192,10 @@ public struct FileOutput: ~Copyable {
         // The gathered fork (`complete()` checked it's all there): after the data, before the quarantine and the one
         // `fsetattrlist` (`fsetxattr` checks the file's mode, and locking flags come last). None for 0 bytes.
         let fork = gathersFork ? forkWritten : 0
-        try await onLane((scratch, metadata, finalMode, deferred, directory, leaf, descriptor, compressed, fork)) { values, _ throws(DiskError) in
-            let (scratch, metadata, finalMode, deferred, directory, leaf, descriptor, compressed, fork) = values
+        let values = (scratch, metadata, finalMode, deferred, attributes, directory, leaf, descriptor, compressed, fork)
+        attributesFailure = try await onLane(values) { values, _ throws(DiskError) -> DiskError? in
+            let (scratch, metadata, finalMode, deferred, attributes, directory, leaf, descriptor, compressed, fork) = values
+            let failure: DiskError?
             do throws(DiskError) {
                 if fork > 0 {
                     // Unsafe: the fork buffer's base to `setResourceFork`. Safe: the `fork` bytes `writeResourceFork`
@@ -189,12 +204,15 @@ public struct FileOutput: ~Copyable {
                     // and the file kept without it.
                     _ = try unsafe scratch.core.setResourceFork(descriptor, scratch.core.fork.base, count: fork, position: 0, size: fork)
                 }
-                try scratch.core.finish(descriptor, metadata: metadata, mode: finalMode, compressed: compressed, deferred: deferred)
+                failure = try scratch.core.finish(
+                    descriptor, metadata: metadata, mode: finalMode, compressed: compressed, deferred: deferred, attributes: attributes
+                )
             } catch {
                 scratch.core.abandon(descriptor, directory: directory, leaf: leaf)
                 throw error
             }
             Sys.close(descriptor)
+            return failure
         }
         if fork > 0 { core.fork.giveBack(fork) }
     }
@@ -279,7 +297,7 @@ public struct FileOutput: ~Copyable {
     }
 
     /// Writes the next bytes of the file's resource fork (`com.apple.ResourceFork`), of the size the planner gave
-    /// (``Planner/file(_:size:contents:metadata:storage:attachments:hardLinked:resourceForkSize:tag:)``).
+    /// (``Planner/file(_:size:contents:metadata:storage:attachments:extendedAttributes:hardLinked:resourceForkSize:tag:)``).
     ///
     /// The fork's bytes come in order, in one call or several, but in any order with the data's (``write(_:)``): before
     /// it, after it, or between its writes.
@@ -369,7 +387,9 @@ public struct FileOutput: ~Copyable {
     mutating func complete() async throws(DiskError) {
         // Streamed bytes are counted as they're written (skipped or not).
         let counted = mode == .streaming ? bytesWritten : 0
-        if forkWritten != forkSize {
+        // Skipped: whatever its source wrote of it (it may have stopped: ``isSkipped``).
+        if result == .skipped { mode = .done }
+        if forkWritten != forkSize, result != .skipped {
             throw .invalidMetadata("\(forkWritten) bytes of resource fork for a fork of \(forkSize), \(core.pathRef.string)")
         }
         switch mode {
@@ -457,7 +477,7 @@ public struct FileOutput: ~Copyable {
             // call; `form` is what `prepare` made from them, its bytes still in the core's output.
             unsafe core.prepareFile(
                 form, data: data, count: count, directory: directory, leaf: leaf, pathCount: pathCount, metadata: metadata,
-                finalMode: finalMode, deferred: deferred, identity: identities != nil ? identity : -1
+                finalMode: finalMode, deferred: deferred, attributes: attributes, identity: identities != nil ? identity : -1
             )
             isPrepared = true
             return
@@ -831,7 +851,7 @@ struct Writer<Source: ContentSource>: ~Copyable {
                         if !prepares || !fitsPrepared(job.size) { await makePrepared() }
                         switch await writeFile(job, pathCount: pathCount, prepares: prepares) {
                         case .made: made = true
-                        case .notMade: break
+                        case .notMade: context.noteNotMade(job.order)
                         case .parked:
                             // Its state is `parked` (not finished): the planner queues it again.
                             source.release(job.contents)
@@ -876,7 +896,8 @@ struct Writer<Source: ContentSource>: ~Copyable {
         let path = unsafe [UInt8](UnsafeRawBufferPointer(start: pathBuffer, count: count))
         let parked = ParkedJob(
             order: job.order, sequence: job.sequence, directory: job.directory, leaf: job.leaf, size: job.size, metadata: job.metadata,
-            storage: job.storage, deferred: job.deferred, tag: job.tag, identity: job.identity, resourceForkSize: job.count, path: path
+            storage: job.storage, deferred: job.deferred, tag: job.tag, identity: job.identity, resourceForkSize: job.count,
+            attributes: job.attributes, path: path
         )
         context.parked.withLock { $0.append(parked) }
         // After it's listed: whatever waited for it goes on (``JobStates/park(_:)``), and a later entry superseding it
@@ -892,7 +913,7 @@ struct Writer<Source: ContentSource>: ~Copyable {
         var output = FileOutput(
             scratch: scratch, lanes: context.lanes, timings: timings, progress: slot, directory: job.directory,
             leaf: job.leaf, pathCount: job.asidePath > 0 ? job.asidePath - 1 : pathCount, size: job.size >= 0 ? job.size : nil, metadata: job.metadata,
-            storage: job.storage, deferred: job.deferred, stagingCapacity: context.options.stagingCapacity,
+            storage: job.storage, deferred: job.deferred, attributes: job.attributes, stagingCapacity: context.options.stagingCapacity,
             writerIndex: index, identities: job.identity >= 0 ? context.identities : nil, identity: job.identity, prepares: prepares,
             resourceForkSize: job.count
         )
@@ -912,6 +933,8 @@ struct Writer<Source: ContentSource>: ~Copyable {
             } else {
                 context.counters.count(output.result, bytes: output.bytesWritten, resourceFork: output.forkSize)
                 outcome = output.result != .skipped ? .made : .notMade
+                // Made all the same, without what couldn't be set.
+                if let failure = output.attributesFailure { context.fail(.disk(failure), path: scratch.core.pathRef.string, tag: job.tag) }
             }
         } catch {
             output.reclaimPrepared()
@@ -928,7 +951,7 @@ struct Writer<Source: ContentSource>: ~Copyable {
         }
         // A wait took the files offered: they're its to make, and the next ones go in a new batch.
         if output.preparedTaken { batch = nil }
-        if outcome == .prepared { scratch.core.prepared.setLast(sequence: job.sequence, tag: job.tag) }
+        if outcome == .prepared { scratch.core.prepared.setLast(sequence: job.sequence, order: job.order, tag: job.tag) }
         return outcome
     }
 
@@ -995,8 +1018,11 @@ struct Writer<Source: ContentSource>: ~Copyable {
         for index in 0..<count {
             if context.isStopped { continue }
             do throws(DiskError) {
-                let stored = try core.makePrepared(batch.files, index, identities: context.identities)
+                var failure: DiskError?
+                let stored = try core.makePrepared(batch.files, index, identities: context.identities, failure: &failure)
                 batch.files.setStored(index, stored)
+                // Made all the same, without what couldn't be set.
+                if let failure { context.fail(.disk(failure), path: batch.files.path(index), tag: batch.files.items[index].tag) }
             } catch {
                 context.fail(.disk(error), path: batch.files.path(index), tag: batch.files.items[index].tag)
             }
@@ -1012,7 +1038,9 @@ struct Writer<Source: ContentSource>: ~Copyable {
                     slot?.add(entries: 1, bytes: item.size)
                 }
             }
-            if item.sequence >= 0 { context.jobStates?.finish(item.sequence, made: item.stored.map { $0 != .skipped } ?? false) }
+            let made = item.stored.map { $0 != .skipped } ?? false
+            if !made { context.noteNotMade(item.order) }
+            if item.sequence >= 0 { context.jobStates?.finish(item.sequence, made: made) }
         }
         batch.files.removeAll()
     }
@@ -1430,14 +1458,18 @@ struct Writer<Source: ContentSource>: ~Copyable {
                         compressed = try scratch.core.finishStreamedFork(state.descriptor, end: forkOffset, size: state.size, policy: policy, writesTable: false)
                         if !compressed { return nil }
                     }
-                    try scratch.core.finish(state.descriptor, metadata: state.metadata, mode: state.mode, compressed: compressed, deferred: state.deferred)
+                    _ = try scratch.core.finish(
+                        state.descriptor, metadata: state.metadata, mode: state.mode, compressed: compressed, deferred: state.deferred, attributes: .none
+                    )
                     return compressed
                 }
                 if compressed == nil, let policy {
                     try await context.lanes.unpack(descriptor, size: size, codec: policy.codec, scratch: scratch, timings: timings)
                     try await context.lanes.run((scratch, state)) { values, _ throws(DiskError) in
                         let (scratch, state) = values
-                        try scratch.core.finish(state.descriptor, metadata: state.metadata, mode: state.mode, compressed: false, deferred: state.deferred)
+                        _ = try scratch.core.finish(
+                            state.descriptor, metadata: state.metadata, mode: state.mode, compressed: false, deferred: state.deferred, attributes: .none
+                        )
                     }
                 }
                 context.counters.count(compressed == true ? .resourceFork : .plain, bytes: size)

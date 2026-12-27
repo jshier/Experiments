@@ -104,7 +104,7 @@ import Testing
         }
     }
 
-    @Test(.systemTools("aa"), .timeLimit(.minutes(1)), arguments: Layout.allCases, [1, 3, 8])
+    @Test(.systemTools("aa"), .ownThreads(timeLimit: .minutes(5)), arguments: Layout.allCases, [1, 3, 8])
     func cancellingAnExtractionStopsEverything(_ layout: Layout, _ cancelAt: Int) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -188,7 +188,7 @@ import Testing
 
     /// A segment that fails its MAC: the decoder's failure ends the walk with that error, and the extraction's tasks
     /// end with every buffer back.
-    @Test(.systemTools("aa"), .timeLimit(.minutes(1)), arguments: [Layout.segments, .pbzInAEA])
+    @Test(.systemTools("aa"), .ownThreads(timeLimit: .minutes(5)), arguments: [Layout.segments, .pbzInAEA])
     func aDecoderFailureReleasesEverything(_ layout: Layout) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }

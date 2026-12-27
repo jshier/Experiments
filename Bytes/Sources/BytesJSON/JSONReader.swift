@@ -82,14 +82,14 @@ public import Bytes
     /// - Throws: As ``read(_:)``, but texts may have any size and depth.
     public static func validate(_ text: RawSpan, maximumDepth: Int = 128) throws(BytesError) {
         if maximumDepth > 0, UTF8Span(validating: text) != nil, JSONIndexer.isValid(text, maximumDepth: min(maximumDepth, JSONIndexer.maximumDepth)) { return }
-        _ = try JSONValue(scanning: text, maximumDepth: maximumDepth, maximumValueCount: .max, invalidText: .rejected)
+        try JSONValue.check(text, maximumDepth: maximumDepth)
     }
 }
 
 extension JSONNode {
     /// The node of a text that's a number, a string, or a word; throws what's wrong if it isn't JSON.
     init(scalar text: RawSpan, maximumDepth: Int) throws(BytesError) {
-        _ = try JSONValue(scanning: text, maximumDepth: maximumDepth, maximumValueCount: .max, invalidText: .rejected)
+        try JSONValue.check(text, maximumDepth: maximumDepth)
         // (It's JSON, and so it isn't empty.)
         var first = 0, end = text.byteCount
         while text.byte(at: first).isJSONBlank { first &+= 1 }

@@ -8,8 +8,7 @@ import Testing
 
 private func expand(_ secret: TLSSecret, _ label: StaticString, _ count: Int) -> String {
     var output = [UInt8](repeating: 0, count: count)
-    var span = output.mutableSpan
-    var raw = MutableRawSpan(mutating: &span)
+    var raw = output.mutableBytes
     secret.expandLabel(label, context: RawSpan(), into: &raw)
     return hex(output)
 }

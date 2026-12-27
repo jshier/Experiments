@@ -21,6 +21,29 @@ struct RecoveryTests {
         #expect(recovery.smoothed == (7 * 102_500_000 + 110 * Self.millisecond) / 8)
     }
 
+    /// With much to send, a full window is filled again an eighth at a time, not by each acknowledgement; with little to send, or little on its way, at once.
+    @Test func hold() {
+        var recovery = Recovery(datagramByteCount: 1200)
+        recovery.didAcknowledge(byteCount: 0, sentAt: 10, now: 20)
+        let window = recovery.window, burst = min(8 * 1200, window / 8)
+        recovery.bytesInFlight = window - 1199
+        recovery.updateHold(waiting: 1_000_000)
+        #expect(recovery.isHolding)
+        recovery.bytesInFlight = window - burst + 1
+        recovery.updateHold(waiting: 1_000_000)
+        #expect(recovery.isHolding)
+        var small = recovery
+        small.updateHold(waiting: burst - 1)
+        #expect(!small.isHolding)
+        recovery.bytesInFlight = window - burst
+        recovery.updateHold(waiting: 1_000_000)
+        #expect(!recovery.isHolding)
+        // Once it goes on, it does until the window is full.
+        recovery.bytesInFlight = window - 1200
+        recovery.updateHold(waiting: 1_000_000)
+        #expect(!recovery.isHolding)
+    }
+
     @Test func window() {
         var recovery = Recovery(datagramByteCount: 1200)
         #expect(recovery.window == 12000)
@@ -121,6 +144,17 @@ struct RecoveryTests {
             now = max(now + 1_000_000, pacer.nextTime)
         }
         #expect((1_040_000...1_090_000).contains(sent) && largest <= 24000)
+        // Half a millisecond's worth goes together: 5 KB, not a timer for each.
+        // (A sender that's asked again before that waits on.)
+        pacer.update(window, roundTrip: 100_000_000, now: now)
+        while pacer.allows { pacer.didSend(1200) }
+        let next = pacer.nextTime
+        #expect(next > now + 400_000)
+        pacer.update(window, roundTrip: 100_000_000, now: next - 100_000)
+        #expect(!pacer.allows && pacer.nextTime >= next - 1)
+        pacer.update(window, roundTrip: 100_000_000, now: next + 1)
+        #expect(pacer.allows)
+        now = next
         // A short way isn't paced.
         pacer.update(window, roundTrip: 500_000, now: now)
         #expect(pacer.allows && pacer.nextTime == 0)

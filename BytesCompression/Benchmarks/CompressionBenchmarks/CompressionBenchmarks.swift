@@ -17,6 +17,8 @@ let benchmarks: @Sendable () -> Void = {
     registerBrotliDecodeBenchmarks()
     registerBrotliEncodeBenchmarks()
     registerCodecAllocationBenchmarks()
+    registerDeflateMessageBenchmarks()
+    registerDeflateMessageAllocationBenchmarks()
     registerZstdBenchmarks()
     registerZstdAllocationBenchmarks()
     registerZstdEncodeBenchmarks()

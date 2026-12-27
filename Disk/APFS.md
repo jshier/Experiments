@@ -551,9 +551,9 @@ Two facts tell where the contention is, and where it is not:
   large). A per-directory lock would have vanished with a directory per thread, so the shared resource is
   volume-wide: the allocator, the transaction, the trees.
 - **It is not the core count.** The M3 Ultra has 24 performance cores and still peaks near 4 threads in this probe, and
-  ZIP extraction on the M1 Max is best at 4 to 8. Disk's limit is a quarter of the performance cores, from 2 to 5 (Part
-  II, 5.3).
-<!-- src: Disk/Sources/Disk/Progress.swift (`DiskDefaults.fileSystemWidth`: `min(5, max(2, performanceCores / 4))`); Disk/RESULTS.md "| Extraction | Before | Lanes, width 6 | Lanes, width 5 (the default now) |" -->
+  ZIP extraction on the M1 Max is best at 4 to 8. Disk's limit is half of the performance cores and at most a
+  cluster's, from 2 to 5 (Part II, 5.3).
+<!-- src: Disk/Sources/Disk/Progress.swift (`DiskDefaults.fileSystemWidth`: `max(2, min(5, clusterCores ?? 5, performanceCores / 2))`); Disk/RESULTS.md "| Extraction | Before | Lanes, width 6 | Lanes, width 5 (the default now) |" -->
 
 
 We have not identified the lock or locks involved; the evidence is the shape of the curves and the CPU time that grows
@@ -1162,7 +1162,7 @@ The parts, in the order a file meets them:
 Two thread counts matter and they are different on purpose. Writers do CPU work (decoding, compressing) and file system
 work is serialized through lanes; so there are many writers and few lanes. A writer waiting for a lane is an `await` on
 a continuation, not a blocked thread.
-<!-- src: Disk/ARCHITECTURE.md §5 "The scheduler" (planner, queue, writers, lanes, passes), §7 "Concurrency rules followed"; Disk/Sources/Disk/Progress.swift `DiskDefaults` (writers = performance cores; fileSystemWidth min(5, max(2, performanceCores / 4))) -->
+<!-- src: Disk/ARCHITECTURE.md §5 "The scheduler" (planner, queue, writers, lanes, passes), §7 "Concurrency rules followed"; Disk/Sources/Disk/Progress.swift `DiskDefaults` (writers = performance cores; fileSystemWidth max(2, min(5, clusterCores, performanceCores / 2))) -->
 
 <!-- viz: disk-b-pipeline -->
 One extraction, stage by stage, with the thread each stage runs on. A file's path goes from the planner into the queue,
@@ -1255,7 +1255,7 @@ default this one's, and the defaults that depend on the machine come from it; wh
 | Setting | Default | What it controls |
 |---|---|---|
 | `writers` | performance cores (24 here) | Writer tasks: CPU parallelism for decoding and compressing |
-| `fileSystemWidth` | `min(5, max(2, P/4))` (5 here) | Lanes: threads in file system calls at once beside the writers |
+| `fileSystemWidth` | `max(2, min(5, cluster, P/2))` (5 here) | Lanes: threads in file system calls at once beside the writers |
 | `passWidth` | the cores of one L2 cluster (6 here), at least 2 | Workers of the post passes (links, metadata, directories), which run with the machine to themselves |
 | `expectedWork` | `nil` (all writers) | Entries and bytes the headers announce, to cap the writers |
 | `stopsOnFirstFailure` | `true` | Stop at the first failing entry, or record failures and go on |
@@ -2029,9 +2029,10 @@ Xcode 27.3 beta 2 `.aea`, M3 Ultra, idle, interleaved. Wall seconds, with system
 <!-- src: Disk/RESULTS.md "2026-12-05: file system lanes, prepared files, quarantine at creation (M3 Ultra, idle)" bullet "**Width**" (the table, exactly) -->
 
 Five is fastest or equal to it plain, compressed, and quarantined, and each lane past it spends roughly 3 to 4 more
-seconds of system time (plain 18.0 s at 5, 21.1 at 6, 26.5 at 8; compressed 26.8, 31.1, 39.1). The default scales with
-the performance-core count (a quarter, clamped to 2 through 5), which is a guess for other machines: only the M3 Ultra's
-24 cores were measured here, so `fileSystemWidth` is a setting.
+seconds of system time (plain 18.0 s at 5, 21.1 at 6, 26.5 at 8; compressed 26.8, 31.1, 39.1). The default is one
+cluster's performance cores, at most half of them all, clamped to 2 through 5: 5 here, and 4 on an M1 Max, where an SDK's
+6,649 entries take 4 to 23% less time than at 2 (`Disk/RESULTS.md`, 2026-12-26). Other machines aren't measured, so
+`fileSystemWidth` is a setting.
 
 The permit tables show the other half: writers are not limited by the width. With the width at 6, writers of 1, 2,
 4, 8, 16, 24, 32 took 1,555, 890, 479, 520, 485, 499, and 493 ms for 20,000 small files: small files need no more than
@@ -2589,7 +2590,7 @@ primitives in [CONCURRENCY.md's glossary](../Bytes/CONCURRENCY.md#glossary).
 - **file descriptor (fd)**: the small integer `open` returns, an index into the process's table of open files.
 - **file id (inode number)**: a file's number on the volume (`ls -i`); every record about it is keyed by it.
 - **file system lane (`FileSystemLanes`)**: a drain of the lanes' job queue on a dispatch thread, at most `fileSystemWidth` running at once, that does a writer's file system calls while the writer awaits the result.
-- **file system width**: how many lanes (and how many tasks in each post pass) touch the file system at once: `min(5, max(2, P/4))` for P performance cores.
+- **file system width**: how many lanes (and how many tasks in each post pass) touch the file system at once: `max(2, min(5, C, P/2))` for P performance cores, C to a cluster.
 - **file-system tree (fs-tree)**: the volume's one B-tree of file records (inodes, directory entries, attributes, extents), sorted by file id and type.
 - **flags (BSD)**: an inode's flag word (`UF_` owner-settable, `SF_` root only): `UF_COMPRESSED`, `UF_IMMUTABLE`, `UF_HIDDEN`, and so on.
 - **fsync**: hands a file's dirty data to the drive; on macOS the drive may still hold it in a volatile cache.

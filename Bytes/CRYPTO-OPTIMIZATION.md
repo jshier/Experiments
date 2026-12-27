@@ -413,8 +413,7 @@ import Bytes
 import BytesCrypto
 
 let aead = AESGCM(key: key.span.bytes)          // 16, 24, or 32 bytes: the schedule and H (and H¹…H⁹), once
-var span = message.mutableSpan                  // message: [UInt8], or any memory you own
-var bytes = MutableRawSpan(mutating: &span)
+var bytes = message.mutableBytes                // message: [UInt8]
 let tag = aead.seal(&bytes, nonce: nonce.span.bytes, authenticating: header.span.bytes)   // InlineArray<16, UInt8>
 
 // … later, with the ciphertext in `bytes`:
@@ -574,8 +573,7 @@ never run the inverse cipher.
 ```swift
 let aes = AES(key: key.span.bytes)                                    // 16, 24, or 32 bytes
 var counter = AES.Counter(bigEndian64BitCounterIn: iv.span.bytes)     // CommonCrypto's kCCModeOptionCTR_BE
-var span = data.mutableSpan
-var bytes = MutableRawSpan(mutating: &span)
+var bytes = data.mutableBytes
 aes.counterMode(&bytes, counter: &counter)                            // encrypts and decrypts alike
 ```
 <!-- src: AES.swift doc comment, with the in-place form and the 64-bit layout; co-a's probe (examples.swift bytesCTR: equal to CommonCrypto's output for 1,000 bytes from a random IV and from an IV whose low word is 0xFFFF_FFFF_FFFF_FFFF) -->
@@ -682,8 +680,7 @@ var mac = HMAC<SHA256>(key: key.span.bytes)      // the padded key's two states,
 mac.update(message.span.bytes)
 var tag = InlineArray<32, UInt8>(repeating: 0)
 do {
-    var span = tag.mutableSpan
-    var bytes = MutableRawSpan(mutating: &span)
+    var bytes = tag.mutableBytes
     mac.finalize(into: &bytes)
 }
 let valid = constantTimeEquals(tag.span.bytes, received.span.bytes)
@@ -799,8 +796,7 @@ PBKDF2.deriveKey(SHA1.self, password: password.span.bytes, salt: salt.span.bytes
 
 // scrypt with caller-owned scratch memory: sized once, then nothing allocates per key.
 var scratch = [UInt8](repeating: 0, count: try Scrypt.scratchByteCount(cost: 1 << 14, blockSize: 8, parallelism: 1))
-var scratchSpan = scratch.mutableSpan
-var scratchBytes = MutableRawSpan(mutating: &scratchSpan)
+var scratchBytes = scratch.mutableBytes
 try Scrypt.deriveKey(password: password.span.bytes, salt: salt.span.bytes, cost: 1 << 14, blockSize: 8, parallelism: 1,
                      scratch: &scratchBytes, into: &derived)
 ```
@@ -1644,13 +1640,11 @@ shake.update(seed.span.bytes)
 var key = InlineArray<32, UInt8>(repeating: 0)
 var nonce = InlineArray<12, UInt8>(repeating: 0)
 do {
-    var span = key.mutableSpan
-    var bytes = MutableRawSpan(mutating: &span)
+    var bytes = key.mutableBytes
     shake.squeeze(into: &bytes)                         // the output's first 32 bytes
 }
 do {
-    var span = nonce.mutableSpan
-    var bytes = MutableRawSpan(mutating: &span)
+    var bytes = nonce.mutableBytes
     shake.squeeze(into: &bytes)                         // the 12 bytes after them
 }
 ```
@@ -5940,8 +5934,7 @@ and the TLS sealer runs its loop inside `do throws(TLSAlert)`, stores the alert,
 same when you call it:
 
 ```swift
-var span = message.mutableSpan
-var bytes = MutableRawSpan(mutating: &span)
+var bytes = message.mutableBytes
 do throws(BytesError) {
     try aead.open(&bytes, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
     // `message` now holds the plaintext.
@@ -6017,8 +6010,7 @@ serial result:
 
 ```swift
 let aead = AESGCM(key: key.span.bytes)
-var span = message.mutableSpan
-var bytes = MutableRawSpan(mutating: &span)
+var bytes = message.mutableBytes
 let tag = aead.seal(&bytes, nonce: nonce.span.bytes, authenticating: aad.span.bytes, lanes:
 ParallelCiphers.defaultLanes)
 ```

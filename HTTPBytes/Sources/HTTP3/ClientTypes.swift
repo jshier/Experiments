@@ -35,10 +35,17 @@ public struct HTTP3ClientOptions: Sendable, Hashable {
     public var maximumPendingReplyByteCount = 16 << 10
     /// The frames and streams that carry nothing (empty DATA, unknown types, GOAWAY, …) a server may send without progress
     /// between them: a response's head clears the count, and data either way lowers it, by 16 a frame and one more for
-    /// each 64 bytes. Past it, H3_EXCESSIVE_LOAD.
+    /// each 64 bytes, and time by one each tenth of a second (``HTTP3ClientConnection/passTime(to:)``). Past it, H3_EXCESSIVE_LOAD.
     public var maximumIdleFrameCount = 10_000
     /// The interim (1xx) responses before a final one.
     public var maximumInterimResponseCount = 100
+    /// SETTINGS_H3_DATAGRAM (RFC 9297): whether this end takes HTTP datagrams. The transport has to take QUIC's DATAGRAM frames then.
+    public var receivesDatagrams = false
+    /// Whether the server may open WebTransport streams, both ways and one, told by ``HTTP3ClientEvent/webTransportStream(_:)``. Without it one
+    /// that goes both ways is an error, and one that doesn't is refused.
+    public var acceptsWebTransportStreams = false
+    /// Settings of protocols over HTTP/3, sent after those above: at most eight, none of them HTTP/3's own, one of HTTP/2's (RFC 9114 §7.2.4.1), or there twice.
+    public var additionalSettings: [HTTP3Setting] = []
 
     public init() {}
 }
@@ -66,9 +73,12 @@ public enum HTTP3ClientEvent: ~Escapable {
     /// A response that waited for the server's encoder stream can go on: read its stream again, even if nothing new arrived on
     /// it.
     case unblocked(HTTP3StreamID)
-    /// A stream of the server's that says nothing to this client (an unknown or reserved type, RFC 9114 §6.2): ask the
-    /// transport to stop receiving on it, with the code.
+    /// A stream of the server's that says nothing to this client (an unknown or reserved type, RFC 9114 §6.2), or one of too many that are cut in their first
+    /// bytes: ask the transport to stop receiving on it, with the code (and, if it goes both ways, reset it), and give no more of it to the connection.
     case stopReceiving(HTTP3StreamID, HTTP3ErrorCode)
+    /// The server opened a stream for a WebTransport session, whose identifier has been read: what follows the bytes consumed is the session's, and so is the
+    /// stream from now on. Don't give any more of it to the connection.
+    case webTransportStream(HTTP3WebTransportStream)
     /// GOAWAY: no new requests. Those on streams before `firstRefused` go on; a ``reset(_:_:)`` follows for each other one.
     case goingAway(firstRefused: HTTP3StreamID)
     /// Nothing more in these bytes: write what ``HTTP3ClientConnection/nextSegment`` says waits, then wait for more.
@@ -137,6 +147,8 @@ public enum HTTP3OpenStreamError: Error, Sendable, Hashable {
     /// The field at this index has a name or value HTTP/3 doesn't allow, is a pseudo-header field, or is `host`
     /// (`authority` says it).
     case invalidField(at: Int)
+    /// The server doesn't allow extended CONNECT (RFC 9220), or hasn't said so yet (``HTTP3ClientConnection/hasPeerSettings``).
+    case extendedConnectUnsupported
     /// More fields than the server's SETTINGS_MAX_FIELD_SECTION_SIZE allows (RFC 9114 §4.2.2).
     case fieldSectionTooLarge
 }

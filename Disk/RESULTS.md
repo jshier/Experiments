@@ -13,6 +13,69 @@ swift package --traits SyscallCounting --scratch-path .build-syscalls --disable-
 Tools/bench-table Disk --metric 'wall|Disk syscalls|Malloc' syscalls disk-1
 ```
 
+## 2026-12-26, evening: extended attributes set by the writers (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 18.00; 7 to 25 from other builds during the runs)
+
+Attributes known when a file is planned (`Planner.file(… extendedAttributes:)`) are set on the descriptor the writer made the file with, not in the
+pass after the writers, which opened each file again (`ARCHITECTURE.md`). NativeZip, NativeAEA (`.aar`, `.xar`), NativeStuffIt, and NativeLha give
+theirs with the file; tar and cpio already had them before the data. Baselines: `items11-old`, `items11-new`, and their `-syscalls`.
+
+| `Extended attributes: 2,000 files x 3` | Before | After |
+|---|--:|--:|
+| Disk syscalls | 22,000 | **14,000** (4 a file fewer: the writer's `fstat`, for the pass to know the file by, and the pass's `openat`, `fstat`, `close`) |
+| Instructions | 4.03 G | 3.44 G (−15%) |
+| Mallocs (median) | 170 | 139 |
+| Wall, least and median of 4 alternated runs | 131, 141 ms | 116, 125 ms (−11%) |
+
+The other rows' system calls are the same, their mallocs the same or within each program's own spread (±4, more than one writer), and their
+instructions within 0.2% by the least of alternated runs (LZBITMAP small files −0.6%, +0.4% by the median: as far apart as two copies of the
+old program). **The same sources built in two folders gave programs 1–4% apart** in instructions (hard links 4%, every run), and in one folder
+the same: compare programs copied into one, beside their libraries.
+
+`unwrap extract`, the program before against after, alternated, 7 runs (21 for the two without attributes); the SDK's 6,649 items
+(`TestData/sdk-shaped`), whose only attribute is `com.apple.provenance`:
+
+| | Wall, least: before → after | CPU | Instructions |
+|---|--:|--:|--:|
+| ZIP (`ditto`, with attributes) | 412 → **324 ms** (−21%) | 1.55 → 1.28 s | 10.2 → 8.55 G |
+| `.tar.gz` (`tar`, with attributes) | 408 → **335 ms** (−18%) | 1.50 → 1.25 s | 10.3 → 8.54 G |
+| `.aar` (with attributes) | 428 → **392 ms** (−8%) | 1.57 → 1.44 s | 11.3 → 9.78 G |
+| ZIP (`zip`), none | 271 → 264 ms | 1.08 → 1.03 s | 7.01 → 7.01 G |
+| `.cpgz`, none | 267 → 266 ms | 1.03 → 1.03 s | 6.84 → 6.87 G |
+| 7z, none | 353 → 338 ms | 1.26 → 1.19 s | 8.44 → 8.44 G |
+
+An Apple Archive's attributes come after the file's data: a file whole in one buffer waits for them with its buffer held (as one across two waits
+for the rest of its data already); one across two buffers is planned at once and gets them after the writers, since holding both would need a buffer
+more than the smallest pools have.
+
+Two defects found on the way, both fixed (`WriterAttributeTests`): an archive's `com.apple.decmpfs` set on a file Disk had compressed replaced its
+contents, and an attribute that couldn't be set in the pass left the file without its mode, times, and flags. Two more from the review, both older than
+this (`KeptItemTests`): attributes given by path were set on the user's own file when it was kept, and a FIFO with attributes by path stopped the extraction for good. The fixes cost nothing: 14,000 system calls and 139 mallocs in that row still
+(files not made are what is noted, not those that are), and `thresholds check` is equal.
+
+## 2026-12-26: four file system lanes on the M1 Max (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3 at the start, 8 to 17 from the runs themselves)
+
+The lanes were a quarter of the performance cores, 2 to 5, fitted to the M3 Ultra; with fewer than 12 performance cores that's 2. Now half of them and at most one
+cluster's, 2 to 5: 4 here, 5 there as before, 2 still with 4 performance cores, which nobody has measured. `VolumeSlots.defaultWidth` follows (5 here, was 4: the passes' width).
+
+`unwrap extract --file-system-width 2` against `4`, nine alternated runs, wall ms, least and median; the SDK's `usr`, 19,734 items:
+
+| | 2 lanes | 4 | System CPU, 2 → 4 |
+|---|--:|--:|--:|
+| ZIP (`zip`) | 1,073, 1,108 | **833, 945** (−22%, −15%) | 2.11 → 2.90 s |
+| ZIP (`ditto`, with attributes) | 1,364, 1,506 | **1,270, 1,384** (−7%, −8%) | 3.25 → 4.26 s |
+| `.tar.gz` | 1,412, 1,530 | **1,307, 1,394** (−7%, −9%) | 3.37 → 4.36 s |
+| 7z, Zstandard, 3,000 files | 194, 213 | **156, 183** (−20%, −14%) | 0.34 → 0.53 s |
+| ZIP of 12 large files; 7z of 3 stored ones | 80; 35 | 79; 35 | the same |
+| `.tar.gz`, every file compressed (LZFSE), 7 runs | 1,892, 2,009 | **1,654, 1,706** (−13%, −15%) | 4.65 → 5.73 s |
+| `silesia.tar`, the same | 206, 220 | 203, 213 | the same |
+| Two at once in one process, 7 runs: both small-file ZIPs | 2,067, 2,190 | **1,629, 1,786** (−21%, −18%) | 4.13 → 5.58 s |
+| … a small-file ZIP and a large-file one | 1,074, 1,106 | **829, 915** (−23%, −17%) | 2.03 → 2.82 s |
+| Two processes at once: a small-file ZIP and a large-file one | 1,120, 1,179 | **911, 994** (−19%, −16%) | 2.10 → 2.98 s |
+| Two processes at once: both small-file ZIPs | **2,208, 2,360** | 2,470, 2,589 (+12%, +10%) | 7.75 → 11.12 s |
+
+**Two processes that both create many small files are slower with four lanes each**: eight threads creating files on one volume, past the peak of about 4 (`APFS.md`). Within one
+process `VolumeSlots` holds all extractions to 5 at once.
+
 ## 2026-12-25: classic Mac dates without `mktime` (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7–17 from another agent: counts only)
 
 `LocalTimeConverter` (`LocalTimes.swift`) reads wall-clock seconds in the zone and keeps the zone's period around the last one: what

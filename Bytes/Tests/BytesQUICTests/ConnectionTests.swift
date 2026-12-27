@@ -264,7 +264,7 @@ struct ConnectionTests {
         _ = link.client.write(([1] as [UInt8]).span.bytes, to: second)
         link.server.inject([0x04, 4, 0x41, 0x0B, 0])
         link.server.inject([0x05, 4, 0x41, 0x0A])
-        #expect(link.run { $0.events.contains(.streamReset(second, 0x10B)) && $0.events.contains(.streamStopped(second, 0x10A)) })
+        #expect(link.run { $0.events.contains(.streamReset(second, code: 0x10B, finalSize: 0)) && $0.events.contains(.streamStopped(second, code: 0x10A, finalSize: 1)) })
         #expect(link.run { $0.server.streams[4]?.resetCode == 0x10A })
         #expect(transfer(link, upload: 10, download: 10, streams: 1))
         #expect(link.client.error == nil && link.server.violations.isEmpty)
@@ -285,7 +285,7 @@ struct ConnectionTests {
             #expect(link.run { $0.client.readableByteCount(of: id) == 4000 }, "\(round)")
             if round % 3 == 2 {
                 link.server.inject([0x04] + varint(id.rawValue) + [0] + varint(4000))
-                #expect(link.run { $0.events.last == .streamReset(id, 0) }, "\(round)")
+                #expect(link.run { $0.events.last == .streamReset(id, code: 0, finalSize: 4000) }, "\(round)")
             } else {
                 link.client.stopReceiving(id, code: 1)
             }

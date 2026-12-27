@@ -697,10 +697,18 @@ public struct ZipExtractor: ~Copyable {
         observer.onEvent?(.extracting(entry, path: relativePath(range)))
         let contents = ZipContentSource.Contents(job: job, entry: Int32(index))
         try await rethrowingAsync(as: { ZipError($0) }) { () async throws(DiskError) in
+            guard let appleDouble else {
+                try await planner.file(entryPath, size: Int(clamping: entry.uncompressedSize), contents: contents, metadata: metadata, tag: tag)
+                return
+            }
+            // Its attributes go with it, for its writer; an ACL is set after the writers.
+            let accessControlList = appleDouble.accessControlList
             let token = try await planner.file(
-                entryPath, size: Int(clamping: entry.uncompressedSize), contents: contents, metadata: metadata, attachments: appleDouble != nil, tag: tag
+                entryPath, size: Int(clamping: entry.uncompressedSize), contents: contents, metadata: metadata,
+                attachments: !accessControlList.isEmpty, extendedAttributes: appleDouble.attributes.bytes.span.bytes, tag: tag
             )
-            if let appleDouble { try Self.attach(appleDouble, to: token, in: &planner) }
+            // (An entry that failed, collected and not thrown, has nothing to add to.)
+            if !accessControlList.isEmpty, token != .none { try planner.addAccessControlList(accessControlList.span.bytes, to: token) }
         }
         return true
     }
@@ -727,7 +735,7 @@ public struct ZipExtractor: ~Copyable {
         try rethrowing(as: ZipError.init, from: bytes) { bytes throws(DiskError) in try EntryPath(validating: bytes) }
     }
 
-    /// Gives a planned entry its AppleDouble file's attributes and ACL (Disk sets them after the writers).
+    /// Gives a planned folder or link its AppleDouble file's attributes and ACL (Disk sets them after the writers).
     private static func attach(_ appleDouble: AppleDouble, to token: EntryToken, in planner: inout Planner<ZipContentSource>) throws(DiskError) {
         // An entry that failed (collected, not thrown) has nothing to add to.
         guard token != .none else { return }

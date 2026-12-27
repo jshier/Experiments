@@ -79,17 +79,17 @@ package extension TestSettings {
     var message: JSONValue {
         var object = JSONObject()
         func flag(_ name: String, _ isSet: Bool) { if isSet { object.append(name, true) } }
-        func number(_ name: String, _ value: Int) { if value != 0 { object.append(name, .integer(Int64(value))) } }
+        func number(_ name: String, _ value: Int) { if value != 0 { object.append(name, value) } }
         func text(_ name: String, _ value: String?) { if let value { object.append(name, .string(value)) } }
 
         object.append(isDatagrams ? "udp" : "tcp", true)
-        object.append("omit", .integer(Int64(omission)))
-        object.append("time", .integer(Int64(duration)))
-        object.append("num", .integer(Int64(byteCount)))
-        object.append("blockcount", .integer(Int64(blockCount)))
+        object.append("omit", omission)
+        object.append("time", duration)
+        object.append("num", byteCount)
+        object.append("blockcount", blockCount)
         number("MSS", segmentByteCount)
         flag("nodelay", hasNoDelay)
-        object.append("parallel", .integer(Int64(streamCount)))
+        object.append("parallel", streamCount)
         flag("reverse", direction == .reverse)
         flag("bidirectional", direction == .bidirectional)
         number("window", windowByteCount)
@@ -100,11 +100,11 @@ package extension TestSettings {
         number("burst", burst)
         if isDatagrams {
             // (Linux's offloads: what the other end may do with them is up to it.)
-            let offloads: Int64 = usesSegmentationOffload ? 1 : 0
-            object.append("gso", .integer(offloads))
-            object.append("gso_dg_size", .integer(usesSegmentationOffload ? Int64(blockByteCount) : 0))
-            object.append("gso_bf_size", .integer(usesSegmentationOffload && blockByteCount > 0 ? Int64(min(65507 / blockByteCount, 64) * blockByteCount) : 65507))
-            object.append("gro", .integer(offloads))
+            let offloads = usesSegmentationOffload ? 1 : 0
+            object.append("gso", offloads)
+            object.append("gso_dg_size", usesSegmentationOffload ? blockByteCount : 0)
+            object.append("gso_bf_size", usesSegmentationOffload && blockByteCount > 0 ? min(65507 / blockByteCount, 64) * blockByteCount : 65507)
+            object.append("gro", offloads)
             object.append("gro_bf_size", 65507)
         }
         number("TOS", trafficClass)
@@ -131,7 +131,7 @@ package extension TestSettings {
         var failure: TestFailure.Code?
         func isSet(_ name: String) -> Bool { message[name]?.bool == true }
         func number(_ name: String, in range: ClosedRange<Int64>, _ code: TestFailure.Code) -> Int? {
-            guard let value = message[name]?.wholeNumber else { return nil }
+            guard let value = message[name]?.integer else { return nil }
             guard range.contains(value) else {
                 failure = code
                 return nil
@@ -146,7 +146,7 @@ package extension TestSettings {
         if isSet("sctp") { failure = .noSCTP }
         omission = number("omit", in: 0...Int64(Limits.omission), .omission) ?? 0
         // (No `affinity` here: a client that asks for a core is told so.)
-        if message["server_affinity"]?.wholeNumber != nil { failure = .affinity }
+        if message["server_affinity"]?.integer != nil { failure = .affinity }
         duration = number("time", in: 0...Int64(Limits.duration), .duration) ?? duration
         byteCount = number("num", in: any, .receivingParameters) ?? 0
         blockCount = number("blockcount", in: any, .receivingParameters) ?? 0
@@ -170,12 +170,12 @@ package extension TestSettings {
         title = message["title"]?.string
         extraData = message["extra_data"]?.string
         congestion = message["congestion"]?.string
-        getsServerOutput = message["get_server_output"]?.wholeNumber != nil
-        uses64BitCounters = message["udp_counters_64bit"]?.wholeNumber != nil
-        repeatsPayload = message["repeating_payload"]?.wholeNumber != nil
-        isZeroCopy = message["zerocopy"]?.wholeNumber ?? 0 != 0
-        doesNotFragment = message["dont_fragment"]?.wholeNumber ?? 0 != 0
-        skipsReceiveCopy = message["skip_rx_copy"]?.wholeNumber ?? 0 != 0
+        getsServerOutput = message["get_server_output"]?.integer != nil
+        uses64BitCounters = message["udp_counters_64bit"]?.integer != nil
+        repeatsPayload = message["repeating_payload"]?.integer != nil
+        isZeroCopy = message["zerocopy"]?.integer ?? 0 != 0
+        doesNotFragment = message["dont_fragment"]?.integer ?? 0 != 0
+        skipsReceiveCopy = message["skip_rx_copy"]?.integer ?? 0 != 0
         authorizationToken = message["authtoken"]?.string
 
         if !isDatagrams, blockByteCount == 0 { throw TestFailure(.blockSize) }
@@ -193,25 +193,5 @@ package extension TestSettings {
         if maximumDuration > 0, duration + omission > maximumDuration || duration == 0 { failure = .durationExceedsServers }
         if maximumRate > 0, totalRate > maximumRate || Self.total(pacingRate, totalStreamCount) > maximumRate { failure = .totalRate }
         if let failure { throw TestFailure(failure) }
-    }
-}
-
-package extension JSONValue {
-    /// A number as cJSON gives it for an integer: cut to a whole one, within 64 bits.
-    var wholeNumber: Int64? {
-        switch self {
-        case let .integer(value): value
-        case let .double(value): value.isNaN ? 0 : value >= 0x1p63 ? .max : value <= -0x1p63 ? .min : Int64(value)
-        default: nil
-        }
-    }
-
-    /// A number of either kind.
-    var number: Double? {
-        switch self {
-        case let .integer(value): Double(value)
-        case let .double(value): value
-        default: nil
-        }
     }
 }

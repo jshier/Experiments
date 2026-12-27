@@ -6,7 +6,8 @@
 # Output, tab-separated: area, item, status, detail (version, path, or how to install). Status:
 #   ok       there and usable
 #   error    required and missing or wrong (Command Line Tools selected instead of Xcode, Instruments without
-#            templates, a yq that isn't mikefarah's, a generator's dependency, an invalid toolchain registry)
+#            templates, a yq that isn't mikefarah's, a generator's dependency, an invalid toolchain registry, a package's
+#            missing mirror for swift-argument-parser)
 #   missing  optional and not there (with how to install it)
 #   off      there but not running (Binary Ninja's MCP server)
 #   note     for information
@@ -77,7 +78,10 @@ if have jq; then
     if registry="$("$TOOLS_DIR/toolchain" list 2>&1)"; then
         while IFS=$'\t' read -r name status id users source; do
             case "$status" in
-                missing) row swift "toolchain $name" missing "needed by ${users:-nothing}: Tools/toolchain install $name ($source)" ;;
+                missing)
+                    if [[ "$users" == - ]]; then needed="no package needs it"; else needed="needed by $users"; fi
+                    row swift "toolchain $name" missing "$needed: Tools/toolchain install $name ($source)"
+                    ;;
                 broken) row swift "toolchain $name" note "broken: $source" ;;
                 unregistered) row swift "toolchain $name" note "not in Tools/toolchains.json; if a package needs it: $source" ;;
             esac
@@ -152,6 +156,56 @@ required generators aa aa "macOS's /usr/bin/aa (Apple Archive) — archive-cover
 required generators aea aea "macOS's /usr/bin/aea — archive-coverage, nativeaea-synthetic"
 required generators gtar gtar "brew install gnu-tar — tar-sparse, and compare-cli's small set"
 required generators tnef tnef "brew install tnef — tnef-samples, and compare-cli's small set"
+
+# The packages that build on the fork of swift-argument-parser ask for a branch only it has, through a SwiftPM mirror in
+# .swiftpm, which isn't checked in: on a new clone they don't resolve (NativeArchives/ARCHITECTURE.md, "The
+# argument-parser branch"). Those are the manifests that name the parser by branch, and the ones that reach such a package
+# by path: SwiftPM reads the mirrors of the package it builds, not of its dependencies.
+parser=https://github.com/apple/swift-argument-parser
+if have jq; then
+    mirrored=0 forks=''
+    while read -r package branch; do
+        mirrors="$EXPERIMENTS_DIR/$package/.swiftpm/configuration/mirrors.json" problem='' fork=''
+        for original in "$parser" "$parser.git"; do
+            mirror="$(jq -r --arg original "$original" '[.object[]? | select(.original == $original) | .mirror][0] // empty' "$mirrors" 2> /dev/null || true)"
+            if [[ -z "$mirror" ]]; then
+                problem="no mirror for $original"
+            elif [[ "$mirror" == /* ]] && ! git -C "$mirror" show-ref --verify --quiet "refs/heads/$branch" 2> /dev/null; then
+                problem="its mirror for $original, $mirror, isn't a repository with a branch $branch"
+            else
+                fork="$mirror"
+                continue
+            fi
+            break
+        done
+        if [[ -n "$problem" ]]; then
+            row packages "$package" error "$problem: it doesn't resolve. In it, once with URL $parser and once with $parser.git: swift package config set-mirror --original URL --mirror ~/Code/swift-argument-parser (the fork)"
+        else
+            mirrored=$((mirrored + 1))
+            [[ "$forks" == *"$fork"* ]] || forks+=" $fork"
+        fi
+    done < <(perl -MCwd=realpath -e '
+        chdir shift or exit;
+        my (%branch, %paths);
+        for my $manifest (glob "*/Package.swift */Benchmarks/Package.swift") {
+            open my $file, "<", $manifest or next;
+            my $text = join "", grep { !m{^\s*//} } <$file>;
+            (my $package = $manifest) =~ s{/Package\.swift$}{};
+            $branch{$package} = $1 if $text =~ /\.package\(\s*url:\s*"[^"]*\/swift-argument-parser(?:\.git)?"\s*,\s*branch:\s*"([^"]+)"/;
+            $paths{$package} = [map { realpath("$package/$_") // () } $text =~ /\.package\((?:\s*name:\s*"[^"]*"\s*,)?\s*path:\s*"([^"]+)"/g];
+        }
+        my %package = map { realpath($_) => $_ } keys %paths;
+        my $found = 1;
+        while ($found) {
+            $found = 0;
+            for my $package (grep { !$branch{$_} } keys %paths) {
+                my ($through) = grep { defined && $branch{$_} } map { $package{$_} } @{$paths{$package}};
+                ($branch{$package}, $found) = ($branch{$through}, 1) if defined $through;
+            }
+        }
+        print "$_ $branch{$_}\n" for sort keys %branch;' "$EXPERIMENTS_DIR")
+    [[ $mirrored -eq 0 ]] || row packages "argument-parser mirrors" ok "$mirrored packages through$forks"
+fi
 
 # Homebrew
 if have brew; then

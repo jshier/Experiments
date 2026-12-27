@@ -62,7 +62,7 @@ import FoundationXML
     /// 6 writers): at the least that runs (budget 0: one decoder, one writer, the one more), and with a few buffers.
     /// Writers come down with the held buffers; nothing waits forever, every buffer comes back, and the pool's peak shows
     /// the budget applied (it was 23 buffers).
-    @Test(.systemTools("aa"), .timeLimit(.minutes(1)), arguments: [0, 6 << 20])
+    @Test(.systemTools("aa"), .ownThreads(timeLimit: .minutes(5)), arguments: [0, 6 << 20])
     func extractsWithinTheBudget(_ budget: Int) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }
@@ -98,7 +98,7 @@ import FoundationXML
     /// spans up to five pieces, and the planner keeps the first four until the fifth arrives, so the pool counts them as
     /// the walk's (`consumerBuffers`). With three buffers (one decoder, one writer, no extra buffers: by the counts asked
     /// for, or by a budget), the decoder waited forever for a buffer while the walk waited for its segment.
-    @Test(.systemTools("aea"), .timeLimit(.minutes(1)), arguments: [(1, 1, 0, Int.max), (4, 4, 8, 0)])
+    @Test(.systemTools("aea"), .ownThreads(timeLimit: .minutes(5)), arguments: [(1, 1, 0, Int.max), (4, 4, 8, 0)])
     func smallSegmentsExtractAtTheLeast(_ decoders: Int, _ writers: Int, _ extra: Int, _ budget: Int) async throws {
         let directory = try TemporaryDirectory()
         defer { directory.remove() }

@@ -41,7 +41,7 @@ struct HostileDatagramTests {
     ]
 
     private static func message(_ value: JSONValue) -> [UInt8] {
-        let text = value.text(.compact)
+        let text = value.json()
         return (0..<4).map { UInt8(truncatingIfNeeded: text.count >> (24 - 8 * $0)) } + text
     }
 
@@ -84,8 +84,17 @@ struct HostileDatagramTests {
         return SocketAddress.loopback(v6: false, port: port).bind(own.descriptor) ? own : nil
     }
 
+    /// One port for both, had and not only looked for: between a look and a `bind` somebody else can take it.
+    private static func listeners() -> (connections: Socket, datagrams: Socket)? {
+        for _ in 0..<100 {
+            guard let port = Socket.freePort().map(UInt16.init) else { return nil }
+            if let connections = Socket.bound(SOCK_STREAM, port: port), let datagrams = datagramListener(port) { return (connections, datagrams) }
+        }
+        return nil
+    }
+
     @Test(arguments: [[], ["-J"]] as [[String]]) func `to a client`(arguments: [String]) throws {
-        let port = try UInt16(#require(Socket.freePort())), listener = try #require(Socket.bound(SOCK_STREAM, port: port)), datagrams = try #require(Self.datagramListener(port))
+        let (listener, datagrams) = try #require(Self.listeners()), port = listener.port
         #expect(listen(listener.descriptor, 8) == 0)
         // (As much as is asked for is there with the first datagram.)
         let client = try Program(#require(Programs.swerf), ["-c", "127.0.0.1", "-p", "\(port)", "-u", "-R", "-P", "2", "-l", "1000", "-n", "2000", "--udp-counters-64bit"] + arguments)

@@ -51,14 +51,12 @@ import CommonCrypto
         for index in 0..<(bounds.count - 1) {
             var piece = Array(ciphertext[bounds[index]..<bounds[index + 1]])
             if inPlace {
-                var span = piece.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = piece.mutableBytes
                 decryptor.decrypt(&raw)
                 output += piece
             } else {
                 var plaintext = [UInt8](repeating: 0xEE, count: piece.count + 16)
-                var span = plaintext.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = plaintext.mutableBytes
                 decryptor.decrypt(piece.span.bytes, into: &raw)
                 #expect(plaintext[piece.count...].allSatisfy { $0 == 0xEE }, "wrote past the input's length")
                 output += plaintext[..<piece.count]
@@ -228,16 +226,14 @@ import CommonCrypto
         await #expect(processExitsWith: .failure) {
             var decryptor = AES.CBCDecryptor(key: [UInt8](repeating: 1, count: 16).span.bytes, iv: SIMD16<UInt8>())
             var bytes = [UInt8](repeating: 0, count: 17)
-            var span = bytes.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = bytes.mutableBytes
             decryptor.decrypt(&raw)
         }
         await #expect(processExitsWith: .failure) {
             var decryptor = AES.CBCDecryptor(key: [UInt8](repeating: 1, count: 16).span.bytes, iv: SIMD16<UInt8>())
             let input = [UInt8](repeating: 0, count: 32)
             var output = [UInt8](repeating: 0, count: 16)
-            var span = output.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = output.mutableBytes
             decryptor.decrypt(input.span.bytes, into: &raw)
         }
         await #expect(processExitsWith: .failure) {

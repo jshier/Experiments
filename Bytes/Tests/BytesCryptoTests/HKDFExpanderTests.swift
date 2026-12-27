@@ -10,8 +10,7 @@ import Testing
 /// `expander`'s output for `info`, `count` bytes.
 func expanded<H: BytesCrypto.HashFunction>(_ expander: BytesCrypto.HKDF<H>.Expander, info: [UInt8], count: Int) -> [UInt8] {
     var output = [UInt8](repeating: 0, count: count)
-    var span = output.mutableSpan
-    var raw = MutableRawSpan(mutating: &span)
+    var raw = output.mutableBytes
     expander.expand(info: info.span.bytes, into: &raw)
     return output
 }
@@ -34,15 +33,13 @@ func expanded<H: BytesCrypto.HashFunction>(_ expander: BytesCrypto.HKDF<H>.Expan
         let ikm = rng.bytes(40), salt = rng.bytes(H.digestByteCount)
         let expander = HKDF<H>.Expander(salt: salt.span.bytes, inputKeyMaterial: ikm.span.bytes)
         var prk = [UInt8](repeating: 0, count: H.digestByteCount)
-        var prkSpan = prk.mutableSpan
-        var prkRaw = MutableRawSpan(mutating: &prkSpan)
+        var prkRaw = prk.mutableBytes
         HKDF<H>.extract(salt: salt.span.bytes, inputKeyMaterial: ikm.span.bytes, into: &prkRaw)
         for (index, count) in [0, 1, 12, 16, 32, 33, 48, 64, 65, 100, 255 * H.digestByteCount].enumerated() {
             let info = rng.bytes(index * 7)
             let output = expanded(expander, info: info, count: count)
             var fresh = [UInt8](repeating: 0, count: count)
-            var freshSpan = fresh.mutableSpan
-            var freshRaw = MutableRawSpan(mutating: &freshSpan)
+            var freshRaw = fresh.mutableBytes
             HKDF<H>.expand(pseudorandomKey: prk.span.bytes, info: info.span.bytes, into: &freshRaw)
             #expect(output == fresh, "\(H.self), \(count) bytes")
             guard count > 0 else { continue }
@@ -93,16 +90,14 @@ func expanded<H: BytesCrypto.HashFunction>(_ expander: BytesCrypto.HKDF<H>.Expan
         let secret = TLSSecret(secretBytes.span.bytes, suite: suite)
         for count in [12, 32, 100] {
             var output = [UInt8](repeating: 0, count: count)
-            var span = output.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = output.mutableBytes
             secret.expandLabel(Self.longestLabel, context: context.span.bytes, into: &raw)
 
             let label = Array("tls13 ".utf8) + Array(String(describing: Self.longestLabel).utf8)
             let info = [UInt8(count >> 8), UInt8(count & 0xFF), UInt8(label.count)] + label + [UInt8(context.count)] + context
             #expect(info.count == 2 + 1 + 255 + 1 + 255)
             var expected = [UInt8](repeating: 0, count: count)
-            var expectedSpan = expected.mutableSpan
-            var expectedRaw = MutableRawSpan(mutating: &expectedSpan)
+            var expectedRaw = expected.mutableBytes
             switch suite {
             case .aes256GCMSHA384:
                 HKDF<BytesCrypto.SHA384>.expand(pseudorandomKey: secretBytes.span.bytes, info: info.span.bytes, into: &expectedRaw)
@@ -120,12 +115,10 @@ func expanded<H: BytesCrypto.HashFunction>(_ expander: BytesCrypto.HKDF<H>.Expan
         let secret = TLSSecret(rng.bytes(suite.hashByteCount).span.bytes, suite: suite)
         let keys = TLSTrafficKeys(secret: secret)
         var key = [UInt8](repeating: 0, count: suite.keyByteCount)
-        var keySpan = key.mutableSpan
-        var keyRaw = MutableRawSpan(mutating: &keySpan)
+        var keyRaw = key.mutableBytes
         secret.expandLabel("key", context: RawSpan(), into: &keyRaw)
         var iv = [UInt8](repeating: 0, count: 12)
-        var ivSpan = iv.mutableSpan
-        var ivRaw = MutableRawSpan(mutating: &ivSpan)
+        var ivRaw = iv.mutableBytes
         secret.expandLabel("iv", context: RawSpan(), into: &ivRaw)
         #expect(Array(keys.key.array.prefix(suite.keyByteCount)) == key)
         #expect(keys.iv.array == iv)

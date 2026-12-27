@@ -50,7 +50,7 @@ struct HTTP3ClientFixture: ~Copyable {
                 case let .field(_, field): count &+= field.value.byteCount
                 case let .data(_, data): count &+= data.byteCount
                 case .end: ended = true
-                case .reset, .goingAway, .stopReceiving: return (false, -1)
+                case .reset, .goingAway, .stopReceiving, .webTransportStream: return (false, -1)
                 case .head, .headEnd, .trailers, .unblocked: break
                 case .needsMore: return (ended, count)
                 }

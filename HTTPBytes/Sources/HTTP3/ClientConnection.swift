@@ -141,6 +141,7 @@ public struct HTTP3ClientConnection: ~Copyable {
         var remainingContent = -1
         var interimCount = 0
         var isHead = false
+        /// Whether the request is a CONNECT; from the final head on, whether the server accepted it: nothing but DATA comes on it then (RFC 9114 §4.4).
         var isConnect = false
         /// Whether the request's end was asked for.
         var hasSentEnd = false
@@ -183,12 +184,20 @@ public struct HTTP3ClientConnection: ~Copyable {
             case decoder
             /// The transport was asked to stop it.
             case unwanted
+            /// A WebTransport session's, whose identifier hasn't arrived.
+            case webTransport
+
+            var isCritical: Bool { self == .control || self == .encoder || self == .decoder }
         }
 
         let id: UInt64
         var kind = Kind.unidentified
         /// Its type, or the control stream's frame header.
         var header = HTTP3PartialHeader()
+        /// How many of a WebTransport stream's bytes came: at most 16.
+        var byteCount: UInt8 = 0
+        /// What the server stopped it with, if it goes both ways and did before its session was known.
+        var stopCode: HTTP3ErrorCode?
     }
 
     /// An event's parts, before they become views.
@@ -196,16 +205,19 @@ public struct HTTP3ClientConnection: ~Copyable {
         case proceed
         case needsMore
         case data(Range<Int>)
+        case trailers
         case end
         case reset(HTTP3StreamID, HTTP3StreamReset)
         case unblocked(HTTP3StreamID)
         case stopReceiving(HTTP3ErrorCode)
+        /// It's in `openedStream`: here it would make every step larger, which each exchange pays for.
+        case webTransport
         case goingAway(HTTP3StreamID)
     }
 
     /// The largest frame on the control stream: SETTINGS of a thousand entries.
     static let maximumControlFrameSize = 16 << 10
-    /// The most streams of the server's remembered as unwanted, or not yet identified.
+    /// The most streams of the server's remembered as unwanted, or not yet identified. (Its three critical ones have a place whatever there is.)
     static let maximumPeerStreamCount = 32
 
     public let options: HTTP3ClientOptions
@@ -236,10 +248,11 @@ public struct HTTP3ClientConnection: ~Copyable {
     var encoderInstructions: ByteBuffer
     var decoderInstructions = ByteBuffer(capacity: 64)
 
-    /// The field section being decoded, of the stream in `sectionSlot`; whether there is one.
+    /// The field section being decoded, of the stream `sectionStream` in `sectionSlot`; whether there is one.
     var section = ByteBuffer(capacity: 1_024)
     var sectionSlot = 0
-    var isDecoding = false
+    var sectionStream: UInt64 = 0
+    @usableFromInline var isDecoding = false
     var response = HTTPResponseSection(isTrailers: false)
 
     /// The first stream the server won't process, from GOAWAY.
@@ -249,6 +262,11 @@ public struct HTTP3ClientConnection: ~Copyable {
     /// Whether this end sent GOAWAY.
     var isClosing = false
     var idleFrameCount = 0
+    /// The last stream given to its WebTransport session.
+    var openedStream = HTTP3WebTransportStream(id: HTTP3StreamID(0), session: HTTP3StreamID(0), headerByteCount: 0)
+    /// When time was last counted, since the clock's epoch. (A `Duration`, which is frozen; an `Instant` isn't, and one here would leave the whole
+    /// connection's layout to be asked for at run time.)
+    var lastTime: Duration?
 
     var control: Output
     var encoderOutput: Output
@@ -264,6 +282,8 @@ public struct HTTP3ClientConnection: ~Copyable {
     public init(control: HTTP3StreamID, encoder: HTTP3StreamID, decoder: HTTP3StreamID, options: HTTP3ClientOptions = HTTP3ClientOptions()) {
         precondition([control, encoder, decoder].allSatisfy { $0.rawValue & 3 == 2 } && control != encoder && encoder != decoder && control != decoder,
                      "the connection's own streams are three unidirectional ones the client opened")
+        precondition(options.additionalSettings.count <= 8, "at most eight settings beside HTTP/3's own")
+        precondition(Self.areDistinct(options.additionalSettings), "a setting that's HTTP/3's own, one of HTTP/2's, or there twice: H3_SETTINGS_ERROR")
         self.options = options
         self.decoder = QPACKDecoder(maximumTableCapacity: options.tableCapacity, maximumBlockedStreams: options.maximumBlockedStreams,
                                     maximumFieldSectionSize: options.maximumFieldSectionSize)
@@ -275,19 +295,41 @@ public struct HTTP3ClientConnection: ~Copyable {
         decoderOutput = Output(id: decoder.rawValue, capacity: 256)
         streams.reserveCapacity(4)
         peerStreams.reserveCapacity(4)
+        // HTTP/3's own settings, then a WebTransport session's: one frame, a setting at a time.
+        let additional = (options.receivesDatagrams ? [HTTP3Setting(.h3Datagram, 1)] : []) + options.additionalSettings
+        let additionalByteCount = additional.reduce(0) { byteCount, setting in
+            guard let id = QUICVarint().byteCount(of: setting.id.rawValue), let value = QUICVarint().byteCount(of: setting.value) else {
+                preconditionFailure("a setting's identifier and value have at most 62 bits")
+            }
+            return byteCount + id + value
+        }
         Self.append(to: &self.control.bytes) { writer throws(BytesError) in
             try writer.write(HTTP3UnidirectionalStreamType.control.rawValue, as: .quic)
             try HTTP3FrameWriter.writeSettings([
                 (.qpackMaxTableCapacity, UInt64(options.tableCapacity)),
                 (.maxFieldSectionSize, UInt64(options.maximumFieldSectionSize)),
                 (.qpackBlockedStreams, UInt64(options.maximumBlockedStreams)),
-            ], to: &writer)
+            ], followedBy: additionalByteCount, to: &writer)
+        }
+        for setting in additional {
+            Self.append(to: &self.control.bytes) { writer throws(BytesError) in
+                try writer.write(setting.id.rawValue, as: .quic)
+                try writer.write(setting.value, as: .quic)
+            }
         }
         Self.append(to: &encoderOutput.bytes) { writer throws(BytesError) in
             try writer.write(HTTP3UnidirectionalStreamType.qpackEncoder.rawValue, as: .quic)
         }
         Self.append(to: &decoderOutput.bytes) { writer throws(BytesError) in
             try writer.write(HTTP3UnidirectionalStreamType.qpackDecoder.rawValue, as: .quic)
+        }
+    }
+
+    /// Whether settings can go beside those the connection sends itself (RFC 9114 §7.2.4: none twice, and none of HTTP/2's).
+    private static func areDistinct(_ settings: [HTTP3Setting]) -> Bool {
+        settings.indices.allSatisfy { index in
+            let id = settings[index].id
+            return id.rawValue > 8 && id != .h3Datagram && !settings[..<index].contains { $0.id == id }
         }
     }
 
@@ -317,10 +359,41 @@ public struct HTTP3ClientConnection: ~Copyable {
               authority.byteCount > 0 || !scheme.equalsIgnoringASCIICase("https") && !scheme.equalsIgnoringASCIICase("http") else {
             throw .invalidRequest
         }
+        try open(stream, method: method, protocolName: RawSpan(), scheme: scheme, authority: authority, path: path, fields: fields, isConnect: isConnect,
+                 endStream: endStream)
+    }
+
+    /// Queues an extended CONNECT on a stream, for another protocol (RFC 9220): WebSocket's `websocket`, or WebTransport's. If the response is a 2xx, the
+    /// stream's data both ways is the protocol's; any other is a response like any.
+    ///
+    /// - Parameters:
+    ///   - stream: As ``openStream(_:method:scheme:authority:path:fields:endStream:)``'s.
+    ///   - name: The protocol, for `:protocol`.
+    ///   - scheme: `https` or `http`, whatever scheme the protocol has of its own (`wss`).
+    ///   - authority: The host, and the port unless it's the scheme's.
+    /// - Throws: ``HTTP3OpenStreamError/extendedConnectUnsupported`` unless this connection's settings have come and allow it (remembered ones don't count: never in early
+    ///   data); otherwise as `openStream`.
+    public mutating func openTunnel(_ stream: HTTP3StreamID, protocol name: RawSpan, scheme: RawSpan, authority: RawSpan, path: RawSpan,
+                                    fields: borrowing HTTPFieldStore) throws(HTTP3OpenStreamError) {
+        precondition(stream.isRequest, "a request goes on a bidirectional stream the client opened")
+        guard !isClosingOrFailed else { throw .connectionClosing }
+        guard hasPeerSettings, peerSettings.enableConnectProtocol else { throw .extendedConnectUnsupported }
+        guard HTTPRequestRules.isValid(protocolName: name, scheme: scheme, authority: authority, path: path) else { throw .invalidRequest }
+        try open(stream, method: ("CONNECT" as StaticString).bytes, protocolName: name, scheme: scheme, authority: authority, path: path, fields: fields,
+                 isConnect: true, endStream: false)
+    }
+
+    /// Queues a request's head, judged but for its fields.
+    @inline(__always)
+    private mutating func open(_ stream: HTTP3StreamID, method: RawSpan, protocolName: RawSpan, scheme: RawSpan, authority: RawSpan, path: RawSpan,
+                               fields: borrowing HTTPFieldStore, isConnect: Bool, endStream: Bool) throws(HTTP3OpenStreamError) {
         if let index = HTTPRequestRules.firstInvalidField(in: fields) { throw .invalidField(at: index) }
-        let byteCount = method.byteCount + scheme.byteCount + authority.byteCount + path.byteCount + fields.byteCount
-        // The four pseudo-header fields' names are 29 bytes.
-        if let limit = peerSettings.maxFieldSectionSize, UInt64(byteCount + 29 + 32 * (fields.count + 4)) > limit { throw .fieldSectionTooLarge }
+        let byteCount = method.byteCount + protocolName.byteCount + scheme.byteCount + authority.byteCount + path.byteCount + fields.byteCount
+        // The four pseudo-header fields' names are 29 bytes; `:protocol` is another 9.
+        let protocolByteCount = protocolName.byteCount > 0 ? 9 + 32 : 0
+        if let limit = peerSettings.maxFieldSectionSize, UInt64(byteCount + 29 + protocolByteCount + 32 * (fields.count + 4)) > limit {
+            throw .fieldSectionTooLarge
+        }
 
         precondition(slot(of: stream.rawValue) == nil, "a stream carries one request")
         let slot = takeSlot(for: stream.rawValue)
@@ -328,12 +401,20 @@ public struct HTTP3ClientConnection: ~Copyable {
         streams[slot].isConnect = isConnect
         streams[slot].hasSentEnd = endStream
         // No string is written longer than it is, and no integer in more than six bytes, three to a field; and the prefix.
-        let bound = byteCount + 18 * (fields.count + 4) + 20
+        let bound = byteCount + 18 * (fields.count + 5) + 20
         if fields.hasNeverIndexed { streams[slot].output.isSecret = true }
-        Self.appendHeaders(to: &streams[slot].output.bytes, instructions: &encoderOutput.bytes, encoder: &encoder, bound: bound) {
-            encoder, section, instructions throws(QPACKError) in
-            try encoder.encodeRequest(method: method, scheme: scheme, authority: authority, path: path, fields: fields, stream: stream.rawValue,
-                                      into: &section, instructions: &instructions)
+        if protocolName.byteCount == 0 {
+            Self.appendHeaders(to: &streams[slot].output.bytes, instructions: &encoderOutput.bytes, encoder: &encoder, bound: bound) {
+                encoder, section, instructions throws(QPACKError) in
+                try encoder.encodeRequest(method: method, scheme: scheme, authority: authority, path: path, fields: fields, stream: stream.rawValue,
+                                          into: &section, instructions: &instructions)
+            }
+        } else {
+            Self.appendHeaders(to: &streams[slot].output.bytes, instructions: &encoderOutput.bytes, encoder: &encoder, bound: bound) {
+                encoder, section, instructions throws(QPACKError) in
+                try encoder.encodeTunnel(protocolName: protocolName, scheme: scheme, authority: authority, path: path, fields: fields, stream: stream.rawValue,
+                                         into: &section, instructions: &instructions)
+            }
         }
         streams[slot].output.hasEnd = endStream
     }
@@ -359,7 +440,7 @@ public struct HTTP3ClientConnection: ~Copyable {
             try HTTP3FrameWriter.writeHeader(.data, length: byteCount, to: &writer)
         }
         streams[slot].output.bodyByteCount = byteCount
-        // No credit of 16 here: a server that opens its window a byte at a time makes work, not progress.
+        // No credit for a frame here: unlike HTTP/2's windows, what QUIC sends for it isn't counted.
         idleFrameCount = Swift.max(0, idleFrameCount &- byteCount &>> 6)
         if endStream { setSentEnd(at: slot) }
         return byteCount
@@ -368,6 +449,25 @@ public struct HTTP3ClientConnection: ~Copyable {
     private mutating func setSentEnd(at slot: Int) {
         streams[slot].hasSentEnd = true
         streams[slot].output.hasEnd = true
+    }
+
+    /// Tells the connection what time it is, which it can't see itself: each tenth of a second since the last call forgives the server a frame or a stream that
+    /// carries nothing (``HTTP3ClientOptions/maximumIdleFrameCount``). As often as it's convenient, once in some minutes at least: how often makes no difference to
+    /// what's forgiven. The first call only sets the clock; a time before the last one's changes nothing.
+    public mutating func passTime(to now: ContinuousClock.Instant) {
+        let now = ContinuousClock().systemEpoch.duration(to: now)
+        guard let last = lastTime else { return lastTime = now }
+        let tenth = Duration.milliseconds(100), elapsed = now - last
+        guard elapsed >= tenth else { return }
+        guard idleFrameCount > 0, elapsed < tenth * idleFrameCount else {
+            // Everything's forgiven, and nothing is saved up.
+            idleFrameCount = 0
+            return lastTime = now
+        }
+        // (Fewer than `idleFrameCount`: no overflow. What's left of a tenth counts the next time.)
+        let forgiven = Int(elapsed / tenth)
+        idleFrameCount &-= forgiven
+        lastTime = last + tenth * forgiven
     }
 
     /// Gives a request up: nothing more comes for it, and nothing more is written. Reset its stream in the transport, both ways,
@@ -459,31 +559,45 @@ public struct HTTP3ClientConnection: ~Copyable {
     /// - Throws: A connection error (``HTTP3Error/connection(_:)``, never a stream's), again at every later call: close the
     ///   transport with its code.
     @_lifetime(copy bytes, &self)
+    @inlinable
     public mutating func next(in bytes: RawSpan, isFinished: Bool, on stream: HTTP3StreamID, consumed: inout Int) throws(HTTP3Error) -> HTTP3ClientEvent {
         consumed = 0
-        if let failure { throw failure }
+        if !isDecoding, let range = takeData(bytes, stream.rawValue, &consumed) { return .data(stream, bytes.extracting(range)) }
+        return try nextEvent(in: bytes, isFinished: isFinished, on: stream, consumed: &consumed)
+    }
+
+    /// The next event, when it isn't a frame's bytes. (A call of its own from the client, so that neither path pays for the other's registers.)
+    @usableFromInline
+    @_lifetime(copy bytes, &self)
+    mutating func nextEvent(in bytes: RawSpan, isFinished: Bool, on stream: HTTP3StreamID, consumed: inout Int) throws(HTTP3Error) -> HTTP3ClientEvent {
         while true {
             if isDecoding {
-                let stream = HTTP3StreamID(streams[sectionSlot].id)
-                switch try fieldStep() {
+                let stream = HTTP3StreamID(sectionStream)
+                let raw = decoder.step(in: section.unread)
+                if raw.isValidField, response.takesPlainly(raw.knownName) {
+                    return .field(stream, QPACKField(raw, section: section.unread, decoder: &decoder).view)
+                }
+                switch try fieldStep(raw) {
                 case let .field(field): return .field(stream, field)
                 case let .head(status): return .head(stream, status)
                 case let .headEnd(head): return .headEnd(stream, head)
-                case .trailers: return .trailers(stream)
                 case let .reset(reset): return .reset(stream, reset)
                 case .proceed: continue
                 }
             }
+            if let failure { throw failure }
             let step: Step
             do throws(HTTP3Error) { step = try advance(bytes, isFinished: isFinished, stream.rawValue, &consumed) } catch { throw fail(error) }
             switch step {
             case .proceed: continue
             case .needsMore: return .needsMore
             case let .data(range): return .data(stream, bytes.extracting(range))
+            case .trailers: return .trailers(stream)
             case .end: return .end(stream)
             case let .reset(stream, reset): return .reset(stream, reset)
             case let .unblocked(stream): return .unblocked(stream)
             case let .stopReceiving(code): return .stopReceiving(stream, code)
+            case .webTransport: return .webTransportStream(openedStream)
             case let .goingAway(first): return .goingAway(firstRefused: first)
             }
         }
@@ -492,13 +606,15 @@ public struct HTTP3ClientConnection: ~Copyable {
     /// Says that the server reset a stream: whatever arrived on it and wasn't read is gone.
     ///
     /// - Returns: The end of the request on it, as a ``HTTP3ClientEvent/reset(_:_:)`` would tell it; `nil` if none is open there, or
-    ///   its response was complete.
+    ///   its response was complete. Also for a stream the server opened that goes both ways, with
+    ///   ``HTTP3ClientOptions/acceptsWebTransportStreams``, whose session wasn't told: nobody will ever send on it, so reset it in the transport, with the code.
     /// - Throws: As ``next(in:isFinished:on:consumed:)``, H3_CLOSED_CRITICAL_STREAM for a stream the connection can't do without.
     public mutating func didReset(_ stream: HTTP3StreamID, code: HTTP3ErrorCode) throws(HTTP3Error) -> HTTP3StreamReset? {
         if let failure { throw failure }
         guard let slot = slot(of: stream.rawValue) else {
             do throws(HTTP3Error) { try peerStreamEnded(stream.rawValue) } catch { throw fail(error) }
-            return nil
+            let isOurs = stream.rawValue & 3 == 1 && options.acceptsWebTransportStreams
+            return isOurs ? HTTP3StreamReset(cause: .peer, code: .webTransportBufferedStreamRejected) : nil
         }
         guard !streams[slot].hasReceivedEnd else { return nil }
         forget(at: slot)
@@ -506,14 +622,15 @@ public struct HTTP3ClientConnection: ~Copyable {
     }
 
     /// Says that the server asked to stop sending on a stream, whose sending side the transport has reset. A response may still come
-    /// (RFC 9114 §4.1), but no more of the request is wanted.
+    /// (RFC 9114 §4.1), but no more of the request is wanted. For a stream the server opened for a WebTransport session that wasn't told yet, `code` comes with
+    /// ``HTTP3ClientEvent/webTransportStream(_:)``.
     ///
     /// - Throws: H3_CLOSED_CRITICAL_STREAM if it's one of the connection's own.
-    public mutating func didStopSending(_ stream: HTTP3StreamID) throws(HTTP3Error) {
+    public mutating func didStopSending(_ stream: HTTP3StreamID, code: HTTP3ErrorCode = .noError) throws(HTTP3Error) {
         if let failure { throw failure }
         let id = stream.rawValue
         if id == control.id || id == encoderOutput.id || id == decoderOutput.id { throw fail(.connection(.closedCriticalStream)) }
-        guard let slot = slot(of: id) else { return }
+        guard let slot = slot(of: id) else { return peerStreamStopped(id, code) }
         streams[slot].hasSentEnd = true
         streams[slot].output.removeAll()
         removeIfDone(at: slot)

@@ -100,8 +100,7 @@ public enum X25519 {
         /// - Throws: What `body` throws.
         public func withRawRepresentation<R, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
             var bytes = X25519.bytes(words)
-            var span = bytes.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = bytes.mutableBytes
             defer { secureZero(&raw) }
             return try body(raw.bytes)
         }

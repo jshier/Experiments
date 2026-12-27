@@ -47,7 +47,7 @@ package enum Arguments {
     /// Those that are on unless told otherwise, which the parser knows by their `--no-` form.
     package static var flagNamesOnByDefault: StaticString { "styled-output progress-meter keepalive alpn tcp-nodelay sessionid" }
     /// The rest: with no `--no-` form here, or read before the parser.
-    package static var otherNames: StaticString { "remote-name:O out-null include show-version:V ipv4:4 ipv6:6 no-buffer:N buffer disable:q anyauth proxy-tlsv1 version help:h next::" }
+    package static var otherNames: StaticString { "remote-name:O out-null include version:V ipv4:4 ipv6:6 no-buffer:N buffer disable:q anyauth proxy-tlsv1 help:h next::" }
     /// Those curl still takes, though they do nothing any more, and says so; and those that do nothing for what swurl speaks (other TLS libraries', other
     /// protocols', TLS 1.0's).
     package static var retiredNames: StaticString { "sslv2:2 sslv3:3 false-start npn metalink ntlm-wb egd-file random-file krb" }

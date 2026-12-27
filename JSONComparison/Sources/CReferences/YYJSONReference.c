@@ -32,10 +32,16 @@ uint64_t yyjson_reference_document_reused(const uint8_t *text, size_t count) {
 void *yyjson_reference_open(const uint8_t *text, size_t count) { return yyjson_read((const char *)text, count, 0); }
 
 uint64_t yyjson_reference_write(void *document) {
-    size_t count = 0;
-    char *text = yyjson_write(document, 0, &count);
-    free(text);
-    return count;
+    // (Into memory that is kept, and more than yyjson asks for: 40 bytes for a number, 6 for a character.)
+    static char *output = NULL;
+    static size_t capacity = 0;
+    size_t needed = yyjson_doc_get_val_count(document) * 64 + yyjson_doc_get_read_size(document) * 6 + 256;
+    if (capacity < needed) {
+        free(output);
+        output = malloc(needed);
+        capacity = needed;
+    }
+    return yyjson_write_buf(output, capacity, document, 0, NULL);
 }
 
 void yyjson_reference_close(void *document) { yyjson_doc_free(document); }

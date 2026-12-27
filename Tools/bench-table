@@ -22,8 +22,10 @@
 # microseconds (from ns, μs, ms, s, ks, Ms). Missing values are "-". A benchmark name used by more than one
 # benchmark target of the package is shown as "TARGET: NAME", so the targets' rows stay apart.
 #
-# The values are the ones `baseline read --format markdown` prints: 3 to 4 significant digits. For checks finer
-# than that, read the histograms in the baseline's results.json (before Tools/slim-baselines).
+# Read from the saved results.json files, without building the package: .benchmarkBaselines/TARGET/BASELINE/ of every
+# target that has the baseline, a target since removed from the package included. The values are the ones `baseline read
+# --format markdown` prints: 3 to 4 significant digits. For checks finer than that, read the histograms in the
+# baseline's results.json (before Tools/slim-baselines).
 #
 # Save baselines with: swift package --disable-sandbox benchmark baseline update NAME [--filter …] --no-progress
 #
@@ -54,43 +56,136 @@ case "$percentile" in
     *) die "--percentile is one of p0, p25, p50, p75, p90, p99, p100, not '$percentile'" ;;
 esac
 [[ -d "$package" ]] || die "no package directory $package"
+have jq || die "needs jq: brew install jq"
 scratch_dir
 
+# One line per saved histogram: target, benchmark, metric, its custom name and whether that one is scaled, scaling factor,
+# units, whether they were chosen, whether larger is better, the percentile if saved (else empty), then the histogram: magnitudes, total,
+# smallest and largest value, counts.
+# shellcheck disable=SC2016 # jq's variables, not the shell's.
+histograms='
+    .results | . as $all | range(0; length; 2) as $i | $all[$i] as $id | $all[$i + 1][]
+    | (.metric | keys[0]) as $metric | .statistics as $s | $s.histogram as $h
+    | [$id.target, $id.name, $metric, (.metric[$metric]._0 // ""), (.metric[$metric].useScalingFactor // false),
+       .scalingFactor, .timeUnits, $s.timeUnits != 0, $s.prefersLarger,
+       (if $s._cachedPercentilesHistogramCount == $h._totalCount then $s._cachedPercentiles[$column] // "" else "" end),
+       $h.unitMagnitude, $h.subBucketHalfCountMagnitude, $h._totalCount, $h.minNonZeroValue, $h.maxValue,
+       ($h.counts | tojson)]
+    | map(tostring) | join("\t")'
+column=0
+for name in p0 p25 p50 p75 p90 p99 p100; do
+    [[ "$name" != "$percentile" ]] || break
+    column=$((column + 1))
+done
 index=0
 for baseline in "${baselines[@]}"; do
-    (cd "$package" && swift package --disable-sandbox benchmark baseline read "$baseline" --format markdown --no-progress 2>/dev/null) \
-        > "$SCRATCH/$index.md" || true
-    grep -q '^### ' "$SCRATCH/$index.md" || die "no baseline $baseline in $package (swift package benchmark baseline list)"
+    found=''
+    for file in "$package"/.benchmarkBaselines/*/"$baseline"/results.json; do
+        [[ -f "$file" ]] || continue
+        found=1
+        jq -r --argjson column "$column" "$histograms" "$file" >> "$SCRATCH/$index.tsv" 2> "$SCRATCH/error" ||
+            die "can't read $file: $(head -1 "$SCRATCH/error")"
+    done
+    [[ -n "$found" && -s "$SCRATCH/$index.tsv" ]] || die "no baseline $baseline in $package (swift package benchmark baseline list)"
     index=$((index + 1))
 done
 
-# Markdown: "## <benchmark target>", "### <benchmark>", then "| <Metric> (<unit>) * | p0 | p25 | p50 | … |" rows.
-METRIC="$metric" FILTER="$filter" PERCENTILE="$percentile" COUNT="${#baselines[@]}" NAMES="${baselines[*]}" PIVOT="$pivot" perl -e '
+METRIC="$metric" FILTER="$filter" PERCENTILE="$percentile" COUNT="${#baselines[@]}" NAMES="${baselines[*]}" PIVOT="$pivot" perl -MPOSIX=ceil -e '
     my %scale = (K => 1e3, M => 1e6, G => 1e9, T => 1e12, P => 1e15,
                  ns => 1e-3, "μs" => 1, us => 1, ms => 1e3, s => 1e6, ks => 1e9, Ms => 1e12);
-    my @percentiles = qw(p0 p25 p50 p75 p90 p99 p100);
-    my ($column) = grep { $percentiles[$_] eq $ENV{PERCENTILE} } 0 .. $#percentiles;
-    die "unknown percentile $ENV{PERCENTILE}\n" unless defined $column;
+    # What follows is package-benchmark (BenchmarkMetric.description and useScalingFactor, BenchmarkResult.scale and
+    # normalize, Statistics.percentiles) and hdrhistogram-swift (valueAtPercentile), so that each value is the one that
+    # `baseline read` prints. A metric missing here was added since: its own name is shown.
+    my %description = (
+        cpuUser => "Time (user CPU)", cpuSystem => "Time (system CPU)", cpuTotal => "Time (total CPU)",
+        wallClock => "Time (wall clock)", throughput => "Throughput (# / s)",
+        peakMemoryResident => "Memory (resident peak)", peakMemoryResidentDelta => "Memory Δ (resident peak)",
+        peakMemoryVirtual => "Memory (virtual peak)", mallocCountSmall => "Malloc (small)",
+        mallocCountLarge => "Malloc (large)", mallocCountTotal => "Malloc (total)",
+        mallocBytesCount => "Malloc (bytes total)", mallocFreeDelta => "Malloc / free Δ",
+        allocatedResidentMemory => "Memory (allocated resident)", memoryLeaked => "Memory leaked (resident)",
+        memoryLeakedBytes => "Malloc / free Δ (bytes)", syscalls => "Syscalls (total)",
+        contextSwitches => "Context switches", threads => "Threads (peak)", threadsRunning => "Threads (running)",
+        readSyscalls => "Syscalls (read)", writeSyscalls => "Syscalls (write)",
+        readBytesLogical => "Bytes (read logical)", writeBytesLogical => "Bytes (write logical)",
+        readBytesPhysical => "Bytes (read physical)", writeBytesPhysical => "Bytes (write physical)",
+        instructions => "Instructions", cycles => "Cycles", objectAllocCount => "Object allocs",
+        retainCount => "Retains", releaseCount => "Releases", retainReleaseDelta => "(Alloc + Retain) - Release Δ",
+        freeCountTotal => "Free (total)", delta => "Δ", deltaPercentage => "Δ %");
+    my %unscaled = map { $_ => 1 } qw(throughput peakMemoryResident peakMemoryResidentDelta peakMemoryVirtual
+        allocatedResidentMemory contextSwitches threads threadsRunning delta deltaPercentage);
+    my %isTime = map { $_ => 1 } qw(cpuUser cpuSystem cpuTotal wallClock);
+    # Powers of ten, by unit.
+    my %power = (nanoseconds => 0, microseconds => 3, milliseconds => 6, seconds => 9, kiloseconds => 12, megaseconds => 15);
+    my @timeUnit = ("ns", "μs", "ms", "s", "ks", "Ms");
+    my @countUnit = ("#", "K", "M", "G", "T", "P");
+    # A product as a double, as Swift computes it (Perl would keep an exact integer), and rounding to nearest even.
+    my $double = sub { unpack "d", pack "d", $_[0] };
+    my $divided = sub { my ($v, $power) = @_; sprintf "%.0f", $double->($v * 1000) / 10 ** $power / 1000 };
+    my $below = sub { unpack "d", pack "Q", unpack("Q", pack "d", $_[0]) - 1 };
+    my $wanted = substr $ENV{PERCENTILE}, 1;
+    # The value at a percentile of a histogram with 2^$half counts to a bucket, the first in steps of 2^$unit.
+    my $valueAt = sub {
+        my ($percentile, $unit, $half, $total, $smallest, $largest, $counts) = @_;
+        return $largest if $percentile >= 100;
+        my @counts = split /,/, substr($counts, 1, -1);
+        my $minimum = $total == 0 || $counts[0] > 0 ? 0 : $smallest;
+        return $minimum if $percentile == 0;
+        my $rank = ceil($below->($percentile) * $total / 100);
+        $rank = 1 if $rank < 1;
+        my $sum = 0;
+        for my $i (0 .. $#counts) {
+            next unless $counts[$i];
+            $sum += $counts[$i];
+            next if $sum < $rank;
+            my $bucket = ($i >> $half) - 1;
+            my $slot = $i & ((1 << $half) - 1);
+            if ($bucket < 0) { $bucket = 0 } else { $slot += 1 << $half }
+            my $value = (($slot + 1) << ($bucket + $unit)) - 1;  # The highest value counted there.
+            $value = $largest if $value > $largest;
+            return $value < $minimum ? $minimum : $value;
+        }
+        return 0;
+    };
     my (%value, @order, %seen, %targets);
-    for my $b (0 .. $ENV{COUNT} - 1) {
-        open my $f, "<", "$ARGV[0]/$b.md" or die;
-        my ($target, $bench) = ("");
+    for my $column (0 .. $ENV{COUNT} - 1) {
+        open my $f, "<", "$ARGV[0]/$column.tsv" or die;
+        my @rows;
         while (<$f>) {
-            if (/^## (.*?)\s*$/) { $target = $1 unless $1 =~ /^Baseline /; undef $bench; next }
-            if (/^### (.*?)(?: metrics)?\s*$/) { $bench = $1; next }
-            next unless defined $bench && /^\|\s*([^|]+?)\s*\|((?:\s*[-\d.,]+\s*\|){7})/;
-            my ($name, $cells) = ($1, $2);
-            next if $name =~ /^(Metric|:?-+)/;
-            my @cells = map { s/[\s,]//gr } grep { length } split /\|/, $cells;
-            $name =~ s/\s*\*$//;
+            chomp;
+            my ($target, $bench, $metric, $custom, $customScales, $scaling, $units, $chosen, $larger, $saved, @histogram) = split /\t/, $_, -1;
+            next unless $bench =~ /$ENV{FILTER}/;
+            my $name = $metric eq "custom" ? $custom : $description{$metric} // $metric;
+            my $power = $power{$units} // die "unknown units $units for $bench, $name\n";
+            my $scalingPower = length($scaling) - 1;
+            my $isTime = $isTime{$metric};
+            # The unit shown, the scaling the value still needs, and the row with the unit taken off its name again: a metric
+            # that brings a unit of its own is scaled by it too.
+            my ($shown, $remaining) = ($power, 0);
+            if ($metric eq "throughput") {
+                $shown = $power + $scalingPower;
+            } elsif ($metric eq "custom" ? $customScales eq "true" : !$unscaled{$metric}) {
+                my $scaled = $power > $scalingPower ? $power - $scalingPower : 0;
+                $remaining = $chosen eq "true" ? $scalingPower : $scalingPower - ($power - $scaled);
+                $shown = $scaled unless $chosen eq "true" && $isTime;
+            }
+            my $row = $name;
+            $row .= " (" . ($isTime ? $timeUnit[$shown / 3] : $countUnit[$shown / 3]) . ")"
+                if $isTime || $shown > 0 || ($metric eq "throughput" && $scaling == 1);
             my $factor = 1;
-            while ($name =~ s/\s*\((K|M|G|T|P|ns|μs|us|ms|s|ks|Ms)\)$//) { $factor *= $scale{$1} }
-            next unless $name =~ /$ENV{METRIC}/ && $bench =~ /$ENV{FILTER}/;
+            while ($row =~ s/\s*\((K|M|G|T|P|ns|μs|us|ms|s|ks|Ms)\)$//) { $factor *= $scale{$1} }
+            next unless $row =~ /$ENV{METRIC}/;
+            my $v = length $saved ? $saved : $valueAt->($larger eq "true" ? 100 - $wanted : $wanted, @histogram);
+            $v = $divided->($v, $power);
+            $v = $divided->($v, $remaining) if $remaining > 0;
+            push @rows, [$target, $bench, $name, $row, $v * $factor];
+        }
+        for (sort { $a->[0] cmp $b->[0] || $a->[1] cmp $b->[1] || $a->[2] cmp $b->[2] } @rows) {
+            my ($target, $bench, undef, $row, $v) = @$_;
             $targets{$bench}{$target} = 1;
-            my $key = "$target\t$bench\t$name";
+            my $key = "$target\t$bench\t$row";
             push @order, $key unless $seen{$key}++;
-            my $v = $cells[$column];
-            $value{$key}[$b] = $v eq "-" ? undef : $v * $factor;
+            $value{$key}[$column] = $v;
         }
     }
     # The benchmark as shown: its name, or "TARGET: NAME" when targets share the name.

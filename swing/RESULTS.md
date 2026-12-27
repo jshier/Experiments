@@ -19,7 +19,25 @@
   201, 201, 203, and 401 `select`. A large packet is cheaper because its checksum is made once and what comes back is compared 16 bytes at a time.
 - **Launching costs four times as much, and that's having the argument parser, more than using it**: the same program without it (a scratch copy that reads `--count` and `--interval` by hand) took 18.1 M instructions, 820 KB, and no Foundation. Of the 43 M, parsing the
   command line is about 5.3 M, loading Foundation, which only the parser needs, about 12 M, and linking the parser about 10 M. So a faster way of parsing (`@DirectParsing`, which does nothing in this Mac's stand-in for the parser's `unwrap` branch) can save a part of the
-  5.3 M; the rest goes only with Foundation out of the parser. An empty Swift program takes 10.3 M: ping's 10.7 M can only be neared, not beaten.
+  5.3 M; the rest goes only with Foundation out of the parser (done the next day: below). An empty Swift program takes 10.3 M: ping's 10.7 M can only be neared, not beaten.
+
+## 2026-12-26: without Foundation
+
+(Later that day `@DirectParsing` took another 3 to 4 M off a launch, 5.5 M off swerf's, and 11 M off swurl's: `../Unwrap/RESULTS.md`, "`@DirectParsing` written again".)
+
+**Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1, Swift 6.4.4. The parser no longer brings Foundation (`../NativeArchives/ARCHITECTURE.md`, "The argument-parser branch"). `Tools/compare-runs`, 25 interleaved rounds with other work on the machine, the fewest of each, built with `mise run build`'s flags:
+
+| M instructions | before | after |
+|---|--:|--:|
+| `swing -c 1 127.0.0.1` | 54.3 | **43.1** |
+| `swing --version`, `--help` | 53.2 | **41.9** |
+| `swurl --version` | 66.6 | **55.7** |
+| `swurl --help` | 122 | **111** |
+| `swerf --version` | 58.5 | **47.3** |
+
+Libraries loaded by swing: 12, not 17. 50 command lines (help, versions, wrong options and values, completions) print the same to the byte. Its size grows by 14 KB, the help dump's writer.
+
+**An output that doesn't block** (another program may have set a shared one so) now waits when it's full: 1,500 replies and the statistics arrive where 1,110 replies did, and do with `/sbin/ping`.
 
 ## Gates
 

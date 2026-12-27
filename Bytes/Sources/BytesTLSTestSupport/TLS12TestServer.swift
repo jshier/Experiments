@@ -280,8 +280,7 @@ package struct TLS12TestRecords {
 
     package mutating func seal(_ content: [UInt8], _ type: TLSContentType = .applicationData) -> [UInt8] {
         var record = [UInt8](repeating: 0, count: protection.size(content: content.count))
-        var span = record.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = record.mutableBytes
         _ = try! protection.seal(content.span.bytes, type: type, into: &raw)
         return record
     }
@@ -291,8 +290,7 @@ package struct TLS12TestRecords {
         let record = bytes
         guard let header = try TLSRecordHeader(tls12: record.span.bytes), record.count >= header.recordByteCount else { throw TLSAlert.decodeError }
         var output = [UInt8](repeating: 0, count: header.byteCount)
-        var span = output.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = output.mutableBytes
         let count = try protection.open(header.type, body: record.span.bytes.extracting(5..<header.recordByteCount), into: &raw)
         bytes.removeFirst(header.recordByteCount)
         return (header.type, Array(output.prefix(count)))

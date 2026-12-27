@@ -43,6 +43,11 @@ package final class QUICTestServer {
         package var acceptsEarlyData = false
         /// Whether 0-RTT packets that come before their ClientHello are kept until it's there; or lost.
         package var keepsEarlyPackets = true
+        /// How many packets come before they're acknowledged, or how much later the first of them is.
+        package var acknowledgedPacketCount = 1
+        package var acknowledgementDelay: UInt64 = 0
+        /// The streams that never get more room than they began with.
+        package var frozenStreams: Set<UInt64> = []
 
         package init() {
             tls.applicationProtocol = "h3"
@@ -62,6 +67,8 @@ package final class QUICTestServer {
         var sendHeader: QUICHeaderProtection?
         var received = NumberRanges()
         var owesAcknowledgement = false
+        /// The packets that came since the last acknowledgement, and when the first did.
+        var owedPacketCount = 0, owedSince = UInt64.max
         var nextNumber: UInt64 = 0
         var sent: [UInt64: Sent] = [:]
         var queue: [ServerFrame] = []
@@ -79,11 +86,18 @@ package final class QUICTestServer {
     package struct Stream {
         package var received: [UInt8] = []
         var ranges = NumberRanges()
+        /// How many of its bytes the connection's limit counts.
+        var countedByteCount = 0
         package var finalSize: Int?
         package var resetCode: UInt64?
+        /// Of a RESET_STREAM_AT: the least said so far. (0 for RESET_STREAM.)
+        package var reliableSize: Int?
         package var stopCode: UInt64?
+        /// This side's reset: its code and final size.
+        var sentReset: (code: UInt64, size: Int)?
         var outgoing: [UInt8] = []
-        var queued = 0
+        /// How much was sent once.
+        package fileprivate(set) var queued = 0
         var isFinished = false
         var isEndQueued = false
         var sendLimit: UInt64 = 0
@@ -93,6 +107,12 @@ package final class QUICTestServer {
         package var isComplete: Bool {
             guard let finalSize else { return false }
             return finalSize == 0 || ranges.first == 0..<UInt64(finalSize)
+        }
+
+        /// Whether it was reset, and what has to arrive nonetheless did.
+        package var isResetComplete: Bool {
+            guard let reliableSize else { return false }
+            return reliableSize == 0 || ranges.first.map { $0.lowerBound == 0 && $0.upperBound >= reliableSize } ?? false
         }
     }
 
@@ -104,6 +124,13 @@ package final class QUICTestServer {
     /// The client's destination connection ID in its first packet.
     package private(set) var originalDestination: [UInt8]?
     package private(set) var clientParameters: QUICTransportParameters?
+    /// The client's transport parameters as they came, and the server's own.
+    package private(set) var encodedClientParameters: [UInt8] = []
+    private var ownParameters = QUICTransportParameters()
+    /// What DATAGRAM frames brought, in order.
+    package var receivedDatagrams: [[UInt8]] = []
+    /// The streams the client allows by now: bidirectional, unidirectional.
+    package private(set) var streamLimits: [UInt64] = [0, 0]
     package private(set) var isHandshakeComplete = false
     package private(set) var streams: [UInt64: Stream] = [:]
     var connectionSendLimit: UInt64 = 0
@@ -166,6 +193,52 @@ package final class QUICTestServer {
     /// Puts frames in a packet of their own.
     package func inject(_ frames: [UInt8], level: Int = 2) {
         spaces[level].queue.append(.raw(frames))
+    }
+
+    /// Sends a datagram, once, in a packet of its own.
+    package func sendDatagram(_ payload: [UInt8], hasLength: Bool = true) {
+        datagrams.append(packet(Self.datagram(payload, hasLength: hasLength), level: 2))
+    }
+
+    package static func datagram(_ payload: [UInt8], hasLength: Bool = true) -> [UInt8] {
+        var frame: [UInt8] = [hasLength ? 0x31 : 0x30]
+        if hasLength { frame.append(UInt64(payload.count), as: .quic) }
+        return frame + payload
+    }
+
+    /// Resets a stream, but for its first bytes if `reliableSize` isn't nil: that many, sent already or not.
+    package func reset(_ id: UInt64, code: UInt64, reliableSize: Int?) {
+        var stream = streams[id] ?? newStream(id)
+        let size = min(stream.outgoing.count, max(stream.queued, reliableSize ?? 0))
+        stream.outgoing.removeSubrange(size...)
+        stream.isFinished = false
+        stream.sentReset = (code, size)
+        streams[id] = stream
+        inject(Self.reset(id, code: code, finalSize: UInt64(size), reliableSize: reliableSize.map { UInt64(min($0, size)) }))
+    }
+
+    package static func reset(_ id: UInt64, code: UInt64, finalSize: UInt64, reliableSize: UInt64?) -> [UInt8] {
+        var frame: [UInt8] = [reliableSize == nil ? 0x04 : 0x24]
+        for value in [id, code, finalSize] + (reliableSize.map { [$0] } ?? []) {
+            frame.append(value, as: .quic)
+        }
+        return frame
+    }
+
+    /// RESET_STREAM and RESET_STREAM_AT.
+    private func receiveReset(_ id: UInt64, code: UInt64, finalSize: Int, reliableSize: Int) {
+        var stream = streams[id] ?? newStream(id)
+        if let known = stream.resetCode, known != code { violations.append("Stream \(id) reset with \(known), then \(code)") }
+        if let known = stream.finalSize, known != finalSize { violations.append("Stream \(id) ends at \(known), then at \(finalSize)") }
+        if reliableSize > finalSize || stream.received.count > finalSize { violations.append("Stream \(id) reset at \(finalSize) with more to come") }
+        if finalSize > Int(stream.receiveLimit) { violations.append("Stream \(id) reset past its limit") }
+        (stream.resetCode, stream.finalSize) = (code, finalSize)
+        connectionReceived += UInt64(max(0, finalSize - stream.countedByteCount))
+        stream.countedByteCount = max(stream.countedByteCount, finalSize)
+        if connectionReceived > connectionReceiveLimit { violations.append("A reset past the connection's limit") }
+        raiseLimit()
+        stream.reliableSize = min(stream.reliableSize ?? .max, reliableSize)
+        streams[id] = stream
     }
 
     /// Whether everything it sent was acknowledged.
@@ -296,7 +369,8 @@ package final class QUICTestServer {
     }
 
     private func receivePacket(_ packet: inout [UInt8], numberOffset: Int, level: Int, now: UInt64) {
-        guard spaces[level].receiveKeys != nil, packet.count >= numberOffset + 20 else { return }
+        // (A server has no use for what comes before the client's Finished, and must not acknowledge it: RFC 9001 §5.7.)
+        guard level < 2 || isHandshakeComplete, spaces[level].receiveKeys != nil, packet.count >= numberOffset + 20 else { return }
         let expected = spaces[level].received.last?.upperBound ?? 0
         guard let header = Self.unmask(&packet, numberOffset: numberOffset, expected: expected, protection: &spaces[level].receiveHeader!) else { return }
         var keys = spaces[level].receiveKeys!, isUpdate = false
@@ -318,7 +392,11 @@ package final class QUICTestServer {
         guard !spaces[level].received.contains(header.number) else { return }
         spaces[level].received.insert(header.number..<(header.number + 1))
         do {
-            if try receiveFrames(payload, level: level, now: now) { spaces[level].owesAcknowledgement = true }
+            if try receiveFrames(payload, level: level, now: now) {
+                spaces[level].owedPacketCount += 1
+                if spaces[level].owedSince == .max { spaces[level].owedSince = now }
+                if level < 2 || spaces[level].owedPacketCount >= options.acknowledgedPacketCount { spaces[level].owesAcknowledgement = true }
+            }
         } catch {
             violations.append("Frames that don't parse at level \(level): \(hex(payload.prefix(64)))")
         }
@@ -343,8 +421,7 @@ package final class QUICTestServer {
     package static func open(_ packet: [UInt8], header: Int, number: UInt64, keys: inout QUICPacketKeys) -> [UInt8]? {
         var packet = packet
         let end = packet.count - 16
-        var span = packet.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = packet.mutableBytes
         guard withPacketParts(&raw, header: header, end: end, { header, payload, tag in
             keys.open(&payload, number: number, header: header, tag: tag)
         }) else { return nil }
@@ -360,7 +437,8 @@ package final class QUICTestServer {
             if type != 0, type != 2, type != 0x1C, type != 0x1D { wantsAnswer = true }
             if level < 2, ![0, 1, 2, 6, 0x1C].contains(type) { violations.append("Frame \(type) at level \(level)") }
             // RFC 9000, 12.4 and 12.5.
-            if isReadingEarly, [2, 3, 6, 7, 0x19, 0x1B, 0x1E].contains(type) { violations.append("Frame \(type) in a 0-RTT packet") }
+            // (0x24, 0x30, and 0x31 may be there; this client promises not to.)
+            if isReadingEarly, [2, 3, 6, 7, 0x19, 0x1B, 0x1E, 0x24, 0x30, 0x31].contains(type) { violations.append("Frame \(type) in a 0-RTT packet") }
             switch type {
             case 0x00, 0x01: break
             case 0x02:
@@ -378,13 +456,26 @@ package final class QUICTestServer {
                 acknowledge(ranges, level: level)
             case 0x04:
                 let (id, code, size) = try (reader.read(.quic), reader.read(.quic), reader.read(.quic))
-                var stream = streams[id] ?? newStream(id)
-                (stream.resetCode, stream.finalSize) = (code, Int(size))
-                streams[id] = stream
+                receiveReset(id, code: code, finalSize: Int(size), reliableSize: 0)
+            case 0x24:
+                let (id, code, size, reliable) = try (reader.read(.quic), reader.read(.quic), reader.read(.quic), reader.read(.quic))
+                if !ownParameters.allowsResetStreamAt { violations.append("A RESET_STREAM_AT that wasn't offered") }
+                receiveReset(id, code: code, finalSize: Int(size), reliableSize: Int(reliable))
+            case 0x30, 0x31:
+                let start = reader.byteOffset - 1
+                let count = type == 0x31 ? try Int(reader.read(.quic)) : reader.remainingByteCount
+                try receivedDatagrams.append([UInt8](copying: reader.readSection(byteCount: count).span))
+                if reader.byteOffset - start > Int(ownParameters.maximumDatagramFrameSize) { violations.append("A DATAGRAM frame of \(reader.byteOffset - start) bytes") }
             case 0x05:
                 let (id, code) = try (reader.read(.quic), reader.read(.quic))
+                // (It may come before the first bytes of a stream of the client's, and open it.)
+                if id & 3 == 0, streams[id] == nil { streams[id] = newStream(id) }
                 streams[id]?.stopCode = code
-                let size = streams[id]!.queued
+                if let (code, size) = streams[id]?.sentReset {
+                    inject(Self.reset(id, code: code, finalSize: UInt64(size), reliableSize: nil)) // Its end is known: nothing more has to arrive.
+                    break
+                }
+                guard let size = streams[id]?.queued else { break } // Its frames were injected: the test answers.
                 (streams[id]!.outgoing, streams[id]!.isFinished) = (Array(streams[id]!.outgoing.prefix(size)), false)
                 var reset: [UInt8] = [0x04]
                 for value in [id, code, UInt64(size)] {
@@ -407,7 +498,8 @@ package final class QUICTestServer {
             case 0x11:
                 let (id, limit) = try (reader.read(.quic), reader.read(.quic))
                 if let old = streams[id]?.sendLimit { streams[id]!.sendLimit = max(old, limit) }
-            case 0x12, 0x13, 0x14, 0x16, 0x17: _ = try reader.read(.quic)
+            case 0x12, 0x13: streamLimits[Int(type & 1)] = try max(streamLimits[Int(type & 1)], reader.read(.quic))
+            case 0x14, 0x16, 0x17: _ = try reader.read(.quic)
             case 0x15: _ = try (reader.read(.quic), reader.read(.quic))
             case 0x19: try retiredConnectionIDs.append(reader.read(.quic))
             case 0x1B: try pathResponses.append([UInt8](copying: reader.readSection(byteCount: 8).span))
@@ -432,29 +524,33 @@ package final class QUICTestServer {
         }
     }
 
+    private func raiseLimit() {
+        guard Int(connectionReceiveLimit) - Int(connectionReceived) < options.connectionWindow / 2 else { return }
+        connectionReceiveLimit = connectionReceived + UInt64(options.connectionWindow)
+        var frame: [UInt8] = [0x10]
+        frame.append(connectionReceiveLimit, as: .quic)
+        inject(frame)
+    }
+
     private func receiveStream(_ id: UInt64, _ data: [UInt8], _ offset: Int, isFinal: Bool) {
         var stream = Stream()
         swap(&stream, &streams[id, default: newStream(id)])
-        let highest = stream.received.count
+        let highest = stream.countedByteCount
+        stream.countedByteCount = max(highest, offset + data.count)
         Self.place(data, at: offset, in: &stream.received)
         stream.ranges.insert(UInt64(offset)..<UInt64(offset + data.count))
         if isFinal { stream.finalSize = offset + data.count }
-        connectionReceived += UInt64(stream.received.count - highest)
+        connectionReceived += UInt64(stream.countedByteCount - highest)
         if stream.received.count > Int(stream.receiveLimit) { violations.append("Stream \(id) past its limit") }
         if connectionReceived > connectionReceiveLimit { violations.append("Data past the connection's limit") }
-        if Int(stream.receiveLimit) - stream.received.count < options.streamWindow / 2 {
+        if !options.frozenStreams.contains(id), Int(stream.receiveLimit) - stream.received.count < options.streamWindow / 2 {
             stream.receiveLimit = UInt64(stream.received.count + options.streamWindow)
             var frame: [UInt8] = [0x11]
             frame.append(id, as: .quic)
             frame.append(stream.receiveLimit, as: .quic)
             inject(frame)
         }
-        if Int(connectionReceiveLimit) - Int(connectionReceived) < options.connectionWindow / 2 {
-            connectionReceiveLimit = connectionReceived + UInt64(options.connectionWindow)
-            var frame: [UInt8] = [0x10]
-            frame.append(connectionReceiveLimit, as: .quic)
-            inject(frame)
-        }
+        raiseLimit()
         swap(&stream, &streams[id]!)
     }
 
@@ -473,6 +569,8 @@ package final class QUICTestServer {
             let offer = try TestServer.Offer(message)
             let offered = offer[57]!
             clientParameters = try QUICTransportParameters(offered.span.bytes)
+            encodedClientParameters = offered
+            streamLimits = [clientParameters!.initialMaximumStreamsBidirectional, clientParameters!.initialMaximumStreamsUnidirectional]
             connectionSendLimit = clientParameters!.initialMaximumData
             var parameters = QUICTransportParameters()
             parameters.originalDestinationConnectionID = QUICConnectionID(originalDestination!.span.bytes)
@@ -484,6 +582,7 @@ package final class QUICTestServer {
             parameters.initialMaximumStreamsBidirectional = 100
             parameters.initialMaximumStreamsUnidirectional = 3
             options.editParameters?(&parameters)
+            ownParameters = parameters
             connectionReceiveLimit = parameters.initialMaximumData
             var encoded = parameters.encoded
             options.editEncodedParameters?(&encoded)
@@ -546,10 +645,13 @@ package final class QUICTestServer {
 
     package var nextTimeout: UInt64? {
         let oldest = spaces.compactMap { $0.sent.values.map(\.time).min() }.min()
-        return oldest.map { $0 + options.retransmissionTimeout }
+        let ack = spaces[2].owedSince == .max ? UInt64.max : spaces[2].owedSince + options.acknowledgementDelay
+        let time = min(ack, oldest.map { $0 + options.retransmissionTimeout } ?? .max)
+        return time == .max ? nil : time
     }
 
     package func timeout(now: UInt64) {
+        if spaces[2].owedSince != .max, spaces[2].owedSince + options.acknowledgementDelay <= now { spaces[2].owesAcknowledgement = true }
         for level in 0..<3 {
             lose(level) { [timeout = options.retransmissionTimeout] _, sent in sent.time + timeout <= now }
         }
@@ -577,6 +679,7 @@ package final class QUICTestServer {
         var payload: [UInt8] = [], frames: [ServerFrame] = []
         if spaces[level].owesAcknowledgement {
             spaces[level].owesAcknowledgement = false
+            (spaces[level].owedPacketCount, spaces[level].owedSince) = (0, .max)
             payload += Self.acknowledgement(spaces[level].received)
         }
         guard level < 2 || isHandshakeComplete || !options.confirmsHandshake, spaces[level].sent.count < options.maximumInFlight else {

@@ -48,6 +48,10 @@ public final class ParallelClient {
     private var quicConnections: [ParallelConnection] = []
     /// Those over TLS that wait for a batch, until their ``ParallelConnection/burstTime``.
     private var gatheringConnections: [ParallelConnection] = []
+    /// Those of many streams that have received something in this turn: whether more is waited for is decided once the next requests are out.
+    private var undecidedConnections: [ParallelConnection] = []
+    /// Counts the loop's turns.
+    private var turnNumber = 0
     /// By descriptor.
     private var connectionsByDescriptor: [ParallelConnection?] = []
     private var jobs: [ConnectionMaker.Job] = []
@@ -84,7 +88,10 @@ public final class ParallelClient {
         isStopped = false
         startedCount = 0
         nextTick = 0
-        defer { self.supply = nil }
+        defer {
+            self.supply = nil
+            undecidedConnections.removeAll()
+        }
         prepareNext()
         while true {
             fill()
@@ -149,6 +156,11 @@ public final class ParallelClient {
 
     /// Waits for something to happen, and sees to it.
     private func turn() {
+        turnNumber &+= 1
+        if !undecidedConnections.isEmpty {
+            for connection in undecidedConnections { gatherResponses(on: connection) }
+            undecidedConnections.removeAll(keepingCapacity: true)
+        }
         var deadline = limits.ticks ? Deadline(time: nextTick) : .none
         for (time, _) in later where running.count < limits.maximumCount { deadline = deadline.earlier(Deadline(time: time)) }
         if hasPacing {
@@ -172,7 +184,10 @@ public final class ParallelClient {
             case .woken: isWoken = true
             case let .readable(descriptor):
                 if let connection = connection(descriptor) {
-                    if connection.lowWaterMark > 1, connection.burstTime != .max { connection.connection.tls?.batching.didWait(for: connection.lowWaterMark, wasFull: true) }
+                    if connection.lowWaterMark > 1, connection.burstTime != .max {
+                        connection.didWait(wasFull: true)
+                        connection.answeredTurn = turnNumber
+                    }
                     receive(on: connection)
                 } else { didBecomeReadable(source: descriptor) }
             case let .writable(descriptor): if let connection = connection(descriptor) { continueSending(on: connection) }
@@ -530,7 +545,7 @@ public final class ParallelClient {
         }
         transfer.connection = connection
         transfer.isBodyUnwanted = false
-        if connection.lowWaterMark > 1, connection.connection.tls != nil { stopGathering(on: connection) }
+        if connection.lowWaterMark > 1, !connection.isBatchingResponses, connection.connection.tls != nil { stopGathering(on: connection) }
         // (An answer that was complete before its request was has nothing more read after it.)
         watchReading(connection, !connection.isSecuring)
         let framing: RequestFraming
@@ -627,7 +642,11 @@ public final class ParallelClient {
     private func gather(on connection: ParallelConnection) {
         let socket = connection.connection
         guard !connection.isLost, socket.tls != nil, socket.http3 == nil else { return }
-        guard connection.isReadingWatched, !connection.isWaitingToSend, connection.bodies.isEmpty, connection.framedBody == nil else { return stopGathering(on: connection) }
+        // (Such a wait for small responses is left as it is until ``gatherResponses(on:)``.)
+        let isUndecided = socket.http2 != nil && connection.streamCount >= Self.manyResponses
+        if isUndecided { undecidedConnections.append(connection) }
+        func stop() { if !isUndecided || !connection.isBatchingResponses { stopGathering(on: connection) } }
+        guard connection.isReadingWatched, !connection.isWaitingToSend, connection.bodies.isEmpty, connection.framedBody == nil else { return stop() }
         var expected = 0, assumedRate = 0
         if socket.http2 == nil {
             if let transfer = connection.transfer { (expected, assumedRate) = (Self.stillExpected(transfer), transfer.course.options.assumedReceiveRate) }
@@ -638,9 +657,28 @@ public final class ParallelClient {
             }
         }
         let mark = socket.receiveMark(expecting: expected, assumedRate: assumedRate)
-        guard mark > 1 else { return stopGathering(on: connection) }
+        guard mark > 1 else { return stop() }
         if connection.burstTime == .max { gatheringConnections.append(connection) }
         connection.burstTime = now() &+ ReceiveBatching.longestWait
+        connection.isBatchingResponses = false
+        setMark(mark, on: connection)
+    }
+
+    /// Streams of which a connection must have this many for its small responses to be waited for together.
+    private static let manyResponses = 8
+
+    /// Where a server answers many small requests, each response would wake the loop, which sends one request in its place: has it told of a few at once, for a
+    /// fifth of a millisecond at most.
+    private func gatherResponses(on connection: ParallelConnection) {
+        // (A body whose length is known is waited for already.)
+        guard !connection.isLost, connection.lowWaterMark == 1 || connection.isBatchingResponses, let tls = connection.connection.tls else { return }
+        guard connection.streamCount >= Self.manyResponses, connection.isReadingWatched, !connection.isWaitingToSend, !connection.isWritingWatched, connection.bodies.isEmpty,
+              connection.framedBody == nil, !hasPacing, expectingCount == 0, connection.connection.mayBatch else { return stopGathering(on: connection) }
+        let mark = connection.responseMark(received: tls.receivedByteCount, now: now())
+        guard mark > 1 else { return stopGathering(on: connection) }
+        if connection.burstTime == .max { gatheringConnections.append(connection) }
+        connection.burstTime = now() &+ connection.responseBatching.longestWait
+        connection.isBatchingResponses = true
         setMark(mark, on: connection)
     }
 
@@ -658,15 +696,17 @@ public final class ParallelClient {
         setMark(1, on: connection)
         guard connection.burstTime != .max else { return }
         connection.burstTime = .max
+        connection.isBatchingResponses = false
         gatheringConnections.removeAll { $0 === connection }
     }
 
     /// Those that have waited long enough hear of whatever is there with the next wait.
     private func endGatherings() {
         let time = now()
-        for connection in gatheringConnections where connection.burstTime <= time {
+        // (One that has just had what it waited for is late only because that took a while to use. Whether it waits again is decided at the next turn's start.)
+        for connection in gatheringConnections where connection.burstTime <= time && connection.answeredTurn != turnNumber {
             // (At 1 it stopped waiting before that: it was told to read nothing for a while.)
-            if connection.lowWaterMark > 1 { connection.connection.tls?.batching.didWait(for: connection.lowWaterMark, wasFull: false) }
+            if connection.lowWaterMark > 1 { connection.didWait(wasFull: false) }
             stopGathering(on: connection)
         }
     }

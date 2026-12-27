@@ -83,6 +83,12 @@ package func readPrefixInteger(_ base: UnsafePointer<UInt8>, _ count: Int, _ pos
         position &+= 1
         return value
     }
+    // One byte more, as a rule: a name's index in the static table past a prefix of three or four bits, or a longer string.
+    // Unsafe: an unchecked read. Safe: `position + 1` is below `count`.
+    if position &+ 1 < count, case let next = Int(unsafe base[position &+ 1]), next < 0x80 {
+        position &+= 2
+        return mask &+ next
+    }
     // Unsafe: reads within `count`, as the caller's `first` was.
     return isWide ? unsafe readPrefixInteger62Continuation(base, count, &position, mask)
         : unsafe readPrefixIntegerContinuation(base, count, &position, mask)

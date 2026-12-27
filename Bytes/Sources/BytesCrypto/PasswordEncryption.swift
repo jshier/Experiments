@@ -142,8 +142,7 @@ enum PasswordEncryption {
         let iv = try encryption.readASN1Contents(.octetString)
 
         var storage = InlineArray<32, UInt8>(repeating: 0)
-        var span = storage.mutableSpan
-        var whole = MutableRawSpan(mutating: &span)
+        var whole = storage.mutableBytes
         defer { secureZero(&whole) }
         do {
             var key = whole._mutatingExtracting(first: cipher.keyByteCount)
@@ -222,8 +221,7 @@ enum PasswordEncryption {
                 } else {
                     hash.update(digest.span.bytes)
                 }
-                var span = digest.mutableSpan
-                var bytes = MutableRawSpan(mutating: &span)
+                var bytes = digest.mutableBytes
                 hash.finalize(into: &bytes)
                 // (The first one read the password; the others, what it made of it, in the same place.)
                 if iteration == 0 || iteration == iterations &- 1 { secureZero(&hash) }
@@ -253,8 +251,7 @@ enum PasswordEncryption {
             plaintext = [UInt8](copying: ciphertext)
             var decryptor = AES.CBCDecryptor(key: key, iv: iv)
             defer { decryptor.wipe() }
-            var span = plaintext.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = plaintext.mutableBytes
             decryptor.decrypt(&bytes)
         case .tripleDES:
             var cipher = TripleDES(key: key)

@@ -47,6 +47,8 @@ let package = Package(
                 .product(name: "HTTP1", package: "HTTPBytes"),
                 .product(name: "HTTP2", package: "HTTPBytes"),
                 .product(name: "HTTP3", package: "HTTPBytes"),
+                .product(name: "WebSocket", package: "HTTPBytes"),
+                .product(name: "WebTransport", package: "HTTPBytes"),
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "HTTPTypes", package: "swift-http-types"),

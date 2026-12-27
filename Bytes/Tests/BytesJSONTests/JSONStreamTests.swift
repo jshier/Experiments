@@ -31,7 +31,7 @@ import Testing
         return try (0..<count).map { _ in
             // (On one line: blanks may be line feeds. By bytes, since `\r\n` is a character of its own.)
             let text = String(decoding: documents.value(4).utf8.map { $0 == 0x0A ? 0x20 : $0 }, as: UTF8.self)
-            return try (text, JSONValue(parsing: Array(text.utf8).span.bytes))
+            return try (text, JSONValue(json: Array(text.utf8).span.bytes))
         }
     }
 
@@ -56,7 +56,7 @@ import Testing
             for _ in 0..<40 {
                 var changed = text
                 changed[Int(random.next() % UInt64(text.count))] = bytes[Int(random.next() % UInt64(bytes.count))]
-                let whole = try? JSONValue(parsing: changed.span.bytes), outcome = Self.read(.elements, changed, pieces: [Int(random.next() % 100) + 1])
+                let whole = try? JSONValue(json: changed.span.bytes), outcome = Self.read(.elements, changed, pieces: [Int(random.next() % 100) + 1])
                 if let array = whole?.array { #expect(outcome == Outcome(values: array)) } else { #expect(outcome.error != nil, "\(String(decoding: changed, as: UTF8.self))") }
             }
         }

@@ -41,8 +41,29 @@ public struct HTTPPriority: Sendable, Hashable, CustomStringConvertible {
     @inlinable
     public init(parsing fieldValue: RawSpan) throws(HTTPStructuredFieldError) {
         self.init()
+        if readUsual(fieldValue) { return }
         var dictionary = HTTPStructuredDictionary(fieldValue)
         try update(from: &dictionary)
+    }
+
+    /// Reads `u=5`, `i`, `u=5, i`, and `u=5,i`, which is what senders write; `false` for anything else, with nothing changed.
+    @inlinable @inline(__always)
+    mutating func readUsual(_ value: RawSpan) -> Bool {
+        let count = value.byteCount
+        guard count >= 3 else {
+            guard count == 1, value.byte(at: 0) == 0x69 else { return false }
+            isIncremental = true
+            return true
+        }
+        let digit = value.byte(at: 2) &- 0x30
+        guard value.byte(at: 0) == 0x75, value.byte(at: 1) == 0x3D, digit < 8 else { return false }
+        if count > 3 {
+            guard count <= 6, value.byte(at: 3) == 0x2C, value.byte(at: count &- 1) == 0x69, count == 5 || count == 6 && value.byte(at: 4) == 0x20
+            else { return false }
+            isIncremental = true
+        }
+        urgency = Int(digit)
+        return true
     }
 
     /// Applies the rest of `dictionary`'s field line: the last `u` and `i` in it replace this priority's (a member with

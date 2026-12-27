@@ -125,15 +125,13 @@ extension AEAKeys {
             guard case let .password(password) = decryptionKey else { throw .missingKey("a password") }
             // The salt extends to 64 bytes: the first half salts scrypt, the second the main key's HKDF.
             var extended = InlineArray<64, UInt8>(repeating: 0)
-            var extendedSpan = extended.mutableSpan
-            var extendedBytes = MutableRawSpan(mutating: &extendedSpan)
+            var extendedBytes = extended.mutableBytes
             var pseudorandom = Key32(repeating: 0)
             defer {
                 secureZero(&pseudorandom)
                 secureZero(&extended)
             }
-            var prkSpan = pseudorandom.mutableSpan
-            var prk = MutableRawSpan(mutating: &prkSpan)
+            var prk = pseudorandom.mutableBytes
             BytesCrypto.HKDF<BytesCrypto.SHA256>.extract(salt: RawSpan(), inputKeyMaterial: salt, into: &prk)
             BytesCrypto.HKDF<BytesCrypto.SHA256>.expand(pseudorandomKey: pseudorandom.span.bytes, info: Array("AEA_SCRYPT".utf8).span.bytes, into: &extendedBytes)
             let cost = 0x4000 << (2 * prologue.scryptStrength)
@@ -158,8 +156,7 @@ extension AEAKeys {
         var key = Key32(repeating: 0)
         do throws(BytesError) {
             try password.withBytes { password throws(BytesError) in
-                var keySpan = key.mutableSpan
-                var keyBytes = MutableRawSpan(mutating: &keySpan)
+                var keyBytes = key.mutableBytes
                 try Scrypt.deriveKey(password: password, salt: salt, cost: cost, blockSize: 8, parallelism: 1, into: &keyBytes)
             }
         } catch {

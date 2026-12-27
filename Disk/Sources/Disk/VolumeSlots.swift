@@ -83,8 +83,8 @@ public final class VolumeSlots: Sendable {
 
     /// The width a container's pool gets: the wider of a lone extraction's passes and its lanes plus one, so neither is
     /// narrowed and a younger extraction always has a slot beside one whose lanes are all busy (``DiskDefaults/fileSystemWidth``,
-    /// ``DiskDefaults/passWidth``, both from the machine's cores: the M3 Ultra's 5 and 6 make 6; an M1 or M2 Ultra's 4
-    /// and 4 make 5, where 4 left a small archive opened beside an Xcode archive without a slot until its writing ended).
+    /// ``DiskDefaults/passWidth``, both from the machine's cores: the M3 Ultra's 5 and 6 make 6; an M1 Max's 4 and
+    /// 4 make 5, where 4 left a small archive opened beside an Xcode archive without a slot until its writing ended).
     public static var defaultWidth: Int { max(DiskDefaults.fileSystemWidth + 1, DiskDefaults.passWidth) }
 
     // MARK: Slots

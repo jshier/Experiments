@@ -6,7 +6,8 @@ import SwurlCore
 
 /// The program: a command line in, an exit code out.
 public enum SwurlTool {
-    static let version = "0.1.0"
+    /// The release's (`Tools/release-cli` asks the program for it).
+    package static let version = "1.0.0"
 
     /// The options as the parser describes them, in JSON: what `Arguments`' tables are checked against.
     package static var optionsDescription: String { Swurl._dumpHelp() }
@@ -28,7 +29,7 @@ public enum SwurlTool {
             writeAll(STDOUT_FILENO, [UInt8]("""
             swurl \(version) (\(architecture)-apple-macos) HTTPBytes
             Protocols: http https
-            Features: brotli HTTP2 IPv6 Largefile SSL UnixSockets zstd
+            Features: alt-svc brotli HSTS HTTP2 HTTP3 HTTPS-proxy IPv6 Largefile libz SSL UnixSockets zstd
 
             """.utf8))
             return 0
@@ -89,8 +90,20 @@ public enum SwurlTool {
         return Trace(options.trace != nil ? .hexadecimal : .ascii, showsTime: options.traceTime, showsIDs: options.traceIDs, descriptor: descriptor)
     }
 
-    /// Help and the version, which the parser "throws" too, or a command line it can't read.
+    /// `--generate-completion-script SHELL`, the parser's own option, which `Arguments` doesn't know: looked for only once a command line is refused, so that
+    /// no other pays for it.
+    private static func completionScript() -> String? {
+        let arguments = CommandLine.arguments
+        guard arguments.count == 3, arguments[1] == "--generate-completion-script", let shell = CompletionShell(rawValue: arguments[2]) else { return nil }
+        return Swurl.completionScript(for: shell)
+    }
+
+    /// Help, which the parser "throws" too, or a command line it can't read.
     private static func refuse(_ error: any Error) -> Int32 {
+        if let script = completionScript() {
+            writeAll(STDOUT_FILENO, [UInt8]((script + "\n").utf8))
+            return 0
+        }
         if Swurl.exitCode(for: error) == .success {
             writeAll(STDOUT_FILENO, [UInt8]((Swurl.fullMessage(for: error) + "\n").utf8))
             return 0

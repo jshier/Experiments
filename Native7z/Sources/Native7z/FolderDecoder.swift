@@ -173,8 +173,7 @@ final class FolderDecoder {
                   let properties = try? AESProperties(database.properties[coder.properties].span.bytes) else { return largest }
             // The first block, decrypted: a frame's header up to its window. The key is derived once for the folders.
             var block = InlineArray<16, UInt8>(repeating: 0)
-            var span = block.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = block.mutableBytes
             archive.parts.withBytes(range.lowerBound..<(range.lowerBound + 16), scratch: &scratch) { bytes.copyBytes(from: $0, toByteOffset: 0) }
             var decryptor = AES.CBCDecryptor(key: archive.keys.key(for: properties, password: password).span.bytes, iv: properties.iv)
             decryptor.decrypt(&bytes)

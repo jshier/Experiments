@@ -23,6 +23,10 @@ extension QUICClientConnection {
         // (The others aren't for a later connection: identifiers, delays, the reset token.)
         var limits = QUICTransportParameters()
         limits.copyLimits(of: parameters)
+        // What this connection doesn't use isn't remembered, and a server that stopped offering it breaks no promise. (Remembering datagrams' limit is a client's choice:
+        // RFC 9221, 3.)
+        if configuration.maximumDatagramFrameByteCount == 0 { limits.maximumDatagramFrameSize = 0 }
+        if configuration.reliableResets.isEmpty { limits.reliableResets = [] }
         remembered = limits
         peerParameters = limits
         openLimit = [limits.initialMaximumStreamsBidirectional, limits.initialMaximumStreamsUnidirectional]
@@ -40,9 +44,11 @@ extension QUICClientConnection {
         (sent, sendLimit, blockedLimit) = (0, 0, .max)
         openLimit = [0, 0]
         for index in 0..<streams.count {
+            let count = streams[index].send.byteCount
             streams[index].rewind()
-            if streams[index].isResetPending || streams[index].isStopPending { isStreamControlPending = true }
+            released &+= count &- streams[index].send.byteCount
         }
+        // (`settleEarlyData()` queues them all.)
     }
 
     /// The handshake is complete, `peerParameters` the server's: those a server that took early data had promised must still hold (RFC 9000, 7.4.1).
@@ -58,9 +64,11 @@ extension QUICClientConnection {
         for index in 0..<streams.count {
             let isBidirectional = streams[index].id & 2 == 0
             streams[index].sendLimit = isBidirectional ? peerParameters.initialMaximumStreamDataBidirectionalRemote : peerParameters.initialMaximumStreamDataUnidirectional
-            isStreamDataPending = true
+            // Bytes were to arrive by an extension the server that didn't take the early data may no longer have.
+            if !supportsReliableReset, streams[index].reliableSize > 0, streams[index].sendState == .reset { resetSending(index, code: streams[index].resetCode) }
         }
         holdStreams()
+        queueAll()
         if wantsStreams, opened[0] < openLimit[0] || opened[1] < openLimit[1] {
             wantsStreams = false
             events.append(.streamsAvailable)
@@ -83,7 +91,11 @@ extension QUICStream {
             send.rewind()
             isEndPending = sendState == .finished
         case .reset:
-            resetSize = 0
+            if reliableSize > 0 {
+                send.rewind()
+                send.cut(at: reliableSize)
+            }
+            resetSize = reliableSize
             isResetPending = true
         case .done: break
         }
@@ -101,6 +113,8 @@ extension QUICTransportParameters {
         initialMaximumStreamsBidirectional = other.initialMaximumStreamsBidirectional
         initialMaximumStreamsUnidirectional = other.initialMaximumStreamsUnidirectional
         activeConnectionIDLimit = other.activeConnectionIDLimit
+        maximumDatagramFrameSize = other.maximumDatagramFrameSize
+        reliableResets = other.reliableResets
     }
 
     /// Whether none of those is less than in `other`.
@@ -112,5 +126,7 @@ extension QUICTransportParameters {
             && initialMaximumStreamsBidirectional >= other.initialMaximumStreamsBidirectional
             && initialMaximumStreamsUnidirectional >= other.initialMaximumStreamsUnidirectional
             && activeConnectionIDLimit >= other.activeConnectionIDLimit
+            && maximumDatagramFrameSize >= other.maximumDatagramFrameSize
+            && (allowsResetStreamAt || !other.allowsResetStreamAt)
     }
 }

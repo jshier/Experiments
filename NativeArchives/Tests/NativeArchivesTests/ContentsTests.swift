@@ -326,8 +326,8 @@ extension ContentsFormatTests {
         let path = directory.url.appending(path: "T.\(kind)").path(percentEncoded: false)
         switch kind {
         case "zip": try ExternalTool.run(#require(ExternalTool.systemTool("zip")), ["-q", "-r", "-y", path, "real", "d"], in: source)
-        case "tar": try ExternalTool.run(#require(ExternalTool.systemTool("tar")), ["-cf", path, "real", "d"], in: source)
-        default: try ExternalTool.run(#require(ExternalTool.systemTool("bsdtar")), ["--format", "newc", "-cf", path, "real", "d"], in: source)
+        case "tar": try ExternalTool.run(#require(ExternalTool.systemTool("tar")), ["-cf", path, "real", "d"], in: source, environment: ExternalTool.withoutMacMetadata)
+        default: try ExternalTool.run(#require(ExternalTool.systemTool("bsdtar")), ["--format", "newc", "-cf", path, "real", "d"], in: source, environment: ExternalTool.withoutMacMetadata)
         }
         let archive = try Archive.open(FilePath(path))
         defer { archive.close() }

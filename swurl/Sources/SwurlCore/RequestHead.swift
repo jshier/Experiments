@@ -285,6 +285,7 @@ public struct RequestHeadWriter {
     }
 
     private func appendHost(_ url: borrowing HTTPURL, to head: inout [UInt8]) {
+        if let host = url.hostWithPort { return head.append(copying: host) }
         // Can't throw: exactly the room it needs.
         try! head.append(alignedByteCapacity: url.hostByteCount) { writer throws(BytesError) in try url.writeHost(to: &writer) }
     }
@@ -293,9 +294,12 @@ public struct RequestHeadWriter {
     private func appendLine(_ header: CustomHeader, to head: inout [UInt8]) { header.append(to: &head) }
 
     private func appendField(_ name: StaticString, _ value: [UInt8], to head: inout [UInt8]) {
-        append(name, to: &head)
-        head.append(contentsOf: value)
-        append("\r\n", to: &head)
+        // All in one append: room is made once. (Can't throw: exactly the room it needs.)
+        try! head.append(alignedByteCapacity: name.utf8CodeUnitCount &+ value.count &+ 2) { writer throws(BytesError) in
+            try writer.write(name.bytes)
+            try writer.write(value.span.bytes)
+            try writer.write(("\r\n" as StaticString).bytes)
+        }
     }
 
     @inline(__always)

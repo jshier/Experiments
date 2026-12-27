@@ -1,4 +1,5 @@
 internal import Bytes
+internal import BytesSockets
 internal import BytesTLS
 internal import Darwin
 
@@ -34,7 +35,7 @@ extension Connection {
             guard fruitless < Self.maximumFruitlessProxyCount else { return Self.fail(EBADMSG) }
             if proxy.session.status == .peerClosed { return 0 }
             if proxy.session.hasPendingOutput, proxy.outgoing.isEmpty, !push(proxy), errno != EAGAIN { return -1 }
-            let received = Self.receive(from: descriptor, into: &proxy.encrypted, MSG_DONTWAIT)
+            let received = proxy.encrypted.receive(from: descriptor, MSG_DONTWAIT)
             // (An end without TLS's goodbye is one here too: the TLS inside says whether something is missing.)
             guard received > 0 else { return received }
         }
@@ -68,10 +69,11 @@ extension Connection {
     }
 
     /// Whether TLS has something the socket won't tell of (again): a whole record, or the end, which came with the last data.
-    var hasUnreadSecurely: Bool { hasWholeRecord || tunnel?.hasUnread ?? false || tls?.session.status == .peerClosed || proxyTLS?.session.status == .peerClosed }
+    var hasUnreadSecurely: Bool { hasWholeRecord || tunnel?.hasUnread ?? http3Tunnel?.hasUnread ?? false || tls?.session.status == .peerClosed || proxyTLS?.session.status == .peerClosed }
 
     /// Whether the socket hasn't taken all that's sealed, or framed, for the proxy.
-    var isProxyWaiting: Bool { proxyTLS.map { !$0.outgoing.isEmpty } ?? false || tunnel?.hasUnsent ?? false }
+    /// (Datagrams that wait for the socket are the same to who sends.)
+    var isProxyWaiting: Bool { proxyTLS.map { !$0.outgoing.isEmpty } ?? false || tunnel?.hasUnsent ?? false || http3Tunnel?.state.session.isBlocked ?? false }
 
     static func fail(_ code: Int32) -> Int {
         errno = code

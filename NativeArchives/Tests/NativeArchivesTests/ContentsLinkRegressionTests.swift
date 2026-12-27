@@ -82,8 +82,8 @@ import Testing
         let path = directory.url.appending(path: "T.\(tool)").path(percentEncoded: false)
         switch tool {
         case "zip": try ExternalTool.run(#require(ExternalTool.systemTool("zip")), ["-q", "-r", "-y", path] + members, in: source)
-        case "cpio": try ExternalTool.run(#require(ExternalTool.systemTool("bsdtar")), ["--format", "newc", "-cf", path] + members, in: source)
-        default: try ExternalTool.run(#require(ExternalTool.systemTool("tar")), ["-cf", path] + members, in: source)
+        case "cpio": try ExternalTool.run(#require(ExternalTool.systemTool("bsdtar")), ["--format", "newc", "-cf", path] + members, in: source, environment: ExternalTool.withoutMacMetadata)
+        default: try ExternalTool.run(#require(ExternalTool.systemTool("tar")), ["-cf", path] + members, in: source, environment: ExternalTool.withoutMacMetadata)
         }
         return try Archive.open(FilePath(path))
     }
@@ -134,10 +134,10 @@ import Testing
         try FileManager.default.createSymbolicLink(atPath: source.appending(path: "x").path, withDestinationPath: "a")
         let path = directory.url.appending(path: "T.tar").path(percentEncoded: false)
         let tar = try #require(ExternalTool.systemTool("tar"))
-        try ExternalTool.run(tar, ["-cf", path, "a", "b", "x"], in: source)
+        try ExternalTool.run(tar, ["-cf", path, "a", "b", "x"], in: source, environment: ExternalTool.withoutMacMetadata)
         try FileManager.default.removeItem(at: source.appending(path: "x"))
         try FileManager.default.createSymbolicLink(atPath: source.appending(path: "x").path, withDestinationPath: "b")
-        try ExternalTool.run(tar, ["-rf", path, "x"], in: source)
+        try ExternalTool.run(tar, ["-rf", path, "x"], in: source, environment: ExternalTool.withoutMacMetadata)
         let archive = try Archive.open(FilePath(path))
         defer { archive.close() }
         let catalog = try await archive.catalog()
@@ -241,7 +241,7 @@ import Testing
             try FileManager.default.createSymbolicLink(atPath: source.appending(path: "l/\(n)").path, withDestinationPath: "../f")
         }
         let path = directory.url.appending(path: "T.tar.gz").path(percentEncoded: false)
-        try ExternalTool.run(#require(ExternalTool.systemTool("tar")), ["-czf", path, "f", "l"], in: source)
+        try ExternalTool.run(#require(ExternalTool.systemTool("tar")), ["-czf", path, "f", "l"], in: source, environment: ExternalTool.withoutMacMetadata)
         let archive = try Archive.open(FilePath(path))
         defer { archive.close() }
         var recorder = Recorder()
@@ -294,7 +294,7 @@ extension ContentsLinkRegressionTests {
             members.append("z\(n)")
         }
         let path = directory.url.appending(path: "T.tar").path(percentEncoded: false)
-        try ExternalTool.run(#require(ExternalTool.systemTool("tar")), ["-cf", path] + members, in: source)
+        try ExternalTool.run(#require(ExternalTool.systemTool("tar")), ["-cf", path] + members, in: source, environment: ExternalTool.withoutMacMetadata)
         let archive = try Archive.open(FilePath(path))
         defer { archive.close() }
         let (recorder, result) = try await Self.read(archive, ["d/link/f"])

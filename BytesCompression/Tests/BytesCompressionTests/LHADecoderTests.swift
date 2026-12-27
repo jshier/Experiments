@@ -208,8 +208,7 @@ import Testing
         var decoder = LHADecoder()
         try decoder.reset(method.parameters, decodedSize: 304)
         var buffer = [UInt8](repeating: 0, count: 300)
-        var span = buffer.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = buffer.mutableBytes
         let progress = try decoder.decompress(packed.span.bytes, into: &raw, historyCount: 0)
         #expect(progress.produced == 300 && progress.status == .needsOutput)
         #expect(throws: BytesError.invalidValue) {

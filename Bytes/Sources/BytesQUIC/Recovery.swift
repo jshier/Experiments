@@ -42,6 +42,25 @@ package struct Recovery: Sendable {
     /// A probe of a larger datagram was lost: no sign of congestion (RFC 9000, 14.4).
     package mutating func didLoseProbe(byteCount: Int) { bytesInFlight &-= byteCount }
 
+    /// Whether stream data waits until more of the window is open.
+    ///
+    /// When much is to go and the window is full, each acknowledgement opens it by a packet or two. Sent at once, those are acknowledged alone too, and it stays that way: a
+    /// system call and a wake-up here and there for every packet, for the rest of the transfer. As TCP does, this waits for a few more: they're sure to come, as most
+    /// of the window is on its way.
+    package private(set) var isHolding = false
+
+    /// - Parameter waiting: How many bytes are still to be sent, about.
+    @inline(__always)
+    package mutating func updateHold(waiting: Int) {
+        let room = window &- bytesInFlight
+        if room < datagramByteCount { isHolding = true } else if isHolding {
+            let burst = min(Self.burstDatagramCount &* datagramByteCount, window / 8)
+            isHolding = room < burst && waiting >= burst && bytesInFlight >= 2 &* burst
+        }
+    }
+
+    private static var burstDatagramCount: Int { 8 }
+
     /// The window left for a packet that isn't a probe.
     package var hasRoom: Bool { bytesInFlight &+ datagramByteCount <= window }
 

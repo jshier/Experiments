@@ -1,11 +1,11 @@
 package import Bytes
 
 // What a stream (or a CRYPTO stream) keeps in memory: sent bytes until they're acknowledged, received ones until they're
-// read. Both are rings of a power of two bytes that start small, double as they need up to a limit, and start again at
+// read. Both are rings of a power of two bytes that start small, grow as they need up to a limit, and start again at
 // their first byte whenever they empty, so a stream that keeps up stays in the same cached memory.
 
 /// The bytes of a stream from `base` on, in a ring.
-package struct StreamRing: Sendable {
+package struct StreamRing: ~Copyable, Sendable {
     private var storage: RawStorage?
     /// Where byte `base` is in the storage.
     private var head = 0
@@ -13,28 +13,58 @@ package struct StreamRing: Sendable {
 
     package init() {}
 
+    /// The smallest ring.
+    package static var smallest: Int { 1 << 10 }
+
+    /// The size of a ring for `needed` bytes: a message's, a few datagrams', or, for a stream that has more, 16 KB and up. (So a transfer copies 5 KB at most
+    /// before it's in a ring as large as every stream had at first.)
+    package static func capacity(for needed: Int) -> Int {
+        if needed <= smallest { return smallest }
+        if needed <= 1 << 12 { return 1 << 12 }
+        var capacity = 1 << 14
+        while capacity < needed {
+            capacity &*= 2
+        }
+        return capacity
+    }
+
     /// Makes room for `needed` bytes from the ring's first, keeping the first `kept`.
     ///
     /// - Precondition: `kept` bytes are there.
+    @inline(__always)
     package mutating func reserve(_ needed: Int, keeping kept: Int) {
         guard needed > capacity else { return }
-        precondition(kept >= 0 && kept <= capacity, "More bytes to keep than there are")
-        var grown = max(capacity, 1 << 14)
-        while grown < needed {
-            grown &*= 2
-        }
-        let new = RawStorage(byteCount: grown)
-        if let old = storage, kept > 0 {
+        grow(needed, keeping: kept)
+    }
+
+    @inline(never)
+    private mutating func grow(_ needed: Int, keeping kept: Int) {
+        let capacity = Self.capacity(for: needed)
+        var ring = StreamRing()
+        (ring.storage, ring.capacity) = (RawStorage(byteCount: capacity), capacity)
+        _ = move(to: ring, keeping: kept)
+    }
+
+    /// Goes on in another ring, with the first `kept` bytes of this one, and returns this one, empty.
+    ///
+    /// - Precondition: `kept` bytes are there, and `ring`, which is empty, has room for them.
+    package mutating func move(to ring: consuming StreamRing, keeping kept: Int) -> StreamRing {
+        precondition(kept >= 0 && kept <= capacity && kept <= ring.capacity, "More bytes to keep than there are, or than fit")
+        if let old = storage, let new = ring.storage, kept > 0 {
             let first = min(kept, capacity &- head)
             // Unsafe: copies between two allocations. Safe: `kept` bytes from `head`, wrapping, are the old ring's, and the
-            // new one is larger; no one else has either.
+            // new one has room for them; no one else has either.
             unsafe new.base.copyMemory(from: old.base + head, byteCount: first)
             unsafe (new.base + first).copyMemory(from: old.base, byteCount: kept &- first)
         }
-        (storage, capacity, head) = (new, grown, 0)
+        ring.head = 0
+        swap(&ring, &self)
+        ring.head = 0
+        return ring
     }
 
     /// Gives the memory away, for another ring, which starts empty.
+    @inline(__always)
     package mutating func take() -> StreamRing {
         var ring = StreamRing()
         swap(&ring, &self)
@@ -99,9 +129,6 @@ package struct StreamRing: Sendable {
     package mutating func removeFirst(_ count: Int, isEmpty: Bool) {
         head = isEmpty || capacity == 0 ? 0 : (head &+ count) & (capacity &- 1)
     }
-
-    /// Frees the memory.
-    package mutating func release() { (storage, capacity, head) = (nil, 0, 0) }
 }
 
 /// A stream's sending side: what was written and isn't acknowledged, what of it was never sent, and what was lost.
@@ -121,8 +148,30 @@ package struct SendBuffer: ~Copyable, Sendable {
     package private(set) var limit: Int
     /// Where the bytes end that fit before the limit last grew.
     private var growth: UInt64 = 0
+    /// Where the bytes end that have to arrive: a reset lets go of those after it.
+    private var bound = UInt64.max
 
     package init(limit: Int) { self.limit = limit }
+
+    /// The room a ring needs for as much of `count` more bytes as the limit allows, or 0 if this one has it.
+    @inline(__always)
+    package func missingCapacity(for count: Int) -> Int {
+        let needed = Int(end &- base) &+ min(count, freeByteCount)
+        return needed > ring.capacity ? needed : 0
+    }
+
+    /// Goes on in a larger ring, and returns this one's.
+    package mutating func move(to ring: consuming StreamRing) -> StreamRing { self.ring.move(to: ring, keeping: Int(end &- base)) }
+
+    /// Lets go of what's past `bound`: it's neither sent nor sent again. The stream ends there, or, if more was sent, where that ends.
+    ///
+    /// - Precondition: `bound` is no more than what was written, nor than a `bound` before it.
+    package mutating func cut(at bound: UInt64) {
+        precondition(bound <= end && bound <= self.bound, "A cut past the end")
+        self.bound = bound
+        end = max(next, bound)
+        lost.remove(bound..<UInt64.max)
+    }
 
     /// Doubles the limit, up to `maximum`, if everything written was sent, and a round trip has passed since it last grew.
     package mutating func growIfStarved(upTo maximum: Int) {
@@ -131,9 +180,12 @@ package struct SendBuffer: ~Copyable, Sendable {
         growth = end
     }
 
+    /// The bytes kept.
+    package var byteCount: Int { Int(end &- base) }
     /// The bytes there's room for.
     package var freeByteCount: Int { limit &- Int(end &- base) }
-    package var isAcknowledged: Bool { base == end }
+    /// Whether all that has to arrive did.
+    package var isAcknowledged: Bool { base >= min(end, bound) }
     package var hasLost: Bool { !lost.isEmpty }
 
     /// Copies as much of `bytes` in as there's room for, and returns how much.
@@ -191,9 +243,9 @@ package struct SendBuffer: ~Copyable, Sendable {
 
     /// A packet with `range` was lost: whatever of it isn't acknowledged is sent again.
     package mutating func lose(_ range: Range<UInt64>) {
-        let start = max(range.lowerBound, base)
-        guard start < range.upperBound else { return }
-        lost.insert(start..<range.upperBound)
+        let start = max(range.lowerBound, base), end = min(range.upperBound, bound)
+        guard start < end else { return }
+        lost.insert(start..<end)
         guard !acknowledged.isEmpty else { return }
         for index in 0..<acknowledged.count {
             lost.remove(acknowledged.ranges[index])
@@ -207,6 +259,14 @@ package struct SendBuffer: ~Copyable, Sendable {
         lost = NumberRanges()
     }
 
+    /// Goes on in a ring a quarter as large or less, if that's enough for now, and returns this one's: its stream had much room once, which others need more.
+    package mutating func shrink() -> StreamRing? {
+        guard StreamRing.capacity(for: byteCount) <= ring.capacity / 4 else { return nil }
+        var smaller = StreamRing()
+        if byteCount > 0 { smaller.reserve(byteCount, keeping: 0) }
+        return ring.move(to: smaller, keeping: byteCount)
+    }
+
     /// Gives the memory away: nothing more is sent.
     package mutating func release() -> StreamRing {
         let ring = ring.take()
@@ -215,9 +275,6 @@ package struct SendBuffer: ~Copyable, Sendable {
         lost = NumberRanges()
         return ring
     }
-
-    /// Takes a ring to use, before anything is written.
-    package mutating func use(_ ring: StreamRing) { self.ring = ring }
 }
 
 /// A stream's receiving side: what has arrived and wasn't read, in order and beyond gaps.
@@ -273,8 +330,25 @@ package struct ReceiveBuffer: ~Copyable, Sendable {
     /// Gives the memory away, once everything was read.
     package mutating func takeRing() -> StreamRing { ring.take() }
 
-    /// Takes a ring to use, before anything has arrived.
-    package mutating func use(_ ring: StreamRing) { self.ring = ring }
+    /// The room a ring needs for bytes up to `end`, or 0 if this one has it.
+    @inline(__always)
+    package func missingCapacity(upTo end: UInt64) -> Int {
+        end > base &+ UInt64(ring.capacity) ? Int(end &- base) : 0
+    }
+
+    /// Goes on in a larger ring, and returns this one's.
+    package mutating func move(to ring: consuming StreamRing) -> StreamRing {
+        self.ring.move(to: ring, keeping: Int(max(end, pieces.last?.upperBound ?? 0) &- base))
+    }
+
+    /// Lets go of what's past `bound`, read or not: nothing after it is given out any more. (What was read already stays so.)
+    ///
+    /// - Parameter size: The stream's final size: all of it counts as arrived.
+    package mutating func cut(at bound: UInt64, finalSize size: UInt64) {
+        highest = max(highest, size)
+        end = min(end, max(base, bound))
+        pieces.remove(bound..<UInt64.max)
+    }
 
     @inline(never)
     private mutating func insertOutOfOrder(_ bytes: RawSpan, _ range: Range<UInt64>) throws(QUICTransportErrorCode) {
@@ -342,14 +416,15 @@ package struct ReceiveBuffer: ~Copyable, Sendable {
         (base, highest) = (end, max(highest, end))
     }
 
-    /// Frees the memory: from now on bytes are counted, not kept.
+    /// Gives the memory away: from now on bytes are counted, not kept.
     ///
     /// - Parameter size: The stream's final size, if it's known: all of it counts as arrived.
-    package mutating func discard(finalSize size: UInt64 = 0) {
+    @discardableResult
+    package mutating func discard(finalSize size: UInt64 = 0) -> StreamRing {
         isDiscarding = true
         highest = max(highest, size)
-        ring.release()
         pieces = NumberRanges()
         (base, end) = (highest, highest)
+        return ring.take()
     }
 }

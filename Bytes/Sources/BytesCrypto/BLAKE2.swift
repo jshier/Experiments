@@ -172,8 +172,7 @@ struct BLAKE2sNode: Sendable {
 /// var mac = BLAKE2s(key: key, digestByteCount: 16)    // a key of 1 to 32 bytes
 /// mac.update(message)
 /// var tag = [UInt8](repeating: 0, count: 16)
-/// var span = tag.mutableSpan
-/// var bytes = MutableRawSpan(mutating: &span)
+/// var bytes = tag.mutableBytes
 /// mac.finalize(into: &bytes)
 /// ```
 ///

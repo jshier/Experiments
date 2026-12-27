@@ -1,0 +1,35 @@
+# Rust's HTTP clients behind a C interface, for LibraryBenchmarks, which loads the library if it's there: `./build` makes it.
+[package]
+name = "rust_clients"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+bytes = "1"
+http = "1"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "=0.1.22", features = ["tokio"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time"] }
+tokio-rustls = "=0.26.6"
+rustls = "0.23"
+rustls-pki-types = "=1.16.0"
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "http2", "http3", "gzip"] }
+ureq = { version = "=3.6.1", default-features = false, features = ["rustls", "gzip"] }
+quinn = "=0.11.12"
+# Batches of datagrams (`sendmsg_x`), which quinn leaves off on Apple systems unless asked.
+quinn-udp = { version = "0.5", features = ["fast-apple-datapath"] }
+socket2 = "0.6"
+h3 = "=0.0.9"
+h3-quinn = "=0.0.12"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[workspace]

@@ -65,8 +65,7 @@ import Glibc
             var expected = message
             do {
                 var counter = makeCounter()
-                var span = expected.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = expected.mutableBytes
                 aes.counterMode(&raw, counter: &counter)
             }
             for first in [0, 1, 5, 8, 15, 16, 17, 31, 127, 128, 129, 200] {

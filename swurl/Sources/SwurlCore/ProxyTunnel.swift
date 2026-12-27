@@ -22,6 +22,14 @@ final class ProxyTunnel {
     var frames = ByteBuffer(capacity: 0)
     /// What the server said while only a window was waited for.
     var early = ByteBuffer(capacity: 0)
+    /// Whether the stream is an extended CONNECT's, a WebSocket's, whose window opens as its bytes are taken.
+    var isExtended = false
+    /// Whether the stream's window stays shut, extended or not: whoever receives only to be able to send has enough for now.
+    var holdsWindow = false
+    /// What was taken meanwhile, and is still to be told.
+    private var untoldByteCount = 0
+    /// Whether the last receive ended before the socket had nothing more (``Connection/maximumFruitlessTunnelCount``): nobody says so again.
+    var hasMore = false
     /// Whether the server has said anything.
     var hasSpoken = false
     /// Why nothing more comes: 0 for the server's end, or an `errno`.
@@ -46,8 +54,9 @@ final class ProxyTunnel {
         buffer.reserveCapacity(buffer.unreadByteCount &+ wire.unreadByteCount)
         while true {
             do throws(HTTP2Error) {
-                let (consumed, isLast) = try Self.readFrame(&connection, wire, stream, into: &buffer, &end, &cut, &hasSpoken)
+                let (consumed, taken, isLast) = try Self.readFrame(&connection, wire, stream, into: &buffer, &end, &cut, &hasSpoken)
                 wire.consume(consumed)
+                if isExtended, taken > 0 { untoldByteCount &+= taken }
                 if consumed > 0 { awaitsWindow = false }
                 if isLast { break }
             } catch {
@@ -55,17 +64,19 @@ final class ProxyTunnel {
                 break
             }
         }
+        openWindow()
     }
 
     private static func readFrame(
         _ connection: inout HTTP2ClientConnection, _ wire: borrowing ByteBuffer, _ stream: HTTP2StreamID, into buffer: inout ByteBuffer, _ end: inout Int32?,
         _ cut: inout Int32?, _ hasSpoken: inout Bool
-    ) throws(HTTP2Error) -> (consumed: Int, isLast: Bool) {
-        var consumed = 0
+    ) throws(HTTP2Error) -> (consumed: Int, taken: Int, isLast: Bool) {
+        var consumed = 0, taken = 0
         switch try connection.next(in: wire.unread, consumed: &consumed) {
         case let .data(id, bytes) where id == stream:
             buffer.append(copying: bytes)
             if bytes.byteCount > 0 { hasSpoken = true }
+            taken = bytes.byteCount
         case let .end(id) where id == stream: end = end ?? 0
         // (A reset without an error is an end like the other, as curl has it, if it ends something.)
         case let .reset(id, reset) where id == stream:
@@ -73,10 +84,17 @@ final class ProxyTunnel {
             cut = EPIPE
         // (Trailers have no place in a tunnel: RFC 9113 §8.5.)
         case let .trailers(id) where id == stream: end = ECONNRESET
-        case .needsMore: return (consumed, true)
+        case .needsMore: return (consumed, 0, true)
         default: break
         }
-        return (consumed, false)
+        return (consumed, taken, false)
+    }
+
+    /// Tells the server that there's room again, unless that's held back.
+    private func openWindow() {
+        guard untoldByteCount > 0, !holdsWindow else { return }
+        connection.didConsume(untoldByteCount, on: stream)
+        untoldByteCount = 0
     }
 
     /// Writes every frame that waits into ``frames``: the DATA in them is `head`'s and then `body`'s.
@@ -120,6 +138,7 @@ extension Connection {
     private func receiveFrames(_ tunnel: ProxyTunnel, _ proxy: SecureState, into buffer: inout ByteBuffer, seeksWindow: Bool = false) -> Int {
         let before = buffer.unreadByteCount
         var fruitless = 0
+        tunnel.hasMore = false
         while true {
             guard Self.openRecords(of: proxy, into: &tunnel.wire) != nil else {
                 tunnel.end = EBADMSG
@@ -136,8 +155,11 @@ extension Connection {
             // (There was no room for all of them.)
             if Self.hasWholeRecord(proxy.encrypted) { continue }
             fruitless &+= 1
-            guard fruitless < Self.maximumFruitlessTunnelCount else { return Self.fail(EAGAIN) }
-            let received = Self.receive(from: descriptor, into: &proxy.encrypted, MSG_DONTWAIT)
+            guard fruitless < Self.maximumFruitlessTunnelCount else {
+                tunnel.hasMore = true
+                return Self.fail(EAGAIN)
+            }
+            let received = proxy.encrypted.receive(from: descriptor, MSG_DONTWAIT)
             if received == 0 { return cutOff(tunnel, ECONNRESET) }
             guard received < 0 else { continue }
             return errno == EAGAIN || errno == EINTR ? -1 : cutOff(tunnel, errno)
@@ -183,7 +205,7 @@ extension Connection {
     }
 
     /// Whether a send goes on only after something has been received, whatever room the socket has.
-    var isWaitingForWindow: Bool { tunnel.map { $0.awaitsWindow && $0.cut == nil && $0.end ?? 0 == 0 } ?? false }
+    var isWaitingForWindow: Bool { tunnel.map { $0.awaitsWindow && $0.cut == nil && $0.end ?? 0 == 0 } ?? http3Tunnel?.hasUnsent ?? false }
 
     /// Receives for the sake of the window, without waiting: what the server says is kept until it's asked for.
     func receiveWindow() {
@@ -214,7 +236,8 @@ extension Connection {
     /// - Returns: `false` when the deadline passed first.
     func waitForInput(until deadline: Deadline) -> Bool {
         // (A proxy that says something all the time, and nothing of the server's, never lets this wait.)
-        if tunnel != nil, !deadline.isNone, now() >= deadline.time { return false }
+        if tunnel != nil || http3Tunnel != nil, !deadline.isNone, now() >= deadline.time { return false }
+        guard http3Tunnel == nil else { return waitForEvents(Int16(POLLIN) | (isProxyWaiting ? Int16(POLLOUT) : 0), until: deadline) != 0 }
         guard let tunnel, let proxyTLS, isProxyWaiting else { return waitUntilReady(descriptor, for: Int16(POLLIN), deadline) != 0 }
         let events = waitUntilReady(descriptor, for: Int16(POLLIN | POLLOUT), deadline)
         if events & Int16(POLLOUT) != 0 { _ = pushTunnel(tunnel, proxyTLS) }
@@ -334,7 +357,7 @@ extension Client {
         } catch {
             switch error {
             case .tooManyStreams, .connectionClosing: return false
-            case .invalidRequest, .invalidField, .headerListTooLarge: throw TransferError(.sendError, "Failed sending CONNECT to proxy")
+            case .invalidRequest, .invalidField, .headerListTooLarge, .extendedConnectUnsupported: throw TransferError(.sendError, "Failed sending CONNECT to proxy")
             }
         }
     }
@@ -362,7 +385,7 @@ extension Client {
             guard let opened = Connection.openRecords(of: proxy, into: &tunnel.wire) else { throw Self.tunnelError }
             // (What the frames before asked for goes first.)
             if opened > 0 { continue }
-            let count = proxy.session.status == .peerClosed ? 0 : Connection.receive(from: connection.descriptor, into: &proxy.encrypted, MSG_DONTWAIT)
+            let count = proxy.session.status == .peerClosed ? 0 : proxy.encrypted.receive(from: connection.descriptor, MSG_DONTWAIT)
             guard count != 0 else { throw TransferError(.couldNotConnect, "proxy closed connection") }
             guard count < 0 else { continue }
             guard errno == EAGAIN || errno == EINTR else { throw Self.tunnelError }

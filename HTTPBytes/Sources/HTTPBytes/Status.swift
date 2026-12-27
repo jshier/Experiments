@@ -131,6 +131,8 @@ public struct HTTPStatus: Sendable, Hashable, CustomStringConvertible {
     @inlinable public static var notFound: Self { Self(uncheckedCode: 404) }
     /// 414 URI Too Long.
     @inlinable public static var uriTooLong: Self { Self(uncheckedCode: 414) }
+    /// 426 Upgrade Required.
+    @inlinable public static var upgradeRequired: Self { Self(uncheckedCode: 426) }
     /// 431 Request Header Fields Too Large.
     @inlinable public static var requestHeaderFieldsTooLarge: Self { Self(uncheckedCode: 431) }
     /// 500 Internal Server Error.

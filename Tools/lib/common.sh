@@ -25,6 +25,9 @@ else
 fi
 EXPERIMENTS_DIR="${TOOLS_DIR%/*}"
 unset _cs_path
+# The calling script, by a path that holds after it changes folder (`usage` reads it).
+CALLING_SCRIPT="$0"
+[[ "$CALLING_SCRIPT" == /* ]] || CALLING_SCRIPT="$PWD/$CALLING_SCRIPT"
 # Where Tools build their helper executables (C probes, small Objective-C helpers): in ~/Scratch, beside the
 # experiments' other outputs, never in ~/Library. `.noindex` keeps Spotlight out.
 TOOLS_CACHE="${EXPERIMENTS_TOOLS_CACHE:-$HOME/Scratch/tools-cache.noindex}"
@@ -41,9 +44,9 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # `--help` (status 0), on stderr for bad usage (any other status), so a piped result never holds usage text.
 usage() {
     if [[ "${1:-0}" == 0 ]]; then
-        perl -ne 'next if $. == 1; last unless /^#/; s/^# ?//; print' "$0"
+        perl -ne 'next if $. == 1; last unless /^#/; s/^# ?//; print' "$CALLING_SCRIPT"
     else
-        perl -ne 'next if $. == 1; last unless /^#/; s/^# ?//; print' "$0" >&2
+        perl -ne 'next if $. == 1; last unless /^#/; s/^# ?//; print' "$CALLING_SCRIPT" >&2
     fi
     exit "${1:-0}"
 }

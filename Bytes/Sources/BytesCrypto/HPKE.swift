@@ -59,8 +59,7 @@ public enum HPKE {
             // key_schedule_context = mode ‖ psk_id_hash ‖ info_hash, mode 0 (base).
             var context = InlineArray<65, UInt8>(repeating: 0)
             do {
-                var span = context.mutableSpan
-                var bytes = MutableRawSpan(mutating: &span)
+                var bytes = context.mutableBytes
                 var digest = bytes._mutatingExtracting(1..<33)
                 suite.labeledExtract(salt: empty.span.bytes, label: "psk_id_hash", ikm: empty.span.bytes, into: &digest)
                 var infoDigest = bytes._mutatingExtracting(33..<65)
@@ -68,27 +67,23 @@ public enum HPKE {
             }
             var secret = InlineArray<32, UInt8>(repeating: 0)
             do {
-                var span = secret.mutableSpan
-                var bytes = MutableRawSpan(mutating: &span)
+                var bytes = secret.mutableBytes
                 suite.labeledExtract(salt: sharedSecret, label: "secret", ikm: empty.span.bytes, into: &bytes)
             }
             var key = InlineArray<32, UInt8>(repeating: 0)
             do {
-                var span = key.mutableSpan
-                var bytes = MutableRawSpan(mutating: &span)
+                var bytes = key.mutableBytes
                 var output = bytes._mutatingExtracting(0..<aead.keyByteCount)
                 suite.labeledExpand(prk: secret.span.bytes, label: "key", info: context.span.bytes, into: &output)
             }
             var nonce = InlineArray<12, UInt8>(repeating: 0)
             do {
-                var span = nonce.mutableSpan
-                var bytes = MutableRawSpan(mutating: &span)
+                var bytes = nonce.mutableBytes
                 suite.labeledExpand(prk: secret.span.bytes, label: "base_nonce", info: context.span.bytes, into: &bytes)
             }
             var exporter = InlineArray<32, UInt8>(repeating: 0)
             do {
-                var span = exporter.mutableSpan
-                var bytes = MutableRawSpan(mutating: &span)
+                var bytes = exporter.mutableBytes
                 suite.labeledExpand(prk: secret.span.bytes, label: "exp", info: context.span.bytes, into: &bytes)
             }
             let keyBytes = key.span.bytes.extracting(first: aead.keyByteCount)
@@ -186,8 +181,7 @@ public enum HPKE {
                 Self.withBytes(label) { mac.update($0) }
                 mac.update(info)
                 mac.update(counter.span.bytes)
-                var previousSpan = previous.mutableSpan
-                var block = MutableRawSpan(mutating: &previousSpan)
+                var block = previous.mutableBytes
                 mac.finalize(into: &block)
                 previousCount = 32
                 let take = min(32, output.byteCount &- offset)
@@ -208,22 +202,19 @@ public enum HPKE {
     static func kemSharedSecret(dh: RawSpan, encapsulatedKey: RawSpan, recipientKey: P256.PublicKey) -> InlineArray<32, UInt8> {
         var kemContext = InlineArray<130, UInt8>(repeating: 0)
         do {
-            var span = kemContext.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = kemContext.mutableBytes
             bytes.copyBytes(from: encapsulatedKey, toByteOffset: 0)
             var point = bytes._mutatingExtracting(65..<130)
             recipientKey.core.point.writeX963(to: &point)
         }
         var prk = InlineArray<32, UInt8>(repeating: 0)
         do {
-            var span = prk.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = prk.mutableBytes
             Suite.kem.labeledExtract(salt: InlineArray<0, UInt8>(repeating: 0).span.bytes, label: "eae_prk", ikm: dh, into: &bytes)
         }
         var secret = InlineArray<32, UInt8>(repeating: 0)
         do {
-            var span = secret.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = secret.mutableBytes
             Suite.kem.labeledExpand(prk: prk.span.bytes, label: "shared_secret", info: kemContext.span.bytes, into: &bytes)
         }
         return secret
@@ -241,15 +232,13 @@ public enum HPKE {
     private static func derivedKey(from ikm: RawSpan) throws(BytesError) -> ECPrivateKeyCore<P256Curve> {
         var prk = InlineArray<32, UInt8>(repeating: 0)
         do {
-            var span = prk.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = prk.mutableBytes
             Suite.kem.labeledExtract(salt: InlineArray<0, UInt8>(repeating: 0).span.bytes, label: "dkp_prk", ikm: ikm, into: &bytes)
         }
         for counter in 0..<256 {
             var candidate = InlineArray<32, UInt8>(repeating: 0)
             do {
-                var span = candidate.mutableSpan
-                var bytes = MutableRawSpan(mutating: &span)
+                var bytes = candidate.mutableBytes
                 let info = InlineArray<1, UInt8>(repeating: UInt8(counter))
                 Suite.kem.labeledExpand(prk: prk.span.bytes, label: "candidate", info: info.span.bytes, into: &bytes)
             }
@@ -321,8 +310,7 @@ public enum HPKE {
             guard sealed.byteCount >= 16 else { throw .insufficientData }
             let count = sealed.byteCount &- 16
             var plaintext = [UInt8](repeating: 0, count: count)
-            var span = plaintext.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = plaintext.mutableBytes
             bytes.copyBytes(from: sealed.extracting(first: count), toByteOffset: 0)
             try context.value!.open(&bytes, authenticating: aad, tag: sealed.extracting(droppingFirst: count))
             return plaintext
@@ -411,8 +399,7 @@ public enum HPKE {
         /// - Returns: The ciphertext followed by the 16-byte tag.
         public mutating func seal(_ plaintext: RawSpan, authenticating aad: RawSpan) -> [UInt8] {
             var sealed = [UInt8](repeating: 0, count: plaintext.byteCount &+ 16)
-            var span = sealed.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = sealed.mutableBytes
             bytes.copyBytes(from: plaintext, toByteOffset: 0)
             var message = bytes._mutatingExtracting(0..<plaintext.byteCount)
             let tag = seal(&message, authenticating: aad)

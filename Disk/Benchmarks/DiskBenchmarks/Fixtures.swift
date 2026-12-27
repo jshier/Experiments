@@ -157,7 +157,7 @@ final class Tree: @unchecked Sendable {
         }
     }
 
-    /// `count` files with three extended attributes each (planned with attachments: finished after the writers).
+    /// `count` files with three extended attributes each, given with the file (its writer sets them).
     static func withAttributes(_ count: Int) -> Tree {
         Tree { builder in
             for index in 0..<count {
@@ -275,9 +275,8 @@ func extract(
             case .file:
                 let token = try await planner.file(
                     path, size: entry.data.count, contents: entry.data, metadata: EntryMetadata(mode: entry.mode, times: times), storage: storage,
-                    attachments: entry.attributes, hardLinked: hasLinks
+                    extendedAttributes: entry.attributes ? attributes.span.bytes : RawSpan(), hardLinked: hasLinks
                 )
-                if entry.attributes { try planner.addExtendedAttributes(attributes.span.bytes, to: token) }
                 if hasLinks { tokens[index] = token }
             case .link:
                 try planner.symbolicLink(path, target: tree.target(entry), metadata: EntryMetadata(mode: entry.mode))

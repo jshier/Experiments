@@ -29,10 +29,9 @@ let package = Package(
         .library(name: "SwurlCore", targets: ["SwurlCore"]),
     ],
     dependencies: [
-        // The fork's local `unwrap` branch, through a mirror: upstream's main and every improvement not merged there yet
-        // (NativeArchives/ARCHITECTURE.md, "The argument-parser branch"). `Macros`: `@DirectParsing`, on every command and
-        // option group.
-        .package(url: "https://github.com/apple/swift-argument-parser", branch: "unwrap", traits: ["Macros"]),
+        // The fork's local `combined` branch, through a mirror: upstream's main and the improvements proposed to it, with
+        // `@DirectParsing` (NativeArchives/ARCHITECTURE.md, "The argument-parser branch").
+        .package(url: "https://github.com/apple/swift-argument-parser", branch: "combined", traits: ["Macros"]),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
         .package(path: "../HTTPBytes"),
@@ -55,6 +54,9 @@ let package = Package(
                 .product(name: "HTTP2", package: "HTTPBytes"),
                 .product(name: "HTTP3", package: "HTTPBytes"),
                 .product(name: "HTTPPayload", package: "HTTPBytes"),
+                .product(name: "WebSocket", package: "HTTPBytes"),
+                .product(name: "WebSocketDeflate", package: "HTTPBytes"),
+                .product(name: "WebTransport", package: "HTTPBytes"),
                 // Files read and replaced whole.
                 .product(name: "FileBytes", package: "Bytes"),
             ],
@@ -94,7 +96,12 @@ let package = Package(
                 .product(name: "BytesCrypto", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesTesting", package: "Bytes"),
+                .product(name: "BytesQUICTestSupport", package: "Bytes"),
                 .product(name: "HTTPBytes", package: "HTTPBytes"),
+                .product(name: "HTTP3", package: "HTTPBytes"),
+                .product(name: "WebSocket", package: "HTTPBytes"),
+                .product(name: "WebSocketDeflate", package: "HTTPBytes"),
+                .product(name: "WebTransport", package: "HTTPBytes"),
             ],
             swiftSettings: commonSettings
         ),

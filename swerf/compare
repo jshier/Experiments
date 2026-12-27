@@ -1,10 +1,11 @@
 #!/bin/bash
 # Times swerf against iperf3 over loopback: client and server of the same program, one after the other, in turns.
-set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../Tools/lib/common.sh
+source "$(dirname "$0")/../Tools/lib/common.sh" || exit 2
 
 usage() {
     cat <<USAGE
-Usage: ./compare [--rounds N] [--seconds N] [--server PROGRAM --client PROGRAM]... [CASE...]
+Usage: ./compare [--rounds N] [--seconds N] [--programs CLIENT:SERVER,...] [--list] [CASE...]
 
 Prints, for each case and program, the medians of its rounds: Gbit/s received, milliseconds of processor time for each GB (10^9 bytes)
 at the client and at the server, datagrams lost, and the best round's Gbit/s.
@@ -38,9 +39,9 @@ udp-1400-1g|-u -b 1G -l 1400"
 
 while [ $# -gt 0 ]; do
     case $1 in
-        --rounds) rounds=$2; shift 2 ;;
-        --seconds) seconds=$2; shift 2 ;;
-        --programs) programs=$2; shift 2 ;;
+        --rounds) need_value "$@"; need_number "$1" "$2"; rounds=$2; shift 2 ;;
+        --seconds) need_value "$@"; seconds=$2; shift 2 ;;
+        --programs) need_value "$@"; programs=$2; shift 2 ;;
         --list) echo "$cases" | tr '|' '\t'; exit ;;
         -h | --help) usage; exit ;;
         -*) usage >&2; exit 2 ;;

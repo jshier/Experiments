@@ -640,3 +640,29 @@ public extension RawSpan {
         return words[0] | words[1] == 0
     }
 }
+
+public extension SIMDMask<SIMD16<Int8>> {
+    /// The first lane that's true, or 16 if none is: three instructions and no branch on ARM64 (`shrn`, `fmov`, and counting zeros).
+    ///
+    /// ``ByteMatches/firstIndex`` is for matches whose lanes only have their high bits; a comparison's are all ones or zeros, which this needs.
+    @inlinable @inline(__always)
+    var firstLane: Int {
+        #if _endian(little)
+        // Four bits for each lane: every pair of them shifted right by four and narrowed to a byte.
+        bitCast((bitCast(_storage, to: SIMD8<UInt16>.self) &>> 4)._lowBytes, to: UInt64.self).trailingZeroBitCount &>> 2
+        #else
+        min(ByteMatches(self).bitmask.trailingZeroBitCount, 16)
+        #endif
+    }
+
+    /// The place after the last true lane; 0 if there's none.
+    @inlinable @inline(always)
+    var lanesToLast: Int {
+        #if _endian(little)
+        // As above.
+        16 &- bitCast((bitCast(_storage, to: SIMD8<UInt16>.self) &>> 4)._lowBytes, to: UInt64.self).leadingZeroBitCount &>> 2
+        #else
+        ByteMatches(self).bitmask.bitWidth &- ByteMatches(self).bitmask.leadingZeroBitCount
+        #endif
+    }
+}

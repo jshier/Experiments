@@ -99,10 +99,52 @@ public import Bytes
         do throws(BytesError) {
             return try reader.read(text)
         } catch {
-            // (Cut short, but by what comes after it. And two values where one belongs aren't bytes after the text.)
-            throw error == .trailingData || place.isWhole && error == .insufficientData ? .invalidValue : error
+            throw Self.inStream(error, isWhole: place.isWhole)
         }
     }
+
+    /// The next value read as a type, in one pass; `nil` as for ``next()``.
+    ///
+    /// ```swift
+    /// while let post = try stream.next(Post.self) { … }
+    /// ```
+    ///
+    /// - Throws: As ``next()``, with why the type can't be read from a value that is JSON. The offset is one in the value; for what's wrong between the values, 0.
+    @export(implementation)
+    public mutating func next<Value: JSONReadable>(_: Value.Type) throws(JSONReadingError) -> Value? {
+        guard let (place, isWhole) = try _nextPlace() else { return nil }
+        do throws(JSONReadingError) {
+            return try Value(json: _bytes(at: place), maximumDepth: _maximumDepth)
+        } catch {
+            throw Self._inStream(error, isWhole: isWhole)
+        }
+    }
+
+    /// For the function above: where the next value is, and whether it ends there for certain.
+    public mutating func _nextPlace() throws(JSONReadingError) -> (place: Range<Int>, isWhole: Bool)? {
+        do throws(BytesError) {
+            guard state != .failed, let place = try layout == .lines ? nextLine() : nextElement() else { return nil }
+            return (place.start..<place.end, place.isWhole)
+        } catch { throw JSONReadingError(reason: .text(error), offset: 0) }
+    }
+
+    /// For the same: a value's error as the stream's.
+    public static func _inStream(_ error: JSONReadingError, isWhole: Bool) -> JSONReadingError {
+        guard case let .text(reason) = error.reason else { return error }
+        var error = error
+        error.reason = .text(inStream(reason, isWhole: isWhole))
+        return error
+    }
+
+    private static func inStream(_ error: BytesError, isWhole: Bool) -> BytesError {
+        // (Cut short, but by what comes after it. And two values where one belongs aren't bytes after the text.)
+        error == .trailingData || isWhole && error == .insufficientData ? .invalidValue : error
+    }
+
+    @_lifetime(borrow self)
+    public func _bytes(at place: Range<Int>) -> RawSpan { buffer.span.bytes.extracting(place) }
+
+    public var _maximumDepth: Int { reader.maximumDepth }
 
     /// Where a value is in `buffer`, and whether it ends there for certain, and not only because the text does.
     private struct Place {
@@ -179,17 +221,32 @@ public import Bytes
 }
 
 /// Looks for the end of an array's element: a comma or a bracket that's in none of its strings, arrays, and objects. (That it is one value, the reader finds out.)
-private struct ElementScan {
+struct ElementScan {
     /// How far it has looked.
     var offset: Int
     /// How many arrays and objects are open there, the array itself not counted.
     private var depth = 0
     /// All ones in a string.
-    private var isInString: UInt64 = 0
+    private(set) var isInString: UInt64 = 0
     /// 1 if the byte there is escaped.
     private var isEscaped: UInt64 = 0
 
     init(offset: Int) { self.offset = offset }
+
+    init(offset: Int, depth: Int, isInString: Bool, isEscaped: Bool) {
+        self.offset = offset
+        self.depth = depth
+        self.isInString = isInString ? ~0 : 0
+        self.isEscaped = isEscaped ? 1 : 0
+    }
+
+    /// The brackets of the next 64 bytes, or of those that are left, and which bytes are in strings; goes past them.
+    @inline(__always)
+    mutating func marks(in text: RawSpan) -> (openings: UInt64, closings: UInt64, strings: UInt64) {
+        defer { offset = min(offset &+ 64, text.byteCount) }
+        // (After the text, zeros, which are nothing.)
+        return marks(in: text.byteBlock(at: offset, padding: 0))
+    }
 
     /// The offset of the comma or bracket; `nil` if it isn't in the text yet.
     @inline(__always)
@@ -199,15 +256,13 @@ private struct ElementScan {
             offset &+= 64
         }
         guard offset < text.byteCount else { return nil }
-        // What's left, with zeros after it, which are nothing. More bytes may come: it's looked at again then.
-        var block = InlineArray<64, UInt8>(repeating: 0)
-        for index in 0..<text.byteCount &- offset { block[index] = text.byte(at: offset &+ index) }
+        // More bytes may come: it's looked at again then.
         var last = self
-        return last.end(in: block.span.bytes.byteBlock(at: 0)).map { offset &+ $0 }
+        return last.end(in: text.byteBlock(at: offset, padding: 0)).map { offset &+ $0 }
     }
 
     @inline(__always)
-    private mutating func end(in block: ByteBlock) -> Int? {
+    private mutating func marks(in block: ByteBlock) -> (openings: UInt64, closings: UInt64, strings: UInt64) {
         let backslashes = block.mask { $0.matching(UInt8(ascii: "\\")) }
         var escaped: UInt64 = 0
         if backslashes | isEscaped != 0 {
@@ -219,8 +274,14 @@ private struct ElementScan {
         let quotes = block.mask { $0.matching(UInt8(ascii: "\"")) } & ~escaped, strings = quotes.prefixXOR ^ isInString
         isInString = UInt64(bitPattern: Int64(bitPattern: strings) &>> 63)
         // (`[` and `{`, `]` and `}` are 0x20 apart.)
-        let openings = block.mask { ByteMatches(($0.vector | SIMD16(repeating: 0x20)) .== SIMD16(repeating: UInt8(ascii: "{"))) } & ~strings
-        let closings = block.mask { ByteMatches(($0.vector | SIMD16(repeating: 0x20)) .== SIMD16(repeating: UInt8(ascii: "}"))) } & ~strings
+        let openings = block.mask { ByteMatches(($0.vector | SIMD16(repeating: 0x20)) .== SIMD16(repeating: UInt8(ascii: "{"))) }
+        let closings = block.mask { ByteMatches(($0.vector | SIMD16(repeating: 0x20)) .== SIMD16(repeating: UInt8(ascii: "}"))) }
+        return (openings, closings, strings)
+    }
+
+    @inline(__always)
+    private mutating func end(in block: ByteBlock) -> Int? {
+        let (allOpenings, allClosings, strings) = marks(in: block), openings = allOpenings & ~strings, closings = allClosings & ~strings
         // Too deep to come out of it here.
         if depth > closings.nonzeroBitCount {
             depth &+= openings.nonzeroBitCount &- closings.nonzeroBitCount

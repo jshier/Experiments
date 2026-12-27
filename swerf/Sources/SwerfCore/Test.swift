@@ -476,14 +476,14 @@ package final class Test {
         }
         object.append("streams", .array(streams.map { stream in
             [
-                "id": .integer(Int64(stream.id)),
-                "bytes": .integer(Int64(stream.isSender ? stream.sentByteCount : stream.receivedByteCount)),
+                "id": JSONValue(stream.id),
+                "bytes": JSONValue(stream.isSender ? stream.sentByteCount : stream.receivedByteCount),
                 "retransmits": .integer(stream.isSender && sendersCountRetransmits ? Int64(stream.retransmitCount) : -1),
                 "jitter": .double(stream.jitter),
-                "errors": .integer(Int64(stream.errorCount)),
-                "omitted_errors": .integer(Int64(stream.omittedErrorCount)),
-                "packets": .integer(Int64(stream.packetCount)),
-                "omitted_packets": .integer(Int64(stream.omittedPacketCount)),
+                "errors": JSONValue(stream.errorCount),
+                "omitted_errors": JSONValue(stream.omittedErrorCount),
+                "packets": JSONValue(stream.packetCount),
+                "omitted_packets": JSONValue(stream.omittedPacketCount),
                 "start_time": 0,
                 "end_time": .double(stream.seconds),
             ]
@@ -493,21 +493,21 @@ package final class Test {
 
     /// Takes in the other end's.
     func takeResults(_ value: JSONValue) throws(TestFailure) {
-        guard let total = value["cpu_util_total"]?.number, let user = value["cpu_util_user"]?.number, let system = value["cpu_util_system"]?.number,
-              let countsRetransmits = value["sender_has_retransmits"]?.wholeNumber, let items = value["streams"]?.array
+        guard let total = value["cpu_util_total"]?.double, let user = value["cpu_util_user"]?.double, let system = value["cpu_util_system"]?.double,
+              let countsRetransmits = value["sender_has_retransmits"]?.integer, let items = value["streams"]?.array
         else { throw TestFailure(.receivingResults) }
         (remoteProcessorUse.total, remoteProcessorUse.user, remoteProcessorUse.system) = (total, user, system)
         if !sends { sendersCountRetransmits = countsRetransmits == 1 } else if receives { remoteCountsRetransmits = countsRetransmits == 1 }
         for item in items {
-            guard let id = item["id"]?.wholeNumber, let byteCount = item["bytes"]?.wholeNumber, let retransmitCount = item["retransmits"]?.wholeNumber, let jitter = item["jitter"]?.number,
-                  let errorCount = item["errors"]?.wholeNumber, let packetCount = item["packets"]?.wholeNumber
+            guard let id = item["id"]?.integer, let byteCount = item["bytes"]?.integer, let retransmitCount = item["retransmits"]?.integer, let jitter = item["jitter"]?.double,
+                  let errorCount = item["errors"]?.integer, let packetCount = item["packets"]?.integer
             else { throw TestFailure(.receivingResults) }
-            let omittedErrorCount = item["omitted_errors"]?.wholeNumber, omittedPacketCount = item["omitted_packets"]?.wholeNumber
+            let omittedErrorCount = item["omitted_errors"]?.integer, omittedPacketCount = item["omitted_packets"]?.integer
             guard (omittedErrorCount == nil) == (omittedPacketCount == nil) else { throw TestFailure(.receivingResults) }
             guard let stream = streams.first(where: { $0.id == id }) else { throw TestFailure(.streamID) }
             // (What's computed with these mustn't overflow, whatever the other end says.)
             func bounded(_ value: Int64) -> Int { Int(max(min(value, 1 << 54), -(1 << 54))) }
-            let start = item["start_time"]?.number, end = item["end_time"]?.number, seconds = start.flatMap { start in end.map { $0 - start } } ?? 0
+            let start = item["start_time"]?.double, end = item["end_time"]?.double, seconds = start.flatMap { start in end.map { $0 - start } } ?? 0
             stream.peerPacketCount = bounded(packetCount)
             if stream.isSender {
                 stream.receivedByteCount = bounded(byteCount)

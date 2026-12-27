@@ -31,7 +31,7 @@ import Testing
         #else
         let flags = "-cSf"
         #endif
-        try ExternalTool.run(#require(ExternalTool.systemTool("tar")), [flags, path, "big", "same"], in: source)
+        try ExternalTool.run(#require(ExternalTool.systemTool("tar")), [flags, path, "big", "same"], in: source, environment: ExternalTool.withoutMacMetadata)
         let size = try #require(FileManager.default.attributesOfItem(atPath: path)[.size] as? Int)
         #expect(size < 1 << 20)
         return try Archive.open(FilePath(path))

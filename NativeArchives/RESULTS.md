@@ -10,6 +10,23 @@ swift package --disable-sandbox benchmark baseline update NAME --no-progress
 ../Tools/slim-baselines . && ../Tools/bench-table . selection-before selection-after
 ```
 
+## 2026-12-26: `test` of several archives side by side (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7–8)
+
+`unwrap test A B C…` read one archive after another; of small ones, each a single stream, that is one core's work. `ReadingAdmission` now opens as many as there are
+cores and memory for, and `OrderedOutput` prints as before (`ARCHITECTURE.md`, section 3). Nine alternated runs, the least of each:
+
+| | Before | Now | `--decoders 1` |
+|---|--:|--:|--:|
+| DirectX's 154 cabinets: wall | 461 ms | **75 ms** | 460 ms |
+| … CPU, peak memory | 0.44 s, 8 MB | 0.49 s, 44 MB | 0.44 s, 8 MB |
+| Ten copies of a 1 MB RAR | 86 ms | **28 ms** | |
+| One ZIP of 19,734 items (73 MB) | 53 ms | 51 ms | |
+| Two ZIPs, a `.tar.gz`, and a `.tar.zst` of 52–73 MB | 537 ms | **300 ms** | |
+
+One archive takes the way it took: the same instructions (2,046 M). `ReadingAdmissionTests`: the output of 26 archives (a slow one first; damaged, missing, unknown, and huge ones after it) equal to
+one at a time's byte for byte on both outputs; Ctrl-C with a finished archive's failure behind an unfinished one; passwords in order on a terminal; shares, order, and memory.
+The first and the third fail when the output's order and the password's turn are taken out.
+
 ## 2026-12-25: `list -j` on BytesJSON, the prompt on BytesTerminal (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, under load: counts only)
 
 `unwrap list -j` of a tar of 40,000 entries: 1,843 M → 1,352 M instructions (−27%). The lines are the same, byte for byte, but for `\b` and `\f`, which were `\u0008` and `\u000c`

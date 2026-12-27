@@ -91,8 +91,7 @@ private enum SlowKeccak {
         shake256.update(message.span.bytes)
         for piece in pieces {
             var part = [UInt8](repeating: 0, count: piece)
-            var span = part.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = part.mutableBytes
             if is128 { shake128.squeeze(into: &raw) } else { shake256.squeeze(into: &raw) }
             output += part
         }

@@ -9,7 +9,6 @@ extension HTTP2ClientConnection {
         case field(HTTPFieldView)
         case head(HTTPStatus)
         case headEnd(HTTP2ResponseHead)
-        case trailers
         case reset(HTTP2StreamReset)
         /// The block is done with, and no event is due.
         case proceed
@@ -17,12 +16,59 @@ extension HTTP2ClientConnection {
 
     // MARK: - Frames
 
+    /// What most calls for a body come to: more of a DATA frame, or a new one of the stream asked for last, unpadded, that changes nothing
+    /// but counts. All of its content that's here; `nil` for whatever isn't that, which is ``advance(_:_:)``'s.
+    ///
+    /// (Its rules are `receiveData`'s; a frame that breaks one, or uses half a window, goes there.)
+    @inline(__always)
+    mutating func takeData(_ bytes: RawSpan, _ consumed: inout Int) -> Range<Int>? {
+        guard phase == .frames, bytes.byteCount > 9 else {
+            guard phase == .data, current != 0, remainingData > 0, bytes.byteCount > 0 else { return nil }
+            let count = Swift.min(remainingData, bytes.byteCount)
+            remainingData &-= count
+            if remainingData == 0, remainingPadding == 0 { phase = endsCurrent ? .ending : .frames }
+            consumed = count
+            return 0..<count
+        }
+        let header = HTTP2FrameHeader(bytes), length = header.length, slot = lastSlot
+        guard header.isPlainData, length > 0, length <= parser.maximumFrameSize, parser.continuing == 0, hasPeerSettings, !hasRefusedStreams,
+              slot < streams.count, streams[slot].id == header.stream, streams[slot].hasFinalHead, !streams[slot].hasReceivedEnd else { return nil }
+        let window = streams[slot].receiveWindow &- length, connectionWindow = connectionReceiveWindow &- length
+        let remaining = streams[slot].remainingContent
+        guard window > streams[slot].lowWindow, connectionWindow > options.connectionWindowSize &>> 1, remaining < 0 || length <= remaining else {
+            return nil
+        }
+        streams[slot].receiveWindow = window
+        connectionReceiveWindow = connectionWindow
+        if remaining >= 0 { streams[slot].remainingContent = remaining &- length }
+        if idleFrameCount > 0 { idleFrameCount = Swift.max(0, idleFrameCount &- 16 &- length &>> 6) }
+        current = header.stream
+        endsCurrent = header.endsStream
+        let count = Swift.min(length, bytes.byteCount &- 9)
+        remainingData = length &- count
+        remainingPadding = 0
+        phase = remainingData > 0 ? .data : endsCurrent ? .ending : .frames
+        consumed = 9 &+ count
+        return 9..<consumed
+    }
+
     /// The next step outside a field block: a frame, or a part of a DATA frame. Goes through frames that say nothing to the
     /// caller until one does.
     mutating func advance(_ bytes: RawSpan, _ consumed: inout Int) throws(HTTP2Error) -> Step {
         while true {
             switch phase {
             case .fields: return .proceed
+            // (Not reached: whoever asks sees `failure` first.)
+            case .failed: return .needsMore
+            case .block:
+                guard current != 0 else {
+                    try skipBlock()
+                    continue
+                }
+                phase = .fields
+                guard section.isTrailers else { return .proceed }
+                section.hasBegun = true
+                return .trailers(HTTP2StreamID(uncheckedRawValue: current))
             case .data:
                 let available = bytes.byteCount &- consumed
                 if remainingData > 0 {
@@ -51,16 +97,26 @@ extension HTTP2ClientConnection {
                     hasRefusedStreams = false
                 }
                 let rest = bytes.extracting(droppingFirst: consumed)
+                guard rest.byteCount >= 9 else { return .needsMore }
                 if !hasPeerSettings {
                     // The server's preface is its SETTINGS (RFC 9113 §3.4). Asked of the type alone, before the length is
                     // believed: this is where an HTTP/1 server's answer ends up.
-                    guard rest.byteCount >= 9 else { return .needsMore }
                     guard rest.byte(at: 3) == HTTP2FrameType.settings.rawValue, rest.byte(at: 4) & HTTP2FrameFlags.ack.rawValue == 0 else {
                         throw .connection(.protocolError)
                     }
                 }
                 var count = 0
                 let step: Step
+                // A response's usual HEADERS: whole, in one frame.
+                if rest.byteCount > 9, case let header = HTTP2FrameHeader(rest), header.isWholeHeaders, header.length <= rest.byteCount &- 9,
+                   header.length <= parser.maximumFrameSize, header.stream != 0, parser.continuing == 0 {
+                    let end = 9 &+ header.length
+                    consumed &+= end
+                    step = try beginBlock(HTTP2StreamID(uncheckedRawValue: header.stream), rest.extracting(9..<end), endStream: header.endsStream,
+                                          endHeaders: true, rejection: nil)
+                    if case .proceed = step { continue }
+                    return step
+                }
                 switch try parser.beginData(in: rest, consumed: &count) {
                 case .needsMore: return .needsMore
                 case let .begun(frame):
@@ -114,6 +170,8 @@ extension HTTP2ClientConnection {
         current = id
         endsCurrent = frame.endStream
         if !frame.endStream { try openWindow(at: slot) }
+        // (Padding is nobody's to consume.)
+        if streams[slot].holdsWindow, byteCount > frame.contentByteCount { didConsume(byteCount &- frame.contentByteCount, on: frame.stream) }
         return .proceed
     }
 
@@ -121,7 +179,7 @@ extension HTTP2ClientConnection {
     /// room for a frame of padding).
     private mutating func openWindow(at slot: Int) throws(HTTP2Error) {
         let window = streams[slot].receiveWindow, remaining = streams[slot].remainingContent
-        guard window <= options.streamWindowSize &>> 1, window < options.streamWindowSize, remaining < 0 || window &- 256 < remaining else { return }
+        guard !streams[slot].holdsWindow, window <= options.streamWindowSize &>> 1, window < options.streamWindowSize, remaining < 0 || window &- 256 < remaining else { return }
         try reply(13)
         appendWindowUpdate(options.streamWindowSize &- window, stream: streams[slot].id)
         streams[slot].receiveWindow = options.streamWindowSize
@@ -155,7 +213,7 @@ extension HTTP2ClientConnection {
             return try beginBlock(stream, fieldBlock, endStream: false, endHeaders: endHeaders, rejection: error.code)
         case let .continuation(_, fieldBlock, endHeaders):
             try block.append(fieldBlock)
-            if endHeaders { phase = .fields }
+            if endHeaders { phase = .block }
             return .proceed
         case let .resetStream(stream, code):
             guard let slot = slot(of: stream.rawValue) else {
@@ -165,6 +223,7 @@ extension HTTP2ClientConnection {
                 return .proceed
             }
             remove(at: slot)
+            if spliceCount > 0 { dropFrames(of: stream.rawValue) }
             return .reset(stream, HTTP2StreamReset(cause: .peer, code: code))
         case let .settings(settings):
             try countIdleFrame()
@@ -202,9 +261,9 @@ extension HTTP2ClientConnection {
 
     private mutating func receive(_ settings: borrowing HTTP2SettingsPayload) throws(HTTP2Error) {
         if settings.isAcknowledgment {
-            // Of the one SETTINGS sent. A second is no more allowed than a CONTINUATION of nothing.
-            guard awaitsAcknowledgment else { throw .connection(.protocolError) }
-            awaitsAcknowledgment = false
+            // Of SETTINGS sent. One more is no more allowed than a CONTINUATION of nothing.
+            guard unacknowledgedSettings > 0 else { throw .connection(.protocolError) }
+            unacknowledgedSettings &-= 1
             return
         }
         let old = peerSettings
@@ -275,7 +334,7 @@ extension HTTP2ClientConnection {
     private mutating func beginBlock(_ stream: HTTP2StreamID, _ fieldBlock: RawSpan, endStream: Bool, endHeaders: Bool,
                                      rejection: HTTP2ErrorCode?) throws(HTTP2Error) -> Step {
         try block.append(fieldBlock)
-        if endHeaders { phase = .fields }
+        if endHeaders { phase = .block }
         current = 0
         guard let slot = slot(of: stream.rawValue) else {
             _ = try abandonedIndex(of: stream.rawValue)
@@ -284,52 +343,44 @@ extension HTTP2ClientConnection {
         if let rejection { return try reset(at: slot, .frame, rejection) }
         guard !streams[slot].hasReceivedEnd else { return try reset(at: slot, .frame, .streamClosed) }
         let isTrailers = streams[slot].hasFinalHead
-        guard endStream || !isTrailers else { return try reset(at: slot, .malformedMessage, .protocolError) }
+        // A tunnel has none: only DATA, and what manages a stream (§8.5).
+        guard !isTrailers || endStream && !streams[slot].isConnect else { return try reset(at: slot, .malformedMessage, .protocolError) }
         current = stream.rawValue
         endsCurrent = endStream
         section = HTTPResponseSection(isTrailers: isTrailers)
         return .proceed
     }
 
-    /// The next step of a whole block. Connection errors fail the connection here.
+    /// What the decoder's step gave, where it's more than a field to hand on: a field to judge, the block's end, or an error. Connection
+    /// errors fail the connection here.
     @_lifetime(&self)
-    mutating func fieldStep() throws(HTTP2Error) -> FieldStep {
-        // The stream was given up (or never took the block).
-        guard current != 0, slot(of: current) != nil else { return try skipBlock(nil) }
-        let isTrailers = section.isTrailers
-        if isTrailers, !section.hasBegun {
-            section.hasBegun = true
-            return .trailers
-        }
-        // One field at a time, returned as decoded, or a verdict that ends the block.
-        let cause: HTTP2StreamReset.Cause?
-        do throws(HPACKError) {
-            if let field = try decoder.next(in: block.block) {
-                switch section.judge(name: field.name, value: field.value, knownName: field.knownName, charactersChecked: field.hasValidCharacters) {
-                case .field: return .field(field.view)
-                case let .status(status): return .head(status)
-                case let .malformedFields(error): cause = .malformedFields(error)
-                case .malformedMessage: cause = .malformedMessage
-                }
-            } else {
-                cause = nil
+    mutating func fieldStep(_ raw: HPACKDecodedField) throws(HTTP2Error) -> FieldStep {
+        guard raw.status != HPACKDecodedField.end else { return try endBlock(isTrailers: section.isTrailers) }
+        let cause: HTTP2StreamReset.Cause
+        if raw.status < HPACKDecodedField.end {
+            let field = HPACKField(raw, block: block.block, decoder: &decoder)
+            switch section.judge(name: field.name, value: field.value, knownName: field.knownName, charactersChecked: field.hasValidCharacters) {
+            case .field: return .field(field.view)
+            case let .status(status): return .head(status)
+            case let .malformedFields(error): cause = .malformedFields(error)
+            case .malformedMessage: cause = .malformedMessage
             }
-        } catch {
+        } else {
+            let error = HPACKError(code: raw.status)
             guard error == .headerListTooLarge else { throw fail(error.http2Error(stream: .connection).code) }
             cause = .headerListTooLarge
         }
-        if let cause { return try skipBlock(cause) }
-        return try endBlock(isTrailers: isTrailers)
+        do throws(HTTP2Error) { try skipBlock() } catch { throw fail(error.code) }
+        // There: `Phase.fields` says so.
+        guard let slot = slot(of: current) else { return .proceed }
+        return try endWithReset(at: slot, cause)
     }
 
-    /// Decodes the rest of the block for its effect on the table, and resets the stream if there's a cause.
-    @_lifetime(&self)
-    private mutating func skipBlock(_ cause: HTTP2StreamReset.Cause?) throws(HTTP2Error) -> FieldStep {
-        do throws(HPACKError) { try decoder.skipRest(of: block.block) } catch { throw fail(error.http2Error(stream: .connection).code) }
+    /// Decodes the rest of the block for its effect on the table.
+    private mutating func skipBlock() throws(HTTP2Error) {
+        do throws(HPACKError) { try decoder.skipRest(of: block.block) } catch { throw error.http2Error(stream: .connection) }
         block.removeAll()
         phase = .frames
-        guard let cause, let slot = slot(of: current) else { return .proceed }
-        return try endWithReset(at: slot, cause)
     }
 
     @_lifetime(&self)
@@ -363,6 +414,7 @@ extension HTTP2ClientConnection {
         idleFrameCount = 0
         let length = section.bodyLength(isHead: streams[slot].isHead, isConnect: streams[slot].isConnect)
         streams[slot].hasFinalHead = true
+        if streams[slot].isConnect { streams[slot].isConnect = status.code < 300 }
         streams[slot].remainingContent = length ?? -1
         return .headEnd(HTTP2ResponseHead(status: status, contentLength: length, endsStream: endsCurrent))
     }
@@ -392,9 +444,11 @@ extension HTTP2ClientConnection {
         forgottenStream = Swift.max(forgottenStream, abandoned[index].id)
         abandoned[index] = AbandonedStream(id: streams[slot].id, receiveWindow: streams[slot].receiveWindow)
         abandonedCount &+= 1
+        if spliceCount > 0 { dropFrames(of: streams[slot].id) }
         if current == streams[slot].id {
             current = 0
             endsCurrent = false
+            if phase == .fields { phase = .block }
         }
         remove(at: slot)
     }
@@ -435,6 +489,7 @@ extension HTTP2ClientConnection {
     mutating func fail(_ code: HTTP2ErrorCode) -> HTTP2Error {
         let error = HTTP2Error.connection(code)
         failure = error
+        phase = .failed
         appendGoaway(code)
         return error
     }

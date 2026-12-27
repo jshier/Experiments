@@ -421,6 +421,7 @@ public enum Extraction {
             // not lost.
             context.writerBody = nil
             for job in context.parked.withLock({ jobs in defer { jobs = [] }; return jobs }) where !context.isStopped {
+                context.noteNotMade(job.order)
                 context.fail(.disk(.deferred), path: String(decoding: job.path, as: UTF8.self), tag: job.tag)
             }
             context.lanes.close()
@@ -566,7 +567,7 @@ struct WriteJob<Contents: Sendable>: Sendable {
     var largeFile = -1
     var piece = 0
     var fileOffset = 0
-    /// A piece's byte count; a file's resource fork size (``Planner/file(_:size:contents:metadata:storage:attachments:hardLinked:resourceForkSize:tag:)``).
+    /// A piece's byte count; a file's resource fork size (``Planner/file(_:size:contents:metadata:storage:attachments:extendedAttributes:hardLinked:resourceForkSize:tag:)``).
     var count = 0
     /// Earlier pieces holding the start of this piece's first chunk, oldest first; the job holds a reference to each.
     var bridge = Bridge<Contents>()
@@ -585,7 +586,10 @@ struct WriteJob<Contents: Sendable>: Sendable {
     /// Where the earlier item's path (from the destination, the spelling that made it) starts in the job's path bytes,
     /// after this file's own and a NUL; 0: none.
     var asidePath = 0
-    /// The file's place in push order (``Planner/requeueDeferred(_:)`` queues parked files again in it).
+    /// Extended attributes the file's writer sets, in the context's ``ExtractionContext/attributeBlobs``.
+    var attributes = AttributeBlob.none
+    /// The file's path in the planner's arena, which only grows: its place in push order (``Planner/requeueDeferred(_:)`` queues
+    /// parked files again in it), and its name in ``ExtractionContext/notMade``.
     var order = 0
 }
 
@@ -605,6 +609,7 @@ struct ParkedJob: Sendable {
     var tag: Int
     var identity: Int
     var resourceForkSize: Int
+    var attributes: AttributeBlob
     var path: [UInt8]
 }
 
@@ -638,7 +643,7 @@ struct Bridge<Contents: Sendable>: Sendable {
 /// What the planner and the writers share.
 final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
     // Unchecked: the large files' fields are set by the planner before it queues their pieces (the queue's lock orders
-    // them); everything else is immutable, a `Mutex`, or atomics.
+    // them), and the attribute blobs are the planner's; everything else is immutable, a `Mutex`, or atomics.
     let destination: Destination
     let source: Source
     let options: ExtractionSettings
@@ -670,6 +675,9 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
     let probe = ProbeDirectory()
     /// What the passes after the writers check before applying metadata by path.
     let identities = FileIdentities()
+    /// The extended attributes writers set. The planner's alone to add to; the jobs name its bytes, which stay until the
+    /// context goes (every writer holds it).
+    var attributeBlobs = AttributeBlobs()
     /// What makes the writers' file system calls (up to ``ExtractionSettings/fileSystemWidth`` at once), closed once the
     /// writers are done.
     let lanes: FileSystemLanes
@@ -681,6 +689,12 @@ final class ExtractionContext<Source: ContentSource>: @unchecked Sendable {
     /// Files their sources deferred, parked by their writers until the planner queues them again (in any order here;
     /// ``Planner/requeueDeferred(_:)`` sorts them by push order).
     let parked = Mutex<[ParkedJob]>([])
+    /// Files and copies planned and not made (something kept there, or failed), by their paths in the planner's arena: what's at
+    /// such a path is someone else's, and the passes after the writers leave it alone. Rare, so a list of these rather than a
+    /// record of each file made (an `fstat` each).
+    let notMade = Mutex<[Int]>([])
+
+    func noteNotMade(_ path: Int) { notMade.withLock { $0.append(path) } }
 
     init(destination: Destination, source: Source, options: ExtractionSettings) {
         self.destination = destination

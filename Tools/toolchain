@@ -106,11 +106,12 @@ write_registry() { # the whole registry, replaced at once (never left half-writt
         die "couldn't write $REGISTRY"
     fi
 }
-users() { # packages whose .swift-toolchain names $1
-    local file
-    for file in "$EXPERIMENTS_DIR"/*/.swift-toolchain; do
+users() { # packages whose .swift-toolchain names $1, or `-`
+    local file names
+    names="$(for file in "$EXPERIMENTS_DIR"/*/.swift-toolchain; do
         [[ -f "$file" && "$(tr -d '[:space:]' < "$file")" == "$1" ]] && basename "$(dirname "$file")"
-    done | paste -sd, -
+    done | paste -sd, -)" || true
+    echo "${names:--}"
 }
 missing_hint() {
     local source
@@ -181,7 +182,8 @@ case "$1" in
         while IFS= read -r name; do
             path="$(registry_path "$name")" status=missing id=-
             [[ -n "$path" ]] && status=installed id="$(bundle_id "$path")"
-            printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$status" "$id" "$(users "$name")" \
+            # (No field is empty: `read` with tabs takes two of them for one.)
+            printf '%s\t%s\t%s\t%s\t%s\n' "$name" "$status" "${id:--}" "$(users "$name")" \
                 "$(registry --arg n "$name" '.toolchains[$n].install | .swiftly // .url // "-"')"
         done < <(registry '.toolchains | keys[]')
         # Real directories first, so a link to one already listed (swift-latest) is skipped.
@@ -198,7 +200,7 @@ case "$1" in
             seen="$seen$real"$'\n'
             id="$(bundle_id "$toolchain")"
             [[ -n "$(registry --arg b "$id" '.toolchains[] | select(.bundle_id == $b) | 1')" ]] && continue
-            printf '%s\tunregistered\t%s\t-\t%s\n' "$(basename "$toolchain")" "$id" "Tools/toolchain register NAME --path $toolchain"
+            printf '%s\tunregistered\t%s\t-\t%s\n' "$(basename "$toolchain")" "${id:--}" "Tools/toolchain register NAME --path $toolchain"
         done < <(while IFS= read -r t; do if [[ ! -L "$t" ]]; then echo "$t"; fi; done <<< "$all"
                  while IFS= read -r t; do if [[ -L "$t" ]]; then echo "$t"; fi; done <<< "$all")
         exit 0 ;;

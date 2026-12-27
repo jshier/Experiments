@@ -127,6 +127,21 @@ only its options. Every option has a long name; shorts only for common ones, one
 stderr, exit 0, 1, 64, or 130. Writes go through `write(2)`, looping on short writes and `EINTR`; `EPIPE` (`| head`)
 cancels the work and exits quietly.
 
+**`test` reads several archives side by side** (`ArchiveRun.runReading`); one archive, or `--decoders 1`, takes the way every other
+subcommand's archives take.
+
+- *How many* is `ReadingAdmission`'s: shares of the cores taken in the command line's order before an archive is opened, by its size on
+  disk (one, and one more for every 16 MiB, up to all; a volume set takes all), so small archives fill the cores and a large one, which fills
+  them itself, runs alone; then memory once the format is known, through `ExpansionAdmission` without a container (whose limits are a
+  volume's, of no use where nothing is written). The size is a guess at the work: a small file that expands to gigabytes runs
+  its decoders beside its neighbours', which costs time, not memory. An archive's own limits don't change in company.
+- *What it prints* is `OrderedOutput`'s: byte for byte what one archive at a time prints, on both outputs, in the same order. The first
+  unfinished archive writes directly; the others' lines are kept until those before them have ended. Everything prints through `Console`, which finds
+  its place in a `@TaskLocal`, so no command knows of it.
+- *Passwords* are asked for in the archive's turn, once what's before it is printed. An archive waiting to ask holds its share of the cores
+  and no memory, so nothing before it waits for it.
+- *Ctrl-C* still prints what the finished archives had found, whatever was unfinished before them, and nothing for the interrupted ones; the status is 130.
+
 The renames from the flat command: modes became subcommands; `--range-offset`/`--range-size` became `-r START:LENGTH`
 (`START:`, `:LENGTH`, K/M/G suffixes); `--overwrite` became `--existing fail|replace|skip`; `--recipient-priv`,
 `--sign-pub`, `--fcs-key`, `--fetch-key` became `--recipient-key-file`, `--signer-key-file`, `--wkms-key-file`,
@@ -158,8 +173,13 @@ explicit `expand`, is refused with both hints, whether or not the file exists.
 
 ### The argument-parser branch
 
-`unwrap` and `nunzip` build on the local `unwrap` branch of the fork, `~/Code/swift-argument-parser` (never pushed): upstream's
-`main` with every improvement not merged there yet, a merge commit each.
+`unwrap`, `nunzip`, `swurl`, `swing`, and `swerf` build on the local `combined` branch of the fork, `~/Code/swift-argument-parser` (never
+pushed): upstream's `main` (56a2bc5) with a merge commit for each improvement not merged there yet. It was made on 2026-12-25 on the M1 Max from the
+branches on GitHub.
+
+**There are two such branches for now.** The M3 Ultra's clone has a local `unwrap` branch with the first four of these and its own `@DirectParsing`
+(from `performance`), which was never pushed, so it isn't here. The macro was written again on `combined` on 2026-12-26, from what is written about the
+other: the two do the same with different code. "Reunifying" below says how to go back to one.
 
 | Branch | Upstream | What |
 |---|---|---|
@@ -167,18 +187,31 @@ explicit `expand`, is refused with both hints, whether or not the file exists.
 | `skip-completion-check` | #1024 | The completion script's parsers only when its flag is given |
 | `ascii-snake-case` | #1025 | Option names from property names by bytes |
 | `post-terminator-positional-validation` | no PR yet | A `.postTerminator` array beside another positional array |
+| (a commit on `combined` itself, 22cff63) | no PR yet | The trait `Foundation`, on by default: without it the parser has no Foundation. The hidden help dump is written by hand either way |
+| (another commit on `combined`) | no PR yet | `@DirectParsing`, behind the trait `Macros`; what help shows described only when it's shown; one argument set for a refusal or a help screen; ASCII text wrapped, indented, and escaped by bytes |
 
-| (on `unwrap` itself, from `performance`) | no PR yet | `@DirectParsing`; arguments made once and only for the subcommand run; help, default values, and completions made when shown |
+(`parse-performance` is the first three's older, combined form, not merged: its parsing code is the same as `combined`'s, its
+snake-case code an earlier version, and its tests are among the others'.)
 
-(`parse-performance` is the first three's older, combined form: not merged.)
-
-- **Every command and option group has `@DirectParsing`** (`ArgumentParserMacros`, behind the package's `Macros` trait, which `Package.swift`
-  turns on): the code that finds and sets a type's properties is generated, instead of reflecting an instance and decoding another. A new
-  command or group gets it too; without it one is only slower. It needs a structure with the synthesized `init(from:)`.
-
+- **Reunifying**: the sources need nothing: both branches have the product `ArgumentParserMacros`, the trait `Macros`, and the macro's name. Measure the
+  two on one Mac (`Tools/compare-runs`, instructions), keep one's `@DirectParsing`, and merge the rest: `unwrap` lacks at least the trait `Foundation`.
+  The generated members have other names or other forms in the two, so a merge of both macros' files makes no sense: take one side's whole. The tests in
+  `Tests/ArgumentParserDirectParsingTests` say whether either is right. Then the branch's name in `Package.swift` of NativeArchives, swurl, swing, and
+  swerf, and the pins (below).
+- **What `@DirectParsing` does** (`ArgumentParserMacros`, behind the package's `Macros` trait): the code that finds and sets a type's
+  properties is generated, instead of reflecting an instance and decoding another. A new command or group gets it too; without it one is only
+  slower. It needs a structure with the synthesized `init(from:)`. On `combined` it makes three static members: how many properties there are, which one
+  has a name (a `switch` over the literal names), and a visit of one by its position. The parser then sets a single instance's properties, and
+  makes definitions only for the options that the command line has, besides the positionals. Names that it can't read (computed, `inversion:`, an
+  `EnumerableFlag`'s) make it define those properties once an option has no known name. Debug builds compare what was generated with reflection.
+  Tests of it need the trait: `swift test --traits Foundation,MacroTests`.
+- **Without Foundation** (2026-12-26): swurl, swing, and swerf ask for the parser with `traits: []`, which saves about 11 M instructions of every launch (`swing/RESULTS.md`). `unwrap` uses Foundation itself and keeps the trait. Without it an error that is only a
+  `LocalizedError` is described by its case: such errors need `CustomStringConvertible`. **SwiftPM adds up the traits that anybody in the graph asks for, built or not**: that `Bytes` depended on the parser for two programs in `Benchmarks/` turned Foundation back on for
+  every client, so those two read their options with BytesCommandLine. package-benchmark asks for the default too: measure launches with the tools' own builds.
 - **A SwiftPM mirror sends every request for apple/swift-argument-parser to the fork**, package-benchmark's included. Two
   locations for one package are a warning SwiftPM says will be an error, by path or by URL; a mirror leaves one. `Package.swift`
-  asks for the branch `unwrap`, so without the mirror nothing resolves (upstream has no such branch). On a new clone, here:
+  asks for the branch `combined`, so without the mirror nothing resolves (upstream has no such branch). On a new clone, here, in swurl, swing,
+  and swerf, and in those three's `Benchmarks`:
   `swift package config set-mirror --original URL --mirror ~/Code/swift-argument-parser`, once for
   `https://github.com/apple/swift-argument-parser` and once for the same with `.git` (`.swiftpm/` isn't checked in). The app's is
   `Unwrap.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/configuration/mirrors.json`.
@@ -188,12 +221,14 @@ explicit `expand`, is refused with both hints, whether or not the file exists.
   refuse a trait it doesn't have. Here: take `traits:` out, `swift package update`, put it back. The same, with
   `--scratch-path DIR resolve`, for each other build folder in use (`.build-bulk`, `.build-linux/TAG`). The app: resolve into an empty folder
   (`xcodebuild -resolvePackageDependencies -clonedSourcePackagesDirPath`) with its `Package.resolved` moved away.
-- **To update it**: in the fork, `git switch unwrap`, `git merge` the changed branch (or `main`, once upstream's is in the
+- **To update it**: in the fork, `git switch combined`, `git merge` the changed branch (or `main`, once upstream's is in the
   fork), keep both sides of `CHANGELOG.md`, `swift test`; then `swift package update swift-argument-parser` here, and the same
   revision in the app's `Package.resolved`; then the suites here and Unwrap's.
 - When upstream ships all of it, go back to `from:` and unset the mirrors.
 - **What it saves** (Unwrap/RESULTS.md, 2026-12-22): 1.7–2.0 M of a launch's 62 M instructions, 5.6 M for a refused command line; with
-  `@DirectParsing` and the rest of `performance`, another 5.5–8.4 M, and 18 M for a refused one.
+  `@DirectParsing` and the rest of `performance`, another 5.5–8.4 M, and 18 M for a refused one. `combined` against upstream's `main` on the
+  M1 Max (2026-12-25, `mise run build`'s flags, fewest of 15 launches): `swurl --version` 54.7 M, not 63.8; `swing -c 1 127.0.0.1` 42.5 M, not 44.9.
+  With `combined`'s own `@DirectParsing` (2026-12-26, M1 Max): 5 M less for a plain command line of `unwrap`, 11 M for one of `swurl`, 15 to 19 M for a refused one or a help screen (Unwrap/RESULTS.md).
 
 ## 4. Reading contents
 

@@ -64,11 +64,15 @@ stale_modules() {
 # packages included, in Release too (the codecs' loops 3x longer, Xcode's xip minutes instead of seconds). The shared
 # scheme turns it off; xcodebuild takes -enableCodeCoverage only when testing; check_app fails an app with counters.
 xcode() {
-  local config=$1 action=$2 dd log rc stale product round
+  local config=$1 action=$2 dd log rc stale product round option
   shift 2
   dd=${DD:-$PWD/.build/DerivedData-$config}
   log=${LOG:-$PWD/.build/$action-$config.log}
   [ "$action" = test ] && set -- -enableCodeCoverage NO "$@"
+  # swift-syntax prebuilt by Tools/swift-syntax-prebuilt, where there's one for this compiler (else it's compiled).
+  while IFS= read -r option; do
+    set -- "$option" "$@"
+  done < <(../Tools/swift-syntax-prebuilt flags --xcode 2> /dev/null | tr ' ' '\n')
   mkdir -p "$PWD/.build" || return 2
   xcodebuild -scmProvider system -project Unwrap.xcodeproj -scheme "${SCHEME:-Unwrap}" -configuration "$config" \
     -derivedDataPath "$dd" -destination 'platform=macOS' "$@" "$action" > "$log" 2>&1

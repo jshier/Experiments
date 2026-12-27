@@ -197,21 +197,18 @@ import Testing
     }
 
     static func seal(_ bytes: inout [UInt8], _ body: (inout MutableRawSpan) -> InlineArray<16, UInt8>) -> [UInt8] {
-        var span = bytes.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = bytes.mutableBytes
         let tag = body(&raw)
         return (0..<16).map { tag[$0] }
     }
 
     static func open(_ bytes: inout [UInt8], _ body: (inout MutableRawSpan) throws(BytesError) -> Void) throws(BytesError) {
-        var span = bytes.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = bytes.mutableBytes
         try body(&raw)
     }
 
     static func xor(_ bytes: inout [UInt8], _ body: (inout MutableRawSpan) -> Void) {
-        var span = bytes.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = bytes.mutableBytes
         body(&raw)
     }
 }

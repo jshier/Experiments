@@ -149,6 +149,7 @@ import Testing
         tar.arguments = ["-c", "/usr/bin/bsdtar -cz one.txt > padded.tar.gz"]
         #endif
         tar.currentDirectoryURL = directory.url
+        tar.environment = ProcessInfo.processInfo.environment.merging(ExternalTool.withoutMacMetadata) { $1 }
         try tar.run()
         tar.waitUntilExit()
         #expect(tar.terminationStatus == 0)

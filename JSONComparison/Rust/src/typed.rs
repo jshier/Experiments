@@ -1,20 +1,22 @@
 //! Typed/Sources/json-typed/Models.swift's types.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct Timeline {
     pub statuses: Vec<Status>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[allow(dead_code)]
 pub struct Status {
     created_at: String,
     id: i64,
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     in_reply_to_status_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     in_reply_to_screen_name: Option<String>,
     user: User,
     retweet_count: i64,
@@ -24,7 +26,7 @@ pub struct Status {
     lang: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[allow(dead_code)]
 pub struct User {
     id: i64,
@@ -32,6 +34,7 @@ pub struct User {
     screen_name: String,
     location: String,
     description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<String>,
     followers_count: i64,
     friends_count: i64,
@@ -41,28 +44,28 @@ pub struct User {
     profile_image_url: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[allow(dead_code)]
 pub struct FeatureCollection {
     r#type: String,
     pub features: Vec<Feature>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[allow(dead_code)]
 pub struct Feature {
     r#type: String,
     geometry: Geometry,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[allow(dead_code)]
 pub struct Geometry {
     r#type: String,
     coordinates: Vec<Vec<Vec<f64>>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 pub struct Catalog {
@@ -71,23 +74,25 @@ pub struct Catalog {
     pub performances: Vec<Performance>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 pub struct Event {
     id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     logo: Option<String>,
     name: String,
     sub_topic_ids: Vec<i64>,
     topic_ids: Vec<i64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 pub struct Performance {
     event_id: i64,
     id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     logo: Option<String>,
     prices: Vec<Price>,
     seat_categories: Vec<SeatCategory>,
@@ -95,7 +100,7 @@ pub struct Performance {
     venue_code: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 pub struct Price {
@@ -104,7 +109,7 @@ pub struct Price {
     seat_category_id: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 pub struct SeatCategory {
@@ -112,7 +117,7 @@ pub struct SeatCategory {
     seat_category_id: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 pub struct Area {

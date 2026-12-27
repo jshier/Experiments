@@ -1,4 +1,5 @@
 public import Bytes
+import HTTPBytes
 
 /// A field block's fragments joined: HEADERS (or PUSH_PROMISE) without END_HEADERS, then its CONTINUATION frames
 /// (RFC 9113 §6.10), for ``HPACKDecoder/next(in:)``, which takes a whole block.
@@ -18,8 +19,8 @@ public import Bytes
 /// not, that a peer never ends) are limited two ways: the block's bytes (``maximumByteCount``) and its fragments
 /// (``maximumFragmentCount``), the HEADERS frame's included. Every fragment counts, empty ones too: they cost a frame's
 /// processing and carry nothing.
-public struct HTTP2FieldBlockBuffer: Sendable {
-    @usableFromInline var bytes: [UInt8] = []
+public struct HTTP2FieldBlockBuffer: ~Copyable, Sendable {
+    @usableFromInline var bytes: ByteBuffer
     /// The fragments appended since the last ``removeAll()``.
     @usableFromInline var fragmentCount = 0
     /// The largest block accepted.
@@ -34,6 +35,7 @@ public struct HTTP2FieldBlockBuffer: Sendable {
     @inlinable
     public init(maximumByteCount: Int = 1 << 20, maximumFragmentCount: Int = 64) {
         precondition(maximumFragmentCount >= 1, "a block has at least one fragment")
+        bytes = ByteBuffer(capacity: Swift.min(1_024, Swift.max(0, maximumByteCount)))
         self.maximumByteCount = maximumByteCount
         self.maximumFragmentCount = maximumFragmentCount
     }
@@ -41,7 +43,7 @@ public struct HTTP2FieldBlockBuffer: Sendable {
     /// The joined block.
     @inlinable
     public var block: RawSpan {
-        @_lifetime(borrow self) get { bytes.span.bytes }
+        @_lifetime(borrow self) get { bytes.unread }
     }
 
     /// Whether no fragment is held (an empty fragment counts as one).
@@ -56,19 +58,19 @@ public struct HTTP2FieldBlockBuffer: Sendable {
     ///
     /// - Throws: ENHANCE_YOUR_CALM for the connection if the block would pass ``maximumByteCount`` or
     ///   ``maximumFragmentCount``.
-    @inlinable
     public mutating func append(_ fragment: RawSpan) throws(HTTP2Error) {
-        guard fragmentCount < maximumFragmentCount, fragment.byteCount <= maximumByteCount &- bytes.count else {
+        guard fragmentCount < maximumFragmentCount, fragment.byteCount <= maximumByteCount &- bytes.unreadByteCount else {
             throw .connection(.enhanceYourCalm)
         }
         fragmentCount &+= 1
+        if fragment.byteCount > bytes.freeCapacity { bytes.makeRoom(for: fragment.byteCount) }
         bytes.append(copying: fragment)
     }
 
     /// Empties the buffer for the next block, keeping its memory.
     @inlinable
     public mutating func removeAll() {
-        bytes.removeAll(keepingCapacity: true)
+        bytes.removeAll()
         fragmentCount = 0
     }
 }

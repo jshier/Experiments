@@ -157,12 +157,12 @@ package enum StructuredFieldScan {
 
     /// An Integer or Decimal at `position` (its first byte, a digit or `-`, is there): its value (thousandths for a
     /// Decimal) and whether it's a Decimal.
-    @inlinable
+    @inlinable @inline(__always)
     static func number(_ bytes: RawSpan, _ position: inout Int) throws(HTTPStructuredFieldError) -> (value: Int64, isDecimal: Bool) {
         let count = bytes.byteCount
         var offset = position
-        let negative = byte(bytes, offset) == 0x2D
-        if negative { offset &+= 1 }
+        let isNegative = byte(bytes, offset) == 0x2D
+        if isNegative { offset &+= 1 }
         let start = offset
         var value: Int64 = 0
         while offset < count {
@@ -172,36 +172,47 @@ package enum StructuredFieldScan {
             value = value &* 10 &+ Int64(digit)
             offset &+= 1
         }
-        let integerDigits = offset &- start
-        guard integerDigits > 0 else { throw .invalidInteger }
-        guard offset < count, byte(bytes, offset) == 0x2E else {
-            position = offset
-            return (negative ? -value : value, false)
-        }
-        guard integerDigits <= 12 else { throw .invalidDecimal }
-        offset &+= 1
-        let fractionStart = offset
-        var fraction: Int64 = 0
-        while offset < count {
-            let digit = byte(bytes, offset) &- 0x30
-            guard digit < 10 else { break }
-            guard offset &- fractionStart < 3 else { throw .invalidDecimal }
-            fraction = fraction &* 10 &+ Int64(digit)
-            offset &+= 1
-        }
-        let thousandths: Int64
-        switch offset &- fractionStart {
-        case 1: thousandths = value &* 1000 &+ fraction &* 100
-        case 2: thousandths = value &* 1000 &+ fraction &* 10
-        case 3: thousandths = value &* 1000 &+ fraction
-        default: throw .invalidDecimal
+        guard offset > start else { throw .invalidInteger }
+        if unlikely(offset < count && byte(bytes, offset) == 0x2E) {
+            guard offset &- start <= 12 else { throw .invalidDecimal }
+            (value, position) = try thousandths(bytes, from: offset &+ 1, whole: value)
+            return (isNegative ? -value : value, true)
         }
         position = offset
-        return (negative ? -thousandths : thousandths, true)
+        return (isNegative ? -value : value, false)
+    }
+
+    /// A Decimal's value in thousandths, and its end: `whole`, and the digits from `start`, after the point.
+    @inlinable @inline(never)
+    static func thousandths(_ bytes: RawSpan, from start: Int, whole: Int64) throws(HTTPStructuredFieldError) -> (value: Int64, end: Int) {
+        var offset = start
+        var value = whole
+        while offset < bytes.byteCount, case let digit = byte(bytes, offset) &- 0x30, digit < 10 {
+            guard offset &- start < 3 else { throw .invalidDecimal }
+            value = value &* 10 &+ Int64(digit)
+            offset &+= 1
+        }
+        switch offset &- start {
+        case 1: return (value &* 100, offset)
+        case 2: return (value &* 10, offset)
+        case 3: return (value, offset)
+        default: throw .invalidDecimal
+        }
+    }
+
+    /// The bytes from `start` to `end`.
+    ///
+    /// - Precondition: `0 <= start <= end <= bytes.byteCount`: both are offsets that a scan of `bytes` stopped at.
+    @inlinable @inline(__always)
+    @_lifetime(copy bytes)
+    static func part(_ bytes: RawSpan, _ start: Int, _ end: Int) -> RawSpan {
+        assert(start >= 0 && start <= end && end <= bytes.byteCount, "part out of bounds")
+        // Unsafe: an unchecked sub-span. Safe: the precondition above, which every caller establishes.
+        return unsafe bytes.extracting(unchecked: Range(uncheckedBounds: (start, end)))
     }
 
     /// A String at `position` (its opening quote).
-    @inlinable
+    @inlinable @inline(__always)
     @_lifetime(copy bytes)
     static func string(_ bytes: RawSpan, _ position: inout Int) throws(HTTPStructuredFieldError) -> HTTPStructuredString {
         let count = bytes.byteCount
@@ -216,7 +227,7 @@ package enum StructuredFieldScan {
             let stop = byte(bytes, offset)
             if stop == 0x22 {
                 position = offset &+ 1
-                return HTTPStructuredString(uncheckedBytes: bytes.extracting(start..<offset), isEscaped: isEscaped)
+                return HTTPStructuredString(uncheckedBytes: part(bytes, start, offset), isEscaped: isEscaped)
             }
             // A backslash, then `"` or `\`.
             guard stop == 0x5C, offset &+ 1 < count, case let escaped = byte(bytes, offset &+ 1), escaped == 0x22 || escaped == 0x5C else {
@@ -228,7 +239,7 @@ package enum StructuredFieldScan {
     }
 
     /// The end of the Token at `position` (its first byte, a letter or `*`, is there).
-    @inlinable
+    @inlinable @inline(__always)
     static func tokenEnd(_ bytes: RawSpan, from position: Int) -> Int {
         bytes.firstByteOffset(where: tokenStop, from: position &+ 1) ?? bytes.byteCount
     }
@@ -307,8 +318,8 @@ package enum StructuredFieldScan {
         }
     }
 
-    /// A bare item at `position`, by its first byte.
-    @inlinable
+    /// A bare item at `position`, by its first byte: those that most fields have in their callers' own code, the others in `rareBareItem`.
+    @inlinable @inline(__always)
     @_lifetime(copy bytes)
     static func bareItem(_ bytes: RawSpan, _ position: inout Int) throws(HTTPStructuredFieldError) -> HTTPStructuredBareItem {
         guard position < bytes.byteCount else { throw .invalidBareItem }
@@ -322,15 +333,29 @@ package enum StructuredFieldScan {
         case 0x41...0x5A, 0x61...0x7A, 0x2A:
             let start = position
             position = tokenEnd(bytes, from: start)
-            return .token(bytes.extracting(start..<position))
-        case 0x3A:
-            return try .byteSequence(byteSequence(bytes, &position))
+            return .token(part(bytes, start, position))
         case 0x3F:
             guard position &+ 1 < bytes.byteCount, case let value = byte(bytes, position &+ 1), value | 1 == 0x31 else {
                 throw .invalidBoolean
             }
             position &+= 2
             return .boolean(value == 0x31)
+        default:
+            // (A copy: `position` stays in a register.)
+            var end = position
+            let item = try rareBareItem(bytes, &end)
+            position = end
+            return item
+        }
+    }
+
+    /// A Byte Sequence, Date, or Display String at `position`, whose first byte is there.
+    @inlinable @inline(never)
+    @_lifetime(copy bytes)
+    static func rareBareItem(_ bytes: RawSpan, _ position: inout Int) throws(HTTPStructuredFieldError) -> HTTPStructuredBareItem {
+        switch byte(bytes, position) {
+        case 0x3A:
+            return try .byteSequence(byteSequence(bytes, &position))
         case 0x40:
             position &+= 1
             guard position < bytes.byteCount, case let next = byte(bytes, position), next &- 0x30 < 10 || next == 0x2D else {
@@ -354,6 +379,8 @@ package enum StructuredFieldScan {
         let count = bytes.byteCount
         guard start < count, isKeyStart(byte(bytes, start)) else { throw .invalidKey }
         var offset = start &+ 1
+        // (Keys of one letter, and what usually follows: no need to look it up.)
+        if offset < count, byte(bytes, offset) == 0x3D { return offset }
         while offset < count, isKeyCharacter(byte(bytes, offset)) {
             offset &+= 1
         }
@@ -361,12 +388,12 @@ package enum StructuredFieldScan {
     }
 
     /// The parameter whose `;` is at `position`.
-    @inlinable
+    @inlinable @inline(__always)
     @_lifetime(copy bytes)
     static func parameter(_ bytes: RawSpan, _ position: inout Int) throws(HTTPStructuredFieldError) -> HTTPStructuredParameter {
         let keyStart = spacesEnd(bytes, from: position &+ 1)
         var offset = try keyEnd(bytes, from: keyStart)
-        let key = bytes.extracting(keyStart..<offset)
+        let key = part(bytes, keyStart, offset)
         guard offset < bytes.byteCount, byte(bytes, offset) == 0x3D else {
             position = offset
             return HTTPStructuredParameter(key: key, value: .boolean(true))
@@ -378,31 +405,38 @@ package enum StructuredFieldScan {
     }
 
     /// The end of the parameters at `start` (none if no `;` is there), each validated.
-    @inlinable
+    @inlinable @inline(__always)
     static func parametersEnd(_ bytes: RawSpan, from start: Int) throws(HTTPStructuredFieldError) -> Int {
+        guard start < bytes.byteCount, byte(bytes, start) == 0x3B else { return start }
+        return try someParametersEnd(bytes, from: start)
+    }
+
+    /// The end of the parameters at `start`, where a `;` is, each validated.
+    @inlinable @inline(never)
+    static func someParametersEnd(_ bytes: RawSpan, from start: Int) throws(HTTPStructuredFieldError) -> Int {
         var position = start
-        while position < bytes.byteCount, byte(bytes, position) == 0x3B {
+        repeat {
             _ = try parameter(bytes, &position)
-        }
+        } while position < bytes.byteCount && byte(bytes, position) == 0x3B
         return position
     }
 
     // MARK: Items, inner lists, members
 
     /// The item at `position`: a bare item and its parameters.
-    @inlinable
+    @inlinable @inline(__always)
     @_lifetime(copy bytes)
     static func item(_ bytes: RawSpan, _ position: inout Int) throws(HTTPStructuredFieldError) -> HTTPStructuredItem {
         var offset = position
         let bareItem = try bareItem(bytes, &offset)
         let end = try parametersEnd(bytes, from: offset)
-        let parameters = HTTPStructuredParameters(validated: bytes.extracting(offset..<end))
+        let parameters = HTTPStructuredParameters(validated: part(bytes, offset, end))
         position = end
         return HTTPStructuredItem(bareItem: bareItem, parameters: parameters)
     }
 
     /// The inner list whose `(` is at `position`, and its parameters.
-    @inlinable
+    @inlinable @inline(never)
     @_lifetime(copy bytes)
     static func innerList(_ bytes: RawSpan, _ position: inout Int) throws(HTTPStructuredFieldError) -> HTTPStructuredInnerList {
         let count = bytes.byteCount
@@ -415,29 +449,32 @@ package enum StructuredFieldScan {
             _ = try item(bytes, &offset)
             guard offset < count, case let next = byte(bytes, offset), next == 0x20 || next == 0x29 else { throw .invalidInnerList }
         }
-        let items = bytes.extracting(start..<offset)
+        let items = part(bytes, start, offset)
         let parametersStart = offset &+ 1
         let end = try parametersEnd(bytes, from: parametersStart)
         position = end
-        return HTTPStructuredInnerList(validated: items, parameters: HTTPStructuredParameters(validated: bytes.extracting(parametersStart..<end)))
+        return HTTPStructuredInnerList(validated: items, parameters: HTTPStructuredParameters(validated: part(bytes, parametersStart, end)))
     }
 
     /// The List member, or Dictionary value, at `position`: an inner list if it starts with `(`, otherwise an item.
-    @inlinable
+    @inlinable @inline(__always)
     @_lifetime(copy bytes)
     static func member(_ bytes: RawSpan, _ position: inout Int) throws(HTTPStructuredFieldError) -> HTTPStructuredMember {
         if position < bytes.byteCount, byte(bytes, position) == 0x28 {
-            return try .innerList(innerList(bytes, &position))
+            var end = position
+            let list = try innerList(bytes, &end)
+            position = end
+            return .innerList(list)
         }
         return try .item(item(bytes, &position))
     }
 
     /// The Dictionary member at `position`: a key, then `=` and a value, or parameters (the value is `true`).
-    @inlinable
+    @inlinable @inline(__always)
     @_lifetime(copy bytes)
     static func dictionaryMember(_ bytes: RawSpan, _ position: inout Int) throws(HTTPStructuredFieldError) -> HTTPStructuredDictionaryMember {
         let keyEnd = try keyEnd(bytes, from: position)
-        let key = bytes.extracting(position..<keyEnd)
+        let key = part(bytes, position, keyEnd)
         var offset = keyEnd
         if offset < bytes.byteCount, byte(bytes, offset) == 0x3D {
             offset &+= 1
@@ -446,7 +483,7 @@ package enum StructuredFieldScan {
             return HTTPStructuredDictionaryMember(key: key, value: value)
         }
         let end = try parametersEnd(bytes, from: offset)
-        let item = HTTPStructuredItem(bareItem: .boolean(true), parameters: HTTPStructuredParameters(validated: bytes.extracting(offset..<end)))
+        let item = HTTPStructuredItem(bareItem: .boolean(true), parameters: HTTPStructuredParameters(validated: part(bytes, offset, end)))
         position = end
         return HTTPStructuredDictionaryMember(key: key, value: .item(item))
     }

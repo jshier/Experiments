@@ -131,10 +131,14 @@ func plan(
         switch step {
         case let .file(path, contents, metadata, attribute, hardLinked):
             let entry = try EntryPath(validating: path.span.bytes)
+            let blob = attribute.map(testAttribute) ?? []
+            // Every other file's added to its token (the pass after the writers), the others' given with it (their writers').
+            let adds = attribute != nil && index % 2 == 1
             tokens[index] = try await planner.file(
-                entry, size: files[contents].count, contents: contents, metadata: metadata, attachments: attribute != nil, hardLinked: hardLinked, tag: index
+                entry, size: files[contents].count, contents: contents, metadata: metadata, attachments: adds,
+                extendedAttributes: adds ? RawSpan() : blob.span.bytes, hardLinked: hardLinked, tag: index
             )
-            if let attribute { try planner.addExtendedAttributes(testAttribute(attribute).span.bytes, to: tokens[index]) }
+            if adds { try planner.addExtendedAttributes(blob.span.bytes, to: tokens[index]) }
             await afterFile?(contents)
         case let .directory(path, metadata):
             try planner.directory(EntryPath(validating: path.span.bytes), metadata: metadata, tag: index)

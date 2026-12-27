@@ -58,8 +58,7 @@ extension QUICClientConnection {
             var (bytes, sizes): ([UInt8], [Int]) = ([], [])
             swap(&bytes, &deferred)
             swap(&sizes, &deferredSizes)
-            var span = bytes.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = bytes.mutableBytes
             var offset = 0
             for size in sizes {
                 var packet = raw._mutatingExtracting(offset..<(offset &+ size))
@@ -369,7 +368,8 @@ extension QUICClientConnection {
             // RFC 9000, 12.5: what Initial and Handshake packets may carry.
             switch type {
             case 0x01, 0x02, 0x03, 0x06, 0x1C: break
-            case 0x04...0x1E: throw .transport(.protocolViolation)
+            case 0x04...0x1E, 0x30, 0x31: throw .transport(.protocolViolation)
+            case 0x24 where !configuration.reliableResets.isEmpty: throw .transport(.protocolViolation)
             default: throw .encoding
             }
         }
@@ -394,16 +394,14 @@ extension QUICClientConnection {
             if token.byteCount <= Self.maximumTokenByteCount { newToken = [UInt8](copying: token) }
         case 0x10: // MAX_DATA
             let limit = try reader.integer()
-            if limit > sendLimit {
-                sendLimit = limit
-                isStreamDataPending = true
-            }
+            // (The streams that waited for it are in a queue of their own.)
+            if limit > sendLimit { sendLimit = limit }
         case 0x11: // MAX_STREAM_DATA
             let (id, limit) = try (reader.integer(), reader.integer())
             guard let index = try sendingStream(id) else { break }
             if limit > streams[index].sendLimit {
                 streams[index].sendLimit = limit
-                isStreamDataPending = true
+                if streams[index].hasDataToSend { queueData(index) }
             }
         case 0x12, 0x13: // MAX_STREAMS
             let limit = try reader.integer(), direction = Int(type & 1)
@@ -412,7 +410,7 @@ extension QUICClientConnection {
             openLimit[direction] = limit
             if hasHeldStreams {
                 holdStreams()
-                (isStreamDataPending, isStreamControlPending) = (true, true)
+                queueAll()
             }
             if wantsStreams {
                 wantsStreams = false
@@ -442,6 +440,17 @@ extension QUICClientConnection {
             return false
         case 0x1E: // HANDSHAKE_DONE
             confirm()
+        case 0x24: // RESET_STREAM_AT
+            guard !configuration.reliableResets.isEmpty else { throw .encoding } // Not offered: a frame like any unknown one.
+            let (id, code, size, reliableSize) = try (reader.integer(), reader.integer(), reader.integer(), reader.integer())
+            guard reliableSize <= size else { throw .encoding }
+            try receiveReset(id, code: code, finalSize: size, reliableSize: reliableSize)
+        case 0x30, 0x31: // DATAGRAM
+            let limit = configuration.maximumDatagramFrameByteCount
+            guard limit > 0 else { throw .transport(.protocolViolation) }
+            let payload = try reader.section(type == 0x31 ? reader.integer() : UInt64(reader.remainingByteCount))
+            guard reader.byteOffset &- typeStart <= limit else { throw .transport(.protocolViolation) }
+            _ = incomingDatagrams.append(payload)
         default: throw .encoding
         }
         return true
@@ -652,10 +661,7 @@ extension QUICClientConnection {
         case .acknowledgement: spaces[level].acknowledgementArrived(upTo: frame.offset)
         case .crypto: spaces[level].cryptoOut.acknowledge(frame.range)
         case .stream: streamDataArrived(frame)
-        case .resetStream:
-            guard let index = streamIndex(frame.stream) else { return }
-            streams[index].sendState = .done
-            removeIfDone(index)
+        case .resetStream: resetArrived(frame)
         case .stopSending, .maximumData, .maximumStreamData, .maximumStreamsBidirectional, .maximumStreamsUnidirectional, .retireConnectionID,
              .blocked, .handshakeDone:
             break
@@ -668,23 +674,24 @@ extension QUICClientConnection {
         case .acknowledgement, .blocked, .handshakeDone: break
         case .crypto: spaces[level].cryptoOut.lose(frame.range)
         case .stream:
-            guard let index = streamIndex(frame.stream), streams[index].sendState == .open || streams[index].sendState == .finished else { return }
+            guard let index = streamIndex(frame.stream), streams[index].sendsData else { return }
             streams[index].send.lose(frame.range)
-            if frame.isFinal, !streams[index].isEndAcknowledged { streams[index].isEndPending = true }
-            isStreamDataPending = true
+            if frame.isFinal, !streams[index].isEndAcknowledged, streams[index].sendState == .finished { streams[index].isEndPending = true }
+            if streams[index].hasDataToSend { queueData(index) }
         case .resetStream:
-            guard let index = streamIndex(frame.stream), streams[index].sendState == .reset else { return }
+            // (Not one that said more was to arrive than now: another went out, or will.)
+            guard let index = streamIndex(frame.stream), streams[index].sendState == .reset, frame.offset == streams[index].reliableSize else { return }
             streams[index].isResetPending = true
-            isStreamControlPending = true
+            queueControl(index)
         case .stopSending:
             guard let index = streamIndex(frame.stream), streams[index].receiveState == .stopped else { return }
             streams[index].isStopPending = true
-            isStreamControlPending = true
+            queueControl(index)
         case .maximumData: if frame.offset == receiveLimit { isDataLimitPending = true }
         case .maximumStreamData:
             guard let index = streamIndex(frame.stream), streams[index].receiveState == .open, streams[index].receiveLimit == frame.offset else { return }
             streams[index].isLimitPending = true
-            isStreamControlPending = true
+            queueControl(index)
         case .maximumStreamsBidirectional: if frame.offset == peerOpenLimit[0] { isStreamsLimitPending[0] = true }
         case .maximumStreamsUnidirectional: if frame.offset == peerOpenLimit[1] { isStreamsLimitPending[1] = true }
         case .retireConnectionID: if !retirePending.contains(frame.offset) { retirePending.append(frame.offset) }

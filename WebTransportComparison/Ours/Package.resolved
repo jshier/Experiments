@@ -1,0 +1,33 @@
+{
+  "originHash" : "c76009fbea0b9d6ef88420589b78bef61b85a9c385e183098cfa6ea3dc5ccf2e",
+  "pins" : [
+    {
+      "identity" : "swift-argument-parser",
+      "kind" : "localSourceControl",
+      "location" : "https://github.com/apple/swift-argument-parser",
+      "state" : {
+        "branch" : "combined",
+        "revision" : "f07909c1cc2afb2a286f3b2f2eff704b93d883f5"
+      }
+    },
+    {
+      "identity" : "swift-http-types",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-http-types",
+      "state" : {
+        "revision" : "622ede3abceeb0e842ff67f711a945042e6b911f",
+        "version" : "1.9.0"
+      }
+    },
+    {
+      "identity" : "swift-syntax",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/swiftlang/swift-syntax",
+      "state" : {
+        "revision" : "050f1a346fbbac0ca2cfb15a95274f7bd1cf0ccf",
+        "version" : "604.0.0"
+      }
+    }
+  ],
+  "version" : 3
+}

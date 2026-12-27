@@ -45,9 +45,12 @@ struct PreparedFiles: ~Copyable {
         var finalMode: mode_t
         var metadata: EntryMetadata
         var deferred: Bool
+        /// Its extended attributes, in the context's ``AttributeBlobs`` (not copied: they stay).
+        var attributes: AttributeBlob
         var identity: Int
-        /// The job's ``JobStates`` sequence (-1: none) and tag, set by the writer once the file is prepared.
+        /// The job's ``JobStates`` sequence (-1: none), its `order`, and its tag, set by the writer once the file is prepared.
         var sequence = -1
+        var order = 0
         var tag = 0
         /// How it ended up, once made (`nil`: not made: failed, or skipped after a stop).
         var stored: StoredForm?
@@ -134,8 +137,9 @@ struct PreparedFiles: ~Copyable {
         used = item.path
     }
 
-    mutating func setLast(sequence: Int, tag: Int) {
+    mutating func setLast(sequence: Int, order: Int, tag: Int) {
         items[items.count - 1].sequence = sequence
+        items[items.count - 1].order = order
         items[items.count - 1].tag = tag
     }
 
@@ -156,7 +160,7 @@ extension WriterCore {
     /// plain file only, during the call. The caller checked the arena has room (`PreparedFiles.fits`).
     mutating func prepareFile(
         _ form: Form, data: UnsafeRawPointer?, count: Int, directory: Int32, leaf: Int, pathCount: Int, metadata: EntryMetadata,
-        finalMode: mode_t, deferred: Bool, identity: Int
+        finalMode: mode_t, deferred: Bool, attributes: AttributeBlob, identity: Int
     ) {
         let stored: PreparedFiles.Form
         let byteCount: Int
@@ -197,16 +201,20 @@ extension WriterCore {
         }
         prepared.append(PreparedFiles.Item(
             directory: directory, leaf: leaf, path: pathOffset, bytes: bytesOffset, byteCount: byteCount, size: count, form: stored,
-            finalMode: finalMode, metadata: metadata, deferred: deferred, identity: identity
+            finalMode: finalMode, metadata: metadata, deferred: deferred, attributes: attributes, identity: identity
         ))
     }
 
     /// Makes prepared file `index` of `files` (any writer's: this core's path buffer isn't used): creates it, writes its
     /// stored form, sets its attributes, closes it. A file system lane's work.
     ///
+    /// - Parameter failure: Set to what kept its extended attributes from being set: the file is made all the same
+    ///   (``finish(_:metadata:mode:compressed:deferred:attributes:)``).
     /// - Returns: How it's stored (``StoredForm/skipped`` if something was there and the policy is
     ///   ``ExistingItemPolicy/skip``).
-    mutating func makePrepared(_ files: borrowing PreparedFiles, _ index: Int, identities: FileIdentities?) throws(DiskError) -> StoredForm {
+    mutating func makePrepared(
+        _ files: borrowing PreparedFiles, _ index: Int, identities: FileIdentities?, failure: inout DiskError?
+    ) throws(DiskError) -> StoredForm {
         let item = files.items[index]
         // Unsafe: the arena's base pointer, kept for this call. Safe: as in `prepareFile`; only the item's path and
         // bytes, which `prepareFile` copied there, are read through it.
@@ -247,7 +255,9 @@ extension WriterCore {
                 compressed = true
                 stored = .resourceFork
             }
-            try finish(descriptor, metadata: item.metadata, mode: item.finalMode, compressed: compressed, deferred: item.deferred)
+            failure = try finish(
+                descriptor, metadata: item.metadata, mode: item.finalMode, compressed: compressed, deferred: item.deferred, attributes: item.attributes
+            )
             Sys.close(descriptor)
             return stored
         } catch {

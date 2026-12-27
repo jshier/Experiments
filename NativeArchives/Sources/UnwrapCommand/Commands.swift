@@ -365,7 +365,8 @@ package extension Unwrap {
             usage: "unwrap test [--authenticate] [<options>] <archives> ... [-- <selectors> ...]",
             discussion: """
             Every entry decoded and its checksums compared; an interruption before everything was checked is a \
-            failure, never a clean result. Selectors after `--` name the entries to check.
+            failure, never a clean result. Selectors after `--` name the entries to check. Several archives are read \
+            side by side, as cores and memory allow, and reported in the order given; --decoders 1 reads them in turn.
             """
         )
 
@@ -399,7 +400,7 @@ package extension Unwrap {
             let run = ArchiveRun(credentials: credentials, verification: verification, verbosity: verbosity, options: options, outputIsProduct: false)
             let command = self
             let selection = selectors.isEmpty ? nil : EntrySelection(selectors, scope: .subtrees, caseInsensitive: matching.ignoreCase)
-            try await run.run(archives) { archive async throws(ArchiveError) -> Bool in
+            try await run.runReading(archives) { archive async throws(ArchiveError) -> Bool in
                 if command.verbosity.verbose { ArchiveRun.printInfo(archive) }
                 if command.authenticate { return try await Self.authenticate(archive, run: run) }
                 if let selection { return try await command.testSelected(selection, in: archive, run: run) }

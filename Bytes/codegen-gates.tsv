@@ -100,7 +100,18 @@ Bytes	RawSpan\.equalsIgnoringASCIICase\(	none	swift_|memcmp|byte	Text compared i
 BytesJSON	JSONIndexer\.(index|isValid)\(	-	blr,umov.b,mov.b,ins.b,ld1.b	JSON's index and its check, every loop: 64 bytes as bit planes and masks, so no lane by itself, and nothing called by pointer
 BytesJSON	JSONIndexer\.index\(	scalar,clz,str	bl,blr	JSON's index, a mask as nodes: eight a pass, unrolled
 BytesJSON	JSONIndexer\.(index|isValid)\(	none	^(?!___stack_chk_fail|_memmove|JSONClasses\.escapes\.getter)	JSON's index: nothing else called but the copy of the last block and the check of escapes, where there are any
-BytesJSON	JSON(NodeReader|Number)	none	etadata|swift_once|_swift_retain|swift_getGeneric	JSON's values: no arrays allocated through generic code, no lazy tables
+BytesJSON	(?<!for )JSON(NodeReader|ValueBuilder|Digits|Number\.(?!integer<A>))	none	etadata|swift_once|_swift_retain|swift_getGeneric	JSON's values: no arrays allocated through generic code, no lazy tables
+BytesJSON	JSONIndexer\.containerEnd\(	-	blr,umov.b,mov.b,ins.b,ld1.b	A value gone past, every loop: as the check of a whole text
+BytesJSON	JSONScanner\.longEnd\(	vector128,cmeq,cmhi	bl,blr	A long string's end: 64 bytes a step, nothing called
+BytesJSON	JSONScanner\.escapes\(	-	blr,umov.b,mov.b,ld1.b	A string's escapes checked and counted by masks of 64 bytes
+BytesJSON	JSONTextWriter\.write\(utf8:	vector128,cmeq,cmhi	bl,blr	JSON's strings written: 64 bytes a step while none needs an escape
+BytesJSON	JSONTextWriter\.writeEscapes\(	-	blr,umov.b,mov.b,ld1.b	The rest of a string with escapes: 64 bytes at a time
+BytesJSON	static JSONDigits\.store\(	none	^(?!(specialized )?static JSONDigits|___stack_chk_fail|l___unnamed)	JSON's numbers written: nothing called but the way for the few that aren't as others
+BytesJSON	JSONTextWriter\.|JSONValue\.write\(	none	swift_once|etadata|_swift_retain|swift_allocObject	JSON written: no allocation, reference count, or lazy table
 BytesJSON	JSONEscapes\.unescape\(	none	^(?!___stack_chk_fail|_memmove|_memcpy|specialized static JSONEscapes)	JSON's escapes replaced: nothing called
 Bytes	append\(jsonEscapingUTF8:	vector128,cmeq,cmhi,shrn	bl	JSON's strings written: 16 bytes a step up to the next one to escape
 Bytes	RawSpan\.trimmingASCIIBlanks\(	ldrb	bl,blr	Text trimmed of spaces and tabs (HTTP field values too): byte(at:) inline
+Bytes	^specialized static RepeatingKey\.xorLong\(	vector128,ldp,stp,eor	bl,blr,eor.8b	A WebSocket mask over many bytes: 256 a step, then 64, no loop over bytes
+Bytes	^specialized static RepeatingKey\.xorLong\(	none	^(?!___stack_chk_fail)	The same: nothing called
+Bytes	^specialized static RepeatingKey\.xorLongFindingASCII\(	vector128,ldp,stp,eor,orr	bl,blr,eor.8b	The same with what's ASCII found in the pass: a server's text
+Bytes	^specialized static RepeatingKey\.xorLongFindingASCII\(	none	^(?!___stack_chk_fail)	The same: nothing called

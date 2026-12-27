@@ -88,6 +88,11 @@ struct QPACKDecodedField {
     @inlinable static var neverIndexedField: UInt8 { 1 }
     @inlinable static var end: UInt8 { 2 }
 
+    /// Whether it's a field whose name and value have valid characters.
+    @inlinable var isValidField: Bool {
+        status < Self.end && characters == DynamicFieldTableEntry.nameIsValid | DynamicFieldTableEntry.valueIsValid
+    }
+
     @inlinable @inline(__always)
     init(name: UnsafeRawPointer, nameCount: Int, value: UnsafeRawPointer, valueCount: Int, knownName: UInt8, characters: UInt8,
          status: UInt8) {
@@ -307,15 +312,21 @@ public struct QPACKDecoder: ~Copyable {
     @inlinable
     @_lifetime(copy section, &self)
     public mutating func next(in section: RawSpan) throws(QPACKError) -> QPACKField? {
-        let raw = section.withUnsafeBytes { buffer in
-            // Unsafe: the section's own bytes, read within its count.
-            unsafe decodeNext(buffer.baseAddress?.assumingMemoryBound(to: UInt8.self), buffer.count)
-        }
+        let raw = step(in: section)
         if raw.status >= QPACKDecodedField.end {
             if raw.status == QPACKDecodedField.end { return nil }
             throw QPACKError(code: raw.status)
         }
         return QPACKField(raw, section: section, decoder: &self)
+    }
+
+    /// ``next(in:)``'s step, before it's a field, the end, or an error.
+    @inlinable @inline(__always)
+    mutating func step(in section: RawSpan) -> QPACKDecodedField {
+        section.withUnsafeBytes { buffer in
+            // Unsafe: the section's own bytes, read within its count.
+            unsafe decodeNext(buffer.baseAddress?.assumingMemoryBound(to: UInt8.self), buffer.count)
+        }
     }
 
     /// Decodes a whole section into `fields` (appended; fields sent with the N bit flagged), checking each field's

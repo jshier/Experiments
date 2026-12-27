@@ -28,6 +28,16 @@ struct PartsTests {
         }
     }
 
+    /// Very many at once go at once: one at a time, each would move all that come after it. (The limit only tells minutes from an instant.)
+    @Test(.timeLimit(.minutes(1))) func rangesRemovedTogether() {
+        var ranges = NumberRanges()
+        for number in 0..<1_000_000 as Range<UInt64> {
+            ranges.insert(number * 2..<number * 2 + 1)
+        }
+        ranges.remove(1..<1_999_996)
+        #expect(ranges.ranges == [0..<1, 1_999_996..<1_999_997, 1_999_998..<1_999_999])
+    }
+
     /// A stream's bytes in pieces of every kind, read as they can be.
     @Test(arguments: 0..<8) func receiveBuffer(seed: UInt64) throws {
         var random = SplitMix64(seed: seed)
@@ -94,8 +104,7 @@ struct PartsTests {
             if let range = buffer.nextRange(upTo: Int(random.next() % 1300), newLimit: .max) {
                 var packet = [UInt8](repeating: 0, count: Int(range.upperBound - range.lowerBound))
                 do {
-                    var span = packet.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = packet.mutableBytes
                     buffer.send(range, into: &raw, at: 0)
                 }
                 arrived.replaceSubrange(Int(range.lowerBound)..<Int(range.upperBound), with: packet)

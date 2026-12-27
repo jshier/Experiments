@@ -19,8 +19,7 @@ import Testing
 
         for (offset, count) in [(0, 16), (99_000, 1_003), (4_096, 65_536), (17, 0), (bytes.count, 0), (0, bytes.count)] {
             var buffer = [UInt8](repeating: 0xEE, count: count)
-            var span = buffer.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = buffer.mutableBytes
             try file.read(at: offset, into: &raw)
             #expect(buffer == Array(bytes[offset..<offset + count]), "\(offset), \(count)")
             #expect(try file.read(at: offset, count: count) == Array(bytes[offset..<offset + count]), "\(offset), \(count)")
@@ -37,8 +36,7 @@ import Testing
 
         // Crossing the end: the bytes the file has are read, then the end is reported. The array form checks first.
         var tail = [UInt8](repeating: 0, count: 10)
-        var tailSpan = tail.mutableSpan
-        var tailBytes = MutableRawSpan(mutating: &tailSpan)
+        var tailBytes = tail.mutableBytes
         #expect(throws: DiskError.endOfFile(path.string)) { try file.read(at: bytes.count - 4, into: &tailBytes) }
         #expect(Array(tail[..<4]) == Array(bytes[(bytes.count - 4)...]))
         #expect(throws: DiskError.endOfFile(path.string)) { _ = try file.read(at: bytes.count - 4, count: 10) }

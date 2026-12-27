@@ -13,7 +13,8 @@
 # 1–100 of them). That made baselines 40–400 MB. The histogram is rebased so its first bucket starts at the
 # smallest recorded value (a larger unitMagnitude) and ends at the bucket holding the largest; below about
 # 2^(unitMagnitude+10) the rebased histogram has no slots, above it every slot covers exactly the values it
-# covered before. So every count stays in a bin with the same bounds, and percentiles, means, and
+# covered before (a histogram with zeros beside other values keeps its unitMagnitude, since the slot of zero would grow,
+# and only loses its end). So every count stays in a bin with the same bounds, and percentiles, means, and
 # `baseline read`/`compare`/`check` output are unchanged (checked against package-benchmark's own output).
 # A file is rewritten only if every histogram keeps its total count; it's idempotent.
 #
@@ -29,7 +30,7 @@ check=0 min_size='' paths=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --check) check=1 ;;
-        --min-size) min_size="$2"; shift ;;
+        --min-size) need_value "$@"; min_size="$2"; shift ;;
         -h|--help) usage ;;
         -*) die "unknown option $1" ;;
         *) paths+=("$1") ;;
@@ -50,7 +51,7 @@ def flog2($x): ($x | log2 | floor) as $k
 def buckets($v; $u; $h): {b: 1, s: pow(2; $u + $h + 1)} | until(.s > $v; .b += 1 | .s *= 2) | .b;
 def plan:
     .subBucketHalfCountMagnitude as $h | .unitMagnitude as $uo
-    | (if .minNonZeroValue > .maxValue then $uo else ([flog2(.minNonZeroValue) - $h, $uo] | max) end) as $u
+    | (if .minNonZeroValue > .maxValue or .counts[0] > 0 then $uo else ([flog2(.minNonZeroValue) - $h, $uo] | max) end) as $u
     | {u: $u, shift: (($u - $uo) * pow(2; $h)), bc: buckets(.maxValue; $u; $h),
        len: ((buckets(.maxValue; $u; $h) + 1) * pow(2; $h)), half: pow(2; $h)};
 def slimmable: (.counts | type) == "array" and (.maxValue | type) == "number" and .maxValue < pow(2; 52);
@@ -82,10 +83,34 @@ for path in "${paths[@]}"; do
     else die "no such file or directory: $path"; fi
 done
 
-pending=0 before=0 after=0
 [[ ${#files[@]} -gt 0 ]] || { note "no baselines found"; exit 0; }
-for file in "${files[@]}"; do
-    if ! jq -e "$program"' [histograms | needed] | any' "$file" >/dev/null 2>&1; then continue; fi
+scratch_dir
+
+# Which files need it: 40 files to a jq, four at once, each batch's answer in a file of its own (writes to one pipe would
+# mix). jq stops at a file it can't parse, so such a batch is read again file by file.
+printf '%s' "$program select([histograms | needed] | any) | input_filename" > "$SCRATCH/needed.jq"
+# shellcheck disable=SC2016 # The variables are the inner bash's.
+printf '%s\0' "${files[@]}" | xargs -0 -n 40 -P 4 /bin/bash -c '
+    scratch="$1"
+    shift
+    answer="$(mktemp "$scratch/batch.XXXXXX")" || exit 1
+    jq -r -f "$scratch/needed.jq" "$@" > "$answer" 2> /dev/null && exit 0
+    : > "$answer"
+    for file in "$@"; do
+        jq -r -f "$scratch/needed.jq" "$file" >> "$answer" 2> /dev/null || printf "%s\n" "$file" >> "$answer.unreadable"
+    done' check "$SCRATCH" || die "couldn't check the baselines"
+for unreadable in "$SCRATCH"/batch.*.unreadable; do
+    [[ -f "$unreadable" ]] || continue
+    while IFS= read -r file; do note "skipped $file (not a baseline jq can read)"; done < "$unreadable"
+    rm -f -- "$unreadable"
+done
+cat "$SCRATCH"/batch.* > "$SCRATCH/needed"
+needed=()
+while IFS= read -r file; do needed+=("$file"); done < <(
+    printf '%s\n' "${files[@]}" | perl -ne 'BEGIN { open my $f, "<", shift @ARGV or die; $needed{$_} = 1 while <$f> } print if $needed{$_}' "$SCRATCH/needed")
+
+pending=0 before=0 after=0
+for file in ${needed[@]+"${needed[@]}"}; do
     pending=$((pending + 1))
     size=$(stat -f %z "$file")
     if [[ $check == 1 ]]; then printf '%s\t%s\n' "$file" "$size"; continue; fi

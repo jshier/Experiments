@@ -92,6 +92,11 @@ struct HPACKDecodedField {
         self.status = status
     }
 
+    /// Whether it's a field whose name and value have valid characters.
+    @inlinable var isValidField: Bool {
+        status < Self.end && characters == DynamicFieldTableEntry.nameIsValid | DynamicFieldTableEntry.valueIsValid
+    }
+
     @inlinable @inline(__always)
     init(status: UInt8) {
         // Unsafe: placeholder addresses, never read (a status has no field).
@@ -307,15 +312,21 @@ public struct HPACKDecoder: ~Copyable {
     @inlinable
     @_lifetime(copy block, &self)
     public mutating func next(in block: RawSpan) throws(HPACKError) -> HPACKField? {
-        let raw = block.withUnsafeBytes { buffer in
-            // Unsafe: the block's own bytes, read within its count.
-            unsafe decodeNext(buffer.baseAddress?.assumingMemoryBound(to: UInt8.self), buffer.count)
-        }
+        let raw = step(in: block)
         if raw.status >= HPACKDecodedField.end {
             if raw.status == HPACKDecodedField.end { return nil }
             throw HPACKError(code: raw.status)
         }
         return HPACKField(raw, block: block, decoder: &self)
+    }
+
+    /// ``next(in:)``'s step, before it's a field, the end, or an error.
+    @inlinable @inline(__always)
+    mutating func step(in block: RawSpan) -> HPACKDecodedField {
+        block.withUnsafeBytes { buffer in
+            // Unsafe: the block's own bytes, read within its count.
+            unsafe decodeNext(buffer.baseAddress?.assumingMemoryBound(to: UInt8.self), buffer.count)
+        }
     }
 
     /// Decodes the rest of the block, discarding its fields but applying their changes to the table: after

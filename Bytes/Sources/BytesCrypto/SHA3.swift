@@ -1,4 +1,4 @@
-import Bytes
+public import Bytes
 
 // SHA-3 and SHAKE (FIPS 202): a sponge on Keccak-f[1600] (Keccak.swift). The message is XORed into the state's first `rate`
 // bytes a block at a time, the permutation after each, so there's no buffer beside the state; the padding is two bits. The
@@ -132,8 +132,7 @@ public struct SHA3_224: HashFunction {
     @inlinable
     public mutating func finalize() -> InlineArray<28, UInt8> {
         var digest = InlineArray<28, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = digest.mutableBytes
         finalize(into: &bytes)
         return digest
     }
@@ -180,8 +179,7 @@ public struct SHA3_256: HashFunction {
     @inlinable
     public mutating func finalize() -> InlineArray<32, UInt8> {
         var digest = InlineArray<32, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = digest.mutableBytes
         finalize(into: &bytes)
         return digest
     }
@@ -228,8 +226,7 @@ public struct SHA3_384: HashFunction {
     @inlinable
     public mutating func finalize() -> InlineArray<48, UInt8> {
         var digest = InlineArray<48, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = digest.mutableBytes
         finalize(into: &bytes)
         return digest
     }
@@ -276,8 +273,7 @@ public struct SHA3_512: HashFunction {
     @inlinable
     public mutating func finalize() -> InlineArray<64, UInt8> {
         var digest = InlineArray<64, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = digest.mutableBytes
         finalize(into: &bytes)
         return digest
     }

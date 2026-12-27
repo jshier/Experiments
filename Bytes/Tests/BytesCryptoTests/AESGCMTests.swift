@@ -12,8 +12,7 @@ import Testing
     func seal(_ key: [UInt8], _ nonce: [UInt8], _ plaintext: [UInt8], _ aad: [UInt8]) -> (ciphertext: [UInt8], tag: [UInt8]) {
         let aead = AESGCM(key: key.span.bytes)
         var message = plaintext
-        var span = message.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = message.mutableBytes
         let tag = aead.seal(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes)
         return (message, tag.array)
     }
@@ -61,8 +60,7 @@ import Testing
             #expect(ours.ciphertext == Array(theirs.ciphertext), "\(label)")
             #expect(ours.tag == Array(theirs.tag), "\(label)")
             var message = ours.ciphertext
-            var span = message.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = message.mutableBytes
             var forged = ours.tag
             forged[0] ^= 1
             #expect(throws: BytesError.mismatch, "\(label)") {
@@ -89,8 +87,7 @@ import Testing
             // And back.
             let aead = AESGCM(key: key.span.bytes)
             var message = ours.ciphertext
-            var span = message.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = message.mutableBytes
             try aead.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: ours.tag.span.bytes)
             #expect(message == plaintext)
         }
@@ -122,16 +119,14 @@ import Testing
                         var ciphertext = ours.ciphertext, tag = ours.tag
                         if flip < 0 { tag[7] ^= 0x10 } else { ciphertext[flip] ^= 0x01 }
                         let altered = ciphertext
-                        var span = ciphertext.mutableSpan
-                        var raw = MutableRawSpan(mutating: &span)
+                        var raw = ciphertext.mutableBytes
                         #expect(throws: BytesError.mismatch, "\(label), flipped at \(flip)") {
                             try aead.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
                         }
                         #expect(ciphertext == altered, "\(label), flipped at \(flip): left as it was")
                     }
                     var message = ours.ciphertext
-                    var span = message.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = message.mutableBytes
                     try aead.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: ours.tag.span.bytes)
                     #expect(message == plaintext, "\(label): opened")
                 }
@@ -155,8 +150,7 @@ import Testing
                 #expect(ours.tag == Array(theirs.tag), "\(length) bytes, \(aadLength) of AAD")
                 let aead = AESGCM(key: key.span.bytes)
                 var message = ours.ciphertext
-                var span = message.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = message.mutableBytes
                 try aead.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: ours.tag.span.bytes)
                 #expect(message == plaintext)
             }
@@ -173,8 +167,7 @@ import Testing
         let aead = AESGCM(key: key.span.bytes)
         func open(_ ciphertext: [UInt8], _ tag: [UInt8]) -> (BytesError?, [UInt8]) {
             var message = ciphertext
-            var span = message.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = message.mutableBytes
             do throws(BytesError) {
                 try aead.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
                 return (nil, message)
@@ -209,8 +202,7 @@ import Testing
         let aead = AESGCM(key: key.span.bytes)
         func open(_ ciphertext: [UInt8], _ aad: [UInt8], _ tag: [UInt8]) -> (Result<Void, BytesError>, [UInt8]) {
             var message = ciphertext
-            var span = message.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = message.mutableBytes
             do throws(BytesError) {
                 try aead.open(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
                 return (.success(()), message)
@@ -246,8 +238,7 @@ import Testing
         let key = rng.bytes(keyLength), aes = AES(key: key.span.bytes), aead = AESGCM(key: key.span.bytes)
         var zero = [UInt8](repeating: 0, count: 16), zeroCounter = AES.Counter(bigEndian32BitCounterIn: [UInt8](repeating: 0, count: 16).span.bytes)
         do {
-            var span = zero.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = zero.mutableBytes
             aes.counterMode(&raw, counter: &zeroCounter)
         }
         let hashKey = FieldElement(zero.span.bytes, at: 0)
@@ -262,8 +253,7 @@ import Testing
 
                 var expected = plaintext, expectedCounter = AES.Counter(bigEndian32BitCounterIn: block.span.bytes)
                 do {
-                    var span = expected.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = expected.mutableBytes
                     aes.counterMode(&raw, counter: &expectedCounter)
                 }
                 var expectedHash = y
@@ -315,16 +305,14 @@ import Testing
                 var message = [UInt8](repeating: 0xEE, count: length) + rest
                 let tag: [UInt8]
                 do {
-                    var span = message.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = message.mutableBytes
                     tag = aead.seal(copying: content.span.bytes, to: &raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes).array
                 }
                 #expect(message == expected.ciphertext && tag == expected.tag, "\(label): sealed")
 
                 var opened = [UInt8](repeating: 0xEE, count: message.count)
                 do {
-                    var span = opened.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = opened.mutableBytes
                     try aead.open(copying: message.span.bytes, to: &raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
                 }
                 #expect(opened == content + rest, "\(label): opened")
@@ -333,8 +321,7 @@ import Testing
                 forged[3] ^= 0x20
                 opened = [UInt8](repeating: 0xEE, count: message.count)
                 #expect(throws: BytesError.mismatch, "\(label): forged") {
-                    var span = opened.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = opened.mutableBytes
                     try aead.open(copying: message.span.bytes, to: &raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: forged.span.bytes)
                 }
                 let zeros = message.count &- message.count % 128
@@ -369,8 +356,7 @@ import Testing
                 tag[0] ^= 1
                 opened = [UInt8](repeating: 0xEE, count: message.count)
                 #expect(throws: BytesError.mismatch, "\(length) bytes") {
-                    var span = opened.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = opened.mutableBytes
                     try aead.open(copying: message.span.bytes, to: &raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
                 }
                 // Whatever is there is what was there, zeros, or the ciphertext.
@@ -440,8 +426,7 @@ func checkAEADTailsInPlace<A: AEAD>(
             var buffer = [UInt8](repeating: guardByte, count: 16) + plaintext + [UInt8](repeating: guardByte, count: 32)
             let ours: InlineArray<16, UInt8>
             do {
-                var span = buffer.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = buffer.mutableBytes
                 var message = raw._mutatingExtracting(16..<(16 + length))
                 ours = aead.seal(&message, nonce: nonce.span.bytes, authenticating: aad.span.bytes)
             }
@@ -453,8 +438,7 @@ func checkAEADTailsInPlace<A: AEAD>(
             var forged = tag
             forged[length % 16] ^= 0x40
             for (candidate, matches) in [(forged, false), (tag, true)] {
-                var span = buffer.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = buffer.mutableBytes
                 var message = raw._mutatingExtracting(16..<(16 + length))
                 let opened: Bool
                 do throws(BytesError) {

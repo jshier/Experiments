@@ -29,10 +29,10 @@ package final class QUICTestLink {
     }
 
     package struct Flying {
-        var time: UInt64
-        var order: Int
-        var bytes: [UInt8]
-        var isToClient: Bool
+        package var time: UInt64
+        package var order: Int
+        package var bytes: [UInt8]
+        package var isToClient: Bool
     }
 
     package var client: QUICClientConnection
@@ -65,7 +65,7 @@ package final class QUICTestLink {
     /// Has the client send only after something arrived for it, or its own timer: as a program does, which sleeps until then. Without it, the
     /// server's events give the client turns too.
     package var sendsOnlyWhenWoken = false
-    private var isWoken = true
+    package var isWoken = true
     /// Called for each event, after it's recorded.
     package var onEvent: ((QUICTestLink, QUICEvent) -> Void)?
 

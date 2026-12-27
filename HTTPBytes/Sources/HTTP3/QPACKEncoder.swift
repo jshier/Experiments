@@ -1,3 +1,4 @@
+import Bytes
 public import HTTPBytes
 
 /// A QPACK encoder (RFC 9204): one per HTTP/3 connection, encoding this endpoint's field sections and writing its encoder
@@ -198,6 +199,49 @@ public struct QPACKEncoder: ~Copyable {
     @inlinable
     public mutating func encode(_ fields: borrowing HTTPFieldStore, stream: UInt64, indexing: HTTPFieldIndexingStrategy = .automatic,
                                 into section: inout OutputRawSpan, instructions: inout OutputRawSpan) throws(QPACKError) {
+        try withSection(of: stream, into: &section, instructions: &instructions) { encoder, lines, encoderStream, state in
+            for position in 0..<fields.count {
+                guard encoder.encodeField(at: position, of: fields, indexing: indexing, &lines, &encoderStream, &state) else { return false }
+            }
+            return true
+        }
+    }
+
+    /// Encodes a field section as ``encode(_:stream:indexing:into:instructions:)`` does, from fields wherever they are, without a store:
+    /// `body` hands them over, in order.
+    ///
+    /// ```swift
+    /// try encoder.encode(stream: id, into: &section, instructions: &instructions) { append in
+    ///     append(.pseudoStatus, status)
+    ///     for field in head { append(HTTPFieldName(lowercase: field.name), field.name, field.value) }
+    /// }
+    /// ```
+    ///
+    /// The names must be lowercase and the fields valid in HTTP/3 (RFC 9114 §4.2): nothing is checked.
+    ///
+    /// - Parameter body: Calls the closure it's given with each field: its known name, if it has one
+    ///   (``HTTPFieldName/init(lowercase:)``), its name, its value, and how to index it.
+    /// - Throws: As ``encode(_:stream:indexing:into:instructions:)``.
+    @inlinable @inline(__always)
+    public mutating func encode(
+        stream: UInt64, into section: inout OutputRawSpan, instructions: inout OutputRawSpan,
+        fields body: (_ append: (HTTPFieldName?, RawSpan, RawSpan, HTTPFieldIndexingStrategy) -> Void) -> Void
+    ) throws(QPACKError) {
+        try withSection(of: stream, into: &section, instructions: &instructions) { encoder, lines, encoderStream, state in
+            var fits = true
+            body { knownName, name, value, indexing in
+                fits = fits && encoder.encodeField(name, value, knownName, indexing, &lines, &encoderStream, &state)
+            }
+            return fits
+        }
+    }
+
+    /// Begins a section, has `body` write its lines, and ends it: ``QPACKError/outputTooSmall`` if they don't fit, as `body` says by `false`.
+    @inlinable @inline(__always)
+    mutating func withSection(
+        of stream: UInt64, into section: inout OutputRawSpan, instructions: inout OutputRawSpan,
+        _ body: (inout QPACKEncoder, inout FieldEncoderOutput, inout FieldEncoderOutput, inout QPACKSectionState) -> Bool
+    ) throws(QPACKError) {
         let ok = unsafe section.withUnsafeMutableBytes { sectionTarget, sectionInitialized in
             unsafe instructions.withUnsafeMutableBytes { instructionTarget, instructionsInitialized in
                 unsafe withFreeBytes(sectionTarget, from: sectionInitialized) { sectionBase, sectionCapacity in
@@ -208,15 +252,7 @@ public struct QPACKEncoder: ~Copyable {
                         var encoderStream = unsafe FieldEncoderOutput(instructionBase, instructionCapacity)
                         // The table can be used once the peer has been told its capacity.
                         var state = beginSection(tableAnnounced: writePendingCapacity(&encoderStream))
-                        var written = reservePrefix(&lines)
-                        if written {
-                            for position in 0..<fields.count {
-                                guard encodeField(at: position, of: fields, indexing: indexing, &lines, &encoderStream, &state) else {
-                                    written = false
-                                    break
-                                }
-                            }
-                        }
+                        let written = reservePrefix(&lines) && body(&self, &lines, &encoderStream, &state)
                         instructionsInitialized &+= encoderStream.count
                         guard written, endSection(state, stream: stream, &lines) else { return -1 }
                         sectionInitialized &+= lines.count
@@ -234,43 +270,54 @@ public struct QPACKEncoder: ~Copyable {
     /// - Throws: As ``encode(_:stream:indexing:into:instructions:)``.
     package mutating func encodeRequest(method: RawSpan, scheme: RawSpan, authority: RawSpan, path: RawSpan, fields: borrowing HTTPFieldStore,
                                         stream: UInt64, into section: inout OutputRawSpan, instructions: inout OutputRawSpan) throws(QPACKError) {
-        let ok = unsafe section.withUnsafeMutableBytes { sectionTarget, sectionInitialized in
-            unsafe instructions.withUnsafeMutableBytes { instructionTarget, instructionsInitialized in
-                unsafe withFreeBytes(sectionTarget, from: sectionInitialized) { sectionBase, sectionCapacity in
-                    unsafe withFreeBytes(instructionTarget, from: instructionsInitialized) { instructionBase, instructionCapacity in
-                        // Unsafe: as in `encode(_:stream:indexing:into:instructions:)`.
-                        var lines = unsafe FieldEncoderOutput(sectionBase, sectionCapacity)
-                        var encoderStream = unsafe FieldEncoderOutput(instructionBase, instructionCapacity)
-                        var state = beginSection(tableAnnounced: writePendingCapacity(&encoderStream))
-                        var written = reservePrefix(&lines)
-                            && encodePseudo(.pseudoMethod, method, &lines, &encoderStream, &state)
-                            && encodePseudo(.pseudoScheme, scheme, &lines, &encoderStream, &state)
-                            && encodePseudo(.pseudoAuthority, authority, &lines, &encoderStream, &state)
-                            && encodePseudo(.pseudoPath, path, &lines, &encoderStream, &state)
-                        var position = 0
-                        while written, position < fields.count {
-                            let field = fields.field(at: position)
-                            if field.knownName.map({ isConnectionSpecificField($0, value: field.value) }) != true {
-                                written = encodeField(at: position, of: fields, indexing: .automatic, &lines, &encoderStream, &state)
-                            }
-                            position &+= 1
-                        }
-                        instructionsInitialized &+= encoderStream.count
-                        guard written, endSection(state, stream: stream, &lines) else { return -1 }
-                        sectionInitialized &+= lines.count
-                        return 0
-                    }
-                }
+        try withSection(of: stream, into: &section, instructions: &instructions) { encoder, lines, encoderStream, state in
+            guard encoder.encodePseudo(.pseudoMethod, method, 17, "GET", &lines, &encoderStream, &state),
+                  encoder.encodePseudo(.pseudoScheme, scheme, 23, "https", &lines, &encoderStream, &state),
+                  encoder.encodePseudo(.pseudoAuthority, authority, 0, "", &lines, &encoderStream, &state),
+                  encoder.encodePseudo(.pseudoPath, path, 1, "/", &lines, &encoderStream, &state) else { return false }
+            for position in 0..<fields.count {
+                let field = fields.field(at: position)
+                if let name = field.knownName, isConnectionSpecificField(name, value: field.value) { continue }
+                guard encoder.encodeField(at: position, of: fields, indexing: .automatic, &lines, &encoderStream, &state) else { return false }
             }
+            return true
         }
-        if ok < 0 { throw .outputTooSmall }
     }
 
     // MARK: - The work, by pointer
 
-    private mutating func encodePseudo(_ name: HTTPFieldName, _ value: RawSpan, _ lines: inout FieldEncoderOutput,
+    /// Encodes a pseudo-header field, unless it's empty: at once if it has the value most requests do, the static table's at `usual`.
+    @inline(__always)
+    private mutating func encodePseudo(_ name: HTTPFieldName, _ value: RawSpan, _ usual: Int, _ usualValue: StaticString, _ lines: inout FieldEncoderOutput,
                                        _ encoderStream: inout FieldEncoderOutput, _ state: inout QPACKSectionState) -> Bool {
-        value.byteCount == 0 || encodeField(name.lowercaseBytes, value, name, .automatic, &lines, &encoderStream, &state)
+        if value.byteCount == 0 { return true }
+        if value.byteCount == usualValue.utf8CodeUnitCount, value.bytesEqual(usualValue.bytes) { return lines.integer(usual, mask: 0x3F, flags: 0xC0) }
+        return encodeField(name.lowercaseBytes, value, name, .automatic, &lines, &encoderStream, &state)
+    }
+
+    /// Encodes an extended CONNECT's field section (RFC 9220), as ``encodeRequest(method:scheme:authority:path:fields:stream:into:instructions:)`` does a
+    /// request's. (Not one function for both: with another field in it, what a request needs is no longer inlined.)
+    package mutating func encodeTunnel(protocolName: RawSpan, scheme: RawSpan, authority: RawSpan, path: RawSpan, fields: borrowing HTTPFieldStore,
+                                       stream: UInt64, into section: inout OutputRawSpan, instructions: inout OutputRawSpan) throws(QPACKError) {
+        try withSection(of: stream, into: &section, instructions: &instructions) { encoder, lines, encoderStream, state in
+            guard encoder.encodeKnown(.pseudoMethod, ("CONNECT" as StaticString).bytes, &lines, &encoderStream, &state),
+                  encoder.encodeKnown(.pseudoProtocol, protocolName, &lines, &encoderStream, &state),
+                  encoder.encodeKnown(.pseudoScheme, scheme, &lines, &encoderStream, &state),
+                  encoder.encodeKnown(.pseudoAuthority, authority, &lines, &encoderStream, &state),
+                  encoder.encodeKnown(.pseudoPath, path, &lines, &encoderStream, &state) else { return false }
+            for position in 0..<fields.count {
+                let field = fields.field(at: position)
+                if let name = field.knownName, isConnectionSpecificField(name, value: field.value) { continue }
+                guard encoder.encodeField(at: position, of: fields, indexing: .automatic, &lines, &encoderStream, &state) else { return false }
+            }
+            return true
+        }
+    }
+
+    @inline(never)
+    private mutating func encodeKnown(_ name: HTTPFieldName, _ value: RawSpan, _ lines: inout FieldEncoderOutput, _ encoderStream: inout FieldEncoderOutput,
+                                      _ state: inout QPACKSectionState) -> Bool {
+        encodeField(name.lowercaseBytes, value, name, .automatic, &lines, &encoderStream, &state)
     }
 
     /// Encodes a store's field, with a name of HTTP/1's spelling lowercased.

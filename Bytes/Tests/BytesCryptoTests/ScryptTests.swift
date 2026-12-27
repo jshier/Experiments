@@ -12,15 +12,13 @@ func scrypt(
     _ password: [UInt8], _ salt: [UInt8], n: Int, r: Int, p: Int, lanes: Int = 1, length: Int, allocating: Bool = false
 ) throws(BytesError) -> [UInt8] {
     var key = [UInt8](repeating: 0, count: length)
-    var keySpan = key.mutableSpan
-    var keyBytes = MutableRawSpan(mutating: &keySpan)
+    var keyBytes = key.mutableBytes
     if allocating {
         try Scrypt.deriveKey(password: password.span.bytes, salt: salt.span.bytes, cost: n, blockSize: r, parallelism: p,
                              lanes: lanes, into: &keyBytes)
     } else {
         var scratch = try [UInt8](repeating: 0xA5, count: Scrypt.scratchByteCount(cost: n, blockSize: r, parallelism: p, lanes: lanes))
-        var scratchSpan = scratch.mutableSpan
-        var scratchBytes = MutableRawSpan(mutating: &scratchSpan)
+        var scratchBytes = scratch.mutableBytes
         try Scrypt.deriveKey(password: password.span.bytes, salt: salt.span.bytes, cost: n, blockSize: r, parallelism: p,
                              lanes: lanes, scratch: &scratchBytes, into: &keyBytes)
     }
@@ -100,11 +98,9 @@ func referenceScrypt(_ cases: [(password: [UInt8], salt: [UInt8], n: Int, r: Int
             let scratchCount = try Scrypt.scratchByteCount(cost: n, blockSize: r, parallelism: p, lanes: lanes)
             for filler in [[UInt8](repeating: 0, count: scratchCount), [UInt8](repeating: 0xFF, count: scratchCount), rng.bytes(scratchCount)] {
                 var scratch = filler
-                var scratchSpan = scratch.mutableSpan
-                var scratchBytes = MutableRawSpan(mutating: &scratchSpan)
+                var scratchBytes = scratch.mutableBytes
                 var key = [UInt8](repeating: 0, count: length)
-                var keySpan = key.mutableSpan
-                var keyBytes = MutableRawSpan(mutating: &keySpan)
+                var keyBytes = key.mutableBytes
                 try Scrypt.deriveKey(password: password.span.bytes, salt: salt.span.bytes, cost: n, blockSize: r, parallelism: p,
                                      lanes: lanes, scratch: &scratchBytes, into: &keyBytes)
                 #expect(key == expected, "N \(n), r \(r), p \(p), \(lanes) lanes, scratch of \(filler.prefix(2))")
@@ -121,11 +117,9 @@ func referenceScrypt(_ cases: [(password: [UInt8], salt: [UInt8], n: Int, r: Int
         #expect(try Scrypt.scratchByteCount(cost: 1 << 15, blockSize: 1, parallelism: 1) == ((1 << 15) + 2) * 128 + 128)
         let password: [UInt8] = [1, 2, 3]
         var scratch = [UInt8](repeating: 0, count: 100)
-        var scratchSpan = scratch.mutableSpan
-        var scratchBytes = MutableRawSpan(mutating: &scratchSpan)
+        var scratchBytes = scratch.mutableBytes
         var key = [UInt8](repeating: 0, count: 32)
-        var keySpan = key.mutableSpan
-        var keyBytes = MutableRawSpan(mutating: &keySpan)
+        var keyBytes = key.mutableBytes
         #expect(throws: BytesError.insufficientCapacity) {
             try Scrypt.deriveKey(password: password.span.bytes, salt: password.span.bytes, cost: 16, blockSize: 1, parallelism: 1,
                                  scratch: &scratchBytes, into: &keyBytes)

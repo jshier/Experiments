@@ -9,7 +9,8 @@ batches, addresses, lookups), **BytesTLS** (a TLS 1.3 and 1.2 client), and **Byt
 cryptography of BytesCrypto. And four programs that use them or their neighbors: swurl, a curl in Swift; swerf, an iperf3 in
 Swift; swing, macOS' ping in Swift; and SocketStream, an experiment with MQTT over async sockets.
 
-**How to read it.** §1 has the map and the results, §2 where the time goes. §3 to §6 are the parts every program shares: protocols
+**How to read it.** §1 has the map and the results, §2 where the time goes and what Swift adds to a system call. §2.3 explains every system call
+that the rest mentions, with how Swift makes it. §3 to §6 are the parts every program shares: protocols
 without I/O, waiting, receiving, and sending. §7 is datagrams, §8 TLS, §9 QUIC, §10 threads. §11 is setting a
 connection up, §12 the programs' measurements, §13 what sockets and peers do that you wouldn't expect. HTTP itself is in
 [HTTPBytes](../HTTPBytes/WRITEUP.md), which follows a request through these layers. The ciphers are in
@@ -103,13 +104,149 @@ A transfer costs four things, and which one dominates decides what is worth doin
 - **The work proper**: decryption, checksums, parsing. AES-GCM runs at several GB/s on one core, so with TLS it is comparable with
   the kernel's part.
 
-Once the obvious was done, the kernel's share was what remained: `sendto` was 40% of an HTTP/2 upload, and `recvfrom` 53% of a
+Once the obvious was done, the kernel's share was what remained: `sendto`, the call that sends, was 40% of an HTTP/2 upload, and `recvfrom`, the one that receives, 53% of a
 download before receives were batched. Parsing HTTP doesn't show in either.
 <!-- src: HTTPBytes/WRITEUP.md "What's left is the kernel's" -->
 
 **Measure the processor, not only the clock.** On loopback both ends and the kernel share the machine, so a faster client may only make
 the server the bottleneck. Processor time, instructions, and system calls say what the program costs. They also say what it costs on
 a network slower than itself, where the wall clock says nothing.
+
+### 2.1 What Swift adds to a system call
+
+Nothing that shows, if the wrapper is written for that. Swift calls C functions directly, and C structures such as `kevent`, `iovec`, and `msghdr` have the
+same layout in both languages, so there's nothing to convert. What can cost something is the Swift around the call. BytesSockets keeps each of these away from it:
+
+| What could cost | What is done instead |
+|---|---|
+| A closure for a buffer's address, allocated or called through a pointer | Closures that don't escape, so they live on the stack. The generic functions that take them can be compiled into the module that calls them |
+| A class with a reference count around each descriptor | `~Copyable` structs: one owner, and a `deinit` that closes the descriptor |
+| An array of `iovec` or `msghdr` made for each call | Made once and kept with the buffers, or a tuple or `InlineArray` in place |
+| An error thrown for "nothing there yet" | The call's own count comes back, and `errno` is looked at only when it's negative. What does throw has a typed error, which needs no box |
+| Copying bytes to hand them on | Spans: an address and a length that the compiler won't let outlive the buffer |
+| Looking for the time | `now()` reads the clock without a system call |
+
+This is the whole of swurl's receive, for any buffer:
+
+```swift
+static func receive(from descriptor: Int32, into buffer: inout ByteBuffer, _ flags: Int32) -> Int {
+    var result = 0
+    buffer.withFreeCapacity { span, written in
+        // Unsafe: `recv` writes at most the span's size into it. Safe: that's the size it's given.
+        result = span.withUnsafeMutableBytes { unsafe recv(descriptor, $0.baseAddress!, $0.count, flags) }
+        written = Swift.max(result, 0)
+    }
+    return result
+}
+```
+
+The kernel writes straight into the free end of the buffer. The buffer learns how many bytes are new, and nothing is copied or allocated.
+
+**Unsafe code stays at the call.** The kernel takes addresses, so somebody has to pass them. BytesSockets does it in the line that makes the call. With
+Swift's strict memory safety each such line says `unsafe`, and a comment beside it says why it's sound: usually that the count passed is the
+span's own. Callers see spans, counts, and descriptors.
+
+**The compiler checks what C programs get wrong.** `unread`, the bytes waiting in a buffer, is a span that borrows the buffer. While it's in use, code that would receive into the buffer, grow it, or
+let it go doesn't compile. This costs nothing when the program runs. It's what makes parsing in the receive buffer (§5.2) practical, because otherwise a
+careful programmer makes a copy. One place needs a rule in its stead: output that is gathered and written later keeps addresses past the borrow.
+
+**Some calls aren't in Swift's view of the system.** `recvmsg_x` and `sendmsg_x` are in no public header, so they're looked up by name once, and each batch
+keeps their addresses. `FIONBIO` is a C macro that Swift doesn't import. Its value is written out, which makes a socket non-blocking in one `ioctl`
+where `fcntl` needs two calls, one to read the flags and one to write them.
+
+How little is left can be counted. A packet that swing sends and gets back takes 86.5 thousand instructions, and all of swing's own code is 4 thousand of them.
+<!-- src: Bytes/Sources/BytesSockets/*.swift; swurl/Sources/SwurlCore/Connection.swift (receive(from:into:_:), sendPlainly); SocketOptions.setNonblocking; DatagramBatch.systemCall and init; Bytes/Sources/Bytes/Buffers.swift; swing/RESULTS.md (86,500 and 4,000) -->
+
+### 2.2 What a system call is, seen from Swift
+
+A program can't touch the network itself. It asks the kernel, and a **system call** is how: the program puts a few numbers and addresses into registers and executes one special instruction.
+The processor goes on in the kernel, which checks what it was given, does the work or puts the thread to sleep until it can, and comes back with one number.
+
+In Swift this looks like any other function. `import Darwin` brings in the C library's declarations, and `recv(descriptor, address, count, flags)` compiles to a direct call of the C function, which makes the system call.
+All of them share four habits, and the code around each call follows from those:
+
+- **A socket or file is a number**, its *descriptor*: an index into a table that the kernel keeps for the program. It's an `Int32` in Swift, and it means nothing by itself. Once closed, the number may go to the next thing that is opened. That is why one
+  `~Copyable` value owns each one, and why closed ones need the care of §4.1.
+- **The answer is a count, or -1.** The reason for a -1 is in `errno`, which the next call that fails overwrites. So it's read at once, before anything else is called, and saved if something has to be closed first.
+- **Memory is passed as an address and a size, and only for the call.** The kernel copies what it needs before it returns, and keeps no address. So a buffer only has to stay where it is until then, which is what a closure
+  such as `withUnsafeBytes` promises. The size comes from the same span as the address.
+- **A call that has nothing to do yet blocks**: the thread sleeps until there is something. A socket can be made *non-blocking*. Then the call fails at once with `EAGAIN`, which means "not now" and isn't an error. The flag `MSG_DONTWAIT` asks for that in
+  one receive or send only.
+
+So nearly every use of a call has three outcomes besides success, and one `switch` for them:
+
+```swift
+if count >= 0 { return count }
+switch errno {
+case EINTR: continue                 // a signal came first: ask again
+case EAGAIN: …                       // nothing there, or no room: wait, then ask again
+case let error: throw .system(error) // the real thing, as a typed error
+}
+```
+
+**The names in a profile differ a little.** `recv` and `send` are C functions over the system calls `recvfrom` and `sendto`, which can also name an address. Tools that count system calls show those names, and so do the figures here that come from them.
+
+### 2.3 The calls used here, one by one
+
+Each is explained once here. The later sections use the names alone.
+
+**Making a connection**
+
+| Call | What it does | How Swift makes it |
+|---|---|---|
+| `getaddrinfo` | Finds a name's addresses. A library function, not a system call: it asks the system's resolver and blocks until that answers | On a thread that can be left behind. When it's done, the thread closes its end of a pipe, which wakes whoever waits. The C list is copied into `SocketAddress` values and freed (§11) |
+| `socket` | Makes a socket and returns its descriptor: `SOCK_STREAM` for TCP, `SOCK_DGRAM` for UDP | Directly. The descriptor goes into the value that will close it |
+| `setsockopt`, `getsockopt` | Set and read one option of a socket: a level, a name, and a value by address and size | Through `SocketOptions`, which takes an `Int32` for the options that are a C `int`, and the value's own size for all others (§13) |
+| `ioctl`, `fcntl` | Change how a descriptor behaves. Here, whether its calls block | One `ioctl` with `FIONBIO` (§2.1) |
+| `connect` | TCP: starts the handshake and blocks until it's over. On a non-blocking socket it returns `EINPROGRESS`, and the socket becomes writable when it's over. UDP: sends nothing, and only fixes the other end, so that sends need no address and only its datagrams arrive | `SocketAddress` holds a `sockaddr_storage`, which has room for any kind of address, and lends it as the `sockaddr` that C wants. How a non-blocking one ended is asked with the option `SO_ERROR` |
+| `bind`, `listen`, `accept` | A server's side: take a port, let connections queue up there, and take the next one as a new descriptor | swerf's server. The listening socket is watched like any other |
+| `shutdown` | Says that nothing more will be sent, while receiving goes on | swerf, at the end of a stream |
+| `close` | Gives the descriptor back, and with the last one the socket | In a `deinit`, so it can't be forgotten or done twice. A `deinit` can't report a failure. For a file, where a failure means lost data, swurl closes by hand and looks at the result |
+
+**Waiting**
+
+| Call | What it does | How Swift makes it |
+|---|---|---|
+| `kqueue` | Makes a queue of events, itself a descriptor | Once, by `EventQueue` or `SocketGathering` |
+| `kevent` | Changes what the queue watches, waits, and returns what happened, all in one call | With two arrays that are kept: changes in, events out (§4.1). `NOTE_LOWAT` in a change means "only from so many bytes on" (§4.2) |
+| `poll` | Waits for any of a few descriptors that are listed anew in each call. Its time limit is in whole milliseconds | For a few sockets: one as a local value, two as a tuple on the stack, the attempts of a race as an array. `waitUntilReady` turns a deadline into the time that's left, rounded up so that it never wakes early, and asks again after a signal |
+| `select` | The oldest of the three: a set of bits, one for each descriptor below 1,024 | In `waitUntilReadable`, for waits where a named pipe may be among them: the others don't hear what's written to one while they wait (§13) |
+
+**Receiving**
+
+| Call | What it does | How Swift makes it |
+|---|---|---|
+| `recv` | Copies what has arrived into one buffer, up to its size, and blocks if there's nothing. For TCP, 0 means that the other end has finished; for UDP, one call is one datagram | Into the free end of a `ByteBuffer` (§2.1). With `MSG_PEEK` it looks without taking anything, which shows whether an idle connection is still silent (§11) |
+| `readv` | The same into a list of buffers, filled one after the other | swerf: a list made once, which names the same 64 KB eight times (§5.2) |
+| `recvmsg` | One datagram, and what the kernel knows about it: who sent it, when it came | `DatagramReceiver`, for swing: a `msghdr` on the stack that points at memory made once |
+| `recvmsg_x` | Many datagrams, one for each message in an array | `DatagramBatch` (§7) |
+
+**Sending and writing**
+
+| Call | What it does | How Swift makes it |
+|---|---|---|
+| `send` | Copies one buffer into the socket's own and returns how many bytes it took. If there's no room, a blocking socket waits for it, and a non-blocking one takes a part or fails with `EAGAIN`. Success means that the kernel has the bytes, not that they have arrived | From a span, with `MSG_NOSIGNAL` (§6.2) |
+| `sendmsg`, `writev` | The same for a list of pieces. `writev` takes the list alone and works on files too; `sendmsg` wraps it in a `msghdr` and takes flags | The list is a tuple, an `InlineArray`, or memory made once, never a new array (§5.2, §6.1) |
+| `write` | One buffer to any descriptor: a file, a pipe, a terminal, a socket | swurl's output uses it when there's only one piece |
+| `sendfile` | Sends part of a file over a socket. The kernel reads the file itself, and nothing passes through the program | The length goes in and comes back in the same variable, passed with `&`. What was sent is there even if the call failed, so it's looked at before `errno` |
+| `sendmsg_x` | Many datagrams in one call | `DatagramBatch` (§7) |
+
+**A list of pieces is plain memory.** An `iovec` is an address and a length, 16 bytes. This is the list for a request's head and body, and there's nothing in it for Swift to allocate or free:
+
+```swift
+var vectors = (
+    unsafe iovec(iov_base: UnsafeMutableRawPointer(mutating: head.baseAddress), iov_len: head.count),
+    unsafe iovec(iov_base: UnsafeMutableRawPointer(mutating: body.baseAddress), iov_len: body.count)
+)
+// … a msghdr that points at the two, then
+return unsafe sendmsg(descriptor, &message, MSG_NOSIGNAL)
+```
+
+`UnsafeMutableRawPointer(mutating:)` is there because C has one `iovec` for reading and writing. `sendmsg` only reads.
+
+**Two that look like system calls and aren't.** `now()` calls `clock_gettime_nsec_np`, which works the time out from the processor's own counter without entering the kernel. That is why code here may ask for it often. And `dlsym`, which finds `recvmsg_x` and `sendmsg_x` by name,
+is a lookup in the libraries that are already loaded. It returns an address, which is cast to a Swift function type with C's calling convention, and from then on a call through it costs what any call through a pointer costs.
+<!-- src: Bytes/Sources/BytesSockets (NameLookup, BlockingCall, SocketAddress, SocketOptions, EventQueue, ReceiveBatching, Deadline, DatagramReceiver, DatagramBatch, Clock); swurl Connection.swift (receive(until:), sendPlainly, sendFile, isQuiet, open, finishConnecting), ConnectionRace.swift, SwurlCommand/Output.swift (flush, succeed); swerf Server.swift, Sockets.swift, SendBytes.swift, ReceiveBytes.swift; manual pages recv(2), sendfile(2), connect(2), close(2); swurl/RESULTS.md for recvfrom and sendto as traced names -->
 
 ## 3. Protocols without I/O
 
@@ -148,23 +285,63 @@ instructions.
 
 ### 4.1 `EventQueue`: kqueue with its changes saved up
 
-`kevent` takes a list of changes ("watch this socket for writing") and returns a list of events. Many programs call it once for each
-change. `EventQueue` collects them and hands them over with the next wait, so changing what is watched costs no system call.
+A **kqueue** is a list that the kernel keeps for a program: what it wants to hear about. One call, `kevent`, does everything with it. It takes a list of changes ("watch this socket for
+writing"), waits, and writes the events that happened into memory the program gives it. Many programs call it once for each change, and once more to wait.
+
+`EventQueue` is a `~Copyable` struct around that call. Asking to watch something only appends a change to an array. The array goes along with the next wait, so changing what is watched costs no system
+call of its own.
 
 ```swift
 guard var queue = EventQueue() else { … }
-queue.watchReading(socket, true)
-for index in 0..<queue.wait(until: deadline) {
-    switch queue.event(at: index) { … }
+queue.watchReading(socket, true)               // noted, not a call
+queue.watchWritingOnce(other)                  // noted too
+for index in 0..<queue.wait(until: deadline) { // one kevent: both changes in, events out
+    switch queue.event(at: index) {
+    case let .readable(descriptor): …
+    case let .writable(descriptor): …
+    case .signal, .woken, nil: …
+    }
 }
 ```
 
-Another thread can end the wait with a `Waker`, which is a user event in the same queue. It is registered when the queue is
-made. In the first version it was registered with the first wait, and a wake that came earlier was lost.
+<!-- viz: net-queue -->
+**Two turns of a loop with two sockets**
 
-Deadlines are absolute times on a clock that doesn't jump (`CLOCK_UPTIME_RAW`). A loop that waits five times for one answer passes the same
+| Step | Saved changes | The kernel's list | `kevent` calls so far |
+|---|---|---|--:|
+| `watchReading(4, true)`, `watchReading(5, true)` | read 4, read 5 | wake-ups | 0 |
+| `wait`: both changes go in, and 4 is readable | none | wake-ups, read 4, read 5 | 1 |
+| 4's answer is taken; its next request fills the socket: `watchWritingOnce(4)` | write 4, once | wake-ups, read 4, read 5 | 1 |
+| A large body is coming on 5: `watchReading(5, atLeast: 65536)` | write 4, once; read 5 from 64 KB | wake-ups, read 4, read 5 | 1 |
+| `wait`: both changes go in, and 4 is writable | none | wake-ups, read 4, read 5 from 64 KB | 2 |
+
+A call for each change would have made six: four changes and two waits.
+<!-- /viz -->
+
+**Two arrays, used again and again.** The changes are an array that is emptied after each wait but keeps its memory. The events are an array of 64, made with the queue. A `kevent` structure is 32
+bytes, so that's 2 KB. After the first few turns, waiting allocates nothing. If more than 64 things have happened, the rest come with the next wait.
+
+**An event is an enum, made when it's asked for.** `event(at:)` reads one kernel structure and returns `.readable(descriptor)` or one of the others, a small value without
+a reference. The caller finds its own state by the descriptor. In swurl that's an array with the descriptor as the index: no search, no hashing, and no address of a Swift object
+left with the kernel, which would have to be kept alive for it.
+
+**Events say how things are, not what changed.** A socket that still has bytes is reported by every wait. So a loop may take only a part and go on to the next socket, and will hear of the first one again.
+With kqueue's other mode, `EV_CLEAR`, it would have to empty each socket or remember that it didn't. Only wake-ups use that mode, since they have nothing that could be read.
+
+**Once means once.** Room for writing is nearly always there, and a loop that watched for it all the time would never sleep. So it's asked for only when a socket was full, and as a one-shot: the kernel
+forgets it with the event, and no change is needed to take it back.
+
+**Another thread can end the wait** with a `Waker`, a small value that holds only the queue's descriptor. It triggers a user event in the same queue, and several wakes before a wait count as one. The event is registered when the queue is made. In
+the first version it was registered with the first wait, and a wake that came earlier was lost.
+
+**Closing needs care.** The kernel forgets a closed descriptor by itself, but a saved change still names its number, and the next socket opened may get the same one. `forget` takes such changes back.
+
+**Errors come as events.** If a change can't be made, the kernel says so in the list of events, and the others are made all the same. For a socket that can't be watched for reading, `event(at:)` says that it's readable:
+the read then fails with the real reason, in the place where read errors are handled anyway.
+
+**Deadlines are absolute times** on a clock that doesn't jump (`CLOCK_UPTIME_RAW`). A loop that waits five times for one answer passes the same
 deadline five times, and has nothing to subtract.
-<!-- src: Bytes/Sources/BytesSockets/EventQueue.swift, Deadline.swift, Clock.swift -->
+<!-- src: Bytes/Sources/BytesSockets/EventQueue.swift, Deadline.swift, Clock.swift; Bytes/Tests/BytesSocketsTests/EventQueueTests.swift; swurl/Sources/SwurlCore/ParallelClient.swift (connectionsByDescriptor, close) -->
 
 ### 4.2 Waiting for enough, not for any
 
@@ -212,49 +389,162 @@ What it measured, for a second's worth of bytes over HTTP/2 through a relay that
 It pays where something is done with the bytes anyway. For HTTP without TLS, where the receive is nearly all the work, larger ones
 cost the caches more, about 10%, so swurl doesn't batch there.
 
-**Why not `SO_RCVLOWAT`?** It is the portable form of the mark. It has no time limit, and it stays on the socket for every wait after.
+**Small answers can be gathered too**, though nobody knows how long they'll be. With eight or more requests open on one HTTP/2 connection, swurl's loop
+asks for the mean size of the answers so far, times half of the open requests, and waits 0.2 ms at most. Without that, each answer wakes the loop to send one
+request in its place. 10,000 answers of 13 bytes, 50 at once, went from 627 to 399 million cycles (M1 Max). After a wait that ran out, the next receives
+go without one, twice as many after each failure: from a server a millisecond away, answers come in clumps, and their rate promises more than arrives.
+<!-- src: swurl/RESULTS.md "2026-12-26: many small responses at once"; ParallelClient.gatherResponses; HTTPBytes/WRITEUP.md "Many small responses, gathered" -->
+
+**Why not `SO_RCVLOWAT`?** It is the portable form of the mark, a socket option set with `setsockopt`. It has no time limit, and it stays on the socket for every wait after.
 
 ### 4.3 A single wait without a queue
 
 A program with one socket and no loop has no use for an `EventQueue`. `SocketGathering` is a small queue for one wait: a one-shot
-event with a mark and a limit in nanoseconds. `poll` has neither a mark nor any time under a millisecond.
+event with a mark and a limit in nanoseconds. `poll`, the simpler call for waiting (§2.3), has neither a mark nor any time under a millisecond.
+
+### 4.4 One turn of a loop
+
+swurl's loop for many transfers shows how the pieces fit together. Each turn does the same things in the same order:
+
+1. **Send** what the last turn left to send: new requests, acknowledgements, and window updates of one connection go together.
+2. **Find the nearest deadline** among time limits, retries, QUIC's timers, and batches being waited for.
+3. **Wait once.** The changes saved since the last turn go along.
+4. **Use the events**: receive where there are bytes, go on sending where there's room.
+5. **See to the timers** that have run out, and to batches that didn't come in time. A connection that has just received its batch in this turn isn't late, however long the work took.
+6. **Take over new connections**, made by helper threads. This comes last, because a new socket may have the number of one that was closed earlier in the turn, and events of the old one may still be in the list.
+
+Three habits keep the number of calls down. A connection remembers what it's watched for, so asking for the same again saves no change. Low-water marks are powers of two, so that a rate that wobbles doesn't
+change them each time. And after a receive the loop doesn't try again to see whether there's more: the queue will say so, after the other connections have had their turn.
+<!-- src: swurl/Sources/SwurlCore/ParallelClient.swift (fill, turn, watchReading, setMark, endGatherings, receive(on:)); ReceiveBatching.mark's rounding -->
 
 ## 5. Receiving a stream
 
-**Receive into memory that is already in cache.** swerf's receiver only counts, so it reads into the same 64 KB again and again. One
-`readv` names that buffer eight times: 512 KB a call, and nothing but those 64 KB is ever written. A program that keeps the
-bytes can't go that far, but the rule still holds: a buffer that is emptied and refilled beats one that grows.
+### 5.1 `ByteBuffer`: filled at the end, emptied from the front
+
+A stream has no borders. A receive may end in the middle of a header, a TLS record, or a number, and the rest comes with the next. So received bytes need a place where a
+part can stay until it's whole. `ByteBuffer` is that place: one allocation, with the unread bytes somewhere in it.
+
+<!-- viz: net-buffer -->
+**A 64 KB buffer for TLS records of 16 KB each** (with their headers and tags, 16,406 bytes)
+
+| Step | Unread bytes | Free at the end | Bytes moved |
+|---|---|--:|--:|
+| Empty | none | 65,536 | 0 |
+| A receive brings 40,000 | 0 to 40,000 | 25,536 | 0 |
+| Two whole records are opened and consumed | 32,812 to 40,000 | 25,536 | 0 |
+| The next fill finds less than half free, and moves what's unread to the front | 0 to 7,188 | 58,348 | 7,188 |
+| It receives 42,030 | 0 to 49,218 | 16,318 | 0 |
+| Three whole records are consumed: nothing is left, and it starts at the front again | none | 65,536 | 0 |
+
+An example, not a measurement.
+<!-- /viz -->
+
+- **It starts again at the front whenever it's empty.** That is the usual case for a reader that keeps up, and it moves nothing. It also means that the same memory is used again,
+  which is still in cache.
+- **Otherwise it moves only what is unread, and only when it must**: before a fill that would find less than half of the buffer free. Then the receive is a large one again. For ciphertext, what is moved is usually the beginning of one record.
+- **Its memory isn't cleared first.** `[UInt8](repeating: 0, count: n)` writes every byte before the kernel writes it again. A `ByteBuffer` leaves its room uninitialized, and hands it out as an output span that counts what was written. So nobody
+  can read a byte that nobody wrote.
+- **It grows only when told to**, by a new allocation and one copy of what's unread. A borrowed span can't be left pointing at the old memory (§2.1).
+- **It's `~Copyable`.** An array passed around may be copied when it's written to while somebody else has it too. This can't.
+<!-- src: Bytes/Sources/Bytes/Buffers.swift (ByteBuffer: init, fill, compact, consume, reserveCapacity, unread); BytesTLS record limits: 16,384 + 5 + 1 + 16 = 16,406 -->
+
+### 5.2 From the socket to the output
 
 **Parse where the bytes landed.** swurl's `ResponseReader` parses heads and frames bodies in the receive buffer and hands slices of
 it to the output, which writes them with one `writev`. There is no copy between `recv` and `write`. That is safe under one rule: **the
 output is flushed before the buffer is received into, grown, or left**, on error paths too. An early version flushed on
 some paths only, and showed another response's bytes.
 
-**Gather small pieces.** A response in tiny chunks would be a `writev` with hundreds of entries, and the system takes only so many. Pieces
-under 512 bytes are copied together first. A small copy is cheaper than another entry.
+**Gather small pieces.** A response in tiny chunks would be a `writev` with hundreds of entries, and swurl's list has 64. Pieces
+under 512 bytes are copied together first, into a buffer of 16 KB that is made when the first one comes. A small copy is cheaper than another entry. A slice that begins where the last one ended only
+makes that entry longer. The list is an `InlineArray` inside the output itself, so it's never allocated.
 
-**Grow only for those who need it.** swurl's buffers go from 64 to 256 KB for a download over 1 MB, and back when the connection is idle.
-A connection may be kept for long, and memory held by idle ones adds up.
-<!-- src: swerf/ARCHITECTURE.md "Moving bytes with little work"; swurl/ARCHITECTURE.md; ReceiveBatching.swift -->
+**With TLS there are two buffers.** `recv` fills one with ciphertext, and records are opened from it straight into the other. One receive may bring many records, and each is decrypted
+to the place where the parser wants it.
+
+**Don't ask twice.** A receive that got less than there was room for has emptied the socket, or nearly. A second one that only says "nothing more" is a wasted call,
+so the wait comes next.
+
+**If nobody keeps the bytes, use less memory still.** swerf's receiver only counts, so it reads into the same 64 KB again and again. One
+`readv` names that buffer eight times: 512 KB a call, and nothing but those 64 KB is ever written.
+<!-- src: swurl/ARCHITECTURE.md; swurl/Sources/SwurlCommand/Output.swift (collect, vectorCapacity 64, smallByteCount 512, smallCapacity 16 KB); SecureConnection.openRecords; swerf/Sources/SwerfCore/ReceiveBytes.swift -->
+
+### 5.3 How large, and for how long
+
+A larger buffer makes fewer calls, until it's too large for the cache. These are the sizes that were kept:
+
+| Buffer | At first | Grows to | When |
+|---|--:|--:|---|
+| swurl: received, without TLS | 16 KB | 256 KB | a receive has filled it and the response goes on |
+| swurl: received, with TLS | 64 KB | 256 KB | more than 1 MB is known to come |
+| swurl: ciphertext received | 64 KB | 256 KB | the same |
+| swurl: records to send | 66 KB | 132, then 528 KB | for an upload, once the socket has taken a full batch whole |
+| swurl: a file being uploaded over HTTP/2 or HTTP/3 | none | 256 KB | the first read |
+| QUIC: one stream, each way | none | 1 KB, 4 KB, 16 KB, then doubling | as data needs it, up to the stream's limit |
+| QUIC: datagrams received | 8 slots | 64 slots | a batch came back full |
+| swerf: received | 64 KB | never | |
+| swerf: sent | 32 KB | never | |
+
+- **Small responses never pay for large ones.** 16 KB holds a small response, head and body, in one receive.
+- **64 KB of ciphertext is a measured choice.** With 32 KB a large download took 4 to 8% more processor time on an M1 Max, and more than 64 KB gained nothing. That was
+  with a receive for whatever had come. Now that receives wait for a batch (§4.2), large downloads get 256 KB.
+- **With TLS, where there are two of them, large buffers are given back** when a connection becomes idle. It may be kept for long, and memory held by idle ones adds up.
+- **QUIC streams hand their memory on.** A stream that ends leaves its rings to a pool, as long as they're no larger than 256 KB each and 4 MB together, and the next stream
+  takes one from there when its first bytes come. A hundred small requests need no new memory for the next hundred (§9.6).
+
+**What this comes to.** Making a request and reading its answer on a kept connection over HTTP/1.1, with TLS or without, allocates nothing in swurl. Nor does downloading 100 MB. Over HTTP/2 it's one allocation a request, over HTTP/3 four. A swerf
+receiver makes 15 for a whole test, whether 64 MB come or 1 GB. These numbers are limits: a build that allocates more fails its check. (For swurl the limits cover HTTP/1.1 without TLS; the others were counted.)
+[HTTPBytes](../HTTPBytes/WRITEUP.md#in-one-process-against-libcurl-urlsession-and-asynchttpclient) has the same counts for other clients.
+<!-- src: swurl/Sources/SwurlCore/Connection.swift (initialCapacity), SecureConnection.swift (encryptedCapacity and its comment, outgoingCapacity, uploadCapacity, largestUploadCapacity, growBatch), ReceiveBatching.swift (largeCapacity, finishReceiving), Client.swift (largeBufferByteCount, prepareToReceiveMore), UploadWindow.swift; BytesQUIC StreamBuffers.swift, Streams.swift (keep, maximumSpareByteCount); QUICSession.swift; swurl/RESULTS.md "2026-12-23: in one process" mallocs; swurl/Benchmarks/Thresholds, swerf/Benchmarks/Thresholds -->
 
 ## 6. Sending a stream
 
+### 6.1 Many pieces, one call
+
+What a program has to send is seldom in one place: a header here, a body there. Joining them would be a copy, and sending them apart would be two calls and maybe two packets. `sendmsg`
+and `writev` take a list of pieces instead, and the kernel gathers them.
+
+**Two parts in one call.** swurl's request head and body go out in one `sendmsg`. The list of two is a tuple on the stack, made from the two spans, and gone after the call. If the socket takes only a part, the next call
+starts from the count: spans without their first bytes, and nothing moved.
+
 **One piece, many times.** swerf sends test data, and all of it may be the same. It has one piece of 32 KB, which stays in the first-level
-cache, and names it 32 times in a `writev` of 1 MB. The kernel copies 1 MB from 32 KB of cache. A second of it takes 14,826 `writev` calls
+cache, and names it 32 times in a `writev` of 1 MB. The kernel copies 1 MB from 32 KB of cache. The list of 32 is made once, and only the last entry is shortened when a call is smaller. A second of it takes 14,826 `writev` calls
 and 6,848 `kevent`s; iperf3 makes 57,303 `write` calls.
 
 **Files without passing through the program.** Without TLS, a file is sent by `sendfile`, with the length left as its limit. (A
 limit of 0 means "to the file's end", which can move while it's sent.)
 
-**Two parts in one call.** A header and a body that are in different places go out in one `sendmsg`, neither copied to the other.
+**Memory that's lent.** Over HTTP/2 and HTTP/3 a body has to be cut into frames. If it's in memory already, the window that the frames are cut from only refers to it, and there is no copy before
+encryption. A file is read into that window 256 KB at a time.
 
-**With TLS, batches of records.** An upload seals 128 KB of records at a time, and up to 512 KB once the socket has taken a full batch whole. What the
-socket took only part of goes out before more is sealed, so nothing has to be moved, and a slow server doesn't make the
+### 6.2 When the socket is full
+
+A send that can't take everything returns how much it took, or `EAGAIN` for nothing. Then the loop does three things: it notes how far it got, asks for one event when there's room (`watchWritingOnce`),
+and goes on with other connections. The request travels with the next wait, and nothing is tried again before the event.
+
+**A stream that never fills its socket must not have the loop to itself.** §10.1 has the turns that see to that.
+
+**`SIGPIPE` is turned off in the call.** Writing to a connection that the other end has closed would end the program. `send` and `sendmsg` have a flag against it (`MSG_NOSIGNAL`), which saves the
+system call that would set the option. Only `sendfile` needs the option, and so only uploads set it.
+
+### 6.3 With TLS: batches of records
+
+Records are sealed from the caller's bytes straight into the send buffer. An upload seals 128 KB of them at a time, and up to 512 KB once the socket has taken a full batch whole. On an M1 Max, 20 MB took 4.9 ms of
+processor time in batches of 128 KB, and 4.7 in batches of 512 KB or 1 MB.
+
+**What the socket took only part of goes out before more is sealed.** The buffer then empties completely and starts again at its front, so nothing has to be moved. And a slow server doesn't make the
 client encrypt far ahead.
 
-**Leave the kernel's buffers alone.** Setting `SO_SNDBUF` turns the system's own tuning off. A C program tried 90 combinations of
+**Small things wait for each other.** Over HTTP/2, frames of several streams are sealed into the same buffer and leave in one `send`, when there's no room for another full record or nothing
+more to say.
+
+### 6.4 The kernel's own buffers
+
+**Leave them alone.** Setting `SO_SNDBUF` turns the system's own tuning off. A C program tried 90 combinations of
 call size, buffer options, and blocking: medians from 17 to 24 ms for 100 MB, and nothing to gain over the default.
-<!-- src: swerf/RESULTS.md, ARCHITECTURE.md; HTTPBytes/WRITEUP.md "Making uploads and downloads cheaper" -->
+
+For datagrams it's the other way round. UDP itself doesn't slow a sender down, so what doesn't fit is lost. swurl asks for 4 MB of room to receive QUIC, a round trip's worth of a fast transfer.
+<!-- src: swerf/RESULTS.md, ARCHITECTURE.md, SendBytes.swift; swurl Connection.swift (sendPlainly, prepareToUpload), SecureConnection.swift (sealGathered, pushSealed, isPartlySent, uploadCapacity's comment), UploadWindow.swift, QUICSession.swift (socketBufferByteCount); HTTPBytes/WRITEUP.md "Making uploads and downloads cheaper" -->
 
 ## 7. Datagrams, many at a time
 
@@ -262,7 +552,7 @@ With datagrams the number of system calls is what counts. A 100 MB download in 1
 them, and one call for each is most of what QUIC costs.
 
 Linux has `recvmmsg`, `sendmmsg`, and segmentation offload. macOS has no public equivalent, but its kernel has `recvmsg_x` and `sendmsg_x`,
-which take an array of messages. They are declared in the kernel's private headers, so `DatagramBatch` looks them up by name at run time.
+which take an array of the `msghdr`s that `recvmsg` and `sendmsg` take one of (§2.3), each with room for the size of its datagram. They are declared in the kernel's private headers, so `DatagramBatch` looks them up by name at run time.
 Where they're missing, or the kernel refuses them, it moves datagrams one at a time, with the same interface.
 
 ```swift
@@ -274,6 +564,9 @@ Some details that turned out to matter:
 
 - **The batch grows by itself.** It starts with room for a few and quadruples when one comes back full. An exchange of three packets
   never pays for 64 slots.
+- **Its memory is laid out once.** A batch is three allocations: the slots, one after the other in one block; an array of the kernel's headers; and an array of `iovec`, each pointing at its slot. All pointers are set when the batch is made. A send
+  changes only the lengths of the slots it fills, and after a receive the headers say how long each datagram is. (Arrival times add a fourth allocation.) The 64 slots of 2 KB that swurl grows to for QUIC on a real network are 128 KB.
+- **A slot is lent, not given.** `takeFirst` hands its closure a mutable span of the slot, just as long as the datagram, and QUIC decrypts in it. `append` lends a free slot, and QUIC writes its packet there. Neither side allocates or copies a datagram to pass it on.
 - **Slots keep their contents.** A sender whose payload doesn't change fills every slot once (`fillSlots`) and rewrites only headers.
 - **Each datagram has its own time of arrival**, from the kernel. A program that waits for many would otherwise measure its own
   waiting as jitter.
@@ -349,6 +642,24 @@ Congestion control is CUBIC, and slow start ends by HyStart++, which leaves it w
 **paced**: spread over the round trip at 1.25 times the rate, in bursts of ten datagrams or 2 ms' worth, so that a router's queue
 doesn't overflow at the start of each one. Under a 2 ms round trip there's no pacing, because timers are coarser than the gaps.
 
+**One acknowledgement shouldn't release one packet.** When the window is full, each acknowledgement opens it by a packet or two. If those leave at once, they're acknowledged alone too, and it stays that way for the rest of the transfer: a system call and a wake-up for every packet or two.
+With a pacer, each packet had a timer as well. 64 MB took 39,561 system calls. Two rules now keep packets together:
+
+- With a full window, stream data waits until an eighth of the window is open, or eight datagrams if that's less. More acknowledgements are sure to come, because most of the window is on its way.
+  Urgent streams don't wait, nor does a last piece smaller than a packet.
+- Once the pacer's allowance is used up, it stays closed until there's half a millisecond's worth again, or half a burst if that's less.
+
+With these rules and what follows here, uploads over WebTransport went from 5.4 µs of processor time a KB to between 2.0 and 2.2, and with 100 streams from 10.9 to between 2.4 and 3.6, on an M1 Max. For the client that uses tasks, the first rule alone did nothing. The rules cost small transfers 1 to 4% more instructions.
+
+The same goes for the program above. A writer whose stream is full is told when there's room, and that has to be enough room to be worth waking up for. One path told it at every acknowledgement, 38,192 times for 40 MB, for a packet's worth each. Now it's 561.
+
+**All streams share one limit on what's kept to be sent.** What a program writes stays in memory until the server has acknowledged it. The connection keeps 4 MB of that for all its streams at first. The limit doubles, up to 64 MB, when a round trip ends with everything sent, because then the network took more than the
+program could hand over. On paths under 2 ms it stays as it is. Streams that wait for room are told each time an eighth of the limit has come free. Every stream may keep 16 KB whatever the others have, so a small message never waits for large ones.
+
+**Handshake data doesn't wait for the window.** A client may send data right after its last handshake message, but the server can't read it before it has that message. If the message was lost and the data filled the window, the server acknowledged nothing, and the message waited for room that only an
+acknowledgement could make. After 40 seconds the connection timed out.
+<!-- src: LESSONS.md "One session for many tasks, and QUIC in bursts" (also "What the window holds back", "Who's told that there's room"); BytesQUIC Recovery.swift updateHold (burstDatagramCount), Congestion.swift Pacer (isResting, restingTime, worthwhile), Sending.swift wantsToSend, Streams.swift wakeStarved; Bytes/Benchmarks/RESULTS.md "QUIC's sending in bursts" -->
+
 On paths with delay this decides uploads. 20 MB at 500 Mbit/s with 50 ms each way take swurl 3.7 s and curl 12.4 s. With 0.5% random
 loss and more, our runs don't separate the two.
 <!-- src: HTTPBytes/WRITEUP.md "HTTP/3 over a network with delay and loss" -->
@@ -365,9 +676,72 @@ step:
   nothing there → poll until QUIC's next timer
 ```
 
+The wait with a mark is a `kevent`, because `poll` can't count bytes. The other wait has nothing to count, and is a `poll`.
+
 It waits for a burst only if the last receive emptied the socket and no pause was just seen; otherwise there's something to do already. When
 the system has no room for a datagram (`ENOBUFS`), the driver treats it as lost on the network, which QUIC repairs by itself.
 <!-- src: swurl/Sources/SwurlCore/QUICSession.swift -->
+
+### 9.6 A stream for each message
+
+HTTP/3 opens a stream for each request, and a program that uses WebTransport may open one for each message. So a connection may open thousands of streams that
+carry a hundred bytes each, and then opening, finding, and ending a stream is the work, not its data. Three things keep that small:
+
+- **Finding a stream is one lookup.** Frames name a stream by its ID. `StreamIndex` is a hash table from IDs to places in the array of streams. It's open addressing: an entry whose
+  place is taken goes in the next free one, and the table is never more than half full. The stream used last is tried before that. A stream keeps its place while it's open, and leaves it to a later one.
+- **Only streams with something to send are looked at.** Their places are in queues: one for data, one for data that the connection's flow control is holding back, and one for
+  the small control frames. A stream is in each at most once. One that still has data when a packet is full goes to the back, so all get their turn. Before, each packet
+  went through every open stream.
+- **Memory comes with the first bytes, and small.** A stream has no ring until it has data. The first is 1 KB, where it used to be 16, and it comes from the pool of §5.
+
+**A server can't make the lookups slow.** It chooses the IDs of the streams it opens, and could pick ones that all belong in the same place of the table, so that each lookup goes through all of them. With a multiplier it knew,
+adding 200,000 such IDs wasn't done after 100 seconds, in a debug build. So 47 bits of the multiplier are random, and new for each connection. Then it takes 0.3 seconds. The figures below include it.
+
+The queues, the tables, and the pool are `UniqueArray`s, not `Array`s. An `Array` can share its storage with a copy of itself, so each change first checks whether it does.
+A `UniqueArray` can't be copied, and there's nothing to check. Here that is up to about 400 instructions a message. With `Array`s the two rows of ten or eleven at a time took 2,679 K and 2,912 K. Also, a new stream, 323 bytes, is now stored first and changed in its place. Changing it before storing it had copied it twice.
+
+One thousand streams of 90 bytes, AES-128-GCM, in memory on an M1 Max:
+
+| | Instructions before | Now |
+|---|--:|--:|
+| Received, eleven at a time | 2,308 K | 2,179 K |
+| Received, all open at once | 7,503 K | 2,039 K |
+| Sent, ten at a time | 2,478 K | 2,474 K |
+| Sent, all open at once | 4,593 K | 2,062 K |
+
+A message now costs about the same however many streams are open, and with only ten at a time no more than it did.
+Opening a thousand each way at once made 744 allocations, and now makes none. One large transfer costs what it did, or 1% less. The machine was busy, so there are no times.
+<!-- src: Bytes/Benchmarks/RESULTS.md "2026-12-27: a stream a message, datagrams, reliable resets"; BytesQUIC StreamTable.swift (StreamIndex, RingPool), Streams.swift (streamIndex, addStream, queueData, queueBlocked, queueControl), Sending.swift writeStreams, StreamBuffers.swift capacity(for:), Ring.swift -->
+
+### 9.7 Messages that may be lost
+
+Some data is worthless when it's late: a position in a game, a moment of sound. For that QUIC has **datagram** frames ([RFC 9221](https://www.rfc-editor.org/rfc/rfc9221)), which arrive whole or not at all,
+in any order, and are never sent again. They are encrypted and count against the congestion window like everything else, but they belong to no stream. (UDP's packets are called datagrams too. A QUIC datagram
+is a message inside one.)
+
+```swift
+// Copied into the connection's queue; .tooLarge or .unavailable otherwise
+if connection.sendDatagram(position) == .queued { … }
+
+// Lent where it lies, then dropped
+while let count = connection.readDatagram({ update(from: $0); return $0.byteCount }) { … }
+```
+
+- **One buffer each way.** It's 256 KB unless configured otherwise, made when the first datagram comes, and used round and round. After that a datagram allocates nothing.
+- **When it's full, the oldest go.** New data is worth more here. What was dropped is counted, so a program can tell.
+- **They share packets with streams.** Small ones go many to a packet, and when streams have data as well, the two take turns at beginning a packet. Neither can shut the other out.
+- **A large one gets a packet of its own.** With an acknowledgement in front, a datagram that fills a packet doesn't fit. If every packet that's sent answers one that came, there's always an acknowledgement in front, and the datagram never went. Now an acknowledgement that
+  isn't due yet waits for another packet, and after one that is due the next packet belongs to the datagram.
+- **Old ones can expire.** With `maximumDatagramAge` set, datagrams that waited longer than that are dropped instead of sent.
+- **The largest one depends on the path.** A datagram is never split, so it has to fit a packet, and that size changes (§9.3). The program asks for `maximumDatagramPayload` when it needs it.
+
+Ten thousand of 100 bytes, eleven to a packet, are received in 9,359 K instructions and sent in 7,781 K, on the same M1 Max.
+
+**A reset that still delivers.** Resetting a stream normally drops whatever hasn't arrived. That's a problem if its first bytes say what the stream is for. With `reset(_:code:delivering:)`
+the first bytes still arrive, and are sent again if they're lost, and only the rest is given up. It's an extension that is still a draft (RESET_STREAM_AT), so both sides must offer it. Without that, it's a plain reset.
+
+Datagrams and these resets are off unless a program asks for them. swurl's downloads don't, since HTTP/3 needs neither. Its WebTransport client asks for both.
+<!-- src: Bytes/Benchmarks/RESULTS.md, same section; BytesQUIC Datagrams.swift (DatagramQueue, writeDatagramsAndStreams), Streams.swift reset(_:code:delivering:), QUICClientConnection.swift QUICConfiguration (maximumDatagramFrameByteCount, reliableResets) -->
 
 ## 10. Threads, and async
 
@@ -390,6 +764,15 @@ swurl with `-Z` runs a hundred transfers on one thread and one kqueue, each as a
 lookup, certificates), so helper threads do that and wake the loop. Against a thread for each transfer, 2,000 small requests took 14 ms of
 processor time and not 37. For large bodies the threads win on the clock, because one thread decrypts everything: 58 ms against 39 for 160 × 500 KB.
 
+**Thousands of connections that are mostly silent** need something else: little memory for each. swurl's loop for WebSockets receives for all of them in one buffer of 256 KB. Messages are handed to the program where they lie in it, and the buffer
+is empty again before the next connection's turn. Only a connection whose last frame isn't all there gets memory of its own, with room for exactly that frame, until the rest has come. Replies are queued, and each connection's go out in one
+`send` at the end of its turn.
+
+With 1,000 connections, an idle one takes 3.5 KB. Four Rust servers take 23 to 144, and uWebSockets, in C++, 0.3. A message of 16 bytes costs 7.2 µs of processor time and three calls when it comes alone (`kevent`, `recv`, `send`). A
+server that doesn't look at what it sends back takes 6.7. With 64 on their way at once it costs 139 ns and a twentieth of a call. That was on an M1 Max.
+[HTTPBytes](../HTTPBytes/WRITEUP.md#over-sockets-in-swurl) compares it with seven others.
+<!-- src: WebSocketComparison/RESULTS.md "Servers", "Idle"; swurl/Sources/SwurlCore/WebSockets/WebSocketLoop.swift (hear, keep, flushWaiting, WebSocketLoopOptions.receiveByteCount) -->
+
 ### 10.3 Swift concurrency
 
 None of these programs uses tasks for its transfers. A transfer alone waits for one thing at a time, which is what a blocking call does, and a
@@ -401,6 +784,46 @@ packets of 16 KB, parsed and checked, where writing and reading raw buffers give
 [Fast Swift for Binary Data](OPTIMIZATION.md#2-socketstream-what-the-pr-toolchains-io-interfaces-made-possible) describes it in full.
 <!-- src: SocketStream/RESULTS.md, M1 Max: 16 KB 9,047 MB/s, raw 11,567; swurl loop against threads: HTTPBytes/WRITEUP.md "Many transfers at once" -->
 
+### 10.4 Many tasks, one connection
+
+WebSockets and WebTransport are different from a download: a program keeps one open, and any number of its tasks may send and receive on it at once. swurl's library has `AsyncWebSocket` and `AsyncWebTransport` for that, on Xcode's own toolchain. No task blocks a thread
+while it waits, and the work is done by whoever is there already.
+
+**One thread waits for all sockets.** `SocketReadiness`, in BytesSockets, has one kqueue and one thread for the whole process. Each socket is added once, with `EV_CLEAR`, so an arrival is told once and nothing has to be asked for again. A task that finds nothing to read leaves its
+continuation in a list, and the thread resumes it when something comes. Deadlines and QUIC's timers are the timeout of the same `kevent`.
+
+**Whoever sends, sends.** A task takes the connection's lock, writes its frame or packet, makes the system call, and returns. There's no hop to another thread. In WebTransport, sends within 25 µs of each other are gathered: the first leaves at once, and the next go together in the shared thread's turn.
+
+**The thread that sees an arrival does the work**, if the lock is free. For WebTransport it receives, decrypts, and wakes only the tasks that the data is for. Before, it woke a task of the session to do that, which was one hop more. A message there and back went from 22 to 17 µs of
+processor time. If the lock is taken, the thread doesn't wait, as other sockets need it. It leaves a flag, and whoever has the lock looks at the flag after letting go. When much comes, the session's own task takes over, so that many sessions can use many cores.
+
+**An event that comes once has to be waited for by a count.** The obvious way is to look for room, find none, and sleep until there is some. That can hang. Between the look and the sleep the event comes, another task uses up the room, and nobody will tell of it again.
+Looking once more before sleeping doesn't help, because the room is gone again by then.
+
+```text
+with the lock:   try; if in vain, note turnCount
+before sleeping, with the lock:   turnCount changed? → try again
+                                  the same?          → into the list, sleep
+each event:      turnCount += 1, wake those in the list
+```
+
+So the question isn't "is there room?" but "has anything happened since I looked?". Tests with one task never showed the difference. With 100 tasks it hung within seconds.
+
+**What a task causes itself, no socket tells of.** One task resets a stream while another waits on it, and nothing arrives that would wake the second. Such cases are easy to forget one by one, so one place looks for them all: letting go of the lock asks whether the call has
+left news for somebody, and if so takes a turn.
+
+**A look without the lock has to be repeated with it.** Before the shared thread takes a turn, it looks whether the session's own task has taken over, and then tries the lock. Between the two the task could be called. The late turn then took the call back, and the session never heard anything again.
+No test had met this. With pauses of up to 1 ms put in at the two places, three of four runs did, within minutes. With a second look under the lock, none of four did.
+
+**A lock that many want is made cheaper by taking it less often.** With 100 streams at once, spinning for the lock made things worse, from 36 to 47 µs of processor time a stream. Moving the system calls out of it gained nothing. Fewer visits for each operation did, from 38 to 31 µs: a stream
+remembers in atomics whether it's finished and whether all that came was read, and asks for the lock only when that isn't enough. Tasks are resumed after the lock is let go, since the first thing they do is take it.
+
+**What tasks still cost.** Against swurl's own blocking client, the one for tasks takes 1.0 to 5 times the processor time: nearly the same for an upload on one stream, about twice for a message there and back, and most with 100 streams at once, where all wait for the lock.
+Both are compared with five other clients in [HTTPBytes](../HTTPBytes/WRITEUP.md#against-other-webtransport-clients).
+
+These figures are WebTransport's, on an M1 Max. Each before and after belong together; the pairs aren't to be compared with each other.
+<!-- src: LESSONS.md "One session for many tasks, and QUIC in bursts"; swurl/ARCHITECTURE.md "WebSockets and WebTransport"; Bytes/Sources/BytesSockets/SocketReadiness.swift; swurl/Sources/SwurlCore/WebTransport/AsyncWebTransport.swift (Core, turn, takeTurns, unlock, flushSoon, park, Stream.isDrained); swurl/Sources/SwurlCore/WebSockets/AsyncWebSocket.swift -->
+
 ## 11. Setting up a connection
 
 - **Names are looked up on a thread that can be left behind.** `getaddrinfo` can't be cancelled and may take half a minute. Whoever asked stops
@@ -408,10 +831,12 @@ packets of 16 KB, parsed and checked, where writing and reading raw buffers give
 - **Addresses race** ([RFC 8305](https://www.rfc-editor.org/rfc/rfc8305)): IPv6 and IPv4 in turn, a new attempt shortly after the last one if it hasn't answered. The losers are
   closed at once. A socket that is ready and that nobody takes would wake every later `poll`.
 - **QUIC and TCP race too**, since some networks drop UDP. QUIC starts first and TCP a moment later. TCP is used if it connects before any server has answered over QUIC.
-- **After the race the socket blocks again**, unless there's a deadline, so that a response costs no `poll`.
+- **After the race the socket blocks again**, unless there's a deadline, so that a response costs no `poll`: `recv` itself sleeps until something comes. While they race, the sockets don't block, and one `poll` waits for all of them to become writable.
 - **A kept connection is looked at before it's used again**: one `recv` with `MSG_PEEK`, which should find nothing. A byte there would be taken for the next
   answer.
 - **Sessions are resumed.** A TLS ticket from an earlier connection saves the certificate and its check, and with early data also a round trip.
+- **A chain of certificates is checked once.** Where a server gives no tickets, swurl remembers for five minutes that a chain was good: for the same host, with every byte the same. 500 connections one after another took 798 million instructions, not 1,070 (M1 Max).
+  That the server has the certificate's private key is checked every time.
 <!-- src: swurl/Sources/SwurlCore/ConnectionRace.swift; BytesSockets/NameLookup.swift; swurl/ARCHITECTURE.md; HTTPBytes/WRITEUP.md "Racing QUIC and TCP", "Resumed TLS sessions and early data" -->
 
 ## 12. What the programs measure
@@ -447,15 +872,20 @@ in a run of its own whose figures don't compare with the table's.
 ### 12.2 swurl
 
 The comparison with curl, libcurl, URLSession, and AsyncHTTPClient, in processor time, instructions, and wall time, is in
-[HTTPBytes](../HTTPBytes/WRITEUP.md#in-one-process-against-libcurl-urlsession-and-asynchttpclient).
+[HTTPBytes](../HTTPBytes/WRITEUP.md#in-one-process-against-libcurl-urlsession-and-asynchttpclient). So is one [with Rust's clients](../HTTPBytes/WRITEUP.md#against-rusts-clients): over HTTP/3, swurl needs between a sixth and three quarters
+of the instructions of hyperium's `h3`.
 
 ### 12.3 swing against ping
 
 Each packet costs 86.5 thousand instructions, and ping's 86.8 thousand. Nearly all are the kernel's: swing's own part is 4,000, without an
 allocation. Packets of 8 KB are cheaper than ping's (85.8 against 104.7 thousand), because the checksum of the constant part is computed once and answers are compared
-16 bytes at a time. Starting costs four times ping's 10.7 million instructions, for the argument parser and Foundation. It's a good picture of how little room is
+16 bytes at a time. Starting cost four times ping's 10.7 million instructions, for the argument parser and the Foundation it loaded. The parser is now built without Foundation:
+in a later run of its own, on an M1 Max, one ping of the loopback address went from 54.3 to 43.1 million, about 12 million of them for starting the process that runs it. Then the parser learned to define only the options on the command line:
+counted for the process alone, the same ping went from 31.0 to 27.8 million.
+
+The packets are a good picture of how little room is
 left once a program does one system call for each packet and nothing else.
-<!-- src: swing/RESULTS.md -->
+<!-- src: swing/RESULTS.md; Unwrap/RESULTS.md, "@DirectParsing written again" -->
 
 ### 12.4 The ceiling
 
@@ -471,32 +901,43 @@ Each of these cost us a bug or a wrong measurement.
 **Sockets**
 
 - A low-water mark near the socket's capacity never fires: the sender has stopped. Ask for a quarter of a fixed buffer at most.
+- A deadline that is looked at after the work it was for has often passed. swurl's loop first used what a wait had brought, and then counted that wait as expired. So it stopped gathering on a busy machine, where that helps most. Every test passed; counting real and false expiries showed it.
 - `poll` says that a named pipe can be written to when the write would block. Neither `kevent` nor `poll` hears what's written to a named pipe while they wait; `select` does.
+- A program's output may not block, because another program that shares it set it so. Then a `write` to a full pipe fails instead of waiting, and the output has to be waited for: of 1,500 replies, swing printed 1,110 before it did that.
 - `setsockopt` with a Swift `Int` passes 8 bytes, and the option wants 4. `SocketOptions` takes an `Int32` and nothing else.
-- A connection that was reset before `accept` returns a socket that refuses every option. That isn't an error of the server's.
+- If a connection was reset before the server took it, `accept` returns a socket that refuses every option. That isn't an error of the server's.
 - `sendfile`, `writev`, and `sendmsg` may stop anywhere, also after a signal. Each caller goes on from the count, not from the call.
+- A UDP socket that isn't connected gets its datagrams far more slowly on loopback: about 25,000 of 1,452 bytes a second on an M1 Max, and 309,000 if it's connected to the sender. `connect` itself takes 32 µs when calls follow each other, and 345 when they're far apart.
+  So a client gains from a connected socket of its own for each session, once data moves. In our WebTransport comparison swurl, which does that, also opened fewer sessions a second than a client with one socket for all. Whether the sockets are the reason isn't traced.
+- A UDP socket that was shut down gives no error to who reads it: `recvmsg_x` returns 0 datagrams, at once and for ever, and `poll` says that it's readable. So 0 without an error is the end. Before swurl took it for that, a cancelled connection used a whole core for 30 seconds.
+- A send that fails doesn't end the receiving. What has come already can still be read, and the reason why the server closed is often in it. The end is told once nothing is left to read.
 - What a process is charged isn't what the machine did. On loopback a thread in the kernel moves the packets, and neither program's time includes it.
 
 **Peers**
 
+- With TCP the kernel acknowledges for a program that's busy. With QUIC in the process nobody does, unless the program calls it. A task took a message from a WebSocket over HTTP/3 and went off to work with it, and the server heard nothing for 15 seconds.
+  Now the shared thread (§10.4) looks 10 ms after a message was taken, and never while nothing comes. A client by calls that wait answers only while it's called.
 - Numbers in packets are bounded before they're added to anything. Two streams of datagrams numbered near 2⁶³ stopped a server.
 - What a peer says must not decide how long to wait. Each wait has the program's own deadline, and a repeated packet doesn't renew it.
 - A server that acknowledges packets it never received makes a client send too fast. BytesQUIC leaves a packet number out now and then, and an acknowledgement of it ends the connection.
 - Limits are counted in work, not bytes: records without data, header frames without an end, retries, nonces called stale.
 - Sizes, nesting, and counts are limited before anything is allocated. [Vectorized JSON in Swift](JSON.md) shows that for messages.
-<!-- src: LESSONS.md 2026-12-24 and 2026-12-25; swerf/ARCHITECTURE.md "What the other end says is untrusted"; swurl/ARCHITECTURE.md -->
+<!-- src: LESSONS.md 2026-12-24, 2026-12-25, and 2026-12-27 ("One session for many tasks", its last three); swurl/ARCHITECTURE.md "WebSockets and WebTransport" (lookLater, giveUpSending); WebTransportComparison/RESULTS.md (the UDP ceiling, "What we lose, and why"); swerf/ARCHITECTURE.md "What the other end says is untrusted"; swurl/ARCHITECTURE.md -->
 
 ## 14. How it is tested
 
 - **Protocols in memory.** Input is cut at every byte, packets are lost, repeated, and reordered by a script, and time is a number that the test advances. No
   test waits for a real clock.
+- **Whole connections at random.** Windows, sizes, resets, priorities, and early data are drawn from a seed, on a network that loses, delays, reorders, and doubles packets. Everything written has to arrive, the connection may neither stall nor spin, and its counts are
+  counted again after every step.
 - **Hostile peers**, written for the purpose, frame by frame.
+- **Test servers as strict as the rules.** Ours acknowledged data that a real server couldn't have read yet, since the client's last handshake message was missing, and didn't count the bytes of a stream that was reset. Each hid a fault in the client.
 - **Against the real program.** swerf and iperf3 talk to each other in both roles; swing's output is compared with ping's line by line; swurl and curl
   run about a thousand command lines against one scripted server.
 - **Against other implementations**: nginx, Caddy, OpenSSL, and servers on the internet.
 - **Counts as limits.** Allocations and instructions are recorded, and a change that raises them fails.
 - **Fuzzing once under AddressSanitizer.** Millions of mutated QUIC packets had passed over an 8 MB over-read, because the bytes it read were mapped.
-<!-- src: HTTPBytes/WRITEUP.md "The client connections, QUIC, and swurl"; swerf, swing ARCHITECTURE.md -->
+<!-- src: HTTPBytes/WRITEUP.md "The client connections, QUIC, and swurl"; swerf, swing ARCHITECTURE.md; BytesQUICTests SendingSimulationTests.swift; LESSONS.md "One session for many tasks" -->
 
 ## 15. Limits and open ends
 
@@ -516,5 +957,5 @@ Each of these cost us a bug or a wrong measurement.
 - [Fast Swift for Binary Data](OPTIMIZATION.md): buffers, spans, and async pipelines.
 - [Fast, Safe Cryptography in Swift](CRYPTO-OPTIMIZATION.md): records and handshakes from the inside.
 - [RFC 9000](https://www.rfc-editor.org/rfc/rfc9000), [9001](https://www.rfc-editor.org/rfc/rfc9001), and [9002](https://www.rfc-editor.org/rfc/rfc9002): QUIC, its use of TLS, and loss
-  recovery. [RFC 8899](https://www.rfc-editor.org/rfc/rfc8899): finding the packet size. [RFC 9406](https://www.rfc-editor.org/rfc/rfc9406): HyStart++. [RFC 9438](https://www.rfc-editor.org/rfc/rfc9438): CUBIC.
+  recovery. [RFC 8899](https://www.rfc-editor.org/rfc/rfc8899): finding the packet size. [RFC 9406](https://www.rfc-editor.org/rfc/rfc9406): HyStart++. [RFC 9438](https://www.rfc-editor.org/rfc/rfc9438): CUBIC. [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221): datagrams in QUIC.
 - [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446): TLS 1.3.

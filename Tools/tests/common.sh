@@ -510,3 +510,10 @@ check "kperf_busy on a locked recording: exit 2" "$?" 2
 check "  quoting xctrace" "$(grep -c 'could not lock kperf. Likely another session' <<< "$msg")" 1
 (kperf_busy "$work/fine.log") > /dev/null 2>&1
 check "kperf_busy on a recording that started: passes" "$?" 0
+
+# usage: a script that has changed folder still finds its own text, by the relative path it was started with.
+mkdir "$work/elsewhere"
+printf '#!/bin/bash\n# asks — a script.\nsource "%s/lib/common.sh"\ncd /\nusage "$@"\n' "$tools" > "$work/elsewhere/asks"
+chmod +x "$work/elsewhere/asks"
+check "usage after a cd" "$(cd "$work" && elsewhere/asks 2>&1)" "asks — a script."
+check "  bad usage: exit 2" "$(cd "$work" && elsewhere/asks 2 2> /dev/null; echo $?)" 2

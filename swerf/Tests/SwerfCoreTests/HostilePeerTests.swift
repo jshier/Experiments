@@ -20,7 +20,7 @@ struct HostilePeerTests {
     private static func bytes(_ states: TestState...) -> [UInt8] { states.map { UInt8(bitPattern: $0.rawValue) } }
 
     private static func message(_ value: JSONValue) -> [UInt8] {
-        let text = value.text(.compact)
+        let text = value.json()
         return (0..<4).map { UInt8(truncatingIfNeeded: text.count >> (24 - 8 * $0)) } + text
     }
 

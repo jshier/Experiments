@@ -44,12 +44,23 @@ enum Fixtures {
         }
     }
 
+    /// A date in the manifest. MacBinary's are local times without a zone, which the generator had the tools read in UTC:
+    /// here, that wall-clock time in this Mac's zone (Foundation's, not the converter under test).
+    private static func date(_ field: String, of fixture: String) -> Int {
+        guard let seconds = Int(field), fixture.hasSuffix(".bin") else { return Int(field) ?? 0 }
+        var utc = Calendar(identifier: .gregorian), local = utc
+        utc.timeZone = .gmt
+        local.timeZone = .current
+        let parts = utc.dateComponents([.year, .month, .day, .hour, .minute, .second], from: Date(timeIntervalSince1970: TimeInterval(seconds)))
+        return local.date(from: parts).map { Int($0.timeIntervalSince1970) } ?? 0
+    }
+
     /// Every line of the manifest.
     static func references() throws -> [Reference] {
         try TabSeparated.rows(contentsOf: TestData.directory(set: set).appending(path: "reference/manifest.tsv")).map { fields in
             Reference(
                 fixture: fields[0], tool: fields[1], succeeded: fields[2] == "ok", name: fields[3],
-                finderInfo: fields[5] == "-" ? nil : hex(fields[5]), birth: Int(fields[6]) ?? 0, modification: Int(fields[7]) ?? 0,
+                finderInfo: fields[5] == "-" ? nil : hex(fields[5]), birth: date(fields[6], of: fields[0]), modification: date(fields[7], of: fields[0]),
                 mode: UInt16(fields[8], radix: 8) ?? 0
             )
         }

@@ -294,8 +294,7 @@ enum P521Encoding {
     static func signatureScalar(_ magnitude: RawSpan) throws(BytesError) -> P521Scalar {
         var padded = InlineArray<66, UInt8>(repeating: 0)
         do {
-            var span = padded.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = padded.mutableBytes
             try leftPad(magnitude, to: 66, into: &raw)
         }
         guard let value = P521Scalar(bigEndian: padded.span.bytes), value.zeroMask == 0 else { throw .invalidValue }
@@ -588,8 +587,7 @@ public enum P521 {
 
         func withRaw<R: ~Copyable, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
             var bytes = InlineArray<66, UInt8>(repeating: 0)
-            var span = bytes.mutableSpan
-            var output = MutableRawSpan(mutating: &span)
+            var output = bytes.mutableBytes
             P521Words.write(scalar, to: &output, at: 0)
             defer { secureZero(&output) }
             return try body(output.bytes)
@@ -611,8 +609,7 @@ public enum P521 {
 
         private func product(with publicKey: PublicKey) -> InlineArray<66, UInt8> {
             var secret = InlineArray<66, UInt8>(repeating: 0)
-            var span = secret.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = secret.mutableBytes
             withDataIndependentTiming {
                 // Q is on the curve (prime order) and d in [1, n − 1]: dQ isn't the identity.
                 let product = P521Point.multiply(x: publicKey.x, y: publicKey.y, by: scalar)

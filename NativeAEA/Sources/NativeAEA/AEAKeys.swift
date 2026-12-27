@@ -51,8 +51,7 @@ public struct DataKey: BitwiseCopyable, Sendable {
 
     /// Decrypts an array in place.
     func crypt(_ bytes: inout [UInt8]) {
-        var span = bytes.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = bytes.mutableBytes
         crypt(&raw)
     }
 }
@@ -100,12 +99,10 @@ public enum AEAKeys {
     /// HKDF-SHA256, 32 bytes of output.
     static func derive(_ inputKeyMaterial: RawSpan, salt: RawSpan, info: RawSpan) -> Key32 {
         var pseudorandom = Key32(repeating: 0)
-        var prkSpan = pseudorandom.mutableSpan
-        var prk = MutableRawSpan(mutating: &prkSpan)
+        var prk = pseudorandom.mutableBytes
         HKDF<SHA256>.extract(salt: salt, inputKeyMaterial: inputKeyMaterial, into: &prk)
         var output = Key32(repeating: 0)
-        var outputSpan = output.mutableSpan
-        var out = MutableRawSpan(mutating: &outputSpan)
+        var out = output.mutableBytes
         HKDF<SHA256>.expand(pseudorandomKey: pseudorandom.span.bytes, info: info, into: &out)
         secureZero(&pseudorandom)
         return output
@@ -126,8 +123,7 @@ public enum AEAKeys {
     /// HKDF-SHA256's expand step from `expander`'s key, 80 bytes: a MAC key, an AES key, and an IV.
     public static func expandDataKey(_ expander: KeyExpander, _ info: KeyInfo) -> DataKey {
         var output = InlineArray<80, UInt8>(repeating: 0)
-        var outputSpan = output.mutableSpan
-        var out = MutableRawSpan(mutating: &outputSpan)
+        var out = output.mutableBytes
         info.withBytes { expander.expand(info: $0, into: &out) }
         var key = DataKey(mac: Key32(repeating: 0), cipher: Key32(repeating: 0), iv: InlineArray(repeating: 0))
         for index in 0..<32 {
@@ -197,8 +193,7 @@ public enum AEAKeys {
 
     static func finalize(_ hmac: inout HMAC<SHA256>) -> Key32 {
         var result = Key32(repeating: 0)
-        var span = result.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = result.mutableBytes
         hmac.finalize(into: &bytes)
         hmac.wipe()
         return result

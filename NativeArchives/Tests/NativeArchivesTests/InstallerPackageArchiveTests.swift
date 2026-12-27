@@ -241,7 +241,12 @@ struct InstallerPackageArchiveTests {
         let archive = try Archive.open(package("twins"))
         defer { archive.close() }
         let catalog = try await archive.catalog()
-        let files = catalog.filter { $0.path.description.hasPrefix("twin-") && $0.path.description.contains("/Payload/") && $0.kind == .file }
+        // (Without `._` files, which extraction merges: `pkgbuild` writes one for every item with an attribute, as macOS gives
+        // everything a tracked process makes.)
+        let files = catalog.filter {
+            $0.path.description.hasPrefix("twin-") && $0.path.description.contains("/Payload/") && $0.kind == .file
+                && !($0.path.description.split(separator: "/").last ?? "").hasPrefix("._")
+        }
         #expect(files.count >= 4)
         let clusters = Dictionary(grouping: files.compactMap { file in catalog.hardLinkClusters[file.index].map { ($0, file.path.description.prefix(6)) } }, by: \.0)
         #expect(!clusters.isEmpty)

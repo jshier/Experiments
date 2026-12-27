@@ -20,13 +20,21 @@ import Testing
         let m3Ultra = SystemResources(
             coreLevels: [.init(.performance, count: 24, clusterCores: 6), .init(.efficiency, count: 8, clusterCores: 4)], memory: 256 << 30
         )
-        for (system, writers, lanes, passes) in [(m1, 4, 2, 4), (m5Max, 18, 4, 6), (m3Ultra, 24, 5, 6)] {
-            let settings = ExtractionSettings(resources: system)
-            #expect(settings.writers == writers && settings.fileSystemWidth == lanes && settings.passWidth == passes)
-        }
+        let m1Max = SystemResources(coreLevels: [.init(.performance, count: 8, clusterCores: 4), .init(.efficiency, count: 2, clusterCores: 2)], memory: 64 << 30)
+        // Six performance cores in one cluster (an M3 Pro), and a virtual machine that calls each core a
+        // cluster of its own.
+        let six = SystemResources(coreLevels: [.init(.performance, count: 6, clusterCores: 6), .init(.efficiency, count: 6, clusterCores: 6)], memory: 18 << 30)
+        let virtual = SystemResources(coreLevels: [.init(.performance, count: 8, clusterCores: 1)], memory: 8 << 30)
+        // Clusters the system doesn't tell (Linux): half of the cores, and the passes as wide as the lanes.
+        let eight = SystemResources(coreLevels: [.init(.performance, count: 8)], memory: 16 << 30)
         // One core of no known cluster still gets a writer.
-        let one = ExtractionSettings(resources: SystemResources(coreLevels: [.init(.performance, count: 1)], memory: 1 << 30))
-        #expect(one.writers == 1 && one.fileSystemWidth == 2 && one.passWidth == 2)
+        let one = SystemResources(coreLevels: [.init(.performance, count: 1)], memory: 1 << 30)
+        for (system, writers, lanes, passes) in [
+            (m1, 4, 2, 4), (m1Max, 8, 4, 4), (six, 6, 3, 6), (m5Max, 18, 5, 6), (m3Ultra, 24, 5, 6), (virtual, 8, 2, 2), (eight, 8, 4, 4), (one, 1, 2, 2),
+        ] {
+            let settings = ExtractionSettings(resources: system)
+            #expect(settings.writers == writers && settings.fileSystemWidth == lanes && settings.passWidth == passes, "\(system.coreLevels)")
+        }
     }
 
     /// No rate before a window of bytes; then the bytes over the time writes were in flight, idle time left out.

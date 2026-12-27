@@ -11,8 +11,15 @@ package enum HTTPRequestRules {
         return path.byte(at: 0) == 0x2F || path.byteCount == 1 && path.byte(at: 0) == 0x2A && method.bytesEqual(("OPTIONS" as StaticString).bytes)
     }
 
+    /// Whether an extended CONNECT can be sent (RFC 8441 §4, RFC 9220 §3): a protocol's name, and a scheme, path, and authority as another request's.
+    package static func isValid(protocolName: RawSpan, scheme: RawSpan, authority: RawSpan, path: RawSpan) -> Bool {
+        isToken(protocolName) && authority.byteCount > 0
+            && isValid(method: ("GET" as StaticString).bytes, scheme: scheme, authority: authority, path: path, isConnect: false)
+    }
+
     /// The index of the first field that can't be sent, if there is one.
     package static func firstInvalidField(in fields: borrowing HTTPFieldStore) -> Int? {
+        guard fields.needsRequestCheck else { return nil }
         for index in 0..<fields.count where !isValid(fields.field(at: index)) { return index }
         return nil
     }

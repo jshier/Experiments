@@ -375,7 +375,6 @@ enum XARExtractor {
         let (resourceFork, resourceForkSize) = try decodeAttributes(
             record, in: archive, options: options, blob: &blob, attributeBytes: &attributeBytes, reader: &reader
         )
-        let hasAttributes = !blob.bytes.isEmpty
         var metadata = EntryMetadata(mode: record.mode, flags: record.flags)
         if options.restoresOwnership, let uid = record.uid, let gid = record.gid { metadata.owner = Owner(user: uid, group: gid) }
         if options.restoresTimestamps {
@@ -385,12 +384,10 @@ enum XARExtractor {
         }
         let contents = XARContentSource.Contents(record: Int32(index), resourceFork: resourceFork)
         return try await rethrowingAsync(as: { XARError($0) }) { () async throws(DiskError) -> EntryToken in
-            let token = try await planner.hiddenFile(
-                size: record.data?.size ?? 0, contents: contents, metadata: metadata, attachments: hasAttributes,
+            try await planner.hiddenFile(
+                size: record.data?.size ?? 0, contents: contents, metadata: metadata, extendedAttributes: blob.bytes.span.bytes,
                 resourceForkSize: resourceForkSize, tag: index
             )
-            if hasAttributes, token != .none { try planner.addExtendedAttributes(blob.bytes.span.bytes, to: token) }
-            return token
         }
     }
 
@@ -450,9 +447,10 @@ enum XARExtractor {
             case .directory:
                 token = try planner.directory(path, metadata: metadata, attachments: hasAttributes, tag: index)
             case .file:
-                token = try await planner.file(
+                return try await planner.file(
                     path, size: record.data?.size ?? 0, contents: XARContentSource.Contents(record: Int32(index), resourceFork: resourceFork),
-                    metadata: metadata, attachments: hasAttributes, hardLinked: record.isReferenced, resourceForkSize: resourceForkSize, tag: index
+                    metadata: metadata, extendedAttributes: blob.bytes.span.bytes, hardLinked: record.isReferenced,
+                    resourceForkSize: resourceForkSize, tag: index
                 )
             case .symbolicLink:
                 token = try planner.symbolicLink(path, target: catalog.text(record.target), metadata: metadata, attachments: hasAttributes, tag: index)

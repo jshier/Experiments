@@ -140,8 +140,7 @@ struct DataChecksum {
 
     private static func hmac(_ message: RawSpan, key: Digest32) -> Digest32 {
         var mac = InlineArray<32, UInt8>(repeating: 0)
-        var span = mac.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = mac.mutableBytes
         HMAC<SHA256>.authenticationCode(for: message, key: key.bytes.span.bytes, into: &bytes)
         return Digest32(mac)
     }
@@ -769,8 +768,7 @@ extension ArchiveStorage {
             }
         }
         do {
-            var span = block.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = block.mutableBytes
             decryption.cipher.decrypt(&raw)
         }
         return RAR4Decoder.ppmdMemory(firstPackedBytes: block.span.bytes) ?? 0

@@ -14,6 +14,9 @@
 # It writes and deletes only inside the repository's TestData/: OUTPUT_DIR must be there, and the work directory is
 # OUTPUT_DIR/.work (removed on exit).
 set -euo pipefail
+# MacBinary and AppleSingle version 1 hold local times without a zone: read in UTC, the references are those wall-clock times,
+# whatever this Mac's zone (and unar, which gives every date today's offset, agrees all year). The tests read them in theirs.
+export TZ=UTC
 here=$(cd "$(dirname "$0")" && pwd)
 source "$(git -C "$here" rev-parse --show-toplevel)/Tools/lib/testdata.sh"
 out="${1:-$TESTDATA_ROOT/mac-encodings}"

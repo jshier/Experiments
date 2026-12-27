@@ -12,22 +12,30 @@ struct ParsedResponse: Equatable, CustomStringConvertible {
     var description: String { "\(version) \(status) \(reason) \(fields) (\(byteCount) bytes)" }
 }
 
-func parseResponse(_ parser: inout HTTP1ResponseParser, _ bytes: RawSpan, into head: inout ParsedResponse) throws(HTTP1Error) -> Bool {
-    while true {
-        switch try parser.next(in: bytes) {
-        case let .statusLine(line):
-            head.version = "\(line.version)"
-            head.status = line.status.code
-            head.reason = string(line.reasonPhrase)
-        case let .field(field):
-            head.fields.append([string(field.name), string(field.value)])
-        case let .end(headByteCount):
-            head.byteCount = headByteCount
-            return true
-        case .needsMore:
-            return false
-        }
+/// One event: whether the head has ended, or nil if the parser needs more.
+func parseResponseEvent(_ parser: inout HTTP1ResponseParser, _ bytes: RawSpan, into head: inout ParsedResponse) throws(HTTP1Error) -> Bool? {
+    switch try parser.next(in: bytes) {
+    case let .statusLine(line):
+        head.version = "\(line.version)"
+        head.status = line.status.code
+        head.reason = string(line.reasonPhrase)
+        return false
+    case let .field(field):
+        head.fields.append([string(field.name), string(field.value)])
+        return false
+    case let .end(headByteCount):
+        head.byteCount = headByteCount
+        return true
+    case .needsMore:
+        return nil
     }
+}
+
+func parseResponse(_ parser: inout HTTP1ResponseParser, _ bytes: RawSpan, into head: inout ParsedResponse) throws(HTTP1Error) -> Bool {
+    while let ended = try parseResponseEvent(&parser, bytes, into: &head) {
+        if ended { return true }
+    }
+    return false
 }
 
 func parseResponse(_ bytes: [UInt8]) throws(HTTP1Error) -> ParsedResponse? {
@@ -73,6 +81,21 @@ let corpusResponses: [[UInt8]] = {
                 #expect(try !parseResponse(&parser, Array(head[..<cut]).span.bytes, into: &parsed), "cut \(cut)")
                 #expect(try parseResponse(&parser, head.span.bytes, into: &parsed))
                 #expect(parsed == whole, "cut \(cut)")
+            }
+        }
+    }
+
+    /// More bytes at every event, without the parser having asked for them: what it knew of the bytes' end is out of date.
+    @Test func bytesThatGrowBetweenEvents() throws {
+        for head in corpusResponses.prefix(20) {
+            let whole = try #require(try parseResponse(head))
+            for step in [1, 7, 40, 64, 129] {
+                var parser = HTTP1ResponseParser(), parsed = ParsedResponse(), available = 13, ended = false
+                while !ended {
+                    ended = try parseResponseEvent(&parser, head.span.bytes.extracting(0..<min(available, head.count)), into: &parsed) == true
+                    available += step
+                }
+                #expect(parsed == whole, "step \(step)")
             }
         }
     }

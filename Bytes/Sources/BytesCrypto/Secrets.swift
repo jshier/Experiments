@@ -1,3 +1,4 @@
+internal import Bytes
 #if canImport(Darwin)
 internal import Darwin
 #elseif canImport(Glibc)
@@ -104,8 +105,7 @@ func secureZero(_ buffer: UnsafeMutableRawBufferPointer) {
 ///
 /// - Parameter bytes: The array; its count stays, every byte becomes 0.
 public func secureZero(_ bytes: inout [UInt8]) {
-    var span = bytes.mutableSpan
-    var raw = MutableRawSpan(mutating: &span)
+    var raw = bytes.mutableBytes
     secureZero(&raw)
 }
 

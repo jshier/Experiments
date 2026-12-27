@@ -74,8 +74,8 @@ internal import Bytes
             }
             unsafe replace(in: text, at: &offset, into: room, at: &written)
         }
-        // (What was copied after the string's end doesn't count.)
-        return written &- (offset &- end)
+        // (What was copied after the string's end doesn't count. Never negative for a string with escapes that are right, which another text's token may not say.)
+        return max(0, written &- (offset &- end))
     }
 
     /// Replaces the escape at `offset`, and moves both places past it.

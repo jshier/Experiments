@@ -49,16 +49,17 @@ struct RarContentSource: ContentSource {
     func write(_ contents: Contents, to output: inout FileOutput) async throws(EntryError<RarError>) {
         if let beforeWrite = state.beforeWrite { await beforeWrite(Int(contents.entry)) }
         let index = Int(contents.entry)
+        let isChecked: Bool
         do throws(EntryError<RarError>) {
             switch contents.kind {
             case .empty:
                 return
             case .stored:
-                try await writeStored(index, to: &output)
+                isChecked = try await writeStored(index, to: &output)
             case .decoded:
-                try await writeDecoded(index, writer: output.writerIndex, to: &output)
+                isChecked = try await writeDecoded(index, writer: output.writerIndex, to: &output)
             case .streamed:
-                try await writeStreamed(index, table: contents.table!, file: Int(contents.file), to: &output)
+                isChecked = try await writeStreamed(index, table: contents.table!, file: Int(contents.file), to: &output)
             }
         } catch {
             switch error {
@@ -67,7 +68,8 @@ struct RarContentSource: ContentSource {
                 throw .source(state.archive.blamingPassword(failure.named(state.archive.catalog.path(index)), index: index))
             }
         }
-        state.archive.checked(index)
+        // (A skipped file's checksum isn't known: it proves no password.)
+        if isChecked { state.archive.checked(index) }
     }
 
     func release(_ contents: Contents) {
@@ -76,8 +78,11 @@ struct RarContentSource: ContentSource {
 
     // MARK: The ways
 
+    // Each returns whether it read and checked the whole file: `false` for one Disk skips (something kept there, `.skip`:
+    // `FileOutput.isSkipped`) with more to read, which stops there.
+
     /// A stored file: straight from the mapping, part by part.
-    private nonisolated(nonsending) func writeStored(_ index: Int, to output: inout FileOutput) async throws(EntryError<RarError>) {
+    private nonisolated(nonsending) func writeStored(_ index: Int, to output: inout FileOutput) async throws(EntryError<RarError>) -> Bool {
         let archive = state.archive
         let catalog = archive.catalog
         let data = catalog.data(index)
@@ -100,16 +105,18 @@ struct RarContentSource: ContentSource {
                 try await Self.write(bytes, to: &output)
                 position += count
                 left -= count
+                if left > 0, output.isSkipped { return false }
             }
             if position == piece.range.upperBound, !pieceCheck.matches() {
                 state.packedChecks.record(entry: index, piece: pieceIndex)
             }
         }
         try rethrowing(as: EntryError<RarError>.source) { () throws(RarError) in try checksum.check() }
+        return true
     }
 
     /// A compressed file alone in its stream, decoded by its writer a buffer at a time.
-    private nonisolated(nonsending) func writeDecoded(_ index: Int, writer: Int, to output: inout FileOutput) async throws(EntryError<RarError>) {
+    private nonisolated(nonsending) func writeDecoded(_ index: Int, writer: Int, to output: inout FileOutput) async throws(EntryError<RarError>) -> Bool {
         let archive = state.archive
         if let error = archive.failure(of: index) { throw .source(error) }
         let slot = state.kits.slot(writer: writer)
@@ -184,8 +191,10 @@ struct RarContentSource: ContentSource {
             written += count
             buffer.giveBack(count)
             slot.value.givenBack = count
+            if more, output.isSkipped { return false }
         }
         try await Self.finish(checksum, overrun: slot.value.reader.overrun, to: &output)
+        return true
     }
 
     /// Fills `buffer` from `reader`: the bytes decoded (`more`: whether there are more).
@@ -230,7 +239,7 @@ struct RarContentSource: ContentSource {
     /// A file of a stream decoded by a stream worker: each chunk it overlaps, as it's decoded.
     private nonisolated(nonsending) func writeStreamed(
         _ index: Int, table: StreamTable, file: Int, to output: inout FileOutput
-    ) async throws(EntryError<RarError>) {
+    ) async throws(EntryError<RarError>) -> Bool {
         var checksum = state.archive.checksum(index)
         defer { checksum.wipe() }
         let start = table.fileStarts[file], end = table.fileStarts[file + 1]
@@ -265,6 +274,9 @@ struct RarContentSource: ContentSource {
                 }
                 table.release(file: file, through: chunk)
                 if to < min(chunkEnd, end) || to == end { break reading }
+                // Skipped: the stream goes on only for the files that need it (this one's release says it's done with it:
+                // `StreamTable.releaseAll(file:)`).
+                if output.isSkipped { return false }
                 position = to
                 chunk += 1
             }
@@ -272,6 +284,7 @@ struct RarContentSource: ContentSource {
         try Self.checkDeferred(table, file)
         if let failure = streamFailure(table, file) { throw .source(failure) }
         try await Self.finish(checksum, overrun: table.overrun(of: file), to: &output)
+        return true
     }
 
     /// Throws Disk's `deferred` if file `file`'s stream was deferred at or before it (``StreamTable/deferStream(from:)``):

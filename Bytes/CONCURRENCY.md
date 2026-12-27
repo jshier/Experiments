@@ -1646,7 +1646,7 @@ use, what the work can use, what memory allows, and what the file system takes.
 
 | the work | entries plus mebibytes; items with data | one file starts one writer (section 1.1) |
 | memory | each decoder owns a window or a 16 MiB read buffer; the budgets of section 4 | a worker takes a ticket for its window before it decodes |
-| the file system | APFS creation peaks at about 4 to 8 threads, and the kernel's per-lane cost grows | a quarter of the performance cores, from 2 to 5 lanes (section 5) |
+| the file system | APFS creation peaks at about 4 to 8 threads, and the kernel's per-lane cost grows | half the performance cores, at most one cluster's, from 2 to 5 lanes (section 5) |
 
 The measurements behind the last row are in section 5. What the first row implies is a point Part I
 (["1. Cores, threads, and the scheduler"](#1-cores-threads-and-the-scheduler)) makes in general: CPU-bound workers beyond the number of cores add memory and

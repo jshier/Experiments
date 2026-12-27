@@ -8,6 +8,7 @@ Decisions and their reasons. The plan they came from, and its review: `../Writeu
 |---|---|
 | URLs (curl's leniencies, reference resolution), fields, cookies' syntax | HTTPBytes |
 | HTTP/1 heads and bodies; HTTP/2 and HTTP/3 connections; content codings: no I/O in any | HTTPBytes: HTTP1, HTTP2, HTTP3, HTTPPayload |
+| WebSockets, their compression, WebTransport over HTTP/3: no I/O either | HTTPBytes: WebSocket, WebSocketDeflate, WebTransport |
 | The TLS 1.3 and 1.2 handshakes and records, certificate validation: no I/O | Bytes: BytesTLS |
 | QUIC: packets, streams, loss, congestion: no I/O, and no clock but the one it's given | Bytes: BytesQUIC |
 | Sockets' addresses, options, and waiting, name lookups, interfaces, DSCP names | Bytes: BytesSockets |
@@ -119,10 +120,16 @@ serves TCP and QUIC.
 - **A TLS download waits for a batch** (`ReceiveBatching`): for what comes in a millisecond at the rate things come at, 8 to 192 KB, before the next `recv`. No wait is longer than 2 ms, so a wrong guess about what's still to come hangs nothing. Only for bytes that are sure to
   come, on a connection's own TLS (no tunnel), with no body going out and no `--limit-rate`; without TLS it costs more than it saves. The limit begins at 64 KB, halves after a wait that expired, and doubles after eight that didn't: `SO_RCVBUF` doesn't say what a socket holds. The blocking
   client waits on a kqueue of the connection's (`SocketGathering`, QUIC's too), `-Z` by its loop's own mark (`ParallelClient.gather`). A download over 1 MB gets buffers of 256 KB, until the connection is idle.
+- **`-Z` waits for several small responses at once too** (`ParallelClient.gatherResponses`): with eight or more streams on an HTTP/2 connection over TLS, each response would wake the loop, which sends one request in its place. It waits for what half
+  of the open streams would bring, by the mean of those that are over, for 0.2 ms at most, and decides that once a turn, after the next requests are out. A known large body is waited for as above instead; an upload, `--rate`, or an expected 100 Continue turns it off. After a wait that
+  expired some receives have none, twice as many each time (`ParallelConnection.didWait`): a server a millisecond away sends its responses in clumps, whose rate promises more than comes.
 - **Files kept for the user are written when they'd change** (`KeptFile`; `-c`, `--hsts`, `--alt-svc`): after each transfer, as curl does, so that a command cut short has kept what it learned, but only if the store changed, a cookie in the file expired, or someone else touched the
   file. What isn't a regular file is written each time.
 - **A head over HTTP/2 or HTTP/3 is written out as text only for who shows it** (`TransferOptions.wantsHeadText`). Its size is counted without.
 - **Certificates are checked side by side** (`SharedTrust`): the lock covers reading the roots; each check has a copy of the verifier, whose arrays are shared.
+- **A chain found good isn't checked again for five minutes** (`AcceptedChains`), for the same host, if each byte of it is the same and the time is still within every certificate's of the path. The verifier and what it accepted are one thing (`TrustedRoots.Judge`), handed out together,
+  so other roots never see it. Not remembered: refusals, what macOS vouched for (`SystemTrust`), anything with revocation lists, which have times of their own. Looked at every time: that the server has the key (CertificateVerify), a pinned key, `--cert-status`. It's for connections
+  without a ticket: after the first, those are resumed and have no certificates at all.
 - **A body in memory is sent from where it is** (`UploadWindow`): HTTP/2 seals it from the caller's array, HTTP/3 copies it once, into the ring QUIC sends again
   from. The window holds the array by a reference and lets go of it on every way out of a request, or a kept connection would keep the caller's body. Files and streams are read into
   its 256 KB buffer.
@@ -132,14 +139,37 @@ serves TCP and QUIC.
 - **A request goes out again by itself only if the server can't have acted on it** (HTTP/2's REFUSED_STREAM, HTTP/3's
   H3_REQUEST_REJECTED, a GOAWAY that leaves it out), or if doing it twice is the same as once.
 
+## WebSockets and WebTransport (`SwurlCore/WebSockets`, `SwurlCore/WebTransport`)
+
+The protocols are HTTPBytes' `WebSocket`, `WebSocketDeflate`, and `WebTransport`, without I/O; here are the connections. The command uses neither, and carries 174 KB of their code nonetheless (Swift's records of types keep it from the linker): 0.7 M of the 45 M instructions `--version` takes,
+and no time that shows, so there's no module of their own.
+
+- **Four ways to wait, one protocol**: `WebSocketClient` waits on the calling thread; `AsyncWebSocket` is for tasks; `WebSocketLoop` has any number of connections on one thread, clients and servers. `WebTransportClient` and `AsyncWebTransport` are the first two for WebTransport.
+- **A WebSocket's bytes come out of what looks like a socket** (`Connection`): TCP; TLS; a stream of HTTP/2 (RFC 8441, `ProxyTunnel`, which began as a proxy's tunnel); a stream of HTTP/3 (RFC 9220, `HTTP3Tunnel`). The last two aren't offered unless asked for: with one
+  WebSocket to a connection they gain nothing on a clean network, and a server that doesn't take them costs a second connection. A stream has room only once something is received (`isWaitingForWindow`), and QUIC has things to do when nothing comes (`wakeTime`), so all waiting goes
+  through `waitForEvents`, and `AsyncWebSocket` asks the shared thread for a turn (`tick`). The loop takes none over HTTP/3.
+- **Sending and receiving end apart from each other**: a send that fails is the end of sending (`giveUpSending`), and receiving goes on to what has come, the Close and its reason among it, until nothing is left. Over HTTP/3 the connection's end waits in the same way for what's unread (`ending`).
+- **Over HTTP/3 a server is answered whether or not anybody receives** (`lookLater`): 10 ms after a message was taken, or something came that nobody waits for, the shared thread looks, a hundred times a second at most and never while nothing comes. The blocking client answers only
+  while it's called.
+- **Tasks do the work themselves** (`AsyncWebSocket`): whoever sends frames and sends under a lock, and returns; whoever receives reads and parses. One thread for the process (`SocketReadiness`, BytesSockets) waits for all sockets.
+- **In `AsyncWebTransport` a turn belongs to who's there**: the shared thread takes it if the lock is free, or else leaves word (`isTurnDue`) for who has the lock, who takes it on letting go; when much comes the session's own task goes on (`isDriving`). That saves the hop to a
+  task for each arrival: 22 → 17 µs of CPU for a trip.
+- **Waits are for "something has happened since"** (`turnCount`), not for a condition: events come once, and another task may use up what one was told of. Whoever finds nothing notes the count, with the lock, and only sleeps if it's still that.
+- **What a call causes itself is told by letting go of the lock** (`unlock`): a stream that one task stops, resets, or ends while another waits on it, room that a reset gives back, a rule the server broke in what somebody read. No socket will say so.
+- **The server's streams that nobody takes count as open** (`holdPlace(of:)`, BytesQUIC): one that brought all it has is over for QUIC, which would let the server open another, without end.
+- **What came before the end is still read after it**: datagrams, streams, and what a server said right before it left, which refuses what's sent to it then (`sendReady`: the refusal is told once everything was received). A session this end closes is over for this end's reason,
+  whatever the server answers.
+- **Sends made within 25 µs of each other go together** (`flushSoon`): the first leaves at once, the next with the shared thread's turn.
+- **A handshake runs on a thread of its own for tasks** (`connectOnThread`), since it's the blocking client's; cancelling shuts its socket down (`HandshakeAbort`), from the moment there is one.
+
 ## The command (`SwurlCommand`)
 
 - **`Arguments` spells curl's command line for the parser**: joined letters taken apart (`-sSXPUT`), `-X=PUT` kept as curl means
   it, URLs and `-O` written as options so that their order among the others survives. Its two tables of options that take a
   value are checked against the parser's own by a test.
 - **URLs, `-o`, and `-T` never reach the parser** (`Arguments.lists(_:)`), which takes time in the square of how often an option repeats: `-K` files have thousands of them.
-- argument-parser is the fork's `unwrap` branch, through a mirror (`../NativeArchives/ARCHITECTURE.md`, "The argument-parser
-  branch"), with `@DirectParsing`. On a new clone, here and in `Benchmarks`: `swift package config set-mirror --original URL
+- argument-parser is the fork's `combined` branch, through a mirror (`../NativeArchives/ARCHITECTURE.md`, "The argument-parser
+  branch"), with its `@DirectParsing`. On a new clone, here and in `Benchmarks`: `swift package config set-mirror --original URL
   --mirror ~/Code/swift-argument-parser` for `https://github.com/apple/swift-argument-parser` with and without `.git`.
 - **Options are read in one pass, in order** (`ArgumentReader`), from the command line and from `-K`'s files alike, since a variable or a
   file may change what comes after it. `--next` starts another list; curl's global options go into all of them. Each list becomes a
@@ -152,7 +182,7 @@ serves TCP and QUIC.
   option strings aren't cleared: it ends with `_exit`.
 - **`--trace` is an observer of the same calls as `-v`** (`Trace`): it's given the bytes, and asks for nothing that a transfer without it would do. A chunked upload's frames are shown
   apart from their data; curl shows a chunk whole.
-- Launch is most of a small request, so nothing runs that wasn't asked for, Foundation comes only with the parser, and the program ends
+- Launch is most of a small request, so nothing runs that wasn't asked for, there is no Foundation (the parser is built without it), and the program ends
   with `_exit`.
 - Two types are classes for the compiler's sake (`Session`, `Client`): as `~Copyable` structures around large ones they kept
   Swift 6.4.4's move checker busy for minutes.
@@ -166,6 +196,9 @@ serves TCP and QUIC.
 - `SecureParityTests` also runs its lines through an `https://` proxy, and asks for names over HTTPS (`Tests/Servers/secure-proxy`, brew's nginx).
 - `SecureParityTests`, `HTTP3FallbackTests`, `LiveTests`, `UploadTests`: against a running Firewalk, and over HTTP/3 a Caddy in front of it (`mise run test` starts both).
 - `ProtocolRaceTests`: who wins between QUIC and TCP, and when, by an invented clock.
+- WebSockets: `WebSocketPeersTests` (scripted peers), `AsyncWebSocketTests` (Firewalk's; over HTTP/2 through the Caddy, with `GODEBUG=http2xconnect=1`), `HTTP3WebSocketTests` (scripted, and hyperium's `h3`: `../WebSocketComparison/HTTP3`, its port in
+  `SWURL_HTTP3_WEBSOCKET_PORT`; `mise run test` doesn't start that one). Autobahn's suite is `../WebSocketComparison/conformance`.
+- WebTransport: `WebTransportTests` and `AsyncWebTransportTests`, on `ScriptedQUICServer`; real servers are in `../WebTransportComparison`.
 - `ResponseReaderTests`: the engine, every response in pieces of several sizes.
 - **Loopback only**, so that a test never waits for a firewall's prompt.
 - `./internet` (`mise run internet`) isn't a test: it asks real servers by every protocol, as curl does, and says what differs.

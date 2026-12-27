@@ -141,8 +141,7 @@ public enum MLKEM768 {
         public func withSeedRepresentation<R, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R? {
             guard storage.header.hasSeed else { return nil }
             var bytes = InlineArray<64, UInt8>(repeating: 0)
-            var span = bytes.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = bytes.mutableBytes
             defer { secureZero(&raw) }
             storage.packSeeds(into: &raw)
             return try body(raw.bytes)
@@ -155,8 +154,7 @@ public enum MLKEM768 {
         /// - Throws: What `body` throws.
         public func withExpandedRepresentation<R, E: Error>(_ body: (RawSpan) throws(E) -> R) throws(E) -> R {
             var bytes = InlineArray<2400, UInt8>(repeating: 0)
-            var span = bytes.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = bytes.mutableBytes
             defer { secureZero(&raw) }
             storage.pack(into: &raw)
             return try body(raw.bytes)

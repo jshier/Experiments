@@ -85,7 +85,7 @@ struct TextReport {
             switch test.serverOutput {
             case let .text(text): output.report("\nServer output:\n\(text)")
             case let .json(value):
-                output.report("\nServer JSON output:\n\(String(decoding: value.text(.indented), as: UTF8.self))")
+                output.report("\nServer JSON output:\n\(String(decoding: value.json(.indented), as: UTF8.self))")
             case nil: break
             }
         }

@@ -315,7 +315,7 @@ private enum Decoded<Value: Equatable>: Equatable {
             var early = JSONReader(), late = JSONReader()
             let first = try early.read(text.span.bytes), second = try late.read(text.span.bytes)
             // (The first way of finding them, by a reader for each.)
-            func check(_ first: JSONView, _ second: JSONView, _ expected: [JSONView.PathStep]) {
+            func check(_ first: JSONView, _ second: JSONView, _ expected: [JSONPathComponent]) {
                 #expect(first.path == expected && second.path == expected)
                 var (elements, others, index) = (first.elements, second.elements, 0)
                 while let element = elements.next(), let other = others.next() {

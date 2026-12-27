@@ -129,6 +129,9 @@ public struct AEAReadOptions: Sendable {
     /// Tests' count of the segments decoded (``ContentReadCounter/segmentsDecoded``): `nil`, the default, costs a check
     /// per segment.
     package var decodeCounter: ContentReadCounter?
+    /// Called as an extraction ends, however it ends, with the buffers not given back: ``AEAStatistics/unreleasedBuffers``, for
+    /// one that throws too. For tests.
+    package var onEnd: (@Sendable (_ unreleasedBuffers: Int) -> Void)?
 }
 
 /// An entry whose data can't be read, though the entries around it can: a sparse tar file whose map is wrong.

@@ -67,8 +67,7 @@ package enum TLS12PRF {
         do {
             var mac = keyed
             addSeed(&mac)
-            var span = chain.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = chain.mutableBytes
             mac.finalize(into: &raw)
             mac.wipe()
         }
@@ -79,15 +78,13 @@ package enum TLS12PRF {
             var next = mac // A(i + 1) = HMAC(A(i)): the same beginning.
             addSeed(&mac)
             do {
-                var span = block.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = block.mutableBytes
                 mac.finalize(into: &raw)
             }
             let count = min(size, output.byteCount &- offset)
             output.copyBytes(from: block.span.bytes.extracting(first: count), toByteOffset: offset)
             offset &+= count
-            var span = chain.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = chain.mutableBytes
             next.finalize(into: &raw)
             mac.wipe()
             next.wipe()
@@ -103,8 +100,7 @@ package struct TLS12MasterSecret: Sendable, BitwiseCopyable {
     /// RFC 5246, 8.1: from the ECDHE secret and both randoms.
     package init(sharedSecret: RawSpan, clientRandom: InlineArray<32, UInt8>, serverRandom: InlineArray<32, UInt8>, suite: TLS12CipherSuite) {
         self.suite = suite
-        var span = storage.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = storage.mutableBytes
         TLS12PRF.derive(sharedSecret, "master secret", clientRandom.span.bytes, serverRandom.span.bytes, suite: suite.protection, into: &raw)
     }
 
@@ -118,8 +114,7 @@ package struct TLS12MasterSecret: Sendable, BitwiseCopyable {
     /// RFC 7627, 4: the extended one, from the ECDHE secret and the hash of the handshake through ClientKeyExchange.
     package init(sharedSecret: RawSpan, sessionHash: RawSpan, suite: TLS12CipherSuite) {
         self.suite = suite
-        var span = storage.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = storage.mutableBytes
         TLS12PRF.derive(sharedSecret, "extended master secret", sessionHash, suite: suite.protection, into: &raw)
     }
 
@@ -132,8 +127,7 @@ package struct TLS12MasterSecret: Sendable, BitwiseCopyable {
         let keySize = protection.keyByteCount, ivSize = protection == .chaCha20Poly1305SHA256 ? 12 : 4
         var block = InlineArray<88, UInt8>(repeating: 0)
         do {
-            var span = block.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = block.mutableBytes
             var used = raw._mutatingExtracting(0..<(2 &* (keySize &+ ivSize)))
             TLS12PRF.derive(storage.span.bytes, "key expansion", serverRandom.span.bytes, clientRandom.span.bytes, suite: protection, into: &used)
         }
@@ -158,8 +152,7 @@ package struct TLS12MasterSecret: Sendable, BitwiseCopyable {
     ///   - transcriptHash: The hash of every handshake message before it.
     package func verifyData(isClient: Bool, transcriptHash: RawSpan) -> InlineArray<12, UInt8> {
         var data = InlineArray<12, UInt8>(repeating: 0)
-        var span = data.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = data.mutableBytes
         TLS12PRF.derive(storage.span.bytes, isClient ? "client finished" : "server finished", transcriptHash, suite: suite.protection, into: &raw)
         return data
     }

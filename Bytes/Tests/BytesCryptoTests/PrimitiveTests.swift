@@ -32,8 +32,7 @@ func hashed<H: HashFunction>(_ type: H.Type, _ bytes: [UInt8], splits: [Int]) ->
         start = split
     }
     var digest = [UInt8](repeating: 0, count: H.digestByteCount)
-    var span = digest.mutableSpan
-    var raw = MutableRawSpan(mutating: &span)
+    var raw = digest.mutableBytes
     hash.finalize(into: &raw)
     return digest
 }
@@ -162,8 +161,7 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
 
     static func derivePBKDF2(_ password: [UInt8], _ salt: [UInt8], _ iterations: Int, _ count: Int) -> [UInt8] {
         var key = [UInt8](repeating: 0, count: count)
-        var span = key.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = key.mutableBytes
         PBKDF2.deriveKey(SHA1.self, password: password.span.bytes, salt: salt.span.bytes, iterations: iterations, into: &raw)
         return key
     }
@@ -207,13 +205,11 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
         let salt = hex("000102030405060708090a0b0c")
         let info = hex("f0f1f2f3f4f5f6f7f8f9")
         var prk = [UInt8](repeating: 0, count: 32)
-        var prkSpan = prk.mutableSpan
-        var prkRaw = MutableRawSpan(mutating: &prkSpan)
+        var prkRaw = prk.mutableBytes
         HKDF<SHA256>.extract(salt: salt.span.bytes, inputKeyMaterial: ikm.span.bytes, into: &prkRaw)
         #expect(prk == hex("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"))
         var okm = [UInt8](repeating: 0, count: 42)
-        var okmSpan = okm.mutableSpan
-        var okmRaw = MutableRawSpan(mutating: &okmSpan)
+        var okmRaw = okm.mutableBytes
         HKDF<SHA256>.expand(pseudorandomKey: prk.span.bytes, info: info.span.bytes, into: &okmRaw)
         #expect(okm == hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"))
     }
@@ -316,8 +312,7 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
                 var output = [UInt8](repeating: 0, count: message.count)
                 var begin = 0
                 for split in splits + [message.count] where split >= begin {
-                    var span = output.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = output.mutableBytes
                     var piece = raw._mutatingExtracting(begin..<split)
                     aes.counterMode(message.span.bytes.extracting(begin..<split), into: &piece, counter: &counter)
                     begin = split
@@ -395,8 +390,7 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
                     var output = [UInt8](repeating: 0xA5, count: length + 32)
                     var begin = 0
                     for split in splits + [length] where split >= begin && split <= length {
-                        var span = output.mutableSpan
-                        var raw = MutableRawSpan(mutating: &span)
+                        var raw = output.mutableBytes
                         var piece = raw._mutatingExtracting(begin..<split)
                         aes.counterMode(message.span.bytes.extracting(begin..<split), into: &piece, counter: &counter)
                         begin = split
@@ -406,8 +400,7 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
                 }
                 var inPlace = Array(message.prefix(length)) + [UInt8](repeating: 0xA5, count: 32)
                 var counter = model.counter()
-                var span = inPlace.mutableSpan
-                var raw = MutableRawSpan(mutating: &span)
+                var raw = inPlace.mutableBytes
                 var message = raw._mutatingExtracting(0..<length)
                 aes.counterMode(&message, counter: &counter)
                 #expect(Array(inPlace.prefix(length)) == expected, "\(model), \(length) bytes, in place")
@@ -452,8 +445,7 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
                 var output = [UInt8](repeating: 0, count: message.count)
                 var begin = 0
                 for split in splits + [message.count] where split >= begin {
-                    var span = output.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = output.mutableBytes
                     var piece = raw._mutatingExtracting(begin..<split)
                     aes.counterMode(message.span.bytes.extracting(begin..<split), into: &piece, counter: &counter)
                     begin = split
@@ -509,8 +501,7 @@ extension InlineArray: @retroactive Equatable where Element: Equatable {
                         var output = inPlace ? message : [UInt8](repeating: 0xA5, count: message.count)
                         for piece in pieces {
                             let after = Array(output[piece.upperBound...])
-                            var span = output.mutableSpan
-                            var raw = MutableRawSpan(mutating: &span)
+                            var raw = output.mutableBytes
                             var target = raw._mutatingExtracting(piece)
                             if inPlace {
                                 aes.counterMode(&target, counter: &counter)

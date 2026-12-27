@@ -7,6 +7,9 @@ public struct HTTP2ClientOptions: Sendable, Hashable {
     /// buffers data, so a window costs no memory: the driver holds a server back by not receiving. Large, so that a
     /// transfer never waits for an update; updates go out once half a window has arrived.
     public var streamWindowSize = 32 << 20
+    /// The window of a stream another protocol has (``HTTP2ClientConnection/openTunnel(protocol:scheme:authority:path:fields:)``): what its reader may have to
+    /// hold, since the server's window opens only as that says. A megabyte.
+    public var tunnelWindowSize = 1 << 20
     /// The connection's window, over all its streams: raised from RFC 9113's 65,535 by a WINDOW_UPDATE sent with SETTINGS.
     public var connectionWindowSize = 64 << 20
     /// SETTINGS_MAX_FRAME_SIZE, 16,384 through 2²⁴ − 1. The receive buffer must hold a frame that isn't DATA whole:
@@ -27,7 +30,8 @@ public struct HTTP2ClientOptions: Sendable, Hashable {
     public var maximumPendingReplyByteCount = 16 << 10
     /// The frames that carry nothing (PING, SETTINGS, WINDOW_UPDATE, PRIORITY, empty DATA, unknown types, …) a server may
     /// send without progress between them: a response's head clears the count, and data either way lowers it, by 16 and
-    /// one more for each 64 bytes. Past it, ENHANCE_YOUR_CALM. Pings every ten seconds take a day to get there.
+    /// one more for each 64 bytes (a whole body sent, a small message's say, by at least four), and time by one each tenth of a second
+    /// (``HTTP2ClientConnection/passTime(to:)``). Past it, ENHANCE_YOUR_CALM.
     public var maximumIdleFrameCount = 10_000
     /// The interim (1xx) responses before a final one.
     public var maximumInterimResponseCount = 100
@@ -53,7 +57,8 @@ public enum HTTP2ClientEvent: ~Escapable {
     /// ``HTTP2ClientConnection/cancel(_:_:)`` the stream with NO_ERROR.
     case end(HTTP2StreamID)
     /// The stream is over before its response was complete (or, after ``end(_:)``, before the whole request was sent:
-    /// the server doesn't want the rest).
+    /// the server doesn't want the rest). What was framed of it and not begun is taken back
+    /// (``HTTP2ClientConnection/framedByteCount(on:)``).
     case reset(HTTP2StreamID, HTTP2StreamReset)
     /// GOAWAY: no new streams. Those up to `lastStream` go on; a ``reset(_:_:)`` follows for each one after it.
     case goingAway(lastStream: HTTP2StreamID, HTTP2ErrorCode, debugData: RawSpan)
@@ -87,7 +92,7 @@ public struct HTTP2StreamReset: Sendable, Hashable {
         /// A field RFC 9113 §8.2–8.3 doesn't allow, or a missing `:status`.
         case malformedFields(HTTP2FieldError)
         /// Frames that make no HTTP response (§8.1): data before the head, trailers that don't end the stream, an
-        /// interim response that does, a 101 (§8.6), or an invalid `content-length`.
+        /// interim response that does, trailers in a tunnel (§8.5), a 101 (§8.6), or an invalid `content-length`.
         case malformedMessage
         /// More or less DATA than `content-length` said (§8.1.1).
         case contentLengthMismatch
@@ -130,6 +135,8 @@ public enum HTTP2OpenStreamError: Error, Sendable, Hashable {
     /// The field at this index has a name or value HTTP/2 doesn't allow, is a pseudo-header field, or is `host`
     /// (`authority` says it).
     case invalidField(at: Int)
+    /// The server doesn't allow extended CONNECT (RFC 8441), or hasn't said so yet (``HTTP2ClientConnection/hasPeerSettings``).
+    case extendedConnectUnsupported
     /// More fields than the server's SETTINGS_MAX_HEADER_LIST_SIZE allows (RFC 9113 §6.5.2), with
     /// ``HTTP2ClientOptions/checksServerHeaderListSize``.
     case headerListTooLarge

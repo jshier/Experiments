@@ -77,8 +77,7 @@ enum MLKEMScheme {
     static func generate<let keyCount: Int>(
         secret: MLKEMMemory, matrix: MLKEMMemory, row: MLKEMMemory, publicKey: inout InlineArray<keyCount, UInt8>, work: MLKEMMemory
     ) -> SIMD4<UInt64> {
-        var keySpan = publicKey.mutableSpan
-        var key = MutableRawSpan(mutating: &keySpan)
+        var key = publicKey.mutableBytes
         let seeds = work.vectors.part(64 &* rank, 4), noiseSeed = seeds.part(2, 2)
         let matrixSeed = SIMD4(seeds.word(0), seeds.word(1), seeds.word(2), seeds.word(3))
         // s, then e.
@@ -187,8 +186,7 @@ enum MLKEMScheme {
         matrix: inout InlineArray<matrixCount, MLKEMLanes>, row: inout InlineArray<rowCount, MLKEMLanes>, work: inout InlineArray<workCount, MLKEMLanes>,
         message fill: (MLKEMMemory) -> Void
     ) {
-        var cipherSpan = ciphertext.mutableSpan
-        var output = MutableRawSpan(mutating: &cipherSpan)
+        var output = ciphertext.mutableBytes
         withMLKEMMemory(&matrix) { matrix in
             withMLKEMMemory(&row) { row in
                 withMLKEMMemory(&work) { work in
@@ -247,14 +245,12 @@ enum MLKEMScheme {
         into sharedSecret: inout MutableRawSpan
     ) {
         do {
-            var span = message.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = message.mutableBytes
             store(rejection, into: &bytes, at: 0)
             bytes.copyBytes(from: ciphertext, toByteOffset: 32)
         }
         let hashed = message.span.bytes
-        var againSpan = again.mutableSpan
-        var output = MutableRawSpan(mutating: &againSpan)
+        var output = again.mutableBytes
         withMLKEMMemory(&work) { work in
             let secrets = work.part(secretsOffset, 10), coins = secrets.vectors.part(6, 2)
             // K-PKE.Decrypt (algorithm 15): v − sᵀu.

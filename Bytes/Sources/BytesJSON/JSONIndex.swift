@@ -48,6 +48,13 @@ enum JSONIndexer {
         unsafe run(text, maximumDepth: maximumDepth, maximumNodeCount: .max, makesNodes: false, nodes: UnsafeMutablePointer(bitPattern: 8).unsafelyUnwrapped) != nil
     }
 
+    /// The place after the array or object that `text` starts with, whatever comes then; `nil` if it isn't right, or has more levels than can be checked here.
+    @inline(never)
+    static func containerEnd(_ text: RawSpan, maximumDepth: Int) -> Int? {
+        // Unsafe and safe as above.
+        unsafe run(text, maximumDepth: min(maximumDepth, self.maximumDepth), maximumNodeCount: .max, isPrefix: true, makesNodes: false, nodes: UnsafeMutablePointer(bitPattern: 8).unsafelyUnwrapped)
+    }
+
     /// The same, and the nodes of its values.
     ///
     /// - Returns: How many nodes there are; `nil` if the text isn't an array or an object.
@@ -59,21 +66,19 @@ enum JSONIndexer {
 
     // swiftformat:disable:next organizeDeclarations
     @unsafe @inline(__always)
-    private static func run(_ text: RawSpan, maximumDepth: Int, maximumNodeCount: Int, makesNodes: Bool, nodes: UnsafeMutablePointer<JSONNode>) -> Int? {
-        let count = text.byteCount, first = text.firstByteOffset(where: { !$0.jsonBlanks }) ?? count
+    private static func run(_ text: RawSpan, maximumDepth: Int, maximumNodeCount: Int, isPrefix: Bool = false, makesNodes: Bool, nodes: UnsafeMutablePointer<JSONNode>) -> Int? {
+        let count = text.byteCount, first = isPrefix ? 0 : text.firstByteOffset(where: { !$0.jsonBlanks }) ?? count
         guard first < count, text.byte(at: first) | 0x20 == UInt8(ascii: "{") else { return nil }
 
         return text.withUnsafeBytes { bytes -> Int? in
             // The last blocks are read from a copy with blanks after them: a block and the 8 bytes a word is read with have to be there.
-            var tail = InlineArray<17, UInt64>(repeating: 0x2020_2020_2020_2020)
-            // Unsafe, all of this closure: loads through a pointer into the text, and stores through `nodes`. Safe: blocks are read while 72 bytes are left, and then from the copy,
-            // whose 136 bytes have room for the at most 71 that are left and a block of blanks after them; the nodes' room is the precondition.
+            // Unsafe, all of this closure: loads through a pointer into the text, and stores through `nodes` and into memory of its own. Safe: blocks are read while 72 bytes are left, and then
+            // from the copy, whose 136 bytes have room for the at most 71 that are left and a block of blanks after them; the nodes' room is the precondition. The last 136 bytes have
+            // room for 17 stacks, and one is only saved for each 63 of the at most `maximumDepth` levels, and read after that.
             let base = unsafe bytes.baseAddress.unsafelyUnwrapped, tailStart = count < 72 ? 0 : (count &- 72) & ~63 &+ 64
-            return withUnsafeMutableBytes(of: &tail) { copy -> Int? in
-                unsafe copy.copyMemory(from: UnsafeRawBufferPointer(start: base + tailStart, count: count &- tailStart))
-                let tail = unsafe UnsafeRawPointer(copy.baseAddress.unsafelyUnwrapped)
+            return withUnsafeTemporaryAllocation(byteCount: 272, alignment: 16) { memory -> Int? in
+                let copy = unsafe memory.baseAddress.unsafelyUnwrapped, savedStacks = unsafe (copy + 136).bindMemory(to: UInt64.self, capacity: 17)
                 var source = unsafe base, offset = 0, limit = tailStart
-                if limit == 0 { unsafe (source, limit) = (tail, .max) }
 
                 // Strings.
                 var isEscaped: UInt64 = 0, isInString: UInt64 = 0, escapesPending: UInt64 = 0
@@ -86,19 +91,22 @@ enum JSONIndexer {
                 var afterValue = MarkShift(), valueGap = RunScan(), afterOpening = MarkShift(), openingGap = RunScan(), beforeName = MarkShift(), nameGap = RunScan()
                 var overName = RunScan(), afterName = MarkShift(), colonGap = RunScan()
                 // Brackets: a bit for each open one, 1 for an object, the innermost lowest, below a 1 that marks the stack's end.
-                var stack: UInt64 = 1, isInObject: UInt64 = ~0, depth = 0, savedStacks = InlineArray<17, UInt64>(repeating: 0), savedCount = 0
+                var stack: UInt64 = 1, isInObject: UInt64 = ~0, depth = 0, savedCount = 0
                 var startCount = 0, endCount = 0, container: UInt32 = 0
                 var rootEnd = -1
 
                 while rootEnd < 0 {
                     if unlikely(offset >= limit) {
                         guard limit != .max else { return nil }
-                        unsafe (source, limit) = (tail - tailStart, .max)
+                        for index in 0..<17 { unsafe copy.storeBytes(of: 0x2020_2020_2020_2020, toByteOffset: index &* 8, as: UInt64.self) }
+                        unsafe copy.copyMemory(from: base + tailStart, byteCount: count &- tailStart)
+                        unsafe (source, limit) = (UnsafeRawPointer(copy) - tailStart, .max)
                     }
                     if unlikely(offset > count) { return nil }
                     let place = unsafe source + offset
                     let bytes = unsafe JSONClasses(InterleavedByteBlock(loadingFrom: place).bitPlanes)
-                    var error: UInt64 = 0
+                    // Where something's wrong. (Before all of it, for what's missing: seen from the root's end, what comes after that doesn't count.)
+                    var error: UInt64 = 0, highsAlone: UInt64 = 0
 
                     // MARK: Strings
 
@@ -120,7 +128,14 @@ enum JSONIndexer {
                             // D800 to DBFF, and six bytes on DC00 to DFFF, neither without the other.
                             let seconds = afterD.next(afterU.next(units) & bytes.d)
                             let highs = seconds & bytes.from8ToB, lows = seconds & ~bytes.from8ToB & ~bytes.from0To7
-                            error |= (highs &<< 6 | highSurrogates) ^ lows
+                            if isPrefix {
+                                // A half that's missing would be after the string's end, maybe the root's too: noted where the first one is.
+                                error |= highSurrogates & ~lows != 0 ? 1 : 0
+                                error |= lows & ~(highs &<< 6 | highSurrogates)
+                                highsAlone = highs & ~(lows &>> 6)
+                            } else {
+                                error |= (highs &<< 6 | highSurrogates) ^ lows
+                            }
                             highSurrogates = highs &>> 58
                         }
                         escapesPending = isEscaped | hexadecimalNext | highSurrogates
@@ -131,6 +146,7 @@ enum JSONIndexer {
                     isInString = UInt64(bitPattern: Int64(bitPattern: strings) &>> 63)
                     if strings & ~quotes == ~0 {
                         // All of it in a string that began before it: nothing else to see, and nothing else that's pending.
+                        if isPrefix { error |= highsAlone & (1 &<< 58 &- 1) }
                         if unlikely((error | bytes.controls) != 0) { return nil }
                         if makesNodes { _ = plainStrings.end(from: 0, over: ~backslashes) }
                         offset &+= 64
@@ -159,6 +175,7 @@ enum JSONIndexer {
 
                     var rest = scalars & ~(digits | dots | minuses)
                     if rest | wordNext | wordEndNext != 0 {
+                        // (By masks of their letters all of a block's would be checked at once, but those masks need registers that the rest then hasn't: slower.)
                         var words = rest & scalarStarts, covered = wordNext
                         error |= wordEndNext & scalars
                         (wordNext, wordEndNext) = (0, 0)
@@ -172,7 +189,7 @@ enum JSONIndexer {
                             covered |= run &<< shift
                             wordNext |= (run &>> 1) &>> (63 &- shift)
                             wordEndNext |= (end &>> 1) &>> (63 &- shift)
-                            error |= isWord ? end &<< shift & scalars : 1
+                            error |= isWord ? end &<< shift & scalars : 1 &<< shift
                         }
                         rest &= ~covered
                     }
@@ -207,7 +224,7 @@ enum JSONIndexer {
 
                     // MARK: Brackets
 
-                    var left = brackets, changes: UInt64 = 0
+                    var left = brackets, changes: UInt64 = 0, counted: UInt64 = ~0
                     while left != 0 {
                         let index = left.trailingZeroBitCount, bit = left & (0 &- left), isObject = braces &>> UInt64(truncatingIfNeeded: index) & 1
                         left ^= bit
@@ -217,7 +234,7 @@ enum JSONIndexer {
                             guard depth < maximumDepth else { return nil }
                             depth &+= 1
                             if unlikely(stack &>> 63 != 0) {
-                                savedStacks[savedCount] = stack
+                                unsafe savedStacks[savedCount] = stack
                                 savedCount &+= 1
                                 stack = 1
                             }
@@ -240,10 +257,11 @@ enum JSONIndexer {
                             if unlikely(stack <= 1) {
                                 if savedCount > 0 {
                                     savedCount &-= 1
-                                    stack = savedStacks[savedCount]
+                                    stack = unsafe savedStacks[savedCount]
                                 } else {
                                     // The root's end. (Or a bracket that closes nothing, before any other: found below.)
                                     rootEnd = offset &+ index &+ 1
+                                    if isPrefix { counted = bit | (bit &- 1) }
                                     break
                                 }
                             }
@@ -267,9 +285,14 @@ enum JSONIndexer {
                     error |= names & ~(openingQuotes | closings)
                     error |= followsName ^ colons
                     startCount &+= starts.nonzeroBitCount
+                    if isPrefix {
+                        // (A second half in the next block is right, unless the root ends in this one.)
+                        error = error & counted | (rootEnd < 0 ? highsAlone & (1 &<< 58 &- 1) : highsAlone & counted)
+                    }
                     if unlikely(error != 0 || startCount > maximumNodeCount) { return nil }
                     offset &+= 64
                 }
+                if isPrefix { return rootEnd <= count ? rootEnd : nil }
                 // (A surrogate's second half that's still missing would only be noticed in another block.)
                 guard highSurrogates == 0, rootEnd <= count, text.extracting(rootEnd..<count).containsByte(where: { !$0.jsonBlanks }) == false else { return nil }
                 return startCount

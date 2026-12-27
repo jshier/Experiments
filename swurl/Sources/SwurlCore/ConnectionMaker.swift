@@ -6,21 +6,23 @@ internal import Darwin
 internal import HTTPBytes
 
 /// What several threads make TLS connections with: the roots they check certificates by, and the client's own certificate.
-final class SharedTrust: @unchecked Sendable {
+package final class SharedTrust: @unchecked Sendable {
     // (`@unchecked`: what changes is only used with the lock.)
     private var roots = TrustedRoots()
     private var identity: (from: ClientCertificate, loaded: TLSClientIdentity)?
     private let lock = ThreadLock()
 
+    package init() {}
+
     /// (Only reading the roots has the others wait. A check takes a millisecond, and may be macOS's, which asks another process.)
-    func verify(_ chain: [[UInt8]], status: [UInt8]?, host: [UInt8], _ options: TLSOptions) throws(Connection.CertificateRefusal) {
-        try TrustedRoots.verify(chain, status: status, host: host.span.bytes, options, by: verifier(for: options))
+    package func verify(_ chain: [[UInt8]], status: [UInt8]?, host: [UInt8], _ options: TLSOptions) throws(Connection.CertificateRefusal) {
+        try TrustedRoots.verify(chain, status: status, host: host, options, by: judge(for: options))
     }
 
-    private func verifier(for options: TLSOptions) throws(Connection.CertificateRefusal) -> CertificateVerifier {
+    private func judge(for options: TLSOptions) throws(Connection.CertificateRefusal) -> TrustedRoots.Judge {
         lock.lock()
         defer { lock.unlock() }
-        return try roots.verifier(for: options)
+        return try roots.judge(for: options)
     }
 
     /// (Read once: a key's password can take a tenth of a second to try.)
@@ -45,6 +47,8 @@ final class ThreadLock: @unchecked Sendable {
     deinit { unsafe state.deallocate() }
 
     func lock() { unsafe os_unfair_lock_lock(state) }
+    /// - Returns: `false` if another thread has it.
+    func lockIfFree() -> Bool { unsafe os_unfair_lock_trylock(state) }
     func unlock() { unsafe os_unfair_lock_unlock(state) }
 }
 

@@ -1,3 +1,4 @@
+import Bytes
 public import HTTPBytes
 
 /// How the encoder may use the dynamic table for a field: the core's ``HTTPFieldIndexingStrategy``, shared with QPACK.
@@ -116,29 +117,82 @@ public struct HPACKEncoder: ~Copyable {
                 // Unsafe: the output's free memory, written below `capacity` by the cursor, which reports its end.
                 var cursor = unsafe FieldEncoderOutput(base, capacity)
                 guard writeSizeUpdates(&cursor) else { return -1 }
-                for index in 0..<fields.count {
-                    let field = fields.field(at: index)
-                    let strategy = fields.flags(at: index) & HTTPFieldStore.neverIndexed != 0 ? .disable : indexing
-                    let known = field.knownName
-                    let written: Bool
-                    if let known, removesConnectionSpecificFields, isConnectionSpecificField(known, value: field.value) { continue }
-                    // A known name's bytes are replaced by its lowercase ones if it's written as a literal (`lowercaseSpelling`).
-                    if known == nil, FieldNameLowercasing.hasUppercase(field.name) {
-                        written = encodeFieldLowercasing(field.name, field.value, strategy, &cursor)
-                    } else {
-                        // One call site: the field encoder is inlined once.
-                        written = encodeField(field.name, field.value, known, strategy, &cursor)
-                    }
-                    guard written else {
-                        initialized &+= cursor.count
-                        return -1
-                    }
-                }
+                let written = encodeFields(fields, indexing, &cursor)
                 initialized &+= cursor.count
-                return 0
+                return written ? 0 : -1
             }
         }
         if ok < 0 { throw .outputTooSmall }
+    }
+
+    /// Encodes a request's field block: the pseudo-header fields (RFC 9113 §8.3.1), those that are empty left out, then `fields` as
+    /// ``encode(_:indexing:into:)`` does.
+    ///
+    /// - Throws: As ``encode(_:indexing:into:)``.
+    package mutating func encodeRequest(method: RawSpan, scheme: RawSpan, authority: RawSpan, path: RawSpan, fields: borrowing HTTPFieldStore,
+                                        into output: inout OutputRawSpan) throws(HPACKError) {
+        try writeRequest(method: method, protocolName: RawSpan(), scheme: scheme, authority: authority, path: path, fields: fields, into: &output)
+    }
+
+    /// Encodes an extended CONNECT's field block (RFC 8441), as ``encodeRequest(method:scheme:authority:path:fields:into:)`` does a request's. (Another
+    /// function, so that a request pays nothing for it.)
+    package mutating func encodeTunnel(protocolName: RawSpan, scheme: RawSpan, authority: RawSpan, path: RawSpan, fields: borrowing HTTPFieldStore,
+                                       into output: inout OutputRawSpan) throws(HPACKError) {
+        try writeRequest(method: ("CONNECT" as StaticString).bytes, protocolName: protocolName, scheme: scheme, authority: authority, path: path, fields: fields,
+                         into: &output)
+    }
+
+    @inline(__always)
+    private mutating func writeRequest(method: RawSpan, protocolName: RawSpan, scheme: RawSpan, authority: RawSpan, path: RawSpan,
+                                       fields: borrowing HTTPFieldStore, into output: inout OutputRawSpan) throws(HPACKError) {
+        let ok = unsafe output.withUnsafeMutableBytes { target, initialized in
+            unsafe withFreeBytes(target, from: initialized) { base, capacity in
+                // Unsafe: as in `encode(_:indexing:into:)`.
+                var cursor = unsafe FieldEncoderOutput(base, capacity)
+                let written = writeSizeUpdates(&cursor)
+                    && encodePseudo(.pseudoMethod, method, 2, "GET", &cursor)
+                    && (protocolName.byteCount == 0 || encodeProtocol(protocolName, &cursor))
+                    && encodePseudo(.pseudoScheme, scheme, 7, "https", &cursor)
+                    && encodePseudo(.pseudoAuthority, authority, 0, "", &cursor)
+                    && encodePseudo(.pseudoPath, path, 4, "/", &cursor)
+                    && encodeFields(fields, .automatic, &cursor)
+                initialized &+= cursor.count
+                return written ? 0 : -1
+            }
+        }
+        if ok < 0 { throw .outputTooSmall }
+    }
+
+    /// Encodes a pseudo-header field, unless it's empty: at once if it has the value most requests do, the static table's at `usual`.
+    @inline(__always)
+    private mutating func encodePseudo(_ name: HTTPFieldName, _ value: RawSpan, _ usual: Int, _ usualValue: StaticString,
+                                       _ output: inout FieldEncoderOutput) -> Bool {
+        if value.byteCount == 0 { return true }
+        if value.byteCount == usualValue.utf8CodeUnitCount, value.bytesEqual(usualValue.bytes) { return output.integer(usual, mask: 0x7F, flags: 0x80) }
+        return encodeField(name.lowercaseBytes, value, name, .automatic, &output)
+    }
+
+    /// Encodes `:protocol`. (Out of line: other requests don't have it.)
+    @inline(never)
+    private mutating func encodeProtocol(_ value: RawSpan, _ output: inout FieldEncoderOutput) -> Bool {
+        encodeField(HTTPFieldName.pseudoProtocol.lowercaseBytes, value, .pseudoProtocol, .automatic, &output)
+    }
+
+    @inlinable @inline(__always)
+    mutating func encodeFields(_ fields: borrowing HTTPFieldStore, _ indexing: HPACKIndexingStrategy, _ output: inout FieldEncoderOutput) -> Bool {
+        for index in 0..<fields.count {
+            let field = fields.field(at: index)
+            let strategy = fields.flags(at: index) & HTTPFieldStore.neverIndexed != 0 ? .disable : indexing
+            let known = field.knownName
+            if let known, removesConnectionSpecificFields, isConnectionSpecificField(known, value: field.value) { continue }
+            // A known name's bytes are replaced by its lowercase ones if it's written as a literal (`lowercaseSpelling`).
+            let written = known == nil && FieldNameLowercasing.hasUppercase(field.name)
+                ? encodeFieldLowercasing(field.name, field.value, strategy, &output)
+                // One call site: the field encoder is inlined once.
+                : encodeField(field.name, field.value, known, strategy, &output)
+            guard written else { return false }
+        }
+        return true
     }
 
     /// Encodes a field whose name (one HTTPBytes doesn't know) has uppercase letters: lowercased into the scratch

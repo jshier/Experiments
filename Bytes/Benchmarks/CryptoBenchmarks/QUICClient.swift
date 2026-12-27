@@ -139,6 +139,8 @@ func registerQUICClientBenchmarks() {
     }
     let both = Lazy { QUICClientFixture(.aes128GCMSHA256, receiving: 12) }
     register("Allocations:QUIC_client_packets", configuration: Fixtures.allocationConfiguration, both) { $0.receive() + $0.sendMegabyte() }
+    registerQUICStreamBenchmarks()
+    registerQUICDatagramBenchmarks()
 }
 
 extension Fixtures {

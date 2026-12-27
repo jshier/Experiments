@@ -53,7 +53,11 @@ private func requestTarget(_ url: HTTPURL) throws -> String {
 }
 
 private func host(_ url: HTTPURL) throws -> String {
-    try written(url.hostByteCount) { writer throws(BytesError) in try url.writeHost(to: &writer) }
+    let host = try written(url.hostByteCount) { writer throws(BytesError) in try url.writeHost(to: &writer) }
+    // The same in one piece, unless a zone is left out.
+    #expect((url.hostWithPort == nil) == (url.zoneID != nil))
+    if let whole = url.hostWithPort { #expect([UInt8](copying: whole) == Array(host.utf8)) }
+    return host
 }
 
 private func decoded(_ text: String, isQuery: Bool) throws -> String {
@@ -296,6 +300,61 @@ private struct CurlParts {
             let runs = String(groups.map { $0 == "0" ? "0" : "x" }).split(separator: "x")
             #expect(latin1(url.host).contains("::") == runs.contains { $0.count > 1 })
             #expect(!latin1(url.host).contains(":::"))
+        }
+    }
+
+    // MARK: Text that's normal already
+
+    /// Whether `text`, which starts with `http`, is read as it is with another spelling of the scheme, which is never normal already: the same
+    /// URL or error, and the same parts.
+    private static func isReadAlike(_ text: [UInt8], _ options: HTTPURL.Options) -> Bool {
+        func read(_ text: [UInt8]) -> Result<HTTPURL, HTTPURLError> {
+            Result { () throws(HTTPURLError) in try HTTPURL(parsing: text.span.bytes, options: options) }
+        }
+        let given = read(text), respelled = read([0x48] + text.dropFirst())
+        guard given == respelled else { return false }
+        guard case let .success(a) = given, case let .success(b) = respelled else { return true }
+        return a.hashValue == b.hashValue && latin1(a.path) == latin1(b.path) && latin1(optional: a.query) == latin1(optional: b.query)
+            && latin1(optional: a.fragment) == latin1(optional: b.fragment) && a.hasExplicitPort == b.hasExplicitPort
+    }
+
+    @Test(arguments: [
+        "http://a/", "https://a/", "http://h.example/p", "https://www.example.com/a/b.c/.d/..e/f?q=1&r=a%20b/../c#x?y/.", "https://h/a?b?c#", "https://h/?#", "https://h/#?",
+        "http://h:8080/a%2Fb", "https://h:443/", "https://h:0443/", "https://h:65536/", "https://h:/", "https://1.2.3.4/", "https://1a/", "https://h./", "https://h../",
+        "https://h", "https://h?q", "https://h/a/./b", "https://h/a/..", "https://h/%2e/a", "https://h/a%2f", "https://h/?%2f", "https://user@h/", "https://h/@", "https:///h/",
+    ])
+    func normalText(_ text: String) {
+        let bytes = Array(text.utf8)
+        for options in Self.optionSets {
+            #expect(Self.isReadAlike(bytes, options), "\(options)")
+        }
+        for options in [[], .redirect] as [HTTPURL.Options] {
+            // Each byte in each place after the scheme (which would be part of the host otherwise, and that keeps its case).
+            for offset in (text.hasPrefix("https") ? 8 : 7)..<bytes.count {
+                for value in UInt8.min...UInt8.max {
+                    var changed = bytes
+                    changed[offset] = value
+                    if !Self.isReadAlike(changed, options) { Issue.record("\(latin1(changed.span.bytes)), \(options)") }
+                }
+            }
+        }
+    }
+
+    /// Hosts, paths, and queries of every length around those of the blocks that are read at once, with what matters at every place.
+    @Test func normalTextLengths() {
+        let ends = ["", "/", "?", "#", "/.", "/..", "/./", "%2E", " ", "\u{E9}", ":", ":81/"].map(latin1)
+        for (start, longest) in [("http://", 70), ("https://", 70), ("https://h/", 140), ("https://h/?", 140)] {
+            for count in 0...longest {
+                let filler = [UInt8](repeating: 0x61, count: count)
+                for end in ends {
+                    for rest in ["", "/b?c/.d", "%zz#/../"] {
+                        let text = Array(start.utf8) + filler + end + Array(rest.utf8)
+                        for options in [[], .redirect] as [HTTPURL.Options] where !Self.isReadAlike(text, options) {
+                            Issue.record("\(latin1(text.span.bytes)), \(options)")
+                        }
+                    }
+                }
+            }
         }
     }
 

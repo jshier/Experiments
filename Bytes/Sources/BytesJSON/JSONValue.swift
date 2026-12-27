@@ -3,10 +3,10 @@ internal import Bytes
 /// A JSON value (RFC 8259): read whole from bytes, or built in memory and written.
 ///
 /// ```swift
-/// let message = try JSONValue(parsing: body.span.bytes)
-/// let streams = message["parallel"]?.integer ?? 1
+/// let message = try JSONValue(json: body)
+/// let streams = message["parallel"]?.integer(as: Int.self) ?? 1
 ///
-/// var reply: JSONObject = ["id": 1, "bytes": .integer(count)]
+/// var reply: JSONObject = ["id": 1, "bytes": JSONValue(count)]
 /// reply["retransmits"] = 0
 /// output.append(JSONValue.object(reply), style: .compact)
 /// ```
@@ -66,11 +66,17 @@ public struct JSONObject: Sendable, Hashable {
 
     /// Adds a member at the end, without looking for another of that name.
     public mutating func append(_ name: String, _ value: JSONValue) { members.append(Member(name: name, value: value)) }
+
+    /// Adds a number at the end, as ``JSONValue/init(_:)`` makes it.
+    public mutating func append(_ name: String, _ value: some BinaryInteger) { append(name, JSONValue(value)) }
 }
 
 // MARK: - What a value is
 
 public extension JSONValue {
+    /// An integer: a ``double(_:)``, the nearest there is, if `Int64` doesn't hold it, as when it's read.
+    init(_ value: some BinaryInteger) { self = Int64(exactly: value).map { .integer($0) } ?? .double(Double(value)) }
+
     /// An object's first member of that name; `nil` for any other value.
     subscript(name: String) -> JSONValue? { object?[name] }
 
@@ -94,7 +100,18 @@ public extension JSONValue {
         return value
     }
 
-    /// A number as an integer: one with a fraction loses it, and one out of range is the nearest there is.
+    /// A number that `type` holds exactly; `nil` for any other, and for what is no number.
+    ///
+    /// One written with a fraction or an exponent counts too if it's whole and below 2^53: from there on it may have been another before it became a `Double`, as may one whose fraction was too small for it. (``JSONView`` still has all of the digits.)
+    func integer<T: FixedWidthInteger>(as type: T.Type) -> T? {
+        switch self {
+        case let .integer(value): T(exactly: value)
+        case let .double(value): value.magnitude < 0x1p53 ? T(exactly: value) : nil
+        default: nil
+        }
+    }
+
+    /// A number as an integer: one with a fraction loses it, and one out of range is the nearest there is. (``integer(as:)`` loses nothing.)
     var integer: Int64? {
         switch self {
         case let .integer(value): value

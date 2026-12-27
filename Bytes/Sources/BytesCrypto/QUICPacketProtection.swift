@@ -13,14 +13,12 @@ package struct QUICPacketKeys: Sendable, BitwiseCopyable {
     package init(secret: TLSSecret) {
         var key = InlineArray<32, UInt8>(repeating: 0)
         do {
-            var span = key.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = key.mutableBytes
             var used = raw._mutatingExtracting(0..<secret.suite.keyByteCount)
             secret.expandLabel("quic key", context: RawSpan(), into: &used)
         }
         do {
-            var span = iv.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = iv.mutableBytes
             secret.expandLabel("quic iv", context: RawSpan(), into: &raw)
         }
         do {
@@ -99,8 +97,7 @@ public struct QUICHeaderProtection: Sendable, BitwiseCopyable {
     package init(secret: TLSSecret) {
         var key = InlineArray<32, UInt8>(repeating: 0)
         do {
-            var span = key.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = key.mutableBytes
             var used = raw._mutatingExtracting(0..<secret.suite.keyByteCount)
             secret.expandLabel("quic hp", context: RawSpan(), into: &used)
         }

@@ -2,53 +2,61 @@
 
 HTTP/1.1, HTTP/2, and HTTP/3 framing, field compression, and content codings, written in Swift on the Bytes package,
 with no allocations per message and vector code where bytes are scanned. On top of the framing are client connections for
-HTTP/2 and HTTP/3 without I/O, and on those and the Bytes package's QUIC and TLS clients, `swurl`: curl in Swift. This is
+HTTP/2, HTTP/3, and WebSocket without I/O, and on those and the Bytes package's QUIC and TLS clients, `swurl`: curl in Swift. This is
 the summary: what was built, the techniques that made it fast, how correctness was established, and the numbers.
 `RESULTS.md` is the step-by-step record (every change and its measurement); swurl's is `../swurl/RESULTS.md`.
 
 Two machines appear here, and their numbers are never comparable. The framing numbers are from an M1 Max (8 performance
-and 2 efficiency cores), macOS 27.2, Swift 6.4 (Xcode 27.3), from the benchmark package (`HTTPBytes/Benchmarks`, baseline
-`final-1`, p50 per iteration) unless a section says it used the cycle harness. The connection, QUIC, and swurl sections
+and 2 efficiency cores). Those of the first two rounds are from macOS 27.2 with Swift 6.4 (Xcode 27.3) and the benchmark package (`HTTPBytes/Benchmarks`, baseline
+`final-1`, p50 per iteration) unless a section says it used the cycle harness; round 3's say how they were taken. The connection, QUIC, and swurl sections
 name the machine at each table: an M3 Ultra (24 performance and 8 efficiency cores) or the M1 Max, on macOS 27.3.1 with
 Swift 6.4.4.
 
 ## Results at a glance
 
-Framing, on the M1 Max:
+Against other libraries' code for the same work, in C, C++, Rust, and Zig. Cycles on an M1 Max, all in one process on the same bytes, in one run; "Round 3" below has the other rows and says how HTTPBytes got there:
 
-| Workload | HTTPBytes | Fastest other | Others |
-|---|---|---|---|
-| HTTP/1: 401 real request heads (232 KB) | **35 µs** | cursed-http 38 µs | picohttpparser 92, llhttp 89 |
-| HTTP/1: top-1k, 3,533 request heads (4.1 MB) | **761 µs** (5.4 GB/s) | cursed-http 806 | picohttpparser 1,773, llhttp 1,744 |
-| HTTP/1: 383 real response heads (365 KB) | 53 µs | **cursed-http 45** | picohttpparser 127, llhttp 131 |
-| HTTP/1: 20 fields of 128 B, 1,000 heads | **254 µs** | cursed-http 322 | llhttp 485, picohttpparser 806 |
-| HTTP/1 heads into owned fields (401) | **111 µs, 0 mallocs** | | swift-http-types `HTTPFields` 604 µs, 3,669 mallocs |
-| 3,000 field lookups by name | **8.1 µs** | | `HTTPFields` 634 µs |
-| HPACK decode, 401 requests | **132 µs** | cursed-http 162 | ls-hpack 228, NIOHPACK 552 |
-| HPACK encode, 401 requests | **89 µs** | ls-hpack 239 | cursed-http 244, NIOHPACK 1,422 |
-| QPACK decode, 401 requests, 4 KB table | **120 µs** | cursed-http 171 | ls-qpack 235 |
-| QPACK encode, 401 requests, 4 KB table | **107 µs** | cursed-http 238 | ls-qpack 751 |
-| Structured Fields, 1,000 dictionaries | **196 µs** | | swift-http-structured-headers 22,000 µs |
-| 1 MB gzip body, chunked in 4 KB | **530 µs** (2.0 GB/s out) | | system zlib, whole: 627 µs |
-| 1 MB body encoded, zstd level 3 (round 2) | **1.7 ms, 0 mallocs** | | gzip level 6: 11 ms |
-| 3,375 `Date`/`Last-Modified` values parsed (round 2) | **44 µs** (13 ns each) | | Foundation `Date.HTTPFormatStyle` 1,544 µs |
-| 1,000 IMF-fixdates written (round 2) | **20 µs** | | Foundation 272 µs |
+| Work | HTTPBytes | Fastest other |
+|---|--:|--:|
+| HTTP/1: 401 real request heads, per head | **222** | verilith-http 312 |
+| HTTP/1: 383 real response heads | **369** | cursed-http 436 |
+| HTTP/1: top 1,000 sites, 3,533 request heads | **587** | cursed-http 820 |
+| HTTP/1: top 1,000 sites, 2,054 response heads | **921** | cursed-http 991 |
+| HTTP/1: chunked body, per chunk of 1 KB | **8.4** | httparse's size loop 23.6 |
+| HPACK: a request's fields decoded | **989** | cursed-http 1,292 |
+| HPACK: a request's fields encoded from text | **761** | nghttp2 1,284 |
+| QPACK: a request's fields decoded, 4 KB table | **929** | cursed-http 1,325 |
+| QPACK: a request's fields encoded from text, no table | **1,157** | cursed-http 1,475 |
+| HTTP/2 client: a request and its response | **699** | cursed-http 755 |
+| HTTP/2 client: a 16 KB DATA frame received | 27.5 | **cursed-http 27.3** |
+| HTTP/3 client: a request and its response | **842** | nghttp3 1,767 |
+| HTTP/3 client: a 16 KB DATA frame received | **31.5** | nghttp3 37.1 |
+| A usual URL | **159** | ada 241 |
+| A `Date` read | **37.6** | httpdate 166 |
+| A `Cookie` field read | **326** | cookie 1,236 |
 
-- **HTTP/1:** 2.1–2.6x as fast as picohttpparser and llhttp on every real corpus. Ahead of cursed-http (a C parser built
-  on the same idea, and the fastest found) on requests and on long fields. Behind it on responses: 13–16% more cycles, 16–18% more time.
-- **HPACK:** fastest of the four both ways. Decoding takes 28–30% fewer instructions than cursed-http; encoding is
-  2.5–2.7x as fast as cursed-http and 14–16x as fast as NIOHPACK.
-- **QPACK:** fastest of the three on every row. Encoding with a table is 7–8x as fast as ls-qpack.
+Other workloads, as p50 times on the M1 Max from earlier runs:
+
+| Workload | HTTPBytes | Others |
+|---|---|---|
+| HTTP/1 heads into owned fields (401) | **111 µs, 0 mallocs** | swift-http-types `HTTPFields` 604 µs, 3,669 mallocs |
+| 3,000 field lookups by name | **8.1 µs** | `HTTPFields` 634 µs |
+| Structured Fields, 1,000 dictionaries | **196 µs** | swift-http-structured-headers 22,000 µs |
+| 1 MB gzip body, chunked in 4 KB | **530 µs** (2.0 GB/s out) | system zlib, whole: 627 µs |
+| 1 MB body encoded, zstd level 3 (round 2) | **1.7 ms, 0 mallocs** | gzip level 6: 11 ms |
+| 3,375 `Date`/`Last-Modified` values parsed (round 2) | **44 µs** (13 ns each) | Foundation `Date.HTTPFormatStyle` 1,544 µs |
+| 1,000 IMF-fixdates written (round 2) | **20 µs** | Foundation 272 µs |
+
+- **HTTP/1:** 2.3–3.2x as fast as picohttpparser and llhttp on every real corpus, in cycles. Ahead of cursed-http, a C parser built
+  on the same idea, on all of them; on responses it was behind until round 3.
+- **HPACK and QPACK:** the fastest found on every row of decoding, with 30–32% fewer instructions than cursed-http for HPACK. Encoding is the fastest found too, now also for fields that are given as text.
+- **WebSocket:** the fastest of eight libraries in 22 of 40 rows in memory. Over sockets level with uWebSockets, the C++ library, and ahead of the rest ("WebSocket").
+- **WebTransport:** swurl's blocking client takes less CPU time than five others, Chrome among them, in every row: for messages and transfers with a server in Rust, between a tenth and less than half of what the Rust clients take. It opens sessions more slowly ("Against other WebTransport clients").
 - **Structured Fields:** 100–130x as fast as the Swift package that builds a value tree. The iterators build nothing.
 - **Allocations:** every per-message path allocates nothing after setup. Every `Allocations:` gate is 0: HTTP/1 heads,
   owned field stores, chunked bodies, content decoding with a reused decoder, HPACK and QPACK both ways, Structured
-  Fields.
-
-The instruction counts of head parsing have moved since these times were taken: up with changes in Bytes, back down with
-its later block loads (12–18% on most head rows), then 1.5–3% lower from another round of parsing work. Just after the
-block loads they were within 4% of the counts in the run behind these tables (501 K against 492 K for the 401 request
-heads), so the times above stand as measured.
-<!-- src: RESULTS.md, "2026-11-25: Bytes' block loads and cmeq matching" and "2026-12-06: the parsing plan"; saved baselines final-1 and bytesapi-after -->
+  Fields, WebSocket messages.
+<!-- src: RESULTS.md, "2026-12-27: every hot path against the fastest libraries"; ../HTTPComparison/RESULTS.md, "2026-12-27: after the pass over HTTPBytes" (heads against picohttpparser and llhttp: 714/222, 696/222, 1,080/369, 1,087/369, 1,624/587, 1,550/587, 2,498/921, 2,106/921) -->
 
 The client, on an M1 Max, in one process against nginx on loopback, CPU then wall time in ms (details under "In a real
 client: swurl"). Bold is the least CPU time.
@@ -63,14 +71,15 @@ client: swurl"). Bold is the least CPU time.
 | 100 MB down, TLS | **33.2, 66.3** | 46.4, 68.4 | 74.8, 67.8 | 63.5, 65.0 |
 | 100 MB up, plain HTTP/1.1 | **16.9, 17.1** | 22.5, 23.2 | 18.5, 15.4 | **17.1, 17.2** |
 
-swurl's CPU time is the least in every row of the full comparison, two of them ties. Its wall time is usually the least
+swurl's CPU time is the least in every row of the full comparison, two of them ties. A later run against Rust's clients counted instructions, and swurl
+needs fewer than the best of them in every row but one ("Against Rust's clients"). Its wall time is usually the least
 or level, but not in every row. The two rows of 100 MB down over TLS and the small requests are from before the changes in
 "TLS downloads in batches" and "Less work for a small request". A comparison of whole programs against brew's curl is under "Against curl, over many
 cases".
 
 ## What's in the package
 
-Six library products, about 20,800 lines of source, and 347 test functions in about 11,700 lines. Round 1 ended at
+Nine library products, about 25,100 lines of source, and 473 test functions in about 15,400 lines. Round 1 ended at
 13,300 lines and 207 tests, round 2 at about 16,900 and 264; the client connections, URL parsing (`HTTPURL`, which reads
 what people type and servers send, as curl does), and `Set-Cookie` parsing came after that:
 
@@ -80,6 +89,9 @@ what people type and servers send, as curl does), and `Set-Cookie` parsing came 
 | `HTTP1` | Streaming request and response head parsers, body framing (RFC 9112 §6.3), a chunked decoder that hands out slices, a chunked encoder, a head writer |
 | `HTTP2` | Every frame type, settings, CONTINUATION joining with a flood limit, HPACK decoder and encoder, cookie crumbs, RFC 9113 §8.2–8.3 field rules, `HTTP2ClientConnection` |
 | `HTTP3` | QUIC variable-length integers, frames with per-stream order and role rules, QPACK decoder and encoder (encoder and decoder streams, blocked streams, acknowledgments), `HTTP3ClientConnection` |
+| `WebSocket` | Both ends of a WebSocket connection (RFC 6455): the handshake over HTTP/1.1 or as a stream of HTTP/2, messages, masking, UTF-8 checks, control frames |
+| `WebSocketDeflate` | Its compression (RFC 7692), on BytesCompression |
+| `WebTransport` | A client's WebTransport session over HTTP/3: streams, datagrams, capsules, and limits |
 | `HTTPPayload` | Content codings gzip, deflate, br, and zstd on BytesCompression: decoding, stacked up to two, with a decoded-size limit, and encoding |
 | `HTTPBytesHTTPTypes` | Conversions to and from swift-http-types |
 
@@ -119,6 +131,43 @@ package, so the library never builds the C references or NIO, and only `HTTPByte
   Code importing both needs no module qualification, and `HTTPBytesHTTPTypes` converts between them.
 - **Errors carry no payloads.** `HTTP1Error` knows its status (400, 414, 431, 501, 505). `HPACKError` and `QPACKError`
   map to the RFC error codes. Nothing is boxed and no strings are built.
+
+### What Swift adds, and how it's kept away
+
+A parser in C passes pointers around and trusts itself. Written the usual way, the same parser in Swift would make an array or a string for each field and count references to them. These are
+the things that could cost something, and what the library does instead:
+
+| What could cost | What is done instead |
+|---|---|
+| A string or an array for each field | `RawSpan`s: an address and a length, into the bytes that were received or into a decoder's memory |
+| A delegate or a closure called for each event | `next(in:)` returns an enum, and the caller's `switch` is the loop. In the HTTP/1 parser it's inlined into that loop, so the parser's few numbers can stay in registers |
+| A bounds check for each byte read | One comparison of the offset with the count, then loads without checks. A debug build still asserts every one |
+| Copy-on-write and reference counts around state | `~Copyable` structs for what owns memory: the decoders, their tables, and both connections have one owner, and a `deinit` that frees |
+| An error in a box | Typed throws of small enums: at most a code or a number goes with them, never a string |
+| A large struct copied to answer a question | Connections are marked so that they are passed by address (below) |
+
+**The compiler checks how long a view is good for.** `next` is declared with what its result depends on. For the HTTP/2 connection that is the bytes it was given and the connection itself:
+
+```swift
+@_lifetime(copy bytes, &self)
+public mutating func next(in bytes: RawSpan, consumed: inout Int) throws(HTTP2Error) -> HTTP2ClientEvent
+```
+
+A field may be in the caller's receive buffer or in the decoder's table, and the next call may change the table. So while the event is in use, neither another call to `next` nor
+a receive into that buffer compiles. In C this is a sentence in the documentation, and the careful programmer copies the field to be safe. Here there's nothing to copy for, and the check costs
+nothing when the program runs.
+
+It also gives drivers their form: a function borrows the buffer, handles one event, and returns only numbers, how many bytes were consumed and whether more are needed. Then the borrow is over, and
+the buffer can be told.
+
+**Unsafe code is marked, and says why it's safe.** With strict memory safety on, every use of an unsafe operation must be written `unsafe`, and each has a comment beside it. In the HTTP/1 parser it's
+mainly three small functions: a byte, a word, and a slice, at offsets that were compared with the count before. The HPACK decoder has more, since it returns addresses in its own memory and makes spans of them again with a
+lifetime set by hand.
+
+**A copy that nobody wrote.** Swift 6.4 may call a method on a large `~Copyable` struct with a copy of all its bytes, if the struct is a class's property or a borrowed parameter. A connection of 7 KB was
+copied to answer `isEmpty`. One stored property of an existential type prevents it, because such a struct can't be loaded whole and its address is passed. `StaysInPlace` in Bytes is that property. It takes 40
+bytes, and is for structs of a few hundred bytes and up.
+<!-- src: Sources/HTTP1/HeadScanner.swift (byte, word, slice), ResponseParser.swift (next, @inline(always)), HTTP2/ClientConnection.swift (next's lifetime), HTTP2/HPACKDecoder.swift (HPACKField.init), HTTPBytes/FieldTables/DynamicFieldTable.swift; Package.swift; Bytes/Sources/Bytes/StaysInPlace.swift; swurl HTTP2Exchange.swift (readEvent) -->
 
 ## HTTP/1: a structural index walked with bit scans
 
@@ -164,10 +213,10 @@ here on, finding the end of a line is a shift and a count of zeros:
 ```swift
 mutating func nextStop(_ bytes: RawSpan, from start: Int) -> Int {
     let block = start & ~63
-    if block != blockStart || count > blockLimit { stops = Self.stopMask(bytes, block: block); … }
+    if block != blockStart { stops = …; blockStart = block }   // test 64 bytes
     let bits = stops &>> UInt64(start & 63)
-    if bits != 0 { return min(start &+ bits.trailingZeroBitCount, count) }
-    …   // no stop left in this block: a long line, followed out of line
+    if bits != 0 { return start &+ bits.trailingZeroBitCount }
+    …   // no stop left in this block: test the next one here, and follow a longer line out of line
 }
 ```
 
@@ -178,7 +227,7 @@ A field line then goes like this, with `Host`, which starts at byte 17:
    is over (byte 56 here).
 2. **Its name.** 16 bytes from byte 17 on are looked up in the table of token characters, 16 at once. The first that isn't one is
    byte 21, which has to be the colon. Nearly every name is shorter than 16, so this is one step without a loop.
-3. **Its value.** One space after the colon is skipped, and spaces at either end are trimmed with one comparison a byte. Nothing else in
+3. **Its value.** The colon and the space after it are compared as one 16-bit word. If the value's first and last bytes aren't spaces, as is usual, there's nothing to trim. Nothing else in
    the value is looked at: it has no control characters, because the line's end was the first one.
 4. **The next line** starts at the stop plus two.
 
@@ -234,7 +283,7 @@ target. Seven steps took request heads from 491 to 258 cycles each, against curs
    shift-right-insert packing, which takes 5% fewer instructions but 5–16% more cycles: the mask is on the walk's
    critical path, and `ld4` delivers 64 bytes in 2 cycles against 1.33 for four plain loads (`Tools/cpu-probe insn`).
 
-Per head, cycles (cycle harness):
+Per head, cycles (cycle harness), as they were then:
 
 | Corpus | HTTPBytes | cursed-http | picohttpparser | llhttp |
 |---|---|---|---|---|
@@ -245,7 +294,7 @@ Per head, cycles (cycle harness):
 | 20 fields of 128 B | **788** | 1,028 | 2,590 | 1,525 |
 | tiny requests (38 B) | 52 | **47** | 62 | 158 |
 
-The response gap is branch mispredictions. CPU Counters put 42% of HTTPBytes' cycles on top-1k responses in discarded
+Requests were ahead, and responses weren't until round 3 ("Heads: where a line crosses a block"). The response gap was branch mispredictions. CPU Counters put 42% of HTTPBytes' cycles on top-1k responses in discarded
 work, against cursed-http's 33%. 57% of those heads' bytes sit in lines of 256 bytes or more, and cursed-http's response
 parser classifies four blocks ahead, so a line crossing blocks takes no branch. Two batched versions were built here.
 Both cost more than they saved, because they classify past a short head's end and test long lines again.
@@ -274,7 +323,8 @@ Both cost more than they saved, because they classify past a short head's end an
   - A message with both Content-Length and Transfer-Encoding closes the connection.
 - **Chunked bodies** come from a cursor that returns slices of the input. Chunk data is never copied, and the slices go
   straight into the content decoder. Chunk extensions are parsed to their grammar, and extensions and trailers have
-  byte limits. A 1 MB body in 4 KB chunks takes 3.4 µs to frame.
+  byte limits. A size line that's the same as the last one is recognized by one comparison,
+  and a chunk of a steady size costs 7 to 8 cycles ("Chunk sizes: a guess is cheaper than a calculation").
 
 ## Field names: a perfect hash on two words
 
@@ -304,7 +354,9 @@ one-byte indexes: 3,000 lookups in 8.1 µs, against 634 µs for swift-http-types
 | encode 401 requests | **1,708 K, 89 µs** | 2,978 K, 244 µs | 3,281 K, 239 µs | 19 M, 1,422 µs |
 | encode 383 responses | **2,556 K, 143 µs** | 4,006 K, 359 µs | 4,801 K, 376 µs | 27 M, 1,940 µs |
 
-ls-hpack allocates 139–2,933 times per row, NIOHPACK 1,102–2,416 per decoding row. HTTPBytes allocates nothing.
+ls-hpack allocates 139–2,933 times per row, NIOHPACK 1,102–2,416 per decoding row. HTTPBytes allocates nothing. These rows are from round 1, and its encoding starts from HTTPBytes' own store of fields.
+Round 3 compared more libraries, and encoding from text.
+<!-- src: ../HTTPComparison/RESULTS.md, "HTTPBytes from text" -->
 
 - **Huffman decoding** uses a prototype winner: a 14-bit table where each entry decodes one or two symbols. Input past
   the end reads as ones, which is EOS's prefix, so the last symbols need no separate path. NUL, CR, and LF are flagged in
@@ -324,6 +376,30 @@ ls-hpack allocates 139–2,933 times per row, NIOHPACK 1,102–2,416 per decodin
 - **The indexing policy is nghttp2's.** `:path`, `content-length`, and date-like fields stay out of the table; short
   cookies and credentials are never indexed. Requests come out 15% smaller than ls-hpack's and NIOHPACK's, which index
   everything.
+
+### Where a decoded field lives
+
+HTTP/1's fields are in the receive buffer, as they were sent. HPACK's are compressed, so a decoded field can be in one of four places, and the view the caller gets looks the same for all of them:
+
+| How the field was sent | Where its bytes are | Copied |
+|---|---|---|
+| An index into the static table | constant data in the program | no |
+| An index into the dynamic table | the decoder's table | no, only when it was inserted |
+| A literal, as plain bytes | the field block | no |
+| A literal, Huffman coded | the decoder's scratch buffer | decoded into it |
+| A literal that's also added to the table | the table | once, into it |
+
+The memory is allocated with the decoder, once: the table's bytes, a ring of 16-byte descriptors, and a scratch buffer as large as the largest header list allowed. It's allocated again only if the setting for the table grows. Nothing is allocated for a
+block or a field.
+
+**The table's store is twice the table's size**, 8 KB for the usual 4,096 bytes. An entry that wouldn't fit before the end goes to the start, and leaves a gap. With twice the room there is always space for that, so an entry is never in two pieces,
+and it can be handed out as one span. The alternative is a ring in which any string may wrap, and then every reader needs a second case or a copy.
+
+**What is known about a field is kept with it.** The descriptor has the name's number among the known names and whether its characters are valid. A server that sends the same `content-type` in a thousand responses has it checked once.
+
+In the client connection a field block is first copied, whole, into a buffer of the connection's own. A block may come in several frames, and must be decoded in one piece. The copy also means that the caller's receive buffer
+is free again before the first field has been handed out.
+<!-- src: Sources/HTTP2/HPACKDecoder.swift (HPACKField, scratch, init, next), HTTPBytes/FieldTables/DynamicFieldTable.swift (Entry: 14 bytes, stride 16; byteCapacity; place), HTTP2/FieldBlockBuffer.swift, ClientConnectionFrames.swift (beginBlock) -->
 
 ## QPACK
 
@@ -369,7 +445,7 @@ are walked, never built. Items come out as views: strings and byte sequences as 
 decoding step on request, integers and decimals as values. Every case in the httpwg structured-field-tests passes: 1,607
 parse cases and 553 serialization cases. Parsing 1,000 seven-member dictionaries takes 196 µs against 22 ms for
 swift-http-structured-headers, which builds a Swift value tree. `HTTPPriority` (RFC 9218) reads `u=` and `i` in 23 ns a
-field.
+field, and in 42% fewer cycles since round 3 (50, from 86).
 
 ## Content codings
 
@@ -470,6 +546,8 @@ Every incremental parser now has a test fed a byte at a time with a time limit.
   Reviews of the HTTP/1.1, TLS 1.3, HTTP/2, HTTP/3, and QUIC work each found defects the authors' tests had missed, with
   a hostile peer built for the purpose. A review of the protocol race found two more, a busy `poll` loop and patience that
   a repeated packet renewed, with every test passing.
+- **Whole QUIC connections at random**, on a network that loses, delays, reorders, and doubles packets, with every count checked after each step. That came out of a review of the WebTransport client and the QUIC below it, which found
+  sessions that never woke again and a handshake that waited for itself ([how](../Bytes/NETWORKING.md#104-many-tasks-one-connection)).
 - **Fuzzing runs once under AddressSanitizer.** Millions of mutated QUIC packets had passed over an 8 MB over-read, since
   the bytes read were mapped.
 - **Against real peers.** The TLS 1.2 client was run against OpenSSL's `s_server`, every suite. On the internet, 45
@@ -513,6 +591,7 @@ Every incremental parser now has a test fed a byte at a time with a time limit.
 - **`Tools/cpu-probe insn`** gained `ld4` and four-register `ld1` rows, which settled the mask-packing choice.
 - **`BytesTLS` and `BytesQUIC`** came later: a TLS 1.3 and 1.2 client and a QUIC v1 client, both without I/O, which the
   client connections are driven over. TLS 1.2 and 1.3 sessions can be resumed, TLS 1.3's with early data over TCP and QUIC.
+- **`xor(repeating:from:)`:** a 4-byte key over any number of bytes, in place, while copying, or while finding out whether the result is ASCII: WebSocket's masking.
 - **`StaysInPlace`:** a member that keeps a large `~Copyable` structure from being copied to answer a question.
 
 ## Lessons worth keeping
@@ -550,6 +629,12 @@ Every incremental parser now has a test fed a byte at a time with a time limit.
 17. **"Readable" isn't "an answer".** A TLS ticket or a proxy's frame makes a socket readable, and a blocking receive
     then waits past every time limit. Wait for the layer above to have something, and check the clock before going round
     again.
+18. **Calculate what can't be predicted, and guess the rest.** A chain of dependent instructions costs its whole latency. A branch that's guessed right costs nothing, and what follows it
+    can begin.
+19. **Give each library the job that callers have.** The encoders looked fastest until everyone was given text.
+20. **A stored property whose type isn't frozen makes a layout unknown until run time.** One `ContinuousClock.Instant?` in `WebSocketConnection` put a call for metadata into every function that
+    touched it. All tests passed, and a gate on the machine code failed. A `Duration` is frozen, and is stored now.
+21. **Move a queue only once as much was taken out as is left.** Moving it whenever there's room moves a long queue for every frame if its reader is slow.
 
 ## Round 2: the open items, dates, and field values
 
@@ -562,7 +647,7 @@ responses 1–3% at every setting: our exact masks are cheap enough that windows
 more than they skip, and cursed-http's own response parser uses a per-head array of masks instead, a design round 1 had
 measured as too costly for requests here. Tiny heads given only their bytes turned out to be 8–11 cycles behind, not
 21, and not because of the copied partial block: building it from clamped overlapping loads changed nothing and grew
-the parse loop. Both gaps stay open, now with their causes narrowed.
+the parse loop. Both gaps stayed open, with their causes narrowed, until round 3 closed the one on responses.
 
 **Bodies as pipeline stages, and why a body is one stage.** The chunked coding and the content codings became Bytes
 `ByteTransform` stages. The review found the trap in composing them: a pipeline finishes when its last stage does, so
@@ -644,7 +729,7 @@ large ones cost almost no updates while still bounding what a server may send un
 REFUSED_STREAM, HTTP/3's H3_REQUEST_REJECTED, or a GOAWAY that leaves it out), or if doing it twice is the same as doing
 it once. A body that can't be read a second time is never sent again: a second try would upload nothing and succeed.
 
-In memory, on an M3 Ultra (under load; p50s, one connection kept over all iterations, both protocols from one run):
+In memory, on an M3 Ultra (under load; p50s, one connection kept over all iterations, both protocols from one run, all before round 3):
 
 | Row | HTTP/2 instructions, time | HTTP/3 instructions, time |
 |---|---|---|
@@ -664,6 +749,284 @@ On a socket, a synchronous driver of the HTTP/2 connection (body discarded, no T
 | 100 MiB up (curl reads it from a file first) | 285 M, 0.08 s | 879 M, 0.14 s |
 | 20,000 small GETs on one connection | 1,172 M, 0.48 s | 9,734 M, 1.95 s |
 
+### Receiving: from frames to events
+
+A driver of the HTTP/2 connection receives into one buffer, asks for events until there are no more, and drops what was consumed. This is the loop, without its error handling:
+
+```swift
+while true {
+    var consumed = 0
+    switch try connection.next(in: received.unread, consumed: &consumed) {
+    case .field(let stream, let field): …
+    case .data(let stream, let bytes): output.write(bytes)   // a slice of `received`
+    case .end(let stream): …
+    case .needsMore: …                                       // drop `consumed`, flush the output, receive again
+    …
+    }
+    received.consume(consumed)
+}
+```
+
+Most frames never become an event. The connection deals with them and goes on to the next:
+
+| Frame | What the connection does | What the caller sees |
+|---|---|---|
+| DATA | checks both windows and the `content-length` from the 9-byte header alone, before the payload has come | slices of its own buffer, as they arrive |
+| HEADERS, CONTINUATION | joins the pieces: 64 at most, and twice the header list limit in bytes | a status, then one field at a time |
+| WINDOW_UPDATE | adds to the stream's or the connection's window | nothing |
+| SETTINGS, PING | applies them, and queues the answer | nothing |
+| RST_STREAM | forgets the stream | a reset |
+| GOAWAY | takes no new streams | the last stream served, then a reset for each one past it |
+
+**A DATA frame needn't be whole.** Only its 9 bytes of header must be. A frame of 16 KB that comes in three receives is three events, and nothing waits. Every other frame must be complete, so the receive buffer needs room for one of the largest
+size, 16,393 bytes. swurl makes it at least twice that.
+
+**Window updates are counted, not sent for each frame.** The connection takes off what arrives, and when half the window is used it opens it fully again with one 13-byte frame. A gibibyte is 65,536 DATA frames of
+the usual size, and takes about 32 updates for the connection's window of 64 MiB and at most 64 for the stream's of 32 MiB. For a stream whose length is known, none is sent when what's left of the window covers the rest.
+
+**What a server can make it do is limited.** Answers waiting to be sent may take 16 KB: a server that sends PINGs and reads nothing loses the connection, with the error ENHANCE_YOUR_CALM. The same goes for 10,000 frames that carry nothing, unless data comes between them. A stream that was cancelled is
+remembered for a while, the last 16 of them, so that what was already on its way is skipped and still counted.
+**The usual frames have a short way.** More of a body, or a response's HEADERS in one frame, is recognized by its header, read at once, and is dealt with before any other question is asked. A frame of 16 KB takes 28 cycles to receive that way, and took 61
+before ("Do the usual thing first, whole").
+<!-- src: Sources/HTTP2/ClientConnection.swift (next, minimumReceiveCapacity), ClientConnectionFrames.swift (advance, receiveData, openWindow, receiveFrame, reply, abandon), ClientTypes.swift (defaults), FieldBlockBuffer.swift; swurl HTTP2Exchange.swift (startHTTP2). 2^30/2^14 = 65,536; 2^30/2^25 = 32; 2^30/2^24 = 64 -->
+
+### Sending: frames around bytes that stay put
+
+The connection has one buffer for all it has to say: requests' heads, frame headers, updates, answers. A body isn't in it. What is kept instead is a list of **splices**: so many bytes of the connection's own, then so many of the
+caller's. The driver sends one segment after another, each made of two spans, and says how many bytes the socket took.
+
+A POST of 40,000 bytes, to a server that takes frames of 16,384:
+
+| Step | The queue: its own bytes + the body's | Waiting |
+|---|---|--:|
+| `openStream`: a head of 70 bytes, frame header included | 70 | 70 |
+| `sendData(40,000)`: three frames, each with a header of 9 bytes | 79 + 16,384, 9 + 16,384, 9 + 7,232 | 40,097 |
+| A PING arrives, and its answer is queued | …, 17 | 40,114 |
+| The socket takes 30,000 bytes: `didSend(30,000)` returns 29,912, the body's share | 0 + 2,856, 9 + 7,232, 17 | 10,114 |
+| It takes the rest | none | 0 |
+
+The head's size is an example. The rest follows from the protocol.
+
+- **The body is never copied here.** The caller keeps it where it is until `didSend` has counted it. The first segment has the head and the first frame's header together, since they are next to each other in the buffer.
+- **A frame that was begun is finished**, even if the stream is cancelled meanwhile. Otherwise the server would read the next frame's header as part of this one's payload.
+- **There are at most 16 frames in the queue**, 256 KiB of the usual size, which is about what a socket takes. The list is an `InlineArray` in the connection, so it's never allocated. A server that allows larger frames gets them up to 256 KiB: an answer has to wait behind a frame that has begun.
+- **The windows are used up when a frame is queued.** `sendData` returns how much it framed. If that's less than it was asked for and the queue is empty, a window is shut, and the thing to do is receive.
+- **Heads are encoded in place.** A string is never written longer than it is, and an integer has a largest size. So the room is made once, the block is written into it, and the frame's header is filled in before it afterwards.
+<!-- src: Sources/HTTP2/ClientConnection.swift (Splice, maximumSplices, maximumDataFrameSize, openStream, sendData, segment, didSend), ClientConnectionFrames.swift (append, appendHeaders). Figures computed: 70+9+16384, 9+16384, 9+7232, 17 = 40,114; after 30,000: 2,856 / 7,241 / 17 -->
+
+### HTTP/3: the same, stream by stream
+
+In HTTP/3 the streams are QUIC's, so there are more places where bytes can wait, and fewer rules about them:
+
+- **Each stream has its own output.** `nextSegment` gives the control stream first, then QPACK's two, then the requests'. A stream whose send buffer is full is passed over until QUIC says it has room. It holds up no other stream.
+- **There are no windows here.** Flow control is QUIC's. A DATA frame may be of any length, so a large upload needs few frame headers.
+- **A frame's type and length can be cut anywhere.** They are two variable-length integers, 16 bytes at most. If they don't end in what has come, they're collected in 16 bytes inside the stream's state, and the caller's bytes are used up as always.
+- **A field section is copied into its stream's own buffer** as it arrives, since several responses can be in the middle of their heads at once. HTTP/2 needs only one such buffer: there a head can't be interrupted.
+- **A stream's memory outlives it.** Each has a buffer of 1 KB for fields and one of 512 bytes to send from. When the request is over the slot is marked free, and the next request takes it with its buffers. A connection allocates for the most requests it has had at once, not for each.
+<!-- src: Sources/HTTP3/ClientConnection.swift (Output, Stream, nextSegment, sendData, didBecomeWritable), ClientConnectionFrames.swift (HTTP3PartialHeader, advanceRequest, takeSlot) -->
+
+## WebSocket
+
+A WebSocket begins as an HTTP request that asks to upgrade. After that, both ends send messages of text or bytes on the connection whenever they like. The module `WebSocket` has both
+ends of it (RFC 6455), without I/O as the other connections are: `WebSocketClientHandshake` and `WebSocketServerHandshake` for the upgrade, then `WebSocketConnection`.
+
+Each message has a header of 2 to 14 bytes: its kind, its length, and from a client a **mask**, a key of four random bytes that every byte of the payload is XORed with. The mask protects old proxies, which might take a
+payload for a request. A server has to undo it, so on that side every byte is touched.
+
+### Receiving
+
+```swift
+switch try connection.next(in: &bytes) {
+case .message(let part): …      // `part.bytes`, where they lie in the buffer
+case .ping, .pong: break        // answered already
+case .close(let code): …
+case .needsMore: …              // all of `bytes` is used: receive again
+}
+```
+
+- **A whole message is found by one small check**, inlined into the caller: first byte, length, and whether the end is here. The event is a slice of the buffer. For a client that is
+  36 to 75 instructions for binary messages from 16 bytes to 16 KB, since nothing reads the payload.
+- **Nothing has to be given twice.** The connection uses up all that it's given. Half a header (16 bytes of room) or part of a ping (125 at most) it keeps itself. So the caller's
+  buffer can be of any size, and is empty after each round.
+- **A server unmasks in place.** Bytes' `xor(repeating:from:)` takes 256 bytes a step. Up to 128 bytes it uses vectors from both ends that overlap in the middle, with no loop. From 2 KB
+  on its stores are aligned. For payloads that begin anywhere, that took 37% off the loop's time at 16 KB and 27% at 1 MB, for nearly the same instructions.
+- **Text is checked in the same pass.** Text has to be valid UTF-8, and most of it is ASCII, which is always valid. Above 64 bytes the unmasking loop also ORs all bytes together, and if no top bit was set, there's nothing
+  more to check. From 1 KB on that takes more instructions but no more time. Other text is then validated as UTF-8. Text that comes in pieces may have a character cut in two, so its first bytes are carried over to the next piece.
+
+### Sending
+
+- **A short message is one path without a call.** Its header, mask included, is one number written with one store, and the payload is copied behind it and masked on the way. That's 73 instructions for 16 bytes.
+- **Keys are made many at a time.** They must be unpredictable, and the system's generator, `arc4random_buf`, takes 1.2 ns for each even when asked for 1,024 at once. So it's asked only for one AES key of 16 bytes a batch, and AES in counter mode makes the
+  batch from that: 64 masking keys for a start, 1,024 for a client that sends much. They're as unpredictable, for two instructions a key instead of fourteen. A message of 16 bytes went from 4.1 to 3.5 ns.
+- **Everything waits in one queue**, so many small messages go out in one `send`. A server can leave a large payload where it is (`sendInPlace`), and then the queue holds the header and a note of the length, and `sendmsg` can take
+  the two from where they are, as with HTTP/2's bodies.
+
+### Against the fastest libraries
+
+Seven others: uWebSockets in C++; sockudo-ws, fastwebsockets, tungstenite, and tokio-websockets in Rust; SwiftNIO; and Node's `ws`. First in memory, without a connection. ns a message on an M1 Max, the best of five rounds in
+turn, with little else running:
+
+| ns a message | Size | HTTPBytes | uWebSockets | sockudo-ws | fastwebsockets | tokio-websockets | ws (Node) |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| Client receives, binary | 125 B | 4.9 | **3.3** | 21.5 | 26.6 | 22.6 | 107 |
+|  | 16 KB | **5.7** | 7.8 | 23.1 | 425 | 378 | 202 |
+| Client receives, text | 125 B | **5.5** | 8.9 | 21.7 | 29.8 | 27.1 | 123 |
+|  | 16 KB | **195** | 489 | 210 | 589 | 456 | 475 |
+| Server receives, binary | 125 B | 6.9 | **5.7** | 23.5 | 32.7 | 30.1 | 175 |
+|  | 16 KB | **306** | 349 | 320 | 720 | 642 | 608 |
+| Server receives, text | 125 B | **6.5** | 9.9 | 27.3 | 39.8 | 36.7 | 194 |
+|  | 16 KB | **309** | 840 | 457 | 855 | 783 | 782 |
+| Client sends | 16 B | **3.3** | 9.6 | 4.8 | 51.3 | 125 | 86.0 |
+|  | 1 KB | **23.0** | 403 | 25.5 | 110 | 176 | 151 |
+|  | 16 KB | **299** | 7,442 | 337 | 756 | 678 | 718 |
+|  | 1 MB | 24.4 K | 528.3 K | 29.0 K | 52.5 K | 36.4 K | **19.5 K** |
+| Server sends | 16 B | **2.4** | 3.1 | 5.0 | 11.5 | 18.6 | 64.2 |
+|  | 125 B | 4.1 | **2.8** | 5.4 | 12.3 | 18.7 | 59.0 |
+|  | 16 KB | 205 | 214 | 222 | 202 | **15.8** | 63.6 |
+
+Of 40 such rows HTTPBytes is the fastest in 22, one of them level with `ws`. (tungstenite is the fastest in none that's shown, and SwiftNIO was measured only over sockets.) Where others are ahead:
+
+- **uWebSockets reads short frames faster**, by up to 2.2 ns, though mostly with more instructions. It doesn't check that a client's frames are masked and a server's aren't, nor that a length is as short as it can be, both of which the RFC
+  demands. It also wants a buffer with room before and after the bytes, and writes there.
+- **It frames a server's 125 bytes and 1 KB faster**, into memory that the caller has made sure of. HTTPBytes' queue grows, has a limit, and keeps what was sent only in part.
+- **tokio-websockets sends large payloads without copying them.** It's given a buffer with a reference count and keeps it. Here that's `sendInPlace`, which these rows don't measure.
+- **`ws` masks a client's 1 MB 20% faster**, in Node's native code. At 0.15 instructions a byte HTTPBytes waits for memory there. Why it waits longer isn't known.
+
+No message allocates anything once the queue and the keys are there.
+
+### Over sockets, in swurl
+
+swurl's library has three ways to use the module. `WebSocketClient` is one connection, by calls that wait. `AsyncWebSocket` is the same for tasks. `WebSocketLoop` runs thousands on one thread, as a client or a server, and calls
+a handler for each message. Over TLS, the first two can also have the WebSocket as a stream of HTTP/2 or HTTP/3 (below). (The command line doesn't open `ws:` URLs, as it leaves out curl's other protocols.)
+
+Servers with one thread, and what a message costs them in processor time:
+
+| Server | 16 B, one at a time, µs | 16 B, 64 in flight, ns | System calls for it | 16 B, 1,000 connections, µs | 1 MB, µs | An idle connection, KB |
+|---|--:|--:|--:|--:|--:|--:|
+| swurl's loop | **7.2** | **139** | 0.05 | **4.3** | **199** | 3.5 |
+| uWebSockets | **7.2** | 140 | 0.05 | 4.4 | 225 | **0.3** |
+| fastwebsockets | 8.6 | 2,248 | 1.05 | 4.7 | 208 | 22.9 |
+| tokio-websockets | 8.9 | 2,301 | 1.05 | 4.5 | 218 | 23.2 |
+| tokio-tungstenite | 10.6 | 234 | 0.05 | 7.7 | 246 | 144.0 |
+| sockudo-ws | 9.5 | 248 | 0.07 | 5.0 | 220 | 48.7 |
+| SwiftNIO | 11.9 | 1,060 | 0.05 | 6.7 | 1,771 | 5.6 |
+| ws (Node) | 17.5 | 3,607 | 1.05 | 8.7 | 529 | 22.0 |
+| a server that only echoes bytes | 6.7 | 119 | 0.05 | 4.3 |  |  |
+
+Clients, against uWebSockets:
+
+| Client | 16 B, one at a time, µs | System calls for it | 16 B, 64 in flight, ns | 1 MB, µs |
+|---|--:|--:|--:|--:|
+| swurl, blocking | **7.3** | 2 | 156 | **205** |
+| swurl's loop | 7.9 | 3 | **149** | 213 |
+| fastwebsockets | 9.4 | 3 | 2,551 | 237 |
+| tokio-websockets | 9.7 | 3 | 2,844 | 234 |
+| tokio-tungstenite | 11.4 | 3 | 285 | 242 |
+| libcurl | 9.3 | 4 | 2,636 | 362 |
+| SwiftNIO | 12.0 | 3 | 1,119 | 1,837 |
+| ws (Node) | 17.5 | 4 | 3,934 | 623 |
+| Node's own | 18.8 | 4 | 4,061 | 2,052 |
+| URLSession | 61.9 | 21 | 46,605 | 1,393 |
+
+- **Most of a single small message is the kernel's.** A server that sends back whatever comes without looking at it takes 6.7 µs. swurl's loop, with everything a WebSocket needs, takes 7.2, as uWebSockets does. All that's left to save is calls.
+- **The blocking client has one call fewer.** It waits in `recv` itself, where an event loop asks `kevent` first. For a large message it asks once for all that's missing, with `MSG_WAITALL`: 4 calls for 1 MB, and 14 or more
+  in the others.
+- **With many messages in flight, one call carries dozens.** What the messages of one receive are answered goes out in one send. fastwebsockets writes each frame by itself, which is a call a message, and 16 times the time.
+- **One receive buffer serves all connections.** Messages are handed over where they lie in it, and only a frame that isn't all there gets memory of its own. An idle connection takes 3.5 KB: 896 bytes are the connection, and the
+  rest is the loop's. uWebSockets does with 0.3 KB, the other six need 6 to 144.
+- **A large message goes back from where it was received.** From 16 KB on the loop gives the payload's own place to the send, so an echo of 1 MB costs 199 µs, the least of all.
+
+Inside TLS 1.3, swurl's clients are ahead as well: 9.1 µs for a small message, where the best of the others takes 11.2, and 604 µs for 1 MB, where it takes 776.
+
+swurl's own weak spots are there as well. A thousand client connections on the loop take 7.6 MB, and SwiftNIO's 4. It was 23 while each kept the buffer of its handshake.
+
+### Compression
+
+`WebSocketDeflate` compresses messages with DEFLATE (permessage-deflate, RFC 7692), if both ends agree on it in the handshake. Each side may keep what it has seen before, so that a message can refer to
+earlier ones: smaller messages, for up to 92 KB to send and 41 KB to receive for each connection. A server with many clients can do without (`withoutHistory`). Messages under 64 bytes go as they are.
+
+It's off unless it's asked for. If an attacker can choose part of a message that also has a secret in it, the compressed size tells something about the secret, encrypted or not. Its speed hasn't been measured yet.
+
+### Conformance
+
+Autobahn's test suite has 517 cases, 216 of them for compression. The client and the loop pass 512 each, and none fails. Two are "non-strict": wrong text in the second piece of a frame is refused when the
+frame is whole, not at the piece. Three judge nothing. The suite found what no test here had: after one large frame, a client could ask the system for as many bytes again, which nobody was going to send, and
+wait for ever.
+
+### What a peer can't do
+
+A message may have 16 MB unless the program says otherwise, checked when its header has come, and again as a compressed one is opened. Pings, pongs, and empty fragments cost the sender nothing and the receiver work, so 1,000 of them are
+allowed. 64 bytes of real data earn one back, and so does a tenth of a second, if the program tells the connection the time. Every ping is answered, but only 2 KB of answers may wait to be sent. After that only the latest is kept, so a peer that sends pings and never reads costs no more memory.
+
+### WebSocket over HTTP/2, and WebTransport
+
+**A WebSocket can be one stream of an HTTP/2 connection** (RFC 8441). `openTunnel` sends a CONNECT that names another protocol, if the server's settings allow it, and the stream's data is that protocol's. swurl can offer it, but
+doesn't unless told to: a single WebSocket gains nothing from it, and a server that doesn't take it costs a second connection.
+
+**Or one of HTTP/3** (RFC 9220), also only if asked for. swurl then tries QUIC and TCP at a moment's distance, and the first to answer has the WebSocket. To the code above, the stream looks like a socket: it has `recv` and `send`, with `errno`. But two things
+are different below it. A stream may have to receive before there's room to send, and QUIC has work to do when nothing comes, such as sending a lost packet again. So every wait goes through one function that knows the connection's next time. And a server gets its acknowledgements even while no task receives: with `AsyncWebSocket`, the thread that waits for all sockets sees to it. `WebSocketLoop` takes none over HTTP/3.
+
+**WebTransport** gives a program QUIC's streams and datagrams inside an HTTP/3 connection: many messages at once, where one that's lost doesn't hold up the others. The module `WebTransport` is a client's session, without
+I/O, by the draft that's to become its RFC and some older ones. The session's own bytes are few: a stream begins with a few that say whose it is, a datagram with one number, and limits and the end are sent on the
+CONNECT stream. The data itself never passes through the module. It goes from QUIC's memory to the program.
+
+swurl's library has the connections for it: `WebTransportClient`, by calls that wait, and `AsyncWebTransport`, for tasks.
+
+```swift
+let session = try await AsyncWebTransport.connect(to: "https://example.com/game")
+try await session.sendDatagram(position)            // arrives whole or not at all
+let stream = try await session.openStream()
+try await stream.write(request, isLast: true)
+let answer = try await stream.readToEnd()
+```
+
+Any number of tasks may use one session. How they share it without a thread each is in [Fast Networking in Swift](../Bytes/NETWORKING.md#104-many-tasks-one-connection).
+
+The module's own cost on an M1 Max, for a datagram or a stream of 1,000 bytes, without QUIC's work or any system call:
+
+| Work | ns | Instructions |
+|---|--:|--:|
+| A datagram received | 2.4 | 36 |
+| A datagram sent | 21 | 239 |
+| A stream opened, with a write and an end | 8.0 | 185 |
+| A stream accepted, with a read and an end | 45 | 886 |
+
+Nothing is allocated once warm. 
+### Against other WebTransport clients
+
+swurl's two clients against web-transport-quinn and wtransport, both in Rust on quinn; a package for Node on quiche; and Chrome 159. The server is web-transport-quinn's. What each piece of work costs the client in CPU time, on an M1 Max, the best of two rounds with little else running:
+
+| CPU time, µs | swurl, blocking | swurl, tasks | web-transport-quinn | wtransport | Node | Chrome |
+|---|--:|--:|--:|--:|--:|--:|
+| A session, on a new connection | **771** | 1,022 | 935 | 1,571 | 1,663 | 4,652 |
+| 32 B there and back: a datagram | **9.7** | 18.2 | 26.8 | 32.9 | 52.7 | 76.8 |
+| … on a new stream each | **11.5** | 19.1 | 26.8 | 26.6 | 143 | 206 |
+| … on one stream | **9.0** | 17.0 | 28.1 | 22.3 | 47.1 | 67.9 |
+| 1 KB echoed, a stream each, 100 at a time | **9.4** | 36.1 | 29.5 | 29.1 | 118 | 163 |
+| 1 KB received, one stream | **1.1** | 1.9 | 10.6 | 10.7 | 16.6 | 3.9 |
+| 1 KB received, 100 streams | **1.1** | 5.5 | 10.9 | 10.9 | 17.5 | 8.0 |
+| 1 KB sent, one stream | **2.0** | 2.1 | 8.6 | 8.7 | 14.9 | 10.8 |
+| 1 KB sent, 100 streams | **2.4** | 3.3 | 9.0 | 9.0 | 16.2 | 11.3 |
+| A datagram of 1,000 B received | **1.8** | 2.6 | 15.1 | 17.5 | 24.7 | 15.8 |
+| A datagram of 1,000 B sent | **3.0** | 3.4 | 12.7 | 11.7 | 38.8 | 44.5 |
+
+With a server in Go, webtransport-go, the blocking client is the cheapest in every row again. Go's own client takes 1.5 times its CPU time for a session, and 2.7 to 13 times for the rest.
+
+- **Compare the CPU time, not the clock.** By the clock swurl downloads at 319 MB/s, Chrome at 215, and the others at 14 to 16. Most of that is macOS: over loopback it's slow to deliver to a UDP socket that isn't connected to its sender. swurl and Chrome connect theirs. The servers don't, and so
+  nobody uploads faster than 35 MB/s.
+- **swurl lost no datagram** in either direction. The Rust clients lost up to 19%, and the package for Node most of those it sent.
+- **Tasks cost 1.0 to 5 times as much as calls that wait**: a hop between threads for each trip, and the session's lock for each operation.
+
+**Where others are ahead:**
+
+- **Sessions opened in a second:** 213, and web-transport-quinn opens 368. With the server in Go it's 285 to webtransport-go's 619. swurl uses less CPU time for one, but waits longer, and for what isn't traced yet. One difference is that swurl makes, connects, and closes a UDP socket for each session, where web-transport-quinn has one for all.
+- **A session for tasks** takes 1,022 µs of CPU time to web-transport-quinn's 935, since the handshake gets a thread of its own.
+- **100 streams at once with tasks** take 36 µs a stream to 29 for the Rust clients, though with 40% fewer instructions. The tasks wait for one lock.
+- **Uploads on 100 streams** take 23 to 29 MB of memory, and the Rust clients' 9 to 10. Why isn't traced yet.
+
+These servers speak older drafts than the newest one, 17. The client's side of that has only been tested against this repository's own code.
+<!-- src: RESULTS.md, "2026-12-27: WebSocket beside sockudo-ws and fastwebsockets", "2026-12-27: tunnels reviewed, and WebTransport's session"; ../WebSocketComparison/RESULTS.md; LESSONS.md, "WebSocket's frames and masks"; Sources/WebSocket: Connection.swift (WholeFrame, next, unmask, header, countIdleFrame), ConnectionOutput.swift (send, sendInPlace, queuePong), MaskingKeys.swift, StreamedUTF8.swift, Types.swift (WebSocketOptions); Sources/WebSocketDeflate; Sources/WebTransport/Session.swift; ../swurl/ARCHITECTURE.md, "WebSockets and WebTransport"; ../swurl/Sources/SwurlCore/WebTransport; ../swurl/Sources/SwurlCore/WebSockets/HTTP3Tunnel.swift; ../WebTransportComparison/RESULTS.md, README.md, PEERS.md; Sources/HTTP2/ClientConnection.swift (openTunnel); ../swurl/Sources/SwurlCore/WebSockets (WebSocketClient receiveMore, WebSocketLoop hear, WebSocketConnecting offersHTTP2); Bytes/Sources/Bytes/Masking.swift; Bytes/Benchmarks/RESULTS.md, "WebSocket's masks: a repeating four-byte key" -->
+
 ## QUIC, as far as HTTP/3 needs it
 
 `BytesQUIC` is a QUIC v1 client with no I/O and no clock but the one it's given: packets, streams, loss, and congestion,
@@ -681,11 +1044,27 @@ No mallocs and no system calls for packets, gated.
 
 **On a socket the number of datagrams is what counts.** macOS has no public call that sends or receives several, but it has
 private ones, `recvmsg_x` and `sendmsg_x`, which swurl now looks up when it runs and uses both ways ("HTTP/3, one at a
-time and many", below). Where they're missing or refused, it sends and receives one datagram a call. The figures that
+time and many", below; [The system calls underneath](#the-system-calls-underneath) says what each call does). Where they're missing or refused, it sends and receives one datagram a call. The figures that
 follow were measured before that, with one call a datagram.
 On the M3 Ultra, path MTU discovery (RFC 8899) took a 20 MB upload from 18,401 sends to 15,080 (curl's ngtcp2 makes
 15,070) and its system time from 0.11 s to 0.06 s. With the 9,216 bytes that the loopback interface takes it's about 2,360
 sends and 0.01 s. Probing begins only when 32 KB are left to send, so a small request never pays for it.
+
+**Many small streams.** Every HTTP/3 request is a stream, so with many small requests at once the streams themselves are the work. BytesQUIC now finds a stream with a hash table of
+its ID, keeps queues of the streams that have something to send where it used to look through all of them for each packet, and starts a stream with 1 KB of memory
+from a pool where it was 16 KB. One thousand streams of 90 bytes, AES-128-GCM, in memory on an M1 Max with other builds running, so instructions only:
+
+| | Before | After |
+|---|---|---|
+| Receive, 11 at a time | 2,308 K | 2,179 K |
+| Receive, all at once | 7,503 K | 2,039 K |
+| Send, 10 at a time | 2,478 K | 2,474 K |
+| Send, all at once | 4,593 K | 2,062 K |
+| Mallocs, all at once, both ways | 744 | 0 |
+
+These are QUIC's streams alone, without HTTP/3 on them. How it works is in
+[Fast Networking in Swift, §9.6](../Bytes/NETWORKING.md#96-a-stream-for-each-message).
+<!-- src: Bytes/Benchmarks/RESULTS.md, "2026-12-27: a stream a message, datagrams, reliable resets" -->
 
 **Skipped packet numbers.** A server that acknowledges packets it can't have received makes a client send faster than the
 network allows (RFC 9000, 21.4). So a 1-RTT packet number is left out now and then, and an ACK frame that covers it is a
@@ -715,11 +1094,62 @@ The parsers and connections above have no I/O. swurl's client puts them on socke
 is the way a request and its response take through all of them. [Fast networking in Swift](../Bytes/NETWORKING.md)
 describes those layers for themselves.
 
+### The system calls underneath
+
+A program reaches the network by asking the kernel. Such a request is a system call, and it costs far more than a call within the program, so the sections below count them. In Swift each is a direct call of a C function,
+which takes a *descriptor* (the number of a socket or file), and the address and size of some memory. It returns a count, or -1 with the reason in `errno`. The addresses come from spans, inside a closure that keeps the memory in place until the call returns. The kernel copies what it
+needs before that and keeps no address, so nothing is allocated or converted around a call.
+
+These are the ones this document names:
+
+| Call | What it does | How swurl makes it |
+|---|---|---|
+| `socket` | Makes a socket, for TCP or UDP, and returns its descriptor | The number goes into the connection, which closes it in its `deinit` |
+| `connect` | For TCP, makes the connection. For UDP it sends nothing, and only fixes the other end | With one address and no time limit it blocks until the server has answered. Otherwise the sockets don't block, several addresses race, and one `poll` waits for all of them |
+| `send` | Copies bytes into the socket's buffer in the kernel, which sends them when it can | From a span: a request's head, or a batch of TLS records. The flag `MSG_NOSIGNAL` keeps a server that has gone from ending the program |
+| `sendmsg` | The same for a list of pieces, gathered in one call | The list for a head and a body is a tuple of two `iovec`s (an address and a length each) on the stack |
+| `sendfile` | Sends part of a file. The kernel reads it, and the bytes never enter the program | For uploads without TLS. The length is passed by address, and comes back as what was sent |
+| `recv` | Copies what has arrived into a buffer. 0 means that the server has finished sending | Straight into the free end of a `ByteBuffer`, which learns how many bytes are new |
+| `write`, `writev` | Write one piece, or a list of pieces, to a file, pipe, or terminal | The output's list has room for 64 slices of the receive buffer and is part of the output itself. With only one slice it's a `write` |
+| `recvmsg_x`, `sendmsg_x` | Receive or send many datagrams in one call. macOS has them, but in no public header | Looked up by name once. The arrays they take are made with the batch and used again |
+| `poll` | Waits until one of a few descriptors is ready, or a time in milliseconds has passed | For a transfer on its own, when it has a time limit or two things to wait for |
+| `kevent` | Tells a *kqueue*, the kernel's list of what a program wants to hear about, what to add, and waits for events, in one call | For many transfers in one loop, and to wait for a certain number of bytes (`NOTE_LOWAT`), which `poll` can't |
+| `setsockopt` | Sets one option of a socket, such as `SO_SNDBUF`, the size of the kernel's buffer for sending | Through a function that takes an `Int32`, the size that these options have in C |
+
+Two results aren't failures. `EINTR` means that a signal came first, and the call is made again. `EAGAIN` means that nothing has arrived yet or that the socket is full, and the client waits.
+
+Traces and profiles show `send` as `sendto` and `recv` as `recvfrom`, the system calls under those C functions, and so do the figures here that come from them.
+[Fast networking in Swift](../Bytes/NETWORKING.md#22-what-a-system-call-is-seen-from-swift) goes further into each, with the code.
+<!-- src: swurl Connection.swift, ConnectionRace.swift, QUICSession.swift, SwurlCommand/Output.swift; BytesSockets; swurl/RESULTS.md for the traced names -->
+
 ### A small request
 
 `socket`, `connect`, `send`, `recv`, `write`: five calls, and with TLS a `send` and a `recv` or two more for the handshake, whose last
-message leaves together with the request. The head is written into one buffer that the client keeps. The response's head is parsed in
+message leaves together with the request. Around them are a few that every connection has once: the lookup of the server's name, options for a server on another machine (probes that notice when it has
+gone), and `close` at the end. A second request on the same connection needs only the last three of the five. The head is written into one buffer that the client keeps. The response's head is parsed in
 the receive buffer, and the body's bytes, which usually came with it, are written from there.
+
+### One response, receive by receive
+
+A small chunked response that comes in three pieces, on a connection without TLS. Chunked is the hardest of the framings, since the program can't know what a byte is before it has read the ones before it.
+
+| Step | What the parser does | Unread bytes | Handed to the output |
+|---|---|---|---|
+| `recv` brings 61 bytes | gives the status line and `Content-Type`. The next line isn't whole: it notes that the line starts at 43, its colon is at 60, and it has been read up to 61 | 0 to 61 | |
+| `recv` brings 21, behind them | goes on at 61. Gives `Transfer-Encoding: chunked`, then the head's end at 73 | 73 to 82 | |
+| | the chunk's size line is 73 to 76, its data 76 to 82 | none | `Hello `, bytes 76 to 82 |
+| The output is written | | none | |
+| `recv` brings 17, at the front again | the end of the last chunk, a size line, data, the last chunk, the empty trailer section | none | `world`, bytes 5 to 10 |
+| The output is written | the response is over, and the connection can take the next request | none | |
+
+- **A part of a line isn't read twice.** The parser keeps offsets: where the line starts, how far it was checked, where its colon is. It doesn't keep the bytes, so they must stay, and they do, because a head is consumed only once it's whole.
+- **Consumed bytes stay readable until the next receive.** That's why the body can be handed on as a slice and consumed at once. The third receive then writes over the head and the first chunk. So the output is written first.
+- **The head is never collected anywhere else.** If it doesn't fit, the buffer is doubled, after a flush. The few fields that matter later, such as `Location`, are copied into arrays that are kept from one response to the next.
+- **Pieces go out together.** When one receive brings many chunks, their slices are gathered and leave in one `writev`. [Fast networking in Swift](../Bytes/NETWORKING.md#52-from-the-socket-to-the-output) has the details.
+
+The state that makes this work is small. The scanner for heads is six words: the block's offset and its mask, how far the mask is good for, and the three numbers of a line that was cut. The chunk decoder keeps its phase, the bytes left in the chunk, and
+what its limits have counted.
+<!-- src: swurl/Sources/SwurlCore/ResponseReader.swift (process, processAvailable, readHead, readChunks, observe), Sources/HTTP1/HeadScanner.swift (stored properties, exactFieldLine, rememberFieldLine), ChunkedDecoder.swift (next, stored properties), Bytes Buffers.swift (consume); swurl/Sources/SwurlCommand/Output.swift (collect). Offsets computed from the response's text, 99 bytes, cut at 61 and 82 -->
 
 ### A large response, buffer by buffer
 
@@ -742,6 +1172,21 @@ millisecond's worth of bytes is there, but only for bytes that must come: the re
 already passed 1 MB. That is something only the HTTP layer knows, so the reader tells the connection how much is still
 expected. Over HTTP/3 the wait is for as many datagrams as one acknowledgement covers.
 
+### Three loops, one reader
+
+What differs between the protocols is where the bytes wait, and when the output has to be flushed:
+
+| | Bytes wait in | Consumed | The output is flushed |
+|---|---|---|---|
+| HTTP/1.1 | the receive buffer | a head whole, a body as it's handed on | after all that a receive has brought |
+| HTTP/2 | the receive buffer, all streams mixed | event by event | after a head, and after all that a receive has brought |
+| HTTP/3 | a ring for each stream | event by event | after a head, and before each piece is given back to QUIC |
+
+With HTTP/2 one receive of 256 KB can hold fifteen DATA frames of the usual size. Their payloads are not next to each other, since there's a frame header between any two. They become entries in the list for one `writev`, and the headers are simply not in the list.
+
+In HTTP/3 a stream's bytes are next to each other already: QUIC has put them into the ring in order. Once they're given back, QUIC may write there again. So the flush comes first, and it comes more often. A ring's
+unread bytes can be in two pieces, at its end and at its beginning, and a frame can lie across the two. The connection takes input cut anywhere, so this needs no case of its own.
+
 ### A large request
 
 | | The body comes from | On its way | Calls |
@@ -756,6 +1201,50 @@ two programs that both only write wait for each other for ever.
 
 With HTTP/2, an upload can also be stopped by a shut flow-control window. Then the thing to wait for is something to *receive*, a WINDOW_UPDATE, and
 not room in the socket.
+
+### Whose memory it is
+
+This is the memory between the socket and the output, with who owns it and how long it lasts:
+
+| Memory | Size | Made | Then |
+|---|---|---|---|
+| The receive buffer | 16 KB, up to 256 KB for a large response | with the connection | reused; doubled for a head that doesn't fit |
+| The request's head | 512 bytes and twice the URL | with the first request | emptied and reused; grows if a request needs more |
+| HTTP/2: what's to be sent | 4 KB | with the connection | grows to the largest heads |
+| HTTP/2: the field block | none | with the first block | grows to the largest one |
+| HPACK's table | twice the setting: 8 KB | with the decoder | never grows by itself |
+| HPACK's strings | the header list limit: 300 KB | with the decoder | the same |
+| HTTP/3: a request's buffers | 1 KB and 512 bytes | with the first request in that place | kept for the next one |
+| Owned fields (`HTTPFieldStore`) | three arrays | when first used | emptied and reused |
+| A decompressor and its output | 256 KB of output | with the first compressed body | reset for the next one |
+
+Three rules stand behind it:
+
+1. **Memory belongs to the connection or the client, not to the request.** The first request pays, and later ones find buffers of the right size.
+2. **A size comes from what is needed, not from what is claimed.** A `Content-Length` of a terabyte allocates nothing: it's only a number to count down. Limits hold for what must be collected, which is heads, trailers, and chunk extensions.
+3. **What is rare is made late.** Someone who never asks for compression never makes a decompressor.
+
+One thing is copied more often than it must be: swurl writes every request's head as text first, as HTTP/1.1 would send it, because that's what `-v` shows. For HTTP/2 and HTTP/3 the fields are then found in that text, put into an
+`HTTPFieldStore`, and encoded from there. A few hundred bytes are moved twice, and in return one piece of code decides what a request says.
+<!-- src: swurl Connection.swift (initialCapacity), Client.swift (prepareToReceiveMore), RequestHead.swift (write), HTTP2Exchange.swift (openStream, StreamedRequestHead), ResponseReader.swift (prepareDecoder, 256 << 10; ContentDecoder); HTTP2/ClientConnection.swift (init), ClientTypes.swift; HPACKDecoder.init; HTTP3/ClientConnection.swift (Stream.init); HTTPBytes/FieldStore.swift -->
+
+### Allocations, counted
+
+"No allocations" is measured, and it's a limit: a check of the benchmarks fails when the count goes up.
+
+| | Allocations | Held by |
+|---|--:|---|
+| Heads parsed, fields stored, HPACK and QPACK both ways, chunked and coded bodies, field values | 0 | 33 limits in HTTPBytes, with those of the next row |
+| The HTTP/2 and HTTP/3 connections: exchanges, downloads, uploads | 0 | the same |
+| swurl, HTTP/1.1: a small GET, 100 MB, 100 MB in chunks, a request's head, a response read | 0 | 5 limits in swurl |
+| swurl, HTTP/2, for each request | 1 | counted, no limit |
+| swurl, HTTP/3, for each request | 4 | counted, no limit |
+
+The counts are for a connection and a client that have been used before. In 1,000 small requests over HTTP/1.1, the other clients measured the same way made 32,000 (libcurl), 59,000 (AsyncHTTPClient), and 409,000 (URLSession): see
+[In one process, on an M3 Ultra](#in-one-process-on-an-m3-ultra).
+
+The limits have also found mistakes that no test would: a pointer declared as `var` was put into a box of its own for each literal field ("QPACK", above).
+<!-- src: HTTPBytes/Benchmarks/Thresholds (33 files, all 0), swurl/Benchmarks/Thresholds (5, all 0); the mallocs table under "In one process, on an M3 Ultra" -->
 
 ### Credentials on the way
 
@@ -911,6 +1400,42 @@ As whole programs, taking turns with curl in a separate run, swurl is ahead in t
 (medians, wall time): a chunked 100 MB takes 88 ms to curl's 95, and 160 × 500 KB over HTTP/3, 16 at a time, 338 to 415.
 With 600 of them it's 592 to 1,278.
 
+### Against Rust's clients
+
+A later run on the same M1 Max puts swurl beside hyper, reqwest, and ureq over HTTP/1.1 and HTTP/2, and beside hyperium's `h3` over HTTP/3, all in one process against the same nginx. `h3` runs on quinn, which was tuned for the test: a receive buffer of 4 MB, windows of 32 and 64 MB,
+and datagrams of 9,216 bytes, as swurl uses on loopback. reqwest has its defaults.
+
+This table has swurl's instructions divided by those of the Rust client that needs the fewest. Less than 1 means that swurl does less work.
+
+| HTTP/1.1 | | HTTP/2 | | HTTP/1.1, TLS | |
+|---|--:|---|--:|---|--:|
+| GET 13 B | 0.69 | GET 13 B | 0.69 | GET 13 B | 0.68 |
+| GET 2 KB | 0.68 | GET 10 KB | 0.62 | GET 100 MB | 0.55 |
+| POST 1 KB | 0.71 | GET 100 KB | 0.60 | POST 100 MB | 0.79 |
+| GET 100 MB | 0.90 | GET 100 MB | 0.49 | | |
+| GET 100 MB, chunked | 0.86 | POST 20 MB | 0.73 | | |
+| GET 100 MB, gzip | 0.30 | GET 13 B, 16 at a time | 0.65 | | |
+| POST 100 MB | **1.22** | GET 13 B, 100 at a time | 0.69 | | |
+
+Over HTTP/3, in millions of instructions for all of a row's requests:
+
+| One at a time | swurl | `h3` | Many | swurl | `h3` |
+|---|--:|--:|---|--:|--:|
+| GET 13 B | **90** | 177 | GET 13 B, 16 at a time | **79** | 121 |
+| GET 2 KB | **106** | 239 | GET 13 B, 100 at a time | **104** | 148 |
+| GET 10 KB | **159** | 318 | GET 10 KB, 16 at a time | **151** | 231 |
+| GET 100 KB | **104** | 184 | GET 100 KB, 16 at a time | **137** | 235 |
+| GET 500 KB | **210** | 332 | GET 500 KB, 16 at a time | **303** | 530 |
+| GET 100 MB | **366** | 888 | POST 1 KB, 16 at a time | **141** | 193 |
+| POST 1 KB | **30** | 51 | POST 100 KB, 16 at a time | **182** | 1,052 |
+| POST 20 MB | **106** | 671 | | | |
+
+100 MB over HTTP/3 arrive in 114 ms, where `h3` takes 704.
+
+**Where a Rust client is ahead:** a plain 100 MB upload takes swurl 1.22 times the instructions, though less CPU time (17 ms to 19) and less wall time (17 to 21). ureq gets 100 MB over HTTP/1.1 in 16 ms, and swurl in 22; nobody has looked into why.
+`h3` finishes two rows of small requests sooner: 13 bytes, 100 at a time (47 ms to 50), and 200 POSTs of 1 KB (56 to 70).
+<!-- src: ../swurl/RESULTS.md, "2026-12-27: against Rust's clients in one process" -->
+
 ### Making uploads and downloads cheaper
 
 These were done on an M1 Max, and their figures are before and after each change. They're earlier runs; the current comparison is above.
@@ -951,7 +1476,7 @@ Before these changes swurl took more CPU time than AsyncHTTPClient on NIO's sock
 least of the rounds: 6.8 ms to 5.6 over HTTP/2 and 32.6 to 29.9 over TLS), and after them less (3.7 to 5.6 and 20.9 to
 29.9, in the same run of five rounds, M1 Max, load 4 and up).
 
-**What's left is the kernel's.** `sendto` is 40% of an HTTP/2 upload, and `recvfrom` was 53% of a download over TCP before
+**What's left is the kernel's.** `sendto` (the system call under `send`) is 40% of an HTTP/2 upload, and `recvfrom` (under `recv`) was 53% of a download over TCP before
 downloads came in batches. (QUIC receives with `recvmsg_x`.) `SO_SNDBUF` is left
 alone, since setting it turns the kernel's own tuning off. For HTTP/1.1 without TLS, a C loop over 90 combinations of send
 size, buffer options, and blocking or not had medians of 17–24 ms for 100 MB up: there was nothing to save.
@@ -1055,7 +1580,7 @@ of a copy took 3 to 5% more, so those are sealed as before.
 
 `-Z` used to be a thread for each transfer. It's one thread and one kqueue now. Each transfer is a state machine over the
 same response reader and HTTP/2 state as the blocking client's, and the same code decides about redirects. Only making a
-connection blocks (names, handshakes, certificates), so helper threads do that and wake the loop with an `EVFILT_USER`
+connection blocks (names, handshakes, certificates), so helper threads do that and wake the loop with an `EVFILT_USER` (kqueue's kind of event that a program sends itself)
 event. That event is registered when the queue is made: when it was added later, a wake-up that came before it was lost.
 
 Transfers to one HTTP/2 server share a connection, up to its limit of streams (and at most 100, curl's limit). Over TLS, a
@@ -1112,6 +1637,37 @@ Whole programs against brew's curl with `-Z`, in millions of instructions, on th
 
 **Rejected:** `@exclusivity(unchecked)` on the transfers' state. The checks were about 8% of samples, but under strict
 memory safety every access would become `unsafe`.
+
+### Many small responses, gathered
+
+With many small requests on one HTTP/2 connection, each response used to wake the loop, which then sent one request in its
+place. So every request paid for a wake-up, a receive, and a send of its own. With eight or more streams open over TLS, the loop now waits
+until several responses are there. How many bytes that takes is a guess: the mean size of the responses so far, times half of the open
+streams, because nobody should wait for the last of them. It waits 0.2 ms at most, and only starts once the next requests are out.
+
+M1 Max, the release program before and after in turn, against a local nginx, with other builds running: the least of 5 or 7
+runs.
+
+| `-Z` over HTTP/2 | M instructions | M cycles | Wall, ms |
+|---|--:|--:|--:|
+| 10,000 × 13 bytes, 50 at once | 1,230 → 1,020 | 627 → **399** | 253 → 233 |
+| 5,000 × 13 bytes, 16 at once | 630 → 531 | 276 → **200** | 120 → 116 |
+| 5,000 × 13 bytes, 8 at once | 636 → 534 | 273 → **201** | 123 → 122 |
+| 4,000 × 2 KB, 50 at once | 637 → 520 | 291 → **202** | 114 → 109 |
+| 3,000 × 10 KB, 50 at once | 623 → 583 | 223 → 210 | 86 → 85 |
+| 200 × 500 KB, 16 at once | 506 → 509 | 167 → 168 | 103 → 109 |
+
+Four streams or fewer cost what they did.
+
+**When the guess is wrong** the wait expires, and the next receives go without one, twice as many after each failure. A server a
+millisecond away needs this: its responses come in clumps, and their rate promises more than arrives. Through a relay that
+holds everything back for 0.5 ms each way, 1,000 requests, 8 at once, took 245.3 ms. The old program took 244.6, and a second copy of
+it, run as a control, 246.3. So the waiting costs nothing that can be measured there.
+
+**The first version turned itself off.** The loop looked at the deadline after it had used what the wait brought. Using a batch can take
+longer than 0.2 ms, so waits that had brought everything counted as expired, 35 to 42 times in 10,000 requests where 3 to 6 really
+were. It backed off most on a busy machine, where batches help most. Every test passed; only counting both kinds of expiry showed it.
+<!-- src: swurl/RESULTS.md "2026-12-26: many small responses at once"; swurl/ARCHITECTURE.md; ParallelClient.gatherResponses; ParallelConnection.responseMark, didWait -->
 
 ### HTTP/3, one at a time and many
 
@@ -1305,6 +1861,29 @@ HTTP/1.1 with `-Z`. Early data also costs instructions: over HTTP/3, 1.41 M agai
 About one request in three isn't early, for curl too: nginx gives two tickets for a full handshake, and each is used
 once. curl resumed nothing with that TLS 1.2 server's tickets.
 
+### A chain of certificates, checked once
+
+A server that gives no tickets sends its certificates with every new connection, and checking their signatures is a good part of what the handshake costs. swurl
+remembers a chain it found good for five minutes. It counts again only for the same host, if every byte of every certificate is the
+same and the time is still within the validity of each one in the path.
+
+Some things are never remembered: a refusal, a chain that macOS vouched for, and anything checked against revocation lists. Others are checked every time: that the
+server has the certificate's private key, a pinned key, and `--cert-status`. What was accepted is kept with the roots it was
+accepted by, so a client with other roots never sees it.
+
+M1 Max, as above, new connections to a server without tickets, whose chain has one P-256 signature to check. Public servers have two or
+three.
+
+| | M instructions | M cycles |
+|---|--:|--:|
+| 500, one after another | 1,070 → **798** | 457 → 373 |
+| 500, 8 at once | 1,150 → **928** | 636 → 630 |
+| a single connection | 50.1 → 50.4 | 19.6 → 19.6 |
+
+A single connection has nothing to gain, and its 0.3 M more is the launch of a slightly larger program. Where a server does give tickets, later connections are
+resumed and send no certificates at all.
+<!-- src: swurl/RESULTS.md "2026-12-26"; swurl/Sources/SwurlCore/AcceptedChains.swift; swurl/ARCHITECTURE.md -->
+
 ### Through a proxy that speaks HTTP/2
 
 With `--proxy-http2`, swurl offers an `https` proxy HTTP/2. Unless the proxy chooses another protocol, the way to the
@@ -1363,8 +1942,23 @@ M1 Max, millions of instructions for the whole program, the least of three:
 It was quadratic: for every value of a repeated option, swift-argument-parser copies the set of the places of the values
 before it. swurl now takes the URLs, `-o`s, and `-T`s out of the arguments before the parser sees them. Other options that
 repeat, `-H` and `-d` among them, still go through it. About 55 M of each figure is the launch.
-That is more than with the swift-argument-parser branch swurl is written for, which wasn't on this Mac: the stand-in used in
-its place defines every option on each launch.
+That is more than it could be: the version of swift-argument-parser built for these runs defines every option on each launch.
+A macro for it, `@DirectParsing`, defines only the options on the command line, besides the positional arguments. The
+table above is from before it.
+
+The parser has since been built without Foundation, which no other part of swurl needs. On the M1 Max, in 25 interleaved rounds,
+`swurl --version` went from 66.6 to 55.7 M instructions and `swurl --help` from 122 to 111 M. The tables here are from before that.
+
+Then swurl took up the macro. M1 Max, millions of instructions of the process alone, the fewest of 15 launches (about 12 M less
+than the way of counting above gives for the same launch):
+
+| Launch | Before | With `@DirectParsing` |
+|---|--:|--:|
+| `swurl --version` | 43.7 | **32.2** |
+| `swurl -s -o /dev/null file://…` | 44.3 | **33.0** |
+| `swurl --nope`, refused | 50.7 | **35.9** |
+
+Every option alone, with good and bad values, the help screens, and the completion scripts give the same output and exit status as before.
 
 ### What the options cost each transfer
 
@@ -1467,12 +2061,132 @@ CPU time in milliseconds (all the process's threads) and mallocs, from the same 
   later ("Many transfers at once", above, on an M1 Max), and these figures weren't measured again.
 - **It allocates once a request over HTTP/2 and four times over HTTP/3**, never over HTTP/1.1.
 
+## Round 3: past the fastest libraries
+
+The first rounds compared HTTPBytes with a few C libraries. The third put it in one program with about twenty, in C, C++, Rust, and Zig (`../HTTPComparison`), and then worked
+on every row where another was ahead. All read the same bytes in turns, and before anything is timed each has to give the same result: every field's place and length, every slice
+of a body, every byte of a decoded block.
+
+What that did, in cycles on an M1 Max: the least of 9 to 15 rounds in which old and new code took turns. Other builds were running, so there are no times here:
+
+| Cycles | Before | After |
+|---|--:|--:|
+| Request heads, 401 real ones, per head | 267 | **234** |
+| Response heads, 383 real ones | 434 | **371** |
+| Request heads, top 1,000 sites | 692 | **623** |
+| Response heads, top 1,000 sites | 1,068 | **961** |
+| HTTP/2: a request and its response | 1,003 | **706** |
+| HTTP/2: a DATA frame of 16 KB received | 61 | **28** |
+| HTTP/2: the same sent | 52 | **49** |
+| HTTP/3: a request and its response | 960 | **842** |
+| HTTP/3: a DATA frame of 16 KB received | 60 | **31.5** |
+| HPACK: a request's fields written from text | 2,018 | **765** |
+| HPACK: a response's | 2,828 | **1,330** |
+| QPACK: a request's, no dynamic table | 2,466 | **1,152** |
+| QPACK: a response's | 3,318 | **1,722** |
+| Chunked body, chunks of 1 KB, per chunk | 11.9 | **8.4** |
+| Chunked body, chunks of 16 B to 4 KB | 52.7 | **36.6** |
+| A usual URL | 529 | **161** |
+| A `Priority` field | 86 | **50** |
+
+Then the comparison ran once more, with little else on the machine. Its main rows are the table at the top. The others, in cycles:
+
+| Work | HTTPBytes | Fastest other |
+|---|--:|--:|
+| HPACK: a response's fields decoded | **1,705** | cursed-http 2,383 |
+| HPACK: the same encoded from text | **1,315** | ls-hpack 2,731 |
+| QPACK: a response's fields decoded, no table | **3,059** | cursed-http 4,443 |
+| QPACK: the same encoded from text | **1,727** | cursed-http 2,395 |
+| HTTP/2: a 16 KB DATA frame sent | **49.6** | nghttp2 96.7 |
+| HTTP/3: the same | **79.0** | nghttp3 196 |
+| A `Priority` field | **54.1** | sfv 68.1 |
+| A dictionary of 6 members | **406** | sfv 613 |
+| A list of 5 members | **295** | sfv 397 |
+| Tiny requests of 38 bytes | 50.3 | **hparse 40.8** |
+| Chunked body, chunks of 16 B to 4 KB | 35.4 | **httparse's size loop 34.4** |
+| HPACK: a request put in a new store first | 1,662 | **nghttp2 1,284** |
+
+Of the libraries that decode a whole chunked body, HTTPBytes is first by a factor of two at varied sizes too: llhttp takes 78.7. HTTP/2's request and response take HTTPBytes fewer cycles than cursed-http but more instructions, 4,758 to 3,903, because the fields come out one at a time.
+
+### Chunk sizes: a guess is cheaper than a calculation
+
+A chunk is `400`, CR LF, 1,024 bytes, CR LF, and the next size. Where the next size stands depends on this one's digits. The first fast version read all digits at once without a
+branch: load eight bytes, find the CR, shift, turn characters into values, combine them. Every step waits for the one before, and the next chunk's load waits for all of them. That
+chain is 24 cycles a chunk, however wide the processor is.
+
+Now two things break it:
+
+- **The last size line is remembered.** Most senders use one chunk size over and over. The next eight bytes are compared with the last line, and if they're the same, so is the size.
+  The processor guesses that they will be, goes on to the next chunk, and checks meanwhile.
+- **A new size is read by its number of digits**, two, three, or four, chosen by branches. A shift by a calculated amount has to wait for the amount. A branch is guessed.
+
+With equal chunks that makes 7 to 8 cycles a chunk. With sizes that vary from 16 bytes to 4 KB, guesses fail, and it's 36.6. There httparse is ahead: its row is a loop over its function for
+sizes alone, without limits, trailers, or bodies that come in pieces.
+
+Reading without branches is right for what can't be predicted. Here it could.
+
+### Do the usual thing first, whole
+
+- **A frame's header is one word.** HTTP/2's nine bytes were read as a length, a type, flags, and a stream, each tested. `HTTP2FrameHeader` loads eight of them at once and
+  compares type and flags with those of the usual frame in one step: DATA without padding, or HEADERS that are complete.
+- **More of a body is answered before anything else is asked.** `takeData` is the first thing that `next` does: in the middle of a DATA frame, or at a new one for the stream used last, it checks the windows
+  and the length and returns the slice. Whatever is unusual goes the long way, where all rules are.
+- **Most fields need no judging.** Each response field was checked for pseudo-headers, `content-length`, and the fields HTTP/2 forbids. The name's number in the table of known
+  names says at once that none of these apply, and with characters the decoder knows to be good the field goes straight to the caller.
+- **A field line has a usual form too:** `: ` is compared as one 16-bit word, and a value whose first and last bytes aren't spaces needs no trimming.
+
+In HTTP/3, `next` is now a small choice, inlined into the caller, between `takeData` and a call to the rest. The registers that the long way needs are then saved only when it's
+taken. The same split was tried in HTTP/2 and made a request and response dearer, because most of its calls go the long way. There `next` stayed whole.
+
+### Writing fields straight from text
+
+HTTPBytes' encoders were the fastest from the start, but from its own store of fields, which already knows each name's number. A program that has names and values as text had to fill the
+store first, and that took longer than the encoding. The comparison showed it as soon as each library was given the same text.
+
+A request's own fields (`:method`, `:scheme`, `:authority`, `:path`) are now written at once, with `GET`, `https`, and `/` recognized as single bytes. QPACK's
+encoder also takes fields one by one from wherever they are, with no store between.
+
+### URLs as they stand
+
+Nearly every URL is already written as it should be: `https://`, a name, a path, perhaps a query. `HTTPURL` used to find each part in a pass of its own, and to check each rule in
+another. Now one pass answers the only question that usually matters: is there anything to change?
+
+It takes 64 bytes at a time. The masks give the end of the host, the first `?`, and whether there's anything unusual. Short URLs are read with vectors
+that overlap and end with the text, so no byte is read past it. If nothing is unusual, the parts' places are the result. A `#`, or in the path a `%` or a dot after a slash, gets a second look. A space, a control, or a byte above ASCII
+sends the URL the old, complete way from the start. That took
+a usual URL from 529 to 161 cycles. ada, a C++ library used by Node.js, takes 246 for the same URLs. On long ones of 65 to 512 bytes ada is ahead, 185 and 237 cycles to 210 and 247.
+
+A URL of up to 64 bytes that needs no change is kept inside the `HTTPURL` value, so it takes no allocation. One with a user name or password never is, because copies of the value would leave them behind in memory. It has a price: each read of a part first asks where the bytes are. Writing a request's head in swurl went from 2,825 instructions
+to 2,929, and the check on that number failed. Two changes more than made up for it. The value of `Host` is copied in one piece, and a field's name, value, and line end are one append instead of three. It's 2,662 now.
+
+### Heads: where a line crosses a block
+
+Whether a line runs into the next 64 bytes can't be predicted on varied heads. So a wrong guess has to be cheap. The next block used to be tested by a function out of line, which also looked for the end over many
+blocks. Now that one block is tested right there, and only a line of several blocks makes the call. The last block of a head, which isn't whole, is the one that gets a call of its own.
+
+Together with the usual form of a field line, this closed the gap to cursed-http on responses, which earlier rounds had left open.
+
+### Tried and not kept
+
+- In heads: one unaligned load of 64 bytes for each line, the next block's mask ahead of time, selecting where the walk branches, and a walk chosen by what the last head was like.
+- In chunk sizes: digits and letters apart, 37.7 cycles for 36.6.
+- In HTTP/2: `next` split as in HTTP/3. Requests lost more than frames gained.
+
+### Where others are still ahead
+
+- **Tiny requests** of 38 bytes: hparse, in Zig, takes 41 cycles to HTTPBytes' 50. It checks less: nine methods, little of names.
+- **Chunks of varied size**, and **long URLs**, as above.
+- **An HTTP/2 DATA frame received**: level, 27.5 cycles to 27.3.
+- **Fields in a store made for each request**: 1,662 cycles against nghttp2's 1,284, which checks nothing. Text written directly doesn't have this cost.
+
+808,000 rounds of random changes to HTTP/2 and HTTP/3 input went through the old and the new code with the same outcomes, 420,577 different ones among them.
+<!-- src: RESULTS.md, "2026-12-27: every hot path against the fastest libraries"; ../HTTPComparison/RESULTS.md; LESSONS.md, "HTTP past the fastest libraries"; Sources/HTTP1/ChunkedDecoder.swift (next, lineSize, shortSize), HeadScanner.swift (nextStop, lastStopMask, walkedField), HTTP2/FrameParser.swift (HTTP2FrameHeader), HTTP2/ClientConnectionFrames.swift (takeData), HTTP3/ClientConnection.swift (next, nextEvent), HTTPBytes/ResponseSection.swift (takesPlainly), HTTPBytes/URLAsItStands.swift, HTTP2/HPACKEncoder.swift (encodeRequest, encodePseudo), HTTP3/QPACKEncoder.swift -->
+
 ## Open items
 
-- **HTTP/1 responses:** 13–16% more cycles than cursed-http, from mispredicts where long lines cross blocks. Skip windows
-  didn't help (round 2); cursed-http's batched per-head mask array is the remaining idea, at a cost to requests.
-- **Tiny heads given only their own bytes:** 8–11 cycles (about 20%) behind cursed-http, whose contract lets it read 64
-  bytes past the input; not the copied partial block. A padded-input API could recover it, for heads under 64 bytes.
+- **Where another library is still ahead:** tiny heads, chunks of varied sizes, and URLs of 65 bytes and more ("Round 3").
+- **WebSocket:** the speed of compression, memory for idle and for client connections, short frames against uWebSockets, and a client's 1 MB.
+- **WebTransport:** the time to open a session, memory for uploads on many streams, the lock that many tasks share, and draft 17 with somebody else's server.
 - **QPACK compression:** at most 2.1% larger than ls-qpack in every setting recorded (responses 1.001 with a 4,096-byte
   table, blocking allowed, and acknowledgments at once; requests up to 1.021 with a 16,384-byte table, where ls-qpack
   inserts `:path`), and up to 35% smaller with acknowledgments late.
@@ -1485,6 +2199,6 @@ CPU time in milliseconds (all the process's threads) and mallocs, from the same 
 - **QUIC:** no migration or preferred addresses, ECN marks, or server side; only CUBIC for congestion control, which random loss slows as much as any CUBIC; after a fallback, datagram sizes at or
   above the one that failed aren't tried again.
 - **Measurements still to make:** the upload, download, AES-GCM, and HTTP/3 changes on an M3 Ultra, and the comparisons with
-  other clients again, now that TLS downloads come in batches. Prefetching in the record loop and
+  libcurl, URLSession, and AsyncHTTPClient again, now that TLS downloads come in batches. Prefetching in the record loop and
   putting a frame's header in the body's record weren't tried.
-- **Also deferred:** HTTP Datagrams and capsules (RFC 9297), h2c upgrade, ORIGIN and ALTSVC frames.
+- **Also deferred:** h2c upgrade, ORIGIN and ALTSVC frames.

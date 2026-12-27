@@ -37,7 +37,7 @@ let package = Package(
         .target(name: "Comparing", swiftSettings: [.enableExperimentalFeature("Lifetimes"), .enableUpcomingFeature("ExistentialAny")]),
         .executableTarget(
             name: "json-compare",
-            dependencies: ["Comparing", "CReferences", "CxxReferences", "RustReferences", .product(name: "BytesJSON", package: "Bytes"), .product(name: "Bytes", package: "Bytes")],
+            dependencies: ["Comparing", "CReferences", "CxxReferences", "RustReferences", .product(name: "BytesJSON", package: "Bytes"), .product(name: "BytesJSONAsync", package: "Bytes"), .product(name: "Bytes", package: "Bytes")],
             swiftSettings: [.enableExperimentalFeature("Lifetimes"), .enableUpcomingFeature("ExistentialAny")]
         ),
     ],

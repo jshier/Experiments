@@ -48,3 +48,10 @@ BytesCompression	PKZIPDecoder\.expandFast\(	-	blr	ZIP Reduce symbol loop: no ind
 BytesCompression	PKZIPDecoder\.unshrinkFast\(	-	blr,bl	ZIP Shrink code loop: no calls (scalar: a store for each 8 bytes of a string, each found through the one before)
 BytesCompression	PKZIPDecoder\.(explode|expand|unshrink)[A-Z]	none	swift_	ZIP's old methods' loops: no runtime calls (retains, allocations, exclusivity)
 BytesCompression	CompactProDecoder\.decodeSymbols\(	none	^(?!.*(LZCopy\.repeating|longCode|longOffset|_refillSlowly))	Compact Pro symbol loop: no direct calls but four: a match over 16 bytes from under 16 back (LZCopy.repeating, as LHA's and LZX's loops have it), codes past the lookups, and the input's last bytes
+BytesCompression	MessageCompressor\.parse[248]\(	-	bl,blr,sdiv	Message encoder, larger messages: match finder and lazy parse without calls (scalar: one hash and compare per position)
+BytesCompression	MessageCompressor\.writeDirectly[248]\(	-	blr,sdiv	Message encoder, small messages in one pass: no indirect calls (only the last word and literals from 128 on are calls)
+BytesCompression	MessageCompressor\.writeSequences\(	-	bl,blr	Message encoder, a dynamic block's symbols: no calls (scalar: the bit writer is a serial chain)
+BytesCompression	MessageCompressor\.rebase\(	vector128,uqsub	-	Message encoder, moving the 16-bit positions down: eight and more at a time
+BytesCompression	MessageInflater\.decodeFast\(	vector128,ldr,str	-	Message decoder match copies: 16-byte moves
+BytesCompression	MessageInflater\.decodeFast\(	-	blr,sdiv,udiv	Message decoder symbol loop: no indirect calls, no division
+BytesCompression	MessageTables\.build\(	vector128,ldr,str	-	Message decoder tables: doubled by 16-byte copies

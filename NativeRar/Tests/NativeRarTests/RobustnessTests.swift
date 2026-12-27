@@ -327,8 +327,8 @@ struct RobustnessTests {
     }
 
     /// A stream whose only file Disk won't write isn't decoded to its end: the file exists (and the policy fails), or
-    /// it's a later duplicate dropped (`keepFirst`). An existing file skipped is decoded still: Disk doesn't tell a
-    /// source its file is skipped (proposed: `FileOutput.isSkipped`).
+    /// it's kept (Disk says so at the file's first write: `FileOutput.isSkipped`), or it's a later duplicate dropped
+    /// (`keepFirst`).
     @Test(arguments: ["exists-fail", "exists-skip", "keepFirst"])
     func abandonedStream(_ kind: String) async throws {
         let directory = try TemporaryDirectory(prefix: "NativeRarRobust")
@@ -359,14 +359,39 @@ struct RobustnessTests {
             #expect(kind == "exists-fail", "\(error)")
         }
         let decoded = options.probe!.decodedBytes
-        if kind == "exists-skip" {
-            withKnownIssue("Disk doesn't tell a source its file is skipped", isIntermittent: true) {
-                #expect(decoded < 8 << 20, "\(decoded) of \(size)")
-            }
-        } else {
-            #expect(decoded < 8 << 20, "\(decoded) of \(size)")
-        }
+        #expect(decoded < 8 << 20, "\(decoded) of \(size)")
+        if kind == "exists-skip" { #expect(FileManager.default.contents(atPath: out.appending("big").string) == Data()) }
         if kind == "keepFirst" { #expect(FileManager.default.contents(atPath: out.appending("big").string) == Data([7])) }
+    }
+
+    /// A file of a solid stream skipped as existing, whichever it is: the files after it, which its data decodes, are
+    /// written whole, and the one there is left as it was.
+    @Test(arguments: 0..<3)
+    func skippedInASolidStream(_ skipped: Int) async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeRarRobust")
+        defer { directory.remove() }
+        // 4 MiB (streamed by Disk, so skipped at its first write), then two files of one zero.
+        let (packed, size) = Build.zeros(repeats: 1024)
+        let files = [
+            Build.fileHeader("f0", size: UInt64(size), method: 3, crc: Build.zeroCRC(size), data: packed),
+            Build.fileHeader("f1", size: 1, method: 3, solid: true, crc: Self.crc([0]), data: Build.oneZeroContinuing()),
+            Build.fileHeader("f2", size: 1, method: 3, solid: true, crc: Self.crc([0]), data: Build.oneZeroContinuing()),
+        ]
+        let archive = try Self.open(Build.archive(files, solid: true), in: directory)
+        defer { archive.close() }
+        let out = Self.output(directory)
+        try FileManager.default.createDirectory(atPath: out.string, withIntermediateDirectories: true)
+        try Data([7]).write(to: URL(filePath: out.appending("f\(skipped)").string))
+        var options = RarExtractionOptions()
+        options.existingItems = .skip
+        options.chunkSize = 16 << 10
+        options.writerDecodedLimit = 0
+        let summary = try await archive.extract(to: out, options: options)
+        #expect(summary.failures.isEmpty && summary.report.files == 2 && summary.report.skipped == 1, "\(summary.failures)")
+        for index in 0..<3 {
+            let expected = index == skipped ? Data([7]) : Data(count: index == 0 ? size : 1)
+            #expect(FileManager.default.contents(atPath: out.appending("f\(index)").string) == expected, "f\(index)")
+        }
     }
 
     /// Verifying stops with `cancelled`: cancelled before it starts, and in the middle of a stream (a buffer after the

@@ -205,6 +205,54 @@ import Testing
         #expect(data.byteCount == 2)
     }
 
+    /// Every byte in every place of a size of one to seven digits: the same whole (all of a boundary in one word) as a byte at a
+    /// time (state by state).
+    @Test func everyByteOfAShortSize() {
+        func outcome(_ bytes: [UInt8], step: Int) -> String {
+            do {
+                let (body, trailers, consumed) = try Self.decode(bytes, step: step)
+                return "\(body.count) \(trailers) \(consumed)"
+            } catch { return "\(error)" }
+        }
+        let data = [UInt8](repeating: 0x61, count: 40)
+        for digitCount in 1...7 {
+            for place in 0..<digitCount {
+                for byte in UInt8.min...UInt8.max {
+                    // Small sizes, so that a body can end: zeros before the byte, and after it.
+                    var digits = [UInt8](repeating: 0x30, count: digitCount)
+                    digits[place] = byte
+                    let first = Array("3\r\nabc\r\n".utf8) + digits + Array("\r\n".utf8) + data
+                    let whole = outcome(first, step: first.count), pieces = outcome(first, step: 1)
+                    #expect(whole == pieces, "\(digitCount) digits, byte \(byte) at \(place)")
+                }
+            }
+        }
+        for size in [1, 9, 10, 15, 16, 0xAF, 0xFA, 0x1000, 0xABCD, 0xFEDC9] {
+            for text in [String(size, radix: 16), String(size, radix: 16, uppercase: true), "00" + String(size, radix: 16)] {
+                let body = [UInt8](repeating: 0x62, count: size)
+                let coded = Array("1\r\na\r\n\(text)\r\n".utf8) + body + Array("\r\n0\r\n\r\n".utf8)
+                #expect(outcome(coded, step: coded.count) == "\(size + 1) [] \(coded.count)", "\(text)")
+            }
+        }
+    }
+
+    /// Sizes of up to four digits, every one of up to three, and in either case: the bytes of exactly that many are the data.
+    @Test func everyShortSize() throws {
+        var bytes = [UInt8](repeating: 0x62, count: 8 + 0x10000 + 8)
+        for size in Array(1...0xFFF) + Array(stride(from: 0x1000, through: 0xFFFF, by: 61)) {
+            for uppercase in [false, true] where size > 9 || !uppercase {
+                let line = Array((String(size, radix: 16, uppercase: uppercase) + "\r\n").utf8), start = 8 - line.count
+                for (index, byte) in line.enumerated() { bytes[start + index] = byte }
+                var decoder = HTTP1ChunkedDecoder(), consumed = 0
+                guard case let .data(data) = try decoder.next(in: bytes.span.bytes.extracting(droppingFirst: start), consumed: &consumed),
+                      data.byteCount == size, consumed == line.count + size else {
+                    Issue.record("\(size)")
+                    return
+                }
+            }
+        }
+    }
+
     @Test func extensionsHaveALimit() {
         var decoder = HTTP1ChunkedDecoder(maximumExtensionByteCount: 8)
         var consumed = 0

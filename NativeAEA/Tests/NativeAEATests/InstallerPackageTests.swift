@@ -269,4 +269,52 @@ enum PackageBuilder {
         }, end: { _, _ in .continue })
         #expect(read == [long, even, [7], linked, linked, last])
     }
+
+    /// A file in several members whose first name, the one with the data, a filter refuses: made whole at its later names, which
+    /// have none (`pkgbuild` gives every name the data; cpio doesn't ask for it). One to four members, ending within one
+    /// and with a whole one, one and two later names selected, stored plain and with compression asked for.
+    @Test(.ownThreads(timeLimit: .minutes(2)), arguments: PackageBuilder.Form.allCases)
+    func makesALargeFileAtItsLaterNames(_ form: PackageBuilder.Form) async throws {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let size = 1_000
+        for (index, count) in [999, 1_000, 1_001, 1_999, 2_000, 2_001, 2_500, 3_000, 3_456, 4_000].enumerated() {
+            // Compressible, so that a file which should be compressed would be.
+            let data = (0..<count).map { UInt8(truncatingIfNeeded: $0 / 7) }
+            let cpio = PackageBuilder.entry(".", mode: 0o040755)
+                + stride(from: 0, to: count, by: size).flatMap {
+                    PackageBuilder.entry("./a", inode: 1, links: 3, data: Array(data[$0..<min($0 + size, count)]))
+                }
+                + PackageBuilder.entry("./b", inode: 1, links: 3) + PackageBuilder.entry("./c", inode: 1, links: 3)
+                + PackageBuilder.entry("./last", inode: 2, data: [7]) + PackageBuilder.trailer
+            let package = try PackageBuilder.write([Self.info, .file("LargeSegmentedPayload", form.encode(cpio))], to: directory)
+            for (names, mode) in [(["b"], DiskCompressionMode.archived), (["c", "last"], .none), (["b", "c"], .archived), (["b", "c"], .compressed(.lzfse))] {
+                let label = "\(count) bytes, \(names), \(mode)"
+                let opened = try InstallerPackage(file: InputFile(package), mapping: MappedFile(path: package), path: package, largeMemberSize: size)
+                defer { opened.close() }
+                let archive = try #require(opened.payloads.first).archive.get()
+                let name = "out-\(index)-\(names.count)-\(mode.rawValue)-\(names[0])"
+                let out = try Destination(FilePath(directory.path(name).path(percentEncoded: false)))
+                defer { out.close() }
+                var options = AEAExtractionOptions()
+                let progress = ExtractionProgress()
+                options.disk.progress = progress
+                options.diskCompression = mode
+                options.filter = RecordingFilter { path, _, _ in names.contains(path) }
+                let statistics = try await archive.extract(into: out, options: options)
+                let tree = try readTree(directory.path(name))
+                for name in names {
+                    let expected = name == "last" ? [7] : data
+                    #expect(tree[name]?.contents == expected, "\(label), \(name)")
+                }
+                #expect(tree.keys.filter { !$0.isEmpty && $0 != "." }.count == names.count, "\(label)")
+                let written = count + (names.contains("last") ? 1 : 0)
+                #expect(statistics.fileBytes == written, "\(label)")
+                #expect(progress.expectedBytes == written, "\(label)")
+                #expect(progress.bytes == written, "\(label)")
+                #expect(progress.entries == progress.expectedEntries, "\(label)")
+                #expect(statistics.unreleasedBuffers == 0, "\(label)")
+            }
+        }
+    }
 }

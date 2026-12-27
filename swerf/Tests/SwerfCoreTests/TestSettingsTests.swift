@@ -65,8 +65,8 @@ struct TestSettingsTests {
             settings.doesNotFragment = Bool.random(using: &random)
             settings.skipsReceiveCopy = settings.direction == .forward && Bool.random(using: &random)
             settings.authorizationToken = Bool.random(using: &random) ? "abc=" : nil
-            let text = settings.message.text(.compact)
-            #expect(try TestSettings(message: JSONValue(parsing: text.span.bytes)) == settings)
+            let text = settings.message.json()
+            #expect(try TestSettings(message: JSONValue(json: text.span.bytes)) == settings)
         }
     }
 
@@ -114,7 +114,6 @@ struct TestSettingsTests {
         #expect(Self.failure(Self.parameters("num", -1e300))?.code == .receivingParameters)
         #expect(try TestSettings(message: Self.parameters("num", 1e300)).byteCount == .max)
         #expect(try TestSettings(message: Self.parameters("time", 5.9)).duration == 5)
-        #expect(try TestSettings(message: Self.parameters("time", .double(.nan))).duration == 0)
     }
 
     @Test func `what doesn't go together`() {

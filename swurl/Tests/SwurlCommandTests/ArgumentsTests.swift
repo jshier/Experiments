@@ -1,3 +1,4 @@
+import BytesTestSupport
 import Foundation
 import SwurlCommand
 import Testing
@@ -63,6 +64,17 @@ import Testing
     ]
 
     @Test(arguments: verbosities) func verbosity(_ given: String, _ expected: [String]) throws { #expect(try Arguments.normalized(["-s"] + given.split(separator: " ").map(String.init)) == ["-s"] + expected) }
+
+    @Test func versionAndCompletions() throws {
+        let program = try #require(ParityPrograms.swurl), version = try Program.run(program, ["--version"])
+        #expect(version.exitCode == 0 && version.output.hasPrefix("swurl \(SwurlTool.version) ("))
+        #expect(try Program.run(program, ["-V"]).output == version.output)
+        for (shell, start) in [("bash", "#!/bin/bash"), ("zsh", "#compdef swurl"), ("fish", "function __swurl")] {
+            let script = try Program.run(program, ["--generate-completion-script", shell])
+            #expect(script.exitCode == 0 && script.output.hasPrefix(start) && script.output.contains("cacert"))
+        }
+        #expect(try Program.run(program, ["--generate-completion-script", "tcsh"]).exitCode == 2)
+    }
 
     /// The normalizer's tables are the parser's own options: one missing from them would take its value for a URL, or have no
     /// `--no-` form.

@@ -233,8 +233,7 @@ package enum RarTestEncryption {
         var result = bytes
         var cipher = RAR15Cipher(password: DataCipher.passwordBytes(password).span.bytes)
         do {
-            var span = result.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = result.mutableBytes
             cipher.decrypt(&raw)
         }
         return result

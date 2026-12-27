@@ -8,7 +8,9 @@ public extension HTTP3ClientConnection {
     mutating func rememberSettings(_ settings: HTTP3Settings) {
         precondition(!hasPeerSettings && streamCount == 0, "Remembered too late")
         peerSettings = settings
-        rememberedSettings = settings
+        // (A session is never made in early data.)
+        peerSettings.webTransport = HTTP3WebTransportSettings()
+        rememberedSettings = peerSettings
     }
 
     /// The server took no early data: it's bound by nothing it said before.

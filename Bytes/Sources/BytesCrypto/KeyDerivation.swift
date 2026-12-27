@@ -35,8 +35,7 @@ public struct HMAC<H: HashFunction>: Sendable, BitwiseCopyable {
         if key.byteCount > blockByteCount {
             var hash = H()
             hash.update(key)
-            var span = padded.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = padded.mutableBytes
             hash.finalize(into: &bytes)
             secureZero(&hash)
         } else {
@@ -55,8 +54,7 @@ public struct HMAC<H: HashFunction>: Sendable, BitwiseCopyable {
         outer.update(padded.span.bytes.extracting(first: blockByteCount))
         // The key, padded: cleared with a store the optimizer keeps.
         // Only the block's bytes: the rest of the buffer was never written.
-        var span = padded.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = padded.mutableBytes
         var block = bytes._mutatingExtracting(0..<blockByteCount)
         secureZero(&block)
     }
@@ -80,8 +78,7 @@ public struct HMAC<H: HashFunction>: Sendable, BitwiseCopyable {
     @export(implementation)
     public mutating func finalize(into mac: inout MutableRawSpan) {
         var digest = InlineArray<64, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = digest.mutableBytes
         inner.finalize(into: &bytes)
         outer.update(digest.span.bytes.extracting(first: H.digestByteCount))
         // (`digest` isn't cleared: without the outer key's state it gives away neither a key nor the MAC, and that's 4% of a short MAC's instructions.)
@@ -94,8 +91,7 @@ public struct HMAC<H: HashFunction>: Sendable, BitwiseCopyable {
     @export(implementation)
     public mutating func finalize() -> [UInt8] {
         var mac = [UInt8](repeating: 0, count: H.digestByteCount)
-        var span = mac.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = mac.mutableBytes
         finalize(into: &bytes)
         return mac
     }
@@ -145,8 +141,7 @@ public enum PBKDF2 {
     ///
     /// ```swift
     /// var key = [UInt8](repeating: 0, count: 66)
-    /// var span = key.mutableSpan
-    /// var bytes = MutableRawSpan(mutating: &span)
+    /// var bytes = key.mutableBytes
     /// PBKDF2.deriveKey(SHA1.self, password: password, salt: salt, iterations: 1000, into: &bytes)
     /// ```
     ///
@@ -241,8 +236,7 @@ public enum PBKDF2 {
                                                 UInt8(truncatingIfNeeded: blockIndex >> 8), UInt8(truncatingIfNeeded: blockIndex)]
             mac.update(index.span.bytes)
             do {
-                var span = first.mutableSpan
-                var bytes = MutableRawSpan(mutating: &span)
+                var bytes = first.mutableBytes
                 mac.finalize(into: &bytes)
             }
             mac.wipe()
@@ -285,8 +279,7 @@ public enum PBKDF2 {
             for _ in 0..<count {
                 next = keyed
                 next.update(u.span.bytes.extracting(first: digestByteCount))
-                var span = u.mutableSpan
-                var bytes = MutableRawSpan(mutating: &span)
+                var bytes = u.mutableBytes
                 next.finalize(into: &bytes)
 
                 for byte in 0..<digestByteCount {
@@ -397,8 +390,7 @@ public enum HKDF<H: HashFunction> {
         @export(implementation)
         public init(salt: RawSpan, inputKeyMaterial: RawSpan) {
             var key = InlineArray<64, UInt8>(repeating: 0) // The largest digest: SHA-512's.
-            var span = key.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = key.mutableBytes
             var used = bytes._mutatingExtracting(0..<H.digestByteCount)
             HKDF.extract(salt: salt, inputKeyMaterial: inputKeyMaterial, into: &used)
             keyed = HMAC(key: key.span.bytes.extracting(first: H.digestByteCount))
@@ -426,8 +418,7 @@ public enum HKDF<H: HashFunction> {
                 mac.update(info)
                 let index = InlineArray<1, UInt8>(repeating: counter)
                 mac.update(index.span.bytes)
-                var span = previous.mutableSpan
-                var bytes = MutableRawSpan(mutating: &span)
+                var bytes = previous.mutableBytes
                 mac.finalize(into: &bytes)
                 mac.wipe()
                 previousCount = digestByteCount

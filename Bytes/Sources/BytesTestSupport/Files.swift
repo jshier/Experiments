@@ -126,6 +126,10 @@ public enum ExternalTool {
             .first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
+    /// For Apple's bsdtar, tar, cpio: no `._` entries. In a process macOS tracks for provenance (one started from a downloaded terminal), every
+    /// file made has an extended attribute, and these tools would archive it as an entry of its own.
+    public static let withoutMacMetadata = ["COPYFILE_DISABLE": "1"]
+
     /// Runs `executable` with `arguments` and waits for it.
     ///
     /// - Parameters:
@@ -133,14 +137,15 @@ public enum ExternalTool {
     ///   - arguments: Its arguments.
     ///   - directory: The working directory, or `nil` for this process's.
     ///   - input: Bytes for its standard input, or `nil` for none (the null device).
+    ///   - environment: Variables added to this process's.
     /// - Returns: Its standard output and standard error, interleaved, as UTF-8.
     /// - Throws: ``Failure`` (with that output) if it exits with a nonzero status; what launching it throws.
     @discardableResult
     public static func run(
-        _ executable: String, _ arguments: [String], in directory: URL? = nil, input: [UInt8]? = nil
+        _ executable: String, _ arguments: [String], in directory: URL? = nil, input: [UInt8]? = nil, environment: [String: String] = [:]
     ) throws -> String {
         let pipe = Pipe()
-        let process = try launch(executable, arguments, in: directory, input: input, output: pipe, errors: pipe)
+        let process = try launch(executable, arguments, in: directory, input: input, environment: environment, output: pipe, errors: pipe)
         let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
@@ -161,13 +166,14 @@ public enum ExternalTool {
     ///   - arguments: Its arguments.
     ///   - directory: The working directory, or `nil` for this process's.
     ///   - input: Bytes for its standard input, or `nil` for none (the null device).
+    ///   - environment: Variables added to this process's.
     /// - Returns: Its standard output's bytes. Its standard error is kept only for a failure's description.
     /// - Throws: ``Failure`` (with its standard error) if it exits with a nonzero status; what launching it throws.
     public static func output(
-        _ executable: String, _ arguments: [String], in directory: URL? = nil, input: [UInt8]? = nil
+        _ executable: String, _ arguments: [String], in directory: URL? = nil, input: [UInt8]? = nil, environment: [String: String] = [:]
     ) throws -> [UInt8] {
         let output = Pipe(), errors = Pipe()
-        let process = try launch(executable, arguments, in: directory, input: input, output: output, errors: errors)
+        let process = try launch(executable, arguments, in: directory, input: input, environment: environment, output: output, errors: errors)
         // Both pipes read to the end before waiting, so neither fills and blocks the tool: standard error on another
         // thread, handed back through the semaphore's ordering.
         let errorText = ErrorText()
@@ -196,12 +202,13 @@ public enum ExternalTool {
     /// Starts `executable`, writing `input` (if any) to its standard input from another thread: a tool that writes as
     /// it reads would block on a full output pipe. With no input, its standard input is the null device.
     private static func launch(
-        _ executable: String, _ arguments: [String], in directory: URL?, input: [UInt8]?, output: Pipe, errors: Pipe
+        _ executable: String, _ arguments: [String], in directory: URL?, input: [UInt8]?, environment: [String: String], output: Pipe, errors: Pipe
     ) throws -> Process {
         let process = Process()
         process.executableURL = URL(filePath: executable)
         process.arguments = arguments
         process.currentDirectoryURL = directory
+        if !environment.isEmpty { process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 } }
         process.standardOutput = output
         process.standardError = errors
         let inputPipe = input.map { _ in Pipe() }

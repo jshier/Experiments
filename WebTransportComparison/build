@@ -1,0 +1,37 @@
+#!/bin/bash
+# build [ours|rust|go|probe|node]… — builds the servers and the rivals (all, if none is named) into .build. Needs Xcode, cargo, go, and node.
+set -euo pipefail
+cd "$(dirname "$0")"
+root=$PWD
+mkdir -p .build/bin
+ours() {
+    swift build --package-path Ours -c release -j 5 --quiet --product wt-ours
+    ln -sf "$(swift build --package-path Ours -c release --show-bin-path)/wt-ours" .build/bin/ours
+}
+rust() { RUSTFLAGS="-C target-cpu=native" cargo build -j 5 --quiet --release --target-dir .build/rust --manifest-path Rust/Cargo.toml; }
+go_() { (cd Go && GOFLAGS=-p=5 go build -o "$root/.build/bin/wt-server-go" ./server && GOFLAGS=-p=5 go build -o "$root/.build/bin/wt-go" ./client); }
+# quic-go in a copy, whose parser of transport parameters has a line that prints them all as they came.
+probe() {
+    local source copy=$root/.build/quic-go file=$root/.build/quic-go/internal/wire/transport_parameters.go
+    source=$(cd Go && go list -m -f '{{.Dir}}' github.com/quic-go/quic-go)
+    if [[ ! -d $copy ]]; then cp -R "$source" "$copy" && chmod -R u+w "$copy"; fi
+    # shellcheck disable=SC2016
+    perl -pe 's/^(\s*)parameterIDs = append\(parameterIDs, paramID\)$/$1if !fromSessionTicket { fmt.Printf("  parameter %#x: %x\\n", uint64(paramID), b[:paramLen]) }\n$&/' "$source/internal/wire/transport_parameters.go" > "$file"
+    grep -q 'fmt.Printf("  parameter' "$file"
+    cp Go/go.mod .build/probe.mod && cp Go/go.sum .build/probe.sum
+    go mod edit -replace "github.com/quic-go/quic-go=$copy" .build/probe.mod
+    (cd Go && GOFLAGS=-p=5 go build -modfile "$root/.build/probe.mod" -o "$root/.build/bin/wt-probe" ./probe)
+}
+node_() {
+    clang -O2 -Wall C/udp-ceiling.c -o .build/bin/udp-ceiling
+    (cd Node && npm ci --silent --no-audit --no-fund)
+    clang -O2 -Wall -bundle -undefined dynamic_lookup -I"$(brew --prefix node)/include/node" Node/usage.c -o .build/bin/usage.node
+}
+[[ $# -gt 0 ]] || set -- ours rust go probe node
+for part in "$@"; do
+    case $part in
+        ours | rust | probe) "$part" ;;
+        go | node) "${part}_" ;;
+        *) echo "unknown: $part" >&2; exit 2 ;;
+    esac
+done

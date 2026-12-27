@@ -9,6 +9,10 @@ run = "swift build -c release --product swing -Xswiftc -Xfrontend -Xswiftc -inte
 description = "Run the tests, beside /sbin/ping; with SWING_NETWORK=1 those beyond this machine too"
 run = "swift build --build-tests && swift test --skip-build --parallel"
 
+[tasks.release]
+description = "Release it: `mise run release build`, then `notarize`, then `publish` (each but `build` with --dry-run too; Tools/release-cli --help)"
+run = "../Tools/release-cli swing"
+
 [tasks.bench]
 description = "Check the benchmarks' thresholds"
 dir = "{{config_root}}/Benchmarks"

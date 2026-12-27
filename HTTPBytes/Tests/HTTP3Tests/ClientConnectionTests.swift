@@ -594,10 +594,10 @@ import Testing
         #expect(harness.connection.failure == nil)
         harness.receive([Delivery(stream: 403, bytes: [0x21])])
         #expect(harness.log.last == "failed 0x107")
-        // Types that never come.
+        // Types that never come: the one there is no place for is refused.
         var other = ClientHarness()
         for index in 0..<33 { other.receive([Delivery(stream: UInt64(4 * index + 3), bytes: [0x40])]) }
-        #expect(other.log == ["failed 0x107"])
+        #expect(other.log == ["131 stop 0x103"])
     }
 
     @Test func interimResponsesWithoutEnd() throws {

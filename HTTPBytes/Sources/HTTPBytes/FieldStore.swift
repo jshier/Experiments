@@ -49,6 +49,9 @@ public struct HTTPFieldStore: Sendable {
     @usableFromInline var knownNames: [UInt8] = []
     /// Every field's flags together.
     @usableFromInline var allFlags: UInt8 = 0
+    /// Whether a field may be one that can't be sent in a request: appended as a view, whose name and value's ends weren't checked, or a
+    /// pseudo-header field, or `host`. (The other appends allow nothing `HTTPRequestRules` doesn't.)
+    @usableFromInline package var needsRequestCheck = false
 
     /// The flag for a field that must never be added to a compression table (HPACK's and QPACK's never-indexed
     /// literals, RFC 7541 §6.2.3: values like credentials, which an intermediary must forward the same way).
@@ -101,6 +104,7 @@ public struct HTTPFieldStore: Sendable {
         entries.removeAll(keepingCapacity: keepingCapacity)
         knownNames.removeAll(keepingCapacity: keepingCapacity)
         allFlags = 0
+        needsRequestCheck = false
     }
 
     /// Appends a parsed field. Its value is checked for NUL, CR, and LF whatever parsed it: a view from an HPACK or QPACK
@@ -113,6 +117,7 @@ public struct HTTPFieldStore: Sendable {
         guard !field.value.containsByte(where: { $0.matching(0x00) | $0.matching(0x0A) | $0.matching(0x0D) }) else {
             throw .invalidValue
         }
+        needsRequestCheck = true
         try appendUnchecked(name: field.name, value: field.value, knownName: field.knownName, flags: flags)
     }
 
@@ -120,6 +125,7 @@ public struct HTTPFieldStore: Sendable {
     @inlinable
     public mutating func append(_ name: HTTPFieldName, value: RawSpan, flags: UInt8 = 0) throws(HTTPFieldError) {
         try Self.validate(value: value)
+        if name.isPseudoHeader || name.index == HTTPFieldName.host.index { needsRequestCheck = true }
         try appendUnchecked(name: name.lowercaseBytes, value: value, knownName: name, flags: flags)
     }
 
@@ -128,7 +134,10 @@ public struct HTTPFieldStore: Sendable {
     public mutating func append(name: RawSpan, value: RawSpan, flags: UInt8 = 0) throws(HTTPFieldError) {
         guard name.byteCount > 0, !name.containsByte(where: HTTPCharacters.nonToken) else { throw .invalidName }
         try Self.validate(value: value)
-        try appendUnchecked(name: name, value: value, knownName: HTTPFieldName(caseInsensitive: name), flags: flags)
+        let known = HTTPFieldName(caseInsensitive: name)
+        // (A pseudo-header field's name isn't a token.)
+        if known?.index == HTTPFieldName.host.index { needsRequestCheck = true }
+        try appendUnchecked(name: name, value: value, knownName: known, flags: flags)
     }
 
     @inlinable
@@ -144,8 +153,16 @@ public struct HTTPFieldStore: Sendable {
     mutating func appendUnchecked(name: RawSpan, value: RawSpan, knownName: HTTPFieldName?, flags: UInt8) throws(HTTPFieldError) {
         let start = bytes.count
         guard name.byteCount <= Int(UInt16.max), start &+ name.byteCount &+ value.byteCount <= Int(UInt32.max) else { throw .tooLarge }
-        bytes.append(copying: name)
-        bytes.append(copying: value)
+        // Both in one append: room is made once, and short ones, as most are, are copied without a call.
+        bytes.append(addingCapacity: name.byteCount &+ value.byteCount) { (output: inout OutputSpan<UInt8>) in
+            // Unsafe: raw bytes over the room just made. Safe: `UInt8` is its bytes, and exactly those appended are counted.
+            unsafe output.withUnsafeMutableBufferPointer { buffer, initializedCount in
+                var raw = unsafe OutputRawSpan(buffer: UnsafeMutableRawBufferPointer(buffer), initializedCount: 0)
+                raw.append(copying: name)
+                raw.append(copying: value)
+                initializedCount = unsafe raw.finalize(for: UnsafeMutableRawBufferPointer(buffer))
+            }
+        }
         entries.append(Entry(start: UInt32(truncatingIfNeeded: start), valueCount: UInt32(truncatingIfNeeded: value.byteCount),
                              nameCount: UInt16(truncatingIfNeeded: name.byteCount), flags: flags))
         knownNames.append(knownName?.index ?? 0xFF)

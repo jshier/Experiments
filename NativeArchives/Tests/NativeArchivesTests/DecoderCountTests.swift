@@ -24,7 +24,7 @@ struct DecoderCountTests {
             memory: 64 << 30, storage: .init(writeRate: 3e9)
         )
         var options = ArchiveOptions(resources: m5Max)
-        #expect(options.disk.writers == 18 && options.disk.fileSystemWidth == 4 && options.disk.passWidth == 6)
+        #expect(options.disk.writers == 18 && options.disk.fileSystemWidth == 5 && options.disk.passWidth == 6)
         #expect(options.disk.duplicates == .fail)
         #expect(options.read.resources == m5Max)
         #expect(options.verificationWorkers == 18)

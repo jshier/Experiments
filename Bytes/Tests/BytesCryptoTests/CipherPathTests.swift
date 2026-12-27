@@ -19,8 +19,7 @@ import Testing
         var buffer = before + plaintext + guards
         var tag = [UInt8]()
         do {
-            var span = buffer.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = buffer.mutableBytes
             var message = raw._mutatingExtracting(range)
             let sealed = aead.seal(&message, nonce: nonce.span.bytes, authenticating: aad.span.bytes)
             tag = (0..<16).map { sealed[$0] }
@@ -32,15 +31,13 @@ import Testing
         var forged = tag
         forged[forgedBit / 8 % 16] ^= 1 << UInt8(forgedBit % 8)
         #expect(throws: BytesError.mismatch, "\(label)") {
-            var span = buffer.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = buffer.mutableBytes
             var message = raw._mutatingExtracting(range)
             try aead.open(&message, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: forged.span.bytes)
         }
         #expect(buffer == sealed, "After a forged tag: \(label)")
         #expect(throws: Never.self, "\(label)") {
-            var span = buffer.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = buffer.mutableBytes
             var message = raw._mutatingExtracting(range)
             try aead.open(&message, nonce: nonce.span.bytes, authenticating: aad.span.bytes, tag: tag.span.bytes)
         }
@@ -85,8 +82,7 @@ import Testing
             for opening in [false, true] {
                 var mac = start, message = opening ? sealed : plaintext
                 do {
-                    var span = message.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = message.mutableBytes
                     if opening {
                         ChaCha20.open(&raw, key: keyWords, counter: 1, nonce: nonceParts, mac: &mac)
                     } else {

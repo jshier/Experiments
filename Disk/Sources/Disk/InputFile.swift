@@ -122,8 +122,7 @@ public final class InputFile: Sendable {
         precondition(offset >= 0 && count >= 0, "a negative file offset or count")
         guard offset <= self.count, count <= self.count - offset else { throw .endOfFile(path.string) }
         var bytes = [UInt8](repeating: 0, count: count)
-        var span = bytes.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = bytes.mutableBytes
         try read(at: offset, into: &raw)
         return bytes
     }

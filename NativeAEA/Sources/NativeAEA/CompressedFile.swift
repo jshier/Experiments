@@ -118,8 +118,7 @@ public final class CompressedFile: Sendable {
             if !atEnd, held < input.count {
                 let take = min(input.count - held, size - offset)
                 if take > 0 {
-                    var room = input.mutableSpan
-                    var bytes = MutableRawSpan(mutating: &room)
+                    var bytes = input.mutableBytes
                     var target = bytes._mutatingExtracting(held..<(held + take))
                     try rethrowing(as: { AEAError($0) }) { () throws(DiskError) in
                         try target.withUnsafeMutableBytes { buffer throws(DiskError) in

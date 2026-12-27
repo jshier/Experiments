@@ -54,8 +54,7 @@ struct SealFixture {
         let (plaintext, aead, gcm, nonce, aad) = (message, aead, gcm, nonce, aad)
         let seal = { (body: (inout MutableRawSpan) -> InlineArray<16, UInt8>) -> (ciphertext: [UInt8], tag: [UInt8]) in
             var ciphertext = plaintext
-            var span = ciphertext.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = ciphertext.mutableBytes
             let tag = body(&raw)
             return (ciphertext, (0..<16).map { tag[$0] })
         }
@@ -76,8 +75,7 @@ func openCopy(
     _ sealed: (ciphertext: [UInt8], tag: [UInt8]), in buffer: inout [UInt8],
     _ open: (inout MutableRawSpan, RawSpan) throws(BytesError) -> Void
 ) -> Bool {
-    var span = buffer.mutableSpan
-    var raw = MutableRawSpan(mutating: &span)
+    var raw = buffer.mutableBytes
     raw.copyBytes(from: sealed.ciphertext.span.bytes, toByteOffset: 0)
     return (try? open(&raw, sealed.tag.span.bytes)) != nil
 }
@@ -99,8 +97,7 @@ func registerAEADBenchmarks() {
             let aead = f.aead, nonce = f.nonce, aad = f.aad
             for _ in benchmark.scaledIterations {
                 for _ in 0..<repeats {
-                    var span = message.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = message.mutableBytes
                     blackHole(aead.seal(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes))
                 }
             }
@@ -123,8 +120,7 @@ func registerAEADBenchmarks() {
             let gcm = f.gcm, nonce = f.nonce, aad = f.aad
             for _ in benchmark.scaledIterations {
                 for _ in 0..<repeats {
-                    var span = message.mutableSpan
-                    var raw = MutableRawSpan(mutating: &span)
+                    var raw = message.mutableBytes
                     blackHole(gcm.seal(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes))
                 }
             }
@@ -150,8 +146,7 @@ func registerAEADBenchmarks() {
                 let gcm = f.gcm256, nonce = f.nonce, aad = f.aad
                 for _ in benchmark.scaledIterations {
                     for _ in 0..<repeats {
-                        var span = message.mutableSpan
-                        var raw = MutableRawSpan(mutating: &span)
+                        var raw = message.mutableBytes
                         blackHole(gcm.seal(&raw, nonce: nonce.span.bytes, authenticating: aad.span.bytes))
                     }
                 }
@@ -311,8 +306,7 @@ final class SmallRecordFixture {
         sealer = TLSRecordProtection(keys: keys)
         opener = TLSRecordProtection(keys: keys)
         var record = [UInt8](repeating: 0, count: size + 22), first = sealer
-        var span = record.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = record.mutableBytes
         _ = try! first.seal(content.span.bytes, type: .applicationData, into: &raw)
         sealed = record
     }
@@ -321,8 +315,7 @@ final class SmallRecordFixture {
     func seal() -> Int {
         var protection = sealer, count = 0, output = output
         let content = content
-        var span = output.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = output.mutableBytes
         for _ in 0..<10000 { count = try! protection.seal(content.span.bytes, type: .applicationData, into: &raw) }
         return count
     }
@@ -332,8 +325,7 @@ final class SmallRecordFixture {
         var count = 0, output = output
         let sealed = sealed
         let record = sealed.span.bytes
-        var span = output.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = output.mutableBytes
         for _ in 0..<10000 {
             // (Always the first record: a copy with its number.)
             var protection = opener

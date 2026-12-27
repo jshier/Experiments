@@ -59,8 +59,17 @@ public enum SecureVersion: Int, Sendable, Comparable {
 }
 
 /// The roots, read when the first server must be checked and kept for the rest.
-struct TrustedRoots {
-    private var verifier: CertificateVerifier?
+package struct TrustedRoots {
+    /// What checks certificates by one set of roots, and the chains it has found good: always handed out together, so that no chain counts for other roots.
+    package struct Judge {
+        let verifier: CertificateVerifier
+        package let accepted = AcceptedChains()
+    }
+
+    private var judge: Judge?
+
+    package init() {}
+
     /// The files and folders it was made from.
     private var rootFiles: [[UInt8]] = [], rootDirectories: [[UInt8]] = [], revocationFile: [UInt8]?
 
@@ -74,13 +83,13 @@ struct TrustedRoots {
     }
 
     /// What checks certificates by `options`' roots and lists, which are read when they aren't those of the last time.
-    mutating func verifier(for options: TLSOptions) throws(Connection.CertificateRefusal) -> CertificateVerifier {
+    package mutating func judge(for options: TLSOptions) throws(Connection.CertificateRefusal) -> Judge {
         // (macOS can't be given lists.)
         if options.revocationFile != nil, options.asksSystem {
             throw Connection.CertificateRefusal(reason: TransferError(.notBuiltIn, "CRL file not supported with native CA store; "
                     + "the platform verifier has no CRL attachment API"), alert: .internalError)
         }
-        if let verifier, rootFiles == options.rootFiles, rootDirectories == options.rootDirectories, revocationFile == options.revocationFile { return verifier }
+        if let judge, rootFiles == options.rootFiles, rootDirectories == options.rootDirectories, revocationFile == options.revocationFile { return judge }
         var store = TrustStore(), lists: RevocationLists?
         if options.revocationFile != nil { lists = RevocationLists() }
         for directory in options.rootDirectories {
@@ -107,26 +116,36 @@ struct TrustedRoots {
         }
         guard store.count > 0 || !options.rootDirectories.isEmpty || options.asksSystem else { throw unusable("error adding trust anchors: no certificate found") }
         if let path = options.revocationFile { try Self.load(path, into: &lists!) }
-        var made = CertificateVerifier(trustStore: store)
-        made.revocationLists = lists
-        verifier = made
+        var verifier = CertificateVerifier(trustStore: store)
+        verifier.revocationLists = lists
+        let made = Judge(verifier: verifier)
+        judge = made
         rootFiles = options.rootFiles
         rootDirectories = options.rootDirectories
         revocationFile = options.revocationFile
         return made
     }
 
-    /// Judges a server's certificates by `verifier`'s roots, and macOS's where `options` say so. Several threads may at once: nothing changes.
-    static func verify(
-        _ chain: [[UInt8]], status: [UInt8]?, host: RawSpan, _ options: TLSOptions, by verifier: CertificateVerifier
+    /// Judges a server's certificates by `judge`'s roots, and macOS's where `options` say so. Several threads may at once.
+    ///
+    /// A chain those roots vouched for a moment ago isn't checked again (``AcceptedChains``). Only that is remembered: not a refusal, not macOS's word, and nothing
+    /// where there are revocation lists. That the server has the certificate's key is TLS's to check, each time; so are its status here, and a pinned key by the caller.
+    package static func verify(
+        _ chain: [[UInt8]], status: [UInt8]?, host: [UInt8], _ options: TLSOptions, by judge: Judge, unixTime time: Int = Int(Timestamp.now.seconds)
     ) throws(Connection.CertificateRefusal) {
-        do { try verifier.verify(chain: chain, host: host, unixTime: Int(Timestamp.now.seconds)) } catch {
-            // Only a chain that leads to no known root is macOS's to judge.
-            let isKnown = switch error {
-            case .unableToGetLocalIssuer, .selfSigned, .selfSignedInChain: !options.consultsSystem || !SystemTrust.trusts(chain, host: [UInt8](copying: host))
-            default: true
+        let verifier = judge.verifier, remembers = verifier.revocationLists == nil
+        if !remembers || !judge.accepted.contains(chain, host: host, unixTime: time, now: AcceptedChains.now) {
+            do {
+                let validity = try verifier.verify(chain: chain, host: host.span.bytes, unixTime: time)
+                if remembers { judge.accepted.insert(chain, host: host, validity: validity, now: AcceptedChains.now) }
+            } catch {
+                // Only a chain that leads to no known root is macOS's to judge.
+                let isKnown = switch error {
+                case .unableToGetLocalIssuer, .selfSigned, .selfSignedInChain: !options.consultsSystem || !SystemTrust.trusts(chain, host: host)
+                default: true
+                }
+                if isKnown { throw Connection.CertificateRefusal(reason: error.transferError(host: host.span.bytes), alert: error.alert) }
             }
-            if isKnown { throw Connection.CertificateRefusal(reason: error.transferError(host: host), alert: error.alert) }
         }
         if options.asksStatus { try verifyStatus(status, chain, verifier) }
     }
@@ -351,8 +370,8 @@ extension Connection {
     }
 
     /// Why a chain wasn't accepted, for the user and for the server.
-    struct CertificateRefusal: Error {
-        var reason: TransferError
+    package struct CertificateRefusal: Error {
+        package var reason: TransferError
         var alert: TLSAlert
     }
 
@@ -456,12 +475,12 @@ extension Connection {
     private func sendSealedOnce() -> Int {
         let state = tls!
         if let proxyTLS { return sendThroughProxy(proxyTLS) }
-        return Self.send(state.outgoing, to: descriptor)
+        return Self.send(state.outgoing, to: descriptor, sendFlags)
     }
 
-    static func send(_ buffer: borrowing ByteBuffer, to descriptor: Int32) -> Int {
+    static func send(_ buffer: borrowing ByteBuffer, to descriptor: Int32, _ flags: Int32 = 0) -> Int {
         // Unsafe: `send` reads the buffer's unread bytes. Safe: it's given their count.
-        buffer.unread.withUnsafeBytes { unsafe Darwin.send(descriptor, $0.baseAddress, $0.count, MSG_NOSIGNAL) }
+        buffer.unread.withUnsafeBytes { unsafe Darwin.send(descriptor, $0.baseAddress, $0.count, MSG_NOSIGNAL | flags) }
     }
 
     private func sendSealed(until deadline: Deadline) throws(SocketFailure) {
@@ -530,16 +549,20 @@ extension Connection {
 
     /// What there is, opened, without waiting: 0 at the end or on a failure, -1 when nothing has come.
     func receiveSecurelyNow() -> Int {
+        var fruitless = 0
         while true {
             let count = receiveEncryptedAvailable(MSG_DONTWAIT)
             guard count > 0 else { return count == 0 || errno != EAGAIN ? 0 : -1 }
             guard let opened = try? openRecords(), tls!.session.status == .connected else { return 0 }
             if opened > 0 { return opened }
+            // (As when it waits: more tickets than that are no honest server's.)
+            fruitless &+= 1
+            guard fruitless < Self.maximumFruitlessReceiveCount else { return 0 }
         }
     }
 
     /// Sealed bytes the socket hasn't taken.
-    var hasUnsent: Bool { (tls.map { !$0.outgoing.isEmpty } ?? false) || isProxyWaiting }
+    var hasUnsent: Bool { (tls.map { !$0.outgoing.isEmpty } ?? false) || isProxyWaiting || http3Tunnel?.hasUnsent ?? false }
 
     /// Gives the socket what's sealed.
     ///

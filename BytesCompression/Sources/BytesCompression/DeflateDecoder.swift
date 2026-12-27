@@ -1120,7 +1120,7 @@ struct InflateStream: ~Copyable {
     ///
     /// A struct with mutating methods rather than nested functions over captured variables, which can stay in
     /// memory behind access checks.
-    private struct FastBits {
+    struct FastBits {
         var buffer: UInt64 = 0
         var left = 0
         /// The next byte to load.
@@ -1168,7 +1168,7 @@ struct InflateStream: ~Copyable {
     ///
     /// - Precondition: `offset` is within `output` (the fast loop keeps `fastRoom` bytes past it).
     @inline(__always)
-    private static func store(_ literal: HuffmanEntry, _ output: inout MutableRawSpan, at offset: Int) {
+    static func store(_ literal: HuffmanEntry, _ output: inout MutableRawSpan, at offset: Int) {
         // Unsafe: an unchecked store. Safe: the fast loop's output limit leaves room for an iteration's writes.
         unsafe output.storeBytes(of: UInt8(truncatingIfNeeded: literal.raw &>> 16), toUncheckedByteOffset: offset, as: UInt8.self)
     }
@@ -1216,6 +1216,27 @@ struct InflateStream: ~Copyable {
             }
         } else {
             try copyMatchExactly(&output, at: offset, distance: distance, length: length)
+        }
+    }
+
+    /// ``copyMatch(_:at:distance:length:)`` once 16 bytes precede the copy, where it needs no exact form: the message
+    /// decoder's.
+    ///
+    /// - Precondition: `1 <= distance <= offset`, `offset >= 16`, and `length + 32` bytes of room after `offset`.
+    @inline(__always)
+    static func copyMatchFast(_ output: inout MutableRawSpan, at offset: Int, distance: Int, length: Int) {
+        // Unsafe and safe as `copyMatch`'s.
+        if distance >= 16 {
+            let source = offset &- distance
+            unsafe move(SIMD16<UInt8>.self, from: source, to: offset, in: &output)
+            unsafe move(SIMD16<UInt8>.self, from: source &+ 16, to: offset &+ 16, in: &output)
+            var index = 32
+            while index < length {
+                unsafe move(SIMD16<UInt8>.self, from: source &+ index, to: offset &+ index, in: &output)
+                index &+= 16
+            }
+        } else {
+            unsafe AlignedBytesWriter.copyShortMatch(distance: distance, count: length, in: &output, at: offset)
         }
     }
 
@@ -1293,7 +1314,7 @@ struct InflateStream: ~Copyable {
     ///   - rootBits: The root table's index width.
     /// - Returns: The entry, with any subtable link resolved.
     @inline(__always)
-    private static func lookup(_ table: Span<UInt32>, _ bits: UInt64, rootBits: Int) -> HuffmanEntry {
+    static func lookup(_ table: Span<UInt32>, _ bits: UInt64, rootBits: Int) -> HuffmanEntry {
         resolve(rootEntry(table, bits, rootBits: rootBits), table, bits, rootBits: rootBits)
     }
 
@@ -1305,7 +1326,7 @@ struct InflateStream: ~Copyable {
     ///   - rootBits: The root table's index width.
     /// - Returns: The root entry, which may be a subtable link.
     @inline(__always)
-    private static func rootEntry(_ table: Span<UInt32>, _ bits: UInt64, rootBits: Int) -> HuffmanEntry {
+    static func rootEntry(_ table: Span<UInt32>, _ bits: UInt64, rootBits: Int) -> HuffmanEntry {
         HuffmanEntry(raw: table[Int(truncatingIfNeeded: bits.bits(from: 0, upTo: rootBits))])
     }
 
@@ -1334,7 +1355,7 @@ struct InflateStream: ~Copyable {
     ///   - rootBits: The root table's index width.
     /// - Returns: The subtable's entry.
     @inline(__always)
-    private static func subtableEntry(
+    static func subtableEntry(
         _ entry: HuffmanEntry, _ table: Span<UInt32>, _ bits: UInt64, rootBits: Int
     ) -> HuffmanEntry {
         // Shift, then mask: `bits(from:upTo:)` masks first, which needs the sum, and grew `decodeSymbols` by 5

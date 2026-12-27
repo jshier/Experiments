@@ -143,11 +143,16 @@ extension Client {
                 throw .closed(HTTP2State.closedError)
             }
             try Self.readEvents(state, connection, stream, &reader, handler: &handler, info: &info)
+            // (A reset takes back the frames not begun.)
+            if framed > 0 { framed = state.connection.framedByteCount(on: stream) }
             if options.reportsProgress { try watch(info, deadline, handler: &handler) }
             try prepareToReceiveMore(connection, count, of: room, deadline)
         }
         // The response is all there. A request that isn't is of no use any more (RFC 9113 §8.1).
-        if isUploading || framed > 0 { state.connection.cancel(stream, .noError) }
+        if isUploading || framed > 0 {
+            state.connection.cancel(stream, .noError)
+            framed = state.connection.framedByteCount(on: stream)
+        }
         _ = try? send(state, on: connection, framed: &framed, &info)
         // A frame that's begun must be finished, or the connection is lost.
         if framed > 0 || connection.hasUnsent { reader.abandonConnection() }
@@ -173,7 +178,7 @@ extension Client {
         } catch {
             switch error {
             case .tooManyStreams, .connectionClosing: throw .unprocessed(TransferError(.http2, "Error in the HTTP2 framing layer"))
-            case .invalidRequest, .invalidField, .headerListTooLarge: throw .transfer(TransferError(.sendError, "A request HTTP/2 doesn't allow"))
+            case .invalidRequest, .invalidField, .headerListTooLarge, .extendedConnectUnsupported: throw .transfer(TransferError(.sendError, "A request HTTP/2 doesn't allow"))
             }
         }
     }

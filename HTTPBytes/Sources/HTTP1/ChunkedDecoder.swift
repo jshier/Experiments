@@ -57,6 +57,14 @@ public struct HTTP1ChunkedDecoder: Sendable {
     /// the line consumed, before reading the trailer section (``HTTP1Dechunker``'s ``HTTP1Dechunker/Trailers/leave``).
     @usableFromInline var pausesAtTrailers = false
 
+    /// The last size line read as one word: its digits and CR, where they are in the word, its size, and how many digits. Senders
+    /// mostly repeat one size, and a line that's the same needs no arithmetic: the next chunk's place then doesn't wait for this
+    /// one's digits (7 cycles a chunk instead of 24: HTTPBytes/RESULTS.md, 2026-12-27).
+    @usableFromInline var lastLine: UInt64 = 0
+    @usableFromInline var lastMask: UInt64 = ~0
+    @usableFromInline var lastSize = 0
+    @usableFromInline var lastDigitCount = 0
+
     @frozen @usableFromInline
     enum Phase: Sendable { case size, data, dataEnd, trailers, done }
 
@@ -74,9 +82,114 @@ public struct HTTP1ChunkedDecoder: Sendable {
     /// - Parameters:
     ///   - bytes: The unconsumed bytes.
     ///   - consumed: Set to how many of `bytes` the event used (0 for ``HTTP1ChunkEvent/needsMore``).
-    @inlinable
+    @inlinable @inline(__always)
     @_lifetime(copy bytes)
     public mutating func next(in bytes: RawSpan, consumed: inout Int) throws(HTTP1Error) -> HTTP1ChunkEvent {
+        // The usual way from one chunk's data to the next's, at once: CR LF, one to seven digits, CR LF, and data. Whatever
+        // isn't that (or ends too soon to tell) goes through the states, which decide everything exactly.
+        let count = bytes.byteCount
+        if _fastPath(count >= 24), phase == .dataEnd ? bytes.word(0, as: UInt16.self) == .crlf : phase == .size {
+            let start = phase == .dataEnd ? 2 : 0
+            let word = bytes.word(start, as: UInt64.self)
+            var size = lastSize, digitCount = lastDigitCount
+            if (word ^ lastLine) & lastMask != 0 {
+                (size, digitCount) = Self.lineSize(word)
+                if size > 0 {
+                    lastMask = ~0 &>> UInt64(56 &- 8 &* digitCount)
+                    lastLine = word & lastMask
+                    (lastSize, lastDigitCount) = (size, digitCount)
+                }
+            }
+            // At most 2 + 7 + 2 of the 24 bytes, so some of the data is there.
+            if _fastPath(size > 0 && bytes.byte(start &+ digitCount &+ 1) == .lf) {
+                let position = start &+ digitCount &+ 2
+                // (Two ways, not the smaller: what follows a whole chunk then doesn't wait for the count.)
+                if _fastPath(size <= count &- position) {
+                    remaining = 0
+                    phase = .dataEnd
+                    consumed = position &+ size
+                    return .data(bytes.slice(position, position &+ size))
+                }
+                remaining = size &- (count &- position)
+                phase = .data
+                consumed = count
+                return .data(bytes.slice(position, count))
+            }
+        }
+        // (Its own variable: one that's passed `inout` is kept in memory, and the way above would wait for it there.)
+        consumed = 0
+        var used = 0
+        let event = try nextByState(in: bytes, consumed: &used)
+        consumed = used
+        return event
+    }
+
+    /// ``shortSize(_:)``, sizes under 64 KiB by way of their number of digits, which branches choose: predicted, unlike the shifts by
+    /// that number, they leave the next chunk's place waiting for little but the digits.
+    @inlinable @inline(__always)
+    static func lineSize(_ word: UInt64) -> (size: Int, digitCount: Int) {
+        let crlf: UInt64 = 0x0A0D, low: UInt64 = 0x0F
+        if (word &>> 24) & 0xFFFF == crlf, let values = digitValues(word & 0xFF_FFFF, count: 3) {
+            return (Int(truncatingIfNeeded: (values & low) &<< 8 | (values &>> 4) & 0xF0 | values &>> 16), 3)
+        }
+        if (word &>> 32) & 0xFFFF == crlf, let values = digitValues(word & 0xFFFF_FFFF, count: 4) {
+            return (Int(truncatingIfNeeded: (values & low) &<< 12 | (values & 0xF00) | (values &>> 12) & 0xF0 | values &>> 24), 4)
+        }
+        if (word &>> 16) & 0xFFFF == crlf, let values = digitValues(word & 0xFFFF, count: 2) {
+            return (Int(truncatingIfNeeded: (values & low) &<< 4 | values &>> 8), 2)
+        }
+        return shortSize(word)
+    }
+
+    /// The values of `count` hexadecimal digits, each in its byte; `nil` if one isn't.
+    @inlinable @inline(__always)
+    static func digitValues(_ text: UInt64, count: UInt64) -> UInt64? {
+        let ones: UInt64 = 0x0101_0101 &>> (32 &- 8 &* count)
+        // As in `shortSize`.
+        let letters = (text &>> 6) & ones
+        let values = (text & (ones &* 0x0F)) &+ letters &+ (letters &<< 3)
+        let highs = (text | (letters &<< 5)) & (ones &* 0xF0)
+        let carries = ((values &+ (ones &* 6)) &>> 4) & ones
+        let wrong = (highs ^ (ones &* 0x30 &+ (letters &* 0x30))) | (values & (ones &* 0x10)) | (carries ^ letters)
+        return _fastPath(wrong == 0) ? values : nil
+    }
+
+    /// The size in `word`, the first eight bytes of a size line, if they are one to seven hexadecimal digits and a CR, and how
+    /// many digits; otherwise a size of 0. All digits at once (there's no other user of a number that a CR ends, in one word).
+    @inlinable @inline(__always)
+    static func shortSize(_ word: UInt64) -> (size: Int, digitCount: Int) {
+        let ones: UInt64 = 0x0101_0101_0101_0101
+        let highBits = ones &* 0x80, lowHalves = ones &* 0x0F, highHalves = ones &* 0xF0, zeros = ones &* 0x30
+        // The first CR: the lowest zero byte of the difference (borrows only disturb the bytes above it).
+        let difference = word ^ (ones &* 0x0D)
+        let ends = (difference &- ones) & ~difference & highBits
+        let digitCount = ends.trailingZeroBitCount &>> 3
+        // No CR, or no digits before it.
+        guard digitCount &- 1 < 7, digitCount > 0 else { return (0, 0) }
+        // The digits at the top, zeros (as characters) before them.
+        let shift = UInt64(64 &- 8 &* digitCount)
+        let text = (word &<< shift) | (zeros & ~(~0 &<< shift))
+        // Letters have bit 6, and count from 9; in lowercase their high half is 6, a digit's 3.
+        let letters = (text &>> 6) & ones
+        let values = (text & lowHalves) &+ (letters &* 9)
+        let highs = (text | (letters &<< 5)) & highHalves
+        // A digit's value is under 10 and a letter's from 10 to 15: adding 6 carries for exactly the letters.
+        let carries = ((values &+ (ones &* 6)) &>> 4) & ones
+        let wrong = (highs ^ (zeros &+ (letters &* 0x30))) | (values & (ones &* 0x10)) | (carries ^ letters)
+        guard wrong == 0
+        else { return (0, 0) }
+        // The first digit is the highest: half-bytes together, two by two.
+        var size = values.byteSwapped
+        size = (size | (size &>> 4)) & 0x00FF_00FF_00FF_00FF
+        size = (size | (size &>> 8)) & 0x0000_FFFF_0000_FFFF
+        size = (size | (size &>> 16)) & 0xFFFF_FFFF
+        return (Int(truncatingIfNeeded: size), digitCount)
+    }
+
+    /// ``next(in:consumed:)``, state by state.
+    @inlinable @inline(never)
+    @_lifetime(copy bytes)
+    mutating func nextByState(in bytes: RawSpan, consumed: inout Int) throws(HTTP1Error) -> HTTP1ChunkEvent {
         let count = bytes.byteCount
         var position = 0
         consumed = 0

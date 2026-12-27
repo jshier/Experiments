@@ -126,8 +126,7 @@ public struct TLSSecret: Sendable, BitwiseCopyable {
     init(suite: TLSCipherSuite, _ body: (inout MutableRawSpan) -> Void) {
         self.suite = suite
         storage = InlineArray(repeating: 0)
-        var span = storage.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = storage.mutableBytes
         var used = raw._mutatingExtracting(0..<suite.hashByteCount)
         body(&used)
     }
@@ -266,12 +265,10 @@ public struct TLSTrafficKeys: Sendable, BitwiseCopyable {
 
     /// Fills in the key and IV with `expander`, keyed with the traffic secret.
     private mutating func expand<H: HashFunction>(with expander: HKDF<H>.Expander) {
-        var keySpan = key.mutableSpan
-        var keyRaw = MutableRawSpan(mutating: &keySpan)
+        var keyRaw = key.mutableBytes
         var keyUsed = keyRaw._mutatingExtracting(0..<suite.keyByteCount)
         TLSSecret.expandLabel("key", context: RawSpan(), into: &keyUsed, with: expander)
-        var ivSpan = iv.mutableSpan
-        var ivRaw = MutableRawSpan(mutating: &ivSpan)
+        var ivRaw = iv.mutableBytes
         TLSSecret.expandLabel("iv", context: RawSpan(), into: &ivRaw, with: expander)
     }
 

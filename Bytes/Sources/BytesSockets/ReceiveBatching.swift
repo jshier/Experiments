@@ -30,11 +30,11 @@ public struct SocketGathering: ~Copyable {
 /// It's about time, not bytes: what comes in a millisecond at the rate things come at. A slower link than 8 MB/s has every receive as it was. **No wait is
 /// longer than ``longestWait``**, twice that, so being wrong about what's still to come costs that, and hangs nothing.
 public struct ReceiveBatching {
-    /// Less than this isn't waited for, nor more than that (unless ``init(largest:longestWait:)`` says so).
+    /// Less than this isn't waited for, nor more than that (unless ``init(smallest:largest:longestWait:)`` says so).
     public static let smallest = 8 << 10, largest = 192 << 10
     public static let longestWait: UInt64 = 2_000_000
     /// This one's.
-    public let largest: Int, longestWait: UInt64
+    public let smallest: Int, largest: Int, longestWait: UInt64
     /// What must be known to come for the larger buffer.
     public static let largeDownloadByteCount = 1 << 20
     public static let largeCapacity = 256 << 10
@@ -51,9 +51,11 @@ public struct ReceiveBatching {
     private var skipsNext = false
 
     /// - Parameters:
+    ///   - smallest: The least worth waiting for.
     ///   - largest: The most to wait for.
     ///   - longestWait: How long whoever asks waits at most, in nanoseconds. What comes in half of it is worth waiting for.
-    public init(largest: Int = Self.largest, longestWait: UInt64 = Self.longestWait) {
+    public init(smallest: Int = Self.smallest, largest: Int = Self.largest, longestWait: UInt64 = Self.longestWait) {
+        self.smallest = smallest
         self.largest = largest
         self.longestWait = longestWait
     }
@@ -78,7 +80,7 @@ public struct ReceiveBatching {
         }
         // (The default's half is the millisecond that the rate is for.)
         let worth = min(max(rate, assumedRate) &* Int(longestWait / 2000) / 1000, limit, expected)
-        guard worth >= Self.smallest else { return 1 }
+        guard worth >= smallest else { return 1 }
         // (Few different ones: `-Z` tells the kernel each time it changes.)
         return worth >= largest ? largest : 1 << (Int.bitWidth &- 1 &- worth.leadingZeroBitCount)
     }
@@ -86,7 +88,7 @@ public struct ReceiveBatching {
     /// After a wait for `mark` bytes.
     public mutating func didWait(for mark: Int, wasFull: Bool) {
         guard wasFull else {
-            limit = max(mark / 2, Self.smallest)
+            limit = max(mark / 2, smallest)
             fullCount = 0
             skipsNext = true
             return

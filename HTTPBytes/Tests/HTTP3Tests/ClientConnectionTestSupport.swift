@@ -59,6 +59,9 @@ struct ClientHarness: ~Copyable {
     private(set) var stopped: Set<UInt64> = []
     private(set) var sent: [UInt64: [UInt8]] = [:]
     private(set) var finished: Set<UInt64> = []
+    /// What came on streams that became a WebTransport session's.
+    private(set) var ofSessions: [UInt64: [UInt8]] = [:]
+    private(set) var headerByteCounts: [UInt64: Int] = [:]
     private var nextRequest: UInt64 = 0
 
     init(options: HTTP3ClientOptions = HTTP3ClientOptions()) {
@@ -141,9 +144,20 @@ struct ClientHarness: ~Copyable {
         while let stream = streams.popLast() {
             guard !stopped.contains(stream) else { continue }
             let bytes = unread[stream] ?? []
+            if ofSessions[stream] != nil {
+                ofSessions[stream]! += bytes
+                unread[stream] = nil
+                continue
+            }
             var start = 0
+            var callCount = 0
             loop: while true {
                 var consumed = 0
+                callCount += 1
+                guard callCount <= 2 * bytes.count + 1_000 else {
+                    events.note("spins")
+                    return false
+                }
                 do {
                     switch try connection.next(in: bytes.span.bytes.extracting(droppingFirst: start), isFinished: ended.contains(stream), on: HTTP3StreamID(stream),
                                                consumed: &consumed) {
@@ -163,6 +177,12 @@ struct ClientHarness: ~Copyable {
                     case let .stopReceiving(stream, code):
                         events.note("\(stream.rawValue) stop \(code)")
                         stopped.insert(stream.rawValue)
+                    case let .webTransportStream(opened):
+                        events.note("\(opened.id.rawValue) of session \(opened.session.rawValue)\(opened.stopCode.map { " stopped \($0)" } ?? "")")
+                        ofSessions[stream] = Array(bytes[(start + consumed)...])
+                        headerByteCounts[stream] = opened.headerByteCount
+                        start = bytes.count
+                        break loop
                     case let .goingAway(first): events.note("going away \(first.rawValue)")
                     case .needsMore:
                         start += consumed

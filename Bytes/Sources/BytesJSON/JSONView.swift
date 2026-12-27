@@ -93,57 +93,9 @@ public import Bytes
         return otherInteger(type)
     }
 
-    /// Any number, by all of its digits: by way of a `Double`, those past 2^53 would change.
+    /// Any number, by all of its digits.
     @export(implementation) @inline(never)
-    func otherInteger<T: FixedWidthInteger>(_: T.Type) -> T? {
-        let number = text.extracting(node.offset..<Int(node.end)), isNegative = number.byte(at: 0) == UInt8(ascii: "-")
-        // Zeros count once a digit follows them, or an exponent says that they do.
-        var value: T = 0, zeroCount = 0, fractionCount = 0, exponent = 0, isFraction = false, index = isNegative ? 1 : 0
-
-        func multiply(_ power: Int) -> Bool {
-            for _ in 0..<power {
-                let (product, isOver) = value.multipliedReportingOverflow(by: 10)
-                guard !isOver else { return false }
-                value = product
-            }
-            return true
-        }
-
-        while index < number.byteCount {
-            let byte = number.byte(at: index)
-            index &+= 1
-            if byte == UInt8(ascii: ".") {
-                isFraction = true
-                continue
-            }
-            guard byte.isASCIIDigit else { break }
-            fractionCount &+= isFraction ? 1 : 0
-            guard byte != UInt8(ascii: "0") else {
-                zeroCount &+= 1
-                continue
-            }
-            if value != 0 {
-                guard multiply(zeroCount &+ 1) else { return nil }
-            }
-            zeroCount = 0
-            let digit = T(truncatingIfNeeded: byte &- 0x30), (sum, isOver) = isNegative ? value.subtractingReportingOverflow(digit) : value.addingReportingOverflow(digit)
-            guard !isOver else { return nil }
-            value = sum
-        }
-        guard value != 0 else { return 0 }
-        if index < number.byteCount {
-            let sign = number.byte(at: index), isBelow = sign == UInt8(ascii: "-")
-            if isBelow || sign == UInt8(ascii: "+") { index &+= 1 }
-            while index < number.byteCount {
-                // (Cut where no text is long enough to take it back.)
-                if exponent < 1 << 56 { exponent = exponent &* 10 &+ Int(number.byte(at: index) &- 0x30) }
-                index &+= 1
-            }
-            if isBelow { exponent = 0 &- exponent }
-        }
-        let power = exponent &- fractionCount &+ zeroCount
-        return power >= 0 && multiply(power) ? value : nil
-    }
+    func otherInteger<T: FixedWidthInteger>(_ type: T.Type) -> T? { JSONNumber.integer(type, in: text, from: node.offset, to: Int(node.end)) }
 
     /// What the text says, as a string.
     var literalText: String { literal.string(isASCII: isASCII) }
@@ -270,17 +222,11 @@ public import Bytes
         return view(at: index &+ (isObject ? 2 : 1)).node.isContainer ? count : isObject ? nodeCount &>> 1 : nodeCount
     }
 
-    /// A step on the way to a value.
-    public enum PathStep: Sendable, Hashable {
-        case name(String)
-        case index(Int)
-    }
-
     /// The way here from the text's root: for messages, since it's looked for each time.
-    public var path: [PathStep] { path(from: 0) }
+    public var path: [JSONPathComponent] { path(from: 0) }
 
     /// The same from the node `root`, which this one is in.
-    func path(from root: Int) -> [PathStep] {
+    func path(from root: Int) -> [JSONPathComponent] {
         // Unsafe: the notes of nodes. Safe: they are a reader's, or a copy's (`init`).
         unsafe JSONNodeNotes.of(nodes).path(to: self, from: root)
     }

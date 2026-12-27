@@ -25,6 +25,8 @@ let package = Package(
     targets: [
         // libcurl's easy interface, whose option setter is variadic C.
         .target(name: "CCurl", linkerSettings: [.linkedLibrary("curl")]),
+        // Rust's clients, from a library `Rust/build` makes: loaded if it's there.
+        .target(name: "CRustClients"),
         // swurl's client and a request, for both suites.
         .target(
             name: "SwurlRequester",
@@ -47,11 +49,12 @@ let package = Package(
             swiftSettings: settings,
             plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
-        // The comparison: swurl, libcurl, URLSession, and AsyncHTTPClient, against `../servers`.
+        // The comparison: swurl, libcurl, URLSession, AsyncHTTPClient, and Rust's hyper, reqwest, ureq, and h3, against `../servers`.
         .executableTarget(
             name: "LibraryBenchmarks",
             dependencies: [
                 "CCurl",
+                "CRustClients",
                 "SwurlRequester",
                 .product(name: "SwurlCore", package: "swurl"),
                 .product(name: "AsyncHTTPClient", package: "async-http-client"),

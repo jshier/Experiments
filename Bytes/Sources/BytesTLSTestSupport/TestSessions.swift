@@ -52,8 +52,7 @@ package extension TestServer {
     /// The session a ticket stands for.
     func session(_ ticket: Ticket) -> TestSession {
         var key = [UInt8](repeating: 0, count: options.suite.hashByteCount)
-        var span = key.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = key.mutableBytes
         resumptionSecret!.expandLabel("resumption", context: ticket.nonce.span.bytes, into: &raw)
         return TestSession(ticket: ticket.ticket, key: key)
     }

@@ -1,6 +1,246 @@
 # Results
 
-BytesJSON against the fastest JSON parsers of C, C++, Rust, and Swift at the same work. One core; GB of text a second, the fastest of 15 rounds in which all parsers take turns.
+BytesJSON against the fastest JSON parsers and writers of C, C++, Rust, and Swift at the same work. GB of text a second, the fastest of 15 rounds in which all of them take turns; one core unless it says otherwise.
+
+## 2026-12-26: types and visitors in one pass, writing, and all cores (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+simdjson 5.5, yyjson 0.13, glaze 9.1, sonic-rs 0.5.12, serde_json 1.0.157, each with its best options for this CPU. Geometric means over 20 texts (five for types):
+
+| Job | BytesJSON | Fastest other | |
+|---|--:|---|---|
+| `validate`: UTF-8 and the whole grammar, nothing kept | **2.91** | glaze 1.46 | 2.0 times as fast |
+| `find`: every value found, memory used again | **2.11** | yyjson 2.02 | ahead by numbers and varied texts, behind by short tokens |
+| `document`: the same in new memory | **2.04** | yyjson 1.90 | 1.07 times |
+| `walk`: every value found and read (`JSONVisitor`) | **1.99** | yyjson 1.65 | 1.2 times; from the index 1.22 |
+| `value`: a tree that owns its memory (`JSONValue`) | **0.749** | glaze 0.567 | 1.3 times; JSONSerialization 0.136 |
+| `write`: a tree written (`JSONTextWriter`) | **2.90** | yyjson 2.27 | 1.3 times; JSONSerialization 0.112 |
+| Types read (`@JSONRecord`) | **1.39** | glaze 1.33, checking UTF-8 1.23 | direct-json 0.857, swift-serialization 0.427, JSONDecoder 0.119 |
+| Types written (`@JSONRecord`) | **4.09** | glaze 2.85 | direct-json 1.74, swift-serialization 0.596, JSONEncoder 0.080 |
+| `lines`: JSON Lines, one core | **2.49** | simdjson 2.27 | simdjson has a second thread; from pieces of 64 KB, 1.83 |
+| `lines`, 50 MB, all ten cores | **18.2** | | 7.0 times one core |
+
+Against direct-json, typed reading is 1.7 times as fast on `twitter`, 1.5 on `citm_catalog`, and 2.5 on `canada`, and with members shuffled 1.4 and 1.2; typed writing 1.7 to 3.2 times.
+
+Where others are faster:
+
+- **Types read:** glaze on `twitter` (2.29 against 2.11), its shuffled form (1.24 against 1.19), and shuffled `citm_catalog` (1.00 against 0.940). By default it doesn't check that text is UTF-8, which BytesJSON always does: "checked" is glaze with that. serde_json is level on `canada` (0.663 against 0.658).
+- **Types written:** glaze on `canada` (1.76 against 1.67), which is all numbers of 15 to 17 digits. No branches are mispredicted there; it's the number of instructions.
+- **`find` and `document`:** simdjson or yyjson on 12 of the 20 texts, those that are mostly strings and names (up to 1.8 times on `citm_catalog`); they lose more on numbers and varied records. sonic-rs' document is ahead on `gsoc-2018`, `update-center`, and `semanticscholar-corpus`.
+- **`walk`:** yyjson on `twitterescaped`, `demo`, `message`, and barely on `twitter-shuffled`. **`value`:** glaze on `github_events`, `apache_builds`, `gsoc-2018`. **`write`:** yyjson on `message`, level on `citm_catalog`.
+
+What's compared:
+
+- **Every sum and result is compared** between parsers. All writers are measured by one byte count, the text without blanks.
+- **`validate` isn't the same check for all.** sonic-rs and serde_json do it by reading a value and ignoring it, which isn't all of the grammar: their answers for 1,430 damaged texts differ from the grammar's 47 and 18 times, and serde_json accepts text that
+  isn't UTF-8. (The section below calls them the same work: they aren't.) simdjson's column is its first stage, which finds tokens and doesn't check what they say.
+- **Public texts flatter whoever guesses.** They repeat, and the harness repeats them: branch predictors learn them. `varied` and `shuffled` (`Tools/test-data fetch json-varied`) are records of varied lengths, with members in one order or any;
+  the `-shuffled` texts are public ones with their members in another order each time. Nearly every parser reads them more slowly than the originals, by 1.3 to 3.5 times.
+
+| `validate` | KB | BytesJSON | simdjson's tokens | glaze | sonic-rs | serde_json |
+|---|--:|--:|--:|--:|--:|--:|
+| twitter | 631.5 | **2.74** | 5.25 | 1.87 | 1.65 | 1.71 |
+| citm_catalog | 1727.2 | **2.82** | 7.24 | 2.02 | 2.37 | 1.65 |
+| canada | 2251.1 | **2.48** | 5.32 | 1.73 | 1.34 | 1.58 |
+| github_events | 65.1 | **3.63** | 8.22 | 2.06 | 1.86 | 1.93 |
+| apache_builds | 127.3 | **3.13** | 7.98 | 1.53 | 1.40 | 1.52 |
+| gsoc-2018 | 3327.8 | **4.50** | 7.06 | 3.19 | 3.61 | 3.55 |
+| instruments | 220.3 | **3.16** | 5.97 | 1.63 | 1.50 | 1.43 |
+| marine_ik | 2983.5 | **2.87** | 4.41 | 1.31 | 0.885 | 1.10 |
+| mesh | 723.6 | **3.57** | 5.07 | 1.40 | 0.833 | 1.24 |
+| mesh.pretty | 1577.4 | **3.50** | 5.99 | 1.86 | 1.29 | 1.43 |
+| numbers | 150.1 | **3.59** | 5.28 | 1.65 | 1.22 | 1.49 |
+| random | 510.5 | **2.48** | 4.28 | 1.13 | 1.11 | 1.06 |
+| twitterescaped | 562.4 | **2.87** | 6.44 | 1.18 | 0.817 | 1.42 |
+| update-center | 533.2 | **2.79** | 4.54 | 1.25 | 1.50 | 1.32 |
+| semanticscholar-corpus | 8593.4 | **3.14** | 4.46 | 1.89 | 2.18 | 2.07 |
+| demo | 0.4 | **2.41** | 5.77 | 1.70 | 1.20 | 1.37 |
+| message | 0.3 | **2.54** | 4.91 | 1.21 | 1.06 | 1.02 |
+| varied | 1086.1 | **2.60** | 3.12 | 0.763 | 0.871 | 0.745 |
+| shuffled | 951.3 | **2.53** | 3.01 | 0.603 | 0.708 | 0.625 |
+| twitter-shuffled | 3732.9 | **1.87** | 2.93 | 1.06 | 1.24 | 1.11 |
+| **geometric mean** |  | **2.91** | 5.15 | 1.46 | 1.32 | 1.37 |
+
+| `find` | KB | BytesJSON | simdjson | yyjson |
+|---|--:|--:|--:|--:|
+| twitter | 631.5 | 2.20 | 3.12 | **3.41** |
+| citm_catalog | 1727.2 | 2.22 | **3.94** | 3.66 |
+| canada | 2251.1 | **1.90** | 1.20 | 1.52 |
+| github_events | 65.1 | 2.69 | **4.01** | 3.53 |
+| apache_builds | 127.3 | 2.18 | **3.75** | 2.38 |
+| gsoc-2018 | 3327.8 | 3.87 | **4.11** | 3.57 |
+| instruments | 220.3 | 2.26 | 2.81 | **2.84** |
+| marine_ik | 2983.5 | **1.90** | 1.24 | 1.47 |
+| mesh | 723.6 | **2.13** | 1.18 | 1.30 |
+| mesh.pretty | 1577.4 | **2.43** | 1.87 | 1.68 |
+| numbers | 150.1 | **2.24** | 1.31 | 1.46 |
+| random | 510.5 | 1.81 | **2.08** | 1.64 |
+| twitterescaped | 562.4 | 2.34 | 2.28 | **2.58** |
+| update-center | 533.2 | 2.07 | **2.37** | 2.18 |
+| semanticscholar-corpus | 8593.4 | 2.42 | **2.57** | 2.44 |
+| demo | 0.4 | 1.80 | 2.59 | **2.68** |
+| message | 0.3 | 1.71 | 1.71 | **2.06** |
+| varied | 1086.1 | **1.72** | 0.918 | 1.13 |
+| shuffled | 951.3 | **1.66** | 0.743 | 0.790 |
+| twitter-shuffled | 3732.9 | **1.50** | 1.35 | 1.49 |
+| **geometric mean** |  | **2.11** | 2.00 | 2.02 |
+
+| `walk` | KB | BytesJSON | visitor | simdjson | simdjson On-Demand | yyjson |
+|---|--:|--:|--:|--:|--:|--:|
+| twitter | 631.5 | 1.71 | **2.91** | 2.55 | 2.56 | 2.73 |
+| citm_catalog | 1727.2 | 1.72 | **4.17** | 3.02 | 3.20 | 3.03 |
+| canada | 2251.1 | 0.805 | **1.64** | 0.951 | 0.942 | 1.22 |
+| github_events | 65.1 | 2.17 | **3.65** | 3.19 | 3.17 | 3.04 |
+| apache_builds | 127.3 | 1.79 | **3.20** | 2.96 | 2.83 | 2.09 |
+| gsoc-2018 | 3327.8 | 2.71 | **5.15** | 3.81 | 3.71 | 3.32 |
+| instruments | 220.3 | 1.54 | **2.43** | 2.10 | 2.32 | 2.29 |
+| marine_ik | 2983.5 | 0.701 | **1.34** | 0.892 | 0.980 | 1.05 |
+| mesh | 723.6 | 0.703 | **1.17** | 0.843 | 0.955 | 0.951 |
+| mesh.pretty | 1577.4 | 1.12 | **2.00** | 1.45 | 1.51 | 1.38 |
+| numbers | 150.1 | 0.777 | **1.31** | 1.08 | 1.15 | 1.17 |
+| random | 510.5 | 1.32 | **1.84** | 1.59 | 1.60 | 1.40 |
+| twitterescaped | 562.4 | 1.15 | 2.09 | 1.92 | 1.90 | **2.14** |
+| update-center | 533.2 | 1.56 | **2.33** | 1.94 | 1.86 | 1.77 |
+| semanticscholar-corpus | 8593.4 | 1.92 | **3.31** | 2.13 | 2.12 | 2.07 |
+| demo | 0.4 | 1.33 | 1.96 | 1.89 | 2.19 | **2.20** |
+| message | 0.3 | 0.958 | 1.60 | 1.25 | 1.43 | **1.63** |
+| varied | 1086.1 | 0.871 | **1.06** | 0.783 | 0.759 | 0.991 |
+| shuffled | 951.3 | **0.693** | 0.685 | 0.555 | 0.612 | 0.627 |
+| twitter-shuffled | 3732.9 | 0.979 | 1.21 | 1.02 | 1.14 | **1.23** |
+| **geometric mean** |  | 1.22 | **1.99** | 1.57 | 1.64 | 1.65 |
+
+| `value` | KB | BytesJSON | glaze | serde_json | JSONSerialization |
+|---|--:|--:|--:|--:|--:|
+| twitter | 631.5 | **0.961** | 0.684 | 0.391 | 0.178 |
+| citm_catalog | 1727.2 | **1.36** | 0.934 | 0.640 | 0.331 |
+| canada | 2251.1 | **0.589** | 0.426 | 0.382 | 0.116 |
+| github_events | 65.1 | 0.805 | **0.810** | 0.456 | 0.174 |
+| apache_builds | 127.3 | 0.698 | **0.767** | 0.409 | 0.169 |
+| gsoc-2018 | 3327.8 | 1.53 | **1.65** | 1.16 | 0.227 |
+| instruments | 220.3 | **0.988** | 0.587 | 0.413 | 0.218 |
+| marine_ik | 2983.5 | **0.634** | 0.396 | 0.345 | 0.109 |
+| mesh | 723.6 | **0.772** | 0.490 | 0.366 | 0.114 |
+| mesh.pretty | 1577.4 | **1.37** | 0.826 | 0.712 | 0.104 |
+| numbers | 150.1 | **1.16** | 0.761 | 0.475 | 0.112 |
+| random | 510.5 | **0.483** | 0.421 | 0.271 | 0.127 |
+| twitterescaped | 562.4 | **0.679** | 0.548 | 0.342 | 0.086 |
+| update-center | 533.2 | **0.591** | 0.487 | 0.294 | 0.135 |
+| semanticscholar-corpus | 8593.4 | **0.830** | 0.703 | 0.470 | 0.155 |
+| demo | 0.4 | **0.700** | 0.675 | 0.490 | 0.154 |
+| message | 0.3 | **0.585** | 0.401 | 0.306 | 0.075 |
+| varied | 1086.1 | **0.447** | 0.317 | 0.230 | 0.105 |
+| shuffled | 951.3 | **0.353** | 0.246 | 0.190 | 0.090 |
+| twitter-shuffled | 3732.9 | **0.574** | 0.353 | 0.246 | 0.131 |
+| **geometric mean** |  | **0.749** | 0.567 | 0.392 | 0.136 |
+
+| `document` | KB | BytesJSON | simdjson | yyjson | sonic-rs |
+|---|--:|--:|--:|--:|--:|
+| twitter | 631.5 | 2.15 | 3.04 | **3.30** | 1.93 |
+| citm_catalog | 1727.2 | 2.22 | **3.89** | 3.62 | 2.55 |
+| canada | 2251.1 | **1.89** | 1.20 | 1.51 | 1.17 |
+| github_events | 65.1 | 2.59 | **3.77** | 3.36 | 2.60 |
+| apache_builds | 127.3 | 2.08 | **3.58** | 2.27 | 1.94 |
+| gsoc-2018 | 3327.8 | 3.68 | 3.92 | 3.44 | **4.17** |
+| instruments | 220.3 | 2.24 | 2.78 | **2.79** | 1.76 |
+| marine_ik | 2983.5 | **1.87** | 1.24 | 1.26 | 1.00 |
+| mesh | 723.6 | **2.13** | 1.17 | 1.30 | 0.939 |
+| mesh.pretty | 1577.4 | **2.43** | 1.84 | 1.67 | 1.35 |
+| numbers | 150.1 | **2.18** | 1.26 | 1.41 | 1.03 |
+| random | 510.5 | 1.76 | **2.00** | 1.58 | 1.83 |
+| twitterescaped | 562.4 | 2.23 | 2.17 | **2.45** | 1.73 |
+| update-center | 533.2 | 2.00 | 2.17 | 2.07 | **2.31** |
+| semanticscholar-corpus | 8593.4 | 2.39 | 2.57 | 2.39 | **3.03** |
+| demo | 0.4 | 1.67 | 1.14 | **2.02** | 1.12 |
+| message | 0.3 | 1.52 | 0.835 | **1.53** | 0.882 |
+| varied | 1086.1 | **1.70** | 0.900 | 1.12 | 0.935 |
+| shuffled | 951.3 | **1.60** | 0.730 | 0.780 | 0.711 |
+| twitter-shuffled | 3732.9 | **1.49** | 1.33 | 1.47 | 1.24 |
+| **geometric mean** |  | **2.04** | 1.81 | 1.90 | 1.53 |
+
+### Writing
+
+| `write` | KB | BytesJSON | glaze | yyjson | sonic-rs | serde_json | JSONSerialization |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| twitter | 466.9 | **6.12** | 2.06 | 4.37 | 2.46 | 1.39 | 0.202 |
+| citm_catalog | 500.3 | 3.02 | 0.754 | **3.04** | 1.31 | 1.03 | 0.114 |
+| canada | 2090.2 | **1.54** | 1.27 | 1.22 | 0.910 | 0.909 | 0.047 |
+| github_events | 53.3 | **7.62** | 2.71 | 6.04 | 2.97 | 1.41 | 0.274 |
+| apache_builds | 94.7 | **5.55** | 2.03 | 4.54 | 2.26 | 1.18 | 0.233 |
+| gsoc-2018 | 3070.0 | **8.88** | 5.31 | 4.27 | 6.27 | 1.91 | 0.374 |
+| instruments | 108.3 | **3.59** | 0.976 | 3.57 | 1.26 | 0.977 | 0.113 |
+| marine_ik | 1828.1 | **1.00** | 0.482 | 0.942 | 0.438 | 0.431 | 0.033 |
+| mesh | 642.7 | **1.39** | 0.750 | 1.38 | 0.565 | 0.588 | 0.044 |
+| mesh.pretty | 642.7 | **1.39** | 0.750 | 1.38 | 0.569 | 0.591 | 0.031 |
+| numbers | 150.1 | **1.49** | 1.30 | 1.19 | 0.703 | 0.706 | 0.041 |
+| random | 461.5 | **4.69** | 1.15 | 3.27 | 1.66 | 1.01 | 0.137 |
+| twitterescaped | 466.9 | **6.16** | 2.07 | 3.27 | 2.46 | 1.43 | 0.200 |
+| update-center | 533.0 | **5.36** | 1.73 | 3.20 | 2.30 | 1.15 | 0.237 |
+| semanticscholar-corpus | 8588.4 | **5.76** | 2.36 | 4.88 | 3.35 | 1.37 | 0.257 |
+| demo | 0.2 | **1.39** | 0.632 | 1.35 | 0.845 | 0.673 | 0.086 |
+| message | 0.3 | 1.54 | 0.758 | **1.67** | 0.914 | 0.742 | 0.079 |
+| varied | 1084.5 | **2.01** | 0.932 | 1.32 | 0.728 | 0.620 | 0.088 |
+| shuffled | 949.9 | **1.50** | 0.812 | 0.974 | 0.635 | 0.605 | 0.087 |
+| twitter-shuffled | 3732.9 | **2.77** | 1.37 | 1.92 | 1.56 | 1.26 | 0.199 |
+| **geometric mean** |  | **2.90** | 1.26 | 2.27 | 1.32 | 0.929 | 0.112 |
+
+### Swift types
+
+`Typed/compare`: the same types for each library, through its own macros or protocol; every result is compared with JSONDecoder's. "BytesJSON" is `@JSONRecord` (`BytesJSONMacros`), "BytesJSON macros" swift-serialization's types read from
+BytesJSON's index (`BytesSerialization`), "BytesJSON Codable" `JSONTextDecoder`. direct-json from a checkout (it has no licence: measured only).
+
+| `typed` | KB | BytesJSON | BytesJSON macros | BytesJSON Codable | JSONDecoder | direct-json | swift-serialization | glaze | glaze (checked) | sonic-rs | serde_json |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| twitter | 631.5 | 2.11 | 1.51 | 1.13 | 0.307 | 1.25 | 0.763 | **2.29** | 1.81 | 1.47 | 1.20 |
+| citm_catalog | 1727.2 | **3.30** | 1.20 | 0.325 | 0.141 | 2.14 | 0.661 | 2.51 | 2.53 | 1.53 | 1.22 |
+| canada | 2251.1 | 0.658 | 0.423 | 0.277 | 0.059 | 0.268 | 0.236 | 0.600 | 0.606 | 0.607 | **0.663** |
+| twitter-shuffled | 3732.9 | 1.19 | 1.04 | 0.631 | 0.225 | 0.838 | 0.532 | **1.24** | 0.998 | 1.00 | 0.814 |
+| citm_catalog-shuffled | 500.3 | 0.940 | 0.425 | 0.101 | 0.041 | 0.770 | 0.223 | 0.988 | **1.00** | 0.596 | 0.520 |
+| **geometric mean** |  | **1.39** | 0.805 | 0.365 | 0.119 | 0.857 | 0.427 | 1.33 | 1.23 | 0.960 | 0.838 |
+
+| `write` | KB | BytesJSON | JSONEncoder | swift-serialization | glaze | sonic-rs | serde_json | direct-json |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| twitter | 102.3 | **7.92** | 0.153 | 0.866 | 4.46 | 3.72 | 1.64 | 2.48 |
+| citm_catalog | 476.9 | **3.14** | 0.035 | 0.617 | 2.15 | 1.50 | 1.38 | 1.90 |
+| canada | 2090.2 | 1.67 | 0.109 | 0.249 | **1.76** | 1.05 | 1.06 | 0.641 |
+| twitter-shuffled | 818.2 | **8.41** | 0.159 | 0.916 | 4.99 | 3.88 | 1.74 | 2.62 |
+| citm_catalog-shuffled | 476.9 | **3.26** | 0.036 | 0.618 | 2.24 | 1.56 | 1.41 | 2.04 |
+| **geometric mean** |  | **4.09** | 0.080 | 0.596 | 2.85 | 2.04 | 1.43 | 1.74 |
+
+### Lines and cores
+
+"Pieces" are 64 KB at a time (`JSONStream`), "whole" is `JSONLines`, and "all cores" `BytesJSONAsync` with eight performance and two efficiency cores. `typed`: 50 MB of statuses as `@JSONRecord` types, as lines and as one array.
+
+| `lines` | KB | BytesJSON | BytesJSON, whole | BytesJSON, all cores | simdjson |
+|---|--:|--:|--:|--:|--:|
+| messages | 604.0 | 1.61 | 2.29 | **4.88** | 1.78 |
+| statuses | 1866.3 | 1.93 | 2.59 | **8.62** | 2.56 |
+| 50 MB | 48522.7 | 1.96 | 2.59 | **18.19** | 2.56 |
+| **geometric mean** |  | 1.83 | 2.49 | **9.15** | 2.27 |
+
+| typed, 50 MB | One core | All cores |
+|---|--:|--:|
+| lines | 1.74 | 8.15 |
+| one array | 1.99 | 7.62 |
+
+### What it comes from
+
+- **One pass for all that's read.** `JSONScanner` checks, converts, and goes past each value in one step, with no index before it. The index (`JSONReader`) stays the fastest way to check a text or read a little of it.
+- **Members by a perfect hash** that the macro finds when it's compiled: a multiplication, a jump, and one comparison, in any order. With members in the order of the type it's as fast as guessing the next one; shuffled, 15% faster.
+- **What a type doesn't have** is gone past by the validator, 64 bytes a step.
+- **Strings with escapes** are checked and written by masks of 64 bytes: a text of nothing but escapes is visited 3 times and written twice as fast as with a branch for each.
+- **Writing** keeps its place in a register and makes room by constants; doubles by one multiplication, without a branch that can't be foreseen; no allocation once the writer has its memory.
+- **Allocations** (`Bytes/Thresholds/JSONBenchmarks.*`): none for visiting, checking lines, or writing anything; for a record, only its own strings and arrays; `JSONValue` of 300 bytes 5 → 4.
+
+### What the review found
+
+Every test had passed, and an adversarial review with an oracle of its own found, all fixed and tested:
+
+- **A write past the writer's memory**, a byte for each bracket, when more arrays or objects close together than there was room left: 128 of them, which is what's read by default, wrote one byte too many.
+- **Reading long arrays of types took the square of their length** (2 million records 12 s): memory was asked for again with every kilobyte.
+- **The macro** pasted a default like `!flag ? a : b` without parentheses, and got another value; wrote `null` for arrays that are `nil`; and took minutes to compile for 300 members (now 37 s; 80 take 8 s).
+- **Readers disagreed** when a type tries one thing and then another; now what succeeds counts everywhere, and `readIfPossible` and `lookAhead` do it without using up depth.
+- `Date` took text after a date; a stream's typed errors weren't the untyped ones; a string's token used with another text could make a `String` that isn't UTF-8.
+
+It found no mismatch in 2.1 million texts against its own parser, nor did 1.5 million more after the fixes, with Address Sanitizer on.
 
 ## 2026-12-25: Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4
 

@@ -4,13 +4,13 @@ import BytesTestSupport
 import Testing
 
 @Suite struct JSONTests {
-    private func parse(_ text: String, maximumDepth: Int = 128) throws(BytesError) -> JSONValue {
-        try JSONValue(parsing: Array(text.utf8).span.bytes, maximumDepth: maximumDepth)
+    private func parse(_ text: String, maximumDepth: Int = 128) throws(JSONReadingError) -> JSONValue {
+        try JSONValue(json: Array(text.utf8).span.bytes, maximumDepth: maximumDepth)
     }
 
-    private func read(_ text: [UInt8], _ invalidText: JSONValue.InvalidText = .rejected) throws(BytesError) -> JSONValue { try JSONValue(parsing: text.span.bytes, invalidText: invalidText) }
+    private func read(_ text: [UInt8], _ invalidText: JSONValue.InvalidText = .rejected) throws(JSONReadingError) -> JSONValue { try JSONValue(json: text.span.bytes, invalidText: invalidText) }
 
-    private func write(_ value: JSONValue, _ style: JSONValue.Style = .compact) -> String { String(decoding: value.text(style), as: UTF8.self) }
+    private func write(_ value: JSONValue, _ style: JSONValue.Style = .compact) -> String { String(decoding: value.json(style), as: UTF8.self) }
 
     @Test func `values of every kind are read`() throws {
         let value = try parse(#" { "a" : [1, -2.5e3, true, false, null, "x\n\"\\\/\b\f\r\t"] , "b":{}, "c":[ ] } "#)
@@ -30,12 +30,12 @@ import Testing
         "01", "-", "1.", ".5", "1e", "1e+", "+1", "0x1", "1 2", "tru", "nul", "True", "[1,]", "[,1]", "{,}", #"{"a"}"#, #"{"a":}"#, #"{"a":1,}"#, "{1:2}", "[1 2]", "[", "]", "{", "",
         " ", #"""#, #""a"#, "\"\n\"", #""\x""#, #""\u12"#, #""\u12G4""#, #""\ud800""#, #""\ud800\u0041""#, #""\udc00""#, "[1]]", "{}x", "NaN", "Infinity", "//1", "-01", "- 1",
     ])
-    func `what isn't JSON is refused`(_ text: String) { #expect(throws: BytesError.self) { _ = try parse(text) } }
+    func `what isn't JSON is refused`(_ text: String) { #expect(throws: JSONReadingError.self) { _ = try parse(text) } }
 
     @Test func `text cut anywhere is refused, as cut short or invalid`() {
         let text = #"{"ab":[1.5e3,true,null,"\u00e9\ud83d\ude00é"],"c":{"d":-7}}"#, bytes = Array(text.utf8)
         for count in 0..<bytes.count {
-            #expect(throws: BytesError.insufficientData) { _ = try read(Array(bytes[..<count])) }
+            #expect { _ = try read(Array(bytes[..<count])) } throws: { ($0 as? JSONReadingError)?.reason == .text(.insufficientData) }
         }
     }
 
@@ -45,14 +45,32 @@ import Testing
 
     @Test func `bytes that aren't UTF-8 are refused or repaired`() throws {
         let text = [UInt8(ascii: "\""), 0x61, 0xFF, 0x62, UInt8(ascii: "\"")]
-        #expect(throws: BytesError.invalidValue) { _ = try read(text) }
+        #expect { _ = try read(text) } throws: { ($0 as? JSONReadingError)?.reason == .text(.invalidValue) }
         #expect(try read(text, .repaired) == "a\u{FFFD}b")
     }
 
+    /// Integers of every type into a value and back out.
+    @Test func integers() {
+        #expect(JSONValue(5) == .integer(5) && JSONValue(UInt8(5)) == 5 && JSONValue(Int64.min) == .integer(.min) && JSONValue(UInt64(Int64.max)) == .integer(.max))
+        #expect(JSONValue(UInt64.max) == .double(0x1p64) && JSONValue(Int128.min) == .double(-0x1p127))
+        var object = JSONObject()
+        let count = 7
+        object.append("count", count)
+        object.append("literal", 1)
+        object.append("fraction", 1.5)
+        #expect(object == ["count": 7, "literal": 1, "fraction": 1.5])
+        #expect(JSONValue.integer(300).integer(as: UInt8.self) == nil && JSONValue.integer(-1).integer(as: UInt.self) == nil && JSONValue.integer(.max).integer(as: Int64.self) == .max)
+        #expect(JSONValue.double(1e3).integer(as: Int.self) == 1000 && JSONValue.double(-0.0).integer(as: UInt8.self) == 0 && JSONValue.double(1.5).integer(as: Int.self) == nil)
+        #expect(JSONValue.double(0x1p53 - 1).integer(as: Int.self) == 1 << 53 - 1 && JSONValue.double(-0x1p53).integer(as: Int.self) == nil && JSONValue.double(1e19).integer(as: UInt64.self) == nil)
+        #expect(JSONValue.double(.nan).integer(as: Int.self) == nil && JSONValue.double(.infinity).integer(as: Int.self) == nil && JSONValue.string("1").integer(as: Int.self) == nil)
+    }
+
+    @Test func `a path's text`() { #expect([JSONPathComponent.name("users"), .index(2), .name("name")].jsonPathText == "users[2].name") }
+
     @Test func `depth is limited`() throws {
-        #expect(throws: BytesError.limitExceeded) { _ = try parse("[[[1]]]", maximumDepth: 2) }
+        #expect { _ = try parse("[[[1]]]", maximumDepth: 2) } throws: { ($0 as? JSONReadingError)?.reason == .text(.limitExceeded) }
         #expect(try parse("[[[1]]]", maximumDepth: 3) == [[[1]]])
-        #expect(throws: BytesError.limitExceeded) { _ = try parse(String(repeating: "[", count: 1_000_000)) }
+        #expect { _ = try parse(String(repeating: "[", count: 1_000_000)) } throws: { ($0 as? JSONReadingError)?.reason == .text(.limitExceeded) }
     }
 
     @Test func `both layouts`() {
@@ -118,7 +136,7 @@ import Testing
         for _ in 0..<500 {
             let original = value(4)
             for style in [JSONValue.Style.compact, .indented] {
-                #expect(try read(original.text(style)) == original)
+                #expect(try read(original.json(style)) == original)
             }
         }
     }

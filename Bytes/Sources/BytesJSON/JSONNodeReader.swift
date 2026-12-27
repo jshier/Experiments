@@ -86,20 +86,6 @@ internal import Bytes
         return object
     }
 
-    /// How many of the nodes are values, and not members' names.
-    func valueCount(nodeCount: Int) -> Int {
-        // A name is what's followed by a colon, and only a string can be one.
-        var count = nodeCount
-        for index in 0..<nodeCount {
-            let node = node(index)
-            guard byte(at: node.offset) == UInt8(ascii: "\"") else { continue }
-            var offset = node.stringEnd &+ 1
-            while byte(at: offset).isJSONBlank { offset &+= 1 }
-            if byte(at: offset) == UInt8(ascii: ":") { count &-= 1 }
-        }
-        return count
-    }
-
     // MARK: Strings
 
     @inline(__always)
@@ -197,7 +183,7 @@ struct JSONNameTable: ~Copyable {
 
 extension RawSpan {
     /// The bytes as a string, which they have to be: a part of a text that has been validated, between two of its characters.
-    @inline(__always)
+    @inlinable @inline(__always)
     func string(isASCII: Bool) -> String {
         // Unsafe: skips validation. Safe: the callers' text has been validated, and the bytes on both sides of these are ASCII.
         unsafe String(copying: UTF8Span(unchecked: Span<UInt8>(viewing: self), isKnownASCII: isASCII))
@@ -206,7 +192,7 @@ extension RawSpan {
     /// The `count` bytes at `offset` as a string that needs no memory of its own; `nil` if there are more than 15, or fewer than 16 bytes left in the span.
     ///
     /// The bytes have to be UTF-8: they aren't checked.
-    @inline(__always)
+    @inlinable @inline(always)
     func smallString(at offset: Int, count: Int) -> String? {
         #if _pointerBitWidth(_64) && _endian(little)
             guard count <= 15, offset &+ 16 <= byteCount else { return nil }

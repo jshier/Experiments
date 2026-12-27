@@ -8,8 +8,7 @@ internal import Dispatch
 ///
 /// ```swift
 /// var key = [UInt8](repeating: 0, count: 32)
-/// var span = key.mutableSpan
-/// var bytes = MutableRawSpan(mutating: &span)
+/// var bytes = key.mutableBytes
 /// try Scrypt.deriveKey(password: password, salt: salt, cost: 1 << 14, blockSize: 8, parallelism: 1, into: &bytes)
 /// ```
 ///

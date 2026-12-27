@@ -298,6 +298,16 @@ final class ParallelConnection {
     /// How many bytes must have come for the loop to be told of them, and whether that many are being waited for: not longer than ``burstTime``.
     /// (Over TLS too.)
     var lowWaterMark = 1, burstTime = UInt64.max
+    /// How many bytes of small responses are worth waiting for, and whether it's those that are being waited for.
+    var responseBatching = ReceiveBatching(smallest: 64, largest: 16 << 10, longestWait: 200_000)
+    var isBatchingResponses = false
+    /// The loop's last turn in which such a wait, or one for a large body, ended with all of it there.
+    var answeredTurn = 0
+    /// Receives until responses are waited for again, and how many that is after the next wait that expires: twice as many each time, and half after some that
+    /// didn't. (From a server that's a millisecond away, responses come in clumps: their rate says that more is on its way, and it isn't.)
+    private var unbatchedCount = 0, nextUnbatchedCount = 1, fullWaitCount = 0
+    /// Its streams that are over, and what it had received when they were first counted.
+    var finishedCount = 0, uncountedByteCount = -1
     /// Transfers that wait for the server to allow another stream.
     var waiting: [ParallelTransfer] = []
     /// Until when they do, once nothing else is on the connection.
@@ -346,6 +356,46 @@ final class ParallelConnection {
 
     var isIdle: Bool { transfer == nil && streamCount == 0 }
 
+    /// After a wait for ``lowWaterMark`` bytes.
+    func didWait(wasFull: Bool) {
+        guard isBatchingResponses else {
+            connection.tls?.batching.didWait(for: lowWaterMark, wasFull: wasFull)
+            return
+        }
+        responseBatching.didWait(for: lowWaterMark, wasFull: wasFull)
+        fullWaitCount = wasFull ? fullWaitCount &+ 1 : 0
+        if !wasFull {
+            unbatchedCount = nextUnbatchedCount
+            nextUnbatchedCount = Swift.min(nextUnbatchedCount &* 2, 256)
+        } else if fullWaitCount == 16 {
+            fullWaitCount = 0
+            nextUnbatchedCount = Swift.max(nextUnbatchedCount / 2, 1)
+        }
+    }
+
+    /// How many bytes of small responses to wait for, after a receive; 1 for any.
+    ///
+    /// - Parameter received: What the connection has received, ever.
+    func responseMark(received: Int, now: UInt64) -> Int {
+        guard uncountedByteCount >= 0 else {
+            (uncountedByteCount, finishedCount) = (received, 0)
+            return 1
+        }
+        // Half of what's asked for, by what a response took until now: nobody waits for the last of them.
+        let mean = (received &- uncountedByteCount) / Swift.max(finishedCount, 1)
+        if finishedCount >= 256 {
+            // The last few hundred count most.
+            finishedCount /= 2
+            uncountedByteCount = received &- mean &* finishedCount
+        }
+        let mark = responseBatching.mark(expecting: mean &* streamCount / 2, total: received, now: now)
+        guard unbatchedCount == 0 else {
+            unbatchedCount &-= 1
+            return 1
+        }
+        return mark
+    }
+
     func add(_ transfer: ParallelTransfer) {
         let slot = Self.slot(transfer)
         if slots[slot] == nil { slots[slot] = transfer } else { others.append(transfer) }
@@ -358,10 +408,13 @@ final class ParallelConnection {
         (isTaken, isPaused) = (false, false)
         if self.transfer === transfer { self.transfer = nil }
         guard connection.isMultiplexed else { return }
+        finishedCount &+= 1
         let slot = Self.slot(transfer)
         if slots[slot] === transfer {
             slots[slot] = nil
             streamCount &-= 1
+            // (What comes after a pause may be of another size.)
+            if streamCount == 0 { uncountedByteCount = -1 }
         } else if let index = others.firstIndex(where: { $0 === transfer }) {
             others.remove(at: index)
             streamCount &-= 1

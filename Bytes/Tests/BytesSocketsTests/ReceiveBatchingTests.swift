@@ -32,6 +32,17 @@ struct ReceiveBatchingTests {
         #expect(batching.mark(expecting: 1 << 30, total: 3 << 20, now: 2_000_000_000) == 1)
     }
 
+    /// Small responses: from 64 bytes, for a fifth of a millisecond at most. 1 KB each 10 µs is 10 KB in half of that; each 100 µs one; each 2 ms 50 bytes, which
+    /// aren't worth it.
+    @Test(arguments: [(10, 1 << 30, 8192), (100, 1 << 30, 512), (2000, 1 << 30, 1), (10, 700, 512), (10, 64, 64), (10, 63, 1)] as [(UInt64, Int, Int)])
+    func smallResponses(_ microseconds: UInt64, _ expected: Int, _ mark: Int) {
+        var batching = ReceiveBatching(smallest: 64, largest: 16 << 10, longestWait: 200_000)
+        #expect(Self.mark(after: 20, of: 1000, each: microseconds, expecting: expected, &batching) == mark)
+        // After a wait that expired and a receive that isn't waited for: half, and never less than the least.
+        batching.didWait(for: mark, wasFull: false)
+        #expect(Self.mark(after: 2, of: 1000, each: 10, &batching) == max(mark / 2, 64))
+    }
+
     /// A wait that expired: the next is for whatever comes, and the one after for half, down to the least; full ones raise it again.
     @Test func expiry() {
         var batching = ReceiveBatching(), time: UInt64 = 1_000_000_000, total = 0

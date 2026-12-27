@@ -16,15 +16,14 @@ public import HTTPBytes
 ///
 /// The walk only moves forward, so only the current block's stop mask is kept: no memory per head. Offsets are from the
 /// start of the bytes the parser is given; a block the bytes end in has its padding marked as stops (so scans stop
-/// there) and is rebuilt when more bytes arrive.
+/// there) and is built again once a parser that asked for more is given it.
 @frozen @usableFromInline
 struct HeadScanner: Sendable {
     /// The current block's offset (a multiple of 64), or -64 before the first.
     @usableFromInline var blockStart = -64
-    /// The byte count the block's mask was built for, when the bytes ended inside the block (its padding then reads as
-    /// stops); `Int.max` for a whole block. A partial block is rebuilt once the bytes grow past this.
-    @usableFromInline var blockLimit = Int.max
-    /// Field-value stops in the block: bit i for byte `blockStart + i`.
+    /// Field-value stops in the block: bit i for byte `blockStart + i`. In a block the bytes ended in, everything past their
+    /// end is a stop. More bytes may have come since: a stop that isn't one then sends its line to the exact path, whose
+    /// answer is right, and a parser that said it needs more has forgotten the mask (``remember(line:checked:mark:)``).
     @usableFromInline var stops: UInt64 = 0
     /// The line a parser stopped in for more bytes (its start offset), or -1: ``checked`` and ``mark`` describe it, so
     /// the next call resumes the line's scans where they stopped instead of from its start. Without them, a long line
@@ -47,44 +46,54 @@ struct HeadScanner: Sendable {
         partialLine = start
         self.checked = checked
         self.mark = mark
+        blockStart = -64
     }
 
     /// The offset of the first line stop (a control, tab included, or DEL: `HTTPCharacters.controlOrDelete`) at or after
-    /// `start`, or `bytes.byteCount` if there's none before the end.
+    /// `start` (at most `bytes.byteCount`), or `bytes.byteCount` if there's none before the end.
+    ///
+    /// Whether a line leaves its block is a branch no predictor learns on varied heads: what follows it has to be short, so the next block is tested here and not by a call (HTTPBytes/RESULTS.md, 2026-12-27).
     @inlinable @inline(always)
     mutating func nextStop(_ bytes: RawSpan, from start: Int) -> Int {
         let count = bytes.byteCount
-        guard start < count else { return count }
         let block = start & ~63
-        if block != blockStart || count > blockLimit {
-            stops = Self.stopMask(bytes, block: block)
+        if block != blockStart {
+            guard start < count else { return start }
+            stops = block &+ 64 <= count ? bytes.byteBlock(at: block).mask(HTTPCharacters.controlOrDelete) : lastStopMask(bytes, block: block)
             blockStart = block
-            blockLimit = block &+ 64 <= count ? Int.max : count
         }
+        // The bits past the end are set, so nothing here is past it.
         let bits = stops &>> UInt64(start & 63)
-        if bits != 0 { return Swift.min(start &+ bits.trailingZeroBitCount, count) }
-        // A line that runs into later blocks: a loop of its own, out of line, whose last block becomes the current one.
-        let (stop, mask) = farStop(bytes, from: block &+ 64)
+        if _fastPath(bits != 0) { return start &+ bits.trailingZeroBitCount }
+        var from = block &+ 64
+        if _fastPath(from &+ 64 <= count) {
+            let next = bytes.byteBlock(at: from).mask(HTTPCharacters.controlOrDelete)
+            if _fastPath(next != 0) {
+                stops = next
+                blockStart = from
+                return from &+ next.trailingZeroBitCount
+            }
+            from &+= 64
+        }
+        // A line of several blocks: a loop of its own, out of line, whose last block becomes the current one.
+        let (stop, mask) = farStop(bytes, from: from)
         blockStart = stop & ~63
         stops = mask
-        blockLimit = blockStart &+ 64 <= count ? Int.max : count
         return stop
     }
 
-    /// Starts the walk with `stops`, the stop mask of the block at `block`, built for `count` bytes.
+    /// Starts the walk with `stops`, the stop mask of the block at `block`.
     @inlinable @inline(__always)
-    mutating func seed(block: Int, stops: UInt64, count: Int) {
+    mutating func seed(block: Int, stops: UInt64) {
         blockStart = block
         self.stops = stops
-        blockLimit = block &+ 64 <= count ? Int.max : count
     }
+}
 
-    /// The stop mask of the block at `block` (`0 <= block < bytes.byteCount`). Static, taking and returning values: a
-    /// `mutating` call left out of line would keep the scanner in memory for the whole parse loop (AGENTS.md).
-    @inlinable
-    static func stopMask(_ bytes: RawSpan, block: Int) -> UInt64 {
-        blockMask(bytes, at: block, HTTPCharacters.controlOrDelete)
-    }
+/// The stop mask of the block at `block`, which the bytes end in (`0 <= block < bytes.byteCount`): out of line, for one block a head.
+@usableFromInline
+func lastStopMask(_ bytes: RawSpan, block: Int) -> UInt64 {
+    blockMask(bytes, at: block, HTTPCharacters.controlOrDelete)
 }
 
 /// The first line stop at or after `block` (a multiple of 64), and the mask of the block it's in: a long line's blocks
@@ -129,11 +138,11 @@ func blockMask(_ bytes: RawSpan, at block: Int, _ test: (ByteLanes) -> ByteMatch
 func tokenEnd(_ bytes: RawSpan, from start: Int) -> Int {
     let count = bytes.byteCount
     var position = start
-    while position &+ 16 <= count {
+    while _fastPath(position &+ 16 <= count) {
         // Unsafe: an unchecked 16-byte load. Safe: `position + 16 <= count`.
         let lanes = unsafe bytes.unsafeLoadUnaligned(fromUncheckedByteOffset: position, as: SIMD16<UInt8>.self)
         let nibbles = HTTPCharacters.nonToken(ByteLanes(lanes)).nibbleMask
-        if nibbles != 0 { return position &+ nibbles.trailingZeroBitCount &>> 2 }
+        if _fastPath(nibbles != 0) { return position &+ nibbles.trailingZeroBitCount &>> 2 }
         position &+= 16
     }
     return tokenEndNearEnd(bytes, from: position)
@@ -268,22 +277,33 @@ func lineEnd(_ bytes: RawSpan, at stop: Int, allowsBareLineFeed: Bool, otherwise
 /// - Precondition: `start < stop`, `stop + 1 < bytes.byteCount`, and no field-value stop in `start..<stop`.
 @inlinable @inline(always)
 func walkedField(_ bytes: RawSpan, at start: Int, stop: Int) -> (nameEnd: Int, valueStart: Int, valueEnd: Int)? {
-    // At most `stop`: CR isn't a token character.
+    // At most `stop`: CR isn't a token character. A byte follows `stop`.
     let nameEnd = tokenEnd(bytes, from: start)
-    guard bytes.byte(nameEnd) == .colon, nameEnd > start else { return nil }
-    // The usual ": " in one step; then any more whitespace (before `stop`, bytes at or below 0x20 are spaces and tabs:
-    // every other control is a stop). `byte(valueStart)` is read before the bound: `valueStart <= stop`, a byte of the
-    // line, and the common case is then one compare.
-    var valueStart = nameEnd &+ 1
-    valueStart &+= bytes.byte(valueStart) == .space ? 1 : 0
-    while bytes.byte(valueStart) <= .space, valueStart < stop {
+    let pair = bytes.word(nameEnd, as: UInt16.self)
+    // The usual field: `: `, and a value without whitespace around it (before `stop`, bytes at or below 0x20 are spaces: every
+    // other control is a stop). `valueStart <= stop`, a byte of the line: an empty value reads its CR and is trimmed.
+    if _fastPath(pair == 0x203A && nameEnd > start) {
+        let valueStart = nameEnd &+ 2
+        if _fastPath(bytes.byte(valueStart) > .space && bytes.byte(stop &- 1) > .space) { return (nameEnd, valueStart, stop) }
+    }
+    guard pair & 0xFF == 0x3A, nameEnd > start else { return nil }
+    let value = trimmedValue(bytes, from: nameEnd &+ 1, to: stop)
+    return (nameEnd, value.start, value.end)
+}
+
+/// The value in `start..<stop` without the spaces around it. Out of line: rare.
+///
+/// - Precondition: `start <= stop < bytes.byteCount`.
+@usableFromInline
+func trimmedValue(_ bytes: RawSpan, from start: Int, to stop: Int) -> (start: Int, end: Int) {
+    var valueStart = start, valueEnd = stop
+    while valueStart < stop, bytes.byte(valueStart) <= .space {
         valueStart &+= 1
     }
-    var valueEnd = stop
-    while bytes.byte(valueEnd &- 1) <= .space, valueEnd > valueStart {
+    while valueEnd > valueStart, bytes.byte(valueEnd &- 1) <= .space {
         valueEnd &-= 1
     }
-    return (nameEnd, valueStart, valueEnd)
+    return (valueStart, valueEnd)
 }
 
 extension RawSpan {
@@ -362,11 +382,12 @@ extension HeadScanner {
     mutating func fieldLine(_ bytes: RawSpan, at start: Int, allowsBareLineFeed: Bool, limit: Int = .max) throws(HTTP1Error) -> FieldLine {
         let count = bytes.byteCount
         let stop = nextStop(bytes, from: start)
-        if stop &+ 1 < count, bytes.word(stop, as: UInt16.self) == .crlf {
-            if stop == start { return .end(next: stop &+ 2) }
+        // `_fastPath`, here and in what this calls: the calls on the other paths then don't take registers from this one.
+        if _fastPath(stop &+ 1 < count && bytes.word(stop, as: UInt16.self) == .crlf) {
             if let (nameEnd, valueStart, valueEnd) = walkedField(bytes, at: start, stop: stop) {
                 return .field(nameEnd: nameEnd, valueStart: valueStart, valueEnd: valueEnd, next: stop &+ 2)
             }
+            if stop == start { return .end(next: stop &+ 2) }
         }
         // The exact path. A line the bytes ended in before resumes where its scans stopped; one they end in now is
         // remembered, and the walk is sent straight back here on the next call (`rememberFieldLine`).
@@ -393,7 +414,6 @@ extension HeadScanner {
         remember(line: start, checked: checked, mark: mark)
         blockStart = start & ~63
         stops = 1 &<< UInt64(start & 63)
-        blockLimit = .max
     }
 }
 

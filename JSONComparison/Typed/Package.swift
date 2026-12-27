@@ -17,7 +17,7 @@ let package = Package(
         .executableTarget(
             name: "json-typed",
             dependencies: [
-                .product(name: "References", package: "JSONComparison"), .product(name: "BytesJSON", package: "Bytes"), .product(name: "Bytes", package: "Bytes"),
+                .product(name: "References", package: "JSONComparison"), .product(name: "BytesJSON", package: "Bytes"), .product(name: "BytesJSONMacros", package: "Bytes"), .product(name: "BytesJSONAsync", package: "Bytes"), .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesSerializationJSON", package: "BytesSerialization"),
                 .product(name: "Serialization", package: "swift-serialization"), .product(name: "SerializationJSON", package: "swift-serialization"),
             ] + (directJSON == nil ? [] : [.product(name: "DirectJSON", package: "DirectJSON")]),

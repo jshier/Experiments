@@ -634,9 +634,21 @@ public struct HTTPStructuredList: ~Escapable {
     ///
     /// - Throws: ``HTTPStructuredFieldError`` if the member, or what separates it from the one before, isn't valid.
     ///   The parser doesn't move: calling again throws again.
-    @inlinable
+    @inlinable @inline(__always)
     @_lifetime(copy self)
     public mutating func next() throws(HTTPStructuredFieldError) -> HTTPStructuredMember? {
+        // The end is seen where `next()` is called: most fields have few members, and one call less for each counts.
+        if position >= bytes.byteCount, state == .afterMember {
+            state = .endAfterMember
+            return nil
+        }
+        return try nextMember()
+    }
+
+    /// The next member after what's before it, or `nil` at the end of the field line.
+    @inlinable
+    @_lifetime(copy self)
+    mutating func nextMember() throws(HTTPStructuredFieldError) -> HTTPStructuredMember? {
         var position = position, state = state
         guard try StructuredFieldScan.memberFollows(bytes, &position, &state) else {
             self.position = position
@@ -697,9 +709,21 @@ public struct HTTPStructuredDictionary: ~Escapable {
     ///
     /// - Throws: ``HTTPStructuredFieldError`` if the member, or what separates it from the one before, isn't valid.
     ///   The parser doesn't move: calling again throws again.
-    @inlinable
+    @inlinable @inline(__always)
     @_lifetime(copy self)
     public mutating func next() throws(HTTPStructuredFieldError) -> HTTPStructuredDictionaryMember? {
+        // The end is seen where `next()` is called: most fields have few members, and one call less for each counts.
+        if position >= bytes.byteCount, state == .afterMember {
+            state = .endAfterMember
+            return nil
+        }
+        return try nextMember()
+    }
+
+    /// The next member after what's before it, or `nil` at the end of the field line.
+    @inlinable
+    @_lifetime(copy self)
+    mutating func nextMember() throws(HTTPStructuredFieldError) -> HTTPStructuredDictionaryMember? {
         var position = position, state = state
         guard try StructuredFieldScan.memberFollows(bytes, &position, &state) else {
             self.position = position

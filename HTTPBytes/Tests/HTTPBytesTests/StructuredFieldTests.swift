@@ -279,6 +279,25 @@ private func sfWritten(capacity: Int = 1024, _ body: (inout AlignedBytesWriter) 
         #expect(throws: HTTPStructuredFieldError.missingMember) { _ = try priority("u=1,") }
     }
 
+    /// The usual forms, read at once, against the same with a space at the end, read as any Dictionary is.
+    @Test func usualForms() {
+        func read(_ bytes: [UInt8]) -> Result<HTTPPriority, HTTPStructuredFieldError> {
+            Result { () throws(HTTPStructuredFieldError) in try HTTPPriority(parsing: bytes.span.bytes) }
+        }
+        for text in ["i", "u=5", "u=0,i", "u=7, i", "u=1,\ti", "u=5, i ", "ui"] {
+            let bytes = Array(text.utf8)
+            for count in 0...bytes.count { #expect(read(Array(bytes[..<count])) == read(bytes[..<count] + [0x20]) || bytes[..<count].last == 0x2C) }
+            for offset in bytes.indices {
+                for value in UInt8.min...UInt8.max {
+                    var changed = bytes
+                    changed[offset] = value
+                    // (After a comma or in a quote a space at the end isn't nothing.)
+                    if value != 0x2C, value != 0x22, read(changed) != read(changed + [0x20]) { Issue.record("\(changed)") }
+                }
+            }
+        }
+    }
+
     @Test func fieldLines() throws {
         let lines = sfBytes("u=6" + "i")
         let lineBytes = lines.span.bytes

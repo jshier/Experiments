@@ -56,3 +56,60 @@ pub unsafe extern "C" fn serde_reference_typed(text: *const u8, count: usize, ki
         _ => serde_json::from_slice::<typed::Catalog>(text).map_or(0, |value| value.performances.len() as u64),
     }
 }
+
+// MARK: Writing
+
+/// A text read as a value or as a type, to be written.
+pub enum Written {
+    Value(serde_json::Value),
+    Document(sonic_rs::Value),
+    Timeline(typed::Timeline),
+    FeatureCollection(typed::FeatureCollection),
+    Catalog(typed::Catalog),
+}
+
+/// `kind` as above, -1 for serde_json's value, and -2 for sonic-rs' document.
+#[no_mangle]
+pub unsafe extern "C" fn rust_reference_open(text: *const u8, count: usize, kind: i32) -> *mut Written {
+    let text = slice(text, count);
+    let value = match kind {
+        -1 => Written::Value(serde_json::from_slice(text).unwrap()),
+        -2 => Written::Document(sonic_rs::from_slice(text).unwrap()),
+        0 => Written::Timeline(serde_json::from_slice(text).unwrap()),
+        1 => Written::FeatureCollection(serde_json::from_slice(text).unwrap()),
+        _ => Written::Catalog(serde_json::from_slice(text).unwrap()),
+    };
+    Box::into_raw(Box::new(value))
+}
+
+static mut OUTPUT: Vec<u8> = Vec::new();
+
+/// Writes it into memory that's kept; how many bytes.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub unsafe extern "C" fn serde_reference_write(value: *const Written) -> u64 {
+    OUTPUT.clear();
+    match &*value {
+        Written::Value(value) => serde_json::to_writer(&mut OUTPUT, value).unwrap(),
+        Written::Document(value) => serde_json::to_writer(&mut OUTPUT, value).unwrap(),
+        Written::Timeline(value) => serde_json::to_writer(&mut OUTPUT, value).unwrap(),
+        Written::FeatureCollection(value) => serde_json::to_writer(&mut OUTPUT, value).unwrap(),
+        Written::Catalog(value) => serde_json::to_writer(&mut OUTPUT, value).unwrap(),
+    }
+    OUTPUT.len() as u64
+}
+
+/// The same.
+#[no_mangle]
+#[allow(static_mut_refs)]
+pub unsafe extern "C" fn sonic_reference_write(value: *const Written) -> u64 {
+    OUTPUT.clear();
+    match &*value {
+        Written::Value(value) => sonic_rs::to_writer(&mut OUTPUT, value).unwrap(),
+        Written::Document(value) => sonic_rs::to_writer(&mut OUTPUT, value).unwrap(),
+        Written::Timeline(value) => sonic_rs::to_writer(&mut OUTPUT, value).unwrap(),
+        Written::FeatureCollection(value) => sonic_rs::to_writer(&mut OUTPUT, value).unwrap(),
+        Written::Catalog(value) => sonic_rs::to_writer(&mut OUTPUT, value).unwrap(),
+    }
+    OUTPUT.len() as u64
+}

@@ -9,6 +9,18 @@ public struct Contestant {
     public let run: (borrowing Text) -> UInt64
 
     public init(job: String, name: String, run: @escaping (borrowing Text) -> UInt64) { (self.job, self.name, self.run) = (job, name, run) }
+
+    /// One that writes a value: `open` makes it from the text, once, and `write` writes it, into memory it keeps if it can, and returns how many bytes it wrote.
+    ///
+    /// Its speed is by the bytes that the first contestant of the job writes, so that spelling a number longer isn't faster.
+    public init<Value>(job: String, name: String, open: @escaping (borrowing Text) throws -> Value, write: @escaping (Value) throws -> Int) {
+        var values: [String: Value] = [:]
+        self.init(job: job, name: name) { text in
+            if let value = values[text.name] { return (try? write(value)).map(UInt64.init) ?? 0 }
+            do { values[text.name] = try open(text) } catch { fputs("\(name), \(text.name): \(error)\n", stderr) }
+            return 1
+        }
+    }
 }
 
 /// A text with 64 bytes after it that may be read (simdjson's padding), and room for what a job writes.
@@ -44,12 +56,13 @@ public struct Text: ~Copyable {
     }
 }
 
-let corpus = URL(filePath: #filePath).appending(path: "../../../../TestData/json-corpus/jsonexamples").standardizedFileURL
+let testData = URL(filePath: #filePath).appending(path: "../../../../TestData").standardizedFileURL
 
 /// A text of the corpus, or a file, by its path.
 public func load(_ name: String, others: [String: String] = [:]) throws -> Text {
     if let text = others[name] { return Text(name: name, Data(text.utf8)) }
-    let file = name.contains(".json") ? URL(filePath: name) : corpus.appending(path: name + ".json")
+    let isVaried = name.hasSuffix("shuffled") || name == "varied"
+    let file = name.contains(".json") ? URL(filePath: name) : testData.appending(path: (isVaried ? "json-varied/" : "json-corpus/jsonexamples/") + name + ".json")
     return try Text(name: file.deletingPathExtension().lastPathComponent, Data(contentsOf: file))
 }
 
@@ -57,19 +70,19 @@ public func load(_ name: String, others: [String: String] = [:]) throws -> Text 
 ///
 /// - Parameter others: Texts that aren't files, by name.
 public func compare(_ contestants: [Contestant], usual: [String], others: [String: String] = [:]) throws {
-    var jobs: Set<String> = [], names: [String] = [], only: String?, rounds = 15, isTable = true
+    var jobs: Set<String> = [], names: [String] = [], only: Set<String> = [], rounds = 15, isTable = true
     var arguments = CommandLine.arguments.dropFirst()
     while let argument = arguments.popFirst() {
         switch argument {
         case "--job": jobs.insert(arguments.popFirst() ?? "")
-        case "--only": only = arguments.popFirst()
+        case "--only": only.formUnion((arguments.popFirst() ?? "").split(separator: ",").map(String.init))
         case "--rounds": rounds = Int(arguments.popFirst() ?? "") ?? rounds
         case "--tsv": isTable = false
         case "--help":
             print("""
-            Usage: compare [--job JOB]… [--only PARSER] [--rounds N] [--tsv] [TEXT…]
-            Reads each text of TestData/json-corpus/jsonexamples (all of the usual ones, or those named; a path works too) with every parser, in turn, N times (15),
-            and prints GB/s of the fastest round.
+            Usage: compare [--job JOB]… [--only PARSER,…] [--rounds N] [--tsv] [TEXT…]
+            Reads each text of TestData/json-corpus/jsonexamples and TestData/json-varied (all of the usual ones, or those named; a path works too) with every parser, in
+            turn, N times (15), and prints GB/s of the fastest round.
             Jobs: \(Set(contestants.map(\.job)).sorted().joined(separator: ", ")).
             """)
             exit(0)
@@ -77,8 +90,11 @@ public func compare(_ contestants: [Contestant], usual: [String], others: [Strin
         }
     }
 
-    let chosen = contestants.filter { (jobs.isEmpty || jobs.contains($0.job)) && (only == nil || $0.name == only) }
-    var rows: [(text: String, count: Int, speeds: [Double?])] = []
+    var written: [String: UInt64] = [:]
+    let chosen = contestants.filter { (jobs.isEmpty ? !$0.job.hasPrefix("write") : jobs.contains($0.job)) && (only.isEmpty || only.contains($0.name)) }
+    var rows: [(text: String, count: Int, speeds: [Double?])] = [], isWriting = Set<String>()
+    for job in chosen.map(\.job) where job.hasPrefix("write") { isWriting.insert(job) }
+    precondition(isWriting.isEmpty || Set(chosen.map(\.job)).count == 1, "Writing is compared by itself: --job write")
 
     for name in names.isEmpty ? usual : names {
         let text = try load(name, others: others)
@@ -98,6 +114,14 @@ public func compare(_ contestants: [Contestant], usual: [String], others: [Strin
                 // (The first round warms up.)
                 if round > 0 { best[index] = min(best[index], time) }
             }
+        }
+        if !isWriting.isEmpty {
+            for index in chosen.indices { written[chosen[index].name] = chosen[index].run(text) }
+            let count = Int(written[chosen[0].name] ?? 0)
+            // (Numbers' spelling may differ by a few bytes. Much more is another text.)
+            for (name, other) in written where abs(Double(other) / Double(count) - 1) > 0.02 { print("\(text.name): \(name) writes \(other) bytes, not \(count)") }
+            rows.append((text.name, count, chosen.indices.map { isRefused[$0] ? nil : Double(count * repetitions) / Double(best[$0]) }))
+            continue
         }
         rows.append((text.name, text.count, chosen.indices.map { isRefused[$0] ? nil : Double(text.count * repetitions) / Double(best[$0]) }))
     }

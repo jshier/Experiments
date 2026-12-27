@@ -307,8 +307,7 @@ enum ECDHFile: String, CaseIterable, Sendable {
             #expect(x.squared.equalMask(x * x) != 0, "\(F.self) element \(tested), seed \(seed)")
             // Out of Montgomery form and back.
             var output = [UInt8](repeating: 0, count: F.byteCount)
-            var span = output.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = output.mutableBytes
             x.write(bigEndianTo: &raw, at: 0)
             #expect(output == bytes, "\(F.self) element \(tested), seed \(seed)")
             tested += 1
@@ -691,15 +690,13 @@ enum ECDHFile: String, CaseIterable, Sendable {
         // The span form, on fixed-size bytes (an empty span is left alone).
         var fixed = InlineArray<24, UInt8>(repeating: 0xA5)
         do {
-            var span = fixed.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = fixed.mutableBytes
             secureZero(&raw)
         }
         #expect((0..<24).allSatisfy { fixed[$0] == 0 })
         var none: [UInt8] = []
         do {
-            var span = none.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = none.mutableBytes
             secureZero(&raw)
         }
         #expect(none.isEmpty)

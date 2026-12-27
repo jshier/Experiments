@@ -176,6 +176,11 @@ package struct Pacer: BitwiseCopyable, Sendable {
     /// Bytes a nanosecond; 0 for no limit.
     private var rate = 0.0
     private var burst = 0.0
+    /// Whether what was allowed is used up, and there isn't yet as much again as is worth waking up for.
+    private var isResting = false
+    /// That's this time's worth: waking up for each datagram would be a timer and a system call for each. (On a slow path it's less than one, which goes when it may.)
+    private static var restingTime: Double { 500_000 }
+    private var worthwhile: Double { min(burst / 2, rate * Self.restingTime) }
 
     package init() {}
 
@@ -183,6 +188,7 @@ package struct Pacer: BitwiseCopyable, Sendable {
     package mutating func update(_ window: CongestionWindow, roundTrip: UInt64?, now: UInt64) {
         guard let roundTrip, roundTrip >= Self.shortestRoundTrip else {
             rate = 0
+            isResting = false
             return
         }
         let isFirst = rate == 0
@@ -190,14 +196,18 @@ package struct Pacer: BitwiseCopyable, Sendable {
         burst = max(Double(10 &* window.datagramByteCount), rate * Self.burstTime)
         allowance = isFirst ? burst : min(burst, allowance + rate * Double(now &- min(now, last)))
         last = max(last, now)
+        if allowance > 0, allowance >= worthwhile { isResting = false }
     }
 
-    package mutating func didSend(_ byteCount: Int) { allowance -= Double(byteCount) }
+    package mutating func didSend(_ byteCount: Int) {
+        allowance -= Double(byteCount)
+        if allowance <= 0, rate > 0 { isResting = true }
+    }
 
-    package var allows: Bool { rate == 0 || allowance > 0 }
+    package var allows: Bool { rate == 0 || !isResting }
 
     /// When the next datagram may leave, if none may now.
-    package var nextTime: UInt64 { allows ? 0 : last &+ UInt64(-allowance / rate) &+ 1 }
+    package var nextTime: UInt64 { allows ? 0 : last &+ UInt64(max(0, worthwhile - allowance) / rate) &+ 1 }
 }
 
 private extension Double {

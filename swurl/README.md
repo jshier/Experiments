@@ -32,5 +32,7 @@ It speaks HTTP/1.1, HTTP/2 (agreed on with TLS, as curl does), HTTP/3 over QUIC 
 - With `-Z`, a server that ends each HTTP/2 or HTTP/3 connection after so many requests (nginx's `keepalive_requests`) is asked until all of them are done; curl fails some with 56 or 95.
 - A response whose head is cut off is an error (56).
 
+`swurl --generate-completion-script bash` (or `zsh`, `fish`) prints completions for its options; the Homebrew cask installs them.
+
 `mise run test` runs the tests with a [Firewalk](https://github.com/Alamofire/Firewalk) of their own, `mise run compare` times
 swurl against curl. How it works: [ARCHITECTURE.md](ARCHITECTURE.md). Numbers: [RESULTS.md](RESULTS.md).

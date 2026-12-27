@@ -242,8 +242,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         defer { swap(&scratch, &self.scratch) }
         let opened: (type: TLSContentType, count: Int)
         do throws(TLSAlert) {
-            var span = scratch.mutableSpan
-            var raw = MutableRawSpan(mutating: &span)
+            var raw = scratch.mutableBytes
             guard let result = try handshakeOpener.value?.open(header: header, body: body, into: &raw) else { throw .internalError }
             opened = result
         } catch {
@@ -431,8 +430,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
     static func seal(_ content: RawSpan, _ type: TLSContentType, _ protection: inout TLSRecordProtection, into pending: inout [UInt8]) {
         let start = pending.count
         pending.append(contentsOf: repeatElement(0, count: TLSRecord.size(content: content.byteCount)))
-        var span = pending.mutableSpan
-        var raw = MutableRawSpan(mutating: &span)
+        var raw = pending.mutableBytes
         var room = raw._mutatingExtracting(droppingFirst: start)
         // Can't fail: a new key, and no more than a record's size.
         _ = try? protection.seal(content, type: type, into: &room)

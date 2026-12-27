@@ -22,6 +22,8 @@ enum Service: Equatable {
 package struct Arguments: Equatable {
     package enum End: Equatable {
         case complete
+        /// swing's own two, which ping doesn't know.
+        case help, version
         /// It can't be read: `getopt`'s line about it. The usage follows.
         case unreadable(String)
         /// An option that isn't allowed here.
@@ -43,7 +45,7 @@ package struct Arguments: Equatable {
         ("t", "timeout", true), ("v", "verbose", false), ("W", "wait", true), ("z", "tos", true),
     ]
     private static let known = names.map { CommandLineReader.Option(nil, $0.letter, $0.hasValue ? .required : .none) }
-        + ["apple-connect", "apple-time", "apple-print-id", "apple-print-request"].map { CommandLineReader.Option($0) }
+        + ["apple-connect", "apple-time", "apple-print-id", "apple-print-request", "help", "version"].map { CommandLineReader.Option($0) }
 
     /// - Parameter stopsAtOperand: Whether options end at the first argument that isn't one: `POSIXLY_CORRECT`.
     package init(_ arguments: [String], stopsAtOperand: Bool = false, isRoot: Bool) {
@@ -55,6 +57,8 @@ package struct Arguments: Equatable {
             case let .option(option, value):
                 let name = option.name ?? Self.names.first { $0.letter == option.letter }!.name
                 switch name {
+                case "help": end = .help
+                case "version": end = .version
                 // Taken, and nothing else.
                 case "policy", "record-route": break
                 case "flood" where !isRoot: end = .failure(.notPermitted("-f flag"))

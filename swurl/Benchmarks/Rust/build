@@ -1,0 +1,6 @@
+#!/bin/bash
+# build — makes Rust's HTTP clients into .build-rust/release/librust_clients.dylib for LibraryBenchmarks (needs cargo: brew install rust).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# (reqwest's HTTP/3 is behind a flag of its own.)
+RUSTFLAGS="-C target-cpu=native --cfg reqwest_unstable" cargo build -j 6 --quiet --release --target-dir .build-rust --manifest-path Rust/Cargo.toml

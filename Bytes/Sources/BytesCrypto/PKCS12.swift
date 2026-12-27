@@ -175,8 +175,7 @@ public struct PKCS12: Sendable {
         defer { secureZero(&key) }
         do {
             var derivation = AlignedBytesReader(derivation)
-            var span = key.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = key.mutableBytes
             try PasswordEncryption.deriveKey(&derivation, password: &password, into: &bytes)
         }
         return isValid(algorithm, contents, key: key.span.bytes, expected)

@@ -269,6 +269,10 @@ struct AttributeList {
 /// try ExtendedAttributeBlob.forEach(in: blob) { (name, value) throws(BytesError) in … }
 /// ```
 public struct ExtendedAttributeBlob: Sendable {
+    /// The most bytes of attributes a file's writer sets (``Planner/file(_:size:contents:metadata:storage:attachments:extendedAttributes:hardLinked:resourceForkSize:tag:)``):
+    /// more are set after the writers, as ``Planner/addExtendedAttributes(_:to:)``'s.
+    public static var maximumWriterByteCount: Int { 64 << 10 }
+
     /// The encoded attributes.
     public private(set) var bytes: [UInt8] = []
 
@@ -482,8 +486,10 @@ enum EntryAttributes {
     }
 
     /// Sets every attribute of an `XAT` blob on an open file, but one with an empty name (bsdtar passes over them too),
-    /// the archive's own quarantine when the extraction sets one (the extraction's wins: the archive's could say a user
-    /// approved it), and, with `skippingResourceFork`, `com.apple.ResourceFork` (the file's source wrote its own).
+    /// `com.apple.decmpfs` (how the volume stores the file, not the archive's to say: set on a file Disk compressed, it
+    /// replaced its contents), the archive's own quarantine when the extraction sets one (the extraction's wins: the
+    /// archive's could say a user approved it), and, with `skippingResourceFork`, `com.apple.ResourceFork` (the file's
+    /// source wrote its own).
     ///
     /// A resource fork the volume can't hold (``Destination/refusesResourceFork(_:size:)``: exFAT's and FAT's smallest,
     /// a volume without extended attributes) is counted in `destination`'s ``VolumeShortfalls/filesWithoutResourceForks``,
@@ -520,6 +526,8 @@ enum EntryAttributes {
                     guard let name = bytes.baseAddress else { return -2 }
                     // Unsafe: the name's bytes, compared. Safe: `nameCount` bytes before the NUL, within the entry.
                     if skippingQuarantine, unsafe UnsafeRawBufferPointer(rebasing: bytes[0..<nameCount]).elementsEqual(quarantine.utf8) { return 0 }
+                    // Unsafe: the name's bytes, compared. Safe: as above.
+                    if unsafe UnsafeRawBufferPointer(rebasing: bytes[0..<nameCount]).elementsEqual(Decmpfs.attribute.utf8) { return 0 }
                     // Unsafe: the name's bytes, compared. Safe: as above.
                     let isFork = unsafe UnsafeRawBufferPointer(rebasing: bytes[0..<nameCount]).elementsEqual(Decmpfs.resourceFork.utf8)
                     if isFork, skippingResourceFork {

@@ -23,13 +23,13 @@ final class HTTP3State {
     private var nobodysReader = ResponseReader()
 
     /// - Precondition: The session's handshake is complete, or it takes early data.
-    init?(_ session: QUICSession) {
+    init?(_ session: QUICSession, _ options: HTTP3ClientOptions = HTTP3ClientOptions()) {
         // (A server that allows fewer than three isn't an HTTP/3 one: RFC 9114 §6.2.)
         guard let control = session.quic.openStream(bidirectional: false), let encoder = session.quic.openStream(bidirectional: false),
               let decoder = session.quic.openStream(bidirectional: false) else { return nil }
         self.session = session
         connection = HTTP3ClientConnection(control: HTTP3StreamID(control.rawValue), encoder: HTTP3StreamID(encoder.rawValue),
-                                           decoder: HTTP3StreamID(decoder.rawValue))
+                                           decoder: HTTP3StreamID(decoder.rawValue), options: options)
     }
 
     /// How long a server without a request left to answer may take to allow another stream, which it needn't ever: one that does says so about when it ends
@@ -46,6 +46,22 @@ final class HTTP3State {
             try readEvents(QUICStreamID(rawValue: .max), &nobodysReader, handler: &nobody, info: &info)
         } catch { return false }
         return !connection.isClosingOrFailed && session.quic.availableStreamCount() > 0
+    }
+
+    /// Goes on until the server's settings are there. (Nothing else is asked for yet, so nothing else comes.)
+    func waitForSettings(until deadline: Deadline) throws(SocketFailure) {
+        var nobody = NoResponse(), info = TransferInfo()
+        while !connection.hasPeerSettings {
+            _ = writeSegments()
+            _ = try session.step(until: deadline)
+            do throws(Client.ExchangeFailure) { try readEvents(QUICStreamID(rawValue: .max), &nobodysReader, handler: &nobody, info: &info) } catch {
+                throw switch error {
+                case let .transfer(error), let .lost(error), let .closed(error), let .unprocessed(error): .transfer(error)
+                case let .socket(error): error
+                }
+            }
+            if !deadline.isNone, now() >= deadline.time, !connection.hasPeerSettings { throw .timedOut }
+        }
     }
 
     // MARK: Writing
@@ -89,16 +105,16 @@ final class HTTP3State {
                 case let .streamFinished(id):
                     if id == stream { isFinished = true }
                     try read(id, isFinished: true, stream, &reader, handler: &handler, info: &info)
-                case let .streamReset(id, code):
+                case let .streamReset(id, code, _):
                     let reset: HTTP3StreamReset?
                     do { reset = try connection.didReset(HTTP3StreamID(id.rawValue), code: HTTP3ErrorCode(rawValue: code)) } catch { throw .connection(error) }
                     if let reset, id == stream, !reader.isDone { throw .stream(reset) }
-                case let .streamStopped(id, code):
+                case let .streamStopped(id, code, _):
                     do { try connection.didStopSending(HTTP3StreamID(id.rawValue)) } catch { throw .connection(error) }
                     if id == stream { stopCode = HTTP3ErrorCode(rawValue: code) }
                 case let .streamWritable(id): connection.didBecomeWritable(HTTP3StreamID(id.rawValue))
                 case .closed: throw .closed
-                case .certificateDecision, .established, .confirmed, .streamsAvailable: break
+                case .certificateDecision, .established, .confirmed, .streamsAvailable, .streamDiscarded: break
                 }
             }
             do { try handler.flush() } catch { throw .transfer(error) }
@@ -364,6 +380,7 @@ extension Client {
     /// QUIC's handshake under way with one address.
     final class QUICAttempt {
         let session: QUICSession
+        private let webTransport: WebTransportConnectionOptions?
         /// Until the attempt wins.
         private var connection: Connection?
 
@@ -375,7 +392,9 @@ extension Client {
             var configuration = configuration
             connection.prepareToResume(&configuration, options.tls, sessions())
             connection.sessionKeeper?.origin = SessionOrigin(address)
-            session = QUICSession(descriptor: descriptor, isLoopback: address.isLoopback, configuration, keeping: connection.sessionKeeper)
+            webTransport = options.webTransport
+            session = QUICSession(descriptor: descriptor, isLoopback: address.isLoopback, configuration, options.webTransport?.quic ?? QUICConfiguration(),
+                                  keeping: connection.sessionKeeper)
         }
 
         /// A server that has answered is told that it's not wanted.
@@ -383,7 +402,7 @@ extension Client {
 
         /// The connection with HTTP/3 on it, once the handshake is complete.
         func win() throws(HTTP3ConnectFailure) -> Connection {
-            guard let connection, let state = HTTP3State(session) else {
+            guard let connection, let state = HTTP3State(session, webTransport?.http3 ?? HTTP3ClientOptions()) else {
                 throw .transfer(TransferError(.quicConnect, "QUIC: the server allows no streams"))
             }
             connection.http3 = state

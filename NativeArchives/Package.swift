@@ -29,9 +29,9 @@ let package = Package(
         .executable(name: "nunzip", targets: ["nunzip"]),
     ],
     dependencies: [
-        // The fork's local `unwrap` branch, through a mirror: upstream's main and every improvement not merged there yet
-        // (ARCHITECTURE.md, "The argument-parser branch"). `Macros`: `@DirectParsing`, on every command and option group.
-        .package(url: "https://github.com/apple/swift-argument-parser", branch: "unwrap", traits: ["Macros"]),
+        // The fork's local `combined` branch, through a mirror: upstream's main and the improvements proposed to it, with
+        // `@DirectParsing` (ARCHITECTURE.md, "The argument-parser branch").
+        .package(url: "https://github.com/apple/swift-argument-parser", branch: "combined", traits: [.defaults, "Macros"]),
         .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
         // `BenchmarkLimit`: five seconds a benchmark, setup included.
         .package(path: "../BytesBenchmarking"),

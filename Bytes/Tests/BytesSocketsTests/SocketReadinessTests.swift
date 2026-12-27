@@ -1,0 +1,145 @@
+import Bytes
+import BytesSockets
+import BytesTesting
+import Darwin
+import Synchronization
+import Testing
+
+struct SocketReadinessTests {
+    /// Two sockets connected to each other, the first of which doesn't block.
+    private final class Pair: Sendable {
+        let own: Int32, other: Int32
+
+        init() throws {
+            var ends: [Int32] = [-1, -1]
+            try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &ends) == 0)
+            (own, other) = (ends[0], ends[1])
+            SocketOptions.setNonblocking(own, true)
+        }
+
+        func say(_ text: String) { #expect(SocketCalls.send(text.utf8Span.span.bytes, to: other) == text.utf8.count) }
+
+        /// All there is, as whoever waits has to have read it.
+        func hear() -> String {
+            var buffer = ByteBuffer(capacity: 100)
+            while buffer.receive(from: own) > 0 {}
+            return String(validUTF8PrefixOf: buffer.unread)
+        }
+
+        deinit {
+            close(own)
+            close(other)
+        }
+    }
+
+    private static let past = Deadline(time: 1)
+
+    /// Calls that came, for a task to wait for.
+    private static func calls() -> (AsyncStream<SocketReadiness.Call>.Iterator, @Sendable (SocketReadiness.Call) -> Void) {
+        let (stream, continuation) = AsyncStream<SocketReadiness.Call>.makeStream()
+        return (stream.makeAsyncIterator(), { continuation.yield($0) })
+    }
+
+    @Test(.ownThreads(timeLimit: .seconds(30))) func reading() async throws {
+        let pair = try Pair(), readiness = try #require(SocketReadiness(pair.own))
+        #expect(await readiness.waitUntilReadable(until: Self.past) == .timedOut)
+        for text in ["one", "two"] {
+            async let outcome = readiness.waitUntilReadable()
+            pair.say(text)
+            #expect(await outcome == .ready)
+            #expect(pair.hear() == text)
+        }
+        readiness.end()
+    }
+
+    /// Without a queue nothing is ever told, not even a deadline: it says so at once, and the next one tries again.
+    @Test(.ownThreads(timeLimit: .seconds(30))) func `no queue to be had`() async throws {
+        let isAvailable = Atomic<Bool>(false), pair = try Pair()
+        let poller = SocketPoller {
+            if isAvailable.load(ordering: .relaxed) { return kqueue() }
+            errno = EMFILE
+            return -1
+        }
+        #expect(SocketReadiness(pair.own, by: poller) == nil && errno == EMFILE)
+        isAvailable.store(true, ordering: .relaxed)
+        let readiness = try #require(SocketReadiness(pair.own, by: poller))
+        #expect(await readiness.waitUntilReadable(until: Self.past) == .timedOut)
+        readiness.end()
+    }
+
+    @Test func `what isn't a descriptor`() { #expect(SocketReadiness(10_000) == nil && errno == EBADF) }
+
+    /// The other side says no more: reading never waits again, but sending does.
+    @Test(.ownThreads(timeLimit: .seconds(30))) func `half closed`() async throws {
+        let pair = try Pair(), readiness = try #require(SocketReadiness(pair.own))
+        shutdown(pair.other, SHUT_WR)
+        for _ in 0..<3 { #expect(await readiness.waitUntilReadable() == .ready) }
+        #expect(await readiness.waitForSending(since: readiness.sendingTurn, until: Self.past) == .timedOut)
+        readiness.end()
+    }
+
+    /// Whoever is woken between looking and waiting doesn't wait.
+    @Test(.ownThreads(timeLimit: .seconds(30))) func wakes() async throws {
+        let pair = try Pair(), readiness = try #require(SocketReadiness(pair.own)), turn = readiness.sendingTurn
+        readiness.wakeSenders()
+        #expect(await readiness.waitForSending(since: turn) == .ready)
+        #expect(await readiness.waitForSending(since: readiness.sendingTurn, until: Self.past) == .timedOut)
+        // Its end wakes all, and whoever comes later.
+        async let reader = readiness.waitUntilReadable()
+        async let sender = readiness.waitForSending(since: readiness.sendingTurn)
+        readiness.end()
+        #expect(await reader == .ready)
+        #expect(await sender == .ready)
+        #expect(await readiness.waitForSending(since: readiness.sendingTurn) == .ready)
+    }
+
+    /// Whoever waits is woken, or whoever waits next, once.
+    @Test(.ownThreads(timeLimit: .seconds(30))) func `waking a reader`() async throws {
+        let pair = try Pair(), readiness = try #require(SocketReadiness(pair.own))
+        for _ in 0..<100 {
+            async let waiting = readiness.waitUntilReadable()
+            // (Before it waits, or while it does.)
+            readiness.wake()
+            #expect(await waiting == .ready)
+        }
+        #expect(await readiness.waitUntilReadable(until: Self.past) == .timedOut)
+        // However often that was.
+        readiness.wake()
+        readiness.wake()
+        #expect(await readiness.waitUntilReadable() == .ready)
+        #expect(await readiness.waitUntilReadable(until: Self.past) == .timedOut)
+        // A sender that watches what comes takes none of that: it's for whoever is about to wait.
+        readiness.wake()
+        #expect(readiness.watchReading())
+        #expect(await readiness.waitUntilReadable(until: Self.past) == .ready)
+        // What comes afterwards is still told.
+        pair.say("x")
+        #expect(await readiness.waitUntilReadable() == .ready)
+        readiness.end()
+    }
+
+    @Test(.ownThreads(timeLimit: .seconds(30))) func `calls`() async throws {
+        let pair = try Pair()
+        var (calls, note) = Self.calls()
+        let readiness = try #require(SocketReadiness(pair.own, onCall: note))
+        readiness.watchWriting()
+        #expect(await calls.next() == .ready)
+        readiness.call(at: 1)
+        #expect(await calls.next() == .time)
+        #expect(readiness.watchReading())
+        pair.say("x")
+        #expect(await calls.next() == .ready)
+        // (Nobody has waited for that yet: it's told once more, and then there's nothing.)
+        #expect(!readiness.watchReading())
+        #expect(readiness.watchReading())
+        readiness.end()
+    }
+
+    @Test(.ownThreads(timeLimit: .seconds(30))) func cancellation() async throws {
+        let pair = try Pair(), readiness = try #require(SocketReadiness(pair.own))
+        let waiting = Task(executorPreference: OwnThreads.executor) { await (readiness.waitUntilReadable(), readiness.waitForSending(since: readiness.sendingTurn)) }
+        waiting.cancel()
+        #expect(await waiting.value == (.cancelled, .cancelled))
+        readiness.end()
+    }
+}

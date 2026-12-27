@@ -5,10 +5,10 @@ import BytesTestSupport
 import Foundation
 import Testing
 
-/// The reader that works from an index of the text (`JSONValue(indexing:…)`) against the one that goes byte by byte (`JSONValue(scanning:…)`): the same value for
+/// The reader that works from an index of the text (`JSONValue(visiting:…)`) against the one that goes byte by byte (`JSONValue(scanning:…)`): the same value for
 /// every text that's JSON, and for any other the same error from the public reader, which asks the second when the first refuses.
 enum Differential {
-    typealias Outcome = Result<JSONValue, BytesError>
+    typealias Outcome = Result<JSONValue, JSONReadingError>
 
     /// Doubles compared by their bits: -0 and 0 are different.
     static func areEqual(_ first: JSONValue, _ second: JSONValue) -> Bool {
@@ -32,12 +32,12 @@ enum Differential {
     /// Reads `text` in every way, and says what's different, if anything is.
     static func problem(_ text: [UInt8], maximumDepth: Int = 128, maximumValueCount: Int = .max, invalidText: JSONValue.InvalidText = .rejected) -> String? {
         // (An array's bytes end where its allocation may: Address Sanitizer and Guard Malloc see a read past them.)
-        let scanned = Outcome { () throws(BytesError) in
+        let scanned = Outcome { () throws(JSONReadingError) in
             try JSONValue(scanning: text.span.bytes, maximumDepth: maximumDepth, maximumValueCount: maximumValueCount, invalidText: invalidText)
         }
-        let indexed = JSONValue(indexing: text.span.bytes, maximumDepth: maximumDepth, maximumValueCount: maximumValueCount, invalidText: invalidText)
-        let read = Outcome { () throws(BytesError) in
-            try JSONValue(parsing: text.span.bytes, maximumDepth: maximumDepth, maximumValueCount: maximumValueCount, invalidText: invalidText)
+        let indexed = JSONValue(visiting: text.span.bytes, maximumDepth: maximumDepth, maximumValueCount: maximumValueCount, invalidText: invalidText)
+        let read = Outcome { () throws(JSONReadingError) in
+            try JSONValue(json: text.span.bytes, maximumDepth: maximumDepth, maximumValueCount: maximumValueCount, invalidText: invalidText)
         }
         // (Numbers, strings, and words by themselves are left to the other.)
         let isRight: Bool = switch (scanned, indexed) {
@@ -49,13 +49,14 @@ enum Differential {
         // Without values, and with those that are asked for: the same texts, the same errors.
         var isChecked = true
         if case .rejected = invalidText, maximumValueCount == .max {
-            let checked = Outcome { () throws(BytesError) in
-                try JSONReader.validate(text.span.bytes, maximumDepth: maximumDepth)
-                return try scanned.get()
-            }
-            var reader = JSONReader(maximumDepth: maximumDepth)
-            let viewed = Outcome { () throws(BytesError) in try reader.read(text.span.bytes).value }
-            isChecked = areEqual(checked, scanned) && areEqual(viewed, scanned)
+            let reason: JSONReadingError.Reason? = if case let .failure(error) = scanned { error.reason } else { nil }
+            var reader = JSONReader(maximumDepth: maximumDepth), checked: JSONReadingError.Reason?, viewed: JSONReadingError.Reason?
+            do throws(BytesError) { try JSONReader.validate(text.span.bytes, maximumDepth: maximumDepth) } catch { checked = .text(error) }
+            do throws(BytesError) {
+                let value = try reader.read(text.span.bytes).value
+                if case let .success(scanned) = scanned { isChecked = areEqual(value, scanned) }
+            } catch { viewed = .text(error) }
+            isChecked = isChecked && checked == reason && viewed == reason
         }
         guard !isRight || !areEqual(scanned, read) || !isChecked else { return nil }
         return isRight && !isChecked ? "\(String(decoding: text, as: UTF8.self).debugDescription): checked or viewed otherwise than it's read, \(scanned)" :
@@ -110,7 +111,7 @@ struct Documents {
         for _ in 0..<count {
             var text = Array(documents.value(5).utf8)
             // (A valid one must be read, not only refused alike.)
-            if (try? JSONValue(parsing: text.span.bytes)) == nil { problems.append("refused: \(String(decoding: text, as: UTF8.self))") }
+            if (try? JSONValue(json: text.span.bytes)) == nil { problems.append("refused: \(String(decoding: text, as: UTF8.self))") }
             if let problem = Differential.problem(text) { problems.append(problem) }
             for _ in 0..<mutations {
                 let index = Int(documents.random.next() % UInt64(text.count)), byte = text[index]
@@ -134,8 +135,95 @@ struct Documents {
         let text = Array(sample.utf8)
         for count in 0..<text.count {
             #expect(Differential.problem(Array(text[..<count])) == nil)
-            #expect(throws: BytesError.insufficientData) { _ = try JSONValue(parsing: Array(text[..<count]).span.bytes) }
+            #expect { _ = try JSONValue(json: Array(text[..<count])) } throws: { ($0 as? JSONReadingError)?.reason == .text(.insufficientData) && ($0 as? JSONReadingError)?.offset == count }
         }
+        #expect(Differential.problem(text) == nil)
+    }
+
+    /// Whether something can come after `text` that makes it JSON: what's open is closed after one of the endings that a value can be cut short in front of.
+    private static func canGoOn(_ text: [UInt8]) -> Bool {
+        var closing: [UInt8] = [], isInString = false, isEscaped = false
+        for byte in text {
+            if isInString {
+                if isEscaped { isEscaped = false } else if byte == UInt8(ascii: "\\") { isEscaped = true } else if byte == UInt8(ascii: "\"") { isInString = false }
+            } else {
+                switch byte {
+                case UInt8(ascii: "\""): isInString = true
+                case UInt8(ascii: "{"): closing.append(UInt8(ascii: "}"))
+                case UInt8(ascii: "["): closing.append(UInt8(ascii: "]"))
+                case UInt8(ascii: "}"), UInt8(ascii: "]"): _ = closing.popLast()
+                default: break
+                }
+            }
+        }
+        let end = closing.reversed() as [UInt8]
+        if isInString {
+            // The rest of a character, of an escape, or of a pair of them.
+            let characters: [[UInt8]] = [[], [0x80], [0x80, 0x80], [0x80, 0x80, 0x80], [0xA0, 0x80], [0x90, 0x80, 0x80]]
+            let escapes = ["", "n", "0", "00", "000", "0000", "u0000", "800", "8000"], lows = ["", "\\udc00", "udc00", "dc00", "c00", "00", "0"]
+            let rests = characters + escapes.flatMap { escape in lows.map { Array((escape + $0).utf8) } }
+            return rests.contains { rest in ["\"", "\":0"].contains { isJSON(text + rest + Array($0.utf8) + end) } }
+        }
+        let words = ["", "0", "\"\"", "\"\":0", ":0", "rue", "ue", "e", "alse", "lse", "se", "ull", "ll", "l"]
+        return words.contains { isJSON(text + Array($0.utf8) + end) }
+    }
+
+    private static func isJSON(_ text: [UInt8]) -> Bool { JSONValue(visiting: text.span.bytes, maximumDepth: 128, maximumValueCount: .max, invalidText: .rejected) != nil || isScalar(text) }
+
+    private static func isScalar(_ text: [UInt8]) -> Bool {
+        JSONValue(visiting: ([UInt8(ascii: "[")] + text + [UInt8(ascii: "]")]).span.bytes, maximumDepth: 1, maximumValueCount: 2, invalidText: .rejected) != nil
+    }
+
+    /// An error's place is the first byte that nothing in front of can go on with: everything before it can still become JSON, and with it nothing can.
+    static func misplacedErrors(documents count: Int, mutations: Int, seed: UInt64) -> [String] {
+        var documents = Documents(seed: seed), problems: [String] = []
+        for _ in 0..<count {
+            let whole = Array(documents.value(2).utf8)
+            for _ in 0..<mutations {
+                var text = whole
+                let index = Int(documents.random.next() % UInt64(text.count))
+                text[index] = documents.random.next() % 4 != 0 ? Array("\"\\{}[]:,0 \n-.eu".utf8)[Int(documents.random.next() % 15)] : UInt8(truncatingIfNeeded: documents.random.next())
+                do throws(JSONReadingError) { _ = try JSONValue(json: text) } catch {
+                    let offset = error.offset, isCut = error.reason == .text(.insufficientData)
+                    // (A character that isn't UTF-8 is wrong at its first byte, which could have begun another.)
+                    let isCharacter = offset < text.count && text[offset] >= 0x80
+                    let isRight = canGoOn(Array(text[..<offset])) && (isCut ? offset == text.count : offset < text.count && (isCharacter || !canGoOn(Array(text[...offset]))))
+                    if !isRight { problems.append("\(String(decoding: text, as: UTF8.self).debugDescription): \(error)") }
+                }
+            }
+        }
+        return problems
+    }
+
+    @Test func `errors are where nothing can go on`() { #expect(Self.misplacedErrors(documents: 60, mutations: 6, seed: 7).prefix(5).isEmpty) }
+
+    /// Where a text is wrong, by the byte.
+    @Test(arguments: [
+        ("[1, nope]", 5), ("[1,]", 3), ("[01]", 2), (#"{"a" 1}"#, 5), (#"{"a":1,}"#, 7), ("{1:2}", 1), ("[1 2]", 3), ("[1}", 2), ("[-a]", 2), ("[1.]", 3), ("[1e+]", 4), ("tru", 3), ("trie", 2), ("", 0),
+        ("  x", 2), ("1 2", 2), (#"["a\q"]"#, 4), (#"["\u12G4"]"#, 6), (#"["\udc00"]"#, 5), (#"["\ud800x"]"#, 8), (#"["\ud800\n"]"#, 9), (#"["\ud800\u0041"]"#, 10), (#"["\ud800\ue000"]"#, 10), ("[\"a\u{1}\"]", 3), ("\u{FEFF}[]", 0),
+    ]) func `places of errors`(_ text: String, _ offset: Int) {
+        #expect { _ = try JSONValue(json: Array(text.utf8)) } throws: { ($0 as? JSONReadingError)?.offset == offset }
+        #expect(Differential.problem(text) == nil)
+    }
+
+    /// The way to what's wrong is the same whatever a text is read as.
+    @Test(arguments: [
+        (#"[1,{"a":[true,{"b":tru}]}]"#, "[1].a[1].b"), (#"[1,{"a":[true,{"b" 1}]}]"#, "[1].a[1]"), (#"{"a":[1,2"#, "a"), (#"{"a":[1,"#, "a[1]"), ("[[1],[2]", ""), ("[1]]", ""), (#"[{"a":[[[1]]]}]"#, "[0].a[0][0]"),
+    ]) func `paths of errors`(_ text: String, _ path: String) {
+        #expect { _ = try JSONValue(json: Array(text.utf8), maximumDepth: 4) } throws: { ($0 as? JSONReadingError)?.path.jsonPathText == path }
+        #expect { _ = try [JSONValue](json: Array(text.utf8), maximumDepth: 4) } throws: { error in
+            let error = error as? JSONReadingError
+            return error?.path.jsonPathText == path || text.utf8.first == UInt8(ascii: "{") && error?.path == []
+        }
+    }
+
+    /// Bytes that aren't UTF-8, in front of something else that's wrong and after it.
+    @Test(arguments: [
+        ([0x22, 0x61, 0xFF, 0x22], 2, BytesError.invalidValue), ([0x22, 0xC3, 0x22], 1, .invalidValue), ([0x22, 0xC3], 2, .insufficientData), ([0x22, 0xFF], 1, .invalidValue),
+        ([0x22, 0xFF, 0x01, 0x22], 1, .invalidValue), ([0x22, 0x01, 0xFF, 0x22], 1, .invalidValue), ([0x5B, 0xFF, 0x5D], 1, .invalidValue), ([0x22, 0xE2, 0x82, 0x5C, 0x71], 1, .invalidValue),
+        ([0x5B, 0x5D, 0xFF], 2, .trailingData),
+    ] as [([UInt8], Int, BytesError)]) func `places of bytes that aren't UTF-8`(_ text: [UInt8], _ offset: Int, _ reason: BytesError) {
+        #expect { _ = try JSONValue(json: text) } throws: { ($0 as? JSONReadingError)?.reason == .text(reason) && ($0 as? JSONReadingError)?.offset == offset }
         #expect(Differential.problem(text) == nil)
     }
 
@@ -225,10 +313,13 @@ struct Documents {
                 }
             }
         }
-        func read(_ text: String, _ count: Int) throws -> JSONValue { try JSONValue(parsing: Array(text.utf8).span.bytes, maximumValueCount: count) }
+        func read(_ text: String, _ count: Int) throws -> JSONValue { try JSONValue(json: Array(text.utf8).span.bytes, maximumValueCount: count) }
         #expect(try read(#"{"a":[1,2],"b":null}"#, 5) == ["a": [1, 2], "b": .null])
-        #expect(throws: BytesError.limitExceeded) { _ = try read(#"{"a":[1,2],"b":null}"#, 4) }
-        #expect(throws: BytesError.limitExceeded) { _ = try read("1", 0) }
+        #expect(throws: JSONReadingError(reason: .text(.limitExceeded), offset: 15, path: [.name("b")])) { _ = try read(#"{"a":[1,2],"b":null}"#, 4) }
+        #expect(throws: JSONReadingError(reason: .text(.limitExceeded), offset: 0)) { _ = try read("1", 0) }
+        // What's no value isn't one too many.
+        #expect(throws: JSONReadingError(reason: .text(.invalidValue), offset: 3, path: [.index(1)])) { _ = try read("[1,]", 2) }
+        #expect(throws: JSONReadingError(reason: .text(.invalidValue), offset: 0)) { _ = try read("x", 0) }
     }
 
     @Test func `deep nesting`() {
@@ -349,7 +440,7 @@ private struct Decimal: Comparable {
         let isInteger = !text.utf8.contains { ".eE".utf8.contains($0) }, integer = isInteger ? Int64(text) : nil, decimal = Decimal(text)
         // (The last away from both ends, where most numbers are and wide loads fit.)
         for (before, after) in [("", ""), ("[", ",1]"), ("[1, ", " ]"), ("[1,                 ", "         ]")] {
-            guard let value = try? JSONValue(parsing: Array((before + text + after).utf8).span.bytes, maximumDepth: 2, maximumValueCount: 9) else { return "\(text): refused" }
+            guard let value = try? JSONValue(json: Array((before + text + after).utf8).span.bytes, maximumDepth: 2, maximumValueCount: 9) else { return "\(text): refused" }
             let number = value.array.map { before.count == 1 ? $0[0] : $0[1] } ?? value
             let isRight: Bool = switch number {
             case let .integer(number): number == integer
@@ -377,7 +468,7 @@ private struct Decimal: Comparable {
                         let all = Array(digits.prefix(count)), whole = String(all[..<point]), fraction = String(all[point..<exponent]), power = String(all[exponent...].prefix(3))
                         for whole in [whole, point == 1 ? "0" : whole] {
                             let number = sign + whole + (fraction.isEmpty ? "" : "." + fraction) + (power.isEmpty ? "" : "e" + all[exponent...]), text = Array("\(prefix)\(number)         ]".utf8)
-                            guard case let .double(value)? = JSONValue(indexing: text.span.bytes, maximumDepth: 2, maximumValueCount: 9, invalidText: .rejected)?.array?[1] else {
+                            guard case let .double(value)? = JSONValue(visiting: text.span.bytes, maximumDepth: 2, maximumValueCount: 9, invalidText: .rejected)?.array?[1] else {
                                 if !fraction.isEmpty || !power.isEmpty { problems.append("\(number): not a double") }
                                 continue
                             }
@@ -439,7 +530,7 @@ private struct Decimal: Comparable {
                 below[half.digits.count - 1] -= 1
                 for (digits, power, expected) in [(exact, power, even), (exact + [UInt8(ascii: "1")], power - 1, bits + 1), (below, power - 1, bits)] {
                     let text = digits + Array("e\(power)".utf8), element = Array("[         ".utf8) + text + Array("]".utf8)
-                    for value in try [JSONValue(parsing: element.span.bytes).array?.first, JSONValue(scanning: text.span.bytes, maximumDepth: 1, maximumValueCount: 1, invalidText: .rejected)] {
+                    for value in try [JSONValue(json: element.span.bytes).array?.first, JSONValue(scanning: text.span.bytes, maximumDepth: 1, maximumValueCount: 1, invalidText: .rejected)] {
                         if case let .double(number)? = value, number.bitPattern == expected { continue }
                         problems.append("\(String(describing: value)), not \(Double(bitPattern: expected)): \(String(decoding: text, as: UTF8.self))")
                     }
@@ -495,6 +586,8 @@ private struct Decimal: Comparable {
 
 @Suite(.bulk) struct JSONBulkTests {
     @Test(arguments: 0..<16) func `random documents`(_ seed: UInt64) { #expect(JSONDifferentialTests.problems(documents: 4000, mutations: 12, seed: 100 + seed).prefix(3).isEmpty) }
+
+    @Test(arguments: 0..<16) func `errors are where nothing can go on`(_ seed: UInt64) { #expect(JSONDifferentialTests.misplacedErrors(documents: 1500, mutations: 12, seed: 100 + seed).prefix(3).isEmpty) }
 
     @Test(arguments: JSONDifferentialTests.samples) func `every byte changed to every other`(_ sample: String) {
         for start in [0, 30, 63] {

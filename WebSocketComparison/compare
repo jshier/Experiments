@@ -1,0 +1,239 @@
+#!/bin/bash
+# Usage: WebSocketComparison/compare [--rounds N] [--milliseconds N] [--no-build] [memory|servers|clients|tls|idle]…
+#
+# Builds everybody in release and runs the jobs named (all, if none is), everyone in turn, N rounds: the best of each is told, as tables. README.md says what's measured.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+rounds=2 milliseconds=300 builds=1 jobs=()
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --rounds) rounds=$2; shift 2 ;;
+        --milliseconds) milliseconds=$2; shift 2 ;;
+        --no-build) builds=0; shift ;;
+        memory | servers | clients | tls | idle) jobs+=("$1"); shift ;;
+        --help | -h) sed -n '2,4s/^# //p' "$0"; exit 0 ;;
+        *) echo "unknown: $1 (--help)" >&2; exit 2 ;;
+    esac
+done
+[[ ${#jobs[@]} -gt 0 ]] || jobs=(memory servers clients tls idle)
+
+bin=.build-cxx/bin work=.build-results port=8600
+mkdir -p "$bin" "$work" .build-cxx/obj
+
+build() {
+    local uws=.build-cxx/uWebSockets ssl curl file
+    ssl=$(brew --prefix openssl) curl=$(brew --prefix curl)
+    if [[ ! -f .build-cxx/tls/server.pem ]]; then
+        mkdir -p .build-cxx/tls
+        (
+            cd .build-cxx/tls
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout ca.key -out ca.pem -days 300 -subj "/CN=comparison root" \
+                -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign"
+            openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+            printf '%s\n' "subjectAltName=DNS:localhost,IP:127.0.0.1" "basicConstraints=critical,CA:FALSE" "extendedKeyUsage=serverAuth" > server.ext
+            openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 300 -sha256 -extfile server.ext -out server.pem
+        ) 2> /dev/null
+    fi
+    # v20.81.0, and the uSockets it names.
+    if [[ ! -d $uws ]]; then
+        git clone -q --depth 1 --branch v20.81.0 https://github.com/uNetworking/uWebSockets "$uws"
+        git -C "$uws" submodule update -q --init --depth 1 uSockets
+    fi
+    clang -O3 -mcpu=native -Wall -o "$bin/ws-load" Cxx/ws-load.c
+    clang -O3 -mcpu=native -Wall -I"$curl/include" Cxx/curl.c -L"$curl/lib" -lcurl -o "$bin/ws-curl"
+    if [[ Cxx/uws.cpp -nt $bin/ws-uws ]]; then
+        for file in "$uws"/uSockets/src/*.c "$uws"/uSockets/src/eventing/*.c "$uws"/uSockets/src/crypto/*.c; do
+            clang -O3 -mcpu=native -flto -w -DLIBUS_USE_OPENSSL -I"$uws/uSockets/src" -I"$ssl/include" -c "$file" -o ".build-cxx/obj/$(basename "$file" .c).o"
+        done
+        clang++ -std=c++20 -O3 -mcpu=native -flto -w -DLIBUS_USE_OPENSSL -DUWS_NO_ZLIB -I"$uws/src" -I"$uws/uSockets/src" -I"$ssl/include" \
+            Cxx/uws.cpp "$uws"/uSockets/src/crypto/*.cpp .build-cxx/obj/*.o -L"$ssl/lib" -lssl -lcrypto -o "$bin/ws-uws"
+    fi
+    RUSTFLAGS="-C target-cpu=native" cargo build -j 6 --quiet --release --target-dir .build-rust --manifest-path Rust/Cargo.toml
+    (cd Node && npm ci --silent --no-audit --no-fund)
+    swift build -c release -j 6 --quiet
+}
+[[ $builds == 0 ]] || build
+
+rust=.build-rust/release/ws-rivals
+servers=(
+    "swurl's loop|.build/release/ws-ours echo" "uWebSockets|$bin/ws-uws echo" "fastwebsockets|$rust fastwebsockets echo" "tokio-websockets|$rust tokio-websockets echo"
+    "tokio-tungstenite|$rust tokio-tungstenite echo" "sockudo-ws|$rust sockudo-ws echo" "SwiftNIO|.build/release/ws-nio echo" "ws (Node)|node Node/rivals.js ws echo"
+)
+# What can't have many connections is marked by a third part.
+clients=(
+    "swurl, blocking|.build/release/ws-ours client|one" "swurl's loop|.build/release/ws-ours loop" "fastwebsockets|$rust fastwebsockets client"
+    "tokio-websockets|$rust tokio-websockets client" "tokio-tungstenite|$rust tokio-tungstenite client" "SwiftNIO|.build/release/ws-nio client"
+    "libcurl|$bin/ws-curl client|one" "URLSession|.build/release/ws-urlsession client|one" "Node's own|node Node/rivals.js node client" "ws (Node)|node Node/rivals.js ws client"
+)
+secure=(
+    "swurl, blocking|.build/release/ws-ours client|one" "swurl's loop|.build/release/ws-ours loop" "fastwebsockets, rustls|$rust fastwebsockets client"
+    "tokio-websockets, rustls|$rust tokio-websockets client" "tokio-tungstenite, rustls|$rust tokio-tungstenite client" "libcurl, OpenSSL|$bin/ws-curl client"
+    "ws (Node), OpenSSL|node Node/rivals.js ws client"
+)
+scenarios=("16 1 1|16 B, one at a time" "16 64 1|16 B, 64 in flight" "16 1 1000|16 B, 1,000 connections" "1048576 1 1|1 MB, one at a time")
+
+trap 'jobs -p | xargs -n 1 kill 2> /dev/null || true' EXIT
+
+# Starts a server on a port of its own, and waits until it listens: its process is `server`.
+start() {
+    port=$((port + 1))
+    : > "$work/ready"
+    # shellcheck disable=SC2086
+    $1 "$port" ${2:-} > "$work/ready" 2> "$work/errors" &
+    server=$!
+    for _ in {1..200}; do
+        if [[ -s $work/ready ]]; then return; fi
+        sleep 0.02
+    done
+    echo "it doesn't listen: $1" >&2
+}
+stop() { { kill "$1" && wait "$1"; } 2> /dev/null || true; }
+
+# `results NAME`: the best of each program's lines, `job, program, messages/s, CPU ns, instructions, calls, peak KB`, as a table for each job.
+results() {
+    awk -F'\t' '
+        function shown(x) { return x >= 1000 ? sprintf("%.0f", x) : x >= 100 ? sprintf("%.0f", x) : x >= 10 ? sprintf("%.1f", x) : sprintf("%.2f", x) }
+        function grouped(x,   s, r) { s = shown(x); if (x < 1000) return s; r = ""; while (length(s) > 3) { r = "," substr(s, length(s) - 2) r; s = substr(s, 1, length(s) - 3) } return s r }
+        NF >= 7 {
+            if (!($1 in jobs)) { jobs[$1] = 1; job[++jobCount] = $1 }
+            if (!(($1, $2) in seen)) { seen[$1, $2] = 1; count[$1]++; name[$1, count[$1]] = $2 }
+            k = $1 SUBSEP $2
+            if ($3 > rate[k]) rate[k] = $3
+            for (i = 4; i <= 7; i++) if (!((k, i) in least) || $i < least[k, i]) least[k, i] = $i
+        }
+        END {
+            for (j = 1; j <= jobCount; j++) {
+                printf "\n| %s | Messages/s | CPU, ns | Instructions | System calls | Peak memory, MB |\n|---|--:|--:|--:|--:|--:|\n", job[j]
+                for (n = 1; n <= count[job[j]]; n++) {
+                    k = job[j] SUBSEP name[job[j], n]
+                    printf "| %s | %s | %s | %s | %s | %.1f |\n", name[job[j], n], grouped(rate[k]), grouped(least[k, 4]), grouped(least[k, 5]), shown(least[k, 6]), least[k, 7] / 1024
+                }
+            }
+        }' "$work/$1.tsv"
+}
+
+memory() {
+    : > "$work/memory.tsv"
+    for ((round = 0; round < rounds + 1; round++)); do
+        for program in ".build/release/ws-ours" "$bin/ws-uws" "$rust" "node Node/rivals.js"; do $program memory >> "$work/memory.tsv"; done
+    done
+    echo
+    echo "In memory: ns and (instructions) a message."
+    awk -F'\t' '
+        function shown(x) { return x >= 10000 ? sprintf("%.1f K", x / 1000) : x >= 100 ? sprintf("%.0f", x) : sprintf("%.1f", x) }
+        BEGIN { count = split("HTTPBytes,uWebSockets,sockudo-ws,fastwebsockets,tungstenite,tokio-websockets,ws (Node)", names, ",") }
+        NF == 7 {
+            k = $2 SUBSEP $3 SUBSEP $4 SUBSEP $5
+            if (!(k in seen)) { seen[k] = 1 }
+            if (!((k, $1) in ns) || $6 + 0 < ns[k, $1]) ns[k, $1] = $6 + 0
+            if (!((k, $1) in ins) || $7 + 0 < ins[k, $1] + 0) ins[k, $1] = $7
+        }
+        END {
+            printf "\n| Work | Size |"; for (n = 1; n <= count; n++) printf " %s |", names[n]
+            printf "\n|---|--:|"; for (n = 1; n <= count; n++) printf "--:|"; print ""
+            split("receive,send", jobs, ","); split("client,server", roles, ","); split("binary,text", kinds, ","); split("16,125,1024,16384,1048576", sizes, ","); split("16 B,125 B,1 KB,16 KB,1 MB", shownSizes, ",")
+            for (j = 1; j <= 2; j++) for (r = 1; r <= 2; r++) for (t = 1; t <= 2; t++) for (s = 1; s <= 5; s++) {
+                k = jobs[j] SUBSEP roles[r] SUBSEP kinds[t] SUBSEP sizes[s]
+                least = 1e99; for (n = 1; n <= count; n++) if ((k, names[n]) in ns && ns[k, names[n]] < least) least = ns[k, names[n]]
+                printf "| %s %ss, %s | %s |", roles[r], jobs[j], kinds[t], shownSizes[s]
+                for (n = 1; n <= count; n++) {
+                    v = ns[k, names[n]]; mark = v == least ? "**" : ""
+                    printf " %s%s%s%s |", mark, shown(v), mark, (ins[k, names[n]] == "-" ? "" : " (" shown(ins[k, names[n]]) ")")
+                }
+                print ""
+            }
+        }' "$work/memory.tsv"
+}
+
+servers() {
+    : > "$work/servers.tsv"
+    for scenario in "${scenarios[@]}"; do
+        for ((round = 0; round < rounds; round++)); do
+            for entry in "${servers[@]}"; do
+                start "${entry#*|}"
+                # shellcheck disable=SC2086
+                if line=$(gtimeout 20 "$bin/ws-load" load "$port" "$server" ${scenario%%|*} "$milliseconds" 2> "$work/errors"); then
+                    printf '%s\t%s\t%s\n' "${scenario#*|}" "${entry%%|*}" "$line" >> "$work/servers.tsv"
+                else
+                    echo "${entry%%|*}, ${scenario#*|}: $(head -1 "$work/errors")" >&2
+                fi
+                stop "$server"
+            done
+            # What this generator can do at most.
+            if [[ ${scenario%% *} == 16 ]]; then
+                start "$bin/ws-load ceiling" 16
+                # shellcheck disable=SC2086
+                line=$("$bin/ws-load" load "$port" "$server" ${scenario%%|*} "$milliseconds")
+                printf '%s\t%s\t%s\n' "${scenario#*|}" "(a server that doesn't look at the frames)" "$line" >> "$work/servers.tsv"
+                stop "$server"
+            fi
+        done
+    done
+    echo
+    echo "Servers: one thread each, what a message costs the server."
+    results servers
+}
+
+# `against FILE SCENARIOS… -- PROGRAMS…`: clients, a new uWebSockets for each.
+against() {
+    local file=$1 extra=$2 counter=$work/counter
+    shift 2
+    : > "$work/$file.tsv"
+    local scenarios=()
+    while [[ $1 != -- ]]; do scenarios+=("$1"); shift; done
+    shift
+    for scenario in "${scenarios[@]}"; do
+        for ((round = 0; round < rounds; round++)); do
+            for entry in "$@"; do
+                IFS='|' read -r name program one <<< "$entry"
+                if [[ -n $one && ${scenario%%|*} == *" 1000" ]]; then continue; fi
+                port=$((port + 1))
+                : > "$work/ready"
+                # shellcheck disable=SC2086
+                "$bin/ws-uws" echo "$port" "$counter" $extra > "$work/ready" 2>&1 &
+                local uws=$!
+                for _ in {1..200}; do if [[ -s $work/ready ]]; then break; fi; sleep 0.02; done
+                # shellcheck disable=SC2086
+                $program "$port" ${scenario%%|*} ${extra:+.build-cxx/tls/ca.pem} > "$work/errors" 2>&1 &
+                local client=$! warm=200
+                if [[ ${scenario%%|*} == *" 1000" ]]; then warm=700; fi
+                if line=$(gtimeout 20 "$bin/ws-load" sample "$client" "$counter" "$warm" "$milliseconds" 2> "$work/sampled"); then
+                    printf '%s\t%s\t%s\n' "${scenario#*|}" "$name" "$line" >> "$work/$file.tsv"
+                else
+                    echo "$name, ${scenario#*|}: $(head -1 "$work/sampled")" >&2
+                fi
+                stop "$client"
+                stop "$uws"
+            done
+        done
+    done
+    results "$file"
+}
+
+clients() {
+    echo
+    echo "Clients, against uWebSockets: one thread each but for what a runtime starts; what a message costs the client."
+    against clients "" "${scenarios[@]}" -- "${clients[@]}"
+}
+
+tls() {
+    echo
+    echo "Clients over TLS 1.3, against uWebSockets on OpenSSL."
+    against tls ".build-cxx/tls/server.pem .build-cxx/tls/server.key" "${scenarios[0]}" "${scenarios[1]}" "${scenarios[3]}" -- "${secure[@]}"
+}
+
+idle() {
+    echo
+    printf '%s\n' "Servers with 1,000 connections that have said something once and are silent." "" "| | Memory, MB | A connection, KB |" "|---|--:|--:|"
+    for entry in "${servers[@]}"; do
+        start "${entry#*|}"
+        gtimeout 20 "$bin/ws-load" idle "$port" "$server" 1000 | awk -F'\t' -v name="${entry%%|*}" '{ printf "| %s | %.1f | %.1f |\n", name, $1 / 1024, $2 }'
+        stop "$server"
+    done
+}
+
+../Tools/machine --line
+echo "uWebSockets 20.81.0; fastwebsockets 0.10.0, tokio-websockets 0.13.4, tungstenite and tokio-tungstenite 0.30.0, sockudo-ws 3.2.0; swift-nio 2.106.1; ws 8.23.4," \
+    "Node $(node --version); libcurl $("$(brew --prefix curl)/bin/curl" --version | awk 'NR == 1 { print $2 }')."
+for job in "${jobs[@]}"; do "$job"; done

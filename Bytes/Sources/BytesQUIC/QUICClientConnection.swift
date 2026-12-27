@@ -27,9 +27,16 @@ public struct QUICConfiguration: Sendable {
     public var streamSendBuffer = 1 << 20
     /// And at most: it doubles with a round trip that ends with all of it sent, which is when a long way holds more than the buffer.
     public var maximumStreamSendBuffer = 16 << 20
+    /// The same for all streams together, at first and at most: each may keep as much as is still free. And it may have ``leastStreamSendBuffer`` whatever the others have, so that a small message is never in
+    /// the way of large ones.
+    public var connectionSendBuffer = 4 << 20
+    public var maximumConnectionSendBuffer = 64 << 20
+    /// What each stream may have at least: no more than its own limit.
+    public static var leastStreamSendBuffer: Int { 16 << 10 }
     /// The streams the server may have open at a time.
     public var serverUnidirectionalStreams = 16
-    /// HTTP/3 has none.
+    /// The same for streams that go both ways: HTTP/3 has none, WebTransport may. One is over, and the server may open another, only when both sides have ended it: this
+    /// side has to `finish` or `reset` its own, if it never wrote anything too.
     public var serverBidirectionalStreams = 0
     /// A token an earlier connection to the same server got (``QUICClientConnection/takeAddressToken()``), used once: it tells the server that this
     /// address is real, which may spare a round trip.
@@ -42,8 +49,31 @@ public struct QUICConfiguration: Sendable {
     public var maximumDatagramByteCount = 1452
     /// The largest datagram the driver's receive buffers take, at least 1200: the server is told.
     public var receiveDatagramByteCount = 2048
+    /// The largest DATAGRAM frame (RFC 9221) the server may send, its type and length included: 65,535 for any that fits a packet. 0, the default, for none: a
+    /// server that sends one then has broken the protocol. (Sending them is the server's to allow: ``QUICClientConnection/maximumDatagramPayload``.)
+    public var maximumDatagramFrameByteCount = 0
+    /// How many bytes of datagrams wait to be read, at most, and to be sent: when one more comes, the oldest go. Each takes its size rounded up to 8.
+    public var datagramReceiveBuffer = 256 << 10
+    public var datagramSendBuffer = 256 << 10
+    /// How long a datagram may wait to be sent, in nanoseconds: one that's older when the next packet is made is dropped, and counted. 0, the default, for any time.
+    public var maximumDatagramAge: UInt64 = 0
+    /// Whether streams can be reset but for their first bytes, both ways, and by which drafts' number for it: ``QUICClientConnection/reset(_:code:delivering:)``.
+    public var reliableResets: QUICReliableResets = []
 
     public init() {}
+}
+
+/// The transport parameters that say RESET_STREAM_AT is understood (draft-ietf-quic-reliable-stream-reset). The frame is the same with each; a server that offers
+/// either is sent it.
+public struct QUICReliableResets: OptionSet, Hashable, Sendable {
+    public var rawValue: UInt8
+
+    public init(rawValue: UInt8) { self.rawValue = rawValue }
+
+    /// 0x1D, from the eighth draft on.
+    public static var current: Self { Self(rawValue: 1) }
+    /// 0x17F7586D2CB571, up to the seventh.
+    public static var draft07: Self { Self(rawValue: 2) }
 }
 
 /// A QUIC version 1 client connection, without I/O.
@@ -175,20 +205,34 @@ public struct QUICClientConnection: ~Copyable {
     /// Whether there are streams the server doesn't allow yet.
     var hasHeldStreams = false
 
-    // Streams. Those open, in no order; `streamIDs` has their IDs in the same one.
+    // Streams. Each keeps its place while it's open, and leaves it to a later one; `streamIDs` has their IDs, `.max` for a free place.
     var streams = UniqueArray<QUICStream>()
-    var streamIDs: [UInt64] = []
+    var streamIDs = UniqueArray<UInt64>()
+    var places: StreamIndex
+    var freePlaces = UniqueArray<Int>()
     var lastStreamIndex = 0
-    /// The memory of streams that are over, for the next ones: a request on a kept connection allocates nothing for its data.
-    var spareRings: [StreamRing] = []
-    var spareByteCount = 0
-    /// The stream the next packet's data starts with.
-    var sendCursor = 0
+    var rings = RingPool()
+    // The places of streams with something to send, so that nobody looks through them all: for STREAM frames, whose turn it is first; the same, but the
+    // connection's limit is in the way; and for a reset, STOP_SENDING, or MAX_STREAM_DATA. A stream is in each once at most.
+    var dataQueue = Ring<UInt32>(filler: 0)
+    var blockedQueue = Ring<UInt32>(filler: 0)
+    var controlQueue = Ring<UInt32>(filler: 0)
+    /// The places of those that wait to be told that the connection's buffer has room.
+    var starvedQueue = Ring<UInt32>(filler: 0)
+    // What the streams keep to be sent or sent again: the bytes ever written and those let go of, how many may be kept, and when that last grew.
+    var written = 0
+    var released = 0
+    var sendBufferLimit: Int
+    var sendBufferGrowth = 0
+    /// How many bytes must have been let go of until those that wait are looked at again.
+    var nextWake = 0
     // Numbers of streams opened and allowed, by direction: bidirectional, unidirectional.
     var opened: InlineArray<2, UInt64> = [0, 0]
     var openLimit: InlineArray<2, UInt64> = [0, 0]
     var wantsStreams = false
     var peerOpened: InlineArray<2, UInt64> = [0, 0]
+    /// Of them, those that wait for the program to take them: ``holdPlace(of:)``.
+    var heldPlaces: InlineArray<2, UInt64> = [0, 0]
     var peerClosed: InlineArray<2, UInt64> = [0, 0]
     var peerOpenLimit: InlineArray<2, UInt64>
 
@@ -200,13 +244,21 @@ public struct QUICClientConnection: ~Copyable {
     var consumed: UInt64 = 0
     var receiveLimit: UInt64
 
-    // What waits to be sent, besides ACK and CRYPTO frames.
+    // Datagrams (Datagrams.swift).
+    var outgoingDatagrams: DatagramQueue
+    var incomingDatagrams: DatagramQueue
+    /// Whether the next packet with datagrams and streams' data begins with the data.
+    var isStreamsTurn = false
+    /// Whether the first datagram waits for a packet with nothing in front of it, which is the next one.
+    var isDatagramOwed = false
+    /// The datagrams' bytes in packets they filled.
+    var filledByteCount = 0
+    /// The size of the last buffer the driver gave for a packet.
+    var bufferByteCount = Int.max
+
+    // What waits to be sent, besides ACK and CRYPTO frames and what the queues have.
     var isDataLimitPending = false
     var isStreamsLimitPending: InlineArray<2, Bool> = [false, false]
-    /// Whether some stream has a RESET_STREAM, STOP_SENDING, or MAX_STREAM_DATA to send.
-    var isStreamControlPending = false
-    /// Whether some stream may have data to send.
-    var isStreamDataPending = false
     var isPingPending = false
     var pathResponse: UInt64?
 
@@ -243,7 +295,14 @@ public struct QUICClientConnection: ~Copyable {
                      "A datagram size QUIC can't use")
         precondition(configuration.streamReceiveWindow > 0 && configuration.connectionReceiveWindow > 0 && configuration.streamSendBuffer > 0,
                      "Windows and buffers hold something")
+        precondition((0...65535).contains(configuration.maximumDatagramFrameByteCount), "A DATAGRAM frame is at most 65,535 bytes")
         self.configuration = configuration
+        sendBufferLimit = max(0, configuration.connectionSendBuffer)
+        outgoingDatagrams = DatagramQueue(byteLimit: configuration.datagramSendBuffer)
+        incomingDatagrams = DatagramQueue(byteLimit: configuration.datagramReceiveBuffer)
+        // (So that the first limit in the way, or raised, allocates nothing in the middle of a transfer.)
+        blockedQueue.reserve()
+        controlQueue.reserve()
         var parameters = QUICTransportParameters()
         parameters.initialSourceConnectionID = .empty
         parameters.maximumIdleTimeout = configuration.idleTimeout / 1_000_000
@@ -255,13 +314,18 @@ public struct QUICClientConnection: ~Copyable {
         parameters.initialMaximumStreamsBidirectional = UInt64(configuration.serverBidirectionalStreams)
         parameters.initialMaximumStreamsUnidirectional = UInt64(configuration.serverUnidirectionalStreams)
         parameters.disablesActiveMigration = true
+        parameters.maximumDatagramFrameSize = UInt64(configuration.maximumDatagramFrameByteCount)
+        parameters.reliableResets = configuration.reliableResets
         var tls = tls
         tls.quicTransportParameters = parameters.encoded
         self.tls = TLSClientHandshake(tls, using: &generator)
 
         if configuration.addressToken.count <= Self.maximumTokenByteCount { token = configuration.addressToken }
         originalDestination = QUICConnectionID(random: 8, using: &generator)
-        skips = NumberSkips(seed: generator.next())
+        let seed = generator.next()
+        skips = NumberSkips(seed: seed)
+        // (None of it is ever sent; which numbers are left out says next to nothing of it.)
+        places = StreamIndex(seed: seed)
         destination = originalDestination
         spaces = UniqueArray(capacity: 3)
         for _ in 0..<3 {
@@ -305,8 +369,10 @@ public struct QUICClientConnection: ~Copyable {
     package var skippedPacketNumber: UInt64 { skips.skipped }
     package var skippedPacketCount: Int { skips.count }
     package var recoveryState: Recovery { recovery }
+    /// The streams that aren't over.
+    package var openStreamCount: Int { places.count }
     package var path: PathSize { pathSize }
-    package var hasDeliveredEverything: Bool { spaces[2].ackElicitingInFlight == 0 && !isStreamDataPending }
+    package var hasDeliveredEverything: Bool { spaces[2].ackElicitingInFlight == 0 && !isStreamDataPending && outgoingDatagrams.isEmpty }
 
     /// The path's round trip in nanoseconds, smoothed (RFC 9002 §5.3); a third of a second before it's known.
     public var roundTrip: UInt64 { recovery.smoothed }
@@ -413,7 +479,7 @@ public struct QUICClientConnection: ~Copyable {
                 lastStreamIndex = index // Whoever takes the event reads the stream next.
                 streams[index].isReadableQueued = false
                 guard streams[index].receive.readableByteCount > 0 else { continue }
-            case let .streamFinished(id), let .streamReset(id, _):
+            case let .streamFinished(id), let .streamReset(id, _, _):
                 guard let index = streamIndex(id.rawValue) else { continue }
                 lastStreamIndex = index
                 // Stopped meanwhile: nobody wants to know.
@@ -422,7 +488,7 @@ public struct QUICClientConnection: ~Copyable {
                 finishReceivingIfDone(index)
             case .certificateDecision, .established, .confirmed, .streamsAvailable, .streamWritable:
                 guard isLive else { continue }
-            case .streamStopped, .closed: break
+            case .streamStopped, .streamDiscarded, .closed: break
             }
             return event
         }
@@ -538,7 +604,7 @@ public struct QUICClientConnection: ~Copyable {
             lossTime = min(lossTime, spaces[level].lossTime)
         }
         // Something waits for its pace.
-        if !recovery.pacer.allows, recovery.hasRoom, isStreamDataPending || hasControlFrames { time = min(time, recovery.pacer.nextTime) }
+        if !recovery.pacer.allows, recovery.hasRoom, hasFrames { time = min(time, recovery.pacer.nextTime) }
         if lossTime != .max { return min(time, lossTime) }
         return min(time, probeDeadline().time)
     }

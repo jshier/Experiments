@@ -1,6 +1,7 @@
 import BytesTestSupport
 import Darwin
 import Foundation
+import SwurlCommand
 import Testing
 
 /// A command line run through curl and swurl, and what each left compared.
@@ -326,7 +327,7 @@ extension Parity {
     }
 
     private static func withoutProduct(_ text: String) -> String {
-        text.replacing("swurl/0.1.0", with: "curl/8.24.0").replacing("swurl", with: "curl")
+        text.replacing("swurl/\(SwurlTool.version)", with: "curl/8.24.0").replacing("swurl", with: "curl")
     }
 
     private func messages(_ text: String) -> String {

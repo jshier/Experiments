@@ -139,8 +139,7 @@ struct HashBuffer<let size: Int>: Sendable, BitwiseCopyable {
         endBlock(at: count, lastWord: fits ? lastWord : 0)
         if !fits {
             compress(block.span.bytes)
-            var span = block.mutableSpan
-            var bytes = MutableRawSpan(mutating: &span)
+            var bytes = block.mutableBytes
             for offset in stride(from: 0, to: size &- 16, by: 16) {
                 bytes.storeBytes(of: SIMD16<UInt8>(), toByteOffset: offset, as: SIMD16<UInt8>.self)
             }
@@ -155,8 +154,7 @@ struct HashBuffer<let size: Int>: Sendable, BitwiseCopyable {
     @inlinable
     @inline(__always)
     mutating func endBlock(at end: Int, lastWord: UInt64) {
-        var span = block.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = block.mutableBytes
         // The sixteen bytes the message ends in: those before its end kept, the rest (an earlier block's) cleared.
         let start = end & ~15, last = size &- 16
         let positions = SIMD16<UInt8>(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
@@ -268,8 +266,7 @@ public struct SHA1: HashFunction {
     @inlinable
     public mutating func finalize() -> InlineArray<20, UInt8> {
         var digest = InlineArray<20, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = digest.mutableBytes
         finalize(into: &bytes)
         return digest
     }
@@ -581,8 +578,7 @@ public struct SHA256: HashFunction {
     @inlinable
     public mutating func finalize() -> InlineArray<32, UInt8> {
         var digest = InlineArray<32, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = digest.mutableBytes
         finalize(into: &bytes)
         return digest
     }
@@ -973,8 +969,7 @@ public struct SHA224: HashFunction {
     @inlinable
     public mutating func finalize() -> InlineArray<28, UInt8> {
         var digest = InlineArray<28, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = digest.mutableBytes
         finalize(into: &bytes)
         return digest
     }
@@ -1293,8 +1288,7 @@ public struct SHA512: HashFunction {
     @inlinable
     public mutating func finalize() -> InlineArray<64, UInt8> {
         var digest = InlineArray<64, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = digest.mutableBytes
         finalize(into: &bytes)
         return digest
     }
@@ -1343,8 +1337,7 @@ public struct SHA384: HashFunction {
     @inlinable
     public mutating func finalize() -> InlineArray<48, UInt8> {
         var digest = InlineArray<48, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = digest.mutableBytes
         finalize(into: &bytes)
         return digest
     }
@@ -1393,8 +1386,7 @@ public struct SHA512_256: HashFunction {
     @inlinable
     public mutating func finalize() -> InlineArray<32, UInt8> {
         var digest = InlineArray<32, UInt8>(repeating: 0)
-        var span = digest.mutableSpan
-        var bytes = MutableRawSpan(mutating: &span)
+        var bytes = digest.mutableBytes
         finalize(into: &bytes)
         return digest
     }

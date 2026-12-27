@@ -37,6 +37,8 @@ public struct TransferOptions: Sendable {
     public var assumesHTTP2 = false
     /// `--http3`, `--http3-only`: whether https servers are asked over QUIC, and whether only so.
     public var http3 = HTTP3Use.never
+    /// What a connection that's for a WebTransport session has QUIC and HTTP/3 offer.
+    @Shared var webTransport: WebTransportConnectionOptions?
     /// `--ignore-content-length`.
     public var ignoresLength = false
     /// `--http0.9`.
@@ -125,6 +127,8 @@ public final class Client {
     var maySendEarly = false
     /// When the time to connect is up, for a request whose first connection came to nothing with the request along: the next has what that one left.
     var retryDeadline = Deadline.none
+    /// Ends the handshakes of a connection that's being made, from another thread.
+    var abort: HandshakeAbort?
     var head: [UInt8] = []
     var reader = ResponseReader()
     private var roots = TrustedRoots()
@@ -873,6 +877,8 @@ public final class Client {
                 throw connectError(error, url, route, options, deadline, info)
             }
             didConnect(made, options, handler: &handler, info: &info)
+            // (What comes now may take minutes: proxies' and TLS' handshakes.)
+            guard abort?.begin(made.descriptor, of: made) ?? true else { throw TransferError(.timedOut, "Cancelled") }
             guard let socks = route.socks else {
                 try secureProxy(made, options, deadline: deadline)
                 return made
@@ -1005,9 +1011,9 @@ public final class Client {
     }
 
     /// Judges a server's certificates, by roots read for the first and kept for the others.
-    func verify(_ chain: [[UInt8]], status: [UInt8]?, host: [UInt8], _ options: TLSOptions) throws(Connection.CertificateRefusal) {
+    package func verify(_ chain: [[UInt8]], status: [UInt8]?, host: [UInt8], _ options: TLSOptions) throws(Connection.CertificateRefusal) {
         if options.verifies, let sharedTrust { try sharedTrust.verify(chain, status: status, host: host, options) } else if options.verifies {
-            try TrustedRoots.verify(chain, status: status, host: host.span.bytes, options, by: roots.verifier(for: options))
+            try TrustedRoots.verify(chain, status: status, host: host, options, by: roots.judge(for: options))
         } else if options.asksStatus {
             // (Nobody is trusted then, to vouch for the certificate either.)
             try TrustedRoots.verifyStatus(status, chain, CertificateVerifier(trustStore: TrustStore()))

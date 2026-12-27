@@ -20,6 +20,11 @@ package struct QUICTransportParameters: Equatable, Sendable {
         package static var activeConnectionIDLimit: UInt64 { 0x0E }
         package static var initialSourceConnectionID: UInt64 { 0x0F }
         package static var retrySourceConnectionID: UInt64 { 0x10 }
+        /// RFC 9221.
+        package static var maximumDatagramFrameSize: UInt64 { 0x20 }
+        /// draft-ietf-quic-reliable-stream-reset, from -08 on and before.
+        package static var resetStreamAt: UInt64 { 0x1D }
+        package static var resetStreamAtDraft07: UInt64 { 0x17_F758_6D2C_B571 }
     }
 
     package var originalDestinationConnectionID: QUICConnectionID?
@@ -45,6 +50,11 @@ package struct QUICTransportParameters: Equatable, Sendable {
     /// The connection ID that came with a preferred address: sequence number 1, whether or not the address is used.
     package var preferredConnectionID: QUICConnectionID?
     package var preferredResetToken: SIMD16<UInt8>?
+    /// The largest DATAGRAM frame taken, all of it; 0 for none.
+    package var maximumDatagramFrameSize: UInt64 = 0
+    /// Whether RESET_STREAM_AT is understood, and by which parameters it was said.
+    package var reliableResets: QUICReliableResets = []
+    package var allowsResetStreamAt: Bool { !reliableResets.isEmpty }
 
     package init() {}
 
@@ -92,7 +102,16 @@ package struct QUICTransportParameters: Equatable, Sendable {
         number(Identifier.activeConnectionIDLimit, activeConnectionIDLimit, default: 2)
         connectionID(Identifier.initialSourceConnectionID, initialSourceConnectionID)
         connectionID(Identifier.retrySourceConnectionID, retrySourceConnectionID)
+        number(Identifier.maximumDatagramFrameSize, maximumDatagramFrameSize)
+        for (reset, identifier) in Self.resetIdentifiers where reliableResets.contains(reset) {
+            bytes.append(identifier, as: .quic)
+            bytes.append(0, as: .quic)
+        }
         return bytes
+    }
+
+    private static var resetIdentifiers: [(QUICReliableResets, UInt64)] {
+        [(.current, Identifier.resetStreamAt), (.draft07, Identifier.resetStreamAtDraft07)]
     }
 
     // MARK: Reading
@@ -148,6 +167,10 @@ package struct QUICTransportParameters: Equatable, Sendable {
             preferredConnectionID = QUICConnectionID(value.extracting(25..<(25 &+ count)))
             preferredResetToken = value.load(fromByteOffset: 25 &+ count, as: SIMD16<UInt8>.self)
         case Identifier.activeConnectionIDLimit: activeConnectionIDLimit = try Self.number(value, in: 2...QUICVarint.maxValue)
+        case Identifier.maximumDatagramFrameSize: maximumDatagramFrameSize = try Self.number(value)
+        case Identifier.resetStreamAt, Identifier.resetStreamAtDraft07:
+            guard value.isEmpty else { throw .invalidValue }
+            reliableResets.insert(identifier == Identifier.resetStreamAt ? .current : .draft07)
         default: break // Unknown ones, and the ones reserved for that, are ignored.
         }
     }
