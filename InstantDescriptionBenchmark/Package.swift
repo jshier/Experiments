@@ -5,7 +5,7 @@ let package = Package(
     name: "InstantDescriptionBenchmark",
     platforms: [.macOS(.v26)],
     dependencies: [
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.32.0"),
+        .package(url: "https://github.com/ordo-one/benchmark", from: "1.47.0"),
     ],
     targets: [
         .executableTarget(

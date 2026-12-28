@@ -38,11 +38,11 @@ public final class RSASignContest: @unchecked Sendable {
         security = SecKeyCreateRandomKey(attributes, nil)!
         let der = [UInt8](SecKeyCopyExternalRepresentation(security, nil)! as Data)
         ours = try! BytesCrypto.RSA.PrivateKey(derRepresentation: der.span.bytes)
-        boring = der.withUnsafeBufferPointer { CCryptoBoringSSL_RSA_private_key_from_bytes($0.baseAddress, $0.count)! }
+        boring = der.withUnsafeBufferPointer { RSA_private_key_from_bytes($0.baseAddress, $0.count)! }
         swift = try! _RSA.Signing.PrivateKey(derRepresentation: Data(der))
     }
 
-    deinit { CCryptoBoringSSL_RSA_free(boring) }
+    deinit { RSA_free(boring) }
 
     /// Whether `signature` verifies with our public key over the digest (the tests' check of each library's row).
     public func ourVerification(of signature: [UInt8], _ operation: RSASignOperation) -> Bool {
@@ -68,10 +68,10 @@ public final class RSASignContest: @unchecked Sendable {
         case (.security, .pss): store(SecKeyCreateSignature(security, .rsaSignatureDigestPSSSHA256, digestData as CFData, nil)! as Data)
         case (.boringSSL, .pkcs1):
             var length: UInt32 = 0
-            precondition(CCryptoBoringSSL_RSA_sign(NID_sha256, digest.typed, 32, output.typed, &length, boring) == 1)
+            precondition(RSA_sign(NID_sha256, digest.typed, 32, output.typed, &length, boring) == 1)
         case (.boringSSL, .pss):
             var length = 0
-            precondition(CCryptoBoringSSL_RSA_sign_pss_mgf1(boring, &length, output.typed, n, digest.typed, 32, CCryptoBoringSSL_EVP_sha256(), nil, 32) == 1)
+            precondition(RSA_sign_pss_mgf1(boring, &length, output.typed, n, digest.typed, 32, EVP_sha256(), nil, 32) == 1)
         case (.swiftCrypto, .pkcs1):
             store(try! swift.signature(for: swiftDigest, padding: .insecurePKCS1v1_5).rawRepresentation)
         case (.swiftCrypto, .pss): store(try! swift.signature(for: swiftDigest, padding: .PSS).rawRepresentation)

@@ -4,7 +4,7 @@ import Bytes
 // RAR5 walk makes (`compressionInfo` unused, `unpackVersion` set). Like it, it trusts what it doesn't need (header
 // CRC16s, the main and end headers' fields).
 
-package extension RAR5TestEntry {
+public extension RAR5TestEntry {
     /// The archive's file entries (volume `volume` of a set), or `nil` if it isn't RAR 1.5–4.x, its headers are
     /// encrypted, or they don't parse.
     static func rar4Entries(_ bytes: [UInt8], volume: Int = 0) -> [Self]? {

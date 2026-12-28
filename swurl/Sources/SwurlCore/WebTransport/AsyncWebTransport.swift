@@ -61,14 +61,20 @@ public final class AsyncWebTransport: Sendable {
     /// - Parameter dropsOldest: Not to wait, but to drop those that have waited longest: as fits what's only of use while it's new.
     /// - Returns: `false` for one that's larger than ``maximumDatagramByteCount``.
     @discardableResult
-    public func sendDatagram(_ payload: RawSpan, dropsOldest: Bool = false) async throws(WebTransportFailure) -> Bool {
+    public func sendDatagram(_ payload: [UInt8], dropsOldest: Bool = false, until deadline: Deadline = .none) async throws(WebTransportFailure) -> Bool {
+        try await sendDatagram(payload.span.bytes, dropsOldest: dropsOldest, until: deadline)
+    }
+
+    /// The same, of bytes that are somewhere already.
+    @discardableResult
+    public func sendDatagram(_ payload: RawSpan, dropsOldest: Bool = false, until deadline: Deadline = .none) async throws(WebTransportFailure) -> Bool {
         while true {
             let (result, turn) = core.send { ($0.client.sendDatagram(payload, dropsOldest: dropsOldest), $0.turnCount) }
             switch result {
             case .queued: return true
             case .tooLarge: return false
             case .over: throw core.endReason
-            case .full: try await core.wait(for: .datagramRoom, since: turn)
+            case .full: try await core.wait(for: .datagramRoom, since: turn, until: deadline)
             }
         }
     }
@@ -76,7 +82,7 @@ public final class AsyncWebTransport: Sendable {
     /// Receives a datagram, the oldest there is, or waits for one. Each goes to one task.
     ///
     /// - Parameter body: Gets it where it lies, and mustn't use the session: it has the session's lock.
-    public func receiveDatagram<Value>(_ body: (RawSpan) -> Value) async throws(WebTransportFailure) -> Value {
+    public func receiveDatagram<Value>(until deadline: Deadline = .none, _ body: (RawSpan) -> Value) async throws(WebTransportFailure) -> Value {
         while true {
             var value: Value?
             let (failure, turn) = core.withLock { core in
@@ -85,8 +91,13 @@ public final class AsyncWebTransport: Sendable {
             }
             if let value { return value }
             if let failure { throw failure }
-            try await core.wait(for: .datagram, since: turn)
+            try await core.wait(for: .datagram, since: turn, until: deadline)
         }
+    }
+
+    /// The next datagram, as bytes of one's own.
+    public func receiveDatagram(until deadline: Deadline = .none) async throws(WebTransportFailure) -> [UInt8] {
+        try await receiveDatagram(until: deadline) { [UInt8](copying: $0) }
     }
 
     /// The datagrams that come, until the session is over.
@@ -97,7 +108,7 @@ public final class AsyncWebTransport: Sendable {
     /// Opens a stream, once the server allows one more.
     ///
     /// - Parameter bidirectional: Whether the server sends on it too.
-    public func openStream(bidirectional: Bool = true) async throws(WebTransportFailure) -> Stream {
+    public func openStream(bidirectional: Bool = true, until deadline: Deadline = .none) async throws(WebTransportFailure) -> Stream {
         while true {
             let (id, turn) = try core.withLock { core throws(WebTransportFailure) in
                 let id = try core.client.openStream(bidirectional: bidirectional)
@@ -105,18 +116,18 @@ public final class AsyncWebTransport: Sendable {
                 return (id, core.turnCount)
             }
             if let id { return Stream(id, self) }
-            try await core.wait(for: .streamRoom, since: turn)
+            try await core.wait(for: .streamRoom, since: turn, until: deadline)
         }
     }
 
     /// The next stream the server opens. Each goes to one task.
-    public func acceptStream() async throws(WebTransportFailure) -> Stream {
+    public func acceptStream(until deadline: Deadline = .none) async throws(WebTransportFailure) -> Stream {
         while true {
             // (Those that came before the session's end are still given.)
             let (id, failure, turn) = core.withLock { ($0.takeAccepted(), $0.client.failure, $0.turnCount) }
             if let id { return Stream(id, self) }
             if let failure { throw failure }
-            try await core.wait(for: .stream, since: turn)
+            try await core.wait(for: .stream, since: turn, until: deadline)
         }
     }
 
@@ -138,12 +149,12 @@ public final class AsyncWebTransport: Sendable {
     /// Waits until the server asks for the session to end when it suits.
     ///
     /// - Throws: Why the session is over, if it is before that.
-    public func waitUntilDraining() async throws(WebTransportFailure) {
+    public func waitUntilDraining(until deadline: Deadline = .none) async throws(WebTransportFailure) {
         while true {
             let (isDraining, failure, turn) = core.withLock { ($0.isDraining, $0.client.failure, $0.turnCount) }
             if isDraining { return }
             if let failure { throw failure }
-            try await core.wait(for: .draining, since: turn)
+            try await core.wait(for: .draining, since: turn, until: deadline)
         }
     }
 
@@ -164,10 +175,10 @@ public final class AsyncWebTransport: Sendable {
 
     /// Ends the session, telling the server's application why. What's on its way on streams is lost: wait for the server's answers first, if they matter.
     ///
-    /// It returns when the server has got it, or after a second.
+    /// It returns when the server has got it, or at the deadline, after a second at most.
     /// - Parameter message: At most 1,024 bytes of UTF-8; the rest is cut off.
-    public func close(code: UInt32 = 0, message: String = "") async {
-        core.close(code: code, message: message)
+    public func close(code: UInt32 = 0, message: String = "", until deadline: Deadline = .none) async {
+        core.close(code: code, message: message, until: deadline)
         _ = await waitUntilClosed()
     }
 }
@@ -180,7 +191,7 @@ public extension AsyncWebTransport {
         public func makeAsyncIterator() -> Self { self }
         public mutating func next() async throws(WebTransportFailure) -> [UInt8]? { try await next(isolation: nil) }
         public mutating func next(isolation _: isolated any Actor?) async throws(WebTransportFailure) -> [UInt8]? {
-            do throws(WebTransportFailure) { return try await session.receiveDatagram { [UInt8](copying: $0) } } catch {
+            do throws(WebTransportFailure) { return try await session.receiveDatagram() } catch {
                 if case .closed = error { return nil }
                 throw error
             }
@@ -209,7 +220,9 @@ public extension AsyncWebTransport {
         case stopped(code: UInt32?)
         /// This end has ended the stream, or given it up: a read after ``Stream/stop(code:)`` throws this, as what's missing isn't the server's end.
         case ended
-        /// The session is over, or the task was cancelled.
+        /// More came than ``Stream/readToEnd(atMost:until:)`` was to read.
+        case tooLong
+        /// The session is over, or the task was cancelled, or its time (``WebTransportFailure/timedOut``), after which the stream can still be used.
         case session(WebTransportFailure)
     }
 
@@ -253,8 +266,10 @@ public extension AsyncWebTransport {
 
         /// Sends bytes. It returns when they're all on their way, or kept to be.
         ///
-        /// - Parameter isLast: Whether the stream ends with them.
-        public func write(_ bytes: RawSpan, isLast: Bool = false) async throws(StreamFailure) {
+        /// - Parameters:
+        ///   - isLast: Whether the stream ends with them.
+        ///   - deadline: Until when to wait for room. What there was room for before goes out all the same: a stream whose write timed out has a part of the bytes.
+        public func write(_ bytes: RawSpan, isLast: Bool = false, until deadline: Deadline = .none) async throws(StreamFailure) {
             var offset = 0
             while true {
                 let (count, turn) = core.send { core -> (Int?, UInt) in
@@ -271,8 +286,13 @@ public extension AsyncWebTransport {
                     return
                 }
                 hasWaited.store(true, ordering: .relaxed)
-                try await core.waitToWrite(id, since: turn)
+                try await core.waitToWrite(id, since: turn, until: deadline)
             }
+        }
+
+        /// Sends text.
+        public func write(_ text: String, isLast: Bool = false, until deadline: Deadline = .none) async throws(StreamFailure) {
+            try await write(text.utf8Span.span.bytes, isLast: isLast, until: deadline)
         }
 
         /// Ends this end's half: the server sees the end after what was written.
@@ -299,12 +319,12 @@ public extension AsyncWebTransport {
         ///
         /// - Parameter body: Gets the next bytes where they lie, and says how many of them it's done with, at least one. It mustn't use the session: it has the session's lock.
         /// - Returns: What `body` did; `nil` at the stream's end.
-        public func read(_ body: (RawSpan) -> Int) async throws(StreamFailure) -> Int? {
+        public func read(until deadline: Deadline = .none, _ body: (RawSpan) -> Int) async throws(StreamFailure) -> Int? {
             if isRead.load(ordering: .relaxed) { return nil }
             while true {
                 if isDrained.load(ordering: .relaxed) {
                     hasWaited.store(true, ordering: .relaxed)
-                    try await core.waitToRead(id)
+                    try await core.waitToRead(id, until: deadline)
                 }
                 let (count, isOver) = core.withLock { core in
                     let count = core.client.read(from: id, body), isWorthReading = core.client.isWorthReading(id)
@@ -332,9 +352,9 @@ public extension AsyncWebTransport {
         }
 
         /// The next bytes, as many as have come, up to a limit; `nil` at the stream's end.
-        public func read(upTo byteCount: Int = 65536) async throws(StreamFailure) -> [UInt8]? {
+        public func read(upTo byteCount: Int = 65536, until deadline: Deadline = .none) async throws(StreamFailure) -> [UInt8]? {
             var bytes: [UInt8] = []
-            let count = try await read { source in
+            let count = try await read(until: deadline) { source in
                 let count = Swift.min(source.byteCount, Swift.max(1, byteCount))
                 bytes = [UInt8](copying: source.extracting(first: count))
                 return count
@@ -344,13 +364,15 @@ public extension AsyncWebTransport {
 
         /// All that comes until the stream's end.
         ///
-        /// - Parameter limit: When more than that comes, the rest is stopped, and this throws ``StreamFailure/ended``.
-        public func readToEnd(atMost limit: Int = .max) async throws(StreamFailure) -> [UInt8] {
+        /// - Parameters:
+        ///   - limit: When more than that comes, the rest is stopped, and this throws ``StreamFailure/tooLong``.
+        ///   - deadline: By when the end must have come. What had come before isn't given.
+        public func readToEnd(atMost limit: Int = .max, until deadline: Deadline = .none) async throws(StreamFailure) -> [UInt8] {
             var bytes: [UInt8] = []
-            while try await read({ bytes.append(copying: $0); return $0.byteCount }) != nil {
+            while try await read(until: deadline, { bytes.append(copying: $0); return $0.byteCount }) != nil {
                 guard bytes.count <= limit else {
                     stop()
-                    throw .ended
+                    throw .tooLong
                 }
             }
             return bytes
@@ -455,6 +477,8 @@ private final class Core: @unchecked Sendable {
     private var woken: [Sleeper] = []
     /// When there's a turn though nothing came.
     private(set) var armed: UInt64 = 0
+    /// The first time that one of those who wait has given; `.max` while none has.
+    private var firstDeadline = UInt64.max
     /// When something was last sent right away, and whether a turn will send what was written since.
     var lastFlush: UInt64 = 0
     private var isFlushAwaited = false
@@ -475,6 +499,8 @@ private final class Core: @unchecked Sendable {
         self.readiness = readiness
         isDraining = client.isDraining
         self.client = client
+        self.client.sendsAtEnds = false
+        self.client.releaseMemory()
         holder.core = self
     }
 
@@ -632,6 +658,11 @@ private final class Core: @unchecked Sendable {
         let wasUsed = isUsed
         var hasMore = client.failure == nil && client.receiveNow()
         dispatch()
+        // (All of them, and each looks at its own: those whose time hasn't come say again when it does.)
+        if firstDeadline != .max, now() >= firstDeadline {
+            firstDeadline = .max
+            wakeAll()
+        }
         if client.failure == nil { flush() }
         if let closeDeadline, client.failure == nil, client.isCloseDelivered || now() >= closeDeadline { client.end(client.closingReason!) }
         if client.failure != nil {
@@ -645,6 +676,7 @@ private final class Core: @unchecked Sendable {
             var next = client.wakeTime
             if let closeDeadline { next = min(next, closeDeadline) }
             if wasUsed { next = min(next, now() &+ Self.interval) }
+            next = min(next, firstDeadline)
             (armed, isUsed) = (next, false)
             readiness.call(at: next)
             // (If it was called, this was its turn.)
@@ -713,9 +745,10 @@ private final class Core: @unchecked Sendable {
     /// Waits until what was missing may be there, or the session is over: the caller looks which, as something may have come right before its end.
     ///
     /// - Parameter turn: ``turnCount`` when the caller saw that it's missing.
-    /// - Throws: ``WebTransportFailure/cancelled``.
-    func wait(for event: Event, since turn: UInt) async throws(WebTransportFailure) {
-        await park(unless: { $0.turnCount != turn }) { self.sleepers[event.rawValue].append($0) } onCancel: { [self] in
+    /// - Throws: ``WebTransportFailure/cancelled``; ``WebTransportFailure/timedOut`` when `deadline` is past and nothing has changed.
+    func wait(for event: Event, since turn: UInt, until deadline: Deadline = .none) async throws(WebTransportFailure) {
+        guard mayWait(until: deadline, unless: { $0.turnCount != turn }) else { throw .timedOut }
+        await park(until: deadline, unless: { $0.turnCount != turn }) { self.sleepers[event.rawValue].append($0) } onCancel: { [self] in
             withLock { core in
                 var woken: [Sleeper] = []
                 core.sleepers[event.rawValue].move(to: &woken)
@@ -728,17 +761,18 @@ private final class Core: @unchecked Sendable {
     }
 
     /// The same for room for a stream's bytes.
-    func waitToWrite(_ id: WebTransportStreamID, since turn: UInt) async throws(AsyncWebTransport.StreamFailure) {
-        try await wait(for: id, isReading: false) { $0.turnCount != turn }
+    func waitToWrite(_ id: WebTransportStreamID, since turn: UInt, until deadline: Deadline) async throws(AsyncWebTransport.StreamFailure) {
+        try await wait(for: id, isReading: false, until: deadline) { $0.turnCount != turn }
     }
 
     /// The same for what comes on a stream. (One task reads: what's there is there until it does.)
-    func waitToRead(_ id: WebTransportStreamID) async throws(AsyncWebTransport.StreamFailure) {
-        try await wait(for: id, isReading: true) { $0.client.isWorthReading(id) }
+    func waitToRead(_ id: WebTransportStreamID, until deadline: Deadline) async throws(AsyncWebTransport.StreamFailure) {
+        try await wait(for: id, isReading: true, until: deadline) { $0.client.isWorthReading(id) }
     }
 
-    private func wait(for id: WebTransportStreamID, isReading: Bool, unless hasChanged: (Core) -> Bool) async throws(AsyncWebTransport.StreamFailure) {
-        await park(unless: hasChanged) {
+    private func wait(for id: WebTransportStreamID, isReading: Bool, until deadline: Deadline, unless hasChanged: (Core) -> Bool) async throws(AsyncWebTransport.StreamFailure) {
+        guard mayWait(until: deadline, unless: hasChanged) else { throw .session(.timedOut) }
+        await park(until: deadline, unless: hasChanged) {
             if isReading { self.waiting[id, default: StreamSleepers()].reader.append($0) } else { self.waiting[id, default: StreamSleepers()].writer.append($0) }
             if self.unsaid == id { self.flush() }
         } onCancel: { [self] in
@@ -753,8 +787,15 @@ private final class Core: @unchecked Sendable {
         if Task.isCancelled { throw .session(.cancelled) }
     }
 
-    /// - Parameter hasChanged: Asked with the lock, right before the task sleeps.
-    private func park(unless hasChanged: (Core) -> Bool, _ keep: (Sleeper) -> Void, onCancel: @escaping @Sendable () -> Void) async {
+    /// Whether there's time left, or something to look at whatever the time.
+    private func mayWait(until deadline: Deadline, unless hasChanged: (Core) -> Bool) -> Bool {
+        deadline.isNone || now() < deadline.time || withLock { $0.client.failure != nil || hasChanged($0) }
+    }
+
+    /// - Parameters:
+    ///   - deadline: When the task is woken though nothing has changed.
+    ///   - hasChanged: Asked with the lock, right before the task sleeps.
+    private func park(until deadline: Deadline, unless hasChanged: (Core) -> Bool, _ keep: (Sleeper) -> Void, onCancel: @escaping @Sendable () -> Void) async {
         await withTaskCancellationHandler {
             // Unsafe: it must be resumed, once. Safe: it's in a list, from which it's taken to be woken, or it's woken here.
             await unsafe withUnsafeContinuation { continuation in
@@ -763,11 +804,21 @@ private final class Core: @unchecked Sendable {
                     // (Asked with the lock: a cancellation before this finds an empty list, and one after it this.)
                     if Task.isCancelled || core.client.failure != nil || hasChanged(core) { return false }
                     keep(sleeper)
+                    if !deadline.isNone { core.expect(deadline.time) }
                     return true
                 }
                 if !isKept { sleeper.wake() }
             }
         } onCancel: { onCancel() }
+    }
+
+    /// Has a turn at the time one of those who wait has given.
+    private func expect(_ time: UInt64) {
+        guard time < firstDeadline else { return }
+        firstDeadline = time
+        guard time < armed else { return }
+        armed = time
+        readiness.call(at: time)
     }
 
     // MARK: Ends
@@ -787,10 +838,10 @@ private final class Core: @unchecked Sendable {
         }
     }
 
-    func close(code: UInt32, message: String) {
+    func close(code: UInt32, message: String, until deadline: Deadline) {
         send { core in
             guard core.closeDeadline == nil, core.client.beginClosing(code: code, message: message) else { return }
-            core.closeDeadline = now() &+ 1_000_000_000
+            core.closeDeadline = Swift.min(now() &+ 1_000_000_000, deadline.time)
             // (There's a new time to look at.)
             core.isTurnDue.store(true, ordering: .relaxed)
         }

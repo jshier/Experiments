@@ -32,6 +32,8 @@ final class ProxyTunnel {
     var hasMore = false
     /// Whether the server has said anything.
     var hasSpoken = false
+    /// When HTTP/2 was last told that time passes.
+    private var lastPass: UInt64 = 0
     /// Why nothing more comes: 0 for the server's end, or an `errno`.
     var end: Int32?
     /// Why nothing more is taken, for a tunnel that goes on after the server's end: a server may have answered, and still want the rest.
@@ -52,6 +54,12 @@ final class ProxyTunnel {
     /// Goes through the frames there are, adding the server's bytes to `buffer`.
     func readFrames(into buffer: inout ByteBuffer) {
         buffer.reserveCapacity(buffer.unreadByteCount &+ wire.unreadByteCount)
+        // (Without it a quiet tunnel, whose server only asks for signs of life, would be over after so many of them.)
+        let time = now()
+        if time &- lastPass > 5_000_000_000 {
+            lastPass = time
+            connection.passTime(to: .now)
+        }
         while true {
             do throws(HTTP2Error) {
                 let (consumed, taken, isLast) = try Self.readFrame(&connection, wire, stream, into: &buffer, &end, &cut, &hasSpoken)
@@ -159,7 +167,7 @@ extension Connection {
                 tunnel.hasMore = true
                 return Self.fail(EAGAIN)
             }
-            let received = proxy.encrypted.receive(from: descriptor, MSG_DONTWAIT)
+            let received = proxy.receive(from: descriptor, MSG_DONTWAIT)
             if received == 0 { return cutOff(tunnel, ECONNRESET) }
             guard received < 0 else { continue }
             return errno == EAGAIN || errno == EINTR ? -1 : cutOff(tunnel, errno)
@@ -385,7 +393,7 @@ extension Client {
             guard let opened = Connection.openRecords(of: proxy, into: &tunnel.wire) else { throw Self.tunnelError }
             // (What the frames before asked for goes first.)
             if opened > 0 { continue }
-            let count = proxy.session.status == .peerClosed ? 0 : proxy.encrypted.receive(from: connection.descriptor, MSG_DONTWAIT)
+            let count = proxy.session.status == .peerClosed ? 0 : proxy.receive(from: connection.descriptor, MSG_DONTWAIT)
             guard count != 0 else { throw TransferError(.couldNotConnect, "proxy closed connection") }
             guard count < 0 else { continue }
             guard errno == EAGAIN || errno == EINTR else { throw Self.tunnelError }

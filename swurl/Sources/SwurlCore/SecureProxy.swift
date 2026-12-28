@@ -35,7 +35,7 @@ extension Connection {
             guard fruitless < Self.maximumFruitlessProxyCount else { return Self.fail(EBADMSG) }
             if proxy.session.status == .peerClosed { return 0 }
             if proxy.session.hasPendingOutput, proxy.outgoing.isEmpty, !push(proxy), errno != EAGAIN { return -1 }
-            let received = proxy.encrypted.receive(from: descriptor, MSG_DONTWAIT)
+            let received = proxy.receive(from: descriptor, MSG_DONTWAIT)
             // (An end without TLS's goodbye is one here too: the TLS inside says whether something is missing.)
             guard received > 0 else { return received }
         }

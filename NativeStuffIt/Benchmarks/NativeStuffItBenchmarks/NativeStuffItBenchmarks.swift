@@ -31,7 +31,7 @@ enum Samples {
 // at 5 s. The codec's own row (method 13, memory to memory) is BytesCompression's (CompressionBenchmarks).
 let benchmarks: @Sendable () -> Void = {
     Benchmark.defaultConfiguration = .init(
-        metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident],
+        metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .peakMemoryResident],
         warmupIterations: 1,
         scalingFactor: .one,
         maxDuration: .seconds(1),
@@ -63,7 +63,7 @@ let benchmarks: @Sendable () -> Void = {
     for (row, name, workers) in rows.map({ ($0, $1, 1) }) + [("parallel", Samples.application, 8)] {
         Benchmark(
             "Verify-\(row)",
-            configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident, .throughput])
+            configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .peakMemoryResident, .throughput])
         ) { benchmark in
             let archive = try StuffItArchive(path: Samples.path(name))
             defer { archive.close() }
@@ -86,7 +86,7 @@ let benchmarks: @Sendable () -> Void = {
         Benchmark(
             "Extract-\(row)",
             configuration: .init(
-                metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
+                metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .peakMemoryResident, .mallocCountTotal, .syscalls],
                 maxIterations: 20,
                 setup: { Samples.removeOutput() },
                 teardown: { Samples.removeOutput() }
@@ -114,7 +114,7 @@ let benchmarks: @Sendable () -> Void = {
     for (row, late) in [("late", true), ("all", false)] {
         Benchmark(
             "Contents-solid-\(row)",
-            configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident], maxIterations: 20)
+            configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .peakMemoryResident], maxIterations: 20)
         ) { benchmark in
             let archive = try StuffItArchive(path: Samples.path(Samples.solid))
             defer { archive.close() }

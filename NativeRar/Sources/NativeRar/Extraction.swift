@@ -157,17 +157,7 @@ public struct RarExtractionOptions: Sendable {
 }
 
 /// An entry that failed to extract, and why.
-public struct RarExtractionFailure: Error, Sendable, CustomStringConvertible {
-    /// The entry that failed.
-    public let entry: RarEntry
-    /// Where it was to be written, relative to the destination.
-    public let path: FilePath
-    /// Why.
-    public let error: RarError
-
-    /// `path: error`.
-    public var description: String { "\(path): \(error)" }
-}
+public typealias RarExtractionFailure = EntryExtractionFailure<RarEntry, RarError>
 
 /// Something wrong with an entry that doesn't fail it by itself, as unrar warns and reads on: a split file's part whose
 /// packed checksum doesn't match (``RarError/packedChecksumMismatch(_:volume:)``; the file's own checksum decides

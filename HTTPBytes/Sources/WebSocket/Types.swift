@@ -41,6 +41,8 @@ public struct WebSocketCloseCode: RawRepresentable, Sendable, Hashable {
     @inlinable public static var extensionRequired: Self { Self(rawValue: 1010) }
     /// 1011: a server that failed.
     @inlinable public static var internalError: Self { Self(rawValue: 1011) }
+    /// 1013: a server that has too much to do, or no memory, for now.
+    @inlinable public static var tryAgainLater: Self { Self(rawValue: 1013) }
 
     /// Whether a Close frame may have it: defined for one (1000–1003, 1007–1011, and IANA's 1012–1014), or a library's or an
     /// application's (3000–4999). 1005, 1006, and 1015 stand for frames that never came (§7.4.1).
@@ -77,7 +79,7 @@ public enum WebSocketError: Error, Sendable, Hashable {
     case invalidText
     /// A message larger than ``WebSocketOptions/maximumMessageByteCount``.
     case messageTooBig
-    /// More frames that carry nothing than ``WebSocketOptions/idleFrameAllowance``.
+    /// More frames that carry nothing than ``WebSocketOptions/maximumIdleFrameCount``.
     case tooManyIdleFrames
     /// A compressed message that can't be opened (RFC 7692).
     case invalidCompression
@@ -111,7 +113,7 @@ public struct WebSocketOptions: Sendable, Hashable {
     ///
     /// An empty message isn't one of them, though it may be (RFC 6455 §5.6 allows it, and applications use it to say they're there): it's a message the application
     /// gets, like one of a single byte, which a peer would send instead if only the empty ones were counted. How many messages are too many is the application's to say.
-    public var idleFrameAllowance = 1_000
+    public var maximumIdleFrameCount = 1_000
     /// Whether pings are answered. (If not, answer them with ``WebSocketConnection/answerPing()``.)
     public var answersPings = true
     /// Whether an extension was agreed that compresses messages (RFC 7692), so that a message may come with RSV1 set:

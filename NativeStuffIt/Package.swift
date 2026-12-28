@@ -25,18 +25,10 @@ let package = Package(
     products: [
         .library(name: "NativeStuffIt", targets: ["NativeStuffIt"]),
     ],
-    // `SyscallCounting` turns on Disk's trait of that name: the benchmarks then report Disk's file system calls.
-    traits: [
-        .trait(name: "SyscallCounting", description: "Count Disk's file system calls (the benchmarks' `Disk syscalls` metric)."),
-        .default(enabledTraits: []),
-    ],
     dependencies: [
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
-        // `BenchmarkLimit`: five seconds a benchmark, setup included.
-        .package(path: "../BytesBenchmarking"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
-        .package(path: "../Disk", traits: [.trait(name: "SyscallCounting", condition: .when(traits: ["SyscallCounting"]))]),
+        .package(path: "../Disk"),
     ],
     targets: [
         .target(
@@ -65,26 +57,12 @@ let package = Package(
                 .product(name: "DiskTesting", package: "Disk"),
                 .product(name: "DiskTestSupport", package: "Disk"),
                 .product(name: "Bytes", package: "Bytes"),
-                .product(name: "BytesCompression", package: "BytesCompression"),
                 // Compact Pro archives and streams written for the tests.
                 .product(name: "StuffItTestArchives", package: "BytesCompression"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesTesting", package: "Bytes"),
             ],
             swiftSettings: testSettings
-        ),
-        .executableTarget(
-            name: "NativeStuffItBenchmarks",
-            dependencies: [
-                "NativeStuffIt",
-                .product(name: "Disk", package: "Disk"),
-                .product(name: "BytesTestSupport", package: "Bytes"),
-                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
-                .product(name: "Benchmark", package: "benchmark"),
-            ],
-            path: "Benchmarks/NativeStuffItBenchmarks",
-            swiftSettings: [.swiftLanguageMode(.v6), .enableUpcomingFeature("NonisolatedNonsendingByDefault")],
-            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
     ]
 )

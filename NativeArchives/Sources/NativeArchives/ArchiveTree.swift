@@ -339,6 +339,10 @@ public struct ArchiveTree: @unchecked Sendable {
     /// Nodes made so far, the root included (some aren't shown: ``children(of:)`` gives those that are).
     public var nodeCount: Int { parents.count }
 
+    /// Whether `node` is shown (or is the root). One merged into another isn't, nor a fork's; that may change as entries come: an AppleDouble file is
+    /// shown until the entry it describes is there.
+    public func isShown(_ node: Node) -> Bool { linked[Int(node)] }
+
     /// `node`'s parent; `nil` for the root.
     public func parent(of node: Node) -> Node? {
         node == Self.root ? nil : parents[Int(node)]

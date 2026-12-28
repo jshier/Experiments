@@ -27,9 +27,9 @@ public typealias HPACKIndexingStrategy = HTTPFieldIndexingStrategy
 /// the size it was made with, and sends the size updates RFC 7541 §4.2 requires (the smallest size since the last
 /// block, then the final one) at the start of the next block. Call it between blocks.
 ///
-/// **Memory** is allocated when the encoder is made: the table (twice its size in bytes, entries contiguous), the hash
-/// tables, and a scratch buffer for lowercasing HTTP/1 names (grown only for a name longer than any before). Nothing
-/// per block or field.
+/// **Memory** is allocated when the encoder is made: the hash tables, and a scratch buffer for lowercasing HTTP/1 names
+/// (grown only for a name longer than any before); and at the first insertion the table (twice its size in bytes, entries
+/// contiguous). Nothing per block or field.
 @safe
 public struct HPACKEncoder: ~Copyable {
     @usableFromInline var table: DynamicFieldTable
@@ -54,7 +54,7 @@ public struct HPACKEncoder: ~Copyable {
     /// changes with ``setPeerMaximumTableSize(_:)``.
     public init(maximumTableSize: Int = 4_096) {
         table = DynamicFieldTable(capacity: maximumTableSize)
-        statics = StaticFieldEntries.hpack()
+        statics = StaticFieldEntries.hpack
         table.maximumSize = Swift.min(maximumTableSize, 4_096)
         if table.maximumSize != 4_096 {
             pendingMinimumSize = table.maximumSize

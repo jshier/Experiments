@@ -61,13 +61,13 @@ public final class RSAContest: @unchecked Sendable {
         pssSignatureData = pss as CFData
         let der = pkcs1DER
         ours = try! BytesCrypto.RSA.PublicKey(derRepresentation: der.span.bytes)
-        boring = der.withUnsafeBufferPointer { CCryptoBoringSSL_RSA_public_key_from_bytes($0.baseAddress, $0.count)! }
+        boring = der.withUnsafeBufferPointer { RSA_public_key_from_bytes($0.baseAddress, $0.count)! }
         theirs = try! _RSA.Signing.PublicKey(derRepresentation: pkcs1DERData)
         theirPKCS1 = _RSA.Signing.RSASignature(rawRepresentation: pkcs1)
         theirPSS = _RSA.Signing.RSASignature(rawRepresentation: pss)
     }
 
-    deinit { CCryptoBoringSSL_RSA_free(boring) }
+    deinit { RSA_free(boring) }
 
     public var implementations: [Implementation] { [.bytes, .security, .boringSSL, .swiftCrypto] }
     var signatureCount: Int { bits / 8 }
@@ -91,14 +91,14 @@ public final class RSAContest: @unchecked Sendable {
             let attributes = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeyClass: kSecAttrKeyClassPublic] as CFDictionary
             return SecKeyCreateWithData(pkcs1DERData as CFData, attributes, nil) == nil ? 0 : 1
         case (.boringSSL, .verifyPKCS1):
-            _ = CCryptoBoringSSL_SHA256(messageBuffer.typed, 64, digest.typed)
-            return CCryptoBoringSSL_RSA_verify(NID_sha256, digest.typed, 32, pkcs1Signature.typed, n, boring) == 1 ? 1 : 0
+            _ = SHA256(messageBuffer.typed, 64, digest.typed)
+            return RSA_verify(NID_sha256, digest.typed, 32, pkcs1Signature.typed, n, boring) == 1 ? 1 : 0
         case (.boringSSL, .verifyPSS):
-            _ = CCryptoBoringSSL_SHA256(messageBuffer.typed, 64, digest.typed)
-            return CCryptoBoringSSL_RSA_verify_pss_mgf1(boring, digest.typed, 32, CCryptoBoringSSL_EVP_sha256(), nil, -1, pssSignature.typed, n) == 1 ? 1 : 0
+            _ = SHA256(messageBuffer.typed, 64, digest.typed)
+            return RSA_verify_pss_mgf1(boring, digest.typed, 32, EVP_sha256(), nil, -1, pssSignature.typed, n) == 1 ? 1 : 0
         case (.boringSSL, .parse):
-            guard let key = CCryptoBoringSSL_RSA_public_key_from_bytes(pkcs1DERBuffer.typed, pkcs1DER.count) else { return 0 }
-            CCryptoBoringSSL_RSA_free(key)
+            guard let key = RSA_public_key_from_bytes(pkcs1DERBuffer.typed, pkcs1DER.count) else { return 0 }
+            RSA_free(key)
             return 1
         case (.swiftCrypto, .verifyPKCS1):
             return theirs.isValidSignature(theirPKCS1, for: messageData, padding: .insecurePKCS1v1_5) ? 1 : 0
@@ -114,10 +114,10 @@ public final class RSAContest: @unchecked Sendable {
             guard let key = SecKeyCreateWithData(pkcs1DERData as CFData, attributes, nil) else { return 0 }
             return SecKeyVerifySignature(key, .rsaSignatureMessagePKCS1v15SHA256, messageCFData, pkcs1SignatureData, nil) ? 1 : 0
         case (.boringSSL, .parseAndVerify):
-            guard let key = CCryptoBoringSSL_RSA_public_key_from_bytes(pkcs1DERBuffer.typed, pkcs1DER.count) else { return 0 }
-            defer { CCryptoBoringSSL_RSA_free(key) }
-            _ = CCryptoBoringSSL_SHA256(messageBuffer.typed, 64, digest.typed)
-            return CCryptoBoringSSL_RSA_verify(NID_sha256, digest.typed, 32, pkcs1Signature.typed, n, key) == 1 ? 1 : 0
+            guard let key = RSA_public_key_from_bytes(pkcs1DERBuffer.typed, pkcs1DER.count) else { return 0 }
+            defer { RSA_free(key) }
+            _ = SHA256(messageBuffer.typed, 64, digest.typed)
+            return RSA_verify(NID_sha256, digest.typed, 32, pkcs1Signature.typed, n, key) == 1 ? 1 : 0
         case (.swiftCrypto, .parseAndVerify):
             guard let key = try? _RSA.Signing.PublicKey(derRepresentation: pkcs1DERData) else { return 0 }
             return key.isValidSignature(theirPKCS1, for: messageData, padding: .insecurePKCS1v1_5) ? 1 : 0
@@ -199,12 +199,12 @@ public final class HPKEContest: @unchecked Sendable {
         encapsulatedBuffer = Buffer(encapsulated)
         sealedData = Data(sealed)
         sealedBuffer = Buffer(sealed)
-        let key = CCryptoBoringSSL_EVP_HPKE_KEY_new()!
-        precondition(CCryptoBoringSSL_EVP_HPKE_KEY_init(key, CCryptoBoringSSL_EVP_hpke_p256_hkdf_sha256(), recipientBuffer.typed, 32) == 1)
+        let key = EVP_HPKE_KEY_new()!
+        precondition(EVP_HPKE_KEY_init(key, EVP_hpke_p256_hkdf_sha256(), recipientBuffer.typed, 32) == 1)
         boringRecipient = OpaquePointer(key)
     }
 
-    deinit { CCryptoBoringSSL_EVP_HPKE_KEY_free(UnsafeMutablePointer(boringRecipient)) }
+    deinit { EVP_HPKE_KEY_free(UnsafeMutablePointer(boringRecipient)) }
 
     public var implementations: [Implementation] { [.bytes, .cryptoKit, .boringSSL, .swiftCrypto] }
 
@@ -227,16 +227,16 @@ public final class HPKEContest: @unchecked Sendable {
             let sealed = try! sender.seal(plaintextData, authenticating: aadData)
             return sealed.first!
         case .boringSSL:
-            let context = CCryptoBoringSSL_EVP_HPKE_CTX_new()!
-            defer { CCryptoBoringSSL_EVP_HPKE_CTX_free(context) }
+            let context = EVP_HPKE_CTX_new()!
+            defer { EVP_HPKE_CTX_free(context) }
             var encapsulatedLength = 0
-            precondition(CCryptoBoringSSL_EVP_HPKE_CTX_setup_sender(
-                context, output.typed.advanced(by: 128), &encapsulatedLength, 128, CCryptoBoringSSL_EVP_hpke_p256_hkdf_sha256(),
-                CCryptoBoringSSL_EVP_hpke_hkdf_sha256(), CCryptoBoringSSL_EVP_hpke_aes_256_gcm(), recipientPublicBuffer.typed, recipientPublic.count,
+            precondition(EVP_HPKE_CTX_setup_sender(
+                context, output.typed.advanced(by: 128), &encapsulatedLength, 128, EVP_hpke_p256_hkdf_sha256(),
+                EVP_hpke_hkdf_sha256(), EVP_hpke_aes_256_gcm(), recipientPublicBuffer.typed, recipientPublic.count,
                 infoBuffer.typed, info.count
             ) == 1)
             var length = 0
-            precondition(CCryptoBoringSSL_EVP_HPKE_CTX_seal(context, output.typed, &length, 128, plaintextBuffer.typed, 32, aadBuffer.typed, aad.count) == 1)
+            precondition(EVP_HPKE_CTX_seal(context, output.typed, &length, 128, plaintextBuffer.typed, 32, aadBuffer.typed, aad.count) == 1)
             return output.first
         case .security, .commonCrypto:
             preconditionFailure("no HPKE")
@@ -263,14 +263,14 @@ public final class HPKEContest: @unchecked Sendable {
             let opened = try! recipient.open(sealedData, authenticating: aadData)
             opened.withUnsafeBytes { output.pointer.copyMemory(from: $0) }
         case .boringSSL:
-            let context = CCryptoBoringSSL_EVP_HPKE_CTX_new()!
-            defer { CCryptoBoringSSL_EVP_HPKE_CTX_free(context) }
-            precondition(CCryptoBoringSSL_EVP_HPKE_CTX_setup_recipient(
-                context, UnsafePointer(boringRecipient), CCryptoBoringSSL_EVP_hpke_hkdf_sha256(), CCryptoBoringSSL_EVP_hpke_aes_256_gcm(), encapsulatedBuffer.typed, encapsulated.count,
+            let context = EVP_HPKE_CTX_new()!
+            defer { EVP_HPKE_CTX_free(context) }
+            precondition(EVP_HPKE_CTX_setup_recipient(
+                context, UnsafePointer(boringRecipient), EVP_hpke_hkdf_sha256(), EVP_hpke_aes_256_gcm(), encapsulatedBuffer.typed, encapsulated.count,
                 infoBuffer.typed, info.count
             ) == 1)
             var length = 0
-            precondition(CCryptoBoringSSL_EVP_HPKE_CTX_open(context, output.typed, &length, 128, sealedBuffer.typed, sealed.count, aadBuffer.typed, aad.count) == 1)
+            precondition(EVP_HPKE_CTX_open(context, output.typed, &length, 128, sealedBuffer.typed, sealed.count, aadBuffer.typed, aad.count) == 1)
         case .security, .commonCrypto:
             preconditionFailure("no HPKE")
         }
@@ -297,12 +297,12 @@ public final class X509Contest: @unchecked Sendable {
         derBuffer = Buffer(der)
         derData = Data(der) as CFData
         var pointer: UnsafePointer<UInt8>? = UnsafePointer(derBuffer.typed)
-        let certificate = CCryptoBoringSSL_d2i_X509(nil, &pointer, der.count)!
-        boringKey = CCryptoBoringSSL_X509_get_pubkey(certificate)!
-        CCryptoBoringSSL_X509_free(certificate)
+        let certificate = d2i_X509(nil, &pointer, der.count)!
+        boringKey = X509_get_pubkey(certificate)!
+        X509_free(certificate)
     }
 
-    deinit { CCryptoBoringSSL_EVP_PKEY_free(boringKey) }
+    deinit { EVP_PKEY_free(boringKey) }
 
     public var parseImplementations: [Implementation] { [.bytes, .security, .boringSSL] }
     public var verifyImplementations: [Implementation] { [.bytes, .boringSSL] }
@@ -319,9 +319,9 @@ public final class X509Contest: @unchecked Sendable {
             return UInt8(truncatingIfNeeded: CFHash(certificate))
         case .boringSSL:
             var pointer: UnsafePointer<UInt8>? = UnsafePointer(derBuffer.typed)
-            let certificate = CCryptoBoringSSL_d2i_X509(nil, &pointer, der.count)!
-            let year = CCryptoBoringSSL_X509_get_version(certificate)
-            CCryptoBoringSSL_X509_free(certificate)
+            let certificate = d2i_X509(nil, &pointer, der.count)!
+            let year = X509_get_version(certificate)
+            X509_free(certificate)
             return UInt8(truncatingIfNeeded: year)
         default:
             preconditionFailure("no X.509 parser in \(implementation)")
@@ -337,11 +337,11 @@ public final class X509Contest: @unchecked Sendable {
             return certificate.isSigned(by: certificate) ? 1 : 0
         case .boringSSL:
             var pointer: UnsafePointer<UInt8>? = UnsafePointer(derBuffer.typed)
-            let certificate = CCryptoBoringSSL_d2i_X509(nil, &pointer, der.count)!
-            defer { CCryptoBoringSSL_X509_free(certificate) }
+            let certificate = d2i_X509(nil, &pointer, der.count)!
+            defer { X509_free(certificate) }
             // The key from the certificate just parsed, as Bytes takes it (a key prepared once kept BoringSSL's cached
             // Montgomery constants across iterations).
-            return CCryptoBoringSSL_X509_verify(certificate, CCryptoBoringSSL_X509_get0_pubkey(certificate)) == 1 ? 1 : 0
+            return X509_verify(certificate, X509_get0_pubkey(certificate)) == 1 ? 1 : 0
         default:
             preconditionFailure("no X.509 verification in \(implementation)")
         }
@@ -376,8 +376,8 @@ public final class KeyParsingContest: @unchecked Sendable {
         case .swiftCrypto: return (try! Crypto.P256.Signing.PublicKey(derRepresentation: derData)).x963Representation[1]
         case .boringSSL:
             var pointer: UnsafePointer<UInt8>? = UnsafePointer(derBuffer.typed)
-            let key = CCryptoBoringSSL_d2i_PUBKEY(nil, &pointer, der.count)!
-            CCryptoBoringSSL_EVP_PKEY_free(key)
+            let key = d2i_PUBKEY(nil, &pointer, der.count)!
+            EVP_PKEY_free(key)
             return 1
         default:
             preconditionFailure("no key parser in \(implementation)")

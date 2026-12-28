@@ -8,7 +8,7 @@ import CryptoKit
 import Foundation
 import Security
 
-// ECDSA signing (hedged, and RFC 6979's from a digest, `package`) against CryptoKit's (randomized), RSASSA-PSS
+// ECDSA signing (hedged, and RFC 6979's from a digest) against CryptoKit's (randomized), RSASSA-PSS
 // verification against Security's, and SHA-224, BLAKE2s/sp, and MD5 (in BytesBenchmarks until 2026-12-21).
 
 /// Keys and a 64-byte message, for both libraries.

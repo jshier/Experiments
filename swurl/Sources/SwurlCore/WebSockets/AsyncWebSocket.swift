@@ -19,15 +19,6 @@ internal import WebSocketDeflate
 /// Pings are answered, and the server's Close is seen, only while somebody receives.
 public final class AsyncWebSocket: @unchecked Sendable {
     // (`@unchecked`: `state` is only used with the lock.)
-    /// A message of one's own.
-    public struct Message: Sendable, Hashable {
-        public var bytes: [UInt8]
-        public var kind: WebSocketMessageKind
-
-        /// Text as a string. (Of ``WebSocketMessageKind/binary``, whatever its bytes make.)
-        public var text: String { String(decoding: bytes, as: UTF8.self) }
-    }
-
     /// From this much waiting for the server on, whoever sends waits too.
     private static let highWater = 1 << 20
 
@@ -92,6 +83,8 @@ public final class AsyncWebSocket: @unchecked Sendable {
         withState { state in
             awaitTime(state)
             awaitArrival(&state)
+            // (What the handshake needed is the next one's: a WebSocket may be silent for long, and there may be many.)
+            state.client.transport.releaseMemory()
         }
     }
 
@@ -161,12 +154,15 @@ public final class AsyncWebSocket: @unchecked Sendable {
         try await send(text.utf8Span.span.bytes, as: .text, until: deadline)
     }
 
-    /// Sends a ping of at most 125 bytes: the server's pong shows that it's there.
+    /// How long the server took to answer the last ping; `nil` until its answer was seen, which it is while somebody receives. A server that's gone never answers.
+    public var roundTrip: Duration? { isGivingHere ? nil : withState { $0.client.roundTrip } }
+
+    /// Sends a ping of at most 125 bytes. The server's pong is seen while somebody receives, and shows in ``roundTrip``.
     public func sendPing(_ payload: RawSpan = RawSpan()) throws(WebSocketFailure) {
         guard !isGivingHere else { throw .inUse }
         try withState { state throws(WebSocketFailure) in
             if let failure = state.failure { throw failure }
-            do throws(WebSocketSendError) { try state.client.socket.sendPing(payload) } catch { throw .closing }
+            try state.client.queuePing(payload)
             try push(&state)
         }
     }
@@ -278,7 +274,7 @@ public final class AsyncWebSocket: @unchecked Sendable {
         if let next = state.client.rest(at: time) { awaitRest(&state, at: next) }
     }
 
-    /// Has the shared thread look at what a large message needed, a while after it.
+    /// Has the shared thread look at what messages needed, a while after they came or went.
     @inline(__always)
     private func awaitRest(_ state: inout State) {
         if state.client.largeTime > 0, !state.isRestAwaited { awaitRest(&state, at: state.client.largeTime &+ state.client.restingTime) }
@@ -326,8 +322,8 @@ public final class AsyncWebSocket: @unchecked Sendable {
     }
 
     /// The next message, as a value of its own; `nil` once the server has closed.
-    public func receive(until deadline: Deadline = .none) async throws(WebSocketFailure) -> Message? {
-        try await receive(until: deadline) { Message(bytes: [UInt8](copying: $0.bytes), kind: $0.kind) }
+    public func receive(until deadline: Deadline = .none) async throws(WebSocketFailure) -> WebSocketMessage.Owned? {
+        try await receive(until: deadline) { $0.owned }
     }
 
     /// How many turns the shared thread has had over HTTP/3, for tests.
@@ -365,6 +361,7 @@ public final class AsyncWebSocket: @unchecked Sendable {
                 if state.client.received.unreadByteCount > count { continue }
                 if state.isDrained {
                     state.isDrained = false
+                    awaitRest(&state)
                     awaitTime(state)
                     return .wait
                 }
@@ -379,6 +376,7 @@ public final class AsyncWebSocket: @unchecked Sendable {
                 }
                 if error == EAGAIN {
                     if state.client.received.unreadByteCount > count { continue }
+                    awaitRest(&state)
                     awaitTime(state)
                     return state.client.transport.hasUntold ? .again : .wait
                 } else if error != EINTR {
@@ -433,8 +431,8 @@ extension AsyncWebSocket: AsyncSequence {
     public struct AsyncIterator: AsyncIteratorProtocol {
         let socket: AsyncWebSocket
 
-        public mutating func next() async throws(WebSocketFailure) -> Message? { try await socket.receive() }
-        public mutating func next(isolation _: isolated any Actor?) async throws(WebSocketFailure) -> Message? { try await socket.receive() }
+        public mutating func next() async throws(WebSocketFailure) -> WebSocketMessage.Owned? { try await socket.receive() }
+        public mutating func next(isolation _: isolated any Actor?) async throws(WebSocketFailure) -> WebSocketMessage.Owned? { try await socket.receive() }
     }
 
     /// The messages, until the server closes.

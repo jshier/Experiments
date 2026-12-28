@@ -72,7 +72,7 @@ public struct PerMessageDeflate: Sendable, Hashable {
         return result
     }
 
-    private func checkWindows() {
+    func checkWindows() {
         precondition(8...15 ~= clientWindowBits && 8...15 ~= serverWindowBits, "a window has 8 to 15 bits")
     }
 

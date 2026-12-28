@@ -108,6 +108,17 @@ Tools/codegen-gates BytesCompression                  # every gate
 Tools/codegen-gates BytesCompression --filter 'RAR5'  # rows whose target, pattern, or reason match
 ```
 
+**`Tools/check [--quick] [--only tests,gates,thresholds] [--workers N] [--jobs N] [--root DIR] PACKAGE...`** — whether packages are right after a
+change: name the changed one and its clients. It builds each package's tests (a warning of its own fails it), runs every test bundle of all of them in one pool,
+as `swift test` starts them but side by side, beside their codegen gates, and then, with nothing else running, the thresholds of the rows that have a file.
+swurl's tests, which need servers, run by its mise task. A line for each part as it ends: `ok` or `FAIL`, package, part, seconds, details. A threshold file
+that no benchmark ran for fails. `--root` names another clone, for agents. Exit 0, 1 when anything failed, 2 for bad usage.
+
+```sh
+Tools/check HTTPBytes swurl                     # everything
+Tools/check --quick --root ~/Scratch/work.noindex/bytes Bytes   # no thresholds, in a clone
+```
+
 **`Tools/remarks FILE.swift [-- swiftc args]` / `Tools/remarks --target PKG TARGET`** — optimization remarks
 from Swift's own LLVM: loops vectorized (with width) or not and why ("Cannot vectorize early exit loop" =
 usually a bounds-check trap; "loop control flow is not understood" = branches in the body). `--passes` picks
@@ -492,7 +503,8 @@ builds one static library of its targets (about 3 minutes for both architectures
 does, and signs the manifest with a key made here (`~/Scratch/swift-syntax-prebuilts.noindex/signing`; SwiftPM refuses it unless told to
 trust its certificate). `swift build $(Tools/swift-syntax-prebuilt flags) …` uses it; without one for the compiler in use `flags` prints
 nothing on stdout, and swift-syntax is compiled as ever. Unwrap's `mise run build`/`test` and `Tools/bulk-tests` pass the options themselves.
-`install` sets Xcode's defaults instead (every project on this Mac: the user's call). Again after each Xcode or swift-syntax update. Measured
+`install` sets Xcode's defaults instead (every project on this Mac; set on the M1 Max on 2026-12-27), `uninstall` deletes them. Xcode doesn't look at swift.org
+meanwhile, so `status` does, and `Tools/doctor` says when there's an official one for the compiler in use: then `uninstall`. `build` again after each Xcode or swift-syntax update. Measured
 on the M1 Max (`LESSONS.md`, 2026-12-27): NativeCab's clean release build with tests 233 → 118 s, debug 47 → 39 s; Unwrap's clean Debug
 build 66 → 56 s, the app alone 15.9 → 13.8 s. Not used in Bytes itself: its macro tests also use the library, and SwiftPM doesn't mix the two.
 
@@ -586,8 +598,8 @@ set failed); `fetch SET` also fetches the sets SET's generator reads. Tests that
   `TESTDATA_GENERATOR_PATH` replaces it), so a fetch from launchd or `env -i` runs the same tools and computes the same
   hashes. A set is made again when any file in the script's directory, its input sets (their pins and markers, or
   stamps), those tools, or `Tools/lib/testdata.sh` change: `swift-help-lz4` (`BinaryParsingComparison/TestDataGenerators`:
-  swift-binary-parsing's `ELF/swift-help` through `lz4 -9`; lz4 1.11.1 reproduces the benchmarked file byte for
-  byte, and the script warns when another version doesn't), `nativezip-formats` and `nativezip-lzma`
+  swift-binary-parsing's `ELF/swift-help` through `lz4 -9`; lz4 1.11.1 made the benchmarked file byte for
+  byte; 1.12 writes other blocks unless told `-B7 -BI`, and the script warns when a version's differs), `nativezip-formats` and `nativezip-lzma`
   (`NativeZipArchive/Tests/NativeZipTests/Fixtures/{formats,lzma}`, read through the tests' `testDataFile`). `nativeaea-synthetic`
   (`NativeAEA/Benchmarks/Fixtures`: an Xcode-like Apple Archive stream in a signed `aea` container, about 1 GB;
   the signature differs each time, the archived files don't). `archive-coverage` (`Disk/Fixtures/archive-coverage`,
@@ -749,8 +761,8 @@ Tools/linux prune [--dry-run] [--all]            # remove the stale items (--all
 - **Target CPU** (`--cpu`): `apple-m1` by default, as arm64 macOS builds assume, so Linux and macOS code compare like
   for like; `native` for this Mac's (`apple-m3`); `generic` for Linux's armv8-a baseline. Bytes' default traits
   need it: the baseline has no CRC, AES, or DotProd, so `CBytesCRC`'s header leaves out what `HardwareCRC` code calls.
-- **Resources** (measured below): builds and shells get 16 CPUs and 16 GB (at most a quarter of the Mac's memory);
-  `exec` gets every CPU and 8 GB. `--cpus`/`--memory` change them.
+- **Resources** (measured below): builds and shells get every CPU up to 16, and 8 GB (at most a quarter of the Mac's memory);
+  `exec` gets every CPU and 8 GB. `--cpus`/`--memory` change them. Two packages are tested faster side by side than in turn.
 - **DNS:** the container network's resolver forwards to the Mac's, and a loopback proxy such as Cloudflare WARP's
   (127.0.2.2, this Mac's) doesn't answer it: every lookup in the VM fails ("Could not resolve host"). When all the
   Mac's resolvers are loopback, the tool passes `--dns $EXPERIMENTS_LINUX_DNS` (default 1.1.1.1); `--dns` overrides.
@@ -769,15 +781,13 @@ Tools/linux prune [--dry-run] [--all]            # remove the stale items (--all
   `ubuntu:24.04`) and SDKs (wasm) aren't its own and aren't listed. `Tools/doctor` notes stale items and running
   containers.
 
-The repository's packages are macOS-first: what fails on Linux is code, not the tool. As of 2026-12-13, Bytes
-builds and passes its fast tests on Linux in all three builds (`Tools/linux swift Bytes test`, and with `--traits
-Portable` or `--disable-default-traits` and a `--scratch-path` of their own); tests comparing with Apple-only
-references are skipped there by name (`.appleReference(…)`). All of Bytes builds in release in all three builds, and
-`unwrap` and `nunzip` build and run (`Tools/linux swift NativeArchives build --product unwrap`; Disk's Linux layer:
-`Disk/ARCHITECTURE.md` §10), extracting the same trees as on macOS. The archive packages' tests and
-benchmarks build there through platform-neutral helpers (`LESSONS.md`, 2026-12-13); they haven't been run on Linux
-yet. Not done: ECC/RSA fixtures without CryptoKit (BytesCrypto keys and a fixed RSA PEM) so those rows run on Linux. `swift test` builds every target first, benchmarks included, so one target that
-doesn't compile on Linux stops the package's tests. For a module's whole error list at once, add `--disable-index-store
+The repository's packages are macOS-first: what fails on Linux is code, not the tool. As of 2026-12-27 these build and pass their
+tests on Linux: Bytes (its three builds were checked on 2026-12-13, the default one since), BytesCompression, HTTPBytes with
+WebSocket and WebTransport, Disk, MQTT, NativeArchives, and every archive package. Tests comparing with Apple-only references are skipped
+there by name (`.appleReference(…)`). `unwrap` and `nunzip` build and run (`Tools/linux swift NativeArchives build --product
+unwrap`; Disk's Linux layer: `Disk/ARCHITECTURE.md` §10), extracting the same trees as on macOS. macOS only: swurl, swerf, swing,
+BytesSockets, `SecretScan`, and Bytes' benchmarks. `swift test` builds every target first, so one that
+doesn't compile on Linux stops the package's tests (the benchmarks, packages of their own since 2026-12-27, don't). For a module's whole error list at once, add `--disable-index-store
 -Xswiftc -wmo` to the `build` (after one normal build of the dependencies); it writes `.o` files into the repository
 root, to delete after. The full `resolute` image has OpenSSL 3.5.5 and Mozilla's CA bundle, and no `python3`:
 tests that need more say so and are skipped.
@@ -796,10 +806,25 @@ Building swift-syntax from source in release (`swift build -c release --target B
 
 The release build is a chain of whole-module compiles, so neither CPUs past 8 nor memory past its peak changed it.
 The debug build of the same (`-c debug`), which compiles files in parallel: 15.8 s with 8 CPUs, 13.5 s with 16,
-12.8 s with 32, peaking under 5 GB. Hence 16 CPUs and 16 GB (2.5× the largest peak): more memory buys nothing,
-whatever the Mac has. Linux in the VM was ~40% slower than the Mac on the release build (a different compiler
+12.8 s with 32, peaking under 5 GB. More memory than the peak buys nothing, whatever the Mac has. Linux in the VM was ~40% slower than the Mac on the release build (a different compiler
 build and C library as well as the VM). The build directory on the Mac's disk through the mount costs nothing: a
 debug BytesCrypto build took 11.14 s there and 11.15 s on the container's own disk; a no-op rebuild takes 3 s.
+
+The same on the M1 Max (8 + 2 cores, 64 GB), 2026-12-27, `container` 1.8.0, Swift 6.4.4:
+
+| Work, clean | 10 CPUs | 8 CPUs | 6 CPUs | 4 CPUs | Peak memory |
+|---|---:|---:|---:|---:|---:|
+| BytesQUIC, debug | 17.1 s | 17.0 s | 17.5 s | 19.5 s | |
+| BytesQUIC, release | 100.7 s | 98.5 s | 100.3 s | | 4.1 GB |
+| HTTPBytes, `--build-tests` (the Mac itself: 38.5 s) | 48.4 s | 45.0 s | 46.9 s | | 3.8 GB |
+| Bytes' tests, built already | 79.5 s | 93.1 s | | | 0.9 GB |
+
+- **Builds don't tell 6, 8, and 10 CPUs apart; tests want them all.** Hence every CPU.
+- **Memory:** the debug build took 17.0, 17.2, and 17.8 s with 16, 8, and 4 GB; with 8 CPUs, Bytes' tests 85.6 and 91.5 s with 8 GB against
+  93.1 s with 16. The largest peak seen on either Mac is 6.4 GB. Hence 8 GB, which leaves room for two containers.
+- **Two packages side by side** took 63 s for both (65 s with half of the CPUs each), 47 s each in turn: start two.
+- **The mount** costs a build nothing (17.0 s against 18.3 s on the container's own disk) but dependencies' first checkout does: 12.8 s
+  against 1.8 s, once a build folder. A container starts in 0.9 s, and a build with nothing to do takes 2.5–3.4 s.
 
 Checked end to end with a scratch package using BytesBase64 (`~/Scratch/linux-swift.noindex/base64-probe`: 306
 round trips against Foundation's Base64, then 64 MiB each way): `Tools/linux swift … run -c release` in the full
@@ -1014,8 +1039,12 @@ Script gotchas met on this machine:
 
 ## Benchmarks (ordo-one/package-benchmark)
 
-- Run: `swift package --disable-sandbox benchmark [--filter REGEX]`; save: `… baseline update NAME`;
+- Benchmarks are a package of their own, `PKG/Benchmarks`, with their `.benchmarkBaselines/` and `Thresholds/` (`Tools/bench-table PKG`, `slim-baselines PKG`, and `check
+  PKG` find them there). In it, run: `swift package --disable-sandbox benchmark [--filter REGEX]`; save: `… baseline update NAME`;
   compare: `… baseline compare A B` or `Tools/bench-table PKG A B`. Thresholds: `… thresholds update`.
+- Rows that time something also have `Cycles` (package-benchmark's `.cycles`, since 1.47): the CPU's cycles for the work, whatever the clock's speed was. They tell what instructions
+  don't in loops that wait (range coders, parsers, chains of multiplications) and vary less than times between runs, though they move with the caches and with what else runs:
+  thresholds stay on instructions and allocations. `bench-table` prints them; baselines saved before 2026-12-27 have none.
 - **Slim every baseline before committing it: `Tools/slim-baselines PKG`.** package-benchmark saves each metric as an
   HDR histogram of about 21,500 slots, almost all zero, so a full suite's baseline was 60–400 MB (GitHub refuses
   files over 100 MB). Slimmed, `baseline read`, `compare`, and `bench-table` print the same numbers (checked: every
@@ -1055,7 +1084,7 @@ Script gotchas met on this machine:
   - **`BenchmarkLimit.enforce()`** (the `BytesBenchmarking` package), last in a suite's `benchmarks` closure, holds every benchmark to 5 seconds from its
     setup to its teardown: `maxDuration` bounds only the measured loop. It's an `alarm`, so counts don't move; one that rings ends the process, naming the
     benchmark on the error stream kept from before `--no-progress` silences it, and the run fails. A `maxDuration` over 3 s stops at registration. `BENCHMARK_NO_LIMIT=1` turns it off
-    for profiling. `Tools/tests/run benchmark-limit` proves it on a benchmark that never leaves its setup.
+    for profiling; `enforce(inherentlyLong:)` gives a benchmark whose work can't be shorter a limit of its own, by name. `Tools/tests/run benchmark-limit` proves it on a benchmark that never leaves its setup.
   - What one run can't tell: file-system benchmarks vary 20–40% between samples (their instruction counts include
     the kernel's), all-core and transfer times ±20% or more on a loaded machine, and instruction counts under about
     100 K per iteration ±10% between processes. Judge by the larger single-threaded counts.

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Makes swift-crypto build on BoringSSL on Darwin, in OUTPUT_DIR (default: TestData/swift-crypto-boring), from the
-# swift-crypto set (5.2.0). On Darwin swift-crypto's `Crypto` re-exports CryptoKit and its PBKDF2 calls CommonCrypto,
+# swift-crypto set (5.4.0). On Darwin swift-crypto's `Crypto` re-exports CryptoKit and its PBKDF2 calls CommonCrypto,
 # with no switch; CryptoComparison measures swift-crypto as it runs elsewhere, on BoringSSL. Each edit is a checked
 # substitution (the generator fails if one finds nothing to change, as a new swift-crypto would make it):
 #
@@ -64,6 +64,6 @@ while IFS= read -r -d '' file; do
     ' "$file")"
     gates=$((gates + count))
 done < <(find "$out/Sources" -name '*.swift' -print0)
-# 5.2.0 has 180: 177 of CryptoKit's (in Crypto and CryptoExtras), 3 of CommonCrypto's (CryptoExtras' PBKDF2).
+# 5.4.0 has 180, as 5.2.0 did: 177 of CryptoKit's (in Crypto and CryptoExtras), 3 of CommonCrypto's (CryptoExtras' PBKDF2).
 (( gates == 180 )) || { echo "make-swift-crypto-boring: $gates gates rewritten, 180 expected (a new swift-crypto?)" >&2; exit 1; }
 echo "swift-crypto-boring: $gates gates forced to BoringSSL"

@@ -24,3 +24,15 @@ public func optimizerBarrier(_ value: Int) -> Int {
     value
     #endif
 }
+
+/// `value` unchanged, in its vector register, and hidden from the optimizer: ``optimizerBarrier(_:)-(UInt32)``. For a mask that LLVM would otherwise know to be all ones
+/// or zero, and turn what it selects into selections a lane at a time.
+@inlinable @inline(__always)
+public func optimizerBarrier(_ value: SIMD2<UInt64>) -> SIMD2<UInt64> {
+    #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
+    // Unsafe: vectors of 16 bytes both, of which every pattern is a value.
+    unsafe unsafeBitCast(bytes_opaque(unsafeBitCast(value, to: SIMD16<UInt8>.self)), to: SIMD2<UInt64>.self)
+    #else
+    value
+    #endif
+}

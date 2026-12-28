@@ -9,7 +9,7 @@ import HTTPBytes
 // received 16 at a time; or one request with a body in 1,008 such frames.
 
 struct HTTP3ClientFixture: ~Copyable {
-    var connection = HTTP3ClientConnection(control: HTTP3StreamID(2), encoder: HTTP3StreamID(6), decoder: HTTP3StreamID(10))
+    var connection = Self.makeConnection()
     var fields = HTTPFieldStore()
     var nextStream: UInt64 = 0
     /// A usual response head and a short body, their fields literal; and with fields of the table's.
@@ -31,6 +31,15 @@ struct HTTP3ClientFixture: ~Copyable {
         let short: [UInt8] = [3, 0, 0xD9, 0x80, 0x81, 0x54, 2, 0x31, 0x33]
         tableResponse = [1, UInt8(short.count)] + short + body
         for _ in 0..<16 { data += [0, 0x80, 0, 0x40, 0] + [UInt8](repeating: 0, count: 16_384) }
+        settle()
+    }
+
+    static func makeConnection() -> HTTP3ClientConnection {
+        HTTP3ClientConnection(control: HTTP3StreamID(2), encoder: HTTP3StreamID(6), decoder: HTTP3StreamID(10))
+    }
+
+    /// The connection's opening.
+    mutating func settle() {
         // The server's streams: its settings, and two insertions at a capacity of 4,096.
         let inserted = [2, 0x3F, 0xE1, 0x1F] + [0xC0 | 53, 10] + Array("text/plain".utf8) + [0xC0 | 0x3F, 29, 7] + Array("nghttpd".utf8)
         _ = Self.receive(&connection, [0, 4, 0], on: 3, isFinished: false)

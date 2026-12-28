@@ -113,7 +113,7 @@ func registerLZBenchmarks() {
     for sample in LZFixtures.samples() {
         let configuration = Fixtures.configuration(forByteCount: sample.byteCount)
         let fixture = Lazy { LZDecodeFixture(sample) }
-        let check = { (f: LZDecodeFixture, produced: Int) in f.decoded(produced) }
+        let check = { @Sendable (f: LZDecodeFixture, produced: Int) in f.decoded(produced) }
         if apple {
             register("LZ4 raw decode \(sample.label): Bytes", configuration: configuration, fixture, check: check) { f in
                 lz4DecodeRaw(f.lz4Raw, into: &f.output)
@@ -159,7 +159,7 @@ func registerLZAllocationBenchmarks() {
             return DecodeFixture(original: original, compressed: encode(original), outputCount: original.count, decoder: LZFSEDecoder())
         }
     }
-    let check = { (f: DecodeFixture<LZFSEDecoder>, produced: Int) in f.decodedAll(produced) }
+    let check = { @Sendable (f: DecodeFixture<LZFSEDecoder>, produced: Int) in f.decodedAll(produced) }
     // The LZ4 and LZFSE inputs are Compression's encodings: those rows only where it is.
     if BytesReferenceCodecs.AppleCompression.isAvailable {
         register("Allocations:LZ4_decode_raw", configuration: configuration, fixture { LZFixtures.appleEncode($0, .lz4Raw) }, check: check) { f in

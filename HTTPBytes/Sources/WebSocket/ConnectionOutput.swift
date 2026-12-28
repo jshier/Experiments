@@ -18,7 +18,7 @@ public extension WebSocketConnection {
         // What most messages are: one path without a call, and so without registers saved, or a stack. Its header is one word.
         // (The tests are the same that `append` makes, and so made once. As one sign bit they aren't, which costs more than the branches.)
         let count = payload.byteCount
-        if sending == .ready, !isCompressed, idleFrameCount == 0, count < 126, output.freeCapacity &- 16 >= count {
+        if sending == .ready, !isCompressed, idleFrames.count == 0, count < 126, output.freeCapacity &- 16 >= count {
             let start = UInt64(truncatingIfNeeded: count) &<< 8 | UInt64(0x80 | kind.rawValue)
             // (Only a client has keys.)
             if !keys.isEmpty {
@@ -46,7 +46,7 @@ public extension WebSocketConnection {
     ///   - isCompressed: Whether the message was compressed; looked at with its first fragment.
     mutating func sendFragment(_ payload: RawSpan, as kind: WebSocketMessageKind, isLast: Bool, isCompressed: Bool = false) throws(WebSocketSendError) {
         try append(beginFragment(as: kind, isLast: isLast, isCompressed: isCompressed), payload)
-        if idleFrameCount != 0 { forgiveIdleFrames(for: payload.byteCount) }
+        if idleFrames.count != 0 { forgiveIdleFrames(for: payload.byteCount) }
     }
 
     /// Queues a frame whose payload stays where the caller has it, to be sent from there where the queue's ``segment(at:)``s have room for it: for a server's large
@@ -59,14 +59,15 @@ public extension WebSocketConnection {
     mutating func sendInPlace(byteCount: Int, as kind: WebSocketMessageKind, isLast: Bool = true, isCompressed: Bool = false) throws(WebSocketSendError) -> Bool {
         precondition(role == .server, "a client's payloads are masked, and so copied")
         precondition(byteCount >= 0, "sending a negative number of bytes")
-        guard spliceCount < 16 || sending == .closed else { return false }
+        guard spliceCount < Self.maximumSpliceCount || sending == .closed else { return false }
         try appendHeader(beginFragment(as: kind, isLast: isLast, isCompressed: isCompressed), byteCount: byteCount)
         let own = output.unreadByteCount &- splicedOwnByteCount
+        if splices.isEmpty { splices = UniqueArray(repeating: Splice(), count: Self.maximumSpliceCount) }
         splices[(firstSplice &+ spliceCount) & 15] = Splice(ownByteCount: own, callerByteCount: byteCount)
         spliceCount &+= 1
         splicedOwnByteCount &+= own
         splicedCallerByteCount &+= byteCount
-        if idleFrameCount != 0 { forgiveIdleFrames(for: byteCount) }
+        if idleFrames.count != 0 { forgiveIdleFrames(for: byteCount) }
         return true
     }
 
@@ -114,6 +115,9 @@ public extension WebSocketConnection {
 
     /// How many bytes wait to be sent, the caller's among them.
     var outputByteCount: Int { output.unreadByteCount &+ splicedCallerByteCount }
+
+    /// The memory its queue has, in bytes: ``releaseMemory()`` gives it back when it's empty.
+    var outputCapacity: Int { output.capacity }
 
     /// How many segments wait to be sent.
     var segmentCount: Int { spliceCount &+ (output.unreadByteCount > splicedOwnByteCount ? 1 : 0) }
@@ -163,9 +167,15 @@ public extension WebSocketConnection {
         return callers
     }
 
-    /// Gives the queue's memory back, if nothing waits in it: for a connection that will be idle.
+    /// Gives memory back, for a connection that will be idle: a client's keys, and what the queue has if nothing waits in it. What's needed is made again.
     mutating func releaseMemory() {
         if output.isEmpty { output = ByteBuffer(capacity: 0, compactingBelow: 0) }
+        if spliceCount == 0 {
+            splices = UniqueArray()
+            firstSplice = 0
+        }
+        if waitingPongCount < 0 { waitingPong = UniqueArray() }
+        keys.removeAll()
     }
 }
 
@@ -197,7 +207,7 @@ extension WebSocketConnection {
     @inline(never)
     private mutating func sendLonger(_ payload: RawSpan, as kind: WebSocketMessageKind, isCompressed: Bool) throws(WebSocketSendError) {
         let count = payload.byteCount
-        if sending == .ready, !isCompressed, idleFrameCount == 0, count >= 126, count <= 0xFFFF, output.freeCapacity &- 16 >= count {
+        if sending == .ready, !isCompressed, idleFrames.count == 0, count >= 126, count <= 0xFFFF, output.freeCapacity &- 16 >= count {
             let start = UInt64(UInt16(truncatingIfNeeded: count).byteSwapped) &<< 16 | 126 &<< 8 | UInt64(0x80 | kind.rawValue)
             if !keys.isEmpty {
                 // Unsafe: a key taken without looking. Safe: there is one.
@@ -214,7 +224,7 @@ extension WebSocketConnection {
     private mutating func sendAnyway(_ payload: RawSpan, as kind: WebSocketMessageKind, isCompressed: Bool) throws(WebSocketSendError) {
         guard sending == .ready else { throw sending == .closed ? .closing : .unfinishedMessage }
         append(0x80 | firstByte(kind, isCompressed: isCompressed), payload)
-        if idleFrameCount != 0 { forgiveIdleFrames(for: payload.byteCount) }
+        if idleFrames.count != 0 { forgiveIdleFrames(for: payload.byteCount) }
     }
 
     /// Queues a frame.
@@ -274,7 +284,8 @@ extension WebSocketConnection {
         // (An unsent pong isn't overtaken: while one waits, the next waits in its place.)
         if pongEnd == 0 { unsentPongByteCount = 0 }
         guard unsentPongByteCount < Self.largestUnsentPongs, waitingPongCount < 0 else {
-            waitingPong = control
+            if waitingPong.isEmpty { waitingPong = UniqueArray(repeating: 0, count: control.count) }
+            for index in 0..<controlCount { waitingPong[index] = control[index] }
             waitingPongCount = controlCount
             return
         }
@@ -285,7 +296,8 @@ extension WebSocketConnection {
     }
 
     private mutating func sendWaitingPong() {
-        let payload = waitingPong
+        var payload = InlineArray<128, UInt8>(repeating: 0)
+        for index in 0..<waitingPongCount { payload[index] = waitingPong[index] }
         append(0x8A, payload.span.bytes.extracting(..<waitingPongCount))
         unsentPongByteCount = waitingPongCount &+ 2
         waitingPongCount = -1

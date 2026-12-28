@@ -4,6 +4,16 @@ HTTPBytes against the HTTP code of C, C++, Rust, and Zig that's written to be fa
 
 Each cell is ns / instructions / cycles for one unit of work: the least of 15 rounds in which everyone takes turns, another one first each round. One core, half a second each in all. The least of a row is in bold. Allocations are counted in a run of their own. Before anything is timed, everyone's result has to be the same: every field's place and length, the status or target, and the head's length; every slice of a body, or every byte of a decoded copy; what's decoded against the corpus itself; what an encoder wrote, decoded by HTTPBytes to the sets it was given; the fields and bytes of every exchange.
 
+## 2026-12-28: Rust 1.101 for 1.100.1 changes nothing (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4.1)
+
+The program as recorded below against one built again with everything as it is today (Rust 1.101.0; nghttp3 1.20.0 and the rest were current already), in turn (old, new, new, old), the better of each one's two runs, by cycles:
+
+- **HTTPBytes and the C, C++, and Zig libraries** are within 0.4% in every table (cursed-http's HTTP/2 client 1.3%, llhttp's chunked bodies 1.4%).
+- **The Rust ones** are within 1.6%, both ways, but for loona-hpack, whose decoder is 4.6% faster over the three rows (166 K -> 156 K cycles for the 401 requests, 388 K -> 359 K for the 383 responses; HTTPBytes needs about 1 K and
+  1.7 K), and sfv, 2.7% slower.
+
+No place in any row changes, so the tables below stand.
+
 ## 2026-12-27: after the pass over HTTPBytes (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 9 falling to 3, nothing else of ours running)
 
 HTTPBytes is first in every row but those below. What was done, and the cycles before it: `../HTTPBytes/RESULTS.md`, "every hot path against the fastest libraries".

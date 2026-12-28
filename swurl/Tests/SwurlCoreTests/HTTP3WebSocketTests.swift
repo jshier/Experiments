@@ -209,6 +209,18 @@ import WebSocketDeflate
         _ = server.stop()
     }
 
+    /// One that has been silent gives its datagrams' memory back, and is left alone then: looking whether there's something to send or to receive takes none.
+    @Test(.ownThreads(timeLimit: .seconds(30))) func `at rest`() throws {
+        let server = try ScriptedQUICServer([[Self.settings(), .waitForRequest, Self.accepts, Self.data([0x81, 1, 0x61]), .waitForDelivery]])
+        do {
+            var socket = try WebSocketClient("wss://127.0.0.1:\(server.port)/", Self.options, until: Self.soon)
+            #expect(try socket.receive(until: Self.soon) { _ in })
+            // (An acknowledgement may still have to go.)
+            #expect((0..<3).contains { _ in socket.restsAfterTurn() })
+        }
+        _ = server.stop()
+    }
+
     /// The server hears that its message came, though nobody receives: neither before the first, nor while the one who has it is busy.
     @Test(.ownThreads(timeLimit: .seconds(60)), arguments: [false, true]) func acknowledgedWhileNobodyReceives(receivesOne: Bool) async throws {
         let (delivered, continuation) = AsyncStream.makeStream(of: UInt64.self)

@@ -354,7 +354,7 @@ let benchmarks: @Sendable () -> Void = {
         // Only the work runs inside `scaledIterations`. Bandwidth and packet rate are the framework's
         // throughput (iterations per second) times a workload's bytes and packets per iteration: 10,000
         // packets on one core, `copyCount` times that on every core.
-        metrics: [.wallClock, .instructions, .mallocCountTotal, .throughput],
+        metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal, .throughput],
         warmupIterations: 3,
         scalingFactor: .one,
         maxDuration: .milliseconds(500),

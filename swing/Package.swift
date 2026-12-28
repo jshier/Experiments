@@ -55,13 +55,13 @@ let package = Package(
         ),
         .testTarget(
             name: "SwingCoreTests",
-            dependencies: ["SwingCore", .product(name: "Bytes", package: "Bytes"), .product(name: "BytesTestSupport", package: "Bytes")],
+            dependencies: ["SwingCore", .product(name: "Bytes", package: "Bytes")],
             swiftSettings: commonSettings
         ),
         .testTarget(
             name: "SwingCommandTests",
             dependencies: [
-                "SwingCommand", "SwingCore",
+                "SwingCommand",
                 // The program itself, run beside /sbin/ping.
                 "swing",
                 .product(name: "BytesTestSupport", package: "Bytes"),

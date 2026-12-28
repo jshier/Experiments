@@ -391,3 +391,70 @@ import Glibc
         #expect(Timestamp(windowsFileTime: .max) == Timestamp(seconds: 1_833_029_933_770, nanoseconds: 955_161_500))
     }
 }
+
+/// ``Extraction/run(into:source:settings:planning:of:failure:_:)``: what fails while it's planned and while it's written, in the archive's order.
+@Suite(.diskLifetimes, .timeLimit(.minutes(1))) struct EntryByEntryTests {
+    enum Failure: DiskFailing {
+        case cancelled
+        case disk(DiskError)
+        case damaged(Int, name: String)
+    }
+
+    /// Entries whose number is in `damaged` fail when they're written.
+    struct Source: ContentSource {
+        let damaged: Set<Int>
+
+        func write(_ contents: Int, to output: inout FileOutput) async throws(EntryError<Failure>) {
+            if damaged.contains(contents) { throw .source(.damaged(contents, name: "written")) }
+            try await EntryError<Failure>.fromDisk { () async throws(DiskError) in try await output.write([UInt8(contents)].span.bytes) }
+        }
+
+        func release(_: Int) {}
+    }
+
+    /// Extracts `f0` to `f6`: 1 and 5 fail when planned, 0 and 3 when written; the summary, and the files made.
+    private static func extract(stops: Bool, subset: EntrySubset? = nil) async throws -> (failures: [EntryExtractionFailure<String, Failure>], files: [String]) {
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
+        let destination = try Destination(directory.filePath("out"))
+        var settings = ExtractionSettings()
+        settings.stopsOnFirstFailure = stops
+        settings.writers = 2
+        let summary = try await Extraction.run(
+            into: destination, source: Source(damaged: stops ? [] : [0, 3]), settings: settings, planning: 0..<7, of: subset,
+            failure: { index, path, error in
+                guard case .damaged = error, path == nil else { return .init(entry: "e\(index)", path: path ?? FilePath(""), error: error) }
+                return .init(entry: "e\(index)", path: FilePath("own/f\(index)"), error: .damaged(index, name: "planned"))
+            }
+        ) { (index: Int, planner: inout Planner<Source>) async throws(Failure) in
+            if index == 1 || index == 5 { throw .damaged(index, name: "") }
+            do throws(DiskError) {
+                _ = try await planner.file(EntryPath(validating: "f\(index)".utf8.span.bytes), size: 1, contents: index, tag: index)
+            } catch {
+                throw Failure(error)
+            }
+        }
+        let files = try FileManager.default.contentsOfDirectory(atPath: directory.filePath("out").string)
+        return (summary.failures, files.sorted())
+    }
+
+    @Test func inTheArchivesOrder() async throws {
+        let (failures, files) = try await Self.extract(stops: false)
+        #expect(files == ["f2", "f4", "f6"])
+        #expect(failures.map(\.entry) == ["e0", "e1", "e3", "e5"])
+        #expect(failures.map(\.description) == [
+            "f0: damaged(0, name: \"written\")", "own/f1: damaged(1, name: \"planned\")",
+            "f3: damaged(3, name: \"written\")", "own/f5: damaged(5, name: \"planned\")",
+        ])
+    }
+
+    @Test func aSelection() async throws {
+        let (failures, files) = try await Self.extract(stops: false, subset: EntrySubset(selected: [1, 2, 3]))
+        #expect(files == ["f2"] && failures.map(\.entry) == ["e1", "e3"])
+    }
+
+    /// The first failure is thrown as the format names it.
+    @Test func theFirstFailure() async {
+        await #expect(throws: Failure.damaged(1, name: "planned")) { _ = try await Self.extract(stops: true) }
+    }
+}

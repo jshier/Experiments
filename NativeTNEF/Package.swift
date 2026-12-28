@@ -24,18 +24,10 @@ let package = Package(
     products: [
         .library(name: "NativeTNEF", targets: ["NativeTNEF"]),
     ],
-    // `SyscallCounting` turns on Disk's trait of that name: the benchmarks then report Disk's file system calls.
-    traits: [
-        .trait(name: "SyscallCounting", description: "Count Disk's file system calls (the benchmarks' `Disk syscalls` metric)."),
-        .default(enabledTraits: []),
-    ],
     dependencies: [
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
-        // `BenchmarkLimit`: five seconds a benchmark, setup included.
-        .package(path: "../BytesBenchmarking"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
-        .package(path: "../Disk", traits: [.trait(name: "SyscallCounting", condition: .when(traits: ["SyscallCounting"]))]),
+        .package(path: "../Disk"),
     ],
     targets: [
         .target(
@@ -65,19 +57,6 @@ let package = Package(
                 .product(name: "BytesTesting", package: "Bytes"),
             ],
             swiftSettings: testSettings
-        ),
-        .executableTarget(
-            name: "NativeTNEFBenchmarks",
-            dependencies: [
-                "NativeTNEF",
-                .product(name: "Disk", package: "Disk"),
-                .product(name: "BytesTestSupport", package: "Bytes"),
-                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
-                .product(name: "Benchmark", package: "benchmark"),
-            ],
-            path: "Benchmarks/NativeTNEFBenchmarks",
-            swiftSettings: [.swiftLanguageMode(.v6), .enableUpcomingFeature("NonisolatedNonsendingByDefault")],
-            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
     ]
 )

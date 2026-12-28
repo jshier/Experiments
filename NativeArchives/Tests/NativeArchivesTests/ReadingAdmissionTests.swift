@@ -128,7 +128,7 @@ import Testing
 
         func output(_ count: Int) -> OrderedOutput {
             OrderedOutput(count: count) { [self] bytes, toError in
-                let line = (toError ? "!" : "") + String(decoding: [UInt8](copying: bytes), as: UTF8.self).trimmingCharacters(in: .newlines)
+                let line = (toError ? "!" : "") + String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .newlines)
                 text.withLock { $0.append(line) }
             }
         }

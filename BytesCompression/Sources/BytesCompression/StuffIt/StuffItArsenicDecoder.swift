@@ -148,7 +148,7 @@ public struct StuffItArsenicDecoder: ~Copyable {
     var decodedSize: Int?
     /// Everything is decoded and delivered.
     public private(set) var isFinished = false
-    /// A call threw: every call throws until a reset.
+    /// A call threw: every later one throws until the next reset (`StagedDecoder`).
     var failed = false
 
     /// The largest block a stream may use: larger ones throw ``BytesError/limitExceeded`` before anything is
@@ -220,26 +220,11 @@ public struct StuffItArsenicDecoder: ~Copyable {
     /// - Throws: As ``decompress(_:into:)``; ``BytesError/insufficientData`` for a stream cut short.
     @usableFromInline
     mutating func finish(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
-        let progress = try decode(input, inputEnded: true, into: &output)
-        guard progress.status != .needsInput else { throw .insufficientData }
-        return progress
+        try decode(input, inputEnded: true, into: &output)
     }
 
-    /// Decodes until the input or the output runs out or the stream ends; after a failure, throws ``BytesError/invalidValue``
-    /// until a reset (state left by the failing call, a zero run's count past the block, mustn't be used).
-    mutating func decode(_ input: RawSpan, inputEnded: Bool, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
-        guard !failed else { throw .invalidValue }
-        do throws(BytesError) {
-            return try decodeUnlatched(input, inputEnded: inputEnded, into: &output)
-        } catch {
-            failed = true
-            throw error
-        }
-    }
-
-    /// ``decode(_:inputEnded:into:)`` without the failure latch.
-    mutating func decodeUnlatched(_ input: RawSpan, inputEnded: Bool, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
-        let before = output.byteCount
+    /// Decodes until the input or the output runs out or the stream ends.
+    mutating func decodeStaged(_ input: RawSpan, inputEnded: Bool, into output: inout OutputRawSpan) throws(BytesError) -> (consumed: Int, status: TransformStatus) {
         var consumed = 0
         let status = try unsafe LZBuffers.with(input, &output) { _, _, out, capacity throws(BytesError) -> (TransformStatus, Int) in
             var written = 0
@@ -265,41 +250,26 @@ public struct StuffItArsenicDecoder: ~Copyable {
                 }
             }
         }
-        return TransformProgress(consumed: consumed, produced: output.byteCount &- before, status: status)
+        return (consumed, status)
     }
 
-    /// Moves what's left of the staging area to its start once half is read (or it's full), then stages as much of
-    /// `input` as fits.
+    /// Stages `input` (``InputStaging``).
     ///
     /// - Returns: The bytes of `input` staged.
     mutating func stage(_ input: RawSpan) -> Int {
         let staging = unsafe workspace.pointer(Layout.staging)
-        let first = coder.bits.bitPosition &>> 3
-        if first >= Self.stagingCapacity / 2 || (input.byteCount > 0 && first > 0 && stagingData == Self.stagingCapacity) {
-            // Unsafe: a move within the staging area. Safe: `first..<stagingData` is staged; the register's loaded
-            // bits don't move (`nextByte` does, by the same amount).
-            unsafe staging.copyMemory(from: staging + first, byteCount: stagingData &- first)
-            stagingData &-= first
-            coder.bits.nextByte &-= first
-            // Unsafe: zeroing the slack past the data. Safe: within the slack.
-            unsafe (staging + stagingData).initializeMemory(as: UInt8.self, repeating: 0, count: Self.stagingSlack)
-        }
-        let count = min(input.byteCount, Self.stagingCapacity &- stagingData)
-        guard count > 0 else { return 0 }
-        input.extracting(first: count).withUnsafeBytes { bytes in
-            // Unsafe: copying into the staging area. Safe: `count` bytes fit before its capacity.
-            unsafe (staging + stagingData).copyMemory(from: bytes.baseAddress!, byteCount: count)
-        }
-        let end = stagingData
-        stagingData &+= count
-        // Unsafe: zeroing the slack past the data. Safe: within the slack.
-        unsafe (staging + stagingData).initializeMemory(as: UInt8.self, repeating: 0, count: Self.stagingSlack)
+        // Unsafe: the staging area. Safe: the workspace has `stagingCapacity + stagingSlack` bytes there, and `stagingData` of them are staged.
+        let (taken, moved) = unsafe InputStaging.stage(
+            input, position: coder.bits.bitPosition &>> 3, in: staging, count: &stagingData, capacity: Self.stagingCapacity, slack: Self.stagingSlack
+        )
+        // (The register's loaded bits don't move.)
+        coder.bits.nextByte &-= moved
         // The register loaded zeros past the old end: reload it from its position, so they become the new input.
-        if coder.bits.nextByte > end {
+        if taken > 0, coder.bits.nextByte > stagingData &- taken {
             // Unsafe: a reload from the staging area. Safe: the position is within the data, slack past it.
             unsafe coder.bits.seek(toBitPosition: coder.bits.bitPosition, from: staging)
         }
-        return count
+        return taken
     }
 
     // MARK: Fields
@@ -710,6 +680,8 @@ public struct StuffItArsenicDecoder: ~Copyable {
 }
 
 extension StuffItArsenicDecoder: @unchecked Sendable {}
+
+extension StuffItArsenicDecoder: StagedDecoder {}
 
 extension StuffItArsenicDecoder: ByteTransform {
     /// What decoding throws: a malformed, cut-short, or corrupt stream, or one needing more memory than allowed.

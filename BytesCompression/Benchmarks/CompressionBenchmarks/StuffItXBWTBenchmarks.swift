@@ -86,7 +86,7 @@ func ironFixture() -> StuffItXBWTFixture<StuffItIronDecoder> {
 func registerStuffItXBWTBenchmarks() {
     guard StuffItXBWTFixture<StuffItCyanideDecoder>.available else { return }
     let configuration = Benchmark.Configuration(
-        metrics: [.wallClock, .instructions, .throughput], maxDuration: .seconds(3), maxIterations: 20
+        metrics: [.wallClock, .instructions, .cycles, .throughput], maxDuration: .seconds(3), maxIterations: 20
     )
     let cyanide = Lazy { cyanideFixture() }
     register("StuffIt X Cyanide decode (6.42 MB)", configuration: configuration, cyanide, check: { $1 == $0.decodedSize }) { f in

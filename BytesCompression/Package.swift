@@ -45,6 +45,13 @@ let package = Package(
         .library(name: "CabinetTestArchives", targets: ["CabinetTestArchives"]),
         // Test support: an encoder of PKZIP 1's streams (NativeZip's tests use it too).
         .library(name: "PKZIPTestArchives", targets: ["PKZIPTestArchives"]),
+        // For this package's own benchmarks only (Benchmarks/Package.swift): a RAR header walk, and the reference libraries.
+        .library(name: "RAR5TestArchives", targets: ["RAR5TestArchives"]),
+        .library(name: "CLibDeflate", targets: ["CLibDeflate"]),
+        .library(name: "CBrotli", targets: ["CBrotli"]),
+        .library(name: "CZstd", targets: ["CZstd"]),
+        .library(name: "CLZMA", targets: ["CLZMA"]),
+        .library(name: "CBZip2", targets: ["CBZip2"]),
     ],
     // Bytes' traits, each passed on to Bytes, so the three builds are Bytes' three (see `bench`):
     // - default: the C modules' NEON and CRC instructions (what Apple silicon gets);
@@ -80,9 +87,6 @@ let package = Package(
                 .trait(name: "Portable", condition: .when(traits: ["Portable"])),
             ]
         ),
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
-        // `BenchmarkLimit`: five seconds a benchmark, setup included.
-        .package(path: "../BytesBenchmarking"),
     ],
     targets: [
         // DEFLATE (raw, zlib, gzip) and Brotli, compressing and decompressing; the other formats decoding (and
@@ -129,8 +133,8 @@ let package = Package(
         // (The lzfse and libzbitmap C references that BytesCompression's LZFSE, LZVN, and LZBITMAP coders were
         // checked against are no longer built: `Tools/test-data fetch c-references` has their source, and
         // Benchmarks/RESULTS-lz4-lzfse.md and RESULTS-lzbitmap.md say how to add them back as targets.)
-        // The RAR5 decoder's tests' and benchmarks' one header walk (its types `package`; no product: NativeRar, which
-        // has the archive layer proper, depends on this package).
+        // The RAR5 decoder's tests' and benchmarks' one header walk (NativeRar, which has the archive layer proper, depends
+        // on this package).
         .target(
             name: "RAR5TestArchives",
             dependencies: [.product(name: "Bytes", package: "Bytes")],
@@ -182,33 +186,6 @@ let package = Package(
             ],
             // Not strict memory safety: the tests call the reference libraries' C APIs.
             swiftSettings: commonSettings + portableSwiftSettings
-        ),
-        // Named as when it was in Bytes, so its thresholds and baselines still match. (BytesCrypto's own rows moved to
-        // Bytes' CryptoBenchmarks on 2026-12-21; the pipelines of codecs and TLS records stay here.)
-        .executableTarget(
-            name: "CompressionBenchmarks",
-            dependencies: [
-                "BytesCompression",
-                "BytesCompressionAsync",
-                "CLibDeflate",
-                "CBrotli",
-                "CZstd",
-                "CLZMA",
-                "CBZip2",
-                "BytesReferenceCodecs",
-                "RAR5TestArchives",
-                "StuffItTestArchives",
-                "LHATestArchives", "CabinetTestArchives", "PKZIPTestArchives",
-                .product(name: "Bytes", package: "Bytes"),
-                .product(name: "BytesAsync", package: "Bytes"),
-                .product(name: "BytesCrypto", package: "Bytes"),
-                .product(name: "BytesTestSupport", package: "Bytes"),
-                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
-                .product(name: "Benchmark", package: "benchmark"),
-            ],
-            path: "Benchmarks/CompressionBenchmarks",
-            swiftSettings: commonSettings + portableSwiftSettings,
-            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
     ]
 )

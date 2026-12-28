@@ -57,16 +57,8 @@ public struct CabinetExtractionOptions: Sendable {
     }
 }
 
-/// An entry that failed, and why; or what's wrong with the set.
-public struct CabinetExtractionFailure: Error, Sendable, CustomStringConvertible {
-    /// The entry, or `nil` for one of the set's own ``CabinetArchive/problems``.
-    public let entry: CabinetEntry?
-    /// Where it was to be written, relative to the destination; for the set's, the cabinet's file name.
-    public let path: FilePath
-    public let error: CabinetError
-
-    public var description: String { "\(path): \(error)" }
-}
+/// An entry that failed, and why; or, with no entry, one of the set's own ``CabinetArchive/problems``, its path the cabinet's file name.
+public typealias CabinetExtractionFailure = EntryExtractionFailure<CabinetEntry?, CabinetError>
 
 extension CabinetStorage {
     /// The set's problems, as failures.
@@ -81,17 +73,8 @@ extension CabinetStorage {
     }
 }
 
-/// What an extraction did: every failure, and Disk's report (counts, bytes, what the volume couldn't hold, timings).
-public struct CabinetSummary: Sendable {
-    /// Every failure, in the archive's order, then the set's own problems (empty if everything was extracted from a whole set).
-    public var failures: [CabinetExtractionFailure]
-    public var report: ExtractionReport<CabinetError>
-
-    public init(failures: [CabinetExtractionFailure] = [], report: ExtractionReport<CabinetError> = .init()) {
-        self.failures = failures
-        self.report = report
-    }
-}
+/// What an extraction did: every failure, in the archive's order, then the set's own problems, and Disk's report.
+public typealias CabinetSummary = ExtractionSummary<CabinetExtractionFailure, CabinetError>
 
 public extension CabinetArchive {
     /// Extracts every entry into `destination`, a directory the caller opened, on a duplicate of its descriptor with cabinets'

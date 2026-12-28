@@ -1,10 +1,18 @@
 import Bytes
 import BytesCrypto
 import BytesTestSupport
-import Darwin
 import Foundation
 import Native7z
 import Testing
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+
+/// glibc's module doesn't show it (`_GNU_SOURCE`).
+@_extern(c, "pthread_getattr_np")
+private func pthread_getattr_np(_ thread: pthread_t, _ attributes: UnsafeMutablePointer<pthread_attr_t>) -> Int32
+#endif
 
 /// What an encrypted folder's keys leave on the stacks of the threads that decode it: nothing. A worker that waits between chunks may go on on another thread,
 /// so each stretch has to clear its own.
@@ -36,8 +44,16 @@ import Testing
 
         init() {
             let thread = Thread { [self] in
+                #if canImport(Darwin)
                 let end = pthread_get_stackaddr_np(pthread_self())
                 stack = UnsafeRawBufferPointer(start: end - Self.stackSize, count: Self.stackSize)
+                #else
+                // (All of it, without the guard page: glibc's own part is at its end.)
+                var attributes = pthread_attr_t(), start: UnsafeMutableRawPointer?, size = 0
+                precondition(pthread_getattr_np(pthread_self(), &attributes) == 0 && pthread_attr_getstack(&attributes, &start, &size) == 0)
+                pthread_attr_destroy(&attributes)
+                stack = UnsafeRawBufferPointer(start: start, count: size)
+                #endif
                 while true {
                     given.wait()
                     guard let work else {

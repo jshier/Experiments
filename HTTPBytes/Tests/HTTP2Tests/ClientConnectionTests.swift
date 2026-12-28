@@ -40,6 +40,8 @@ struct ClientHarness: ~Copyable {
     var sent: [UInt8] = []
     /// Whether replies are sent as soon as there are any.
     var sendsReplies = true
+    /// Whether memory is given back before every call that could need it.
+    var releases = false
 
     var log: [String] {
         get { events.lines }
@@ -57,6 +59,7 @@ struct ClientHarness: ~Copyable {
         var store = HTTPFieldStore()
         for (name, value) in fields { try! store.append(name: Array(name.utf8).span.bytes, value: Array(value.utf8).span.bytes) }
         let isConnect = method == "CONNECT"
+        if releases { connection.releaseMemory() }
         return try connection.openStream(
             method: Array(method.utf8).span.bytes, scheme: Array((isConnect ? "" : "http").utf8).span.bytes,
             authority: Array("example.com".utf8).span.bytes, path: Array((isConnect ? "" : path).utf8).span.bytes, fields: store, endStream: endStream
@@ -68,6 +71,7 @@ struct ClientHarness: ~Copyable {
     mutating func flush(_ body: [UInt8] = []) -> Int {
         var count = 0, bodyCount = 0
         for index in 0..<connection.segmentCount {
+            if releases { connection.releaseMemory() }
             let segment = connection.segment(at: index)
             sent.append(copying: segment.bytes)
             sent += body[bodyCount..<bodyCount + segment.bodyByteCount]
@@ -95,6 +99,7 @@ struct ClientHarness: ~Copyable {
     private mutating func readEvents() -> Bool {
         while true {
             var consumed = 0
+            if releases { connection.releaseMemory() }
             do {
                 switch try connection.next(in: buffer.unread, consumed: &consumed) {
                 case let .head(stream, status): events.note("\(stream.rawValue) \(status.code)")
@@ -121,7 +126,7 @@ struct ClientHarness: ~Copyable {
 
     mutating func endData() { events.endData() }
 
-    static func text(_ bytes: RawSpan) -> String { String(decoding: [UInt8](copying: bytes), as: UTF8.self) }
+    static func text(_ bytes: RawSpan) -> String { String(decoding: bytes, as: UTF8.self) }
 
     /// The frames sent past the preface.
     func sentFrames() throws -> [String] {
@@ -195,6 +200,20 @@ enum Server {
         try decoder.decode(Array(harness.sent[start...]).span.bytes, into: &store)
         let fields = (0..<store.count).map { "\(ClientHarness.text(store.field(at: $0).name)): \(ClientHarness.text(store.field(at: $0).value))" }
         #expect(fields == [":method: GET", ":scheme: http", ":authority: example.com", ":path: /a?b", "x-thing: 1", "te: trailers"])
+    }
+
+    /// A request from strings is the one from their bytes.
+    @Test func requestFromStrings() throws {
+        var harness = ClientHarness(), other = ClientHarness(), fields = HTTPFieldStore()
+        try fields.append(name: "accept", value: "*/*")
+        let stream = try harness.connection.openStream(method: "GET", scheme: "http", authority: "example.com", path: "/a", fields: fields, endStream: true)
+        #expect(try other.request("GET", "/a", fields: [("accept", "*/*")]) == stream)
+        harness.flush()
+        other.flush()
+        #expect(harness.sent == other.sent)
+        #expect(throws: HTTP2OpenStreamError.invalidRequest) {
+            _ = try harness.connection.openStream(method: "GET", scheme: "http", authority: "example.com", path: "", fields: fields, endStream: true)
+        }
     }
 
     @Test func settingsThatDifferFromTheDefaultsAreSent() throws {
@@ -281,8 +300,9 @@ enum Server {
                  log: ["1 200", "1 head -", "1 data abc", "failed FRAME_SIZE_ERROR"], replies: ["GOAWAY 0 FRAME_SIZE_ERROR 0"]),
     ]
 
-    static func run(_ exchange: Exchange, cut: Int) throws -> (log: [String], sent: [String]) {
+    static func run(_ exchange: Exchange, cut: Int, releases: Bool = false) throws -> (log: [String], sent: [String]) {
         var harness = ClientHarness()
+        harness.releases = releases
         for method in exchange.requests { try harness.request(method) }
         harness.flush()
         harness.sent.removeAll()
@@ -307,6 +327,79 @@ enum Server {
             harness.endData()
             #expect(harness.log == exchange.log, "cut at \(cut)")
         }
+    }
+
+    /// Memory that's given back between any two events changes none of them.
+    @Test(arguments: exchanges) func releasingMemory(_ exchange: Exchange) throws {
+        for cut in [Int.max, 1, 7, 100] {
+            let (log, sent) = try Self.run(exchange, cut: cut, releases: true)
+            #expect(log == exchange.log && sent == ["SETTINGS true "] + exchange.replies, "cut every \(cut)")
+        }
+    }
+
+    /// Bursts of requests with long heads, both ways, some in two frames and with strings that are compressed: each gets its own, whatever is given back meanwhile.
+    @Test(arguments: [Int.max, 1_000]) func releasingMemoryAfterBursts(cut: Int) throws {
+        var harness = ClientHarness(), open: [UInt32] = []
+        harness.releases = true
+        harness.receive(Server.preface)
+        let long = String(repeating: "v", count: 6_000)
+        for round in 0..<3 {
+            for _ in 0..<20 { try open.append(harness.request(fields: [("x-long", long), ("x-token", "\(round)")]).rawValue) }
+            harness.flush()
+            harness.log = []
+            // (One of each burst stays, to the last round.)
+            let ending = open.suffix(from: round == 2 ? 0 : round + 1)
+            open = round == 2 ? [] : Array(open[...round])
+            for (index, id) in ending.enumerated() {
+                // `x-id`, and `www.example.com` compressed (RFC 7541, C.4.1).
+                let block = [0x88] + Server.literal("x-id", "\(id)") + [0, 6] + Array("x-host".utf8) + [0x8C, 0xF1, 0xE3, 0xC2, 0xE5, 0xF2, 0x3A, 0x6B, 0xA0, 0xAB, 0x90, 0xF4, 0xFF]
+                let rest = Server.literal("x-long", String(repeating: "w", count: 120)) + (0..<50).flatMap { Server.literal("x-\($0)", String(repeating: "w", count: 120)) }
+                if index % 2 == 0 {
+                    harness.receive(frame(1, stream: id, block) + frame(9, flags: 4, stream: id, rest), cut: cut)
+                } else { harness.receive(frame(1, flags: 4, stream: id, block + rest), cut: cut) }
+                harness.receive(Server.data(id, end: true, "\(id)"), cut: cut)
+            }
+            harness.endData()
+            for id in ending {
+                #expect(["x-id: \(id)", "x-host: www.example.com", "x-49: " + String(repeating: "w", count: 120), "data \(id)", "end"].allSatisfy { harness.log.contains("\(id) \($0)") })
+            }
+            #expect(harness.connection.streamCount == open.count && harness.connection.failure == nil)
+        }
+    }
+
+    /// Whole frames of many streams, in turn, backwards, and in no order, some of the streams ended on the way: each gets its own.
+    @Test(arguments: 0..<4) func streamsTakingTurns(seed: UInt64) throws {
+        var harness = ClientHarness(), random = SplitMix64(seed: seed)
+        harness.receive(Server.preface)
+        var open: [UInt32] = [], texts: [UInt32: String] = [:], order: [UInt32] = []
+        for index in 0..<9 {
+            try harness.request("GET", "/\(index)")
+            let id = UInt32(2 * index + 1)
+            open.append(id)
+            harness.receive(Server.headers(id, [":status": "200"]))
+        }
+        harness.log = []
+        for round in 0..<40 {
+            order = switch seed {
+            case 0: open
+            case 1: open.reversed()
+            default: open.shuffled(using: &random)
+            }
+            for id in order {
+                texts[id, default: ""] += "\(id)-\(round),"
+                harness.receive(Server.data(id, "\(id)-\(round),"))
+            }
+            if round % 5 == 4, let id = open.randomElement(using: &random) {
+                open.removeAll { $0 == id }
+                harness.receive(Server.data(id, end: true, ""))
+            }
+        }
+        harness.endData()
+        for (id, text) in texts {
+            let data = "\(id) data "
+            #expect(harness.log.filter { $0.hasPrefix(data) }.map { $0.dropFirst(data.count) }.joined() == text)
+        }
+        #expect(harness.log.count { $0.hasSuffix(" end") } == 8 && harness.connection.streamCount == 1)
     }
 
     // MARK: - Rules

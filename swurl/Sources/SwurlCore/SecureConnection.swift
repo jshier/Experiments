@@ -187,7 +187,7 @@ package struct TrustedRoots {
 extension CertificateError {
     /// curl's exit code and words for a server that can't be trusted.
     func transferError(host: RawSpan) -> TransferError {
-        let name = String(decoding: [UInt8](copying: host), as: UTF8.self)
+        let name = String(decoding: host, as: UTF8.self)
         let reason = if case .hostNameMismatch = self {
             "SSL: no alternative certificate subject name matches target hostname '\(name)'"
         } else {
@@ -238,6 +238,9 @@ final class SecureState {
     /// Whether the socket has taken a part of what's in ``outgoing``. The rest goes before anything more is sealed: room would
     /// have to be made for that by moving the rest, each time the socket takes a little.
     var isPartlySent = false
+    /// Whether TLS itself keeps sealed bytes for which ``outgoing`` had no room, or has something to say: a batch may end with a record that didn't fit.
+    /// (A server that sends no more may still be sent something.)
+    var hasSealedMore: Bool { (session.status == .connected || session.status == .peerClosed) && session.hasPendingOutput }
     /// Whether batches may grow (``Connection/growBatch()``): an upload is on its way.
     var isUploading = false
     /// Ciphertext received, ever; and how much is worth waiting for, and with what.
@@ -250,6 +253,12 @@ final class SecureState {
         encrypted = ByteBuffer(capacity: receiving)
         outgoing = ByteBuffer(capacity: sending)
     }
+
+    /// As `recv`, into ``encrypted``.
+    func receive(from descriptor: Int32, _ flags: Int32) -> Int {
+        encrypted.ensureRoom(Connection.encryptedCapacity)
+        return encrypted.receive(from: descriptor, flags)
+    }
 }
 
 extension Connection {
@@ -259,7 +268,7 @@ extension Connection {
     /// 64 KB no less.)
     static let encryptedCapacity = 64 << 10
     /// Plaintext sealed at once, and the room its records need.
-    private static let outgoingCapacity = 64 << 10 + 2048
+    static let outgoingCapacity = 64 << 10 + 2048
     /// The same for an upload, whose batches begin at 128 KB and grow to 512 KB: a `send` costs less for each byte the more it's given.
     /// (On an M1 Max, 20 MB took 4.9 ms of CPU time in batches of 128 KB, 4.7 in batches of 512 KB and of 1 MB.)
     private static let uploadCapacity = 128 << 10 + 4096
@@ -283,7 +292,7 @@ extension Connection {
     func finishSealingUpload() {
         guard let tls, tls.isUploading else { return }
         tls.isUploading = false
-        if tls.outgoing.isEmpty { tls.outgoing = ByteBuffer(capacity: Self.outgoingCapacity) }
+        if tls.outgoing.isEmpty { tls.outgoing = ByteBuffer(capacity: 0) }
     }
 
     /// Asks for tickets, and offers one if there's any for where this connection leads.
@@ -414,7 +423,8 @@ extension Connection {
     }
 
     static func open(_ session: inout TLSClientConnection, _ encrypted: borrowing ByteBuffer, into buffer: inout ByteBuffer) throws(TLSClientError) -> TransformProgress {
-        try buffer.fill { output throws(TLSClientError) in try session.receive(encrypted.unread, into: &output) }
+        buffer.ensureRoom(encryptedCapacity)
+        return try buffer.fill { output throws(TLSClientError) in try session.receive(encrypted.unread, into: &output) }
     }
 
     /// Whether a record has come whole and waits to be opened (there was no room for it): the socket says nothing of it.
@@ -485,6 +495,7 @@ extension Connection {
 
     private func sendSealed(until deadline: Deadline) throws(SocketFailure) {
         while hasUnsent {
+            if tls!.outgoing.isEmpty { try seal(RawSpan(), RawSpan()) }
             let count = sendSealedOnce()
             if count >= 0 {
                 tls!.outgoing.consume(count)
@@ -510,7 +521,10 @@ extension Connection {
     }
 
     static func seal(_ session: inout TLSClientConnection, _ head: RawSpan, _ body: RawSpan, into buffer: inout ByteBuffer) throws(TLSClientError) -> Int {
-        try buffer.fill { output throws(TLSClientError) in
+        // (Nothing to say, and nowhere to say it: most often it's asked for what may be waiting.)
+        if buffer.capacity == 0, head.byteCount == 0, body.byteCount == 0, !session.hasPendingOutput { return 0 }
+        buffer.ensureRoom(outgoingCapacity)
+        return try buffer.fill { output throws(TLSClientError) in
             var consumed = try session.write(head, into: &output).consumed
             if consumed == head.byteCount, body.byteCount > 0 { consumed &+= try session.write(body, into: &output).consumed }
             return consumed
@@ -562,7 +576,7 @@ extension Connection {
     }
 
     /// Sealed bytes the socket hasn't taken.
-    var hasUnsent: Bool { (tls.map { !$0.outgoing.isEmpty } ?? false) || isProxyWaiting || http3Tunnel?.hasUnsent ?? false }
+    var hasUnsent: Bool { (tls.map { !$0.outgoing.isEmpty || $0.hasSealedMore } ?? false) || isProxyWaiting || http3Tunnel?.hasUnsent ?? false }
 
     /// Gives the socket what's sealed.
     ///
@@ -572,7 +586,15 @@ extension Connection {
             guard let tunnel, let proxyTLS else { return true }
             return pushTunnel(tunnel, proxyTLS)
         }
-        while !tls.outgoing.isEmpty {
+        while true {
+            if tls.outgoing.isEmpty {
+                guard tls.hasSealedMore else { break }
+                // (It fails for keys at their limit only, which a connection's own never are.)
+                guard (try? Self.seal(&tls.session, RawSpan(), RawSpan(), into: &tls.outgoing)) != nil, !tls.outgoing.isEmpty else {
+                    errno = EBADMSG
+                    return false
+                }
+            }
             let isFull = !tls.isPartlySent && tls.outgoing.availableCapacity < Self.leastSealingRoom
             let count = sendSealedOnce()
             guard count >= 0 else { return false }

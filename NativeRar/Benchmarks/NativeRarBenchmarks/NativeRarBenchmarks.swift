@@ -43,7 +43,7 @@ enum Corpora {
 // BytesCompression's (CompressionBenchmarks).
 let benchmarks: @Sendable () -> Void = {
     Benchmark.defaultConfiguration = .init(
-        metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident],
+        metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .peakMemoryResident],
         warmupIterations: 0,
         scalingFactor: .one,
         maxDuration: .seconds(3),
@@ -84,7 +84,7 @@ let benchmarks: @Sendable () -> Void = {
         Benchmark(
             "Verify-\(row)",
             configuration: .init(
-                metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident, .throughput],
+                metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .peakMemoryResident, .throughput],
                 maxDuration: .seconds(3),
                 maxIterations: 2,
                 thresholds: row == "solid" ? [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 4])] : nil
@@ -112,7 +112,7 @@ let benchmarks: @Sendable () -> Void = {
         Benchmark(
             "Extract-\(row)",
             configuration: .init(
-                metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
+                metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .peakMemoryResident, .mallocCountTotal, .syscalls],
                 maxDuration: .seconds(3),
                 maxIterations: 2,
                 setup: { Corpora.removeOutput() },
@@ -146,7 +146,7 @@ let benchmarks: @Sendable () -> Void = {
         Benchmark(
             which == "all" ? "Extract-\(row)" : "Extract-subset-\(which)-\(row)",
             configuration: .init(
-                metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
+                metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .peakMemoryResident, .mallocCountTotal, .syscalls],
                 maxDuration: .seconds(3),
                 maxIterations: 10,
                 setup: { Corpora.removeOutput() },
@@ -192,7 +192,7 @@ let benchmarks: @Sendable () -> Void = {
             Benchmark(
                 "Verify-\(row)\(suffix)",
                 configuration: .init(
-                    metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident, .syscalls],
+                    metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .peakMemoryResident, .syscalls],
                     maxDuration: .seconds(3),
                     maxIterations: 3
                 )
@@ -212,7 +212,7 @@ let benchmarks: @Sendable () -> Void = {
             Benchmark(
                 "Extract-\(row)\(suffix)",
                 configuration: .init(
-                    metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
+                    metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .peakMemoryResident, .mallocCountTotal, .syscalls],
                     maxDuration: .seconds(3),
                     maxIterations: 2,
                     setup: { Corpora.removeOutput() },
@@ -288,7 +288,7 @@ let contentsBenchmarks: @Sendable () -> Void = {
     for (row, last) in [("lastEntry", true), ("allEntries", false)] {
         Benchmark(
             "Contents-solid-\(row)",
-            configuration: .init(metrics: [.wallClock, .instructions, .mallocCountTotal], maxDuration: .seconds(3), maxIterations: 100)
+            configuration: .init(metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal], maxDuration: .seconds(3), maxIterations: 100)
         ) { benchmark in
             let archive = try RarArchive(path: FilePath(TestData.file(set: "rar-samples", name: "sharpcompress/Rar5.solid.rar").path(percentEncoded: false)))
             defer { archive.close() }

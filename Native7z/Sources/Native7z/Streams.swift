@@ -128,9 +128,6 @@ package final class StreamInput {
     /// The bytes not consumed yet that are at hand (not counting what a fill would bring).
     var availableCount: Int { file != nil ? mapped.count : end - start }
 
-    /// Whether everything has been consumed and nothing more will come.
-    var isExhausted: Bool { availableCount == 0 && upstreamDone }
-
     /// Calls `body` with the unconsumed bytes at hand; it returns how many it consumed, and its result.
     func consume<R>(_ body: (RawSpan) throws(SevenZipError) -> (consumed: Int, result: R)) throws(SevenZipError) -> R {
         if let file {

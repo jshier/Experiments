@@ -198,8 +198,10 @@ struct CoverageTests {
             await inspector.read(archive, id: id, credentials: credentials)
         }
         #expect(outcome == .read)
-        // Every item of the reference tree is a node of the catalog, at its path.
-        let manifest = try TreeManifest(contentsOf: Coverage.file(item.manifest))
+        // Every item of the reference tree is a node of the catalog, at its path. (`ditto -x -k` leaves the attributes of the names too long for it
+        // to merge under `__MACOSX`: here they're the files' own.)
+        var manifest = try TreeManifest(contentsOf: Coverage.file(item.manifest))
+        manifest.items.removeAll { $0.path == "__MACOSX" || $0.path.hasPrefix("__MACOSX/") }
         let missing = manifest.items.map(\.path).filter { inspector.node(in: id, at: $0) == nil }
         #expect(missing.isEmpty, "\(item.archive): \(missing.prefix(10))")
         // The outline's top level is the archive's.

@@ -265,7 +265,7 @@ let benchmarks: @Sendable () -> Void = {
     verifyCandidatesAgree()
 
     let config = Benchmark.Configuration(
-        metrics: [.cpuTotal, .wallClock, .throughput, .mallocCountTotal, .instructions],
+        metrics: [.cpuTotal, .wallClock, .throughput, .mallocCountTotal, .instructions, .cycles],
         maxDuration: .seconds(5)
     )
 

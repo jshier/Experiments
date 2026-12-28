@@ -183,14 +183,14 @@ struct LZMA2ChunkHeader {
 /// files 1.1–1.3x as fast as Apple's Compression and 1.2–1.7x as fast as liblzma 5.8 on Apple silicon
 /// (Benchmarks/RESULTS.md, 2026-11-18).
 @safe
-package struct LZMA2Decoder: ~Copyable {
+public struct LZMA2Decoder: ~Copyable {
     var workspace = LZMAWorkspace(count: LZMAProbabilities.count(lc: 4, lp: 0))
     /// Whether every stream of the last whole `.xz` file decoded (``decompressAll(_:into:)``) had a check of its data
     /// that was verified (CRC-32 or CRC-64): `false` if one's check was none or SHA-256 (read, not verified).
     package var xzDataVerified = false
 
     /// Creates a decoder, allocating its probability model.
-    package init() {}
+    public init() {}
 
     // MARK: Raw LZMA2
 
@@ -205,7 +205,7 @@ package struct LZMA2Decoder: ~Copyable {
     /// - Returns: The number of input bytes decoded, through the end marker.
     /// - Throws: ``BytesError/insufficientData`` if the input ends early; ``BytesError/insufficientCapacity`` if
     ///   the output doesn't fit; ``BytesError/invalidValue`` for corrupt data.
-    package mutating func decompressAll(
+    public mutating func decompressAll(
         _ input: RawSpan, dictionarySize: Int, into output: inout OutputRawSpan
     ) throws(BytesError) -> Int {
         guard input.byteCount > 0 else { throw .insufficientData }
@@ -380,7 +380,7 @@ package struct LZMA2Decoder: ~Copyable {
     ///   the output doesn't fit; ``BytesError/mismatch`` for more than `decodedSize` bytes from a stream that
     ///   `endsWithMarker` (when they're within the output's room); ``BytesError/invalidValue`` for corrupt data, or an
     ///   end marker before `decodedSize` bytes (without `endsWithMarker`).
-    package mutating func decompressAll(
+    public mutating func decompressAll(
         _ input: RawSpan, properties: LZMAProperties, into output: inout OutputRawSpan, decodedSize: Int? = nil,
         endsWithMarker: Bool = false
     ) throws(BytesError) -> Int {

@@ -551,3 +551,16 @@ Instructions: ELF `swift-help` 10,000 → 8,975 against `bpc-1206-final` (9,013 
 quotes, so −0.4% there); ELF `helloworld` 4,951 → 4,911; section names 23 K → 22 K; MQTT PUBLISH stream 2,902 K →
 2,857 K (−1.6%); PCAPNG within 0.1%. Every other row within ±1% (the examples' own rows too, apart from PNG
 `tricolor.png`'s 33 K → 32 K, rounding). COMPARISON.md's tables stand.
+
+## 2026-12-28: `swift-help.lz4` made by lz4 1.12
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, no other builds running. Baselines `lz4-111-file` (`TestData`'s file) and `lz4-112-file` (the same text through 1.12 with `-9 -B7 -BI`: 3,766,659 bytes, 3,766,106 before). The same for every port, within 2% of time and 0.1% of instructions:
+
+| | Instructions | Cycles | Time |
+|---|---:|---:|---:|
+| Bytes | 47 M | 11 M | 3.4 ms |
+| Bytes, exact literal copies | 45 M | 14 M | 4.5 ms |
+| `ParserSpan`, same algorithm | 57 M | 16 M | 5.1 ms |
+| swift-binary-parsing's example | 3,093 M | 787 M | 248 ms |
+
+The options are named in the generator now: 1.12's default links blocks, which none of these ports reads.

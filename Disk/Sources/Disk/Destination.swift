@@ -1187,7 +1187,7 @@ public final class Destination: Sendable {
             resolving: while true {
                 switch resolution.next() {
                 case .inside: break resolving
-                case .outside: throw .refused("a symbolic link out of the destination: \(String(decoding: Array(copying: path.bytes), as: UTF8.self))")
+                case .outside: throw .refused("a symbolic link out of the destination: \(String(decoding: path.bytes, as: UTF8.self))")
                 case .lookUp: if let next = existingLinkTarget(resolution.resolved) { resolution.follow(next) }
                 }
             }

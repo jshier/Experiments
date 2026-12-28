@@ -3,6 +3,7 @@ import BytesTestSupport
 import CoreGraphics
 import Foundation
 import NativeArchives
+import System
 import Testing
 import Unwrap
 
@@ -129,6 +130,38 @@ import Unwrap
     }
 
     // MARK: Search
+
+    /// AppleDouble files before, after, and without the file they describe, searched for as entries arrive in batches of every size: those merged into
+    /// their file aren't matches, though they were shown until it came.
+    @Test func `a search doesn't count what's merged into other files`() async throws {
+        try await withTemporaryDirectory { directory in
+            let names = ["a/._cat.txt", "b/x.txt", "a/cat.txt", "a/b/cat.txt", "a/b/._cat.txt", "b/._cat.txt"]
+            for name in names {
+                let file = directory.appending(path: name)
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("cat\n".utf8).write(to: file)
+            }
+            // (As they're named, in this order: without the ones `tar` makes itself.)
+            try ExternalTool.run("/usr/bin/env", ["COPYFILE_DISABLE=1", "/usr/bin/tar", "-c", "-f", "Cats.tar"] + names, in: directory)
+            let archive = try await Archive.open(at: FilePath(directory.appending(path: "Cats.tar").path))
+            defer { archive.close() }
+            let catalog = try await archive.catalog()
+            #expect(catalog.count == names.count)
+            for size in 1...names.count {
+                var tree = ArchiveTree()
+                var search = TreeSearch(query: SearchQuery("CAT"), generation: 1, nodeCount: tree.nodeCount)
+                var counts: [Int] = []
+                for start in stride(from: 0, to: names.count, by: size) {
+                    let count = tree.nodeCount
+                    tree.append(CatalogBatch(catalog, range: start..<min(start + size, names.count)))
+                    search.follow(tree, grownFrom: count)
+                    counts.append(search.count)
+                }
+                #expect(search.summary(in: tree) == SearchSummary(query: "CAT", matches: 3, folder: ArchiveTree.root), "\(size): \(counts)")
+                if size == 1 { #expect(counts == [1, 1, 1, 2, 2, 3]) }
+            }
+        }
+    }
 
     @Test func `search finds names containing the query, and the folder to show them in`() async throws {
         try await withTemporaryDirectory { directory in

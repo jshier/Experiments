@@ -1,5 +1,6 @@
 import Benchmark
 import Bytes
+import BytesBenchmarking
 import BytesTestSupport
 import CReferences
 import Foundation
@@ -302,7 +303,7 @@ func lookUpHTTPFields(_ fields: HTTPFields) -> Int {
 
 let benchmarks: @Sendable () -> Void = {
     Benchmark.defaultConfiguration = .init(
-        metrics: [.wallClock, .instructions, .mallocCountTotal, .throughput],
+        metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal, .throughput],
         warmupIterations: 3,
         scalingFactor: .one,
         maxDuration: .milliseconds(500),
@@ -310,6 +311,8 @@ let benchmarks: @Sendable () -> Void = {
     )
 
     func register(_ name: String, setup: @escaping () -> Int, _ run: @escaping () -> Int) {
+        // Unsafe: captured by a `@Sendable` setup. Safe: a benchmark's setup and body run in turn, never both at once.
+        nonisolated(unsafe) let setup = setup, run = run
         Benchmark(name) { benchmark in
             for _ in benchmark.scaledIterations {
                 blackHole(run())
@@ -438,10 +441,13 @@ let benchmarks: @Sendable () -> Void = {
     registerHPACKBenchmarks()
     registerHTTP2ClientBenchmarks()
     registerHTTP3ClientBenchmarks()
+    registerClientTurnBenchmarks()
+    registerWebSocketDeflateBenchmarks()
     registerWebSocketBenchmarks()
     registerWebTransportBenchmarks()
     registerQPACKBenchmarks()
     registerStructuredFieldBenchmarks()
     registerPayloadBenchmarks()
     registerFieldValueBenchmarks()
+    BenchmarkLimit.enforce()
 }

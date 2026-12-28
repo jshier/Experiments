@@ -51,6 +51,11 @@ import Testing
             bytes[0] = pattern & 0x7F // below n
             scalars.append(bytes)
         }
+        // Around (n − 1) / 2, where the combs turn from k to n − k.
+        for offset in 0..<4 {
+            scalars.append(subtract(half(order), UInt64(offset)))
+            scalars.append(subtract(half(order, plus: 4), UInt64(offset)))
+        }
         var state: UInt64 = 0x1234_5678
         for _ in 0..<64 {
             var bytes = [UInt8](repeating: 0, count: size)
@@ -62,6 +67,18 @@ import Testing
             scalars.append(bytes)
         }
         return scalars
+    }
+
+    /// (n − 1) / 2 + `plus`, for an odd n.
+    static func half(_ order: [UInt8], plus: UInt8 = 0) -> [UInt8] {
+        var carry: UInt8 = 0
+        var result = order.map { byte in
+            defer { carry = byte << 7 }
+            return byte >> 1 | carry
+        }
+        // (No carry: both orders' halves end in a low byte below 0xFC.)
+        result[result.count - 1] += plus
+        return result
     }
 
     static func hex(_ bytes: [UInt8]) -> String { bytes.map { String(format: "%02x", $0) }.joined() }
@@ -92,13 +109,48 @@ import Testing
     /// ``ECCombBulkTests`` runs all of them.
     static var fastScalars384: [[UInt8]] {
         let near = [1, 2, 3, 4, 32, 33].map { subtract(order384, UInt64($0)) }
-        return near + [scalars384[0], scalars384[1], scalars384[70 + 70 + 383], scalars384[scalars384.count - 70],
-                       scalars384[scalars384.count - 1]]
+        let middle = (0...4).map { half(order384, plus: $0) } + (1...2).map { subtract(half(order384), $0) }
+        return near + middle + [scalars384[0], scalars384[1], scalars384[70 + 70 + 383], scalars384[scalars384.count - 70],
+                                scalars384[scalars384.count - 1]]
     }
 
     @Test func p384PublicKeysAndSharedSecretsMatchCryptoKit() throws { try Self.p384Check(Self.fastScalars384) }
 
-    /// P-384 has no comb: its public keys come from the ladder too.
+    /// Every scalar for a signed comb, `scalars` first: the edges, n − 1 and 0 (which keys refuse), the scalars whose digits are a block's
+    /// first and last entries alone (the others' at their extremes), and random ones.
+    static func combScalars(_ scalars: [[UInt8]], size: Int) -> [[UInt8]] {
+        var scalars = scalars
+        for block in 0..<((size + 2) / 3) {
+            for pattern: UInt64 in [0x00_0001, 0xFF_FFFF, 0x11_1111, 0x88_8888, 0xEE_EEEE, 0x77_7777, 0xF0_0000, 0x0F_FFFF] {
+                var bytes = [UInt8](repeating: 0, count: size)
+                for byte in 0..<3 where size - 1 - 3 * block - byte >= 0 {
+                    bytes[size - 1 - 3 * block - byte] = UInt8(truncatingIfNeeded: pattern >> UInt64(8 * byte))
+                }
+                // Below n, and not the 0 that a pattern cut off at the top leaves (`combCheck` checks 0 by itself).
+                if bytes[0] < 0xFF, bytes.contains(where: { $0 != 0 }) { scalars.append(bytes) }
+            }
+        }
+        return scalars
+    }
+
+    /// k·G by the comb against the ladder's, and that no addition in it met equal points, which the comb's formula can't add; 0 too.
+    static func combCheck(_ scalars: [[UInt8]], size: Int, _ check: (RawSpan) -> (comb: [UInt8]?, ladder: [UInt8]?, metEqualPoints: Bool)) {
+        for scalar in scalars {
+            let result = check(scalar.span.bytes)
+            #expect(result.comb != nil && result.comb == result.ladder, "\(hex(scalar))")
+            #expect(!result.metEqualPoints, "\(hex(scalar))")
+        }
+        let zero = check([UInt8](repeating: 0, count: size).span.bytes)
+        #expect(zero.comb == nil && zero.ladder == nil && !zero.metEqualPoints)
+    }
+
+    @Test func p256CombMatchesLadder() {
+        let scalars = Self.edgeScalars(order: Self.order)
+        Self.combCheck(stride(from: 0, to: scalars.count, by: 7).map { scalars[$0] }, size: 32, ECGeneratorTables.checkP256Comb)
+    }
+
+    @Test func p384CombMatchesLadder() { Self.combCheck(Self.fastScalars384, size: 48, ECGeneratorTables.checkP384Comb) }
+
     static func p384Check(_ scalars: [[UInt8]]) throws {
         let peer = try Crypto.P384.KeyAgreement.PrivateKey(rawRepresentation: Self.scalars384[Self.scalars384.count - 1])
             .publicKey
@@ -128,9 +180,17 @@ import Testing
     }
 }
 
-/// The P-384 ladder over every edge scalar (about 600: minutes in a debug build).
+/// The combs and P-384's ladder over every edge scalar (about 600 a curve: minutes in a debug build).
 @Suite(.bulk) struct ECCombBulkTests {
     @Test func p384PublicKeysAndSharedSecretsMatchCryptoKit() throws { try ECCombTests.p384Check(ECCombTests.scalars384) }
+    @Test func p256CombMatchesLadder() {
+        let scalars = ECCombTests.combScalars(ECCombTests.edgeScalars(order: ECCombTests.order), size: 32)
+        ECCombTests.combCheck(scalars, size: 32, ECGeneratorTables.checkP256Comb)
+    }
+
+    @Test func p384CombMatchesLadder() {
+        ECCombTests.combCheck(ECCombTests.combScalars(ECCombTests.scalars384, size: 48), size: 48, ECGeneratorTables.checkP384Comb)
+    }
 }
 
 extension [UInt8] {

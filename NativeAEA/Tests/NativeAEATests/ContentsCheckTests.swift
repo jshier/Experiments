@@ -195,7 +195,7 @@ import Testing
         }
     }
 
-    @Test(.timeLimit(.minutes(1))) func stopsAtManyEntriesOfAParallelWalk() async throws {
+    @Test(.ownThreads(timeLimit: .minutes(1))) func stopsAtManyEntriesOfAParallelWalk() async throws {
         let archive = try Coverage.open("tree-p1-lzfse-64k.aea")
         defer { archive.close() }
         var options = AEAReadOptions()

@@ -67,6 +67,8 @@ public struct ParallelLimits: Sendable {
     public var connectsImmediately = false
     /// Whether ``ParallelSupply/tick(_:)`` is called.
     public var ticks = false
+    /// How long a server that has ended a connection's last stream may take to allow another, beyond two round trips, in nanoseconds: then another connection is tried.
+    package var streamAllowance = HTTP3State.streamAllowance
 
     public init() {}
 }

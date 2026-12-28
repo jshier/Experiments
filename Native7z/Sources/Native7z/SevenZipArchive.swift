@@ -99,7 +99,7 @@ public struct SevenZipArchive: Sendable {
     }
 
     /// Opens the archive `parts` make, for tests: the same bytes cut anywhere, without a file for each part.
-    package init(parts: MappedParts, path: FilePath, password: String? = nil) throws(SevenZipError) {
+    public init(parts: MappedParts, path: FilePath, password: String? = nil) throws(SevenZipError) {
         self.path = path
         volumeSet = nil
         storage = try ArchiveStorage.open(parts, password: password.map(AESProperties.passwordBytes))

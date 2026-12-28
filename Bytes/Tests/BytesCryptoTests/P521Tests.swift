@@ -1,5 +1,6 @@
 import Bytes
 import BytesCrypto
+import BytesTesting
 import BytesTestSupport
 import Crypto
 import Foundation
@@ -171,6 +172,65 @@ typealias P521 = BytesCrypto.P521
         #expect(throws: BytesError.self) { _ = try P521.PrivateKey(rawRepresentation: [UInt8](repeating: 0, count: 66).span.bytes) }
     }
 
+    // MARK: Inversions
+
+    /// The safegcd inversions against Fermat's, on the field's and the scalars' edge values (0, 1, what's just below the modulus, every `bitStep`th single bit,
+    /// and values not fully reduced) and `random` random ones.
+    static func checkInversions(random: Int, bitStep: Int = 1, seed: UInt64) {
+        var generator = SplitMix64(seed: seed)
+        var values = elements
+        for bit in stride(from: 0, to: 521, by: bitStep) {
+            var single = [UInt8](repeating: 0, count: 66)
+            single[65 - bit / 8] = 1 << UInt8(bit % 8)
+            values.append(single)
+        }
+        for _ in 0..<random {
+            var bytes = (0..<66).map { _ in UInt8.random(in: 0...255, using: &generator) }
+            bytes[0] &= 1
+            values.append(bytes)
+        }
+        for value in values {
+            if let x = field(value) {
+                let fermat = x.invertedByFermat
+                #expect(x.inverted.equalMask(fermat) != 0, "\(value)⁻¹")
+                #expect(x.invertedVariableTime.equalMask(fermat) != 0, "\(value)⁻¹, variable time")
+                #expect(x.negated.inverted.equalMask(fermat.negated) != 0, "(−\(value))⁻¹")
+            }
+            if let x = P521Scalar(bigEndian: value.span.bytes) {
+                let fermat = x.invertedByFermat
+                #expect(x.inverted.equalMask(fermat) != 0, "\(value)⁻¹ mod n")
+                #expect(x.invertedVariableTime.equalMask(fermat) != 0, "\(value)⁻¹ mod n, variable time")
+            }
+        }
+    }
+
+    @Test func inversions() { Self.checkInversions(random: 20, bitStep: 13, seed: 0x521_1) }
+
+    // MARK: The comb
+
+    static let order = hex("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409")
+
+    /// k·G by the comb against the ladder's, and that no addition in it met equal points.
+    static func checkComb(_ scalars: [[UInt8]]) {
+        for scalar in scalars {
+            let check = P521Point.checkComb(scalar: scalar.span.bytes)
+            #expect(check.comb == check.ladder, "\(ECCombTests.hex(scalar))")
+            #expect(!check.metEqualPoints, "\(ECCombTests.hex(scalar))")
+        }
+    }
+
+    @Test func combMatchesLadder() {
+        let zero = P521Point.checkComb(scalar: [UInt8](repeating: 0, count: 66).span.bytes)
+        #expect(zero.comb == nil && zero.ladder == nil && !zero.metEqualPoints)
+        // 1, 2, the two around where k turns into n − k, 9 (the ladder's doubling is at n − 18), the top bit, and what's near n.
+        let small = [1, 2, 9].map { ECCombTests.bigEndian($0, size: 66) }
+        let middle = [ECCombTests.half(Self.order), ECCombTests.half(Self.order, plus: 1)]
+        let near = [1, 2, 18].map { ECCombTests.subtract(Self.order, $0) }
+        var top = [UInt8](repeating: 0, count: 66)
+        top[0] = 1
+        Self.checkComb(small + middle + near + [top, Self.elements[Self.elements.count - 1]])
+    }
+
     /// RFC 6979, A.2.7: P-521, SHA-512, "sample" and "test".
     @Test func rfc6979() throws {
         let x = hex("00FAD06DAA62BA3B25D2FB40133DA757205DE67F5BB0018FEE8C86E1B68C7E75CAA896EB32F1F47C70855836A6D16FCC1466F6D8FBEC67DB89EC0C08B0E996B83538")
@@ -317,5 +377,19 @@ typealias P521 = BytesCrypto.P521
         let at = try #require((0..<(tampered.count - name.count)).last { Array(tampered[$0..<($0 + name.count)]) == name })
         tampered[at] ^= 0x20
         #expect(Self.selfSigned(tampered) == false)
+    }
+}
+
+/// ``P521Tests``' inversions on 100,000 random values, and its comb on every edge scalar: near 0, near n, near n / 2, every bit, the recoding's extremes.
+@Suite(.bulk) struct P521BulkTests {
+    @Test func inversions() { P521Tests.checkInversions(random: 100_000, seed: 0x521_2) }
+
+    @Test func combMatchesLadder() {
+        let scalars = ECCombTests.edgeScalars(order: P521Tests.order).map { scalar in
+            // The patterns and random scalars fill all 66 bytes: 521 bits of them.
+            [scalar[0] & 1] + scalar[1...]
+        }
+        // (A few of the patterns are n or more with that: the comb takes what's below n.)
+        P521Tests.checkComb(scalars.filter { $0.lexicographicallyPrecedes(P521Tests.order) })
     }
 }

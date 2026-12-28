@@ -26,8 +26,6 @@ import Synchronization
 /// Public rather than `package`: DiskTestSupport reads it, and Xcode's builds of the app's tests don't give a package's
 /// other targets its `package` symbols (`cannot find 'DescriptorAudit' in scope`, 2026-11-23).
 public enum DescriptorAudit {
-    static let dropped = Atomic<Int>(0)
-
     /// A count of the descriptors dropped by one task and its children (one test's).
     final class Scope: Sendable {
         let dropped = Atomic<Int>(0)
@@ -35,9 +33,6 @@ public enum DescriptorAudit {
 
     /// The scope the current task counts into, if any. Read only when a descriptor was dropped (never on a normal path).
     @TaskLocal static var scope: Scope?
-
-    /// Descriptors closed at `deinit` so far, in this process.
-    public static var droppedCount: Int { dropped.load(ordering: .relaxed) }
 
     /// Runs `body` and returns how many descriptors it (and the tasks it started, which inherit the scope) dropped:
     /// tests running in parallel each count their own.
@@ -49,7 +44,6 @@ public enum DescriptorAudit {
 
     /// Records one: counted, and named on stderr in debug builds so a failing test says which.
     static func record(_ descriptor: Int32, _ kind: DescriptorKind) {
-        dropped.add(1, ordering: .relaxed)
         scope?.dropped.add(1, ordering: .relaxed)
         #if DEBUG
         let message = "Disk: \(kind) descriptor \(descriptor) was never closed (closed at deinit)\n"

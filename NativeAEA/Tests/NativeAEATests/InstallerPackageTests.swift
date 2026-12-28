@@ -250,7 +250,7 @@ enum PackageBuilder {
         // Read by a walk, and by the places it gave.
         var names: [String] = [], given: [String: [UInt8]] = [:], locations: [StreamEntryLocation] = [], current = ""
         _ = try await archive.readContents(selecting: { header, bytes in
-            names.append(String(decoding: [UInt8](copying: bytes.extracting(header.path)), as: UTF8.self))
+            names.append(String(decoding: bytes.extracting(header.path), as: UTF8.self))
             if header.kind == .file { locations.append(header.location) }
             return .read
         }, begin: { current = names[$0.index]

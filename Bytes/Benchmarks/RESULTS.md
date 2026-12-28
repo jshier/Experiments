@@ -19,6 +19,143 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2026-12-27: memory of connections, packed records, and what a handshake needs (`Bytes`, `BytesTLS`, `BytesQUIC`, `BytesSockets`, `BytesJSON`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, others building)
+
+(Others were building: instructions, allocations, and footprint count, times only say about how much.)
+
+### M1: a large `ByteBuffer`'s memory goes back to the system
+
+More than 256 KB comes from `mmap` and goes by `munmap` (`BufferMemory`); up to that it's malloc's, as before. Growing such a buffer first asks for the pages after it, and copies only when they're taken.
+
+Growing from 64 KB to 1 MB, all of it written, then dropped; 2,000 times (a C program of the same calls, `time -l`):
+
+| | Instructions | Cycles | Page reclaims | Peak footprint |
+|---|--:|--:|--:|--:|
+| malloc (before) | 797 M | 298 M | 513 | 5.3 MB |
+| `mmap`, copied to grow | 2,311 M | 836 M | 192,321 | 3.2 MB |
+| `mmap`, made longer in place | 1,617 M | 547 M | 128,320 | 3.2 MB |
+| `mmap`, `mach_vm_remap` to grow | 1,662 M | 561 M | 128,321 | 2.7 MB |
+
+To 8 MB, 250 times: 318, 991, 613, 491 M cycles. (In place worked in 750 of 1,000 growths. `mach_vm_remap` wins there, but leaves shared objects behind; not taken.)
+
+| Row | malloc | Now |
+|---|--:|--:|
+| ByteBuffer: grown from 64 KB to 1 MB and dropped, instructions | 397 K | 812 K (1,158 K when copied) |
+| the same, time | 38 µs | 83 µs (131 µs) |
+| Allocations:ByteBuffer_grown_to_1_MB | 5 | 3 |
+| ByteBuffer: 64 MB through 256 KB, instructions | 14 M | 14 M |
+
+So a buffer of a megabyte made for one message costs 45 µs more, in page faults; what's gained is its megabyte afterwards. Nothing in Bytes makes one in a loop: `Pipeline`'s buffer is 64 KB unless its
+maker says more, and is made once; the TLS sealer's are 16 and 33 KB.
+
+### M2a: a TLS sealer without buffers
+
+`TLSRecordSealer`'s 16 KB for plaintext and 33 KB for sealed records are made when something waits in them: a write that flushes into enough room never makes them. `releaseMemory()` (also `TLSClientConnection`'s, for
+its driver) gives back those that are empty. Nothing was cleared in them before, and nothing is now: the stream's bytes, sealed and not, no keys.
+
+| | Before | Now |
+|---|--:|--:|
+| A sealer's buffers, KB | 49 | 0 |
+| Allocations:TLS_client_handshake (AES-128-GCM, X25519) | 23 | 21 |
+| Allocations:TLS_client_handshake_hybrid | 24 | 22 |
+| TLS client handshake (X25519, P-256), instructions | 972 K | 968 K |
+| TLS seal 16 B (x10000), instructions | 6,566 K | 6,566 K |
+| TLS seal 40 B (x10000), instructions | 7,995 K | 7,995 K |
+| Allocations:TLS_client_records, TLS_seal_open | 0 | 0 |
+
+### M3a: `SpareBuffers`, and a batch of datagrams that lends its memory
+
+A pool with one owner, no lock: 4 buffers between one power of two and the next, 4 MB in all, the rest freed. `DatagramBatch` has its slots, headers, vectors, and times' room in one `ByteBuffer` (one malloc instead of three or
+four) and gives it to a pool, or takes it, when told. What needs room without memory makes its own; the test for it is the one `append` had already.
+
+| Row | |
+|---|--:|
+| SpareBuffers: 1000 turns of two connections (two buffers taken, written, given), instructions | 741 K |
+| Allocations:SpareBuffers | 0 |
+
+### M8: packed records
+
+| Stride, bytes | Before | Now |
+|---|--:|--:|
+| QUICStream | 336 | 288 |
+| SentPacket | 40 | 32 |
+| PeerConnectionID | 80 | 64 |
+| QUICClientConnection | 6,688 | 6,592 |
+| TLSClientConnection | 7,888 | 7,840 |
+
+(The last two stay in the same malloc block; the first by the hundred.) Instructions, before and after:
+
+| Row | Before | Now |
+|---|--:|--:|
+| QUIC client receive 1 MB AES-128-GCM | 3,936 K | 3,932 K |
+| QUIC client send 1 MB AES-128-GCM | 4,674 K | 4,661 K |
+| QUIC client receive 1000 streams at once | 2,047 K | 2,037 K |
+| QUIC client receive 1000 streams 10 at a time | 2,191 K | 2,179 K |
+| QUIC client send 1000 streams at once | 2,163 K | 2,140 K |
+| QUIC client send 1000 streams 10 at a time | 2,558 K | 2,537 K |
+| QUIC client receive 10000 datagrams | 9,421 K | 9,411 K |
+| QUIC client send 10000 datagrams | 7,877 K | 7,856 K |
+| TLS 1.2 client handshake (three processes each: its keys are random) | 946, 948, 950 K | 949, 952, 958 K |
+
+swerf's gates with the one-block `DatagramBatch`: its UDP rows need 4 fewer mallocs (18 to 14, twice) and 2 fewer (9 to 7, twice).
+### M7: what only the handshake needs goes when it's over
+
+Bytes' `HeapBlock` (`package`): a value on the heap until it's released, destroyed there first, so that what clears its own secrets has cleared them before the memory is freed.
+
+- **TLS** (`TLSHandshakeWork`, `TLSHandshakeRecords`): the configuration, the ClientHello, key shares, transcript, secrets, tickets offered, and the handshake's record keys. Gone at the end of `advance()` and `advance12()`, and after a
+  failure; with `keepsTrafficSecrets` the first stays. TLS 1.2's records are there only with a server that chose it. QUIC's `TLSClientHandshake` is the same type and shrinks with it.
+- **QUIC**: a packet space's keys and what it has received of the CRYPTO stream are in a block that `discard()` releases; its records of packets and frames (4 KB for each space that sent something) go too. The deadlines, the counts, and whether
+  there are keys stay in the space, since they're asked for every packet. The limits remembered for early data are gone once it's settled.
+
+Held by one idle connection, the structure and its heap (debug build, `malloc_zone_statistics` around its end; no streams):
+
+| | Before | Now |
+|---|--:|--:|
+| TLS 1.3 connection: structure, bytes | 7,840 | 1,872 |
+| its heap, bytes | 528–624 | 304 |
+| QUIC connection, confirmed: structure, bytes | 6,592 | 3,648 |
+| its heap, bytes | 18,144–18,240 | 6,944 |
+| QUIC connection just made: its heap, bytes | 25,632 | 29,200 |
+
+| Row (instructions, but for the allocations) | Before | Now |
+|---|--:|--:|
+| QUIC client receive 1 MB AES-128-GCM | 3,942 K | 3,949 K |
+| QUIC client send 1 MB AES-128-GCM | 4,661 K | 4,641 K |
+| QUIC client receive 1000 streams 10 at a time / at once | 2,179 K / 2,039 K | 2,169 K / 2,033 K |
+| QUIC client send 1000 streams 10 at a time / at once | 2,537 K / 2,142 K | 2,525 K / 2,134 K |
+| QUIC client receive / send 10000 datagrams | 9,413 K / 7,856 K | 9,404 K / 7,811 K |
+| TLS client handshake P-256 / RSA-2048 / hybrid | 963 K / 656 K / 1,099 K | 957 K / 657 K / 1,094 K |
+| TLS 1.2 client handshake | 951 K | 949 K |
+| HTTP/3 client: 1,000 exchanges / table | 5,640 K / 5,612 K | 5,640 K / 5,612 K |
+| Allocations:TLS_client_handshake / hybrid / TLS12 | 21 / 22 / 24 | 20 / 21 / 24 |
+
+(The blocks' allocations are made up for by the session ID and the list of extension types, which are no arrays any more.)
+
+Two things cost too much at first. Accessors that forward to a block with `_read` and `_modify` allocate their coroutine's frame wherever they aren't inlined (`swift_coroFrameAlloc`; TLS 1.2's handshake went from 24 mallocs to 30): what's
+changed often is reached through the block itself. And with the send stream and `hasSendKeys` in the block a sent megabyte took 0.54% more instructions.
+
+`SecretClearingTests.packetSpace` failed in the portable builds though no key stayed: a bitsliced cipher's round key has 16 bits of the key in 8 bytes, each spread over a nibble, so some of one key's words are in another's by chance (at an
+offset that isn't even a word's). It looks for 16 bytes now.
+
+`SecretScan --strict` found two more copies on the dead stack with the first version: in QUIC, of the server's handshake keys, from the packets opened after the connection was established and before it was confirmed (the stack is erased until
+it's confirmed now), and in TLS 1.2, of the client's key schedule, from sealing the alert of a refused Finished (erased too). What's left was there before: one word of the client's handshake protection in TLS 1.3 with AES-128
+(and words of `quic-mask` and `mlkem`, which this didn't touch).
+
+### BytesJSON's repeats
+
+One maker of long strings (`JSONEscapes.string(in:from:to:)`) for the nodes' reader and the types', and one `isBlank`. p50 instructions of the 63 rows are the same (`@JSONRecord` lines −0.4%, `Parse posts` 38 to 37 M); `Write 300 B: BytesJSON`
+and `: pieces` differ by 1–4% between runs of one binary, so what they show here (+2.3%, −4.1%) isn't this.
+
+Not kept: one function for "read it, or else in brackets, or else find the error" (`JSONReadable.init(json:)` and `JSONVisitor.visit(_:)`). `Parse 300 B: @JSONRecord` took 1.9% more with it (2,417 K to 2,464 K), whether it threw or gave its
+error back `inout`; the visitor's rows took 2.8–5.9% fewer.
+
+| Row, K instructions | Before | One function |
+|---|--:|--:|
+| Parse 300 B: @JSONRecord | 2,417 | 2,464 |
+| Parse 300 B: JSONVisitor | 3,305 | 3,213 |
+| Parse 8 KB: JSONVisitor | 2,666 | 2,558 |
+| Parse posts: JSONVisitor | 8,511 | 8,122 |
+
 ## 2026-12-27: QUIC's sending in bursts (`BytesQUIC`, `BytesSockets`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
 
 What a transfer costs beside its packets: waking up, and system calls. Measured with WebTransport uploads to quinn's server (`WebTransportComparison`).

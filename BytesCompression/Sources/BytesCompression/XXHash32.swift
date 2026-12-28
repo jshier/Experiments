@@ -13,9 +13,9 @@ internal import Bytes
 /// ```
 ///
 /// Four 32-bit lanes take 16 bytes per round, the stripes read as elements of a typed view (``XXHash64``'s way), so the
-/// loop has no bounds checks; the lanes are scalar chains, which overlap (``rounds(_:_:)``).
+/// loop has no bounds checks; the lanes are scalar chains, which overlap (`rounds`).
 @safe
-package struct XXHash32: Sendable {
+public struct XXHash32: Sendable {
     static var prime1: UInt32 { 0x9E37_79B1 }
     static var prime2: UInt32 { 0x85EB_CA77 }
     static var prime3: UInt32 { 0xC2B2_AE3D }
@@ -29,7 +29,7 @@ package struct XXHash32: Sendable {
     // SLP vectorizer grew into the rounds loop, which became one vector chain (see `rounds(_:_:)`).
     private var lane1: UInt32
     /// The seed the hash started from.
-    package let seed: UInt32
+    public let seed: UInt32
     private var lane2: UInt32
     /// Bytes hashed so far (modulo 2^32, as the hash uses it), and whether they reached a whole stripe.
     private var length: UInt32 = 0
@@ -43,7 +43,7 @@ package struct XXHash32: Sendable {
     /// Creates a hasher.
     ///
     /// - Parameter seed: The seed; the LZ4 frame format uses 0.
-    package init(seed: UInt32 = 0) {
+    public init(seed: UInt32 = 0) {
         self.seed = seed
         (lane1, lane2, lane3, lane4) = Self.startingLanes(seed)
     }
@@ -65,7 +65,7 @@ package struct XXHash32: Sendable {
     ///   - bytes: The bytes to hash.
     ///   - seed: The seed; the LZ4 frame format uses 0.
     /// - Returns: The 32-bit hash.
-    package static func hash(_ bytes: RawSpan, seed: UInt32 = 0) -> UInt32 {
+    public static func hash(_ bytes: RawSpan, seed: UInt32 = 0) -> UInt32 {
         let count = bytes.byteCount
         var hash: UInt32
         if count >= 16 {
@@ -151,7 +151,7 @@ package struct XXHash32: Sendable {
     /// Adds `bytes` to the hash.
     ///
     /// - Parameter bytes: The next bytes.
-    package mutating func update(_ bytes: RawSpan) {
+    public mutating func update(_ bytes: RawSpan) {
         let count = bytes.byteCount
         length &+= UInt32(truncatingIfNeeded: count)
         var index = 0
@@ -208,7 +208,7 @@ package struct XXHash32: Sendable {
     }
 
     /// The hash of everything added so far. Adding more afterwards continues the same hash.
-    package var digest: UInt32 {
+    public var digest: UInt32 {
         let hash = reachedStripe ? Self.converge(lanes) : seed &+ Self.prime5
         return Self.finish(hash &+ length, buffer.span.bytes.extracting(0..<bufferedCount))
     }

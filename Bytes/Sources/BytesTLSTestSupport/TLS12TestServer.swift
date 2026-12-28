@@ -3,7 +3,6 @@ package import BytesCrypto
 import BytesTestSupport
 package import BytesTLS
 import Foundation
-import Security
 
 // A TLS 1.2 server in memory, as `TestServer` is a TLS 1.3 one: its messages made one at a time, so a test can change, drop,
 // repeat, or reorder any of them.
@@ -12,9 +11,6 @@ package extension ServerIdentity {
     /// What the key signs `message` as with `scheme`: an ECDSA key with either hash, as TLS 1.2 allows; an RSA one in either
     /// padding.
     func signature(of message: [UInt8], scheme: TLSSignatureScheme) -> [UInt8] {
-        func rsaSignature(_ algorithm: SecKeyAlgorithm) -> [UInt8] {
-            [UInt8](SecKeyCreateSignature(Self.rsaKey, algorithm, Data(message) as CFData, nil)! as Data)
-        }
         func ecdsaSignature<H: HashFunction>(_ digest: [UInt8], _ hash: H.Type) -> [UInt8] {
             p256?.signature(digest: digest.span.bytes, hashedWith: hash).derRepresentation
                 ?? p384?.signature(digest: digest.span.bytes, hashedWith: hash).derRepresentation
@@ -25,12 +21,12 @@ package extension ServerIdentity {
         case .ecdsaP384SHA384: ecdsaSignature(SHA384.hash(message.span.bytes).bytes, SHA384.self)
         case .ecdsaP521SHA512: ecdsaSignature(SHA512.hash(message.span.bytes).bytes, SHA512.self)
         case .ed25519: ed25519!.signature(for: message.span.bytes).bytes
-        case .rsaPSSSHA256, .rsaPSSKeySHA256: rsaSignature(.rsaSignatureMessagePSSSHA256)
-        case .rsaPSSSHA384, .rsaPSSKeySHA384: rsaSignature(.rsaSignatureMessagePSSSHA384)
-        case .rsaPSSSHA512, .rsaPSSKeySHA512: rsaSignature(.rsaSignatureMessagePSSSHA512)
-        case .rsaPKCS1SHA256: rsaSignature(.rsaSignatureMessagePKCS1v15SHA256)
-        case .rsaPKCS1SHA384: rsaSignature(.rsaSignatureMessagePKCS1v15SHA384)
-        case .rsaPKCS1SHA512: rsaSignature(.rsaSignatureMessagePKCS1v15SHA512)
+        case .rsaPSSSHA256, .rsaPSSKeySHA256: RSAReference.signature(of: message, .pss, .sha256)
+        case .rsaPSSSHA384, .rsaPSSKeySHA384: RSAReference.signature(of: message, .pss, .sha384)
+        case .rsaPSSSHA512, .rsaPSSKeySHA512: RSAReference.signature(of: message, .pss, .sha512)
+        case .rsaPKCS1SHA256: RSAReference.signature(of: message, .pkcs1, .sha256)
+        case .rsaPKCS1SHA384: RSAReference.signature(of: message, .pkcs1, .sha384)
+        case .rsaPKCS1SHA512: RSAReference.signature(of: message, .pkcs1, .sha512)
         }
     }
 

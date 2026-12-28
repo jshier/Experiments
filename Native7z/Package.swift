@@ -23,18 +23,10 @@ let package = Package(
     products: [
         .library(name: "Native7z", targets: ["Native7z"]),
     ],
-    // `SyscallCounting` turns on Disk's trait of that name: the benchmarks then report Disk's file system calls.
-    traits: [
-        .trait(name: "SyscallCounting", description: "Count Disk's file system calls (the benchmarks' `Disk syscalls` metric)."),
-        .default(enabledTraits: []),
-    ],
     dependencies: [
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
-        // `BenchmarkLimit`: five seconds a benchmark, setup included.
-        .package(path: "../BytesBenchmarking"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
-        .package(path: "../Disk", traits: [.trait(name: "SyscallCounting", condition: .when(traits: ["SyscallCounting"]))]),
+        .package(path: "../Disk"),
     ],
     targets: [
         .target(
@@ -71,27 +63,14 @@ let package = Package(
             ],
             // The generator and its notes (the archives are in TestData/native7z-formats).
             exclude: ["Fixtures"],
-            swiftSettings: testSettings
+            // Extern: `pthread_getattr_np`, which glibc's module doesn't show (`KeyResidueTests`).
+            swiftSettings: testSettings + [.enableExperimentalFeature("Extern")]
         ),
         // Native7z as a program, timed against `7zz` (`./compare`).
         .executableTarget(
             name: "SevenZipDriver",
             dependencies: ["Native7z", .product(name: "Disk", package: "Disk")],
             swiftSettings: [.swiftLanguageMode(.v6), .enableUpcomingFeature("NonisolatedNonsendingByDefault")]
-        ),
-        .executableTarget(
-            name: "Native7zBenchmarks",
-            dependencies: [
-                "Native7z",
-                .product(name: "Disk", package: "Disk"),
-                .product(name: "BytesAsync", package: "Bytes"),
-                .product(name: "BytesTestSupport", package: "Bytes"),
-                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
-                .product(name: "Benchmark", package: "benchmark"),
-            ],
-            path: "Benchmarks/Native7zBenchmarks",
-            swiftSettings: [.swiftLanguageMode(.v6), .enableUpcomingFeature("NonisolatedNonsendingByDefault")],
-            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
     ]
 )

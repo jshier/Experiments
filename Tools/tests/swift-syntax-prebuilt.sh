@@ -28,6 +28,13 @@ check "flags --xcode" "$("$tool" flags --xcode)" \
     "-IDEPackagePrebuiltsDownloadURL=file://$work/store -IDEPackagePrebuiltsRootCert=$work/store/signing/root.cer"
 "$tool" status > /dev/null
 check "status with one" "$?" 0
+export SWIFT_SYNTAX_PREBUILTS_OFFICIAL="file://$work/official"
+check "swift.org without one" "$("$tool" status | grep '^swift.org')" "swift.org	swift-syntax 604.0.0	none"
+mkdir -p "$work/official/swift-syntax/604.0.0"
+echo '{}' > "$work/official/swift-syntax/604.0.0/$name.json"
+check "swift.org with one" "$("$tool" status | grep '^swift.org')" "swift.org	swift-syntax 604.0.0	has one: Tools/swift-syntax-prebuilt uninstall"
+export SWIFT_SYNTAX_PREBUILTS_OFFICIAL="http://127.0.0.1:1"
+check "swift.org unreachable" "$("$tool" status | grep '^swift.org')" "swift.org	swift-syntax 604.0.0	unknown (unreachable)"
 for arguments in "" "frobnicate" "flags --json" "build --version 604" "build --arch"; do
     # shellcheck disable=SC2086 # Split on purpose.
     "$tool" $arguments > /dev/null 2>&1

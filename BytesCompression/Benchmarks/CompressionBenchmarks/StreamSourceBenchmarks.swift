@@ -240,7 +240,7 @@ extension StreamSourceFixtures {
     /// up to 100 samples.
     static func timing(megabytes: Int) -> Benchmark.Configuration {
         .init(
-            metrics: [.wallClock, .instructions, .throughput, .cpuTotal, .syscalls, .contextSwitches],
+            metrics: [.wallClock, .instructions, .cycles, .throughput, .cpuTotal, .syscalls, .contextSwitches],
             warmupIterations: 0,
             scalingFactor: .one,
             maxDuration: .seconds(1),

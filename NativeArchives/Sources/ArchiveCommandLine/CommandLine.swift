@@ -50,7 +50,7 @@ package enum Console {
 
     /// Writes `bytes` at once to standard output, or standard error, whatever the current task's ``place``.
     static func write(_ bytes: RawSpan, toError: Bool) {
-        if toError { ProgressBoard.note(String(decoding: [UInt8](copying: bytes), as: UTF8.self)) } else { write(output: bytes) }
+        if toError { ProgressBoard.note(String(decoding: bytes, as: UTF8.self)) } else { write(output: bytes) }
     }
 
     /// Runs `handler` once, when a write to standard output first fails (from whichever thread wrote).

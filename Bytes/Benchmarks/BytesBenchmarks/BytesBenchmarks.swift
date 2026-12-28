@@ -14,6 +14,9 @@ func register<F, R>(
     _ name: String, configuration: Benchmark.Configuration? = nil, _ fixture: Lazy<F>,
     check: @escaping (F, R) -> Bool = { _, _ in true }, _ run: @escaping (F) throws -> R
 ) {
+    // Unsafe: captured by `setup`, which must be `@Sendable`. Safe: package-benchmark runs a benchmark's setup and then its body, never both at once, so a
+    // buffer that they share is used by one at a time.
+    nonisolated(unsafe) let run = run, check = check
     Benchmark(name, configuration: configuration ?? Benchmark.defaultConfiguration) { benchmark in
         let fixture = fixture.value
         for _ in benchmark.scaledIterations {
@@ -42,7 +45,7 @@ let benchmarks: @Sendable () -> Void = {
     // Up to 1,000 samples in 200 ms: operations under 0.2 ms get all 1,000, a 10 ms one 20. No malloc counting in
     // timed runs (the interposer costs every allocation time): the `Allocations:` gates count them.
     Benchmark.defaultConfiguration = .init(
-        metrics: [.wallClock, .instructions, .throughput],
+        metrics: [.wallClock, .instructions, .cycles, .throughput],
         warmupIterations: 1,
         scalingFactor: .one,
         maxDuration: .milliseconds(200),
@@ -178,13 +181,16 @@ let benchmarks: @Sendable () -> Void = {
             blackHole(BytesReader(haystack.span).lastByteOffset(of: searchSignature))
         }),
         ("ByteBuffer: 64 MB through 256 KB", { blackHole(streamThroughByteBuffer(byteBufferFixture.value)) }),
+        ("SpareBuffers", { blackHole(takeAndGiveBuffers(byteBufferFixture.value)) }),
     ] + runsAndCopiesWorkloads().map { workload in
         (workload.name, { blackHole(workload.run()) })
     } + maskingWorkloads())
 
-    // The limit's own check (Tools/tests/benchmark-limit.sh): one that never gets past its setup.
-    if ProcessInfo.processInfo.environment["BENCHMARK_LIMIT_CHECK"] != nil {
+    // The limit's own check (Tools/tests/benchmark-limit.sh): one that never gets past its setup, and has 5 seconds, or as many as the variable says.
+    var inherentlyLong: [String: UInt32] = [:]
+    if let check = ProcessInfo.processInfo.environment["BENCHMARK_LIMIT_CHECK"] {
         Benchmark("LimitCheck") { _ in } setup: { while true { pause() } }
+        if let seconds = UInt32(check), seconds > 5 { inherentlyLong["LimitCheck"] = seconds }
     }
-    BenchmarkLimit.enforce()
+    BenchmarkLimit.enforce(inherentlyLong: inherentlyLong)
 }

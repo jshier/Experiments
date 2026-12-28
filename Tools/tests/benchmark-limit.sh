@@ -4,8 +4,8 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 root=$(dirname "$(dirname "$here")")
-program="$root/Bytes/.build/release/BytesBenchmarks"
-[ -x "$program" ] || { echo "skipped: no $program (swift build -c release --product BytesBenchmarks in Bytes)"; exit 0; }
+program="$root/Bytes/Benchmarks/.build/release/BytesBenchmarks"
+[ -x "$program" ] || { echo "skipped: no $program (swift build -c release --product BytesBenchmarks in Bytes/Benchmarks)"; exit 0; }
 failed=0
 
 # One stopped: exit 1, the message on standard error, between 4 and 8 seconds.
@@ -17,6 +17,18 @@ if [ "$code" = 1 ] && [[ "$message" == *"Benchmark 'LimitCheck' was still runnin
     echo "ok: a stuck benchmark is stopped and named after $took s"
 else
     echo "FAIL: a stuck benchmark: exit $code after $took s, said: $message"
+    failed=1
+fi
+
+# One that's named as inherently long has the time it's given, and no more.
+started=$(date +%s)
+message=$(BENCHMARK_LIMIT_CHECK=7 gtimeout 30 "$program" --filter LimitCheck 2>&1 > /dev/null)
+code=$?
+took=$(($(date +%s) - started))
+if [ "$code" = 1 ] && [[ "$message" == *"Benchmark 'LimitCheck' was still running after 7 seconds"* ]] && [ "$took" -ge 6 ] && [ "$took" -le 10 ]; then
+    echo "ok: an inherently long one is stopped after the $took s it has"
+else
+    echo "FAIL: an inherently long benchmark: exit $code after $took s, said: $message"
     failed=1
 fi
 

@@ -19,9 +19,6 @@ let package = Package(
         // The command-line tool is `unwrap`, in ../NativeArchives (every format, on the archive layer).
     ],
     dependencies: [
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
-        // `BenchmarkLimit`: five seconds a benchmark, setup included.
-        .package(path: "../BytesBenchmarking"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
         .package(path: "../Disk"),
@@ -77,28 +74,6 @@ let package = Package(
                 .swiftLanguageMode(.v6), .enableExperimentalFeature("Lifetimes"),
                 .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
             ]
-        ),
-        .executableTarget(
-            name: "NativeAEABenchmarks",
-            dependencies: [
-                "NativeAEA",
-                // `ExtractionProgress`, for the progress benchmark.
-                .product(name: "Disk", package: "Disk"),
-                // The segment benchmarks' decoders: BytesCompression's, and Compression's as the reference.
-                .product(name: "Bytes", package: "Bytes"),
-                .product(name: "BytesAsync", package: "Bytes"),
-                .product(name: "BytesCompression", package: "BytesCompression"),
-                .product(name: "BytesReferenceCodecs", package: "BytesCompression"),
-                .product(name: "BytesTestSupport", package: "Bytes"),
-                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
-                .product(name: "Benchmark", package: "benchmark"),
-            ],
-            path: "Benchmarks/NativeAEABenchmarks",
-            swiftSettings: [
-                .swiftLanguageMode(.v6), .enableExperimentalFeature("Lifetimes"),
-                .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
-            ],
-            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
     ]
 )

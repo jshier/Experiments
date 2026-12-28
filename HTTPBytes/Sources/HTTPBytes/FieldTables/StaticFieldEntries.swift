@@ -1,4 +1,4 @@
-// HPACK's and QPACK's static tables (RFC 7541 Appendix A, RFC 9204 Appendix A), by address, in coder-owned memory.
+// HPACK's and QPACK's static tables (RFC 7541 Appendix A, RFC 9204 Appendix A), by address, in memory made once for all coders.
 
 /// A static table entry by address: its name's and value's bytes (constant data that lives forever) and lengths, and
 /// its name's ``HTTPFieldName/index``.
@@ -24,11 +24,14 @@ package struct StaticFieldEntry {
 /// lengths, and, for the encoders, a known name's first static index by its ``HTTPFieldName/index`` and the next index
 /// with the same name.
 ///
-/// Built when a coder is made, from the generated tables, into memory the coder owns: read through the tables'
-/// accessors and `HTTPFieldName.lowercaseBytes`, the same per field cost two cross-module calls (the statics' addressors
-/// and the name getter: `Tools/calls` on the first HPACK decoder).
+/// Built when the first coder is made, from the generated tables, into memory that's never freed. Each coder keeps the
+/// addresses, so that nothing it does per field asks whether they're there: read through the tables' accessors and
+/// `HTTPFieldName.lowercaseBytes`, the same per field cost two cross-module calls (the statics' addressors and the name
+/// getter: `Tools/calls` on the first HPACK decoder).
+///
+/// Unchecked `Sendable`: nothing writes to the memory once it's made.
 @safe @usableFromInline
-package struct StaticFieldEntries: ~Copyable {
+package struct StaticFieldEntries: BitwiseCopyable, @unchecked Sendable {
     /// The entries by the table's own index (HPACK's from 1, entry 0 a copy of entry 1; QPACK's from 0).
     @usableFromInline package let entries: UnsafeMutablePointer<StaticFieldEntry>
     /// Per ``HTTPFieldName/index`` (256 slots), the name's first static index, or `noIndex`.
@@ -40,10 +43,8 @@ package struct StaticFieldEntries: ~Copyable {
     /// `indexByName`'s and `nextWithName`'s "none": 0 for HPACK (whose index 0 is never an entry), 0xFF for QPACK.
     @usableFromInline package let noIndex: UInt8
 
-    /// HPACK's table (RFC 7541 Appendix A): entries 1–61.
-    @inlinable
-    package static func hpack() -> StaticFieldEntries {
-        // Unsafe: the description hands out addresses of constant data (string literals), which live forever.
+    /// HPACK's table (RFC 7541 Appendix A): entries 1–61. To be read when a coder is made, not per field.
+    @usableFromInline package static let hpack: StaticFieldEntries = // Unsafe: the description hands out addresses of constant data (string literals), which live forever.
         unsafe StaticFieldEntries(slots: 62, noIndex: 0) { index in
             let entryIndex = Swift.max(index, 1)
             let start = Int(HPACKStaticTable.valueOffsets[entryIndex &- 1])
@@ -52,28 +53,23 @@ package struct StaticFieldEntries: ~Copyable {
             let value = unsafe UnsafeRawPointer(HPACKStaticTable.values.utf8Start + start)
             return unsafe (HPACKStaticTable.names[entryIndex &- 1], value, end &- start, index > 0)
         }
-    }
 
-    /// QPACK's table (RFC 9204 Appendix A): entries 0–98.
-    @inlinable
-    package static func qpack() -> StaticFieldEntries {
-        // Unsafe: as in `hpack()`.
+    /// QPACK's table (RFC 9204 Appendix A): entries 0–98. To be read when a coder is made, not per field.
+    @usableFromInline package static let qpack: StaticFieldEntries = // Unsafe: as in `hpack`.
         unsafe StaticFieldEntries(slots: 99, noIndex: 0xFF) { index in
             let start = Int(QPACKStaticTable.valueOffsets[index])
             let end = Int(QPACKStaticTable.valueOffsets[index &+ 1])
-            // Unsafe: as in `hpack()`.
+            // Unsafe: as in `hpack`.
             let value = unsafe UnsafeRawPointer(QPACKStaticTable.values.utf8Start + start)
             return unsafe (QPACKStaticTable.names[index], value, end &- start, true)
         }
-    }
 
     /// A table of `slots` entries, each described by `describe` (its known name, value address and length, and whether
     /// it's a real entry the name indexes should list).
-    @inlinable
-    init(slots: Int, noIndex: UInt8, _ describe: (Int) -> (UInt8, UnsafeRawPointer, Int, Bool)) {
+    private init(slots: Int, noIndex: UInt8, _ describe: (Int) -> (UInt8, UnsafeRawPointer, Int, Bool)) {
         self.slots = slots
         self.noIndex = noIndex
-        // Unsafe: allocations owned by this value, freed in `deinit`, every slot initialized here.
+        // Unsafe: allocations that are never freed (two tables a process), every slot initialized here.
         unsafe entries = UnsafeMutablePointer<StaticFieldEntry>.allocate(capacity: slots)
         unsafe indexByName = UnsafeMutablePointer<UInt8>.allocate(capacity: 256)
         unsafe nextWithName = UnsafeMutablePointer<UInt8>.allocate(capacity: slots)
@@ -99,13 +95,6 @@ package struct StaticFieldEntries: ~Copyable {
             }
             lastByName[Int(known)] = UInt8(index)
         }
-    }
-
-    deinit {
-        // Unsafe: frees this value's own allocations (it's noncopyable; the entries are plain values).
-        unsafe entries.deallocate()
-        unsafe indexByName.deallocate()
-        unsafe nextWithName.deallocate()
     }
 
     /// Entry `index` (the caller checks it's below the table's slot count).

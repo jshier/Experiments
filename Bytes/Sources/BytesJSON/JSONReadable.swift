@@ -587,18 +587,7 @@ extension JSONScanner {
     @usableFromInline @inline(never)
     func makeLongString(from start: Int, to end: Int, hasEscapes: Bool) -> String {
         guard hasEscapes else { return text.extracting(start..<end).string(isASCII: isASCII) }
-        let capacity = end &- start &+ JSONEscapes.slack
-        guard capacity <= 1024 else {
-            // Unsafe: writes through a pointer. Safe: into the room that `unescape` asks for, and it says how much it wrote.
-            return String(unsafeUninitializedCapacity: capacity) { room in
-                unsafe JSONEscapes.unescape(text, from: start, to: end, into: UnsafeMutableRawPointer(room.baseAddress.unsafelyUnwrapped))
-            }
-        }
-        return withUnsafeTemporaryAllocation(byteCount: 1024, alignment: 16) { room in
-            // Unsafe: as above, and a span over what was written. Safe: it has the room, and nothing keeps the span.
-            let place = unsafe room.baseAddress.unsafelyUnwrapped, count = unsafe JSONEscapes.unescape(text, from: start, to: end, into: place)
-            return unsafe RawSpan(_unsafeStart: UnsafeRawPointer(place), byteCount: count).string(isASCII: false)
-        }
+        return JSONEscapes.string(in: text, from: start, to: end)
     }
 }
 

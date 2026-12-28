@@ -5,7 +5,7 @@ import NativeISO8601
 let benchmarks: @Sendable () -> Void = {
     // Each iteration parses 1,000 timestamps; results are reported per parse.
     Benchmark.defaultConfiguration = .init(
-        metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .throughput],
+        metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .throughput],
         warmupIterations: 10,
         scalingFactor: .kilo,
         maxDuration: .seconds(2),

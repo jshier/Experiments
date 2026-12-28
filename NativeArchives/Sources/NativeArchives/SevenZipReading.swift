@@ -60,7 +60,7 @@ struct SevenZipReading: ArchiveReading {
             if error.isPasswordFailure, !archive.needsPassword { throw .credential(CredentialRequest(kind: .password, isRetry: true)) }
             throw .sevenZip(error)
         }
-        var summary = ArchiveSummary(report: result.report, failures: result.failures.map { ArchiveFailure(path: $0.path.string, error: .sevenZip($0.error)) })
+        var summary = ArchiveSummary(result) { .sevenZip($0) }
         summary.unmatched = chosen?.unmatched ?? []
         return summary
     }

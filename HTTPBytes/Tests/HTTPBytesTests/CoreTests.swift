@@ -164,6 +164,26 @@ func text(_ span: RawSpan) -> String {
         #expect(store.count == 1 && store.flags(at: 0) == 0)
     }
 
+    /// Strings are what their bytes are.
+    @Test func fieldsFromStrings() throws {
+        var store = HTTPFieldStore(), expected = HTTPFieldStore()
+        try store.append(name: "Accept", value: "*/*")
+        try store.append(name: "x-\(1)", value: "grüße", flags: HTTPFieldStore.neverIndexed)
+        try store.append(.userAgent, value: "a")
+        try expected.append(name: bytes("Accept").span.bytes, value: bytes("*/*").span.bytes)
+        try expected.append(name: bytes("x-1").span.bytes, value: bytes("grüße").span.bytes, flags: HTTPFieldStore.neverIndexed)
+        try expected.append(.userAgent, value: bytes("a").span.bytes)
+        #expect(store.count == 3)
+        for index in 0..<3 {
+            #expect([UInt8](copying: store.field(at: index).name) == [UInt8](copying: expected.field(at: index).name))
+            #expect([UInt8](copying: store.field(at: index).value) == [UInt8](copying: expected.field(at: index).value))
+            #expect(store.field(at: index).knownName == expected.field(at: index).knownName && store.flags(at: index) == expected.flags(at: index))
+        }
+        #expect(throws: HTTPFieldError.invalidName) { try store.append(name: "a b", value: "a") }
+        #expect(throws: HTTPFieldError.invalidValue) { try store.append(name: "a", value: "a\r\nb") }
+        #expect(store.count == 3)
+    }
+
     @Test func invalidFieldsAreRejected() {
         var store = HTTPFieldStore()
         #expect(throws: HTTPFieldError.invalidName) { try store.append(name: bytes("").span.bytes, value: bytes("a").span.bytes) }

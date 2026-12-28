@@ -106,6 +106,13 @@ final class HTTP3Tunnel {
         return end != nil || hasUnread
     }
 
+    /// See ``WebSocketClient/restsAfterTurn()``.
+    func restsAfterTurn() -> Bool {
+        state.session.restingTime = 0
+        _ = tick()
+        return state.session.isAtRest
+    }
+
     /// Sends what waits, and takes a batch of datagrams.
     ///
     /// - Returns: Whether there were any.
@@ -130,8 +137,7 @@ final class HTTP3Tunnel {
 
     /// The server broke HTTP/3's rules.
     private func fail(_ error: HTTP3Error) {
-        let code = switch error { case let .connection(code), let .stream(code): code }
-        state.session.quic.close(code: code.rawValue, now: now())
+        state.session.quic.close(code: error.code.rawValue, now: now())
         state.session.sendReady()
         fail(EPROTO)
     }
@@ -162,15 +168,15 @@ final class HTTP3Tunnel {
         read(id, isFinished: isFinished, into: &nothing)
     }
 
-    /// Reads all there is on a stream.
-    private func read(_ id: QUICStreamID, isFinished: Bool, into buffer: inout ByteBuffer) {
-        while end == nil {
+    /// Reads all there is on a stream, or of its answer only.
+    private func read(_ id: QUICStreamID, isFinished: Bool, into buffer: inout ByteBuffer, upToAnswer: Bool = false) {
+        while end == nil, !upToAnswer || !answer.isWhole {
             let result = Self.readEvent(&state.connection, state.session.quic, id, isFinished: isFinished, stream, &answer, into: &buffer)
             if result.consumed > 0 { state.session.quic.consume(result.consumed, from: id) }
             switch result.step {
             case .more: break
             case .end: end = 0
-            case let .needsMore(isEnd): if isEnd || result.consumed == 0 || state.session.quic.readableByteCount(of: id) == 0 { return }
+            case let .needsMore(isEnd): if !state.session.quic.hasMore(of: id, afterConsuming: result.consumed, isEnd: isEnd) { return }
             case let .stop(id, code): state.session.quic.stopReceiving(QUICStreamID(rawValue: id.rawValue), code: code.rawValue)
             case let .reset(code):
                 state.session.quic.cancel(stream, code: code.rawValue)
@@ -193,8 +199,7 @@ final class HTTP3Tunnel {
         _ http3: inout HTTP3ClientConnection, _ quic: borrowing QUICClientConnection, _ id: QUICStreamID, isFinished: Bool, _ stream: QUICStreamID, _ answer: inout Answer,
         into buffer: inout ByteBuffer
     ) -> (consumed: Int, step: Step) {
-        // (The bytes are in a ring: the stream ends after the last of its two pieces.)
-        let isEnd = isFinished && quic.readableBytes(of: id).byteCount == quic.readableByteCount(of: id), ours = HTTP3StreamID(stream.rawValue)
+        let isEnd = quic.isLastPiece(of: id, isFinished: isFinished), ours = HTTP3StreamID(stream.rawValue)
         var consumed = 0
         do throws(HTTP3Error) {
             switch try http3.next(in: quic.readableBytes(of: id), isFinished: isEnd, on: HTTP3StreamID(id.rawValue), consumed: &consumed) {
@@ -263,23 +268,12 @@ final class HTTP3Tunnel {
     /// - Returns: How many of those it took.
     private static func writeSegments(_ state: HTTP3State, _ head: RawSpan, _ body: RawSpan) -> Int {
         var position = 0
-        while let (stream, written) = writeSegment(state.connection, head, body, from: position, to: &state.session.quic) {
+        while let (stream, written, _) = state.connection.giveSegment(
+            head.extracting(droppingFirst: Swift.min(position, head.byteCount)), body.extracting(droppingFirst: Swift.max(0, position &- head.byteCount)), to: &state.session.quic
+        ) {
             position &+= state.connection.didSend(written, on: stream)
         }
         return position
-    }
-
-    private static func writeSegment(
-        _ http3: borrowing HTTP3ClientConnection, _ head: RawSpan, _ body: RawSpan, from position: Int, to quic: inout QUICClientConnection
-    ) -> (stream: HTTP3StreamID, written: Int)? {
-        guard let segment = http3.nextSegment else { return nil }
-        let id = QUICStreamID(rawValue: segment.stream.rawValue), fromHead = Swift.min(position, head.byteCount)
-        let first = head.extracting(droppingFirst: fromHead).extracting(first: segment.bodyByteCount)
-        let second = body.extracting(droppingFirst: Swift.min(position &- fromHead, body.byteCount)).extracting(first: segment.bodyByteCount &- first.byteCount)
-        var written = segment.bytes.byteCount > 0 ? quic.write(segment.bytes, to: id) : 0
-        if written == segment.bytes.byteCount, first.byteCount > 0 { written &+= quic.write(first, to: id) }
-        if written == segment.bytes.byteCount &+ first.byteCount, second.byteCount > 0 { written &+= quic.write(second, to: id) }
-        return (segment.stream, written)
     }
 
     // MARK: The answer
@@ -290,14 +284,7 @@ final class HTTP3Tunnel {
         // (What comes right after the answer stays where it is.)
         while true {
             readEvents()
-            while !answer.isWhole, end == nil {
-                let result = Self.readEvent(&state.connection, state.session.quic, stream, isFinished: isFinished, stream, &answer, into: &nothing)
-                if result.consumed > 0 { state.session.quic.consume(result.consumed, from: stream) }
-                if case let .failed(error) = result.step { fail(error) }
-                if case .reset = result.step { fail(ECONNRESET) }
-                if case .end = result.step { end = 0 }
-                if case .needsMore = result.step { break }
-            }
+            read(stream, isFinished: isFinished, into: &nothing, upToAnswer: true)
             if answer.isWhole { return }
             guard end == nil, ending == nil else { throw .cut }
             if !deadline.isNone, now() >= deadline.time { throw .timedOut }

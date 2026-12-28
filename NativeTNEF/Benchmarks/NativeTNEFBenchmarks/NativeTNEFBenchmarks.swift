@@ -46,7 +46,7 @@ enum Samples {
 // registration does no work. Every row stops at 5 s.
 let benchmarks: @Sendable () -> Void = {
     Benchmark.defaultConfiguration = .init(
-        metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident], warmupIterations: 1, scalingFactor: .one,
+        metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .peakMemoryResident], warmupIterations: 1, scalingFactor: .one,
         maxDuration: .seconds(2), maxIterations: 50
     )
 
@@ -72,7 +72,7 @@ let benchmarks: @Sendable () -> Void = {
         Benchmark(
             "Extract-\(count)-one-writer",
             configuration: .init(
-                metrics: [.wallClock, .instructions, .mallocCountTotal, .syscalls], maxIterations: 10,
+                metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal, .syscalls], maxIterations: 10,
                 thresholds: [.mallocCountTotal: .init(absolute: [.p90: 8]), .syscalls: .init(absolute: [.p90: 40])]
             )
         ) { benchmark in

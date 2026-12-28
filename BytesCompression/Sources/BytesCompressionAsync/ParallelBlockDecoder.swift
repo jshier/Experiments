@@ -637,7 +637,7 @@ public final class ParallelBlockDecoder<Stage: BlockStage>: OrderedBlockSource, 
     /// A `pbz` stream in the stage's input, `file` (its 12-byte header first), its blocks of at most `blockSize` raw
     /// bytes compressed with `compression`, decoded into a pool of its own.
     ///
-    /// Its block headers are read here, up front, when there are at most ``describedBlockLimit`` (a `.xip`'s 620 take
+    /// Its block headers are read here, up front, when there are at most `describedBlockLimit` (a `.xip`'s 620 take
     /// about a millisecond): the stream then runs as an indexed one, its end known, so its last blocks are claimed
     /// largest first as an indexed stream's are (about 50 ms of verifying Xcode's `.xip` on 32 cores: its slowest last
     /// blocks finished alone). A stream with more blocks, or whose framing or reading fails, has a producer read the

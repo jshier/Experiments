@@ -43,7 +43,7 @@ let benchmarks: @Sendable () -> Void = {
     // The principles slides' examples, one file each (PrinciplesA.swift: principles 1 to 5; PrinciplesB.swift: 6 to 10).
     registerPrinciplesA()
     registerPrinciplesB()
-    let metrics: [BenchmarkMetric] = [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .throughput]
+    let metrics: [BenchmarkMetric] = [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .throughput]
     func configuration(scale: BenchmarkScalingFactor = .one, iterations: Int = 500) -> Benchmark.Configuration {
         .init(metrics: metrics, warmupIterations: 3, scalingFactor: scale, maxDuration: .seconds(1), maxIterations: iterations)
     }

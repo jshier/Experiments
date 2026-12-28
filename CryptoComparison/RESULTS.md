@@ -6,7 +6,7 @@ baseline as one line per row with `Tools/bench-table CryptoComparison --pivot By
 (the last column is Bytes ÷ the best other: below 1 is a win).
 
 ```sh
-Tools/test-data fetch swift-crypto-boring     # swift-crypto 5.2.0 patched onto BoringSSL (once)
+Tools/test-data fetch swift-crypto-boring     # swift-crypto 5.4.0 patched onto BoringSSL (once)
 CryptoComparison/bench baseline update NAME --no-progress                 # optimized Bytes, BoringSSL's assembly
 CryptoComparison/bench portable --reference noasm baseline update NAME …  # portable Bytes, BoringSSL's portable C
 CryptoComparison/bench check-references                                   # swift-crypto calls no Apple crypto
@@ -29,7 +29,7 @@ them (M1 Max):
   more than any competitor's. Instructions are a target only against Bytes' own earlier builds, and a diagnostic across
   libraries (SHA-224: fewer instructions, slower). Where a hardware unit bounds every implementation, equal is the
   ceiling, shown with `Tools/counters`, not assumed. A row without a competitor isn't counted as won.
-- **The reference is test data**: `Tools/test-data`'s `swift-crypto-boring`, swift-crypto 5.2.0 patched (BoringSSL
+- **The reference is test data**: `Tools/test-data`'s `swift-crypto-boring`, swift-crypto 5.4.0 (5.2.0 until 2026-12-27) patched (BoringSSL
   linked on Darwin; the `canImport(CryptoKit)` and `canImport(CommonCrypto)` gates behind `CRYPTO_FORCE_BORINGSSL`;
   `CCryptoBoringSSL` a product; a `NoAsm` trait defining `OPENSSL_NO_ASM`). Unpatched, `Crypto` re-exports CryptoKit
   on Darwin, and its PBKDF2 used CommonCrypto and refuses under 210,000 rounds (the rows use `unsafeUncheckedRounds:`).
@@ -1357,3 +1357,53 @@ public operation the same.
   check takes two products, not a table.
 - *Rejected*: windows of 6 bits (+2.7% cycles for 2048 bits, −0.15% for 4096); the constants through a span's pointer (copies the 640-byte table in each call); padding that rewrites the whole block
   (HMAC-SHA-256 3% slower); wide digest stores for SHA-1 and SHA-256 (HMAC 4%, HKDF 6% slower); Karatsuba, by arithmetic only (a 32-limb square is about 574 cycles, three of 16 limbs and their sums over 600).
+
+## 2026-12-27: swift-crypto 5.4.0, whose BoringSSL has a new P-384
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, no other builds running. The reference went from swift-crypto 5.2.0 (BoringSSL 0226f30) to 5.4.0 (d6467d0). The old BoringSSL's times are
+`cmp-round2-optimized`'s, on the same Mac model; the P-256 rows, which didn't change, show that the two compare (39, 16, 42 µs in both). p50, µs:
+
+| | BoringSSL, 5.2.0 | BoringSSL, 5.4.0 | Bytes | CryptoKit | Bytes ÷ best other | Cycles, BoringSSL | Cycles, Bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| P-384 key generation | 347 | 26 | 160 | 959 | **6.15** | 81 K | 516 K |
+| P-384 public key from private | 339 | 25 | 164 | 326 | **6.56** | 80 K | 514 K |
+| P-384 sign digest | 364 | 29 | 179 | 328 | **6.17** | 93 K | 576 K |
+| P-384 ECDH | 347 | 124 | 160 | 317 | **1.29** | 399 K | 514 K |
+| P-384 verify digest | 364 | 145 | 154 | 313 | 1.06 | 454 K | 483 K |
+| P-256 sign digest | 16 | 16 | 12 | 122 | 0.75 | | |
+| P-256 ECDH, verify digest | 39, 42 | 39, 42 | 39, 42 | 117, 112 | 1.00, ties | | |
+
+**P-384 was ours in every row, and isn't in any now** (sections above that say so are about 5.2.0). What BoringSSL has now that Bytes doesn't: a table for the base point (a signed multi-comb, 196 KB of source), which
+the three rows with a factor of 6 are; an inversion by divsteps instead of an exponentiation; and the field and the point operations in ARM assembly, which is what's left in ECDH (1.29). Bytes' P-384 is still
+`Residue`, the generic field, with the ladder for the base point too, where P-256 has its own field and table.
+
+- The names changed: BoringSSL renames its symbols at link time now (`#pragma redefine_extname`), so Swift sees `EC_KEY_oct2priv`, not `CCryptoBoringSSL_EC_KEY_oct2priv`. The generator's substitutions all still apply.
+
+**Everything else sampled** (100 rows, `bssl-540-others`, Bytes against BoringSSL only): no other method lost its place. Bytes ÷ BoringSSL: AES-GCM sealing 0.71–0.83, ChaCha20-Poly1305 0.62–0.73, AES-CTR 0.79, CBC 0.66,
+Ed25519 0.62 and 0.59, X25519 0.64 and 0.70, P-521 0.28–0.36, ML-KEM-768 0.36–0.61, HPKE 0.86 and 0.88, RSA-2048 signing 0.93 and 0.98, verification 0.92, HKDF 0.93, PBKDF2 0.73, scrypt 0.96 (a tie), long SHA-2 ties. A
+P-384 certificate parsed and its signature checked was 0.67 and is 1.02, a tie. BoringSSL is faster than in November's run in more than P-384: PBKDF2 93 → 74 µs, HKDF 0.39 → 0.31, HMAC-SHA-256 of 64 bytes 0.21 → 0.17,
+X.509 parsing 13 → 7.5. Not run: BoringSSL's portable C (`--reference noasm`), whose P-384 is the old one (the new code needs the assembly).
+
+## 2026-12-28: P-384 ahead again, P-521 and P-256 with the same comb
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, no other builds running. Baseline `curves-1228`, one interleaved run against BoringSSL (swift-crypto 5.4.0's, with its assembly) and CryptoKit; how it's done: `Bytes/Benchmarks/RESULTS-ecc.md`. p50, µs:
+
+| | Bytes before (2026-12-27) | Bytes | BoringSSL | CryptoKit | Bytes ÷ best other |
+|---|---:|---:|---:|---:|---:|
+| P-384 key generation | 160 | 21 | 25 | 984 | 0.84 |
+| P-384 public key from private | 164 | 21 | 25 | 317 | 0.84 |
+| P-384 sign digest | 179 | 27 | 29 | 337 | 0.93 |
+| P-384 ECDH | 160 | 99 | 128 | 316 | 0.77 |
+| P-384 verify digest | 154 | 108 | 144 | 323 | 0.75 |
+| P-521 public key from private | 245 | 52 | 879 | 949 | 0.06 |
+| P-521 sign digest | 346 | 60 | 942 | 957 | 0.06 |
+| P-521 ECDH | 245 | 212 | 869 | 913 | 0.24 |
+| P-521 verify digest | 407 | 262 | 1,112 | 931 | 0.28 |
+| P-256 key generation | | 9.4 | 11 | 354 | 0.85 |
+| P-256 public key from private | | 9.4 | 11 | 118 | 0.86 |
+| P-256 sign digest | 12 | 12 | 16 | 121 | 0.75 |
+| P-256 ECDH, verify digest | 39, 42 | 40, 42 | 40, 41 | 117, 114 | 1.00, 1.02, ties |
+| HPKE P-256 AES-256-GCM, seal and open 32 B | | 51, 41 | 58, 46 | 494, 132 | 0.88, 0.89 |
+| X.509, P-384 self-signature checked | | 109 | 154 | | 0.71 |
+
+P-521's "before" is from the section that added it. P-384's signing, at 0.93, is the closest row: BoringSSL needs 93 K cycles and Bytes 77 K by `CryptoTiming`, but this row also has what's around the arithmetic.

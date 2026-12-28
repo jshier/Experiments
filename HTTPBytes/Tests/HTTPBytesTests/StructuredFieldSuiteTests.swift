@@ -142,11 +142,12 @@ enum SFJSON {
 
     static func value(_ json: Any) -> SFValue {
         if let number = json as? NSNumber {
-            if CFGetTypeID(number) == CFBooleanGetTypeID() { return .boolean(number.boolValue) }
-            if CFNumberIsFloatType(number) {
-                return .decimal(HTTPStructuredDecimal(rounding: number.doubleValue)?.thousandths)
+            // (The type's encoding, which both Foundations have: `JSONSerialization` makes characters of booleans only.)
+            return switch String(cString: number.objCType) {
+            case "c", "B": .boolean(number.boolValue)
+            case "d", "f": .decimal(HTTPStructuredDecimal(rounding: number.doubleValue)?.thousandths)
+            default: .integer(number.int64Value)
             }
-            return .integer(number.int64Value)
         }
         if let string = json as? String { return .string(Array(string.utf8)) }
         let object = json as! [String: Any]

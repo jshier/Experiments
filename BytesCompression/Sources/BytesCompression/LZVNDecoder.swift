@@ -1,4 +1,4 @@
-package import Bytes
+public import Bytes
 
 /// An LZVN decoder: Apple's byte-oriented LZ77 format, which LZFSE uses for small blocks (`bvxn`), and which
 /// stands alone in kernel caches, `decmpfs` compression, and Apple Encrypted Archives.
@@ -17,9 +17,9 @@ package import Bytes
 /// while there's room past them in both buffers, and exactly near their ends. Malformed input throws; it never
 /// reads or writes outside the buffers.
 @safe
-package struct LZVNDecoder: Sendable {
+public struct LZVNDecoder: Sendable {
     /// Creates a decoder.
-    package init() {}
+    public init() {}
 
     /// Decodes a raw LZVN stream, from its first opcode through its end-of-stream opcode, into `output`'s free
     /// capacity.
@@ -32,7 +32,7 @@ package struct LZVNDecoder: Sendable {
     /// - Throws: ``BytesError/insufficientData`` if the input ends before the end-of-stream opcode;
     ///   ``BytesError/insufficientCapacity`` if the output doesn't fit; ``BytesError/invalidValue`` for an
     ///   undefined opcode, or a match distance of 0 or one reaching before the output's start.
-    package func decompressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> Int {
+    public func decompressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> Int {
         try unsafe LZBuffers.with(input, &output) { input, count, output, capacity throws(BytesError) -> (Int, Int) in
             // Unsafe: pointers to the ends of the buffers, and distances between pointers into them.
             let (inputEnd, outputEnd) = try unsafe Self.decode(

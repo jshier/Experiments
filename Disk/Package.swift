@@ -17,9 +17,8 @@ let commonSettings: [SwiftSetting] = [
     .enableUpcomingFeature("ImmutableWeakCaptures"),
 ]
 // `DISK_SYSCALL_COUNTING`: the `SyscallCounting` trait compiles a counter into every file system call Disk makes
-// (zero cost when off, the default). The benchmarks report it as the `Disk syscalls` metric:
-//
-//     swift package --traits SyscallCounting --disable-sandbox benchmark     (or ./bench syscalls)
+// (zero cost when off, the default). The benchmarks (a package of their own, Benchmarks) report it as the `Disk syscalls`
+// metric: `./bench syscalls`.
 let librarySettings: [SwiftSetting] = commonSettings + [
     .strictMemorySafety(),
     // `@_extern(c)`: libdispatch's `dispatch_async_f`, which Swift's Dispatch marks unavailable (Lanes.swift).
@@ -47,11 +46,8 @@ let package = Package(
         .default(enabledTraits: []),
     ],
     dependencies: [
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
-        // `BenchmarkLimit`: five seconds a benchmark, setup included.
-        .package(path: "../BytesBenchmarking"),
         // `FilePath`, `FileDescriptor`, `Errno` on Linux, whose toolchain has no `System` (Apple's, on macOS).
-        .package(url: "https://github.com/apple/swift-system", from: "1.6.0"),
+        .package(url: "https://github.com/apple/swift-system", from: "1.9.1"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
     ],
@@ -107,19 +103,6 @@ let package = Package(
                 .product(name: "BytesTesting", package: "Bytes"),
             ],
             swiftSettings: commonSettings
-        ),
-        .executableTarget(
-            name: "DiskBenchmarks",
-            dependencies: [
-                "Disk",
-                .product(name: "Bytes", package: "Bytes"),
-                .product(name: "BytesTestSupport", package: "Bytes"),
-                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
-                .product(name: "Benchmark", package: "benchmark"),
-            ],
-            path: "Benchmarks/DiskBenchmarks",
-            swiftSettings: commonSettings,
-            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
     ]
 )

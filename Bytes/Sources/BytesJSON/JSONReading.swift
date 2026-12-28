@@ -67,7 +67,10 @@ package extension JSONValue {
         guard let value else { return nil }
         self = value
     }
+}
 
+// (Public for the benchmarks.)
+public extension JSONValue {
     /// Reads a value byte by byte (`JSONScalarReader`), and throws the first thing that's wrong with its place.
     ///
     /// - Parameter keepsValues: Whether what's in an array or object is wanted, and not only whether it's right.
@@ -85,7 +88,9 @@ package extension JSONValue {
             throw JSONReadingError(reason: .text(error), offset: reader.offset, path: reader.path)
         }
     }
+}
 
+package extension JSONValue {
     /// Where the first character is that isn't UTF-8. One that's cut short by the end of the text could go on (`isWhole`: the text does).
     private static func brokenCharacter(in text: RawSpan, isWhole: Bool) -> Int? {
         let bytes = [UInt8](copying: text)

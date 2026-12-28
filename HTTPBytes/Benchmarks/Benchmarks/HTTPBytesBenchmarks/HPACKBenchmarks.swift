@@ -330,6 +330,8 @@ func reportEncodedSize(_ encoder: String, _ corpus: String, _ bytes: Int) {
 
 func registerHPACKBenchmarks() {
     func register(_ name: String, setup: @escaping () -> Int, _ run: @escaping () -> Int) {
+        // Unsafe: captured by a `@Sendable` setup. Safe: a benchmark's setup and body run in turn, never both at once.
+        nonisolated(unsafe) let setup = setup, run = run
         Benchmark(name) { benchmark in
             for _ in benchmark.scaledIterations {
                 blackHole(run())
@@ -402,6 +404,8 @@ func registerHPACKBenchmarks() {
         ("Allocations:HPACK_encode_responses", { hpackEncodeHTTPBytes(hpackResponses.value, &sharedEncoder, &encoderOutput) }),
     ]
     for (name, run) in gates {
+        // Unsafe: captured by a `@Sendable` setup. Safe: a benchmark's setup and body run in turn, never both at once.
+        nonisolated(unsafe) let run = run
         Benchmark(name, configuration: zeroAllocations) { benchmark in
             for _ in benchmark.scaledIterations {
                 blackHole(run())

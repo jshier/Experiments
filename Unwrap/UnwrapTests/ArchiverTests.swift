@@ -296,6 +296,28 @@ struct ArchiverTests {
         await store.dismount()
     }
 
+    /// The archive turned out to need a password as it was cancelled: no prompt, and the row goes.
+    @Test func `cancelling as an archive asks for its password ends the expansion`() async {
+        let store = await TestStoreActor(initialState: Archiver.State()) {
+            Archiver()
+        }
+
+        await store.send(.archivesOpened([Self.zip])) {
+            $0.expansions = [Expansion.State.DebugSnapshot(id: UUID(1), archive: Self.zip)]
+        }
+        #expect(await expander.waitForStart(of: Self.zip))
+
+        expander.holdCancelled()
+        await store.send(to: \.expansions[0], .cancelButtonTapped) {
+            $0.expansions[0].isCancelling = true
+        }
+        expander.releaseCancelled(UUID(1), with: .needsCredential(CredentialRequest(kind: .password)))
+        await store.receive(\.expansions, timeout: .seconds(5)) {
+            $0.expansions = []
+        }
+        await store.dismount()
+    }
+
     @Test func `cancelling with the window up closes it`() async {
         let store = await TestStoreActor(initialState: Archiver.State()) {
             Archiver()
@@ -1152,7 +1174,7 @@ final class ScriptedExpander: ArchiveExpander {
         var progress: [UUID: ExpansionProgress] = [:]
         /// Whether cancelled expansions wait for ``releaseCancelled(_:)`` before they end.
         var holdsCancelled = false
-        var released: Set<UUID> = []
+        var released: [UUID: ExpansionOutcome] = [:]
     }
 
     private let script = Watched(Script())
@@ -1174,9 +1196,9 @@ final class ScriptedExpander: ArchiveExpander {
         script.update { $0.holdsCancelled = true }
     }
 
-    /// Lets the cancelled expansion `id` end.
-    func releaseCancelled(_ id: UUID) {
-        script.update { _ = $0.released.insert(id) }
+    /// Lets the cancelled expansion `id` end, with what it had come to before it noticed.
+    func releaseCancelled(_ id: UUID, with outcome: ExpansionOutcome = .cancelled) {
+        script.update { $0.released[id] = outcome }
     }
 
     func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection?) async -> ExpansionOutcome {
@@ -1193,9 +1215,11 @@ final class ScriptedExpander: ArchiveExpander {
             return outcome
         }
         // The stream ends when the task is cancelled: clean up, as the live expander does.
-        await script.until { !$0.holdsCancelled || $0.released.contains(id) }
-        script.update { $0.cancelled.append(archive) }
-        return .cancelled
+        await script.until { !$0.holdsCancelled || $0.released[id] != nil }
+        return script.update {
+            $0.cancelled.append(archive)
+            return $0.released[id] ?? .cancelled
+        }
     }
 
     func progress(of id: UUID) -> ExpansionProgress? {
@@ -1255,7 +1279,7 @@ final class MockWorkspace: Workspace {
 extension UUID {
     /// The incrementing generator's `n`th UUID.
     init(_ n: Int) {
-        self.init(uuidString: String(format: "00000000-0000-0000-0000-%012x", n))!
+        self.init(uuidString: String(format: "00000000-0000-4000-8000-%012x", n))!
     }
 }
 

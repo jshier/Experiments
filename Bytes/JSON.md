@@ -114,7 +114,7 @@ GB of JSON a second, geometric means over 20 texts (types: 5 texts, lines: 3), e
 <!-- src: JSONComparison/RESULTS.md "2026-12-26", first table, "Swift types", "Lines and cores" -->
 
 These are means. On single texts others win: simdjson or yyjson find values faster in 12 of the 20 texts, and glaze reads some types and
-writes one text of coordinates faster (§11). All ten cores together read 50 MB of JSON Lines at 18.2 GB/s, 7.0 times as fast as one.
+writes one text of coordinates faster (§11). simdjson is version 5.5 here; 5.6 reads numbers faster, and BytesJSON stays ahead on those texts (§11.1). All ten cores together read 50 MB of JSON Lines at 18.2 GB/s, 7.0 times as fast as one.
 
 ### 1.3 Why a byte at a time is slow
 
@@ -903,7 +903,7 @@ strangers' bytes needs that, since a text that takes a square of its length is a
 
 ## 11. Measurements
 
-One core of an M1 Max, GB of text a second, the fastest of 15 rounds in which all parsers take turns: simdjson 5.5, yyjson 0.13, glaze 9.1, sonic-rs
+One core of an M1 Max, GB of text a second, the fastest of 15 rounds in which all parsers take turns: simdjson 5.5 (§11.1 ends with 5.6), yyjson 0.13, glaze 9.1, sonic-rs
 0.5.12, and serde_json 1.0.157, each with its best options for this CPU. All results are compared between parsers, so none is fast by leaving something out unnoticed.
 <!-- src: JSONComparison/RESULTS.md, header -->
 
@@ -973,6 +973,20 @@ For each job, BytesJSON and the fastest of the others:
 
 With new memory for each text instead of a reader that keeps its own, BytesJSON finds values at 2.04 GB/s, yyjson at 1.90, simdjson at 1.81, and sonic-rs at 1.53.
 <!-- src: the same, "document", "What's compared" -->
+
+**simdjson 5.6** isn't in the tables above, which were made with 5.5. It reads numbers 5 to 15% faster, and texts of strings and names as fast as before. Both versions were timed in turn on the same M1 Max, in a run of their own, so these figures
+compare with each other and not with the tables above. These are the texts that moved; "Find" is in new memory for each text:
+
+| Text | Find, simdjson 5.5 | 5.6 | BytesJSON | Visit, On-Demand 5.5 | 5.6 | BytesJSON |
+|---|--:|--:|--:|--:|--:|--:|
+| `numbers` | 1.29 | 1.48 | **2.21** | 1.13 | 1.27 | **1.29** |
+| `varied` | 0.900 | 1.01 | **1.66** | 0.750 | 0.862 | **1.05** |
+| `marine_ik` | 1.22 | 1.31 | **1.84** | 0.976 | 1.03 | **1.33** |
+| `mesh` | 1.16 | 1.23 | **2.08** | 0.938 | 1.00 | **1.15** |
+| `shuffled` | 0.729 | 0.767 | **1.61** | 0.607 | 0.636 | **0.669** |
+
+BytesJSON is still ahead of simdjson on all five. It finds values 1.4 to 2.1 times as fast, but visiting is closer: on `numbers` its lead over On-Demand went from 14% to 2%. JSON Lines wasn't measured again, since most of simdjson's time there is its first stage, which didn't change.
+<!-- src: JSONComparison/RESULTS.md, "2026-12-28: simdjson 5.6 for 5.5", columns document and walk (JSONVisitor) -->
 
 ### 11.2 Types
 

@@ -1,5 +1,33 @@
 # Results
 
+## 2026-12-28: Rust 1.101 and new versions of everything change no place (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3.5)
+
+`./compare --rounds 3` with Rust 1.101.0 (1.100.1 before), curl 8.24.0, and the packages as they are today: 486 of the tables' 519 figures are within 10% of those below. What isn't was measured again, the Rust programs of before and of now in turn:
+
+- **The Rust libraries do what they did**: in memory every count is the same to 0.5%, and times within 10% both ways.
+- **sockudo-ws serves 1 MB in one of two ways**, 1.5 M or 3 M instructions a message: both programs show both. The table of the 27th caught the good one, today's the other.
+- **1,000 connections cost everybody 11 to 37% more CPU** than on the 27th, the server that doesn't look at frames included: that's this Mac on that evening, not a library.
+- **16 KB sent by a server, in memory**: HTTPBytes needs 285 ns now, three runs alike, where the table below has 205, in the same instructions (3,190); sockudo-ws 229, fastwebsockets 206. It's one copy of 16 KB, whose speed depends on where the two buffers
+  lie. Not looked into further.
+
+## 2026-12-27, 17:07: ours after its memory was cut (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2.6)
+
+`./compare --no-build --rounds 3 servers clients tls idle`: buffers and coders lent among a loop's peers (`swurl/RESULTS.md`, "what a connection costs in memory"). The others are the same programs as in the section below, which has the full tables.
+
+| swurl's loop, 16 B | messages/s | CPU, ns | instructions | uWebSockets, tokio-tungstenite in the same run (CPU, ns) |
+|---|--:|--:|--:|--:|
+| server, one in flight | 41,112 | 7,753 | 50,739 | 6,891, 10,502 |
+| server, 64 in flight | 2,374,281 | 144 | 1,026 | 136, 254 |
+| client, one in flight | 45,189 | 7,236 | 51,431 | -, 10,948 |
+| client, 64 in flight | 2,419,759 | 139 | 1,022 | -, 250 |
+| client over TLS, one in flight | 37,537 | 9,298 | 58,137 | -, 12,563 |
+| client over TLS, 64 in flight | 1,918,927 | 180 | 1,251 | -, 321 |
+
+Idle, 1,000 connections: **1.1 KB each** (3.5 before; uWebSockets 0.2, tokio-tungstenite 144.1).
+
+The first form of the lending cost 12 to 14% more instructions a message with 64 in flight. Old and new program in turn, 5 rounds, medians, before that form and after its repair: client 1,088 -> 1,083 instructions, over TLS 1,242 -> 1,247, server 1,096 -> 1,083;
+with one in flight over TLS 60,565 -> 62,978, whose ranges overlap.
+
 ## 2026-12-27: everyone, for the first time (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 2.5)
 
 `./compare --rounds 5`, the best of the rounds, everyone in turn, with nothing else of ours running. uWebSockets 20.81.0; fastwebsockets 0.10.0, tokio-websockets 0.13.4, tungstenite and tokio-tungstenite

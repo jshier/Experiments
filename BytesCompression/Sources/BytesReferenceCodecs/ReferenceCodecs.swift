@@ -72,7 +72,7 @@ public enum Zlib {
     /// A sync flush (`Z_SYNC_FLUSH`): the block ends, and an empty stored block aligns the stream to a byte.
     static let syncFlush: Int32 = Z_SYNC_FLUSH
     /// A full flush (`Z_FULL_FLUSH`): a sync flush that also forgets the history, so what follows decodes alone.
-    package static let fullFlush: Int32 = Z_FULL_FLUSH
+    public static let fullFlush: Int32 = Z_FULL_FLUSH
 
     /// zlib's encoding of `data` as one stream, flushed after every `every` bytes of input.
     ///

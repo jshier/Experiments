@@ -14,18 +14,21 @@ private struct Place: ~Copyable {
 
     init(_ connection: consuming TLSClientConnection) { self.connection.initialize(to: connection) }
 
-    /// How many of `secret`'s 8-byte words are anywhere in it.
+    /// How many of `secret`'s 8-byte words are anywhere in it, or in what its handshake has on the heap.
     ///
     /// - Parameter isGone: Not counting words that a field next to its padding could be by chance. Padding isn't written, so it can have some bytes of what was on the
     ///   stack when the structure was made there: up to seven, and an eighth that's a `Bool` or a small number.
     func count(of secret: TLSSecret, whenGone isGone: Bool = false) -> Int {
         let secret = secret.bytes
-        let bytes = UnsafeRawBufferPointer(start: connection, count: MemoryLayout<TLSClientConnection>.size)
+        var places = [UnsafeRawBufferPointer(start: connection, count: MemoryLayout<TLSClientConnection>.size)]
+        if !isGone { places += connection.pointee.handshakeMemory }
         var found = 0
         for word in 0..<(secret.byteCount / 8) {
             let word = secret.unsafeLoadUnaligned(fromByteOffset: word * 8, as: UInt64.self)
             if isGone, withUnsafeBytes(of: word, { $0.contains { $0 < 16 } }) { continue }
-            found += (0...(bytes.count - 8)).count { bytes.loadUnaligned(fromByteOffset: $0, as: UInt64.self) == word }
+            for bytes in places {
+                found += (0...(bytes.count - 8)).count { bytes.loadUnaligned(fromByteOffset: $0, as: UInt64.self) == word }
+            }
         }
         return found
     }
@@ -85,17 +88,36 @@ private extension TestServer {
         let handshake = place.connection.pointee.secret(.handshake, .client)!
         #expect(place.count(of: handshake) > 0)
         try place.connection.pointee.acceptCertificate()
+        // (Freed, by types that clear what they have: `SecretScan` looks at the memory.)
+        #expect(place.connection.pointee.handshakeMemory.isEmpty)
         #expect(place.count(of: handshake, whenGone: true) == 0)
         place.end()
     }
 
-    @Test func refusal() throws {
+    /// Ended by the connection rather than by a message of the handshake: closed, cut, or sent what isn't a record.
+    @Test(arguments: 0..<3) func endWithinTheHandshake(_ way: Int) throws {
         let place = Place(TLSClientConnection(TLSClientConfiguration(serverName: "example.com")))
+        _ = try place.connection.pointee.written()
+        #expect(!place.connection.pointee.handshakeMemory.isEmpty)
+        switch way {
+        case 0: place.connection.pointee.close()
+        case 1: try? place.connection.pointee.receiveEnd()
+        default:
+            var incoming: [UInt8] = [21, 3, 3, 0, 2, 2, 40] // The server's alert: handshake_failure.
+            _ = try? place.connection.pointee.received(&incoming)
+        }
+        #expect(place.connection.pointee.status == .failed)
+        #expect(place.connection.pointee.handshakeMemory.isEmpty)
+        place.end()
+    }
+
+    @Test func refusal() throws { let place = Place(TLSClientConnection(TLSClientConfiguration(serverName: "example.com")))
         var server = TestServer()
         var incoming = try server.answer(place.connection.pointee.written())
         _ = try place.connection.pointee.received(&incoming)
         let secrets = [place.connection.pointee.secret(.handshake, .client)!, place.connection.pointee.secret(.handshake, .server)!]
         place.connection.pointee.rejectCertificate(.unknownCA)
+        #expect(place.connection.pointee.handshakeMemory.isEmpty)
         for secret in secrets {
             #expect(place.count(of: secret, whenGone: true) == 0)
         }

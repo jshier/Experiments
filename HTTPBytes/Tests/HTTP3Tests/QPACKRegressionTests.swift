@@ -152,6 +152,44 @@ func encodeWithoutInstructionRoom(_ encoder: inout QPACKEncoder, _ fields: borro
         }
     }
 
+    /// An encoder that was never allowed a table has no memory for one: it judges what the peer says, encodes, and starts again without.
+    @Test func encoderWithoutTable() throws {
+        var encoder = QPACKEncoder(), decoder = QPACKDecoder()
+        let fields = store([Field(":method", "GET"), Field("x-custom", "value")])
+        for round in 0..<3 {
+            #expect(throws: QPACKError.invalidDecoderInstruction) { _ = try encoder.processDecoderStream(hexBytes("80").span.bytes) }
+            #expect(throws: QPACKError.invalidDecoderInstruction) { _ = try encoder.processDecoderStream(hexBytes("01").span.bytes) }
+            #expect(try encoder.processDecoderStream(hexBytes("40").span.bytes) == 1)
+            for stream in [0, 4, 8] as [UInt64] {
+                let section = try encodeWithoutInstructionRoom(&encoder, fields, stream: stream)
+                #expect(try decodeSection(&decoder, section, stream: stream) == [Field(":method", "GET"), Field("x-custom", "value")])
+            }
+            #expect(encoder.tableCapacity == 0 && encoder.insertCount == 0 && encoder.unacknowledgedSectionCount == 0)
+            if round == 0 { encoder.reset() } else { encoder.setPeerSettings(maximumTableCapacity: 0, blockedStreams: 10) }
+        }
+    }
+
+    /// Before the first insertion a table has no memory, but every limit.
+    @Test func decoderBeforeTheFirstInsertion() throws {
+        for (instruction, error) in [("00", QPACKError.invalidEncoderInstruction), ("8000", .invalidEncoderInstruction), ("c000", .entryTooLarge), ("3fe21f", .tableCapacityTooLarge)] {
+            var decoder = QPACKDecoder(maximumTableCapacity: 4_096)
+            #expect(throws: error) { _ = try decoder.processEncoderStream(hexBytes(instruction).span.bytes) }
+        }
+        // A capacity of 40, and `age` with 6 bytes (41) and 5 (40).
+        for (value, isTooLarge) in [("123456", true), ("12345", false)] {
+            var decoder = QPACKDecoder(maximumTableCapacity: 4_096)
+            #expect(try decoder.processEncoderStream(hexBytes("3f09").span.bytes) == 2)
+            let insertion = [0xC2, UInt8(value.utf8.count)] + Array(value.utf8)
+            if isTooLarge {
+                #expect(throws: QPACKError.entryTooLarge) { _ = try decoder.processEncoderStream(insertion.span.bytes) }
+                #expect(decoder.insertCount == 0)
+            } else {
+                #expect(try decoder.processEncoderStream(insertion.span.bytes) == insertion.count)
+                #expect(tableEntries(decoder) == [Field("age", value)] && decoder.tableSize == 40)
+            }
+        }
+    }
+
     @Test func pendingCapacityWithoutInstructionRoom() throws {
         // With no room for the pending Set Dynamic Table Capacity, every encode once threw outputTooSmall. Now the section
         // is static-only, and the instruction waits for room.

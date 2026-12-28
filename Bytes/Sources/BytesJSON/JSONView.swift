@@ -167,7 +167,7 @@ public import Bytes
                 while last.nextIndex < nextIndex { last = view(at: last.nextIndex) }
                 offset = last.node.offset &+ last.literal.byteCount
             }
-            while text.byte(at: offset).isJSONBlank { offset &+= 1 }
+            while text.byte(at: offset).isBlank { offset &+= 1 }
             return text.extracting(node.offset..<offset &+ 1)
         }
     }

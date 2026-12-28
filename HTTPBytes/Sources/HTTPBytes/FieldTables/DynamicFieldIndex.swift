@@ -16,7 +16,21 @@ package struct DynamicFieldIndex: ~Copyable {
     /// The newest entry number per bucket, or -1.
     @usableFromInline package let fieldBuckets: UnsafeMutablePointer<Int>
     @usableFromInline package let nameBuckets: UnsafeMutablePointer<Int>
+    /// The number of buckets less one: -1 of an index without memory.
     @usableFromInline package let bucketMask: Int
+
+    /// An index for a table that isn't used, without memory: nothing may be looked up in it, added, or removed.
+    @inlinable
+    package init() {
+        bucketMask = -1
+        // Unsafe: addresses made up. Safe: nothing is read or written there (see above; `deinit` frees nothing), and 8 isn't null.
+        unsafe fieldHashes = UnsafeMutablePointer(bitPattern: 8).unsafelyUnwrapped
+        unsafe nameHashes = UnsafeMutablePointer(bitPattern: 8).unsafelyUnwrapped
+        unsafe fieldLinks = UnsafeMutablePointer(bitPattern: 8).unsafelyUnwrapped
+        unsafe nameLinks = UnsafeMutablePointer(bitPattern: 8).unsafelyUnwrapped
+        unsafe fieldBuckets = UnsafeMutablePointer(bitPattern: 8).unsafelyUnwrapped
+        unsafe nameBuckets = UnsafeMutablePointer(bitPattern: 8).unsafelyUnwrapped
+    }
 
     /// An index for a table whose ring has `slots` slots.
     @inlinable
@@ -38,6 +52,7 @@ package struct DynamicFieldIndex: ~Copyable {
     }
 
     deinit {
+        guard bucketMask >= 0 else { return }
         // Unsafe: frees this index's own allocations, which nothing else holds (it's noncopyable).
         unsafe fieldHashes.deallocate()
         unsafe nameHashes.deallocate()

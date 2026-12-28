@@ -1,3 +1,4 @@
+#if canImport(Darwin)
 import Bytes
 import BytesTLS
 import Darwin
@@ -83,3 +84,4 @@ private let ports = (ProcessInfo.processInfo.environment["TLS_LIVE"] ?? "").spli
         return (tls.isResumed, tickets)
     }
 }
+#endif

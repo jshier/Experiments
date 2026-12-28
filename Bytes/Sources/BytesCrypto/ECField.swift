@@ -1,6 +1,6 @@
 internal import Builtin
 
-// Arithmetic modulo the primes of the NIST curves P-256 and P-384 (their fields, and their groups' orders), in
+// Arithmetic modulo the primes of the NIST curves P-256 and P-384 (all but P-384's field, `P384Field`, whose values are plain), in
 // Montgomery form: an element a is held as aR mod m, with R = 2^(64·limbs), so a product needs no division,
 // only multiplications by the modulus (Montgomery's REDC, interleaved with the product: CIOS). One generic
 // implementation over the limb count (4 or 6) and the modulus' constants, specialized for each.
@@ -89,7 +89,7 @@ package protocol ModularArithmetic: NonceScalar, Sendable, BitwiseCopyable {
     var doubled: Self { get }
     /// −self.
     var negated: Self { get }
-    /// self⁻¹ (0 for 0): constant-time (`Residue`: Fermat's little theorem; P-256's field and order: safegcd).
+    /// self⁻¹ (0 for 0): constant-time (`Residue`: Fermat's little theorem; the curves' own types: safegcd).
     var inverted: Self { get }
     /// self⁻¹ (0 for 0) in variable time: for public values only.
     var invertedVariableTime: Self { get }
@@ -117,10 +117,10 @@ package protocol ModularArithmetic: NonceScalar, Sendable, BitwiseCopyable {
     func power(_ exponent: InlineArray<6, UInt64>) -> Self
     /// The number of 64-bit limbs: 4 or 6.
     static var limbCount: Int { get }
-    /// A value already in Montgomery form, from ``limbCount`` limbs at `limbs` (a precomputed table's).
-    @unsafe init(montgomeryLimbs limbs: UnsafePointer<UInt64>)
-    /// The Montgomery form's ``limbCount`` limbs, least significant first, appended to `limbs` (a table being made).
-    func appendMontgomeryLimbs(to limbs: inout [UInt64])
+    /// A value in the form it's stored in (Montgomery's, but for P-384's field, which stores the value itself), from ``limbCount`` limbs at `limbs` (a precomputed table's).
+    @unsafe init(storedLimbs limbs: UnsafePointer<UInt64>)
+    /// The stored form's ``limbCount`` limbs, least significant first, appended to `limbs` (a table being made).
+    func appendStoredLimbs(to limbs: inout [UInt64])
 }
 
 /// An integer mod `M.modulus` in Montgomery form, `limbs` 64-bit limbs.
@@ -152,7 +152,7 @@ package struct Residue<let limbs: Int, M: MontgomeryModulus>: ModularArithmetic 
     package static var limbCount: Int { @inline(__always) get { limbs } }
 
     @unsafe @inline(__always)
-    package init(montgomeryLimbs pointer: UnsafePointer<UInt64>) {
+    package init(storedLimbs pointer: UnsafePointer<UInt64>) {
         var words = InlineArray<limbs, UInt64>(repeating: 0)
         for index in 0..<limbs {
             // Unsafe: the caller's `limbs` limbs at `pointer`, as the protocol requires.
@@ -161,7 +161,7 @@ package struct Residue<let limbs: Int, M: MontgomeryModulus>: ModularArithmetic 
         self.words = words
     }
 
-    package func appendMontgomeryLimbs(to limbs: inout [UInt64]) {
+    package func appendStoredLimbs(to limbs: inout [UInt64]) {
         for index in 0..<Self.limbCount {
             limbs.append(words[index])
         }

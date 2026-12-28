@@ -116,8 +116,9 @@ import Testing
                  log: ["0 200", "0 head -", "0 data abc", "failed 0x105"]),
     ]
 
-    static func run(_ exchange: Exchange, cut: Int, endsAlone: Bool) throws -> [String] {
+    static func run(_ exchange: Exchange, cut: Int, endsAlone: Bool, releases: Bool = false) throws -> [String] {
         var harness = ClientHarness()
+        harness.releases = releases
         for method in exchange.requests { try harness.request(method) }
         harness.flush()
         harness.receive(exchange.input, cut: cut, endsAlone: endsAlone)
@@ -145,6 +146,75 @@ import Testing
                         "\(whole.stream) cut at \(cut)")
             }
         }
+    }
+
+    /// A request from strings is the one from their bytes.
+    @Test func requestFromStrings() throws {
+        var harness = ClientHarness(), other = ClientHarness(), fields = HTTPFieldStore()
+        try fields.append(name: "accept", value: "*/*")
+        try harness.connection.openStream(HTTP3StreamID(0), method: "GET", scheme: "https", authority: "example.com", path: "/a", fields: fields, endStream: true)
+        try other.request("GET", "/a", fields: [("accept", "*/*")])
+        harness.flush()
+        other.flush()
+        #expect(harness.sent == other.sent)
+    }
+
+    /// Memory that's given back between any two events changes none of them.
+    @Test(arguments: exchanges) func releasingMemory(_ exchange: Exchange) throws {
+        for cut in [Int.max, 1, 7, 100] {
+            #expect(try Self.run(exchange, cut: cut, endsAlone: false, releases: true) == exchange.log, "cut every \(cut)")
+        }
+    }
+
+    /// The server fills its table while the connection is idle, with a string that's compressed: the next response has it.
+    @Test func insertionAfterReleasingMemory() throws {
+        var options = HTTP3ClientOptions()
+        options.tableCapacity = 4_096
+        var harness = ClientHarness(options: options)
+        harness.releases = true
+        // Capacity 4,096, and `x-h: www.example.com` (RFC 7541, C.4.1).
+        let insertion = [0x43] + Array("x-h".utf8) + [0x8C, 0xF1, 0xE3, 0xC2, 0xE5, 0xF2, 0x3A, 0x6B, 0xA0, 0xAB, 0x90, 0xF4, 0xFF]
+        harness.receive([Server.opening(), Delivery(stream: Server.encoder, bytes: [2, 0x3F, 0xE1, 0x1F] + insertion)])
+        try harness.request()
+        harness.flush()
+        // The first entry, in a section that needs it.
+        harness.receive(.response(h3frame(1, [2, 0, 0xD9, 0x80])))
+        #expect(harness.log == ["0 200", "0 x-h: www.example.com", "0 head -", "0 end"])
+    }
+
+    /// Bursts of requests with long heads, both ways, among which some stay open: each gets its own, whatever is given back meanwhile.
+    @Test(arguments: 0..<4) func releasingMemoryAfterBursts(seed: UInt64) throws {
+        var harness = ClientHarness(), random = SplitMix64(seed: seed), open: [UInt64] = []
+        harness.releases = true
+        let long = String(repeating: "v", count: 6_000), answer = String(repeating: "w", count: 120)
+        for round in 0..<4 {
+            for _ in 0..<40 { try open.append(harness.request(fields: [("x-long", long)]).rawValue) }
+            harness.flush()
+            harness.log = []
+            var order = open.shuffled(using: &random)
+            // (One of each burst stays, to the last round.)
+            let kept = round == 3 ? 0 : round + 1
+            open = Array(order[..<kept])
+            order.removeFirst(kept)
+            // `www.example.com` is compressed (RFC 7541, C.4.1).
+            let more = [0x23] + Array("x-h".utf8) + [0x8C, 0xF1, 0xE3, 0xC2, 0xE5, 0xF2, 0x3A, 0x6B, 0xA0, 0xAB, 0x90, 0xF4, 0xFF]
+            // Their sections, each longer than what's kept, come in turn, in two pieces.
+            var rest: [UInt64: [UInt8]] = [:]
+            for id in order {
+                let section = Server.section([":status": "200", "x-id": "\(id)"]) + more + (0..<50).flatMap { Server.section(["x-\($0)": answer]).dropFirst(2) }
+                let bytes = h3frame(1, section) + Server.data("\(id)"), cut = Int(random.next() % UInt64(bytes.count))
+                harness.receive([Delivery(stream: id, bytes: Array(bytes[..<cut]))])
+                rest[id] = Array(bytes[cut...])
+            }
+            for id in order { harness.receive([Delivery(stream: id, bytes: rest[id]!, isEnd: true)]) }
+            harness.endData()
+            for id in order {
+                #expect(["x-id: \(id)", "x-h: www.example.com", "x-49: \(answer)", "data \(id)", "end"].allSatisfy { harness.log.contains("\(id) \($0)") })
+            }
+            #expect(harness.connection.streamCount == open.count && harness.connection.failure == nil)
+        }
+        harness.connection.releaseMemory()
+        #expect(harness.connection.placeCount == 8)
     }
 
     /// Every stream's bytes in small pieces, in any order between streams: each stream's events are the same.
@@ -180,6 +250,41 @@ import Testing
             }
             for stream in ["0", "4", "8", "15"] { #expect(lines(harness.log, stream) == lines(exchange.log, stream), "\(exchange.name)") }
         }
+    }
+
+    /// Whole frames of many streams, in turn, backwards, and in no order, some of the streams ended on the way: each gets its own.
+    @Test(arguments: 0..<4) func streamsTakingTurns(seed: UInt64) throws {
+        var harness = ClientHarness(), random = SplitMix64(seed: seed)
+        var open: [UInt64] = [], texts: [UInt64: String] = [:], order: [UInt64] = []
+        for index in 0..<9 {
+            try harness.request("GET", "/\(index)")
+            let id = UInt64(4 * index)
+            open.append(id)
+            harness.receive([Delivery(stream: id, bytes: Server.headers([":status": "200"]))])
+        }
+        harness.flush()
+        harness.log = []
+        for round in 0..<40 {
+            order = switch seed {
+            case 0: open
+            case 1: open.reversed()
+            default: open.shuffled(using: &random)
+            }
+            for id in order {
+                texts[id, default: ""] += "\(id)-\(round),"
+                harness.receive([Delivery(stream: id, bytes: Server.data("\(id)-\(round),"))])
+            }
+            if round % 5 == 4, let id = open.randomElement(using: &random) {
+                open.removeAll { $0 == id }
+                harness.receive([Delivery(stream: id, isEnd: true)])
+            }
+        }
+        harness.endData()
+        for (id, text) in texts {
+            let data = "\(id) data "
+            #expect(harness.log.filter { $0.hasPrefix(data) }.map { $0.dropFirst(data.count) }.joined() == text)
+        }
+        #expect(harness.log.count { $0.hasSuffix(" end") } == 8 && harness.connection.streamCount == 1)
     }
 
     // MARK: - Rules
@@ -406,9 +511,15 @@ import Testing
         #expect(harness.log == ["failed 0x200"])
     }
 
-    /// Requests use the server's table once it has said what it took, and never wait for it.
-    @Test func requestsWithTheTable() throws {
+    /// Requests use the server's table once it has said what it took, and never wait for it: not in early data either, though an earlier connection's settings have one.
+    @Test(arguments: [false, true], [false, true]) func requestsWithTheTable(isEarly: Bool, releases: Bool) throws {
         var harness = ClientHarness(), server = QPACKDecoder(maximumTableCapacity: 4_096, maximumBlockedStreams: 0), sizes: [Int] = []
+        harness.releases = releases
+        if isEarly {
+            var settings = HTTP3Settings()
+            settings.qpackMaxTableCapacity = 4_096
+            harness.connection.rememberSettings(settings)
+        }
         harness.receive([Delivery(stream: 11, bytes: [3])])
         for index in 0..<20 {
             if index == 5 { harness.receive([Server.opening(settings: [1: 4_096, 7: 100])]) }
@@ -420,6 +531,8 @@ import Testing
             #expect(fields.count == 6 && fields[4].value.count == 50 && String(decoding: fields[5].value, as: UTF8.self) == "\(index)")
             sizes.append(request.section.count)
             let instructions = harness.sent[ClientHarness.encoder] ?? []
+            // Before the settings its stream's type alone, and no field that refers to the table: the section's prefix is two zeros.
+            if index < 5 { #expect(instructions.count == (index == 0 ? 1 : 0) && Array(request.section.prefix(2)) == [0, 0]) }
             try applyEncoderStream(&server, index == 0 ? Array(instructions.dropFirst()) : instructions)
             harness.receive([Delivery(stream: 11, bytes: decoderInstructions(&server)), Delivery(stream: stream.rawValue, bytes: Self.ok, isEnd: true)])
             harness.removeSent()

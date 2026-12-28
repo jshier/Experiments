@@ -72,30 +72,14 @@ struct StuffItXStaging: ~Copyable {
         if position > count { throw .insufficientData }
     }
 
-    /// Moves what's left to the start once half is read (or it's full), then stages as much of `input` as fits.
+    /// Stages `input` (``InputStaging``).
     ///
     /// - Returns: The bytes of `input` staged.
     mutating func stage(_ input: RawSpan) -> Int {
-        let base = unsafe base
-        if position >= Self.capacity / 2 || (input.byteCount > 0 && position > 0 && count == Self.capacity) {
-            let kept = max(0, count &- position)
-            // Unsafe: a move within the staging area. Safe: `position..<count` is staged (or nothing is kept).
-            unsafe base.update(from: base + min(position, count), count: kept)
-            position &-= count &- kept
-            count = kept
-            // Unsafe: zeroing the slack past the data. Safe: `count` is at most the capacity; the slack follows it.
-            unsafe (base + count).initialize(repeating: 0, count: Self.slack)
-        }
-        let staged = min(input.byteCount, Self.capacity &- count)
-        guard staged > 0 else { return 0 }
-        input.extracting(first: staged).withUnsafeBytes { bytes in
-            // Unsafe: copying into the staging area. Safe: `staged` bytes fit before its capacity.
-            unsafe (base + count).initialize(from: bytes.baseAddress!.assumingMemoryBound(to: UInt8.self), count: staged)
-        }
-        count &+= staged
-        // Unsafe: zeroing the slack past the data. Safe: within the slack.
-        unsafe (base + count).initialize(repeating: 0, count: Self.slack)
-        return staged
+        // Unsafe: the staging area. Safe: the memory is `capacity + slack` bytes, and `count` of them are staged.
+        let (taken, moved) = unsafe InputStaging.stage(input, position: position, in: base, count: &count, capacity: Self.capacity, slack: Self.slack)
+        position &-= moved
+        return taken
     }
 
     // MARK: Fields (in steps: at most ``lookahead`` bytes past a position at or before the end)

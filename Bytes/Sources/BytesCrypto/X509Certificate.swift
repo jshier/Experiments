@@ -67,7 +67,7 @@ public struct X509Certificate: ~Escapable {
     public var version: Int { layout.version }
 
     /// The `TBSCertificate` element, tag and length included: the bytes the issuer signed.
-    package var tbsCertificate: RawSpan {
+    public var tbsCertificate: RawSpan {
         @_lifetime(copy self) get { layout.tbsCertificate }
     }
 
@@ -87,7 +87,7 @@ public struct X509Certificate: ~Escapable {
 
     /// The signature: the `signatureValue` bit string's bytes. For ECDSA, a DER `Ecdsa-Sig-Value` (a sequence of the
     /// integers r and s).
-    package var signature: RawSpan {
+    public var signature: RawSpan {
         @_lifetime(copy self) get { layout.signature }
     }
 

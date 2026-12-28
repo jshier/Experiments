@@ -93,7 +93,7 @@ enum PackageFixtures {
 }
 
 func packageBenchmarks() {
-    let metrics: [BenchmarkMetric] = [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal]
+    let metrics: [BenchmarkMetric] = [.wallClock, .cpuTotal, .instructions, .cycles, .peakMemoryResident, .mallocCountTotal]
     let cores = CountedCores.eightAndTwo.resources
     for (format, count) in PackageFixtures.Format.allCases.flatMap({ format in [1_000, 10_000].map { (format, $0) } }) {
         Benchmark(
@@ -136,7 +136,7 @@ func packageBenchmarks() {
         Benchmark(
             "Package-open-\(format.rawValue)",
             configuration: .init(
-                metrics: [.instructions, .mallocCountTotal, .wallClock],
+                metrics: [.instructions, .cycles, .mallocCountTotal, .wallClock],
                 maxDuration: .seconds(1),
                 thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 8])],
                 setup: { _ = try PackageFixtures.file(format, files: 1_000) }

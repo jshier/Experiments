@@ -302,7 +302,7 @@ extension LZMA2Decoder {
     ///   corrupt data or trailing bytes that aren't a stream; ``BytesError/unsupported`` for a filter other than
     ///   LZMA2 alone (BCJ, delta, several), a reserved check type (any but none, CRC-32, CRC-64, SHA-256), or
     ///   reserved flags.
-    package mutating func decompressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> Int {
+    public mutating func decompressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> Int {
         guard input.byteCount > 0 else { throw .insufficientData }
         return try output.withFreeCapacity { span, written throws(BytesError) -> Int in
             try span.withUnsafeMutableBytes { outputBuffer throws(BytesError) -> Int in

@@ -2,20 +2,21 @@ public import Bytes
 
 // P-521 (secp521r1): y² = x³ − 3x + b over the integers mod p = 2⁵²¹ − 1, of prime order n. Its own types rather than
 // the generic `PrimeCurve` code of NISTCurves.swift and ECKeys.swift, whose scalars and coordinates are at most six
-// 64-bit limbs (384 bits); the formulas and the constant-time ladder are the same as theirs.
+// 64-bit limbs (384 bits); the formulas, the constant-time ladder, and the signed multi-comb are the same as theirs.
 //
-// - ECDH, key generation, public keys and signing's k·G: signed 5-bit Booth windows (105 of them) over a table of
-//   1P…16P read under masks, the special cases chosen by masks (`P521Point.multiply`). n ≡ 9 mod 32, so unlike P-256
-//   and P-384 the last window's addition can be a doubling (k ≡ 2d for its digit d): the doubling is computed and
-//   selected there.
-// - Verification, public: width-5 NAFs of u₁ and u₂ over odd multiples of G and Q, formulas that branch.
+// - Key generation, public keys and signing's k·G: a signed multi-comb over a table of 48 KB (`P521Point.multiplyGenerator`).
+// - ECDH: signed 5-bit Booth windows (105 of them) over a table of 1P…16P, affine, read under masks, the special cases
+//   chosen by masks (`P521Point.multiply`). n ≡ 9 mod 32, so unlike P-256 and P-384 the last window's addition can be a
+//   doubling (k ≡ 2d for its digit d): the doubling is computed and selected there.
+// - Verification, public: NAFs of u₁ (width 7) and u₂ (width 4) over affine odd multiples of G, from a static table, and of
+//   Q, formulas that branch.
 // - ECDSA with RFC 6979's nonces (HMAC_DRBG over the message's hash, SHA-512 for the curve), hedged with random data
 //   by default.
 
 // MARK: - Points
 
 /// A point (X : Y : Z), x = X/Z², y = Y/Z³; Z = 0 is the identity.
-struct P521Point: Sendable {
+package struct P521Point: Sendable, BitwiseCopyable {
     typealias Field = P521Field
 
     var x: Field
@@ -114,6 +115,54 @@ struct P521Point: Sendable {
         return doubling != 0 ? p.doubled : sum
     }
 
+    /// A point that isn't the identity, by its coordinates.
+    struct Affine: Sendable, BitwiseCopyable {
+        var x, y: Field
+    }
+
+    /// P + (x, y) with the second point affine: `JacobianPoint.addingAffine`'s formula (8 multiplications, 3 squarings), without
+    /// branches, and all ones where the points are equal (the result is then wrong). For P the identity the result is garbage; for
+    /// opposite points it's the identity (Z = 0).
+    @inline(never)
+    func addingAffine(_ q: Affine) -> (sum: Self, doubling: UInt64) {
+        let z1z1 = z.squared
+        let h = q.x * z1z1 - x
+        let r = q.y * (z * z1z1) - y
+        let hh = h.squared
+        let hhh = h * hh
+        let v = x * hh
+        let x3 = r.squared - hhh - v.doubled
+        let y3 = r * (v - x3) - y * hhh
+        return (Self(x: x3, y: y3, z: z * h), h.zeroMask & r.zeroMask)
+    }
+
+    /// P + Q for public points, Q affine: branches on the identity and on equal points.
+    func adding(_ q: Affine) -> Self {
+        if isIdentity { return Self(x: q.x, y: q.y, z: .one) }
+        let (sum, doubling) = addingAffine(q)
+        return doubling != 0 ? doubled : sum
+    }
+
+    /// The points in affine coordinates, by Montgomery's trick with one variable-time inversion: for public points, none of
+    /// them the identity.
+    @inline(never)
+    static func affine<let count: Int>(_ points: InlineArray<count, Self>) -> InlineArray<count, Affine> {
+        // products[i] = Z₀⋯Zᵢ; then back with the inverse of the whole product.
+        var products = InlineArray<count, Field>(repeating: points[0].z)
+        for index in 1..<count {
+            products[index] = products[index &- 1] * points[index].z
+        }
+        var inverse = products[count &- 1].invertedVariableTime
+        var result = InlineArray<count, Affine>(repeating: Affine(x: points[0].x, y: points[0].y))
+        for index in (0..<count).reversed() {
+            let zInverse = index > 0 ? inverse * products[index &- 1] : inverse
+            inverse = inverse * points[index].z
+            let zInverseSquared = zInverse.squared
+            result[index] = Affine(x: points[index].x * zInverseSquared, y: points[index].y * zInverseSquared * zInverse)
+        }
+        return result
+    }
+
     /// The 6 bits 5·window − 1 … 5·window + 4 of a scalar of nine limbs (bit −1 is 0).
     @inline(__always)
     static func windowBits(_ scalar: InlineArray<9, UInt64>, window: Int) -> UInt64 {
@@ -126,15 +175,31 @@ struct P521Point: Sendable {
         return value & 0x3F
     }
 
-    /// k·P in constant time, for k below n (canonical words): as `JacobianPoint.multiply` (NISTCurves.swift), 105
-    /// windows of five doublings and one addition.
+    /// Entry `digit` (1…count) of the affine points at `entries`, eighteen limbs each: `maskedEntry`, in constant time.
+    @unsafe @inline(__always)
+    private static func select(_ entries: UnsafePointer<UInt64>, count: Int, digit: UInt64) -> Affine {
+        // Unsafe: the caller's `count` entries.
+        let v: InlineArray<9, SIMD2<UInt64>> = unsafe maskedEntry(entries, count: count, digit: digit, used: 9)
+        return Affine(x: Field(limbs: [v[0][0], v[0][1], v[1][0], v[1][1], v[2][0], v[2][1], v[3][0], v[3][1], v[4][0]]),
+                      y: Field(limbs: [v[4][1], v[5][0], v[5][1], v[6][0], v[6][1], v[7][0], v[7][1], v[8][0], v[8][1]]))
+    }
+
+    /// ``select(_:count:digit:)`` for the ladder's sixteen multiples and for a block of the comb.
+    @unsafe @inline(never)
+    static func tableSelect(_ entries: UnsafePointer<UInt64>, count: Int, digit: UInt64) -> Affine {
+        // Unsafe: the caller's `count` entries.
+        unsafe select(entries, count: count, digit: digit)
+    }
+
+    /// k·P in constant time, for k below n (canonical words): as `JacobianPoint.multiply` (ECCurve.swift), 105 windows of five
+    /// doublings and one mixed addition. P is public, k isn't.
     static func multiply(x px: Field, y py: Field, by scalar: InlineArray<9, UInt64>) -> Self {
-        var table = InlineArray<17, Self>(repeating: .identity)
-        table[1] = Self(x: px, y: py, z: .one)
-        for index in 2...16 {
-            // Small multiples of a point of prime order are distinct and never the identity.
-            table[index] = index & 1 == 0 ? table[index &>> 1].doubled : table[index &- 1].addingReportingDoubling(table[1]).sum
+        var multiples = InlineArray<16, Self>(repeating: Self(x: px, y: py, z: .one))
+        for index in 1..<16 {
+            // Entry i is (i + 1)P: small multiples of a point of prime order are distinct and never the identity.
+            multiples[index] = index & 1 == 1 ? multiples[index &>> 1].doubled : multiples[index &- 1].addingAffine(Affine(x: px, y: py)).sum
         }
+        let table = affine(multiples)
         var accumulator = Self.identity
         let windows = 105
         for window in (0..<windows).reversed() {
@@ -145,21 +210,65 @@ struct P521Point: Sendable {
             let sign = ~((bits &>> 5) &- 1)
             var digit = (64 &- bits &- 1) & sign | bits & ~sign
             digit = (digit &>> 1) &+ (digit & 1)
-            var entry = Self.identity
-            for index in 1...16 {
-                entry = select(entry, table[index], mask: zeroMask(UInt64(index) ^ digit))
+            // Unsafe: the table's sixteen points of eighteen limbs, nothing between them (`Affine` holds two arrays of nine).
+            var entry = table.span.withUnsafeBytes { bytes in
+                unsafe tableSelect(bytes.baseAddress!.assumingMemoryBound(to: UInt64.self), count: 16, digit: digit)
             }
-            entry = Self(x: entry.x, y: Field.select(entry.y, entry.y.negated, mask: 0 &- (sign & 1)), z: entry.z)
-            let (sum, doubling) = accumulator.addingReportingDoubling(entry)
+            entry.y = Field.select(entry.y, entry.y.negated, mask: 0 &- (sign & 1))
+            let (sum, doubling) = accumulator.addingAffine(entry)
             var result = sum
             if window == 0 {
                 // Reachable for P-521 (n ≡ 9 mod 32): the accumulator equal to the entry.
                 result = select(sum, accumulator.doubled, mask: doubling)
             }
-            result = select(result, entry, mask: accumulator.z.zeroMask)
+            result = select(result, Self(x: entry.x, y: entry.y, z: .one), mask: accumulator.z.zeroMask)
             accumulator = select(result, accumulator, mask: zeroMask(digit))
         }
         return accumulator
+    }
+
+    /// The generator's comb: 520 digits, one fewer than n has bits; 88 additions and 7 doublings; 336 entries, 48 KB.
+    static var comb: SignedCombShape { @inline(__always) get { SignedCombShape(teeth: 6, spacing: 8, blocks: 11, topTeeth: 5) } }
+
+    /// k·G in constant time, for k below n.
+    static func multiplyGenerator(by scalar: InlineArray<9, UInt64>) -> Self {
+        precondition(p521GeneratorComb.count == comb.allEntries &* 18, "The comb table has the wrong size")
+        // Unsafe: the comb's literal storage, read inside the closure only, and as large as its shape says.
+        return p521GeneratorComb.withUnsafeBufferPointer { unsafe signedCombMultiply($0.baseAddress!, by: scalar).product }
+    }
+
+    /// k·G by the signed multi-comb of `JacobianPoint.signedCombMultiply`, which says how it works, and why no addition meets equal or opposite points, or
+    /// the identity: every sum of the 520 digits' powers is below 2⁵²⁰ < n.
+    ///
+    /// - Returns: k·G, and all ones if any addition met equal points, which no scalar should do (for the tests).
+    @unsafe
+    static func signedCombMultiply(_ table: UnsafePointer<UInt64>, by scalar: InlineArray<9, UInt64>) -> (product: Self, metEqualPoints: UInt64) {
+        let shape = comb
+        let (digits, wasEven, negative) = shape.digits(of: scalar, order: P521Scalar.modulus)
+        var accumulator = Self.identity
+        var equal: UInt64 = 0
+        for pass in (0..<shape.spacing).reversed() {
+            if pass != shape.spacing &- 1 { accumulator = accumulator.doubled }
+            for index in (0..<shape.blocks).reversed() {
+                let (digit, turned) = shape.entry(of: digits, block: index, pass: pass)
+                // Unsafe: block `index`'s entries, inside the table.
+                var entry = unsafe tableSelect(table + index &* shape.entries &* 18, count: shape.entries(ofBlock: index), digit: digit)
+                entry.y = Field.select(entry.y, entry.y.negated, mask: turned)
+                if pass == shape.spacing &- 1, index == shape.blocks &- 1 {
+                    accumulator = Self(x: entry.x, y: entry.y, z: .one)
+                } else {
+                    let (sum, met) = accumulator.addingAffine(entry)
+                    accumulator = sum
+                    equal |= met
+                }
+            }
+        }
+        let g = generator
+        let (less, met) = accumulator.addingAffine(Affine(x: g.x, y: g.y.negated))
+        accumulator = select(accumulator, less, mask: wasEven)
+        equal |= met & wasEven
+        accumulator.y = Field.select(accumulator.y, accumulator.y.negated, mask: negative)
+        return (accumulator, equal)
     }
 
     /// The affine coordinates, or nil for the identity (constant-time but for that answer).
@@ -170,67 +279,102 @@ struct P521Point: Sendable {
         return (x * inverseSquared, y * inverseSquared * inverse)
     }
 
-    /// The width-5 NAF of a scalar below 2⁵²¹: 522 digits, odd or 0, in (−16, 16), least significant first.
-    /// Variable time: for public scalars.
-    static func nonAdjacentForm(_ scalar: InlineArray<9, UInt64>) -> InlineArray<523, Int8> {
-        var digits = InlineArray<523, Int8>(repeating: 0)
-        var k = scalar
-        var index = 0
-        while k.orAll != 0 {
-            var digit: Int64 = 0
-            if k[0] & 1 == 1 {
-                digit = Int64(k[0] & 31)
-                if digit >= 16 { digit &-= 32 }
-                // k − digit: subtract a small positive, or add a small one for a negative digit.
-                if digit > 0 {
-                    _ = k.subtract(Self.small(UInt64(digit)))
-                } else {
-                    _ = k.add(Self.small(UInt64(0 &- digit)))
+    /// u₁G + u₂Q for verification (public values), by Shamir's trick: the NAF of u₁, of width 7, over the static table of G, 3G, …,
+    /// 127G, and that of u₂, of width 4, over Q, 3Q, …, 15Q, made here.
+    static func linearCombination(u1: InlineArray<9, UInt64>, u2: InlineArray<9, UInt64>, qx: Field, qy: Field) -> Self {
+        let gDigits: InlineArray<522, Int8> = nonAdjacentForm(u1, bits: 521, width: 7)
+        let qDigits: InlineArray<522, Int8> = nonAdjacentForm(u2, bits: 521, width: 4)
+        var multiples = InlineArray<8, Self>(repeating: Self(x: qx, y: qy, z: .one))
+        let twice = multiples[0].doubled
+        for index in 1..<8 {
+            multiples[index] = multiples[index &- 1] + twice
+        }
+        // (Small odd multiples of a point of prime order are never the identity.)
+        let qTable = affine(multiples)
+        precondition(p521GeneratorOddMultiples.count == 64 &* 18, "The odd-multiples table has the wrong size")
+        // Unsafe: G's odd multiples (literal data), read inside the closure, at indices below 64 (the NAF's digits are odd and below 2⁷ in
+        // magnitude).
+        return p521GeneratorOddMultiples.withUnsafeBufferPointer { gTable in
+            var accumulator = Self.identity
+            for index in (0..<522).reversed() {
+                if !accumulator.isIdentity { accumulator = accumulator.doubled }
+                let g = Int(gDigits[index]), q = Int(qDigits[index])
+                if g != 0 {
+                    var entry = unsafe Affine(limbs: gTable.baseAddress! + ((g < 0 ? 0 &- g : g) &>> 1) &* 18)
+                    if g < 0 { entry.y = entry.y.negated }
+                    accumulator = accumulator.adding(entry)
+                }
+                if q != 0 {
+                    var entry = qTable[(q < 0 ? 0 &- q : q) &>> 1]
+                    if q < 0 { entry.y = entry.y.negated }
+                    accumulator = accumulator.adding(entry)
                 }
             }
-            digits[index] = Int8(truncatingIfNeeded: digit)
-            k.shiftRightOne(top: 0)
-            index &+= 1
+            return accumulator
         }
-        return digits
     }
+}
 
-    @inline(__always)
-    static func small(_ value: UInt64) -> InlineArray<9, UInt64> {
-        var words = InlineArray<9, UInt64>(repeating: 0)
-        words[0] = value
-        return words
+extension P521Point.Affine {
+    /// From eighteen limbs of a table, x's then y's.
+    @unsafe @inline(__always)
+    init(limbs l: UnsafePointer<UInt64>) {
+        // Unsafe: the caller's eighteen limbs.
+        x = unsafe P521Field(limbs: [l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7], l[8]])
+        y = unsafe P521Field(limbs: [l[9], l[10], l[11], l[12], l[13], l[14], l[15], l[16], l[17]])
     }
+}
 
-    /// u₁G + u₂Q for verification (public values), by Shamir's trick on width-5 NAFs.
-    static func linearCombination(u1: InlineArray<9, UInt64>, u2: InlineArray<9, UInt64>, qx: Field, qy: Field) -> Self {
-        let g = generator
-        let gDigits = nonAdjacentForm(u1), qDigits = nonAdjacentForm(u2)
-        var gTable = InlineArray<8, Self>(repeating: .identity)
-        var qTable = InlineArray<8, Self>(repeating: .identity)
-        gTable[0] = Self(x: g.x, y: g.y, z: .one)
-        qTable[0] = Self(x: qx, y: qy, z: .one)
-        let gTwice = gTable[0].doubled, qTwice = qTable[0].doubled
-        for index in 1..<8 {
-            gTable[index] = gTable[index &- 1] + gTwice
-            qTable[index] = qTable[index &- 1] + qTwice
-        }
-        var accumulator = Self.identity
-        for index in (0..<523).reversed() {
-            if !accumulator.isIdentity { accumulator = accumulator.doubled }
-            let gd = Int(gDigits[index]), qd = Int(qDigits[index])
-            if gd > 0 {
-                accumulator = accumulator + gTable[gd &>> 1]
-            } else if gd < 0 {
-                accumulator = accumulator + gTable[(0 &- gd) &>> 1].negated
-            }
-            if qd > 0 {
-                accumulator = accumulator + qTable[qd &>> 1]
-            } else if qd < 0 {
-                accumulator = accumulator + qTable[(0 &- qd) &>> 1].negated
+// MARK: - The generator's tables, as `CryptoTables` writes them out
+
+extension P521Point {
+    /// Limbs below p, x's then y's.
+    private static func append(_ point: Self, to table: inout [UInt64]) {
+        let (x, y) = point.affine!
+        for coordinate in [x, y] {
+            let limbs = coordinate.canonicalLimbs
+            for index in 0..<9 {
+                table.append(limbs[index])
             }
         }
-        return accumulator
+    }
+
+    /// The comb: block by block, as `ECGeneratorTables.comb`.
+    static func generatorCombTable() -> [UInt64] {
+        var table: [UInt64] = []
+        for point in comb.points(from: Self(x: generator.x, y: generator.y, z: .one), adding: +, doubling: \.doubled, negating: \.negated) {
+            append(point, to: &table)
+        }
+        return table
+    }
+
+    /// G, 3G, …, 127G.
+    static func generatorOddMultiplesTable() -> [UInt64] {
+        var point = Self(x: generator.x, y: generator.y, z: .one)
+        let twice = point.doubled
+        var table: [UInt64] = []
+        for _ in 0..<64 {
+            append(point, to: &table)
+            point = point + twice
+        }
+        return table
+    }
+
+    /// k·G by the comb and by the ladder, each in X9.63 form (`nil`: the identity), for k below n, big-endian, and whether an addition of the
+    /// comb's met equal points: for the tests, k = 0 included.
+    package static func checkComb(scalar: RawSpan) -> (comb: [UInt8]?, ladder: [UInt8]?, metEqualPoints: Bool) {
+        func encoded(_ point: Self) -> [UInt8]? {
+            guard let (x, y) = point.affine else { return nil }
+            var bytes = [UInt8](repeating: 4, count: 133)
+            var output = bytes.mutableBytes
+            x.write(bigEndianTo: &output, at: 1)
+            y.write(bigEndianTo: &output, at: 67)
+            return bytes
+        }
+        let k = P521Scalar(bigEndian: scalar)!.canonicalWords
+        // Unsafe: the comb's literal storage.
+        let comb = p521GeneratorComb.withUnsafeBufferPointer { unsafe signedCombMultiply($0.baseAddress!, by: k) }
+        return (encoded(comb.product), encoded(multiply(x: generator.x, y: generator.y, by: k)), comb.metEqualPoints != 0)
     }
 }
 
@@ -408,7 +552,7 @@ public enum P521 {
         /// - Returns: `true` if the signature is valid.
         public func isValidSignature(_ signature: Signature, digest: RawSpan) -> Bool {
             let e = P521Encoding.digestScalar(digest)
-            let w = signature.s.inverted
+            let w = signature.s.invertedVariableTime // s is public.
             let u1 = (e * w).canonicalWords, u2 = (signature.r * w).canonicalWords
             let sum = P521Point.linearCombination(u1: u1, u2: u2, qx: x, qy: y)
             guard let point = sum.affine else { return false }
@@ -538,8 +682,7 @@ public enum P521 {
             let (scalar, point) = try withDataIndependentTiming { () throws(BytesError) -> (InlineArray<9, UInt64>, (x: P521Field, y: P521Field)) in
                 guard bytes.byteCount == 66, let value = P521Scalar(bigEndian: bytes), value.zeroMask == 0 else { throw .invalidValue }
                 let scalar = value.canonicalWords
-                let g = P521Point.generator
-                guard let point = P521Point.multiply(x: g.x, y: g.y, by: scalar).affine else { throw .invalidValue }
+                guard let point = P521Point.multiplyGenerator(by: scalar).affine else { throw .invalidValue }
                 return (scalar, point)
             }
             self.scalar = scalar
@@ -678,8 +821,7 @@ public enum P521 {
 
         /// r = x(kG) mod n, s = k⁻¹(e + rd); nil if either is 0.
         func signatureSteps(e: P521Scalar, nonce k: P521Scalar) -> Signature? {
-            let g = P521Point.generator
-            let point = P521Point.multiply(x: g.x, y: g.y, by: k.canonicalWords)
+            let point = P521Point.multiplyGenerator(by: k.canonicalWords)
             let x = point.x * point.z.inverted.squared
             let r = P521Scalar(reducing: P521Words.join(x.canonicalLimbs))
             let d = P521Scalar(canonicalWords: scalar)!

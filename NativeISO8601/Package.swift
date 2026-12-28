@@ -17,7 +17,7 @@ let package = Package(
         .executable(name: "iso8601-suite-adapter", targets: ["ISO8601SuiteAdapter"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
+        .package(url: "https://github.com/ordo-one/benchmark", from: "1.47.0"),
     ],
     targets: [
         .target(

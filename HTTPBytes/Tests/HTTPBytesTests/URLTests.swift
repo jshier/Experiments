@@ -446,6 +446,25 @@ private struct CurlParts {
         }
     }
 
+    /// From a string, as from its bytes; and what's printed has no password.
+    @Test(arguments: [
+        ("https://example.com/a/../b?c#d", "https://example.com/b?c#d"), ("example.com", "http://example.com/"),
+        ("https://name:secret@example.com:444/a", "https://name@example.com:444/a"), ("http://:secret@h/", "http://@h/"), ("http://name:@h/", "http://name@h/"),
+        ("http://name@h/a:b@c", "http://name@h/a:b@c"), ("http://name:se:cret@h/?a:b@c", "http://name@h/?a:b@c"),
+        ("https://name:secret@example.com/" + String(repeating: "a", count: 100), "https://name@example.com/" + String(repeating: "a", count: 100)),
+    ]) func strings(text: String, description: String) throws {
+        let url = try HTTPURL(text)
+        #expect(try url == HTTPURL(parsing: Array(text.utf8).span.bytes))
+        #expect(url.description == description && description == "\(url)" && !String(reflecting: [url]).contains("cret"))
+    }
+
+    @Test func stringsThatAreNoURLs() {
+        #expect(throws: HTTPURLError.empty) { _ = try HTTPURL("") }
+        #expect(throws: HTTPURLError.missingScheme) { _ = try HTTPURL("example.com", defaultScheme: nil) }
+        #expect(throws: HTTPURLError.invalidPath) { _ = try HTTPURL("http://h/a b") }
+        #expect(throws: Never.self) { _ = try HTTPURL("http://h/a b", options: .allowsSpaces) }
+    }
+
     /// Dot segments against a definition with an array of segments.
     @Test func dotSegments() throws {
         let segments = ["", ".", "..", "%2e", ".%2E", "a", "...", "%2", ".b"]

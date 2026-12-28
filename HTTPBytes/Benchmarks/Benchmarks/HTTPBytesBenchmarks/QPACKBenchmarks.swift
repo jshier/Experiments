@@ -516,6 +516,8 @@ func reportQPACKSize(_ encoder: String, _ corpus: String, _ bytes: Int) {
 
 func registerQPACKBenchmarks() {
     func register(_ name: String, setup: @escaping () -> Int, _ run: @escaping () -> Int) {
+        // Unsafe: captured by a `@Sendable` setup. Safe: a benchmark's setup and body run in turn, never both at once.
+        nonisolated(unsafe) let setup = setup, run = run
         Benchmark(name) { benchmark in
             for _ in benchmark.scaledIterations {
                 blackHole(run())
@@ -672,6 +674,8 @@ func registerQPACKBenchmarks() {
         }),
     ]
     for (name, run) in gates {
+        // Unsafe: captured by a `@Sendable` setup. Safe: a benchmark's setup and body run in turn, never both at once.
+        nonisolated(unsafe) let run = run
         Benchmark(name, configuration: zeroAllocations) { benchmark in
             for _ in benchmark.scaledIterations {
                 blackHole(run())

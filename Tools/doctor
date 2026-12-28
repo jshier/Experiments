@@ -95,6 +95,18 @@ if have swiftly; then
 else
     row swift swiftly missing "optional: brew install swiftly, for Tools/toolchain install of {\"swiftly\": SPEC} entries (releases and snapshots)"
 fi
+# The local swift-syntax prebuilt, while Xcode is set to it: whether it fits the compiler, and whether swift.org has one by now.
+if defaults read com.apple.dt.Xcode IDEPackagePrebuiltsDownloadURL > /dev/null 2>&1; then
+    prebuilt="$("$TOOLS_DIR/swift-syntax-prebuilt" status 2> /dev/null || true)"
+    if grep -q '^swift.org.*has one' <<< "$prebuilt"; then
+        row swift swift-syntax note "swift.org has a prebuilt for this compiler now, and Xcode is set to the local one: Tools/swift-syntax-prebuilt uninstall"
+    elif grep -q '^current' <<< "$prebuilt"; then
+        row swift swift-syntax ok "Xcode uses the local prebuilt (undo: Tools/swift-syntax-prebuilt uninstall)"
+    else
+        row swift swift-syntax note "Xcode is set to local prebuilts, and none fits this compiler: Tools/swift-syntax-prebuilt build (or uninstall)"
+    fi
+fi
+
 if have container; then
     if container system status > /dev/null 2>&1; then
         row swift container ok "$(container --version 2>/dev/null | head -1); running: Tools/linux (Swift on Linux arm64)"

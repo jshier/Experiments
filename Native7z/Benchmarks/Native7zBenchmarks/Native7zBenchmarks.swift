@@ -58,7 +58,7 @@ enum Fixtures {
 // registration does no work: archives are opened in each benchmark's body, before `startMeasurement()`.
 let benchmarks: @Sendable () -> Void = {
     Benchmark.defaultConfiguration = .init(
-        metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident],
+        metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .peakMemoryResident],
         warmupIterations: 1,
         scalingFactor: .one,
         maxDuration: .seconds(2),
@@ -90,7 +90,7 @@ let benchmarks: @Sendable () -> Void = {
                 // No spaces: these rows have malloc thresholds (package-benchmark#373).
                 "Extract-solid-\(solid)-\(count)files\(cores.suffix)",
                 configuration: .init(
-                    metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
+                    metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .peakMemoryResident, .mallocCountTotal, .syscalls],
                     warmupIterations: 1,
                     maxDuration: .seconds(3),
                     maxIterations: cores.iterations(10),
@@ -126,7 +126,7 @@ let benchmarks: @Sendable () -> Void = {
             Benchmark(
                 "Extract-\(row)\(cores.suffix)",
                 configuration: .init(
-                    metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
+                    metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .peakMemoryResident, .mallocCountTotal, .syscalls],
                     warmupIterations: 1,
                     maxDuration: .seconds(3),
                     maxIterations: cores.iterations(10),
@@ -153,7 +153,7 @@ let benchmarks: @Sendable () -> Void = {
     Benchmark(
         "Extract-sdk-shaped",
         configuration: .init(
-            metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
+            metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .peakMemoryResident, .mallocCountTotal, .syscalls],
             warmupIterations: 1,
             maxDuration: .seconds(3),
             maxIterations: 3,
@@ -183,7 +183,7 @@ let benchmarks: @Sendable () -> Void = {
         Benchmark(
             "Extract-subset-\(which)-\(row)",
             configuration: .init(
-                metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
+                metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .peakMemoryResident, .mallocCountTotal, .syscalls],
                 warmupIterations: 1,
                 maxDuration: .seconds(3),
                 maxIterations: 10,
@@ -216,7 +216,7 @@ let benchmarks: @Sendable () -> Void = {
         "lzma2", "lzma2-nonsolid", "lzma", "ppmd", "bzip2", "deflate", "deflate64", "copy", "aes", "filter-bcj", "filter-bcj2",
         "filter-arm64", "filter-delta4", "lzma2-blocks",
     ] {
-        Benchmark("Verify-\(name)", configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .throughput])) { benchmark in
+        Benchmark("Verify-\(name)", configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .throughput])) { benchmark in
             let archive = try SevenZipArchive(path: Fixtures.path("\(name).7z"), password: name.hasPrefix("aes") ? "secret" : nil)
             // Checked once, outside the measurement.
             let failures = try await archive.verify()
@@ -234,7 +234,7 @@ let benchmarks: @Sendable () -> Void = {
         for decoders in [1, nil] {
             Benchmark(
                 "Verify-large-\(coder)\(decoders == nil ? "" : "-1-decoder")",
-                configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .throughput], maxIterations: 5)
+                configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .throughput], maxIterations: 5)
             ) { benchmark in
                 let archive = try SevenZipArchive(path: Fixtures.addedPath("large-\(coder).7z"))
                 var options = SevenZipExtractionOptions()
@@ -249,7 +249,7 @@ let benchmarks: @Sendable () -> Void = {
 
     // Opened and verified each iteration: the folders' key derived with the work (2^19 SHA-256 rounds). A folder per
     // file, the header plain: the workers starting together all need the one key (derived once, the others waiting).
-    Benchmark("Verify-aes-data-nonsolid-open", configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .throughput])) { benchmark in
+    Benchmark("Verify-aes-data-nonsolid-open", configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .throughput])) { benchmark in
         let path = try Fixtures.path("aes-data-nonsolid.7z")
         benchmark.startMeasurement()
         for _ in benchmark.scaledIterations {
@@ -261,7 +261,7 @@ let benchmarks: @Sendable () -> Void = {
     // One large LZMA folder no worker splits (`Tools/test-data fetch native7z-large`: 192 MiB of a VTK mesh, 16 MB
     // packed), verified: one decoder reading a long packed stream (warm: the file is in the cache after the first
     // iteration).
-    Benchmark("Verify-large-lzma", configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .throughput], maxIterations: 3)) { benchmark in
+    Benchmark("Verify-large-lzma", configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .throughput], maxIterations: 3)) { benchmark in
         let archive = try SevenZipArchive(path: FilePath(TestData.file(set: "native7z-large", name: "vtk.7z").path(percentEncoded: false)))
         benchmark.startMeasurement()
         for _ in benchmark.scaledIterations {
@@ -277,7 +277,7 @@ let benchmarks: @Sendable () -> Void = {
     for selection in ["last", "every"] {
         Benchmark(
             "Contents-\(selection)-entry-solid-4000files",
-            configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal], maxDuration: .seconds(2), maxIterations: 50)
+            configuration: .init(metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal], maxDuration: .seconds(2), maxIterations: 50)
         ) { benchmark in
             let archive = try SevenZipArchive(path: Fixtures.path("bench-4000-solid-on.7z"))
             let files = archive.entries.filter { $0.kind == .file && $0.size > 0 }.map(\.index)

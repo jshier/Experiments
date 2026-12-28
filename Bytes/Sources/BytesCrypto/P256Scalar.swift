@@ -202,12 +202,12 @@ package struct P256Scalar: ModularArithmetic {
     package var isOdd: Bool { generic.isOdd }
 
     @unsafe @inline(__always)
-    package init(montgomeryLimbs limbs: UnsafePointer<UInt64>) {
+    package init(storedLimbs limbs: UnsafePointer<UInt64>) {
         // Unsafe: the caller's four limbs at `limbs`, as the protocol requires.
         self.init(unsafe limbs[0], unsafe limbs[1], unsafe limbs[2], unsafe limbs[3])
     }
 
-    package func appendMontgomeryLimbs(to limbs: inout [UInt64]) {
+    package func appendStoredLimbs(to limbs: inout [UInt64]) {
         limbs.append(w0)
         limbs.append(w1)
         limbs.append(w2)

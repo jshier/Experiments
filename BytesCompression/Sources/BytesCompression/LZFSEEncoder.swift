@@ -1,4 +1,4 @@
-package import Bytes
+public import Bytes
 
 /// An LZFSE encoder: the streams Compression writes for `COMPRESSION_LZFSE` (see ``LZFSEDecoder``), as APFS
 /// compression (`decmpfs` types 11 and 12, each 64 KiB chunk a stream) and Apple Archive's `pbze` blocks hold.
@@ -26,19 +26,19 @@ package import Bytes
 /// Encoding allocates nothing after initialization. The match table isn't cleared between inputs (see
 /// ``LZVNEncoder``).
 @safe
-package struct LZFSEEncoder: ~Copyable {
+public struct LZFSEEncoder: ~Copyable {
     /// Whose parse an encoder reproduces: Compression's or the lzfse reference's.
-    package typealias Parse = LZVNEncoder.Parse
+    public typealias Parse = LZVNEncoder.Parse
 
     var table = LZMatchTable()
     var workspace = LZFSEEncoderWorkspace()
     /// Whose streams this encoder writes.
-    package let parse: Parse
+    public let parse: Parse
 
     /// Creates an encoder, allocating its match table and block buffers (about 800 KB).
     ///
     /// - Parameter parse: Whose streams to write: Compression's by default.
-    package init(parse: Parse = .compression) {
+    public init(parse: Parse = .compression) {
         self.parse = parse
     }
 
@@ -46,7 +46,7 @@ package struct LZFSEEncoder: ~Copyable {
     ///
     /// - Parameter byteCount: The input's size.
     /// - Returns: A size no stream of that input exceeds.
-    package static func maximumCompressedSize(forByteCount byteCount: Int) -> Int {
+    public static func maximumCompressedSize(forByteCount byteCount: Int) -> Int {
         // At most 10 bits per literal, 54 per match, and a header of up to 662 bytes per block.
         byteCount &+ byteCount / 4 &+ (byteCount / 1024 &+ 1) &* 700 &+ 64
     }
@@ -62,7 +62,7 @@ package struct LZFSEEncoder: ~Copyable {
     ///   - output: Where to append the stream (its count says how much was appended).
     /// - Throws: ``BytesError/insufficientCapacity`` if neither the stream nor a stored block of the input fits;
     ///   `output` is then unchanged, though its free capacity may have been overwritten.
-    package mutating func compressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) {
+    public mutating func compressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) {
         let workspace = unsafe workspace.base
         var bias = table.reserveBias(forByteCount: input.byteCount)
         let parse = parse

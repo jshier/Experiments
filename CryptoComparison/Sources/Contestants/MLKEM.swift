@@ -34,7 +34,7 @@ public final class MLKEMContest: @unchecked Sendable {
         ours = try! BytesCrypto.MLKEM768.PrivateKey(seedRepresentation: seed.span.bytes)
         kit = try! CryptoKit.MLKEM768.PrivateKey(seedRepresentation: seed, publicKey: nil)
         swift = try! Crypto.MLKEM768.PrivateKey(seedRepresentation: seed, publicKey: nil)
-        precondition(CCryptoBoringSSL_MLKEM768_private_key_from_seed(boring, seed, 64) == 1)
+        precondition(MLKEM768_private_key_from_seed(boring, seed, 64) == 1)
         let bytes = ours.publicKey.rawRepresentation
         publicKey = Buffer(bytes)
         publicData = Data(bytes)
@@ -58,7 +58,7 @@ public final class MLKEMContest: @unchecked Sendable {
     /// The secret in the ciphertext the last encapsulation wrote, by BoringSSL.
     public func openLastCiphertext() -> [UInt8] {
         var opened = [UInt8](repeating: 0, count: 32)
-        precondition(CCryptoBoringSSL_MLKEM768_decap(&opened, output.typed, 1088, boring) == 1)
+        precondition(MLKEM768_decap(&opened, output.typed, 1088, boring) == 1)
         return opened
     }
 
@@ -91,17 +91,17 @@ public final class MLKEMContest: @unchecked Sendable {
             try! swift.decapsulate(ciphertextData).withUnsafeBytes { secret.pointer.copyMemory(from: $0) }
         case (.boringSSL, .generate):
             withUnsafeTemporaryAllocation(of: MLKEM768_private_key.self, capacity: 1) {
-                CCryptoBoringSSL_MLKEM768_generate_key(output.typed, nil, $0.baseAddress!)
+                MLKEM768_generate_key(output.typed, nil, $0.baseAddress!)
             }
         case (.boringSSL, .encapsulate):
             withUnsafeTemporaryAllocation(of: MLKEM768_public_key.self, capacity: 1) { key in
                 var bytes = CBS()
-                CCryptoBoringSSL_CBS_init(&bytes, publicKey.typed, 1184)
-                precondition(CCryptoBoringSSL_MLKEM768_parse_public_key(key.baseAddress!, &bytes) == 1)
-                CCryptoBoringSSL_MLKEM768_encap(output.typed, secret.typed, key.baseAddress!)
+                CBS_init(&bytes, publicKey.typed, 1184)
+                precondition(MLKEM768_parse_public_key(key.baseAddress!, &bytes) == 1)
+                MLKEM768_encap(output.typed, secret.typed, key.baseAddress!)
             }
         case (.boringSSL, .decapsulate):
-            precondition(CCryptoBoringSSL_MLKEM768_decap(secret.typed, ciphertext.typed, 1088, boring) == 1)
+            precondition(MLKEM768_decap(secret.typed, ciphertext.typed, 1088, boring) == 1)
         default:
             preconditionFailure("no ML-KEM in \(implementation)")
         }

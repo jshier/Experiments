@@ -1,5 +1,6 @@
 import Benchmark
 import Bytes
+import BytesBenchmarkFixtures
 import BytesCrypto
 import BytesTestSupport
 #if canImport(CryptoKit)
@@ -13,40 +14,6 @@ import CryptoKit
 // After adding one, record it with `swift package --allow-writing-to-package-directory --disable-sandbox benchmark
 // thresholds update --filter 'Allocations:NAME' --target CryptoBenchmarks`. Names have no spaces (package-benchmark#373).
 // ECC's, RSA's, scrypt's, and X.509's gates are beside their timed rows.
-
-/// TLS records sealed and opened again, each iteration: the gates' content, in records.
-final class TLSRoundTripFixture {
-    let plaintext = Fixtures.gateContent()
-    var records: [UInt8]
-    var output: [UInt8]
-    var sealer: TLSRecordSealer
-    var opener: TLSRecordOpener
-
-    init() {
-        let keys = TLSKeySchedule.applicationKeys(sharedSecret: [UInt8](repeating: 3, count: 32).span.bytes, suite: .aes128GCMSHA256).server
-        sealer = TLSRecordSealer(keys: keys)
-        opener = TLSRecordOpener(keys: keys)
-        records = [UInt8](repeating: 0, count: plaintext.count + plaintext.count / 128 + 1024)
-        output = [UInt8](repeating: 0, count: plaintext.count + (64 << 10))
-    }
-}
-
-/// Seals the plaintext into records (one lane), then opens them from the sealer's sequence number: the bytes opened.
-@inline(never)
-func tlsRoundTrip(_ f: TLSRoundTripFixture) -> Int {
-    let start = f.sealer.sequence
-    let plaintext = f.plaintext
-    let sealed = f.records.withOutputRawSpan { span in
-        _ = try! f.sealer.transform(plaintext.span.bytes, into: &span, flush: .flush)
-        return span.byteCount
-    }
-    f.opener.reset(sequence: start)
-    let records = f.records
-    return f.output.withOutputRawSpan { span in
-        _ = try! f.opener.transform(records.span.bytes.extracting(first: sealed), into: &span, flush: .finish)
-        return span.byteCount
-    }
-}
 
 /// Seals `message` in place and opens it again with `seal` and `open`: whether it opened (and so is the original).
 @inline(__always)
@@ -91,7 +58,7 @@ func withMutableBytes<R>(_ array: inout [UInt8], _ body: (inout MutableRawSpan) 
 func registerCryptoAllocationBenchmarks() {
     let configuration = Fixtures.allocationConfiguration
 
-    let tls = Lazy { TLSRoundTripFixture() }
+    let tls = Lazy { TLSRoundTripFixture(plaintext: Fixtures.gateContent()) }
     register("Allocations:TLS_seal_open", configuration: configuration, tls, check: { f, count in
         count == f.plaintext.count && f.output.prefix(count).elementsEqual(f.plaintext)
     }) { f in

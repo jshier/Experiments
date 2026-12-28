@@ -1,121 +1,9 @@
 public import Bytes
 public import HTTPBytes
 
-/// A field decoded from a QPACK field section: views of the section (literal strings sent as they are), of the decoder's
-/// memory (Huffman-decoded strings, dynamic table entries), or of the static table; and whether it was sent with the N
-/// bit (RFC 9204 §4.5.4), which an intermediary must forward the same way.
-@frozen
-public struct QPACKField: ~Escapable {
-    /// The name's bytes (lowercase if the peer follows RFC 9114 §4.2: ``HTTP3FieldValidator`` checks).
-    public let name: RawSpan
-    /// The value's bytes.
-    public let value: RawSpan
-    /// The name, if HTTPBytes knows it: from the static table's index, a dynamic table entry, or an exact lookup of a
-    /// literal name (``HTTPFieldName/init(lowercase:)``). A known name is a valid lowercase name.
-    public let knownName: HTTPFieldName?
-    /// Whether it was a literal with the N bit set (never to be indexed).
-    public let isNeverIndexed: Bool
-    /// Whether the decoder found the name's and value's characters valid for HTTP/3 (RFC 9114 §4.2, as RFC 9113 §8.2.1:
-    /// a lowercase name without controls, spaces, or colons past the first byte; a value without NUL, CR, or LF, or
-    /// whitespace at its ends). Checked once per literal and kept with dynamic table entries, so
-    /// ``HTTP3FieldValidator`` needn't scan indexed fields again. `false` doesn't make a field malformed by itself: a
-    /// pseudo-header field's name has a colon.
-    public let hasValidCharacters: Bool
-
+extension DecodedField {
     @inlinable @inline(__always)
-    @_lifetime(copy name, copy value)
-    public init(name: RawSpan, value: RawSpan, knownName: HTTPFieldName?, isNeverIndexed: Bool, hasValidCharacters: Bool = false) {
-        self.hasValidCharacters = hasValidCharacters
-        self.name = name
-        self.value = value
-        self.knownName = knownName
-        self.isNeverIndexed = isNeverIndexed
-    }
-
-    /// A decoded field's views, made from the decoder's addresses: depending on the section and on the decoder, as
-    /// ``QPACKDecoder/next(in:)``'s result does.
-    @inlinable @inline(__always)
-    @_lifetime(copy section, &decoder)
-    init(_ raw: QPACKDecodedField, section: RawSpan, decoder: inout QPACKDecoder) {
-        let known = raw.knownName == 0xFF ? nil : HTTPFieldName(tableIndex: raw.knownName)
-        // Unsafe: spans over decoded bytes (the section's, the decoder's scratch or table's, or the static table's
-        // constant data), `nameCount` and `valueCount` of them. Safe for as long as the result lives: it depends on the
-        // section and on the decoder (this initializer's lifetime), which keep those bytes unchanged until the decoder is
-        // next used.
-        name = unsafe _overrideLifetime(RawSpan(_unsafeStart: raw.name, byteCount: raw.nameCount), copying: section)
-        value = unsafe _overrideLifetime(RawSpan(_unsafeStart: raw.value, byteCount: raw.valueCount), copying: section)
-        knownName = known
-        isNeverIndexed = raw.status == QPACKDecodedField.neverIndexedField
-        hasValidCharacters = raw.characters == DynamicFieldTableEntry.nameIsValid | DynamicFieldTableEntry.valueIsValid
-    }
-
-    /// The field as a plain view (for ``HTTPFieldStore/append(_:flags:)``, with ``flags``).
-    @inlinable
-    public var view: HTTPFieldView {
-        @_lifetime(copy self) get { HTTPFieldView(name: name, value: value, knownName: knownName) }
-    }
-
-    /// ``HTTPFieldStore/neverIndexed`` if it was sent with the N bit, else 0.
-    @inlinable
-    public var flags: UInt8 { isNeverIndexed ? HTTPFieldStore.neverIndexed : 0 }
-}
-
-public extension HTTPFieldSectionValidator {
-    /// Checks a decoded QPACK field: its characters only if the decoder didn't (``QPACKField/hasValidCharacters``), then
-    /// its place.
-    @inlinable
-    mutating func check(_ field: borrowing QPACKField) throws(HTTPFieldSectionError) {
-        try check(name: field.name, value: field.value, knownName: field.knownName, charactersChecked: field.hasValidCharacters)
-    }
-}
-
-/// What the decoder's out-of-line step found: a field's addresses (placeholders for none), the section's end, or an
-/// error.
-@frozen @usableFromInline @safe
-struct QPACKDecodedField {
-    @usableFromInline var name: UnsafeRawPointer
-    @usableFromInline var nameCount: Int
-    @usableFromInline var value: UnsafeRawPointer
-    @usableFromInline var valueCount: Int
-    /// ``HTTPFieldName/index``, or 0xFF.
-    @usableFromInline var knownName: UInt8
-    /// `DynamicFieldTableEntry.nameIsValid | valueIsValid` when the characters are known to be valid.
-    @usableFromInline var characters: UInt8
-    /// `field`, `neverIndexedField`, `end`, or an error's code (`QPACKError(code:)`).
-    @usableFromInline var status: UInt8
-
-    @inlinable static var field: UInt8 { 0 }
-    @inlinable static var neverIndexedField: UInt8 { 1 }
-    @inlinable static var end: UInt8 { 2 }
-
-    /// Whether it's a field whose name and value have valid characters.
-    @inlinable var isValidField: Bool {
-        status < Self.end && characters == DynamicFieldTableEntry.nameIsValid | DynamicFieldTableEntry.valueIsValid
-    }
-
-    @inlinable @inline(__always)
-    init(name: UnsafeRawPointer, nameCount: Int, value: UnsafeRawPointer, valueCount: Int, knownName: UInt8, characters: UInt8,
-         status: UInt8) {
-        self.characters = characters
-        unsafe self.name = name
-        self.nameCount = nameCount
-        unsafe self.value = value
-        self.valueCount = valueCount
-        self.knownName = knownName
-        self.status = status
-    }
-
-    @inlinable @inline(__always)
-    init(status: UInt8) {
-        // Unsafe: placeholder addresses, never read (a status has no field).
-        let none = unsafe UnsafeRawPointer(bitPattern: 1).unsafelyUnwrapped
-        unsafe self.init(name: none, nameCount: 0, value: none, valueCount: 0, knownName: 0xFF, characters: 0, status: status)
-    }
-
-    @inlinable @inline(__always)
-    init(error: QPACKError) {
-        self.init(status: error.code)
-    }
+    init(error: QPACKError) { self.init(status: error.code) }
 }
 
 /// A QPACK decoder (RFC 9204): one per HTTP/3 connection, decoding the peer's field sections and applying its encoder
@@ -159,10 +47,10 @@ struct QPACKDecodedField {
 /// queued: ``writeDecoderInstructions(into:)`` writes one straight to the output, for the inserts not yet acknowledged,
 /// once every queued instruction is written.
 ///
-/// **Memory** is allocated when the decoder is made: the dynamic table (twice SETTINGS_QPACK_MAX_TABLE_CAPACITY in
-/// bytes, entries contiguous), a scratch buffer for Huffman-decoded strings (the field section limit, or the table's
-/// capacity if larger), the blocked streams' list, and the decoder stream's buffer. Nothing per section, field, or
-/// instruction.
+/// **Memory** is allocated when the decoder is made: a scratch buffer for Huffman-decoded strings (the field section limit,
+/// or the table's capacity if larger), the blocked streams' list, and the decoder stream's buffer; and at the peer's first
+/// insertion the dynamic table (twice SETTINGS_QPACK_MAX_TABLE_CAPACITY in bytes, entries contiguous). Nothing per section,
+/// field, or instruction.
 ///
 /// **Names.** Names from the static table, or a dynamic entry, arrive with their ``HTTPFieldName`` (no hashing); literal
 /// names are looked up once, when decoded (``HTTPFieldName/init(lowercase:)``), and dynamic entries keep the result.
@@ -172,7 +60,9 @@ public struct QPACKDecoder: ~Copyable {
     /// The static table, by address.
     @usableFromInline let statics: StaticFieldEntries
     /// Huffman-decoded strings of the current field line or instruction (name, then value).
-    @usableFromInline let scratch: UnsafeMutableRawPointer
+    @usableFromInline var scratch: UnsafeMutableRawPointer
+    /// Whether it's there: always, but for what `releaseScratch()` and `makeScratch()` say.
+    var hasScratch = true
     /// The strings' limit in the scratch buffer (16 bytes past it are room for the Huffman decoder's wide stores).
     @usableFromInline let scratchLimit: Int
     /// The blocked streams and the Required Insert Count each waits for.
@@ -217,7 +107,7 @@ public struct QPACKDecoder: ~Copyable {
         precondition(decoderStreamCapacity >= 32, "the decoder stream's buffer holds at least 32 bytes")
         table = DynamicFieldTable(capacity: maximumTableCapacity)
         table.maximumSize = 0
-        statics = StaticFieldEntries.qpack()
+        statics = StaticFieldEntries.qpack
         self.maximumTableCapacity = maximumTableCapacity
         self.maximumBlockedStreams = maximumBlockedStreams
         self.maximumFieldSectionSize = maximumFieldSectionSize
@@ -233,8 +123,27 @@ public struct QPACKDecoder: ~Copyable {
 
     deinit {
         // Unsafe: frees this decoder's own allocations, which nothing else holds (the decoder is noncopyable).
-        unsafe scratch.deallocate()
+        if hasScratch { unsafe scratch.deallocate() }
         unsafe instructions.deallocate()
+    }
+
+    /// Frees the scratch buffer, between sections and instructions: nothing in it outlives those. Its owner calls ``makeScratch()`` before the next of either.
+    mutating func releaseScratch() {
+        guard hasScratch else { return }
+        // Unsafe: frees this decoder's own allocation. Safe: `hasScratch` says that it's gone, and nothing is decoded until it's made again. (If something were, the
+        // address, which is nobody's, would stop it.)
+        unsafe scratch.deallocate()
+        unsafe scratch = UnsafeMutableRawPointer(bitPattern: 16).unsafelyUnwrapped
+        hasScratch = false
+    }
+
+    /// Makes the scratch buffer again.
+    @inline(never)
+    mutating func makeScratch() {
+        guard !hasScratch else { return }
+        // Unsafe: as in `init`.
+        unsafe scratch = UnsafeMutableRawPointer.allocate(byteCount: scratchLimit &+ 16, alignment: 16)
+        hasScratch = true
     }
 
     /// Returns to a new connection's state, keeping the memory: an empty table of capacity 0, no blocked streams, no
@@ -311,18 +220,18 @@ public struct QPACKDecoder: ~Copyable {
     ///   instructions and call again. ``QPACKError/sectionNotBegun`` if no section is in progress.
     @inlinable
     @_lifetime(copy section, &self)
-    public mutating func next(in section: RawSpan) throws(QPACKError) -> QPACKField? {
+    public mutating func next(in section: RawSpan) throws(QPACKError) -> HTTPDecodedField? {
         let raw = step(in: section)
-        if raw.status >= QPACKDecodedField.end {
-            if raw.status == QPACKDecodedField.end { return nil }
+        if raw.status >= DecodedField.end {
+            if raw.status == DecodedField.end { return nil }
             throw QPACKError(code: raw.status)
         }
-        return QPACKField(raw, section: section, decoder: &self)
+        return HTTPDecodedField(raw, block: section, decoder: &self)
     }
 
     /// ``next(in:)``'s step, before it's a field, the end, or an error.
     @inlinable @inline(__always)
-    mutating func step(in section: RawSpan) -> QPACKDecodedField {
+    mutating func step(in section: RawSpan) -> DecodedField {
         section.withUnsafeBytes { buffer in
             // Unsafe: the section's own bytes, read within its count.
             unsafe decodeNext(buffer.baseAddress?.assumingMemoryBound(to: UInt8.self), buffer.count)
@@ -330,7 +239,7 @@ public struct QPACKDecoder: ~Copyable {
     }
 
     /// Decodes a whole section into `fields` (appended; fields sent with the N bit flagged), checking each field's
-    /// characters as HTTP/3 requires (RFC 9114 §4.2; the decoder's verdict, ``QPACKField/hasValidCharacters``, so only
+    /// characters as HTTP/3 requires (RFC 9114 §4.2; the decoder's verdict, ``HTTPDecodedField/hasValidCharacters``, so only
     /// fields it didn't find valid, such as pseudo-header fields with literal names, are scanned again). The section's
     /// other rules (pseudo-header fields, connection-specific fields) are ``HTTP3FieldValidator``'s.
     ///
@@ -529,26 +438,26 @@ public struct QPACKDecoder: ~Copyable {
 
     /// Ends the section: checks its Required Insert Count was the one it needed, queues its acknowledgment.
     @inline(__always)
-    mutating func endSection() -> QPACKDecodedField {
+    mutating func endSection() -> DecodedField {
         if requiredInsertCount > 0 {
             guard largestReference &+ 1 == requiredInsertCount else { return fail(.invalidRequiredInsertCount) }
             // Section Acknowledgment (§4.4.1). `beginSection` made sure of the room, and nothing else queued takes it (an
             // Insert Count Increment isn't queued; `cancelStream` keeps it). Were it full anyway, the section stays at its
             // end, unacknowledged: the next call tries again.
             guard queueInstruction(Int(truncatingIfNeeded: stream), mask: 0x7F, flags: 0x80) else {
-                return QPACKDecodedField(error: .decoderStreamFull)
+                return DecodedField(error: .decoderStreamFull)
             }
             if requiredInsertCount > knownReceivedCount { knownReceivedCount = requiredInsertCount }
         }
         offset = 0
-        return QPACKDecodedField(status: QPACKDecodedField.end)
+        return DecodedField(status: DecodedField.end)
     }
 
     /// Fails: the section is abandoned.
     @inline(__always)
-    mutating func fail(_ error: QPACKError) -> QPACKDecodedField {
+    mutating func fail(_ error: QPACKError) -> DecodedField {
         offset = 0
-        return QPACKDecodedField(error: error)
+        return DecodedField(error: error)
     }
 
     /// The entry at absolute index `index` for a field line: it must be below the Required Insert Count and still in the
@@ -562,9 +471,9 @@ public struct QPACKDecoder: ~Copyable {
 
     /// Decodes the field line at `offset`.
     @usableFromInline
-    mutating func decodeNext(_ base: UnsafePointer<UInt8>?, _ count: Int) -> QPACKDecodedField {
+    mutating func decodeNext(_ base: UnsafePointer<UInt8>?, _ count: Int) -> DecodedField {
         let position = offset
-        guard position > 0 else { return QPACKDecodedField(error: .sectionNotBegun) }
+        guard position > 0 else { return DecodedField(error: .sectionNotBegun) }
         guard position < count, let base = unsafe base else {
             return position == count ? endSection() : fail(.truncated)
         }
@@ -575,13 +484,13 @@ public struct QPACKDecoder: ~Copyable {
             var next = position
             let index = unsafe readPrefixInteger(base, count, &next, first, mask: 0x3F, isWide: true)
             if index < 0 { return fail(index == prefixIntegerTruncated ? .truncated : .integerOverflow) }
-            let field: QPACKDecodedField
+            let field: DecodedField
             if first & 0x40 != 0 {
                 guard index < 99 else { return fail(.invalidIndex) }
                 let entry = statics[index]
-                field = unsafe QPACKDecodedField(
+                field = unsafe DecodedField(
                     name: entry.name, nameCount: Int(entry.nameCount), value: entry.value, valueCount: Int(entry.valueCount),
-                    knownName: entry.knownName, characters: 3, status: QPACKDecodedField.field
+                    knownName: entry.knownName, characters: 3, status: DecodedField.field
                 )
             } else {
                 guard index < self.base else { return fail(.invalidIndex) }
@@ -617,12 +526,12 @@ public struct QPACKDecoder: ~Copyable {
 
     /// A dynamic entry as a field.
     @inline(__always)
-    func dynamicField(_ number: Int) -> QPACKDecodedField {
+    func dynamicField(_ number: Int) -> DecodedField {
         let entry = table.entry(number: number)
-        return unsafe QPACKDecodedField(
+        return unsafe DecodedField(
             name: table.address(Int(entry.offset)), nameCount: Int(entry.nameCount),
             value: table.address(entry.valueOffset), valueCount: Int(entry.valueCount),
-            knownName: entry.knownName, characters: entry.flags, status: QPACKDecodedField.field
+            knownName: entry.knownName, characters: entry.flags, status: DecodedField.field
         )
     }
 
@@ -630,7 +539,7 @@ public struct QPACKDecoder: ~Copyable {
     /// dynamic one (0), a post-base one (2), or a literal (3) whose length has the 3-bit prefix and H at 0x08.
     @inline(always)
     mutating func literal(_ base: UnsafePointer<UInt8>, _ count: Int, _ start: Int, _ first: Int, nameReference: Int, mask: Int,
-                          neverIndexed: Bool) -> QPACKDecodedField {
+                          neverIndexed: Bool) -> DecodedField {
         var position = start
         // Constants set once on every path: a `var` assigned in branches and borrowed by a span was heap-boxed (a
         // `swift_allocObject` per literal; AGENTS.md).
@@ -679,15 +588,15 @@ public struct QPACKDecoder: ~Copyable {
         offset = position
         let address = unsafe value.address.unsafelyUnwrapped
         if value.isValidValue { characters |= DynamicFieldTableEntry.valueIsValid }
-        return account(unsafe QPACKDecodedField(
+        return account(unsafe DecodedField(
             name: name, nameCount: nameCount, value: address, valueCount: value.count, knownName: known,
-            characters: characters, status: neverIndexed ? QPACKDecodedField.neverIndexedField : QPACKDecodedField.field
+            characters: characters, status: neverIndexed ? DecodedField.neverIndexedField : DecodedField.field
         ))
     }
 
     /// Adds a field to the section's size, failing past the limit.
     @inline(__always)
-    mutating func account(_ field: QPACKDecodedField) -> QPACKDecodedField {
+    mutating func account(_ field: DecodedField) -> DecodedField {
         sectionSize &+= field.nameCount &+ field.valueCount &+ 32
         if sectionSize > maximumFieldSectionSize { return fail(.fieldSectionTooLarge) }
         return field

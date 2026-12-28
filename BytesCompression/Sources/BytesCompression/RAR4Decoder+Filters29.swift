@@ -291,7 +291,7 @@ extension RAR4Decoder {
     ///
     /// - Precondition: `memory` holds `filterMemorySize` + 4 bytes or more.
     /// - Returns: Where its output is in the memory, and its size (`R4 & 0x3FFFF`, whether it succeeded or not).
-    package static func runFilter(
+    public static func runFilter(
         _ kind: RAR4FilterKind, memory: inout MutableRawSpan, r0: UInt32, r1: UInt32, r4: UInt32, r6: UInt32
     ) -> (offset: Int, size: Int) {
         // Every filter stays inside `filterMemorySize` bytes: E8 and Itanium in their block (at most 0x40000 bytes,

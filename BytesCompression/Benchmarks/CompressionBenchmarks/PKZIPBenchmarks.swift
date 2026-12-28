@@ -55,7 +55,7 @@ enum PKZIPInputs {
 
 /// 15–70 ms an iteration.
 func registerPKZIPBenchmarks() {
-    let configuration = Benchmark.Configuration(metrics: [.wallClock, .instructions, .throughput], maxDuration: .seconds(2), maxIterations: 20)
+    let configuration = Benchmark.Configuration(metrics: [.wallClock, .instructions, .cycles, .throughput], maxDuration: .seconds(2), maxIterations: 20)
     for input in PKZIPInputs.large {
         for content in ["text", "binary"] {
             let url = PKZIPInputs.file("\(input.name)-\(content)-large")

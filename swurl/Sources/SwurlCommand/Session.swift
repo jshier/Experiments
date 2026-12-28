@@ -968,7 +968,7 @@ final class Session {
             return try HTTPURL(parsing: text.span.bytes, options: manners.parsing)
         } catch {
             if error == .unsupportedScheme, let scheme = HTTPURL.scheme(of: text.span.bytes) {
-                throw TransferError(.unsupportedProtocol, "Protocol \"\(String(decoding: [UInt8](copying: scheme), as: UTF8.self))\" not supported")
+                throw TransferError(.unsupportedProtocol, "Protocol \"\(String(decoding: scheme, as: UTF8.self))\" not supported")
             }
             throw TransferError(.malformedURL, "URL rejected: \(error.curlDescription)")
         }

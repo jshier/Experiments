@@ -246,7 +246,7 @@ func registerBenchmarks() {
         // Only the work runs inside `scaledIterations`: no clocks or custom measurements there. Throughput
         // is the framework's, iterations per second; each iteration encodes or decodes `count × repetitions`
         // bytes (about 4 MB, `Fixture`), so bytes per second is that times the throughput.
-        metrics: [.wallClock, .instructions, .mallocCountTotal, .throughput],
+        metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal, .throughput],
         warmupIterations: 3,
         scalingFactor: .one,
         maxDuration: .milliseconds(500),
@@ -261,7 +261,7 @@ func registerBenchmarks() {
     // Each codec with the check its benchmark's setup runs: the encoders' output is the fixture's text, the
     // decoders' its input (not at 64 MB, as before; the portable groups decode only whole groups, and
     // `encodedString` made the text).
-    typealias Codec = (name: String, run: (Fixture) -> Void, check: ((Fixture) -> Bool)?)
+    typealias Codec = (name: String, run: (Fixture) -> Void, check: (@Sendable (Fixture) -> Bool)?)
     let encoders: [Codec] = [
         ("Bytes (BytesReader → BytesWriter)", encodeWithBytes, { encodeWithBytes($0); return $0.encodedBytes == $0.text }),
         ("Scalar table", encodeWithScalarTable, { encodeWithScalarTable($0); return $0.encodedBytes == $0.text }),

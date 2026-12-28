@@ -72,7 +72,7 @@ let package = Package(
         // What the tests share: sockets, keys, and the programs run beside each other.
         .target(
             name: "SwerfTestSupport",
-            dependencies: [.product(name: "BytesTestSupport", package: "Bytes"), .product(name: "BytesSockets", package: "Bytes"), .product(name: "BytesJSON", package: "Bytes")],
+            dependencies: [.product(name: "BytesTestSupport", package: "Bytes"), .product(name: "BytesSockets", package: "Bytes")],
             path: "Tests/SwerfTestSupport",
             swiftSettings: commonSettings
         ),
@@ -95,7 +95,6 @@ let package = Package(
                 "SwerfCommand", "SwerfCore", "SwerfTestSupport",
                 // The program itself, run beside iperf3.
                 "swerf",
-                .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesSockets", package: "Bytes"),
                 .product(name: "BytesJSON", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),

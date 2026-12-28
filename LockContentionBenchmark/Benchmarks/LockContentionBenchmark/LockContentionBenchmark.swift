@@ -429,7 +429,7 @@ let benchmarks: @Sendable () -> Void = {
     }
 
     let uncontendedConfig = Benchmark.Configuration(
-        metrics: [.wallClock, .cpuTotal, .instructions],
+        metrics: [.wallClock, .cpuTotal, .instructions, .cycles],
         warmupIterations: 2,
         maxDuration: .seconds(5),
         maxIterations: 50
@@ -449,7 +449,7 @@ let benchmarks: @Sendable () -> Void = {
     // Creation cost: each candidate is built inside a small wrapper class, so `no lock (wrapper only)` is the
     // baseline to subtract. Lock initialization happens in `init`, and deallocation is included.
     let creationConfig = Benchmark.Configuration(
-        metrics: [.wallClock, .cpuTotal, .instructions],
+        metrics: [.wallClock, .cpuTotal, .instructions, .cycles],
         warmupIterations: 2,
         maxDuration: .seconds(1),
         maxIterations: 50

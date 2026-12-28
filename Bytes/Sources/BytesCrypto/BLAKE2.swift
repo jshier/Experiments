@@ -177,18 +177,18 @@ struct BLAKE2sNode: Sendable {
 /// ```
 ///
 /// As a ``HashFunction`` (for ``HMAC`` and ``HKDF``) it's the unkeyed 32-byte form, ``init()``.
-package struct BLAKE2s: HashFunction {
+public struct BLAKE2s: HashFunction {
     /// 64.
-    package static var blockByteCount: Int { 64 }
+    public static var blockByteCount: Int { 64 }
     /// 32: the digest of `init()`, the form ``HashFunction`` uses.
-    package static var digestByteCount: Int { 32 }
+    public static var digestByteCount: Int { 32 }
 
     var node: BLAKE2sNode
     /// The length of this hash's digest, 1 through 32: what `finalize(into:)` writes.
-    package let digestByteCount: Int
+    public let digestByteCount: Int
 
     /// An unkeyed hash with a 32-byte digest, of nothing yet: BLAKE2s-256.
-    package init() {
+    public init() {
         node = BLAKE2sNode(parameters: [0x0101_0020, 0, 0, 0, 0, 0, 0, 0])
         digestByteCount = 32
     }
@@ -206,7 +206,7 @@ package struct BLAKE2s: HashFunction {
     ///   - personalization: Up to 8 bytes, zero-padded to 8: a string that sets one application's hashes apart.
     /// - Precondition: `key` is at most 32 bytes, `digestByteCount` 1 through 32, `salt` and `personalization` at most
     ///   8 bytes each.
-    package init(key: RawSpan = RawSpan(), digestByteCount: Int = 32, salt: RawSpan = RawSpan(), personalization: RawSpan = RawSpan()) {
+    public init(key: RawSpan = RawSpan(), digestByteCount: Int = 32, salt: RawSpan = RawSpan(), personalization: RawSpan = RawSpan()) {
         precondition(digestByteCount >= 1 && digestByteCount <= 32, "BLAKE2s digests are 1 to 32 bytes")
         let extra = BLAKE2sNode.saltAndPersonalization(salt, personalization)
         node = BLAKE2sNode(parameters: BLAKE2sNode.parameters(digestByteCount: digestByteCount, keyByteCount: key.byteCount,
@@ -221,12 +221,12 @@ package struct BLAKE2s: HashFunction {
 
     /// Clears the hash, its key's block or the states made with it among it, with a store the optimizer keeps: for a keyed hash that's done, or that's given
     /// up. It can't be used afterwards; copies of it aren't reached.
-    package mutating func wipe() { secureZero(&self) }
+    public mutating func wipe() { secureZero(&self) }
 
     /// Adds `bytes` to the message.
     ///
     /// - Parameter bytes: The next bytes of the message.
-    package mutating func update(_ bytes: RawSpan) {
+    public mutating func update(_ bytes: RawSpan) {
         node.update(bytes)
     }
 
@@ -234,7 +234,7 @@ package struct BLAKE2s: HashFunction {
     /// The hash is spent afterwards.
     ///
     /// - Parameter digest: Room for at least `digestByteCount` bytes.
-    package mutating func finalize(into digest: inout MutableRawSpan) {
+    public mutating func finalize(into digest: inout MutableRawSpan) {
         BLAKE2sNode.write(node.finish(), count: digestByteCount, into: &digest)
     }
 
@@ -242,7 +242,7 @@ package struct BLAKE2s: HashFunction {
     ///
     /// - Returns: The 32-byte digest.
     /// - Precondition: The hash's `digestByteCount` is 32 (use `finalize(into:)` for others).
-    package mutating func finalize() -> InlineArray<32, UInt8> {
+    public mutating func finalize() -> InlineArray<32, UInt8> {
         precondition(digestByteCount == 32, "finalize() returns 32-byte digests: use finalize(into:)")
         return BLAKE2sNode.digest(node.finish())
     }
@@ -251,7 +251,7 @@ package struct BLAKE2s: HashFunction {
     ///
     /// - Parameter bytes: The whole message.
     /// - Returns: The 32-byte digest.
-    package static func hash(_ bytes: RawSpan) -> InlineArray<32, UInt8> {
+    public static func hash(_ bytes: RawSpan) -> InlineArray<32, UInt8> {
         var hash = BLAKE2s()
         hash.update(bytes)
         return hash.finalize()

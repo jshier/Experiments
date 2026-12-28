@@ -1,5 +1,5 @@
 {
-  "originHash" : "c3cd31b2fea4b3d63714cdae4962328fa3c7a3427d1457c6cff4dcdc2d3c6c1d",
+  "originHash" : "d5f2b9ef29fa78fcd1ea60866338b00e55ac1c36aee0ee8a47e6ebfbb914910c",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/ordo-one/benchmark",
       "state" : {
-        "revision" : "0e47177c05c24ee3d2a78dd57b28625369e03dad",
-        "version" : "1.44.1"
+        "revision" : "d1f93bc664a700bcd2861424a1fefddd0d329907",
+        "version" : "1.47.0"
       }
     },
     {
@@ -49,7 +49,7 @@
     {
       "identity" : "swift-argument-parser",
       "kind" : "localSourceControl",
-      "location" : "https://github.com/apple/swift-argument-parser",
+      "location" : "https://github.com/apple/swift-argument-parser.git",
       "state" : {
         "branch" : "combined",
         "revision" : "f07909c1cc2afb2a286f3b2f2eff704b93d883f5"

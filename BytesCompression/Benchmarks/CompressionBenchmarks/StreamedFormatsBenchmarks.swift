@@ -10,8 +10,8 @@ import Foundation
 // pieces (as `StreamBlockSource` reads a file) or borrowed whole; and whole, into an exactly sized buffer, for
 // comparison. Chunks are counted, not copied (the consumer's copy is the walker's cost, not the decoder's).
 //
-// Inputs: Silesia files; `.Z` from macOS's `compress` (16-bit codes), LZ4 frames from Homebrew's `lz4` (its default 4
-// MiB independent blocks, and `-B4 -BD`), Apple's frames from Compression's buffer API, lzip members around liblzma's
+// Inputs: Silesia files; `.Z` from macOS's `compress` (16-bit codes), LZ4 frames from Homebrew's `lz4` (4 MiB independent
+// blocks, its default until 1.12, and linked ones of 256 KiB, the default since, and of 64 KiB), Apple's frames from Compression's buffer API, lzip members around liblzma's
 // raw LZMA (and that LZMA alone, for the member's cost); cached in the corpus directory.
 
 /// One format's stream of a sample, and a `ChunkedDecompressor` and `Decompressor` kept between iterations.
@@ -92,11 +92,12 @@ enum StreamedFormatFixtures {
         Fixtures.cached("\(key).compress-b16") { try! ExternalTool.output(ExternalTool.systemTool("compress")!, ["-c"], input: data) }
     }
 
-    /// `lz4 OPTIONS -c` of `data` (Homebrew's lz4; its version in the key).
+    /// `lz4 OPTIONS -c` of `data` (Homebrew's lz4; its version in the key): 4 MB independent blocks unless OPTIONS say otherwise (lz4's own
+    /// default until 1.12, which writes 256 KB linked ones).
     static func lz4Frame(_ data: [UInt8], _ options: [String], key: String) -> [UInt8] {
         let tag = options.isEmpty ? "default" : options.joined()
-        return Fixtures.cached("\(key).lz4-1.11-\(tag)") {
-            try! ExternalTool.output(ExternalTool.locate("lz4")!, options + ["-c", "-q"], input: data)
+        return Fixtures.cached("\(key).lz4-1.12-\(tag)") {
+            try! ExternalTool.output(ExternalTool.locate("lz4")!, ["-B7", "-BI"] + options + ["-c", "-q"], input: data)
         }
     }
 
@@ -113,6 +114,7 @@ enum StreamedFormatFixtures {
     enum Kind: String, CaseIterable {
         case lzw = "LZW -b16"
         case lz4Frame = "LZ4 frame -B7"
+        case lz4FrameLinked = "LZ4 frame -B5 -BD"
         case lz4FrameDependent = "LZ4 frame -B4 -BD"
         case lzfse = "LZFSE frames"
         case appleLZ4 = "Apple LZ4 frames"
@@ -122,7 +124,7 @@ enum StreamedFormatFixtures {
         var format: DecompressionFormat {
             switch self {
             case .lzw: .lzw
-            case .lz4Frame, .lz4FrameDependent: .lz4Frame
+            case .lz4Frame, .lz4FrameLinked, .lz4FrameDependent: .lz4Frame
             case .lzfse: .lzfse
             case .appleLZ4: .lz4(framed: true)
             case .lzip: .lzip
@@ -139,7 +141,7 @@ enum StreamedFormatFixtures {
             return allCases.filter { kind in
                 switch kind {
                 case .lzw: compress
-                case .lz4Frame, .lz4FrameDependent: lz4
+                case .lz4Frame, .lz4FrameLinked, .lz4FrameDependent: lz4
                 case .lzfse, .appleLZ4: BytesReferenceCodecs.AppleCompression.isAvailable
                 case .lzip, .lzma: true
                 }
@@ -151,6 +153,7 @@ enum StreamedFormatFixtures {
             switch self {
             case .lzw: StreamedFormatFixtures.lzw(data, key: key)
             case .lz4Frame: StreamedFormatFixtures.lz4Frame(data, [], key: key)
+            case .lz4FrameLinked: StreamedFormatFixtures.lz4Frame(data, ["-B5", "-BD"], key: key)
             case .lz4FrameDependent: StreamedFormatFixtures.lz4Frame(data, ["-B4", "-BD"], key: key)
             case .lzfse: Fixtures.cached("\(key).apple-lzfse") { LZFixtures.appleEncode(data, .lzfse) }
             case .appleLZ4: Fixtures.cached("\(key).apple-lz4") { LZFixtures.appleEncode(data, .lz4) }
@@ -176,7 +179,7 @@ func registerStreamedFormatsBenchmarks() {
         for kind in kinds {
             let name = kind.rawValue
             let fixture = Lazy { StreamedFormatFixture(sample.bytes, kind.encode(sample.bytes, key: "\(sample.name)-\(sample.byteCount)"), kind.format) }
-            let check: (StreamedFormatFixture, Int) -> Bool = { f, count in count == f.original.count }
+            let check: @Sendable (StreamedFormatFixture, Int) -> Bool = { f, count in count == f.original.count }
             register("\(name) decode \(sample.label): chunked, staged 256 KB", configuration: configuration, fixture, check: check) { f in
                 f.staged(piece: 256 << 10)
             }

@@ -1,13 +1,16 @@
 import BytesCrypto
+import BytesTesting
 import BytesTestSupport
 import Testing
 
-/// The safegcd inversions (constant and variable time) against Fermat's inverse (the generic `Residue`'s for P-256, the x²⁵⁰ chain for Curve25519), limb for limb, on
-/// P-256's field and order and Curve25519's field: values at the edges (0, 1, 2, m − k, single bits, all ones) and
+/// The safegcd inversions (constant and variable time) against Fermat's inverse (the generic `Residue`'s for P-256 and P-384, the x²⁵⁰ chain for Curve25519), limb for
+/// limb, on P-256's and P-384's fields and orders and Curve25519's field: values at the edges (0, 1, 2, m − k, single bits, all ones) and
 /// random ones from a fixed seed.
 @Suite struct SafeGCDTests {
     static let p256: [UInt64] = [0xFFFF_FFFF_FFFF_FFFF, 0x0000_0000_FFFF_FFFF, 0, 0xFFFF_FFFF_0000_0001]
     static let n256: [UInt64] = [0xF3B9_CAC2_FC63_2551, 0xBCE6_FAAD_A717_9E84, 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_0000_0000]
+    static let p384 = (0..<6).map { P384FieldModulus.modulus[$0] }
+    static let n384 = (0..<6).map { P384OrderModulus.modulus[$0] }
     static let p25519: [UInt64] = [0xFFFF_FFFF_FFFF_FFED, .max, .max, 0x7FFF_FFFF_FFFF_FFFF]
 
     /// Values whose inverses need all ten rounds of the constant-time inversion (nine give a wrong result; review
@@ -27,7 +30,7 @@ import Testing
 
     /// Whether `limbs` is below `modulus`.
     static func below(_ limbs: [UInt64], _ modulus: [UInt64]) -> Bool {
-        for index in (0..<4).reversed() where limbs[index] != modulus[index] {
+        for index in modulus.indices.reversed() where limbs[index] != modulus[index] {
             return limbs[index] < modulus[index]
         }
         return false
@@ -38,40 +41,43 @@ import Testing
         func minus(_ k: UInt64) -> [UInt64] {
             var limbs = modulus
             var borrow = k
-            for index in 0..<4 {
+            for index in modulus.indices {
                 let (difference, under) = limbs[index].subtractingReportingOverflow(borrow)
                 limbs[index] = difference
                 borrow = under ? 1 : 0
             }
             return limbs
         }
-        let max = UInt64.max
-        var values: [[UInt64]] = [[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0], [max, 0, 0, 0], [max, max, max, 0],
-                                  [0, 0, 0, 1 << 62], [0, 0, 0, 1 << 63], [max, max, max, max >> 1], [0, 1, 0, 0], [0, 0, 1, 0]]
+        let max = UInt64.max, zeros = [UInt64](repeating: 0, count: modulus.count - 4)
+        // (At the words' low end, and the ones with a top word at the top.)
+        let edges: [[UInt64]] = [[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0], [max, 0, 0, 0], [max, max, max, 0],
+                                 [0, 0, 0, 1 << 62], [0, 0, 0, 1 << 63], [max, max, max, max >> 1], [0, 1, 0, 0], [0, 0, 1, 0]]
+        var values = edges.map { $0 + zeros } + (zeros.isEmpty ? [] : edges.map { zeros + $0 })
         for k: UInt64 in [1, 2, 3, 19, 0xFFFF_FFFF, 0x1_0000_0000, 1 << 62, 1 << 63, max] {
             values.append(minus(k))
         }
-        for bit in 0..<256 {
-            var single: [UInt64] = [0, 0, 0, 0]
+        for bit in 0..<(64 * modulus.count) {
+            var single = [UInt64](repeating: 0, count: modulus.count)
             single[bit / 64] = 1 << UInt64(bit % 64)
             values.append(single)
         }
         var generator = SplitMix64(seed: 0x5AFE_6CD)
-        while values.count < 300 + count {
-            values.append((0..<4).map { _ in UInt64.random(in: 0...max, using: &generator) })
+        let total = values.count + count
+        while values.count < total {
+            values.append(modulus.map { _ in UInt64.random(in: 0...max, using: &generator) })
         }
         return values.filter { below($0, modulus) }
     }
 
     static func limbs(_ value: some ModularArithmetic) -> [UInt64] {
         var limbs: [UInt64] = []
-        value.appendMontgomeryLimbs(to: &limbs)
+        value.appendStoredLimbs(to: &limbs)
         return limbs
     }
 
     static func make<F: ModularArithmetic>(_: F.Type, _ limbs: [UInt64]) -> F {
-        // Unsafe: four limbs, read inside the closure.
-        limbs.withUnsafeBufferPointer { unsafe F(montgomeryLimbs: $0.baseAddress!) }
+        // Unsafe: `F.limbCount` limbs, read inside the closure.
+        limbs.withUnsafeBufferPointer { unsafe F(storedLimbs: $0.baseAddress!) }
     }
 
     @Test func p256Field() {
@@ -96,6 +102,30 @@ import Testing
         }
     }
 
+    /// `F`'s inversions, seven limbs and fifteen rounds, against Fermat's, the generic type's.
+    /// (`montgomery`: whether F stores Montgomery's form, as the generic type does; P-384's field stores the value.)
+    static func check384<F: ModularArithmetic, M: MontgomeryModulus>(_: F.Type, _: M.Type, modulus: [UInt64], montgomery: Bool = true, count: Int) {
+        let values = values(below: modulus, count: count)
+        #expect(values.count > 384 + count)
+        for value in values {
+            let x = make(F.self, value)
+            let generic = montgomery ? make(Residue<6, M>.self, value) : Residue<6, M>(canonicalWords: x.canonicalWords)!
+            let inverse = generic.inverted
+            let fermat = montgomery ? limbs(inverse) : (0..<6).map { inverse.canonicalWords[$0] }
+            #expect(limbs(x.inverted) == fermat, "\(value)⁻¹")
+            #expect(limbs(x.invertedVariableTime) == fermat, "\(value)⁻¹, variable time")
+        }
+    }
+
+    @Test func p384Field() { Self.check384(P384Field.self, P384FieldModulus.self, modulus: Self.p384, montgomery: false, count: 200) }
+    @Test func p384Order() { Self.check384(P384Scalar.self, P384OrderModulus.self, modulus: Self.n384, count: 200) }
+
+    /// The proven bounds: 885 steps for 384 bits and 1,201 for 521, 59 a round.
+    @Test func wideRoundsReachTheBound() {
+        #expect(WideSafeGCDRounds.count(bitCount: 384) == 15)
+        #expect(WideSafeGCDRounds.count(bitCount: 521) == 21)
+    }
+
     /// Curve25519's field takes any four limbs (values up to 2²⁵⁶ − 1, not reduced): the edges and random values
     /// unfiltered, so values from p to 2²⁵⁶ − 1 are inverted too.
     @Test func curve25519Field() {
@@ -108,4 +138,10 @@ import Testing
             #expect([inverse[0], inverse[1], inverse[2], inverse[3]] == [fermat[0], fermat[1], fermat[2], fermat[3]], "\(value)⁻¹")
         }
     }
+}
+
+/// ``SafeGCDTests``' P-384 checks over 200,000 random values each.
+@Suite(.bulk) struct SafeGCDBulkTests {
+    @Test func p384Field() { SafeGCDTests.check384(P384Field.self, P384FieldModulus.self, modulus: SafeGCDTests.p384, montgomery: false, count: 200_000) }
+    @Test func p384Order() { SafeGCDTests.check384(P384Scalar.self, P384OrderModulus.self, modulus: SafeGCDTests.n384, count: 200_000) }
 }

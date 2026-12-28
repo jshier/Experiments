@@ -92,10 +92,10 @@ public final class X25519Contest: @unchecked Sendable {
         case (.swiftCrypto, .sharedSecret):
             return try! swift.sharedSecretFromKeyAgreement(with: swiftPeer).withUnsafeBytes { record($0); return $0[0] }
         case (.boringSSL, .publicKey):
-            CCryptoBoringSSL_X25519_public_from_private(output.typed, privateBuffer.typed)
+            X25519_public_from_private(output.typed, privateBuffer.typed)
             return output.first
         case (.boringSSL, .sharedSecret):
-            precondition(CCryptoBoringSSL_X25519(output.typed, privateBuffer.typed, peerBuffer.typed) == 1)
+            precondition(X25519(output.typed, privateBuffer.typed, peerBuffer.typed) == 1)
             return output.first
         default:
             preconditionFailure("no X25519 in \(implementation.rawValue)")

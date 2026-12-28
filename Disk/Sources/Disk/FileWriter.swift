@@ -6,7 +6,7 @@ import Glibc
 #endif
 
 /// How a file ended up stored.
-package enum StoredForm: Sendable, Hashable {
+public enum StoredForm: Sendable, Hashable {
     /// An ordinary file.
     case plain
     /// APFS-compressed, the data inline in the `com.apple.decmpfs` attribute.
@@ -550,10 +550,10 @@ struct WriterCore: ~Copyable {
 /// ```
 ///
 /// Not `Sendable`: one per thread (it owns its scratch and encoders: about 1.2 MB, plus the staging capacity).
-package struct FileWriter: ~Copyable {
+public struct FileWriter: ~Copyable {
     var core: WriterCore
 
-    package init(_ destination: Destination) {
+    public init(_ destination: Destination) {
         core = WriterCore(destination, stagingCapacity: 1)
     }
 
@@ -561,7 +561,7 @@ package struct FileWriter: ~Copyable {
     ///
     /// - Returns: How it was stored.
     @discardableResult
-    package mutating func writeFile(_ path: EntryPath, contents: RawSpan, metadata: EntryMetadata = .init(), storage: Storage = .plain) throws(DiskError) -> StoredForm {
+    public mutating func writeFile(_ path: EntryPath, contents: RawSpan, metadata: EntryMetadata = .init(), storage: Storage = .plain) throws(DiskError) -> StoredForm {
         guard !path.isRoot else { throw .unsafePath("") }
         let count = contents.byteCount
         // Unsafe: the path's bytes, as a pointer, to `setPath`. Safe: not empty (checked above), so not `nil`; an

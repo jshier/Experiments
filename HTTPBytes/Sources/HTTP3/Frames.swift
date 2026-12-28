@@ -47,6 +47,13 @@ public enum HTTP3Error: Error, Sendable, Hashable {
     case connection(HTTP3ErrorCode)
     /// Reset the stream with the code (H3_MESSAGE_ERROR for a malformed message).
     case stream(HTTP3ErrorCode)
+
+    /// The code, whichever of the two it's for.
+    public var code: HTTP3ErrorCode {
+        switch self {
+        case let .connection(code), let .stream(code): code
+        }
+    }
 }
 
 /// A frame type (RFC 9114 §7.2, RFC 9218 §7.2).

@@ -87,6 +87,8 @@ public struct StuffItBrimstoneDecoder: ~Copyable {
     var started = false
     /// Everything is decoded and delivered.
     public private(set) var isFinished = false
+    /// A call threw: every later one throws until the next reset (`StagedDecoder`).
+    var failed = false
 
     /// The range decoder (Subbotin's carry-less one, shared with RAR's PPMd), reading the staging area.
     var coder: CarrylessRangeDecoder<BrimstoneRangeBottom>
@@ -173,6 +175,7 @@ public struct StuffItBrimstoneDecoder: ~Copyable {
         produced = 0
         started = false
         isFinished = false
+        failed = false
         stagingData = 0
         position = 0
         overrun = false
@@ -194,9 +197,7 @@ public struct StuffItBrimstoneDecoder: ~Copyable {
     ///   ``orders``, a model too small to start, or data no model state explains); ``BytesError/limitExceeded`` for a
     ///   stream needing more memory than ``maximumMemory``.
     public mutating func decompress(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
-        let before = output.byteCount
-        let (consumed, status) = try decode(input, inputEnded: false, into: &output)
-        return TransformProgress(consumed: consumed, produced: output.byteCount &- before, status: status)
+        try decode(input, inputEnded: false, into: &output)
     }
 
     /// ``decompress(_:into:)`` with `input` ending the stream: ``transform(_:into:flush:)``'s `.finish`.
@@ -204,17 +205,14 @@ public struct StuffItBrimstoneDecoder: ~Copyable {
     /// - Throws: As ``decompress(_:into:)``; ``BytesError/insufficientData`` for a stream cut short.
     @usableFromInline
     mutating func finish(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
-        let before = output.byteCount
-        let (consumed, status) = try decode(input, inputEnded: true, into: &output)
-        guard status != .needsInput else { throw .insufficientData }
-        return TransformProgress(consumed: consumed, produced: output.byteCount &- before, status: status)
+        try decode(input, inputEnded: true, into: &output)
     }
 
     /// The most input one symbol can read: four bytes per range-coder step, a step per order and one more.
     var symbolInput: Int { CarrylessRangeDecoder<BrimstoneRangeBottom>.symbolInput(maxOrder: maxOrder) }
 
     /// Decodes until the input or the output runs out or the stream ends.
-    mutating func decode(_ input: RawSpan, inputEnded: Bool, into output: inout OutputRawSpan) throws(BytesError) -> (Int, TransformStatus) {
+    mutating func decodeStaged(_ input: RawSpan, inputEnded: Bool, into output: inout OutputRawSpan) throws(BytesError) -> (consumed: Int, status: TransformStatus) {
         var consumed = 0
         while true {
             if isFinished { return (consumed, .finished) }
@@ -276,26 +274,16 @@ public struct StuffItBrimstoneDecoder: ~Copyable {
         return (written, false)
     }
 
-    /// Moves what's left of the staging area to its start once half is read, then stages as much of `input` as fits.
+    /// Stages `input` (``InputStaging``).
     ///
     /// - Returns: The bytes of `input` staged.
     mutating func stage(_ input: RawSpan) -> Int {
-        // Unsafe: the staging area's start (pointer arithmetic within the tables).
-        let staging = unsafe tables.pointer(Layout.staging)
-        if position >= Self.stagingCapacity / 2 || (input.byteCount > 0 && position > 0 && stagingData == Self.stagingCapacity) {
-            // Unsafe: a move within the staging area. Safe: `position..<stagingData` is staged.
-            unsafe staging.copyMemory(from: staging + position, byteCount: stagingData &- position)
-            stagingData &-= position
-            position = 0
-        }
-        let count = min(input.byteCount, Self.stagingCapacity &- stagingData)
-        guard count > 0 else { return 0 }
-        input.extracting(first: count).withUnsafeBytes { bytes in
-            // Unsafe: copying into the staging area. Safe: `count` bytes fit before its capacity.
-            unsafe (staging + stagingData).copyMemory(from: bytes.baseAddress!, byteCount: count)
-        }
-        stagingData &+= count
-        return count
+        // Unsafe: the staging area. Safe: it has `stagingCapacity` bytes, and `stagingData` of them are staged. (No slack: the reader stops at the count it's given.)
+        let (taken, moved) = unsafe InputStaging.stage(
+            input, position: position, in: tables.pointer(Layout.staging), count: &stagingData, capacity: Self.stagingCapacity, slack: 0
+        )
+        position &-= moved
+        return taken
     }
 
     /// Reads the parameter bytes, allocates the model's block (or keeps the last), and starts the model and coder.
@@ -1160,6 +1148,8 @@ public struct StuffItBrimstoneDecoder: ~Copyable {
 }
 
 extension StuffItBrimstoneDecoder: @unchecked Sendable {}
+
+extension StuffItBrimstoneDecoder: StagedDecoder {}
 
 extension StuffItBrimstoneDecoder: ByteTransform {
     /// What decoding throws: a malformed or cut-short stream, or one asking for too much memory.

@@ -83,7 +83,7 @@ func registerCompactProBenchmarks() {
         let fixture = Lazy { CompactProFixture(coding) }
         register(
             "Compact Pro \(label) decode (real archives)",
-            configuration: .init(metrics: [.wallClock, .instructions, .throughput], maxDuration: .seconds(1), maxIterations: 100),
+            configuration: .init(metrics: [.wallClock, .instructions, .cycles, .throughput], maxDuration: .seconds(1), maxIterations: 100),
             fixture, check: { $1 == $0.decodedSize && $1 > 0 }
         ) { $0.decode() }
         register(

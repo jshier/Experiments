@@ -19,7 +19,6 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../Bytes"),
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
     ],
     targets: [
         .target(
@@ -35,17 +34,6 @@ let package = Package(
                 .product(name: "BytesTestSupport", package: "Bytes"),
             ],
             swiftSettings: strictSettings
-        ),
-        .executableTarget(
-            name: "MQTTBenchmarks",
-            dependencies: [
-                "MQTT",
-                .product(name: "Bytes", package: "Bytes"),
-                .product(name: "Benchmark", package: "benchmark"),
-            ],
-            path: "Benchmarks/MQTTBenchmarks",
-            swiftSettings: [.swiftLanguageMode(.v6), .enableExperimentalFeature("Lifetimes")],
-            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
     ]
 )

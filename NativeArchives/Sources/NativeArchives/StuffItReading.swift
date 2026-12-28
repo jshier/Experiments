@@ -109,7 +109,7 @@ struct StuffItReading: ArchiveReading {
         } catch {
             throw .stuffIt(error)
         }
-        var summary = ArchiveSummary(report: result.report, failures: result.failures.map { ArchiveFailure(path: $0.path.string, error: .stuffIt($0.error)) })
+        var summary = ArchiveSummary(result) { .stuffIt($0) }
         summary.unmatched = chosen?.unmatched ?? []
         return summary
     }

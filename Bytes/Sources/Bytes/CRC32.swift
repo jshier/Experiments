@@ -541,7 +541,7 @@ extension CRC32 {
     ///
     /// - Parameter bytes: The bytes to checksum.
     /// - Returns: The CRC-32 of `bytes`.
-    package static func tableChecksum(_ bytes: RawSpan) -> UInt32 {
+    public static func tableChecksum(_ bytes: RawSpan) -> UInt32 {
         ~_tableUpdate(~0, bytes)
     }
 }

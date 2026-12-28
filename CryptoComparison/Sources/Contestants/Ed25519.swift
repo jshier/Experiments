@@ -49,7 +49,7 @@ public final class Ed25519Contest: @unchecked Sendable {
         signature = (0..<64).map { signed[$0] }
         signatureData = Data(signature)
         signatureBuffer = Buffer(signature)
-        seed.withUnsafeBufferPointer { CCryptoBoringSSL_ED25519_keypair_from_seed(boringPublic.typed, boringPrivate.typed, $0.baseAddress) }
+        seed.withUnsafeBufferPointer { ED25519_keypair_from_seed(boringPublic.typed, boringPrivate.typed, $0.baseAddress) }
     }
 
     public var implementations: [Implementation] { [.bytes, .cryptoKit, .boringSSL, .swiftCrypto] }
@@ -88,10 +88,10 @@ public final class Ed25519Contest: @unchecked Sendable {
         case (.swiftCrypto, .verify):
             return swiftPublic.isValidSignature(signatureData, for: messageData) ? 1 : 0
         case (.boringSSL, .sign):
-            precondition(CCryptoBoringSSL_ED25519_sign(output.typed, messageBuffer.typed, 64, boringPrivate.typed) == 1)
+            precondition(ED25519_sign(output.typed, messageBuffer.typed, 64, boringPrivate.typed) == 1)
             return output.first
         case (.boringSSL, .verify):
-            return UInt8(CCryptoBoringSSL_ED25519_verify(messageBuffer.typed, 64, signatureBuffer.typed, boringPublic.typed))
+            return UInt8(ED25519_verify(messageBuffer.typed, 64, signatureBuffer.typed, boringPublic.typed))
         default:
             preconditionFailure("no Ed25519 in \(implementation.rawValue)")
         }

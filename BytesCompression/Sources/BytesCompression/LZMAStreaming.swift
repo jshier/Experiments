@@ -319,22 +319,22 @@ extension LZMALoop {
 /// `LZMA2Decoder`'s raw `decompressAll(_:properties:into:decodedSize:)`, which decodes into the caller's whole
 /// output.
 @safe
-package struct LZMADecoder: ~Copyable {
+public struct LZMADecoder: ~Copyable {
     /// The default ``maximumDictionarySize``: 4 GiB, more than any LZMA header can state (its dictionary size is 32
     /// bits), so by default no stream is refused for its dictionary: 7-Zip writes dictionaries up to 3.75 GiB, and xz
     /// decodes with no limit. The window is mapped and only the pages the output reaches become resident, so the limit
     /// costs nothing until a stream's output needs that much (`Decompressor.defaultMaximumDictionarySize`).
-    package static var defaultMaximumDictionarySize: Int { 1 << 32 }
+    public static var defaultMaximumDictionarySize: Int { 1 << 32 }
 
     /// The most dictionary the window keeps. A stream whose dictionary is larger decodes until its output
     /// outgrows this plus the window's room, then throws ``BytesError/limitExceeded`` (a small stream with a large
     /// dictionary in its header decodes).
-    package let maximumDictionarySize: Int
+    public let maximumDictionarySize: Int
 
     /// The most room the window keeps beyond the dictionary: a slide moves the dictionary to the window's front once
-    /// per this much output (at most), so a smaller room saves memory and costs copies. `package` for the benchmarks
+    /// per this much output (at most), so a smaller room saves memory and costs copies. Public for the benchmarks
     /// that measure the trade; it applies from the next stream.
-    package var windowRoomLimit = LZMAWindow.defaultRoomLimit
+    public var windowRoomLimit = LZMAWindow.defaultRoomLimit
 
     private var workspace = LZMAWorkspace(count: LZMAProbabilities.count(lc: 3, lp: 0))
     var window = LZMAWindow()
@@ -372,7 +372,7 @@ package struct LZMADecoder: ~Copyable {
     /// - Parameters:
     ///   - maximumDictionarySize: The most dictionary the window may keep.
     ///   - minimumWindowSize: The least window a stream with a known size starts with (`LZMAWindow.minimumSize`).
-    package init(maximumDictionarySize: Int = LZMADecoder.defaultMaximumDictionarySize, minimumWindowSize: Int = 0) {
+    public init(maximumDictionarySize: Int = LZMADecoder.defaultMaximumDictionarySize, minimumWindowSize: Int = 0) {
         precondition(maximumDictionarySize >= 0, "a negative dictionary limit")
         self.maximumDictionarySize = maximumDictionarySize
         window.minimumSize = max(minimumWindowSize, 0)
@@ -385,7 +385,7 @@ package struct LZMADecoder: ~Copyable {
     ///   - uncompressedSize: As for ``reset(properties:uncompressedSize:endsWithMarker:)``.
     ///   - maximumDictionarySize: The most dictionary the window may keep.
     /// - Throws: ``BytesError/invalidValue`` for a negative size.
-    package init(
+    public init(
         properties: LZMAProperties, uncompressedSize: Int? = nil,
         maximumDictionarySize: Int = LZMADecoder.defaultMaximumDictionarySize
     ) throws(BytesError) {
@@ -404,7 +404,7 @@ package struct LZMADecoder: ~Copyable {
     ///     with general-purpose flag bit 1): it decodes to the marker, and a symbol that would write past the size
     ///     throws ``BytesError/mismatch``. A stream ending sooner isn't checked here (the container compares sizes).
     /// - Throws: ``BytesError/invalidValue`` for a negative size.
-    package mutating func reset(properties: LZMAProperties, uncompressedSize: Int? = nil, endsWithMarker: Bool = false) throws(BytesError) {
+    public mutating func reset(properties: LZMAProperties, uncompressedSize: Int? = nil, endsWithMarker: Bool = false) throws(BytesError) {
         if let uncompressedSize, uncompressedSize < 0 { throw .invalidValue }
         self.properties = properties
         self.uncompressedSize = endsWithMarker ? nil : uncompressedSize
@@ -427,7 +427,7 @@ package struct LZMADecoder: ~Copyable {
 
     /// Starts the same stream again: the last ``reset(properties:uncompressedSize:endsWithMarker:)``'s properties and
     /// sizes. Without one, the decoder stays without a stream.
-    package mutating func reset() {
+    public mutating func reset() {
         guard let properties else { return }
         // Sizes that were accepted once are accepted again.
         try? reset(properties: properties, uncompressedSize: uncompressedSize ?? markerSize, endsWithMarker: markerSize != nil)
@@ -438,7 +438,7 @@ package struct LZMADecoder: ~Copyable {
 
     /// The most unconsumed input a call may need before it can make progress: 20 bytes, the most one symbol
     /// reads.
-    package static var maximumUnitByteCount: Int { 20 }
+    public static var maximumUnitByteCount: Int { 20 }
 
     /// Decodes as much of `input` as it can, appending to `output`, continuing the current stream.
     ///
@@ -457,7 +457,7 @@ package struct LZMADecoder: ~Copyable {
     ///   dictionary larger than ``maximumDictionarySize`` once it's needed; ``BytesError/mismatch`` for output past the
     ///   size of a stream that `endsWithMarker`. After an error, every call throws it
     ///   until the next reset.
-    package mutating func decompress(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
+    public mutating func decompress(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
         if let failure { throw failure }
         do throws(BytesError) {
             guard input.byteCount > 0 else { return try unsafe step(nil, count: 0, into: &output) }
@@ -642,11 +642,11 @@ package struct LZMADecoder: ~Copyable {
 extension LZMADecoder: @unchecked Sendable {}
 
 extension LZMADecoder: ResettableByteTransform {
-    package typealias Failure = BytesError
+    public typealias Failure = BytesError
 
     /// Decodes as ``decompress(_:into:)`` does. At `.finish`, input that ends inside the stream throws
     /// ``BytesError/insufficientData``.
-    package mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(BytesError) -> TransformProgress {
+    public mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(BytesError) -> TransformProgress {
         let progress = try decompress(input, into: &output)
         if flush == .finish && progress.status == .needsInput {
             throw .insufficientData // The input ended inside the stream.

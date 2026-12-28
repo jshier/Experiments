@@ -77,6 +77,8 @@ final class QUICSession {
         guard descriptor >= 0 else { return nil }
         // Less is what a refusal leaves.
         SocketOptions.set(descriptor, SOL_SOCKET, SO_RCVBUF, socketBufferByteCount)
+        // Whoever cancels a connection shuts its socket down, and a batch sent on it then would end the program.
+        SocketOptions.set(descriptor, SOL_SOCKET, SO_NOSIGPIPE, true)
         options.setTrafficClass(descriptor, address.family)
         SocketOptions.setNonblocking(descriptor, true)
         if let localEnd, !localEnd.bind(descriptor, to: address) {
@@ -95,6 +97,7 @@ final class QUICSession {
 
     /// Sends every datagram there is to send, until the socket is full.
     func sendDatagrams() throws(SocketFailure) {
+        var hadNone = !outgoing.hasMemory
         while true {
             var isLast = false
             if !isUnsent {
@@ -102,6 +105,7 @@ final class QUICSession {
                 while !outgoing.isFull, !isLast { isLast = !outgoing.append { quic.nextDatagram(into: &$0, now: time) } }
             }
             isUnsent = false
+            if !outgoing.isEmpty { hadNone = false }
             while case let error = outgoing.send(to: descriptor), error != 0 {
                 switch error {
                 case EAGAIN:
@@ -115,7 +119,11 @@ final class QUICSession {
                     throw .system(error)
                 }
             }
-            if isLast { return }
+            if isLast {
+                // (Only to look, a connection at rest takes no memory.)
+                if hadNone { outgoing.releaseMemory() }
+                return
+            }
         }
     }
 
@@ -166,6 +174,7 @@ final class QUICSession {
             lastSign = time
             isQuiet = false
         }
+        if time >= restTime { releaseMemory() }
         return isSourceReady
     }
 
@@ -204,12 +213,24 @@ final class QUICSession {
             quic.ping()
             lastSign = time
         }
+        if time >= restTime { releaseMemory() }
+    }
+
+    /// When the batches' memory goes, if nothing comes before: a silent connection may stay for long, and most of what it has would be that.
+    private var restTime: UInt64 { incoming.hasMemory || outgoing.hasMemory && !isUnsent ? lastSign &+ restingTime : .max }
+    var restingTime: UInt64 = 5_000_000_000
+    /// Whether it has no memory for datagrams, and so no reason to be called for that.
+    var isAtRest: Bool { restTime == .max }
+
+    func releaseMemory() {
+        incoming.releaseMemory()
+        outgoing.releaseMemory()
     }
 
     /// When to call it next, if nothing comes before.
     func nextTime(keepsAlive: Bool) -> UInt64 {
         guard refusal == nil else { return 0 }
-        let time = keepsAlive ? wakeTime : quic.nextTimeout ?? .max
+        let time = Swift.min(keepsAlive ? wakeTime : quic.nextTimeout ?? .max, restTime)
         // (What waits for the socket isn't to be asked for over and over.)
         return isUnsent ? Swift.max(time, now() &+ 1_000_000) : time
     }

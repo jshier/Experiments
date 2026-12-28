@@ -59,7 +59,7 @@ enum Fixtures {
 // rows are BytesCompression's (CompressionBenchmarks: `LZX decode`, `Quantum decode`, `MSZIP decode`).
 let benchmarks: @Sendable () -> Void = {
     Benchmark.defaultConfiguration = .init(
-        metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident],
+        metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .peakMemoryResident],
         warmupIterations: 1, scalingFactor: .one, maxDuration: .seconds(1), maxIterations: 100
     )
 
@@ -95,7 +95,7 @@ let benchmarks: @Sendable () -> Void = {
             Benchmark(
                 "Extract-\(name)\(cores.suffix)",
                 configuration: .init(
-                    metrics: [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal, .syscalls],
+                    metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .peakMemoryResident, .mallocCountTotal, .syscalls],
                     warmupIterations: 1, maxDuration: .seconds(3), maxIterations: cores.iterations(10),
                     // Counts follow the workers and writers that start.
                     thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 8])],

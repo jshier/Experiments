@@ -5,7 +5,7 @@ let package = Package(
     name: "LockContentionBenchmark",
     platforms: [.macOS(.v15)],
     dependencies: [
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.35.0"),
+        .package(url: "https://github.com/ordo-one/benchmark", from: "1.47.0"),
     ],
     targets: [
         .executableTarget(

@@ -177,7 +177,7 @@ public import Bytes
 
     private mutating func nextElement() throws(BytesError) -> Place? {
         if state == .start {
-            while position < buffer.count, buffer[position].isJSONBlank { position &+= 1 }
+            while position < buffer.count, buffer[position].isBlank { position &+= 1 }
             guard position < buffer.count else {
                 if isFinished { throw ending(.insufficientData) }
                 return nil
@@ -215,7 +215,7 @@ public import Bytes
 
     private func isBlank(from start: Int, to end: Int) -> Bool {
         var index = start
-        while index < end, buffer[index].isJSONBlank { index &+= 1 }
+        while index < end, buffer[index].isBlank { index &+= 1 }
         return index == end
     }
 }

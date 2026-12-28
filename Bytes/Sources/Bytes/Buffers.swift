@@ -462,6 +462,10 @@ public extension [UInt8] {
 /// with its output span in place: a fill holds the buffer `inout` for its whole call, so nothing can grow it
 /// meanwhile. (No `Array`'s span can stay borrowed across a suspension point.)
 ///
+/// On Apple's platforms, a buffer of more than 256 KB is pages of its own, which go back to the system with it: malloc there keeps
+/// large blocks for later ones, so a process whose connections had large buffers once would keep their memory. A new one's pages
+/// cost a fault each when they're first written: a loop that needs a large buffer again and again keeps it.
+///
 /// `Sendable`: it owns its memory, and being `~Copyable`, only one owner can use it.
 @safe @frozen
 public struct ByteBuffer: ~Copyable, @unchecked Sendable {
@@ -485,7 +489,7 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
     public init(capacity: Int, compactingBelow compactionThreshold: Int? = nil) {
         precondition(capacity >= 0, "A buffer of less than nothing")
         // (One that may never be used, or not before ``reserveCapacity(_:)``, costs no allocation.)
-        unsafe _storage = capacity > 0 ? .allocate(byteCount: capacity, alignment: 64) : UnsafeMutableRawBufferPointer(start: nil, count: 0)
+        unsafe _storage = capacity > 0 ? BufferMemory.allocate(capacity) : UnsafeMutableRawBufferPointer(start: nil, count: 0)
         _capacity = capacity
         _compactionThreshold = compactionThreshold ?? capacity &>> 1
         _halfThreshold = compactionThreshold == nil
@@ -495,13 +499,20 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
     @inlinable
     public var capacity: Int { _capacity }
 
+    /// For its next user (`SpareBuffers`): as ``init(capacity:compactingBelow:)`` has it.
+    mutating func setCompactionThreshold(_ threshold: Int?) {
+        _compactionThreshold = threshold ?? _capacity &>> 1
+        _halfThreshold = threshold == nil
+    }
+
     /// ``fill(_:)`` compacts first when fewer bytes than this are free at the end.
     @inlinable
     public var compactionThreshold: Int { _compactionThreshold }
 
     @inlinable
     deinit {
-        unsafe _storage.deallocate()
+        // Unsafe: frees the memory. Safe: `BufferMemory` made it, and its only owner ends here.
+        unsafe BufferMemory.deallocate(_storage)
     }
 
     /// The bytes filled but not yet consumed.
@@ -537,8 +548,8 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
     @inlinable
     public var availableCapacity: Int { capacity &- (_end &- _start) }
 
-    /// Grows the buffer to at least `minimumCapacity` bytes, keeping the unread bytes (moved to the front of the new
-    /// allocation). Nothing happens if it's already that large.
+    /// Grows the buffer to at least `minimumCapacity` bytes, keeping the unread bytes (moved to the front, of a new
+    /// allocation unless a large one could be made longer where it is). Nothing happens if it's already that large.
     ///
     /// Spans from ``unread`` end before this call (it's `mutating`); pointers taken from them don't stay valid.
     ///
@@ -546,17 +557,24 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
     @inlinable
     public mutating func reserveCapacity(_ minimumCapacity: Int) {
         guard minimumCapacity > capacity else { return }
+        defer { if _halfThreshold { _compactionThreshold = minimumCapacity &>> 1 } }
+        // Unsafe: gives up the old extent for the new. Safe: it's the same memory and more, and this call holds `self` `inout`.
+        if _capacity > BufferMemory.largestBlock, let longer = unsafe BufferMemory.extend(_storage, to: minimumCapacity) {
+            unsafe _storage = longer
+            _capacity = minimumCapacity
+            compact()
+            return
+        }
         let count = _end &- _start
-        let bigger = UnsafeMutableRawBufferPointer.allocate(byteCount: minimumCapacity, alignment: 64)
+        let bigger = unsafe BufferMemory.allocate(minimumCapacity)
         // Unsafe: copies the unread bytes between two allocations, then frees the old one. Safe: `_start ..< _end` is
         // within the old allocation and initialized, `count` bytes fit in the new one (it's larger), and nothing
         // refers to the old one past this point (spans over it borrowed `self`, which this call holds `inout`).
         // (There's no old one if its capacity was 0.)
         if let old = unsafe _storage.baseAddress { unsafe bigger.baseAddress!.copyMemory(from: old.advanced(by: _start), byteCount: count) }
-        unsafe _storage.deallocate()
+        unsafe BufferMemory.deallocate(_storage)
         unsafe _storage = bigger
         _capacity = minimumCapacity
-        if _halfThreshold { _compactionThreshold = minimumCapacity &>> 1 }
         _start = 0
         _end = count
     }

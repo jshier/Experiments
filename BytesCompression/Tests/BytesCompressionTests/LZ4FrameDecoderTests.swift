@@ -15,7 +15,7 @@ struct LZ4FrameDecoderTests {
     static let options: [[String]] = [
         [], ["-BD"], ["-BD", "--single-thread"], ["--no-frame-crc"], ["-B4"], ["-B5"], ["-B6"], ["-B7"], ["--content-size"],
         ["-BX"], ["-B4", "-BD", "-BX", "--content-size"], ["-12"], ["-B4", "-BD", "--no-frame-crc"], ["-B6", "-BD", "--single-thread"],
-        ["-l"], ["-B1000"],
+        ["-l"], ["-B1000"], ["-B5", "-BD"], // The last is the default since lz4 1.12.
     ]
 
     static let samples: [(String, [UInt8])] = [

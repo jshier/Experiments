@@ -9,9 +9,19 @@ struct DeadlineTests {
     @Test func `after a time`() {
         #expect(Deadline(after: 5, from: 10).time == 15 && !Deadline(after: 5, from: 10).isNone)
         // None at all, and one past the clock's end.
-        for deadline in [Deadline.none, Deadline(after: 0, from: 10), Deadline(after: 5, from: .max - 4), Deadline(after: .max, from: 1)] {
+        for deadline in [Deadline.none, .in(.seconds(Int64.max)), Deadline(after: 5, from: .max - 4), Deadline(after: .max, from: 1)] {
             #expect(deadline.isNone && deadline.time == .max && deadline.pollTimeout == -1)
         }
+    }
+
+    @Test func `no time at all`() {
+        #expect(Deadline(after: 0, from: 10).time == 10 && Deadline(after: 0, from: 10).pollTimeout == 0)
+        for duration in [Duration.zero, .seconds(-5)] {
+            let before = now(), deadline = Deadline.in(duration)
+            #expect(deadline.time >= before && deadline.time <= now() && deadline.pollTimeout == 0)
+        }
+        let before = now(), deadline = Deadline.in(.milliseconds(1_500))
+        #expect(deadline.time >= before + 1_500_000_000 && deadline.time <= now() + 1_500_000_000)
     }
 
     @Test func `the earlier one`() {

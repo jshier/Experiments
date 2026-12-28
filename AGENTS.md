@@ -39,7 +39,7 @@ Independent experiments, each its own SwiftPM package (no root package):
 | `HTTPComparison` | HTTPBytes in memory against the fastest of C, C++, Rust, and Zig (picohttpparser, llhttp, cursed-http, nghttp2, nghttp3, ls-hpack, ls-qpack, quiche, httparse, h2, hparse, ada): `./compare` (90 s; needs cargo and zig) | `RESULTS.md` |
 | `WebSocketComparison` | Our WebSockets against uWebSockets, Rust's, `ws`, SwiftNIO, libcurl, URLSession: `./compare` (memory, servers, clients, TLS, idle connections), `./conformance` (Autobahn, in a container); `HTTP3`, a server for swurl's tests over HTTP/3 | `RESULTS.md` |
 | `WebTransportComparison` | Our WebTransport client against Rust's, Go's, Node's, and a browser's, on a Rust and a Go server: `./compare` | `RESULTS.md` |
-| `swurl` | curl in Swift: HTTP/1.1, HTTP/2, HTTP/3, TLS 1.3 and 1.2 on HTTPBytes, BytesTLS, and BytesQUIC, with curl's command line, output, messages, and exit codes, compared case by case with brew's curl (`Tests/…/Parity*.swift`); in `SwurlCore` also WebSocket clients and servers and a WebTransport client, blocking, for tasks, and in a loop; tests on loopback, `mise run test` starts a Firewalk; `./compare` times it against both curls, wget, xh, and nscurl, `mise run libraries` its client against libcurl, URLSession, AsyncHTTPClient, and Rust's (hyper, reqwest, ureq, `h3`) (both on `./servers`' nginx); its argument-parser is NativeArchives' (a mirror to set on a new clone: `ARCHITECTURE.md`) | `RESULTS.md`, `ARCHITECTURE.md` |
+| `swurl` | curl in Swift: HTTP/1.1, HTTP/2, HTTP/3, TLS 1.3 and 1.2 on HTTPBytes, BytesTLS, and BytesQUIC, with curl's command line, output, messages, and exit codes, compared case by case with brew's curl (`Tests/…/Parity*.swift`); in `SwurlCore` also WebSocket clients and servers and a WebTransport client, blocking, for tasks, and in a loop; tests on loopback, `mise run test` starts a Firewalk; `./footprint` checks what a connection of each kind costs in memory; `./compare` times it against both curls, wget, xh, and nscurl, `mise run libraries` its client against libcurl, URLSession, AsyncHTTPClient, and Rust's (hyper, reqwest, ureq, `h3`) (both on `./servers`' nginx); its argument-parser is NativeArchives' (a mirror to set on a new clone: `ARCHITECTURE.md`) | `RESULTS.md`, `ARCHITECTURE.md` |
 | `swerf` | iperf3 in Swift, client and server, speaking its protocol with its options, output, messages, and exit codes, on BytesSockets and BytesJSON; compared with brew's iperf3 in both roles by its tests; `mise run compare` times both over loopback, `mise run bench` checks the allocation gates (`Benchmarks`, its own package); argument-parser as swurl's | `RESULTS.md`, `ARCHITECTURE.md` |
 | `swing` | macOS' ping in Swift: its options, output, messages, and exit codes, compared line by line with `/sbin/ping` by its tests (`SWING_NETWORK=1` for those beyond loopback); a run without its socket is `SwingCore`'s `PingSession`; `mise run bench` checks that a packet allocates nothing | `RESULTS.md`, `ARCHITECTURE.md` |
 | `Unwrap` | macOS app (TCA26, Xcode project; Nunarchiver until 1.1) replacing Archive Utility, embedding the `unwrap` tool (`Contents/Helpers/unwrap`, installed from Settings); build, test, version, archive, notarize, measure, and draw its icons with its mise tasks (`Unwrap/mise.toml`: `mise run build`, `test`, `version`, `archive`, `notarize`, `publish`, `bench`, `icons`; notarizing uploads to Apple and publishing makes a public GitHub release on jshier/Unwrap and pushes the casks in jshier/homebrew-tap (`~/Code/Unwrap`, `~/Code/homebrew-tap`): both the user's call; `bench` and any launch of the app pass `--args -RevealsExpandedItems NO`, else a Finder window per archive) | `RESULTS.md`; `COMPARISONS.md` (`mise run compare`: the CLI against the release and every other tool) |
@@ -58,8 +58,10 @@ this repository: Xcode's toolchain and the SDK only, no Bytes or its support pro
 hang detector where the shared rules say `.ownThreads`. The rules about the shared packages (Bytes first, Shared
 designs, support products) don't apply to them; the rest (measure, no warnings, SwiftFormat, scratch, cleanup) do.
 
-Benchmarks use [ordo-one/package-benchmark](https://github.com/ordo-one/package-benchmark); baselines in each
-package's `.benchmarkBaselines/`, allocation thresholds in `Thresholds/`.
+Benchmarks use [ordo-one/package-benchmark](https://github.com/ordo-one/package-benchmark) and are **a package of their own,
+`PKG/Benchmarks`** (its own `Package.swift`, with the suites' sources, `.benchmarkBaselines/`, and `Thresholds/` beside it), so that nothing that uses or
+tests PKG resolves or builds package-benchmark: a new package's too. (SocketStream, the comparisons, and the small `*Benchmark` packages still have theirs inside.)
+What a suite uses of PKG is `public`; what no client should have goes behind a fixture in PKG (`BytesBenchmarkFixtures`).
 
 ## Ground rules
 
@@ -71,15 +73,14 @@ package's `.benchmarkBaselines/`, allocation thresholds in `Thresholds/`.
 - **Check the machine code, not just the timing**: "vectorized" means `Tools/loops` says `vector128` for the hot loop
   (and `Tools/counters --mode simd_fp_unit_instructions` shows SIMD work); "no allocations" means a zero-malloc
   threshold passes (`Tools/allocations` explains any that don't). Fewer instructions isn't the whole goal: hot code
-  uses every instruction the CPU offers where one fits (`sysctl hw.optional`; this machine, an M3 Ultra: CRC32,
-  SHA-1/256/512/SHA-3, AES, PMULL, DotProd, I8MM, BF16, FP16, RDM, LSE, no SVE or SME): `crc32x`/PMULL folding,
+  uses every instruction the CPU offers where one fits (`Tools/machine` lists what this
+  Mac's has and lacks; every M series: CRC32, SHA-1/256/512/SHA-3, AES, PMULL, DotProd, FP16, RDM, LSE; from M2 on I8MM and BF16; none SVE, SME from M4 on): `crc32x`/PMULL folding,
   `aesd` with blocks in flight, `sha1*`, `tbl`/`tbx` lookups and gathers, `ld2`–`ld4`/`st2`–`st4` for channels,
   `udot` for byte sums, `ldp q` copies. Gate with `Tools/loops --require`, and say why a loop that stays scalar must.
 - **Thresholds are gates**: work that breaks a threshold a previous correct version met (allocations, system calls,
   instructions, codegen and constant-time gates) isn't done. Fix the code. Raising a threshold isn't an acceptable
   change, except where the old value came from a bug or an incorrect implementation (say which, in `RESULTS.md`). Lower
-  them after improvements; run `benchmark thresholds check` in every package a change reaches, its clients included (Bytes:
-  `./bench thresholds check`, which skips the two executables in `Benchmarks/` that aren't suites).
+  them after improvements; check them in every package a change reaches, its clients included (`Tools/check --only thresholds PKG…`).
 - **Swift-native primitives**: every crypto primitive and compression method is Swift. C only exposes what Swift
   can't reach: one-instruction `static inline` wrappers (`pmull`, `aesd`, `sha1c`, `tbl`, `udot`, `eor3`, `crc32x`),
   empty `asm` statements (no instruction: they only order code or hide a value from the optimizer), and OS calls Swift's
@@ -183,8 +184,8 @@ id>` switches every tool's toolchain. Bash and Perl only, plus jq/yq.
 
 ## The workflow
 
-1. **Benchmark** and save a baseline: `swift package --disable-sandbox benchmark baseline update NAME --no-progress`
-   (`--filter` for a subset); then `Tools/slim-baselines PKG`.
+1. **Benchmark** and save a baseline, in `PKG/Benchmarks`: `swift package --disable-sandbox benchmark baseline update NAME
+   --no-progress` (`--filter` for a subset); then `Tools/slim-baselines PKG`.
 2. **Find the hot loop's machine code:** `Tools/loops --target PKG TARGET PATTERN`.
 3. **Not vectorized? Ask the compiler why:** `Tools/remarks --target PKG TARGET --function PATTERN`.
 4. **Something called that shouldn't be** (retain/release, `outlined destroy`, `swift_task_switch`, unspecialized
@@ -224,6 +225,7 @@ One line each; the reference is `Tools/README.md`.
 | `release-cli swurl\|swing\|swerf build\|notarize\|cask\|publish [--dry-run]` | Releases a command-line tool (`mise run release COMMAND` in its package): the checked, stripped program with its dSYM and zip, signed and notarized, a GitHub release, its cask in jshier/homebrew-tap; notarizing uploads to Apple and publishing is public: both the user's call |
 | `debuggable PROGRAM` | Prints a `get-task-allow`-signed copy |
 | `job start\|run\|wait\|stop\|status\|log NAME` | A long command that can be waited for reliably (`~/Scratch/jobs.noindex`); `stop` ends it and everything it started (benchmark runs when the user needs the machine) |
+| `check [--quick] [--only tests,gates,thresholds] [--workers N] [--jobs N] PACKAGE…` | Everything a change to a package has to pass, side by side: tests built without warnings, every test bundle at once, codegen gates, then thresholds for the rows that have one; a row of result and seconds each, exit 1 on any failure or a row that didn't run |
 | `machine [--line\|--json]` | What this Mac is and its state now, read from the system: chip, cores by level, caches, CPU features it has and lacks, memory, macOS, Xcode, Swift, SIP, load, power, thermals, busiest processes. `--line` is the heading of a `RESULTS.md` section |
 | `disk-space [--check GB]` | Free, available (with purgeable), and opportunistic space: use instead of `df` before large writes |
 | `swift-syntax-prebuilt build\|status\|flags\|install` | swift-syntax once, in release mode, for macros: clean release builds take half as long. `swift build $(Tools/swift-syntax-prebuilt flags) …`; `build` again after an Xcode update; `install` sets Xcode's defaults for every project: the user's call |
@@ -285,7 +287,8 @@ The details and numbers are in `LESSONS.md`; these came up more than once.
   splat scalars, use `ByteLanes`, write constants as `Byte16` literals. Count micro-ops per pipe (`tbl`/`tbx` cost one
   per table register) rather than instructions.
 - **Instructions aren't cycles** for latency- and misprediction-bound loops (range coders, parsers, Huffman): judge by
-  `Tools/counters`, not instruction counts alone.
+  the rows' `Cycles` (every row that times something has them since 2026-12-27: `.cycles`, the clock's speed taken out) or `Tools/counters`, not
+  instruction counts alone. Gates stay on instructions and allocations: cycles move with the caches and with what else runs.
 - **Comparing variants in one binary**: look for LLVM's `merged` functions, and give each variant its own
   `@inline(never)` function over a shared `@inline(__always)` body.
 - **Tests that catch what others missed**: input ending exactly where a wide-load field ends; trickled input a byte at
@@ -355,7 +358,9 @@ without special cases. The decisions and their reasons: `BytesCompression/ARCHIT
   secrets are cleared with BytesCrypto's `secureZero`, and kept in what clears itself: `SecretBytes` (any length, shared), `SecretBox` (a value, shared),
   `SecretCell` (a value in place in a `~Copyable` owner, which then has no `deinit`); an operation on a private key or password ends with `erasingDeadStack`, checked with Bytes'
   `SecretScan`; a hash chosen at run time is its `HashAlgorithm`, a certificate's key its
-  `VerificationKey`; whole files read, replaced, or listed on the calling thread Bytes' `FileBytes`; a socket's options `SocketOptions` (never `setsockopt` by hand), this machine's addresses `NetworkInterfaces`,
+  `VerificationKey`; buffers that several users need in turn are lent by their one owner with Bytes' `SpareBuffers`
+  (what's lent out may be missing: whoever fills a buffer makes room first), coders of WebSocket messages with `WebSocketDeflateCoders`, and a connection that's idle gives back the rest with
+  its `releaseMemory()`; state that only a phase needs goes into a `HeapBlock` that's released with it; whole files read, replaced, or listed on the calling thread Bytes' `FileBytes`; a socket's options `SocketOptions` (never `setsockopt` by hand), this machine's addresses `NetworkInterfaces`,
   DSCP names `DifferentiatedServices` (BytesSockets); numbers and times as C reads and writes them `CNumber` and `CTime` (BytesCommandLine); a typed password BytesTerminal's `PasswordPrompt`; a program run by a test BytesTestSupport's `Program`; decimal, hexadecimal, and
   case-ignoring ASCII and `IPAddress` Bytes'; percent-encoding and host trimming HTTPBytes' `HTTPPercentEncoding` and `HTTPHost`;
   keys and checksums BytesCrypto's (BLAKE2 keyed, `AES.CBCDecryptor`, `PBKDF2.Chain`). A second copy of any of
@@ -410,18 +415,19 @@ without special cases. The decisions and their reasons: `BytesCompression/ARCHIT
 
 ## Benchmarks
 
-- Run `swift package --disable-sandbox benchmark [--filter REGEX]` (the filter matches the whole name: `'.*Bytes.*'`; a
-  filter matching nothing still prints "Updated baseline"). Save with `baseline update NAME`, named after the work
+- Run `swift package --disable-sandbox benchmark [--filter REGEX]` in `PKG/Benchmarks`, or `PKG/bench` where there is one (Bytes, BytesCompression,
+  Disk), from anywhere (the filter matches the whole name: `'.*Bytes.*'`; a filter matching nothing still prints "Updated baseline"). Save with `baseline update NAME`, named after the work
   (`ab-old-*`/`ab-new-*` are tracked and get overwritten); check `git status` for modified `results.json`; slim with
   `Tools/slim-baselines PKG` before committing. Compare with `Tools/bench-table`.
 - Bytes has three builds by trait (`Bytes/bench optimized|portable|portable-no-c`); BytesCompression mirrors them.
 - **A benchmark runs at most 5 seconds** (`maxDuration` ≤ `.seconds(5)`, fixture setup included in what you expect to
-  wait), **and one run is enough.** The `benchmarks` closure only registers (it runs in
+  wait), unless what it tests is inherently long, such as a single large file's expansion, **and one run is enough.** The `benchmarks` closure only registers (it runs in
   every process start): fixtures are made lazily in `setup:` (the `Lazy`/`register` pattern in
   `BytesCompression/Benchmarks/CompressionBenchmarks/Fixtures.swift`), results checked there. No data-derived names.
   Check registration with `time .build/release/TARGET --filter NOTHING`.
 - **The limit is enforced**: a suite's `benchmarks` closure ends with `BenchmarkLimit.enforce()` (the `BytesBenchmarking` package), which stops and names any
-  benchmark still running 5 s after its setup began, and refuses a `maxDuration` over 3 s. `BENCHMARK_NO_LIMIT=1` turns it off to profile one.
+  benchmark still running 5 s after its setup began, and refuses a `maxDuration` over 3 s. An inherently long one is named there with its own limit
+  (`enforce(inherentlyLong: ["Expand the 4 GB archive": 20])`). `BENCHMARK_NO_LIMIT=1` turns it off to profile one.
 - **Only the work inside `for _ in benchmark.scaledIterations`**: no clocks, fixture lookups, result checks, or lazy
   globals. Throughput from `.throughput` times work per iteration (SocketStream's transfers are the exception).
 - Iterations by the work: ~100 or 0.5–1 s up to a millisecond, 20 for 5–50 ms, 1–3 for archives and transfers. Don't
@@ -439,9 +445,10 @@ without special cases. The decisions and their reasons: `BytesCompression/ARCHIT
 - **Budget wall time and tokens**: every agent gets a time box in its prompt ("report within N minutes: what's done,
   what's measured, what's left") and a narrow scope. Size the box from the scope: items with minutes each, build, test,
   and report included (typically 15–30 minutes); cut or split scope rather than grant a long box. Don't start an agent whose work depends on another's unfinished
-  work: sequence it after the blocking work lands. Keep the machine below overload (32 cores, not infinite): at most
-  2–3 build- or test-heavy agents at once, `swift build -j 8` and test workers capped at 8 per agent, one heavy job
-  per agent at a time, never benchmarks alongside tests; check `uptime` before launching more.
+  work: sequence it after the blocking work lands. Keep the machine below overload, by its
+  cores (`Tools/machine`): at most 2–3 build- or test-heavy agents at once, `swift build -j` and test workers for each a third of the performance cores
+  or 4, whichever is more (8 on an M3 Ultra, 4 on an M1 Max), one heavy job per agent at a time, never benchmarks alongside tests; check `uptime`
+  before launching more.
 - Timings aren't trustworthy while other agents build: judge by instruction and allocation counts and codegen; time on
   an idle machine afterwards. No shared benchmark locks or waiting for quiet, except for a final timing the user asks
   for.

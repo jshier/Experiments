@@ -47,7 +47,7 @@ let package = Package(
             path: "../TestData/swift-crypto-boring",
             traits: [.trait(name: "NoAsm", condition: .when(traits: ["ReferenceNoAsm"]))]
         ),
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
+        .package(url: "https://github.com/ordo-one/benchmark", from: "1.47.0"),
     ],
     targets: [
         // The work each row runs, one function per implementation, shared by the benchmarks and the tests.

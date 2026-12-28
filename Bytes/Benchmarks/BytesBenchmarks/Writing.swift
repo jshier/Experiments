@@ -177,7 +177,7 @@ func registerWriteBenchmarks() {
     func configuration(maxDuration: Duration, maxIterations: Int = 2_000, warmupIterations: Int = 2) -> Benchmark.Configuration {
         // Bandwidth: throughput (iterations per second, the framework's) times the bytes per iteration
         // (4 MB or 512 MB, in the name). Only the writes run inside `scaledIterations`.
-        .init(metrics: [.wallClock, .instructions, .throughput], warmupIterations: warmupIterations, scalingFactor: .one,
+        .init(metrics: [.wallClock, .instructions, .cycles, .throughput], warmupIterations: warmupIterations, scalingFactor: .one,
               maxDuration: maxDuration, maxIterations: maxIterations)
     }
 
@@ -186,7 +186,7 @@ func registerWriteBenchmarks() {
     let memoryOneCore: Set = [rawStore.name, memsetStore.name, "Byte4", "Byte16"]
     let memoryAllCores: Set = [rawStore.name, memsetStore.name, "Byte", "Bits<3>"]
     for workload in workloads {
-        var places: [(String, () -> UnsafeMutableRawBufferPointer, Benchmark.Configuration)] = [
+        var places: [(String, @Sendable () -> UnsafeMutableRawBufferPointer, Benchmark.Configuration)] = [
             ("in cache (4 MB)", { cachedWriteBuffer }, configuration(maxDuration: .milliseconds(150))),
         ]
         if memoryOneCore.contains(workload.name) {

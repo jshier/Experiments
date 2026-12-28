@@ -190,14 +190,15 @@ public struct HTTP3ClientConnection: ~Copyable {
             var isCritical: Bool { self == .control || self == .encoder || self == .decoder }
         }
 
+        // (In this order 48 bytes, not 64: what's smaller than a word fits behind the optional.)
         let id: UInt64
-        var kind = Kind.unidentified
         /// Its type, or the control stream's frame header.
         var header = HTTP3PartialHeader()
-        /// How many of a WebTransport stream's bytes came: at most 16.
-        var byteCount: UInt8 = 0
         /// What the server stopped it with, if it goes both ways and did before its session was known.
         var stopCode: HTTP3ErrorCode?
+        var kind = Kind.unidentified
+        /// How many of a WebTransport stream's bytes came: at most 16.
+        var byteCount: UInt8 = 0
     }
 
     /// An event's parts, before they become views.
@@ -235,6 +236,8 @@ public struct HTTP3ClientConnection: ~Copyable {
     var decoder: QPACKDecoder
     var encoder: QPACKEncoder
     var streams = UniqueArray<Stream>()
+    /// How many places there are for requests, used or not: memory that's kept.
+    package var placeCount: Int { streams.count }
     /// Where the last stream asked for was: usually the next one too.
     var lastSlot = 0
 
@@ -244,8 +247,8 @@ public struct HTTP3ClientConnection: ~Copyable {
     var controlType: HTTP3FrameType?
     var controlRemaining = 0
     var controlPayload = ByteBuffer(capacity: 256)
-    /// Instructions of the server's cut short: its encoder's, and its decoder's.
-    var encoderInstructions: ByteBuffer
+    /// Instructions of the server's cut short: its encoder's (which gets its room when the first is), and its decoder's.
+    var encoderInstructions = ByteBuffer(capacity: 0)
     var decoderInstructions = ByteBuffer(capacity: 64)
 
     /// The field section being decoded, of the stream `sectionStream` in `sectionSlot`; whether there is one.
@@ -261,12 +264,9 @@ public struct HTTP3ClientConnection: ~Copyable {
     var hasRefusedStreams = false
     /// Whether this end sent GOAWAY.
     var isClosing = false
-    var idleFrameCount = 0
+    var idleFrames = IdleFrames()
     /// The last stream given to its WebTransport session.
     var openedStream = HTTP3WebTransportStream(id: HTTP3StreamID(0), session: HTTP3StreamID(0), headerByteCount: 0)
-    /// When time was last counted, since the clock's epoch. (A `Duration`, which is frozen; an `Instant` isn't, and one here would leave the whole
-    /// connection's layout to be asked for at run time.)
-    var lastTime: Duration?
 
     var control: Output
     var encoderOutput: Output
@@ -288,8 +288,6 @@ public struct HTTP3ClientConnection: ~Copyable {
         self.decoder = QPACKDecoder(maximumTableCapacity: options.tableCapacity, maximumBlockedStreams: options.maximumBlockedStreams,
                                     maximumFieldSectionSize: options.maximumFieldSectionSize)
         self.encoder = QPACKEncoder(maximumTableCapacity: options.encoderTableCapacity)
-        // An instruction is at most about four times the table's capacity (a Huffman-coded insertion's strings).
-        encoderInstructions = ByteBuffer(capacity: 4 * options.tableCapacity + 128)
         self.control = Output(id: control.rawValue, capacity: 64)
         encoderOutput = Output(id: encoder.rawValue, capacity: 64)
         decoderOutput = Output(id: decoder.rawValue, capacity: 256)
@@ -361,6 +359,13 @@ public struct HTTP3ClientConnection: ~Copyable {
         }
         try open(stream, method: method, protocolName: RawSpan(), scheme: scheme, authority: authority, path: path, fields: fields, isConnect: isConnect,
                  endStream: endStream)
+    }
+
+    /// The same for strings: `openStream(stream, method: "GET", scheme: "https", authority: "example.com", path: "/", fields: fields, endStream: true)`.
+    public mutating func openStream(_ stream: HTTP3StreamID, method: String, scheme: String, authority: String, path: String,
+                                    fields: borrowing HTTPFieldStore, endStream: Bool) throws(HTTP3OpenStreamError) {
+        try openStream(stream, method: method.utf8Span.span.bytes, scheme: scheme.utf8Span.span.bytes, authority: authority.utf8Span.span.bytes,
+                       path: path.utf8Span.span.bytes, fields: fields, endStream: endStream)
     }
 
     /// Queues an extended CONNECT on a stream, for another protocol (RFC 9220): WebSocket's `websocket`, or WebTransport's. If the response is a 2xx, the
@@ -441,7 +446,7 @@ public struct HTTP3ClientConnection: ~Copyable {
         }
         streams[slot].output.bodyByteCount = byteCount
         // No credit for a frame here: unlike HTTP/2's windows, what QUIC sends for it isn't counted.
-        idleFrameCount = Swift.max(0, idleFrameCount &- byteCount &>> 6)
+        idleFrames.count = Swift.max(0, idleFrames.count &- byteCount &>> 6)
         if endStream { setSentEnd(at: slot) }
         return byteCount
     }
@@ -454,21 +459,7 @@ public struct HTTP3ClientConnection: ~Copyable {
     /// Tells the connection what time it is, which it can't see itself: each tenth of a second since the last call forgives the server a frame or a stream that
     /// carries nothing (``HTTP3ClientOptions/maximumIdleFrameCount``). As often as it's convenient, once in some minutes at least: how often makes no difference to
     /// what's forgiven. The first call only sets the clock; a time before the last one's changes nothing.
-    public mutating func passTime(to now: ContinuousClock.Instant) {
-        let now = ContinuousClock().systemEpoch.duration(to: now)
-        guard let last = lastTime else { return lastTime = now }
-        let tenth = Duration.milliseconds(100), elapsed = now - last
-        guard elapsed >= tenth else { return }
-        guard idleFrameCount > 0, elapsed < tenth * idleFrameCount else {
-            // Everything's forgiven, and nothing is saved up.
-            idleFrameCount = 0
-            return lastTime = now
-        }
-        // (Fewer than `idleFrameCount`: no overflow. What's left of a tenth counts the next time.)
-        let forgiven = Int(elapsed / tenth)
-        idleFrameCount &-= forgiven
-        lastTime = last + tenth * forgiven
-    }
+    public mutating func passTime(to now: ContinuousClock.Instant) { idleFrames.passTime(to: now) }
 
     /// Gives a request up: nothing more comes for it, and nothing more is written. Reset its stream in the transport, both ways,
     /// with H3_REQUEST_CANCELLED (or H3_NO_ERROR, when the response has ended and the rest of the request isn't wanted). Nothing to
@@ -484,6 +475,25 @@ public struct HTTP3ClientConnection: ~Copyable {
         isClosing = true
         // No push was accepted (RFC 9114 §5.2).
         Self.append(to: &control.bytes) { writer throws(BytesError) in try HTTP3FrameWriter.write(.goaway, integer: 0, to: &writer) }
+    }
+
+    // MARK: - Memory
+
+    /// Gives back what a connection doesn't need while it's idle: what long heads and many requests at once took, and the buffer for compressed strings. For when it's
+    /// kept with no request open; it may be called at any time between two events, and then keeps what's in use. QPACK's tables stay, and what's needed is made again.
+    public mutating func releaseMemory() {
+        for slot in streams.indices {
+            streams[slot].section.releaseIfEmpty()
+            streams[slot].output.bytes.releaseIfEmpty()
+        }
+        while streams.count > 8, streams[streams.count &- 1].id == Stream.none { streams.removeLast() }
+        streams.releaseCapacity()
+        if lastSlot >= streams.count { lastSlot = 0 }
+        controlPayload.releaseIfEmpty()
+        // (`encoderOutput` and `decoderOutput` stay: they have the room that the tables need, and no more.)
+        guard !isDecoding else { return }
+        section.releaseIfEmpty()
+        decoder.releaseScratch()
     }
 
     // MARK: - Output
@@ -562,7 +572,10 @@ public struct HTTP3ClientConnection: ~Copyable {
     @inlinable
     public mutating func next(in bytes: RawSpan, isFinished: Bool, on stream: HTTP3StreamID, consumed: inout Int) throws(HTTP3Error) -> HTTP3ClientEvent {
         consumed = 0
-        if !isDecoding, let range = takeData(bytes, stream.rawValue, &consumed) { return .data(stream, bytes.extracting(range)) }
+        if !isDecoding {
+            let start = takeData(bytes, stream.rawValue, &consumed)
+            if start >= 0 { return .data(stream, bytes.extracting(start..<consumed)) }
+        }
         return try nextEvent(in: bytes, isFinished: isFinished, on: stream, consumed: &consumed)
     }
 
@@ -575,7 +588,7 @@ public struct HTTP3ClientConnection: ~Copyable {
                 let stream = HTTP3StreamID(sectionStream)
                 let raw = decoder.step(in: section.unread)
                 if raw.isValidField, response.takesPlainly(raw.knownName) {
-                    return .field(stream, QPACKField(raw, section: section.unread, decoder: &decoder).view)
+                    return .field(stream, HTTPDecodedField(raw, block: section.unread, decoder: &decoder).view)
                 }
                 switch try fieldStep(raw) {
                 case let .field(field): return .field(stream, field)

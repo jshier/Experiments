@@ -1,3 +1,4 @@
+#if canImport(Darwin)
 import Bytes
 import BytesQUIC
 import BytesTLS
@@ -65,3 +66,4 @@ private let hybridOnly = (ProcessInfo.processInfo.environment["QUIC_LIVE_REFUSES
         #expect(client.isConfirmed == (offersPostQuantumKeyExchange || !hybridOnly.contains(port)))
     }
 }
+#endif

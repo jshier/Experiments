@@ -5,6 +5,12 @@ import BytesJSON
 import BytesTestSupport
 import Foundation
 
+#if !canImport(Darwin)
+/// Linux's Foundation has no pools: its objects are counted as Swift's are.
+@inline(__always)
+private func autoreleasepool<Result>(invoking body: () throws -> Result) rethrows -> Result { try body() }
+#endif
+
 // MARK: - Fixtures
 
 /// A text, its value, and how many times an iteration reads or writes it, so that one takes long enough to time.
@@ -223,7 +229,7 @@ func walk(lines count: Int, from stream: inout JSONStream) -> Double {
 let benchmarks: @Sendable () -> Void = {
     // An iteration reads or writes 256 KB, or a whole large text (1 MB and more): megabytes per second are the text's size times its repetitions, times the
     // throughput (301 and 8,146 bytes, 1.10, 1.20, and 1.38 MB).
-    let timed = Benchmark.Configuration(metrics: [.wallClock, .instructions, .throughput], warmupIterations: 2, scalingFactor: .one, maxDuration: .milliseconds(500), maxIterations: 100)
+    let timed = Benchmark.Configuration(metrics: [.wallClock, .instructions, .cycles, .throughput], warmupIterations: 2, scalingFactor: .one, maxDuration: .milliseconds(500), maxIterations: 100)
     for (label, lazy) in fixtures {
         Benchmark("Parse \(label): BytesJSON", configuration: timed, closure: { (benchmark: Benchmark) in
             let fixture = lazy.value

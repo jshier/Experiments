@@ -153,6 +153,10 @@ public struct WebTransportClient: ~Copyable {
     /// Those of the server's streams that came before it accepted (at most 16), and what became of them until then.
     private var held: [WebTransportStreamID] = []
     private var heldEvents: [QUICEvent] = []
+    /// Whether a read that ends a stream sends what's owed for it: not for ``AsyncWebTransport``, which sends soon anyway.
+    var sendsAtEnds = true
+    /// Also over a path so short that the next thing sent is as good, for tests.
+    package var acknowledgesEveryEnd = false
     /// Why it's over.
     public private(set) var failure: WebTransportFailure?
     /// Why it will be, once this end has begun to close it: whatever the server answers.
@@ -177,7 +181,7 @@ public struct WebTransportClient: ~Copyable {
     ) throws(WebTransportFailure) -> WebTransportClient {
         defer { abort?.end() }
         var made = try WebTransportClient(client.openWebTransport(url, options, until: deadline, abort: abort))
-        try made.waitUntilOpen(until: deadline.earlier(Deadline(after: options.transfer.connection.connectTimeout, from: now())))
+        try made.waitUntilOpen(until: deadline.earlier(Client.setupDeadline(.limit(options.transfer.connection.connectTimeout, from: now()))))
         made.selectedProtocol = made.session.protocolIndex.map { options.session.protocols[$0] }
         return made
     }
@@ -324,6 +328,10 @@ public struct WebTransportClient: ~Copyable {
         if streams[place].isFinished, state.session.quic.readableByteCount(of: stream) == 0 {
             session.didFinishReceiving(&streams[place].stream)
             streams.removeIfOver(at: place)
+            // The caller may have all it wanted, and not come back: the server would send what it doesn't know has come again. (Also when a full batch
+            // leaves it open whether more is there. What was taken is acknowledged once, however many streams end in it.)
+            // Only for that: what the caller has written meanwhile goes with what it writes next, many streams' in one call.
+            if sendsAtEnds, pending.isEmpty, state.session.quic.acknowledgeSoon(always: acknowledgesEveryEnd) { state.session.sendReady() }
         }
         return count
     }
@@ -414,6 +422,18 @@ public struct WebTransportClient: ~Copyable {
 
     /// When to look again though nothing came.
     var wakeTime: UInt64 { state.session.nextTime(keepsAlive: true) }
+    /// Frees what datagrams passed through, until the next one.
+    func releaseMemory() { state.session.releaseMemory() }
+    /// For tests: a turn of a connection that has been silent for as long as it takes to rest.
+    ///
+    /// - Returns: Whether it needs no other for its memory's sake.
+    package mutating func restsAfterTurn() -> Bool {
+        state.session.restingTime = 0
+        _ = receiveNow()
+        state.session.sendReady()
+        return state.session.isAtRest
+    }
+
     /// Whether the socket had no room for all.
     var isBlocked: Bool { state.session.isBlocked }
     /// Whether a read tells something new: bytes, or that there won't be more. (An end that has come is only seen by the read that finds nothing before it.)
@@ -423,7 +443,9 @@ public struct WebTransportClient: ~Copyable {
     }
 
     /// Whether a stream can be written, now or once there's room.
-    func isSending(_ id: WebTransportStreamID) -> Bool { failure == nil && streams.place(of: id).map { streams[$0].stream.isSending } ?? false }
+    ///
+    /// ``write(_:to:isLast:)`` gives 0 for a stream that isn't, and for one without room for now, which ``WebTransportClientEvent/writable(_:)`` tells the end of.
+    public func isSending(_ id: WebTransportStreamID) -> Bool { failure == nil && streams.place(of: id).map { streams[$0].stream.isSending } ?? false }
 
     /// Whether the server should be told of something soon, as that there's room again for what it sends.
     var hasLimitsToSend: Bool { state.session.quic.hasLimitsToSend }
@@ -528,6 +550,8 @@ public struct WebTransportClient: ~Copyable {
 
     /// Reads what came on the session's stream, HTTP/3's own, or one the server just opened.
     private mutating func readOther(_ stream: QUICStreamID, isFinished: Bool) -> WebTransportClientEvent? {
+        // (What's read while `session` is lent: exclusivity sees all of `self` in it.)
+        let state = state
         while failure == nil {
             var news = News()
             let result = Self.readEvent(&state.connection, state.session.quic, stream, isFinished: isFinished, &session, &news)
@@ -538,7 +562,7 @@ public struct WebTransportClient: ~Copyable {
             if let failure = news.failure { end(failure) }
             switch result.step {
             case .more: break
-            case let .needsMore(isEnd): if isEnd || result.consumed == 0 || state.session.quic.readableByteCount(of: stream) == 0 { return nil }
+            case let .needsMore(isEnd): if !state.session.quic.hasMore(of: stream, afterConsuming: result.consumed, isEnd: isEnd) { return nil }
             case let .stop(code): state.session.quic.stopReceiving(stream, code: code.rawValue)
             case let .failed(error): fail(error)
             case let .violation(error): fail(error)
@@ -587,7 +611,7 @@ public struct WebTransportClient: ~Copyable {
         _ http3: inout HTTP3ClientConnection, _ quic: borrowing QUICClientConnection, _ stream: QUICStreamID, isFinished: Bool, _ session: inout WebTransportSession,
         _ news: inout News
     ) -> (consumed: Int, step: Step) {
-        let isEnd = isFinished && quic.readableBytes(of: stream).byteCount == quic.readableByteCount(of: stream)
+        let isEnd = quic.isLastPiece(of: stream, isFinished: isFinished)
         var consumed = 0
         let event: HTTP3ClientEvent
         do { event = try http3.next(in: quic.readableBytes(of: stream), isFinished: isEnd, on: HTTP3StreamID(stream.rawValue), consumed: &consumed) } catch {
@@ -662,24 +686,16 @@ public struct WebTransportClient: ~Copyable {
 
     /// Gives QUIC what HTTP/3 and the session have to say.
     private mutating func frameOutput() {
+        // (One reference for all of it, as in `readOther`: `self` is being changed while the session writes into what it refers to.)
+        let state = state
         while true {
             if session.needsOutput { session.frameOutput(on: &state.connection) }
             guard state.connection.hasOutput else { return }
-            while let (stream, written, isEnd) = Self.writeSegment(state.connection, session.output, to: &state.session.quic) {
+            while let (stream, written, isEnd) = state.connection.giveSegment(session.output, to: &state.session.quic) {
                 session.didSend(state.connection.didSend(written, on: stream))
                 if isEnd { state.session.quic.finish(QUICStreamID(rawValue: stream.rawValue)) }
             }
         }
-    }
-
-    private static func writeSegment(
-        _ http3: borrowing HTTP3ClientConnection, _ body: RawSpan, to quic: inout QUICClientConnection
-    ) -> (stream: HTTP3StreamID, written: Int, isEnd: Bool)? {
-        guard let segment = http3.nextSegment else { return nil }
-        let id = QUICStreamID(rawValue: segment.stream.rawValue)
-        var written = segment.bytes.byteCount > 0 ? quic.write(segment.bytes, to: id) : 0
-        if written == segment.bytes.byteCount, segment.bodyByteCount > 0 { written &+= quic.write(body.extracting(first: segment.bodyByteCount), to: id) }
-        return (segment.stream, written, segment.endsStream && written == segment.byteCount)
     }
 
     // MARK: - The end
@@ -724,9 +740,7 @@ public struct WebTransportClient: ~Copyable {
     }
 
     /// The server broke HTTP/3's rules, or QUIC's datagrams'.
-    private mutating func fail(_ error: HTTP3Error) {
-        switch error { case let .connection(code), let .stream(code): violate(code) }
-    }
+    private mutating func fail(_ error: HTTP3Error) { violate(error.code) }
 
     private mutating func fail(_ error: WebTransportError) { violate(error.code) }
 

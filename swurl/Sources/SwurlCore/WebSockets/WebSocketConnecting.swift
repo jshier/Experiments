@@ -107,7 +107,7 @@ extension Client {
         do { connection = try makeConnection(to: url, transfer, deadline: deadline, handler: &record, info: &info) } catch { throw .transfer(error) }
         guard abort?.begin(connection.descriptor, of: connection) ?? true else { throw .cancelled }
         // (Without a time given it's curl's, as for the connection.)
-        let deadline = deadline.earlier(Self.setupDeadline(Deadline(after: transfer.connection.connectTimeout, from: now())))
+        let deadline = deadline.earlier(Self.setupDeadline(.limit(transfer.connection.connectTimeout, from: now())))
         var handshake = WebSocketClientHandshake(subprotocols: options.subprotocols, extensions: options.compression.map { [$0.offer] } ?? [])
         if connection.http3 != nil { return try openHTTP3Stream(of: &handshake, to: url, options.fields, on: connection, until: deadline) }
         // Messages leave when they're sent, not when the last is acknowledged.

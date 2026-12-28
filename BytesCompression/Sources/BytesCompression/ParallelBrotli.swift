@@ -1,4 +1,4 @@
-package import Bytes
+public import Bytes
 
 /// Brotli compressed on several cores at once: the input cut into chunks, each compressed by its own lane,
 /// the lanes' meta-blocks joined in order into one standard stream that any decoder reads.
@@ -6,7 +6,7 @@ package import Bytes
 /// Three things make the chunks join. The first chunk alone writes the stream header (the window size), and
 /// the last alone the final empty meta-block; every other chunk ends with an empty metadata block padded to
 /// a byte (Google's flush), so the next starts on a byte boundary. Each chunk's lane is primed with up to
-/// ``historySize`` bytes before the chunk, so matches reach back across the boundary (any distance within
+/// `historySize` bytes before the chunk, so matches reach back across the boundary (any distance within
 /// the window is valid there: the decoder has those bytes). And since the decoder's last four distances at a
 /// chunk's start depend on the chunks before it, which run at the same time, a lane starts with every last
 /// distance unknown (`BrotliEngine.forgetDistances()`): it uses the short distance codes only for
@@ -16,7 +16,7 @@ package import Bytes
 /// the async forms stop as its do when their task is cancelled (`CancellableError.cancelled`).
 /// Lanes and output slots are allocated once, at initialization.
 @safe
-package struct ParallelBrotliEncoder: ~Copyable {
+public struct ParallelBrotliEncoder: ~Copyable {
     /// The quality, 1 through 9.
     package let quality: Int
     /// The window: `2^windowBits - 16` bytes.
@@ -46,13 +46,13 @@ package struct ParallelBrotliEncoder: ~Copyable {
     /// - Parameters:
     ///   - quality: 1 through 9; 0 runs as 1, higher as 9, negative ones trap (as ``BrotliEncoder``'s).
     ///   - windowBits: 10 through 24; others trap.
-    ///   - chunkSize: The most bytes of input per chunk, 32 KB through ``maximumChunkSize`` (clamped).
+    ///   - chunkSize: The most bytes of input per chunk, 32 KB through 512 KB (clamped).
     ///   - historySize: The most bytes before each chunk to insert into its lane's table: more finds more
     ///     matches across the boundary, at the cost of inserting them. At most the window. At quality 5 on
     ///     24 lanes, 256 KB came within 1.1% (dickens) and 2.4% (a JavaScript bundle) of one stream's size at
     ///     full speed; 1 MB within 0.35% and 0.5%, 15–40% slower.
     ///   - lanes: How many chunks to compress at once, at least 1.
-    package init(quality: Int = 5, windowBits: Int = 22, chunkSize: Int = 256 << 10, historySize: Int = 256 << 10, lanes: Int) {
+    public init(quality: Int = 5, windowBits: Int = 22, chunkSize: Int = 256 << 10, historySize: Int = 256 << 10, lanes: Int) {
         precondition(quality >= 0, "Brotli qualities are 0 through 11")
         precondition((10...24).contains(windowBits), "Brotli windows are 10 through 24 bits")
         self.quality = min(max(quality, 1), 9)
@@ -81,14 +81,14 @@ package struct ParallelBrotliEncoder: ~Copyable {
     ///
     /// - Parameter byteCount: The input's size.
     /// - Returns: A size no stream of that input exceeds.
-    package func maximumCompressedSize(forByteCount byteCount: Int) -> Int {
+    public func maximumCompressedSize(forByteCount byteCount: Int) -> Int {
         let chunks = max(1, (byteCount &+ chunkSize &- 1) / chunkSize) &+ lanes.count
         return BrotliEncoder.maximumCompressedSize(forByteCount: byteCount) &+ chunks &* 16
     }
 
     // MARK: - Synchronous
 
-    /// Compresses all of `input` into `output` as one stream, compressing up to ``laneCount`` chunks at once.
+    /// Compresses all of `input` into `output` as one stream, compressing up to `lanes` chunks at once.
     /// Blocks the calling thread until done.
     ///
     /// Every call starts a new stream: nothing carries over from earlier calls but the lanes' memory.
@@ -98,7 +98,7 @@ package struct ParallelBrotliEncoder: ~Copyable {
     ///   - output: Where to append the stream.
     /// - Throws: ``BytesError/insufficientCapacity`` if `output` runs out of room (what was written stays
     ///   written).
-    package mutating func compressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) {
+    public mutating func compressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) {
         let job = job(byteCount: input.byteCount)
         // Unsafe: the input, the output's free capacity, and the lanes' and slots' storage lent to the workers.
         // Safe: `run` returns only once every worker has, and the storage keeps its size meanwhile.

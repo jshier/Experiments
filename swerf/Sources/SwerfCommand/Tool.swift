@@ -204,8 +204,7 @@ package enum SwerfTool {
         if ending != nil || isInterrupted() { end(by: ending!) }
         for signal in terminating { Darwin.signal(signal, SIG_DFL) }
         guard case let .text(password) = answer else { return nil }
-        // Unsafe: the password's bytes. Safe: they're copied.
-        return password.withBytes { bytes in bytes.withUnsafeBytes { unsafe String(decoding: $0, as: UTF8.self) } }
+        return password.withBytes { bytes in String(decoding: bytes, as: UTF8.self) }
     }
 
     /// Ends the process as a signal does that nobody catches.

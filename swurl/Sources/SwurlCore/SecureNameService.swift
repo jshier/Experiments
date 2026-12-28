@@ -18,6 +18,12 @@ public struct NameServiceOptions: Sendable {
 /// A command's: it keeps the connection to the server, and what it said for a minute (as curl does).
 final class SecureNameService {
     private let client = Client()
+    /// What ends a question from another thread, while one is asked.
+    var abort: HandshakeAbort? {
+        get { client.abort }
+        set { client.abort = newValue }
+    }
+
     private var known: [(host: [UInt8], family: Int32, addresses: [[UInt8]], until: UInt64)] = []
     private static let lifetime: UInt64 = 60_000_000_000
     private static let maximumKnownCount = 1000

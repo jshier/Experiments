@@ -23,12 +23,12 @@ public struct SearchSummary: Equatable, Sendable {
 
 /// A query, prepared once: names contain it case-insensitively and by canonical equivalence (Foundation's
 /// `.caseInsensitive`), with a byte comparison when both are ASCII (the same answer, without making a `String`).
-struct SearchQuery: Sendable {
+public struct SearchQuery: Sendable {
     let text: String
     /// The query's bytes, lowercased, when it's all ASCII.
     private let asciiLowercased: [UInt8]?
 
-    init(_ text: String) {
+    public init(_ text: String) {
         self.text = text
         let bytes = Array(text.utf8)
         asciiLowercased = bytes.allSatisfy { $0 < 0x80 } ? bytes.map(Self.lowercased) : nil
@@ -63,7 +63,7 @@ struct SearchQuery: Sendable {
 }
 
 /// A search over one tree: its marks, how far it has scanned, and what it found.
-struct TreeSearch: Sendable {
+public struct TreeSearch: Sendable {
     let query: SearchQuery
     /// Which search this is: a newer one's slices stop an older one's.
     let generation: Int
@@ -71,11 +71,11 @@ struct TreeSearch: Sendable {
     private(set) var marks: [UInt8]
     /// Nodes below this have been matched.
     private(set) var scanned: Int
-    private(set) var count = 0
+    public private(set) var count = 0
     /// The deepest node every match is at or under.
     private(set) var common: Int32?
 
-    init(query: SearchQuery, generation: Int, nodeCount: Int) {
+    public init(query: SearchQuery, generation: Int, nodeCount: Int) {
         self.query = query
         self.generation = generation
         marks = [UInt8](repeating: 0, count: nodeCount)
@@ -86,18 +86,36 @@ struct TreeSearch: Sendable {
     /// Whether every node of `tree` has been matched.
     func isCaughtUp(with tree: ArchiveTree) -> Bool { scanned >= tree.nodeCount }
 
-    /// The same query over a new tree (a read started over): nothing matched yet.
+    /// Whether a match isn't shown any more, or is only now: nodes come and go while the archive is read.
+    private func isOutdated(by tree: ArchiveTree) -> Bool {
+        (0..<min(scanned, tree.nodeCount)).contains { node in
+            let marks = marks[node] & (SearchMarks.matches | SearchMarks.hidden)
+            return marks != 0 && tree.isShown(Int32(node)) == (marks == SearchMarks.hidden)
+        }
+    }
+
+    /// Goes on with `tree`, which had `count` nodes before entries came: one that had caught up matches the new nodes now, one still scanning reaches
+    /// them in its slices.
+    public mutating func follow(_ tree: ArchiveTree, grownFrom count: Int) {
+        let hadCaughtUp = scanned == count
+        // What it matched may have been merged into its file since.
+        if isOutdated(by: tree) { self = restarted(nodeCount: tree.nodeCount) }
+        if hadCaughtUp { scan(tree) }
+    }
+
+    /// The same query over a new tree (a read started over), or a changed one: nothing matched yet.
     func restarted(nodeCount: Int) -> TreeSearch {
         TreeSearch(query: query, generation: generation, nodeCount: nodeCount)
     }
 
     /// Matches up to `limit` more nodes of `tree` (a slice of a scan, or the nodes a batch added once caught up).
-    mutating func scan(_ tree: ArchiveTree, limit: Int = .max) {
+    public mutating func scan(_ tree: ArchiveTree, limit: Int = .max) {
         let end = tree.nodeCount
         if marks.count < end { marks.append(contentsOf: repeatElement(0, count: end - marks.count)) }
         let stop = scanned + min(limit, end - scanned)
         for node in Int32(scanned)..<Int32(stop) where query.matches(tree.name(of: node)) {
-            mark(node, in: tree)
+            // (Merged into the file it describes: nothing to show, unless that changes.)
+            if tree.isShown(node) { mark(node, in: tree) } else { marks[Int(node)] = SearchMarks.hidden }
         }
         scanned = stop
     }
@@ -135,7 +153,7 @@ struct TreeSearch: Sendable {
         return false
     }
 
-    func summary(in tree: ArchiveTree) -> SearchSummary {
+    public func summary(in tree: ArchiveTree) -> SearchSummary {
         var folder = common
         if let node = common, marks[Int(node)] & SearchMarks.matches != 0 || !tree.isFolder(node) {
             folder = tree.parent(of: node) ?? ArchiveTree.root

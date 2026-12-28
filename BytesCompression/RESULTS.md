@@ -8,6 +8,29 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-27: decoders that stage their input, fed in pieces (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+`Counts:Pieces_512_*` and `Counts:Pieces_65536_*` (BytesCompression): the stream's first megabyte, given 512 bytes or 64 KB a call. Million instructions; 0 mallocs in every
+row, resets included. "Now" has RAR4's guarded slack, `InputStaging`, and `StagedDecoder`, whose latch still kept the error then
+(a `Bool` in the end), 7z's PPMd in it too. Its final form was checked against these rows' thresholds: no instruction or malloc count is over.
+
+| Decoder | 512 B, before | now | 64 KB, before | now |
+|---|---:|---:|---:|---:|
+| RAR5 | 47.88 | 48.04 (+0.33%) | 45.65 | 45.61 (−0.08%) |
+| RAR 2.9, LZ | 33.16 | 33.12 (−0.13%) | 30.63 | 30.65 (+0.09%) |
+| RAR 2.9, PPMd | 202.9 | 203.2 (+0.13%) | 202.6 | 202.6 (0) |
+| RAR 2.0, audio | 37.81 | 37.83 (+0.05%) | 37.08 | 37.09 (+0.03%) |
+| 7z's PPMd | 2,266 | 2,259 (−0.32%) | 2,267 | 2,259 (−0.36%) |
+| StuffIt 13 | 25.66 | 25.67 (+0.04%) | 24.28 | 24.30 (+0.06%) |
+| Arsenic | 136.3 | 136.2 (−0.04%) | 135.8 | 135.9 (+0.07%) |
+| Brimstone | 751.2 | 751.3 (+0.01%) | 754.4 | 751.4 (−0.40%) |
+| Cyanide | 1,396 | 1,396 (+0.02%) | 690.4 | 691.0 (+0.08%) |
+| Iron | 1,145 | 1,145 (+0.02%) | 636.2 | 636.4 (+0.03%) |
+| Darkhorse | 199.5 | 199.8 (+0.11%) | 166.3 | 166.2 (−0.10%) |
+
+Cyanide and Iron take twice the instructions in pieces of 512 bytes, before and after. Probably because their steps want 512 bytes staged past the position, which such
+pieces rarely leave. Not looked into.
+
 ## 2026-12-27: messages, for WebSocket's permessage-deflate (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 17–41, other agents building: instructions and sizes are the firm numbers)
 
 `DeflateMessageEncoder` and `DeflateMessageDecoder` (RFC 7692): one of each a connection, a message a call or in pieces, with the history kept between
@@ -3194,3 +3217,13 @@ The dependents:
 | NativeAEA | Decode segment 0, Make segment decoder, List | all 0.0%, but the 5 K-instruction "system" row +3.1% |
 | HTTPBytes/Benchmarks | Body rows, `Allocations:Body_*` | 0.0%, but br quality 5 encode 182 → 183 M (+0.5%, `HTTPPayload`'s objects identical); 0 mallocs |
 | Disk | Compressed, One file LZBITMAP, Xcode-like LZ*, Large file LZBITMAP | −1.5 to +0.7% (kernel instructions included; the uncompressed "plain" row +0.7%) |
+
+## 2026-12-28: lz4 1.12 instead of 1.11.1
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, no other builds running. Baseline `lz4-112` (the LZ4 frame and `Stream source lz4` rows, now with cycles).
+
+- **Nothing to decode differently.** With the options the fixtures ask for, 1.12 writes the same bytes as 1.11.1 where blocks are independent; linked blocks differ by less than 0.02% in size. All instruction counts are those of `sweep-after`, a run on the M3 Ultra (its times are a third lower:
+  that's the machine).
+- **Its default changed**: blocks of 256 KB that refer to the one before (`-B5 -BD`), where it was independent ones of 4 MB (`-B7 -BI`). The rows that measure 4 MB blocks pass those options now, and `LZ4 frame -B5 -BD` are new. The new default's files cost the same to decode (dickens, whole: 4.05 ms and 50 M
+  instructions; 4.12 and 50 M for `-B7`), and their sizes are within 0.2%.
+- **What it means for `.lz4` files from now on**: linked blocks can only be decoded in order, so files made with the default decode on one core, where independent ones take several (32 MiB of 256 KB blocks: 9.9 ms in order, 4.6 in parallel).

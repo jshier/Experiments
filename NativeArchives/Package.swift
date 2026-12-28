@@ -32,9 +32,6 @@ let package = Package(
         // The fork's local `combined` branch, through a mirror: upstream's main and the improvements proposed to it, with
         // `@DirectParsing` (ARCHITECTURE.md, "The argument-parser branch").
         .package(url: "https://github.com/apple/swift-argument-parser", branch: "combined", traits: [.defaults, "Macros"]),
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
-        // `BenchmarkLimit`: five seconds a benchmark, setup included.
-        .package(path: "../BytesBenchmarking"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
         .package(path: "../Disk"),
@@ -70,8 +67,8 @@ let package = Package(
         ),
         .target(
             name: "ArchiveCommandLine",
+            // (Not NativeArchives: `nunzip` uses this, and would build every format for it.)
             dependencies: [
-                "NativeArchives",
                 // Listings' times: `Timestamp`, `UTCDateTime`, `TimeZoneRules`.
                 .product(name: "Bytes", package: "Bytes"),
                 // Standard output and error, written whole.
@@ -109,7 +106,7 @@ let package = Package(
         .executableTarget(
             name: "nunzip",
             dependencies: [
-                "NativeArchives", "ArchiveCommandLine",
+                "ArchiveCommandLine",
                 .product(name: "FileBytes", package: "Bytes"),
                 .product(name: "NativeZip", package: "NativeZipArchive"),
                 .product(name: "Disk", package: "Disk"),
@@ -145,22 +142,6 @@ let package = Package(
                 .product(name: "BytesTesting", package: "Bytes"),
             ],
             swiftSettings: testSettings
-        ),
-        // The archive layer's own benchmarks: catalogs, selection, link resolution over synthetic names.
-        .executableTarget(
-            name: "NativeArchivesBenchmarks",
-            dependencies: [
-                "NativeArchives",
-                .product(name: "Bytes", package: "Bytes"),
-                .product(name: "BytesTestSupport", package: "Bytes"),
-                // The packages' destinations.
-                .product(name: "Disk", package: "Disk"),
-                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
-                .product(name: "Benchmark", package: "benchmark"),
-            ],
-            path: "Benchmarks/NativeArchivesBenchmarks",
-            swiftSettings: [.swiftLanguageMode(.v6), .enableUpcomingFeature("NonisolatedNonsendingByDefault")],
-            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
         // The decoders each format chooses against fixed counts, on this Mac: not a package-benchmark target, as it
         // takes the archives and widths as arguments and gives each width its turn.

@@ -27,7 +27,7 @@ extension QUICClientConnection {
         // RFC 9221, 3.)
         if configuration.maximumDatagramFrameByteCount == 0 { limits.maximumDatagramFrameSize = 0 }
         if configuration.reliableResets.isEmpty { limits.reliableResets = [] }
-        remembered = limits
+        remembered = HeapBlock(limits)
         peerParameters = limits
         openLimit = [limits.initialMaximumStreamsBidirectional, limits.initialMaximumStreamsUnidirectional]
         sendLimit = limits.initialMaximumData
@@ -53,12 +53,13 @@ extension QUICClientConnection {
 
     /// The handshake is complete, `peerParameters` the server's: those a server that took early data had promised must still hold (RFC 9000, 7.4.1).
     mutating func settleEarlyData() throws(QUICConnectionError) {
-        guard let remembered else { return }
+        guard !remembered.isEmpty else { return }
         if tls.isEarlyDataAccepted {
-            guard peerParameters.keepsLimits(of: remembered) else { throw .protocolError(.protocolViolation) }
+            guard peerParameters.keepsLimits(of: remembered.value) else { throw .protocolError(.protocolViolation) }
             finalEarlyByteCount = Int(sent)
             isEarlyDataAccepted = true
         }
+        remembered.release()
         isEarly = false
         firstFullNumber = spaces[2].nextNumber
         for index in 0..<streams.count {

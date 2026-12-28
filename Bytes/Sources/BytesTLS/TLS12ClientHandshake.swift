@@ -63,7 +63,7 @@ extension TLSClientHandshake {
     ) throws(TLSAlert) {
         // A server that repeats the session ID goes on with the session offered, whether that's what the ID stands for or it came along with a ticket
         // (RFC 5077, 3.4). If there was none, the ID was random, and the server claims to resume a session there never was.
-        let isResumption = !sessionID.isEmpty && constantTimeEquals(session, sessionID.span.bytes)
+        let isResumption = !sessionID.isEmpty && constantTimeEquals(session, sessionID.bytes)
         guard !isResumption || session12 != nil else { throw .illegalParameter }
         var hasExtendedMasterSecret = false, isRenegotiationSecure = false, givesTicket = false, sendsStatus = false
         var extensions = TLSExtensionReader(block)
@@ -109,16 +109,20 @@ extension TLSClientHandshake {
         var serverRandom = InlineArray<32, UInt8>(repeating: 0)
         var span = serverRandom.mutableSpan
         span.copyBytes(from: random, toByteOffset: 0)
-        tls12 = TLS12Handshake(suite: suite, serverRandom: serverRandom, hasExtendedMasterSecret: hasExtendedMasterSecret)
-        tls12?.serverSessionID = [UInt8](copying: session)
-        tls12?.givesTicket = givesTicket
-        tls12?.sendsStatus = sendsStatus
+        work.value.tls12 = TLS12Handshake(suite: suite, serverRandom: serverRandom, hasExtendedMasterSecret: hasExtendedMasterSecret)
+        tls12CipherSuite = suite
+        work.value.tls12?.serverSessionID = [UInt8](copying: session)
+        work.value.tls12?.givesTicket = givesTicket
+        work.value.tls12?.sendsStatus = sendsStatus
         version = .tls1_2
         var transcript = TLSTranscript(suite: suite.protection)
         transcript.add(clientHello.span.bytes)
         transcript.add(message)
-        if configuration.identity != nil { tls12?.messages = clientHello + [UInt8](copying: message) }
-        self.transcript = transcript
+        if configuration.identity != nil {
+            let messages = clientHello + [UInt8](copying: message)
+            work.value.tls12?.messages = messages
+        }
+        work.value.transcript = transcript
         clientHello = []
         state = .certificate12
         if isResumption, let session12 { try resume12(session12) }
@@ -152,9 +156,9 @@ extension TLSClientHandshake {
         default:
             throw .unexpectedMessage
         }
-        transcript?.add(message)
+        work.value.transcript?.add(message)
         // (Without asking for the property's bytes: they're appended in place.)
-        if tls12?.messages != nil { tls12!.messages!.append(copying: message) }
+        if work.value.tls12?.messages != nil { work.value.tls12!.messages!.append(copying: message) }
     }
 
     private mutating func handleCertificate12(_ body: RawSpan) throws(TLSAlert) {
@@ -205,7 +209,7 @@ extension TLSClientHandshake {
         publicKey.reserveCapacity(group.publicKeyByteCount)
         shares.appendPublicKey(group, to: &publicKey)
         secrets.value.sharedSecret12 = try sharedSecret(group, key)
-        tls12?.publicKey = publicKey
+        work.value.tls12?.publicKey = publicKey
         shares.clear()
     }
 
@@ -293,8 +297,8 @@ extension TLSClientHandshake {
         initialOutput.append(contentsOf: flight)
         handshakeOutput.append(contentsOf: finished)
         state = tls12.givesTicket ? .ticket12 : .finished12
-        self.tls12 = tls12
-        self.transcript = transcript
+        work.value.tls12 = tls12
+        work.value.transcript = transcript
     }
 }
 

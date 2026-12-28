@@ -93,7 +93,7 @@ struct WebSocketUpgradeTests {
 
     private static func lines(_ fields: HTTPFieldStore) -> [String] {
         (0..<fields.count).map { index in
-            String(decoding: [UInt8](copying: fields.field(at: index).name), as: UTF8.self) + ": " + String(decoding: [UInt8](copying: fields.field(at: index).value), as: UTF8.self)
+            String(decoding: fields.field(at: index).name, as: UTF8.self) + ": " + String(decoding: fields.field(at: index).value, as: UTF8.self)
         }
     }
 
@@ -110,7 +110,7 @@ struct WebSocketUpgradeTests {
     @Test func `keys`() {
         let keys = Set((0..<100).map { _ in
             let key = WebSocketClientHandshake().key
-            return String(decoding: [UInt8](copying: key.span.bytes), as: UTF8.self)
+            return String(decoding: key.span.bytes, as: UTF8.self)
         })
         #expect(keys.count == 100 && keys.allSatisfy { $0.utf8.count == 24 && $0.hasSuffix("==") })
     }

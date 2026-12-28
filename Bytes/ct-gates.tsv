@@ -13,19 +13,20 @@
 # Not listed: `p256-verify-control` (variable-time by design: ct-check must say it differs), RSA's public operation
 # and the hashes of public data other than MD5 (counting rows).
 #
-# The curves: the nonce (sign), the private key (sign-key, ecdh, public-key).
-p256-sign	1,2,n-1,n-2,low-ones,top,random:1	2000
-p256-sign-key	1,2,n-1,n-2,low-ones,top,random:1	2000
+# The curves: the nonce (sign), the private key (sign-key, ecdh, public-key). In hexadecimal, for the combs, which turn from k to n − k there: (n − 1) / 2 − 1
+# to (n − 1) / 2 + 2.
+p256-sign	1,2,n-1,n-2,low-ones,top,random:1,7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a7,7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a8,7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a9,7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192aa	2000
+p256-sign-key	1,2,n-1,n-2,low-ones,top,random:1,7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a7,7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a8,7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a9,7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192aa	2000
 p256-ecdh	1,2,n-1,n-2,low-ones,top,random:1	700
-p256-public-key	1,2,n-1,n-2,low-ones,top,random:1	3000
-p384-sign	1,2,n-1,n-2,low-ones,top,random:1	200
-p384-sign-key	1,2,n-1,n-2,low-ones,top,random:1	200
+p256-public-key	1,2,n-1,n-2,low-ones,top,random:1,7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a7,7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a8,7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a9,7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192aa	3000
+p384-sign	1,2,n-1,n-2,low-ones,top,random:1,7fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294b8,7fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294b9,7fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294ba,7fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294bb	1000
+p384-sign-key	1,2,n-1,n-2,low-ones,top,random:1,7fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294b8,7fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294b9,7fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294ba,7fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294bb	1000
 p384-ecdh	1,2,n-1,n-2,low-ones,top,random:1	200
-p384-public-key	1,2,n-1,n-2,low-ones,top,random:1	200
-p521-sign	1,2,n-1,n-2,low-ones,top,random:1	40
-p521-sign-key	1,2,n-1,n-2,low-ones,top,random:1	40
+p384-public-key	1,2,n-1,n-2,low-ones,top,random:1,7fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294b8,7fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294b9,7fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294ba,7fffffffffffffffffffffffffffffffffffffffffffffffe3b1a6c0fa1b96efac0d06d9245853bd76760cb5666294bb	1000
+p521-sign	1,2,n-1,n-2,low-ones,top,random:1,00fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd28c343c1df97cb35bfe600a47b84d2e81ddae4dc44ce23d75db7db8f489c3203,00fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd28c343c1df97cb35bfe600a47b84d2e81ddae4dc44ce23d75db7db8f489c3204,00fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd28c343c1df97cb35bfe600a47b84d2e81ddae4dc44ce23d75db7db8f489c3205,00fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd28c343c1df97cb35bfe600a47b84d2e81ddae4dc44ce23d75db7db8f489c3206	300
+p521-sign-key	1,2,n-1,n-2,low-ones,top,random:1,00fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd28c343c1df97cb35bfe600a47b84d2e81ddae4dc44ce23d75db7db8f489c3203,00fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd28c343c1df97cb35bfe600a47b84d2e81ddae4dc44ce23d75db7db8f489c3204,00fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd28c343c1df97cb35bfe600a47b84d2e81ddae4dc44ce23d75db7db8f489c3205,00fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd28c343c1df97cb35bfe600a47b84d2e81ddae4dc44ce23d75db7db8f489c3206	300
 p521-ecdh	1,2,n-1,n-2,low-ones,top,random:1	40
-p521-public-key	1,2,n-1,n-2,low-ones,top,random:1	40
+p521-public-key	1,2,n-1,n-2,low-ones,top,random:1,00fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd28c343c1df97cb35bfe600a47b84d2e81ddae4dc44ce23d75db7db8f489c3203,00fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd28c343c1df97cb35bfe600a47b84d2e81ddae4dc44ce23d75db7db8f489c3204,00fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd28c343c1df97cb35bfe600a47b84d2e81ddae4dc44ce23d75db7db8f489c3205,00fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd28c343c1df97cb35bfe600a47b84d2e81ddae4dc44ce23d75db7db8f489c3206	300
 # X25519's private key: any 32 bytes (little-endian, so `top` is bit 7 of the first byte), five of their bits fixed by the
 # clamping.
 x25519	1,2,low-ones,top,random:1,random:2,random:3	1500

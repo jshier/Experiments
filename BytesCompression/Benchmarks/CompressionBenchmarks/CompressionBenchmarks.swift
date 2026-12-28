@@ -71,6 +71,7 @@ let benchmarks: @Sendable () -> Void = {
     registerSmallInputBenchmarks()
     registerStreamSourceBenchmarks()
     registerStreamSourceAllocationBenchmarks()
+    registerStagedPiecesBenchmarks()
     BenchmarkLimit.enforce()
 }
 
@@ -103,7 +104,7 @@ func registerBrotliEncodeBenchmarks() {
         let qualities = sample.name == "random" ? [5] : sample.name == "dickens" || sample.name == "Main.js" ? [1, 5, 9] : [1, 5]
         for quality in qualities {
             let fixture = Lazy { BrotliEncodeFixture(sample, quality: quality) }
-            let roundTrips = { (f: BrotliEncodeFixture, count: Int) in Fixtures.brotliDecodes(f.output[..<count], to: f.input) }
+            let roundTrips = { @Sendable (f: BrotliEncodeFixture, count: Int) in Fixtures.brotliDecodes(f.output[..<count], to: f.input) }
             register("Brotli encode q\(quality) \(sample.label): Bytes", configuration: configuration, fixture, check: roundTrips) { f in
                 brotliEncodeAll(&f.encoder, f.input, into: &f.output)
             }
@@ -119,7 +120,7 @@ func registerBrotliEncodeBenchmarks() {
                 }
             }
             if sample.name == "Main.js" && quality == 5 {
-                let check = { (f: BrotliEncodeFixture, count: Int) in
+                let check = { @Sendable (f: BrotliEncodeFixture, count: Int) in
                     Fixtures.sizeMatches(count, oneShot: brotliEncodeAll(&f.encoder, f.input, into: &f.output))
                 }
                 register("Brotli encode q5 \(sample.label): Bytes, streaming 64 KB", configuration: configuration, fixture, check: check) { f in
@@ -298,20 +299,20 @@ func registerDeflateBenchmarks() {
         let levels = sample.name == "dickens" || sample.name == "Main.js" ? [1, 6, 9] : [1, 6]
         for level in levels {
             let fixture = Lazy { DeflateFixture(sample, level: level) }
-            let roundTrips = { (f: DeflateFixture, count: Int) in Fixtures.inflates(f.output[..<count], to: f.input) }
+            let roundTrips = { @Sendable (f: DeflateFixture, count: Int) in Fixtures.inflates(f.output[..<count], to: f.input) }
             register("Deflate \(level) \(sample.label): Bytes", configuration: configuration, fixture, check: roundTrips) { f in
                 encodeAll(&f.encoder, f.input, into: &f.output)
             }
             // Streamed at level 1 (SocketStream's), and at 6 for one input.
             if !random && (level == 1 || (level == 6 && sample.name == "Main.js")) {
-                let check = { (f: DeflateFixture, count: Int) in Fixtures.sizeMatches(count, oneShot: encodeAll(&f.encoder, f.input, into: &f.output)) }
+                let check = { @Sendable (f: DeflateFixture, count: Int) in Fixtures.sizeMatches(count, oneShot: encodeAll(&f.encoder, f.input, into: &f.output)) }
                 register("Deflate \(level) \(sample.label): Bytes, streaming 64 KB", configuration: configuration, fixture, check: check) { f in
                     encodeStreaming(&f.encoder, f.input, chunk: 1 << 16, into: &f.output)
                 }
             }
             // gzip's header and CRC-32 on a large input and a small one (where the header and trailer count).
             if level == 6 && (sample.name == "Main.js" || (sample.name == "JSON" && sample.byteCount < 4 << 10)) {
-                let check = { (f: DeflateFixture, count: Int) in Fixtures.inflates(f.output[..<count], to: f.input, windowBits: 31) }
+                let check = { @Sendable (f: DeflateFixture, count: Int) in Fixtures.inflates(f.output[..<count], to: f.input, windowBits: 31) }
                 register("Deflate \(level) gzip \(sample.label): Bytes", configuration: configuration, fixture, check: check) { f in
                     encodeAll(&f.gzipEncoder, f.input, into: &f.output)
                 }
@@ -336,7 +337,7 @@ func registerDeflateBenchmarks() {
         }
         if sample.name == "Main.js" {
             let fixture = Lazy { ZlibFormatFixture(sample) }
-            let roundTrips = { (f: ZlibFormatFixture, count: Int) in Fixtures.inflates(f.output[..<count], to: f.input, windowBits: 15) }
+            let roundTrips = { @Sendable (f: ZlibFormatFixture, count: Int) in Fixtures.inflates(f.output[..<count], to: f.input, windowBits: 15) }
             register("Deflate 6 zlib \(sample.label): Bytes", configuration: configuration, fixture, check: roundTrips) { f in
                 encodeAll(&f.encoder, f.input, into: &f.output)
             }
@@ -466,7 +467,7 @@ func registerCodecAllocationBenchmarks() {
 func registerChecksumBenchmarks() {
     let data = Lazy { (0..<(1 << 20)).map { UInt8(truncatingIfNeeded: $0 &* 2_654_435_761 >> 13) } }
     let small = Lazy { Array(data.value.prefix(64)) }
-    let reference = { (_: [UInt8], value: UInt32) in value == ZlibChecksums.adler32(data.value) }
+    let reference = { @Sendable (_: [UInt8], value: UInt32) in value == ZlibChecksums.adler32(data.value) }
     register("Adler-32 1 MB: Bytes", data, check: reference) { data in
         Adler32.checksum(data.span.bytes)
     }
@@ -492,7 +493,7 @@ func registerChecksumBenchmarks() {
     }
 
     // CRC-32 (gzip's, zip's, PNG's): 1 MB, an odd size (the tail after the 64-byte folds), and 64-byte messages.
-    let crc32Reference = { (data: [UInt8], value: UInt32) in value == ZlibChecksums.crc32(data) }
+    let crc32Reference = { @Sendable (data: [UInt8], value: UInt32) in value == ZlibChecksums.crc32(data) }
     register("CRC-32 1 MB: Bytes", data, check: crc32Reference) { data in
         CRC32.checksum(data.span.bytes)
     }
@@ -509,7 +510,7 @@ func registerChecksumBenchmarks() {
     register("CRC-32 1,000,003 B: libdeflate", odd, check: crc32Reference) { data in
         LibDeflateChecksums.crc32(data)
     }
-    let crc32Small = { (small: [UInt8], value: UInt32) in
+    let crc32Small = { @Sendable (small: [UInt8], value: UInt32) in
         value == (0..<16_384).reduce(UInt32(0)) { value, _ in ZlibChecksums.crc32(small, continuing: value) }
     }
     register("CRC-32 64 B (×16 K): Bytes", small, check: crc32Small) { small in
@@ -528,14 +529,14 @@ func registerChecksumBenchmarks() {
     }
 
     // CRC-64 (.xz's), against liblzma's.
-    let crc64Reference = { (data: [UInt8], value: UInt64) in value == ReferenceHashes.crc64(data) }
+    let crc64Reference = { @Sendable (data: [UInt8], value: UInt64) in value == ReferenceHashes.crc64(data) }
     register("CRC-64 1 MB: Bytes", data, check: crc64Reference) { data in
         CRC64.checksum(data.span.bytes)
     }
     register("CRC-64 1 MB: liblzma", data, check: crc64Reference) { data in
         ReferenceHashes.crc64(data)
     }
-    let crc64Small = { (small: [UInt8], value: UInt64) in
+    let crc64Small = { @Sendable (small: [UInt8], value: UInt64) in
         value == (0..<16_384).reduce(UInt64(0)) { value, _ in ReferenceHashes.crc64(small, continuing: value) }
     }
     register("CRC-64 64 B (×16 K): Bytes", small, check: crc64Small) { small in
@@ -555,14 +556,14 @@ func registerChecksumBenchmarks() {
 
     // XXH64 (Zstandard's content checksum), against libzstd's copy of xxHash. The 64-byte messages chain through the
     // seed, so no call can be hoisted.
-    let xxh64Reference = { (data: [UInt8], value: UInt64) in value == ReferenceHashes.xxh64(data) }
+    let xxh64Reference = { @Sendable (data: [UInt8], value: UInt64) in value == ReferenceHashes.xxh64(data) }
     register("XXH64 1 MB: Bytes", data, check: xxh64Reference) { data in
         XXHash64.hash(data.span.bytes)
     }
     register("XXH64 1 MB: libzstd", data, check: xxh64Reference) { data in
         ReferenceHashes.xxh64(data)
     }
-    let xxh64Small = { (small: [UInt8], value: UInt64) in
+    let xxh64Small = { @Sendable (small: [UInt8], value: UInt64) in
         value == (0..<16_384).reduce(UInt64(0)) { seed, _ in ReferenceHashes.xxh64(small, seed: seed) }
     }
     register("XXH64 64 B (×16 K): Bytes", small, check: xxh64Small) { small in

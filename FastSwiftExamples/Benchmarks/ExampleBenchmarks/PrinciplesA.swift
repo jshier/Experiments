@@ -30,7 +30,7 @@ struct Directory { var bytes: [UInt8]; var count: Int }
 func registerPrinciplesA() {
     func configuration(scale: BenchmarkScalingFactor = .kilo, iterations: Int = 1000) -> Benchmark.Configuration {
         .init(
-            metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .throughput], warmupIterations: 3,
+            metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .throughput], warmupIterations: 3,
             scalingFactor: scale, maxDuration: .seconds(1), maxIterations: iterations
         )
     }

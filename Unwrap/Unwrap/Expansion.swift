@@ -114,12 +114,15 @@ import NativeArchives
         // Explicitly user-initiated: the user opened it and is waiting. Inherited priority isn't enough (the live
         // expander also raises its own work and holds an activity against App Nap).
         store.addTask(id: state.expansion, priority: .userInitiated) {
-            switch await archiveExpander.expand(archive, id: id, credentials: credentials, selection: selection) {
-            case let .needsCredential(request):
-                try store.send(.credentialRequested(request))
-            case let outcome:
-                try store.send(.expansionFinished(outcome))
+            let outcome = await archiveExpander.expand(archive, id: id, credentials: credentials, selection: selection)
+            let action: Action = switch outcome {
+            // (Cancelled as it asked: nobody wants the prompt.)
+            case let .needsCredential(request): Task.isCancelled ? .expansionFinished(.cancelled) : .credentialRequested(request)
+            case let outcome: .expansionFinished(outcome)
             }
+            // A cancelled expansion reports its end too, which removes the row: without the shield, `send` throws from a
+            // cancelled task.
+            _ = try withTaskCancellationShield { try store.send(action) }
         }
     }
 }

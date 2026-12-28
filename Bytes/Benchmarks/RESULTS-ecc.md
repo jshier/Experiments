@@ -160,3 +160,40 @@ arithmetic. The Portable and no-C builds ran the fast set (one Wycheproof vector
 Constant time (`Tools/ct-check --gates`, seven keys): 245,064 instructions a secret and 226,413 a public key, spread 10 and 6 against
 noise of 14 and 19, the same. The ladder's only conditional branches are its bit counter's and the stack guard's (a `nobranch` row
 of `codegen-gates.tsv`), and no load depends on a secret (`Tools/calls --loads`).
+
+## P-384's own field, and a signed comb for every NIST curve (2026-12-28)
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4. `CryptoTiming`, the committed code (`5d5003c`) and the new one interleaved, per operation (thousands; cycles in the last three columns). Against other libraries: `CryptoComparison/RESULTS.md`, the same day.
+
+| Operation | Instructions before | after | | Cycles before | after | |
+|---|---:|---:|---:|---:|---:|---:|
+| P-384 public key | 1,851 | 254 | −86.3% | 514 | 67.9 | −86.8% |
+| P-384 sign | 2,010 | 287 | −85.7% | 567 | 77.1 | −86.4% |
+| P-384 ECDH | 1,853 | 1,119 | −39.6% | 515 | 315 | −38.9% |
+| P-521 public key | 2,696 | 588 | −78.2% | 766 | 156 | −79.6% |
+| P-521 sign | 3,645 | 648 | −82.2% | 1,034 | 173 | −83.3% |
+| P-521 ECDH | 2,696 | 2,418 | −10.3% | 765 | 688 | −10.2% |
+| P-521 verify | 4,300 | 2,877 | −33.1% | 1,234 | 818 | −33.7% |
+| P-256 public key | 117.8 | 111.9 | −5.0% | 30.4 | 29.3 | −3.5% |
+| P-256 sign | 137.7 | 131.8 | −4.3% | 35.8 | 34.9 | −2.6% |
+| P-256 ECDH | 453.2 | 450.2 | −0.7% | 125.0 | 124.7 | −0.3% |
+
+X25519, its public key, and Ed25519's signing don't change. The portable build, the same way: P-256 public key 118.1 -> 117.2 K instructions, P-384 1,851 -> 266 K and ECDH 1,853 -> 1,119 K, P-521 2,696 -> 612 K and ECDH 2,696 -> 2,434 K.
+
+- **The comb** (Hamburg's signed multi-comb, `SignedCombShape`): k, or n − k, is made odd and written with digits of ±1 only; a block's entry is chosen by its teeth's digits, and `spacing` passes share the blocks.
+
+| | teeth, spacing, blocks (the top one's teeth) | Digits | Entries | Table |
+|---|---|---:|---:|---:|
+| P-256 | 6, 4, 11 (4) | 256 | 328 | 21 KB (151 KB of 7-bit windows before) |
+| P-384 | 6, 4, 16 (6) | 384 | 512 | 48 KB |
+| P-521 | 6, 8, 11 (5) | 520 | 336 | 48 KB |
+
+  No addition in it can meet equal or opposite points or the identity (the argument is at `signedCombMultiply`; `checkP256Comb` and its siblings look for it in the tests, and the review simulated it over the integers), so it's the plain mixed addition.
+- **`P384Field` holds plain values**, reduced by folding with 2³⁸⁴ ≡ 2¹²⁸ + 2⁹⁶ − 2³² + 1 twice and one conditional subtraction. The order keeps Montgomery's form (`P384Scalar`).
+- **Inversions by divsteps for any number of limbs** (`WideSafeGCD`, over the rounds that P-256's have): 15 rounds of 59 steps for 384 bits, 21 for 521, in constant time, and a variable-time form for public values. Fermat's had 450 products and more.
+- **The ladders of P-384 and P-521 have their table in affine coordinates**, made with one inversion (variable-time: the point is the peer's), so that every addition is a mixed one. Verification on P-521 has a static table of G's odd multiples.
+- **Not taken**: a comb of this kind for Ed25519 and X25519's public key. 51 or 52 additions instead of 64 save about 85 products, and reading 320 to 900 more entries costs as much.
+
+Correct: all of Wycheproof's vectors for the three curves, CryptoKit both ways, the combs against the ladders on every edge scalar, both inversions against Fermat's, the tables against what the arithmetic makes (93 tests in the bulk set). Constant time: `ct-gates.tsv`'s rows for
+the curves are `same` in the default, portable, and no-C builds, now with (n − 1)/2 and its neighbours, where k turns into n − k, among the secrets; `nobranch` rows for the recoding and the inversions; `SecretScan --strict` as before. An independent review, with probes of
+its own (428,800 products at the reduction's edges, 35,000 scalars, 60,000 inversions), found no defect.

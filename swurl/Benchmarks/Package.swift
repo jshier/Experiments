@@ -19,8 +19,8 @@ let package = Package(
         .package(path: "../../HTTPBytes"),
         // `BenchmarkLimit`: five seconds a benchmark, setup included.
         .package(path: "../../BytesBenchmarking"),
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
-        .package(url: "https://github.com/swift-server/async-http-client", from: "1.36.0"),
+        .package(url: "https://github.com/ordo-one/benchmark", from: "1.47.0"),
+        .package(url: "https://github.com/swift-server/async-http-client", from: "1.37.1"),
     ],
     targets: [
         // libcurl's easy interface, whose option setter is variadic C.
@@ -31,6 +31,17 @@ let package = Package(
         .target(
             name: "SwurlRequester",
             dependencies: [.product(name: "SwurlCore", package: "swurl"), .product(name: "Bytes", package: "Bytes"), .product(name: "HTTPBytes", package: "HTTPBytes")],
+            swiftSettings: settings
+        ),
+        // What a connection costs in memory, against `../footprint.tsv`: `mise run footprint`.
+        .executableTarget(
+            name: "Footprint",
+            dependencies: [
+                .product(name: "SwurlCore", package: "swurl"),
+                .product(name: "Bytes", package: "Bytes"),
+                .product(name: "BytesSockets", package: "Bytes"),
+                .product(name: "BytesQUICTestSupport", package: "Bytes"),
+            ],
             swiftSettings: settings
         ),
         // The gates: swurl alone, against a server in the same process.

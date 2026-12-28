@@ -335,10 +335,12 @@ private func outcome(_ run: () -> Int) -> (Int, [UInt8]) {
 func registerRunsAndCopiesBenchmarks() {
     // Under 0.12 ms an operation: up to 5,000 samples in 100 ms (at least 800).
     let configuration = Benchmark.Configuration(
-        metrics: [.wallClock, .instructions], warmupIterations: 10, scalingFactor: .one,
+        metrics: [.wallClock, .instructions, .cycles], warmupIterations: 10, scalingFactor: .one,
         maxDuration: .milliseconds(100), maxIterations: 5_000
     )
     for workload in runsAndCopiesWorkloads() {
+        // Unsafe: `setup` must be `@Sendable`. Safe: package-benchmark runs a benchmark's setup, then its body, never both at once.
+        nonisolated(unsafe) let workload = workload
         Benchmark(workload.name, configuration: configuration) { benchmark in
             for _ in benchmark.scaledIterations {
                 blackHole(workload.run())

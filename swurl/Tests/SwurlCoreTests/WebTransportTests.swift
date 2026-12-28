@@ -111,9 +111,9 @@ import WebTransport
                 do {
                     guard let event = try session.next() else { continue }
                     switch event {
-                    case .datagrams: while session.readDatagram({ datagrams.append(String(decoding: [UInt8](copying: $0), as: UTF8.self)) }) {}
+                    case .datagrams: while session.readDatagram({ datagrams.append(String(decoding: $0, as: UTF8.self)) }) {}
                     case let .streamOpened(id), let .readable(id):
-                        while session.read(from: id, { texts[id.rawValue, default: ""] += String(decoding: [UInt8](copying: $0), as: UTF8.self); return $0.byteCount }) > 0 {}
+                        while session.read(from: id, { texts[id.rawValue, default: ""] += String(decoding: $0, as: UTF8.self); return $0.byteCount }) > 0 {}
                         if session.isOver(id), id.isBidirectional { expect(session.write(("answer" as StaticString).bytes, to: id, isLast: true) == 6) }
                     case .draining: isDraining = true
                     case .reset: resets.append(event)

@@ -10,9 +10,9 @@ let package = Package(
         .library(name: "DiscriminatedDecoding", targets: ["DiscriminatedDecoding"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/pointfreeco/swift-case-paths", from: "1.10.0"),
+        .package(url: "https://github.com/pointfreeco/swift-case-paths", from: "1.11.1"),
         .package(url: "https://github.com/swiftlang/swift-syntax", "509.0.0"..<"605.0.0"),
-        .package(url: "https://github.com/pointfreeco/swift-macro-testing", from: "0.6.0"),
+        .package(url: "https://github.com/pointfreeco/swift-macro-testing", from: "0.7.0"),
     ],
     targets: [
         .macro(

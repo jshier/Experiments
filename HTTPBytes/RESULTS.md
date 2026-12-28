@@ -6,6 +6,109 @@ M1 Max (8 performance and 2 efficiency cores), macOS 27.2, Swift 6.4 (Xcode 27.3
 HTTP/3 traffic as HTTP/1 heads: 401 requests, 580 B average; 383 responses, 953 B average). References: picohttpparser
 (dd573d8) and llhttp (release 9.4.4), built -O3 with NDEBUG from `Tools/test-data fetch picohttpparser llhttp`.
 
+## 2026-12-27: streams taking turns, reads of one message, and what a connection holds
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4. Other work ran beside it, so instructions and allocations only, no times: package-benchmark's
+`Counts:` and `Held:` rows, p90.
+
+### A frame's stream is searched from the slot after the last one
+
+Servers that send several responses at once send a frame of each in turn. `takeData` looks at the last frame's slot, then at the one after it, wrapping, without a
+call; whatever else comes is searched from there on (`nextSlot(of:)`). Millions of instructions for the same 1 KB DATA frames, by how many streams take turns:
+
+| Row | Before | After | |
+|---|---|---|---|
+| HTTP/2, 2 streams | 4.170 | 1.678 | −59.8% |
+| HTTP/2, 10 | 4.534 | 1.676 | −63.0% |
+| HTTP/2, 100 | 8.585 | 1.676 | −80.5% |
+| HTTP/2, 100 in random order | 8.477 | 7.479 | −11.8% |
+| HTTP/2, exchanges | 4.739 | 4.738 | −0.03% |
+| HTTP/3, 1 stream | 3.053 | 3.033 | −0.7% |
+| HTTP/3, 2 | 6.230 | 3.144 | −49.5% |
+| HTTP/3, 10 | 6.590 | 3.143 | −52.3% |
+| HTTP/3, 100 | 10.641 | 3.143 | −70.5% |
+| HTTP/3, 100 in random order | 10.519 | 9.650 | −8.3% |
+| HTTP/3, 100 responses with 12 KB heads | 12.198 | 12.075 | −1.0% |
+| HTTP/3, exchanges | 5.648 | 5.665 | +0.29% |
+| HTTP/3, exchanges with the table | 5.624 | 5.636 | +0.22% |
+
+HTTP/3's exchanges are inside the 0.5% allowed, and their thresholds stay as they were. A search called from `takeData` cost HTTP/3's exchanges 1.6%, and failed both codegen gates;
+bounds checks in it cost random order 10–11%.
+
+### A read of one whole WebSocket message
+
+A read that holds one message ends with a second call of `next(in:)`, which has nothing to look at. Instructions a read (10,000 of 16 B):
+
+| Row | Before | After | |
+|---|---|---|---|
+| Client, one message a read | 332 | 210 | −36.7% |
+| Server, one message a read | 472 | 380 | −19.5% |
+| Client, many in one read (40,000) | 36.1 | 36.1 | +0.01% |
+| Server, many in one read (40,000) | 64.2 | 64.2 | 0 |
+
+A client answers inline. In a server's `next(in:)` the same test took the loop over many messages from 64 to 86 instructions a message (+34%), so there it's the
+first thing `nextOfAny` does; inline, one message a read would have been −22.0%.
+
+### What a connection holds
+
+Bytes and allocations held by a client connection (`Held:` rows), before; with the field tables' memory made at the first insertion, and the QPACK encoder's when a peer
+allows it a table; and with the static tables' entries made once a process, not for each coder:
+
+| Row | Before | Tables when used | Static entries once |
+|---|---|---|---|
+| HTTP/2, new | 362,432 B, 21 | 337,984 B, 19 | 333,248 B, 13 |
+| HTTP/2, after 100 requests at once | 369,344 B, 32 | 357,120 B, 32 | 352,384 B, 26 |
+| HTTP/3, new | 392,704 B, 35 | 325,184 B, 20 | 317,280 B, 14 |
+| HTTP/3, after 100 requests at once | 574,976 B, 248 | 519,680 B, 235 | 511,776 B, 229 |
+| HTTP/3, the same with 12 KB heads | 2,878,976 B, 448 | 2,823,680 B, 435 | 2,815,776 B, 429 |
+
+307,216 bytes of a new HTTP/3 connection are the buffer for Huffman-coded strings (the field section limit, 300 KB), pages that nothing touches until a string is that
+long. The rest is 85,488 → 17,968 → 10,064 bytes. Exchanges cost what they did: +0.20% (HTTP/2), +0.36% (HTTP/3), +0.29% (HTTP/3 with the table) of the thresholds, where
+the lines before were +0.20–0.44% too.
+
+A WebSocket connection's own value is 528 bytes, not 896 (its masking keys are in memory made with the first frame that needs one, and given back by `releaseMemory()`),
+and an HTTP/3 server stream's 48, not 64 (the order of its fields).
+
+**Tried and dropped: giving back a request's buffers when it ends.** With buffers over 4 KB freed, and places past the eighth, 100 requests with 12 KB heads left 351,744
+bytes, not 2,823,680 (and without them 351,744, not 519,680). But the next burst makes them again: +3.7% instructions for bursts (0.5% is allowed), +0.44% for exchanges.
+Freeing in the WebSocket's `didSend` broke six zero-allocation rows for the same reason. Only the owner knows that a connection is idle: `releaseMemory()` is for that (below).
+
+Since `ByteBuffer` takes more than 256 KB in pages from the system, `Held:WebSocket_client_1_MB` and `_server_1_MB` say 0 bytes: the metric counts `malloc`'s only. What such a connection
+has is measured by swurl's `./footprint`.
+
+### An idle connection's memory: `releaseMemory()` on HTTP/2 and HTTP/3
+
+After 100 requests at once with 12 KB heads, and `releaseMemory()`:
+
+| Connection | Kept | After `releaseMemory()` |
+|---|---:|---:|
+| HTTP/2 | 1,921,152 B | 30,336 B |
+| HTTP/3 | 2,815,776 B | 20,256 B |
+
+It may be called between any two events: what's in a buffer stays, and so do the field tables. The next field section makes the decoder's scratch again. Exchanges against
+their thresholds: +0.12% (HTTP/2), +0.44% (HTTP/3), +0.29% (HTTP/3 with the table).
+
+### Deflate coders lent to connections (`WebSocketDeflateCoders`)
+
+A connection that keeps no history between messages needs a coder only while it handles one. 100 server connections, each after an exchange:
+
+| Connections | Held | Mallocs |
+|---|---:|---:|
+| Without history, before | 6,608,640 B | 1,812 |
+| Without history, coders of their own | 6,603,904 B | 2,012 |
+| Without history, coders lent | 123,904 B | 112 |
+| With history, before | 14,787,840 B | 2,012 |
+| With history | 14,783,104 B | 2,212 |
+
+A connection's own coders are in boxes now, made with its first message: two more mallocs each. 1,000 exchanges: 44,695,551 → 44,723,387 instructions without history
+(+0.06%), 45,182,230 with coders lent (+1.1% over a connection's own), 20,742,143 → 20,802,500 with history (+0.29%); no mallocs once the pool is warm.
+
+### One `IdleFrames`, one `DecodedField`
+
+HTTP/2, HTTP/3, and WebSocket count frames that carry nothing, and forgive them with time, in one type; what bytes earn stays each protocol's own. HPACK's and QPACK's
+decoders return one `DecodedField`, and one public `HTTPDecodedField`. Instructions against the thresholds, before and after: HTTP/2 exchanges +0.12%, +0.12%; HTTP/3
+exchanges +0.44%, +0.44%; with the table +0.29%, +0.29%; WebSocket messages −0.08 to +0.01%.
+
 ## 2026-12-27: every hot path against the fastest libraries (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
 
 What was slower than some library in the first comparison (`../HTTPComparison/RESULTS.md`), and everything on the way. Cycles, with instructions in parentheses, the least of 9 to 15 interleaved rounds of `../HTTPComparison` or of a program with the old and the new sources in it, while other builds ran: cycles and instructions hold then, times don't.

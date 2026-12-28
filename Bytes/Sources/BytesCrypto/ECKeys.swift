@@ -4,15 +4,13 @@ internal import Bytes
 // ECDSA verification (SEC 1, 4.1.4), and ECDH (SEC 1, 3.3.1). `P256` and `P384` wrap these in concrete types.
 //
 // What runs in constant time: everything that touches a private key: deriving its public key (and signing's k·G),
-// by the generator's comb (`JacobianPoint.multiplyGenerator`: signed 7-bit digits, every table entry read under a
-// `cmeq` mask, the mixed addition's special cases chosen by masks) where the curve has one (P-256), else by
-// `JacobianPoint.multiply`; and ECDH, by `multiply` (signed 5-bit windows, masked reads of all 16 entries, the
-// special cases by masks); then affine coordinates by a constant-time inversion (P-256: safegcd, SafeGCD.swift; P-384: Fermat's). Checked in
-// the compiled code (Xcode 27.3, 2026-11-28, default and no-C builds): `combMultiply` branches only on its window
-// counter and position, `combSelect` is `cmeq`/`and`/`orr` over a fixed 64 entries, `multiply`'s table read is
-// `cmp`/`csel`/`bit` over all 16 entries, `doubled`, `addingReportingDoubling`, and `addingAffine` branch only on the
+// by the generator's comb (`JacobianPoint.signedCombMultiply`: every table entry read under a `cmeq` mask, and additions that never meet a special case);
+// and ECDH, by `multiply` (signed 5-bit windows, masked reads of all 16 entries, the
+// special cases by masks); then affine coordinates by a constant-time inversion (safegcd: SafeGCD.swift, and WideSafeGCD.swift for P-384 and P-521). Checked in
+// the compiled code (Xcode 27.3, 2026-12-28): `combSelect` is `cmeq`/`bit` over a block's entries, `multiply`'s table read is
+// `cmp`/`csel`/`bit` over all 16 entries, `doubled` and `addingAffine` branch only on the
 // stack guard, and the inversions only on loop counters or public exponents (safegcd: fixed rounds, a `nobranch` row in codegen-gates.tsv); `Tools/ct-check` counts are the same
-// for every secret (public key, signing per nonce and per key, ECDH, both curves). Parsing a private key checks its range
+// for every secret (public key, signing per nonce and per key, ECDH, all three curves, in the default, portable, and no-C builds). Parsing a private key checks its range
 // with ordinary comparisons, and comparing an embedded public key with the derived one isn't constant-time
 // either: both only say whether a key is well formed. Verification handles nothing secret and isn't constant-time.
 
@@ -490,8 +488,8 @@ enum ECVerification<C: PrimeCurve> {
     static func linearCombination(u1: InlineArray<6, UInt64>, u2: InlineArray<6, UInt64>, point: AffinePoint<C>) -> JacobianPoint<C> {
         typealias Point = JacobianPoint<C>
         let bits = C.byteCount &* 8
-        let gDigits = nonAdjacentForm(u1, bits: bits, width: generatorWidth)
-        let qDigits = nonAdjacentForm(u2, bits: bits, width: pointWidth)
+        let gDigits: InlineArray<385, Int8> = nonAdjacentForm(u1, bits: bits, width: generatorWidth)
+        let qDigits: InlineArray<385, Int8> = nonAdjacentForm(u2, bits: bits, width: pointWidth)
         let qTable = affineOddMultiples(of: point)
         // The pointer reads below assume all 64 odd multiples: a curve whose table is short would read past it.
         precondition(C.generatorOddMultiples.count == 64 &* 2 &* C.Field.limbCount, "The odd-multiples table has the wrong size")
@@ -505,7 +503,7 @@ enum ECVerification<C: PrimeCurve> {
                 let g = Int(gDigits[index])
                 if g != 0 {
                     let entry = unsafe gTable.baseAddress! + ((g < 0 ? 0 &- g : g) &>> 1) &* 2 &* limbs
-                    let x = unsafe C.Field(montgomeryLimbs: entry), y = unsafe C.Field(montgomeryLimbs: entry + limbs)
+                    let x = unsafe C.Field(storedLimbs: entry), y = unsafe C.Field(storedLimbs: entry + limbs)
                     accumulator = accumulator.adding(AffinePoint(x: x, y: g < 0 ? y.negated : y))
                 }
                 let q = Int(qDigits[index])

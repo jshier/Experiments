@@ -45,7 +45,10 @@ struct ResendParityTests {
     @Test(arguments: cases) func lost(_ test: Case) throws {
         let options = "-s -w '%{urlnum}:%{exitcode}:%{http_code}\\n'" + (test.isHTTP2 ? " --http2-prior-knowledge" : "") + (test.isParallel ? " -Z --parallel-max 1" : "")
         let parity = Parity(test.testDescription, "\(options) \(test.arguments)", Self.script(test), input: test.arguments.contains("-T -") ? bytes("some text") : nil, files: ["f": bytes("text")])
-        let curl = try parity.run(#require(ParityPrograms.curl), timeout: 10000), swurl = try parity.run(#require(ParityPrograms.swurl), timeout: 10000)
+        // (On a busy machine curl is still sending now and then when the reset comes, and says 55: that's no answer to what it does with one.)
+        var curl = try parity.run(#require(ParityPrograms.curl), timeout: 10000), count = 1
+        while curl.exitCode == 55, count < 5 { (curl, count) = try (parity.run(#require(ParityPrograms.curl), timeout: 10000), count + 1) }
+        let swurl = try parity.run(#require(ParityPrograms.swurl), timeout: 10000)
         #expect(curl.exitCode != Program.hung)
         if test.isHTTP2, test.loss == .end || test.loss == .endAfterHead {
             // curl never makes a request again after a clean end of HTTP/2 (16), whatever its method, though it does over HTTP/1.1. Here one that can be done

@@ -9,11 +9,11 @@ import Contestants
 
 /// Under ~50 µs an operation: 1,000 per iteration, as "(K)" in the tables.
 var small: Benchmark.Configuration { Benchmark.Configuration(
-    metrics: [.wallClock, .instructions, .cpuTotal], warmupIterations: 2, scalingFactor: .kilo, maxDuration: .seconds(1), maxIterations: 200
+    metrics: [.wallClock, .instructions, .cycles, .cpuTotal], warmupIterations: 2, scalingFactor: .kilo, maxDuration: .seconds(1), maxIterations: 200
 ) }
 /// Longer operations: one per iteration.
 var large: Benchmark.Configuration { Benchmark.Configuration(
-    metrics: [.wallClock, .instructions, .cpuTotal, .throughput], warmupIterations: 2, scalingFactor: .one, maxDuration: .seconds(1),
+    metrics: [.wallClock, .instructions, .cycles, .cpuTotal, .throughput], warmupIterations: 2, scalingFactor: .one, maxDuration: .seconds(1),
     maxIterations: 1000
 ) }
 /// Mallocs and system calls per operation (one per iteration, a few iterations).
@@ -163,6 +163,8 @@ func register<F>(
     _ title: String, _ fixture: Lazy<F>, _ implementations: [Implementation], isSmall: Bool, checks: Bool = false, threaded: Bool = false,
     _ operation: @escaping (F, Implementation) -> UInt8
 ) {
+    // Unsafe: captured by a `@Sendable` setup. Safe: a benchmark's setup and body run in turn, never both at once.
+    nonisolated(unsafe) let operation = operation
     for implementation in implementations {
         Benchmark("\(title): \(implementation.rawValue)", configuration: isSmall ? small : large) { benchmark in
             let fixture = fixture.value

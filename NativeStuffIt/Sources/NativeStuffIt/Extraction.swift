@@ -33,31 +33,10 @@ public struct StuffItExtractionOptions: Sendable {
 }
 
 /// An entry that failed to extract, and why.
-public struct StuffItExtractionFailure: Error, Sendable, CustomStringConvertible {
-    /// The entry that failed.
-    public let entry: StuffItEntry
-    /// Where it was to be written, relative to the destination.
-    public let path: FilePath
-    /// Why.
-    public let error: StuffItError
+public typealias StuffItExtractionFailure = EntryExtractionFailure<StuffItEntry, StuffItError>
 
-    /// `path: error`.
-    public var description: String { "\(path): \(error)" }
-}
-
-/// What an extraction did: every failure, and Disk's report.
-public struct StuffItSummary: Sendable {
-    /// Every failure, in archive order (empty if everything was extracted).
-    public var failures: [StuffItExtractionFailure]
-    /// Disk's report of the extraction.
-    public var report: ExtractionReport<StuffItError>
-
-    /// A summary of `failures` and Disk's `report`.
-    public init(failures: [StuffItExtractionFailure] = [], report: ExtractionReport<StuffItError> = .init()) {
-        self.failures = failures
-        self.report = report
-    }
-}
+/// What an extraction did: every failure, in archive order, and Disk's report.
+public typealias StuffItSummary = ExtractionSummary<StuffItExtractionFailure, StuffItError>
 
 extension StuffItError {
     /// The same failure, now known to concern the entry at `path`: every error ``ForkReader`` throws, given an empty path
@@ -142,36 +121,24 @@ enum StuffItExtractor {
         let password = options.password.map(StuffItArchive.secretPassword)
         let source = StuffItContentSource(archive: archive, writers: settings.writers, password: password, subset: options.subset)
         options.observesSolidStreams?(source.solid)
-        var planFailures: [StuffItExtractionFailure] = []
-        let report = try await Extraction.run(into: target, source: source, settings: settings, mappingDisk: StuffItError.init) {
-            (planner: inout Planner<StuffItContentSource>) async throws(StuffItError) in
-            // Paths stay bytes, one buffer for every entry; the Finder information's blob is reused too.
-            var walker = PathWalker()
-            var blob = ExtendedAttributeBlob()
-            // Links' targets are decoded here (StuffIt X's, rare): a reader made for the first.
-            var links: ForkReader?
-            var dates = LocalTimeConverter()
-            for position in entries.indices {
-                if Task.isCancelled { throw .cancelled }
-                // Not selected: not checked, planned, or announced (the walker builds a path whose folders it skipped from the top).
-                if let subset = options.subset, subset.membership(of: position) != .selected { continue }
-                walker.move(to: position, in: entries)
-                do throws(StuffItError) {
-                    try await plan(position, of: entries, path: walker.path, options: options, blob: &blob, links: &links, dates: &dates, password: password, &planner)
-                } catch {
-                    let entry = entries[position]
-                    if options.disk.stops(for: error) { throw error.named(entry.path) }
-                    planFailures.append(StuffItExtractionFailure(entry: entry, path: FilePath(entry.path), error: error.named(entry.path)))
-                }
+        // Paths stay bytes, one buffer for every entry; the Finder information's blob is reused too.
+        var walker = PathWalker()
+        var blob = ExtendedAttributeBlob()
+        // Links' targets are decoded here (StuffIt X's, rare): a reader made for the first.
+        var links: ForkReader?
+        var dates = LocalTimeConverter()
+        return try await Extraction.run(
+            into: target, source: source, settings: settings, planning: entries.indices, of: options.subset,
+            failure: { index, path, error in
+                let entry = entries[index]
+                guard let path else { return StuffItExtractionFailure(entry: entry, path: FilePath(entry.path), error: error.named(entry.path)) }
+                return StuffItExtractionFailure(entry: entry, path: path, error: error)
             }
+        ) { (index: Int, planner: inout Planner<StuffItContentSource>) async throws(StuffItError) in
+            // (It builds a path whose folders it skipped from the top.)
+            walker.move(to: index, in: entries)
+            try await plan(index, of: entries, path: walker.path, options: options, blob: &blob, links: &links, dates: &dates, password: password, &planner)
         }
-        // Disk's failures (writing, making folders), with the source's own errors for what it failed.
-        var failures = planFailures
-        failures += report.entryFailures(count: entries.count) { index, path, error in
-            StuffItExtractionFailure(entry: entries[index], path: path, error: error)
-        }
-        failures.sort { $0.entry.index < $1.entry.index }
-        return StuffItSummary(failures: failures, report: report)
     }
 
     /// One entry: a folder, or a file whose writer decodes its forks. Its errors name no entry (the caller names a

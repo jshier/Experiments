@@ -1,7 +1,11 @@
 import Bytes
 import BytesTestSupport
-import Darwin
 import Testing
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Addresses against the system's `inet_pton` and `inet_ntop`.
 @Suite struct IPAddressTests {

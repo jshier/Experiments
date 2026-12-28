@@ -1,4 +1,4 @@
-import Bytes
+package import Bytes
 package import BytesCrypto
 
 // A packet number space (RFC 9000, 12.3): its keys, what was received in it and is to be acknowledged, what was sent in it
@@ -50,25 +50,76 @@ package struct SentPacket: BitwiseCopyable, Sendable {
     package var firstFrame: UInt64
     package var frameCount: UInt32
     package var byteCount: UInt16
-    package var isAckEliciting: Bool
+    /// (A bit each: with a byte each the record takes 40 bytes instead of 32, and there's one for every packet on its way.)
+    private var flags: Flags
+
+    private struct Flags: OptionSet, BitwiseCopyable, Sendable {
+        let rawValue: UInt8
+
+        static var ackEliciting: Self { Self(rawValue: 1) }
+        static var outstanding: Self { Self(rawValue: 2) }
+        static var repeated: Self { Self(rawValue: 4) }
+        static var sizeProbe: Self { Self(rawValue: 8) }
+    }
+
+    /// A packet that has just been sent.
+    package init(number: UInt64, time: UInt64, firstFrame: UInt64, frameCount: UInt32, byteCount: UInt16, isAckEliciting: Bool, isSizeProbe: Bool) {
+        self.number = number
+        self.time = time
+        self.firstFrame = firstFrame
+        self.frameCount = frameCount
+        self.byteCount = byteCount
+        flags = Flags(rawValue: Flags.outstanding.rawValue | (isAckEliciting ? Flags.ackEliciting.rawValue : 0) | (isSizeProbe ? Flags.sizeProbe.rawValue : 0))
+    }
+
+    /// Nothing, for the places a ring doesn't use.
+    package static var none: Self {
+        var packet = Self(number: 0, time: 0, firstFrame: 0, frameCount: 0, byteCount: 0, isAckEliciting: false, isSizeProbe: false)
+        packet.isOutstanding = false
+        return packet
+    }
+
+    package var isAckEliciting: Bool { flags.contains(.ackEliciting) }
     /// Neither acknowledged nor lost.
-    package var isOutstanding: Bool
+    package var isOutstanding: Bool {
+        get { flags.contains(.outstanding) }
+        set { if newValue { flags.insert(.outstanding) } else { flags.remove(.outstanding) } }
+    }
+
     /// Its contents are being sent again, though it isn't lost.
-    package var isRepeated = false
+    package var isRepeated: Bool {
+        get { flags.contains(.repeated) }
+        set { if newValue { flags.insert(.repeated) } else { flags.remove(.repeated) } }
+    }
+
     /// Whether it only tried a larger datagram.
-    package var isSizeProbe = false
+    package var isSizeProbe: Bool { flags.contains(.sizeProbe) }
 }
 
-package struct PacketSpace: ~Copyable {
-    /// (Kilobytes, asked at every step.)
-    private let staysInPlace = StaysInPlace()
-
+/// What a space has no more once it's discarded, as the two of the handshake are for nearly all of a connection's life: 2 KB.
+package struct PacketSpaceContents: ~Copyable {
     // Keys, once there are any and until they're discarded, or this goes.
     package var receiveKeys = SecretCell<QUICPacketKeys?>(nil)
     package var receiveHeader = SecretCell<QUICHeaderProtection?>(nil)
     package var sendKeys = SecretCell<QUICPacketKeys?>(nil)
     package var sendHeader = SecretCell<QUICHeaderProtection?>(nil)
-    package var isDiscarded = false
+
+    /// The CRYPTO stream from the server.
+    package var cryptoIn = ReceiveBuffer()
+
+    package init() {}
+}
+
+package struct PacketSpace: ~Copyable {
+    /// (Hundreds of bytes, asked at every step.)
+    private let staysInPlace = StaysInPlace()
+
+    package var contents = HeapBlock(PacketSpaceContents())
+    /// Whether it's over: there are no contents any more. What's inline stays, and says that there's nothing to send and no time to wait for.
+    package var isDiscarded: Bool { contents.isEmpty }
+    // (Here, since they're asked for every packet.)
+    package private(set) var hasSendKeys = false
+    package private(set) var hasReceiveKeys = false
 
     // What was received.
     /// Numbers received, except those below `receivedFloor`.
@@ -88,9 +139,7 @@ package struct PacketSpace: ~Copyable {
     // What was sent.
     package var nextNumber: UInt64 = 0
     package var largestAcknowledged: UInt64?
-    package var packets = Ring(filler: SentPacket(
-        number: 0, time: 0, firstFrame: 0, frameCount: 0, byteCount: 0, isAckEliciting: false, isOutstanding: false
-    ))
+    package var packets = Ring(filler: SentPacket.none)
     package var frames = Ring(filler: SentFrame(.blocked))
     /// The place, among all the space's frames ever, of the first in `frames`.
     package var firstFrame: UInt64 = 0
@@ -101,9 +150,8 @@ package struct PacketSpace: ~Copyable {
     /// Packets to send whatever the congestion window says, to have something acknowledged.
     package var probeCount = 0
 
-    // The CRYPTO stream.
+    /// The CRYPTO stream to the server. (Here too: whether it has something is asked for every packet.)
     package var cryptoOut = SendBuffer(limit: 1 << 20)
-    package var cryptoIn = ReceiveBuffer()
 
     /// The ranges an ACK frame carries, and the most kept: older gaps are given up on.
     package static var maximumRangeCount: Int { 32 }
@@ -114,25 +162,37 @@ package struct PacketSpace: ~Copyable {
     package var expectedNumber: UInt64 { received.last?.upperBound ?? receivedFloor }
 
     package mutating func setKeys(receive: TLSSecret, send: TLSSecret) {
-        receiveKeys.value = QUICPacketKeys(secret: receive)
-        receiveHeader.value = QUICHeaderProtection(secret: receive)
+        contents.value.receiveKeys.value = QUICPacketKeys(secret: receive)
+        contents.value.receiveHeader.value = QUICHeaderProtection(secret: receive)
+        hasReceiveKeys = true
         setSendKeys(send)
     }
 
     /// For early data, which nothing is received in answer to.
     package mutating func setSendKeys(_ secret: TLSSecret) {
-        sendKeys.value = QUICPacketKeys(secret: secret)
-        sendHeader.value = QUICHeaderProtection(secret: secret)
+        contents.value.sendKeys.value = QUICPacketKeys(secret: secret)
+        contents.value.sendHeader.value = QUICHeaderProtection(secret: secret)
+        hasSendKeys = true
     }
 
     package mutating func dropSendKeys() {
-        sendKeys.clear()
-        sendHeader.clear()
+        hasSendKeys = false
+        guard !contents.isEmpty else { return }
+        contents.value.sendKeys.clear()
+        contents.value.sendHeader.clear()
     }
 
     package mutating func dropReceiveKeys() {
-        receiveKeys.clear()
-        receiveHeader.clear()
+        hasReceiveKeys = false
+        guard !contents.isEmpty else { return }
+        contents.value.receiveKeys.clear()
+        contents.value.receiveHeader.clear()
+    }
+
+    /// Frees the keys, cleared, and what has come of the handshake: nothing is sent or received any more.
+    package mutating func releaseContents() {
+        contents.release()
+        (hasSendKeys, hasReceiveKeys) = (false, false)
     }
 
     /// Forgets the packets sent, as if there had been none, but for their numbers; returns the bytes that were in flight.
@@ -148,12 +208,14 @@ package struct PacketSpace: ~Copyable {
     /// Forgets the keys and everything sent and received; returns the bytes that were in flight.
     package mutating func discard() -> Int {
         let bytes = forgetSent()
-        dropReceiveKeys()
-        dropSendKeys()
-        isDiscarded = true
-        (unacknowledgedCount, acknowledgementDeadline) = (0, .max)
+        // (It clears the keys.)
+        contents.release()
+        (hasSendKeys, hasReceiveKeys) = (false, false)
         _ = cryptoOut.release()
-        cryptoIn.discard()
+        packets = Ring(filler: SentPacket.none)
+        frames = Ring(filler: SentFrame(.blocked))
+        received = NumberRanges()
+        (unacknowledgedCount, acknowledgementDeadline) = (0, .max)
         return bytes
     }
 
@@ -256,7 +318,7 @@ package struct PacketSpace: ~Copyable {
     package mutating func didSend(_ number: UInt64, byteCount: Int, frameCount: Int, isAckEliciting: Bool, isSizeProbe: Bool = false, now: UInt64) {
         packets.append(SentPacket(
             number: number, time: now, firstFrame: firstFrame &+ UInt64(frames.count &- frameCount), frameCount: UInt32(frameCount),
-            byteCount: UInt16(byteCount), isAckEliciting: isAckEliciting, isOutstanding: true, isSizeProbe: isSizeProbe
+            byteCount: UInt16(byteCount), isAckEliciting: isAckEliciting, isSizeProbe: isSizeProbe
         ))
         if isAckEliciting {
             ackElicitingInFlight &+= 1

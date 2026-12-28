@@ -22,11 +22,11 @@ public enum HashAlgorithm: String, CaseIterable, Sendable {
 
     var boringMD: OpaquePointer {
         switch self {
-        case .sha1: CCryptoBoringSSL_EVP_sha1()
-        case .sha224: CCryptoBoringSSL_EVP_sha224()
-        case .sha256: CCryptoBoringSSL_EVP_sha256()
-        case .sha384: CCryptoBoringSSL_EVP_sha384()
-        case .sha512: CCryptoBoringSSL_EVP_sha512()
+        case .sha1: EVP_sha1()
+        case .sha224: EVP_sha224()
+        case .sha256: EVP_sha256()
+        case .sha384: EVP_sha384()
+        case .sha512: EVP_sha512()
         }
     }
 }
@@ -134,11 +134,11 @@ public final class HashContest: @unchecked Sendable {
     func boringSSL() {
         let input = message.typed
         switch algorithm {
-        case .sha1: _ = CCryptoBoringSSL_SHA1(input, size, output.typed)
-        case .sha224: _ = CCryptoBoringSSL_SHA224(input, size, output.typed)
-        case .sha256: _ = CCryptoBoringSSL_SHA256(input, size, output.typed)
-        case .sha384: _ = CCryptoBoringSSL_SHA384(input, size, output.typed)
-        case .sha512: _ = CCryptoBoringSSL_SHA512(input, size, output.typed)
+        case .sha1: _ = SHA1(input, size, output.typed)
+        case .sha224: _ = SHA224(input, size, output.typed)
+        case .sha256: _ = SHA256(input, size, output.typed)
+        case .sha384: _ = SHA384(input, size, output.typed)
+        case .sha512: _ = SHA512(input, size, output.typed)
         }
     }
 }
@@ -236,7 +236,7 @@ public final class HMACContest: @unchecked Sendable {
 
     func boringSSL() {
         var length: UInt32 = 0
-        _ = CCryptoBoringSSL_HMAC(algorithm.boringMD, key.base, 32, message.typed, size, output.typed, &length)
+        _ = HMAC(algorithm.boringMD, key.base, 32, message.typed, size, output.typed, &length)
     }
 }
 
@@ -281,8 +281,8 @@ public final class HKDFContest: @unchecked Sendable {
             )
             key.withUnsafeBytes { output.pointer.copyMemory(from: $0) }
         case .boringSSL:
-            _ = CCryptoBoringSSL_HKDF(
-                output.typed, 32, CCryptoBoringSSL_EVP_sha256(), secretBuffer.typed, 32, saltBuffer.typed, 32, infoBuffer.typed, info.count
+            _ = HKDF(
+                output.typed, 32, EVP_sha256(), secretBuffer.typed, 32, saltBuffer.typed, 32, infoBuffer.typed, info.count
             )
         case .security, .commonCrypto:
             preconditionFailure("no HKDF")
@@ -333,7 +333,7 @@ public final class PBKDF2Contest: @unchecked Sendable {
                 UInt32(iterations), output.typed, outputByteCount
             )
         case .boringSSL:
-            _ = CCryptoBoringSSL_PKCS5_PBKDF2_HMAC(
+            _ = PKCS5_PBKDF2_HMAC(
                 passwordBuffer.base.assumingMemoryBound(to: CChar.self), password.count, saltBuffer.typed, 16, UInt32(iterations), algorithm.boringMD,
                 outputByteCount, output.typed
             )

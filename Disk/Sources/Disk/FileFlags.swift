@@ -51,21 +51,6 @@ public struct FileFlags: OptionSet, Sendable, Hashable {
     public static let isSupported = false
     #endif
 
-    /// An item's flags (`lstat`'s `st_flags`), not following a symbolic link.
-    ///
-    /// - Parameter path: The item.
-    /// - Returns: Its flags; `nil` if it can't be read, or the platform has none.
-    public static func ofItem(at path: String) -> FileFlags? {
-        #if canImport(Darwin)
-        var info = stat()
-        // Unsafe: the path as a C string and `info`, valid for the call.
-        guard unsafe lstat(path, &info) == 0 else { return nil }
-        return FileFlags(rawValue: info.st_flags)
-        #else
-        return nil
-        #endif
-    }
-
     /// Sets an item's flags (`lchflags`), not following a symbolic link: exactly these, others cleared.
     ///
     /// - Parameters:

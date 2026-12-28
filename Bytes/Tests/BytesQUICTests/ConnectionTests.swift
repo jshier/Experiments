@@ -600,6 +600,20 @@ extension ConnectionTests {
         link.client.ping()
         #expect(link.run { $0.client.isConfirmed })
     }
+
+    /// A connection that has ended, within its handshake or after it, may be kept for a while: it has no keys then, nor memory for any.
+    @Test(arguments: [false, true]) func nothingIsLeftAtTheEnd(isEstablished: Bool) {
+        let link = QUICTestLink()
+        if isEstablished { #expect(link.run { $0.client.isEstablished }) }
+        let before = link.client.hasKeyMemory
+        link.client.close(code: 7, now: link.now)
+        // (It answers what still comes, that it's over, until this.)
+        let deadline = link.client.nextTimeout
+        #expect(before && deadline != nil)
+        link.client.timeout(now: deadline ?? 0)
+        let after = link.client.hasKeyMemory
+        #expect(!after)
+    }
 }
 
 private extension QUICClientConnection {

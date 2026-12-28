@@ -2,6 +2,64 @@
 
 `mise run compare` makes the first tables, `mise run libraries` the second, and `mise run bench` checks the gates. How it's built: [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## 2026-12-28: with Rust 1.101, libngtcp2 1.27.1, and curl 8.24.0
+
+**Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1 (26C91), Swift 6.4.4, nothing else running: `mise run libraries lib-1228`, and `./compare h3-small h3-many h3-null h3-file h3-upload`. Rust's clients were built again with everything current (hyper, reqwest, ureq,
+quinn, `h3`; tokio 1.55.1).
+
+**In one process**, instructions and (new) cycles, swurl's divided by the best Rust client's:
+
+| HTTP/1.1 | Instr. | Cycles | HTTP/2 | Instr. | Cycles | HTTP/3 | Instr. | Cycles |
+|---|--:|--:|---|--:|--:|---|--:|--:|
+| 13 B | 0.71 | 0.70 | 13 B | 0.72 | 0.71 | 13 B | 0.51 | 0.63 |
+| 2 KB | 0.66 | 0.64 | 10 KB | 0.64 | 0.60 | 10 KB | 0.50 | 0.52 |
+| POST 1 KB | 0.76 | 0.66 | 100 KB | 0.57 | 0.53 | 100 KB | 0.43 | 0.39 |
+| 100 MB | 0.83 | **1.17** | 100 MB | 0.48 | 0.31 | 100 MB | 0.45 | 0.16 |
+| chunked | 0.90 | 0.99 | POST 20 MB | 0.73 | 0.71 | POST 20 MB | 0.14 | 0.11 |
+| gzip | 0.30 | 0.35 | 13 B, 16 at once | 0.64 | 0.51 | 13 B, 16 at once | 0.66 | 0.77 |
+| POST 100 MB | 0.89 | **1.04** | 13 B, 100 at once | 0.66 | 0.55 | 13 B, 100 at once | 0.68 | 0.81 |
+| 13 B over TLS | 0.68 | 0.61 | 10 KB, 16 at once | 0.68 | 0.62 | 10 KB, 16 at once | 0.41 | 0.29 |
+| 100 MB over TLS | 0.56 | 0.38 | 100 KB, 16 at once | 0.62 | 0.61 | 500 KB, 16 at once | 0.44 | 0.31 |
+
+- **swurl needs the fewest instructions of everybody in all rows but one**: a POST of 100 MB over HTTP/1.1, where AsyncHTTPClient on POSIX sockets needs 3% fewer. No Rust client gained on it since yesterday; the new curl and libngtcp2 didn't either.
+- **Rust's clients are still faster by the clock** for 100 MB over plain HTTP/1.1 (ureq and both libcurls 14 ms, reqwest and hyper 15, swurl 20, in 4% to 14% fewer cycles than swurl's; why wasn't looked into), that POST (17 ms to 19), and `h3` for 13 B
+  100 at once (29%, in 23% more cycles).
+- `h3`'s downloads at several streams at once took more instructions than yesterday (10 KB, 16 at once: 231 M → 368 M); their counts depend on how many datagrams come together, and vary most of all rows.
+
+**Whole programs over HTTP/3**, the least wall time of the runs, instructions, and cycles:
+
+| Case | swurl | curl 8.24.0 | nscurl |
+|---|--:|--:|--:|
+| `h3-small` (25 runs) | **20 ms**, 53.7 M, 22.4 M | 31 ms, 133 M, 49 M | 43 ms, 155 M, 73 M |
+| `h3-many` | **47 ms**, 68.9 M, 34 M | 120 ms, 179 M, 84 M | – |
+| `h3-null` | **1.14 s**, 3.94 G, 0.96 G | 1.17 s, 6.57 G, 1.90 G | 1.26 s, 10.1 G, 3.91 G |
+| `h3-file` | **1.15 s**, 4.78 G, 1.40 G | 1.59 s, 12.5 G, 3.85 G | 1.37 s, 11.5 G, 4.58 G |
+| `h3-upload` | **132 ms**, 169 M, 62 M | 720 ms, 632 M, 269 M | 159 ms, 353 M, 144 M |
+
+## 2026-12-27: what a connection costs in memory (`./footprint`)
+
+**Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1 (26C91), Swift 6.4.4. KB of the process's physical footprint for each of 300 connections (WebTransport: 100) that have echoed a message of 100 bytes, and again after 1 MB each
+way. *Held* is what the program still has allocated six seconds later: `malloc` keeps the pages of the rest for whoever comes next.
+
+| | idle, before | now | after 1 MB, before | now |
+|---|--:|--:|--:|--:|
+| a loop's peer, server | 4.5 | **1.4** | 15.9 | **7.0** |
+| the same, compressed without history | | 2.1 | | 8.9 |
+| a loop's peer, client | 6.1 | **3.4** | 1,054 | **4.2** |
+| the same with TLS | 68.8 | **9.9** | 1,292 | **80** |
+| blocking client | 20.6 | 20.2 | 2,102 | 2,101 |
+| the same with TLS | 81.3 | **58.9** | 192 | 172 |
+| `AsyncWebSocket` | 21.2 | 20.9 | 2,109 | held: **3.2** |
+| the same with TLS | 82.1 | **59.6**, held: 7.6 | 598 | held: **7.5** |
+| WebTransport | 280 | **104** | | 179 (a tenth of them, after 256 KB) |
+
+What did it, by what it saved: buffers lent among a loop's peers and a client's kept connections instead of owned (TLS' three, 49 KB a connection); a handshake's buffers given up at its end; memory above 256 KB taken from
+and returned to the system; what only a handshake needs in memory of its own that goes with it (TLS 7.8 KB → 1.9, QUIC 24.8 → 10.6); DEFLATE's coders shared (66 KB for a pair). A blocking client alone has nobody to lend to,
+and frees only when it's called: its row is what it was. The limits in `footprint.tsv` follow these numbers.
+
+What it costs, old program (`5d5003c`) and new in turn: a request over TLS on a kept connection takes about 1,000 more instructions of 70,000 to 111,000 (1%; 2,000 until the last connection kept its buffers), with no difference in time; plain HTTP/1.1 and HTTP/3 take
+what they took. WebSockets and WebTransport: the comparisons' `RESULTS.md`.
+
 ## 2026-12-27: a request's head, after `HTTPURL` changed
 
 A URL of up to 64 bytes keeps them in itself now, so each read of a part first asks where they are: writing a request's head went from 2,825 instructions to 2,929 (`Allocations:Request_head`, a thousand

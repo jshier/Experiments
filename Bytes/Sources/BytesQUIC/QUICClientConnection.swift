@@ -107,20 +107,53 @@ public struct QUICClientConnection: ~Copyable {
         case ended
     }
 
-    var state = State.handshaking
+    // (Flags and other small ones are where a larger one ends within a word: spread out they took 8 bytes each.)
     /// Why the connection ended, once it has.
     public internal(set) var error: QUICConnectionError?
+    var state = State.handshaking
+    /// Whether the server is there: a packet of its has authenticated, at any level, or a Retry whose tag is right for this
+    /// connection. Datagrams that are damaged, or anyone else's, don't count.
+    public internal(set) var hasReceivedPacket = false
+    /// Whether an ack-eliciting packet was sent since the last one arrived.
+    var hasSentSinceReceiving = false
+    var hasHandshakeAcknowledgement = false
+    /// Whether the server confirmed the handshake.
+    public internal(set) var isConfirmed = false
+    var hasNewKeys = false
+    var hasAskedForDecision = false
     let configuration: QUICConfiguration
+    /// Whether the 1-RTT space's send keys are 0-RTT's (EarlyData.swift).
+    var isEarly = false
+    /// Whether the server took the early data: known once established. If it didn't, everything written is sent again, on the same streams, by the connection itself.
+    public internal(set) var isEarlyDataAccepted = false
+    /// Whether there are streams the server doesn't allow yet.
+    var hasHeldStreams = false
+    var wantsStreams = false
+    /// Whether the next packet with datagrams and streams' data begins with the data.
+    var isStreamsTurn = false
+    /// Whether the first datagram waits for a packet with nothing in front of it, which is the next one.
+    var isDatagramOwed = false
+    /// Whether so much is left to send that larger datagrams are worth looking for.
+    var hasMuchToSend = false
     var tls: TLSClientHandshake
+    // What waits to be sent, besides ACK and CRYPTO frames and what the queues have. (And `pathResponse`.)
+    var isDataLimitPending = false
+    var isStreamsLimitPending: InlineArray<2, Bool> = [false, false]
+    var isPingPending = false
+    var isApplicationClose = false
+    var isClosePending = false
 
     // The packet number spaces by level, as `TLSEncryptionLevel` numbers them: always three. (Not an `InlineArray`: reading
     // one field through a variable index copied all 13 KB of it.)
     var spaces: UniqueArray<PacketSpace>
     var recovery = Recovery(datagramByteCount: QUICPacket.minimumInitialDatagram)
+    // The key phases (with the keys, below).
+    var receivePhase = false
+    var sendPhase = false
+    /// Whether the send keys are still the handshake's.
+    var hasFirstSendKeys = true
     /// The size of the datagrams sent.
     var pathSize = PathSize()
-    /// Whether so much is left to send that larger datagrams are worth looking for.
-    var hasMuchToSend = false
 
     // Connection IDs.
     /// The server's ID, as it goes in packets.
@@ -143,16 +176,12 @@ public struct QUICClientConnection: ~Copyable {
     var newToken: [UInt8] = []
 
     // Key updates (1-RTT packets only).
-    var clientSecret = SecretCell<TLSSecret?>(nil)
-    var serverSecret = SecretCell<TLSSecret?>(nil)
     var nextReceiveKeys = SecretCell<QUICPacketKeys?>(nil)
     var previousReceiveKeys = SecretCell<QUICPacketKeys?>(nil)
+    var clientSecret = SecretCell<TLSSecret?>(nil)
+    var serverSecret = SecretCell<TLSSecret?>(nil)
     /// When the previous keys go: no packet that's that late counts (RFC 9001, 6.5). `.max` for none.
     var previousKeysDeadline = UInt64.max
-    var receivePhase = false
-    var sendPhase = false
-    /// Whether the send keys are still the handshake's.
-    var hasFirstSendKeys = true
     /// The lowest number received, and the first sent, with the current keys.
     var receivePhaseStart: UInt64 = 0
     var sendPhaseStart: UInt64 = 0
@@ -172,38 +201,22 @@ public struct QUICClientConnection: ~Copyable {
     public var idleTimeout: UInt64 { max(agreedIdleTimeout, 3 &* (recovery.probeTimeout &+ peerAcknowledgementDelay)) }
     /// The shorter of the two sides'.
     var agreedIdleTimeout: UInt64
-    /// Whether the server is there: a packet of its has authenticated, at any level, or a Retry whose tag is right for this
-    /// connection. Datagrams that are damaged, or anyone else's, don't count.
-    public internal(set) var hasReceivedPacket = false
     var idleDeadline: UInt64
-    /// Whether an ack-eliciting packet was sent since the last one arrived.
-    var hasSentSinceReceiving = false
     /// When the last packet arrived or was sent: what a probe timeout with nothing in flight counts from.
     var lastActivity: UInt64
-    var hasHandshakeAcknowledgement = false
-    /// Whether the server confirmed the handshake.
-    public internal(set) var isConfirmed = false
 
     /// Packets that came before their keys, one after another, and each one's size.
     var deferred: [UInt8] = []
     var deferredSizes: [Int] = []
-    var hasNewKeys = false
-    var hasAskedForDecision = false
 
     // Early data (EarlyData.swift).
-    /// Whether the 1-RTT space's send keys are 0-RTT's.
-    var isEarly = false
-    /// The limits the server had when it gave the ticket, if there may be early data.
-    var remembered: QUICTransportParameters?
-    /// Whether the server took the early data: known once established. If it didn't, everything written is sent again, on the same streams, by the connection itself.
-    public internal(set) var isEarlyDataAccepted = false
+    /// The limits the server had when it gave the ticket, if there may be early data, until the handshake is complete.
+    var remembered = HeapBlock<QUICTransportParameters>()
     /// How many bytes of streams have gone out in 0-RTT packets, each counted once.
     public var earlyByteCount: Int { isEarly ? Int(sent) : finalEarlyByteCount }
     var finalEarlyByteCount = 0
     /// The first number after 0-RTT packets': only its acknowledgement says that the server has this side's Finished.
     var firstFullNumber: UInt64 = 0
-    /// Whether there are streams the server doesn't allow yet.
-    var hasHeldStreams = false
 
     // Streams. Each keeps its place while it's open, and leaves it to a later one; `streamIDs` has their IDs, `.max` for a free place.
     var streams = UniqueArray<QUICStream>()
@@ -229,7 +242,6 @@ public struct QUICClientConnection: ~Copyable {
     // Numbers of streams opened and allowed, by direction: bidirectional, unidirectional.
     var opened: InlineArray<2, UInt64> = [0, 0]
     var openLimit: InlineArray<2, UInt64> = [0, 0]
-    var wantsStreams = false
     var peerOpened: InlineArray<2, UInt64> = [0, 0]
     /// Of them, those that wait for the program to take them: ``holdPlace(of:)``.
     var heldPlaces: InlineArray<2, UInt64> = [0, 0]
@@ -247,26 +259,16 @@ public struct QUICClientConnection: ~Copyable {
     // Datagrams (Datagrams.swift).
     var outgoingDatagrams: DatagramQueue
     var incomingDatagrams: DatagramQueue
-    /// Whether the next packet with datagrams and streams' data begins with the data.
-    var isStreamsTurn = false
-    /// Whether the first datagram waits for a packet with nothing in front of it, which is the next one.
-    var isDatagramOwed = false
     /// The datagrams' bytes in packets they filled.
     var filledByteCount = 0
     /// The size of the last buffer the driver gave for a packet.
     var bufferByteCount = Int.max
 
-    // What waits to be sent, besides ACK and CRYPTO frames and what the queues have.
-    var isDataLimitPending = false
-    var isStreamsLimitPending: InlineArray<2, Bool> = [false, false]
-    var isPingPending = false
     var pathResponse: UInt64?
 
     // Closing.
     var closeCode: UInt64 = 0
     var closeReason: [UInt8] = []
-    var isApplicationClose = false
-    var isClosePending = false
     var closeDeadline: UInt64 = 0
     var receivedWhileClosing = 0
 
@@ -374,6 +376,18 @@ public struct QUICClientConnection: ~Copyable {
     package var path: PathSize { pathSize }
     package var hasDeliveredEverything: Bool { spaces[2].ackElicitingInFlight == 0 && !isStreamDataPending && outgoingDatagrams.isEmpty }
 
+    /// Has the next datagram acknowledge what was taken, however little it is, for a caller that may not come back for long: otherwise one packet's acknowledgement waits
+    /// for a while for something to go along with. Over a short path it still does, unless `always`: what comes next there comes soon, and a datagram costs more than it. (Short by
+    /// its least round trip: with much on its way the others are long everywhere.)
+    ///
+    /// - Returns: Whether there's something to acknowledge that way, and so a reason to ask for that datagram now.
+    @discardableResult
+    public mutating func acknowledgeSoon(always: Bool = false) -> Bool {
+        guard spaces[2].unacknowledgedCount > 0, always || recovery.minimum >= Pacer.shortestRoundTrip else { return false }
+        spaces[2].acknowledgementDeadline = 0
+        return true
+    }
+
     /// The path's round trip in nanoseconds, smoothed (RFC 9002 §5.3); a third of a second before it's known.
     public var roundTrip: UInt64 { recovery.smoothed }
 
@@ -417,7 +431,7 @@ public struct QUICClientConnection: ~Copyable {
         let hello = tls.takeOutput(at: .initial)
         if !hello.isEmpty { _ = spaces[0].cryptoOut.append(hello.span.bytes) }
         if isEarly, tls.isEarlyDataRefused { refuseEarlyData() }
-        if spaces[1].sendKeys.value == nil, !spaces[1].isDiscarded,
+        if !spaces[1].hasSendKeys, !spaces[1].isDiscarded,
            let client = tls.secret(.handshake, .client), let server = tls.secret(.handshake, .server) {
             spaces[1].setKeys(receive: server, send: client)
             hasNewKeys = true
@@ -542,7 +556,7 @@ public struct QUICClientConnection: ~Copyable {
     /// There's nothing more to send, either.
     private mutating func finish() {
         for level in 0..<spaces.count {
-            spaces[level].dropSendKeys()
+            spaces[level].releaseContents()
         }
         state = .ended
         // What the last packets sealed with them left: the connection may be kept for a while yet.
@@ -554,12 +568,18 @@ public struct QUICClientConnection: ~Copyable {
         previousKeysDeadline = .max
     }
 
+    /// Whether anything is there still that only the handshake, or a packet's protection, needs: for tests.
+    package var hasKeyMemory: Bool {
+        for level in 0..<spaces.count where !spaces[level].isDiscarded { return true }
+        return tls.hasMemory
+    }
+
     /// Whether the keys from before the last update are still there, for packets that come late: for tests.
     package var hasPreviousKeys: Bool { previousReceiveKeys.value != nil }
 
     /// Nothing more is received: what's left to send is that it's over, with the keys there are.
     private mutating func forgetReceivingSecrets() {
-        tls.forgetSecrets()
+        tls.abandon()
         clientSecret.clear()
         serverSecret.clear()
         nextReceiveKeys.clear()
@@ -617,7 +637,7 @@ public struct QUICClientConnection: ~Copyable {
             // Nothing in flight (but data that has no timer until the handshake is confirmed), but until the server knows this address is real it may be waiting for a datagram to be
             // allowed to answer.
             guard !hasHandshakeAcknowledgement, !isConfirmed else { return (.max, 0) }
-            return (lastActivity &+ duration, spaces[1].sendKeys.value != nil ? 1 : 0)
+            return (lastActivity &+ duration, spaces[1].hasSendKeys ? 1 : 0)
         }
         var earliest = (time: UInt64.max, level: 0)
         for level in 0..<3 where spaces[level].ackElicitingInFlight > 0 {
@@ -661,7 +681,7 @@ public struct QUICClientConnection: ~Copyable {
         // Two packets that want an answer, with what was sent longest ago in them if there's any (RFC 9002, 6.2.4).
         spaces[level].probeCount = spaces[level].ackElicitingInFlight > 0 ? 2 : 1
         repeatOldest(level)
-        if level < 2, spaces[1 &- level].sendKeys.value != nil, spaces[1 &- level].ackElicitingInFlight > 0 {
+        if level < 2, spaces[1 &- level].hasSendKeys, spaces[1 &- level].ackElicitingInFlight > 0 {
             spaces[1 &- level].probeCount = 1
             repeatOldest(1 &- level)
         }
@@ -691,8 +711,15 @@ public struct QUICClientConnection: ~Copyable {
 }
 
 /// A connection ID the server gave.
-struct PeerConnectionID {
+package struct PeerConnectionID {
+    // (Aligned to 16 bytes, so first: 64 bytes together, not 80.)
+    var resetToken: SIMD16<UInt8>?
     var sequence: UInt64
     var id: QUICConnectionID
-    var resetToken: SIMD16<UInt8>?
+
+    init(sequence: UInt64, id: QUICConnectionID, resetToken: SIMD16<UInt8>?) {
+        self.resetToken = resetToken
+        self.sequence = sequence
+        self.id = id
+    }
 }

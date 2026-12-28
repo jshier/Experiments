@@ -72,7 +72,7 @@ public enum JSONLines {
 
     @usableFromInline
     static func _isBlank(_ line: RawSpan) -> Bool {
-        for index in 0..<line.byteCount where !line.byte(at: index).isJSONBlank { return false }
+        for index in 0..<line.byteCount where !line.byte(at: index).isBlank { return false }
         return true
     }
 

@@ -72,44 +72,17 @@ enum Curve25519FieldInversion: SafeGCDModulus {
     static var inverse62: UInt64 { @inline(__always) get { 0x3943_5E50_D794_35E5 } }
 }
 
-/// Bernstein–Yang inversion modulo `M`.
-enum SafeGCD<M: SafeGCDModulus> {
+/// What a round takes from f and g: divsteps on their low words, collected into a matrix. The same for every modulus and size:
+/// ``SafeGCD`` and ``WideSafeGCD`` apply the matrices.
+enum Divsteps {
     /// The transition matrix of a round, [u v; q r], scaled by 2⁶²: (u·f + v·g, q·f + r·g) = 2⁶²·(f', g').
     struct Matrix {
         var u, v, q, r: Int64
     }
 
-    /// x⁻¹ mod M for x in [0, M) (0 for 0), in constant time.
-    @inline(__always)
-    static func invert(_ x: SignedLimbs62) -> SignedLimbs62 {
-        var d = SignedLimbs62(0, 0, 0, 0, 0), e = SignedLimbs62(1, 0, 0, 0, 0), f = M.modulus, g = x
-        // zeta = −(delta + 1/2); delta starts at 1/2.
-        var zeta: Int64 = -1
-        for _ in 0..<10 {
-            let t = divsteps59(&zeta, UInt64(bitPattern: f.v0), UInt64(bitPattern: g.v0))
-            updateDE(&d, &e, t)
-            updateFG(&f, &g, t)
-        }
-        // g is 0 now and f ±1 (the gcd): d is ±x⁻¹.
-        return normalize(d, sign: f.v4)
-    }
-
-    /// x⁻¹ mod M for x in [0, M) (0 for 0). Variable time: for public values only.
-    static func invertVariableTime(_ x: SignedLimbs62) -> SignedLimbs62 {
-        var d = SignedLimbs62(0, 0, 0, 0, 0), e = SignedLimbs62(1, 0, 0, 0, 0), f = M.modulus, g = x
-        // eta = −delta; delta starts at 1.
-        var eta: Int64 = -1
-        while g.v0 | g.v1 | g.v2 | g.v3 | g.v4 != 0 {
-            let t = divsteps62VariableTime(&eta, UInt64(bitPattern: f.v0), UInt64(bitPattern: g.v0))
-            updateDE(&d, &e, t)
-            updateFG(&f, &g, t)
-        }
-        return normalize(d, sign: f.v4)
-    }
-
     /// 59 half-delta divsteps on f's and g's low bits (f odd), branch-free; the matrix comes scaled by 2³ · 2⁵⁹.
     @inline(__always)
-    static func divsteps59(_ zeta: inout Int64, _ f0: UInt64, _ g0: UInt64) -> Matrix {
+    static func halfDelta(_ zeta: inout Int64, _ f0: UInt64, _ g0: UInt64) -> Matrix {
         var u: UInt64 = 8, v: UInt64 = 0, q: UInt64 = 0, r: UInt64 = 8
         var f = f0, g = g0, z = zeta
         for _ in 3..<62 {
@@ -137,7 +110,7 @@ enum SafeGCD<M: SafeGCDModulus> {
     /// 62 divsteps (delta form), branching on the values: zeros skipped by counting, up to six bits of g cancelled
     /// with one multiple of f.
     @inline(__always)
-    static func divsteps62VariableTime(_ eta: inout Int64, _ f0: UInt64, _ g0: UInt64) -> Matrix {
+    static func variableTime(_ eta: inout Int64, _ f0: UInt64, _ g0: UInt64) -> Matrix {
         var u: UInt64 = 1, v: UInt64 = 0, q: UInt64 = 0, r: UInt64 = 1
         var f = f0, g = g0, e = eta, left = 62
         while true {
@@ -183,32 +156,63 @@ enum SafeGCD<M: SafeGCDModulus> {
     static func low62(_ value: Int128) -> Int64 {
         Int64(truncatingIfNeeded: value) & Int64(bitPattern: UInt64.max &>> 2)
     }
+}
+
+/// Bernstein–Yang inversion modulo `M`.
+enum SafeGCD<M: SafeGCDModulus> {
+    /// x⁻¹ mod M for x in [0, M) (0 for 0), in constant time.
+    @inline(__always)
+    static func invert(_ x: SignedLimbs62) -> SignedLimbs62 {
+        var d = SignedLimbs62(0, 0, 0, 0, 0), e = SignedLimbs62(1, 0, 0, 0, 0), f = M.modulus, g = x
+        // zeta = −(delta + 1/2); delta starts at 1/2.
+        var zeta: Int64 = -1
+        for _ in 0..<10 {
+            let t = Divsteps.halfDelta(&zeta, UInt64(bitPattern: f.v0), UInt64(bitPattern: g.v0))
+            updateDE(&d, &e, t)
+            updateFG(&f, &g, t)
+        }
+        // g is 0 now and f ±1 (the gcd): d is ±x⁻¹.
+        return normalize(d, sign: f.v4)
+    }
+
+    /// x⁻¹ mod M for x in [0, M) (0 for 0). Variable time: for public values only.
+    static func invertVariableTime(_ x: SignedLimbs62) -> SignedLimbs62 {
+        var d = SignedLimbs62(0, 0, 0, 0, 0), e = SignedLimbs62(1, 0, 0, 0, 0), f = M.modulus, g = x
+        // eta = −delta; delta starts at 1.
+        var eta: Int64 = -1
+        while g.v0 | g.v1 | g.v2 | g.v3 | g.v4 != 0 {
+            let t = Divsteps.variableTime(&eta, UInt64(bitPattern: f.v0), UInt64(bitPattern: g.v0))
+            updateDE(&d, &e, t)
+            updateFG(&f, &g, t)
+        }
+        return normalize(d, sign: f.v4)
+    }
 
     /// (f, g) = t·(f, g) / 2⁶², exactly.
     @inline(__always)
-    static func updateFG(_ f: inout SignedLimbs62, _ g: inout SignedLimbs62, _ t: Matrix) {
-        var cf = product(t.u, f.v0) &+ product(t.v, g.v0)
-        var cg = product(t.q, f.v0) &+ product(t.r, g.v0)
+    static func updateFG(_ f: inout SignedLimbs62, _ g: inout SignedLimbs62, _ t: Divsteps.Matrix) {
+        var cf = Divsteps.product(t.u, f.v0) &+ Divsteps.product(t.v, g.v0)
+        var cg = Divsteps.product(t.q, f.v0) &+ Divsteps.product(t.r, g.v0)
         cf &>>= 62
         cg &>>= 62
-        cf &+= product(t.u, f.v1) &+ product(t.v, g.v1)
-        cg &+= product(t.q, f.v1) &+ product(t.r, g.v1)
-        let f0 = low62(cf), g0 = low62(cg)
+        cf &+= Divsteps.product(t.u, f.v1) &+ Divsteps.product(t.v, g.v1)
+        cg &+= Divsteps.product(t.q, f.v1) &+ Divsteps.product(t.r, g.v1)
+        let f0 = Divsteps.low62(cf), g0 = Divsteps.low62(cg)
         cf &>>= 62
         cg &>>= 62
-        cf &+= product(t.u, f.v2) &+ product(t.v, g.v2)
-        cg &+= product(t.q, f.v2) &+ product(t.r, g.v2)
-        let f1 = low62(cf), g1 = low62(cg)
+        cf &+= Divsteps.product(t.u, f.v2) &+ Divsteps.product(t.v, g.v2)
+        cg &+= Divsteps.product(t.q, f.v2) &+ Divsteps.product(t.r, g.v2)
+        let f1 = Divsteps.low62(cf), g1 = Divsteps.low62(cg)
         cf &>>= 62
         cg &>>= 62
-        cf &+= product(t.u, f.v3) &+ product(t.v, g.v3)
-        cg &+= product(t.q, f.v3) &+ product(t.r, g.v3)
-        let f2 = low62(cf), g2 = low62(cg)
+        cf &+= Divsteps.product(t.u, f.v3) &+ Divsteps.product(t.v, g.v3)
+        cg &+= Divsteps.product(t.q, f.v3) &+ Divsteps.product(t.r, g.v3)
+        let f2 = Divsteps.low62(cf), g2 = Divsteps.low62(cg)
         cf &>>= 62
         cg &>>= 62
-        cf &+= product(t.u, f.v4) &+ product(t.v, g.v4)
-        cg &+= product(t.q, f.v4) &+ product(t.r, g.v4)
-        let f3 = low62(cf), g3 = low62(cg)
+        cf &+= Divsteps.product(t.u, f.v4) &+ Divsteps.product(t.v, g.v4)
+        cg &+= Divsteps.product(t.q, f.v4) &+ Divsteps.product(t.r, g.v4)
+        let f3 = Divsteps.low62(cf), g3 = Divsteps.low62(cg)
         cf &>>= 62
         cg &>>= 62
         f = SignedLimbs62(f0, f1, f2, f3, Int64(truncatingIfNeeded: cf))
@@ -218,53 +222,53 @@ enum SafeGCD<M: SafeGCDModulus> {
     /// (d, e) = (t·(d, e) + M·(m_d, m_e)) / 2⁶², m_d and m_e chosen to clear the low 62 bits; d and e stay in
     /// (−2M, M). The modulus's zero limbs fold away.
     @inline(__always)
-    static func updateDE(_ d: inout SignedLimbs62, _ e: inout SignedLimbs62, _ t: Matrix) {
+    static func updateDE(_ d: inout SignedLimbs62, _ e: inout SignedLimbs62, _ t: Divsteps.Matrix) {
         let m = M.modulus
         let mask62 = Int64(bitPattern: UInt64.max &>> 2)
         // [u, q] where d is negative, plus [v, r] where e is: keeps the results in range.
         let sd = d.v4 &>> 63, se = e.v4 &>> 63
         var md = (t.u & sd) &+ (t.v & se)
         var me = (t.q & sd) &+ (t.r & se)
-        var cd = product(t.u, d.v0) &+ product(t.v, e.v0)
-        var ce = product(t.q, d.v0) &+ product(t.r, e.v0)
+        var cd = Divsteps.product(t.u, d.v0) &+ Divsteps.product(t.v, e.v0)
+        var ce = Divsteps.product(t.q, d.v0) &+ Divsteps.product(t.r, e.v0)
         md &-= Int64(bitPattern: M.inverse62 &* UInt64(truncatingIfNeeded: cd) &+ UInt64(bitPattern: md)) & mask62
         me &-= Int64(bitPattern: M.inverse62 &* UInt64(truncatingIfNeeded: ce) &+ UInt64(bitPattern: me)) & mask62
-        cd &+= product(m.v0, md)
-        ce &+= product(m.v0, me)
+        cd &+= Divsteps.product(m.v0, md)
+        ce &+= Divsteps.product(m.v0, me)
         cd &>>= 62
         ce &>>= 62
-        cd &+= product(t.u, d.v1) &+ product(t.v, e.v1)
-        ce &+= product(t.q, d.v1) &+ product(t.r, e.v1)
+        cd &+= Divsteps.product(t.u, d.v1) &+ Divsteps.product(t.v, e.v1)
+        ce &+= Divsteps.product(t.q, d.v1) &+ Divsteps.product(t.r, e.v1)
         if m.v1 != 0 {
-            cd &+= product(m.v1, md)
-            ce &+= product(m.v1, me)
+            cd &+= Divsteps.product(m.v1, md)
+            ce &+= Divsteps.product(m.v1, me)
         }
-        let d0 = low62(cd), e0 = low62(ce)
+        let d0 = Divsteps.low62(cd), e0 = Divsteps.low62(ce)
         cd &>>= 62
         ce &>>= 62
-        cd &+= product(t.u, d.v2) &+ product(t.v, e.v2)
-        ce &+= product(t.q, d.v2) &+ product(t.r, e.v2)
+        cd &+= Divsteps.product(t.u, d.v2) &+ Divsteps.product(t.v, e.v2)
+        ce &+= Divsteps.product(t.q, d.v2) &+ Divsteps.product(t.r, e.v2)
         if m.v2 != 0 {
-            cd &+= product(m.v2, md)
-            ce &+= product(m.v2, me)
+            cd &+= Divsteps.product(m.v2, md)
+            ce &+= Divsteps.product(m.v2, me)
         }
-        let d1 = low62(cd), e1 = low62(ce)
+        let d1 = Divsteps.low62(cd), e1 = Divsteps.low62(ce)
         cd &>>= 62
         ce &>>= 62
-        cd &+= product(t.u, d.v3) &+ product(t.v, e.v3)
-        ce &+= product(t.q, d.v3) &+ product(t.r, e.v3)
+        cd &+= Divsteps.product(t.u, d.v3) &+ Divsteps.product(t.v, e.v3)
+        ce &+= Divsteps.product(t.q, d.v3) &+ Divsteps.product(t.r, e.v3)
         if m.v3 != 0 {
-            cd &+= product(m.v3, md)
-            ce &+= product(m.v3, me)
+            cd &+= Divsteps.product(m.v3, md)
+            ce &+= Divsteps.product(m.v3, me)
         }
-        let d2 = low62(cd), e2 = low62(ce)
+        let d2 = Divsteps.low62(cd), e2 = Divsteps.low62(ce)
         cd &>>= 62
         ce &>>= 62
-        cd &+= product(t.u, d.v4) &+ product(t.v, e.v4)
-        ce &+= product(t.q, d.v4) &+ product(t.r, e.v4)
-        cd &+= product(m.v4, md)
-        ce &+= product(m.v4, me)
-        let d3 = low62(cd), e3 = low62(ce)
+        cd &+= Divsteps.product(t.u, d.v4) &+ Divsteps.product(t.v, e.v4)
+        ce &+= Divsteps.product(t.q, d.v4) &+ Divsteps.product(t.r, e.v4)
+        cd &+= Divsteps.product(m.v4, md)
+        ce &+= Divsteps.product(m.v4, me)
+        let d3 = Divsteps.low62(cd), e3 = Divsteps.low62(ce)
         cd &>>= 62
         ce &>>= 62
         d = SignedLimbs62(d0, d1, d2, d3, Int64(truncatingIfNeeded: cd))

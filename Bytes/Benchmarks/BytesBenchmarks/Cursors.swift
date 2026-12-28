@@ -46,6 +46,7 @@ func sumFlagsByHand(_ bytes: Span<UInt8>) -> Int {
 /// A 256 KB `ByteBuffer`, and 16 KB to fill it with.
 final class ByteBufferFixture {
     var buffer = ByteBuffer(capacity: 256 << 10)
+    var spares = SpareBuffers()
     let source = randomBuffer(byteCount: 16 << 10)
 }
 
@@ -72,7 +73,40 @@ func streamThroughByteBuffer(_ f: ByteBufferFixture) -> Int {
     return sum &+ f.buffer.unreadByteCount
 }
 
+/// A buffer that grows from 64 KB to 1 MB as more comes, every byte written, and goes: a long message's. The last two sizes are the system's
+/// pages on Darwin, not malloc's: each round takes them anew and gives them back.
+@inline(never)
+func growAndDropByteBuffer(_ source: [UInt8]) -> Int {
+    var buffer = ByteBuffer(capacity: 64 << 10)
+    while buffer.unreadByteCount < 1 << 20 {
+        if buffer.availableCapacity < source.count { buffer.reserveCapacity(buffer.capacity &* 2) }
+        buffer.append(copying: source.span.bytes)
+    }
+    return buffer.unreadByteCount
+}
+
+/// Two connections' turns, a thousand times: each takes a buffer when it has something to read, and gives it back when that was handled.
+@inline(never)
+func takeAndGiveBuffers(_ f: ByteBufferFixture) -> Int {
+    let source = f.source
+    var sum = 0
+    for round in 0..<1000 {
+        var first = f.spares.take(16 << 10), second = f.spares.take(4 << 10)
+        first.append(copying: source.span.bytes.extracting(first: 1 &+ round))
+        second.append(copying: source.span.bytes.extracting(first: 100))
+        sum &+= first.unreadByteCount &+ second.unreadByteCount
+        first.removeAll()
+        second.removeAll()
+        f.spares.give(&first)
+        f.spares.give(&second)
+    }
+    return sum
+}
+
 func registerTypedCursorBenchmarks() {
+    register("SpareBuffers: 1000 turns of two connections", byteBufferFixture, check: { $1 == 600_500 }) { takeAndGiveBuffers($0) }
+    register("ByteBuffer: grown from 64 KB to 1 MB and dropped", byteBufferFixture, check: { $1 == 1 << 20 }) { growAndDropByteBuffer($0.source) }
+
     // 64 KB of flags bytes, 16 times per iteration.
     let flags = Lazy { randomBuffer(byteCount: 64 << 10) }
     register("Bit fields: 64 KB of flags (x16), BitFlag and BitField", flags, check: { $1 == sumFlagsByHand($0.span) }) { flags in

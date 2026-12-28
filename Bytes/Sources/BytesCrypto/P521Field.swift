@@ -9,8 +9,8 @@ internal import Bytes
 // 45. Sums and differences carry once (a pass of shifts and masks) so that every limb stays below 2⁵⁸ + 2¹¹, which
 // keeps the products' columns, 17 products at most, below 2¹²¹.
 //
-// Constant time: no branch or index depends on a value. The exponentiations (inversion, square root) are fixed addition
-// chains.
+// Constant time: no branch or index depends on a value, but in the inversions named for it. The square root is a fixed addition chain, the
+// inversion Bernstein and Yang's (WideSafeGCD.swift).
 
 /// An element of P-521's field: nine limbs of 58 bits (the top one 57), least significant first, each below 2⁵⁸ + 2¹¹
 /// (the value isn't necessarily below p until ``canonicalLimbs``).
@@ -142,9 +142,17 @@ package struct P521Field: Sendable, BitwiseCopyable {
         return r
     }
 
-    /// self^(2ᵏ − 1) for the chain's steps: x_(a+b) = x_a^(2ᵇ)·x_b.
-    package var inverted: Self {
-        // p − 2 = 2⁵²¹ − 3 = (2⁵¹⁹ − 1)·4 + 1.
+    /// self⁻¹ (0 for 0) by Bernstein–Yang's safegcd (WideSafeGCD.swift). Constant time.
+    package var inverted: Self { Self(limbs: P521Words.split(WideSafeGCD<9, P521FieldInversion>.invert(words: P521Words.join(canonicalLimbs)))) }
+
+    /// self⁻¹ (0 for 0) by the variable-time safegcd: for public values only.
+    package var invertedVariableTime: Self {
+        Self(limbs: P521Words.split(WideSafeGCD<9, P521FieldInversion>.invertVariableTime(words: P521Words.join(canonicalLimbs))))
+    }
+
+    /// self^(p − 2), Fermat's inverse, by an addition chain: what the tests compare ``inverted`` with.
+    package var invertedByFermat: Self {
+        // p − 2 = 2⁵²¹ − 3 = (2⁵¹⁹ − 1)·4 + 1; x_k is self^(2ᵏ − 1), and x_(a+b) = x_a^(2ᵇ)·x_b.
         let x1 = self
         let x2 = x1.squared * x1
         let x3 = x2.squared * x1
@@ -290,7 +298,7 @@ package enum P521Words {
 // MARK: - Scalars
 
 /// An integer mod P-521's order n, in Montgomery form (aR mod n, R = 2⁵⁷⁶), nine 64-bit limbs, always below n.
-/// Constant time but for ``power(_:)``'s branches on its public exponent.
+/// Constant time but for ``invertedVariableTime``.
 package struct P521Scalar: Sendable {
     var words: InlineArray<9, UInt64>
 
@@ -436,8 +444,23 @@ package struct P521Scalar: Sendable {
         P521Words.write(canonicalWords, to: &output, at: offset)
     }
 
-    /// self^(n − 2) = self⁻¹ (0 for 0): a fixed 4-bit window, branching only on the public exponent's nibbles.
-    package var inverted: Self {
+    /// R³ mod n: turns (aR)⁻¹ into a⁻¹R with one product.
+    static var rCubed: Self {
+        @inline(__always) get {
+            Self(montgomeryWords: [0xD35F_2816_760F_23E2, 0x2767_143C_8C31_84C1, 0xB268_AD5B_AC58_D935, 0x3F3D_EB96_0993_0765, 0x6D4A_F6CB_8E6B_92EA,
+                                   0xDF0F_66F9_66E9_17A0, 0xC99C_43FC_5F73_21CE, 0xDB25_B111_7A18_14FD, 0x0000_0000_0000_0097])
+        }
+    }
+
+    /// self⁻¹ (0 for 0) by safegcd of the Montgomery words, then one product by R³. Constant time.
+    package var inverted: Self { Self(montgomeryWords: WideSafeGCD<9, P521OrderInversion>.invert(words: words)) * .rCubed }
+
+    /// self⁻¹ (0 for 0) by the variable-time safegcd: for public values only (verification's s).
+    package var invertedVariableTime: Self { Self(montgomeryWords: WideSafeGCD<9, P521OrderInversion>.invertVariableTime(words: words)) * .rCubed }
+
+    /// self^(n − 2), Fermat's inverse, by a fixed 4-bit window, branching only on the public exponent's nibbles: what the tests compare
+    /// ``inverted`` with.
+    package var invertedByFermat: Self {
         var exponent = Self.modulus
         exponent[0] &-= 2
         var table = InlineArray<16, Self>(repeating: self)

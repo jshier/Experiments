@@ -45,7 +45,7 @@ let package = Package(
     dependencies: [
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
-        .package(url: "https://github.com/apple/swift-http-types", from: "1.8.0"),
+        .package(url: "https://github.com/apple/swift-http-types", from: "1.9.0"),
     ],
     targets: [
         .target(
@@ -162,7 +162,6 @@ let package = Package(
                 "WebSocket", "HTTP1", "HTTPBytes",
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
-                .product(name: "BytesTesting", package: "Bytes"),
             ],
             swiftSettings: commonSettings
         ),
@@ -188,11 +187,10 @@ let package = Package(
         .testTarget(
             name: "HTTPPayloadTests",
             dependencies: [
-                "HTTPPayload", "HTTP1", "HTTPBytes",
+                "HTTPPayload", "HTTP1",
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesCompression", package: "BytesCompression"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
-                .product(name: "BytesTesting", package: "Bytes"),
             ],
             swiftSettings: commonSettings
         ),

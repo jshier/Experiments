@@ -37,7 +37,7 @@ struct LhaReading: ArchiveReading {
         } catch {
             throw .lha(error)
         }
-        var summary = ArchiveSummary(report: result.report, failures: result.failures.map { ArchiveFailure(path: $0.path.string, error: .lha($0.error)) })
+        var summary = ArchiveSummary(result) { .lha($0) }
         summary.unmatched = chosen?.unmatched ?? []
         return summary
     }

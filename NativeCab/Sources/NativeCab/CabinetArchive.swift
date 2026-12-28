@@ -151,7 +151,7 @@ struct Cabinet: Sendable {
             var name = ""
             for part in 0..<2 {
                 guard at <= bytes.byteCount, let end = bytes.extracting(at...).firstByteOffset(where: { $0.matching(0) }) else { throw .truncated("the header") }
-                if part == 0 { name = String(decoding: [UInt8](copying: bytes.extracting(at..<(at + end))), as: UTF8.self) }
+                if part == 0 { name = String(decoding: bytes.extracting(at..<(at + end)), as: UTF8.self) }
                 at += end + 1
             }
             return name

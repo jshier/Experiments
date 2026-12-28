@@ -54,7 +54,7 @@ func register(_ name: String, _ configuration: Benchmark.Configuration, _ fixtur
 }
 
 let benchmarks: @Sendable () -> Void = {
-    let metrics: [BenchmarkMetric] = [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .throughput]
+    let metrics: [BenchmarkMetric] = [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .throughput]
     let sizes: [(name: String, count: Int, configuration: Benchmark.Configuration)] = [
         ("1 MB", 1_048_576, .init(metrics: metrics, warmupIterations: 3, scalingFactor: .one,
                                   maxDuration: .seconds(2), maxIterations: 200)),

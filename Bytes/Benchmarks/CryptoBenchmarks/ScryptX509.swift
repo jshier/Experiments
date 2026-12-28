@@ -39,13 +39,14 @@ func registerScryptBenchmarks() {
         let n = 1 << log2N
         // 2^14 takes 20 ms (10 samples), 2^20 1.2 s (2).
         let configuration = Benchmark.Configuration(
-            metrics: [.wallClock, .instructions, .throughput],
+            metrics: [.wallClock, .instructions, .cycles, .throughput],
             warmupIterations: 1,
             maxDuration: .seconds(log2N >= 20 ? 2 : 1),
             maxIterations: log2N >= 20 ? 2 : 10
         )
         let needed = try! Scrypt.scratchByteCount(cost: n, blockSize: 8, parallelism: 1)
-        var scratchKey = [UInt8](repeating: 0, count: 32)
+        // Unsafe: shared by setups and bodies. Safe: package-benchmark runs a benchmark's setup, then its body, never both at once.
+        nonisolated(unsafe) var scratchKey = [UInt8](repeating: 0, count: 32)
         Benchmark("scrypt N=2^\(log2N) r=8 p=1: Bytes, scratch", configuration: configuration) { benchmark in
             for _ in benchmark.scaledIterations {
                 var keyBytes = scratchKey.mutableBytes
@@ -80,10 +81,11 @@ func registerScryptBenchmarks() {
     }
     // p = 4 on one lane and on four: the threads' speedup.
     for lanes in [1, 4] {
-        let configuration = Benchmark.Configuration(metrics: [.wallClock, .instructions], warmupIterations: 1, maxDuration: .seconds(1), maxIterations: 10)
-        var key = [UInt8](repeating: 0, count: 32)
+        let configuration = Benchmark.Configuration(metrics: [.wallClock, .instructions, .cycles], warmupIterations: 1, maxDuration: .seconds(1), maxIterations: 10)
+        // Unsafe: shared by setups and bodies. Safe: package-benchmark runs a benchmark's setup, then its body, never both at once.
+        nonisolated(unsafe) var key = [UInt8](repeating: 0, count: 32)
         // Made by setup (64 MiB), not while registering.
-        var scratch: [UInt8] = []
+        nonisolated(unsafe) var scratch: [UInt8] = []
         Benchmark("scrypt N=2^14 r=8 p=4: Bytes, \(lanes) lanes", configuration: configuration) { benchmark in
             for _ in benchmark.scaledIterations {
                 var keyBytes = key.mutableBytes
@@ -104,7 +106,8 @@ func registerScryptBenchmarks() {
     // The gate (Thresholds/), at a small N.
     let allocationConfiguration = Fixtures.allocationConfiguration
     var smallKey = [UInt8](repeating: 0, count: 64)
-    var smallScratch: [UInt8] = [] // Made by setup.
+    // Unsafe: shared by setups and bodies. Safe: package-benchmark runs a benchmark's setup, then its body, never both at once.
+    nonisolated(unsafe) var smallScratch: [UInt8] = [] // Made by setup.
     Benchmark("Allocations:Scrypt_N1024_r8_p2_scratch", configuration: allocationConfiguration) { benchmark in
         for _ in benchmark.scaledIterations {
             var keyBytes = smallKey.mutableBytes
@@ -134,7 +137,7 @@ func registerX509Benchmarks() {
     // Apple Root CA - G3: ECDSA P-384, 583 bytes, 3 extensions. ACCVRAIZ1: RSA 4096, 2,007 bytes, 9 extensions (the most
     // of the system's roots).
     let samples = [("Apple Root CA - G3", "G3"), ("ACCVRAIZ1", "ACCVRAIZ1")]
-    let configuration = Benchmark.Configuration(metrics: [.wallClock, .instructions, .throughput], scalingFactor: .kilo)
+    let configuration = Benchmark.Configuration(metrics: [.wallClock, .instructions, .cycles, .throughput], scalingFactor: .kilo)
     let allocationConfiguration = Fixtures.allocationConfiguration
     for (name, label) in samples {
         let certificate = Lazy {

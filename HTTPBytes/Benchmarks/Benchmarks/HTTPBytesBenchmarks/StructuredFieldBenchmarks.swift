@@ -123,6 +123,8 @@ func referenceList(_ bytes: [UInt8]) -> Int {
 
 func registerStructuredFieldBenchmarks() {
     func register(_ name: String, _ run: @escaping () -> Int) {
+        // Unsafe: captured by a `@Sendable` setup. Safe: a benchmark's setup and body run in turn, never both at once.
+        nonisolated(unsafe) let run = run
         Benchmark(name) { benchmark in
             for _ in benchmark.scaledIterations {
                 blackHole(run())

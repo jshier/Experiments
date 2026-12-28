@@ -238,11 +238,8 @@ final class InspectorDocument: Sendable {
             if after > before {
                 Self.classify(&content, from: before)
                 content.outlineIsStale = true
-                // A search that had caught up matches the new nodes now; one still scanning reaches them in its slices.
-                if let search = content.search, search.scanned == before {
-                    content.search?.scan(content.tree)
-                }
             }
+            if !batches.isEmpty { content.search?.follow(content.tree, grownFrom: before) }
             let changed = after > before || content.expectedBytes != expectedBytes || content.isComplete != isComplete || content.isFinished != isFinished
             content.expectedBytes = expectedBytes
             content.isComplete = isComplete

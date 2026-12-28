@@ -59,7 +59,7 @@ struct RAR4Filter {
 }
 
 /// A RarVM program, recognized: one of the six standard filters, or `none` (any other program: its block is dropped).
-package enum RAR4FilterKind: UInt8 {
+public enum RAR4FilterKind: UInt8 {
     case none = 0, e8, e8e9, itanium, delta, rgb, audio
 }
 
@@ -214,6 +214,8 @@ public struct RAR4Decoder: ~Copyable {
     var ranOut = false
     /// Everything decoded is written out and the file is done.
     public internal(set) var isFinished = false
+    /// A call threw: every later one throws until the next reset (`StagedDecoder`).
+    var failed = false
 
     /// The filter table (`Filters30`, `OldFilterLengths`, `LastFilter`) and the stack (`PrgStack`, compacted).
     var programCount = 0
@@ -402,6 +404,7 @@ public struct RAR4Decoder: ~Copyable {
         fileDone = false
         ranOut = false
         isFinished = false
+        failed = false
         // Unsafe: zeroing the slack at the staging area's start. Safe: within the workspace.
         unsafe staging.initializeMemory(as: UInt8.self, repeating: 0, count: Self.stagingSlack)
         legacy.version = version < 29 ? version : 0
@@ -427,6 +430,7 @@ public struct RAR4Decoder: ~Copyable {
         windowSize = 0
         allocatedWindow = 0
         isFinished = false
+        failed = false
         memoryReleased = true
     }
 
@@ -459,25 +463,18 @@ public struct RAR4Decoder: ~Copyable {
     ///   ``reset(for:solid:decodedSize:maximumPPMdMemory:)``, or after ``releaseMemory()``); ``BytesError/limitExceeded`` for a PPMd
     ///   block's model larger than `ppmdLimit`.
     public mutating func decompress(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
-        let before = output.byteCount
-        let (consumed, status) = try decode(input, inputEnded: false, into: &output)
-        return TransformProgress(consumed: consumed, produced: output.byteCount &- before, status: status)
+        try decode(input, inputEnded: false, into: &output)
     }
 
     /// ``decompress(_:into:)`` with `input` ending the file's packed data: ``transform(_:into:flush:)``'s `.finish`.
     @usableFromInline
     mutating func finish(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
-        let before = output.byteCount
-        let (consumed, status) = try decode(input, inputEnded: true, into: &output)
-        // Never: every path at the input's end finishes, fills the output, or throws.
-        assert(status != .needsInput, "RAR4Decoder asked for input after its end")
-        guard status != .needsInput else { throw .insufficientData }
-        return TransformProgress(consumed: consumed, produced: output.byteCount &- before, status: status)
+        try decode(input, inputEnded: true, into: &output)
     }
 
     /// Decodes from `input` into `output` until one of them runs out, the file ends, or (`inputEnded` false) the input
     /// it has isn't enough to go on: unrar's `Unpack29` loop, step by step.
-    mutating func decode(_ input: RawSpan, inputEnded: Bool, into output: inout OutputRawSpan) throws(BytesError) -> (Int, TransformStatus) {
+    mutating func decodeStaged(_ input: RawSpan, inputEnded: Bool, into output: inout OutputRawSpan) throws(BytesError) -> (consumed: Int, status: TransformStatus) {
         guard windowSize > 0 else { throw .invalidValue }
         if legacy.version != 0 { return try decodeLegacy(input, inputEnded: inputEnded, into: &output) }
         var consumed = 0
@@ -564,30 +561,16 @@ public struct RAR4Decoder: ~Copyable {
         return (consumed, .finished)
     }
 
-    /// Copies `input` into the staging area after the unread bytes, moving them to the front once they're past its
-    /// middle, and zeros the slack after them.
+    /// Stages `input` (``InputStaging``), the unread bytes moved to the front only once half is read: this runs every pass of the decoding loop.
     ///
     /// - Returns: How many bytes of `input` were staged.
     mutating func stage(_ input: RawSpan) -> Int {
-        let byte = min(bits.bitPosition &>> 3, stagingData)
-        if byte > Self.stagingCapacity / 2 {
-            // Unsafe: a move within the staging area. Safe: both ranges are inside it (`byte` <= `stagingData`).
-            unsafe staging.copyMemory(from: staging + byte, byteCount: stagingData &- byte)
-            bits.nextByte &-= byte
-            stagingData &-= byte
-        }
-        let take = min(Self.stagingCapacity &- stagingData, input.byteCount)
-        if take > 0 {
-            input.withUnsafeBytes { source in
-                // Unsafe: a copy into the staging area. Safe: `take` bytes fit after `stagingData`.
-                unsafe (staging + stagingData).copyMemory(from: source.baseAddress!, byteCount: take)
-            }
-            stagingData &+= take
-        }
-        // Always, compacted or not: a reader past the data reads zeros, whatever the pieces the input came in.
-        // Unsafe: zeros after the data. Safe: the staging area has `stagingSlack` bytes past its capacity.
-        unsafe (staging + stagingData).initializeMemory(as: UInt8.self, repeating: 0, count: Self.stagingSlack)
-        return take
+        // Unsafe: the staging area. Safe: the workspace has `stagingCapacity + stagingSlack` bytes there, and `stagingData` of them are staged.
+        let (taken, moved) = unsafe InputStaging.stage(
+            input, position: bits.bitPosition &>> 3, in: staging, count: &stagingData, capacity: Self.stagingCapacity, slack: Self.stagingSlack, movesWhenFull: false
+        )
+        bits.nextByte &-= moved
+        return taken
     }
 
     /// Tables, or a filter's code, read once enough input is staged.
@@ -651,3 +634,5 @@ public struct RAR4Decoder: ~Copyable {
 
 // It owns its memory (no references are shared), and being `~Copyable`, only one owner can use it.
 extension RAR4Decoder: @unchecked Sendable {}
+
+extension RAR4Decoder: StagedDecoder {}

@@ -218,6 +218,8 @@ let enUS = Array("en-US".utf8)
 
 func registerFieldValueBenchmarks() {
     func register(_ name: String, _ run: @escaping () -> Int) {
+        // Unsafe: captured by a `@Sendable` setup. Safe: a benchmark's setup and body run in turn, never both at once.
+        nonisolated(unsafe) let run = run
         Benchmark(name) { benchmark in
             for _ in benchmark.scaledIterations {
                 blackHole(run())

@@ -15,7 +15,8 @@ struct MaskingKeys: ~Copyable, @unchecked Sendable {
 
     /// The end of those drawn, and how many are left before it.
     ///
-    /// Unsafe: a pointer to memory of its own. Safe: only `refill()` sets it, to the end of a batch it has filled; no copy exists; `deinit` is what frees it.
+    /// Unsafe: a pointer to memory of its own. Safe: only `refill()` sets it, to the end of a batch it has filled; no copy exists; `deinit`, `refill()` and `removeAll()` free it,
+    /// and the last two then replace it.
     private var end: UnsafeMutablePointer<UInt32>?
     private var left = 0
     private var batch = 0
@@ -45,6 +46,15 @@ struct MaskingKeys: ~Copyable, @unchecked Sendable {
         let key = unsafe end.unsafelyUnwrapped[0 &- left]
         left &-= 1
         return key
+    }
+
+    /// Forgets those that are left, and gives their memory back: the next batch is a small one again.
+    mutating func removeAll() {
+        // Unsafe and safe as above: `end` goes with the memory.
+        if let end = unsafe end { unsafe (end - batch).deallocate() }
+        unsafe end = nil
+        left = 0
+        batch = 0
     }
 
     @inline(never)

@@ -1,5 +1,8 @@
+import Bytes
 import BytesQUICTestSupport
 import BytesTesting
+import HTTPBytes
+import SwurlCore
 import Testing
 
 /// Several streams on one QUIC connection to servers that misbehave: what ``ParallelHTTP2Tests`` asks of HTTP/2, and what's QUIC's own.
@@ -84,11 +87,6 @@ struct ParallelHTTP3Script: Sendable, CustomTestStringConvertible {
         kept("--no-parallel -X POST", [[settings, .waitForStreamEnd(0), ok(0, "c")]], exits: 0, "a 0:0:200\n 1:95:000\nc 2:0:200\n"),
         Self("frames out of order: the server is told", "", [begin + [ok(0, "a"), .waitForDelivery, part(4, [0, 0])]],
              exits: 95, "a 0:0:200\n 1:95:000\n 2:95:000\n", closesWith: 0x105),
-        Self("one stream at a time", "", [[
-            settings, .waitForStreamEnd(0), ok(0, "a"), .waitForDelivery, .frames([0x12, 2]), .waitForStreamEnd(4), ok(4, "b"), .waitForDelivery, .frames([0x12, 3]), .waitForStreamEnd(8), ok(8, "c"),
-        ]], streamCount: 1, exits: 0, "a 0:0:200\nb 1:0:200\nc 2:0:200\n"),
-        Self("one stream, then a farewell", "", [[settings, .waitForStreamEnd(0), goaway(4), .waitForDelivery, ok(0, "a")], [settings, .waitForStreamEnd(0), ok(0, "b"), .waitForDelivery, .frames([0x12, 2]), .waitForStreamEnd(4), ok(4, "c")]],
-             streamCount: 1, exits: 0, "a 0:0:200\nb 1:0:200\nc 2:0:200\n"),
         Self("bodies the server must have", "-T large", [begin + [ok(0, "a"), .waitForDelivery, ok(4, "b"), .waitForDelivery, ok(8, "c")]], exits: 0, "a 0:0:200\nb 1:0:200\nc 2:0:200\n"),
         Self("bodies answered early, and not wanted", "-T large", [[settings, .waitForRequest, .waitForStream(8)] + [0, 4, 8].flatMap { [ok($0, "a"), .stopSending($0, code: 0), .waitForDelivery] }],
              exits: 0, "a 0:0:200\na 1:0:200\na 2:0:200\n"),
@@ -104,6 +102,15 @@ struct ParallelHTTP3Script: Sendable, CustomTestStringConvertible {
              [begin + [0, 4, 8].map { .send(head(length: 40000) + [0, 0x80, 0, 0x9C, 0x40] + Array(repeating: 0x61, count: 40000), on: $0, isFinal: true) } + [.waitForDelivery, .close(code: 0)]],
              exits: 0, "0:40000\n0:40000\n0:40000\n"),
         Self("no waiting for a connection to share", "--parallel-immediate", Array(repeating: [settings, .waitForStreamEnd(0), ok(0, "a")], count: 3), exits: 0, "", makes: 3),
+    ]
+
+    /// Servers that allow another stream once the last has ended: in time for a client that would wait long enough, however busy the machine is.
+    static let waiting: [Self] = [
+        Self("one stream at a time", "", [[
+            settings, .waitForStreamEnd(0), ok(0, "a"), .waitForDelivery, .frames([0x12, 2]), .waitForStreamEnd(4), ok(4, "b"), .waitForDelivery, .frames([0x12, 3]), .waitForStreamEnd(8), ok(8, "c"),
+        ]], streamCount: 1, exits: 0, "a 0:0:200\nb 1:0:200\nc 2:0:200\n"),
+        Self("one stream, then a farewell", "", [[settings, .waitForStreamEnd(0), goaway(4), .waitForDelivery, ok(0, "a")], [settings, .waitForStreamEnd(0), ok(0, "b"), .waitForDelivery, .frames([0x12, 2]), .waitForStreamEnd(4), ok(4, "c")]],
+             streamCount: 1, exits: 0, "a 0:0:200\nb 1:0:200\nc 2:0:200\n"),
     ]
 }
 
@@ -124,5 +131,50 @@ struct ParallelHTTP3Script: Sendable, CustomTestStringConvertible {
         if !script.output.isEmpty { #expect(String(decoding: outcome.output, as: UTF8.self) == script.output) }
         #expect(seen.count == script.connectionCount)
         if let closeCode = script.closeCode { #expect(seen.first?.closeCode == closeCode) }
+    }
+
+    private final class Receiver: ParallelHandler {
+        var body: [UInt8] = []
+        func receiveField(_: HTTPFieldView) {}
+        func receiveHead(_: ResponseHead, bytes _: RawSpan) throws(TransferError) -> BodyDisposition { .deliver }
+        func receiveBody(_ bytes: RawSpan) throws(TransferError) { body += [UInt8](copying: bytes) }
+        func receiveTrailer(_: HTTPFieldView) throws(TransferError) {}
+        func flush() throws(TransferError) {}
+    }
+
+    private final class Supply: ParallelSupply {
+        let url: HTTPURL, options: TransferOptions
+        var receivers: [Receiver] = [], failures: [TransferError] = []
+
+        init(_ url: HTTPURL, _ options: TransferOptions) { (self.url, self.options) = (url, options) }
+
+        func nextTransfer() -> ParallelNext {
+            guard receivers.count < 3 else { return .none }
+            receivers.append(Receiver())
+            return .transfer(ParallelTransfer(url, options, handler: receivers.last!))
+        }
+
+        func didEnd(_: ParallelTransfer, failure: TransferError?) -> ParallelVerdict {
+            if let failure { failures.append(failure) }
+            return .done
+        }
+
+        func didAbandon(_: ParallelTransfer) {}
+        func tick(_: ParallelProgress) {}
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: ParallelHTTP3Script.waiting) func anotherStreamInTime(_ script: ParallelHTTP3Script) throws {
+        var serverOptions = ScriptedQUICServer.Options(), options = TransferOptions(), limits = ParallelLimits()
+        serverOptions.streamCount = script.streamCount
+        options.tls.verifies = false
+        options.http3 = .only
+        // (A minute more than the 50 ms that a server gets.)
+        limits.streamAllowance = 60_000_000_000
+        let server = try ScriptedQUICServer(script.connections, options: serverOptions)
+        let supply = try Supply(HTTPURL(parsing: Array("https://127.0.0.1:\(server.port)/".utf8).span.bytes), options)
+        try #require(ParallelClient(Client(), limits)).run(supply)
+        #expect(supply.failures.isEmpty)
+        #expect(supply.receivers.map { String(decoding: $0.body, as: UTF8.self) } == ["a", "b", "c"])
+        #expect(server.stop().count == script.connectionCount)
     }
 }

@@ -160,7 +160,15 @@ and no time that shows, so there's no module of their own.
 - **What came before the end is still read after it**: datagrams, streams, and what a server said right before it left, which refuses what's sent to it then (`sendReady`: the refusal is told once everything was received). A session this end closes is over for this end's reason,
   whatever the server answers.
 - **Sends made within 25 µs of each other go together** (`flushSoon`): the first leaves at once, the next with the shared thread's turn.
-- **A handshake runs on a thread of its own for tasks** (`connectOnThread`), since it's the blocking client's; cancelling shuts its socket down (`HandshakeAbort`), from the moment there is one.
+- **Memory is there while bytes are**: a connection's buffers (TLS' two, the message's, the datagrams') may have none at any time they're empty, and whatever fills one makes room first (`ConnectionMemory.swift`), since receiving into no room reads as the end.
+  A loop lends one set to whoever's turn it is (`SpareBuffers`, Bytes), and so does `Client` between connections it keeps; a connection alone gives a handshake's buffers up at once, so that the next handshake has them, and the rest after five seconds (`rest(at:)`,
+  `QUICSession.restingTime`). Looking whether there's something to send must not take memory again: a connection at rest would never be at rest (it was woken without a pause, a whole core for each). `./footprint` measures each kind against `footprint.tsv`.
+- **A loop lends DEFLATE's coders too** (`WebSocketDeflateCoders`), to peers that agreed to begin each message anew: an encoder for one call, a decoder from a message's first frame to its last, given back before the handler has the message. With history a peer keeps
+  its own two, 66 KB: a server for many should offer `.withoutHistory`.
+- **A loop's peers have a budget together** (`WebSocketBudget`, a sixteenth of the machine's memory for all loops of a process): over it, those that hold the most go, and of several loops only one that holds more than its share of the budget looks for them, among
+  its own. Only peers with more than 64 KB are counted. A message that isn't whole has ten minutes (`messageTimeout`), and the connection says
+  whether there's one, as its first frame may leave nothing in any buffer; one that has been given owes nothing, whatever memory it leaves. Peers are in chunks that never move (`WebSocketPeers`).
+- **A handshake runs on a thread of its own for tasks** (`connectOnThread`), since it's the blocking client's; cancelling shuts its socket down (`HandshakeAbort`), and wakes a connect that polls, TCP's or QUIC's, through the pipe it makes when first polled. Only looking up a name can't be cut short: `getaddrinfo` can't be.
 
 ## The command (`SwurlCommand`)
 

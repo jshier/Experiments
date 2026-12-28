@@ -366,11 +366,6 @@ struct Catalog: Sendable {
         return try body(names.span.bytes.extracting(record.name..<(record.name + Int(record.nameCount))))
     }
 
-    /// Whether an entry's path is `bytes`.
-    func pathEquals(_ index: Int, _ bytes: RawSpan) -> Bool {
-        withPath(index) { path in path.bytesEqual(bytes) }
-    }
-
     func linkTarget(_ index: Int) -> String? { linkTarget(records[index]) }
 
     func linkTarget(_ record: EntryRecord) -> String? {

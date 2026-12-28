@@ -280,27 +280,16 @@ public struct PPMd7zDecoder: ~Copyable {
         }
     }
 
-    /// Moves what's left of the staging area to its start once half is read (or it's full and some is read), then
-    /// stages as much of `input` as fits.
+    /// Stages `input` (``InputStaging``).
     ///
     /// - Returns: The bytes of `input` staged.
     mutating func stage(_ input: RawSpan) -> Int {
-        // Unsafe: the staging area's start, which the decoder owns for its life.
-        let base = unsafe staging.base
-        if position >= Self.stagingCapacity / 2 || (input.byteCount > 0 && position > 0 && stagingData == Self.stagingCapacity) {
-            // Unsafe: a move within the staging area. Safe: `position..<stagingData` is staged.
-            unsafe base.copyMemory(from: base + position, byteCount: stagingData &- position)
-            stagingData &-= position
-            position = 0
-        }
-        let count = min(input.byteCount, Self.stagingCapacity &- stagingData)
-        guard count > 0 else { return 0 }
-        input.extracting(first: count).withUnsafeBytes { bytes in
-            // Unsafe: copying into the staging area. Safe: `count` bytes fit before its capacity.
-            unsafe (base + stagingData).copyMemory(from: bytes.baseAddress!, byteCount: count)
-        }
-        stagingData &+= count
-        return count
+        // Unsafe: the staging area. Safe: it has `stagingCapacity` bytes, and `stagingData` of them are staged. (No slack: the reader stops at the count it's given.)
+        let (taken, moved) = unsafe InputStaging.stage(
+            input, position: position, in: staging.base, count: &stagingData, capacity: Self.stagingCapacity, slack: 0
+        )
+        position &-= moved
+        return taken
     }
 }
 

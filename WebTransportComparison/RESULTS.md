@@ -2,6 +2,23 @@
 
 `./compare`; what's measured, by whom, and what the system does to it: `README.md`. CPU, instructions, and cycles are the client's, for one unit of work: a session, a trip, a stream, a KB, a datagram.
 
+## 2026-12-28: with Rust 1.101 and current packages (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4.6)
+
+`./compare` again, versions as below but for Rust 1.101.0 (1.100.1), tokio 1.55.1, and quic-go 0.67.0. **No place changes**: one of our two clients has the best rate in every row but sessions, and the least CPU in all. 263 of 357 figures (rates, CPU, instructions) are within 12%.
+
+- **The clients on quinn** show 13 to 21% fewer instructions where packets are small (a datagram there and back 166 K -> 138 K). It isn't the compiler or their packages: the programs of the 27th, run today in turn with the new ones, need 137 K too.
+  What differed on that evening wasn't looked into.
+- **By the clock most rows move by up to 20% between two such runs**, and those of whoever sends through a socket that isn't connected by more, up and down (webtransport-go's CPU for downloads +59%, wtransport's twice as much with a fifth fewer instructions,
+  as it is on efficiency cores).
+- The best of ours: downloads 343 MB/s for tasks (301), 32 B there and back 13,128 a second (14,123).
+
+## 2026-12-27, 16:40: ours after its memory was cut (the same machine)
+
+Our client before (`5d5003c`) and after, one run each against web-transport-quinn's server, three rounds, the best told. The blocking client: download on one stream 348 -> 345 MB/s, on 100 streams 311 -> 335, 1 KB echoed on 100 streams at a time 22,170 -> 22,774 a second,
+datagrams received 239,005 -> 234,275 a second, a trip on one stream 78.5 -> 69.0 µs, uploads 34 -> 33 to 35 MB/s: the same within what runs differ by. An idle session takes 104 KB instead of 280 (`swurl/RESULTS.md`).
+
+Until it was found, acknowledging every finished stream at once cost 20% of the rate with 100 streams at a time, and four to five times the `sendto` calls. Now it's done only where something is owed and the path's least round trip is 2 ms or more.
+
 ## 2026-12-27: everyone, for the first time (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 3)
 
 web-transport-quinn 0.15.1 (rind) and wtransport 0.7.2 (ring) on quinn, the faster of tokio's runtimes told; webtransport-go 0.14.0, go1.27.5; @fails-components/webtransport 1.6.14 on Node 26.15.1; Chrome 159. Two rounds, the best told; nothing else of ours running.

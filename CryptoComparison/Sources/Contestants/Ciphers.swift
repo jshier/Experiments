@@ -36,7 +36,7 @@ public final class AESCTRContest: @unchecked Sendable {
         ivBytes = seededBytes(12, seed: 43) + [0, 0, 0, 0]
         iv = Buffer(ivBytes)
         aes = BytesCrypto.AES(key: key.span(keyBits / 8))
-        _ = CCryptoBoringSSL_AES_set_encrypt_key(key.typed, UInt32(keyBits), &boringKey)
+        _ = AES_set_encrypt_key(key.typed, UInt32(keyBits), &boringKey)
         swiftCryptoKey = Crypto.SymmetricKey(data: keyBytes)
         swiftCryptoNonce = try! Crypto.AES._CTR.Nonce(nonceBytes: ivBytes)
         output = Buffer(count: size)
@@ -67,7 +67,7 @@ public final class AESCTRContest: @unchecked Sendable {
             // earlier "Malloc 2"), harness work the others don't pay.
             boringCounter.base.copyMemory(from: iv.base, byteCount: 16)
             var used: UInt32 = 0
-            CCryptoBoringSSL_AES_ctr128_encrypt(message.typed, output.typed, size, &boringKey, boringCounter.typed, boringStream.typed, &used)
+            AES_ctr128_encrypt(message.typed, output.typed, size, &boringKey, boringCounter.typed, boringStream.typed, &used)
         case .swiftCrypto:
             let ciphertext = try! Crypto.AES._CTR.encrypt(messageData, using: swiftCryptoKey, nonce: swiftCryptoNonce)
             ciphertext.withUnsafeBytes { output.pointer.copyMemory(from: $0) }
@@ -95,10 +95,10 @@ public enum AEADAlgorithm: String, CaseIterable, Sendable {
 
     var boringAEAD: OpaquePointer {
         switch self {
-        case .aes128GCM: CCryptoBoringSSL_EVP_aead_aes_128_gcm()
-        case .aes192GCM: CCryptoBoringSSL_EVP_aead_aes_192_gcm()
-        case .aes256GCM: CCryptoBoringSSL_EVP_aead_aes_256_gcm()
-        case .chaCha20Poly1305: CCryptoBoringSSL_EVP_aead_chacha20_poly1305()
+        case .aes128GCM: EVP_aead_aes_128_gcm()
+        case .aes192GCM: EVP_aead_aes_192_gcm()
+        case .aes256GCM: EVP_aead_aes_256_gcm()
+        case .chaCha20Poly1305: EVP_aead_chacha20_poly1305()
         }
     }
 }
@@ -146,7 +146,7 @@ public final class AEADContest: @unchecked Sendable {
         let key = keyBytes
         aesGCM = BytesCrypto.AESGCM(key: key.span.bytes)
         chaCha = BytesCrypto.ChaCha20Poly1305(key: seededBytes(32, seed: 53).span.bytes)
-        boring = key.withUnsafeBufferPointer { CCryptoBoringSSL_EVP_AEAD_CTX_new(algorithm.boringAEAD, $0.baseAddress, $0.count, 16)! }
+        boring = key.withUnsafeBufferPointer { EVP_AEAD_CTX_new(algorithm.boringAEAD, $0.baseAddress, $0.count, 16)! }
         cryptoKitKey = CryptoKit.SymmetricKey(data: keyBytes)
         swiftCryptoKey = Crypto.SymmetricKey(data: keyBytes)
         work = Buffer(count: size + 16)
@@ -154,7 +154,7 @@ public final class AEADContest: @unchecked Sendable {
         sealed = Buffer(count: size + 16)
         var length = 0
         let plain = Buffer(plaintext, capacity: max(size, 1))
-        precondition(CCryptoBoringSSL_EVP_AEAD_CTX_seal(
+        precondition(EVP_AEAD_CTX_seal(
             boring, sealed.typed, &length, size + 16, nonce.typed, 12, plain.typed, size, aad.typed, aadSize
         ) == 1)
         let all = sealed.bytes(size + 16)
@@ -163,7 +163,7 @@ public final class AEADContest: @unchecked Sendable {
         sealedTagData = Data(sealedTag)
     }
 
-    deinit { CCryptoBoringSSL_EVP_AEAD_CTX_free(boring) }
+    deinit { EVP_AEAD_CTX_free(boring) }
 
     /// The ciphertext and tag a seal wrote (`work` for in-place sealing; the tag in `tag`).
     public var sealedOutput: [UInt8] { work.bytes(size) + tag.bytes(16) }
@@ -203,7 +203,7 @@ public final class AEADContest: @unchecked Sendable {
     @inline(never)
     private func sealWithBoringSSL() -> UInt8 {
         var length = 0
-        _ = CCryptoBoringSSL_EVP_AEAD_CTX_seal(boring, work.typed, &length, size + 16, nonce.typed, 12, work.typed, size, aad.typed, aadSize)
+        _ = EVP_AEAD_CTX_seal(boring, work.typed, &length, size + 16, nonce.typed, 12, work.typed, size, aad.typed, aadSize)
         UnsafeMutableRawBufferPointer(rebasing: tag.pointer[0..<16]).copyMemory(from: UnsafeRawBufferPointer(rebasing: work.pointer[size..<(size + 16)]))
         return tag.first
     }
@@ -274,7 +274,7 @@ public final class AEADContest: @unchecked Sendable {
     @inline(never)
     private func openWithBoringSSL() -> UInt8 {
         var length = 0
-        return CCryptoBoringSSL_EVP_AEAD_CTX_open(boring, work.typed, &length, size, nonce.typed, 12, work.typed, size + 16, aad.typed, aadSize) == 1 ? 1 : 0
+        return EVP_AEAD_CTX_open(boring, work.typed, &length, size, nonce.typed, 12, work.typed, size + 16, aad.typed, aadSize) == 1 ? 1 : 0
     }
 
     @inline(never)
@@ -367,10 +367,10 @@ public final class AESCBCContest: @unchecked Sendable {
         // Encrypted where it lies.
         ciphertext.base.copyMemory(from: plaintext, byteCount: size)
         var encryptionKey = AES_KEY()
-        _ = CCryptoBoringSSL_AES_set_encrypt_key(key.typed, UInt32(keyBits), &encryptionKey)
+        _ = AES_set_encrypt_key(key.typed, UInt32(keyBits), &encryptionKey)
         boringIV.base.copyMemory(from: iv.base, byteCount: 16)
-        CCryptoBoringSSL_AES_cbc_encrypt(ciphertext.typed, ciphertext.typed, size, &encryptionKey, boringIV.typed, AES_ENCRYPT)
-        _ = CCryptoBoringSSL_AES_set_decrypt_key(key.typed, UInt32(keyBits), &boringKey)
+        AES_cbc_encrypt(ciphertext.typed, ciphertext.typed, size, &encryptionKey, boringIV.typed, AES_ENCRYPT)
+        _ = AES_set_decrypt_key(key.typed, UInt32(keyBits), &boringKey)
         decryptor = BytesCrypto.AES.CBCDecryptor(key: key.span(keyBits / 8), iv: iv.span(16))
         var cryptor: CCCryptorRef?
         precondition(CCCryptorCreateWithMode(
@@ -400,7 +400,7 @@ public final class AESCBCContest: @unchecked Sendable {
             _ = CCCryptorUpdate(cryptor, ciphertext.base, size, output.base, size, &moved)
         case .boringSSL:
             boringIV.base.copyMemory(from: iv.base, byteCount: 16)
-            CCryptoBoringSSL_AES_cbc_encrypt(ciphertext.typed, output.typed, size, &boringKey, boringIV.typed, AES_DECRYPT)
+            AES_cbc_encrypt(ciphertext.typed, output.typed, size, &boringKey, boringIV.typed, AES_DECRYPT)
         case .cryptoKit, .security, .swiftCrypto:
             preconditionFailure("no AES-CBC of whole blocks")
         }
@@ -430,7 +430,7 @@ public final class HeaderProtectionContest: @unchecked Sendable {
             key: key.span(byteCount), suite: !isAES ? .chaCha20Poly1305SHA256 : byteCount == 16 ? .aes128GCMSHA256 : .aes256GCMSHA384
         )
         if isAES {
-            _ = CCryptoBoringSSL_AES_set_encrypt_key(key.typed, UInt32(8 * byteCount), &boringKey)
+            _ = AES_set_encrypt_key(key.typed, UInt32(8 * byteCount), &boringKey)
             precondition(CCCryptorCreateWithMode(
                 CCOperation(kCCEncrypt), CCMode(kCCModeECB), CCAlgorithm(kCCAlgorithmAES), CCPadding(ccNoPadding), nil, key.base, byteCount, nil, 0, 0,
                 0, &cryptor
@@ -457,11 +457,11 @@ public final class HeaderProtectionContest: @unchecked Sendable {
         case .boringSSL:
             // As BoringSSL's own QUIC code does: one block, or five zeros encrypted from the sample's counter and nonce.
             if isAES {
-                CCryptoBoringSSL_AES_encrypt(sample.typed, scratch.typed, &boringKey)
+                AES_encrypt(sample.typed, scratch.typed, &boringKey)
                 output.base.copyMemory(from: scratch.base, byteCount: 5)
             } else {
                 let counter = UInt32(littleEndian: sample.base.load(as: UInt32.self))
-                CCryptoBoringSSL_CRYPTO_chacha_20(output.typed, zeros.typed, 5, key.typed, sample.typed + 4, counter)
+                CRYPTO_chacha_20(output.typed, zeros.typed, 5, key.typed, sample.typed + 4, counter)
             }
         case .cryptoKit, .security, .swiftCrypto:
             preconditionFailure("no header protection")
@@ -505,7 +505,7 @@ public final class ScryptContest: @unchecked Sendable {
                 lanes: lanes, scratch: &room, into: &out
             )
         case .boringSSL:
-            precondition(CCryptoBoringSSL_EVP_PBE_scrypt(
+            precondition(EVP_PBE_scrypt(
                 passwordBuffer.base.assumingMemoryBound(to: CChar.self), password.count, saltBuffer.typed, salt.count, UInt64(cost), 8,
                 UInt64(parallelism), 1 << 31, output.typed, 32
             ) == 1)

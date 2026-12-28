@@ -42,7 +42,7 @@ struct CabReading: ArchiveReading {
         let result = try await rethrowingAsync(as: { ArchiveError.cabinet($0) }) { () throws(CabinetError) in
             try await archive.extract(into: destination, options: cabinetOptions)
         }
-        var summary = ArchiveSummary(report: result.report, failures: result.failures.map { ArchiveFailure(path: $0.path.string, error: .cabinet($0.error)) })
+        var summary = ArchiveSummary(result) { .cabinet($0) }
         summary.unmatched = chosen?.unmatched ?? []
         return summary
     }

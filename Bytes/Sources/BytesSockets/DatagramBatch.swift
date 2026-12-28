@@ -1,3 +1,4 @@
+public import Bytes
 public import Darwin
 
 /// Room for a batch of datagrams, and the calls that move them all at once.
@@ -8,6 +9,9 @@ public import Darwin
 ///
 /// It starts with room for a few, which a small exchange never fills, and grows while batches come full.
 /// What a slot has stays there: a datagram written where one like it was needs only what differs.
+///
+/// One that's seldom used, of many, can do without its memory meanwhile: ``giveMemory(to:)``, ``releaseMemory()``. Whatever needs room again takes some itself, unless
+/// ``takeMemory(from:)`` did.
 @safe
 public struct DatagramBatch: ~Copyable {
     /// XNU's `struct msghdr_x`: a `msghdr`, and the size of the datagram received.
@@ -31,8 +35,11 @@ public struct DatagramBatch: ~Copyable {
 
     /// The most datagrams, however full the batches come.
     public let maximumCapacity: Int
+    private let initialCapacity: Int
     /// The most datagrams now.
     @export(implementation) public internal(set) var capacity: Int
+    /// The slots there are: ``capacity``, or 0 without memory.
+    @export(implementation) var slotCount: Int
     /// The most bytes of one.
     public let slotByteCount: Int
     /// The datagrams there are: received and not taken, or written and not sent.
@@ -42,11 +49,15 @@ public struct DatagramBatch: ~Copyable {
     /// Whether the last ``receive(from:)`` left nothing behind, so that another would find only what came since.
     public private(set) var isDrained = false
 
+    /// All of it in one: the headers, the vectors, the room for times, and the slots, by the pointers below. (A buffer of no bytes, as far as it knows. What every call
+    /// uses comes first: with the slots before it, a few small datagrams would use the block's last page besides its first.)
+    private var memory: ByteBuffer
     @export(implementation) var bytes: UnsafeMutableRawPointer
     @export(implementation) var headers: UnsafeMutablePointer<Header>
     @export(implementation) var vectors: UnsafeMutablePointer<iovec>
-    /// Each slot's room for the time its datagram came, or nothing.
-    private var controls: UnsafeMutableRawPointer?
+    /// Each slot's room for the time its datagram came, if that's asked for.
+    private var controls: UnsafeMutableRawPointer
+    private let receivesTimes: Bool
     /// The room for it: a `cmsghdr` and 8 bytes, aligned.
     @export(implementation) static var controlByteCount: Int { 32 }
     private var receiveAll: Call?
@@ -61,44 +72,94 @@ public struct DatagramBatch: ~Copyable {
     public init(capacity: Int, maximumCapacity: Int, slotByteCount: Int, receivesTimes: Bool = false, usesBatches: Bool = true) {
         precondition(capacity > 0 && maximumCapacity >= capacity && slotByteCount > 0, "Room for a datagram")
         self.capacity = capacity
+        initialCapacity = capacity
         self.maximumCapacity = maximumCapacity
         self.slotByteCount = slotByteCount
-        unsafe (bytes, headers, vectors) = Self.allocate(capacity, slotByteCount)
-        unsafe controls = receivesTimes ? Self.allocateControls(capacity) : nil
+        self.receivesTimes = receivesTimes
+        memory = ByteBuffer(capacity: Self.memoryByteCount(capacity, slotByteCount, receivesTimes))
+        slotCount = capacity
+        unsafe (bytes, headers, vectors, controls) = Self.layOut(memory, capacity, slotByteCount, receivesTimes)
         unsafe receiveAll = usesBatches ? Self.receiveCall : nil
         unsafe sendAll = usesBatches ? Self.sendCall : nil
     }
 
-    deinit {
-        unsafe Self.deallocate(bytes, headers, vectors)
-        unsafe controls?.deallocate()
+    /// Where the slots begin: after what goes with them, aligned to 64 bytes.
+    private static func slotsOffset(_ count: Int, _ receivesTimes: Bool) -> Int {
+        // (Unsafe by name only: the size of a type that is.)
+        let each = unsafe MemoryLayout<Header>.stride &+ MemoryLayout<iovec>.stride &+ (receivesTimes ? controlByteCount : 0)
+        return (count &* each &+ 63) & ~63
     }
 
-    private static func allocateControls(_ count: Int) -> UnsafeMutableRawPointer {
-        // Unsafe: memory by its address, which the caller frees. Safe: set to zeros here.
-        let controls = UnsafeMutableRawPointer.allocate(byteCount: count &* controlByteCount, alignment: 16)
-        unsafe controls.initializeMemory(as: UInt8.self, repeating: 0, count: count &* controlByteCount)
-        return unsafe controls
+    private static func memoryByteCount(_ count: Int, _ slotByteCount: Int, _ receivesTimes: Bool) -> Int {
+        slotsOffset(count, receivesTimes) &+ count &* slotByteCount
     }
 
-    private static func allocate(
-        _ count: Int, _ slotByteCount: Int
-    ) -> (UnsafeMutableRawPointer, UnsafeMutablePointer<Header>, UnsafeMutablePointer<iovec>) {
-        // Unsafe: memory by its address, which the caller frees. Safe: every header and vector is set here, a vector to its slot's `slotByteCount` bytes.
-        let bytes = UnsafeMutableRawPointer.allocate(byteCount: count &* slotByteCount, alignment: 64)
-        let headers = UnsafeMutablePointer<Header>.allocate(capacity: count), vectors = UnsafeMutablePointer<iovec>.allocate(capacity: count)
+    /// Makes `memory`, whatever was in it, slots and what goes with them.
+    private static func layOut(
+        _ memory: borrowing ByteBuffer, _ count: Int, _ slotByteCount: Int, _ receivesTimes: Bool
+    ) -> (UnsafeMutableRawPointer, UnsafeMutablePointer<Header>, UnsafeMutablePointer<iovec>, UnsafeMutableRawPointer) {
+        // Unsafe: memory by its address. Safe: the buffer has `memoryByteCount` bytes or more, which don't move while it isn't grown, and the batch, which has it,
+        // uses them only as laid out here: `count` headers and vectors, all set here, a vector to its slot's bytes, the times' room (which the kernel sets before it's
+        // read), and the slots. A header has 48 bytes and a vector 16, so the room begins at a multiple of 16, and has 32 bytes for each.
+        let start = unsafe memory._storage.baseAddress!
+        let bytes = unsafe start + slotsOffset(count, receivesTimes)
+        let headers = unsafe start.bindMemory(to: Header.self, capacity: count)
+        let vectors = unsafe UnsafeMutableRawPointer(headers + count).bindMemory(to: iovec.self, capacity: count)
+        let controls = unsafe UnsafeMutableRawPointer(vectors + count)
         for index in 0..<count {
             unsafe (vectors + index).initialize(to: iovec(iov_base: bytes + index &* slotByteCount, iov_len: slotByteCount))
             unsafe (headers + index).initialize(to: Header(vector: vectors + index, vectorCount: 1))
         }
-        return unsafe (bytes, headers, vectors)
+        return unsafe (bytes, headers, vectors, controls)
     }
 
-    private static func deallocate(_ bytes: UnsafeMutableRawPointer, _ headers: UnsafeMutablePointer<Header>, _ vectors: UnsafeMutablePointer<iovec>) {
-        // Unsafe: frees what `allocate` made. Safe: only its owner has it, which ends or takes new memory.
-        unsafe bytes.deallocate()
-        unsafe headers.deallocate()
-        unsafe vectors.deallocate()
+    /// Has the slots in memory of its own, or lent, which is empty and large enough.
+    private mutating func use(_ memory: consuming ByteBuffer) {
+        self.memory = memory
+        slotCount = capacity
+        unsafe (bytes, headers, vectors, controls) = Self.layOut(self.memory, capacity, slotByteCount, receivesTimes)
+    }
+
+    /// Room of its own, where there's none.
+    @usableFromInline @inline(never)
+    mutating func makeRoom() {
+        use(ByteBuffer(capacity: Self.memoryByteCount(capacity, slotByteCount, receivesTimes)))
+    }
+
+    // MARK: Lending
+
+    /// Whether it has memory: it does, but after ``giveMemory(to:)``.
+    public var hasMemory: Bool { slotCount > 0 }
+
+    /// Gives its memory to `spares`, if no datagram is in it, received or waiting. What ``fillSlots(_:)`` wrote is gone then. `errno` stays as it is.
+    ///
+    /// - Returns: Whether it has none now.
+    @discardableResult
+    public mutating func giveMemory(to spares: inout SpareBuffers) -> Bool {
+        guard isEmpty else { return false }
+        // (From the first slot on: there may be fewer than those that were taken.)
+        pending = 0..<0
+        slotCount = 0
+        // (What it takes next is that large already.)
+        if wasFull { capacity = min(capacity &* 4, maximumCapacity) }
+        wasFull = false
+        return spares.give(&memory)
+    }
+
+    /// Frees its memory, if no datagram is in it: for one that hasn't been used for a while. What comes next finds as much room as in a new one.
+    public mutating func releaseMemory() {
+        guard isEmpty, slotCount > 0 else { return }
+        pending = 0..<0
+        slotCount = 0
+        wasFull = false
+        capacity = initialCapacity
+        memory = ByteBuffer(capacity: 0)
+    }
+
+    /// Takes memory from `spares`, if it has none: before it receives, or a datagram is written.
+    public mutating func takeMemory(from spares: inout SpareBuffers) {
+        guard slotCount == 0 else { return }
+        use(spares.take(Self.memoryByteCount(capacity, slotByteCount, receivesTimes)))
     }
 
     private static func systemCall(_ name: StaticString) -> Call? {
@@ -117,12 +178,10 @@ public struct DatagramBatch: ~Copyable {
         pending = 0..<0
         guard wasFull, capacity < maximumCapacity else { return }
         wasFull = false
-        unsafe Self.deallocate(bytes, headers, vectors)
         capacity = min(capacity &* 4, maximumCapacity)
-        unsafe (bytes, headers, vectors) = Self.allocate(capacity, slotByteCount)
-        guard let old = unsafe controls else { return }
-        unsafe old.deallocate()
-        unsafe controls = Self.allocateControls(capacity)
+        // (The old goes first.)
+        memory = ByteBuffer(capacity: 0)
+        makeRoom()
     }
 
     // MARK: Receiving
@@ -133,7 +192,8 @@ public struct DatagramBatch: ~Copyable {
     public mutating func receive(from descriptor: Int32) -> Int {
         removeAll()
         isDrained = false
-        if let controls = unsafe controls {
+        if slotCount == 0 { makeRoom() }
+        if receivesTimes {
             // Unsafe: each header is given its slot's room again, whose size the kernel overwrote. Safe: there's one for each.
             for index in 0..<capacity {
                 unsafe headers[index].control = controls + index &* Self.controlByteCount
@@ -213,6 +273,7 @@ public struct DatagramBatch: ~Copyable {
     /// - Precondition: ``isEmpty`` is true, and there won't be more room than now (``maximumCapacity``).
     public mutating func fillSlots(_ body: (inout MutableRawSpan) -> Void) {
         precondition(isEmpty && capacity == maximumCapacity, "Slots that stay")
+        if slotCount == 0 { makeRoom() }
         for index in 0..<capacity {
             // Unsafe: a span of a slot. Safe: it has `slotByteCount` bytes, and this value is held exclusively.
             var room = unsafe MutableRawSpan(_unsafeStart: bytes + index &* slotByteCount, byteCount: slotByteCount)
@@ -227,7 +288,11 @@ public struct DatagramBatch: ~Copyable {
     @inlinable
     public mutating func append(_ body: (inout MutableRawSpan) -> Int) -> Bool {
         let index = pending.upperBound
-        precondition(index < capacity, "No room for a datagram")
+        // (Without memory there's no slot at all: the test costs nothing that wasn't there.)
+        if index >= slotCount {
+            precondition(slotCount == 0, "No room for a datagram")
+            makeRoom()
+        }
         // Unsafe: a span of a slot. Safe: it has `slotByteCount` bytes, and this value is held exclusively.
         var room = unsafe MutableRawSpan(_unsafeStart: bytes + index &* slotByteCount, byteCount: slotByteCount)
         let count = body(&room)

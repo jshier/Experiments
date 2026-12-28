@@ -17,12 +17,12 @@ func packageBenchmarks() {
             // No spaces: these rows have malloc thresholds (package-benchmark#373).
             "Package-\(name)",
             configuration: .init(
-                metrics: [.wallClock, .instructions, .mallocCountTotal], warmupIterations: 1, scalingFactor: .one, maxDuration: .seconds(1), maxIterations: 10,
+                metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal], warmupIterations: 1, scalingFactor: .one, maxDuration: .seconds(1), maxIterations: 10,
                 thresholds: [.mallocCountTotal: BenchmarkThresholds(relative: [.p90: 2])],
                 teardown: { try FileManager.default.removeItem(at: output) }
             )
         ) { (benchmark: Benchmark) async throws in
-            let archive = try Archive.open(FilePath(path.path))
+            let archive = try await Archive.open(at: FilePath(path.path))
             defer { archive.close() }
             // One writer and one decoder: the counts then don't depend on the machine or on who wakes first.
             var options = ArchiveOptions()

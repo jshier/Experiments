@@ -22,7 +22,7 @@ public struct CatalogBatch: Sendable, RandomAccessCollection {
 
     /// The entries `range` of `catalog`, as a feed would have published them (a tree built a batch at a time from a
     /// whole catalog: tests and benchmarks).
-    package init(_ catalog: ArchiveCatalog, range: Range<Int>) {
+    public init(_ catalog: ArchiveCatalog, range: Range<Int>) {
         var rows = ArchiveCatalog(sharing: catalog.arena)
         rows.archiveID = catalog.archiveID
         rows.reserveCapacity(range.count)
@@ -86,12 +86,6 @@ public final class CatalogFeed: Sendable {
     /// Entries published so far (taken or not).
     public var entryCount: Int {
         state.withLock(\.entryCount)
-    }
-
-    /// How far the walk has read, 0…1, where something measures it: the published entries' share of
-    /// ``expectedSize`` isn't one (sizes are entries', not the stream's), so `nil` until a format counts its stream.
-    public var fractionRead: Double? {
-        nil
     }
 
     /// The decoded total the walk reads, where the format states it without decoding: an `.aea`'s (its root header's

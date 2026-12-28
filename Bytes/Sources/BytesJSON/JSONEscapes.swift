@@ -15,6 +15,25 @@ internal import Bytes
         }
     }
 
+    /// The string from `start` to `end`, its escapes replaced. The escapes have been checked.
+    @inline(never)
+    static func string(in text: RawSpan, from start: Int, to end: Int) -> String {
+        let capacity = end &- start &+ slack
+        // (Not `withUnescaped`, whose closure isn't specialized here: a quarter of the time of a text with many. And a temporary allocation of more than 1,024 bytes is the heap's,
+        // so a long string is written in its own.)
+        guard capacity <= 1024 else {
+            // Unsafe: writes through a pointer. Safe: into the room that `unescape` asks for, and it says how much it wrote.
+            return String(unsafeUninitializedCapacity: capacity) { room in
+                unsafe unescape(text, from: start, to: end, into: UnsafeMutableRawPointer(room.baseAddress.unsafelyUnwrapped))
+            }
+        }
+        return withUnsafeTemporaryAllocation(byteCount: 1024, alignment: 16) { room in
+            // Unsafe: as above, and a span over what was written. Safe: it has the room, and nothing keeps the span. (Whole characters of a valid text, and scalars' own.)
+            let place = unsafe room.baseAddress.unsafelyUnwrapped, count = unsafe unescape(text, from: start, to: end, into: place)
+            return unsafe RawSpan(_unsafeStart: UnsafeRawPointer(place), byteCount: count).string(isASCII: false)
+        }
+    }
+
     /// Writes the bytes from `start` to `end` with their escapes replaced; returns how many there are, never more than there were.
     ///
     /// - Precondition: Unsafe: `room` has the string's count and ``slack``. The escapes have been checked.

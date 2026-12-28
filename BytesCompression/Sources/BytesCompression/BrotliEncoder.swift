@@ -48,7 +48,7 @@ public struct BrotliEncoder: ~Copyable {
     private var fragment = BrotliFragmentEncoder()
     /// Whether ``compressAll(_:into:)`` at quality 1 takes the fragment encoder (on by default); tests and size
     /// reports turn it off to reach the engine's one-shot.
-    package var allowsFragments = true
+    public var allowsFragments = true
 
     /// Input room in the streaming window beyond the history.
     static var area: Int { 256 << 10 }
@@ -539,29 +539,6 @@ struct BrotliMatcher {
         return (key, head)
     }
 
-    /// The best match at `position`: the last distances first, then the hash bucket's positions. Inserts
-    /// `position` into its bucket.
-    ///
-    /// Two functions behind it, one per table, each inlined into its own copy of the parse: one function
-    /// covering both, with `single` a constant at each call, was left out of line at both calls of the
-    /// buckets' parse (after the one-entry table's search grew), which cost quality 5 2–8% more
-    /// instructions (x-ray 146 → 156 ms).
-    ///
-    /// - Parameters:
-    ///   - statistics: Accumulates what the tags rule out, to choose `filterByTags` for the next meta-block.
-    ///   - single: Whether the table has one entry per bucket (qualities 1 and 2); a constant at each call.
-    @inline(__always)
-    func findMatch(
-        _ buffer: RawSpan, _ position: Int, maxLength: Int, maxDistance: Int, origin: Int,
-        _ buckets: inout MutableSpan<UInt32>, _ counts: inout MutableSpan<UInt32>, _ tags: inout MutableSpan<UInt8>,
-        _ statistics: inout TagStatistics, single: Bool
-    ) -> (length: Int, distance: Int, score: Int) {
-        if single {
-            return findSingleMatch(buffer, position, maxLength: maxLength, maxDistance: maxDistance, origin: origin, &buckets)
-        }
-        return findBucketMatch(buffer, position, maxLength: maxLength, maxDistance: maxDistance, origin: origin, &buckets, &counts, &tags, &statistics)
-    }
-
     /// The best match at the last distances: the first `checks` of them.
     @inline(__always)
     func lastDistanceMatch(_ buffer: RawSpan, _ position: Int, maxLength: Int, maxDistance: Int, checks: Int) -> (length: Int, distance: Int, score: Int) {
@@ -584,8 +561,12 @@ struct BrotliMatcher {
         return best
     }
 
-    /// ``findMatch(_:_:maxLength:maxDistance:origin:_:_:_:_:single:)`` for the one-entry table: the last
-    /// distance, then the bucket's position (``singleHashLength`` bytes hashed and compared).
+    /// The best match at `position` with the one-entry table: the last distance, then the bucket's position
+    /// (``singleHashLength`` bytes hashed and compared). Inserts `position` into its bucket.
+    ///
+    /// One function for this and ``findBucketMatch(_:_:maxLength:maxDistance:origin:_:_:_:_:)``, with the table's kind a
+    /// constant at each call, was left out of line at both calls of the buckets' parse, which cost quality 5 2–8% more
+    /// instructions (x-ray 146 → 156 ms).
     @inline(always)
     func findSingleMatch(
         _ buffer: RawSpan, _ position: Int, maxLength: Int, maxDistance: Int, origin: Int, _ buckets: inout MutableSpan<UInt32>
@@ -610,7 +591,10 @@ struct BrotliMatcher {
         return best
     }
 
-    /// ``findMatch(_:_:maxLength:maxDistance:origin:_:_:_:_:single:)`` for buckets of several entries.
+    /// The best match at `position` with buckets of several entries: the last distances first, then the bucket's
+    /// positions. Inserts `position` into its bucket.
+    ///
+    /// - Parameter statistics: Accumulates what the tags rule out, to choose `filterByTags` for the next meta-block.
     @inline(always)
     func findBucketMatch(
         _ buffer: RawSpan, _ position: Int, maxLength: Int, maxDistance: Int, origin: Int,

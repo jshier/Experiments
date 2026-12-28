@@ -237,7 +237,7 @@ struct WebSocketReceivingTests {
 
     @Test func `frames that carry nothing are counted`() {
         var options = WebSocketOptions()
-        options.idleFrameAllowance = 10
+        options.maximumIdleFrameCount = 10
         for idle in [frame(0x89), frame(0x8A, Self.hello), frame(0x00)] {
             let start = frame(0x02, [1]), ten = Array(repeatElement(idle, count: 10).joined())
             #expect(receive(start + ten, options: options).error == nil)
@@ -254,7 +254,7 @@ struct WebSocketReceivingTests {
     /// Ten a second, whether the time is told once or every few milliseconds, and nothing saved up.
     @Test func `time earns them back`() {
         var options = WebSocketOptions()
-        options.idleFrameAllowance = 10
+        options.maximumIdleFrameCount = 10
         let ping = frame(0x89), ten = Array(repeatElement(ping, count: 10).joined()), start = ContinuousClock.now
         /// How many pings are accepted after ten, and the time as `steps` tell it.
         func accepted(_ steps: [Duration]) -> Int {
@@ -288,7 +288,7 @@ struct WebSocketReceivingTests {
     /// Short messages earn what long ones do; pongs that were asked for cost nothing, and only those.
     @Test func `what isn't idle`() throws {
         var options = WebSocketOptions()
-        options.idleFrameAllowance = 10
+        options.maximumIdleFrameCount = 10
         // 32 bytes twice for each pong.
         let short = frame(0x81, [UInt8](repeating: 0x61, count: 32)), idle = frame(0x8A)
         let ten = Array(repeatElement(idle, count: 10).joined())
@@ -310,7 +310,7 @@ struct WebSocketReceivingTests {
 
     @Test func `empty messages are messages`() {
         var options = WebSocketOptions()
-        options.idleFrameAllowance = 10
+        options.maximumIdleFrameCount = 10
         #expect(receive(Array(repeatElement(frame(0x81), count: 100).joined()), options: options).error == nil)
     }
 
@@ -386,6 +386,45 @@ struct WebSocketReceivingTests {
             let result = try run(first: step, step: step)
             #expect(result.items == expected && result.parts == 7)
         }
+    }
+
+    /// No bytes at all: the longest header is awaited where frames are kept whole, whether or not a message came before, and nothing changes; after a Close nothing is, and after
+    /// an error it's thrown again.
+    @Test(arguments: [WebSocketRole.client, .server], [false, true]) func `nothing left`(role: WebSocketRole, keepsFramesWhole: Bool) throws {
+        let mask = role == .server ? testKey : nil
+        var options = WebSocketOptions()
+        options.keepsFramesWhole = keepsFramesWhole
+        let awaited = keepsFramesWhole ? role == .server ? 14 : 10 : 0
+        /// Whether the connection asks for more, having been given nothing (`receive` gives it nothing only after something).
+        func needsMore(_ connection: inout WebSocketConnection) throws(WebSocketError) -> Bool {
+            var none: [UInt8] = []
+            if role == .client {
+                var bytes = none.span.bytes
+                if case .needsMore = try connection.next(in: &bytes) { return true }
+            } else {
+                var span = none.mutableSpan
+                var bytes = span.mutableBytes
+                if case .needsMore = try connection.next(in: &bytes) { return true }
+            }
+            return false
+        }
+        var connection = WebSocketConnection(role: role, options: options)
+        for _ in 0..<2 {
+            #expect(try needsMore(&connection))
+            #expect(connection.awaitedByteCount == awaited)
+            #expect(receive(frame(0x81, Self.hello, mask: mask), by: &connection).items == [.message(.text, Self.hello, isCompressed: false)])
+            #expect(connection.awaitedByteCount == awaited)
+        }
+        #expect(receive(frame(0x88, [], mask: mask), by: &connection).items == [.close(nil, [])])
+        #expect(try needsMore(&connection))
+        #expect(connection.awaitedByteCount == 0)
+        // Within a message in fragments.
+        connection = WebSocketConnection(role: role, options: options)
+        #expect(receive(frame(0x01, Self.hello, mask: mask), by: &connection).error == nil)
+        #expect(try needsMore(&connection))
+        #expect(connection.awaitedByteCount == awaited)
+        #expect(receive(frame(0x83, [], mask: mask), by: &connection).error == .unknownOpcode)
+        #expect(throws: WebSocketError.unknownOpcode) { try needsMore(&connection) }
     }
 
     /// What a frame that's kept whole can't be is said as soon as its header is there, not when it's all here.

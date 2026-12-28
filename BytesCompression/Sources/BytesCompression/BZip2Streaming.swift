@@ -2,7 +2,7 @@ public import Bytes
 
 // MARK: - Streaming
 
-package extension BZip2Decoder {
+public extension BZip2Decoder {
     /// Prepares to decode a new stream with ``decompress(_:into:)``, discarding output not yet delivered. Keeps
     /// the workspace; allocates nothing.
     mutating func reset() {
@@ -72,19 +72,19 @@ package extension BZip2Decoder {
 }
 
 extension BZip2Decoder: ByteTransform {
-    package typealias Failure = BytesError
+    public typealias Failure = BytesError
 
     /// The most unconsumed input ``decompress(_:into:)`` needs before it can make progress: 1,324 bytes, one Huffman
     /// table's code lengths (a 5-bit start, then for each of up to 258 symbols at most 20 two-bit steps and a stop
     /// bit: 10,583 bits) from any bit of its first byte. The other parts it reads whole are smaller: a block's header
     /// and symbol map (395 bits), 256 selectors (6 bits each at most), a symbol (20), the end marker (80).
-    package static var maximumUnitByteCount: Int { (7 &+ BZip2Stream.maximumTableLengthBits &+ 7) &>> 3 }
+    public static var maximumUnitByteCount: Int { (7 &+ BZip2Stream.maximumTableLengthBits &+ 7) &>> 3 }
 
     /// Decodes as ``decompress(_:into:)`` does. At `.finish`, input that ends inside a stream throws
     /// ``BytesError/insufficientData``; otherwise the end of a stream reads as ``TransformStatus/needsInput`` unless
     /// at least four bytes follow it that aren't a stream's header: another may follow. (With 1–3 bytes left, the
     /// start of the next stream's `BZh` header, reporting the end dropped the streams after it.)
-    package mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(BytesError) -> TransformProgress {
+    public mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(BytesError) -> TransformProgress {
         var progress = try decompress(input, into: &output)
         if flush == .finish {
             if progress.status == .needsInput { throw .insufficientData } // The input ended inside a stream.

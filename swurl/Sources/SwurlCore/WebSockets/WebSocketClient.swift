@@ -17,6 +17,21 @@ public struct WebSocketMessage: ~Escapable {
         self.bytes = bytes
         self.kind = kind
     }
+
+    /// Text as a string. (Of ``WebSocketMessageKind/binary``, whatever its bytes make.)
+    public var text: String { String(decoding: bytes, as: UTF8.self) }
+
+    /// A message of one's own, to keep.
+    public struct Owned: Sendable, Hashable {
+        public var bytes: [UInt8]
+        public var kind: WebSocketMessageKind
+
+        /// Text as a string. (Of ``WebSocketMessageKind/binary``, whatever its bytes make.)
+        public var text: String { String(decoding: bytes, as: UTF8.self) }
+    }
+
+    /// A copy that outlives the closure it was given to.
+    public var owned: Owned { Owned(bytes: [UInt8](copying: bytes), kind: kind) }
 }
 
 /// A WebSocket to a server (RFC 6455), by calls that wait.
@@ -39,7 +54,7 @@ public struct WebSocketClient: ~Copyable {
     /// From this many missing bytes on, the system is asked for all of them at once.
     private static let gatheringByteCount = 32 << 10
     private static let largestCapacity = 256 << 10
-    /// Messages larger than this leave memory behind that's given back.
+    /// Messages larger than this leave memory behind that's given back, whoever uses the WebSocket.
     private static let keptByteCount = 64 << 10
 
     let transport: Connection
@@ -52,7 +67,7 @@ public struct WebSocketClient: ~Copyable {
     /// The compression agreed, and where messages are compressed.
     var deflate: WebSocketDeflate?
     private var compressed = ByteBuffer(capacity: 0)
-    /// When a large message last came or went; 0 once what it needed is given back.
+    /// When a large message last came or went, or, for tasks, memory was last taken; 0 once it's given back.
     private(set) var largeTime: UInt64 = 0
     /// Why nothing can be sent any more.
     private(set) var sendingFailure: WebSocketFailure?
@@ -117,10 +132,27 @@ public struct WebSocketClient: ~Copyable {
         try send(text.utf8Span.span.bytes, as: .text, flushes: flushes, until: deadline)
     }
 
-    /// Sends a ping: the server's pong shows that it's there. At most 125 bytes.
+    /// Sends a ping of at most 125 bytes. The server's pong is seen by whoever receives next, and shows in ``roundTrip``.
     public mutating func sendPing(_ payload: RawSpan = RawSpan(), until deadline: Deadline = .none) throws(WebSocketFailure) {
-        do throws(WebSocketSendError) { try socket.sendPing(payload) } catch { throw .closing }
+        try queuePing(payload)
         try flush(until: deadline)
+    }
+
+    mutating func queuePing(_ payload: RawSpan) throws(WebSocketFailure) {
+        do throws(WebSocketSendError) { try socket.sendPing(payload) } catch { throw .closing }
+        lastPing = ([UInt8](copying: payload), now())
+        roundTrip = nil
+    }
+
+    /// How long the server took to answer the last ping, as far as this end has looked; `nil` until it has. A server that's gone never does.
+    public private(set) var roundTrip: Duration?
+    private var lastPing: (payload: [UInt8], time: UInt64)?
+
+    /// (A pong nobody asked for, or for an earlier ping, says nothing of the last one.)
+    private static func roundTrip(of ping: inout (payload: [UInt8], time: UInt64)?, _ pong: RawSpan) -> Duration? {
+        guard let last = ping, pong.byteCount == last.payload.count, [UInt8](copying: pong) == last.payload else { return nil }
+        ping = nil
+        return .nanoseconds(now() &- last.time)
     }
 
     /// Sends what's queued. What comes meanwhile is received, so that a server that waits for its own messages to be read isn't waited for.
@@ -209,6 +241,13 @@ public struct WebSocketClient: ~Copyable {
         }
     }
 
+    /// The next message, as a value of its own: to answer it, among others, which the closure can't. `nil` once the server has closed.
+    public mutating func receive(until deadline: Deadline = .none) throws(WebSocketFailure) -> WebSocketMessage.Owned? {
+        var message: WebSocketMessage.Owned?
+        _ = try receive(until: deadline) { message = $0.owned }
+        return message
+    }
+
     enum Step {
         case message, other, closed, needsMore
     }
@@ -228,6 +267,7 @@ public struct WebSocketClient: ~Copyable {
                     if try deflate!.open(part, into: &message, &socket) {
                         body(WebSocketMessage(message.unread, part.kind))
                         if message.unreadByteCount > Self.keptByteCount { largeTime = now() }
+                        message.removeAll()
                         step = .message
                     }
                 } else if part.isWhole {
@@ -243,7 +283,10 @@ public struct WebSocketClient: ~Copyable {
                         step = .message
                     }
                 }
-            case .ping, .pong: Self.passTime(of: &socket, clockOffset)
+            case .ping: Self.passTime(of: &socket, clockOffset)
+            case .pong:
+                if lastPing != nil, let time = Self.roundTrip(of: &lastPing, socket.controlPayload) { roundTrip = time }
+                Self.passTime(of: &socket, clockOffset)
             case let .close(code):
                 closeCode = code
                 closeReason = String(validUTF8PrefixOf: socket.controlPayload)
@@ -261,13 +304,13 @@ public struct WebSocketClient: ~Copyable {
 
     // MARK: - Memory
 
-    /// The memory it has for messages, in bytes.
-    package var messageCapacity: Int { received.capacity + transport.received.capacity + message.capacity + compressed.capacity }
+    /// The memory it has for messages, and what TLS makes of them, in bytes.
+    package var messageCapacity: Int { received.capacity + transport.received.capacity + message.capacity + compressed.capacity + transport.transitByteCount }
 
-    /// Gives back what large messages needed, if none has come or gone for ``restingTime``.
+    /// Gives back what messages needed, if no large one has come or gone for ``restingTime``.
     ///
     /// - Returns: When to look again; `nil` if there's nothing left to give back.
-    mutating func rest(at time: UInt64) -> UInt64? {
+    package mutating func rest(at time: UInt64) -> UInt64? {
         guard largeTime > 0 else { return nil }
         guard time >= largeTime &+ restingTime else { return largeTime &+ restingTime }
         largeTime = 0
@@ -276,12 +319,25 @@ public struct WebSocketClient: ~Copyable {
         Self.shrink(&transport.received)
         Self.shrink(&message)
         Self.shrink(&compressed)
+        transport.releaseMemory()
         socket.releaseMemory()
         deflate?.releaseMemory()
         return nil
     }
 
-    private static func shrink(_ buffer: inout ByteBuffer) { if buffer.isEmpty, buffer.capacity > keptByteCount { buffer = ByteBuffer(capacity: 0) } }
+    /// Something is about to come or go for a task: what that needs goes after ``restingTime``. (One look at the clock for all until then.)
+    @inline(__always)
+    private mutating func noteMemory() { if largeTime == 0 { largeTime = now() } }
+
+    private static func shrink(_ buffer: inout ByteBuffer) { if buffer.isEmpty, buffer.capacity > 0 { buffer = ByteBuffer(capacity: 0) } }
+
+    /// For tests: a turn of a connection over HTTP/3 that has been silent for as long as it takes to rest.
+    ///
+    /// - Returns: Whether it needs no other for its memory's sake.
+    package func restsAfterTurn() -> Bool {
+        guard let tunnel = transport.http3Tunnel else { return true }
+        return tunnel.restsAfterTurn()
+    }
 
     // MARK: - For tasks
 
@@ -294,6 +350,7 @@ public struct WebSocketClient: ~Copyable {
     ///
     /// - Returns: Whether that was all.
     mutating func pushNow() throws(WebSocketFailure) -> Bool {
+        if hasUnsent { noteMemory() }
         while hasUnsent {
             if let sendingFailure { throw sendingFailure }
             let count: Int
@@ -313,6 +370,7 @@ public struct WebSocketClient: ~Copyable {
     ///
     /// - Returns: Whether that was all there is; `nil` with `errno` for nothing, `ECONNRESET` if nothing more will come.
     mutating func receiveNow() -> Bool? {
+        noteMemory()
         transport.holdsWindow = false
         let missing = socket.awaitedByteCount - received.unreadByteCount
         makeRoom(for: missing)

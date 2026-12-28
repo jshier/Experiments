@@ -157,6 +157,47 @@ import WebTransport
         _ = server.stop()
     }
 
+    /// Whoever waits with a deadline is woken at it, whatever it waits for, and those without one go on; the session and the stream can still be used.
+    @Test(.ownThreads(timeLimit: .minutes(1))) func deadlines() async throws {
+        let server = try Tests.server([Tests.accepts, .echo(skipping: 3)])
+        let session = try await Self.connect(server), stream = try await session.openStream()
+        try await stream.write("x")
+        #expect(try await stream.read() == Array("x".utf8))
+        func isOver(_ error: any Error) -> Bool {
+            switch error {
+            case WebTransportFailure.timedOut, AsyncWebTransport.StreamFailure.session(.timedOut): true
+            default: false
+            }
+        }
+        // One that waits without end, beside those that don't.
+        async let datagram = session.receiveDatagram()
+        for deadline in [Deadline(time: now()), .in(.milliseconds(1))] {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await #expect { try await stream.read(until: deadline) } throws: { isOver($0) } }
+                group.addTask { await #expect { try await session.receiveDatagram(until: deadline) } throws: { isOver($0) } }
+                group.addTask { await #expect { try await session.acceptStream(until: deadline) } throws: { isOver($0) } }
+                group.addTask { await #expect { try await session.waitUntilDraining(until: deadline) } throws: { isOver($0) } }
+            }
+        }
+        #expect(try await session.sendDatagram([1, 2, 3]))
+        #expect(try await datagram == [1, 2, 3])
+        try await stream.write("yz", isLast: true)
+        // (What's there is given, however late it is.)
+        #expect(try await stream.readToEnd(until: .in(.seconds(50))) == Array("yz".utf8))
+        await session.close()
+        _ = server.stop()
+    }
+
+    /// More than was to be read is another thing than this end having given up.
+    @Test(.ownThreads(timeLimit: .minutes(1))) func tooLong() async throws {
+        let server = try Tests.server([Tests.accepts, .echo(skipping: 3)])
+        let session = try await Self.connect(server), stream = try await session.openStream()
+        try await stream.write("four", isLast: true)
+        await #expect { try await stream.readToEnd(atMost: 3) } throws: { if case .tooLong = $0 as? AsyncWebTransport.StreamFailure { true } else { false } }
+        await session.close()
+        _ = server.stop()
+    }
+
     /// Much more each way than any buffer holds: whoever writes waits for whoever reads.
     @Test(.ownThreads(timeLimit: .minutes(1))) func backpressure() async throws {
         let server = try Tests.server([Tests.accepts, .echo(skipping: 3)])
@@ -174,6 +215,7 @@ import WebTransport
         let server = try Tests.server([Tests.accepts])
         do { _ = try await Self.connect(server) }
         let client = try #require(server.stop().first)
-        #expect(client.streams[0]?.isComplete == true && client.closeCode == 0x100)
+        #expect(client.streams[0]?.isComplete == true)
+        #expect(client.closeCode == 0x100)
     }
 }

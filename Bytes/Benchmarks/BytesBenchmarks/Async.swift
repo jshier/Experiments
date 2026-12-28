@@ -110,11 +110,11 @@ func registerAsyncBenchmarks() {
     // instructions depend on scheduling: compare their times within one run, and judge the primitives by the
     // uncontended row and the handoff. System calls and context switches: what waiting costs the kernel.
     let timed = Benchmark.Configuration(
-        metrics: [.wallClock, .instructions, .syscalls, .contextSwitches], warmupIterations: 1, scalingFactor: .one,
+        metrics: [.wallClock, .instructions, .cycles, .syscalls, .contextSwitches], warmupIterations: 1, scalingFactor: .one,
         maxDuration: .milliseconds(500), maxIterations: 100
     )
     var counted = timed
-    counted.metrics = [.wallClock, .instructions, .mallocCountTotal]
+    counted.metrics = [.wallClock, .instructions, .cycles, .mallocCountTotal]
     // Made when registering (one small object, nothing else: waiter storage is made only when two wait), not in the
     // measured closure, which runs once per iteration: there it was this row's one malloc.
     let uncontended = AsyncLimiter(4)
@@ -165,7 +165,7 @@ func registerAsyncBenchmarks() {
     // `AsyncByteTransform.transform(_:appending:)`: its own cost around the cheapest stages (a copy, and a 4x expansion
     // that takes several rounds at the default growth), into an array kept between iterations (its capacity reused).
     let appended = Benchmark.Configuration(
-        metrics: [.wallClock, .instructions, .mallocCountTotal], warmupIterations: 1, scalingFactor: .one,
+        metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal], warmupIterations: 1, scalingFactor: .one,
         maxDuration: .seconds(1), maxIterations: 100
     )
     // Each row's output lives in a box made when registering (an empty array allocates nothing): the measured closure

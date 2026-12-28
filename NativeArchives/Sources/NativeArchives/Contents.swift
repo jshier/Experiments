@@ -178,7 +178,7 @@ public struct ArchiveItem: Sendable, Hashable, Identifiable {
         /// A second coordinate where the format needs one (a StuffIt fork, a pbz block), else 0.
         package var secondary: Int
 
-        package init(primary: Int, secondary: Int = 0) {
+        public init(primary: Int, secondary: Int = 0) {
             self.primary = primary
             self.secondary = secondary
         }
@@ -259,11 +259,11 @@ public struct ArchiveCatalog: @unchecked Sendable, RandomAccessCollection {
 
     /// Publishes the entries appended from now on to `feed`, as ``Archive/catalog(options:)`` does with
     /// ``ContentOptions/feed`` (benchmarks measure the cost); ``finishFeeding()`` publishes the rest.
-    package mutating func startFeeding(_ feed: CatalogFeed) {
+    public mutating func startFeeding(_ feed: CatalogFeed) {
         feeder = CatalogFeeder(feed: feed, archiveID: archiveID)
     }
 
-    package mutating func finishFeeding() {
+    public mutating func finishFeeding() {
         feeder?.flush()
         feeder = nil
     }
@@ -293,7 +293,7 @@ public struct ArchiveCatalog: @unchecked Sendable, RandomAccessCollection {
     ///
     /// - Returns: The entry's index.
     @discardableResult
-    package mutating func append(
+    public mutating func append(
         name: some BidirectionalCollection<UInt8>, kind: ArchiveItem.Kind, size: Int?, storedSize: Int?, modificationTime: Timestamp?,
         mode: UInt16?, linkTarget: some Collection<UInt8>?, isEncrypted: Bool, location: ArchiveItem.Location,
         hardLinkCluster: UInt64? = nil
@@ -590,7 +590,7 @@ public struct EntrySelection: Sendable {
     }
 
     /// The index of a selector `name` matches (the first exact one, else the first glob), or `nil`.
-    package func matchMatchingSelector(_ name: ArchivePath) -> Int? {
+    public func matchMatchingSelector(_ name: ArchivePath) -> Int? {
         // Not a call to ``match(_:)`` (~12 instructions more per name), and the subtree walk's copy that carries no match
         // kind (~4 fewer per name).
         if leavesExactPath { return matchesAll ? 0 : caseInsensitiveMatch(name)?.selector }

@@ -225,6 +225,56 @@ func openRecord(_ protection: inout TLSRecordProtection, _ record: [UInt8]) thro
         #expect(plaintext == message)
     }
 
+    /// The buffers come when something waits in them, and go when it doesn't: the records are the same as without that.
+    @Test func buffersOnDemand() throws {
+        let secret = TLSSecret([UInt8](repeating: 9, count: 32).span.bytes, suite: .aes128GCMSHA256), message = SampleBytes.random(50_000)
+        /// Seals pieces with little room in the output, flushing some, between KeyUpdates, padding, and an alert.
+        func seal(releasing: Bool) throws -> [UInt8] {
+            var sealer = TLSRecordSealer(secret: secret, recordLimit: 4), wire: [UInt8] = [], offset = 0, round = 0
+            func deliver(_ input: RawSpan, _ flush: TransformFlush) throws {
+                var consumed = 0
+                while true {
+                    var progress = TransformProgress(consumed: 0, produced: 0, status: .needsInput)
+                    try wire.append(writingUpTo: 700 + round * 3000) { output throws(BytesError) in
+                        progress = try sealer.transform(input.extracting(droppingFirst: consumed), into: &output, flush: flush)
+                    }
+                    consumed += progress.consumed
+                    // (With records still waiting: nothing is lost.)
+                    if releasing { sealer.releaseMemory() }
+                    guard progress.status == .needsOutput else { return }
+                }
+            }
+            #expect(sealer.bufferByteCount == 0)
+            while offset < message.count {
+                let count = min([1, 700, 20_000, 16_384, 5][round % 5], message.count - offset)
+                sealer.padding = round % 3 == 0 ? 100 : 0
+                try deliver(message.span.bytes.extracting(offset..<(offset + count)), round % 2 == 0 ? .none : .flush)
+                if round == 2 { try sealer.updateKeys(requestingPeerUpdate: true) }
+                offset += count
+                round += 1
+            }
+            sealer.send(.closeNotify)
+            #expect(sealer.bufferByteCount > 0)
+            try deliver(RawSpan(), .finish)
+            #expect((sealer.bufferByteCount == 0) == releasing)
+            return wire
+        }
+        let wire = try seal(releasing: true)
+        #expect(try seal(releasing: false) == wire)
+        var opener = TLSRecordOpener(secret: secret), plaintext: [UInt8] = []
+        _ = try opener.transform(wire.span.bytes, appending: &plaintext, flush: .none)
+        #expect(plaintext == message && opener.isClosed)
+    }
+
+    /// Messages with enough room for their records need no buffer.
+    @Test func noBuffersWithRoom() throws {
+        var sealer = TLSRecordSealer(secret: TLSSecret([UInt8](repeating: 9, count: 32).span.bytes, suite: .aes128GCMSHA256)), wire: [UInt8] = []
+        for count in [0, 1, 1000, 40_000] {
+            _ = try sealer.transform(SampleBytes.random(count).span.bytes, appending: &wire, flush: .flush, growth: 1 << 16)
+        }
+        #expect(sealer.bufferByteCount == 0)
+    }
+
     @Test func keyUpdates() throws {
         let suite = TLSCipherSuite.aes128GCMSHA256
         let secret = TLSSecret([UInt8](repeating: 3, count: 32).span.bytes, suite: suite)

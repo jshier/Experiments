@@ -47,6 +47,8 @@ struct ClientHarness: ~Copyable {
     static let control: UInt64 = 2, encoder: UInt64 = 6, decoder: UInt64 = 10
 
     var connection: HTTP3ClientConnection
+    /// Whether memory is given back before every call that could need it.
+    var releases = false
     private var events = EventLog()
     var log: [String] {
         get { events.lines }
@@ -78,6 +80,7 @@ struct ClientHarness: ~Copyable {
         for (name, value) in fields { try! store.append(name: Array(name.utf8).span.bytes, value: Array(value.utf8).span.bytes) }
         let isConnect = method == "CONNECT", stream = HTTP3StreamID(nextRequest)
         nextRequest += 4
+        if releases { connection.releaseMemory() }
         try connection.openStream(
             stream, method: Array(method.utf8).span.bytes, scheme: Array((isConnect ? "" : "https").utf8).span.bytes,
             authority: Array("example.com".utf8).span.bytes, path: Array((isConnect ? "" : path).utf8).span.bytes, fields: store, endStream: endStream
@@ -96,6 +99,7 @@ struct ClientHarness: ~Copyable {
     }
 
     private mutating func write(_ body: [UInt8], from offset: Int, room: Int) -> (stream: UInt64, count: Int)? {
+        if releases { connection.releaseMemory() }
         guard let segment = connection.nextSegment else { return nil }
         let id = segment.stream.rawValue
         #expect(!finished.contains(id), "written past its end")
@@ -158,6 +162,7 @@ struct ClientHarness: ~Copyable {
                     events.note("spins")
                     return false
                 }
+                if releases { connection.releaseMemory() }
                 do {
                     switch try connection.next(in: bytes.span.bytes.extracting(droppingFirst: start), isFinished: ended.contains(stream), on: HTTP3StreamID(stream),
                                                consumed: &consumed) {

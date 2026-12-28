@@ -1,0 +1,62 @@
+#!/bin/bash
+# Usage: swurl/footprint [--no-build] [--count N] [KIND]…
+#
+# What a connection costs in memory, in KB of the process's physical footprint, idle and after a large message, against the limits in footprint.tsv (kind, state,
+# KB): every kind in a process of its own, all at once (memory doesn't depend on what else runs). Exit 1 if one is over its limit or didn't run.
+# The kinds with TLS need Firewalk (`brew install alamofire/alamofire/firewalk`), and are left out without it.
+set -uo pipefail
+cd "$(dirname "$0")" || exit 2
+builds=1 count=300 chosen=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --no-build) builds=''; shift ;;
+        --count) count=$2; shift 2 ;;
+        -h | --help) sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        *) chosen+=("$1"); shift ;;
+    esac
+done
+program="$PWD/Benchmarks/.build/release/Footprint" work=$(mktemp -d) servers=()
+trap '[[ ${#servers[@]} -eq 0 ]] || kill "${servers[@]}" 2> /dev/null; rm -r "${work:?}"' EXIT
+if [[ -n "$builds" ]] && ! swift build --package-path Benchmarks -c release --product Footprint > "$work/build" 2>&1; then
+    grep -E "error:" "$work/build" >&2
+    exit 2
+fi
+wants() { [[ ${#chosen[@]} -eq 0 || " ${chosen[*]} " == *" $1 "* ]]; }
+# serve NAME MODE: a server of our own; its port in $work/NAME once it listens.
+serve() {
+    "$program" "$2" > "$work/$1" &
+    servers+=($!)
+    disown
+    until [[ -s "$work/$1" ]]; do kill -0 "${servers[${#servers[@]} - 1]}" || exit 2; done
+}
+kinds=()
+for kind in loop-server loop-server-deflate loop blocking tasks; do wants "$kind" && { serve "$kind.port" serve; kinds+=("$kind"); }; done
+wants webtransport && { serve webtransport.port serve-http3; kinds+=(webtransport); }
+if command -v firewalk > /dev/null && { wants loop-tls || wants blocking-tls || wants tasks-tls; }; then
+    port=$((20000 + RANDOM % 20000))
+    firewalk --port $port --tls-port $((port + 1)) --expired-tls-port $((port + 2)) > /dev/null 2>&1 &
+    servers+=($!)
+    disown
+    until nc -z 127.0.0.1 $((port + 1)) 2> /dev/null; do kill -0 "${servers[${#servers[@]} - 1]}" || exit 2; done
+    for kind in loop-tls blocking-tls tasks-tls; do wants "$kind" && { echo $((port + 1)) > "$work/$kind.port"; kinds+=("$kind"); }; done
+fi
+measuring=()
+for kind in "${kinds[@]}"; do
+    connections=$count
+    [[ "$kind" != webtransport ]] || connections=$((count / 3))
+    gtimeout 20 "$program" "$kind" "$connections" "$(cat "$work/$kind.port")" > "$work/$kind.result" 2>&1 &
+    measuring+=($!)
+done
+wait "${measuring[@]}"
+failed=0
+for kind in "${kinds[@]}"; do
+    [[ $(grep -c "^$kind	" "$work/$kind.result") -ge 2 ]] || { echo "FAIL	$kind	$(tail -1 "$work/$kind.result")"; failed=1; }
+    while IFS=$'\t' read -r _ state size; do
+        limit=$(awk -F'\t' -v kind="$kind" -v state="$state" '$1 == kind && $2 == state { print $3 }' footprint.tsv 2> /dev/null)
+        word=ok
+        [[ -n "$limit" ]] || word=new
+        [[ -z "$limit" ]] || perl -e 'exit($ARGV[0] > $ARGV[1])' "$size" "$limit" || { word=FAIL; failed=1; }
+        printf '%s\t%s\t%s\t%s\t%s\n' "$word" "$kind" "$state" "$size" "${limit:--}"
+    done < <(grep "^$kind	" "$work/$kind.result")
+done
+exit $failed

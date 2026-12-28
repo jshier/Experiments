@@ -33,7 +33,6 @@ let package = Package(
         // `@DirectParsing` (NativeArchives/ARCHITECTURE.md, "The argument-parser branch").
         .package(url: "https://github.com/apple/swift-argument-parser", branch: "combined", traits: ["Macros"]),
         .package(path: "../Bytes"),
-        .package(path: "../BytesCompression"),
         .package(path: "../HTTPBytes"),
     ],
     targets: [

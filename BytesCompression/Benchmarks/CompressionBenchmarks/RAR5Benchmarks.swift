@@ -109,7 +109,7 @@ enum RAR5Inputs {
     /// Up to 5 s a benchmark: inputs decoding in 0.01–1.3 s, 3 samples (as many as fit), setup's checked run the warmup.
     static var configuration: Benchmark.Configuration {
         .init(
-            metrics: [.wallClock, .instructions, .throughput],
+            metrics: [.wallClock, .instructions, .cycles, .throughput],
             warmupIterations: 0,
             scalingFactor: .one,
             maxDuration: .seconds(3),

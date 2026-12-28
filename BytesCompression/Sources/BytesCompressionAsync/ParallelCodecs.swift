@@ -90,7 +90,7 @@ public extension ParallelDeflateEncoder {
     ///   - input: The data.
     ///   - output: Where to append the stream, header and trailer included.
     /// - Throws: As ``compressAll(_:into:on:)``.
-    package nonisolated(nonsending) mutating func compressAllConcurrently(
+    nonisolated(nonsending) mutating func compressAllConcurrently(
         _ input: RawSpan, into output: inout OutputRawSpan
     ) async throws(CancellableError<BytesError>) {
         let job = try failing { () throws(BytesError) in try begin(byteCount: input.byteCount, into: &output) }
@@ -107,7 +107,7 @@ public extension ParallelDeflateEncoder {
     }
 }
 
-package extension ParallelBrotliEncoder {
+public extension ParallelBrotliEncoder {
     /// Compresses all of `input` into `output` as `compressAll(_:into:)` does, on `queue`: the calling task
     /// suspends until it's done, and its thread is free meanwhile.
     ///

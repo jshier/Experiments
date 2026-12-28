@@ -1,113 +1,9 @@
 public import Bytes
 public import HTTPBytes
 
-/// A field decoded from an HPACK field block: views of the block (literal strings sent as they are), of the decoder's
-/// memory (Huffman-decoded strings, dynamic table entries), or of the static tables; and whether it was sent as a
-/// never-indexed literal (RFC 7541 §6.2.3), which an intermediary must forward the same way.
-@frozen
-public struct HPACKField: ~Escapable {
-    /// The name's bytes (lowercase if the peer follows RFC 9113 §8.2.1: ``HTTP2FieldValidator`` checks).
-    public let name: RawSpan
-    /// The value's bytes.
-    public let value: RawSpan
-    /// The name, if HTTPBytes knows it: from the static table's index, a dynamic table entry, or an exact lookup of a
-    /// literal name (``HTTPFieldName/init(lowercase:)``). A known name is a valid lowercase name.
-    public let knownName: HTTPFieldName?
-    /// Whether it was a never-indexed literal.
-    public let isNeverIndexed: Bool
-    /// Whether the decoder found the name's and value's characters valid for HTTP/2 (RFC 9113 §8.2.1: a lowercase name
-    /// without controls, spaces, or colons past the first byte; a value without NUL, CR, or LF, or whitespace at its ends).
-    /// Checked once per literal and kept with dynamic table entries, so ``HTTP2FieldValidator`` needn't scan indexed
-    /// fields again. `false` doesn't make a field malformed by itself: a pseudo-header field's name has a colon.
-    public let hasValidCharacters: Bool
-
+extension DecodedField {
     @inlinable @inline(__always)
-    @_lifetime(copy name, copy value)
-    public init(name: RawSpan, value: RawSpan, knownName: HTTPFieldName?, isNeverIndexed: Bool, hasValidCharacters: Bool = false) {
-        self.hasValidCharacters = hasValidCharacters
-        self.name = name
-        self.value = value
-        self.knownName = knownName
-        self.isNeverIndexed = isNeverIndexed
-    }
-
-    /// A decoded field's views, made from the decoder's addresses: depending on the block and on the decoder, as
-    /// ``HPACKDecoder/next(in:)``'s result does.
-    @inlinable @inline(__always)
-    @_lifetime(copy block, &decoder)
-    init(_ raw: HPACKDecodedField, block: RawSpan, decoder: inout HPACKDecoder) {
-        let known = raw.knownName == 0xFF ? nil : HTTPFieldName(tableIndex: raw.knownName)
-        // Unsafe: spans over decoded bytes (the block's, the decoder's scratch or table's, or the static tables' constant
-        // data), `nameCount` and `valueCount` of them. Safe for as long as the result lives: it depends on the block and on
-        // the decoder (this initializer's lifetime), which keep those bytes unchanged until the decoder is next used.
-        name = unsafe _overrideLifetime(RawSpan(_unsafeStart: raw.name, byteCount: raw.nameCount), copying: block)
-        value = unsafe _overrideLifetime(RawSpan(_unsafeStart: raw.value, byteCount: raw.valueCount), copying: block)
-        knownName = known
-        isNeverIndexed = raw.status == HPACKDecodedField.neverIndexedField
-        hasValidCharacters = raw.characters == DynamicFieldTableEntry.nameIsValid | DynamicFieldTableEntry.valueIsValid
-    }
-
-    /// The field as a plain view (for ``HTTPFieldStore/append(_:flags:)``, with ``flags``).
-    @inlinable
-    public var view: HTTPFieldView {
-        @_lifetime(copy self) get { HTTPFieldView(name: name, value: value, knownName: knownName) }
-    }
-
-    /// ``HTTPFieldStore/neverIndexed`` if it was a never-indexed literal, else 0.
-    @inlinable
-    public var flags: UInt8 { isNeverIndexed ? HTTPFieldStore.neverIndexed : 0 }
-}
-
-/// What the decoder's out-of-line step found: a field's addresses (placeholders for none), the
-/// block's end, or an error.
-@frozen @usableFromInline @safe
-struct HPACKDecodedField {
-    @usableFromInline var name: UnsafeRawPointer
-    @usableFromInline var nameCount: Int
-    @usableFromInline var value: UnsafeRawPointer
-    @usableFromInline var valueCount: Int
-    /// ``HTTPFieldName/index``, or 0xFF.
-    @usableFromInline var knownName: UInt8
-    /// `DynamicFieldTableEntry.nameIsValid | valueIsValid` when the characters are known to be valid (RFC 9113 §8.2.1).
-    @usableFromInline var characters: UInt8
-    /// `field`, `neverIndexedField`, `end`, or an error's code (`HPACKError(code:)`).
-    @usableFromInline var status: UInt8
-
-    @inlinable static var field: UInt8 { 0 }
-    @inlinable static var neverIndexedField: UInt8 { 1 }
-    @inlinable static var end: UInt8 { 2 }
-    /// Internal to the decoder: a literal too large to decode, skipped in a block already past its limit; the decoder
-    /// goes on to the next representation (never returned).
-    @inlinable static var skipped: UInt8 { 3 }
-
-    @inlinable @inline(__always)
-    init(name: UnsafeRawPointer, nameCount: Int, value: UnsafeRawPointer, valueCount: Int, knownName: UInt8, characters: UInt8,
-         status: UInt8) {
-        self.characters = characters
-        unsafe self.name = name
-        self.nameCount = nameCount
-        unsafe self.value = value
-        self.valueCount = valueCount
-        self.knownName = knownName
-        self.status = status
-    }
-
-    /// Whether it's a field whose name and value have valid characters.
-    @inlinable var isValidField: Bool {
-        status < Self.end && characters == DynamicFieldTableEntry.nameIsValid | DynamicFieldTableEntry.valueIsValid
-    }
-
-    @inlinable @inline(__always)
-    init(status: UInt8) {
-        // Unsafe: placeholder addresses, never read (a status has no field).
-        let none = unsafe UnsafeRawPointer(bitPattern: 1).unsafelyUnwrapped
-        unsafe self.init(name: none, nameCount: 0, value: none, valueCount: 0, knownName: 0xFF, characters: 0, status: status)
-    }
-
-    @inlinable @inline(__always)
-    init(error: HPACKError) {
-        self.init(status: error.code)
-    }
+    init(error: HPACKError) { self.init(status: error.code) }
 }
 
 extension HPACKError {
@@ -174,9 +70,9 @@ extension HPACKError {
 /// wrong place. Finish the block (``skipRest(of:)`` keeps the table in step), or ``resetBlock()`` before the connection
 /// ends.
 ///
-/// **Memory.** The dynamic table (twice SETTINGS_HEADER_TABLE_SIZE of bytes, entries contiguous) and a scratch buffer
-/// for Huffman-decoded strings (the header list limit, or the table size if larger) are allocated when the decoder is
-/// made, and again only if the table setting grows: nothing per block.
+/// **Memory.** The dynamic table (twice SETTINGS_HEADER_TABLE_SIZE of bytes, entries contiguous) is allocated at the first
+/// insertion, a scratch buffer for Huffman-decoded strings (the header list limit, or the table size if larger) when the
+/// decoder is made, and both again only if the table setting grows: nothing per block.
 ///
 /// **Names.** Names from the static table, or a dynamic entry, arrive with their ``HTTPFieldName`` (no hashing); literal
 /// names are looked up exactly once, when decoded (``HTTPFieldName/init(lowercase:)``), and dynamic entries keep the
@@ -195,6 +91,8 @@ public struct HPACKDecoder: ~Copyable {
     @usableFromInline let statics: StaticFieldEntries
     /// Huffman-decoded strings of the current field (name, then value).
     @usableFromInline var scratch: UnsafeMutableRawPointer
+    /// Whether it's there: always, but for what `releaseScratch()` and `makeScratch()` say.
+    @usableFromInline var hasScratch = true
     /// The strings' limit in the scratch buffer (16 bytes past it are room for the Huffman decoder's wide stores).
     @usableFromInline var scratchLimit: Int
     /// The next representation's offset in the block; 0 between blocks.
@@ -225,7 +123,7 @@ public struct HPACKDecoder: ~Copyable {
     public init(maximumTableSize: Int = 4_096, maximumHeaderListSize: Int = 65_536) {
         precondition(maximumHeaderListSize >= 0 && maximumHeaderListSize <= 1 << 30, "a header list limit is 0 through 2³⁰")
         table = DynamicFieldTable(capacity: maximumTableSize)
-        statics = StaticFieldEntries.hpack()
+        statics = StaticFieldEntries.hpack
         _maximumTableSizeSetting = maximumTableSize
         self.maximumHeaderListSize = maximumHeaderListSize
         scratchLimit = Swift.max(maximumHeaderListSize, maximumTableSize)
@@ -235,7 +133,26 @@ public struct HPACKDecoder: ~Copyable {
 
     deinit {
         // Unsafe: frees this decoder's own allocation, which nothing else holds (the decoder is noncopyable).
+        if hasScratch { unsafe scratch.deallocate() }
+    }
+
+    /// Frees the scratch buffer, between blocks: nothing in it outlives one. Its owner calls ``makeScratch()`` before the next.
+    mutating func releaseScratch() {
+        guard hasScratch else { return }
+        // Unsafe: frees this decoder's own allocation. Safe: `hasScratch` says that it's gone, and nothing is decoded until it's made again. (If something were, the
+        // address, which is nobody's, would stop it.)
         unsafe scratch.deallocate()
+        unsafe scratch = UnsafeMutableRawPointer(bitPattern: 16).unsafelyUnwrapped
+        hasScratch = false
+    }
+
+    /// Makes the scratch buffer again.
+    @inline(never)
+    mutating func makeScratch() {
+        guard !hasScratch else { return }
+        // Unsafe: as in `init`.
+        unsafe scratch = UnsafeMutableRawPointer.allocate(byteCount: scratchLimit &+ 16, alignment: 16)
+        hasScratch = true
     }
 
     /// Changes the table size setting, once the peer has acknowledged the SETTINGS frame carrying it (RFC 7541 §4.2):
@@ -250,10 +167,9 @@ public struct HPACKDecoder: ~Copyable {
         if newValue > table.capacity {
             table = Self.moved(table, capacity: newValue)
             if newValue > scratchLimit {
-                // Unsafe: replaces this decoder's own scratch allocation; nothing borrows it between calls.
-                unsafe scratch.deallocate()
+                releaseScratch()
                 scratchLimit = newValue
-                unsafe scratch = UnsafeMutableRawPointer.allocate(byteCount: scratchLimit &+ 16, alignment: 16)
+                makeScratch()
             }
         }
     }
@@ -311,18 +227,18 @@ public struct HPACKDecoder: ~Copyable {
     ///   throw ``HPACKError/unfinishedBlock`` until ``resetBlock()`` or ``reset()``.
     @inlinable
     @_lifetime(copy block, &self)
-    public mutating func next(in block: RawSpan) throws(HPACKError) -> HPACKField? {
+    public mutating func next(in block: RawSpan) throws(HPACKError) -> HTTPDecodedField? {
         let raw = step(in: block)
-        if raw.status >= HPACKDecodedField.end {
-            if raw.status == HPACKDecodedField.end { return nil }
+        if raw.status >= DecodedField.end {
+            if raw.status == DecodedField.end { return nil }
             throw HPACKError(code: raw.status)
         }
-        return HPACKField(raw, block: block, decoder: &self)
+        return HTTPDecodedField(raw, block: block, decoder: &self)
     }
 
     /// ``next(in:)``'s step, before it's a field, the end, or an error.
     @inlinable @inline(__always)
-    mutating func step(in block: RawSpan) -> HPACKDecodedField {
+    mutating func step(in block: RawSpan) -> DecodedField {
         block.withUnsafeBytes { buffer in
             // Unsafe: the block's own bytes, read within its count.
             unsafe decodeNext(buffer.baseAddress?.assumingMemoryBound(to: UInt8.self), buffer.count)
@@ -353,13 +269,13 @@ public struct HPACKDecoder: ~Copyable {
                 // Unsafe: as in `next(in:)`.
                 unsafe decodeNext(buffer.baseAddress?.assumingMemoryBound(to: UInt8.self), buffer.count)
             }
-            if raw.status == HPACKDecodedField.end { return }
-            if raw.status > HPACKDecodedField.end { throw HPACKError(code: raw.status) }
+            if raw.status == DecodedField.end { return }
+            if raw.status > DecodedField.end { throw HPACKError(code: raw.status) }
         }
     }
 
     /// Decodes a whole block into `fields` (appended; never-indexed fields flagged), checking each field as HTTP/2
-    /// requires before it's stored: its characters (RFC 9113 §8.2.1: what ``HPACKField/hasValidCharacters`` says, so an
+    /// requires before it's stored: its characters (RFC 9113 §8.2.1: what ``HTTPDecodedField/hasValidCharacters`` says, so an
     /// unknown pseudo-header field, an uppercase name, or a value with CR or LF isn't stored), and that it isn't
     /// connection-specific (§8.2.2). Pseudo-header fields' order and set are ``HTTP2FieldValidator``'s.
     ///
@@ -379,15 +295,15 @@ public struct HPACKDecoder: ~Copyable {
                 // Unsafe: the block's own bytes, read within its count.
                 unsafe decodeNext(buffer.baseAddress?.assumingMemoryBound(to: UInt8.self), buffer.count)
             }
-            if raw.status >= HPACKDecodedField.end {
-                if raw.status == HPACKDecodedField.end { break }
+            if raw.status >= DecodedField.end {
+                if raw.status == DecodedField.end { break }
                 let error = HPACKError(code: raw.status)
                 guard error == .headerListTooLarge else { throw error }
                 try skipRest(of: block)
                 throw .headerListTooLarge
             }
             guard failure == 0 else { continue }
-            let field = HPACKField(raw, block: block, decoder: &self)
+            let field = HTTPDecodedField(raw, block: block, decoder: &self)
             guard Self.isWellFormed(field) else {
                 failure = HPACKError.malformedField.code
                 continue
@@ -404,7 +320,7 @@ public struct HPACKDecoder: ~Copyable {
     /// Whether a decoded field may be stored as an HTTP/2 field: valid characters (a name that isn't a known one, which
     /// includes every defined pseudo-header field, must be a valid regular name), and not connection-specific.
     @inlinable @inline(__always)
-    static func isWellFormed(_ field: borrowing HPACKField) -> Bool {
+    static func isWellFormed(_ field: borrowing HTTPDecodedField) -> Bool {
         guard field.hasValidCharacters else { return false }
         guard let index = field.knownName?.index else { return true }
         // By index: `HTTPFieldName`'s derived `==`, from another module, can be a call per comparison.
@@ -453,32 +369,32 @@ public struct HPACKDecoder: ~Copyable {
 
     /// Ends the block: checks a required size update came, and resets for the next.
     @inline(__always)
-    mutating func endBlock() -> HPACKDecodedField {
+    mutating func endBlock() -> DecodedField {
         resetBlock()
         if requiredUpdate >= 0 {
             loseState()
-            return HPACKDecodedField(error: .missingTableSizeUpdate)
+            return DecodedField(error: .missingTableSizeUpdate)
         }
-        return HPACKDecodedField(status: HPACKDecodedField.end)
+        return DecodedField(status: DecodedField.end)
     }
 
     /// Fails: the connection's compression state is lost; calls throw until the block or decoder is reset.
     @inline(__always)
-    mutating func fail(_ error: HPACKError) -> HPACKDecodedField {
+    mutating func fail(_ error: HPACKError) -> DecodedField {
         resetBlock()
         loseState()
-        return HPACKDecodedField(error: error)
+        return DecodedField(error: error)
     }
 
     /// Decodes representations from `offset` until one yields a field, or the block ends.
     @usableFromInline
-    mutating func decodeNext(_ base: UnsafePointer<UInt8>?, _ count: Int) -> HPACKDecodedField {
+    mutating func decodeNext(_ base: UnsafePointer<UInt8>?, _ count: Int) -> DecodedField {
         var position = offset
         // The same block until it ends: the place kept is in it. (Its address and length: a block refilled in place isn't
         // caught.) Nothing after an error but what the error allows (`blockCount`, `offset`).
         if position != 0 {
             guard unsafe base == blockBase, count == blockCount else {
-                return HPACKDecodedField(error: .unfinishedBlock)
+                return DecodedField(error: .unfinishedBlock)
             }
         } else {
             unsafe blockBase = base
@@ -496,22 +412,22 @@ public struct HPACKDecoder: ~Copyable {
                 if index < 0 { return fail(index == prefixIntegerTruncated ? .truncated : .integerOverflow) }
                 if requiredUpdate >= 0 { return fail(.missingTableSizeUpdate) }
                 sawField = true
-                var field: HPACKDecodedField
+                var field: DecodedField
                 if index <= 61 {
                     guard index > 0 else { return fail(.invalidIndex) }
                     let entry = statics[index]
-                    field = unsafe HPACKDecodedField(
+                    field = unsafe DecodedField(
                         name: entry.name, nameCount: Int(entry.nameCount), value: entry.value, valueCount: Int(entry.valueCount),
-                        knownName: entry.knownName, characters: 3, status: HPACKDecodedField.field
+                        knownName: entry.knownName, characters: 3, status: DecodedField.field
                     )
                 } else {
                     let dynamic = index &- 61
                     guard dynamic <= table.count else { return fail(.invalidIndex) }
                     let entry = table.entry(at: dynamic)
-                    field = unsafe HPACKDecodedField(
+                    field = unsafe DecodedField(
                         name: table.address(Int(entry.offset)), nameCount: Int(entry.nameCount),
                         value: table.address(entry.valueOffset), valueCount: Int(entry.valueCount),
-                        knownName: entry.knownName, characters: entry.flags, status: HPACKDecodedField.field
+                        knownName: entry.knownName, characters: entry.flags, status: DecodedField.field
                     )
                 }
                 offset = position
@@ -534,7 +450,7 @@ public struct HPACKDecoder: ~Copyable {
             }
             // Literal (RFC 7541 §6.2): with incremental indexing (01), without indexing (0000), never indexed (0001).
             let field = unsafe literal(base, count, position, first)
-            guard field.status == HPACKDecodedField.skipped else { return field }
+            guard field.status == DecodedField.skipped else { return field }
             // Skipped past the limit: on to the next representation in this loop. (It recursed once per skipped
             // literal: with both limits 0, a 1 MiB block of them could overflow a task's stack.)
             position = offset
@@ -544,7 +460,7 @@ public struct HPACKDecoder: ~Copyable {
 
     /// A literal field representation at `position`, whose first byte is `first`.
     @inline(__always)
-    mutating func literal(_ base: UnsafePointer<UInt8>, _ count: Int, _ start: Int, _ first: Int) -> HPACKDecodedField {
+    mutating func literal(_ base: UnsafePointer<UInt8>, _ count: Int, _ start: Int, _ first: Int) -> DecodedField {
         var position = start
         let indexing = first & 0x40 != 0
         let mask = indexing ? 0x3F : 0x0F
@@ -602,10 +518,10 @@ public struct HPACKDecoder: ~Copyable {
             // Larger than the scratch, which is at least the table's setting: an entry would empty the table.
             if indexing { table.removeAll() }
             listSize = Int.max / 2
-            if exceededLimit { return HPACKDecodedField(status: HPACKDecodedField.skipped) }
+            if exceededLimit { return DecodedField(status: DecodedField.skipped) }
             exceededLimit = true
             stallForSkip()
-            return HPACKDecodedField(error: .headerListTooLarge)
+            return DecodedField(error: .headerListTooLarge)
         }
         if valueString.isValidValue { characters |= DynamicFieldTableEntry.valueIsValid }
         if indexing {
@@ -618,9 +534,9 @@ public struct HPACKDecoder: ~Copyable {
                 unsafe value = table.address(entry.valueOffset)
             }
         }
-        let status = first & 0xF0 == 0x10 ? HPACKDecodedField.neverIndexedField : HPACKDecodedField.field
+        let status = first & 0xF0 == 0x10 ? DecodedField.neverIndexedField : DecodedField.field
         // Unsafe: unchecked unwraps. Safe: past the too-large case, both strings have addresses (decoded or in the block).
-        return account(unsafe HPACKDecodedField(
+        return account(unsafe DecodedField(
             name: name.unsafelyUnwrapped, nameCount: nameCount, value: value.unsafelyUnwrapped, valueCount: valueCount,
             knownName: known, characters: characters, status: status
         ))
@@ -628,12 +544,12 @@ public struct HPACKDecoder: ~Copyable {
 
     /// Adds a field to the block's header list size, failing (once per block) past the limit.
     @inline(__always)
-    mutating func account(_ field: HPACKDecodedField) -> HPACKDecodedField {
+    mutating func account(_ field: DecodedField) -> DecodedField {
         listSize &+= field.nameCount &+ field.valueCount &+ 32
         if listSize > maximumHeaderListSize, !exceededLimit {
             exceededLimit = true
             stallForSkip()
-            return HPACKDecodedField(error: .headerListTooLarge)
+            return DecodedField(error: .headerListTooLarge)
         }
         return field
     }

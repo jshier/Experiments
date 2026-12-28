@@ -154,18 +154,18 @@ public final class CurveContest: @unchecked Sendable {
         digest = Buffer(hashed)
         digestCount = hashed.count
         // BoringSSL: the same key and peer.
-        let boringKey = CCryptoBoringSSL_EC_KEY_new_by_curve_name(curve.nid)!
+        let boringKey = EC_KEY_new_by_curve_name(curve.nid)!
         let ourPublic: [UInt8] = curve == .p256 ? ours256!.publicKey.x963Representation : ours384!.publicKey.x963Representation
-        precondition(raw.withUnsafeBufferPointer { CCryptoBoringSSL_EC_KEY_oct2priv(boringKey, $0.baseAddress, $0.count) } == 1)
-        precondition(ourPublic.withUnsafeBufferPointer { CCryptoBoringSSL_EC_KEY_oct2key(boringKey, $0.baseAddress, $0.count, nil) } == 1)
+        precondition(raw.withUnsafeBufferPointer { EC_KEY_oct2priv(boringKey, $0.baseAddress, $0.count) } == 1)
+        precondition(ourPublic.withUnsafeBufferPointer { EC_KEY_oct2key(boringKey, $0.baseAddress, $0.count, nil) } == 1)
         self.boringKey = boringKey
-        let boringPeer = CCryptoBoringSSL_EC_KEY_new_by_curve_name(curve.nid)!
+        let boringPeer = EC_KEY_new_by_curve_name(curve.nid)!
         let peer = peerX963
-        precondition(peer.withUnsafeBufferPointer { CCryptoBoringSSL_EC_KEY_oct2key(boringPeer, $0.baseAddress, $0.count, nil) } == 1)
+        precondition(peer.withUnsafeBufferPointer { EC_KEY_oct2key(boringPeer, $0.baseAddress, $0.count, nil) } == 1)
         self.boringPeer = boringPeer
         boringSignature = Buffer(count: 2 * n)
         var signatureLength = 0
-        precondition(CCryptoBoringSSL_ECDSA_sign_p1363(digest.typed, digestCount, boringSignature.typed, &signatureLength, 2 * n, boringKey) == 1)
+        precondition(ECDSA_sign_p1363(digest.typed, digestCount, boringSignature.typed, &signatureLength, 2 * n, boringKey) == 1)
         // Security: X9.63 private keys (04 ‖ x ‖ y ‖ d).
         let bits = n * 8
         let privateAttributes = [kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeyClass: kSecAttrKeyClassPrivate, kSecAttrKeySizeInBits: bits] as CFDictionary
@@ -182,8 +182,8 @@ public final class CurveContest: @unchecked Sendable {
     }
 
     deinit {
-        CCryptoBoringSSL_EC_KEY_free(boringKey)
-        CCryptoBoringSSL_EC_KEY_free(boringPeer)
+        EC_KEY_free(boringKey)
+        EC_KEY_free(boringPeer)
     }
 
     /// The implementations of each operation.
@@ -321,53 +321,53 @@ public final class CurveContest: @unchecked Sendable {
         case .keyGeneration:
             // The public point encoded, as the other libraries' keys are (BoringSSL leaves it in Jacobian form until
             // asked: without this its row skipped the inversion the others pay).
-            let key = CCryptoBoringSSL_EC_KEY_new_by_curve_name(curve.nid)!
-            precondition(CCryptoBoringSSL_EC_KEY_generate_key(key) == 1)
-            let group = CCryptoBoringSSL_EC_KEY_get0_group(key)
-            let written = CCryptoBoringSSL_EC_POINT_point2oct(
-                group, CCryptoBoringSSL_EC_KEY_get0_public_key(key), POINT_CONVERSION_UNCOMPRESSED, output.typed, output.count, nil
+            let key = EC_KEY_new_by_curve_name(curve.nid)!
+            precondition(EC_KEY_generate_key(key) == 1)
+            let group = EC_KEY_get0_group(key)
+            let written = EC_POINT_point2oct(
+                group, EC_KEY_get0_public_key(key), POINT_CONVERSION_UNCOMPRESSED, output.typed, output.count, nil
             )
             precondition(written == 1 + 2 * n)
-            CCryptoBoringSSL_EC_KEY_free(key)
+            EC_KEY_free(key)
         case .publicKey:
             // A key from the raw scalar, then its point: what a caller with only the private key does.
-            let key = CCryptoBoringSSL_EC_KEY_new_by_curve_name(curve.nid)!
-            precondition(privateRaw.withUnsafeBufferPointer { CCryptoBoringSSL_EC_KEY_oct2priv(key, $0.baseAddress, $0.count) } == 1)
-            let group = CCryptoBoringSSL_EC_KEY_get0_group(key)
-            let point = CCryptoBoringSSL_EC_POINT_new(group)!
-            precondition(CCryptoBoringSSL_EC_POINT_mul(group, point, CCryptoBoringSSL_EC_KEY_get0_private_key(key), nil, nil, nil) == 1)
+            let key = EC_KEY_new_by_curve_name(curve.nid)!
+            precondition(privateRaw.withUnsafeBufferPointer { EC_KEY_oct2priv(key, $0.baseAddress, $0.count) } == 1)
+            let group = EC_KEY_get0_group(key)
+            let point = EC_POINT_new(group)!
+            precondition(EC_POINT_mul(group, point, EC_KEY_get0_private_key(key), nil, nil, nil) == 1)
             // Encoded every time (the inversion to affine is part of the work; the others' rows encode too).
-            outputCount = CCryptoBoringSSL_EC_POINT_point2oct(group, point, POINT_CONVERSION_UNCOMPRESSED, output.typed, output.count, nil)
-            CCryptoBoringSSL_EC_POINT_free(point)
-            CCryptoBoringSSL_EC_KEY_free(key)
+            outputCount = EC_POINT_point2oct(group, point, POINT_CONVERSION_UNCOMPRESSED, output.typed, output.count, nil)
+            EC_POINT_free(point)
+            EC_KEY_free(key)
         case .ecdh:
-            let written = CCryptoBoringSSL_ECDH_compute_key(output.base, n, CCryptoBoringSSL_EC_KEY_get0_public_key(boringPeer), boringKey, nil)
+            let written = ECDH_compute_key(output.base, n, EC_KEY_get0_public_key(boringPeer), boringKey, nil)
             precondition(written == Int32(n))
             outputCount = n
         case .signDigest:
             var length = 0
-            precondition(CCryptoBoringSSL_ECDSA_sign_p1363(digest.typed, digestCount, output.typed, &length, 2 * n, boringKey) == 1)
+            precondition(ECDSA_sign_p1363(digest.typed, digestCount, output.typed, &length, 2 * n, boringKey) == 1)
             outputCount = length
         case .signMessage:
             // BoringSSL signs digests: the message hashed first, as a caller does (into memory of the fixture's).
             boringHash()
             var length = 0
-            precondition(CCryptoBoringSSL_ECDSA_sign_p1363(hashScratch.typed, digestCount, output.typed, &length, 2 * n, boringKey) == 1)
+            precondition(ECDSA_sign_p1363(hashScratch.typed, digestCount, output.typed, &length, 2 * n, boringKey) == 1)
             outputCount = length
         case .verifyDigest:
-            precondition(CCryptoBoringSSL_ECDSA_verify_p1363(digest.typed, digestCount, boringSignature.typed, 2 * n, boringKey) == 1)
+            precondition(ECDSA_verify_p1363(digest.typed, digestCount, boringSignature.typed, 2 * n, boringKey) == 1)
         case .verifyMessage:
             boringHash()
-            precondition(CCryptoBoringSSL_ECDSA_verify_p1363(hashScratch.typed, digestCount, boringSignature.typed, 2 * n, boringKey) == 1)
+            precondition(ECDSA_verify_p1363(hashScratch.typed, digestCount, boringSignature.typed, 2 * n, boringKey) == 1)
         }
     }
 
     /// The message's digest into `hashScratch`, with BoringSSL's hash.
     private func boringHash() {
         if curve == .p256 {
-            _ = CCryptoBoringSSL_SHA256(messageBuffer.typed, 64, hashScratch.typed)
+            _ = SHA256(messageBuffer.typed, 64, hashScratch.typed)
         } else {
-            _ = CCryptoBoringSSL_SHA384(messageBuffer.typed, 64, hashScratch.typed)
+            _ = SHA384(messageBuffer.typed, 64, hashScratch.typed)
         }
     }
 

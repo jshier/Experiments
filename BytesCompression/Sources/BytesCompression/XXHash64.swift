@@ -15,7 +15,7 @@ internal import Bytes
 /// Four 64-bit lanes take 32 bytes per round, with unchecked 8-byte loads inside spans whose length is
 /// checked once per call.
 @safe
-package struct XXHash64: Sendable {
+public struct XXHash64: Sendable {
     static var prime1: UInt64 { 0x9E37_79B1_85EB_CA87 }
     static var prime2: UInt64 { 0xC2B2_AE3D_27D4_EB4F }
     static var prime3: UInt64 { 0x1656_67B1_9E37_79F9 }
@@ -23,7 +23,7 @@ package struct XXHash64: Sendable {
     static var prime5: UInt64 { 0x27D4_EB2F_1656_67C5 }
 
     /// The seed the hash started from.
-    package let seed: UInt64
+    public let seed: UInt64
     private var lane1: UInt64
     private var lane2: UInt64
     private var lane3: UInt64
@@ -37,7 +37,7 @@ package struct XXHash64: Sendable {
     /// Creates a hasher.
     ///
     /// - Parameter seed: The seed; Zstandard uses 0.
-    package init(seed: UInt64 = 0) {
+    public init(seed: UInt64 = 0) {
         self.seed = seed
         lane1 = seed &+ Self.prime1 &+ Self.prime2
         lane2 = seed &+ Self.prime2
@@ -51,7 +51,7 @@ package struct XXHash64: Sendable {
     ///   - bytes: The bytes to hash.
     ///   - seed: The seed; Zstandard uses 0.
     /// - Returns: The 64-bit hash.
-    package static func hash(_ bytes: RawSpan, seed: UInt64 = 0) -> UInt64 {
+    public static func hash(_ bytes: RawSpan, seed: UInt64 = 0) -> UInt64 {
         // One pass over the input, as libzstd's `XXH64()`: stripes straight from `bytes`, then the tail from its
         // end. (Through the streaming hasher, its buffer and lane fields cost a 64-byte message 230 instructions
         // against libzstd's 130.)
@@ -148,7 +148,7 @@ package struct XXHash64: Sendable {
     /// Adds `bytes` to the hash.
     ///
     /// - Parameter bytes: The next bytes.
-    package mutating func update(_ bytes: RawSpan) {
+    public mutating func update(_ bytes: RawSpan) {
         let count = bytes.byteCount
         length &+= UInt64(truncatingIfNeeded: count)
         var index = 0
@@ -232,7 +232,7 @@ package struct XXHash64: Sendable {
     }
 
     /// The hash of everything added so far. Adding more afterwards continues the same hash.
-    package var digest: UInt64 {
+    public var digest: UInt64 {
         let hash = length >= 32 ? Self.converge(lane1, lane2, lane3, lane4) : seed &+ Self.prime5
         return Self.finish(hash &+ length, buffer.span.bytes.extracting(0..<bufferedCount))
     }

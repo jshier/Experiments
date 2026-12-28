@@ -14,7 +14,7 @@ private struct Recorder: ~Copyable, ResponseHandler {
     mutating func receiveField(_: HTTPFieldView) {}
 
     mutating func receiveHead(_: ResponseHead, bytes: RawSpan) throws(TransferError) -> BodyDisposition {
-        heads.append(String(decoding: [UInt8](copying: bytes), as: UTF8.self))
+        heads.append(String(decoding: bytes, as: UTF8.self))
         return .deliver
     }
 
@@ -23,7 +23,7 @@ private struct Recorder: ~Copyable, ResponseHandler {
     }
 
     mutating func receiveTrailer(_ field: HTTPFieldView) throws(TransferError) {
-        trailers.append(String(decoding: [UInt8](copying: field.name), as: UTF8.self) + "=" + String(decoding: [UInt8](copying: field.value), as: UTF8.self))
+        trailers.append(String(decoding: field.name, as: UTF8.self) + "=" + String(decoding: field.value, as: UTF8.self))
     }
 
     mutating func flush() throws(TransferError) {

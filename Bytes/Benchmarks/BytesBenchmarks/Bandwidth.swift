@@ -191,7 +191,7 @@ func registerBandwidthBenchmarks() {
     // samples, or 400 ms' worth; 3–20 ms on every core: 200 ms' worth.
     func configuration(maxDuration: Duration, maxIterations: Int = 2_000, warmupIterations: Int = 2) -> Benchmark.Configuration {
         .init(
-            metrics: [.wallClock, .instructions, .throughput],
+            metrics: [.wallClock, .instructions, .cycles, .throughput],
             warmupIterations: warmupIterations,
             scalingFactor: .one,
             maxDuration: maxDuration,

@@ -83,6 +83,10 @@ description = "Check the benchmarks' thresholds"
 dir = "{{config_root}}/Benchmarks"
 run = "swift package --disable-sandbox benchmark thresholds check --target SwurlBenchmarks"
 
+[tasks.footprint]
+description = "What a connection of each kind costs in memory, against footprint.tsv"
+run = "./footprint"
+
 [tasks.libraries]
 description = "Measure swurl against libcurl, URLSession, AsyncHTTPClient, and (with cargo) Rust's clients in one process, then those with a connection for each request: `mise run libraries [NAME [ARGS]]`, NAME the baseline to save"
 dir = "{{config_root}}/Benchmarks"

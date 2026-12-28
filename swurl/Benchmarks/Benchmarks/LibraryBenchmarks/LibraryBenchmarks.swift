@@ -89,7 +89,7 @@ private let rustClients: [(String, RustClient.Type)] = [
 let benchmarks: @Sendable () -> Void = {
     for exchange in Exchange.all {
         let configuration = Benchmark.Configuration(
-            metrics: [.wallClock, .cpuTotal, .instructions], warmupIterations: 1, maxDuration: .seconds(1),
+            metrics: [.wallClock, .cpuTotal, .instructions, .cycles], warmupIterations: 1, maxDuration: .seconds(1),
             maxIterations: exchange.count == 100 ? 5 : 20
         )
         if exchange.width > 1 {

@@ -1,13 +1,13 @@
 {
-  "originHash" : "a392126a32a78406aa0ef97c2b3107d783d44ebda1b6fa2baad7c2d709cab8db",
+  "originHash" : "e233e62cd2bf6e28da25b7c67dda9a7dc46676c9be35232e24a18bbfbaaa2240",
   "pins" : [
     {
       "identity" : "benchmark",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/ordo-one/benchmark",
       "state" : {
-        "revision" : "6b6018947c6ef2e6df2db789e87db9d9e3020855",
-        "version" : "1.40.0"
+        "revision" : "d1f93bc664a700bcd2861424a1fefddd0d329907",
+        "version" : "1.47.0"
       }
     },
     {
@@ -24,8 +24,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/ordo-one/malloc-interposer.git",
       "state" : {
-        "revision" : "977dc0639b742ecd05ac03fecc53664095821a5d",
-        "version" : "1.6.1"
+        "revision" : "e68877b6863d5f43a8e231b8d4c7a2ea43ef466d",
+        "version" : "1.6.2"
       }
     },
     {
@@ -86,8 +86,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-system.git",
       "state" : {
-        "revision" : "640e5755b5826f4437eaeedd366fd776737db62c",
-        "version" : "1.9.0"
+        "revision" : "97add3185a407c9c2a8b5a09578c49bda2706dba",
+        "version" : "1.9.1"
       }
     },
     {

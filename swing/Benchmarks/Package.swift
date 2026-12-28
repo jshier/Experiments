@@ -11,7 +11,7 @@ let package = Package(
         .package(path: "../../Bytes"),
         // `BenchmarkLimit`: five seconds a benchmark, setup included.
         .package(path: "../../BytesBenchmarking"),
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
+        .package(url: "https://github.com/ordo-one/benchmark", from: "1.47.0"),
     ],
     targets: [
         .executableTarget(

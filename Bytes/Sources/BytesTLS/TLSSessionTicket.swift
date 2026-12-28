@@ -184,10 +184,10 @@ extension TLSClientHandshake {
 
     /// Handles a NewSessionTicket's body: skipped if none was asked for, else checked whether or not it's kept.
     mutating func receiveTicket(_ body: RawSpan) throws(TLSAlert) {
-        guard configuration.requestsTickets else { return }
+        guard requestsTickets else { return }
         var fields = try TLSTicketFields(body)
         // RFC 9001, 4.6.1: over QUIC it can't be anything else.
-        if configuration.quicTransportParameters != nil, fields.maximumEarlyDataByteCount != 0, fields.maximumEarlyDataByteCount != .max {
+        if isQUIC, fields.maximumEarlyDataByteCount != 0, fields.maximumEarlyDataByteCount != .max {
             hasForbiddenEarlyDataLimit = true
             throw .illegalParameter
         }
@@ -217,7 +217,7 @@ extension TLSClientHandshake {
     public mutating func takeTickets(at time: UInt64) -> [TLSSessionTicket] {
         var taken: [TLSTicketFields] = []
         swap(&taken, &tickets)
-        let serverName = configuration.serverName
+        let serverName = serverName
         let authenticatedAt = resumedFrom ?? time
         return taken.compactMap { fields in
             if let same = fields.same { return same }

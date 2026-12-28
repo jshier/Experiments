@@ -18,20 +18,11 @@ let package = Package(
         .library(name: "NativeZip", targets: ["NativeZip"]),
         // `nunzip` is in ../NativeArchives (on the archive layer's command-line support).
     ],
-    // `SyscallCounting` turns on Disk's trait of that name: the benchmarks then report Disk's file system calls
-    // (`Disk syscalls`). `swift package --traits SyscallCounting --scratch-path .build-syscalls --disable-sandbox benchmark`
-    traits: [
-        .trait(name: "SyscallCounting", description: "Count Disk's file system calls (the benchmarks' `Disk syscalls` metric)."),
-        .default(enabledTraits: []),
-    ],
     dependencies: [
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
-        // `BenchmarkLimit`: five seconds a benchmark, setup included.
-        .package(path: "../BytesBenchmarking"),
         .package(path: "../Bytes"),
         .package(path: "../BytesCompression"),
         // Writing the tree: files, directories, links, metadata, in parallel (and its call counts, with the trait).
-        .package(path: "../Disk", traits: [.trait(name: "SyscallCounting", condition: .when(traits: ["SyscallCounting"]))]),
+        .package(path: "../Disk"),
     ],
     targets: [
         .target(
@@ -77,23 +68,6 @@ let package = Package(
                 .swiftLanguageMode(.v6), .enableExperimentalFeature("Lifetimes"),
                 .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
             ]
-        ),
-        .executableTarget(
-            name: "NativeZipBenchmarks",
-            dependencies: [
-                "NativeZip",
-                .product(name: "Disk", package: "Disk"),
-                // `CRC32` for the CRC-32 rows.
-                .product(name: "Bytes", package: "Bytes"),
-                .product(name: "BytesTestSupport", package: "Bytes"),
-                // Compression's one-shot DEFLATE decoder, the reference row.
-                .product(name: "BytesReferenceCodecs", package: "BytesCompression"),
-                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
-                .product(name: "Benchmark", package: "benchmark"),
-            ],
-            path: "Benchmarks/NativeZipBenchmarks",
-            swiftSettings: [.swiftLanguageMode(.v6), .enableUpcomingFeature("NonisolatedNonsendingByDefault")],
-            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
     ]
 )

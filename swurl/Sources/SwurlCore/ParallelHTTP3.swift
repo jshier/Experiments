@@ -80,7 +80,7 @@ extension ParallelClient {
         if !hasMore { awaitBurst(state, connection) }
         // (A server needn't ever allow another stream. One that does says so about when it ends the last.)
         if !connection.waiting.isEmpty, connection.isIdle {
-            if connection.allowanceTime == .max { connection.allowanceTime = state.allowanceTime }
+            if connection.allowanceTime == .max { connection.allowanceTime = state.allowanceTime(limits.streamAllowance) }
             connection.wakeTime = Swift.min(connection.wakeTime, connection.allowanceTime)
         } else {
             connection.allowanceTime = .max
@@ -162,17 +162,9 @@ extension ParallelClient {
         _ http3: borrowing HTTP3ClientConnection, _ connection: ParallelConnection, to quic: inout QUICClientConnection
     ) -> (stream: HTTP3StreamID, written: Int, isEnd: Bool)? {
         guard let segment = http3.nextSegment else { return nil }
-        let id = QUICStreamID(rawValue: segment.stream.rawValue)
-        var written = segment.bytes.byteCount > 0 ? quic.write(segment.bytes, to: id) : 0
-        if written == segment.bytes.byteCount, segment.bodyByteCount > 0 {
-            guard let body = connection.transfer(on: id)?.body else { preconditionFailure("A body's bytes framed, and nobody's") }
-            written &+= write(body.window, segment.bodyByteCount, to: id, of: &quic)
-        }
-        return (segment.stream, written, segment.endsStream && written == segment.byteCount)
-    }
-
-    private static func write(_ window: borrowing UploadWindow, _ byteCount: Int, to id: QUICStreamID, of quic: inout QUICClientConnection) -> Int {
-        quic.write(window.unread.extracting(first: byteCount), to: id)
+        guard segment.bodyByteCount > 0 else { return segment.give(RawSpan(), to: &quic) }
+        guard let body = connection.transfer(on: QUICStreamID(rawValue: segment.stream.rawValue))?.body else { preconditionFailure("A body's bytes framed, and nobody's") }
+        return segment.give(body.window.unread, to: &quic)
     }
 
     // MARK: Receiving
@@ -239,11 +231,10 @@ extension ParallelClient {
                 }
             }
         } catch {
-            let code = switch error { case let .connection(code), let .stream(code): code }
             settleBeforeLoss(state, connection)
-            state.session.quic.close(code: code.rawValue, now: now())
+            state.session.quic.close(code: error.code.rawValue, now: now())
             lose(connection) { transfer in
-                .transfer(transfer.reader.isDone ? Self.interruptedUpload : TransferError(.http3, "HTTP/3 connection error: \(code)"))
+                .transfer(transfer.reader.isDone ? Self.interruptedUpload : TransferError(.http3, "HTTP/3 connection error: \(error.code)"))
             }
         }
     }
@@ -309,7 +300,7 @@ extension ParallelClient {
             switch next {
             case let .stop(code): state.session.quic.stopReceiving(id, code: code.rawValue)
             case let .needsMore(isEnd):
-                if isEnd || consumed == 0 || state.session.quic.readableByteCount(of: id) == 0 { return try readUnblocked(state, connection) }
+                if !state.session.quic.hasMore(of: id, afterConsuming: consumed, isEnd: isEnd) { return try readUnblocked(state, connection) }
             }
         }
     }

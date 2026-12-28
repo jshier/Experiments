@@ -85,7 +85,7 @@ final class CabinetFixture {
 }
 
 func registerCabinetBenchmarks() {
-    let configuration = Benchmark.Configuration(metrics: [.wallClock, .instructions, .throughput], maxDuration: .seconds(2), maxIterations: 100)
+    let configuration = Benchmark.Configuration(metrics: [.wallClock, .instructions, .cycles, .throughput], maxDuration: .seconds(2), maxIterations: 100)
     for (name, sample) in [
         ("LZX decode (d3dcsx_42 x86, 5.5 MB)", "Aug2009_d3dcsx_42_x86.cab"), ("MSZIP decode (MDX1 archive, 4.2 MB)", "Apr2006_MDX1_x86_Archive.cab"),
     ] where CabinetFixture.isAvailable(sample) {

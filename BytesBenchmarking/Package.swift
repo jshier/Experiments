@@ -11,7 +11,7 @@ let package = Package(
         .library(name: "BytesBenchmarking", targets: ["BytesBenchmarking"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
+        .package(url: "https://github.com/ordo-one/benchmark", from: "1.47.0"),
     ],
     targets: [
         .target(

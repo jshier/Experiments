@@ -92,8 +92,8 @@ extension JSONNode {
         try JSONValue.check(text, maximumDepth: maximumDepth)
         // (It's JSON, and so it isn't empty.)
         var first = 0, end = text.byteCount
-        while text.byte(at: first).isJSONBlank { first &+= 1 }
-        while text.byte(at: end &- 1).isJSONBlank { end &-= 1 }
+        while text.byte(at: first).isBlank { first &+= 1 }
+        while text.byte(at: end &- 1).isBlank { end &-= 1 }
         self.init(start: UInt32(first), end: UInt32(end))
         guard text.byte(at: first) == UInt8(ascii: "\"") else { return }
         self.end = UInt32(end &- 1) | (text.extracting(first..<end).containsByte(where: { $0.matching(UInt8(ascii: "\\")) }) ? Self.hasEscapes : 0)

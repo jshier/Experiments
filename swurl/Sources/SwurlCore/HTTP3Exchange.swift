@@ -34,7 +34,9 @@ final class HTTP3State {
 
     /// How long a server without a request left to answer may take to allow another stream, which it needn't ever: one that does says so about when it ends
     /// the last, or with its handshake.
-    var allowanceTime: UInt64 { now() &+ 2 &* session.quic.roundTrip &+ 50_000_000 }
+    func allowanceTime(_ allowance: UInt64 = streamAllowance) -> UInt64 { now() &+ 2 &* session.quic.roundTrip &+ allowance }
+
+    static let streamAllowance: UInt64 = 50_000_000
 
     /// Whether another request can be made on it, once what has come since the last one is dealt with.
     var isReadyForAnotherStream: Bool {
@@ -71,23 +73,13 @@ final class HTTP3State {
     /// - Returns: How many bytes of ``body`` that was.
     func writeSegments() -> Int {
         var ours = 0
-        while let (stream, written, isEnd) = Self.writeSegment(connection, body, to: &session.quic) {
+        while let (stream, written, isEnd) = connection.giveSegment(body.unread, to: &session.quic) {
             let count = connection.didSend(written, on: stream)
             body.consume(count)
             ours &+= count
             if isEnd { session.quic.finish(QUICStreamID(rawValue: stream.rawValue)) }
         }
         return ours
-    }
-
-    private static func writeSegment(
-        _ http3: borrowing HTTP3ClientConnection, _ body: borrowing UploadWindow, to quic: inout QUICClientConnection
-    ) -> (stream: HTTP3StreamID, written: Int, isEnd: Bool)? {
-        guard let segment = http3.nextSegment else { return nil }
-        let id = QUICStreamID(rawValue: segment.stream.rawValue)
-        var written = segment.bytes.byteCount > 0 ? quic.write(segment.bytes, to: id) : 0
-        if written == segment.bytes.byteCount, segment.bodyByteCount > 0 { written &+= quic.write(body.unread.extracting(first: segment.bodyByteCount), to: id) }
-        return (segment.stream, written, segment.endsStream && written == segment.byteCount)
     }
 
     // MARK: Reading
@@ -152,9 +144,8 @@ final class HTTP3State {
             let error = reset.transferError(stream)
             return reset.isUnprocessed && !reader.hasBegun ? .unprocessed(error) : .transfer(error)
         case let .connection(error):
-            let code = switch error { case let .connection(code), let .stream(code): code }
-            session.quic.close(code: code.rawValue, now: now())
-            return .transfer(TransferError(.http3, "HTTP/3 connection error: \(code)"))
+            session.quic.close(code: error.code.rawValue, now: now())
+            return .transfer(TransferError(.http3, "HTTP/3 connection error: \(error.code)"))
         case .closed:
             let error = session.quic.error?.transferError() ?? TransferError(.http3, "HTTP/3 connection closed")
             return reader.hasBegun ? .transfer(error) : Self.failure(session.quic.error, error)
@@ -168,7 +159,6 @@ final class HTTP3State {
     ) throws(HTTP3Failure) {
         var hasUnblocked = false
         while true {
-            // (The bytes are in a ring: the stream ends after the last of its two pieces.)
             let result = try Self.readEvent(&connection, session.quic, id, isFinished: isFinished, stream, &reader, handler: &handler, info: &info)
             // What the handler was given is the stream's own memory, which the server may fill again once it's consumed.
             if result.consumed > 0 {
@@ -183,7 +173,7 @@ final class HTTP3State {
                 if reset.cause != .peer { session.quic.cancel(stream, code: reset.code.rawValue) }
                 if !reader.isDone { throw .stream(reset) }
             case let .needsMore(isEnd):
-                guard isEnd || result.consumed == 0 || session.quic.readableByteCount(of: id) == 0 else { continue }
+                guard !session.quic.hasMore(of: id, afterConsuming: result.consumed, isEnd: isEnd) else { continue }
                 // A response that waited for the fields that just came. (It doesn't wait twice for the same: this goes one deep.)
                 if hasUnblocked, id != stream { try read(stream, isFinished: self.isFinished, stream, &reader, handler: &handler, info: &info) }
                 return
@@ -203,7 +193,7 @@ final class HTTP3State {
         _ http3: inout HTTP3ClientConnection, _ quic: borrowing QUICClientConnection, _ id: QUICStreamID, isFinished: Bool, _ stream: QUICStreamID,
         _ reader: inout ResponseReader, handler: inout some ResponseHandler & ~Copyable, info: inout TransferInfo
     ) throws(HTTP3Failure) -> (consumed: Int, next: Next) {
-        let isEnd = isFinished && quic.readableBytes(of: id).byteCount == quic.readableByteCount(of: id)
+        let isEnd = quic.isLastPiece(of: id, isFinished: isFinished)
         let ours = HTTP3StreamID(stream.rawValue)
         var consumed = 0
         let event: HTTP3ClientEvent
@@ -347,7 +337,7 @@ extension Client {
         while true {
             if let stream = state.session.quic.openStream() { return stream }
             guard !state.connection.isClosingOrFailed else { throw .unprocessed(TransferError(.http3, "The HTTP/3 connection is closing")) }
-            if limit.isNone { limit = Deadline(time: state.allowanceTime) }
+            if limit.isNone { limit = Deadline(time: state.allowanceTime()) }
             do { _ = try state.session.step(until: deadline.earlier(limit)) } catch { throw .socket(error) }
             // (No stream has that number.)
             try state.readEvents(QUICStreamID(rawValue: .max), &reader, handler: &handler, info: &info)
@@ -436,6 +426,7 @@ extension Client {
         while true {
             let time = now(), wake: UInt64
             if time >= deadline.time { throw .timedOut }
+            if let abort, abort.isAborted { throw .system(ECANCELED) }
             switch race.next(at: time) {
             case .startQUIC:
                 guard let address = waiting.popFirst(), let attempt = QUICAttempt(address, route, configuration, options, sessions) else {
@@ -492,6 +483,8 @@ extension Client {
 
             var entries = attempts.map { pollfd(fd: $0.session.descriptor, events: $0.session.pollEvents, revents: 0) }
             entries += tcp.attempts.map { pollfd(fd: $0, events: Int16(POLLOUT), revents: 0) }
+            // (The race knows its own.)
+            if let abort { entries.append(abort.pollEntry) }
             var limit = Swift.min(wake, deadline.time)
             for attempt in attempts { limit = Swift.min(limit, attempt.session.isQuiet ? attempt.session.wakeTime : 0) }
             if isConnecting, !isAnswering { limit = Swift.min(limit, tcp.wakeTime) }

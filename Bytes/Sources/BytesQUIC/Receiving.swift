@@ -27,12 +27,15 @@ extension QUICClientConnection {
             receivedWhileClosing &+= 1
             if receivedWhileClosing & (receivedWhileClosing &- 1) == 0 { isClosePending = true }
             return
-        case .handshaking:
-            defer { eraseDeadStack(depth: handshakeStackDepth) }
+        case .established where isConfirmed: break
+        case .handshaking, .established:
+            // (The server's last Handshake packets come once it's established, and opening them leaves copies of keys that are about to go. They have a long header,
+            // and come first in a datagram. One without any is data, of which there may be much before the word that the handshake is confirmed.)
+            let isHandshake = datagram.byteCount > 0 && datagram.bytes.byte(at: 0) & 0x80 != 0 || state == .handshaking
             receivePackets(&datagram, now: now)
             receiveDeferred(now: now)
+            if isHandshake || isConfirmed || state != .established { eraseDeadStack(depth: handshakeStackDepth) }
             return
-        case .established: break
         }
         receivePackets(&datagram, now: now)
         receiveDeferred(now: now)
@@ -82,7 +85,7 @@ extension QUICClientConnection {
         // A short header's packet is the datagram's last. The client's ID is empty: the packet number is next.
         let count = bytes.byteCount
         guard first & 0x40 != 0 else { return count }
-        guard spaces[2].receiveKeys.value != nil else {
+        guard spaces[2].hasReceiveKeys else {
             deferPacket(bytes.bytes)
             return count
         }
@@ -121,7 +124,7 @@ extension QUICClientConnection {
         // RFC 9000, 7.2: the server's first ID is the one it keeps in long headers.
         if let peerSource, peerSource != source { return end }
         guard !spaces[level].isDiscarded else { return end }
-        guard spaces[level].receiveKeys.value != nil else {
+        guard spaces[level].hasReceiveKeys else {
             deferPacket(bytes.bytes.extracting(first: end))
             return end
         }
@@ -211,10 +214,9 @@ extension QUICClientConnection {
     private mutating func openPacket(
         _ packet: inout MutableRawSpan, numberOffset: Int, level: Int, now: UInt64
     ) throws(QUICConnectionError) -> Opened {
-        // Header protection's sample is where it'd be if the packet number took 4 bytes.
-        guard packet.byteCount >= numberOffset &+ 4 &+ 16, let mask = spaces[level].receiveHeader.value?.mask(sample: packet.bytes.extracting((numberOffset &+ 4)..<(numberOffset &+ 20))) else {
-            return .ignored
-        }
+        // Header protection's sample is where it'd be if the packet number took 4 bytes. (That there are keys, both callers have seen.)
+        guard packet.byteCount >= numberOffset &+ 4 &+ 16 else { return .ignored }
+        let mask = spaces[level].contents.value.receiveHeader.value!.mask(sample: packet.bytes.extracting((numberOffset &+ 4)..<(numberOffset &+ 20)))
         let first = packet.bytes.byte(at: 0) ^ (UInt8(truncatingIfNeeded: mask) & (level == 2 ? 0x1F : 0x0F))
         let numberByteCount = Int(first & 3) &+ 1
         // The four bytes there, those of the number unmasked: read as one word, written back as one.
@@ -228,7 +230,7 @@ extension QUICClientConnection {
 
         if likely(level != 2 || (first & 4 != 0) == receivePhase) {
             let isGenuine = withPacketParts(&packet, header: header, end: end) { header, payload, tag in
-                spaces[level].receiveKeys.value!.open(&payload, number: number, header: header, tag: tag)
+                spaces[level].contents.value.receiveKeys.value!.open(&payload, number: number, header: header, tag: tag)
             }
             guard isGenuine else { return try countForgery(level) }
             if level == 2, number < receivePhaseStart { receivePhaseStart = number }
@@ -293,8 +295,8 @@ extension QUICClientConnection {
 
     private mutating func moveReceiveKeys() {
         guard let secret = serverSecret.value?.quicUpdated else { return }
-        previousReceiveKeys.value = spaces[2].receiveKeys.value
-        spaces[2].receiveKeys.value = nextReceiveKeys.value
+        previousReceiveKeys.value = spaces[2].contents.value.receiveKeys.value
+        spaces[2].contents.value.receiveKeys.value = nextReceiveKeys.value
         serverSecret.value = secret
         nextReceiveKeys.value = QUICPacketKeys(secret: secret.quicUpdated)
     }
@@ -305,7 +307,7 @@ extension QUICClientConnection {
         erasingDeadStack {
             guard let secret = clientSecret.value?.quicUpdated else { return }
             clientSecret.value = secret
-            spaces[2].sendKeys.value = QUICPacketKeys(secret: secret)
+            spaces[2].contents.value.sendKeys.value = QUICPacketKeys(secret: secret)
         }
         sendPhase.toggle()
         hasFirstSendKeys = false
@@ -474,23 +476,23 @@ extension QUICClientConnection {
     /// CRYPTO bytes: to TLS, in order.
     private mutating func receiveCrypto(_ data: RawSpan, offset: UInt64, level: Int, now: UInt64) throws(QUICFrameFailure) {
         guard offset <= QUICVarint.maxValue &- UInt64(data.byteCount) else { throw .encoding }
-        guard offset &+ UInt64(data.byteCount) <= spaces[level].cryptoIn.base &+ Self.maximumCryptoAhead else { throw .transport(.cryptoBufferExceeded) }
+        guard offset &+ UInt64(data.byteCount) <= spaces[level].contents.value.cryptoIn.base &+ Self.maximumCryptoAhead else { throw .transport(.cryptoBufferExceeded) }
         let tlsLevel: TLSEncryptionLevel = switch level {
         case 0: .initial
         case 1: .handshake
         default: .application
         }
-        let isNext = spaces[level].cryptoIn.isNext(offset)
+        let isNext = spaces[level].contents.value.cryptoIn.isNext(offset)
         if !isNext {
-            do throws(QUICTransportErrorCode) { try spaces[level].cryptoIn.insert(data, at: offset) } catch { throw .transport(error) }
+            do throws(QUICTransportErrorCode) { try spaces[level].contents.value.cryptoIn.insert(data, at: offset) } catch { throw .transport(error) }
         }
         do throws(TLSClientError) {
             if isNext {
                 try tls.receive(data, at: tlsLevel)
-                spaces[level].cryptoIn.skip(data.byteCount)
+                spaces[level].contents.value.cryptoIn.skip(data.byteCount)
             } else {
                 while case let count = try feedTLS(level, at: tlsLevel), count > 0 {
-                    spaces[level].cryptoIn.consume(count)
+                    spaces[level].contents.value.cryptoIn.consume(count)
                 }
             }
         } catch {
@@ -515,7 +517,7 @@ extension QUICClientConnection {
     /// Gives TLS the CRYPTO bytes in one piece at the front, and returns how many.
     private mutating func feedTLS(_ level: Int, at tlsLevel: TLSEncryptionLevel) throws(TLSClientError) -> Int {
         // Unsafe: a span made from an address. Safe: the bytes are in the space's ring, which TLS doesn't touch.
-        let bytes = unsafe RawSpan(_unsafeBytes: spaces[level].cryptoIn.readableRegion)
+        let bytes = unsafe RawSpan(_unsafeBytes: spaces[level].contents.value.cryptoIn.readableRegion)
         try tls.receive(bytes, at: tlsLevel)
         return bytes.byteCount
     }

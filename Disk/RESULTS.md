@@ -8,8 +8,8 @@ column), `disk-1` (the whole suite without it), `ab-1`/`ab-2` (two interleaved r
 small-file rows read 10–30% faster (20,000 files: 460 against 573 ms), the same code but for the counter.
 
 ```sh
-swift package --disable-sandbox benchmark                                                    # times, mallocs
-swift package --traits SyscallCounting --scratch-path .build-syscalls --disable-sandbox benchmark   # + Disk syscalls
+Disk/bench                 # times, mallocs (the benchmarks are a package of their own, Disk/Benchmarks, since 2026-12-27)
+Disk/bench syscalls        # + Disk syscalls
 Tools/bench-table Disk --metric 'wall|Disk syscalls|Malloc' syscalls disk-1
 ```
 

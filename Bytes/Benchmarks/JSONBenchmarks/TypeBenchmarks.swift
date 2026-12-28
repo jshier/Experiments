@@ -110,7 +110,7 @@ func registerTypes(timed: Benchmark.Configuration, gates: Benchmark.Configuratio
         }
         return [UInt8](copying: writer.bytes)
     }
-    let few = Benchmark.Configuration(metrics: [.wallClock, .instructions, .throughput], warmupIterations: 1, scalingFactor: .one, maxDuration: .milliseconds(500), maxIterations: 20)
+    let few = Benchmark.Configuration(metrics: [.wallClock, .instructions, .cycles, .throughput], warmupIterations: 1, scalingFactor: .one, maxDuration: .milliseconds(500), maxIterations: 20)
     Benchmark("Lines: @JSONRecord", configuration: few, closure: { (benchmark: Benchmark) in
         let lines = lines.value
         for _ in benchmark.scaledIterations { blackHole(try! JSONLines.read(Post.self, from: lines.span.bytes)) }

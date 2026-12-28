@@ -134,22 +134,11 @@ public struct ZipExtractionOptions: Sendable {
     }
 }
 
-/// What an extraction did: every failure, with its archive and entry, and Disk's report (counts, bytes, what the
-/// volume couldn't hold, timings).
-public struct ZipExtractionSummary: Sendable {
-    /// Every failure, in plan order (empty if everything was extracted).
-    public var failures: [ZipExtractionFailure]
-    /// Disk's report of the extraction (its own `failures` are the raw ones ``failures`` describes). Its
-    /// `duplicatesDropped` counts entries dropped or replaced as duplicates (`duplicates` in ``ZipExtractionOptions/disk``; not
-    /// entries skipped by ``OverwritePolicy`` or ``UpdateMode``), and its `topLevelNames` the entries' first components
-    /// as planned: decomposed with ``ZipExtractionOptions/decomposesNames``, as Archive Utility counts a zip's.
-    public var report: ExtractionReport<ZipError>
-
-    public init(failures: [ZipExtractionFailure] = [], report: ExtractionReport<ZipError> = .init()) {
-        self.failures = failures
-        self.report = report
-    }
-}
+/// What an extraction did: every failure, with its archive and entry, in plan order, and Disk's report. Its
+/// `duplicatesDropped` counts entries dropped or replaced as duplicates (`duplicates` in ``ZipExtractionOptions/disk``; not
+/// entries skipped by ``OverwritePolicy`` or ``UpdateMode``), and its `topLevelNames` the entries' first components
+/// as planned: decomposed with ``ZipExtractionOptions/decomposesNames``, as Archive Utility counts a zip's.
+public typealias ZipExtractionSummary = ExtractionSummary<ZipExtractionFailure, ZipError>
 
 /// An entry that failed to extract or verify, and why.
 public struct ZipExtractionFailure: Error, Sendable, CustomStringConvertible {

@@ -23,28 +23,11 @@ public struct LhaExtractionOptions: Sendable {
     public var subset: EntrySubset?
 }
 
-/// An entry that wasn't extracted.
-public struct LhaExtractionFailure: Error, Sendable, CustomStringConvertible {
-    /// The entry; `nil` for the archive's own damage (``LhaArchive/damage``), reported after its entries.
-    public let entry: LhaEntry?
-    public let path: FilePath
-    public let error: LhaError
+/// An entry that wasn't extracted, or, with no entry, the archive's own damage (``LhaArchive/damage``), reported after its entries.
+public typealias LhaExtractionFailure = EntryExtractionFailure<LhaEntry?, LhaError>
 
-    public var description: String { "\(path): \(error)" }
-}
-
-/// What an extraction did.
-public struct LhaSummary: Sendable {
-    /// The entries that failed, in the archive's order, then the archive's damage.
-    public var failures: [LhaExtractionFailure]
-    /// Disk's account of what was written.
-    public var report: ExtractionReport<LhaError>
-
-    public init(failures: [LhaExtractionFailure] = [], report: ExtractionReport<LhaError> = .init()) {
-        self.failures = failures
-        self.report = report
-    }
-}
+/// What an extraction did: the entries that failed, in the archive's order, then the archive's damage, and Disk's report.
+public typealias LhaSummary = ExtractionSummary<LhaExtractionFailure, LhaError>
 
 public extension LhaArchive {
     /// Extracts the archive into `destination`, every file decoded and checked by the writer that writes it.
@@ -97,35 +80,24 @@ enum LhaExtractor {
         let settings = options.disk.scheduled(for: expected)
         settings.progress?.addExpected(expected)
         let source = LhaContentSource(archive: archive, writers: settings.writers, readsWhole: options.subset == nil)
-        var planFailures: [LhaExtractionFailure] = []
-        let report = try await Extraction.run(into: target, source: source, settings: settings, mappingDisk: LhaError.init) {
-            (planner: inout Planner<LhaContentSource>) async throws(LhaError) in
-            // The Finder information's blob is reused.
-            var blob = ExtendedAttributeBlob()
-            for position in records.indices {
-                if Task.isCancelled { throw .cancelled }
-                if let subset = options.subset, subset.membership(of: position) != .selected { continue }
-                do throws(LhaError) {
-                    try await plan(position, of: archive, options: options, blob: &blob, &planner)
-                } catch {
-                    let entry = archive.entries[position]
-                    if options.disk.stops(for: error) { throw error.named(entry.path) }
-                    planFailures.append(LhaExtractionFailure(entry: entry, path: FilePath(entry.path), error: error.named(entry.path)))
-                }
+        // The Finder information's blob is reused.
+        var blob = ExtendedAttributeBlob()
+        var summary = try await Extraction.run(
+            into: target, source: source, settings: settings, planning: records.indices, of: options.subset,
+            failure: { index, path, error in
+                let entry = archive.entries[index]
+                guard let path else { return LhaExtractionFailure(entry: entry, path: FilePath(entry.path), error: error.named(entry.path)) }
+                return LhaExtractionFailure(entry: entry, path: path, error: error)
             }
+        ) { (index: Int, planner: inout Planner<LhaContentSource>) async throws(LhaError) in
+            try await plan(index, of: archive, options: options, blob: &blob, &planner)
         }
-        // Disk's failures (writing, making folders), with the source's own errors for what it failed.
-        var failures = planFailures
-        failures += report.entryFailures(count: records.count) { index, path, error in
-            LhaExtractionFailure(entry: archive.entries[index], path: path, error: error)
-        }
-        failures.sort { ($0.entry?.index ?? .max) < ($1.entry?.index ?? .max) }
         // With a selection too: what's past the damage may be in it.
         if let damage = archive.damage, !options.leavesProblems {
             if options.disk.stopsOnFirstFailure { throw damage }
-            failures.append(LhaExtractionFailure(entry: nil, path: archive.path, error: damage))
+            summary.failures.append(LhaExtractionFailure(entry: nil, path: archive.path, error: damage))
         }
-        return LhaSummary(failures: failures, report: report)
+        return summary
     }
 
     static func plan(

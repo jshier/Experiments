@@ -98,8 +98,8 @@ package struct ServerAuthorization: Sendable {
               let time = Self.line(of: message, from: password.upperBound + 1, "ts:   ")
         else { return .unreadable }
         // (With PKCS #1 padding that isn't right, what was decrypted is made up: that ends here, as if it were somebody unknown.)
-        guard let seconds = Int(String(decoding: [UInt8](copying: message.extracting(time)), as: UTF8.self)) else { return .unreadable }
-        let user = String(decoding: [UInt8](copying: message.extracting(name)), as: UTF8.self)
+        guard let seconds = Int(String(decoding: message.extracting(time), as: UTF8.self)) else { return .unreadable }
+        let user = String(decoding: message.extracting(name), as: UTF8.self)
         let (difference, overflows) = now.subtractingReportingOverflow(seconds)
         guard !overflows, -skewThreshold...skewThreshold ~= difference else { return .refused(code: 1, user: user, time: seconds) }
 

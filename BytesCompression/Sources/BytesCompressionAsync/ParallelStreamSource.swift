@@ -56,7 +56,7 @@ public import Synchronization
 // front).
 
 /// A compressed stream decoded in order into a pool's blocks: ``StreamBlockSource`` (one task), or
-/// ``ParallelStreamSource`` (independent units decoded at once). ``ParallelStreamSource/make(stage:format:file:blockSize:decoders:extraBuffers:heldBuffers:consumerBuffers:carryCapacity:budget:)``
+/// ``ParallelStreamSource`` (independent units decoded at once). `make(stage:format:file:…)`
 /// chooses.
 public protocol StreamingBlockSource<Failure>: OrderedBlockSource {
     /// Compressed bytes consumed so far, in stream order: a progress fraction of a stream whose decoded size isn't

@@ -25,7 +25,7 @@ func recordDiskSyscalls(_ benchmark: Benchmark, since before: Int) {
 let benchmarks: @Sendable () -> Void = {
     // Under a millisecond a sample (parsing, CRC-32, verifying in parallel): 50 samples, a fraction of a second.
     Benchmark.defaultConfiguration = .init(
-        metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident],
+        metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .peakMemoryResident],
         warmupIterations: 1,
         scalingFactor: .one,
         maxDuration: .seconds(1),
@@ -217,7 +217,7 @@ let benchmarks: @Sendable () -> Void = {
         for (suffix, checksum) in [("Bytes", { CRC32.checksum($0) }), ("zlib", zlibCRC32)] as [(String, (RawSpan) -> UInt32)] {
             Benchmark(
                 "CRC-32 \(label): \(suffix)",
-                configuration: .init(metrics: [.wallClock, .instructions, .throughput]),
+                configuration: .init(metrics: [.wallClock, .instructions, .cycles, .throughput]),
                 closure: { (benchmark: Benchmark, bytes: [UInt8]) in
                     for _ in benchmark.scaledIterations {
                         for _ in 0..<repeats {
@@ -380,7 +380,7 @@ let benchmarks: @Sendable () -> Void = {
 
     // Mallocs in every thread, held to thresholds (`thresholds check`): no spaces in these names
     // (package-benchmark#373). Counts follow the writers and workers that start, by a few from run to run.
-    func gate(_ name: String, within tolerance: Int, setup: (@Sendable () throws -> Void)? = nil, _ body: @escaping @Sendable (Benchmark) async throws -> Void) {
+    func gate(_ name: String, within tolerance: Int, setup: (@Sendable () throws -> Void)? = nil, _ body: @escaping Benchmark.BenchmarkAsyncThrowingClosure) {
         let configuration = Benchmark.Configuration(
             metrics: [.mallocCountTotal], warmupIterations: 1, maxDuration: .seconds(2), maxIterations: 5,
             thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: tolerance])]

@@ -39,7 +39,7 @@ private func outputBuffer(_ byteCount: Int) -> UnsafeMutableRawBufferPointer {
 /// context switches (every thread's, waits included) are the cost of handing work to other threads.
 private var parallelConfiguration: Benchmark.Configuration {
     .init(
-        metrics: [.wallClock, .instructions, .throughput, .syscalls, .contextSwitches],
+        metrics: [.wallClock, .instructions, .cycles, .throughput, .syscalls, .contextSwitches],
         warmupIterations: 1,
         scalingFactor: .one,
         maxDuration: .milliseconds(300),
@@ -213,7 +213,7 @@ func registerParallelBenchmarks() {
 func registerParallelWaitBenchmarks() {
     guard allCores > performanceCores, let sample = Fixtures.samples.first(where: { $0.name == "samba" }) else { return }
     var configuration = parallelConfiguration
-    configuration.metrics = [.wallClock, .cpuTotal, .instructions, .syscalls, .contextSwitches]
+    configuration.metrics = [.wallClock, .cpuTotal, .instructions, .cycles, .syscalls, .contextSwitches]
     let chunkSize = 256 << 10
     let lanes = allCores
     let deflate = Lazy {

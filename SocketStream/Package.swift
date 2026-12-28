@@ -59,7 +59,7 @@ let package = Package(
             revision: "bd74d56cde5767a8bf43f803379b00790a7e9798",
             traits: ["ExperimentalIO"]
         ),
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
+        .package(url: "https://github.com/ordo-one/benchmark", from: "1.47.0"),
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.8.2"),
     ],
     targets: [

@@ -161,6 +161,92 @@ struct DatagramBatchTests {
         #expect(Self.takeAll(&incoming) == [[4]])
     }
 
+    /// Two batches with one memory between them: each takes it when it has something to do, and gives it back when that's done. Sizes, times, and headers are the
+    /// batch's own again each time, whatever the other left there.
+    @Test(arguments: [true, false]) func `memory lent`(usesBatches: Bool) {
+        let sockets = Sockets(), datagrams = (0..<60).map { SampleBytes.random(1 + $0 * 131 % 1452, seed: UInt64($0)) }
+        #expect(DatagramBatch.enableArrivalTimes(sockets.receiver))
+        var spares = SpareBuffers(), sent = 0, received: [[UInt8]] = []
+        var outgoing = DatagramBatch(capacity: 2, maximumCapacity: 8, slotByteCount: 1452, usesBatches: usesBatches)
+        var incoming = DatagramBatch(capacity: 2, maximumCapacity: 8, slotByteCount: 1452, receivesTimes: true, usesBatches: usesBatches)
+        let areGiven = outgoing.giveMemory(to: &spares) && incoming.giveMemory(to: &spares)
+        #expect(areGiven && !outgoing.hasMemory && !incoming.hasMemory && spares.count == 2)
+        while sent < datagrams.count {
+            outgoing.takeMemory(from: &spares)
+            let first = sent
+            while sent < datagrams.count, !outgoing.isFull {
+                Self.write(datagrams[sent], to: &outgoing)
+                sent += 1
+            }
+            // With datagrams in it, it's not to be had.
+            let isGivenFull = outgoing.giveMemory(to: &spares)
+            #expect(!isGivenFull && outgoing.count == sent - first)
+            #expect(outgoing.send(to: sockets.sender) == 0)
+            errno = 77
+            let isGiven = outgoing.giveMemory(to: &spares)
+            #expect(isGiven && errno == 77)
+            incoming.takeMemory(from: &spares)
+            while received.count < sent, sockets.waitForMore(), incoming.receive(from: sockets.receiver) > 0 {
+                incoming.takeAll { datagram, arrival in
+                    received.append([UInt8](copying: datagram))
+                    #expect((arrival != 0) == usesBatches)
+                }
+            }
+            incoming.giveMemory(to: &spares)
+        }
+        #expect(received == datagrams && outgoing.capacity == 8)
+    }
+
+    /// Without memory, and nobody's to take, whatever needs room makes some.
+    @Test func `memory of its own`() {
+        let sockets = Sockets()
+        var spares = SpareBuffers(maximumByteCount: 0)
+        var outgoing = DatagramBatch(capacity: 2, maximumCapacity: 2, slotByteCount: 100), incoming = DatagramBatch(capacity: 2, maximumCapacity: 2, slotByteCount: 100)
+        for round in 0..<3 as Range<UInt8> {
+            outgoing.giveMemory(to: &spares)
+            incoming.giveMemory(to: &spares)
+            let isFull = outgoing.isFull, isEmpty = outgoing.isEmpty
+            #expect(!isFull && isEmpty && spares.count == 0)
+            #expect(outgoing.send(to: sockets.sender) == 0) // Nothing.
+            if round == 1 { outgoing.fillSlots { room in room.storeBytes(of: 9, toByteOffset: 1, as: UInt8.self) } }
+            Self.write([round], to: &outgoing)
+            #expect(outgoing.send(to: sockets.sender) == 0)
+            #expect(sockets.waitForMore() && incoming.receive(from: sockets.receiver) == 1)
+            #expect(Self.takeAll(&incoming) == [[round]])
+        }
+    }
+
+    /// Emptied from the front, with more slots than it has after giving them back: the next datagram goes into the first.
+    @Test(arguments: [true, false]) func `fewer slots than were taken`(isLent: Bool) {
+        let sockets = Sockets()
+        var outgoing = DatagramBatch(capacity: 8, maximumCapacity: 8, slotByteCount: 100), incoming = DatagramBatch(capacity: 1, maximumCapacity: 4, slotByteCount: 100)
+        var spares = SpareBuffers(maximumByteCount: 0)
+        // (One slot at first: one datagram fills it, and it grows, however few have come when it looks.)
+        for round in 0..<2 {
+            for index in 0..<8 as Range<UInt8> { Self.write([index], to: &outgoing) }
+            #expect(outgoing.send(to: sockets.sender) == 0)
+            outgoing.removeAll()
+            var count = 0
+            while count < 8, sockets.waitForMore() {
+                let taken = incoming.receive(from: sockets.receiver)
+                guard taken > 0 else { break }
+                count += taken
+                if round == 0 { incoming.removeAll() } else { while !incoming.isEmpty { incoming.takeFirst { _ in } } }
+            }
+            #expect(count == 8 && incoming.capacity == 4)
+        }
+        if isLent { incoming.giveMemory(to: &spares) } else { incoming.releaseMemory() }
+        let capacity = incoming.capacity
+        #expect(capacity == (isLent ? 4 : 1))
+        for index in 0..<capacity {
+            let isFull = incoming.isFull
+            #expect(!isFull)
+            Self.write([UInt8(index)], to: &incoming)
+        }
+        let isFull = incoming.isFull, count = incoming.count
+        #expect(isFull && count == capacity)
+    }
+
     /// One that's too large for the interface is dropped, by itself.
     @Test(arguments: [true, false]) func tooLarge(usesBatches: Bool) {
         let sockets = Sockets(), small = SampleBytes.random(100), last = SampleBytes.random(200)

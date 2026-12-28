@@ -6,22 +6,13 @@ public import HTTPBytes
 public typealias HTTP2FieldError = HTTPFieldSectionError
 
 /// Checks a field section as RFC 9113 §8.2–8.3 says: the core's ``HTTPFieldSectionValidator``, shared with HTTP/3, which
-/// checks ``HPACKField``s with the decoder's verdict on their characters.
+/// checks ``HTTPDecodedField``s with the decoder's verdict on their characters.
 public typealias HTTP2FieldValidator = HTTPFieldSectionValidator
 
 public extension HTTPFieldSectionError {
     /// The stream error to answer with: PROTOCOL_ERROR (RFC 9113 §8.1.1).
     @inlinable
     func http2Error(stream: HTTP2StreamID) -> HTTP2Error { .stream(stream, .protocolError) }
-}
-
-public extension HTTPFieldSectionValidator {
-    /// Checks a decoded field: its characters only if the decoder didn't (``HPACKField/hasValidCharacters``: it checks a
-    /// literal once, and dynamic table entries keep the verdict), then its place.
-    @inlinable
-    mutating func check(_ field: borrowing HPACKField) throws(HTTPFieldSectionError) {
-        try check(name: field.name, value: field.value, knownName: field.knownName, charactersChecked: field.hasValidCharacters)
-    }
 }
 
 /// HTTP/2 fields to HTTP/1.1's (RFC 9113 §8.2.3): a `cookie` split into crumbs (one field per cookie, for better

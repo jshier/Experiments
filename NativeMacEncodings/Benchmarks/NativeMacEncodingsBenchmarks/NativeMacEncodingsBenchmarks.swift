@@ -71,7 +71,7 @@ enum Inputs {
 
 let benchmarks: @Sendable () -> Void = {
     Benchmark.defaultConfiguration = .init(
-        metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident, .throughput],
+        metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .peakMemoryResident, .throughput],
         warmupIterations: 1,
         maxDuration: .seconds(3),
         maxIterations: 10

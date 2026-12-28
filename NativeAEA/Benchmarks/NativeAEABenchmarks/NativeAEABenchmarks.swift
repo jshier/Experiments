@@ -171,7 +171,7 @@ let benchmarks: @Sendable () -> Void = {
     // Single-threaded, microseconds or less: instructions and mallocs are the same every iteration, and up to 1,000
     // iterations give the time a stable p50.
     Benchmark.defaultConfiguration = .init(
-        metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .peakMemoryResident],
+        metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .peakMemoryResident],
         warmupIterations: 1,
         scalingFactor: .one,
         maxDuration: .milliseconds(500),
@@ -185,7 +185,7 @@ let benchmarks: @Sendable () -> Void = {
     // counting adds only the per-thread increments.
     // Instructions are the process's (every thread, and the kernel's work for its system calls): the measure that
     // doesn't move with the machine's load (2026-11-20, moving extraction onto Disk).
-    let threadedMetrics: [BenchmarkMetric] = [.wallClock, .cpuTotal, .instructions, .peakMemoryResident, .mallocCountTotal]
+    let threadedMetrics: [BenchmarkMetric] = [.wallClock, .cpuTotal, .instructions, .cycles, .peakMemoryResident, .mallocCountTotal]
 
     for fixture in Fixtures.archives {
         let name = fixture.name
@@ -212,7 +212,7 @@ let benchmarks: @Sendable () -> Void = {
             Benchmark(
                 "Decode segment 0: \(name): \(kind)",
                 configuration: .init(
-                    metrics: [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .throughput],
+                    metrics: [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .throughput],
                     warmupIterations: 1,
                     maxDuration: .seconds(2),
                     maxIterations: 10,
@@ -414,7 +414,7 @@ let benchmarks: @Sendable () -> Void = {
         Benchmark(
             late ? "Contents-aar-lastFile" : "Contents-aar-firstFile-stop",
             configuration: .init(
-                metrics: [.wallClock, .instructions, .mallocCountTotal], warmupIterations: 1, maxDuration: .seconds(3), maxIterations: 20,
+                metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal], warmupIterations: 1, maxDuration: .seconds(3), maxIterations: 20,
                 setup: { _ = try await ContentsFixtures.lastFile() }
             )
         ) { (benchmark: Benchmark) async throws in
@@ -452,7 +452,7 @@ let benchmarks: @Sendable () -> Void = {
         Benchmark(
             mode == "scattered" ? "Contents-aea-scatteredFiles-byLocation" : "Contents-aea-lateFile-\(mode)",
             configuration: .init(
-                metrics: [.wallClock, .instructions, .mallocCountTotal], warmupIterations: 1, maxDuration: .seconds(3), maxIterations: 20,
+                metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal], warmupIterations: 1, maxDuration: .seconds(3), maxIterations: 20,
                 setup: { _ = try await ContentsFixtures.lateAEAFile() }
             )
         ) { (benchmark: Benchmark) async throws in
@@ -560,7 +560,7 @@ let benchmarks: @Sendable () -> Void = {
     Benchmark(
         "StreamArchive-verify-tar-4000files",
         configuration: .init(
-            metrics: [.wallClock, .instructions, .mallocCountTotal],
+            metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal],
             warmupIterations: 1,
             maxDuration: .seconds(1),
             maxIterations: 50,
@@ -585,7 +585,7 @@ let benchmarks: @Sendable () -> Void = {
             Benchmark(
                 "SparseTar-\(reads ? "read" : "extract")-\(row)",
                 configuration: .init(
-                    metrics: [.wallClock, .instructions, .mallocCountTotal, .syscalls],
+                    metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal, .syscalls],
                     warmupIterations: 1,
                     maxDuration: .seconds(1),
                     maxIterations: 5,
@@ -655,7 +655,7 @@ let benchmarks: @Sendable () -> Void = {
         Benchmark(
             "XARArchive-open-\(files)files",
             configuration: .init(
-                metrics: [.wallClock, .instructions, .mallocCountTotal], maxDuration: .seconds(2), maxIterations: 100,
+                metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal], maxDuration: .seconds(2), maxIterations: 100,
                 // The catalog's growth (~40), not a malloc per member (review 2026-12-12: each time was a `String`).
                 thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 6])],
                 setup: { _ = try StreamFixtures.file(.xar, files: files) }
@@ -678,7 +678,7 @@ let benchmarks: @Sendable () -> Void = {
             Benchmark(
                 "XARArchive-verify-\(files)files\(workers == 1 ? "" : "-all-cores")",
                 configuration: .init(
-                    metrics: [.wallClock, .instructions, .mallocCountTotal], warmupIterations: 1, maxDuration: .seconds(2), maxIterations: 50,
+                    metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal], warmupIterations: 1, maxDuration: .seconds(2), maxIterations: 50,
                     setup: { _ = try StreamFixtures.file(.xar, files: files) }
                 )
             ) { (benchmark: Benchmark) async throws in
@@ -700,7 +700,7 @@ let benchmarks: @Sendable () -> Void = {
     for kind in CpioHeaderFixtures.Kind.allCases {
         Benchmark(
             "Parse headers: cpio \(kind) 4,000",
-            configuration: .init(metrics: [.wallClock, .instructions, .mallocCountTotal], setup: { _ = CpioHeaderFixtures.headers(kind) })
+            configuration: .init(metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal], setup: { _ = CpioHeaderFixtures.headers(kind) })
         ) { benchmark in
             let headers = CpioHeaderFixtures.headers(kind)
             let size = kind.headerSize

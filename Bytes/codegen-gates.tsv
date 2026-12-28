@@ -44,6 +44,9 @@ BytesCrypto	RSAModulus\.toMontgomery\(	umulh,adcs,sbcs	bl,brk	RSA's long divisio
 # inverse: the generic `Residue`'s for P-256, Curve25519's `invertedByFermat`. The rows check the safegcd loops: matrix products by mul/smulh, divsteps by masks.)
 BytesCrypto	(P256Scalar|P256Field|Curve25519Field)\.inverted\.getter	-	mrs,msr,bl	Safegcd inversions (P-256 field and order, Curve25519): no calls or saved flags in any loop, the divsteps' or the matrix products' (2026-12-23)
 BytesCrypto	(P256Scalar|P256Field|Curve25519Field)\.inverted\.getter	nobranch	b\.(eq|lo|hs|hi|ls|lt|ge|gt|le)|cbz|cbnz|tbz|tbnz	Constant-time safegcd: divsteps by masks, no conditional branch but the loop counters' b.ne (2026-12-23)
+BytesCrypto	static WideSafeGCD\.invert\(words:\)	-	mrs,msr,bl	Safegcd inversions of more than 256 bits (P-384's and P-521's fields and orders): no calls or saved flags in any loop
+BytesCrypto	static WideSafeGCD\.invert\(words:\)	nobranch	b\.(lo|hs|hi|ls|lt|ge|gt|le)|cbz|cbnz|tbz|tbnz	The same, constant time: no conditional branch but the loop counters' b.ne and b.eq
+BytesCrypto	signedCombDigits\b	nobranch	b\.(eq|lo|hs|hi|ls|lt|ge|gt|le)|cbz|cbnz|tbz|tbnz	The signed combs' recoding of a secret scalar: k or n − k, made odd, by masks
 BytesCrypto	X25519\.multiply\(	umulh,adcs	mrs,msr,bl	X25519's ladder step (885 instructions): straight-line carry chains, no calls, no saved flags; its five points don't fit in registers, so stack operands are allowed (2026-12-23)
 BytesCrypto	X25519\.multiply\(	nobranch	b\.(eq|lo|hs|hi|ls|lt|ge|gt|le)|cbz|cbnz|tbz|tbnz	X25519's ladder: its only conditional branches are the bit counter's and the stack guard's, both b.ne (2026-12-23)
 BytesCrypto	Ed25519\.multiplyBase\(by:windows:\)	nobranch	b\.(lo|hs|hi|ls|lt|ge|gt|le)|cbz|cbnz|tbz|tbnz	Ed25519 key generation and signing ([k]B for the secret seed scalar and nonce): only the public window counters and the stack guard branch, b.ne, and the first loop's exit, a b.eq on its counter (cmp #63) (review 2026-12-24)
@@ -52,7 +55,6 @@ Bytes	RawSpan\.firstByteOffset\(of:from:\)	vector128	bl,blr	Substring search: fi
 Bytes	static _ASCIIDigits\.checkedValue\(of:\)	ldrb	bl,blr	Decimal fields: digits loaded by byte(at:) inline, no calls
 Bytes	static _ASCIIDigits\.octalField\(	ldrb	bl,blr	Octal fields (tar, ar): byte(at:) inline, no calls
 Bytes	static CRC32\.updateRegister\(_:bytes:\)	crc32x,ldp	bl,brk	CRC-32 of a span through the register: 16-byte blocks by a chunks(of:) view (SE-0525, 2026-12-21), two crc32x, no traps
-BytesBenchmarks	count(Delimiters|Newlines)ByLanes\(	vector128	bl,blr	RawSpan.countBytes: compares subtracted into four counters per test, 64 bytes a pass, no calls (the second test's counters gone when it matches nothing)
 # BytesCrypto's remaining gates (2026-12-21, G1 of Writeups/BytesCrypto-Plan-2026-12-21.md): the rows of
 # CryptoComparison/codegen.txt that weren't here (retired), and the kernels nobody gated. A third field of `none` or
 # `nobranch` checks whole functions by Tools/calls: no call to a callee matching the fourth field, or no conditional
@@ -65,9 +67,9 @@ BytesCrypto	AES\.counterModeBatches12\(	vector128,aese,aesmc,eor3	bl,blr	AES-CTR
 BytesCrypto	AESGCM\.(seal|open|absorb)Batches\(	vector128,pmull,pmull2	blr	GCM's batch loops: no indirect calls either
 BytesCrypto	(SHA1|SHA256|SHA512Core)\.compressWithInstructions\(	vector128	blr	The SHA instruction compressions: no indirect calls either
 BytesCrypto	RSAModulus\.(multiply|square)\(	mul,umulh,adds,adcs	bl,blr	RSA's products: 64×64→128 products (mul and umulh) summed with carries in flags, no calls
-BytesCrypto	JacobianPoint\.combSelect\(	cmeq.2d,and.16b,orr.16b	bl,blr	The P-256 comb's table scan: every entry loaded (128 bits at a time) and ANDed with a cmeq mask, no calls
-BytesCrypto	JacobianPoint|ECVerification|P256Field|P256Scalar|Residue|AESGCM|ChaCha20|Poly1305|SHA1|SHA256|SHA512|RSAModulus|HMAC|PBKDF2|Scrypt|BLAKE2	none	_checkIndex	No bounds check left as a call in the crypto types' functions (a P-384 product with InlineArray temporaries had 3,643)
-BytesCrypto	^(?!.*(?:ArrayBuffer|ditIsSetWhileSigning))(?:.*JacobianPoint\.(?!multiples)|.*P256Field\.|.*P256Scalar\.|.*Residue|.*AESGCM\.(seal|open)|.*ChaCha20\.|.*Poly1305\.|.*SHA1\.|.*SHA256\.|.*SHA512Core\.|.*RSAModulus)	none	swift_allocObject|swift_once	No allocation or lazy global in the hot functions
+BytesCrypto	(JacobianPoint\.combSelect|P521Point\.tableSelect)\(	cmeq.2d,bit.16b	bl,blr,csel	The combs' table scans (P-256's, P-384's, P-521's and its ladder's): every entry loaded (128 bits at a time) and inserted under a cmeq mask, no calls, and no selection a limb at a time (2026-12-28: LLVM's, where it could see what the mask is)
+BytesCrypto	JacobianPoint|ECVerification|P256Field|P256Scalar|P384Field|P384Scalar|WideSafeGCD|signedCombDigits|Residue|AESGCM|ChaCha20|Poly1305|SHA1|SHA256|SHA512|RSAModulus|HMAC|PBKDF2|Scrypt|BLAKE2	none	_checkIndex	No bounds check left as a call in the crypto types' functions (a P-384 product with InlineArray temporaries had 3,643)
+BytesCrypto	^(?!.*(?:ArrayBuffer|ditIsSetWhileSigning))(?:.*JacobianPoint\.(?!multiples)|.*P256Field\.|.*P256Scalar\.|.*P384Field\.|.*P384Scalar\.|.*WideSafeGCD\.|.*Residue|.*AESGCM\.(seal|open)|.*ChaCha20\.|.*Poly1305\.|.*SHA1\.|.*SHA256\.|.*SHA512Core\.|.*RSAModulus)	none	swift_allocObject|swift_once	No allocation or lazy global in the hot functions
 BytesCrypto	specialized Residue\.init\(canonicalWords:\)	nobranch	b\.(lo|hs|hi|ls|lt|ge|gt|le)	A secret compared with the modulus (RFC 6979's candidates, imported keys): one test of the final borrow, no unsigned branch a limb (review 2026-12-05)
 BytesCrypto	static ChaCha20\.(seal|open)\(	scalar,mul,umulh,adcs	bl	Poly1305's absorb loop (the blocks after the vector loop): 64×64→128 products, carries in flags, no calls, no stack operands	\[sp
 BytesCrypto	Poly1305\.tag\(\)	nobranch	.*	Poly1305's final reduction (h − p chosen by a mask) and the pad's sum: no conditional branch at all (the out-of-line copy; seal and open inline it)
@@ -78,7 +80,8 @@ BytesCrypto	static AESBitsliced\.(en|de)crypt\(	scalar,eor,and,bfi	bl,blr	Portab
 BytesCrypto	static SHA(1|256|512Core)\.compressPortably\(	scalar,ror,eor,bic	bl,blr	Portable SHA-1/256/512 (the Portable builds' hashes, compiled in every build): rounds written out, no calls
 BytesCrypto	^constantTimeEquals\(	vector128,eor.16b,orr.16b	bl,blr	The tag compare: differences ORed 64 bytes a step (an early exit on a differing byte, b.ne, doesn't vectorize and fails this)
 BytesCrypto	^constantTimeEquals\(	nobranch	cbnz|tbn?z	The tag compare: no test of the running difference (cbnz or tbnz on it); its branches are on the length
-BytesCrypto	static P256(Field|Scalar)\.select\(	nobranch	.*	P-256's field and order selects (a·~mask | b·mask): no conditional branch at all
+BytesCrypto	static (P256(Field|Scalar)|P384Field)\.select\(	nobranch	.*	P-256's field and order selects, and P-384's field's (a·~mask | b·mask): no conditional branch at all
+BytesCrypto	P384Field\.(\*|squared)	none	^(?!___stack_chk_fail)	P-384's field product and square with their folding reduction: no calls
 BytesCrypto	Keccak\.permuteWithInstructions\(	vector128,eor3,rax1,xar,bcax	bl	Keccak-f[1600] on two states in vector lanes by the SHA-3 instructions
 BytesCrypto	Keccak\.absorbWithInstructions\(	vector128,eor3,rax1,xar,bcax	bl	SHA-3 absorbing: a block XORed in and the permutation, the lanes in registers from block to block
 BytesCrypto	Keccak\.(permute|absorb)WithInstructions\(	vector128	blr	Keccak: no indirect calls (one spill and reload of a vector each four rounds, 2026-12-23: 25 lanes, θ's ten values, and ι's constant in 32 registers)
@@ -92,7 +95,7 @@ BytesCrypto	static MLKEM(Ring\.(un)?pack(Large|Small)|Scheme\.packSecret)\(	nobr
 BytesCrypto	static MLKEMScheme\.differenceMask\(	nobranch	cbn?z|tbn?z|b\.(lo|hs|hi|ls|lt|ge|gt|le|eq)	ML-KEM's comparison of the ciphertexts: no test of the difference, only of the sizes and the loop (b.ne)
 BytesCrypto	static MLKEMScheme\.(select|store)\(	nobranch	cbn?z|tbn?z|b\.(ne|eq|hs|hi|ls|ge|gt|le)	ML-KEM's choice between the two secrets, and writing it: a mask; checks of the room (b.lo, b.lt) only
 BytesCrypto	P521Field\.(\*|squared)	none	^(?!___stack_chk_fail)	P-521's field product and square: nine 58-bit limbs, columns unrolled (rolled loops made ECDH 4.7 times slower), no calls
-BytesCrypto	P521(Field|Point|Scalar)\.|privatePower	none	swift_allocObject|swift_once|_checkIndex	No allocation, lazy global, or bounds check left as a call in P-521's arithmetic or RSA signing's exponentiation
+BytesCrypto	^(?!.*(append|Table)\()(.*P521(Field|Point|Scalar)\.|.*privatePower)	none	swift_allocObject|swift_once|_checkIndex	No allocation, lazy global, or bounds check left as a call in P-521's arithmetic or RSA signing's exponentiation
 BytesCrypto	RSA\.PrivateKey\.keep\(	vector128,and.16b,orr.16b	bl,csel	RSA's PKCS #1 v1.5 decryption, the message or the one that stands for it: both read and masked (LLVM had chosen between their addresses, a csel)
 BytesCrypto	RSA\.PrivateKey\.keep\(	-	csel	The same, in the loops for what's left
 Bytes	RawSpan\.equalsIgnoringASCIICase\(	none	swift_|memcmp|byte	Text compared ignoring case: 8 bytes at a time, nothing called

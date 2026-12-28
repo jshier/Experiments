@@ -7,6 +7,10 @@ before working in it.
 
 Where to look:
 
+- Tables for a fixed base, plain values against Montgomery's form, how LLVM takes a masked select apart, a comparison that became a branch in one of two specializations, digits that a prime's shape saves: "A comb for every NIST curve (2026-12-28)".
+- TCA26 and cancelled tasks, nodes that aren't shown, who holds the last reference, tests on a Mac without a certificate: "What updating every package found (2026-12-27)".
+- Moving benchmarks into a package of their own, what clients resolve: "Dependencies nothing needs (2026-12-27)"; what glibc keeps, Foundation's time zones: "Every package's tests on Linux (2026-12-27)".
+- What memory a connection costs, what `malloc` keeps, buffers that come and go, tests that hang now and then: "What a connection costs in memory… (2026-12-27)".
 - Waiting for events that come once, locks many tasks share, sending in bursts, noncopyable types that crash the compiler: "One session for many tasks… (2026-12-27)".
 - A stored type that isn't frozen and its metadata, fast paths without calls, when to move a queue, aligning stores, the same code measured twice: "WebSocket's frames and masks (2026-12-27)".
 - Branches against latency, remembering a value to break a chain, `inout` in hot loops, splitting an entry point: "HTTP past the fastest libraries (2026-12-27)".
@@ -4868,6 +4872,42 @@ What the review found, after every test had passed:
 - **SwiftPM uses it only if every host-only target can**: one macro test target that also uses the package's library turns it off for the whole
   graph (Bytes).
 
+## Dependencies nothing needs (2026-12-27)
+
+- **What any product reaches, every client resolves**, whichever products it uses: swift-crypto given to Bytes' TLS test helpers (behind the product
+  `BytesQUICTestSupport`, and only on Linux) put swift-crypto and swift-asn1 into 13 other packages' `Package.resolved`. Dependencies of test targets
+  and of targets without a product stay private. After a change to a manifest, look for other packages' lock files in `git status`; a resolve
+  doesn't take the needless pins out again.
+- **A shared helper target decides what its small users build**: `ArchiveCommandLine` named `NativeArchives` without importing it, so `nunzip`, which
+  needs ZIP alone, compiled all nine formats. Declare what the sources import; what's only linked, run, or a macro's plugin gets a comment.
+- **Benchmarks are a package of their own** (`PKG/Benchmarks`, every package's since today): a benchmark target in a package makes its tests, and its
+  clients' resolutions, carry package-benchmark and its eight dependencies. The sources can stay where they are: the plugin asks only that a target's
+  folder is in one named `Benchmarks`. The rest of the move:
+  - `package` access ends at the package, and SwiftPM's own `-package-name` comes after any `unsafeFlags`, so it can't be borrowed. A whole fixture moved into a target of the
+    package, with only its entry points `public`, keeps what a client shouldn't have (record numbers set back, handshakes from a seed) out of the API.
+  - A trait that only the benchmarks turn on (`SyscallCounting`) goes with them: their package passes it straight to Disk, and seven manifests lost it.
+  - A new package without a lock file resolves the newest versions, and package-benchmark's newest didn't compile a suite here. Start it from a copy of the
+    package's `Package.resolved`; the next resolve takes out what it doesn't need and keeps the versions.
+- **package-benchmark 1.47 (from 1.40) runs `setup:` as a `@Sendable` closure**, so what a setup shares with its body has to be `Sendable`. Where a suite
+  registers through one function, rebind the closures there (`nonisolated(unsafe) let run = run`: a benchmark's setup and body run in turn), rather than mark every call site.
+  Its `.cycles` comes from the same `proc_pid_rusage` as `.instructions`, so a row that has one has the other for nothing.
+- **A reference tool's default is part of a fixture: state it.** lz4 1.12 writes 256 KB linked blocks (`-B5 -BD`) where 1.11 wrote 4 MB independent ones (`-B7 -BI`): 80 failures in the suite that decodes blocks in parallel, none of
+  them ours. The tests and benchmarks pass `-B7 -BI` now, before any option of their own, and the new default is a case. What it means for users: linked blocks decode in order, so an `.lz4` made with the new
+  default has nothing for `ParallelStreamSource` to split, and decodes on one core.
+- What it saves, measured the day after on the M1 Max (a clean `swift build --build-tests`, the prebuilt swift-syntax in both): NativeLha 64 s with 9 packages checked out -> 47 s with 2, MQTT 22 s with 9 -> 12 s with 1. HTTPBytes, whose benchmarks were a package of their own already, 44 and 43 s.
+
+## Every package's tests on Linux (2026-12-27; numbers in `Tools/README.md`, "Linux")
+
+- **glibc keeps large blocks that other threads freed**: its `mmap` threshold rises to the size of the largest block freed (up to 32 MB), and from then on such buffers
+  come from arenas that aren't trimmed. After 256 buffers of 1 MB were freed 175 MB stayed; with pages of their own from 256 KB up, as on macOS, 2 MB.
+  `mremap` also grows them without copying: 1.5 ms to 8 MB instead of 14.2.
+- **A test of memory given back needs enough buffers to fail without the fix**: with a few, glibc gave them back by itself, and the new test passed with the old code. 128
+  buffers in three rounds don't. Run it once against the code before.
+- **Foundation on Linux reads its own time zone data**, and before 1970 it differs from the system's (São Paulo 1965, Dublin 1925; `date` on both systems agrees with ours): it's
+  no reference there.
+- **`#if` around a file's platform half isn't enough when a manifest names it**: a target that can't build stops `swift test` for the package. The manifest's `#if os(Linux)`
+  at the end takes out such targets, and products whose dependencies (swift-crypto as the reference) clients would resolve.
+
 ## HTTP past the fastest libraries (2026-12-27; `HTTPBytes/RESULTS.md`, `HTTPComparison/RESULTS.md`)
 
 - **A chain of dependent instructions costs its latency, a branch that's guessed right costs nothing.** Chunk sizes took 24 cycles a chunk computed without
@@ -4930,3 +4970,71 @@ What the review found, after every test had passed:
 - **Two rows of the same code, before a row is explained.** A 1 MB copy took 15 to 20 µs with the same `memmove` and the same instructions, by where the allocation lay. A
   row that repeats another on a second object shows how much of a difference is that.
 - **Unmasking in place is its own inverse**: a harness that runs its work twice on one buffer gives masked text the second time. Use a key that keeps text ASCII, or fresh copies.
+
+## What a connection costs in memory, and hangs under load (2026-12-27; `swurl/RESULTS.md`, "what a connection costs in memory", `Writeups/Network-Survey-2026-12-27.md`)
+
+- **Memory is what's touched, by the page.** A connection with TLS had 400 KB of buffers and cost 80 KB: each of its buffers one page of 16 KB, however little was in it. What
+  counts is how many separate buffers a small message passes through, not how large they are. Headers laid out behind the slots of a datagram batch cost a page more
+  than the same headers in front of them.
+- **Freed isn't returned.** `malloc` keeps the pages of what's freed, above all of large blocks: 300 clients that had each seen one message of 1 MB held 1 MB each for good, though every buffer was freed.
+  `malloc_zone_pressure_relief` gave nothing back. Above 256 KB `ByteBuffer` now takes its pages from the system and returns them: 1,054 KB → 5. That costs 45 µs of page faults for each
+  megabyte that's made anew, so what's made in a loop has to be kept instead.
+- **Give back early, and the peak never comes.** Buffers freed five seconds after a handshake lowered nothing, since by then every connection had had its own. Freed at the
+  handshake's end the next handshake has them: 49 KB → 17 for each of 300 idle ones. Look at both: the footprint, and `malloc_zone_statistics`' bytes in use.
+- **Whoever may find a buffer without memory has to look inside the call that uses it.** `recv` into no room returns 0, which means the end; doubling a capacity of 0 gives 0. So the
+  room is made in `open`, `seal`, and every receive, not by their callers.
+- **News that's only told to who listens already is lost.** Cancelling closed a pipe that the connecting thread polls, but the thread made the pipe when it first polled: cancelled between its last
+  look at the flag and that, it waited for ever. Whoever makes the signal late has to raise it at once if its time has passed.
+- **A batch may end with something that didn't fit.** The last TLS record of a batch stayed in the sealer until something else was sent: each check said "nothing queued" and looked only at
+  its own queue. Ask every layer that can hold bytes.
+- **A test that hangs one time in eight is a finding.** Both of the above, and a lone last packet that nobody acknowledged, came from tests that "failed under load". Repeat the suite 40 times, eight at a time;
+  have the side that waits say what it waits for, only after a few seconds (printing at once hid it).
+- **An empty `~Copyable` value passed `inout` has no address of its own**: the thread sanitizer reported 17 "Swift access races" and a crash for one, all gone with a stored byte. Confirm a
+  sanitizer's report about an empty type that way before looking for the race.
+- **`UniqueArray` of `UniqueArray`s (Swift 6.4.4)**: changing an element of the inner one through the outer one's `mutate` accessor destroyed the inner one. Peers that must not move are in chunks behind raw pointers instead.
+- **A timer that frees memory must not be armed by the look that finds nothing.** Resting QUIC connections gave their datagrams' memory back after 5 s; the next look for something to send took some, which set the timer again, in the past: a whole core for each
+  silent connection. No test was silent for 5 s, and none has to be: set the resting time to 0 and check that a turn leaves nothing to come back for.
+- **Buffers that come and go have indices that outlive them**: `DatagramBatch` kept "8..<8, empty" after its slots went from 8 to 2, and wrote the next datagram past the end. Whatever frees the memory resets every position in it.
+- **"Has it bytes" isn't "does it owe bytes".** A message given to the handler stayed in its buffer, and the time limit for messages that aren't whole cut its sender off. Empty a buffer where its content has been given. Nor the reverse:
+  a message whose first frame is empty, or brings a DEFLATE header without a symbol, leaves every buffer empty, and was never timed while it held a decoder lent for it. Whether a message is under way is the parser's to say (`isWithinMessage`).
+- **A test that counts turns counts the scheduler.** Send a ping after what matters and wait for its pong: then the loop has read all of it. And what must grow should grow with the first arrival, not with a full batch: datagrams trickle in.
+- **Lending costs instructions a turn, and no threshold saw it.** Peers in pieces that never move, with buffers lent for a turn, took 12 to 14% more instructions a message with 64 in flight than the array before them, and
+  10% more a turn with TLS. The allocation and memory gates passed. What showed it was the old program against the new one, in turn, on a quiet machine. Look an element's place up once a turn (`WebSocketPeers.Place`) rather than index for each access,
+  and leave what's lent with whoever had it last until another needs it: one peer that's heard again and again then gives and takes nothing.
+- **An acknowledgement sent early sends everything else early too.** Acknowledging each finished stream at once made four to five times the `sendto` calls with 100 streams at a time (5,200 -> 28,000) and took a fifth of the rate: each send took along the few
+  bytes that would have gone in one batch. Send only where something is owed, and judge a path short by its *least* round trip: with much on its way the smoothed one is long on loopback too.
+- **Check which file a comparison runs.** `find -perm +111` picked `wt-ours-debuggable`, a signed copy from the morning, as the new program: the regression was gone, until the right one ran.
+- **What a phase leaves is released at every way out of it, not only at its good end.** Handshakes that were closed, cut, or alerted kept their 8 KB, as only `.complete` and `.failed` gave it back; a test for each way out.
+- **A limit shared by several loops needs a rule for whose turn it is**: with "whoever notices sheds", the loop with little lost its peers for another's. Now: only a loop with more than an nth of the budget, and one of them always has.
+- **A package's own release build doesn't link what its clients need.** A client that stores a public noncopyable type destroys its internal parts itself, and asks for the metadata of an internal struct in a `UniqueArray`: undefined only when the client links (twice in
+  a day: `WebSocketConnection.Splice`, `WebSocketPeers`). `@usableFromInline` on the type is enough. HTTPBytes' benchmarks store each such type now, which has the package's own check find it.
+- **After breaking an `@inlinable` body, touch the test files**: an incremental build doesn't compile them again, and the old code passes the test. And side by side, `swift test` waits for the package's lock: run the bundle with `swiftpm-testing-helper` (`DYLD_FRAMEWORK_PATH` of the platform).
+
+## What updating every package found (2026-12-27; Unwrap, swurl)
+
+- **TCA26 from `4d478306`: a cancelled task can't `send`, `modify`, or `post`** (it throws `CancellationError`, where it threw only for a dismounted feature). An expansion that reported its own cancelling never did: its row stayed and quitting hung.
+  What a cancelled task still has to say goes through `withTaskCancellationShield { try store.send(…) }` (macOS 27), and what it says is decided before: an archive that asked for its password as it was cancelled ends, rather than prompts.
+  Its incrementing UUIDs are version 4's shape now (`00000000-0000-4000-8000-000000000001`).
+- **A node that isn't shown is still a node.** The inspector's search went over every node of `ArchiveTree`, those of `._NAME` files merged into theirs included: three matches for one folder, shown at the archive's top. Whatever walks indices rather than
+  `children(of:)` asks `isShown(_:)`, and again after entries have come (`TreeSearch.follow`): an AppleDouble file before its entry is shown until then. The tests' tars had no such members until this Mac's `tar` wrote them for `com.apple.provenance`.
+- **A result kept beside its continuation outlives the hand-over.** `connectOnThread` left the session in its state for the thread to drop: scheduled late, the thread held the last reference, and a session let go of closed only then (1 in 15 beside 40 busy loops, never
+  on a quiet Mac). A result is `consuming`, handed over, and the state says `over`. "The deinit sends it" is only true at the last reference: look for who else has one.
+- **A flaky check that joins two claims with `&&` hides which failed**: split them first. Then repeat the bundle itself in 24 processes beside 24 busy loops: 350 runs in 45 s, where `swift test` waits for its lock.
+- **Unwrap without a development certificate** (`security find-identity -v -p codesigning` says none): `mise run build CODE_SIGN_IDENTITY=-`; tests on Release also need `ENABLE_HARDENED_RUNTIME=NO`, as the hardened runtime loads no framework that's signed ad hoc.
+
+## A comb for every NIST curve (2026-12-28)
+
+`Bytes/Benchmarks/RESULTS-ecc.md` has the numbers, `Writeups/P384-Plan-2026-12-27.md` the plan and what became of it.
+
+- **A fixed base wants a table before it wants a faster multiplication.** P-384's key generation went from 514 K cycles to 68 K: the comb does a sixth of the ladder's products. The new field and inversion alone, which ECDH shows, are 39%.
+- **Signed digits make a comb without special cases.** With every digit ±1 (k or n − k, made odd), no sum in the loop is ever zero or equal to what's added, so the plain mixed addition is enough: no masks, no doubling computed along. The argument needs all the
+  digits' sum to stay below n: bits beyond the order's length are what breaks it, hence P-521's 520 digits and a top block with fewer teeth.
+- **Read a table by whole vectors, under a mask LLVM can't see through.** Told that a mask is all ones or zero, LLVM turns the select into one `csel` a limb. `optimizerBarrier` on the mask keeps `cmeq` and `bit`. Where there's no barrier (the portable builds), or-ing
+  the masked entries stays in vectors by itself: 17 to 23% fewer instructions there than the select's form. Count the portable builds too: a barrier does nothing in them.
+- **A gate on one function found what the counts couldn't.** `nobranch` on the recoding failed for `b.hi`: a bounds check of a public index, harmless, but in the list that has to be empty to be worth reading. Moving the one variable index to the caller, where it's a
+  constant, emptied it.
+- **Write out loops over limbs that skip zeros.** The modulus' zero limbs, public, had become conditional branches in the inversion's column loop. Eight inlined calls with constant indices leave neither the loop nor the branches.
+- **A prime with a sparse shape doesn't need Montgomery's form.** Six rounds of Montgomery's reduction each wait for the last; folding the high half twice (2³⁸⁴ ≡ 2¹²⁸ + 2⁹⁶ − 2³² + 1) has two long carry chains and one short one. The values are then plain: no conversion on the way in or out.
+- **Halving the table can cost nothing.** P-256's comb went from 151 KB to 21 KB at the same time an operation: more doublings (three) against fewer entries scanned, and it fits the first-level cache.
+- **A count of products decides before any code does.** Ed25519's and X25519's combs were left alone: 12 fewer additions are worth about 85 products, and the entries to scan for them cost as much.
+- **Random tests don't reach the last rounds of divsteps.** 150,000 inputs needed 14 of 15 rounds, or 19 of 21. The proven bound sets the number, and a test pins it.

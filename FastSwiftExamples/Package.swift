@@ -19,7 +19,7 @@ let package = Package(
         .package(path: "../HTTPBytes"),
         // Read-only: used only by the last rung of the ladder.
         .package(path: "../Bytes"),
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
+        .package(url: "https://github.com/ordo-one/benchmark", from: "1.47.0"),
     ],
     targets: [
         .target(

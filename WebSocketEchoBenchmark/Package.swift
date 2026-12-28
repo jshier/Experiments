@@ -6,7 +6,7 @@ let package = Package(
     platforms: [.macOS(.v26)],
     dependencies: [
         .package(path: "../../Alamofire"),
-        .package(url: "https://github.com/ordo-one/package-benchmark", from: "1.32.0"),
+        .package(url: "https://github.com/ordo-one/benchmark", from: "1.47.0"),
     ],
     targets: [
         .executableTarget(
@@ -18,12 +18,12 @@ let package = Package(
         .executableTarget(
             name: "WebSocketEcho",
             dependencies: [
-                .product(name: "Benchmark", package: "package-benchmark"),
+                .product(name: "Benchmark", package: "benchmark"),
                 .product(name: "Alamofire", package: "Alamofire"),
             ],
             path: "Benchmarks/WebSocketEcho",
             plugins: [
-                .plugin(name: "BenchmarkPlugin", package: "package-benchmark"),
+                .plugin(name: "BenchmarkPlugin", package: "benchmark"),
             ]
         ),
     ]

@@ -1,4 +1,4 @@
-package import Bytes
+public import Bytes
 
 // LZRAVEN (`COMPRESSION_LZRAVEN`, 0xD05): Apple's LZ77 coder of macOS 27 and iOS 27, which Apple Encrypted
 // Archives (`aea -a lzraven`) and Apple Archive streams (`pbzm`) use. Undocumented: the format, worked out from
@@ -27,7 +27,7 @@ package import Bytes
 /// creation; decoding allocates nothing. Malformed input throws;
 /// it never reads or writes outside the buffers.
 @safe
-package struct LZRAVENDecoder: ~Copyable {
+public struct LZRAVENDecoder: ~Copyable {
     var workspace = LZRAVENWorkspace()
 
     /// The first four bytes of every LZRAVEN buffer, little-endian: `2B 00 CA EC`.
@@ -37,7 +37,7 @@ package struct LZRAVENDecoder: ~Copyable {
     static var blockSize: Int { 1 << 19 }
 
     /// Creates a decoder, allocating its model.
-    package init() {}
+    public init() {}
 
     /// Decodes a whole LZRAVEN buffer (header, blocks, end marker, and nothing after) into `output`'s free capacity:
     /// an Apple Encrypted Archive segment or an Apple Archive block, whose container states the size.
@@ -55,7 +55,7 @@ package struct LZRAVENDecoder: ~Copyable {
     ///   the output doesn't fit (or has room for fewer than `decodedSize` bytes); ``BytesError/mismatch`` if the
     ///   buffer decodes to a size other than `decodedSize`; ``BytesError/invalidValue`` for corrupt data, bytes
     ///   after the end marker, or a negative `decodedSize`.
-    package mutating func decompressAll(
+    public mutating func decompressAll(
         _ input: RawSpan, into output: inout OutputRawSpan, decodedSize: Int? = nil
     ) throws(BytesError) -> Int {
         if let decodedSize {

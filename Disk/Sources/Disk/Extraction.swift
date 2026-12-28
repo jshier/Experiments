@@ -33,9 +33,9 @@ public struct ExtractionSettings: Sendable {
     public var passWidth: Int
     /// The container's file system slots the lanes take (``VolumeSlots``): `nil`, the process's pool for the destination's
     /// container, shared with every extraction there.
-    package var volumeSlots: VolumeSlots?
+    public var volumeSlots: VolumeSlots?
     /// Jobs queued ahead of the writers (back-pressure on the planner): with the source's buffers, it bounds memory.
-    package var queueCapacity = 16_384
+    public var queueCapacity = 16_384
     /// Bytes of queued jobs' paths.
     package var queuePathBytes = 4 << 20
     /// Small whole files a writer prepares at most before it makes them, in one file system lane's job
@@ -47,7 +47,7 @@ public struct ExtractionSettings: Sendable {
     package var preparedBytes = 512 << 10
     /// The largest file a writer gathers from several writes before writing it (bigger ones stream): its staging
     /// buffer's size. Pages past 2 MiB are given back after each use.
-    package var stagingCapacity = 1 << 20
+    public var stagingCapacity = 1 << 20
     /// Large files (``Planner/beginLargeFile(_:size:metadata:storage:first:minimumPieceSize:attachments:hardLinked:tag:)``) open at once: a
     /// file's slot is held until its last piece is written, which waits behind the queue (NativeAEA: 4 slots left its
     /// walker waiting 6 of 9 seconds; 128 none).
@@ -257,7 +257,7 @@ public struct ExtractionReport<SourceFailure: Error> {
     /// Seconds the planner waited for room in the queue.
     public var plannerWaitSeconds = 0.0
     /// Times the planner waited for room in the queue (each one a suspension and a wake-up).
-    package var plannerWaits = 0
+    public var plannerWaits = 0
     /// Writers started (or, after a stop, that would have been): enough for the files queued at once and one to wait for
     /// the next, up to ``ExtractionSettings/writers``. A few more or fewer from run to run.
     package var writersStarted = 0

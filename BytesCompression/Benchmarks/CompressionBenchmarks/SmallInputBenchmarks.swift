@@ -127,9 +127,9 @@ final class ConstructionFixture<Coder: ~Copyable> {
 /// "Reused coder, 64 B stream: NAME" (the fixture's coder for every stream). `input` makes the stream's input from the
 /// 64 bytes (an encoding, for decoders); `check` judges a run's output (the bytes `run` reports, at the output's start).
 func registerConstruction<Coder: ~Copyable>(
-    _ name: String, _ original: Lazy<[UInt8]>, input: @escaping ([UInt8]) -> [UInt8] = { $0 },
-    check: @escaping (_ original: [UInt8], _ output: ArraySlice<UInt8>) -> Bool,
-    make: @escaping () -> Coder, run: @escaping (inout Coder, [UInt8], inout [UInt8]) -> Int
+    _ name: String, _ original: Lazy<[UInt8]>, input: @escaping @Sendable ([UInt8]) -> [UInt8] = { $0 },
+    check: @escaping @Sendable (_ original: [UInt8], _ output: ArraySlice<UInt8>) -> Bool,
+    make: @escaping @Sendable () -> Coder, run: @escaping @Sendable (inout Coder, [UInt8], inout [UInt8]) -> Int
 ) {
     let fixture = Lazy { ConstructionFixture(original: original.value, input: input(original.value), coder: make()) }
     register("New coder per 64 B stream: \(name)", fixture, check: { f, count in check(f.original, f.output[..<count]) }) { f in
@@ -145,13 +145,13 @@ func registerConstruction<Coder: ~Copyable>(
 func registerConstructionBenchmarks(_ data: Lazy<[UInt8]>) {
     let piece = Lazy { Array(data.value[(1 << 16)..<(1 << 16) + 64]) }
     // Encoders: their streams decode back with the reference decoders (or Bytes' own, for Apple's formats).
-    let inflates = { (original: [UInt8], output: ArraySlice<UInt8>) in Fixtures.inflates(output, to: original) }
+    let inflates = { @Sendable (original: [UInt8], output: ArraySlice<UInt8>) in Fixtures.inflates(output, to: original) }
     for level in [1, 6] {
         registerConstruction("DeflateEncoder level \(level)", piece, check: inflates, make: { DeflateEncoder(format: .raw, level: level) }) {
             encodeAll(&$0, $1, into: &$2)
         }
     }
-    let brotliDecodes = { (original: [UInt8], output: ArraySlice<UInt8>) in Fixtures.brotliDecodes(output, to: original) }
+    let brotliDecodes = { @Sendable (original: [UInt8], output: ArraySlice<UInt8>) in Fixtures.brotliDecodes(output, to: original) }
     for quality in [1, 5] {
         registerConstruction("BrotliEncoder quality \(quality)", piece, check: brotliDecodes, make: { BrotliEncoder(quality: quality) }) {
             brotliEncodeAll(&$0, $1, into: &$2)
@@ -166,8 +166,8 @@ func registerConstructionBenchmarks(_ data: Lazy<[UInt8]>) {
     }
     // Apple's formats' coders: checked against Compression, or given its streams, so only where it is.
     let apple = BytesReferenceCodecs.AppleCompression.isAvailable
-    let appleDecodes = { (algorithm: BytesReferenceCodecs.AppleCompression.Algorithm) in
-        { (original: [UInt8], output: ArraySlice<UInt8>) in
+    let appleDecodes = { @Sendable (algorithm: BytesReferenceCodecs.AppleCompression.Algorithm) in
+        { @Sendable (original: [UInt8], output: ArraySlice<UInt8>) in
             BytesReferenceCodecs.AppleCompression.decode(Array(output), capacity: original.count, algorithm) == original
         }
     }
@@ -184,7 +184,7 @@ func registerConstructionBenchmarks(_ data: Lazy<[UInt8]>) {
     }
 
     // Decoders: each decodes its format's encoding of the 64 bytes back to them.
-    let decodes = { (original: [UInt8], output: ArraySlice<UInt8>) in output.elementsEqual(original) }
+    let decodes = { @Sendable (original: [UInt8], output: ArraySlice<UInt8>) in output.elementsEqual(original) }
     registerConstruction("DeflateDecoder", piece, input: { Fixtures.zlibCompress($0) }, check: decodes, make: { DeflateDecoder(format: .raw) }) {
         decodeAll(&$0, $1, into: &$2)
     }
@@ -222,7 +222,7 @@ func registerConstructionBenchmarks(_ data: Lazy<[UInt8]>) {
     registerConstruction("LZFSEDecoder", piece, input: { LZFixtures.appleEncode($0, .lzfse) }, check: decodes, make: { LZFSEDecoder() }) {
         lzfseDecode(&$0, $1, into: &$2)
     }
-    let lzbitmapInput = { (original: [UInt8]) in LZFixtures.appleEncode(original, .lzbitmap) }
+    let lzbitmapInput = { @Sendable (original: [UInt8]) in LZFixtures.appleEncode(original, .lzbitmap) }
     registerConstruction("LZBitmapDecoder", piece, input: lzbitmapInput, check: decodes, make: { LZBitmapDecoder() }) { decoder, input, output in
         output.withOutputRawSpan { span in
             _ = try! decoder.decompressAll(input.span.bytes, into: &span)

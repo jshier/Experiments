@@ -16,8 +16,9 @@ extension HTTP2ClientConnection {
 
     // MARK: - Frames
 
-    /// What most calls for a body come to: more of a DATA frame, or a new one of the stream asked for last, unpadded, that changes nothing
-    /// but counts. All of its content that's here; `nil` for whatever isn't that, which is ``advance(_:_:)``'s.
+    /// What most calls for a body come to: more of a DATA frame, or a new one, unpadded, of the stream asked for last or the one after it, that changes
+    /// nothing but counts.
+    /// All of its content that's here; `nil` for whatever isn't that, which is ``advance(_:_:)``'s.
     ///
     /// (Its rules are `receiveData`'s; a frame that breaks one, or uses half a window, goes there.)
     @inline(__always)
@@ -30,9 +31,17 @@ extension HTTP2ClientConnection {
             consumed = count
             return 0..<count
         }
-        let header = HTTP2FrameHeader(bytes), length = header.length, slot = lastSlot
+        let header = HTTP2FrameHeader(bytes), length = header.length
+        var slot = lastSlot
         guard header.isPlainData, length > 0, length <= parser.maximumFrameSize, parser.continuing == 0, hasPeerSettings, !hasRefusedStreams,
-              slot < streams.count, streams[slot].id == header.stream, streams[slot].hasFinalHead, !streams[slot].hasReceivedEnd else { return nil }
+              slot < streams.count else { return nil }
+        if streams[slot].id != header.stream {
+            // Their turn, probably. (Or it's searched for, but not here.)
+            slot = slot &+ 1 < streams.count ? slot &+ 1 : 0
+            guard streams[slot].id == header.stream else { return nil }
+            lastSlot = slot
+        }
+        guard streams[slot].hasFinalHead, !streams[slot].hasReceivedEnd else { return nil }
         let window = streams[slot].receiveWindow &- length, connectionWindow = connectionReceiveWindow &- length
         let remaining = streams[slot].remainingContent
         guard window > streams[slot].lowWindow, connectionWindow > options.connectionWindowSize &>> 1, remaining < 0 || length <= remaining else {
@@ -41,7 +50,7 @@ extension HTTP2ClientConnection {
         streams[slot].receiveWindow = window
         connectionReceiveWindow = connectionWindow
         if remaining >= 0 { streams[slot].remainingContent = remaining &- length }
-        if idleFrameCount > 0 { idleFrameCount = Swift.max(0, idleFrameCount &- 16 &- length &>> 6) }
+        if idleFrames.count > 0 { idleFrames.count = Swift.max(0, idleFrames.count &- 16 &- length &>> 6) }
         current = header.stream
         endsCurrent = header.endsStream
         let count = Swift.min(length, bytes.byteCount &- 9)
@@ -166,7 +175,7 @@ extension HTTP2ClientConnection {
             guard frame.contentByteCount <= remaining else { return try reset(at: slot, .contentLengthMismatch, .protocolError) }
             streams[slot].remainingContent = remaining &- frame.contentByteCount
         }
-        if frame.contentByteCount > 0 { idleFrameCount = Swift.max(0, idleFrameCount &- 16 &- frame.contentByteCount &>> 6) }
+        if frame.contentByteCount > 0 { idleFrames.count = Swift.max(0, idleFrames.count &- 16 &- frame.contentByteCount &>> 6) }
         current = id
         endsCurrent = frame.endStream
         if !frame.endStream { try openWindow(at: slot) }
@@ -334,6 +343,7 @@ extension HTTP2ClientConnection {
     private mutating func beginBlock(_ stream: HTTP2StreamID, _ fieldBlock: RawSpan, endStream: Bool, endHeaders: Bool,
                                      rejection: HTTP2ErrorCode?) throws(HTTP2Error) -> Step {
         try block.append(fieldBlock)
+        if !decoder.hasScratch { decoder.makeScratch() }
         if endHeaders { phase = .block }
         current = 0
         guard let slot = slot(of: stream.rawValue) else {
@@ -354,11 +364,11 @@ extension HTTP2ClientConnection {
     /// What the decoder's step gave, where it's more than a field to hand on: a field to judge, the block's end, or an error. Connection
     /// errors fail the connection here.
     @_lifetime(&self)
-    mutating func fieldStep(_ raw: HPACKDecodedField) throws(HTTP2Error) -> FieldStep {
-        guard raw.status != HPACKDecodedField.end else { return try endBlock(isTrailers: section.isTrailers) }
+    mutating func fieldStep(_ raw: DecodedField) throws(HTTP2Error) -> FieldStep {
+        guard raw.status != DecodedField.end else { return try endBlock(isTrailers: section.isTrailers) }
         let cause: HTTP2StreamReset.Cause
-        if raw.status < HPACKDecodedField.end {
-            let field = HPACKField(raw, block: block.block, decoder: &decoder)
+        if raw.status < DecodedField.end {
+            let field = HTTPDecodedField(raw, block: block.block, decoder: &decoder)
             switch section.judge(name: field.name, value: field.value, knownName: field.knownName, charactersChecked: field.hasValidCharacters) {
             case .field: return .field(field.view)
             case let .status(status): return .head(status)
@@ -411,7 +421,7 @@ extension HTTP2ClientConnection {
             }
             return .headEnd(HTTP2ResponseHead(status: status, contentLength: nil, endsStream: false))
         }
-        idleFrameCount = 0
+        idleFrames.count = 0
         let length = section.bodyLength(isHead: streams[slot].isHead, isConnect: streams[slot].isConnect)
         streams[slot].hasFinalHead = true
         if streams[slot].isConnect { streams[slot].isConnect = status.code < 300 }
@@ -425,10 +435,17 @@ extension HTTP2ClientConnection {
 
     mutating func slot(of id: UInt32) -> Int? {
         if lastSlot < streams.count, streams[lastSlot].id == id { return lastSlot }
-        for slot in streams.indices where streams[slot].id == id {
-            lastSlot = slot
-            return slot
-        }
+        guard let slot = nextSlot(of: id) else { return nil }
+        lastSlot = slot
+        return slot
+    }
+
+    /// Where a stream is, searched from the place after the last one asked for: servers that send several responses at once take turns.
+    private func nextSlot(of id: UInt32) -> Int? {
+        let all = streams.span, next = Swift.min(lastSlot &+ 1, all.count)
+        // Unsafe: places that aren't checked. Safe: `lastSlot` was one, never negative, so `next` is from 0 through the count.
+        for slot in next..<all.count where unsafe all[unchecked: slot].id == id { return slot }
+        for slot in 0..<next where unsafe all[unchecked: slot].id == id { return slot }
         return nil
     }
 
@@ -481,8 +498,7 @@ extension HTTP2ClientConnection {
 
     /// Counts a frame that carried nothing.
     private mutating func countIdleFrame() throws(HTTP2Error) {
-        idleFrameCount &+= 1
-        guard idleFrameCount <= options.maximumIdleFrameCount else { throw .connection(.enhanceYourCalm) }
+        guard idleFrames.count(upTo: options.maximumIdleFrameCount) else { throw .connection(.enhanceYourCalm) }
     }
 
     /// Ends the connection with GOAWAY; the error to throw for it.

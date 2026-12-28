@@ -105,6 +105,41 @@ import WebSocketDeflate
 
     // MARK: - Client and server
 
+    /// A client that answers what it's given, and sees how long the server takes to answer a ping.
+    @Test func ownedMessagesAndRoundTrip() throws {
+        _ = try withServer { port in
+            var socket = try connect(port)
+            try socket.send("one")
+            let message = try #require(try socket.receive())
+            #expect(message.text == "one" && message.kind == .text)
+            try socket.send(message.bytes.span.bytes, as: message.kind)
+            var text = ""
+            #expect(try socket.receive { text = $0.text } && text == "one")
+            #expect(Self.isMissing(socket.roundTrip))
+            // (An answer to the first of them is none to the second.)
+            try socket.sendPing("a".utf8Span.span.bytes)
+            try socket.sendPing("b".utf8Span.span.bytes)
+            #expect(Self.isMissing(socket.roundTrip))
+            try socket.send("two")
+            #expect(try socket.receive()?.text == "two")
+            let roundTrip = socket.roundTrip
+            #expect(try #require(roundTrip) > .zero)
+            try socket.send("close")
+            #expect(try socket.receive() == nil)
+        }
+    }
+
+    // (`#expect` can't take a property of what can't be copied.)
+    private static func isMissing(_ time: Duration?) -> Bool { time == nil }
+
+    /// Failures say what's wrong, not what they're made of.
+    @Test func descriptions() {
+        #expect("\(WebSocketFailure.transfer(TransferError(.couldNotConnect, "Failed to connect to a", systemError: 61)))" == "Failed to connect to a")
+        #expect("\(WebTransportFailure.closed(code: 7, message: "bye"))" == "The WebTransport session was closed with code 7: bye")
+        #expect("\(AsyncWebTransport.StreamFailure.reset(code: nil))" == "The server gave the stream up")
+        #expect("\(AsyncWebTransport.StreamFailure.session(.cut))" == "\(WebTransportFailure.cut)")
+    }
+
     @Test func messagesOfEverySize() throws {
         let log = try withServer { port in
             var socket = try connect(port), random = SplitMix64(seed: 1)

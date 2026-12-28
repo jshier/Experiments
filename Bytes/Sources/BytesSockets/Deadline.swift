@@ -7,10 +7,15 @@ public struct Deadline: Sendable {
 
     public init(time: UInt64) { self.time = time }
 
-    /// `nanoseconds` after `start`; 0 is none, as in curl's options.
+    /// `nanoseconds` after `start`: `start` itself for 0, and none for more than the clock can say.
     public init(after nanoseconds: UInt64, from start: UInt64) {
         let (sum, overflow) = start.addingReportingOverflow(nanoseconds)
-        time = nanoseconds == 0 || overflow ? .max : sum
+        time = overflow ? .max : sum
+    }
+
+    /// So long from now: `.in(.seconds(5))`. No time, or less, has passed already.
+    public static func `in`(_ duration: Duration) -> Self {
+        Self(after: UInt64(clamping: duration.attoseconds / 1_000_000_000), from: now())
     }
 
     public var isNone: Bool { time == .max }

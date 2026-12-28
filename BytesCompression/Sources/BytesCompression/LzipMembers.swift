@@ -31,8 +31,6 @@ package enum LzipMemberIndex {
     static var minimumMemberSize: Int { 36 }
     /// The largest member the format allows (lzip's manual: 2 PiB).
     static var maximumMemberSize: Int { 1 << 51 }
-    /// What one read takes: a member's header and the trailer of the member before it.
-    static var boundarySize: Int { LzipDecoder.trailerSize + LzipDecoder.headerSize }
 
     /// Every member of the lzip file of `fileSize` bytes, in order; `nil` if the walk doesn't reach the file's start
     /// exactly through valid headers (version 1, a valid dictionary size), a member size is out of range, there are

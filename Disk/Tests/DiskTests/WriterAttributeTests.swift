@@ -7,6 +7,11 @@ import DiskTestSupport
 import Foundation
 import Testing
 
+#if !canImport(Darwin)
+/// Darwin's file flags by their values, as archives carry them: Linux has nowhere to put them.
+private let UF_IMMUTABLE: Int32 = 0x2, UF_APPEND: Int32 = 0x4, UF_HIDDEN: Int32 = 0x8000
+#endif
+
 /// Extended attributes given with a file (`Planner.file`'s `extendedAttributes`), which its writer sets on the descriptor
 /// it made the file with: the same tree, item by item, as attributes added afterwards (`attachments`, then
 /// `addExtendedAttributes`: the pass after the writers, which opens each file again), and the same failures.

@@ -109,7 +109,7 @@ struct HTTP2Script: Sendable, CustomTestStringConvertible {
         var text = ""
         mutating func receiveField(_: HTTPFieldView) {}
         mutating func receiveHead(_: ResponseHead, bytes: RawSpan) throws(TransferError) -> BodyDisposition {
-            text += String(decoding: [UInt8](copying: bytes), as: UTF8.self) + "|"
+            text += String(decoding: bytes, as: UTF8.self) + "|"
             return .deliver
         }
 

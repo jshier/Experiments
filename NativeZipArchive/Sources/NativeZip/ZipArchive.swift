@@ -334,8 +334,8 @@ public struct ZipArchive: Sendable {
         (entries, comment, leadingByteCount) = (directory.entries, directory.comment, directory.leading)
     }
 
-    /// Opens the archive `parts` make, for tests: the same bytes cut anywhere, without a file for each part.
-    package init(parts: MappedParts, path: FilePath) throws(ZipError) {
+    /// Opens the archive `parts` make: the same bytes cut anywhere, without a file for each part.
+    public init(parts: MappedParts, path: FilePath) throws(ZipError) {
         self.path = path
         file = parts.part(0).file
         let set = ZipVolumes(paths: [path], parts: parts, countsByDisk: false)
@@ -1195,7 +1195,7 @@ public extension ZipArchive {
     /// The byte count of the entry's payload, found through its local header (the benchmarks' "Locate" row).
     ///
     /// - Throws: The errors of ``payload(of:in:)``.
-    package func payloadCount(of entry: ZipEntry) throws(ZipError) -> Int {
+    func payloadCount(of entry: ZipEntry) throws(ZipError) -> Int {
         guard volumes == nil else { return try locatePayload(of: entry).range.count }
         return try Self.payload(of: entry, in: file.bytes).byteCount
     }

@@ -180,17 +180,23 @@ package final class Connection {
     }
 
     /// One `recv` into a buffer's free space; -1 with `errno`.
-    private func receiveAvailable() -> Int { received.receive(from: descriptor) }
+    private func receiveAvailable() -> Int {
+        received.ensureRoom(Self.initialCapacity)
+        return received.receive(from: descriptor)
+    }
+
     /// What there is, without waiting; -1 with `EAGAIN` when there's nothing.
     func receiveNow() -> Int {
+        if tunnel != nil || http3Tunnel != nil { received.ensureRoom(Self.initialCapacity) }
         if let tunnel, let proxyTLS { return receiveThroughTunnel(tunnel, proxyTLS, into: &received) }
         if let http3Tunnel { return http3Tunnel.receive(into: &received) }
+        received.ensureRoom(Self.initialCapacity)
         return received.receive(from: descriptor, MSG_DONTWAIT)
     }
 
     func receiveEncryptedAvailable(_ flags: Int32) -> Int {
         if let proxyTLS { return receiveThroughProxy(proxyTLS) }
-        let count = tls!.encrypted.receive(from: descriptor, flags)
+        let count = tls!.receive(from: descriptor, flags)
         if count > 0 { tls!.receivedByteCount &+= count }
         return count
     }
@@ -269,8 +275,12 @@ extension Connection {
     /// One address, without a deadline, is a blocking `connect`. Several are raced as RFC 8305 says, whatever their families: the
     /// families in turn, IPv6 first, each a while after the one before or as soon as that fails. A dead address costs that while,
     /// not the minute the system would take.
-    static func connect(to addresses: [SocketAddress], for route: Route, options: ConnectionOptions, deadline: Deadline) throws(ConnectFailure) -> Connection {
-        if deadline.isNone, addresses.count == 1 {
+    ///
+    /// - Parameter abort: Ends it from another thread, whatever it waits for.
+    static func connect(
+        to addresses: [SocketAddress], for route: Route, options: ConnectionOptions, deadline: Deadline, abort: HandshakeAbort? = nil
+    ) throws(ConnectFailure) -> Connection {
+        if deadline.isNone, addresses.count == 1, abort == nil {
             let address = addresses[0]
             let descriptor = try open(address, options)
             if address.connect(descriptor) || errno == EINTR && finishConnecting(descriptor) == 0 {
@@ -280,7 +290,7 @@ extension Connection {
             close(descriptor)
             throw .system(error)
         }
-        return try race(addresses, for: route, options: options, deadline: deadline)
+        return try race(addresses, for: route, options: options, deadline: deadline, abort: abort)
     }
 
     static func open(_ address: SocketAddress, _ options: ConnectionOptions) throws(ConnectFailure) -> Int32 {
@@ -315,13 +325,17 @@ extension Connection {
         return error
     }
 
-    private static func race(_ addresses: [SocketAddress], for route: Route, options: ConnectionOptions, deadline: Deadline) throws(ConnectFailure) -> Connection {
+    private static func race(
+        _ addresses: [SocketAddress], for route: Route, options: ConnectionOptions, deadline: Deadline, abort: HandshakeAbort?
+    ) throws(ConnectFailure) -> Connection {
         var race = ConnectionRace(to: addresses, options: options)
         while true {
+            if let abort, abort.isAborted { throw .system(ECANCELED) }
             try race.advance(at: now())
             if race.isConnected { return race.takeConnection(for: route, deadline: deadline) }
             guard !race.isOver else { throw .system(race.lastError) }
             var entries = race.attempts.map { pollfd(fd: $0, events: Int16(POLLOUT), revents: 0) }
+            if let abort { entries.append(abort.pollEntry) }
             // Unsafe: `poll` reads and writes the entries. Safe: it's given their count.
             let ready = entries.withUnsafeMutableBufferPointer {
                 unsafe poll($0.baseAddress!, nfds_t($0.count), deadline.earlier(Deadline(time: race.wakeTime)).pollTimeout)

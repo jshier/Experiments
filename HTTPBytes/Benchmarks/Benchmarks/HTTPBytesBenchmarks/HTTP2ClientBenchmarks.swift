@@ -35,6 +35,11 @@ struct HTTP2ClientFixture: ~Copyable {
         windows.append(.windowUpdate, [], [0, 4, 0, 0])
         // The connection's own window, in a frame whose identifier isn't filled in.
         windows.bytes += [0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 4, 0, 0]
+        settle()
+    }
+
+    /// The connection's opening.
+    mutating func settle() {
         var settings = HTTP2ServerFrames()
         settings.append(.settings, [], [])
         _ = Self.receive(&connection, settings.bytes.span.bytes)
@@ -168,6 +173,8 @@ func registerClientRows(_ rows: [(name: String, gate: String, run: () -> Int)]) 
         thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p0: 0, .p50: 0, .p90: 0, .p100: 0])]
     )
     for (name, gate, run) in rows {
+        // Unsafe: captured by a `@Sendable` setup. Safe: a benchmark's setup and body run in turn, never both at once.
+        nonisolated(unsafe) let run = run
         Benchmark(name) { benchmark in
             for _ in benchmark.scaledIterations { blackHole(run()) }
         } setup: {

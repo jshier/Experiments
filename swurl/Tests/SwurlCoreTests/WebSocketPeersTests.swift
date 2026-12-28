@@ -107,6 +107,233 @@ enum WebSocketScript {
         try WebSocketClient("ws://127.0.0.1:\(port)/", options)
     }
 
+    // MARK: - Memory
+
+    /// The header of a client's frame of so many bytes, masked with zeros, and the first of them.
+    private static func beginning(of byteCount: Int) -> [UInt8] {
+        [0x82, 0xFF] + (0..<8).map { UInt8(truncatingIfNeeded: byteCount >> (56 - 8 * $0)) } + [0, 0, 0, 0] + [UInt8](repeating: 0, count: 1_000)
+    }
+
+    /// Many whose messages never end, and one that doesn't read, hold no more than the budget together: those with the most go, and one with little stays.
+    @Test func `more than the budget`() throws {
+        var options = WebSocketLoopOptions()
+        options.budget = WebSocketBudget(byteCount: 5 << 20)
+        var loop = try WebSocketLoop(options), notes = Notes()
+        let port = try loop.listen(on: .loopback(v6: false, port: 0))
+        var descriptors: [Int32] = []
+        defer { for descriptor in descriptors { close(descriptor) } }
+        func open() throws { try descriptors.append(WebSocketScript.connection(to: port)) }
+        // The first says one word at the end.
+        try open()
+        WebSocketScript.say(WebSocketScript.head, to: descriptors[0])
+        // The next ones begin 1, 2, 3 and 4 MB.
+        for size in 1...4 {
+            try open()
+            WebSocketScript.say(WebSocketScript.head + Self.beginning(of: size << 20), to: descriptors[size])
+            while size < 3 ? options.budget.usedByteCount < (size * (size + 1) / 2) << 20 : notes.lines.filter({ $0 == "overBudget" }).count < size - 2 { loop.turn(&notes) }
+        }
+        // (3 MB went once it made 6, and 4 MB when it made 7.)
+        #expect(loop.sockets.count == 3 && ((3 << 20)...(3 << 20) + 4_096).contains(options.budget.usedByteCount))
+        for descriptor in descriptors.suffix(2) {
+            // (After the handshake's answer.)
+            var last: [UInt8] = []
+            while let byte = WebSocketScript.hear(1, from: descriptor) { last = (last + byte).suffix(4) }
+            #expect(last == [0x88, 2, 0x03, 0xF5])
+        }
+        WebSocketScript.say([0x81, 0x82, 0, 0, 0, 0] + Array("hi".utf8), to: descriptors[0])
+        while notes.lines.last != "hi" { loop.turn(&notes) }
+        // What's held is given back with its loop.
+        _ = consume loop
+        #expect(options.budget.usedByteCount == 0)
+    }
+
+    /// One that doesn't read what it's sent goes as too slow, long before its own limit.
+    @Test func `a reader over the budget`() throws {
+        var options = WebSocketLoopOptions()
+        options.budget = WebSocketBudget(byteCount: 8 << 20)
+        var loop = try WebSocketLoop(options), notes = Notes(greetingCount: 20)
+        let descriptor = try WebSocketScript.connection(to: loop.listen(on: .loopback(v6: false, port: 0)))
+        defer { close(descriptor) }
+        WebSocketScript.say(WebSocketScript.head, to: descriptor)
+        while notes.lines.count < 2 { loop.turn(&notes) }
+        #expect(notes.lines == ["open", "tooSlow"] && options.budget.usedByteCount == 0)
+    }
+
+    /// Of two loops with one budget, the one that holds the most of it sees to it.
+    @Test func `another loop's memory`() throws {
+        var options = WebSocketLoopOptions()
+        options.budget = WebSocketBudget(byteCount: 4 << 20)
+        var large = try WebSocketLoop(options), small = try WebSocketLoop(options), largeNotes = Notes(), smallNotes = Notes()
+        let first = try WebSocketScript.connection(to: large.listen(on: .loopback(v6: false, port: 0)))
+        let second = try WebSocketScript.connection(to: small.listen(on: .loopback(v6: false, port: 0)))
+        defer {
+            close(first)
+            close(second)
+        }
+        WebSocketScript.say(WebSocketScript.head + Self.beginning(of: 7 << 19), to: first)
+        while options.budget.usedByteCount < 7 << 19 { large.turn(&largeNotes) }
+        WebSocketScript.say(WebSocketScript.head + Self.beginning(of: 1 << 20), to: second)
+        while options.budget.usedByteCount < 9 << 19, smallNotes.lines.count < 2 { small.turn(&smallNotes) }
+        for _ in 0..<3 { small.turn(until: WebSocketScript.past, &smallNotes) }
+        try #require(smallNotes.lines == ["open"])
+        // (It looks once a second at the latest, whatever comes.)
+        large.advanceClock(by: 2 * Self.second)
+        while largeNotes.lines.count < 2 { large.turn(&largeNotes) }
+        #expect(largeNotes.lines == ["open", "overBudget"] && smallNotes.lines == ["open"])
+        #expect(((1 << 20)...(1 << 20) + 4_096).contains(options.budget.usedByteCount))
+    }
+
+    /// One that closes in the middle of a message, and stays, holds nothing of it any more.
+    @Test func `closing with a message begun`() throws {
+        var options = WebSocketLoopOptions()
+        options.budget = WebSocketBudget(byteCount: 8 << 20)
+        var loop = try WebSocketLoop(options), notes = Notes()
+        let descriptor = try WebSocketScript.connection(to: loop.listen(on: .loopback(v6: false, port: 0)))
+        defer { close(descriptor) }
+        // A first fragment of 200 KB, all here.
+        let fragment: [UInt8] = [0x02, 0xFF, 0, 0, 0, 0, 0, 3, 0x0D, 0x40, 0, 0, 0, 0] + [UInt8](repeating: 0, count: 200_000)
+        WebSocketScript.say(WebSocketScript.head, to: descriptor)
+        while notes.lines.isEmpty { loop.turn(&notes) }
+        LoopbackServer.detach { WebSocketScript.say(fragment + [0x88, 0x80, 0, 0, 0, 0], to: descriptor) }
+        var most = 0
+        while notes.lines.count < 2 {
+            loop.turn(&notes)
+            most = max(most, options.budget.usedByteCount)
+        }
+        #expect(notes.lines == ["open", "closed(nil)"] && options.budget.usedByteCount == 0, "\(most) before")
+    }
+
+    /// What a queue needed is given back, and counted so, once it has been silent.
+    @Test func `a queue that was taken`() throws {
+        var options = WebSocketLoopOptions()
+        options.budget = WebSocketBudget(byteCount: 64 << 20)
+        var loop = try WebSocketLoop(options), notes = Notes(greetingCount: 8)
+        let descriptor = try WebSocketScript.connection(to: loop.listen(on: .loopback(v6: false, port: 0)))
+        defer { close(descriptor) }
+        WebSocketScript.say(WebSocketScript.head, to: descriptor)
+        while notes.lines.isEmpty { loop.turn(&notes) }
+        #expect(options.budget.usedByteCount > 1 << 20)
+        SocketOptions.setNonblocking(descriptor, true)
+        var room = ByteBuffer(capacity: 1 << 20), count = 0
+        while count < 8 << 20 {
+            while room.receive(from: descriptor) > 0 {
+                count += room.unreadByteCount
+                room.removeAll()
+            }
+            loop.turn(until: WebSocketScript.past, &notes)
+        }
+        loop.advanceClock(by: 10 * Self.second)
+        loop.turn(until: WebSocketScript.past, &notes)
+        #expect(notes.lines == ["open"] && options.budget.usedByteCount == 0)
+    }
+
+    /// A compressed message in two frames, whole: nothing of it is owed any more.
+    @Test func `a compressed message in parts`() throws {
+        var options = WebSocketLoopOptions()
+        options.messageTimeout = 100_000_000_000
+        options.compression = PerMessageDeflate()
+        var loop = try WebSocketLoop(options), notes = Notes()
+        let descriptor = try WebSocketScript.connection(to: loop.listen(on: .loopback(v6: false, port: 0)))
+        defer { close(descriptor) }
+        WebSocketScript.say(WebSocketScript.head.dropLast(2) + Array("Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n".utf8), to: descriptor)
+        while notes.lines.isEmpty { loop.turn(&notes) }
+        for count in 2...3 {
+            WebSocketScript.say([0x41, 0x83, 0, 0, 0, 0, 0xF2, 0x48, 0xCD, 0x80, 0x84, 0, 0, 0, 0, 0xC9, 0xC9, 0x07, 0x00], to: descriptor)
+            while notes.lines.count < count { loop.turn(&notes) }
+            loop.advanceClock(by: 200 * Self.second)
+            loop.turn(until: WebSocketScript.past, &notes)
+            loop.turn(until: WebSocketScript.past, &notes)
+            guard notes.lines.count == count else { break }
+        }
+        #expect(notes.lines == ["open", "Hello", "Hello"])
+    }
+
+    /// Peers that begin each message anew share what opens theirs, however their fragments come: one in the middle of a message keeps it, and one that goes leaves it.
+    @Test func `compressed messages at once`() throws {
+        var options = WebSocketLoopOptions()
+        options.compression = .withoutHistory
+        var loop = try WebSocketLoop(options), notes = Notes(), descriptors: [Int32] = []
+        let port = try loop.listen(on: .loopback(v6: false, port: 0))
+        defer { for descriptor in descriptors { close(descriptor) } }
+        let offer = "Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; server_no_context_takeover\r\n\r\n"
+        // (More than are kept for later.)
+        for count in 1...12 {
+            try descriptors.append(WebSocketScript.connection(to: port))
+            WebSocketScript.say(WebSocketScript.head.dropLast(2) + Array(offer.utf8), to: descriptors.last!)
+            while notes.lines.count < count { loop.turn(&notes) }
+        }
+        let first: [UInt8] = [0x41, 0x83, 0, 0, 0, 0, 0xF2, 0x48, 0xCD], rest: [UInt8] = [0x80, 0x84, 0, 0, 0, 0, 0xC9, 0xC9, 0x07, 0x00]
+        for round in 1...3 {
+            notes.lines = []
+            for descriptor in descriptors { WebSocketScript.say(first, to: descriptor) }
+            for _ in 0..<3 { loop.turn(until: WebSocketScript.past, &notes) }
+            // One goes in the middle of it.
+            close(descriptors.removeFirst())
+            while notes.lines.isEmpty { loop.turn(&notes) }
+            for descriptor in descriptors.reversed() { WebSocketScript.say(rest, to: descriptor) }
+            while notes.lines.count < 1 + descriptors.count { loop.turn(&notes) }
+            #expect(notes.lines == ["cut"] + [String](repeating: "Hello", count: 12 - round))
+        }
+    }
+
+    /// A message that comes a byte now and then has its time, and one after another as long as they like.
+    @Test func `a message without end`() throws {
+        var options = WebSocketLoopOptions()
+        options.messageTimeout = 100_000_000_000
+        var loop = try WebSocketLoop(options), notes = Notes()
+        let descriptor = try WebSocketScript.connection(to: loop.listen(on: .loopback(v6: false, port: 0)))
+        defer { close(descriptor) }
+        WebSocketScript.say(WebSocketScript.head, to: descriptor)
+        while notes.lines.isEmpty { loop.turn(&notes) }
+        // Always the end of one, and the beginning of the next.
+        let message: [UInt8] = [0x81, 0x81, 0, 0, 0, 0, 0x61]
+        WebSocketScript.say(Array(message.prefix(3)), to: descriptor)
+        for index in 1...10 {
+            WebSocketScript.say(Array(message.dropFirst(3) + message.prefix(3)), to: descriptor)
+            while notes.lines.count <= index { loop.turn(&notes) }
+            loop.advanceClock(by: 60 * Self.second)
+        }
+        #expect(notes.lines.count == 11)
+        WebSocketScript.say(Array(message.dropFirst(3)) + Self.beginning(of: 1 << 20), to: descriptor)
+        while notes.lines.count < 12 { loop.turn(&notes) }
+        var count = 0
+        while count < 100, notes.lines.count == 12 {
+            WebSocketScript.say([0], to: descriptor)
+            loop.turn(until: WebSocketScript.past, &notes)
+            loop.advanceClock(by: 60 * Self.second)
+            count += 1
+        }
+        #expect(notes.lines.last == "tooSlow" && count <= 3)
+    }
+
+    /// One that has begun, and of which nothing has come that could be kept, has its time too: an empty first frame, or a DEFLATE block's header without a symbol.
+    @Test(arguments: [[0x02, 0x80, 0, 0, 0, 0], [0x42, 0x80, 0, 0, 0, 0], [0x42, 0x81, 0, 0, 0, 0, 0x04]] as [[UInt8]])
+    func `a message of nothing yet`(_ beginning: [UInt8]) throws {
+        var options = WebSocketLoopOptions()
+        options.messageTimeout = 100_000_000_000
+        options.compression = .withoutHistory
+        var loop = try WebSocketLoop(options), notes = Notes()
+        let descriptor = try WebSocketScript.connection(to: loop.listen(on: .loopback(v6: false, port: 0)))
+        defer { close(descriptor) }
+        let offer = "Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; server_no_context_takeover\r\n\r\n"
+        WebSocketScript.say(WebSocketScript.head.dropLast(2) + Array(offer.utf8), to: descriptor)
+        while notes.lines.isEmpty { loop.turn(&notes) }
+        var last: [UInt8] = []
+        while last != Array("\r\n\r\n".utf8), let byte = WebSocketScript.hear(1, from: descriptor) { last = (last + byte).suffix(4) }
+        WebSocketScript.say(beginning, to: descriptor)
+        var count = 0
+        while count < 20, notes.lines.count == 1 {
+            // A ping, so that it isn't silent; once its pong (or the end) is here, the loop has read all that came before.
+            WebSocketScript.say([0x89, 0x80, 0, 0, 0, 0], to: descriptor)
+            var answer = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            while poll(&answer, 1, 0) == 0 { loop.turn(until: WebSocketScript.past, &notes) }
+            if notes.lines.count == 1 { #expect(WebSocketScript.hear(2, from: descriptor) == [0x8A, 0]) }
+            loop.advanceClock(by: 60 * Self.second)
+            count += 1
+        }
+        #expect(notes.lines == ["open", "tooSlow"] && count <= 4)
+    }
+
     // MARK: - The loop's clients
 
     /// A handshake that comes a byte at a time has no longer than one that doesn't come.
@@ -293,7 +520,7 @@ enum WebSocketScript {
         let flood = [UInt8](repeatElement(frame, count: 20_000).joined())
         let server = try WebSocketScript.serve(following: flood) { descriptor in while WebSocketScript.say(flood, to: descriptor) {} }
         var options = WebSocketClientOptions()
-        options.socket.idleFrameAllowance = .max
+        options.socket.maximumIdleFrameCount = .max
         do {
             if frame[0] == 0x89 {
                 var receiving = try client(server.port, options)
@@ -314,7 +541,7 @@ enum WebSocketScript {
             WebSocketScript.hearAll(from: descriptor)
         }
         var options = WebSocketClientOptions(), received: [UInt8] = []
-        options.socket.idleFrameAllowance = 150
+        options.socket.maximumIdleFrameCount = 150
         do {
             var client = try client(server.port, options)
             #expect(try client.receive { received += [UInt8](copying: $0.bytes) })
@@ -350,5 +577,25 @@ enum WebSocketScript {
             #expect(capacities[3] <= 128 << 10)
         }
         server.stop()
+    }
+
+    /// One that came compressed is no different.
+    @Test func `memory after a large compressed message`() throws {
+        var options = WebSocketLoopOptions(), clientOptions = WebSocketClientOptions()
+        (options.compression, clientOptions.compression) = (PerMessageDeflate(), PerMessageDeflate())
+        var loop = try WebSocketLoop(options)
+        let port = try loop.listen(on: .loopback(v6: false, port: 0)), mailbox = loop.mailbox, held = Mutex(Optional(loop))
+        LoopbackServer.detach {
+            guard var loop = held.withLock({ $0.take() }) else { return }
+            var notes = Notes(greetingCount: 1)
+            loop.run(&notes)
+        }
+        var client = try client(port, clientOptions), count = 0
+        client.restingTime = UInt64.max / 4
+        #expect(try client.receive { count = $0.bytes.byteCount } && count == 1 << 20)
+        #expect(client.messageCapacity >= 1 << 20)
+        client.restingTime = 0
+        #expect(client.rest(at: now()) == nil && client.messageCapacity == 0)
+        mailbox.stop()
     }
 }

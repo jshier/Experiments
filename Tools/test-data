@@ -45,8 +45,8 @@
 #   structured-field-tests  httpwg/structured-field-tests: RFC 9651's test suite (JSON). HTTPBytes' Structured Fields.
 #   picohttpparser, llhttp, ls-hpack, ls-qpack
 #                         C references for HTTPBytes' benchmarks and differential tests (MIT licensed): h2o's
-#                         picohttpparser, llhttp's release v9.5.0 (generated C), LiteSpeed's ls-hpack and ls-qpack
-#                         v2.7.1. HTTPBytes/Benchmarks builds them from here.
+#                         picohttpparser, llhttp's release v9.5.0 (generated C), LiteSpeed's ls-hpack v2.4.0 and
+#                         ls-qpack v2.7.1. HTTPBytes/Benchmarks builds them from here.
 #   llhttp-tests          llhttp's source tree: its markdown test suite (test/request, test/response), malformed and
 #                         smuggling cases for HTTPBytes' HTTP/1 tests.
 #   http-garden           narfindustries/http-garden's TROPHIES.md (GPL-3.0, at b417e80): the payload of every parser bug
@@ -64,7 +64,7 @@
 #                         their members in another order: what a CPU can't learn by heart (Tools/test-data-generators/json-varied/
 #                         make-varied.sh). JSONComparison.
 #   simdjson, yyjson, glaze, sonic-rs
-#                         The JSON parsers JSONComparison measures BytesJSON against, as source: simdjson v5.5.0 (Apache-2.0),
+#                         The JSON parsers JSONComparison measures BytesJSON against, as source: simdjson v5.6.0 (Apache-2.0),
 #                         yyjson 0.13.0 (MIT), glaze v9.1.0 (MIT), sonic-rs v0.5.12 (Apache-2.0).
 #   nghttp2, nghttp3, ada, hparse, quiche
 #                         What HTTPComparison measures HTTPBytes against, as source: nghttp2 v1.72.0 and nghttp3 v1.20.0 (MIT, their
@@ -73,7 +73,7 @@
 #                         (MIT), and the crate quiche 0.30.2 (BSD-2-Clause), for its QPACK.
 #   cursed-http           public/cursed-http (MIT): fbparse.h and fbresp.h, SIMD HTTP/1 head parsers (a C reference for
 #                         HTTPBytes' benchmarks), and tests/top1k, real requests and responses from the Tranco top 1,000.
-#   swift-crypto          apple/swift-crypto 5.2.0 (Apache-2.0, at b0b1963), unpacked: the source swift-crypto-boring
+#   swift-crypto          apple/swift-crypto 5.4.0 (Apache-2.0, at df01f95), unpacked: the source swift-crypto-boring
 #                         patches.
 #   rar-reference-sources unrar 7.30 beta 2's source (rarlab's unrarsrc-7.3.2.tar.gz) and 7-Zip 26.06's (ip7z/7zip at
 #                         d3296e3), kept packed: rar-references builds them.
@@ -382,10 +382,10 @@ structured-field-tests https://github.com/httpwg/structured-field-tests/archive/
 picohttpparser https://github.com/h2o/picohttpparser/archive/dd573d8fa9264c646a400e96ce9f07dea6f156e4.tar.gz 242e0de712cbaf326a507028101916ab8310b34fd4eef112339c71fcbb02a753 picohttpparser-dd573d8.unpack.tar.gz
 llhttp https://github.com/nodejs/llhttp/archive/ef74aca5c673d6f682214a63ec9f5d23aff977f4.tar.gz 00f3865dca2eefc444a0ba8fa030bc91a0b314e1de79b0463429261f41252822 llhttp-release-v9.5.0.unpack.tar.gz
 llhttp-tests https://github.com/nodejs/llhttp/archive/51a7cb1fbc1426ff4c3528d771e0563d3c9a17f7.tar.gz 11e8657550b31ef330a54321e4c38eacf384aaf70513097f87d13deea1122030 llhttp-v9.5.0-51a7cb1.unpack.tar.gz
-ls-hpack https://github.com/litespeedtech/ls-hpack/archive/604c00f2f6a5c5c3ce796d6024b45975fd31b5fe.tar.gz 0d9ee44749bdad35778fef0f45fe82bc1e30e4763440f5c182a2a9b8644583f7 ls-hpack-604c00f.unpack.tar.gz
+ls-hpack https://github.com/litespeedtech/ls-hpack/archive/e3d2b4e2cb2f3f99360f8e55260cf52e572b63fc.tar.gz 9b4bfea77870fa0c5a7ad47177d58478f11858826da6d0f596576335bffd8299 ls-hpack-v2.4.0.unpack.tar.gz
 ls-qpack https://github.com/litespeedtech/ls-qpack/archive/a80aaa1a0292c1bc6c47259b29828a3cf1e67120.tar.gz 86daa11dcaef9a44175e44eb95cb05057dc5d04114098ad86d8cb71613d815d7 ls-qpack-v2.7.1.unpack.tar.gz
 json-corpus https://github.com/simdjson/simdjson-data/archive/4197c425e857f0ec38e89822fdd0bd9ea21f4daf.tar.gz e814e65fab791beff196210b4fed47f95afd1c7f1ccb8d14427ac008f403f0f0 simdjson-data-4197c42.unpack.tar.gz
-simdjson https://github.com/simdjson/simdjson/archive/refs/tags/v5.5.0.tar.gz 303efabe8349b54ff0cb01e2b90d95a5df818680aaa203961d71b0d99a4673ea simdjson-5.5.0.unpack.tar.gz
+simdjson https://github.com/simdjson/simdjson/archive/refs/tags/v5.6.0.tar.gz c06a2f5a9d06affb1e6025203eb0b3fd7312ff7d69ab0cbd784cf1630a7b5c95 simdjson-5.6.0.unpack.tar.gz
 yyjson https://github.com/ibireme/yyjson/archive/refs/tags/0.13.0.tar.gz 34e0f62a2bc11ab20d601e8ca1cc2b2079503aa45119a19133d89d19b94a0fae yyjson-0.13.0.unpack.tar.gz
 glaze https://github.com/stephenberry/glaze/archive/refs/tags/v9.1.0.tar.gz 55f8a675397c505f9bee6c160e1c26b0085868f185d04d7a7727531fdbff4bd4 glaze-9.1.0.unpack.tar.gz
 sonic-rs https://github.com/cloudwego/sonic-rs/archive/refs/tags/v0.5.12.tar.gz 179bd1d2ff1dd1f33453325de362d058c7843d364bb1eb655b7f9822b7c9fda3 sonic-rs-0.5.12.unpack.tar.gz
@@ -399,7 +399,7 @@ http-garden https://raw.githubusercontent.com/narfindustries/http-garden/b417e80
 httparse https://raw.githubusercontent.com/seanmonstar/httparse/a0fa552e4e0fa9a5914a736ef3a556748fef709b/src/lib.rs 0db3bde8cd474b0bc0493fdf1c03a478f9e08b88cbd096fb5407674ed3dfdb36 lib.rs
 httparse https://raw.githubusercontent.com/seanmonstar/httparse/a0fa552e4e0fa9a5914a736ef3a556748fef709b/tests/uri.rs 62664aa2db82b2b24174ef74b7b00b675806608bfcb64763f97b639b62dd3701 uri.rs
 http-parser https://raw.githubusercontent.com/nodejs/http-parser/ec8b5ee63f0e51191ea43bb0c6eac7bfbff3141d/test.c 5fb25742a1bafc286ebf0af35c36b854fdc8152537719d5bd38b81a15e9256f7 test.c
-swift-crypto https://github.com/apple/swift-crypto/archive/b0b1963823fe828065ef49c09c8c9489f43cf7be.tar.gz b1dc2f90e77987046ff1b58c2da185cd7adb136ad30ecec9d99b0bc8e2ea2f19 swift-crypto-5.2.0.unpack.tar.gz
+swift-crypto https://github.com/apple/swift-crypto/archive/df01f95c89b1e93435419ed15ffd51c9d98293db.tar.gz 2ae70e9b5700328deede1f90e3c44c92c085a959fabb1cd9ac0fe4981f334207 swift-crypto-5.4.0.unpack.tar.gz
 native7z-zstd-source https://github.com/mcmilk/7-Zip-zstd/archive/refs/tags/v26.05-v1.5.7-R1.tar.gz 610b2948db0bdb398e318dfea1c27c438ac0fc05ca8171248f38506abb14a520 7-Zip-zstd-26.05-v1.5.7-R1.tar.gz
 h2o https://github.com/h2o/h2o/archive/d3e43fcf00c3e6b17826b95d2d362d646185918a.tar.gz 23706494c2ad840ff4786c4d18fd8438e369399afc98e5f6038c42cca71cf838 h2o-d3e43fc.tar.gz
 rar-reference-sources https://www.rarlab.com/rar/unrarsrc-7.3.2.tar.gz f61a1160d6e2ebbda2ad353c8e82f62ab4312f97fde23c6c2c982d25e0014f99 unrarsrc-7.3.2.tar.gz

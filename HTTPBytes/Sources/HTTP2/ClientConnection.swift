@@ -167,10 +167,7 @@ public struct HTTP2ClientConnection: ~Copyable {
     var abandonedCount = 0
     /// The largest identifier no longer remembered in `abandoned`: closed streams up to it get the benefit of the doubt.
     var forgottenStream: UInt32 = 0
-    var idleFrameCount = 0
-    /// When time was last counted, since the clock's epoch. (A `Duration`, which is frozen; an `Instant` isn't, and one here would leave the whole
-    /// connection's layout to be asked for at run time.)
-    var lastTime: Duration?
+    var idleFrames = IdleFrames()
 
     /// The connection's own bytes to send.
     var output: ByteBuffer
@@ -251,6 +248,13 @@ public struct HTTP2ClientConnection: ~Copyable {
         }
         return try open(method: method, protocolName: RawSpan(), scheme: scheme, authority: authority, path: path, fields: fields, isConnect: isConnect,
                         endStream: endStream)
+    }
+
+    /// The same for strings: `openStream(method: "GET", scheme: "https", authority: "example.com", path: "/", fields: fields, endStream: true)`.
+    public mutating func openStream(method: String, scheme: String, authority: String, path: String, fields: borrowing HTTPFieldStore,
+                                    endStream: Bool) throws(HTTP2OpenStreamError) -> HTTP2StreamID {
+        try openStream(method: method.utf8Span.span.bytes, scheme: scheme.utf8Span.span.bytes, authority: authority.utf8Span.span.bytes,
+                       path: path.utf8Span.span.bytes, fields: fields, endStream: endStream)
     }
 
     /// Opens a stream for another protocol, with an extended CONNECT (RFC 8441): WebSocket's `websocket`, say. If the response is a 2xx, the stream's
@@ -381,7 +385,7 @@ public struct HTTP2ClientConnection: ~Copyable {
         connectionSendWindow &-= framed
         // Four for all there was to send, a small message often: the window updates it brings, the stream's and the connection's, and a ping to measure the
         // way (as gRPC's servers do) add up to less. None for a part: a server that opens its window a byte at a time makes work, not progress.
-        idleFrameCount = Swift.max(0, idleFrameCount &- framed &>> 6 &- (framed == byteCount ? 4 : 0))
+        idleFrames.count = Swift.max(0, idleFrames.count &- framed &>> 6 &- (framed == byteCount ? 4 : 0))
         if endStream, framed == byteCount { sentEnd(at: slot) }
         return framed
     }
@@ -453,21 +457,7 @@ public struct HTTP2ClientConnection: ~Copyable {
     /// nothing (``HTTP2ClientOptions/maximumIdleFrameCount``). Without it, a connection on which nothing but pings comes would be closed in the end. As often as
     /// it's convenient, once in some minutes at least: how often makes no difference to what's forgiven. The first call only sets the clock; a time before the
     /// last one's changes nothing.
-    public mutating func passTime(to now: ContinuousClock.Instant) {
-        let now = ContinuousClock().systemEpoch.duration(to: now)
-        guard let last = lastTime else { return lastTime = now }
-        let tenth = Duration.milliseconds(100), elapsed = now - last
-        guard elapsed >= tenth else { return }
-        guard idleFrameCount > 0, elapsed < tenth * idleFrameCount else {
-            // Everything's forgiven, and nothing is saved up.
-            idleFrameCount = 0
-            return lastTime = now
-        }
-        // (Fewer than `idleFrameCount`: no overflow. What's left of a tenth counts the next time.)
-        let forgiven = Int(elapsed / tenth)
-        idleFrameCount &-= forgiven
-        lastTime = last + tenth * forgiven
-    }
+    public mutating func passTime(to now: ContinuousClock.Instant) { idleFrames.passTime(to: now) }
 
     /// Gives a stream up with RST_STREAM: nothing more comes for it. (Nothing to do for one that's over.) Of the body bytes framed
     /// already, those of a frame that's begun are still to be sent: ``framedByteCount(on:)``.
@@ -482,6 +472,19 @@ public struct HTTP2ClientConnection: ~Copyable {
         guard failure == nil, !isClosing else { return }
         isClosing = true
         appendGoaway(.noError)
+    }
+
+    // MARK: - Memory
+
+    /// Gives back what a connection doesn't need while it's idle: what long heads and many requests at once took, and the buffer for compressed strings. For when it's
+    /// kept with no stream open; it may be called at any time between two events, and then keeps what's in use. HPACK's tables stay, and what's needed is made again.
+    public mutating func releaseMemory() {
+        streams.releaseCapacity()
+        if spliceCount == 0 { output.releaseIfEmpty() }
+        // (A block whose CONTINUATION frames haven't all come, or that's being decoded, is in there.)
+        guard block.isEmpty else { return }
+        block.bytes.releaseIfEmpty()
+        decoder.releaseScratch()
     }
 
     // MARK: - Output
@@ -572,7 +575,7 @@ public struct HTTP2ClientConnection: ~Copyable {
                 let stream = HTTP2StreamID(uncheckedRawValue: current)
                 let raw = decoder.step(in: block.block)
                 if raw.isValidField, section.takesPlainly(raw.knownName) {
-                    return .field(stream, HPACKField(raw, block: block.block, decoder: &decoder).view)
+                    return .field(stream, HTTPDecodedField(raw, block: block.block, decoder: &decoder).view)
                 }
                 switch try fieldStep(raw) {
                 case let .field(field): return .field(stream, field)

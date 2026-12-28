@@ -361,11 +361,11 @@ enum ECDHFile: String, CaseIterable, Sendable {
         values = values.filter(below)
         func make<F: ModularArithmetic>(_: F.Type, _ limbs: [UInt64]) -> F {
             // Unsafe: four limbs, read inside the closure.
-            limbs.withUnsafeBufferPointer { unsafe F(montgomeryLimbs: $0.baseAddress!) }
+            limbs.withUnsafeBufferPointer { unsafe F(storedLimbs: $0.baseAddress!) }
         }
         func limbs(_ value: some ModularArithmetic) -> [UInt64] {
             var limbs: [UInt64] = []
-            value.appendMontgomeryLimbs(to: &limbs)
+            value.appendStoredLimbs(to: &limbs)
             return limbs
         }
         for a in values {

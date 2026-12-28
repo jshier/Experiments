@@ -1,4 +1,5 @@
 import Bytes
+import BytesTestSupport
 import Testing
 
 /// `ByteBuffer`'s copies in, writes in place, and growth; appending a writer's output to an array.
@@ -100,6 +101,95 @@ import Testing
         var fixed = ByteBuffer(capacity: 8, compactingBelow: 3)
         fixed.reserveCapacity(100)
         #expect(fixed.compactionThreshold == 3)
+    }
+
+    // MARK: - Large ones
+
+    /// Both sides of 256 KB, past which the memory is the system's pages: the capacity is what was asked for, and the bytes go along.
+    @Test(arguments: [(256 << 10, (256 << 10) + 1), ((256 << 10) + 1, 300_001), (8, 700_000), (700_000, 5_000_001)])
+    func growthAcrossWhereTheMemoryComesFrom(from: Int, to: Int) {
+        var buffer = ByteBuffer(capacity: from)
+        let bytes = Self.pattern(from)
+        buffer.append(copying: bytes.span.bytes)
+        let isFull = buffer.isFull
+        #expect(isFull && buffer.capacity == from && buffer.freeCapacity == 0)
+        buffer.consume(3)
+        buffer.reserveCapacity(to)
+        #expect(buffer.capacity == to && buffer.freeCapacity == to - from + 3 && buffer.compactionThreshold == to / 2)
+        let rest = Self.pattern(to - from + 3, seed: 5)
+        buffer.append(copying: rest.span.bytes)
+        #expect([UInt8](copying: buffer.unread) == bytes[3...] + rest)
+    }
+
+    /// Grown again and again, whether its memory can be made longer in place or not: something else takes the place after it now and then.
+    @Test func growthOfALargeOneKeepsItsBytes() {
+        var buffer = ByteBuffer(capacity: 300_000), others: [ByteBufferBox] = [], expected: [UInt8] = []
+        for round in 1...20 {
+            let bytes = Self.pattern(buffer.availableCapacity, seed: UInt8(round))
+            buffer.append(copying: bytes.span.bytes)
+            expected += bytes
+            buffer.consume(round * 100)
+            expected.removeFirst(round * 100)
+            if round % 3 == 0 { others.append(ByteBufferBox(capacity: 270_000)) }
+            let capacity = buffer.capacity + (round % 5 == 0 ? 1 : 150_000)
+            buffer.reserveCapacity(capacity)
+            // At the front.
+            #expect(buffer.capacity == capacity && buffer.freeCapacity == capacity - expected.count)
+        }
+        #expect([UInt8](copying: buffer.unread) == expected)
+    }
+
+    /// (An array takes no `~Copyable` value.)
+    final class ByteBufferBox {
+        var buffer: ByteBuffer
+        init(capacity: Int) { buffer = ByteBuffer(capacity: capacity) }
+    }
+
+    /// A large buffer's memory goes back to the system with it: malloc would keep it. (A process of its own: other tests' memory isn't counted.)
+    @Test func aLargeBuffersMemoryGoesBack() async {
+        await #expect(processExitsWith: .success) {
+            let count = 32 << 20
+            let page = [UInt8](repeating: 1, count: 16 << 10)
+            let start = ProcessMemory.physicalFootprint
+            do {
+                // Grown, so that the smaller one it had goes back too, and one that's replaced.
+                var buffer = ByteBuffer(capacity: count / 2)
+                while !buffer.isFull { buffer.append(copying: page.span.bytes) }
+                buffer.reserveCapacity(count)
+                while !buffer.isFull { buffer.append(copying: page.span.bytes) }
+                precondition(ProcessMemory.physicalFootprint - start >= count, "Not all of it was used")
+                precondition(ProcessMemory.physicalFootprint - start < count + count / 4, "The smaller one stayed")
+            }
+            precondition(ProcessMemory.physicalFootprint - start < count / 8, "The buffer's memory stayed")
+        }
+    }
+
+    /// Many at once, and again after they're gone, with small blocks made in between that stay: glibc's malloc takes the second round from
+    /// the heap, below them (on other threads than the main one, as here, from about 64 of 1 MB on).
+    @Test func manyBuffersMemoryGoesBackEveryTime() async {
+        await #expect(processExitsWith: .success) {
+            let page = [UInt8](repeating: 1, count: 64 << 10), count = 128, size = 1 << 20
+            var small: [[UInt8]] = []
+            let start = ProcessMemory.physicalFootprint
+            for _ in 0..<3 {
+                let boxes = (0..<count).map { _ in ByteBufferBox(capacity: 16 << 10) }
+                for box in boxes {
+                    while box.buffer.unreadByteCount < size {
+                        box.buffer.reserveCapacity(box.buffer.unreadByteCount + page.count)
+                        box.buffer.append(copying: page.span.bytes)
+                    }
+                    small.append([UInt8](repeating: 1, count: 200 + small.count))
+                }
+                precondition(ProcessMemory.physicalFootprint - start >= count * size, "Not all of it was used")
+                for box in boxes { box.buffer = ByteBuffer(capacity: 0) }
+                precondition(ProcessMemory.physicalFootprint - start < count * size / 8, "The buffers' memory stayed")
+            }
+            precondition(small.count == 3 * count)
+        }
+    }
+
+    @Test func moreThanThereIsStops() async {
+        await #expect(processExitsWith: .failure) { _ = ByteBuffer(capacity: 1 << 60) }
     }
 
     // MARK: - withFreeCapacity

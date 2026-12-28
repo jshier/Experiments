@@ -173,7 +173,7 @@ func registerZstdEncodeBenchmarks() {
     if let script = Fixtures.Sample(name: "Main.js", corpusPath: "web/Main.js") {
         let parameters = ZstdEncoder.Parameters(level: 3, windowLog: ZstdEncoder.Parameters.httpWindowLog)
         let fixture = Lazy { ZstdEncodeFixture(script.bytes, parameters: parameters) }
-        let check = { (f: ZstdEncodeFixture, count: Int) in
+        let check = { @Sendable (f: ZstdEncodeFixture, count: Int) in
             var copy = f.output
             return Fixtures.sizeMatches(count, oneShot: f.reference.compress(f.input, into: &copy))
         }

@@ -183,6 +183,8 @@ func encodeBody(_ body: [UInt8], encoder: inout HTTPContentEncoder, output: inou
 func registerPayloadBenchmarks() {
     nonisolated(unsafe) var output = [UInt8](repeating: 0, count: 64 << 10)
     func register(_ name: String, _ run: @escaping () -> Int) {
+        // Unsafe: captured by a `@Sendable` setup. Safe: a benchmark's setup and body run in turn, never both at once.
+        nonisolated(unsafe) let run = run
         Benchmark(name) { benchmark in
             for _ in benchmark.scaledIterations {
                 blackHole(run())

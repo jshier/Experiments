@@ -78,7 +78,7 @@ import Testing
     }
 
     /// A small PPMd file (unarr's lipsum), whole and with its input in random pieces and output in odd ones: the same
-    /// bytes; cut at every byte with `.finish`: an error or a short file, never a trap or a hang.
+    /// bytes; cut with `.finish`, here and there and close to its end (at every byte in the bulk set): an error or a short file, never a trap or a hang.
     @Test(.enabled(if: RAR4Survey.samples != nil, "no RAR samples: Tools/test-data fetch rar-samples"), .timeLimit(.minutes(1)))
     func piecesAndCuts() throws {
         let (bytes, entries) = try #require(Self.archive("unarr/lipsum_rar4_ppmd.rar"))
@@ -97,8 +97,14 @@ import Testing
             }
             #expect(try decode(bytes, entry, pieces: pieces, outputChunk: Int.random(in: 1...97, using: &random), decoder: &decoder) == whole)
         }
+        let count = entry.pieces[0].range.count
+        decodeCut(Array(0..<min(16, count)) + stride(from: 16, to: count, by: 61) + (max(count - 16, 0)..<count), bytes, entry, &decoder)
+    }
+
+    /// Decodes what comes before each of `cuts`, whatever comes of it.
+    func decodeCut(_ cuts: [Int], _ bytes: [UInt8], _ entry: RAR5TestEntry, _ decoder: inout RAR4Decoder) {
         let range = entry.pieces[0].range
-        for cut in 0..<range.count {
+        for cut in cuts {
             var truncated = entry
             truncated.pieces[0].range = range.lowerBound..<(range.lowerBound + cut)
             _ = try? decode(bytes, truncated, pieces: [cut], decoder: &decoder)
@@ -208,6 +214,15 @@ import Testing
 }
 
 @Suite(.bulk) struct RAR4PPMdBulkTests {
+    /// unarr's lipsum, cut at every byte: an error or a short file, never a trap or a hang.
+    @Test(.enabled(if: RAR4Survey.samples != nil, "no RAR samples: Tools/test-data fetch rar-samples"))
+    func everyCut() throws {
+        let (bytes, entries) = try #require(RAR4PPMdTests.archive("unarr/lipsum_rar4_ppmd.rar"))
+        let entry = try #require(entries.first { RAR4PPMdTests.startsWithPPMd(bytes, $0) })
+        var decoder = RAR4Decoder()
+        RAR4PPMdTests().decodeCut(Array(0..<entry.pieces[0].range.count), bytes, entry, &decoder)
+    }
+
     /// zenodo's S3 (2,051 of its 3,455 files start with PPMd blocks): every file decodes to its CRC-32. Its larger
     /// streams reach contexts of 16 states and more, masked (the model's vector paths).
     @Test func s3() throws {

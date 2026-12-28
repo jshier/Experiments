@@ -485,8 +485,8 @@ bit 1: 10² = 100 ≡ 15, × 5 = 75 ≡ 7        5¹⁵ ≡ 7 ≡ 5⁻¹ (mod 17
 The two methods differ in a way that matters for secrets. Euclid's sequence of steps depends on the value being
 inverted: how many divisions, how big each quotient. Fermat's is fixed by the exponent p − 2, which is public, so every
 input takes the same operations. A form of Euclid can be given the same property by fixing the number of steps and making
-every choice with a mask. BytesCrypto uses that form, **safegcd**, to invert secrets modulo P-256's prime and order and
-modulo Curve25519's prime, and Fermat for P-384 and P-521 ([§6.5](#65-field-inversion-and-square-roots)). Public values,
+every choice with a mask. BytesCrypto uses that form, **safegcd**, to invert secrets modulo the primes and orders of its curves
+([§6.5](#65-field-inversion-and-square-roots)). Public values,
 such as the s of an ECDSA signature being verified, may take a faster form that branches on the value.
 <!-- src: Bytes/Sources/BytesCrypto/SafeGCD.swift header; P256Field.swift, P256Scalar.swift, Curve25519Field.swift `inverted`; ECField.swift `Residue.inverted`, `invertedVariableTime` -->
 
@@ -500,7 +500,7 @@ may branch on e's bits because e is public).
 A 256-bit number does not fit a register, so it is stored as an array of 64-bit **limbs**, least significant first: x =
 x₀ + x₁·2⁶⁴ + x₂·2¹²⁸ + x₃·2¹⁹². The limb size is the **radix**, 2⁶⁴ here. BytesCrypto uses four limbs for P-256 (the
 field `P256Field` and the scalars modulo the group order, `P256Scalar`, each store four as properties) and six for P-384
-(`Residue<6, …>`). RSA uses 16 to 64 limbs, 1024 to 4096 bits.
+(`P384Field`, `P384Scalar`). RSA uses 16 to 64 limbs, 1024 to 4096 bits.
 <!-- src: Bytes/Sources/BytesCrypto/P256Field.swift (var w0, w1, w2, w3); ECCurve.swift (P256Curve Scalar = Residue<4, P256OrderModulus>, P384 Residue<6, P384OrderModulus>; P256FieldModulus.modulus [p0, p1, 0, p3, 0, 0]); ECField.swift MontgomeryModulus ("six of them, of which a 4-limb modulus uses the first four"); RSA.swift header ("specialized for 16, 24, 32, 48, and 64 limbs (1024 to 4096 bits") -->
 
 Adding limbs needs a **carry**: the sum of two 64-bit limbs and a carry in can be 65 bits, and the 65th bit goes into the
@@ -671,7 +671,8 @@ The carries are written as LLVM's overflow intrinsics through Swift's `Builtin` 
 chains that save and restore the flags between interleaved additions. [CRYPTO-OPTIMIZATION
 §3.8](CRYPTO-OPTIMIZATION.md#38-p-256-a-field-written-for-p-a-comb-masked-selection-signed-windows) has the
 measurements. P-384's prime has −p⁻¹ mod 2⁶⁴ = `0x0000_0001_0000_0001` (its low limb is 2³² − 1, and (2³² − 1)(2³² + 1) =
-2⁶⁴ − 1 ≡ −1), so its m costs one multiplication.
+2⁶⁴ − 1 ≡ −1), so m would take a shift and an addition; but its six rounds would each wait for the one before, and BytesCrypto reduces
+P-384's products without Montgomery form ([§6.2](#62-p-256-and-p-384)).
 <!-- src: Bytes/Sources/BytesCrypto/P256Field.swift header comment; LESSONS.md "Carry chains as clang writes them" -->
 <!-- src: Bytes/Sources/BytesCrypto/P256Field.swift header and reductionRound; ECCurve.swift P256FieldModulus (modulus limbs, negativeInverse 1) and P384FieldModulus (negativeInverse 0x0000_0001_0000_0001); probes/cf-a/check-model.mjs (Newton on each low limb gives 1, 0x100000001, and P256OrderModulus's 0xCCD1_C8AA_EE00_BC4F) -->
 
@@ -689,7 +690,6 @@ Montgomery form runs through every public-key primitive in BytesCrypto:
 | Where | Modulus | Limbs | Type |
 |---|---|---|---|
 | P-256 field (coordinates) | p | 4 | `P256Field` |
-| P-384 field | p | 6 | `Residue<6, P384FieldModulus>` |
 | ECDSA scalars: s = k⁻¹(e + r·d) mod n | the group order n | 4 or 6 | `P256Scalar`, `Residue<6, P384OrderModulus>` |
 | RSA verification: sᵉ mod n | the key's modulus | 16, 24, 32, 48, or 64 | `RSAModulus<limbs>` |
 | RSA signing ([§7.7](#77-rsa-signing-and-the-chinese-remainder-theorem)) | each prime | 16, 24, or 32 | `RSAModulus<limbs>` |
@@ -717,7 +717,7 @@ func zeroMask(_ value: UInt64) -> UInt64 {
 }
 ```
 
-`Residue.select` (P-384), `P256Field.select`, and `P256Scalar.select` apply a mask limb by limb, and the compiler emits
+`P256Field.select`, `P384Field.select`, and the scalars' own `select` apply a mask limb by limb, and the compiler emits
 `csel` or bitwise selects. Exponentiations may branch on the exponent's bits when the exponent is public (p − 2 for
 inversion, e for RSA). [§9](#9-constant-time) covers what else can leak and how we check it.
 <!-- src: Bytes/Sources/BytesCrypto/ECField.swift header ("Carries and borrows are arithmetic, and the conditional subtraction after each operation picks its result with masks, not branches. The exponentiations … branch only on bits of their exponent, a public constant"), zeroMask, Residue.select, subtractModulusIfAbove; P256Field.swift select and reduceOnce -->
@@ -2196,12 +2196,17 @@ secp256r1, prime256v1) and P-384 (secp384r1), with parameters from SP 800-186; P
 | cofactor | 1 | 1 |
 | field element, scalar | 32 bytes (4 limbs) | 48 bytes (6 limbs) |
 | ECDSA hash (`PrimeCurve.Hash`) | SHA-256 | SHA-384 |
-| field type | `P256Field` | `Residue<6, P384FieldModulus>` |
-| scalar type | `P256Scalar` | `Residue<6, P384OrderModulus>` |
+| field type | `P256Field`, Montgomery form | `P384Field`, plain values |
+| scalar type | `P256Scalar` | `P384Scalar` |
 
-Both primes are sums and differences of powers of two (**generalized Mersenne primes**), which makes reduction cheap
-([§2.3](#23-montgomery-form) shows P-256's reduction rounds). The constants b, G, and n belong to `P256Curve` and
-`P384Curve` and the moduli types, with b and G stored in Montgomery form.
+Both primes are sums and differences of powers of two (**generalized Mersenne primes**), which makes reduction cheap, in two
+different ways. For P-256 it makes Montgomery's rounds cheap ([§2.3](#23-montgomery-form) shows them). For P-384 no Montgomery form is
+needed: 2³⁸⁴ ≡ 2¹²⁸ + 2⁹⁶ − 2³² + 1 (mod p), so the part of a product above 2³⁸⁴ is folded into the part below it by shifts and additions.
+The sum is 256 bits shorter than the prime, so two folds and one conditional subtraction finish. P-256's prime has a term of 2²²⁴, and
+a fold would shorten the number by only 32 bits at a time
+([Fast, Safe Cryptography §3.9](CRYPTO-OPTIMIZATION.md#39-p-384-in-swift) has the formula and the code). The constants b, G, and n belong to `P256Curve` and
+`P384Curve` and the moduli types.
+<!-- src: Bytes/Sources/BytesCrypto/P384Field.swift header and `reduce` -->
 
 **Why a = −3.** In the doubling formula the numerator 3X² + a·Z⁴ (in the Jacobian coordinates of §6.3) becomes 3(X² −
 Z⁴) = 3(X − Z²)(X + Z²): one multiplication of two cheap sums replaces the squarings X² and (Z²)² and the multiplication
@@ -2285,9 +2290,19 @@ cases:
 This is a proved non-case, not a tested one: the tests cannot reach it because no scalar does. The code still computes the
 doubling in the last window and selects it by mask (one doubling per ECDH, about 0.2%), so the
 ladder stays correct for a curve whose order would allow the case. <!-- src: ECCurve.swift, the doc comment on `JacobianPoint.multiply` ("one doubling an ECDH, 0.2%") -->
-The comb for k·G (§6.4) rules out the special cases below its top window by size; for the top window of
-`JacobianPoint.multiplyGenerator` an exhaustive check for P-256 applies (no k gives equal points there), which is a
-search, not a proof, and the doubling is computed and selected there too.
+
+**The comb for k·G has no special cases at all**, and there it is a proof for every curve. The comb (§6.4) writes k with digits
+of +1 and −1 only, so no digit is 0 and the accumulator starts as an entry and not as ∞. Before any addition, the accumulator is A·G and
+the entry B·G, where A and B are signed sums of powers of 2, all different from one another. Then A + B and A − B are such sums too:
+
+- **As integers they are not 0.** In a signed sum of different powers of 2, the smallest power divides every term, and after dividing by it one term is
+  odd and the rest are even.
+- **They are below n in magnitude**, so they are not 0 mod n either. P-521's comb has 520 digits, and 2⁵²⁰ is below n. P-256 and P-384 have as many digits as n has bits, but
+  the scalar is first made at most (n + 1) / 2, by using n − k for a large k. That makes the top two digits + and −, and they cancel enough to
+  keep every sum below n.
+
+So the points are never equal, never opposite, and never ∞, and the comb is made of plain mixed additions.
+<!-- src: Bytes/Sources/BytesCrypto/ECCurve.swift, doc comment on `signedCombMultiply` ("No addition meets equal or opposite points, or the identity") -->
 
 ### 6.4 Scalar multiplication
 
@@ -2309,7 +2324,7 @@ digits −16 … 16. Recoding k into signed digits halves the table for the same
 `JacobianPoint.multiply`, uses BoringSSL's `booth_recode_w5`: window j looks at the six bits 5j − 1 … 5j + 4 of k (bit −1 is
 0), and a value v of those six bits gives the digit ⌈v/2⌉ for v < 32 and −⌈(63 − v)/2⌉ for v ≥ 32. Written as a sum,
 digit j = b₅ⱼ₋₁ + b₅ⱼ + 2b₅ⱼ₊₁ + 4b₅ⱼ₊₂ + 8b₅ⱼ₊₃ − 16b₅ⱼ₊₄, and the sum over windows of digitⱼ·32ʲ telescopes to k<!-- web --> (the
-figure checks it for any k you type)<!-- /web -->. P-256 has 52 windows ((256 + 5)/5, rounded down), P-384 77. Each window is five
+figure checks it for any k you type)<!-- /web -->. P-256 has 52 windows ((256 + 5)/5, rounded down), P-384 77, and P-521 105. Each window is five
 doublings, a masked scan of all 16 table entries, a masked negation, and one addition; the top window skips its
 doublings.
 
@@ -2350,34 +2365,59 @@ verification, by one doubling and seven additions, and then made affine too: one
 (Montgomery's trick: invert the product of their Z's, then peel off one factor at a time), so every addition in the loop
 is mixed.
 
-**The fixed-base comb.** When P is the fixed generator G, more precomputation pays: P-256's comb stores, for each of 37
-windows of 7 bits, the 64 multiples 1·2⁷ⁱG … 64·2⁷ⁱG in affine form (37 × 64 = 2,368 points, literal tables generated
-ahead of time). Window i's signed digit d (Booth's recoding again, 7 bits, |d| ≤ 64, `combBits`) selects |d|·2⁷ⁱG from
-window i's own table, so k·G = Σ dᵢ·2⁷ⁱ·G is 37 mixed additions and **no doublings between windows**
-(`JacobianPoint.multiplyGenerator`); one defensive doubling is computed and selected in the last window. Each selection
-scans all 64 entries under a mask, with NEON compare-and-mask instructions ([Fast, Safe Cryptography
-§3.8](CRYPTO-OPTIMIZATION.md#38-p-256-a-field-written-for-p-a-comb-masked-selection-signed-windows)). P-384 has no comb
-(`generatorComb` is `[]`) and computes k·G with the ladder.
+**The fixed-base comb.** When P is the fixed generator G, its multiples can be computed ahead of time and stored with the program.
+BytesCrypto uses Mike Hamburg's **signed multi-comb** (`JacobianPoint.signedCombMultiply`).
+
+It starts from a way to write odd numbers. Any odd k below 2ᴰ is a sum of D powers of 2, 1 to 2ᴰ⁻¹, each with a sign: 13 = 8 + 4 + 2 − 1, and
+5 = 8 − 4 + 2 − 1. There are 2ᴰ choices of signs, or 2ᴰ⁻¹ with a positive total, and as many odd numbers. Digit i is +1 where bit i of (k + 2ᴰ − 1)/2 is set: for k = 13 and
+D = 4 that is 14 = 1110₂. An even k is raised by 1, and G is subtracted at the end.
+
+The digits are then dealt out. P-256 has 256 of them, in 11 **blocks** of 24 (the last has 16). A block has six **teeth** of
+four neighbouring digits. In one **pass**, each tooth gives one digit, the one at the same place, so a block contributes
+
+```text
+± 2⁰·G ± 2⁴·G ± 2⁸·G ± 2¹²·G ± 2¹⁶·G ± 2²⁰·G        (block 0; block b: all times 2²⁴ᵇ)
+```
+
+These sums are the table: 32 points for a block, those with + on the last term, since the others are their negatives. Four passes
+take the four digits of every tooth, from the highest down, with one doubling between two passes:
+
+k·G = 2·(2·(2·S₃ + S₂) + S₁) + S₀, where Sᵥ is the sum of pass v's entry from every block.
+
+That is 44 additions, with the final subtraction, and 3 doublings, over a table of 328 affine points, 21 KB. Each selection reads all of a
+block's entries under a mask, with NEON compare and insert instructions ([Fast, Safe Cryptography
+§3.8](CRYPTO-OPTIMIZATION.md#38-p-256-a-field-written-for-p-a-comb-masked-selection-signed-windows)). The three curves differ in the comb's shape:
+
+| | Digits | Blocks, teeth, passes | Table | Mixed additions | Doublings |
+|---|---:|---|---:|---:|---:|
+| P-256 | 256 | 11 (the last with 4 teeth), 6, 4 | 328 points, 21 KB | 44 | 3 |
+| P-384 | 384 | 16, 6, 4 | 512 points, 48 KB | 64 | 3 |
+| P-521 | 520 | 11 (the last with 5 teeth), 6, 8 | 336 points, 48 KB | 88 | 7 |
+<!-- src: Bytes/Sources/BytesCrypto/ECCurve.swift `SignedCombShape` and the curves' `comb`; P521.swift `comb`; Bytes/Benchmarks/RESULTS-ecc.md "P-384's own field, and a signed comb for every NIST curve (2026-12-28)" -->
+
+More passes mean a smaller table and more doublings. A constant-time table is read whole, so a large one costs time as well as memory: with
+7-bit windows and a separate table for each, k·G on P-256 takes 37 additions and no doublings between them, but reads 2,368 points where the comb
+reads 1,312, and is slower.
 
 **Counts for P-256**, per operation, from the code's constants (the figure computes them for any k):
 
 | Operation | Method | Point operations | Field products (M + S) |
 |---|---|---|---|
-| ECDH, d·Q | Booth, 5-bit, 52 windows | table: 8 doublings + 7 additions; ladder: 255 doublings + 52 additions, + 1 doubling selected in the last window | 264 × 8 + 59 × 16 = 3,056 |
-| public key d·G, signing k·G | comb, 37 windows of 7 bits | 37 mixed additions, + 1 doubling selected in the last window | 37 × 11 + 8 = 415 |
+| ECDH, d·Q | Booth, 5-bit, 52 windows | table: 8 doublings + 7 mixed additions, made affine (103 products); ladder: 255 doublings + 52 mixed additions, + 1 doubling selected in the last window | 264 × 8 + 59 × 11 + 103 = 2,864 |
+| public key d·G, signing k·G | signed comb, 4 passes over 11 blocks | 44 mixed additions, 3 doublings | 44 × 11 + 3 × 8 = 508 |
 | verification u₁·G + u₂·Q | Shamir, NAF width 7 and 4 | up to 256 doublings; about 257/9 ≈ 29 and 257/6 ≈ 43 mixed additions on average; Q's table: 1 doubling + 7 additions, made affine | about 257 × 8 + 72 × 11 + 170 ≈ 3,020 |
 
 (Field products are arithmetic on the formula costs, counting a squaring as a product; the verification row is an
-average, from one nonzero digit in w + 2. Every row adds one field inversion at the end, §6.5.) The comb's 415 field
-products against the ladder's 3,056 are why deriving a public key and signing are several times cheaper than ECDH.
+average, from one nonzero digit in w + 2. Every row but verification's adds one field inversion at the end, §6.5, and ECDH and verification one more for their
+affine tables.) The comb's 508 field
+products against the ladder's 2,864 are why deriving a public key and signing are several times cheaper than ECDH.
 [Fast, Safe Cryptography §3.8](CRYPTO-OPTIMIZATION.md#38-p-256-a-field-written-for-p-a-comb-masked-selection-signed-windows) has the instruction counts
 for each operation.
 
 <!-- viz: cf-ec-scalar -->
 Per P-256 operation, from BytesCrypto's constants: ECDH by 5-bit Booth windows, 52 windows (table: 8 doublings + 7
-additions; ladder: 255 doublings + 52 additions, plus a selected doubling in the last window); public key and signing's
-k·G by the comb, 37 mixed additions and no doublings between windows (one defensive doubling computed and selected in
-the last window); verification by Shamir's trick over a width-7 NAF of u₁ (64 odd multiples of G) and a width-4 NAF of
+mixed additions, made affine; ladder: 255 doublings + 52 mixed additions, plus a selected doubling in the last window); public key and signing's
+k·G by the signed comb, 256 digits of ±1, 44 mixed additions and 3 doublings; verification by Shamir's trick over a width-7 NAF of u₁ (64 odd multiples of G) and a width-4 NAF of
 u₂ (8 odd multiples of Q), up to 256 shared doublings. Doubling 4M + 4S, addition 12M + 4S, mixed addition 8M + 3S. The
 same instructions run for every k in the Booth ladder and the comb; double-and-add and the NAFs vary with k. For the RFC
 6979 nonce k = `a6e3c57d…8aad60`, x(k·G) mod n is RFC 6979 A.2.5's r = `efd48b2a…4eaf3716`.
@@ -2391,8 +2431,8 @@ is a power. An inversion can be a power too, which is the simpler method, or a g
 **Fermat inversion** computes a⁻¹ = a^(p−2) (p prime, a ≠ 0; [§2.1](#21-modular-arithmetic-groups-and-fields)). The
 exponent p − 2 is public and fixed, so the sequence of squarings and multiplications is the same for every a: constant
 time without masks. The generic `Residue.power` uses a fixed 4-bit window (a table of a⁰…a¹⁵, four squarings and at
-most one product per nibble), which P-384 uses (`Residue.inverted` is `power(M.inversionExponent)`), as P-521's scalars
-do; P-521's field uses a fixed chain for its own p − 2 (`P521Field.inverted`).
+most one product per nibble). BytesCrypto inverted this way at first on every curve, and its tests still compare the faster
+method with it (`invertedByFermat`).
 
 A tighter power is an **addition chain** written for one exponent. P-256's field inversion used one for p − 2 = 2²⁵⁶ − 2²²⁴ + 2¹⁹² + 2⁹⁶ − 3, whose bits from the top are
 32 ones, 31 zeros and a one, 96 zeros, 64 ones, 30 ones, a zero, and a one. Write xₖ = a^(2ᵏ − 1) (k ones in binary).
@@ -2441,22 +2481,23 @@ f = −1 and d = 10, so 5⁻¹ = −10 ≡ 7, the answer square-and-multiply gav
 The speed comes from the steps looking only at the lowest bits. A run of 59 or 62 divsteps is decided by the low word of f
 and g alone, so it runs on machine words and collects its effect in a 2×2 matrix, which is then applied once to the whole
 numbers. Constant time is a fixed count: ten rounds of 59 steps, 590, enough for any input below 2²⁵⁶, with every choice
-made by a mask (`SafeGCD.invert`). For public values, a variable-time form skips runs of zeros, cancels several bits of g
+made by a mask (`SafeGCD.invert`). The larger moduli of P-384 and P-521 run the same rounds, since a round reads only the low words, and apply
+them to more limbs (`WideSafeGCD`): 15 rounds for 384 bits and 21 for 521. The counts come from a proven bound and not from trying: random inputs never
+need the last one or two. For public values, a variable-time form skips runs of zeros, cancels several bits of g
 at once, and stops when g reaches 0.
 
 | Inversion modulo | Secret values | Public values |
 |---|---|---|
 | P-256's field prime and group order | safegcd, constant time (`P256Field.inverted`, `P256Scalar.inverted`; then one product by R³ to restore Montgomery form) | safegcd, variable time |
 | 2²⁵⁵ − 19 ([§6.8](#68-curve25519-and-x25519), [§6.9](#69-edwards-curves-and-ed25519)) | safegcd, constant time | the same |
-| P-384's moduli | Fermat, 4-bit window | binary Euclid |
-| P-521's field prime and group order | Fermat: a chain, and a 4-bit window | the same |
-<!-- src: SafeGCD.swift; P256Field.swift, P256Scalar.swift, Curve25519Field.swift `inverted`; ECField.swift `Residue.inverted`, `invertedVariableTime`; P521Field.swift `inverted` (field and scalar); Ed25519.swift and P521.swift uses -->
+| P-384's and P-521's field primes and group orders | safegcd on seven and nine limbs, constant time (the orders then take one product by R³; P-384's and P-521's fields have no Montgomery form to restore) | safegcd, variable time |
+<!-- src: WideSafeGCD.swift; SafeGCD.swift; P256Field.swift, P256Scalar.swift, Curve25519Field.swift `inverted`; ECField.swift `Residue.inverted`, `invertedVariableTime`; P521Field.swift `inverted` (field and scalar); Ed25519.swift and P521.swift uses -->
 
 
 **Variable time for public values.** ECDSA verification inverts s, which is part of the public signature, so it may use a
-method whose running time follows the value: the variable-time safegcd on P-256, and on P-384 the **binary extended
+method whose running time follows the value: the variable-time safegcd. An earlier one was the **binary extended
 Euclidean algorithm** (`Residue.invertedVariableTime`), shifts and subtractions whose sequence follows the value's bits.
-When binary Euclid replaced Fermat for s⁻¹, it saved 8% of a verification's instructions on both curves. <!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Optimization log", row v7 (P-256 verify 825 K, −8%; P-384 2,984 K, −8%), M3 Ultra -->
+When it replaced Fermat for s⁻¹, it saved 8% of a verification's instructions on both curves. <!-- src: Bytes/Benchmarks/RESULTS-ecc.md "Optimization log", row v7 (P-256 verify 825 K, −8%; P-384 2,984 K, −8%), M3 Ultra -->
 
 **Square roots** for decompression are one more fixed power, c^((p+1)/4) (§6.2), by the window power.
 
@@ -2472,7 +2513,7 @@ Q_A and Q_B would need a discrete logarithm. The shared secret is the x-coordina
 - **Validation.** The peer's key was checked to be on the curve when it was parsed (§6.1), and with cofactor 1 nothing
   else is needed. d is in [1, n − 1] and Q has order n, so d·Q is never ∞ (`ECPrivateKeyCore.sharedSecret`).
 - **Constant time in d.** The scalar multiplication is the Booth ladder of §6.4 with masked table reads and masked
-  special cases, the final inversion is constant time (safegcd on P-256, Fermat on P-384 and P-521; §6.5), and the whole
+  special cases, the final inversion is a constant-time safegcd (§6.5), and the whole
   computation runs inside `withDataIndependentTiming`
   ([§9.3](#93-data-independent-timing)).
 
@@ -2578,7 +2619,7 @@ from k. <!-- src: Bytes/Tests/BytesCryptoTests/ECDSASigningTests.swift, `p256Exa
 | `deterministicNonces(digest:hashedWith:count:)` | RFC 6979's nonce sequence itself (tests of the retry path) | `package` |
 
 Signing runs inside `withDataIndependentTiming`, nonce generation included (`ECPrivateKeyCore.signature(e:nonces:)`); k·G
-is the comb on P-256 and the ladder on P-384, k⁻¹ is safegcd on P-256 and Fermat on P-384, and the range checks are
+is the comb, k⁻¹ is a constant-time safegcd, and the range checks are
 retries. A candidate k of n or more is rejected with probability
 about 2⁻³² on P-256 ((2²⁵⁶ − n)/2²⁵⁶, n being about 2²⁵⁶ − 2²²⁴) and about 2⁻¹⁹⁴ on P-384; r or s of 0 has
 probability about 1/n. A retry depends only on HMAC output, so it reveals only that it happened. <!-- src: Bytes/Sources/BytesCrypto/ECDSASigning.swift header; arithmetic on P-256's and P-384's n (ECCurve.swift, `P256OrderModulus`, `P384OrderModulus`); Bytes/Tests/BytesCryptoTests/ECDSASigningTests.swift, the retry test's comment ("it's 1 − 2⁻³² likely") --> The APIs with examples are
@@ -2767,7 +2808,8 @@ nine limbs lower, so it is folded back doubled, before any carry. A product is 8
 The scalars mod n have no such shape, and run in Montgomery form on nine 64-bit limbs
 ([§2.3](#23-montgomery-form)). One case differs in scalar multiplication too: n ≡ 9 (mod 32), so unlike P-256 and P-384
 the last window's addition can be a doubling ([§6.3](#63-coordinates-affine-projective-jacobian)); the doubling is
-computed and selected there.
+computed and selected there. The generator has a comb of 520 digits, one fewer than n has bits
+([§6.4](#64-scalar-multiplication)).
 <!-- src: P521Field.swift header (scalars); P521.swift header ("n ≡ 9 mod 32"); n mod 32 = 9 checked in work/cf-new.mjs -->
 
 The APIs are [CRYPTO-OPTIMIZATION §2.15](CRYPTO-OPTIMIZATION.md#215-p-521), and the techniques
@@ -4179,7 +4221,7 @@ zeroMask(v)     = ((v | −v) >> 63) − 1      all ones exactly when v = 0
 ```
 
 `zeroMask` has no branch: v | −v has its top bit set exactly when v ≠ 0. `P256Field.select` (for
-P-256) and `Residue.select` (for P-384) apply a mask limb by limb, and `JacobianPoint.select` applies them to all three
+P-256) and `P384Field.select` (for P-384) apply a mask limb by limb, and `JacobianPoint.select` applies them to all three
 coordinates of a point. The conditional subtraction after a Montgomery product subtracts p, then keeps the old value or
 the difference by a mask built from the borrow (section [2.4](#24-constant-time-arithmetic-in-one-paragraph-forward-to-9)).
 Writing the mask out is what matters, not the words chosen: Swift compiles `a & ~mask | b & mask` to
@@ -4201,36 +4243,33 @@ asserts it ([§9.5](#95-how-we-check-it-and-what-the-checks-cannot-see)).
 
 **Scanning instead of indexing.** A table read whose index is secret touches a secret-dependent cache line. So
 BytesCrypto reads *every* entry and keeps the wanted one with a mask. The variable-point ladder (`JacobianPoint.multiply`,
-section [6.4](#64-scalar-multiplication)) visits all 16 entries of its table 1P…16P for each window, `select(entry,
-table[index], mask: zeroMask(index ^ digit))`; the generator's comb (`combSelect`) visits all 64 entries of a window,
-128-bit loads ANDed with a mask from a vector compare and ORed into the sum:
+section [6.4](#64-scalar-multiplication)) visits all 16 entries of its table 1P…16P for each window and selects each coordinate with
+the mask `zeroMask(UInt64(index &+ 1) ^ digit)`; the generator's comb (`combSelect`) visits all 32 entries of a block, 128 bits at a time,
+and inserts each into the result under a mask from a vector compare:
 
 ```asm
-; JacobianPoint.combSelect (P-256): one of the 64 entries, every time.
-; v2 is the running index and v1 its step (1), v0 the wanted digit (all in two 64-bit lanes), x8 points at the
-; table's entries (64 bytes each: x and y), and v16, v7, v17, v6 accumulate the selected entry (zero from
-; every entry but the wanted one). x9 counts the entries left.
+; JacobianPoint.combSelect (P-256): one of the block's 32 entries, every time.
+; v2 is the running index and v1 its step (1), v0 the number of the wanted entry (all in two 64-bit lanes), x8 points at the
+; table's entries (64 bytes each: x and y), and v6, v7, v16, v17 hold the selected entry (zero until the
+; wanted one comes). x2 counts the entries left.
 ; Notation: "[x8, #-0x20]" is the memory 32 bytes below x8; "[x8], #0x40" loads from x8 and then adds 64 to x8
-; (post-increment); "ldp q4, q5" loads two 128-bit registers from consecutive memory; "subs" subtracts and
+; (post-increment); "ldp q5, q4" loads two 128-bit registers from consecutive memory; "bit" (bitwise insert if true) copies
+; the bits of its second operand where the third, the mask, has ones, and leaves the others; "subs" subtracts and
 ; sets the flags, and "b.ne" branches if the result was not zero ("ne": not equal).
   add.2d  v2, v2, v1          ; the running index, + 1 (in both 64-bit lanes)
-  cmeq.2d v3, v2, v0          ; mask: all ones where index = digit, else all zeros, per lane
-  ldp     q4, q5, [x8, #-0x20]     ; load 32 bytes of the table, just below x8
-  and.16b v4, v3, v4          ; entry & mask: the entry itself if selected, else zeros
-  orr.16b v16, v16, v4        ; into the sum
-  and.16b v4, v3, v5          ; the same for the next 16 bytes
-  orr.16b v7, v7, v4
+  cmeq.2d v3, v2, v0          ; mask: all ones where index = the wanted number, else all zeros, per lane
+  ldp     q5, q4, [x8, #-0x20]     ; load 32 bytes of the table, just below x8
+  bit.16b v6, v5, v3          ; take these 16 bytes if selected
+  bit.16b v7, v4, v3          ; the next 16
   ldp     q4, q5, [x8], #0x40      ; load the next 32 bytes at x8, then advance x8 by 64
-  and.16b v4, v3, v4          ; entry & mask
-  orr.16b v17, v17, v4        ; into the sum
-  and.16b v3, v3, v5          ; the last 16 bytes & mask
-  orr.16b v6, v6, v3          ; into the sum
-  subs    x9, x9, #0x1        ; the loop counter: the loop's only branch
+  bit.16b v16, v4, v3
+  bit.16b v17, v5, v3
+  subs    x2, x2, #0x1        ; the loop counter: the loop's only branch
   b.ne    <the top>
 ```
-<!-- src: listings/p256-comb-select.txt (Tools/loops BytesCrypto.o combSelect --body: specialized static JacobianPoint.combSelect(_:digit:), 14 instructions, 4 and.16b, 4 orr.16b, 2 ldp, add.2d, cmeq.2d, subs, b.ne); release object of BytesCrypto (Xcode 27.3, Swift 6.4.4); Bytes/Sources/BytesCrypto/ECCurve.swift multiply (the 1…16 select loop), combSelect -->
+<!-- src: Tools/loops on the release object of BytesCrypto (2026-12-28), `combSelect(_:count:digit:)` for P256Curve, 10 instructions (Xcode 27.3, Swift 6.4.4); Bytes/Sources/BytesCrypto/ECCurve.swift multiply (the select loop), combSelect, maskedEntry -->
 
-The cost is work: 16 compares and selects of a point instead of one load, or 64 entries × 14 instructions per comb window.
+The cost is work: 16 compares and selects of a point instead of one load, or 32 entries × 10 instructions for each block of the comb.
 It is paid on every window of every private-key operation.
 
 The other secret-indexed tables are read the same way: P-521's table of 16 multiples (§6.10), Ed25519's eight base-point
@@ -4240,12 +4279,13 @@ kind: whether a ciphertext re-encrypts to itself, which selects between the two 
 
 **A fixed instruction sequence per scalar.** The ladder (`JacobianPoint.multiply`) runs the same steps whatever the
 digits: for P-256, 52 windows, five doublings before every window but the top one (255 doublings) and one addition per
-window (52), after a table of 1P…16P that costs 8 doublings and 7 additions; in the lowest window, the case where the
-addition would have to be a doubling is computed and selected (P-384: 77 windows, the same pattern). The comb
-(`combMultiply`, P-256's generator) has 37 windows, no doublings between them, and 37 mixed additions, plus one doubling
-computed and selected in the last window: defensive, since an exhaustive check finds that case unreachable for
-P-256. The special cases of point addition (the accumulator still at the identity, a zero digit, the doubling case) are computed and
-selected by mask rather than branched on (section
+window (52), after a table of 1P…16P that costs 8 doublings, 7 additions, and one inversion; in the lowest window, the case where the
+addition would have to be a doubling is computed and selected (P-384: 77 windows, the same pattern). The ladder's other special cases
+(the accumulator still at the identity, a zero digit) are computed and selected by mask rather than branched on. The comb
+(`signedCombMultiply`) has 4 passes over 11 blocks for P-256, 44 mixed additions and 3 doublings. It has no special cases to select, because its digits are
+never 0 and none of its additions can meet equal or opposite points. Its three choices, whether to use n − k, whether to subtract G at the
+end, and an entry's sign, are masks (
+section
 [6.3](#63-coordinates-affine-projective-jacobian)).
 
 **No secret-indexed tables anywhere.** The symmetric primitives are built to need none: ChaCha20 and Salsa20 are ARX;
@@ -4281,9 +4321,9 @@ run on three inputs.
 | borrows through every limb | 25 instructions, 2 branches taken | 9 instructions, no branch |
 
 Indexed load against scan (schematic: 128-byte lines, the table starting on a line boundary). The ladder's table holds
-17 points of 96 bytes (entries 1…16 read), 13 lines: reading entry d directly touches one or two lines that depend on d;
-the scan touches all 13 for every d, at the cost of 16 compares and 16 masked selects. The comb's window holds 64 points
-of 64 bytes, 32 lines, all touched by the scan.
+16 affine points of 64 bytes, 8 lines: reading entry d directly touches the one line that holds it;
+the scan touches all 8 for every d, at the cost of 16 compares and 16 masked selects. A block of the comb holds 32 points
+of 64 bytes, 16 lines, all touched by the scan.
 <!-- /viz -->
 <!-- src: panel 1 counts: probes/cf-c/figure-logic.mjs (interpret over borrow.s's two functions: none 15 executed with b.hs taken, cbz taken, b.hs taken; one 17 with b.hs taken; all 25 with tbnz taken twice; | form 9 each; both forms' results checked against BigInt); panel 2: entry sizes from P256Field (four limbs) and JacobianPoint (three coordinates) and the comb's affine (x, y); 128-byte lines: FOUNDATIONS.md §1.4 -->
 
@@ -4339,7 +4379,7 @@ values, or values whose only secret is whether they are well formed:
 | Operation | Why variable time is safe |
 |---|---|
 | ECDSA verification, RSA verification (PKCS #1 v1.5 and PSS) | the key, signature, and message are public |
-| Variable-time inversion (`invertedVariableTime`: safegcd or binary Euclid) | used where the value inverted is public, as in verification (section [6.5](#65-field-inversion-and-square-roots)) |
+| Variable-time inversion (`invertedVariableTime`: safegcd) | used where the value inverted is public, as in verification, or in making the ladder's table of the peer's point affine (section [6.5](#65-field-inversion-and-square-roots)) |
 | Ed25519 verification, P-521 verification | the key, signature, and message are public |
 | ML-KEM's matrix sampling and public key check | the matrix is expanded from the public seed, and the key is public |
 | RSA private key parsing | it says only whether the key is well formed, though it is not constant time |
@@ -4402,15 +4442,15 @@ functions were not inspected one by one.
 
 **By searching memory.** Whether secrets are wiped can be checked too. A program runs an operation, then searches its own heap and dead stack for the
 secret's bytes, eight at a time. It gets the secret masked, from another process, so that it doesn't find its own copy. The first run found 784 such
-words on the stack after a TLS 1.3 connection; now it finds none, and it runs as a check
+words on the stack after a TLS 1.3 connection; the latest finds one, of a key that only the handshake used, and it runs as a check
 (CRYPTO-OPTIMIZATION [§4.6](CRYPTO-OPTIMIZATION.md#46-wiping-secrets)).
 <!-- src: Bytes SecretScan; Bytes/Benchmarks/RESULTS.md, the table of its findings (M1 Max) -->
 
 **Codegen as an aid.** A script disassembles the hot functions of a release build and checks what their machine code must
-hold: the comb's scan must contain `cmeq.2d`, `and.16b`, `orr.16b` and no calls, and the hot functions must call none of
+hold: the combs' scan must contain `cmeq.2d` and `bit.16b`, no calls, and no `csel` (a selection one limb at a time), and the hot functions must call none of
 `_checkIndex`, `swift_allocObject`, or `swift_once`. A "no branch" rule goes further than a required instruction: it
-fails if a function has a conditional branch of the listed kinds, and the scalar range check
-`Residue.init(canonicalWords:)` carries one for `b.lo`, `b.hs`, and their kin. It guards against the compiler quietly
+fails if a function has a conditional branch of the listed kinds. The scalar range check
+`Residue.init(canonicalWords:)` carries one for `b.lo`, `b.hs`, and their kin, and so do the comb's recoding of the scalar and the inversions. It guards against the compiler quietly
 changing what was checked by reading.
 
 | Check | What it sees | What it cannot see |
@@ -4475,7 +4515,7 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
   ([§1.1](#11-primitives-keys-and-nonces)).
 - **`bcax`**: the SHA-3 extension's a ⊕ (b ∧ ¬c), Keccak's χ in one instruction ([§8.4](#84-sha-instructions)).
 - **Binary extended Euclidean algorithm**: inversion by shifts and subtractions whose sequence follows the value's bits;
-  faster than Fermat's but variable time, so used only for public values such as ECDSA verification's s
+  faster than Fermat's but variable time, so fit only for public values; ECDSA verification used it for s before safegcd
   ([§6.5](#65-field-inversion-and-square-roots)).
 - **Birthday bound**: among about 2^(n/2) random inputs to an n-bit hash, two probably collide, so a 256-bit hash offers
   about 2¹²⁸ work against collisions ([§1.3](#13-integrity-hashes-macs-aead)).
@@ -4514,9 +4554,9 @@ compiler (latency, throughput, dependency chain, register renaming, speculation)
   ([§6.8](#68-curve25519-and-x25519)).
 - **Column round, diagonal round, double round**: ChaCha20's quarter round applied to each column of its 4 × 4 state; to
   each diagonal; one of each, of which ChaCha20 runs ten ([§4.4](#44-chacha20-add-rotate-xor)).
-- **Comb (fixed-base)**: scalar multiplication of the fixed generator from one precomputed table per window: P-256's has
-  37 windows of 7 bits with 64 affine points each, so k·G is 37 mixed additions with no doublings between windows, plus
-  one doubling computed and selected in the last window as a defensive measure ([§6.4](#64-scalar-multiplication)).
+- **Comb (fixed-base, signed)**: scalar multiplication of the fixed generator from precomputed sums of its multiples. The scalar's digits are all +1 or
+  −1; a block's six teeth pick one of 32 sums and a sign, and a few passes share the table: on P-256 44 mixed
+  additions and 3 doublings over 21 KB ([§6.4](#64-scalar-multiplication)).
 - **Compile time, run time (feature detection)**: choosing instructions when the code is compiled, as BytesCrypto does
   for everything but DIT, or when it runs, as it does for DIT ([§8.1](#81-what-the-cpu-provides-and-how-code-asks)).
 - **Complete formulas**: point-addition formulas with no special cases (Renes, Costello, and Batina), branch-free by

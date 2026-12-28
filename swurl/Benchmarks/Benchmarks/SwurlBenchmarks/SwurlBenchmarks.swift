@@ -41,7 +41,7 @@ final class Lazy<Value>: @unchecked Sendable {
 
 let benchmarks: @Sendable () -> Void = {
     Benchmark.defaultConfiguration = .init(
-        metrics: [.wallClock, .instructions, .mallocCountTotal, .syscalls, .throughput],
+        metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal, .syscalls, .throughput],
         warmupIterations: 1, maxDuration: .seconds(2), maxIterations: 20
     )
 

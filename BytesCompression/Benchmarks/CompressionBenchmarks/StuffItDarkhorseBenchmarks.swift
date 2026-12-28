@@ -92,7 +92,7 @@ func registerStuffItDarkhorseBenchmarks() {
     }
     guard StuffItDarkhorseFixture.available else { return }
     let configuration = Benchmark.Configuration(
-        metrics: [.wallClock, .instructions, .throughput], maxDuration: .seconds(2), maxIterations: 100
+        metrics: [.wallClock, .instructions, .cycles, .throughput], maxDuration: .seconds(2), maxIterations: 100
     )
     register("StuffIt Darkhorse decode (resource fork, 923 KB)", configuration: configuration, fixture, check: { $1 == $0.decodedSize }) { f in
         f.decode()

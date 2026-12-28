@@ -854,11 +854,6 @@ enum ZstdBlockSplitter {
         unsafe (scratch + which &* fingerprintSize).assumingMemoryBound(to: UInt32.self)
     }
 
-    @inline(__always)
-    private static func eventCount(_ scratch: UnsafeMutableRawPointer, _ which: Int) -> UnsafeMutablePointer<UInt64> {
-        unsafe (scratch + (which &* fingerprintSize &+ 4096)).assumingMemoryBound(to: UInt64.self)
-    }
-
     /// `fpDistance`: how far apart two fingerprints' distributions are.
     private static func distance(
         _ first: UnsafePointer<UInt32>, _ firstCount: UInt64, _ second: UnsafePointer<UInt32>, _ secondCount: UInt64,

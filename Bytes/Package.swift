@@ -118,6 +118,8 @@ let package = Package(
         .library(name: "BytesTesting", targets: ["BytesTesting"]),
         // `ScriptedQUICServer`, for clients' tests.
         .library(name: "BytesQUICTestSupport", targets: ["BytesQUICTestSupport"]),
+        // For Bytes' own benchmarks only (Benchmarks/Package.swift).
+        .library(name: "BytesBenchmarkFixtures", targets: ["BytesBenchmarkFixtures"]),
     ],
     // Three builds, for measuring each (see Benchmarks/RESULTS.md):
     // - default: the C modules' NEON and CRC instructions (what Apple silicon gets);
@@ -144,15 +146,12 @@ let package = Package(
         .default(enabledTraits: ["NEONShuffle", "HardwareCRC", "HardwareCrypto"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
-        // `BenchmarkLimit`: five seconds a benchmark, setup included.
-        .package(path: "../BytesBenchmarking"),
         // Through 604 (Swift 6.4's), as TCA26, swift-case-paths, and swift-macro-testing allow it.
         .package(url: "https://github.com/swiftlang/swift-syntax", "603.0.0"..<"605.0.0"),
-        .package(url: "https://github.com/pointfreeco/swift-macro-testing", from: "0.6.5"),
+        .package(url: "https://github.com/pointfreeco/swift-macro-testing", from: "0.7.0"),
         // BytesCryptoTests' reference: swift-crypto's `Crypto`, which is CryptoKit re-exported on Apple's platforms and
         // CryptoKit's API over BoringSSL elsewhere.
-        .package(url: "https://github.com/apple/swift-crypto", from: "5.2.0"),
+        .package(url: "https://github.com/apple/swift-crypto", from: "5.4.0"),
     ],
     targets: [
         // NEON instruction wrappers (`tbl`, `uzp`, `zip`, `addp`) Swift inlines; empty elsewhere.
@@ -168,8 +167,8 @@ let package = Package(
                 .target(name: "CBytesNEON", condition: .when(traits: ["NEONShuffle"])),
                 .target(name: "CBytesCRC", condition: .when(traits: ["HardwareCRC"])),
             ],
-            // `import Builtin`, for branch-weight and value-range hints the standard library doesn't expose.
-            swiftSettings: strictSettings + portableSwiftSettings + [.enableExperimentalFeature("BuiltinModule")]
+            // `import Builtin`, for branch-weight and value-range hints the standard library doesn't expose; Extern: Linux's `mremap` (`BufferMemory`).
+            swiftSettings: strictSettings + portableSwiftSettings + [.enableExperimentalFeature("BuiltinModule"), .enableExperimentalFeature("Extern")]
         ),
         .testTarget(
             name: "BytesTests",
@@ -235,7 +234,7 @@ let package = Package(
         .target(name: "BytesTerminal", dependencies: ["Bytes", "BytesCrypto"], swiftSettings: strictSettings + portableSwiftSettings),
         .testTarget(
             name: "BytesTerminalTests",
-            dependencies: ["Bytes", "BytesCrypto", "BytesTerminal", "BytesTesting"],
+            dependencies: ["BytesCrypto", "BytesTerminal", "BytesTesting"],
             swiftSettings: commonSettings + portableSwiftSettings
         ),
         .testTarget(
@@ -286,11 +285,11 @@ let package = Package(
             dependencies: ["Bytes", "BytesBase64", "BytesCrypto"],
             swiftSettings: strictSettings + portableSwiftSettings
         ),
-        // TLS 1.3 and 1.2 servers in memory, for BytesTLS's tests and benchmarks: not a library, no product.
+        // TLS 1.3 and 1.2 servers in memory, for BytesTLS's tests and benchmarks.
         .target(
             name: "BytesTLSTestSupport",
             dependencies: ["Bytes", "BytesCrypto", "BytesTLS", "BytesTestSupport"],
-            // Not strict memory safety: it signs with Security's RSA.
+            // Not strict memory safety: it signs with Security's RSA. (On Linux with swift-crypto's: at the end.)
             swiftSettings: commonSettings + portableSwiftSettings
         ),
         .testTarget(
@@ -320,38 +319,12 @@ let package = Package(
         ),
         // (The codecs' tests and benchmarks, and the reference libraries they compare with, moved with BytesCompression
         // to ../BytesCompression.)
-        .executableTarget(
-            name: "BytesBenchmarks",
-            dependencies: [
-                "Bytes",
-                "BytesAsync",
-                "BytesTestSupport",
-                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
-                .product(name: "Benchmark", package: "benchmark"),
-            ],
-            path: "Benchmarks/BytesBenchmarks",
-            swiftSettings: commonSettings + portableSwiftSettings,
-            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
-        ),
-        // BytesCrypto's benchmarks and its zero-malloc and zero-syscall gates (Thresholds/CryptoBenchmarks.*), against
-        // CryptoKit, CommonCrypto, and Security: BytesCompression's CompressionBenchmarks' crypto rows and
-        // BytesBenchmarks' until 2026-12-21. Here, it reaches BytesCrypto's `package` API (signing, SHA-224's helpers).
-        .executableTarget(
-            name: "CryptoBenchmarks",
-            dependencies: [
-                "Bytes",
-                "BytesCrypto",
-                "BytesTLS",
-                "BytesQUIC",
-                "BytesQUICTestSupport",
-                "BytesTLSTestSupport",
-                "BytesTestSupport",
-                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
-                .product(name: "Benchmark", package: "benchmark"),
-            ],
-            path: "Benchmarks/CryptoBenchmarks",
-            swiftSettings: commonSettings + portableSwiftSettings,
-            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
+        // Bytes' own benchmarks are a package of their own (Benchmarks/Package.swift), so that nothing here resolves or builds package-benchmark. What they
+        // measure through `package` API no client should have (record numbers set back, handshakes from a seed) is here.
+        .target(
+            name: "BytesBenchmarkFixtures",
+            dependencies: ["Bytes", "BytesCrypto", "BytesTLS", "BytesQUIC", "BytesQUICTestSupport", "BytesTLSTestSupport", "BytesTestSupport"],
+            swiftSettings: commonSettings + portableSwiftSettings
         ),
         // One secret-handling operation of BytesCrypto run many times with a chosen secret, printing the instructions
         // and cycles it took: `Tools/ct-check` compares them across secrets (constant time, decision 3 of
@@ -383,35 +356,17 @@ let package = Package(
             path: "Benchmarks/CryptoTables",
             swiftSettings: commonSettings + portableSwiftSettings
         ),
-        // BytesJSON against JSONSerialization.
-        .executableTarget(
-            name: "JSONBenchmarks",
-            dependencies: [
-                "Bytes",
-                "BytesJSON",
-                "BytesJSONAsync",
-                "BytesJSONMacros",
-                "BytesTestSupport",
-                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
-                .product(name: "Benchmark", package: "benchmark"),
-            ],
-            path: "Benchmarks/JSONBenchmarks",
-            swiftSettings: commonSettings + portableSwiftSettings,
-            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
-        ),
-        // Named as when Base64 was its own package, so its thresholds and baselines still match.
-        .executableTarget(
-            name: "Base64Benchmarks",
-            dependencies: [
-                "Bytes",
-                "BytesBase64",
-                "BytesTestSupport",
-                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
-                .product(name: "Benchmark", package: "benchmark"),
-            ],
-            path: "Benchmarks/Base64Benchmarks",
-            swiftSettings: commonSettings + portableSwiftSettings,
-            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
-        ),
     ] + macroTargets + supportTargets
 )
+
+#if os(Linux)
+// kqueue and macOS' batch calls (above): on Linux there's nothing of it to build, and `swift test` builds every target.
+// SecretScan reads its process's memory through Mach.
+package.targets.removeAll { ["BytesSockets", "BytesSocketsTests", "SecretScan"].contains($0.name) }
+// The TLS and QUIC helpers' only clients are swurl and Bytes' benchmarks, macOS only too: as products, their dependency on swift-crypto (below) would be
+// resolved by every package that uses anything of Bytes.
+package.products.removeAll { ["BytesSockets", "BytesQUICTestSupport", "BytesBenchmarkFixtures"].contains($0.name) }
+package.targets.first { $0.name == "BytesTLSTestSupport" }!.dependencies += [
+    .product(name: "Crypto", package: "swift-crypto"), .product(name: "CryptoExtras", package: "swift-crypto"),
+]
+#endif

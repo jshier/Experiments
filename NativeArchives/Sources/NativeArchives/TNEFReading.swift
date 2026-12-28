@@ -36,18 +36,17 @@ struct TNEFReading: ArchiveReading {
         tnefOptions.leavesProblems = options.leavesProblems
         let chosen = try await chosenEntries(options)
         tnefOptions.subset = chosen?.subset
-        let result: TNEFSummary
+        var result: TNEFSummary
         do throws(TNEFError) {
             result = try await archive.extract(into: destination, options: tnefOptions)
         } catch {
             throw .tnef(error)
         }
-        var failures = result.failures
         // Already among the problems the caller says.
         if options.leavesProblems {
-            failures.removeAll { if case .noData = $0.error { true } else { false } }
+            result.failures.removeAll { if case .noData = $0.error { true } else { false } }
         }
-        var summary = ArchiveSummary(report: result.report, failures: failures.map { ArchiveFailure(path: $0.path.string, error: .tnef($0.error)) })
+        var summary = ArchiveSummary(result) { .tnef($0) }
         summary.unmatched = chosen?.unmatched ?? []
         return summary
     }

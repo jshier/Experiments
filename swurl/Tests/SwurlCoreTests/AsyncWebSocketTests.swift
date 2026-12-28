@@ -152,6 +152,40 @@ import WebSocketDeflate
         await socket.close()
     }
 
+    /// After a while of silence nothing is left of the buffers, and they come back when they're needed; also those of a stream of HTTP/2.
+    @Test(.ownThreads(timeLimit: .seconds(30)), arguments: [false, true]) func memoryAtRest(overHTTP2: Bool) async throws {
+        guard let port = overHTTP2 ? Self.secondVersionPort : Self.port else { return }
+        var options = Self.options
+        options.offersHTTP2 = overHTTP2
+        let socket = try await AsyncWebSocket.connect(to: "wss://127.0.0.1:\(port)/websocket/echo", options)
+        for size in [1, 100, 16_000, 5] {
+            socket.rest(at: now() + 10_000_000_000)
+            // (Right after the handshake a part of a ticket may be there, and stays.)
+            if size > 1 { #expect(socket.messageCapacity == 0, "before \(size) bytes") }
+            let message = SampleBytes.random(size, seed: 9)
+            async let sending: Void = socket.send(message.span.bytes, as: .binary)
+            #expect(try await socket.receive()?.bytes == message)
+            try await sending
+            #expect(socket.messageCapacity > 0)
+        }
+        await socket.close()
+    }
+
+    /// Batches that leave less room for their last record than it takes: what TLS keeps of it goes out too, without anything else being sent.
+    @Test(.timeLimit(.minutes(1)), arguments: [1, 1_000, 1_920, 1_960, 2_000, 5_000, 16_000]) func lastRecord(byteCount: Int) throws {
+        struct Sizes: WebSocketHandler {
+            var received: [Int] = []
+            mutating func didReceive(_ message: WebSocketMessage, from _: WebSocketID, _: inout WebSocketSet) { received.append(message.bytes.byteCount) }
+        }
+        // (With their headers of 8 bytes the first four are exactly four records' worth. All are queued before any is sent.)
+        let sizes = [Int](repeating: 16_376, count: 4) + [byteCount], deadline = Deadline.in(.seconds(20))
+        var loop = try WebSocketLoop(), handler = Sizes()
+        let id = try loop.adopt(WebSocketClient("wss://127.0.0.1:\(Self.port)/websocket/echo", Self.options))
+        for size in sizes { _ = loop.sockets.send(SampleBytes.random(size, seed: 8).span.bytes, as: .binary, to: id) }
+        while handler.received.count < sizes.count, now() < deadline.time { _ = loop.turn(until: deadline, &handler) }
+        #expect(handler.received == sizes)
+    }
+
     /// As a stream of HTTP/2 (RFC 8441), through a Caddy that lets them be; and with one that doesn't, over HTTP/1.1 after all.
     @Test(.timeLimit(.minutes(1)), .enabled(if: SecureWebSocketTests.secondVersionPort != nil, "no Caddy with WebSockets over HTTP/2 (mise run test starts one, if there's a brew's)"))
     func overHTTP2() throws {

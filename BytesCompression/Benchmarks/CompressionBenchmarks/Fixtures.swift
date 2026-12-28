@@ -18,7 +18,7 @@ import Foundation
 /// checks its result with `check` (that first run is also the warmup: large inputs' configurations have none).
 func register<F, R>(
     _ name: String, configuration: Benchmark.Configuration? = nil, _ fixture: Lazy<F>,
-    check: @escaping (F, R) -> Bool = { _, _ in true }, _ run: @escaping (F) -> R
+    check: @escaping @Sendable (F, R) -> Bool = { _, _ in true }, _ run: @escaping @Sendable (F) -> R
 ) {
     Benchmark(name, configuration: configuration ?? Benchmark.defaultConfiguration) { benchmark in
         let fixture = fixture.value
@@ -201,7 +201,7 @@ enum Fixtures {
     /// one warmup iteration after setup's checked run.
     static var defaultConfiguration: Benchmark.Configuration {
         .init(
-            metrics: [.wallClock, .instructions, .throughput],
+            metrics: [.wallClock, .instructions, .cycles, .throughput],
             warmupIterations: 1,
             scalingFactor: .one,
             maxDuration: .milliseconds(200),
@@ -214,7 +214,7 @@ enum Fixtures {
     /// two from one iteration to the next, well inside the 5–10% runs drift by; instruction counts not at all.
     static var largeConfiguration: Benchmark.Configuration {
         .init(
-            metrics: [.wallClock, .instructions, .throughput],
+            metrics: [.wallClock, .instructions, .cycles, .throughput],
             warmupIterations: 0,
             scalingFactor: .one,
             maxDuration: .seconds(1),

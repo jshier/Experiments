@@ -19,28 +19,11 @@ public struct TNEFExtractionOptions: Sendable {
     public var subset: EntrySubset?
 }
 
-/// An entry that wasn't extracted.
-public struct TNEFExtractionFailure: Error, Sendable, CustomStringConvertible {
-    /// The entry; `nil` for the archive's own damage (``TNEFArchive/damage``), reported after its entries.
-    public let entry: TNEFEntry?
-    public let path: FilePath
-    public let error: TNEFError
+/// An entry that wasn't extracted, or, with no entry, the archive's own damage (``TNEFArchive/damage``), reported after its entries.
+public typealias TNEFExtractionFailure = EntryExtractionFailure<TNEFEntry?, TNEFError>
 
-    public var description: String { "\(path): \(error)" }
-}
-
-/// What an extraction did.
-public struct TNEFSummary: Sendable {
-    /// The entries that failed, in the archive's order, then the archive's damage.
-    public var failures: [TNEFExtractionFailure]
-    /// Disk's account of what was written.
-    public var report: ExtractionReport<TNEFError>
-
-    public init(failures: [TNEFExtractionFailure] = [], report: ExtractionReport<TNEFError> = .init()) {
-        self.failures = failures
-        self.report = report
-    }
-}
+/// What an extraction did: the entries that failed, in the archive's order, then the archive's damage, and Disk's report.
+public typealias TNEFSummary = ExtractionSummary<TNEFExtractionFailure, TNEFError>
 
 public extension TNEFArchive {
     /// Extracts the attachments into `destination`, each written and summed by a writer.
@@ -76,10 +59,6 @@ public extension TNEFArchive {
 }
 
 extension TNEFError {
-    init(_ error: DiskError) {
-        self = error == .cancelled ? .cancelled : .disk(error)
-    }
-
     /// A payload's error, naming no entry yet (``named(_:)``). Stored bytes can only be cut short.
     init(_ error: PayloadError) {
         self = error == .cancelled ? .cancelled : .truncated("")
@@ -103,31 +82,21 @@ enum TNEFExtractor {
         let settings = options.disk.scheduled(for: expected)
         settings.progress?.addExpected(expected)
         let source = TNEFContentSource(archive: archive, writers: settings.writers, readsWhole: options.subset == nil)
-        var planFailures: [TNEFExtractionFailure] = []
-        let report = try await Extraction.run(into: target, source: source, settings: settings, mappingDisk: TNEFError.init) {
-            (planner: inout Planner<TNEFContentSource>) async throws(TNEFError) in
-            for position in records.indices {
-                if Task.isCancelled { throw .cancelled }
-                if let subset = options.subset, subset.membership(of: position) != .selected { continue }
-                do throws(TNEFError) {
-                    try await plan(position, of: archive, options: options, &planner)
-                } catch {
-                    let entry = archive.entries[position]
-                    if options.disk.stops(for: error) { throw error.named(entry.path) }
-                    planFailures.append(TNEFExtractionFailure(entry: entry, path: FilePath(entry.path), error: error.named(entry.path)))
-                }
+        var summary = try await Extraction.run(
+            into: target, source: source, settings: settings, planning: records.indices, of: options.subset,
+            failure: { index, path, error in
+                let entry = archive.entries[index]
+                guard let path else { return TNEFExtractionFailure(entry: entry, path: FilePath(entry.path), error: error.named(entry.path)) }
+                return TNEFExtractionFailure(entry: entry, path: path, error: error)
             }
+        ) { (index: Int, planner: inout Planner<TNEFContentSource>) async throws(TNEFError) in
+            try await plan(index, of: archive, options: options, &planner)
         }
-        var failures = planFailures
-        failures += report.entryFailures(count: records.count) { index, path, error in
-            TNEFExtractionFailure(entry: archive.entries[index], path: path, error: error)
-        }
-        failures.sort { ($0.entry?.index ?? .max) < ($1.entry?.index ?? .max) }
         if let damage = archive.damage, !options.leavesProblems {
             if options.disk.stopsOnFirstFailure { throw damage }
-            failures.append(TNEFExtractionFailure(entry: nil, path: archive.path, error: damage))
+            summary.failures.append(TNEFExtractionFailure(entry: nil, path: archive.path, error: damage))
         }
-        return TNEFSummary(failures: failures, report: report)
+        return summary
     }
 
     static func plan(

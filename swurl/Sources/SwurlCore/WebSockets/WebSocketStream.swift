@@ -73,7 +73,7 @@ extension Client {
         if !deadline.isNone, now() >= deadline.time { throw .timedOut }
         guard let opened = Connection.openRecords(of: tls, into: &tunnel.wire) else { throw .cut }
         if opened > 0 { return }
-        let count = tls.session.status == .peerClosed ? 0 : tls.encrypted.receive(from: connection.descriptor, MSG_DONTWAIT)
+        let count = tls.session.status == .peerClosed ? 0 : tls.receive(from: connection.descriptor, MSG_DONTWAIT)
         guard count != 0 else { throw .cut }
         guard count < 0 else { return }
         guard errno == EAGAIN || errno == EINTR else { throw .cut }

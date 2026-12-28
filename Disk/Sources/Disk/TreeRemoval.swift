@@ -14,7 +14,7 @@ import Glibc
 /// descriptors): deeper levels close the shallowest open ones, which are opened again from the nearest open ancestor,
 /// one component at a time without following links and checked to be the same directory (device and inode), when the
 /// removal comes back up to them.
-package enum TreeRemoval {
+public enum TreeRemoval {
     /// The directories a removal keeps open at once (besides the one it was given): enough that trees as deep as an
     /// archive's usually are never reopen a level, few enough for a process near its descriptor limit.
     package static let defaultDescriptorBudget = 32

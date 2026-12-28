@@ -130,13 +130,13 @@ let benchmarks: @Sendable () -> Void = {
     // times `packetCount`. Their results are checked once, in the setup of the benchmarks that run them.
     // 0.2–3 ms per iteration: 100 samples or half a second, medians within 1% of 1,000 samples.
     let inMemory = Benchmark.Configuration(
-        metrics: [.wallClock, .instructions, .mallocCountTotal, .throughput],
+        metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal, .throughput],
         warmupIterations: 3,
         scalingFactor: .one,
         maxDuration: .milliseconds(500),
         maxIterations: 100
     )
-    let checkCodec: () async throws -> Void = {
+    let checkCodec: @Sendable () async throws -> Void = {
         let checked = try checkStream()
         precondition(checked == packetCount)
         precondition(encodeStream() == stream.count)
@@ -166,7 +166,7 @@ let benchmarks: @Sendable () -> Void = {
         Protection(compression: .zstd, encrypted: true), Protection(encrypted: true),
     ] {
         let pipelines = lazyPipelines(protection)
-        let prepare: () async throws -> Void = { _ = pipelines.value }
+        let prepare: @Sendable () async throws -> Void = { _ = pipelines.value }
         let name = "\(protection)".replacingOccurrences(of: " ", with: "")
         Benchmark("Protect 64 B payload packets in memory, \(protection)", configuration: inMemory, closure: { benchmark in
             let bench = pipelines.value

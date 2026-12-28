@@ -193,7 +193,7 @@ public struct StoragePolicy: Sendable, Hashable {
     )
 
     /// zlib (type 3), inline only: small files that compress below 93%.
-    package static let zlibInline = StoragePolicy(codec: .zlib, allowsInline: true, allowsFork: false, rule: .bytes(percent: 93), room: .wholeChunk)
+    public static let zlibInline = StoragePolicy(codec: .zlib, allowsInline: true, allowsFork: false, rule: .bytes(percent: 93), room: .wholeChunk)
 
     /// The policy for an archive's `decmpfs` type (`AFT`): `aa extract`'s rules for its codec. Type 4 (zlib's fork)
     /// has none: what `aa extract` does with it isn't checked.

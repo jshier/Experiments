@@ -26,7 +26,8 @@ enum ReferenceTools {
         try ExternalTool.output(#require(compress), compressOptions + ["-b", "\(bits)"], input: data)
     }
 
-    /// `lz4 OPTIONS` of `data`, through files (so `--content-size` knows the size).
+    /// `lz4 OPTIONS` of `data`, through files (so `--content-size` knows the size): 4 MB independent blocks unless OPTIONS say otherwise,
+    /// stated since lz4 1.12 made 256 KB linked ones (`-B5 -BD`) its default.
     static func lz4Frame(_ data: [UInt8], _ options: [String] = []) throws -> [UInt8] {
         let directory = try TemporaryDirectory(prefix: "LZ4Frame")
         defer { directory.remove() }
@@ -36,7 +37,7 @@ enum ReferenceTools {
         // lz4 before 1.11 (Ubuntu's 1.10) spells `--single-thread` `-T1`.
         let options = options.map { $0 == "--single-thread" ? "-T1" : $0 }
         #endif
-        try ExternalTool.run(#require(lz4), ["-q", "-f"] + options + [input.path, output.path])
+        try ExternalTool.run(#require(lz4), ["-q", "-f", "-B7", "-BI"] + options + [input.path, output.path])
         return try [UInt8](Data(contentsOf: output))
     }
 

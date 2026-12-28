@@ -111,7 +111,7 @@ extension ParallelClient {
                 case .head:
                     step = try body.upload.sendHead(on: connection.connection)
                     if step == .done {
-                        setSending(transfer, .awaitingContinue(Deadline(after: transfer.course.options.request.expectTimeout, from: now()).time))
+                        setSending(transfer, .awaitingContinue(Deadline.limit(transfer.course.options.request.expectTimeout, from: now()).time))
                         return watchWriting(connection, false)
                     }
                 case .body:

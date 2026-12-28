@@ -57,7 +57,7 @@ public extension QUICClientConnection {
 
 extension QUICClientConnection {
     private func wantsToSend(_ level: Int, now: UInt64) -> Bool {
-        guard spaces[level].sendKeys.value != nil else { return false }
+        guard spaces[level].hasSendKeys else { return false }
         if spaces[level].acknowledgementDeadline <= now || spaces[level].probeCount > 0 { return true }
         let hasCrypto = spaces[level].cryptoOut.next < spaces[level].cryptoOut.end || spaces[level].cryptoOut.hasLost
         if level < 2 { return hasCrypto }
@@ -140,11 +140,11 @@ extension QUICClientConnection {
         var packet = output._mutatingExtracting(0..<size)
         let tag = withPacketParts(&packet, header: draft.payload, end: end) { header, payload, _ in
             // Whoever starts a packet has the keys.
-            spaces[level].sendKeys.value!.seal(&payload, number: draft.number, header: header)
+            spaces[level].contents.value.sendKeys.value!.seal(&payload, number: draft.number, header: header)
         }
         packet.storeBytes(of: tag, toByteOffset: end, as: InlineArray<16, UInt8>.self)
         let sample = draft.numberOffset &+ 4
-        let mask = spaces[level].sendHeader.value!.mask(sample: packet.bytes.extracting(sample..<(sample &+ 16)))
+        let mask = spaces[level].contents.value.sendHeader.value!.mask(sample: packet.bytes.extracting(sample..<(sample &+ 16)))
         let first = packet.bytes.byte(at: 0) ^ (UInt8(truncatingIfNeeded: mask) & (draft.lengthOffset == nil ? 0x1F : 0x0F))
         packet.storeBytes(of: first, toByteOffset: 0, as: UInt8.self)
         let numberByteCount = draft.payload &- draft.numberOffset
@@ -255,14 +255,14 @@ extension QUICClientConnection {
     }
 
     /// Whether the end is said at a level: by early data's keys a server may not have read anything.
-    private func closes(_ level: Int) -> Bool { spaces[level].sendKeys.value != nil && (level < 2 || !isEarly) }
+    private func closes(_ level: Int) -> Bool { spaces[level].hasSendKeys && (level < 2 || !isEarly) }
 
     /// CONNECTION_CLOSE, at every level the server may have keys for (RFC 9000, 10.2.3).
     private mutating func writeClose(into buffer: inout MutableRawSpan) -> Int {
         isClosePending = false
         let limit = min(buffer.byteCount, pathSize.current)
         var written = 0
-        let hasInitial = spaces[0].sendKeys.value != nil
+        let hasInitial = spaces[0].hasSendKeys
         for level in 0..<3 where closes(level) {
             if isConfirmed, level < 2 { continue }
             var isLast = true

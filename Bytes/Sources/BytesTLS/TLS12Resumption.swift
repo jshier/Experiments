@@ -43,7 +43,7 @@ extension TLSClientHandshake {
         secrets.value.masterSecret12 = session.key.withBytes { TLS12MasterSecret($0, suite: tls12.suite) }
         secrets.value.setKeys12(serverRandom: tls12.serverRandom, clientRandom: clientRandom)
         tls12.messages = nil
-        self.tls12 = tls12
+        work.value.tls12 = tls12
         resumedFrom = session.authenticatedAt
         certificateChain = session.certificateChain
         shares.clear()
@@ -56,7 +56,7 @@ extension TLSClientHandshake {
         let lifetime = try reader.uint32(), ticket = try reader.vector(Byte2.self)
         try reader.expectEnd()
         guard ticket.byteCount <= TLSSessionTicket.maximumByteCount else { return }
-        tls12?.ticket = (lifetime, [UInt8](copying: ticket))
+        work.value.tls12?.ticket = (lifetime, [UInt8](copying: ticket))
     }
 
     /// The server's Finished; and this side's, if the server's is the first.
@@ -74,9 +74,9 @@ extension TLSClientHandshake {
         }
         keepSession12()
         forget(&secrets.value.masterSecret12)
-        tls12?.ticket = nil
+        work.value.tls12?.ticket = nil
         session12 = nil
-        self.transcript = nil
+        work.value.transcript = nil
         state = .complete
     }
 

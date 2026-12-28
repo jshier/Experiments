@@ -27,19 +27,8 @@ public struct XARExtractionOptions: Sendable {
     public var subset: EntrySubset?
 }
 
-/// What an extraction did: every failure, and Disk's report.
-public struct XARSummary: Sendable {
-    /// Every failure, in the TOC's order (empty if everything was extracted).
-    public var failures: [XARFailure]
-    /// Disk's report of the extraction.
-    public var report: ExtractionReport<XARError>
-
-    /// A summary of `failures` and Disk's `report`.
-    public init(failures: [XARFailure] = [], report: ExtractionReport<XARError> = .init()) {
-        self.failures = failures
-        self.report = report
-    }
-}
+/// What an extraction did: every failure, in the TOC's order, and Disk's report.
+public typealias XARSummary = ExtractionSummary<XARFailure, XARError>
 
 public extension XARArchive {
     /// Extracts every member into `destination`, a directory the caller opened (a staging directory an app publishes),

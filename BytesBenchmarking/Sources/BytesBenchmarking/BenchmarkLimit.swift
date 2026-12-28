@@ -29,10 +29,17 @@ public enum BenchmarkLimit {
     /// more is a programming error, stopped here.
     ///
     /// An `alarm`, so no thread, no allocation, and no system call while a benchmark is measured.
-    public static func enforce(seconds: UInt32 = 5) {
+    ///
+    /// - Parameter inherentlyLong: Seconds for those whose work can't be made shorter, by name: a single large file's expansion, say. Not for what's
+    ///   merely slow to set up or repeated too often. A name that isn't registered is a programming error too, so none outlives its benchmark.
+    public static func enforce(seconds: UInt32 = 5, inherentlyLong: [String: UInt32] = [:]) {
+        for name in inherentlyLong.keys {
+            precondition(Benchmark.benchmarks.contains { $0.name == name }, "No benchmark is named \(name)")
+        }
         // Unsafe: `getenv`'s string, only tested for presence. Safe: nothing changes the environment.
         guard unsafe getenv(offSwitch) == nil else { return }
         for benchmark in Benchmark.benchmarks {
+            let seconds = inherentlyLong[benchmark.name] ?? seconds
             precondition(
                 benchmark.configuration.maxDuration <= .seconds(Int(seconds) - 2),
                 "\(benchmark.name): maxDuration \(benchmark.configuration.maxDuration) leaves no room under the \(seconds)-second limit"

@@ -181,20 +181,6 @@ public enum SyscallCounter {
         0
         #endif
     }
-
-    /// Calls made so far by kind (empty without the trait).
-    public static var byKind: [String: Int] {
-        #if DISK_SYSCALL_COUNTING
-        var result: [String: Int] = [:]
-        for kind in SyscallKind.allCases {
-            let count = SyscallCounters.shared.value(at: kind.rawValue)
-            if count > 0 { result["\(kind)"] = count }
-        }
-        return result
-        #else
-        [:]
-        #endif
-    }
 }
 
 #if canImport(Darwin)

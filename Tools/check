@@ -1,0 +1,162 @@
+#!/bin/bash
+# check — is a package right? Builds its tests without a warning, runs its test bundles side by side, checks its codegen gates,
+# then its benchmarks' thresholds: only the rows that have one, with nothing else running.
+#
+# usage: Tools/check [--quick] [--only tests,gates,thresholds] [--workers N] [--jobs N] [--root DIR] PACKAGE...
+#
+#   PACKAGE      a package's directory in the repository (`HTTPBytes`): name the changed ones and their clients
+#   --quick      leaves the thresholds out (they need a quiet machine and an optimized build)
+#   --only       only these parts, separated by commas
+#   --workers N  test bundles at once (default: half the performance cores; each bundle runs its own tests in parallel)
+#   --jobs N     `swift build -j N` (default: SwiftPM's)
+#   --root DIR   the packages are in DIR: another clone of the repository (default: this one)
+#
+# The packages are built one after the other; then every bundle of every package runs in one pool, beside the gates. A package whose
+# mise.toml has a `test` task (swurl: its tests need servers) is tested by it. A package with XCTest cases is tested by `swift test`.
+#
+# Output, tab-separated, a line for each part as it ends: ok|FAIL, package, part, seconds, details. What a failed part said goes to
+# stderr, and everything to files in the directory named at the end. A threshold file no benchmark ran for is a failure (a stale one).
+# Exit: 0 when everything passed, 1 when anything failed, 2 for bad usage.
+#
+# examples:
+#   Tools/check --quick HTTPBytes swurl
+#   Tools/check --only thresholds Bytes HTTPBytes
+source "$(dirname "$0")/lib/common.sh" || exit 2
+set +e
+
+root="$EXPERIMENTS_DIR" parts="tests,gates,thresholds" workers='' jobs=() packages=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --quick) parts="tests,gates"; shift ;;
+        --only) need_value "$@"; parts="$2"; shift 2 ;;
+        --workers) need_value "$@"; need_number --workers "$2"; workers="$2"; shift 2 ;;
+        --jobs) need_value "$@"; need_number --jobs "$2"; jobs=(-j "$2"); shift 2 ;;
+        --root) need_value "$@"; root="$2"; shift 2 ;;
+        -h|--help) usage ;;
+        -*) die "unknown argument '$1'" ;;
+        *) packages+=("${1%/}"); shift ;;
+    esac
+done
+[[ ${#packages[@]} -gt 0 ]] || usage 2
+[[ "$parts" =~ ^(tests|gates|thresholds)(,(tests|gates|thresholds))*$ ]] || die "--only takes tests, gates, thresholds, not '$parts'"
+root="$(cd "$root" 2> /dev/null && pwd)" || die "no directory for --root"
+for package in "${packages[@]}"; do
+    [[ -f "$root/$package/Package.swift" ]] || die "no package $root/$package"
+done
+if [[ -z "$workers" ]]; then
+    workers=$(( $(sysctl -n hw.perflevel0.logicalcpu 2> /dev/null || sysctl -n hw.ncpu) / 2 ))
+fi
+[[ "$workers" -gt 0 ]] || workers=1
+wants() { [[ ",$parts," == *",$1,"* ]]; }
+
+output="$(mktemp -d "${TMPDIR:-/tmp}/check.XXXXXX")" || exit 2
+trap 'kill $(jobs -p) 2> /dev/null; exit 130' INT TERM HUP
+developer="$(xcode-select -p)"
+export CHECK_OUTPUT="$output" CHECK_PLATFORM="$developer/Platforms/MacOSX.platform/Developer"
+CHECK_HELPER="$(dirname "$(xcrun --find swift)")/../libexec/swift/pm/swiftpm-testing-helper"
+export CHECK_HELPER
+[[ -x "$CHECK_HELPER" ]] || die "no swiftpm-testing-helper at $CHECK_HELPER"
+
+# report RC PACKAGE PART SECONDS DETAILS LOG: a part's line; a failure's text, and a mark that something failed.
+report() {
+    local word=ok
+    [[ "$1" == 0 ]] || { word=FAIL; : > "$CHECK_OUTPUT/failed"; }
+    printf '%s\t%s\t%s\t%s\t%s\n' "$word" "$2" "$3" "$4" "$5"
+    if [[ "$1" != 0 ]]; then
+        # (Issues and errors with what follows them, else the end.)
+        LC_ALL=C perl -pe 's/\e\[[0-9;]*m//g' "$6" 2> /dev/null | LC_ALL=C grep -aE 'recorded an issue|error:|warning:|^FAIL|WORSE|worse|deviat|Fatal|Crash|signal' -A 3 | head -40 >&2
+        echo "  (all of it: $6)" >&2
+    fi
+}
+# run_bundle ROOT|PACKAGE|BUNDLE: one test bundle, as `swift test` starts it, from the package's directory.
+run_bundle() {
+    local root package bundle name log rc start=$SECONDS details
+    IFS='|' read -r root package bundle <<< "$1"
+    name="$(basename "$bundle" .xctest)"
+    log="$CHECK_OUTPUT/$package-$name.txt"
+    cd "$root/$package" || return
+    DYLD_FRAMEWORK_PATH="$CHECK_PLATFORM/Library/Frameworks" DYLD_LIBRARY_PATH="$CHECK_PLATFORM/usr/lib" "$CHECK_HELPER" \
+        --test-bundle-path "$bundle/Contents/MacOS/$name" "$bundle/Contents/MacOS/$name" --testing-library swift-testing > "$log" 2>&1 < /dev/null
+    rc=$?
+    details="$(LC_ALL=C grep -aoE 'Test run with .*' "$log" | tail -1)"
+    # (69: the bundle has no test that runs.)
+    [[ $rc != 69 ]] || { rc=0; details="no tests"; }
+    [[ $rc != 0 || -n "$details" ]] || { rc=1; details="ended without a result"; }
+    report "$rc" "$package" "$name" $((SECONDS - start)) "$details" "$log"
+}
+export -f report run_bundle
+
+read -r -a prebuilt <<< "$("$TOOLS_DIR/swift-syntax-prebuilt" flags 2> /dev/null)"
+bundles=() others=()
+if wants tests; then
+    for package in "${packages[@]}"; do
+        [[ -d "$root/$package/Tests" ]] || { note "$package has no tests"; continue; }
+        log="$output/$package-build.txt" start=$SECONDS
+        (cd "$root/$package" && swift build --build-tests ${jobs[@]+"${jobs[@]}"} ${prebuilt[@]+"${prebuilt[@]}"}) > "$log" 2>&1 < /dev/null
+        rc=$? details=''
+        # (A dependency's warnings aren't ours.)
+        if LC_ALL=C grep -aE '(warning|error):' "$log" | LC_ALL=C grep -aqvE '/\.build[^/]*/checkouts/'; then
+            [[ $rc != 0 ]] || details="warnings"
+            rc=1
+        fi
+        report "$rc" "$package" build $((SECONDS - start)) "$details" "$log"
+        [[ $rc == 0 || "$details" == warnings ]] || continue
+        if grep -q '^\[tasks\.test\]' "$root/$package/mise.toml" 2> /dev/null; then
+            others+=("$package|mise run test")
+        elif grep -rql '^import XCTest' "$root/$package/Tests"; then
+            others+=("$package|swift test --skip-build")
+        else
+            binaries="$(cd "$root/$package" && swift build --show-bin-path)"
+            # Only the manifest's test targets: a removed one leaves its bundle behind.
+            while IFS= read -r target; do
+                [[ -d "$binaries/$target.xctest" ]] && bundles+=("$root|$package|$binaries/$target.xctest")
+            done < <(cd "$root/$package" && swift package describe --type json 2> /dev/null | jq -r '.targets[] | select(.type == "test") | .name')
+        fi
+    done
+fi
+
+if wants gates; then
+    for package in "${packages[@]}"; do
+        # (A package's benchmarks, a package of their own, can have gates too.)
+        for gated in "$package" "$package/Benchmarks"; do
+            [[ -f "$root/$gated/codegen-gates.tsv" ]] || continue
+            (
+                log="$output/${gated//\//-}-gates.txt" start=$SECONDS
+                "$TOOLS_DIR/codegen-gates" "$root/$gated" > "$log" 2>&1 < /dev/null
+                report $? "$gated" gates $((SECONDS - start)) "$(grep -c '^ok' "$log") gates" "$log"
+            ) &
+        done
+    done
+fi
+if [[ ${#bundles[@]} -gt 0 ]]; then
+    # shellcheck disable=SC2016 # `$1` is the inner bash's.
+    printf '%s\0' "${bundles[@]}" | xargs -0 -n 1 -P "$workers" bash -c 'run_bundle "$1"' _
+fi
+for other in ${others[@]+"${others[@]}"}; do
+    package="${other%%|*}" command="${other#*|}" log="$output/${other%%|*}-tests.txt" start=$SECONDS
+    # shellcheck disable=SC2086 # The command's words.
+    (cd "$root/$package" && $command) > "$log" 2>&1 < /dev/null
+    report $? "$package" tests $((SECONDS - start)) "$(LC_ALL=C grep -aoE 'Test run with .*' "$log" | paste -s -d ';' -)" "$log"
+done
+wait
+
+if wants thresholds; then
+    for package in "${packages[@]}"; do
+        directory="$root/$package"
+        [[ ! -f "$directory/Benchmarks/Package.swift" ]] || directory="$directory/Benchmarks"
+        [[ -d "$directory/Thresholds" ]] || continue
+        log="$output/$package-thresholds.txt" start=$SECONDS
+        # A file is TARGET.NAME.p90.json, NAME with `_` for a space or a slash.
+        filter="$(cd "$directory/Thresholds" && printf '%s\n' *.json | perl -ne 's/\.p\d+\.json$//; s/^[^.]*\.//; chomp; $_ = quotemeta; s/_/./g; push @n, $_; END { print "(", join("|", @n), ")" }')"
+        targets=()
+        while IFS= read -r target; do targets+=(--target "$target"); done < <(cd "$directory/Thresholds" && printf '%s\n' *.json | sed 's/\..*//' | sort -u)
+        (cd "$directory" && swift package --disable-sandbox benchmark thresholds check "${targets[@]}" --filter "$filter") > "$log" 2>&1 < /dev/null
+        rc=$?
+        expected="$(find "$directory/Thresholds" -name '*.json' | wc -l | tr -d ' ')"
+        ran="$(LC_ALL=C tr '\r' '\n' < "$log" | LC_ALL=C grep -aoE '\| [A-Za-z0-9]+:[^|]*$' | sed 's/ *$//' | sort -u | wc -l | tr -d ' ')"
+        [[ "$ran" -ge "$expected" ]] || rc=1
+        report "$rc" "$package" thresholds $((SECONDS - start)) "$ran of $expected rows ran" "$log"
+    done
+fi
+note "Output: $output"
+[[ ! -f "$output/failed" ]]

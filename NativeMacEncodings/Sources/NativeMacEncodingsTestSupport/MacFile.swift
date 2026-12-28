@@ -4,21 +4,21 @@ import BytesBase64
 /// Encoders for the tests' and benchmarks' inputs, written from the specifications as the fixtures' Perl encoders are
 /// (Tests/NativeMacEncodingsTests/Fixtures/macencode.pl; the tests' `EncoderTests` checks they agree): any size, any
 /// bytes, any line ending. Simple, not fast: a few MB a second in debug builds.
-package struct MacFile: Sendable {
-    package var name: [UInt8] = Array("Sample".utf8)
-    package var type: [UInt8] = Array("TEXT".utf8)
-    package var creator: [UInt8] = Array("ttxt".utf8)
-    package var flags: UInt16 = 0
+public struct MacFile: Sendable {
+    public var name: [UInt8] = Array("Sample".utf8)
+    public var type: [UInt8] = Array("TEXT".utf8)
+    public var creator: [UInt8] = Array("ttxt".utf8)
+    public var flags: UInt16 = 0
     /// The dates as each format stores them: MacBinary's seconds since 1904 (local time), AppleSingle's since 2000.
-    package var created: UInt32 = 0
-    package var modified: UInt32 = 0
-    package var data: [UInt8] = []
-    package var resource: [UInt8] = []
+    public var created: UInt32 = 0
+    public var modified: UInt32 = 0
+    public var data: [UInt8] = []
+    public var resource: [UInt8] = []
 
-    package init() {}
+    public init() {}
 
     /// CRC-16/XMODEM, a bit at a time.
-    package static func crc16(_ bytes: some Sequence<UInt8>) -> UInt16 {
+    public static func crc16(_ bytes: some Sequence<UInt8>) -> UInt16 {
         var crc: UInt16 = 0
         for byte in bytes {
             crc ^= UInt16(byte) << 8
@@ -40,7 +40,7 @@ package struct MacFile: Sendable {
     // MARK: MacBinary
 
     /// MacBinary I, II (a CRC), or III (`mBIN`).
-    package func macBinary(version: Int = 3) -> [UInt8] {
+    public func macBinary(version: Int = 3) -> [UInt8] {
         var header = [UInt8](repeating: 0, count: 128)
         header[1] = UInt8(name.count)
         header.replaceSubrange(2..<(2 + name.count), with: name)
@@ -65,7 +65,7 @@ package struct MacFile: Sendable {
     // MARK: BinHex
 
     /// BinHex's run-length encoding: runs of 3 to 255 as the byte, 0x90, the count; 0x90 as 0x90 0x00.
-    package static func runLengthEncoded(_ bytes: [UInt8]) -> [UInt8] {
+    public static func runLengthEncoded(_ bytes: [UInt8]) -> [UInt8] {
         var output: [UInt8] = []
         output.reserveCapacity(bytes.count + bytes.count / 8)
         var index = 0
@@ -88,10 +88,10 @@ package struct MacFile: Sendable {
         return output
     }
 
-    package static let binHexAlphabet = Array("!\"#$%&'()*+,-012345689@ABCDEFGHIJKLMNPQRSTUVXYZ[`abcdefhijklmpqr".utf8)
+    public static let binHexAlphabet = Array("!\"#$%&'()*+,-012345689@ABCDEFGHIJKLMNPQRSTUVXYZ[`abcdefhijklmpqr".utf8)
 
     /// Bytes as 6-bit characters of `alphabet`, high bits first; the last group's missing bits zero.
-    package static func sixBit(_ bytes: [UInt8], alphabet: [UInt8]) -> [UInt8] {
+    public static func sixBit(_ bytes: [UInt8], alphabet: [UInt8]) -> [UInt8] {
         var output: [UInt8] = []
         output.reserveCapacity(bytes.count / 3 * 4 + 4)
         var bits: UInt32 = 0
@@ -109,13 +109,13 @@ package struct MacFile: Sendable {
     }
 
     /// The BinHex header (before its CRC).
-    package var binHexHeader: [UInt8] {
+    public var binHexHeader: [UInt8] {
         [UInt8(name.count)] + name + [0] + type + creator + [UInt8(flags >> 8), UInt8(truncatingIfNeeded: flags)]
             + Self.bigEndian(UInt32(data.count)) + Self.bigEndian(UInt32(resource.count))
     }
 
     /// A BinHex file: the banner, then the text in lines of `lineLength` ended with `lineEnding`.
-    package func binHex(lineEnding: [UInt8] = [0x0A], lineLength: Int = 64, before: [UInt8] = []) -> [UInt8] {
+    public func binHex(lineEnding: [UInt8] = [0x0A], lineLength: Int = 64, before: [UInt8] = []) -> [UInt8] {
         func withCRC(_ bytes: [UInt8]) -> [UInt8] {
             let crc = Self.crc16(bytes)
             return bytes + [UInt8(crc >> 8), UInt8(truncatingIfNeeded: crc)]
@@ -137,7 +137,7 @@ package struct MacFile: Sendable {
     // MARK: uuencode
 
     /// uuencode's lines of up to `lineBytes` (45: `M`) bytes, `` ` `` for 0, then `` ` `` and `end`.
-    package func uuencoded(mode: String = "644", lineEnding: [UInt8] = [0x0A], lineBytes: Int = 45) -> [UInt8] {
+    public func uuencoded(mode: String = "644", lineEnding: [UInt8] = [0x0A], lineBytes: Int = 45) -> [UInt8] {
         let alphabet = (0..<64).map { $0 == 0 ? UInt8(ascii: "`") : UInt8(0x20 + $0) }
         var output = Array("begin \(mode) ".utf8) + name + lineEnding
         output.reserveCapacity(data.count / 3 * 4 + data.count / lineBytes * (1 + lineEnding.count) + 64)
@@ -155,7 +155,7 @@ package struct MacFile: Sendable {
     }
 
     /// `uuencode -m`'s Base64 in lines of 76 characters, then `====`.
-    package func base64(mode: String = "644", lineEnding: [UInt8] = [0x0A]) -> [UInt8] {
+    public func base64(mode: String = "644", lineEnding: [UInt8] = [0x0A]) -> [UInt8] {
         let text = Array(Base64.encodedString(data.span.bytes).utf8)
         var output = Array("begin-base64 \(mode) ".utf8) + name + lineEnding
         output.reserveCapacity(text.count + text.count / 76 * lineEnding.count + 64)
@@ -171,7 +171,7 @@ package struct MacFile: Sendable {
     // MARK: AppleSingle
 
     /// AppleSingle version 2 (or AppleDouble, without the data fork), with Apple's 8-byte Macintosh file info.
-    package func appleSingle(double: Bool = false) -> [UInt8] {
+    public func appleSingle(double: Bool = false) -> [UInt8] {
         let finderInfo = type + creator + [UInt8(flags >> 8), UInt8(truncatingIfNeeded: flags)] + [UInt8](repeating: 0, count: 22)
         // `created` and `modified` as stored: here, AppleSingle's seconds since 2000.
         let dates = Self.bigEndian(created) + Self.bigEndian(modified) + Self.bigEndian(0x8000_0000) + Self.bigEndian(0x8000_0000)

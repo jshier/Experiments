@@ -42,17 +42,20 @@ public import HTTPBytes
 /// whatever version a store's fields came from: a known name as ``HTTPFieldName/lowercaseBytes``, any other with its
 /// ASCII letters lowercased, so an HTTP/1 spelling such as `X-Request-Id` goes out (and into the table) as `x-request-id`.
 ///
-/// **Memory** is allocated when the encoder is made: the table (twice its capacity in bytes), the hash chains, each
-/// entry's place among the insertions (for draining), the histories of fields and names seen, the unacknowledged
-/// sections' list, and a scratch buffer for lowercasing names (grown only for a name longer than any before). Nothing
-/// per section or field.
+/// **Memory** is allocated when ``setPeerSettings(maximumTableCapacity:blockedStreams:)`` allows a table, and not without one:
+/// the hash chains, each entry's place among the insertions (for draining), the histories of fields and names seen, and the
+/// unacknowledged sections' list; and at the first insertion the table (twice its capacity in bytes). A scratch buffer for
+/// lowercasing names is there from the start (grown only for a name longer than any before). Nothing per section or field.
 @safe
 public struct QPACKEncoder: ~Copyable {
     @usableFromInline var table: DynamicFieldTable
     /// The static table, by address, and known names' static indexes.
     @usableFromInline let statics: StaticFieldEntries
     /// The dynamic table's hash chains.
-    @usableFromInline let index: DynamicFieldIndex
+    @usableFromInline var index = DynamicFieldIndex()
+    /// Whether the index has memory, and the addresses below are of any: from the first settings that allow a table on. Until then
+    /// `table.maximumSize` is 0, no section uses the table, and nothing is read or written there.
+    @usableFromInline var hasTableMemory = false
     /// The peer's MaxEntries (its SETTINGS_QPACK_MAX_TABLE_CAPACITY / 32, RFC 9204 §4.5.1.1).
     @usableFromInline var peerMaximumEntries = 0
     /// The peer's SETTINGS_QPACK_BLOCKED_STREAMS.
@@ -65,23 +68,23 @@ public struct QPACKEncoder: ~Copyable {
     @usableFromInline var knownReceivedCount = 0
     /// Unacknowledged sections that referred to the dynamic table, oldest first: stream, Required Insert Count, and the
     /// smallest absolute index referred to.
-    @usableFromInline let sectionStreams: UnsafeMutablePointer<UInt64>
-    @usableFromInline let sectionRequired: UnsafeMutablePointer<Int>
-    @usableFromInline let sectionMinimum: UnsafeMutablePointer<Int>
+    @usableFromInline var sectionStreams: UnsafeMutablePointer<UInt64>
+    @usableFromInline var sectionRequired: UnsafeMutablePointer<Int>
+    @usableFromInline var sectionMinimum: UnsafeMutablePointer<Int>
     @usableFromInline var sectionCount = 0
     /// The automatic policy's memory of fields it has seen recently: their field hashes, in a direct-mapped table of about
     /// one slot per 64 bytes of capacity (as many as the table holds entries). A field is inserted the second time it's
     /// seen (ls-qpack's idea): inserting a value that never repeats costs its bytes on the encoder stream and evicts
     /// entries that would have been used.
-    @usableFromInline let history: UnsafeMutablePointer<UInt64>
+    @usableFromInline var history: UnsafeMutablePointer<UInt64>
     /// The slots in use, less one: by the peer's capacity (the memory is for the encoder's).
     @usableFromInline var historyMask = 63
     /// Names seen recently in literals with a literal name (their name hashes), the same way: such a name is inserted
     /// alone (an empty value) the second time, and later fields refer to it.
-    @usableFromInline let nameHistory: UnsafeMutablePointer<UInt64>
+    @usableFromInline var nameHistory: UnsafeMutablePointer<UInt64>
     /// Per table ring slot: the bytes inserted before the entry (its start among all insertions' bytes), which says how
     /// soon it will be evicted.
-    @usableFromInline let entryStarts: UnsafeMutablePointer<Int>
+    @usableFromInline var entryStarts: UnsafeMutablePointer<Int>
     /// The bytes (entry sizes) inserted since the connection began.
     @usableFromInline var insertedBytes = 0
     /// How many bytes may be inserted after an entry's start before it's draining: three quarters of the capacity.
@@ -103,9 +106,21 @@ public struct QPACKEncoder: ~Copyable {
         precondition(maximumUnacknowledgedSections >= 1, "at least one unacknowledged section")
         table = DynamicFieldTable(capacity: maximumTableCapacity)
         table.maximumSize = 0
-        statics = StaticFieldEntries.qpack()
-        index = DynamicFieldIndex(slots: table.entryMask &+ 1)
+        statics = StaticFieldEntries.qpack
         self.maximumUnacknowledgedSections = maximumUnacknowledgedSections
+        // Unsafe: addresses made up. Safe: they aren't used before `makeTableMemory()` (`hasTableMemory`), and 8 isn't null.
+        unsafe sectionStreams = UnsafeMutablePointer(bitPattern: 8).unsafelyUnwrapped
+        unsafe sectionRequired = UnsafeMutablePointer(bitPattern: 8).unsafelyUnwrapped
+        unsafe sectionMinimum = UnsafeMutablePointer(bitPattern: 8).unsafelyUnwrapped
+        unsafe history = UnsafeMutablePointer(bitPattern: 8).unsafelyUnwrapped
+        unsafe nameHistory = UnsafeMutablePointer(bitPattern: 8).unsafelyUnwrapped
+        unsafe entryStarts = UnsafeMutablePointer(bitPattern: 8).unsafelyUnwrapped
+    }
+
+    /// Allocates what a table needs beside itself, once.
+    private mutating func makeTableMemory() {
+        hasTableMemory = true
+        index = DynamicFieldIndex(slots: table.entryMask &+ 1)
         // Unsafe: allocations owned by this encoder, freed in `deinit`.
         unsafe sectionStreams = UnsafeMutablePointer<UInt64>.allocate(capacity: maximumUnacknowledgedSections)
         unsafe sectionRequired = UnsafeMutablePointer<Int>.allocate(capacity: maximumUnacknowledgedSections)
@@ -132,6 +147,7 @@ public struct QPACKEncoder: ~Copyable {
     }
 
     deinit {
+        guard hasTableMemory else { return }
         // Unsafe: frees this encoder's own allocations, which nothing else holds (the encoder is noncopyable).
         unsafe sectionStreams.deallocate()
         unsafe sectionRequired.deallocate()
@@ -149,6 +165,7 @@ public struct QPACKEncoder: ~Copyable {
         let capacity = Int(Swift.min(maximumTableCapacity, UInt64(table.capacity)))
         peerMaximumEntries = Int(Swift.min(maximumTableCapacity / 32, 1 << 40))
         peerBlockedStreams = Int(Swift.min(blockedStreams, 1 << 20))
+        if capacity > 0, !hasTableMemory { makeTableMemory() }
         settledCapacity = capacity
         table.setMaximumSize(capacity)
         pendingCapacity = capacity > 0 ? capacity : -1
@@ -160,13 +177,14 @@ public struct QPACKEncoder: ~Copyable {
     /// announced again), nothing acknowledged or unacknowledged.
     public mutating func reset() {
         table.removeAllNumberingFromZero()
-        index.removeAll()
         table.maximumSize = settledCapacity
         pendingCapacity = settledCapacity > 0 ? settledCapacity : -1
         knownReceivedCount = 0
         sectionCount = 0
         insertedBytes = 0
         drainingBelow = 0
+        guard hasTableMemory else { return }
+        index.removeAll()
         // Unsafe: writes the history's own `historyMask + 1` slots.
         unsafe history.update(repeating: 0, count: historyMask &+ 1)
         unsafe nameHistory.update(repeating: 0, count: historyMask &+ 1)

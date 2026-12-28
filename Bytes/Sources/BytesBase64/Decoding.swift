@@ -645,7 +645,7 @@ extension Base64 {
 
     /// Decodes each 4-character group into 3 bytes; `false` if any character isn't in the alphabet. Compiled
     /// once, here, and checked to vectorize: validity is ORed, with no early exit, and the values come from
-    /// arithmetic masks, not a table (a gather) or comparisons (branches). `package`, for the tests.
+    /// arithmetic masks, not a table (a gather) or comparisons (branches). Public for the benchmarks, which measure it alone.
     ///
     /// - Parameters:
     ///   - groups: The text, 4 characters per element.
@@ -653,8 +653,8 @@ extension Base64 {
     ///   - alphabet: The characters for 62 and 63.
     /// - Returns: Whether every character was in the alphabet.
     /// - Precondition: `bytes` and `groups` have the same count.
-    @usableFromInline @inline(never)
-    package static func decode(
+    @inline(never)
+    public static func decode(
         _ groups: Span<InlineArray<4, UInt8>>, into bytes: inout MutableSpan<InlineArray<3, UInt8>>, alphabet: Alphabet
     ) -> Bool {
         precondition(bytes.count == groups.count)

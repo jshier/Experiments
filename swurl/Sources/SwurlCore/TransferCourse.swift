@@ -38,7 +38,7 @@ struct TransferCourse: ~Copyable {
     /// Before the first request: from now on its time counts.
     mutating func begin(_ info: inout TransferInfo) throws(TransferError) {
         info.started = now()
-        deadline = Deadline(after: options.connection.transferTimeout, from: info.started)
+        deadline = .limit(options.connection.transferTimeout, from: info.started)
         if let strictHosts = options.strictHosts {
             first = strictHosts.secured(first)
             current = first

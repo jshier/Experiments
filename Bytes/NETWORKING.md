@@ -231,6 +231,13 @@ Each is explained once here. The later sections use the names alone.
 | `sendfile` | Sends part of a file over a socket. The kernel reads the file itself, and nothing passes through the program | The length goes in and comes back in the same variable, passed with `&`. What was sent is there even if the call failed, so it's looked at before `errno` |
 | `sendmsg_x` | Many datagrams in one call | `DatagramBatch` (§7) |
 
+**Memory**
+
+| Call | What it does | How Swift makes it |
+|---|---|---|
+| `mmap` | Gives the process new pages, zeroed, each made when it's first touched | `ByteBuffer`, for more than 256 KB, without a file behind it (§5.4) |
+| `munmap` | Gives them back to the kernel at once | When that buffer goes |
+
 **A list of pieces is plain memory.** An `iovec` is an address and a length, 16 bytes. This is the list for a request's head and body, and there's nothing in it for Swift to allocate or free:
 
 ```swift
@@ -497,6 +504,78 @@ receiver makes 15 for a whole test, whether 64 MB come or 1 GB. These numbers ar
 [HTTPBytes](../HTTPBytes/WRITEUP.md#in-one-process-against-libcurl-urlsession-and-asynchttpclient) has the same counts for other clients.
 <!-- src: swurl/Sources/SwurlCore/Connection.swift (initialCapacity), SecureConnection.swift (encryptedCapacity and its comment, outgoingCapacity, uploadCapacity, largestUploadCapacity, growBatch), ReceiveBatching.swift (largeCapacity, finishReceiving), Client.swift (largeBufferByteCount, prepareToReceiveMore), UploadWindow.swift; BytesQUIC StreamBuffers.swift, Streams.swift (keep, maximumSpareByteCount); QUICSession.swift; swurl/RESULTS.md "2026-12-23: in one process" mallocs; swurl/Benchmarks/Thresholds, swerf/Benchmarks/Thresholds -->
 
+### 5.4 Memory that goes back
+
+A server or a client with a thousand connections mostly has a thousand that are silent. What each of those keeps matters more than any copy. These figures are the process's footprint on an M1 Max.
+
+**Only touched pages count, and each counts whole.** Memory that was asked for and never written costs nothing. A buffer with 20 bytes in it costs a page, 16 KB on Apple silicon. A connection with TLS had 400 KB of buffers and cost 80 KB. So for small messages the size of the buffers hardly matters. What matters is how many separate ones a message passes through.
+
+**Freed memory often stays with the process.** `free` gives a block back to `malloc`, and on macOS `malloc` keeps it for later, large ones too. 300 clients that had each received one message of 1 MB held 1 MB each for good, though every buffer had been freed. Asking `malloc` to let go, with `malloc_zone_pressure_relief`, changed nothing.
+
+So above 256 KB a `ByteBuffer` doesn't use `malloc`:
+
+- It takes its pages from the kernel with `mmap`, and `munmap` gives them back. After such a message a client on the loop now holds 4 KB, not 1,054.
+- To grow, it first asks for the pages right after its own. If they're free, nothing is copied. Growing from 64 KB to 1 MB takes a third fewer cycles that way.
+- The price is a page fault for each page the first time it's touched, 45 µs for each megabyte. Grown to 1 MB and dropped over and over, such a buffer takes 1.8 times the cycles it took with `malloc`, and 2.8 times if it's copied to grow. So a large buffer that a loop needs again and again is kept, not made anew.
+- 256 KB and less stay with `malloc`. Those are the buffers that sockets are read into, made often and used again.
+- Tools that count `malloc` no longer see the large ones. A benchmark of what a WebSocket connection holds after a message of 1 MB now says 0 bytes, whatever it holds. The process's footprint does include them.
+
+Linux has the same problem in another form. glibc maps large blocks itself at first. Once one is freed, it raises its limit for mapping to that block's size, up to 32 MB, and takes the next ones from its heap. Memory freed there stays below anything that's still in use. After 256 buffers of 1 MB were freed, 175 MB stayed with the process. With pages of their own, 2 MB did.
+
+Growing is easier there. `mremap` moves the pages to other addresses if those after them are taken, so nothing is ever copied. In a Linux container on a Mac, growing to 8 MB took 1.5 ms, and 14.2 with `malloc`.
+
+**Giving back early lowers the peak.** Buffers for the handshake were first freed five seconds after it. That saved nothing: by then every connection had made its own. Freed when the handshake ends, they serve the next one, and that step alone took each of 300 idle connections from 49 KB to 17.
+
+**Buffers are lent.** One thread serves one connection at a time, so swurl's WebSocket loop lends a connection the buffers for TLS when it has something to read or send. They stay there until another connection needs them, and what still has bytes in it stays longer. The part that seals records had 49 KB of its own for bytes that wait. It makes them only when something has to wait, and a write that goes straight to the output never does. What a connection needed for a large message goes after five seconds without another.
+
+Compression has the same arrangement. A coder and a decoder for DEFLATE take 66 KB together. Connections that don't keep their history between messages share a few.
+
+**Lending has a price too.** In its first form the loop took the buffers back after every turn, and with 64 messages in flight each message took 12 to 14% more instructions than before. With TLS a turn took 10% more. The checks for allocations and memory passed all the same. Only running the old program against the new one showed it. Two changes were made:
+
+- The last connection keeps the buffers until it's another's turn. One that's heard again and again then gives and takes nothing.
+- A connection's place in memory is looked up once a turn. A message looks at its connection a dozen times, and finding it by its index each time cost as much as what was looked for. The places never move, so one lookup is enough.
+
+With both changes, a message with 64 in flight takes what it took before the memory work: 1,083 instructions and not 1,088 for a client, 1,247 and not 1,242 with TLS. A request over TLS on a kept connection still takes about 1,000 more, of 70,000 to 111,000, without a difference in time. WebTransport moves as much as before.
+
+**What only the handshake needs goes with it.** Keys on their way, the transcript, and the messages of a handshake used to be fields of the connection, so their room stayed for as long as the connection did. They're now in a block of memory of their own, which is freed when the handshake ends. The state of a TLS connection went from 7.8 KB to 1.9, and that of a QUIC connection from 24.8 to 10.6.
+
+A handshake has several ends, and only success and failure gave the memory back at first. One that was closed or cut off, or ended by an alert, kept 8 KB. Every way out frees it now, and each has its own test.
+
+Two things made the code slower at first, and were changed:
+
+- Properties that pass a call on to the block, with `_read` and `_modify`, allocate memory for themselves wherever the compiler doesn't inline them. A TLS 1.2 handshake went from 24 allocations to 30. What changes often is now reached through the block directly.
+- What is asked for every packet stays in the connection: the deadlines, the counts, and whether there are keys. With those for sending in the block, a megabyte sent took 0.5% more instructions.
+
+**A buffer without memory needs care.** `recv` into no room returns 0, which also means that the other end has finished. Doubling a capacity of 0 gives 0. So the room is made inside the call that uses it, and no caller has to remember. Positions have to go with the memory. A batch of datagrams kept its own from when it had eight slots, got two the next time, and wrote past the end.
+
+**Looking must not take memory.** After five silent seconds a QUIC connection gives up its buffers for datagrams. The next look for something to send took them again, and that set the timer anew, for a time already past. Each silent connection used a whole core.
+No test had been silent for five seconds, and none has to be: with the time set to 0, a test checks that a turn leaves nothing to come back for.
+
+**Empty buffers don't mean that nothing is owed.** A message has ten minutes to become whole, and the loop looked for peers with bytes waiting. A message whose first frame is empty leaves none, so it was never timed, though it could hold a decoder that was lent to it. Now the parser is asked whether a message is under way.
+
+**All connections together have a budget.** Limits for each connection don't bound a thousand of them. The WebSocket loops of a process share a budget, a sixteenth of the machine's memory unless the program says otherwise. Peers that hold more than 64 KB are counted. Over the budget, those that hold the most are closed first. With several loops, only one that holds more than
+its share does so, among its own peers. An earlier rule let whichever loop noticed first do it, and a loop with little lost its peers for another's.
+
+**What it comes to.** KB for each of 300 connections (100 for WebTransport), before and after all of this. Idle ones have echoed one message of 100 bytes. Then each echoes 1 MB.
+
+| Connection | Idle, before | Idle, now | After 1 MB, before | After 1 MB, now |
+|---|--:|--:|--:|--:|
+| Server on the loop | 4.5 | **1.4** | 15.9 | **7.0** |
+| Client on the loop | 6.1 | **3.4** | 1,054 | **4.2** |
+| Client on the loop, TLS | 68.8 | **9.9** | 1,292 | **80** |
+| Blocking client | 20.6 | 20.2 | 2,102 | 2,101 |
+| Blocking client, TLS | 81.3 | **58.9** | 192 | 172 |
+| Client for tasks | 21.2 | 20.9 | 2,109 | 3.2 held |
+| Client for tasks, TLS | 82.1 | **59.6** | 598 | 7.5 held |
+| WebTransport | 280 | **104** | | |
+
+"Held" is what `malloc` has in use for the program six seconds later. The process's footprint is larger, because `malloc` keeps pages that were freed. A buffer of more than 256 KB isn't in the count, since `malloc` doesn't know of it, so these two figures alone don't show that such buffers went back. A server's connection that compresses without history takes 2.1 KB idle and 8.9 after 1 MB.
+
+The blocking client gained least, and without TLS almost nothing. It has nobody to lend its buffers to, and its code runs only when it's called, so it can't notice that it has been silent for five seconds.
+
+These sizes are limits too, like allocations: a program measures each kind of connection against a list, and the numbers in the list may only go down.
+<!-- src: LESSONS.md "What a connection costs in memory, and hangs under load"; Bytes/Sources/Bytes/BufferMemory.swift (largestBlock, map, extend); WebSocketLoop.swift (spares, takeMemory/giveMemory, restingTime); WebSocketClient.swift rest(at:); BytesSockets DatagramBatch.swift makeRoom; WebSocketBudget; swurl/ARCHITECTURE.md "Memory is there while bytes are"; swurl/footprint.tsv; swurl/RESULTS.md "what a connection costs in memory"; HeapBlock.swift, SpareBuffers.swift, WebSocketDeflateCoders.swift; Bytes/Benchmarks/RESULTS.md "memory of connections, packed records, and what a handshake needs" -->
+
 ## 6. Sending a stream
 
 ### 6.1 Many pieces, one call
@@ -622,12 +701,17 @@ faster AES-GCM.) Packets allocate nothing.
 ### 9.2 Fewer acknowledgements
 
 By default a receiver acknowledges every second packet: for a fast download, tens of thousands of packets that carry nothing else. BytesQUIC counts how many arrive
-in a round trip and acknowledges after an eighth of them, between every 2nd and every 64th. Reordered packets, gaps, and the end of a stream are still
-acknowledged at once, because the sender needs to know.
+in a round trip and acknowledges after an eighth of them, between every 2nd and every 64th. Reordered packets and gaps are still
+acknowledged at once, because the sender needs to know. So is the end of a stream, unless the path is short.
 
 The same number sets how long to sleep. While a body streams, the socket wakes the program once about as many bytes are there as one
 acknowledgement covers (§4.2), or when an acknowledgement is due. For 160 downloads of 500 KB, that took `kevent` calls from 14,089
 to 1,207.
+
+**An early acknowledgement takes everything else along.** A program that has read a stream to its end may not come back for a while, and without an acknowledgement the server sends the end again. So the WebTransport client
+acknowledged every finished stream at once. With 100 streams at a time that made 28,000 `sendto` calls instead of 5,200, and cost a fifth of the rate. Each send took the few bytes that were waiting, which would have
+left together a little later. Now it sends only if an acknowledgement is owed, and only if a round trip takes 2 ms or more. On a shorter path the next thing sent comes soon and brings it along. The path is judged by its
+*least* round trip, because with much data on its way the average is long on loopback too.
 
 ### 9.3 Larger packets
 
@@ -768,8 +852,8 @@ processor time and not 37. For large bodies the threads win on the clock, becaus
 is empty again before the next connection's turn. Only a connection whose last frame isn't all there gets memory of its own, with room for exactly that frame, until the rest has come. Replies are queued, and each connection's go out in one
 `send` at the end of its turn.
 
-With 1,000 connections, an idle one takes 3.5 KB. Four Rust servers take 23 to 144, and uWebSockets, in C++, 0.3. A message of 16 bytes costs 7.2 µs of processor time and three calls when it comes alone (`kevent`, `recv`, `send`). A
-server that doesn't look at what it sends back takes 6.7. With 64 on their way at once it costs 139 ns and a twentieth of a call. That was on an M1 Max.
+With 1,000 connections, an idle one takes 1.1 KB in the comparison with other servers. It took 3.5 before the changes of [§5.4](#54-memory-that-goes-back). Four Rust servers take 23 to 144, and uWebSockets, in C++, 0.2 to 0.3. In the first run of that comparison, a message of 16 bytes cost 7.2 µs of processor time and three calls when it comes alone (`kevent`, `recv`, `send`). A
+server that doesn't look at what it sends back took 6.7. With 64 on their way at once it cost 139 ns and a twentieth of a call. That was on an M1 Max.
 [HTTPBytes](../HTTPBytes/WRITEUP.md#over-sockets-in-swurl) compares it with seven others.
 <!-- src: WebSocketComparison/RESULTS.md "Servers", "Idle"; swurl/Sources/SwurlCore/WebSockets/WebSocketLoop.swift (hear, keep, flushWaiting, WebSocketLoopOptions.receiveByteCount) -->
 
@@ -832,12 +916,14 @@ These figures are WebTransport's, on an M1 Max. Each before and after belong tog
   closed at once. A socket that is ready and that nobody takes would wake every later `poll`.
 - **QUIC and TCP race too**, since some networks drop UDP. QUIC starts first and TCP a moment later. TCP is used if it connects before any server has answered over QUIC.
 - **After the race the socket blocks again**, unless there's a deadline, so that a response costs no `poll`: `recv` itself sleeps until something comes. While they race, the sockets don't block, and one `poll` waits for all of them to become writable.
+- **For tasks, a WebSocket or WebTransport connection is made on a thread of its own, and cancelling ends it.** The thread uses the same calls as the blocking client, and they wait, which a task's thread shouldn't. A cancelled task goes on at once. The thread has to be told, because it may be asleep in the kernel. While addresses are tried, its `poll` also watches a pipe,
+  and closing the pipe's other end wakes it. The thread makes that pipe only when it first polls. If the task was cancelled just before, the pipe is made already closed, or the news would be lost and the thread would wait for ever. Once a connection is chosen, `shutdown` on its socket ends whatever call waits for it. Only a name being looked up can't be cut short.
 - **A kept connection is looked at before it's used again**: one `recv` with `MSG_PEEK`, which should find nothing. A byte there would be taken for the next
   answer.
 - **Sessions are resumed.** A TLS ticket from an earlier connection saves the certificate and its check, and with early data also a round trip.
 - **A chain of certificates is checked once.** Where a server gives no tickets, swurl remembers for five minutes that a chain was good: for the same host, with every byte the same. 500 connections one after another took 798 million instructions, not 1,070 (M1 Max).
   That the server has the certificate's private key is checked every time.
-<!-- src: swurl/Sources/SwurlCore/ConnectionRace.swift; BytesSockets/NameLookup.swift; swurl/ARCHITECTURE.md; HTTPBytes/WRITEUP.md "Racing QUIC and TCP", "Resumed TLS sessions and early data" -->
+<!-- src: swurl/Sources/SwurlCore/ConnectionRace.swift; BytesSockets/NameLookup.swift; swurl/Sources/SwurlCore/WebSockets/ThreadedHandshake.swift; swurl/ARCHITECTURE.md; HTTPBytes/WRITEUP.md "Racing QUIC and TCP", "Resumed TLS sessions and early data" -->
 
 ## 12. What the programs measure
 
@@ -872,7 +958,7 @@ in a run of its own whose figures don't compare with the table's.
 ### 12.2 swurl
 
 The comparison with curl, libcurl, URLSession, and AsyncHTTPClient, in processor time, instructions, and wall time, is in
-[HTTPBytes](../HTTPBytes/WRITEUP.md#in-one-process-against-libcurl-urlsession-and-asynchttpclient). So is one [with Rust's clients](../HTTPBytes/WRITEUP.md#against-rusts-clients): over HTTP/3, swurl needs between a sixth and three quarters
+[HTTPBytes](../HTTPBytes/WRITEUP.md#in-one-process-against-libcurl-urlsession-and-asynchttpclient). So is one [with Rust's clients](../HTTPBytes/WRITEUP.md#against-rusts-clients): over HTTP/3, swurl needs between a seventh and three quarters
 of the instructions of hyperium's `h3`.
 
 ### 12.3 swing against ping
@@ -910,6 +996,7 @@ Each of these cost us a bug or a wrong measurement.
 - A UDP socket that isn't connected gets its datagrams far more slowly on loopback: about 25,000 of 1,452 bytes a second on an M1 Max, and 309,000 if it's connected to the sender. `connect` itself takes 32 µs when calls follow each other, and 345 when they're far apart.
   So a client gains from a connected socket of its own for each session, once data moves. In our WebTransport comparison swurl, which does that, also opened fewer sessions a second than a client with one socket for all. Whether the sockets are the reason isn't traced.
 - A UDP socket that was shut down gives no error to who reads it: `recvmsg_x` returns 0 datagrams, at once and for ever, and `poll` says that it's readable. So 0 without an error is the end. Before swurl took it for that, a cancelled connection used a whole core for 30 seconds.
+- "Nothing left to send" has to be asked of every layer that can hold bytes. The last TLS record of a batch hadn't fitted and stayed with the code that seals records. The connection looked only at its own queue, found it empty, and the record waited until something else was sent.
 - A send that fails doesn't end the receiving. What has come already can still be read, and the reason why the server closed is often in it. The end is told once nothing is left to read.
 - What a process is charged isn't what the machine did. On loopback a thread in the kernel moves the packets, and neither program's time includes it.
 
@@ -935,6 +1022,7 @@ Each of these cost us a bug or a wrong measurement.
 - **Against the real program.** swerf and iperf3 talk to each other in both roles; swing's output is compared with ping's line by line; swurl and curl
   run about a thousand command lines against one scripted server.
 - **Against other implementations**: nginx, Caddy, OpenSSL, and servers on the internet.
+- **A test that hangs one time in eight is a finding.** Three faults showed only as tests that failed now and then on a busy machine. The tests are run 40 times, eight at once, and whoever waits says what for, but only after a few seconds: printing at once hid the fault.
 - **Counts as limits.** Allocations and instructions are recorded, and a change that raises them fails.
 - **Fuzzing once under AddressSanitizer.** Millions of mutated QUIC packets had passed over an 8 MB over-read, because the bytes it read were mapped.
 <!-- src: HTTPBytes/WRITEUP.md "The client connections, QUIC, and swurl"; swerf, swing ARCHITECTURE.md; BytesQUICTests SendingSimulationTests.swift; LESSONS.md "One session for many tasks" -->

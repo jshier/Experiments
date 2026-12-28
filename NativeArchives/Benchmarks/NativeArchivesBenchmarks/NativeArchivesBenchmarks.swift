@@ -92,7 +92,7 @@ extension ArchiveTree {
 }
 
 let benchmarks: @Sendable () -> Void = {
-    let metrics: [BenchmarkMetric] = [.wallClock, .instructions, .mallocCountTotal, .throughput]
+    let metrics: [BenchmarkMetric] = [.wallClock, .instructions, .cycles, .mallocCountTotal, .throughput]
     let zeroMallocs: [BenchmarkMetric: BenchmarkThresholds] = [.mallocCountTotal: BenchmarkThresholds(absolute: [.p90: 0])]
     func configuration(iterations: Int, zero: Bool = false) -> Benchmark.Configuration {
         .init(

@@ -100,7 +100,7 @@ public final class OtherHashContest: @unchecked Sendable {
 
     func boringSSL() {
         switch algorithm {
-        case .md5: _ = CCryptoBoringSSL_MD5(message.typed, size, output.typed)
+        case .md5: _ = MD5(message.typed, size, output.typed)
         default: preconditionFailure("BoringSSL's Keccak is internal")
         }
     }

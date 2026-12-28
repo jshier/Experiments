@@ -113,13 +113,13 @@ import Testing
 
     static func limbs(_ value: some ModularArithmetic) -> [UInt64] {
         var limbs: [UInt64] = []
-        value.appendMontgomeryLimbs(to: &limbs)
+        value.appendStoredLimbs(to: &limbs)
         return limbs
     }
 
     static func make<F: ModularArithmetic>(_: F.Type, _ limbs: [UInt64]) -> F {
         // Unsafe: `F.limbCount` limbs (the arrays here have exactly that many), read inside the closure.
-        limbs.withUnsafeBufferPointer { unsafe F(montgomeryLimbs: $0.baseAddress!) }
+        limbs.withUnsafeBufferPointer { unsafe F(storedLimbs: $0.baseAddress!) }
     }
 
     /// F's product and square against `Reference` on every pair of `values`, and a·a⁻¹ = 1 for the nonzero ones.
@@ -145,8 +145,75 @@ import Testing
     @Test func p256OrderGeneric() { Self.check(Residue<4, P256OrderModulus>.self, P256OrderModulus.self, random: 16, seed: 0x16_0256) }
     @Test func p256Field() { Self.check(P256Field.self, P256FieldModulus.self, random: 16, seed: 0x16_0257) }
     @Test func p256FieldGeneric() { Self.check(Residue<4, P256FieldModulus>.self, P256FieldModulus.self, random: 16, seed: 0x16_0257) }
-    @Test func p384Field() { Self.check(Residue<6, P384FieldModulus>.self, P384FieldModulus.self, random: 8, seed: 0x16_0384) }
-    @Test func p384Order() { Self.check(Residue<6, P384OrderModulus>.self, P384OrderModulus.self, random: 8, seed: 0x16_0385) }
+    @Test func p384Field() { Self.checkP384Field(random: 8, step: 4, seed: 0x16_0384) }
+
+    /// `P384Field`, which holds values and not their Montgomery form: its product and square against `Reference` on every `step`th pair, another set for each
+    /// left side, and a·a⁻¹ = 1. (`Model`, which divides a bit at a time, checks the reduction alone: ``checkP384Reduction(random:seed:)``.)
+    static func checkP384Field(random: Int, step: Int = 1, seed: UInt64) {
+        let p = (0..<6).map { P384FieldModulus.modulus[$0] }
+        let rSquared = (0..<6).map { P384FieldModulus.rSquared[$0] }
+        /// ab mod p: abR⁻¹, and that times R², by R⁻¹ again.
+        func expected(_ a: [UInt64], _ b: [UInt64]) -> [UInt64] {
+            let reduced = Reference.product(a, b, modulus: p, negativeInverse: P384FieldModulus.negativeInverse)
+            return Reference.product(reduced, rSquared, modulus: p, negativeInverse: P384FieldModulus.negativeInverse)
+        }
+        let values = values(modulus: p, random: random, seed: seed)
+        for (index, a) in values.enumerated() {
+            let fa = make(P384Field.self, a)
+            #expect(limbs(fa.squared) == expected(a, a), "\(a)²")
+            if fa.zeroMask == 0 {
+                #expect(limbs(fa * fa.inverted) == [1, 0, 0, 0, 0, 0], "\(a)·\(a)⁻¹")
+            }
+            for other in stride(from: index % step, to: values.count, by: step) {
+                let b = values[other]
+                #expect(limbs(fa * make(P384Field.self, b)) == expected(a, b), "\(a) × \(b)")
+            }
+        }
+        #expect(values.count > 100, "\(values.count) values")
+    }
+
+    /// `P384Field`'s reduction of any 768 bits, products or not, against `Model`: words of zeros, ones, and halves of them in every place,
+    /// where its chains' carries and borrows run far, what's just around multiples of p, and random words.
+    static func checkP384Reduction(random: Int, seed: UInt64) {
+        let p = (0..<6).map { P384FieldModulus.modulus[$0] }
+        let edges: [UInt64] = [0, 1, .max, .max - 1, 1 << 63, 1 << 32, 0xFFFF_FFFF, 0xFFFF_FFFF_0000_0000]
+        var generator = SplitMix64(seed: seed)
+        var inputs: [[UInt64]] = edges.map { [UInt64](repeating: $0, count: 12) }
+        for edge in edges {
+            for index in 0..<12 {
+                var alone = [UInt64](repeating: 0, count: 12), hole = [UInt64](repeating: .max, count: 12)
+                alone[index] = edge
+                hole[index] = edge
+                inputs += [alone, hole]
+            }
+        }
+        // k·p and its neighbours, for k of ones, of one bit, and random.
+        for k in [[1, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 1 << 63], [UInt64](repeating: .max, count: 6), p, (0..<6).map { _ in generator.next() }] {
+            let multiple = Model.product(p, k)
+            var above = multiple, below = multiple
+            above[0] &+= 1
+            below[0] &-= 1
+            inputs += [multiple, above, below]
+        }
+        for index in 0..<random {
+            // Half of them all random, half with edges among the words.
+            inputs.append((0..<12).map { _ in
+                index % 2 == 0 || generator.next() & 1 == 0 ? generator.next() : edges[Int(generator.next() % UInt64(edges.count))]
+            })
+        }
+        for input in inputs {
+            var words = InlineArray<12, UInt64>(repeating: 0)
+            for index in 0..<12 {
+                words[index] = input[index]
+            }
+            #expect(limbs(P384Field.reducing(words)) == Model.reduce(input, p), "\(input)")
+        }
+    }
+
+    @Test func p384Reduction() { Self.checkP384Reduction(random: 500, seed: 0x16_1384) }
+
+    @Test func p384FieldGeneric() { Self.check(Residue<6, P384FieldModulus>.self, P384FieldModulus.self, random: 8, seed: 0x16_0384) }
+    @Test func p384Order() { Self.check(P384Scalar.self, P384OrderModulus.self, random: 8, seed: 0x16_0385) }
 
     /// Plain big-integer arithmetic, independent of any Montgomery code: a product of r against the model holds when
     /// r < m and r·R ≡ a·b (mod m), with both sides reduced by shift and subtract.
@@ -241,7 +308,7 @@ import Testing
             let a = operands[attempt % operands.count]
             let factors = (0..<F.limbCount).map { _ -> UInt64 in
                 if attempt % 4 == 0 { return edges[(attempt / 4) % edges.count] }
-                return generator.next() & 1 == 0 ? edges[Int(generator.next() % 4)] : generator.next()
+                return generator.next() & 1 == 0 ? edges[Int(generator.next() % UInt64(edges.count))] : generator.next()
             }
             attempt += 1
             guard let b = Model.forcingFactors(factors, a: a, modulus: m, negativeInverse: M.negativeInverse) else { continue }
@@ -258,7 +325,7 @@ import Testing
         case 1: Self.checkForcedRows(Residue<4, P256OrderModulus>.self, P256OrderModulus.self, count: 48, random: 0, seed: 0x16_1001)
         case 2: Self.checkForcedRows(P256Field.self, P256FieldModulus.self, count: 96, random: 0, seed: 0x16_1002)
         case 3: Self.checkForcedRows(Residue<6, P384FieldModulus>.self, P384FieldModulus.self, count: 48, random: 0, seed: 0x16_1003)
-        default: Self.checkForcedRows(Residue<6, P384OrderModulus>.self, P384OrderModulus.self, count: 48, random: 0, seed: 0x16_1004)
+        default: Self.checkForcedRows(P384Scalar.self, P384OrderModulus.self, count: 48, random: 0, seed: 0x16_1004)
         }
     }
 
@@ -271,29 +338,76 @@ import Testing
         #expect(!Model.isProduct([r[0] ^ 1] + r.dropFirst(), of: a, b, modulus: m))
     }
 
-    /// P256Scalar's other operations against the generic order type, limb for limb.
-    @Test func p256OrderMatchesGeneric() {
-        typealias Generic = Residue<4, P256OrderModulus>
-        let m = (0..<4).map { P256OrderModulus.modulus[$0] }
-        let values = Self.values(modulus: m, random: 8, seed: 0x16_0258)
+    /// F's other operations against the generic type's, limb for limb. (Sums and differences are the same in Montgomery's form as without it; with
+    /// `sameForm` false, F holds the values themselves.)
+    static func checkOperations<F: ModularArithmetic, Generic: ModularArithmetic, M: MontgomeryModulus>(
+        _: F.Type, _: Generic.Type, _: M.Type, sameForm: Bool = true, seed: UInt64
+    ) {
+        let m = (0..<F.limbCount).map { M.modulus[$0] }
+        let values = values(modulus: m, random: 8, seed: seed)
         for a in values {
-            let sa = Self.make(P256Scalar.self, a), ga = Self.make(Generic.self, a)
-            #expect(Self.limbs(sa.negated) == Self.limbs(ga.negated), "−\(a)")
-            #expect(Self.limbs(sa.inverted) == Self.limbs(ga.inverted), "\(a)⁻¹")
-            #expect(sa.canonicalWords == ga.canonicalWords, "\(a) canonical")
+            let fa = make(F.self, a), ga = make(Generic.self, a)
+            #expect(limbs(fa.negated) == limbs(ga.negated), "−\(a)")
+            #expect(limbs(fa.doubled) == limbs(ga.doubled), "2·\(a)")
+            if sameForm {
+                #expect(fa.canonicalWords == ga.canonicalWords, "\(a) canonical")
+                #expect(fa.isOdd == ga.isOdd, "\(a) parity")
+            } else {
+                #expect((0..<F.limbCount).map { fa.canonicalWords[$0] } == a, "\(a) canonical")
+                #expect(fa.isOdd == (a[0] & 1 == 1), "\(a) parity")
+            }
             for b in values {
-                let sb = Self.make(P256Scalar.self, b), gb = Self.make(Generic.self, b)
-                #expect(Self.limbs(sa + sb) == Self.limbs(ga + gb), "\(a) + \(b)")
-                #expect(Self.limbs(sa - sb) == Self.limbs(ga - gb), "\(a) − \(b)")
+                let fb = make(F.self, b), gb = make(Generic.self, b)
+                #expect(limbs(fa + fb) == limbs(ga + gb), "\(a) + \(b)")
+                #expect(limbs(fa - fb) == limbs(ga - gb), "\(a) − \(b)")
             }
         }
+    }
+
+    @Test func p256OrderMatchesGeneric() {
+        typealias Generic = Residue<4, P256OrderModulus>
+        Self.checkOperations(P256Scalar.self, Generic.self, P256OrderModulus.self, seed: 0x16_0258)
+        for a in Self.values(modulus: (0..<4).map { P256OrderModulus.modulus[$0] }, random: 8, seed: 0x16_0258) {
+            #expect(Self.limbs(Self.make(P256Scalar.self, a).inverted) == Self.limbs(Self.make(Generic.self, a).inverted), "\(a)⁻¹")
+        }
+    }
+
+    @Test func p384FieldMatchesGeneric() {
+        Self.checkOperations(P384Field.self, Residue<6, P384FieldModulus>.self, P384FieldModulus.self, sameForm: false, seed: 0x16_0386)
+    }
+
+    /// Reading: the last value below p, p itself, and what's above it, which only `reducingBigEndian` takes; and writing what was read.
+    @Test func p384FieldReadsAndWrites() {
+        let p = (0..<6).map { P384FieldModulus.modulus[$0] }
+        func bytes(_ words: [UInt64]) -> [UInt8] { words.reversed().flatMap { word in (0..<8).map { UInt8(truncatingIfNeeded: word >> UInt64(56 - 8 * $0)) } } }
+        for value in Self.values(modulus: p, random: 8, seed: 0x16_0388) {
+            let read = P384Field(bigEndian: bytes(value).span.bytes)
+            #expect(read.map { Self.limbs($0) } == value)
+            var written = [UInt8](repeating: 0, count: 50)
+            var output = written.mutableBytes
+            read?.write(bigEndianTo: &output, at: 1)
+            #expect(written == [0] + bytes(value) + [0])
+        }
+        for excess: UInt64 in [0, 1, 2, 0xFFFF_FFFF, 1 << 63] {
+            let above = [p[0] &+ excess, p[1] &+ (p[0] > UInt64.max - excess ? 1 : 0)] + p[2...]
+            #expect(P384Field(bigEndian: bytes(above).span.bytes) == nil)
+            #expect(Self.limbs(P384Field(reducingBigEndian: bytes(above).span.bytes)) == [excess, 0, 0, 0, 0, 0])
+        }
+        let ones = [UInt8](repeating: 0xFF, count: 48)
+        #expect(P384Field(bigEndian: ones.span.bytes) == nil)
+        #expect(Self.limbs(P384Field(reducingBigEndian: ones.span.bytes)) == Model.reduce([UInt64](repeating: .max, count: 6), p))
+        #expect(P384Field(bigEndian: [UInt8](repeating: 0, count: 47).span.bytes) == nil)
+    }
+
+    @Test func p384OrderMatchesGeneric() {
+        Self.checkOperations(P384Scalar.self, Residue<6, P384OrderModulus>.self, P384OrderModulus.self, seed: 0x16_0387)
     }
 }
 
 /// ``ECMontgomeryTests``' checks at sweep sizes: every pair of 200 more random values against `Reference`, and 20,000
 /// forced-row products per modulus against `Model`.
 @Suite(.bulk) struct ECMontgomeryBulkTests {
-    @Test(arguments: 0..<5) func sweep(modulus: Int) {
+    @Test(arguments: 0..<6) func sweep(modulus: Int) {
         switch modulus {
         case 0:
             ECMontgomeryTests.check(P256Scalar.self, P256OrderModulus.self, random: 200, seed: 0x16_2000)
@@ -307,9 +421,12 @@ import Testing
         case 3:
             ECMontgomeryTests.check(Residue<6, P384FieldModulus>.self, P384FieldModulus.self, random: 200, seed: 0x16_2003)
             ECMontgomeryTests.checkForcedRows(Residue<6, P384FieldModulus>.self, P384FieldModulus.self, count: 20000, random: 2000, seed: 0x16_2003)
+        case 4:
+            ECMontgomeryTests.checkP384Field(random: 200, seed: 0x16_2003)
+            ECMontgomeryTests.checkP384Reduction(random: 200_000, seed: 0x16_2003)
         default:
-            ECMontgomeryTests.check(Residue<6, P384OrderModulus>.self, P384OrderModulus.self, random: 200, seed: 0x16_2004)
-            ECMontgomeryTests.checkForcedRows(Residue<6, P384OrderModulus>.self, P384OrderModulus.self, count: 20000, random: 2000, seed: 0x16_2004)
+            ECMontgomeryTests.check(P384Scalar.self, P384OrderModulus.self, random: 200, seed: 0x16_2004)
+            ECMontgomeryTests.checkForcedRows(P384Scalar.self, P384OrderModulus.self, count: 20000, random: 2000, seed: 0x16_2004)
         }
     }
 }

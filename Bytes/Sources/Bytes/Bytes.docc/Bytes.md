@@ -245,6 +245,7 @@ helpers on `FixedWidthInteger`: `[bit:]`, `[bits:]`, `[Bits<N>.self, at:]`, `bit
 ### Buffers and copies
 
 - ``ByteBuffer``
+- ``SpareBuffers``
 - ``RawStorage``
 - ``LentBytes``
 - ``LentMutableSpan``

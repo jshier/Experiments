@@ -70,7 +70,7 @@ let benchmarks: @Sendable () -> Void = {
     // Iterations take from 1 µs (a 352-byte ELF header) to 190 ms (the example's LZ4 decoder on swift-help):
     // 100 samples or a second, whichever comes first (the slowest few get 5–25, as they did with 1,000 allowed).
     Benchmark.defaultConfiguration = .init(
-        metrics: [.wallClock, .instructions, .mallocCountTotal, .throughput],
+        metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal, .throughput],
         warmupIterations: 3,
         scalingFactor: .one,
         maxDuration: .seconds(1),
@@ -79,7 +79,7 @@ let benchmarks: @Sendable () -> Void = {
 
     // MARK: Zip central directory (2,000 entries, ~170 KB): our parser, ported
 
-    let prepareDirectory: () async throws -> Void = { _ = directoryFixture.value }
+    let prepareDirectory: @Sendable () async throws -> Void = { _ = directoryFixture.value }
     Benchmark("Zip directory: Bytes", closure: { benchmark in
         let directory = directoryFixture.value
         for _ in benchmark.scaledIterations {
@@ -121,7 +121,7 @@ let benchmarks: @Sendable () -> Void = {
 
     // MARK: Integers (768 KB of big-endian values)
 
-    let prepareIntegers: () async throws -> Void = { _ = integersFixture.value }
+    let prepareIntegers: @Sendable () async throws -> Void = { _ = integersFixture.value }
     Benchmark("UInt32 big-endian, per value: Bytes", closure: { benchmark in
         let integers = integersFixture.value
         for _ in benchmark.scaledIterations {
@@ -181,7 +181,7 @@ let benchmarks: @Sendable () -> Void = {
 
     for file in ["antelope.qoi", "tricolor.qoi"] {
         let fixture = lazyFile(file)
-        let prepare: () async throws -> Void = { _ = fixture.value }
+        let prepare: @Sendable () async throws -> Void = { _ = fixture.value }
         Benchmark("QOI \(file): swift-binary-parsing example", closure: { benchmark in
             let data = fixture.value
             for _ in benchmark.scaledIterations {
@@ -213,7 +213,7 @@ let benchmarks: @Sendable () -> Void = {
 
     for file in ["swift-help.lz4", "tricolor.qoi.lz4"] {
         let fixture = lazyFile(file)
-        let prepare: () async throws -> Void = { _ = fixture.value }
+        let prepare: @Sendable () async throws -> Void = { _ = fixture.value }
         Benchmark("LZ4 \(file): swift-binary-parsing example", closure: { benchmark in
             let data = fixture.value
             for _ in benchmark.scaledIterations {

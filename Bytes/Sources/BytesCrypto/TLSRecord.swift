@@ -240,10 +240,12 @@ package struct TLSRecordProtection: Sendable, BitwiseCopyable {
 /// sending a KeyUpdate first. Failures throw ``BytesError``.
 public struct TLSRecordSealer: ~Copyable, Sendable {
     var protection: SecretCell<TLSRecordProtection>
+    // Two buffers without memory until something waits in them: who flushes what it has into enough room never needs them. (Each is filled from empty and
+    // emptied whole, or delivered to the end, so neither compacts.)
     /// Plaintext waiting to fill a record.
-    var plaintext: ByteBuffer
+    var plaintext = ByteBuffer(capacity: 0, compactingBelow: 0)
     /// Sealed records waiting for room in the output: up to a KeyUpdate and a full record.
-    var sealed: ByteBuffer
+    var sealed = ByteBuffer(capacity: 0, compactingBelow: 0)
     /// Zeros added to each record (RFC 8446, 5.4).
     package var padding: Int = 0
     /// The alert to send for the last failure, if any.
@@ -273,10 +275,20 @@ public struct TLSRecordSealer: ~Copyable, Sendable {
 
     init(protection: TLSRecordProtection) {
         self.protection = SecretCell(protection)
-        // Each is filled from empty and emptied whole (or delivered to the end), so neither compacts.
-        plaintext = ByteBuffer(capacity: TLSRecord.maximumPlaintext, compactingBelow: 0)
-        sealed = ByteBuffer(capacity: 2 &* TLSRecord.size(content: TLSRecord.maximumPlaintext, padding: 0) &+ 256, compactingBelow: 0)
     }
+
+    private static var sealedByteCount: Int { 2 &* TLSRecord.size(content: TLSRecord.maximumPlaintext, padding: 0) &+ 256 }
+
+    /// Frees the buffers nothing waits in: for a connection that may be idle for long. They come back when they're needed.
+    ///
+    /// They have what was sent, as plaintext and sealed, and no keys. Like all of a stream's bytes it isn't cleared.
+    public mutating func releaseMemory() {
+        if plaintext.isEmpty, plaintext.capacity > 0 { plaintext = ByteBuffer(capacity: 0, compactingBelow: 0) }
+        if sealed.isEmpty, sealed.capacity > 0 { sealed = ByteBuffer(capacity: 0, compactingBelow: 0) }
+    }
+
+    /// The bytes its buffers take: for tests.
+    package var bufferByteCount: Int { plaintext.capacity &+ sealed.capacity }
 
     /// The next record's sequence number.
     public var sequence: UInt64 { protection.value.sequence }
@@ -309,6 +321,7 @@ public struct TLSRecordSealer: ~Copyable, Sendable {
 
     /// Seals `content` into ``sealed``, updating the keys first if they're at their limit.
     mutating func sealRecord(_ content: RawSpan, type: TLSContentType) throws(TLSAlert) {
+        sealed.reserveCapacity(Self.sealedByteCount)
         if protection.value.needsKeyUpdate {
             guard protection.value.secret != nil else { alert = .internalError; throw .internalError }
             let message = TLSRecord.keyUpdate(requested: false)
@@ -333,6 +346,7 @@ public struct TLSRecordSealer: ~Copyable, Sendable {
 
     /// Seals the buffered plaintext into ``sealed``.
     mutating func sealBuffered() throws(TLSAlert) {
+        sealed.reserveCapacity(Self.sealedByteCount)
         if protection.value.needsKeyUpdate {
             guard protection.value.secret != nil else { alert = .internalError; throw .internalError }
             let message = TLSRecord.keyUpdate(requested: false)
@@ -415,6 +429,7 @@ extension TLSRecordSealer: ResettableByteTransform {
                         produced &+= size
                         continue
                     }
+                    plaintext.reserveCapacity(TLSRecord.maximumPlaintext)
                     let take = min(available, plaintext.freeCapacity &- padding)
                     plaintext.append(copying: input.extracting(consumed..<(consumed &+ take)))
                     consumed &+= take

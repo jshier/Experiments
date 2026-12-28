@@ -38,15 +38,13 @@ package struct QUICStream: ~Copyable {
         case done
     }
 
+    // There are as many as the program and the server like, so they're packed: 8-byte ones first, small ones behind those that end within a word. (`LayoutTests`)
+
     let id: UInt64
 
-    var sendState: SendState
     var send: SendBuffer
     /// The peer's limit.
     var sendLimit: UInt64
-    /// Whether the end is to be sent, or sent again.
-    var isEndPending = false
-    var isEndAcknowledged = false
     var resetCode: UInt64 = 0
     /// The final size a reset says.
     var resetSize: UInt64 = 0
@@ -54,25 +52,31 @@ package struct QUICStream: ~Copyable {
     var reliableSize: UInt64 = 0
     /// How much any reset leaves to arrive, where the server can be told so.
     var keptSize: UInt64 = 0
-    /// Whether a reset is to be sent, or sent again.
-    var isResetPending = false
-    /// Whether the last one, with `reliableSize`, arrived.
-    var isResetAcknowledged = false
     /// The limit last reported as in the way.
     var blockedLimit = UInt64.max
-    /// Whether a write was cut short, and an event is owed when there's room.
-    var wantsRoom = false
 
-    var receiveState: ReceiveState
-    var receive = ReceiveBuffer()
     /// The limit the peer was told.
     var receiveLimit: UInt64
-    var isLimitPending = false
-    var finalSize: UInt64?
     /// The peer's reset: its code, and how much is given to the reader before it's told.
     var peerResetCode: UInt64 = 0
     var peerReliableSize: UInt64 = 0
     var stopCode: UInt64 = 0
+    var receive = ReceiveBuffer()
+
+    var sendState: SendState
+    /// Whether the end is to be sent, or sent again.
+    var isEndPending = false
+    var isEndAcknowledged = false
+    /// Whether a reset is to be sent, or sent again.
+    var isResetPending = false
+    /// Whether the last one, with `reliableSize`, arrived.
+    var isResetAcknowledged = false
+    /// Whether a write was cut short, and an event is owed when there's room.
+    var wantsRoom = false
+    var receiveState: ReceiveState
+
+    var finalSize: UInt64?
+    var isLimitPending = false
     var isStopPending = false
     var isReadableQueued = false
     /// Whether the event for the end or the reset was taken.

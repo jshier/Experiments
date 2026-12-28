@@ -13,14 +13,14 @@
 #
 # The portable builds run only the rows in Benchmarks/portable-subset.txt (one --filter per line: what the
 # builds change) unless given a --filter of their own; `--filter '.*'` runs every row.
-# Plain `swift package --disable-sandbox benchmark` is the optimized build.
+# The benchmarks are a package of their own, in Benchmarks: `swift package --disable-sandbox benchmark` there is the optimized build.
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/Benchmarks"
 
 build=optimized
 case "${1:-}" in
 optimized | portable | portable-no-c) build=$1; shift ;;
--h | --help) sed -n '2,16p' "${0##*/}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+-h | --help) sed -n '2,16p' "../${0##*/}" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 
 case $build in
@@ -46,7 +46,7 @@ if [ "$build" != optimized ]; then
         while IFS= read -r line || [ -n "$line" ]; do
             case $line in '' | '#'*) continue ;; esac
             filters+=(--filter "$line")
-        done < Benchmarks/portable-subset.txt
+        done < portable-subset.txt
     fi
 fi
 

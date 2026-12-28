@@ -40,30 +40,31 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         case failed
     }
 
-    var handshake: TLSClientHandshake
-    /// Opens the server's handshake records, from ServerHello to its Finished.
-    var handshakeOpener = SecretCell<TLSRecordProtection?>(nil)
+    // (In this order they take the least room: those aligned to 16 bytes first, and the small ones where one of those ends.)
+    var opener: TLSRecordOpener?
+    /// Whether the compatibility mode's change_cipher_spec was sent (RFC 8446, D.4): once.
+    var sentChangeCipherSpec = false
+    /// A KeyUpdate answering the peer's waits to be written: one answers any number of requests (RFC 8446, 4.6.3).
+    var keyUpdatePending = false
+    var failure: TLSClientError?
+    var isPeerClosed = false
+    var isWriteClosed = false
+    var sealer: TLSRecordSealer?
     /// Room for one handshake record's plaintext, while there's a handshake.
     var scratch: [UInt8] = []
-    var opener: TLSRecordOpener?
-    var sealer: TLSRecordSealer?
-    /// TLS 1.2's records, if the server chose that version.
-    var records12 = TLS12Records()
+    /// What protects the handshake's records: nothing any more once it's over.
+    var handshakeRecords = HeapBlock(TLSHandshakeRecords())
+    /// TLS 1.2's records, if the server chose that version, from this side's ChangeCipherSpec on.
+    var records12 = HeapBlock<TLS12Records>()
+    /// The warnings a server of TLS 1.2 sent during the handshake.
+    var warningCount = 0
+    var handshake: TLSClientHandshake
     /// Records of the handshake not written yet, from `pendingOffset`.
     var pending: [UInt8] = []
     var pendingOffset = 0
     /// The change_cipher_specs received and dropped.
     var ignoredRecordCount = 0
-    /// Whether the compatibility mode's change_cipher_spec was sent (RFC 8446, D.4): once.
-    var sentChangeCipherSpec = false
-    /// A KeyUpdate answering the peer's waits to be written: one answers any number of requests (RFC 8446, 4.6.3).
-    var keyUpdatePending = false
-    /// What sealed the early data, until its end is sent, and how much there was.
-    var earlyProtection = SecretCell<TLSRecordProtection?>(nil)
     var sentEarlyDataByteCount = 0
-    var failure: TLSClientError?
-    var isPeerClosed = false
-    var isWriteClosed = false
     /// The records a key may protect; the suite's own limit unless testing.
     var recordLimit: UInt64?
     /// (The last: after everything that has keys.)
@@ -116,6 +117,8 @@ public struct TLSClientConnection: ~Copyable, Sendable {
     public func secret(_ level: TLSEncryptionLevel, _ sender: TLSSender) -> TLSSecret? { handshake.secret(level, sender) }
     /// The ClientHello's random: how a key log names the connection.
     public var clientRandom: InlineArray<32, UInt8> { handshake.clientRandom }
+    /// Whether data flows, in TLS 1.2.
+    var isConnected12: Bool { records12.isEmpty ? false : records12.value.opener != nil }
     /// Whether ``write(_:into:)`` has something to write without being given any data.
     public var hasPendingOutput: Bool { pendingOffset < pending.count ? true : sealer.hasSealedRecords }
     /// The room ``receive(_:into:)`` needs in its output to open any record, and so to be sure to make progress.
@@ -167,11 +170,11 @@ public struct TLSClientConnection: ~Copyable, Sendable {
     public mutating func receive(_ input: RawSpan, into output: inout OutputRawSpan) throws(TLSClientError) -> TransformProgress {
         if let failure { throw failure }
         guard opener == nil else { return try receiveData(input, into: &output) }
-        guard records12.opener == nil else { return try receiveData12(input, into: &output) }
+        guard !isConnected12 else { return try receiveData12(input, into: &output) }
         do throws(TLSClientError) {
             let consumed = try erasingDeadStack(depth: handshakeStackDepth) { () throws(TLSClientError) in try receiveHandshakeRecords(input) }
             let rest = input.extracting(droppingFirst: consumed)
-            guard opener != nil || records12.opener != nil else { return TransformProgress(consumed: consumed, produced: 0, status: .needsInput) }
+            guard opener != nil || isConnected12 else { return TransformProgress(consumed: consumed, produced: 0, status: .needsInput) }
             let progress = try opener != nil ? receiveData(rest, into: &output) : receiveData12(rest, into: &output)
             return TransformProgress(consumed: consumed &+ progress.consumed, produced: progress.produced, status: progress.status)
         } catch {
@@ -212,7 +215,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         let type = header.type, length = header.byteCount
         let isProtected = type == .applicationData
         guard length <= (isProtected ? TLSRecord.maximumPlaintext &+ 256 : TLSRecord.maximumPlaintext) else { throw .failed(.recordOverflow) }
-        guard isProtected == (handshakeOpener.value != nil) || type == .changeCipherSpec else { throw .failed(.unexpectedMessage) }
+        guard isProtected == (handshakeRecords.value.opener.value != nil) || type == .changeCipherSpec else { throw .failed(.unexpectedMessage) }
         let size = header.recordByteCount
         guard input.byteCount >= size else { return nil }
         let body = input.extracting(5..<size)
@@ -243,7 +246,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         let opened: (type: TLSContentType, count: Int)
         do throws(TLSAlert) {
             var raw = scratch.mutableBytes
-            guard let result = try handshakeOpener.value?.open(header: header, body: body, into: &raw) else { throw .internalError }
+            guard let result = try handshakeRecords.value.opener.value?.open(header: header, body: body, into: &raw) else { throw .internalError }
             opened = result
         } catch {
             throw .failed(error)
@@ -265,11 +268,11 @@ public struct TLSClientConnection: ~Copyable, Sendable {
                 return try countWarning12()
             }
             // A server without any version offered says so with this one, unprotected.
-            throw alert == .protocolVersion && handshakeOpener.value == nil ? .unsupportedServerVersion : .peerAlert(alert)
+            throw alert == .protocolVersion && handshakeRecords.value.opener.value == nil ? .unsupportedServerVersion : .peerAlert(alert)
         }
         // RFC 8446, 5.1: no empty handshake records.
         guard !content.isEmpty else { throw .failed(.unexpectedMessage) }
-        try handshake.receive(content, at: handshakeOpener.value == nil ? .initial : .handshake)
+        try handshake.receive(content, at: handshakeRecords.value.opener.value == nil ? .initial : .handshake)
     }
 
     /// Takes what the handshake has produced: a second ClientHello, keys, the last flight.
@@ -279,7 +282,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
             guard sentEarlyDataByteCount == 0 else { throw .unsupportedServerVersion }
             return try advance12()
         }
-        if handshakeOpener.value == nil, let secret = handshake.secret(.handshake, .server) { handshakeOpener.value = TLSRecordProtection(secret: secret) }
+        if handshakeRecords.value.opener.value == nil, let secret = handshake.secret(.handshake, .server) { handshakeRecords.value.opener.value = TLSRecordProtection(secret: secret) }
         queueHello()
         guard handshake.status == .complete, let handshakeSecret = handshake.secret(.handshake, .client),
               let reading = handshake.secret(.application, .server), let writing = handshake.secret(.application, .client) else { return }
@@ -295,10 +298,10 @@ public struct TLSClientConnection: ~Copyable, Sendable {
             offset = end
         }
         opener = TLSRecordOpener(secret: reading)
-        opener?.keepsTickets = handshake.configuration.requestsTickets
+        opener?.keepsTickets = handshake.requestsTickets
         sealer = TLSRecordSealer(secret: writing, recordLimit: recordLimit)
-        handshakeOpener.clear()
         protection.clear()
+        handshakeRecords.release()
         handshake.forgetSecrets()
         scratch = []
     }
@@ -343,7 +346,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
             produced = deliverPending(into: &output)
             guard pendingOffset == pending.count else { return TransformProgress(consumed: 0, produced: produced, status: .needsOutput) }
         }
-        guard sealer != nil || records12.opener != nil else { return TransformProgress(consumed: 0, produced: produced, status: .needsInput) }
+        guard sealer != nil || isConnected12 else { return TransformProgress(consumed: 0, produced: produced, status: .needsInput) }
         let data = failure == nil && !isWriteClosed ? plaintext : RawSpan()
         guard sealer != nil else {
             let progress = try writeData12(data, into: &output)
@@ -358,6 +361,13 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         }
     }
 
+    /// Frees the buffers nothing waits in, for a connection that may be idle for long. They come back when they're needed, which is when there's too little room for a
+    /// record that has to be written. (What was in them isn't cleared: the stream's bytes, and records. No keys.)
+    public mutating func releaseMemory() {
+        sealer?.releaseMemory()
+        if pendingOffset == pending.count, pending.capacity > 0 { (pending, pendingOffset) = ([], 0) }
+    }
+
     /// Appends as much of what's pending as `output` has room for, and returns how much.
     mutating func deliverPending(into output: inout OutputRawSpan) -> Int {
         let count = min(pending.count &- pendingOffset, output.freeCapacity)
@@ -365,7 +375,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         pendingOffset &+= count
         if pendingOffset == pending.count {
             // Kept where data may come this way again (TLS 1.2's, when there's little room).
-            pending.removeAll(keepingCapacity: records12.opener != nil)
+            pending.removeAll(keepingCapacity: isConnected12)
             pendingOffset = 0
         }
         return count
@@ -379,7 +389,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
         erasingDeadStack(depth: handshakeStackDepth) {
             queueAlert(.closeNotify)
             // Nothing more may be sealed after it under the handshake's key, whose first record it was.
-            if sealer == nil, records12.opener == nil {
+            if sealer == nil, !isConnected12 {
                 failure = .failed(.userCanceled)
                 forgetKeys()
             }
@@ -389,7 +399,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
     /// Expects the application record numbered `sequence` next: to open the same records again, in a benchmark.
     package mutating func replay(from sequence: UInt64) {
         opener?.reset(sequence: sequence)
-        records12.opener?.reset(sequence: sequence)
+        if isConnected12 { records12.value.opener?.reset(sequence: sequence) }
     }
 
     // MARK: - Records of this side's handshake
@@ -443,7 +453,7 @@ public struct TLSClientConnection: ~Copyable, Sendable {
             return
         }
         let message: InlineArray<2, UInt8> = [alert.isFatal ? 2 : 1, alert.rawValue]
-        if records12.writing.value != nil {
+        if !records12.isEmpty {
             try? queueSealed12(message.span.bytes, .alert) // Fails only at the key's limit: then without it.
         } else if let secret = handshake.secret(.handshake, .client) {
             var protection = TLSRecordProtection(secret: secret)
@@ -458,22 +468,22 @@ public struct TLSClientConnection: ~Copyable, Sendable {
     mutating func fail(_ error: TLSClientError) -> TLSClientError {
         if let failure { return failure }
         failure = error
-        if let alert = error.alertToSend, !isWriteClosed { queueAlert(alert) }
+        // (Sealing the alert copies the key.)
+        erasingDeadStack {
+            if let alert = error.alertToSend, !isWriteClosed { queueAlert(alert) }
+        }
         // (Not before: the alert is sealed with one of them.)
         forgetKeys()
         // Nothing more is opened. (What seals has the alert, until it's written.)
         opener = nil
-        records12.opener = nil
         return error
     }
 
     /// Clears what a handshake that's come to nothing leaves.
     private mutating func forgetKeys() {
-        handshake.forgetSecrets()
-        handshakeOpener.clear()
-        earlyProtection.clear()
-        records12.reading.clear()
-        records12.writing.clear()
+        handshake.abandon()
+        handshakeRecords.release()
+        records12.release()
     }
 }
 

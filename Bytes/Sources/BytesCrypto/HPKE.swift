@@ -340,7 +340,7 @@ public enum HPKE {
         /// The AEAD the context uses.
         public let aead: AEAD
         /// enc: the ephemeral public key (65 bytes, uncompressed) the recipient needs to open the messages.
-        package private(set) var encapsulatedKeyBytes = InlineArray<65, UInt8>(repeating: 0)
+        public private(set) var encapsulatedKeyBytes = InlineArray<65, UInt8>(repeating: 0)
 
         /// enc in an array: 65 bytes, uncompressed.
         public var encapsulatedKey: [UInt8] { [UInt8](copying: encapsulatedKeyBytes.span.bytes) }

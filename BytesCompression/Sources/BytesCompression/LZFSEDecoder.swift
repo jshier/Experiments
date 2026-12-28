@@ -1,4 +1,4 @@
-package import Bytes
+public import Bytes
 
 /// An LZFSE decoder: the format Compression writes for `COMPRESSION_LZFSE`, and Apple Archive's `pbze` blocks.
 ///
@@ -20,11 +20,11 @@ package import Bytes
 /// (48 KB) are allocated once, at creation; decoding allocates nothing. Malformed input throws; it never reads
 /// or writes outside the buffers.
 @safe
-package struct LZFSEDecoder: ~Copyable {
+public struct LZFSEDecoder: ~Copyable {
     var workspace = LZFSEWorkspace()
 
     /// Creates a decoder, allocating its tables and literal buffer.
-    package init() {}
+    public init() {}
 
     /// Decodes an LZFSE stream, from its first block through its `bvx$` end marker, into `output`'s free
     /// capacity.
@@ -39,7 +39,7 @@ package struct LZFSEDecoder: ~Copyable {
     /// - Throws: ``BytesError/insufficientData`` if the input ends early; ``BytesError/insufficientCapacity`` if
     ///   the output doesn't fit; ``BytesError/invalidValue`` for an unknown block magic or a corrupt block,
     ///   including one that doesn't decode to its stated size.
-    package mutating func decompressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> Int {
+    public mutating func decompressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> Int {
         let workspace = unsafe workspace.base
         return try unsafe LZBuffers.with(input, &output) { input, count, output, capacity throws(BytesError) -> (Int, Int) in
             try unsafe Self.decodeStream(input, count: count, output: output, capacity: capacity, workspace: workspace)

@@ -46,7 +46,7 @@ private func captureFixtureResumeData() -> Data {
 
 let benchmarks: @Sendable () -> Void = {
     Benchmark.defaultConfiguration = .init(
-        metrics: [.wallClock, .throughput, .instructions, .mallocCountTotal, .memoryLeaked, .peakMemoryResidentDelta],
+        metrics: [.wallClock, .throughput, .instructions, .cycles, .mallocCountTotal, .memoryLeaked, .peakMemoryResidentDelta],
         warmupIterations: 3
     )
 

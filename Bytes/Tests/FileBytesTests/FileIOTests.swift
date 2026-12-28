@@ -139,13 +139,21 @@ private final class Reader: @unchecked Sendable {
     init(_ descriptor: Int32) throws {
         self.descriptor = descriptor
         let context = unsafe Unmanaged.passRetained(self).toOpaque()
+        #if canImport(Darwin)
+        var thread: pthread_t?
+        #else
+        var thread = pthread_t()
+        #endif
         let result = unsafe pthread_create(&thread, nil, { context in
-            let reader = unsafe Unmanaged<Reader>.fromOpaque(context).takeRetainedValue()
+            // (Glibc's may be nil, by its type.)
+            let context: UnsafeMutableRawPointer? = unsafe context
+            let reader = unsafe Unmanaged<Reader>.fromOpaque(context!).takeRetainedValue()
             let owner = FileDescriptorOwner(owning: reader.descriptor)
             try? FileIO.readAll(owner.descriptor, into: &reader.bytes)
             return nil
         }, context)
         try #require(result == 0)
+        unsafe self.thread = thread
     }
 
     func wait() -> [UInt8] {

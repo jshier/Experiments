@@ -225,6 +225,55 @@ struct WebSocketSendingTests {
         #expect(output(of: &server) == frame(0x81, Self.hello))
     }
 
+    /// A client's keys go too: none of those left is used, and the next are drawn a small batch first.
+    @Test func `keys given back`() throws {
+        let drawn = Mutex<[Int]>([])
+        var client = WebSocketConnection(role: .client, maskingKeys: { keys in
+            let batch = drawn.withLock { drawn in
+                drawn.append(keys.byteCount)
+                return UInt8(drawn.count)
+            }
+            for offset in 0..<keys.byteCount { keys.storeBytes(of: batch, toByteOffset: offset, as: UInt8.self) }
+        })
+        // (The first batch is 64 keys, the next 256.)
+        for _ in 0..<65 { try client.send("Hello") }
+        _ = output(of: &client)
+        client.releaseMemory()
+        client.releaseMemory()
+        try client.send("Hello")
+        #expect(drawn.withLock(\.self) == [256, 1_024, 256])
+        #expect(output(of: &client) == frame(0x81, Self.hello, mask: [3, 3, 3, 3]))
+    }
+
+    /// What waits isn't given back: a pong for the latest of many pings, and payloads in place.
+    @Test(arguments: [false, true]) func `memory given back while something waits`(isReleased: Bool) throws {
+        var server = WebSocketConnection(role: .server)
+        for round in UInt8(0)..<3 {
+            let large = (UInt8(1)...30).map { [UInt8](repeating: $0 + round, count: 125 - Int(round)) }
+            for payload in large {
+                #expect(receive(frame(0x89, payload, mask: testKey), by: &server, sending: false).items == [.ping(payload)])
+                if isReleased { server.releaseMemory() }
+            }
+            // 2 KB of answers, and then the latest alone.
+            #expect(output(of: &server) == Array(large.prefix(17).map { frame(0x8A, $0) }.joined()))
+            #expect(output(of: &server) == frame(0x8A, large[29]))
+            for count in [3, 5] {
+                #expect(try server.sendInPlace(byteCount: count, as: .binary))
+                if isReleased { server.releaseMemory() }
+            }
+            #expect(server.segmentCount == 2 && server.didSend(5) == 3)
+            if isReleased { server.releaseMemory() }
+            #expect(server.segmentCount == 1 && server.didSend(7) == 5 && !server.hasOutput)
+            if isReleased {
+                server.releaseMemory()
+                #expect(server.outputCapacity == 0)
+            }
+        }
+    }
+
+    /// A server has one for every client: what few connections need isn't in it.
+    @Test func `size`() { #expect(MemoryLayout<WebSocketConnection>.stride <= 528) }
+
     /// The loop in the documentation, with arrays for sockets: what's sent when the peer closes, or breaks a rule.
     @Test(arguments: [
         (close(1000), nil, close(1000)), ([], nil, []), (close(4001, "bye"), nil, close(4001)),

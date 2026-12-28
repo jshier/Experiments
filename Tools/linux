@@ -56,9 +56,8 @@
 #   --toolchain NAME   the compiler (above)
 #   --distro NAME      the image's distribution (default: the newest Ubuntu that has one, above)
 #   --image REF        use this image instead of the tools image or the slim one (still linux/arm64; nothing built)
-#   --cpus N           the container's CPUs (default: swift, shell: 16; exec: all)
-#   --memory SIZE      the container's memory, e.g. 16G (default: swift, shell: 16G, or a quarter of the Mac's if
-#                      less; exec: 8G)
+#   --cpus N           the container's CPUs (default: swift, shell: all, at most 16; exec: all)
+#   --memory SIZE      the container's memory, e.g. 16G (default: 8G, or a quarter of the Mac's if less)
 #   --cpu NAME         the target CPU for Swift and C: apple-m1 (default, what arm64 macOS builds assume),
 #                      native (this Mac's, e.g. apple-m3), generic (no flags: Linux's armv8-a baseline)
 #   --dns IP           the containers' DNS server (default: the container network's, unless the Mac's resolvers are
@@ -280,8 +279,9 @@ build_tools_image() { # build_tools_image REF FULL
 
 host_cpus="$(sysctl -n hw.ncpu)"
 host_gigabytes=$(( $(sysctl -n hw.memsize) / 1073741824 ))
-# Defaults for building, from the measurements in the usage text: 16 CPUs are within 5% of 32, and memory past the
-# build's peak (~6 GB) doesn't help. A quarter of the Mac's memory caps it on small Macs.
+# Defaults for building, from the measurements in Tools/README.md on an M1 Max and an M3 Ultra: 16 CPUs are within 5% of 32,
+# all 10 of an M1 Max's are best for tests and as good as fewer for builds, also with two containers at once, and memory past
+# a build's peak (4 to 6 GB) doesn't help. A quarter of the Mac's memory caps it on small Macs.
 default_resources() {
     local cpus="$1" gigabytes="$2"
     [[ -n "$CPUS" ]] || CPUS=$(( cpus < host_cpus ? cpus : host_cpus ))
@@ -528,7 +528,7 @@ prune)
     exit "$failed"
     ;;
 swift)
-    default_resources 16 16
+    default_resources 16 8
     image="$(image_for full)" || exit 2
     scratch="$PACKAGE/.build-linux/${image##*:}"
     if [[ -n "$IMAGE" ]]; then
@@ -557,7 +557,7 @@ swift)
         ${tty[@]+"${tty[@]}"} -- swift "$subcommand" "${flags[@]}" "$@"
     ;;
 shell)
-    default_resources 16 16
+    default_resources 16 8
     image="$(image_for full)" || exit 2
     if [[ -z "$IMAGE" ]]; then
         full="$image" image="$(tools_image "$full")"

@@ -20,12 +20,14 @@ let package = Package(
         .package(path: ".."),
         .package(path: "../../Bytes"),
         .package(path: "../../BytesCompression"),
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
-        .package(url: "https://github.com/apple/swift-http-types", from: "1.8.0"),
+        // `BenchmarkLimit`: five seconds a benchmark, setup included.
+        .package(path: "../../BytesBenchmarking"),
+        .package(url: "https://github.com/ordo-one/benchmark", from: "1.47.0"),
+        .package(url: "https://github.com/apple/swift-http-types", from: "1.9.0"),
         // NIOHPACK: HPACK as Swift servers do it today.
-        .package(url: "https://github.com/apple/swift-nio-http2", from: "1.46.0"),
+        .package(url: "https://github.com/apple/swift-nio-http2", from: "1.47.0"),
         // Structured Field Values as Swift servers parse them today (swift-nio's ecosystem).
-        .package(url: "https://github.com/apple/swift-http-structured-headers", from: "1.7.0"),
+        .package(url: "https://github.com/apple/swift-http-structured-headers", from: "1.7.1"),
     ],
     targets: [
         // The references, as their projects build them for speed: -O3, asserts off.
@@ -36,7 +38,9 @@ let package = Package(
                 .define("XXH_HEADER_NAME", to: "\"xxhash.h\""),
                 .unsafeFlags(["-O3", "-I\(testData)/llhttp/include", "-I\(testData)/picohttpparser",
                               "-I\(testData)/ls-hpack", "-I\(testData)/ls-hpack/deps/xxhash",
-                              "-I\(testData)/ls-qpack"]),
+                              "-I\(testData)/ls-qpack",
+                              // ls-hpack 2.4.0 returns a `long` as an `int` (a length it has checked).
+                              "-Wno-shorten-64-to-32"]),
             ]
         ),
         .executableTarget(
@@ -48,9 +52,11 @@ let package = Package(
                 .product(name: "HTTP2", package: "HTTPBytes"),
                 .product(name: "HTTP3", package: "HTTPBytes"),
                 .product(name: "WebSocket", package: "HTTPBytes"),
+                .product(name: "WebSocketDeflate", package: "HTTPBytes"),
                 .product(name: "WebTransport", package: "HTTPBytes"),
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
+                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
                 .product(name: "HTTPTypes", package: "swift-http-types"),
                 .product(name: "NIOHPACK", package: "swift-nio-http2"),
                 .product(name: "RawStructuredFieldValues", package: "swift-http-structured-headers"),

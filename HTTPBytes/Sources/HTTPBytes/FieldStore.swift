@@ -140,6 +140,16 @@ public struct HTTPFieldStore: Sendable {
         try appendUnchecked(name: name, value: value, knownName: known, flags: flags)
     }
 
+    /// Appends a field with a known name, checking its value. (Where many are appended, their bytes at hand, the forms that take spans do less.)
+    public mutating func append(_ name: HTTPFieldName, value: String, flags: UInt8 = 0) throws(HTTPFieldError) {
+        try append(name, value: value.utf8Span.span.bytes, flags: flags)
+    }
+
+    /// Appends a field, checking its name and value: `append(name: "accept", value: "*/*")`.
+    public mutating func append(name: String, value: String, flags: UInt8 = 0) throws(HTTPFieldError) {
+        try append(name: name.utf8Span.span.bytes, value: value.utf8Span.span.bytes, flags: flags)
+    }
+
     @inlinable
     static func validate(value: RawSpan) throws(HTTPFieldError) {
         let count = value.byteCount

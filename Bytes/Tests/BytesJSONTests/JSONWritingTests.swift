@@ -13,7 +13,7 @@ struct WritingComparison: ~Copyable {
         writer.removeAll()
         writer.write(value)
         if ![UInt8](copying: writer.bytes).elementsEqual(expected), problems.count < 20 {
-            problems.append("\(value) is written \(String(decoding: [UInt8](copying: writer.bytes), as: UTF8.self)), not \(String(decoding: expected, as: UTF8.self))")
+            problems.append("\(value) is written \(String(decoding: writer.bytes, as: UTF8.self)), not \(String(decoding: expected, as: UTF8.self))")
         }
     }
 
@@ -195,7 +195,7 @@ struct WritingComparison: ~Copyable {
         writer.writeElement(["x": 1.5])
         writer.endArray()
         writer.endObject()
-        #expect(String(decoding: [UInt8](copying: writer.bytes), as: UTF8.self) == #"{"a":1,"b\"":["{","["],"c":[null,{"x":1.5}]}"#)
+        #expect(String(decoding: writer.bytes, as: UTF8.self) == #"{"a":1,"b\"":["{","["],"c":[null,{"x":1.5}]}"#)
         // Not JSON, but in its memory: values that write nothing, more than there's room for commas.
         #expect([Empty](repeating: Empty(), count: 1000).json().count == 1001)
     }

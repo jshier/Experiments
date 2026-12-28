@@ -133,7 +133,7 @@ func registerBuildersAndSectionsBenchmarks() {
     // Under 0.1 ms an operation: up to 5,000 samples in 100 ms (at least 1,000). Allocations aren't counted in timed
     // runs (each array builder row makes 1,000 arrays).
     let configuration = Benchmark.Configuration(
-        metrics: [.wallClock, .instructions], warmupIterations: 10, scalingFactor: .one,
+        metrics: [.wallClock, .instructions, .cycles], warmupIterations: 10, scalingFactor: .one,
         maxDuration: .milliseconds(100), maxIterations: 5_000
     )
     // Each workload, and the code it replaced (whose rows, "(before)", were retired on 2026-11-19): setup checks that
@@ -151,6 +151,8 @@ func registerBuildersAndSectionsBenchmarks() {
          { records.value.withUnsafeBytes { sumSectionsByHand(RawSpan(_unsafeBytes: $0)) } }),
     ]
     for (name, run, reference) in workloads {
+        // Unsafe: `setup` must be `@Sendable`. Safe: package-benchmark runs a benchmark's setup, then its body, never both at once.
+        nonisolated(unsafe) let run = run, reference = reference
         Benchmark(name, configuration: configuration) { benchmark in
             for _ in benchmark.scaledIterations {
                 blackHole(run())

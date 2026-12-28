@@ -4,7 +4,8 @@
 # Without one every package's `.build` and every DerivedData compiles swift-syntax again, unoptimized.
 #
 # usage: Tools/swift-syntax-prebuilt build [--version V] [--arch ARCH]...   build and sign it for the compiler in use
-#        Tools/swift-syntax-prebuilt status                                what there is, and what Xcode is set to use
+#        Tools/swift-syntax-prebuilt status                                what there is, what Xcode is set to use, and whether
+#                                                                          swift.org has one by now
 #        Tools/swift-syntax-prebuilt flags [--xcode]                       the options that make `swift` (or xcodebuild) use it
 #        Tools/swift-syntax-prebuilt install | uninstall                   set or delete Xcode's two defaults for it
 #
@@ -21,7 +22,9 @@
 # SwiftPM uses a prebuilt only where nothing but macros needs swift-syntax: not in a package whose macro tests also use its library
 # (Bytes itself; the packages that depend on it are fine).
 #
-# While they're set, no prebuilt is looked for at swift.org. SwiftPM remembers a lookup that failed as an empty
+# While they're set, no prebuilt is looked for at swift.org: `status` looks there, and Tools/doctor with it. Once there's one for the
+# compiler in use, `uninstall` puts Xcode back as it was (the same by hand: `defaults delete com.apple.dt.Xcode KEY` for both).
+# ($SWIFT_SYNTAX_PREBUILTS_OFFICIAL: another address to look at, for tests.) SwiftPM remembers a lookup that failed as an empty
 # `.build/prebuilts/swift-syntax/VERSION` directory and doesn't look again: `rmdir` it, once, in an older checkout.
 #
 # A prebuilt's manifest must be signed. The key is made here on the first `build` and stays in the store
@@ -33,6 +36,8 @@ STORE="${SWIFT_SYNTAX_PREBUILTS:-$HOME/Scratch/swift-syntax-prebuilts.noindex}"
 ROOT_CERT="$STORE/signing/root.cer"
 URL_KEY=IDEPackagePrebuiltsDownloadURL
 CERT_KEY=IDEPackagePrebuiltsRootCert
+# Where SwiftPM and Xcode look by themselves.
+OFFICIAL="${SWIFT_SYNTAX_PREBUILTS_OFFICIAL:-https://download.swift.org/prebuilts}"
 LIBRARY=MacroSupport
 # LibreSSL's, always present: Homebrew's differs between versions.
 OPENSSL=/usr/bin/openssl
@@ -164,6 +169,17 @@ EOF
     printf 'built\t%s\n' "$out/$name.json"
 }
 
+# official NAME VERSION: whether swift.org has that prebuilt: yes, no, or unknown (unreachable).
+official() {
+    local rc=0
+    curl -fsSL --max-time 10 -o /dev/null "$OFFICIAL/swift-syntax/$2/$1.json" 2> /dev/null || rc=$?
+    case "$rc" in
+        0) echo yes ;;
+        22 | 37) echo no ;; # HTTP's 404, and a file: URL's.
+        *) echo unknown ;;
+    esac
+}
+
 xcode_default() { defaults read com.apple.dt.Xcode "$1" 2> /dev/null || true; }
 
 command="${1:-}"
@@ -182,17 +198,25 @@ case "$command" in
     status)
         name=$(prebuilt_name)
         printf 'looked for\t%s\n' "$name"
-        found=1
+        found=1 versions=()
         for manifest in "$STORE"/swift-syntax/*/*.json; do
             [[ -f "$manifest" ]] || continue
             version=${manifest%/*}
             use=older
-            if [[ "${manifest##*/}" == "$name.json" ]]; then use=current found=0; fi
+            if [[ "${manifest##*/}" == "$name.json" ]]; then use=current found=0 versions+=("${version##*/}"); fi
             printf '%s\tswift-syntax %s\t%s\n' "$use" "${version##*/}" "$manifest"
         done
         for key in "$URL_KEY" "$CERT_KEY"; do
             value=$(xcode_default "$key")
             printf 'Xcode\t%s\t%s\n' "$key" "${value:-not set}"
+        done
+        [[ ${#versions[@]} -gt 0 ]] || versions=(604.0.0)
+        for version in "${versions[@]}"; do
+            case "$(official "$name" "$version")" in
+                yes) printf 'swift.org\tswift-syntax %s\thas one: Tools/swift-syntax-prebuilt uninstall\n' "$version" ;;
+                no) printf 'swift.org\tswift-syntax %s\tnone\n' "$version" ;;
+                *) printf 'swift.org\tswift-syntax %s\tunknown (unreachable)\n' "$version" ;;
+            esac
         done
         exit "$found"
         ;;

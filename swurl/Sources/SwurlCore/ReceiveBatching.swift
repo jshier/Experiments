@@ -36,7 +36,7 @@ extension Connection {
     /// Lets go of a download's room: a connection may be kept for long.
     func finishReceiving() {
         guard let tls, tls.encrypted.capacity >= ReceiveBatching.largeCapacity, tls.encrypted.isEmpty, received.isEmpty else { return }
-        tls.encrypted = ByteBuffer(capacity: Self.encryptedCapacity)
-        received = ByteBuffer(capacity: Self.encryptedCapacity)
+        tls.encrypted = ByteBuffer(capacity: 0)
+        received = ByteBuffer(capacity: 0)
     }
 }

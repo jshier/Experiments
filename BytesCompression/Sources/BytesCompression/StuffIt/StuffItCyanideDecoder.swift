@@ -101,7 +101,7 @@ public struct StuffItCyanideDecoder: ~Copyable {
     var decodedSize: Int?
     /// Everything is decoded and delivered.
     public private(set) var isFinished = false
-    /// A call threw: later ones throw too, until a reset (the failing call's state mustn't be used).
+    /// A call threw: every later one throws until the next reset (`StagedDecoder`).
     var failed = false
 
     /// The largest block a stream may use: larger ones throw ``BytesError/limitExceeded`` before anything is
@@ -166,26 +166,11 @@ public struct StuffItCyanideDecoder: ~Copyable {
     /// - Throws: As ``decompress(_:into:)``; ``BytesError/insufficientData`` for a stream cut short.
     @usableFromInline
     mutating func finish(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
-        let progress = try decode(input, inputEnded: true, into: &output)
-        guard progress.status != .needsInput else { throw .insufficientData }
-        return progress
+        try decode(input, inputEnded: true, into: &output)
     }
 
-    /// Decodes until the input or the output runs out or the stream ends; after a failure, throws
-    /// ``BytesError/invalidValue`` until a reset.
-    mutating func decode(_ input: RawSpan, inputEnded: Bool, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
-        guard !failed else { throw .invalidValue }
-        do throws(BytesError) {
-            return try decodeUnlatched(input, inputEnded: inputEnded, into: &output)
-        } catch {
-            failed = true
-            throw error
-        }
-    }
-
-    /// ``decode(_:inputEnded:into:)`` without the failure latch.
-    mutating func decodeUnlatched(_ input: RawSpan, inputEnded: Bool, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
-        let before = output.byteCount
+    /// Decodes until the input or the output runs out or the stream ends.
+    mutating func decodeStaged(_ input: RawSpan, inputEnded: Bool, into output: inout OutputRawSpan) throws(BytesError) -> (consumed: Int, status: TransformStatus) {
         var consumed = 0
         let status = try unsafe LZBuffers.with(input, &output) { _, _, out, capacity throws(BytesError) -> (TransformStatus, Int) in
             var written = 0
@@ -209,7 +194,7 @@ public struct StuffItCyanideDecoder: ~Copyable {
                 }
             }
         }
-        return TransformProgress(consumed: consumed, produced: output.byteCount &- before, status: status)
+        return (consumed, status)
     }
 
     /// Decodes steps until a block's bytes are ready to go out or the stream ends (`true`), or a step needs input not
@@ -662,6 +647,8 @@ public struct StuffItCyanideDecoder: ~Copyable {
 }
 
 extension StuffItCyanideDecoder: @unchecked Sendable {}
+
+extension StuffItCyanideDecoder: StagedDecoder {}
 
 extension StuffItCyanideDecoder: ByteTransform {
     /// What decoding throws: a malformed or cut-short stream, or one needing more memory than allowed.

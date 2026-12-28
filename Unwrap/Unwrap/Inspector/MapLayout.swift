@@ -33,6 +33,8 @@ enum SearchMarks {
     static let matches: UInt8 = 1
     /// Something under the node matches.
     static let holds: UInt8 = 2
+    /// The node's name matches, but the node isn't shown (nor counted).
+    static let hidden: UInt8 = 4
 }
 
 /// One fill's cells as the map draws them: corners slightly rounded, an opaque border around a translucent interior.

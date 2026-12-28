@@ -160,6 +160,16 @@ public struct SocketAddress: Sendable {
     /// Whether both are one machine's, on the same link where the address says which (`fe80::1%en0`). (Not a word of the port.)
     public func isSame(as other: SocketAddress) -> Bool { family == other.family && bytes == other.bytes && scope == other.scope }
 
+    /// A Unix-domain socket's path as it is in the structure, up to the zero after it; empty for any other address, and a socket without one.
+    private var path: [UInt8] {
+        guard family == AF_UNIX else { return [] }
+        return withUnsafeBytes(of: storage) { storage in
+            // Unsafe: the path's place in `sockaddr_un`. Safe: the storage is as large as any structure and initialized, and the end within it.
+            let end = min(max(2, Int(byteCount)), storage.count)
+            return unsafe Array(storage[2..<end].prefix { $0 != 0 })
+        }
+    }
+
     /// The number of the interface that an IPv6 address counts on, or 0.
     private var scope: UInt32 {
         guard family == AF_INET6 else { return 0 }
@@ -190,5 +200,51 @@ public struct SocketAddress: Sendable {
         }
         guard result == 0, let address = IPAddress(bytes: own.bytes.span.bytes) else { return ("", 0) }
         return (address.description, Int(own.port))
+    }
+}
+
+/// By what an address says: its family, the address itself, the port, and for IPv6 the interface it counts on; for a Unix-domain socket the path. What else the
+/// system's structures have (padding, lengths, a flow label) makes no difference. An IPv4 address isn't equal to the same one as IPv6 has it.
+extension SocketAddress: Hashable {
+    /// An address of either kind as a number: no array for each.
+    private var value: UInt128 {
+        // Unsafe: the address's place in the structure of its family. Safe: the storage is as large as any structure, and initialized.
+        withUnsafeBytes(of: storage) { storage in
+            switch family {
+            case AF_INET: unsafe UInt128(storage.load(fromByteOffset: 4, as: UInt32.self))
+            case AF_INET6: unsafe storage.loadUnaligned(fromByteOffset: 8, as: UInt128.self)
+            default: 0
+            }
+        }
+    }
+
+    private var isInternet: Bool { family == AF_INET || family == AF_INET6 }
+
+    public static func ==(a: Self, b: Self) -> Bool {
+        guard a.family == b.family else { return false }
+        return a.isInternet ? a.value == b.value && a.port == b.port && a.scope == b.scope : a.path == b.path
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(family)
+        guard isInternet else { return hasher.combine(path) }
+        hasher.combine(value)
+        hasher.combine(port)
+        hasher.combine(scope)
+    }
+}
+
+extension SocketAddress: CustomStringConvertible {
+    /// As URLs and messages have it: `127.0.0.1:80`, `[::1]:80`, `[fe80::1%en0]:80`; a Unix-domain socket's path; empty for none.
+    public var description: String {
+        guard let address = IPAddress(bytes: bytes.span.bytes) else { return String(decoding: path, as: UTF8.self) }
+        guard !address.isIPv4 else { return "\(address):\(port)" }
+        guard scope != 0 else { return "[\(address)]:\(port)" }
+        let zone = withUnsafeTemporaryAllocation(of: CChar.self, capacity: Int(IF_NAMESIZE)) { name in
+            // Unsafe: the call writes a name and its zero, no longer than the room it's documented to need. Safe: there's as much. (No name for an interface that's
+            // gone: then its number.)
+            unsafe if_indextoname(scope, name.baseAddress!).map { unsafe String(cString: $0) } ?? "\(scope)"
+        }
+        return "[\(address)%\(zone)]:\(port)"
     }
 }

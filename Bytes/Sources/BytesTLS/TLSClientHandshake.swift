@@ -170,52 +170,30 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     var state = State.serverHello
     /// The error it failed with.
     var failure: TLSClientError?
-    let configuration: TLSClientConfiguration
+    /// What it needs until it's over: nothing once ``forgetSecrets()`` was called then.
+    var work: HeapBlock<TLSHandshakeWork>
     /// The ClientHello's random.
     public let clientRandom: InlineArray<32, UInt8>
-    /// legacy_session_id: 32 random bytes over TCP (the compatibility mode of RFC 8446, D.4), empty in QUIC.
-    let sessionID: [UInt8]
-    /// The first ClientHello, until the suite it has to be hashed with is known.
-    var clientHello: [UInt8]
-    /// The extension types the ClientHello has: a server may answer only those.
-    let offeredExtensions: [UInt16]
-    /// The ticket the last ClientHello offers.
-    var ticketOffer: TLSTicketOffer?
-    /// The TLS 1.2 session it offers instead.
-    var session12: TLSSessionTicket?
+    // What tickets that come later are judged by, of the configuration.
+    let serverName: String
+    let requestsTickets: Bool
+    let isQUIC: Bool
     /// Whether the server took it: the handshake has no certificates.
     public var isResumed: Bool { resumedFrom != nil }
     /// When the session it resumed began.
     var resumedFrom: UInt64?
-    /// The early data the ClientHello offers; nil again after a HelloRetryRequest, which refuses it.
-    var earlyData: TLSEarlyData?
-    /// Whether it's settled that the server hasn't taken any, offered or not.
+    /// Whether it's settled that the server hasn't taken any early data, offered or not.
     package internal(set) var isEarlyDataRefused = false
+    /// Whether the server took the early data. To be believed only once the handshake is complete.
+    package internal(set) var isEarlyDataAccepted = false
+    /// Whether it failed because a ticket's early data limit isn't one QUIC allows: an error of QUIC's.
+    package internal(set) var hasForbiddenEarlyDataLimit = false
+    /// The application protocol the early data is written for, if any is offered.
+    var earlyApplicationProtocol: [UInt8]?
     /// What the keys of the server's tickets are made from, if any are wanted, and the tickets nobody has taken yet.
     var resumptionSecret: SecretBytes?
     var tickets: [TLSTicketFields] = []
-    /// Whether it failed because a ticket's early data limit isn't one QUIC allows: an error of QUIC's.
-    package internal(set) var hasForbiddenEarlyDataLimit = false
 
-    /// The last ClientHello's shares.
-    var shares = TLSKeyShares()
-    /// The suite of the HelloRetryRequest, if there was one: ServerHello must keep to it. (Its group too, which having
-    /// that group's key only sees to.)
-    var retrySuite: TLSCipherSuite?
-    /// A test's second ClientHello, and the key of its P-256 share.
-    var fixedRetryHello: [UInt8]?
-    var fixedRetryKey: P256.PrivateKey?
-
-    var transcript: TLSTranscript?
-    /// The secrets it has, together: cleared when they've served, and when it goes, however far it got.
-    var secrets = SecretCell(TLSHandshakeSecrets())
-
-    /// What a TLS 1.2 handshake keeps, once the server has chosen it.
-    var tls12: TLS12Handshake?
-
-    /// Whether the server asked for a certificate, and the signature schemes it takes.
-    var certificateRequested = false
-    var acceptedSchemes: [UInt16] = []
     /// The start of a message whose rest hasn't arrived, or what came after the messages a decision waits on.
     var carry: [UInt8] = []
     var initialOutput: [UInt8]
@@ -236,7 +214,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     /// TLS 1.3's cipher suite, once the server has chosen it.
     public private(set) var cipherSuite: TLSCipherSuite?
     /// TLS 1.2's, if the server chose that version.
-    public var tls12CipherSuite: TLS12CipherSuite? { tls12?.suite }
+    public internal(set) var tls12CipherSuite: TLS12CipherSuite?
 
     /// Starts a handshake: its ClientHello is ready to be taken.
     ///
@@ -256,19 +234,19 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         guard let first = configuration.keyExchangeGroups.first(where: configuration.offers) else { preconditionFailure("No group to offer") }
         var random = InlineArray<32, UInt8>(repeating: 0)
         randomFill(&random, count: 32, using: &generator)
-        var session: [UInt8] = []
+        var session = TLSSessionID()
         var seed = InlineArray<32, UInt8>(repeating: 0)
         if configuration.quicTransportParameters == nil, configuration.offersTLS13 {
             randomFill(&seed, count: 32, using: &generator)
-            session = [UInt8](copying: seed.span.bytes)
+            session = TLSSessionID(seed.span.bytes)
         }
         let session12 = configuration.usableSession12
         if let id = session12?.tls12?.id, !id.isEmpty {
-            session = id
+            session = TLSSessionID(id.span.bytes)
         } else if session12 != nil, session.isEmpty {
             // RFC 5077, 3.4: it's by this that the server says whether it takes the ticket.
             randomFill(&seed, count: 32, using: &generator)
-            session = [UInt8](copying: seed.span.bytes)
+            session = TLSSessionID(seed.span.bytes)
         }
         // The first group's, and X25519's beside the hybrid's, one of a kind that every server has: the hybrid alone would cost a round trip
         // with those that don't have it. (TLS 1.2 has no shares, but X25519's key can wait for the server's.)
@@ -304,33 +282,32 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     private init(
         _ configuration: TLSClientConfiguration, clientHello: [UInt8], random: InlineArray<32, UInt8>, _ shares: consuming TLSKeyShares
     ) {
-        ticketOffer = configuration.usableTicketOffer
-        session12 = configuration.usableSession12
-        earlyData = TLSEarlyData(configuration)
-        // (Its key is let go of once the handshake is over.)
-        var configuration = configuration
-        configuration.ticketOffer = nil
-        self.configuration = configuration
-        self.clientHello = clientHello
-        clientRandom = random
-        self.shares = shares
-        initialOutput = clientHello
+        let ticketOffer = configuration.usableTicketOffer, earlyData = TLSEarlyData(configuration)
         guard let offer = try? Self.offer(clientHello) else { preconditionFailure("The client's own message") }
-        sessionID = offer.sessionID
-        offeredExtensions = offer.extensions
+        // (Its key is let go of once the handshake is over.)
+        var kept = configuration
+        kept.ticketOffer = nil
+        work = HeapBlock(TLSHandshakeWork(
+            kept, sessionID: offer.sessionID, clientHello: clientHello, offer.extensions, ticketOffer, configuration.usableSession12, earlyData, shares
+        ))
+        serverName = configuration.serverName
+        requestsTickets = configuration.requestsTickets
+        isQUIC = configuration.quicTransportParameters != nil
+        earlyApplicationProtocol = earlyData?.applicationProtocol
+        clientRandom = random
+        initialOutput = clientHello
         if earlyData != nil, let ticket = ticketOffer?.ticket { secrets.value.earlySecret = TLSEarlyData.secret(ticket, clientHello) }
     }
 
     /// What a ClientHello offered, read back from the message itself: its session ID and its extensions' types.
-    private static func offer(_ clientHello: [UInt8]) throws(TLSAlert) -> (sessionID: [UInt8], extensions: [UInt16]) {
+    private static func offer(_ clientHello: [UInt8]) throws(TLSAlert) -> (sessionID: TLSSessionID, extensions: TLSExtensionTypes) {
         var reader = TLSMessageReader(clientHello.span.bytes)
         _ = try reader.bytes(4 + 2 + 32)
-        let session = try [UInt8](copying: reader.vector(Byte.self))
+        let session = try TLSSessionID(reader.vector(Byte.self))
         _ = try reader.vector(Byte2.self)
         _ = try reader.vector(Byte.self)
         var extensions = try TLSMessageReader(reader.vector(Byte2.self))
-        var types: [UInt16] = []
-        types.reserveCapacity(16) // One allocation: twelve at most are sent.
+        var types = TLSExtensionTypes()
         while !extensions.isAtEnd {
             try types.append(extensions.uint16())
             _ = try extensions.vector(Byte2.self)
@@ -374,7 +351,9 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     ///   - sender: Whose data it protects.
     /// - Returns: The secret: the suite's keys come from it.
     public func secret(_ level: TLSEncryptionLevel, _ sender: TLSSender) -> TLSSecret? {
-        switch (level, sender) {
+        // (None are left once it's over.)
+        guard !work.isEmpty else { return nil }
+        return switch (level, sender) {
         case (.initial, _): nil
         case (.handshake, .client): secrets.value.clientHandshakeSecret
         case (.handshake, .server): secrets.value.serverHandshakeSecret
@@ -433,6 +412,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         state = .failed
         failure = error
         carry = []
+        guard !work.isEmpty else { return error }
         shares.clear()
         ticketOffer = nil
         session12 = nil
@@ -446,7 +426,11 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
     /// are made from stays, and the traffic secrets if ``TLSClientConfiguration/keepsTrafficSecrets`` says so.
     ///
     /// These are the ones kept here. Whoever drives it clears the copies the compiler made: `erasingDeadStack` around each step.
+    ///
+    /// Once the handshake is over, one way or the other, everything goes that only it needed, its memory too (unless the traffic secrets stay).
     package mutating func forgetSecrets() {
+        guard !work.isEmpty else { return }
+        if state == .complete || state == .failed, !configuration.keepsTrafficSecrets { return work.release() }
         shares.clear()
         forget(&secrets.value.schedule)
         forgetSecrets12()
@@ -458,9 +442,18 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         forget(&secrets.value.serverApplicationSecret)
     }
 
+    /// Whether it has anything still that only an unfinished one needs: for tests.
+    package var hasMemory: Bool { !work.isEmpty }
+
+    /// Its driver has ended before it was over: nothing more comes of it.
+    package mutating func abandon() {
+        if state != .complete { state = .failed }
+        forgetSecrets()
+    }
+
     private mutating func forgetSecrets12() {
         guard tls12 != nil else { return }
-        tls12!.publicKey = nil
+        work.value.tls12!.publicKey = nil
         forget(&secrets.value.sharedSecret12)
         forget(&secrets.value.masterSecret12)
         forget(&secrets.value.clientKeys12)
@@ -589,7 +582,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         default:
             throw .unexpectedMessage
         }
-        transcript?.add(message)
+        work.value.transcript?.add(message)
     }
 
     // MARK: ServerHello
@@ -643,7 +636,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
             }
         }
         guard version == 0x0304, legacyVersion == 0x0303, compression == 0,
-              constantTimeEquals(session, sessionID.span.bytes),
+              constantTimeEquals(session, sessionID.bytes),
               let suite = TLSCipherSuite(rawValue: suiteValue), configuration.cipherSuites.contains(suite) else { throw .illegalParameter }
         if let retrySuite {
             guard !isRetry else { throw .unexpectedMessage } // RFC 8446, 4.1.4: no second one.
@@ -675,7 +668,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         }
         transcript.add(message)
         let hash = transcript.hash
-        self.transcript = transcript
+        work.value.transcript = transcript
         self.version = .tls1_3
         cipherSuite = suite
         var schedule = isResumed ? ticketOffer!.ticket.key.withBytes { TLSKeySchedule(suite: suite, preSharedKey: $0) } : TLSKeySchedule(suite: suite)
@@ -753,12 +746,12 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         // early data, which there's none of after this, has a server look at it closely.)
         if ticketOffer?.suite.hashByteCount != suite.hashByteCount { ticketOffer = nil }
         forget(&secrets.value.earlySecret)
-        earlyData = nil // RFC 8446, 4.2.10: none with the second one, and what went with the first is skipped.
+        (earlyData, earlyApplicationProtocol) = (nil, nil) // RFC 8446, 4.2.10: none with the second one, and what went with the first is skipped.
         isEarlyDataRefused = true
         var second = fixedRetryHello ?? Self.clientHello(configuration, random: clientRandom, sessionID: sessionID, shares, cookie: cookieBytes, ticketOffer, session12)
         ticketOffer?.bind(&second, after: transcript)
         transcript.add(second.span.bytes)
-        self.transcript = transcript
+        work.value.transcript = transcript
         clientHello = []
         initialOutput.append(contentsOf: second)
         retrySuite = suite
@@ -856,9 +849,9 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
                 break // supported_groups: what the server would rather have; nothing to do with it.
             }
         }
-        if let earlyData, earlyData.isAccepted, applicationProtocol != earlyData.applicationProtocol { throw .illegalParameter }
-        if earlyData?.isAccepted != true { isEarlyDataRefused = true }
-        if configuration.quicTransportParameters != nil {
+        if isEarlyDataAccepted, applicationProtocol != earlyApplicationProtocol { throw .illegalParameter }
+        if !isEarlyDataAccepted { isEarlyDataRefused = true }
+        if isQUIC {
             // RFC 9001, 8.1 and 8.2.
             guard peerTransportParameters != nil else { throw .missingExtension }
             guard applicationProtocol != nil else { throw .noApplicationProtocol }
@@ -980,7 +973,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         secrets.value.clientApplicationSecret = secrets.value.schedule!.secret("c ap traffic", transcriptHash: hash.bytes)
         secrets.value.serverApplicationSecret = secrets.value.schedule!.secret("s ap traffic", transcriptHash: hash.bytes)
         // (The connection sends it, by the early data's key. QUIC has none: RFC 9001, 8.3.)
-        if earlyData?.isAccepted == true, configuration.quicTransportParameters == nil {
+        if isEarlyDataAccepted, !isQUIC {
             let end = TLSEarlyData.end
             transcript.add(end.span.bytes)
         }
@@ -1018,8 +1011,8 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         ticketOffer = nil
         session12 = nil
         // (Over records it's still to seal the end of it.)
-        if configuration.quicTransportParameters != nil { forget(&secrets.value.earlySecret) }
-        self.transcript = nil
+        if isQUIC { forget(&secrets.value.earlySecret) }
+        work.value.transcript = nil
         forget(&secrets.value.schedule)
         state = .complete
     }
@@ -1037,7 +1030,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
 
     /// A ClientHello with `shares`.
     private static func clientHello(
-        _ configuration: TLSClientConfiguration, random: InlineArray<32, UInt8>, sessionID: [UInt8],
+        _ configuration: TLSClientConfiguration, random: InlineArray<32, UInt8>, sessionID: TLSSessionID,
         _ shares: borrowing TLSKeyShares, cookie: [UInt8]?, _ ticketOffer: TLSTicketOffer?, _ session12: TLSSessionTicket?, offersEarlyData: Bool = false
     ) -> [UInt8] {
         var hello: [UInt8] = []
@@ -1046,7 +1039,7 @@ public struct TLSClientHandshake: ~Copyable, Sendable {
         hello.appendMessage(.clientHello) { body in
             body.append(bigEndian: 0x0303)
             body.append(copying: random.span.bytes)
-            body.append(sectionPrefixedBy: UInt8.self) { $0.append(contentsOf: sessionID) }
+            body.append(sectionPrefixedBy: UInt8.self) { $0.append(copying: sessionID.bytes) }
             body.append(sectionPrefixedBy: Byte2.self, .bigEndian) { suites in
                 if configuration.offersTLS13 {
                     for suite in configuration.cipherSuites {

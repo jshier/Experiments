@@ -72,34 +72,41 @@ extension HTTP3ClientConnection {
         case proceed
     }
 
-    /// What most calls for a body come to: more of a DATA frame, or a new one, of the request asked for last, that changes nothing but counts.
-    /// All of its content that's here; `nil` for whatever isn't that, which is ``advance(_:isFinished:_:_:)``'s.
+    /// What most calls for a body come to: more of a DATA frame, or a new one, of the request asked for last or the one after it, that changes nothing but counts.
+    /// All of its content that's here, up to `consumed`: where that begins (one word, which costs a frame less than a range), or -1 for whatever isn't that, which is
+    /// ``advance(_:isFinished:_:_:)``'s.
     ///
     /// (Its rules are `beginFrame`'s; a frame that breaks one goes there.)
     @usableFromInline
-    mutating func takeData(_ bytes: RawSpan, _ id: UInt64, _ consumed: inout Int) -> Range<Int>? {
-        let slot = lastSlot
-        guard !isDecoding, !hasRefusedStreams, bytes.byteCount > 0, slot < streams.count, streams[slot].id == id, failure == nil else { return nil }
+    mutating func takeData(_ bytes: RawSpan, _ id: UInt64, _ consumed: inout Int) -> Int {
+        var slot = lastSlot
+        guard !isDecoding, !hasRefusedStreams, bytes.byteCount > 0, slot < streams.count, failure == nil else { return -1 }
+        if streams[slot].id != id {
+            // Their turn, probably. (Or it's searched for, but not here: a call would cost every frame its registers saved.)
+            slot = slot &+ 1 < streams.count ? slot &+ 1 : 0
+            guard streams[slot].id == id else { return -1 }
+            lastSlot = slot
+        }
         if streams[slot].phase == .data {
             let remaining = streams[slot].remaining, count = Swift.min(remaining, bytes.byteCount)
-            guard count > 0 else { return nil }
+            guard count > 0 else { return -1 }
             streams[slot].remaining = remaining &- count
             if count == remaining { streams[slot].phase = .header }
             consumed = count
-            return 0..<count
+            return 0
         }
         guard streams[slot].phase == .header, bytes.byteCount >= 9, bytes.byte(at: 0) == 0, streams[slot].header.count == 0, streams[slot].hasFinalHead,
-              !streams[slot].hasReceivedEnd, streams[slot].parser.isInBody else { return nil }
+              !streams[slot].hasReceivedEnd, streams[slot].parser.isInBody else { return -1 }
         let (length, start) = HTTP3PartialHeader.length(bytes), byteCount = Int(truncatingIfNeeded: length)
         let remaining = streams[slot].remainingContent
-        guard byteCount > 0, remaining < 0 || byteCount <= remaining, bytes.byteCount > start else { return nil }
+        guard byteCount > 0, remaining < 0 || byteCount <= remaining, bytes.byteCount > start else { return -1 }
         if remaining >= 0 { streams[slot].remainingContent = remaining &- byteCount }
-        if idleFrameCount > 0 { idleFrameCount = Swift.max(0, idleFrameCount &- 16 &- byteCount &>> 6) }
+        if idleFrames.count > 0 { idleFrames.count = Swift.max(0, idleFrames.count &- 16 &- byteCount &>> 6) }
         let count = Swift.min(byteCount, bytes.byteCount &- start)
         streams[slot].remaining = byteCount &- count
         streams[slot].phase = count == byteCount ? .header : .data
         consumed = start &+ count
-        return start..<consumed
+        return start
     }
 
     /// The next step outside a field section.
@@ -179,7 +186,7 @@ extension HTTP3ClientConnection {
                 guard length <= remaining else { return reset(at: slot, .contentLengthMismatch) }
                 streams[slot].remainingContent = remaining &- length
             }
-            if length > 0 { idleFrameCount = Swift.max(0, idleFrameCount &- 16 &- length &>> 6) } else { try countIdleFrame() }
+            if length > 0 { idleFrames.count = Swift.max(0, idleFrames.count &- 16 &- length &>> 6) } else { try countIdleFrame() }
             streams[slot].phase = .data
         case .headers:
             guard !streams[slot].hasFinalHead || !streams[slot].isConnect else { throw .connection(.frameUnexpected) }
@@ -224,6 +231,7 @@ extension HTTP3ClientConnection {
         swap(&section, &streams[slot].section)
         let id = streams[slot].id
         var isReady = false
+        if !decoder.hasScratch { decoder.makeScratch() }
         do throws(QPACKError) {
             isReady = try decoder.begin(section.unread, stream: id)
         } catch {
@@ -249,11 +257,11 @@ extension HTTP3ClientConnection {
     /// What the decoder's step gave, where it's more than a field to hand on: a field to judge, the section's end, or an error. Connection
     /// errors fail the connection here.
     @_lifetime(&self)
-    mutating func fieldStep(_ raw: QPACKDecodedField) throws(HTTP3Error) -> FieldStep {
-        guard raw.status != QPACKDecodedField.end else { return endSection() }
+    mutating func fieldStep(_ raw: DecodedField) throws(HTTP3Error) -> FieldStep {
+        guard raw.status != DecodedField.end else { return endSection() }
         let cause: HTTP3StreamReset.Cause
-        if raw.status < QPACKDecodedField.end {
-            let field = QPACKField(raw, section: section.unread, decoder: &decoder)
+        if raw.status < DecodedField.end {
+            let field = HTTPDecodedField(raw, block: section.unread, decoder: &decoder)
             switch response.judge(name: field.name, value: field.value, knownName: field.knownName, charactersChecked: field.hasValidCharacters) {
             case .field: return .field(field.view)
             case let .status(status): return .head(status)
@@ -283,7 +291,7 @@ extension HTTP3ClientConnection {
             finishDecoding()
             return .headEnd(HTTP3ResponseHead(status: status, contentLength: nil))
         }
-        idleFrameCount = 0
+        idleFrames.count = 0
         let length = response.bodyLength(isHead: streams[slot].isHead, isConnect: streams[slot].isConnect)
         streams[slot].hasFinalHead = true
         if streams[slot].isConnect { streams[slot].isConnect = status.code < 300 }
@@ -323,13 +331,15 @@ extension HTTP3ClientConnection {
             return .needsMore
         case .control: step = try advanceControl(at: index, bytes, &consumed)
         case .encoder:
-            try Self.apply(bytes, &consumed, held: &encoderInstructions, to: &decoder) { decoder, bytes throws(QPACKError) in
+            if !decoder.hasScratch { decoder.makeScratch() }
+            // An instruction is at most about four times the table's capacity (a Huffman-coded insertion's strings).
+            try Self.apply(bytes, &consumed, held: &encoderInstructions, limit: 4 * options.tableCapacity + 128, to: &decoder) { decoder, bytes throws(QPACKError) in
                 try decoder.processEncoderStream(bytes)
             }
             writeDecoderInstructions()
             step = nextUnblockedStream()
         case .decoder:
-            try Self.apply(bytes, &consumed, held: &decoderInstructions, to: &encoder) { encoder, bytes throws(QPACKError) in
+            try Self.apply(bytes, &consumed, held: &decoderInstructions, limit: 64, to: &encoder) { encoder, bytes throws(QPACKError) in
                 try encoder.processDecoderStream(bytes)
             }
             step = .needsMore
@@ -523,12 +533,14 @@ extension HTTP3ClientConnection {
         }
     }
 
-    /// Applies one of QPACK's instruction streams, keeping an instruction that's cut short in `held` until the rest comes.
-    private static func apply<T: ~Copyable>(_ bytes: RawSpan, _ consumed: inout Int, held: inout ByteBuffer, to table: inout T,
+    /// Applies one of QPACK's instruction streams, keeping an instruction that's cut short in `held`, which has room for one of `limit` bytes from then on, until
+    /// the rest comes.
+    private static func apply<T: ~Copyable>(_ bytes: RawSpan, _ consumed: inout Int, held: inout ByteBuffer, limit: Int, to table: inout T,
                                             _ process: (inout T, RawSpan) throws(QPACKError) -> Int) throws(HTTP3Error) {
         do throws(QPACKError) {
             if held.isEmpty { consumed &+= try process(&table, bytes.extracting(droppingFirst: consumed)) }
             while consumed < bytes.byteCount {
+                if held.capacity == 0 { held = ByteBuffer(capacity: limit) }
                 let count = Swift.min(held.availableCapacity, bytes.byteCount &- consumed)
                 // One longer than any that's valid.
                 guard count > 0 else { throw T.self == QPACKDecoder.self ? .invalidEncoderInstruction : .invalidDecoderInstruction }
@@ -557,10 +569,17 @@ extension HTTP3ClientConnection {
         // Nor is a place without a request found by its `Stream.none`.
         guard id & 3 == 0 else { return nil }
         if lastSlot < streams.count, streams[lastSlot].id == id { return lastSlot }
-        for slot in streams.indices where streams[slot].id == id {
-            lastSlot = slot
-            return slot
-        }
+        guard let slot = nextSlot(of: id) else { return nil }
+        lastSlot = slot
+        return slot
+    }
+
+    /// Where a request is, searched from the place after the last one asked for: servers that send several responses at once take turns.
+    private func nextSlot(of id: UInt64) -> Int? {
+        let all = streams.span, next = Swift.min(lastSlot &+ 1, all.count)
+        // Unsafe: places that aren't checked. Safe: `lastSlot` was one, never negative, so `next` is from 0 through the count.
+        for slot in next..<all.count where unsafe all[unchecked: slot].id == id { return slot }
+        for slot in 0..<next where unsafe all[unchecked: slot].id == id { return slot }
         return nil
     }
 
@@ -623,8 +642,7 @@ extension HTTP3ClientConnection {
 
     /// Counts a frame that carried nothing.
     private mutating func countIdleFrame() throws(HTTP3Error) {
-        idleFrameCount &+= 1
-        guard idleFrameCount <= options.maximumIdleFrameCount else { throw .connection(.excessiveLoad) }
+        guard idleFrames.count(upTo: options.maximumIdleFrameCount) else { throw .connection(.excessiveLoad) }
     }
 
     /// Ends the connection; the error to throw for it.

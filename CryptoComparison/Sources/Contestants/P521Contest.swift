@@ -67,17 +67,17 @@ public final class P521Contest: @unchecked Sendable {
         swiftDigest = Crypto.SHA512.hash(data: Data(message))
         swiftSignature = try! swiftSign.signature(for: swiftDigest)
         let ourPublic = ours.publicKey.x963Representation
-        let boringKey = CCryptoBoringSSL_EC_KEY_new_by_curve_name(NID_secp521r1)!
-        precondition(raw.withUnsafeBufferPointer { CCryptoBoringSSL_EC_KEY_oct2priv(boringKey, $0.baseAddress, $0.count) } == 1)
-        precondition(ourPublic.withUnsafeBufferPointer { CCryptoBoringSSL_EC_KEY_oct2key(boringKey, $0.baseAddress, $0.count, nil) } == 1)
+        let boringKey = EC_KEY_new_by_curve_name(NID_secp521r1)!
+        precondition(raw.withUnsafeBufferPointer { EC_KEY_oct2priv(boringKey, $0.baseAddress, $0.count) } == 1)
+        precondition(ourPublic.withUnsafeBufferPointer { EC_KEY_oct2key(boringKey, $0.baseAddress, $0.count, nil) } == 1)
         self.boringKey = boringKey
-        let boringPeer = CCryptoBoringSSL_EC_KEY_new_by_curve_name(NID_secp521r1)!
+        let boringPeer = EC_KEY_new_by_curve_name(NID_secp521r1)!
         let peerBytes = peerX963
-        precondition(peerBytes.withUnsafeBufferPointer { CCryptoBoringSSL_EC_KEY_oct2key(boringPeer, $0.baseAddress, $0.count, nil) } == 1)
+        precondition(peerBytes.withUnsafeBufferPointer { EC_KEY_oct2key(boringPeer, $0.baseAddress, $0.count, nil) } == 1)
         self.boringPeer = boringPeer
         boringSignature = Buffer(count: 132)
         var signatureLength = 0
-        precondition(CCryptoBoringSSL_ECDSA_sign_p1363(digest.typed, 64, boringSignature.typed, &signatureLength, 132, boringKey) == 1)
+        precondition(ECDSA_sign_p1363(digest.typed, 64, boringSignature.typed, &signatureLength, 132, boringKey) == 1)
         let privateAttributes = [kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeyClass: kSecAttrKeyClassPrivate, kSecAttrKeySizeInBits: 521] as CFDictionary
         let publicAttributes = [kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeyClass: kSecAttrKeyClassPublic, kSecAttrKeySizeInBits: 521] as CFDictionary
         securityPrivate = SecKeyCreateWithData(Data(ourPublic + raw) as CFData, privateAttributes, nil)!
@@ -88,8 +88,8 @@ public final class P521Contest: @unchecked Sendable {
     }
 
     deinit {
-        CCryptoBoringSSL_EC_KEY_free(boringKey)
-        CCryptoBoringSSL_EC_KEY_free(boringPeer)
+        EC_KEY_free(boringKey)
+        EC_KEY_free(boringPeer)
     }
 
     /// The implementations of each operation (Security can't derive a public key, as for the other curves).
@@ -145,24 +145,24 @@ public final class P521Contest: @unchecked Sendable {
         case (.swiftCrypto, .signDigest): record(try! swiftSign.signature(for: swiftDigest).rawRepresentation)
         case (.swiftCrypto, .verifyDigest): precondition(swiftSign.publicKey.isValidSignature(swiftSignature, for: swiftDigest))
         case (.boringSSL, .publicKey):
-            let key = CCryptoBoringSSL_EC_KEY_new_by_curve_name(NID_secp521r1)!
-            precondition(raw.withUnsafeBufferPointer { CCryptoBoringSSL_EC_KEY_oct2priv(key, $0.baseAddress, $0.count) } == 1)
-            let group = CCryptoBoringSSL_EC_KEY_get0_group(key)
-            let point = CCryptoBoringSSL_EC_POINT_new(group)!
-            precondition(CCryptoBoringSSL_EC_POINT_mul(group, point, CCryptoBoringSSL_EC_KEY_get0_private_key(key), nil, nil, nil) == 1)
-            outputCount = CCryptoBoringSSL_EC_POINT_point2oct(group, point, POINT_CONVERSION_UNCOMPRESSED, output.typed, output.count, nil)
-            CCryptoBoringSSL_EC_POINT_free(point)
-            CCryptoBoringSSL_EC_KEY_free(key)
+            let key = EC_KEY_new_by_curve_name(NID_secp521r1)!
+            precondition(raw.withUnsafeBufferPointer { EC_KEY_oct2priv(key, $0.baseAddress, $0.count) } == 1)
+            let group = EC_KEY_get0_group(key)
+            let point = EC_POINT_new(group)!
+            precondition(EC_POINT_mul(group, point, EC_KEY_get0_private_key(key), nil, nil, nil) == 1)
+            outputCount = EC_POINT_point2oct(group, point, POINT_CONVERSION_UNCOMPRESSED, output.typed, output.count, nil)
+            EC_POINT_free(point)
+            EC_KEY_free(key)
         case (.boringSSL, .ecdh):
-            let written = CCryptoBoringSSL_ECDH_compute_key(output.base, 66, CCryptoBoringSSL_EC_KEY_get0_public_key(boringPeer), boringKey, nil)
+            let written = ECDH_compute_key(output.base, 66, EC_KEY_get0_public_key(boringPeer), boringKey, nil)
             precondition(written == 66)
             outputCount = 66
         case (.boringSSL, .signDigest):
             var length = 0
-            precondition(CCryptoBoringSSL_ECDSA_sign_p1363(digest.typed, 64, output.typed, &length, 132, boringKey) == 1)
+            precondition(ECDSA_sign_p1363(digest.typed, 64, output.typed, &length, 132, boringKey) == 1)
             outputCount = length
         case (.boringSSL, .verifyDigest):
-            precondition(CCryptoBoringSSL_ECDSA_verify_p1363(digest.typed, 64, boringSignature.typed, 132, boringKey) == 1)
+            precondition(ECDSA_verify_p1363(digest.typed, 64, boringSignature.typed, 132, boringKey) == 1)
         case (.security, .ecdh):
             record(SecKeyCopyKeyExchangeResult(securityPrivate, .ecdhKeyExchangeStandard, securityPeer, [:] as CFDictionary, nil)! as Data)
         case (.security, .signDigest): record(SecKeyCreateSignature(securityPrivate, .ecdsaSignatureDigestX962SHA512, securityDigest, nil)! as Data)

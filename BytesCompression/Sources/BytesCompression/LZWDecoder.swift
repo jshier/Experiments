@@ -1,4 +1,4 @@
-package import Bytes
+public import Bytes
 
 /// A decoder for compress(1)'s LZW: `.Z` files, as `uncompress` and `gzip -d` read them.
 ///
@@ -19,9 +19,9 @@ package import Bytes
 /// straight into the output, one dependent load per byte. A string that doesn't fit the room left is written to a
 /// 64 KiB side buffer and delivered from there. Everything is made at creation (448 KiB); decoding allocates nothing.
 @safe
-package struct LZWDecoder: ~Copyable {
+public struct LZWDecoder: ~Copyable {
     /// The most unconsumed input a call needs to make progress: 1, since partial codes and headers are kept.
-    package static var maximumUnitByteCount: Int { 1 }
+    public static var maximumUnitByteCount: Int { 1 }
 
     /// The header's magic, `1F 9D`, as a little-endian `UInt16`.
     static var magic: UInt16 { 0x9D1F }
@@ -71,7 +71,7 @@ package struct LZWDecoder: ~Copyable {
     static var workspaceSize: Int { 393_216 + 65_536 }
 
     /// Creates a decoder, making its table (the 256 single-byte codes filled in).
-    package init() {
+    public init() {
         workspace = CodecWorkspace(byteCount: Self.workspaceSize, zeroed: false)
         // Unsafe: the table's first 256 entries and lengths. Safe: within the workspace's layout.
         let entries = unsafe workspace.pointer(Self.entriesOffset, as: UInt32.self)
@@ -85,7 +85,7 @@ package struct LZWDecoder: ~Copyable {
 
     /// Starts a new stream with the last stream's parameters (a `.Z` header, or the last headerless parameters), keeping
     /// the table's memory.
-    package mutating func reset() {
+    public mutating func reset() {
         state = state.endsEmpty
             ? Self.headerless(maximumBits: state.maximumBits, blockMode: state.blockMode, statedSize: state.statedSize) : State()
         pendingStart = 0
@@ -103,7 +103,7 @@ package struct LZWDecoder: ~Copyable {
     ///   - blockMode: Whether code 256 clears the table.
     ///   - decodedSize: The decoded size, if stated.
     /// - Precondition: `maximumBits` is 9 through 16; `decodedSize` isn't negative.
-    package mutating func reset(maximumBits: Int, blockMode: Bool, decodedSize: Int? = nil) {
+    public mutating func reset(maximumBits: Int, blockMode: Bool, decodedSize: Int? = nil) {
         precondition((9...16).contains(maximumBits), "LZW codes are 9 through 16 bits wide")
         precondition((decodedSize ?? 0) >= 0, "A negative size")
         state = Self.headerless(maximumBits: maximumBits, blockMode: blockMode, statedSize: decodedSize ?? -1)
@@ -116,7 +116,7 @@ package struct LZWDecoder: ~Copyable {
     ///
     /// The stream has no end of its own: once the header and the first code are read, a call that consumes all its
     /// input and delivers all its output reports ``TransformStatus/finished``, and more input continues the same stream
-    /// (``isFinished`` says whether the last call ended so).
+    /// (`isFinished` says whether the last call ended so).
     ///
     /// - Parameters:
     ///   - input: The next compressed bytes. All of them are consumed (partial codes are kept).
@@ -125,7 +125,7 @@ package struct LZWDecoder: ~Copyable {
     ///   ``TransformStatus/needsInput`` until the header and the first code are in.
     /// - Throws: ``BytesError/invalidValue`` for a header other than compress's or a code the table doesn't hold yet;
     ///   ``BytesError/unsupported`` for a code width over 16 bits.
-    package mutating func decompress(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
+    public mutating func decompress(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
         isFinished = false
         let pending = unsafe workspace.pointer(Self.pendingOffset)
         let entries = unsafe workspace.pointer(Self.entriesOffset, as: UInt32.self)
@@ -372,11 +372,11 @@ package struct LZWDecoder: ~Copyable {
 }
 
 extension LZWDecoder: ByteTransform, ResettableByteTransform {
-    package typealias Failure = BytesError
+    public typealias Failure = BytesError
 
     /// Decodes as ``decompress(_:into:)`` does: at `.finish`, a header or first code cut short throws
     /// ``BytesError/insufficientData``; before it, the stream's possible end reads as ``TransformStatus/needsInput``.
-    package mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(BytesError) -> TransformProgress {
+    public mutating func transform(_ input: RawSpan, into output: inout OutputRawSpan, flush: TransformFlush) throws(BytesError) -> TransformProgress {
         var progress = try decompress(input, into: &output)
         if flush == .finish {
             if progress.status == .needsInput { throw .insufficientData }

@@ -1,0 +1,2 @@
+# Machine-code gates of loops in the benchmarks themselves (Tools/codegen-gates Bytes/Benchmarks); the format is in ../codegen-gates.tsv.
+BytesBenchmarks	count(Delimiters|Newlines)ByLanes\(	vector128	bl,blr	RawSpan.countBytes: compares subtracted into four counters per test, 64 bytes a pass, no calls (the second test's counters gone when it matches nothing)

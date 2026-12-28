@@ -165,7 +165,7 @@ public enum DecompressionFormat: Hashable, Sendable {
     /// (``Decompressor/decompress(_:into:historyCount:)``), how much of the latest output each buffer must start
     /// with: DEFLATE's 32 KB window, Deflate64's 64 KB, LZ4's 64 KiB (frames of either kind), LZFSE's 256 KiB (its
     /// matches reach 262,139 bytes back). `nil` for the others, which keep their own windows.
-    package var historySize: Int? {
+    public var historySize: Int? {
         switch self {
         case .deflate: DeflateVariant.deflate.windowSize
         case .deflate64: DeflateVariant.deflate64.windowSize

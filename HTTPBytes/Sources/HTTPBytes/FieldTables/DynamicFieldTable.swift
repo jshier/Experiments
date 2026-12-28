@@ -47,15 +47,19 @@ package struct DynamicFieldTableEntry: Sendable, BitwiseCopyable {
 /// entry stay within 2S (the argument is in `place(_:)`). An entry keeps its name's known index too (resolved once, when
 /// it's inserted).
 ///
-/// Memory is allocated once, for the largest size the endpoint allows; nothing is allocated per entry.
+/// Memory is allocated at the first insertion, once, for the largest size the endpoint allows; nothing is allocated per entry.
+/// (Many peers never insert any. No size or limit depends on whether there's memory.)
 @safe @usableFromInline
 package struct DynamicFieldTable: ~Copyable {
-    @usableFromInline package let bytes: UnsafeMutableRawPointer
+    /// Unsafe: memory of this table's own once `hasMemory`, freed in `deinit`; until then an address that nothing is read at or
+    /// written to, since only entries have offsets.
+    @usableFromInline package var bytes: UnsafeMutableRawPointer
+    @usableFromInline package var hasMemory = false
     @usableFromInline package let byteCapacity: Int
     /// The ring of entries, indexed by insertion number (masked into the ring: Bytes' `MaskedTable`).
     @usableFromInline package var entries: MaskedTable<DynamicFieldTableEntry>
     /// The ring's slot count less 1 (a power of two less 1).
-    @inlinable package var entryMask: Int { entries.mask }
+    @usableFromInline package let entryMask: Int
     /// The largest size the table may have (the HPACK or QPACK setting this memory was made for).
     @usableFromInline package let capacity: Int
     /// The oldest entry's insertion number.
@@ -82,15 +86,26 @@ package struct DynamicFieldTable: ~Copyable {
         while slots <= capacity / 32 &+ 1 {
             slots &<<= 1
         }
+        entryMask = slots &- 1
+        // In place of the ring, until there's an entry.
+        entries = MaskedTable(uninitializedCount: 1)
+        // Unsafe: an address made up. Safe: it isn't used (`hasMemory`), and 16 isn't null.
+        unsafe bytes = UnsafeMutableRawPointer(bitPattern: 16).unsafelyUnwrapped
+    }
+
+    /// Makes the ring and the store, for the first entry.
+    @usableFromInline @inline(never)
+    mutating func makeMemory() {
         // Each slot is written by an insertion before it's read (`contains(number:)`).
-        entries = MaskedTable(uninitializedCount: slots)
+        entries = MaskedTable(uninitializedCount: entryMask &+ 1)
         // Unsafe: an allocation owned by this table and freed in `deinit`.
         unsafe bytes = UnsafeMutableRawPointer.allocate(byteCount: byteCapacity, alignment: 16)
+        hasMemory = true
     }
 
     deinit {
-        // Unsafe: frees this table's own allocation, which nothing else holds (the table is noncopyable).
-        unsafe bytes.deallocate()
+        // Unsafe: frees this table's own allocation, if it was made, which nothing else holds (the table is noncopyable).
+        if hasMemory { unsafe bytes.deallocate() }
     }
 
     /// The number of entries.
@@ -183,6 +198,7 @@ package struct DynamicFieldTable: ~Copyable {
         while size &+ entrySize > maximumSize {
             evictOldest()
         }
+        if !hasMemory { makeMemory() }
         let storedName = nameCount
         let at = place(storedName &+ valueCount)
         // Unsafe: compares addresses only.

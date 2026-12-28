@@ -215,4 +215,156 @@ import WebSocketDeflate
         #expect(throws: WebSocketError.invalidText) { _ = try text.receive([0xC1, 7] + stored) }
         #expect(try binary.receive([0xC2, 7] + stored).count == 1)
     }
+
+    // MARK: - Coders that are lent
+
+    /// An end that borrows its coders, beside one with its own: both are given the same, and have to say the same.
+    private struct Pair: ~Copyable {
+        var own: End, borrowing: End
+
+        init(_ role: WebSocketRole, _ agreed: PerMessageDeflate, maximum: Int = 1 << 20) {
+            own = End(role, agreed, maximum: maximum)
+            borrowing = End(role, agreed, maximum: maximum)
+        }
+
+        mutating func send(_ text: String, _ coders: inout WebSocketDeflateCoders) throws -> [UInt8] {
+            let expected = try own.send(text), payload = Array(text.utf8)
+            try borrowing.deflate.send(payload.span.bytes, as: .text, on: &borrowing.socket, scratch: &borrowing.scratch, lending: &coders)
+            #expect(borrowing.output() == expected)
+            return expected
+        }
+
+        /// One frame; the message, once it's whole.
+        @discardableResult
+        mutating func receive(_ frame: [UInt8], _ coders: inout WebSocketDeflateCoders) throws -> String? {
+            var expected: String?, expectedError: WebSocketError?, message: String?
+            do throws(WebSocketError) { expected = try own.receive(frame).first } catch { expectedError = error }
+            var bytes = frame.span.bytes
+            do throws(WebSocketError) {
+                while case let .message(part) = try borrowing.socket.next(in: &bytes) {
+                    guard part.isCompressed else {
+                        message = String(validUTF8PrefixOf: part.bytes)
+                        continue
+                    }
+                    if try borrowing.deflate.open(part, into: &borrowing.message, &borrowing.socket, lending: &coders) { message = String(validUTF8PrefixOf: borrowing.message.unread) }
+                }
+            } catch {
+                #expect(error == expectedError)
+                throw error
+            }
+            #expect(expectedError == nil && message == expected)
+            return message
+        }
+
+        /// A message's frames.
+        mutating func receive(_ frames: [[UInt8]], _ coders: inout WebSocketDeflateCoders) throws -> String? {
+            var message: String?
+            for frame in frames {
+                #expect(message == nil)
+                message = try receive(frame, &coders)
+            }
+            return message
+        }
+    }
+
+    /// A message in frames of `count` bytes, as a server without history sends it.
+    private func frames(_ text: String, _ count: Int, _ agreed: PerMessageDeflate = .withoutHistory) throws -> [[UInt8]] {
+        var sender = End(.server, agreed)
+        let whole = try sender.send(text), payload = Array(whole[(whole[1] < 126 ? 2 : 4)...])
+        #expect(whole[0] == 0xC1, "a compressed text")
+        return stride(from: 0, to: payload.count, by: count).map { start in
+            let part = payload[start..<min(payload.count, start + count)]
+            return [(start == 0 ? 0x41 : 0) | (part.endIndex == payload.count ? 0x80 : 0), UInt8(part.count)] + part
+        }
+    }
+
+    private func text(_ seed: UInt64, _ count: Int = 60) -> String {
+        var random = SplitMix64(seed: seed)
+        return (0..<count).map { _ in ["alpha", "beta", "grüße", "{\"id\":", "\(random.next() % 1_000)"][Int(random.next() % 5)] }.joined(separator: " ")
+    }
+
+    /// Connections that take turns, with every agreement, have what they'd have with coders of their own; and those are few.
+    @Test func takingTurns() throws {
+        var coders = WebSocketDeflateCoders()
+        var agreements: [PerMessageDeflate] = [.withoutHistory, .withoutHistory, PerMessageDeflate()]
+        agreements[1].serverWindowBits = 9
+        var mixed = PerMessageDeflate()
+        (mixed.serverKeepsHistory, mixed.level) = (false, 3)
+        agreements.append(mixed)
+        mixed.serverKeepsHistory = true
+        mixed.clientKeepsHistory = false
+        agreements.append(mixed)
+        var servers = UniqueArray<Pair>(), clients = UniqueArray<Pair>()
+        for index in 0..<10 {
+            servers.append(Pair(.server, agreements[index % 5]))
+            clients.append(Pair(.client, agreements[index % 5]))
+        }
+        for index in 0..<60 {
+            let message = text(UInt64(index), 1 + index * 7), end = index % 10
+            #expect(try clients[end].receive(servers[end].send(message, &coders), &coders) == message)
+        }
+        // Encoders: levels 1 and 3 with 15 bits, and 1 with 9. Decoders: 15 bits, and 9.
+        #expect(coders.encoderCount == 3 && coders.decoderCount == 2)
+        coders.releaseMemory()
+        #expect(coders.encoderCount == 0 && coders.decoderCount == 0)
+        #expect(try clients[0].receive(servers[0].send(text(1), &coders), &coders) == text(1))
+    }
+
+    /// Messages in frames that alternate: each keeps its decoder to the last.
+    @Test func interleavedFragments() throws {
+        var coders = WebSocketDeflateCoders(), first = Pair(.client, .withoutHistory), second = Pair(.client, .withoutHistory)
+        for round in 0..<4 {
+            let texts = [text(UInt64(round)), text(UInt64(round) + 100)], count = [5, 40, 1, 60][round]
+            let one = try frames(texts[0], count), other = try frames(texts[1], count)
+            var messages: [String?] = [nil, nil]
+            for index in 0..<max(one.count, other.count) {
+                if index < one.count { messages[0] = try first.receive(one[index], &coders) }
+                if index < other.count { messages[1] = try second.receive(other[index], &coders) }
+                #expect(index > 0 || coders.decoderCount == 0, "both are in use")
+            }
+            #expect(messages == texts && coders.decoderCount == 2)
+        }
+    }
+
+    /// A connection that ends within a message, or for one, leaves nothing of it to the next.
+    @Test func endingWithinAMessage() throws {
+        var coders = WebSocketDeflateCoders()
+        let cut = try frames(text(1), 40), next = text(2)
+        for isBroken in [false, true] {
+            var ended = Pair(.client, .withoutHistory)
+            try ended.receive(cut[0], &coders)
+            #expect(coders.decoderCount == 0)
+            if isBroken {
+                #expect(throws: WebSocketError.invalidCompression) { try ended.receive([0x80, 0x03, 0xFF, 0xFF, 0xFF], &coders) }
+            } else { coders.give(&ended.borrowing.deflate) }
+            #expect(coders.decoderCount == 1)
+            coders.give(&ended.borrowing.deflate)
+            #expect(coders.decoderCount == 1, "given once")
+            var other = Pair(.client, .withoutHistory)
+            #expect(try other.receive(frames(next, 125), &coders) == next)
+            #expect(try other.receive(cut, &coders) == text(1))
+            #expect(coders.decoderCount == 1)
+        }
+    }
+
+    /// A decoder has the limit of the connection that borrows it; and of coders for too many windows, those not used for longest go.
+    @Test func windowsAndLimits() throws {
+        var coders = WebSocketDeflateCoders(maximumCount: 2)
+        let long = String(repeating: "a", count: 10_001), frame = try frames(long, 125)[0]
+        for maximum in [1 << 20, 10_000, 10_001, 9_000, .max] {
+            var client = Pair(.client, .withoutHistory, maximum: maximum)
+            if maximum < 10_001 {
+                #expect(throws: WebSocketError.messageTooBig) { try client.receive(frame, &coders) }
+            } else { #expect(try client.receive(frame, &coders) == long) }
+            #expect(coders.decoderCount == 1)
+        }
+        for bits in [9, 10, 15, 8, 15, 12, 9] {
+            var agreed = PerMessageDeflate.withoutHistory
+            agreed.serverWindowBits = bits
+            var server = Pair(.server, agreed), client = Pair(.client, agreed)
+            let message = text(UInt64(bits), 900)
+            #expect(try client.receive(server.send(message, &coders), &coders) == message)
+        }
+        #expect(coders.encoderCount == 2 && coders.decoderCount == 2)
+    }
 }

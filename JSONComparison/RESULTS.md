@@ -2,6 +2,24 @@
 
 BytesJSON against the fastest JSON parsers and writers of C, C++, Rust, and Swift at the same work. GB of text a second, the fastest of 15 rounds in which all of them take turns; one core unless it says otherwise.
 
+## 2026-12-28: simdjson 5.6 for 5.5, Rust 1.101 for 1.100.1 (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4.1)
+
+Old and new program in turn (old, new, new, old), 7 rounds each, the better of each one's two runs. Everything but simdjson moved by 2% or less on average, up in one table and down in another, as such runs do (JSONEncoder by 3.6%, over five texts).
+
+**simdjson 5.6 reads numbers 5 to 15% faster**, and texts of strings and names as before. GB/s, on the texts that moved:
+
+| | `document`, simdjson 5.5 | 5.6 | BytesJSON | `walk`, On-Demand 5.5 | 5.6 | `JSONVisitor` |
+|---|--:|--:|--:|--:|--:|--:|
+| numbers | 1.29 | 1.48 | **2.21** | 1.13 | 1.27 | **1.29** |
+| varied | 0.900 | 1.01 | **1.66** | 0.750 | 0.862 | **1.05** |
+| marine_ik | 1.22 | 1.31 | **1.84** | 0.976 | 1.03 | **1.33** |
+| mesh | 1.16 | 1.23 | **2.08** | 0.938 | 1.00 | **1.15** |
+| shuffled | 0.729 | 0.767 | **1.61** | 0.607 | 0.636 | **0.669** |
+
+BytesJSON stays ahead of it on all of those, and no place in the tables below changes. `lines` wasn't measured again: it's mostly simdjson's first stage, which didn't move (`validate`, −0.6%).
+
+serde_json and sonic-rs are where they were: single rows went 5 to 11% either way (`semanticscholar-corpus` written by serde_json: 1.52 -> 1.35), their averages by 0.1 to 2.1%.
+
 ## 2026-12-26: types and visitors in one pass, writing, and all cores (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
 
 simdjson 5.5, yyjson 0.13, glaze 9.1, sonic-rs 0.5.12, serde_json 1.0.157, each with its best options for this CPU. Geometric means over 20 texts (five for types):

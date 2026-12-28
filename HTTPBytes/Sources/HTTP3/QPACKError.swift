@@ -134,7 +134,7 @@ public enum QPACKError: Error, Sendable, Hashable {
 public typealias HTTP3FieldError = HTTPFieldSectionError
 
 /// Checks an HTTP/3 field section (RFC 9114 §4.2–4.3): the core's ``HTTPFieldSectionValidator``, shared with HTTP/2,
-/// which checks ``QPACKField``s with the decoder's verdict on their characters.
+/// which checks ``HTTPDecodedField``s with the decoder's verdict on their characters.
 public typealias HTTP3FieldValidator = HTTPFieldSectionValidator
 
 /// How the QPACK encoder may use the dynamic table for a field: the core's ``HTTPFieldIndexingStrategy``, shared with HPACK.

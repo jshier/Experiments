@@ -70,8 +70,8 @@ struct TransferWorkerTests {
         plan.blockByteCount = block
         let worker = try #require(TransferWorker(zip(pairs, counters).map { TransferStream(descriptor: $0.0.descriptor, counters: $1) }, sends: true, plan, control))
         #expect(worker.start())
-        // Both have begun, and are full in the middle of a block.
-        while counters.contains(where: { $0.byteCount == 0 }) { sched_yield() }
+        // Both have begun, and the first is full in the middle of a block. (Nobody reads from it: what took a part of one has no more room.)
+        while counters[0].byteCount % block == 0 || counters[1].byteCount == 0 { sched_yield() }
         let (_, other) = pairs[1], broken = pairs[0].0
         pairs.removeFirst()
         while counters[0].failure == 0 { sched_yield() }

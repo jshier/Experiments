@@ -162,7 +162,7 @@ public struct NumberedParts: Sendable, Hashable {
         var later: FilePath?
         // (A folder that can't be read, or not to its end, shows no more.)
         try? FileBytes.FileIO.forEachEntry(of: Array((folder.isEmpty ? "." : folder.string).utf8)) { entry in
-            let name = String(decoding: [UInt8](copying: entry), as: UTF8.self)
+            let name = String(decoding: entry, as: UTF8.self)
             guard let part = NumberedParts(fileName: name), part.wholeName == wholeName, part.number > parts.paths.count else { return true }
             later = folder.appending(name)
             return false

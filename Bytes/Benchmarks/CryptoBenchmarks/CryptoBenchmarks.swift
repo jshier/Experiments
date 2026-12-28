@@ -4,7 +4,7 @@ import BytesTestSupport
 import Foundation
 
 // BytesCrypto's benchmarks, in its own package (since 2026-12-21: until then its rows were in BytesCompression's
-// CompressionBenchmarks, and its `package` signing and hash rows in BytesBenchmarks). Ciphers, AEADs, TLS records,
+// CompressionBenchmarks, and its signing and hash rows in BytesBenchmarks). Ciphers, AEADs, TLS records,
 // hashes, MACs, KDFs, scrypt, X.509, ECC, and RSA against Apple's (CryptoKit, CommonCrypto, Security), and the
 // zero-malloc and zero-syscall gates (`Thresholds/CryptoBenchmarks.Allocations:*`). The two deflate + TLS pipeline
 // gates stayed in BytesCompression, which Bytes can't depend on.
@@ -37,6 +37,9 @@ func register<F, R>(
     _ name: String, configuration: Benchmark.Configuration? = nil, _ fixture: Lazy<F>,
     check: @escaping (F, R) -> Bool = { _, _ in true }, _ run: @escaping (F) throws -> R
 ) {
+    // Unsafe: captured by `setup`, which must be `@Sendable`. Safe: package-benchmark runs a benchmark's setup and then its body, never both at once, so a
+    // buffer that they share is used by one at a time.
+    nonisolated(unsafe) let run = run, check = check
     Benchmark(name, configuration: configuration ?? Benchmark.defaultConfiguration) { benchmark in
         let fixture = fixture.value
         for _ in benchmark.scaledIterations {
@@ -89,7 +92,7 @@ enum Fixtures {
     /// one warmup iteration after setup's checked run.
     static var defaultConfiguration: Benchmark.Configuration {
         .init(
-            metrics: [.wallClock, .instructions, .throughput],
+            metrics: [.wallClock, .instructions, .cycles, .throughput],
             warmupIterations: 1,
             scalingFactor: .one,
             maxDuration: .milliseconds(200),
@@ -100,7 +103,7 @@ enum Fixtures {
     /// Operations of 2–500 ms: 10 samples, or as many as fit in a second, with setup's checked run as the warmup.
     static var largeConfiguration: Benchmark.Configuration {
         .init(
-            metrics: [.wallClock, .instructions, .throughput],
+            metrics: [.wallClock, .instructions, .cycles, .throughput],
             warmupIterations: 0,
             scalingFactor: .one,
             maxDuration: .seconds(1),

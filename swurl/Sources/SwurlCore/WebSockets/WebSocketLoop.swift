@@ -50,8 +50,11 @@ public enum WebSocketEnd: Sendable, Hashable {
     case violation(WebSocketError)
     /// The connection ended without a Close.
     case cut
-    /// The peer didn't take what was sent it (``WebSocketLoopOptions/maximumQueuedByteCount``).
+    /// The peer didn't take what was sent it (``WebSocketLoopOptions/maximumQueuedByteCount``, ``WebSocketLoopOptions/budget``), or took too long over a message of its own
+    /// (``WebSocketLoopOptions/messageTimeout``).
     case tooSlow
+    /// A message of the peer's wasn't whole, and held more memory than any other when there was too much of it in use (``WebSocketLoopOptions/budget``).
+    case overBudget
     /// The peer said nothing for longer than ``WebSocketLoopOptions/idleTimeout``, not even to a ping.
     case silent
 }
@@ -70,6 +73,11 @@ public struct WebSocketLoopOptions: Sendable {
     /// After half of this without a word from a peer it's sent a ping, and after all of it it's cut off, in nanoseconds: `nil` for never. One that still takes what it's
     /// sent is there: but its system tells of that half a megabyte at a time or more, so for slow peers give it a minute, not seconds.
     public var idleTimeout: UInt64?
+    /// How much memory all peers' messages may take together, here and in the other loops that are given the same.
+    public var budget = WebSocketBudget.shared
+    /// How long a peer may take from the first byte of a message to the last, in nanoseconds; `nil` for as long as it likes. (Time in which it isn't listened to is its
+    /// own: see ``pausingByteCount``.)
+    public var messageTimeout: UInt64? = 600_000_000_000
     /// The buffer all peers' bytes are received in.
     public var receiveByteCount = 256 << 10
 
@@ -120,6 +128,10 @@ struct WebSocketPeer: ~Copyable {
     var isPinged = false
     /// When either end closed, or it last took something since.
     var closed: UInt64?
+    /// Since when a message has been coming that isn't whole; 0 while none has.
+    var partialSince: UInt64 = 0
+    /// What the budget was told that it holds.
+    var countedByteCount = 0
 
     var queuedByteCount: Int { socket.outputByteCount }
 }
@@ -129,15 +141,19 @@ public struct WebSocketSet: ~Copyable {
     /// Payloads from this size on are sent from where they are.
     static let inPlaceByteCount = 16 << 10
 
-    var peers = UniqueArray<WebSocketPeer>()
+    var peers = WebSocketPeers()
     var free: [UInt32] = []
     /// Those with something to send.
     var waiting: [UInt32] = []
     /// How many are open.
     public internal(set) var count = 0
     let options: WebSocketLoopOptions
+    /// What the budget was told that all peers hold.
+    var heldByteCount = 0
     /// Where messages are compressed.
     private var compressed = ByteBuffer(capacity: 0)
+    /// What compresses and opens messages, for all peers that agreed to begin each message anew (``PerMessageDeflate/withoutHistory``): a pair of them is 64 KB.
+    var coders = WebSocketDeflateCoders()
     /// The most memory that's kept for the next message.
     static let largestSpare = 4 << 20
     /// How much later than it is it's taken to be, in nanoseconds, for tests.
@@ -162,15 +178,23 @@ public struct WebSocketSet: ~Copyable {
     @discardableResult
     public mutating func send(_ payload: RawSpan, as kind: WebSocketMessageKind, to id: WebSocketID) -> Bool {
         guard let index = index(of: id) else { return false }
-        if peers[index].deflate != nil { return sendCompressed(payload, kind, index) }
+        let place = peers.at(index)
+        if place.peer.deflate != nil { return sendCompressed(payload, kind, index) }
         if payload.byteCount >= Self.inPlaceByteCount, sendInPlace(payload, kind, index) { return true }
-        do throws(WebSocketSendError) { try peers[index].socket.send(payload, as: kind) } catch { return false }
-        list(index)
+        do throws(WebSocketSendError) { try place.peer.socket.send(payload, as: kind) } catch { return false }
+        if !place.peer.isListed { list(index) }
         return true
     }
 
+    /// Opens a part of a compressed message.
+    ///
+    /// - Returns: Whether that was the last.
+    mutating func open(_ part: WebSocketMessagePart, _ index: Int, into message: inout ByteBuffer) throws(WebSocketError) -> Bool {
+        try peers[index].open(part, into: &message, lending: &coders)
+    }
+
     private mutating func sendCompressed(_ payload: RawSpan, _ kind: WebSocketMessageKind, _ index: Int) -> Bool {
-        do throws(WebSocketSendError) { try peers[index].send(payload, as: kind, scratch: &compressed) } catch { return false }
+        do throws(WebSocketSendError) { try peers[index].send(payload, as: kind, scratch: &compressed, lending: &coders) } catch { return false }
         if compressed.capacity > Self.largestSpare { compressed = ByteBuffer(capacity: 0) }
         list(index)
         return true
@@ -184,6 +208,9 @@ public struct WebSocketSet: ~Copyable {
     public mutating func sendToAll(_ payload: RawSpan, as kind: WebSocketMessageKind) {
         for index in 0..<peers.count where peers[index].phase == .open { send(payload, as: kind, to: WebSocketID(slot: UInt32(index), generation: peers[index].generation)) }
     }
+
+    /// Queues a message of text for all.
+    public mutating func sendToAll(_ text: String) { sendToAll(text.utf8Span.span.bytes, as: .text) }
 
     /// Queues a ping of at most 125 bytes.
     @discardableResult
@@ -207,7 +234,9 @@ public struct WebSocketSet: ~Copyable {
 
     private func index(of id: WebSocketID) -> Int? {
         let index = Int(id.slot)
-        return index < peers.count && peers[index].generation == id.generation && peers[index].phase == .open && peers[index].end == nil ? index : nil
+        guard index < peers.count else { return nil }
+        let place = peers.at(index)
+        return place.peer.generation == id.generation && place.peer.phase == .open && place.peer.end == nil ? index : nil
     }
 
     mutating func list(_ index: Int) {
@@ -224,7 +253,10 @@ public struct WebSocketSet: ~Copyable {
         if peers[index].socket.hasOutput { guard peers[index].push() == .sent else { return false } }
         guard (try? peers[index].socket.sendInPlace(byteCount: payload.byteCount, as: kind)) == true else { return false }
         let count = peers[index].sendOnce(payload), taken = count > 0 ? peers[index].socket.didSend(count) : 0
-        if taken < payload.byteCount { peers[index].hold(payload.extracting(droppingFirst: taken)) }
+        if taken < payload.byteCount {
+            peers[index].hold(payload.extracting(droppingFirst: taken))
+            account(for: index)
+        }
         if peers[index].socket.hasOutput { list(index) }
         return true
     }
@@ -264,11 +296,14 @@ public struct WebSocketSet: ~Copyable {
         peers[index].transport = nil
         peers[index].descriptor = -1
         peers[index].phase = .free
-        peers[index].socket.releaseMemory()
-        peers[index].deflate = nil
+        // (With what it hadn't sent, which `releaseMemory()` would leave.)
+        peers[index].socket = WebSocketConnection(role: .server)
+        if var box = peers[index].deflate.take() { coders.give(&box.value) }
         peers[index].received = ByteBuffer(capacity: 0)
         peers[index].message = ByteBuffer(capacity: 0)
         peers[index].held = ByteBuffer(capacity: 0)
+        peers[index].partialSince = 0
+        account(for: index)
         free.append(UInt32(index))
     }
 }
@@ -333,11 +368,13 @@ extension WebSocketPeer {
         }
     }
 
-    mutating func send(_ payload: RawSpan, as kind: WebSocketMessageKind, scratch: inout ByteBuffer) throws(WebSocketSendError) {
-        try deflate!.value.send(payload, as: kind, on: &socket, scratch: &scratch)
+    mutating func send(_ payload: RawSpan, as kind: WebSocketMessageKind, scratch: inout ByteBuffer, lending coders: inout WebSocketDeflateCoders) throws(WebSocketSendError) {
+        try deflate!.value.send(payload, as: kind, on: &socket, scratch: &scratch, lending: &coders)
     }
 
-    mutating func open(_ part: WebSocketMessagePart, into message: inout ByteBuffer) throws(WebSocketError) -> Bool { try deflate!.value.open(part, into: &message, &socket) }
+    mutating func open(_ part: WebSocketMessagePart, into message: inout ByteBuffer, lending coders: inout WebSocketDeflateCoders) throws(WebSocketError) -> Bool {
+        try deflate!.value.open(part, into: &message, &socket, lending: &coders)
+    }
 
     mutating func releaseMemory() {
         socket.releaseMemory()
@@ -433,7 +470,7 @@ public final class WebSocketMailbox: @unchecked Sendable {
 /// ```
 ///
 /// All peers' bytes are received in one buffer, and messages given to the handler where they are in it. So a WebSocket that says nothing costs only what it must
-/// remember, about a kilobyte, and only a frame that's cut gets memory of its own, until the rest has come.
+/// remember, two kilobytes (three for a client's; `./footprint` measures them), and only a frame that's cut gets memory of its own, until the rest has come.
 ///
 /// For more than one core, run a loop on each of several threads, and have the one that listens share what it accepts (``listen(on:backlog:sharingWith:)``).
 ///
@@ -447,6 +484,10 @@ public struct WebSocketLoop: ~Copyable {
     private var buffer: ByteBuffer
     /// The memory of the last large frame, for the next.
     private var spare = ByteBuffer(capacity: 0)
+    /// What TLS needs for a peer's records: many are silent, or have nothing left when their turn is over.
+    private var spares = SpareBuffers()
+    /// Who had that last, and has it until it's another's turn: one that's heard again and again would only give it to have it back.
+    private var borrower = (index: -1, generation: 0 as UInt32)
     private static let largestSpare = WebSocketSet.largestSpare
     /// Where messages that come compressed are opened.
     private var opened = ByteBuffer(capacity: 0)
@@ -468,11 +509,13 @@ public struct WebSocketLoop: ~Copyable {
         buffer = ByteBuffer(capacity: Swift.max(options.receiveByteCount, 4 << 10), compactingBelow: 0)
         time = now()
         nextSweep = time &+ Self.sweepInterval
+        options.budget.join()
     }
 
     deinit {
         mailbox.close()
         if listener >= 0 { close(listener) }
+        sockets.options.budget.leave(holding: sockets.heldByteCount)
         for index in 0..<sockets.peers.count where sockets.peers[index].phase != .free && sockets.peers[index].transport == nil { close(sockets.peers[index].descriptor) }
     }
 
@@ -514,6 +557,7 @@ public struct WebSocketLoop: ~Copyable {
         // (All peers' bytes come in the loop's own buffer. This may have been asked for long after the last turn.)
         transport.received = ByteBuffer(capacity: 0)
         transport.holdsWindow = false
+        transport.giveMemory(to: &spares)
         time = sockets.clock
         let deflate = client.deflate.take(), hasReceived = !client.received.isEmpty, hasMessage = !client.message.isEmpty
         let index = sockets.add(transport.descriptor, transport, client.socket, .open, at: time)
@@ -608,6 +652,7 @@ public struct WebSocketLoop: ~Copyable {
             }
         }
         flushWaiting(&handler)
+        if sockets.exceedsBudget { relieve(&handler) }
         if time >= nextSweep { sweep(&handler) }
         return !isStopping
     }
@@ -670,6 +715,7 @@ public struct WebSocketLoop: ~Copyable {
             swap(&shared, &buffer)
         }
         guard sockets.peers[index].phase != .free else { return }
+        noteParts(index)
         if received == .end { return leave(index, sockets.peers[index].end ?? .cut, &handler) }
         if sockets.peers[index].isThroughTransport, let transport = sockets.peers[index].transport {
             if transport.hasUntold, !sockets.peers[index].isPaused { unheard.append(index) }
@@ -677,6 +723,38 @@ public struct WebSocketLoop: ~Copyable {
             if transport.hasUnsent || sockets.peers[index].awaitsWriting { return flush(index, &handler) }
         }
         if sockets.peers[index].socket.hasOutput || sockets.peers[index].end != nil { flush(index, &handler) }
+    }
+
+    /// Gives a peer the memory for TLS' records that the last one had, unless it's the same. (What isn't empty stays with whom it is, who gives it after a later turn.)
+    @inline(__always)
+    private mutating func lend(to index: Int, _ transport: Connection) {
+        let generation = sockets.peers[index].generation
+        if borrower.index != index || borrower.generation != generation { move(to: index, generation, transport) }
+    }
+
+    @inline(never)
+    private mutating func move(to index: Int, _ generation: UInt32, _ transport: Connection) {
+        // (One that's gone freed it.)
+        if borrower.index >= 0, sockets.peers[borrower.index].generation == borrower.generation { sockets.peers[borrower.index].transport?.giveMemory(to: &spares) }
+        transport.takeMemory(from: &spares)
+        borrower = (index, generation)
+    }
+
+    /// What's left of a peer's bytes is a message that isn't whole: counts its memory, and its time.
+    ///
+    /// (The connection is asked too: a first frame may be empty, or bring what nothing can be made of yet, and there's a decoder lent for it.)
+    private mutating func noteParts(_ index: Int) {
+        if sockets.peers[index].phase == .leaving { dropParts(index) }
+        sockets.account(for: index)
+        if sockets.peers[index].received.isEmpty, sockets.peers[index].message.isEmpty, !sockets.peers[index].socket.isWithinMessage {
+            sockets.peers[index].partialSince = 0
+        } else if sockets.peers[index].partialSince == 0 { sockets.peers[index].partialSince = time }
+    }
+
+    /// What has come of a peer's message isn't waited for any more.
+    private mutating func dropParts(_ index: Int) {
+        sockets.peers[index].received = ByteBuffer(capacity: 0)
+        sockets.peers[index].message = ByteBuffer(capacity: 0)
     }
 
     private enum Received {
@@ -688,6 +766,7 @@ public struct WebSocketLoop: ~Copyable {
         if sockets.peers[index].isThroughTransport, let transport = sockets.peers[index].transport {
             // (Even when no event tells of it, for that's why it's asked.)
             swap(&bytes, &transport.received)
+            lend(to: index, transport)
             count = transport.receiveOpenNow()
             let error = errno
             swap(&bytes, &transport.received)
@@ -726,48 +805,53 @@ public struct WebSocketLoop: ~Copyable {
         case .greeting: guard greet(index, &bytes, &handler) else { return }
         case .open: break
         }
-        sockets.peers[index].heard = time
-        sockets.peers[index].isPinged = false
-        guard sockets.peers[index].end == nil else { return bytes.removeAll() }
+        let place = sockets.peers.at(index)
+        place.peer.heard = time
+        place.peer.isPinged = false
+        guard place.peer.end == nil else { return bytes.removeAll() }
         let count = bytes.unreadByteCount
         var left = 0
-        if sockets.peers[index].socket.role == .server {
+        if place.peer.socket.role == .server {
             bytes.withMutableUnread { span in
-                while sockets.peers[index].end == nil {
+                while place.peer.end == nil {
                     do throws(WebSocketError) {
-                        switch try sockets.peers[index].socket.next(in: &span) {
-                        case let .message(part): try give(part, index, &handler)
+                        switch try place.peer.socket.next(in: &span) {
+                        case let .message(part): try give(part, index, place, &handler)
                         case .ping: break
                         case .pong: givePong(index, &handler)
-                        case let .close(code): sockets.peers[index].end = .closed(code)
+                        case let .close(code): place.peer.end = .closed(code)
                         case .needsMore: return left = span.byteCount
                         }
-                    } catch { sockets.peers[index].end = .violation(error) }
+                    } catch { place.peer.end = .violation(error) }
                 }
             }
         } else {
             var span = bytes.unread
-            reading: while sockets.peers[index].end == nil {
+            reading: while place.peer.end == nil {
                 do throws(WebSocketError) {
-                    switch try sockets.peers[index].socket.next(in: &span) {
-                    case let .message(part): try give(part, index, &handler)
+                    switch try place.peer.socket.next(in: &span) {
+                    case let .message(part): try give(part, index, place, &handler)
                     case .ping: break
                     case .pong: givePong(index, &handler)
-                    case let .close(code): sockets.peers[index].end = .closed(code)
+                    case let .close(code): place.peer.end = .closed(code)
                     case .needsMore:
                         left = span.byteCount
                         break reading
                     }
-                } catch { sockets.peers[index].end = .violation(error) }
+                } catch { place.peer.end = .violation(error) }
             }
         }
         bytes.consume(count - left)
-        if sockets.peers[index].end != nil, sockets.peers[index].closed == nil { sockets.peers[index].closed = time }
+        if place.peer.end != nil, place.peer.closed == nil { place.peer.closed = time }
     }
 
     @inline(__always)
-    private mutating func give<Handler: WebSocketHandler & ~Copyable>(_ part: WebSocketMessagePart, _ index: Int, _ handler: inout Handler) throws(WebSocketError) {
-        let id = sockets.id(index)
+    private mutating func give<Handler: WebSocketHandler & ~Copyable>(
+        _ part: WebSocketMessagePart, _ index: Int, _ place: WebSocketPeers.Place, _ handler: inout Handler
+    ) throws(WebSocketError) {
+        let id = WebSocketID(slot: UInt32(index), generation: place.peer.generation)
+        // (What's left after it is another's beginning.)
+        if part.isLast { place.peer.partialSince = 0 }
         if part.isCompressed { return try giveOpened(part, index, &handler) }
         if part.isWhole { return handler.didReceive(WebSocketMessage(part.bytes, part.kind), from: id, &sockets) }
         // (Out of the set while the handler has that.)
@@ -784,8 +868,10 @@ public struct WebSocketLoop: ~Copyable {
         // (One that's all here is opened in memory all peers share.)
         if part.isWhole { swap(&message, &opened) } else { swap(&message, &sockets.peers[index].message) }
         // (`allowsCompressedMessages` says that there's one.)
-        if try sockets.peers[index].open(part, into: &message) { handler.didReceive(WebSocketMessage(message.unread, part.kind), from: sockets.id(index), &sockets) }
-        if !part.isWhole { swap(&message, &sockets.peers[index].message) } else if message.capacity <= Self.largestSpare { swap(&message, &opened) }
+        let isMessage = try sockets.open(part, index, into: &message)
+        if isMessage { handler.didReceive(WebSocketMessage(message.unread, part.kind), from: sockets.id(index), &sockets) }
+        // (Once it's given nothing of it is left: a peer that has something owes the rest.)
+        if part.isWhole { if message.capacity <= Self.largestSpare { swap(&message, &opened) } } else if !isMessage { swap(&message, &sockets.peers[index].message) }
     }
 
     private mutating func givePong<Handler: WebSocketHandler & ~Copyable>(_ index: Int, _ handler: inout Handler) {
@@ -862,7 +948,9 @@ public struct WebSocketLoop: ~Copyable {
     private mutating func flush<Handler: WebSocketHandler & ~Copyable>(_ index: Int, _ handler: inout Handler) {
         guard sockets.peers[index].phase == .open else { return }
         let hadToWait = sockets.peers[index].awaitsWriting, before = sockets.peers[index].queuedByteCount
+        if sockets.peers[index].isThroughTransport, let transport = sockets.peers[index].transport { lend(to: index, transport) }
         let pushed = sockets.peers[index].push()
+        sockets.account(for: index)
         // One that takes what it had no room for is there, however long it takes over all of it.
         if hadToWait, sockets.peers[index].queuedByteCount < before {
             sockets.peers[index].heard = time
@@ -887,6 +975,8 @@ public struct WebSocketLoop: ~Copyable {
             sockets.peers[index].awaitsWriting = false
             sockets.peers[index].isPaused = false
             watch(index)
+            // (It wasn't listened to: whatever it's about to say, it couldn't before.)
+            if wasPaused, sockets.peers[index].partialSince > 0 { sockets.peers[index].partialSince = time }
             if wasPaused, sockets.peers[index].transport?.hasUntold ?? false { unheard.append(index) }
             handler.didDrain(sockets.id(index), &sockets)
         }
@@ -907,6 +997,9 @@ public struct WebSocketLoop: ~Copyable {
         guard sockets.peers[index].transport == nil, shutdown(sockets.peers[index].descriptor, SHUT_WR) == 0 else { return forget(index) }
         sockets.peers[index].isPaused = false
         sockets.peers[index].awaitsWriting = false
+        dropParts(index)
+        sockets.peers[index].releaseMemory()
+        sockets.account(for: index)
         watch(index)
     }
 
@@ -921,6 +1014,39 @@ public struct WebSocketLoop: ~Copyable {
         queue.forget(descriptor)
         places[Int(descriptor)] = -1
         sockets.remove(index)
+    }
+
+    /// Has those go that hold the most, until the budget is met, or others' loops hold what's too much: they see to it, once a second at the latest.
+    private mutating func relieve<Handler: WebSocketHandler & ~Copyable>(_ handler: inout Handler) {
+        // (What's only kept for the next message goes first.)
+        var holders: [(index: Int, generation: UInt32, byteCount: Int)] = []
+        for index in 0..<sockets.peers.count where sockets.peers[index].countedByteCount > 0 {
+            sockets.peers[index].releaseMemory()
+            sockets.account(for: index)
+            if sockets.peers[index].countedByteCount > 0 { holders.append((index, sockets.peers[index].generation, sockets.peers[index].countedByteCount)) }
+        }
+        holders.sort { $0.byteCount > $1.byteCount }
+        for (index, generation, _) in holders {
+            guard sockets.exceedsBudget else { return }
+            // (The handler, told of one's end, may have ended another.)
+            guard isHolder(index, generation) else { continue }
+            guard !sockets.peers[index].isSlow, sockets.peers[index].end == nil else {
+                leave(index, sockets.peers[index].end ?? .tooSlow, &handler)
+                continue
+            }
+            dropParts(index)
+            sockets.peers[index].socket.close(.tryAgainLater, reason: RawSpan())
+            sockets.peers[index].end = .overBudget
+            sockets.peers[index].closed = time
+            flush(index, &handler)
+            // (It doesn't take what's before the Close, and that's too much, too.)
+            if sockets.exceedsBudget, isHolder(index, generation) { leave(index, .overBudget, &handler) }
+        }
+    }
+
+    /// Whether it's still that peer, with something that's counted.
+    private func isHolder(_ index: Int, _ generation: UInt32) -> Bool {
+        sockets.peers[index].generation == generation && sockets.peers[index].phase == .open && sockets.peers[index].countedByteCount > 0
     }
 
     // MARK: Time
@@ -951,9 +1077,15 @@ public struct WebSocketLoop: ~Copyable {
                     leave(index, sockets.peers[index].end ?? .cut, &handler)
                     continue
                 }
+                if let limit = sockets.options.messageTimeout, sockets.peers[index].partialSince > 0, !sockets.peers[index].isPaused, time > sockets.peers[index].partialSince,
+                   time - sockets.peers[index].partialSince > limit {
+                    leave(index, .tooSlow, &handler)
+                    continue
+                }
                 sockets.peers[index].socket.passTime(to: instant)
                 if silence > Self.restingTime {
                     sockets.peers[index].releaseMemory()
+                    sockets.account(for: index)
                 }
                 guard let idleTimeout = sockets.options.idleTimeout else { continue }
                 if silence > idleTimeout {

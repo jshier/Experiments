@@ -1,54 +1,54 @@
 import Bytes
-package import Foundation
+public import Foundation
 
 // One RAR5 header walk for the decoder's tests and benchmarks (they had one each): the files of unencrypted RAR5
 // volumes, as `RAR5Decoder` takes them. The archive layer proper is NativeRar's, which depends on this package, so it
 // can't be used here. It trusts what it doesn't need (header CRCs, the main and end headers' fields).
 
 /// A file's packed data in an unencrypted RAR5 archive, one volume or several, found by walking its headers.
-package struct RAR5TestEntry: Sendable {
+public struct RAR5TestEntry: Sendable {
     /// A part of the packed data: a range of a volume's bytes, and for a part followed by another, the CRC-32 of its
     /// packed bytes (RAR5 records it in every part but the last).
-    package struct Piece: Sendable {
-        package var volume: Int
-        package var range: Range<Int>
-        package var packedCRC: UInt32?
+    public struct Piece: Sendable {
+        public var volume: Int
+        public var range: Range<Int>
+        public var packedCRC: UInt32?
 
-        package init(volume: Int, range: Range<Int>, packedCRC: UInt32? = nil) {
+        public init(volume: Int, range: Range<Int>, packedCRC: UInt32? = nil) {
             self.volume = volume
             self.range = range
             self.packedCRC = packedCRC
         }
     }
 
-    package var name: String
-    package var pieces: [Piece]
-    package var unpackedSize: Int?
-    package var crc: UInt32?
-    package var blake2sp: [UInt8]?
-    package var method: Int
+    public var name: String
+    public var pieces: [Piece]
+    public var unpackedSize: Int?
+    public var crc: UInt32?
+    public var blake2sp: [UInt8]?
+    public var method: Int
     /// RAR 1.5–4.x's unpack version (`UNP_VER`); 0 for RAR5.
-    package var unpackVersion = 0
+    public var unpackVersion = 0
     /// The header's compression information, and the dictionary and distance codes this parse reads from it (the
     /// old parse, kept to check `RAR5Parameters(compressionInfo:)` against).
-    package var compressionInfo: UInt64
-    package var dictionarySize: Int
-    package var extendedDistances: Bool
-    package var solid: Bool
-    package var isDirectory: Bool
-    package var isEncrypted: Bool
+    public var compressionInfo: UInt64
+    public var dictionarySize: Int
+    public var extendedDistances: Bool
+    public var solid: Bool
+    public var isDirectory: Bool
+    public var isEncrypted: Bool
     /// Continues from the previous volume, continues in the next.
-    package var splitBefore: Bool
-    package var splitAfter: Bool
+    public var splitBefore: Bool
+    public var splitAfter: Bool
 
-    package var isSplit: Bool { splitBefore || splitAfter }
+    public var isSplit: Bool { splitBefore || splitAfter }
 
     /// Stored and compressed files: what the decoder is given (directories and stored files aren't).
-    package var isCompressedFile: Bool { !isDirectory && method != 0 }
+    public var isCompressedFile: Bool { !isDirectory && method != 0 }
 
     /// The files of volumes in order, each split file's parts joined into one entry with the last part's checksum, or
     /// `nil` if a part doesn't continue the file before it.
-    package static func joined(_ volumes: [[Self]]) -> [Self]? {
+    public static func joined(_ volumes: [[Self]]) -> [Self]? {
         var files: [Self] = []
         var open: Self?
         for volume in volumes {
@@ -76,7 +76,7 @@ package struct RAR5TestEntry: Sendable {
 
     /// Volumes of multi-volume sets among `files`, grouped by name and ordered: `NAME.partN.rar`, or `NAME.rar`
     /// followed by `NAME.r00`, `NAME.r01`, ….
-    package static func volumeSets(_ files: [URL]) -> [[URL]] {
+    public static func volumeSets(_ files: [URL]) -> [[URL]] {
         var sets: [String: [(Int, URL)]] = [:]
         for file in files {
             let name = file.lastPathComponent.lowercased()
@@ -95,7 +95,7 @@ package struct RAR5TestEntry: Sendable {
 
     /// The archive's file entries (volume `volume` of a set), or `nil` if it isn't RAR5, its headers are encrypted,
     /// or they don't parse.
-    package static func entries(_ bytes: [UInt8], volume: Int = 0) -> [Self]? {
+    public static func entries(_ bytes: [UInt8], volume: Int = 0) -> [Self]? {
         let signature: [UInt8] = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00]
         // The signature may follow a self-extractor's code (up to 4 MiB of it).
         let limit = min(bytes.count &- 8, 4 << 20)
@@ -145,7 +145,7 @@ package struct RAR5TestEntry: Sendable {
                 let crc = fileFlags & 4 != 0 ? try header.read(UInt32.self) : nil
                 let info = try header.vint()
                 _ = try header.vint() // The host OS.
-                let name = try String(decoding: [UInt8](copying: header.read(byteCount: header.vint())), as: UTF8.self)
+                let name = try String(decoding: header.read(byteCount: header.vint()), as: UTF8.self)
                 // The extra records: encryption (1), hash (2, type 0: BLAKE2sp).
                 var encrypted = false
                 var blake: [UInt8]?

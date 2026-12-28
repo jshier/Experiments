@@ -5,9 +5,9 @@
 # usage: Tools/bench-table PACKAGE_DIR [--metric REGEX] [--filter REGEX] [--percentile P] BASELINE [BASELINE...]
 #        Tools/bench-table PACKAGE_DIR --pivot IMPL [--metric REGEX] [--filter REGEX] [--percentile P] BASELINE
 #
-#   PACKAGE_DIR    the package with the benchmarks (baselines are in its .benchmarkBaselines/)
+#   PACKAGE_DIR    the package: baselines are in its .benchmarkBaselines/, or in its Benchmarks/.benchmarkBaselines/
 #   --metric       metrics to show, a Perl regex on the metric name (default: everything). Names as the
-#                  benchmark tool prints them: "Time (wall clock)", "Instructions", "Malloc (total)",
+#                  benchmark tool prints them: "Time (wall clock)", "Instructions", "Cycles", "Malloc (total)",
 #                  "Throughput (MB/s)" (custom metrics keep their names).
 #   --filter       benchmarks to show, a Perl regex on the name
 #   --percentile   p0, p25, p50 (default), p75, p90, p99, p100
@@ -56,6 +56,8 @@ case "$percentile" in
     *) die "--percentile is one of p0, p25, p50, p75, p90, p99, p100, not '$percentile'" ;;
 esac
 [[ -d "$package" ]] || die "no package directory $package"
+# (A package's benchmarks are mostly one of their own, in its Benchmarks.)
+[[ -d "$package/.benchmarkBaselines" || ! -d "$package/Benchmarks/.benchmarkBaselines" ]] || package="$package/Benchmarks"
 have jq || die "needs jq: brew install jq"
 scratch_dir
 

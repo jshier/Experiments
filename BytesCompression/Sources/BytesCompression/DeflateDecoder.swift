@@ -80,7 +80,7 @@ public struct DeflateDecoder: ~Copyable {
     /// `init(format: .raw)`.
     ///
     /// - Parameter variant: The code the streams use.
-    package init(variant: DeflateVariant) {
+    public init(variant: DeflateVariant) {
         self.init(format: .raw, variant: variant)
     }
 
@@ -97,7 +97,7 @@ public struct DeflateDecoder: ~Copyable {
 
     /// How much output ``decompress(_:into:historyCount:)`` needs in front of the room it decodes into: the
     /// variant's window, 32 KB for DEFLATE and 64 KB for Deflate64.
-    package var historySize: Int { stream.variant.windowSize }
+    public var historySize: Int { stream.variant.windowSize }
 
     /// Prepares to decode a new stream, discarding any output not yet delivered. Keeps the allocations.
     public mutating func reset() {

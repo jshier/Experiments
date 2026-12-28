@@ -1,5 +1,5 @@
 public import Bytes
-import HTTPBytes
+public import HTTPBytes
 
 /// One end of a WebSocket connection (RFC 6455), without I/O: bytes received go in and messages come out, messages go in and bytes to send come out. It keeps the
 /// protocol's rules, answers pings and the peer's Close, and checks that text is UTF-8; whoever drives it has the socket and the clock.
@@ -44,7 +44,8 @@ import HTTPBytes
 /// output sent, a server closes the connection below, and a client waits for that a moment (§7.1.1). If the connection below ends before, messages may be missing.
 ///
 /// **Memory**: a client's keys (256 bytes, and up to 4 KiB for one that sends much), and the queue, which doubles until it's up to four times the most that waited in it
-/// (so that what waits is seldom moved): ``releaseMemory()`` gives it back. Nothing is allocated for a message once that's there.
+/// (so that what waits is seldom moved), and stays that large. The first ``sendInPlace(byteCount:as:isLast:isCompressed:)`` takes 256 bytes, and a peer that pings faster
+/// than its answers are sent 128. ``releaseMemory()`` gives all of it back. Nothing is allocated for a message once that's there.
 public struct WebSocketConnection: ~Copyable, Sendable {
     /// (Hundreds of bytes, asked at every step.)
     private let staysInPlace = StaysInPlace()
@@ -75,54 +76,38 @@ public struct WebSocketConnection: ~Copyable, Sendable {
         case close(WebSocketCloseCode?)
     }
 
-    @export(implementation) var phase: Phase
-    /// Whether pings and empty fragments are to be forgiven: what `next(in:)` looks at before it calls anything.
-    @export(implementation) var idleFrameCount = 0
+    // Swift keeps this order, and what's aligned less fits behind what's aligned more: words first, then what ends within one, then four bytes, then single ones. (A
+    // server has one of these for every client.)
+
     /// The bytes that count towards forgiving the next, fewer than 64.
     var forgivingByteCount = 0
     /// Pings sent whose pongs may still come, which are asked for and so not idle.
     var awaitedPongCount = 0
     @export(implementation) let maximumMessageByteCount: Int
-
-    public let role: WebSocketRole
-    public let options: WebSocketOptions
-    /// What the peer did wrong, if it did.
-    public internal(set) var failure: WebSocketError?
-
     /// What's left of the payload at hand.
     var remaining = 0
-    /// The frame's mask; 0 without one.
-    var key: UInt32 = 0
     /// How much of its payload has come.
     var payloadOffset = 0
-    /// The message in progress: its first byte's bits as ``WebSocketMessagePart`` has them, `first` until a part of it has been given; 0 without one.
-    var message: UInt8 = 0
-    /// Whether the frame at hand is its last.
-    var isLastFrame = false
-    /// Its bytes in all frames so far, the one at hand whole.
+    /// The bytes of the message in progress in all frames so far, the one at hand whole.
     var messageByteCount = 0
-    var text = StreamedUTF8()
-    /// When time was last counted, since the clock's epoch: an `Instant` isn't frozen, and one here would leave the whole connection's layout to be asked for at run time,
-    /// by every function (`codegen-gates.tsv` has this).
-    var lastTime: Duration?
-
-    /// A header's bytes that came without the rest.
-    var carried = InlineArray<16, UInt8>(repeating: 0)
+    /// How many of ``carried`` there are.
     var carriedCount = 0
-    /// A control frame's payload.
-    var control = InlineArray<128, UInt8>(repeating: 0)
+    /// How many of ``control`` there are.
     var controlCount = 0
-    var controlOpcode: UInt8 = 0
+    /// ``awaitedByteCount``.
+    @export(implementation) var awaited = 0
 
     // MARK: Output
 
     /// What may be sent: anything, a message's next fragment, or nothing.
     enum Sending: UInt8 { case ready, text, binary, closed }
-    var sending = Sending.ready
     var keys: MaskingKeys
     /// The connection's own bytes to send.
     var output = ByteBuffer(capacity: 0, compactingBelow: 0)
-    var splices = InlineArray<16, Splice>(repeating: Splice())
+    /// A ring of ``maximumSpliceCount``, made for the first one.
+    var splices = UniqueArray<Splice>()
+    /// How many payloads of the caller's may wait at once: a power of two.
+    static let maximumSpliceCount = 16
     var firstSplice = 0
     var spliceCount = 0
     /// The bytes of `output` that belong to splices; those after them follow the last payload.
@@ -135,11 +120,37 @@ public struct WebSocketConnection: ~Copyable, Sendable {
     var pongEnd = 0
     /// The bytes of the pongs queued since there was none.
     var unsentPongByteCount = 0
-    /// The latest ping's bytes, while there are too many pongs before it.
-    var waitingPong = InlineArray<128, UInt8>(repeating: 0)
+    /// The latest ping's bytes, while there are too many pongs before it: room for any, made for the first.
+    var waitingPong = UniqueArray<UInt8>()
     var waitingPongCount = -1
 
+    // MARK: What's smaller than a word, or ends within one
+
+    var text = StreamedUTF8()
+    /// The pings and empty fragments to be forgiven: what `next(in:)` looks at before it calls anything.
+    @export(implementation) var idleFrames = IdleFrames()
+    public let options: WebSocketOptions
+    /// The frame's mask; 0 without one.
+    var key: UInt32 = 0
+    @export(implementation) var phase: Phase
+    public let role: WebSocketRole
+    /// What the peer did wrong, if it did.
+    public internal(set) var failure: WebSocketError?
+    /// The message in progress: its first byte's bits as ``WebSocketMessagePart`` has them, `first` until a part of it has been given; 0 without one.
+    var message: UInt8 = 0
+    /// Whether the frame at hand is its last.
+    var isLastFrame = false
+    var controlOpcode: UInt8 = 0
+    var sending = Sending.ready
+    /// A header's bytes that came without the rest.
+    var carried = InlineArray<16, UInt8>(repeating: 0)
+    /// A control frame's payload.
+    var control = InlineArray<128, UInt8>(repeating: 0)
+
     /// A frame whose payload is the caller's, not wholly sent: the connection's bytes before it, then the payload's.
+    ///
+    /// (Seen by clients: whoever keeps a connection in a type of their own destroys these.)
+    @frozen @usableFromInline
     struct Splice {
         var ownByteCount = 0
         var callerByteCount = 0
@@ -150,7 +161,7 @@ public struct WebSocketConnection: ~Copyable, Sendable {
     /// - Parameters:
     ///   - maskingKeys: Fills a span with the keys a client masks with, four bytes each, in place of the system's generator: for tests.
     public init(role: WebSocketRole, options: WebSocketOptions = WebSocketOptions(), maskingKeys: (@Sendable (inout MutableRawSpan) -> Void)? = nil) {
-        precondition(options.maximumMessageByteCount >= 0 && options.idleFrameAllowance >= 0, "a negative limit")
+        precondition(options.maximumMessageByteCount >= 0 && options.maximumIdleFrameCount >= 0, "a negative limit")
         self.role = role
         self.options = options
         maximumMessageByteCount = options.maximumMessageByteCount
@@ -170,6 +181,9 @@ public struct WebSocketConnection: ~Copyable, Sendable {
         @_lifetime(borrow self) get { control.span.bytes.extracting(..<controlCount) }
     }
 
+    /// Whether a message has begun that isn't whole, though nothing of it may have come yet but its first frame's header.
+    public var isWithinMessage: Bool { message != 0 && !isClosed }
+
     /// How much of the frame at hand is still to come: with what's been given of the message, the least it will have.
     public var remainingFrameByteCount: Int { phase == .payload ? remaining : 0 }
 
@@ -177,7 +191,6 @@ public struct WebSocketConnection: ~Copyable, Sendable {
     /// is here, it's what the longest header has: the frame may be shorter, so have room for that many, but don't wait for all of them.
     @inlinable
     public var awaitedByteCount: Int { awaited }
-    @export(implementation) var awaited = 0
 
     /// Whether the bytes are to be left until more have come: the next frame isn't all here, and there's nothing against it.
     private mutating func awaitsRest(of bytes: RawSpan) -> Bool {
@@ -211,9 +224,14 @@ public struct WebSocketConnection: ~Copyable, Sendable {
             if frame.flags & 1 == 0 || UTF8Span(validating: payload) != nil {
                 bytes = unsafe bytes.extracting(unchecked: Range(uncheckedBounds: (frame.end, bytes.byteCount)))
                 awaited = 0
-                if idleFrameCount != 0 { forgiveIdleFrames(for: payload.byteCount) }
+                if idleFrames.count != 0 { forgiveIdleFrames(for: payload.byteCount) }
                 return .message(WebSocketMessagePart(bytes: payload, flags: frame.flags))
             }
+        }
+        if bytes.byteCount == 0, phase == .readyClient {
+            // As `nextOfAny` would, without the call: a read of one whole message ends here every time.
+            awaited = options.keepsFramesWhole ? 10 : 0
+            return .needsMore
         }
         return try nextOfAny(in: &bytes)
     }
@@ -232,7 +250,7 @@ public struct WebSocketConnection: ~Copyable, Sendable {
             Self.drop(&bytes, frame.end)
             awaited = 0
             if frame.flags & 1 != 0, !isASCII, UTF8Span(validating: payload) == nil { throw fail(.invalidText) }
-            if idleFrameCount != 0 { forgiveIdleFrames(for: payload.byteCount) }
+            if idleFrames.count != 0 { forgiveIdleFrames(for: payload.byteCount) }
             return .message(WebSocketMessagePart(bytes: payload, flags: frame.flags))
         }
         return try nextOfAny(in: &bytes)
@@ -316,6 +334,12 @@ public struct WebSocketConnection: ~Copyable, Sendable {
 
     @usableFromInline @inline(never) @_lifetime(copy bytes) @_lifetime(bytes: copy bytes)
     mutating func nextOfAny(in bytes: inout MutableRawSpan) throws(WebSocketError) -> WebSocketEvent {
+        if bytes.byteCount == 0, phase == .readyServer {
+            // Every read of one whole message ends here. (Not in `next(in:)`, as a client's does: a loop over many messages in one read then takes a third more
+            // instructions.)
+            awaited = options.keepsFramesWhole ? 14 : 0
+            return .needsMore
+        }
         precondition(role == .server, "a client changes nothing it receives: give it a `RawSpan`")
         if awaitsRest(of: bytes.bytes) { return .needsMore }
         var used = 0
@@ -550,40 +574,25 @@ public struct WebSocketConnection: ~Copyable, Sendable {
     // MARK: - Frames that carry nothing
 
     private mutating func countIdleFrame() throws(WebSocketError) {
-        idleFrameCount &+= 1
-        guard idleFrameCount <= options.idleFrameAllowance else { throw .tooManyIdleFrames }
+        guard idleFrames.count(upTo: options.maximumIdleFrameCount) else { throw .tooManyIdleFrames }
     }
 
     /// What `byteCount` bytes sent or received earn back.
     @usableFromInline
     mutating func forgiveIdleFrames(for byteCount: Int) {
-        guard idleFrameCount > 0 else { return }
+        guard idleFrames.count > 0 else { return }
         // (What's left of 64 counts the next time: a conversation in short messages earns as much as one in long ones.)
         let total = forgivingByteCount &+ byteCount
-        idleFrameCount &-= total &>> 6
+        idleFrames.count &-= total &>> 6
         forgivingByteCount = total & 63
-        if idleFrameCount <= 0 {
-            idleFrameCount = 0
+        if idleFrames.count <= 0 {
+            idleFrames.count = 0
             forgivingByteCount = 0
         }
     }
 
     /// Tells the connection what time it is, which it can't see itself: each tenth of a second since the last call earns the peer a frame that carries nothing. Without
-    /// it, a connection that only pings would be closed in the end (at ``WebSocketOptions/idleFrameAllowance`` pings). As often as it's convenient, once in some minutes
+    /// it, a connection that only pings would be closed in the end (at ``WebSocketOptions/maximumIdleFrameCount`` pings). As often as it's convenient, once in some minutes
     /// at least: how often makes no difference to what's earned. The first call only sets the clock; a time before the last one's changes nothing.
-    public mutating func passTime(to now: ContinuousClock.Instant) {
-        let now = ContinuousClock().systemEpoch.duration(to: now)
-        guard let last = lastTime else { return lastTime = now }
-        let tenth = Duration.milliseconds(100), elapsed = now - last
-        guard elapsed >= tenth else { return }
-        guard idleFrameCount > 0, elapsed < tenth * idleFrameCount else {
-            // Everything's forgiven, and nothing is saved up.
-            idleFrameCount = 0
-            return lastTime = now
-        }
-        // (Fewer than `idleFrameCount`: no overflow. What's left of a tenth counts the next time.)
-        let earned = Int(elapsed / tenth)
-        idleFrameCount &-= earned
-        lastTime = last + tenth * earned
-    }
+    public mutating func passTime(to now: ContinuousClock.Instant) { idleFrames.passTime(to: now) }
 }

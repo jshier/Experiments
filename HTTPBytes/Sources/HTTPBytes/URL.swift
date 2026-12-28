@@ -49,7 +49,7 @@ public enum HTTPURLError: Error, Sendable, Hashable {
 /// canonical form, and dot segments removed.
 ///
 /// ```swift
-/// let url = try HTTPURL(parsing: "example.com/a/../b?c".utf8Span.span.bytes)   // http://example.com/b?c
+/// let url = try HTTPURL("example.com/a/../b?c")   // http://example.com/b?c
 /// let next = try url.resolving(location, options: .redirect)
 /// ```
 ///
@@ -182,6 +182,16 @@ public struct HTTPURL: Sendable {
             output.storeBytes(of: unsafe bytes.eightBytes(at: count &- 8).littleEndian, toByteOffset: count &- 8, as: UInt64.self)
         }
         return short
+    }
+}
+
+extension HTTPURL: CustomStringConvertible {
+    /// The URL without its password, if it has one. (The user name is there, and so is a secret in the query.)
+    public var description: String {
+        guard layout.hasPassword else { return String(decoding: [UInt8](copying: bytes), as: UTF8.self) }
+        // From the `:` up to the `@`.
+        let end = Int(layout.authorityHostStart) &- 1
+        return String(decoding: [UInt8](copying: bytes.extracting(..<Int(layout.userEnd))) + [UInt8](copying: bytes.extracting(end...)), as: UTF8.self)
     }
 }
 
@@ -434,6 +444,11 @@ public extension HTTPURL {
         } else {
             self = try Self.normalizing(text, defaultScheme, options)
         }
+    }
+
+    /// The same for a string.
+    init(_ text: String, defaultScheme: Scheme? = .http, options: Options = []) throws(HTTPURLError) {
+        try self.init(parsing: text.utf8Span.span.bytes, defaultScheme: defaultScheme, options: options)
     }
 
     /// What ``init(parsing:defaultScheme:options:)`` gives for any text.

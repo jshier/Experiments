@@ -125,29 +125,12 @@ public struct SevenZipExtractionOptions: Sendable {
 }
 
 /// An entry that failed to extract, and why.
-public struct SevenZipExtractionFailure: Error, Sendable, CustomStringConvertible {
-    public let entry: SevenZipEntry
-    /// Where it was to be written, relative to the destination.
-    public let path: FilePath
-    public let error: SevenZipError
+public typealias SevenZipExtractionFailure = EntryExtractionFailure<SevenZipEntry, SevenZipError>
 
-    public var description: String { "\(path): \(error)" }
-}
-
-/// What an extraction did: every failure, and Disk's report (counts, bytes, what the volume couldn't hold, timings).
-public struct SevenZipSummary: Sendable {
-    /// Every failure, in archive order (empty if everything was extracted).
-    public var failures: [SevenZipExtractionFailure]
-    /// Disk's report of the extraction: its `duplicatesDropped` counts entries dropped or replaced
-    /// (``SevenZipExtractionOptions/duplicates``), and its `topLevelNames` are the archive's names decomposed, as
-    /// Archive Utility counts a 7z's to decide between one item and a folder.
-    public var report: ExtractionReport<SevenZipError>
-
-    public init(failures: [SevenZipExtractionFailure] = [], report: ExtractionReport<SevenZipError> = .init()) {
-        self.failures = failures
-        self.report = report
-    }
-}
+/// What an extraction did: every failure, in archive order, and Disk's report. Its `duplicatesDropped` counts entries dropped
+/// or replaced (``SevenZipExtractionOptions/duplicates``), and its `topLevelNames` are the archive's names decomposed, as
+/// Archive Utility counts a 7z's to decide between one item and a folder.
+public typealias SevenZipSummary = ExtractionSummary<SevenZipExtractionFailure, SevenZipError>
 
 public extension SevenZipArchive {
     /// Extracts every entry into `destination`, a directory the caller opened (a staging directory an app publishes),
@@ -835,7 +818,7 @@ struct SevenZipExtractor: ~Copyable {
                 let failure: SevenZipError? = try table.withCapture(index) { (bytes: RawSpan) throws(SevenZipError) -> SevenZipError? in
                     // Only now known (its folder was being decoded): its event comes late.
                     if let onEvent = observer.onEvent {
-                        onEvent(.linking(entry, path: linkPath(entry), destination: String(decoding: [UInt8](copying: bytes), as: UTF8.self)))
+                        onEvent(.linking(entry, path: linkPath(entry), destination: String(decoding: bytes, as: UTF8.self)))
                     }
                     if let crc = entry.crc, CRC32.checksum(bytes) != crc {
                         let error = SevenZipError.crcMismatch("", expected: crc, actual: CRC32.checksum(bytes))

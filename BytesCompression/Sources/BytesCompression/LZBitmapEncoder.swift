@@ -1,5 +1,5 @@
 internal import Builtin
-package import Bytes
+public import Bytes
 
 /// An LZBITMAP encoder whose output is byte for byte what Apple's Compression framework writes for
 /// `COMPRESSION_LZBITMAP` (0x702): `compression_encode_buffer` with the same input and capacity gives the same
@@ -26,11 +26,11 @@ package import Bytes
 /// The encoder allocates its tables (about 560 KB) once, at creation; encoding allocates nothing. Each call
 /// starts a new stream (the hash table is reset, as Compression resets it).
 @safe
-package struct LZBitmapEncoder: ~Copyable {
+public struct LZBitmapEncoder: ~Copyable {
     private var workspace = LZBitmapEncoderWorkspace()
 
     /// Creates an encoder, allocating its tables.
-    package init() {}
+    public init() {}
 
     /// Free capacity that's always enough for ``compressAll(_:into:)`` of `byteCount` bytes: every chunk stored,
     /// the magic and end chunk, and the 31 bytes Compression keeps free.
@@ -42,7 +42,7 @@ package struct LZBitmapEncoder: ~Copyable {
     ///
     /// - Parameter byteCount: The input's size.
     /// - Returns: A capacity no stream of that input fails in.
-    package static func maximumCompressedSize(forByteCount byteCount: Int) -> Int {
+    public static func maximumCompressedSize(forByteCount byteCount: Int) -> Int {
         let chunks = (byteCount &+ LZBitmapFormat.maximumChunkSize &- 1) / LZBitmapFormat.maximumChunkSize
         return byteCount &+ chunks &* 6 &+ 10 &+ LZBitmapEncoding.slack
     }
@@ -57,7 +57,7 @@ package struct LZBitmapEncoder: ~Copyable {
     ///     must end at least 31 bytes before its end.
     /// - Throws: ``BytesError/insufficientCapacity`` if the stream doesn't fit, by Compression's rules (nothing
     ///   is appended); ``BytesError/invalidValue`` for 4 GiB of input or more.
-    package mutating func compressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) {
+    public mutating func compressAll(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) {
         guard input.byteCount <= Int(UInt32.max) else { throw .invalidValue }
         // Compression takes at most 2^32 − 1 bytes of destination and needs at least 35.
         let capacity = min(output.freeCapacity, Int(UInt32.max))

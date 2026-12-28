@@ -1,4 +1,4 @@
-package import Bytes
+public import Bytes
 
 /// The CRC-64 that `.xz` files use (CRC-64/XZ: ECMA-182's polynomial 0x42F0E1EBA9EA3693, reflected, initial and
 /// final value all ones), computed incrementally.
@@ -14,22 +14,22 @@ package import Bytes
 /// On Apple silicon, inputs of 128 bytes or more are folded 64 bytes per step with carry-less multiplies
 /// (`pmull`), as Bytes' ``Bytes/CRC32`` is; elsewhere, and for the rest, eight bytes per step with eight
 /// 256-entry tables ("slicing by 8"), as liblzma does.
-package struct CRC64: RunningChecksum {
+public struct CRC64: RunningChecksum {
     /// The CRC-64 of no bytes: 0.
-    package static var initialValue: UInt64 { 0 }
+    public static var initialValue: UInt64 { 0 }
 
     /// The checksum of everything added so far.
-    package private(set) var value: UInt64
+    public private(set) var value: UInt64
 
     /// Creates a CRC continuing from the checksum of earlier bytes (`CRC64()` for none).
     ///
     /// - Parameter value: The checksum of the earlier bytes; 0 for none.
-    package init(continuing value: UInt64) {
+    public init(continuing value: UInt64) {
         self.value = value
     }
 
     /// Adds `bytes` to the checksum.
-    package mutating func update(_ bytes: RawSpan) {
+    public mutating func update(_ bytes: RawSpan) {
         value = Self.checksum(bytes, continuing: value)
     }
 
@@ -39,7 +39,7 @@ package struct CRC64: RunningChecksum {
     ///   - bytes: The bytes that follow the earlier ones.
     ///   - value: The checksum of the earlier bytes.
     /// - Returns: The CRC-64 of the earlier bytes followed by `bytes`.
-    package static func checksum(_ bytes: RawSpan, continuing value: UInt64) -> UInt64 {
+    public static func checksum(_ bytes: RawSpan, continuing value: UInt64) -> UInt64 {
         guard bytes.byteCount > 0 else { return value }
         let tables = Self.tables
         let table = tables.span

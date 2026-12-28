@@ -1,6 +1,6 @@
 public import Bytes
 import BytesAsync
-import Disk
+public import Disk
 
 public extension CabinetArchive {
     /// Decodes every folder and checks its data blocks, writing nothing (`cabextract -t`): the failures, in the archive's

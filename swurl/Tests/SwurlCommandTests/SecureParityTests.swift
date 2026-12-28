@@ -114,6 +114,9 @@ enum SecureParity {
             "-sSk --happy-eyeballs-timeout-ms 20000 --alt-svc same -w %{http_version} {3}/get", "-sSk --http2 --happy-eyeballs-timeout-ms 20000 --alt-svc same -w %{http_version} {3}/get", "-sSk --happy-eyeballs-timeout-ms 20000 --alt-svc same -H Alt-Used:x {3}/get",
             "-sSk --alt-svc alternatives -H Alt-Used:x {l}/get", "-sSk --alt-svc alternatives --connect-to ::127.0.0.1: -w %{http_version} {l}/get", "-sSk --alt-svc dead {l}/get",
             "-sSk --alt-svc deadsame -w %{http_version} {l}/get", "-sSk --alt-svc", "-sSk --alt-svc nowhere/out {l}/get -o body",
+            // Connections kept while others are used: they're as they were.
+            "-sSk -w %{http_code}:%{num_connects}/ {l}/ip {}/ip {3}/ip {l}/ip {}/ip {3}/ip {l}/ip",
+            "-sSk --http3 -w %{http_version}:%{num_connects}/ {3}/ip --next -k --http2 -w %{num_connects}/ {l}/ip {}/ip --next -k --http3 -w %{num_connects}/ {3}/ip",
         ]
     }()
 

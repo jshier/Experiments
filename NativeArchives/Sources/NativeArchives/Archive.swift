@@ -169,6 +169,11 @@ public struct ArchiveSummary: Sendable {
         seconds = report.seconds
         phaseSeconds = report.phaseSeconds
     }
+
+    /// A format's summary, its errors wrapped by `wrap`.
+    init<Entry, Failure>(_ summary: ExtractionSummary<EntryExtractionFailure<Entry, Failure>, Failure>, _ wrap: (Failure) -> ArchiveError) {
+        self.init(report: summary.report, failures: summary.failures.map { ArchiveFailure(path: $0.path.string, error: wrap($0.error)) })
+    }
 }
 
 /// An entry that failed, and why.
@@ -486,7 +491,7 @@ public struct Archive: Sendable {
     /// (``ExpansionAdmission/whileAdmitted(_:into:options:progress:_:)``, as Unwrap's expansions wait), counting into
     /// `options.disk.progress` (one made if none is given).
     @concurrent
-    package func extract(
+    public func extract(
         to path: FilePath, quarantine: Quarantine? = nil, options: ArchiveOptions = .init(), admission: ExpansionAdmission? = nil
     ) async throws(ArchiveError) -> ArchiveSummary {
         guard let admission else { return try await extractNow(to: path, quarantine: quarantine, options: options) }

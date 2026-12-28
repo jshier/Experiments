@@ -1,5 +1,6 @@
 import Benchmark
 import Bytes
+import BytesBenchmarkFixtures
 import BytesCrypto
 import BytesTestSupport
 import Foundation
@@ -86,7 +87,8 @@ func registerAEADBenchmarks() {
         let label = size >= 1 << 20 ? "1 MB" : size % 1024 == 0 ? "\(size / 1024) KB" : size >= 1000 ? "1,500 B" : "\(size) B"
         let fixture = Lazy { SealFixture(size: size) }
         // Sealed in place, again each time; made by setup.
-        var message: [UInt8] = []
+        // Unsafe: shared by setups and bodies. Safe: package-benchmark runs a benchmark's setup, then its body, never both at once.
+        nonisolated(unsafe) var message: [UInt8] = []
         // 1 MB per iteration, in messages of `size`: per-call costs show for short messages.
         let repeats = max(1, (1 << 20) / size)
         #if canImport(CryptoKit)
@@ -290,81 +292,5 @@ func registerAEADBenchmarks() {
         }) { f in
             tlsOpenAll(f)
         }
-    }
-}
-
-/// One record of a few bytes, sealed and opened again and again.
-final class SmallRecordFixture {
-    let content: [UInt8], sealed: [UInt8]
-    let output = [UInt8](repeating: 0, count: 512)
-    let sealer: TLSRecordProtection, opener: TLSRecordProtection
-
-    init(suite: TLSCipherSuite, size: Int) {
-        let keys = TLSKeySchedule.applicationKeys(sharedSecret: [UInt8](repeating: 3, count: 32).span.bytes, suite: suite).server
-        let content = (0..<size).map { UInt8(truncatingIfNeeded: $0 &* 7) }
-        self.content = content
-        sealer = TLSRecordProtection(keys: keys)
-        opener = TLSRecordProtection(keys: keys)
-        var record = [UInt8](repeating: 0, count: size + 22), first = sealer
-        var raw = record.mutableBytes
-        _ = try! first.seal(content.span.bytes, type: .applicationData, into: &raw)
-        sealed = record
-    }
-
-    @inline(never)
-    func seal() -> Int {
-        var protection = sealer, count = 0, output = output
-        let content = content
-        var raw = output.mutableBytes
-        for _ in 0..<10000 { count = try! protection.seal(content.span.bytes, type: .applicationData, into: &raw) }
-        return count
-    }
-
-    @inline(never)
-    func open() -> Int {
-        var count = 0, output = output
-        let sealed = sealed
-        let record = sealed.span.bytes
-        var raw = output.mutableBytes
-        for _ in 0..<10000 {
-            // (Always the first record: a copy with its number.)
-            var protection = opener
-            count = try! protection.open(header: record.extracting(first: 5), body: record.extracting(droppingFirst: 5), into: &raw).count
-        }
-        return count
-    }
-}
-
-/// 4 MB of records, sealed once, and an opener for them.
-final class TLSOpenFixture {
-    let plaintext = (0..<(4 << 20)).map { UInt8(truncatingIfNeeded: $0 &* 7) }
-    let records: [UInt8]
-    var output: [UInt8]
-    var opener: TLSRecordOpener
-
-    init(suite: TLSCipherSuite) {
-        let keys = TLSKeySchedule.applicationKeys(sharedSecret: [UInt8](repeating: 3, count: 32).span.bytes, suite: suite).server
-        var sealer = TLSRecordSealer(keys: keys)
-        var records = [UInt8](repeating: 0, count: (4 << 20) + (4 << 20) / 128)
-        let plaintext = plaintext
-        let count = records.withOutputRawSpan { span in
-            _ = try! sealer.transform(plaintext.span.bytes, into: &span, flush: .flush)
-            return span.byteCount
-        }
-        self.records = Array(records.prefix(count))
-        output = [UInt8](repeating: 0, count: plaintext.count + (64 << 10))
-        opener = TLSRecordOpener(keys: keys)
-    }
-}
-
-/// Opens every record in `f.records` into `f.output` from sequence 0: the bytes opened.
-@inline(never)
-func tlsOpenAll(_ f: TLSOpenFixture) -> Int {
-    f.opener.reset(sequence: 0)
-    let records = f.records
-    return f.output.withOutputRawSpan { span in
-        let progress = try! f.opener.transform(records.span.bytes, into: &span, flush: .finish)
-        precondition(progress.consumed == records.count)
-        return span.byteCount
     }
 }

@@ -1,3 +1,5 @@
+// (With swurl's tests, which need macOS too.)
+#if canImport(Darwin)
 import Bytes
 import BytesQUIC
 import BytesTLSTestSupport
@@ -312,3 +314,4 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         }
     }
 }
+#endif

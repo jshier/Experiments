@@ -27,7 +27,7 @@ let perValueSubByteWorkloads: [WriteWorkload] = [
 
 func registerCoreAdditionsBenchmarks() {
     let configuration = Benchmark.Configuration(
-        metrics: [.wallClock, .instructions, .throughput], warmupIterations: 2, scalingFactor: .one,
+        metrics: [.wallClock, .instructions, .cycles, .throughput], warmupIterations: 2, scalingFactor: .one,
         maxDuration: .milliseconds(150), maxIterations: 2_000
     )
     for workload in perValueSubByteWorkloads {

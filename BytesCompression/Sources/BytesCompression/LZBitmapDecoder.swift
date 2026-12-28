@@ -1,4 +1,4 @@
-package import Bytes
+public import Bytes
 
 /// An LZBITMAP decoder: Apple's Compression framework's `COMPRESSION_LZBITMAP` (0x702), streams starting
 /// `ZBM\t`. Apple Encrypted Archive segments, Apple Archive `pbzb` blocks, and APFS-compressed files (decmpfs
@@ -32,11 +32,11 @@ package import Bytes
 /// 10–17× as fast as libzbitmap (Benchmarks/RESULTS-lzbitmap.md, 2026-11-18).
 /// Without NEON's `tbl` (the `Portable` build, other CPUs), groups are decoded one at a time.
 @safe
-package struct LZBitmapDecoder: ~Copyable {
+public struct LZBitmapDecoder: ~Copyable {
     private var workspace = LZBitmapWorkspace()
 
     /// Creates a decoder, allocating its tables.
-    package init() {}
+    public init() {}
 
     /// The number of bytes a stream decodes to, from its chunk headers, without decoding it.
     ///
@@ -44,7 +44,7 @@ package struct LZBitmapDecoder: ~Copyable {
     /// - Returns: The decompressed size.
     /// - Throws: ``BytesError/insufficientData`` if the input ends early; ``BytesError/invalidValue`` for a
     ///   wrong magic or a malformed chunk header.
-    package static func decompressedSize(of input: RawSpan) throws(BytesError) -> Int {
+    public static func decompressedSize(of input: RawSpan) throws(BytesError) -> Int {
         var reader = AlignedBytesReader(input)
         _ = try LZBitmapFormat.variant(reader.read(Byte4.self, .bigEndian))
         var total = 0
@@ -73,7 +73,7 @@ package struct LZBitmapDecoder: ~Copyable {
     ///   if the output doesn't fit (or has room for fewer than `decodedSize` bytes); ``BytesError/mismatch`` if the
     ///   stream decodes to a size other than `decodedSize`; ``BytesError/invalidValue`` for corrupt data or a
     ///   negative `decodedSize`.
-    package mutating func decompressAll(
+    public mutating func decompressAll(
         _ input: RawSpan, into output: inout OutputRawSpan, decodedSize: Int? = nil
     ) throws(BytesError) -> Int {
         if let decodedSize {

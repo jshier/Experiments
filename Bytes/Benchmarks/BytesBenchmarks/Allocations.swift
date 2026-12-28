@@ -44,6 +44,8 @@ func registerAllocationBenchmarks(_ others: [(name: String, run: () -> Void)]) {
     )
 
     func register(_ name: String, _ run: @escaping () -> Void) {
+        // Unsafe: `setup` must be `@Sendable`. Safe: package-benchmark runs a benchmark's setup, then its body, never both at once.
+        nonisolated(unsafe) let run = run
         // `thresholds update` writes "_" for spaces and slashes in the file name, but `thresholds check` looks
         // the file up by the unaltered name (benchmark 1.38.1), so the names have neither.
         let name = name.replacing(" ", with: "_").replacing("/", with: "_")
@@ -89,6 +91,19 @@ func registerAllocationBenchmarks(_ others: [(name: String, run: () -> Void)]) {
         }
         try! reader.skip(byteCount: reader.remainingByteCount)
         blackHole(sum)
+    }
+
+    // 64, 128, and 256 KB; the 512 KB and 1 MB are pages of the system's.
+    let grown = Benchmark.Configuration(
+        metrics: [.mallocCountTotal], warmupIterations: 1, maxIterations: 10,
+        thresholds: [.mallocCountTotal: BenchmarkThresholds(absolute: [.p0: 3, .p50: 3, .p90: 3, .p100: 3])]
+    )
+    Benchmark("Allocations:ByteBuffer_grown_to_1_MB", configuration: grown) { benchmark in
+        for _ in benchmark.scaledIterations {
+            blackHole(growAndDropByteBuffer(byteBufferFixture.value.source))
+        }
+    } setup: {
+        blackHole(growAndDropByteBuffer(byteBufferFixture.value.source))
     }
 
     let writes = writeWorkloads()

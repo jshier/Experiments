@@ -146,7 +146,7 @@ extension DeflateFormat {
 /// followed by 16 extra bits, for matches of 3 to 65,538 bytes (DEFLATE's 285 is exactly 258); and distance symbols
 /// 30 and 31, with 14 extra bits each, reaching 32,769 to 65,536 bytes back. Block structure and headers are
 /// DEFLATE's. It only comes raw, in zip entries: ``DeflateDecoder/init(variant:)`` decodes it.
-package enum DeflateVariant: Hashable, Sendable {
+public enum DeflateVariant: Hashable, Sendable {
     /// DEFLATE: a 32 KB window, matches of 3 to 258 bytes.
     case deflate
     /// Deflate64: a 64 KB window, matches of 3 to 65,538 bytes.

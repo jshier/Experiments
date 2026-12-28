@@ -535,7 +535,7 @@ public struct ResponseReader: ~Copyable {
         HTTPList.forEachElement(of: transferEncoding.span.bytes) {
             let name = HTTPToken.prefix($0, upTo: 0x3B)
             if name.equalsIgnoringASCIICase("chunked") { isChunked = true } else if first == nil, !name.equalsIgnoringASCIICase("identity") {
-                first = (String(decoding: [UInt8](copying: name), as: UTF8.self), isChunked)
+                first = (String(decoding: name, as: UTF8.self), isChunked)
             }
         }
         let name = first?.name ?? ""

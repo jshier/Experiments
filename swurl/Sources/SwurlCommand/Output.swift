@@ -500,7 +500,7 @@ extension Output {
     func note(_ text: String) { settings.trace?.note(text) }
 
     mutating func willConnect(to host: RawSpan, port: UInt16) {
-        note("  Trying \(String(decoding: [UInt8](copying: host), as: UTF8.self)):\(port)...")
+        note("  Trying \(String(decoding: host, as: UTF8.self)):\(port)...")
     }
 
     mutating func didConnect(_ info: TransferInfo, isReused: Bool) {
@@ -536,7 +536,7 @@ extension Output {
 
     mutating func willFollow(_ url: borrowing HTTPURL) {
         guard settings.trace != nil else { return }
-        note("Issue another request to this URL: '\(String(decoding: [UInt8](copying: url.bytes), as: UTF8.self))'")
+        note("Issue another request to this URL: '\(String(decoding: url.bytes, as: UTF8.self))'")
     }
 
     mutating func didFinish(_: TransferInfo, keepsConnection: Bool) {

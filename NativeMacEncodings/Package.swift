@@ -22,11 +22,10 @@ let package = Package(
     platforms: [.macOS(.v27)],
     products: [
         .library(name: "NativeMacEncodings", targets: ["NativeMacEncodings"]),
+        // The encoders, for the benchmarks (a package of their own: Benchmarks).
+        .library(name: "NativeMacEncodingsTestSupport", targets: ["NativeMacEncodingsTestSupport"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/ordo-one/benchmark", from: "1.38.1"),
-        // `BenchmarkLimit`: five seconds a benchmark, setup included.
-        .package(path: "../BytesBenchmarking"),
         .package(path: "../Bytes"),
         .package(path: "../Disk"),
     ],
@@ -48,7 +47,7 @@ let package = Package(
             ],
             swiftSettings: strictSettings
         ),
-        // The tests' and benchmarks' encoders (no product: this package's own).
+        // The tests' and benchmarks' encoders.
         .target(
             name: "NativeMacEncodingsTestSupport",
             dependencies: [
@@ -62,7 +61,6 @@ let package = Package(
             dependencies: [
                 "NativeMacEncodings", "NativeMacEncodingsTestSupport",
                 .product(name: "Bytes", package: "Bytes"),
-                .product(name: "BytesBase64", package: "Bytes"),
                 .product(name: "Disk", package: "Disk"),
                 // Reading extracted trees: items, extended attributes.
                 .product(name: "DiskTestSupport", package: "Disk"),
@@ -74,21 +72,6 @@ let package = Package(
             // The fixtures' generator (its output is TestData/mac-encodings).
             exclude: ["Fixtures"],
             swiftSettings: testSettings
-        ),
-        .executableTarget(
-            name: "NativeMacEncodingsBenchmarks",
-            dependencies: [
-                "NativeMacEncodings", "NativeMacEncodingsTestSupport",
-                .product(name: "Bytes", package: "Bytes"),
-                .product(name: "BytesBase64", package: "Bytes"),
-                .product(name: "Disk", package: "Disk"),
-                .product(name: "BytesTestSupport", package: "Bytes"),
-                .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
-                .product(name: "Benchmark", package: "benchmark"),
-            ],
-            path: "Benchmarks/NativeMacEncodingsBenchmarks",
-            swiftSettings: [.swiftLanguageMode(.v6), .enableUpcomingFeature("NonisolatedNonsendingByDefault")],
-            plugins: [.plugin(name: "BenchmarkPlugin", package: "benchmark")]
         ),
     ]
 )

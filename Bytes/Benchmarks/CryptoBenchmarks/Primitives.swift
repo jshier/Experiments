@@ -218,7 +218,8 @@ func registerPrimitiveBenchmarks() {
     #endif
 
     // Made by setup.
-    var output: [UInt8] = []
+    // Unsafe: shared by setups and bodies. Safe: package-benchmark runs a benchmark's setup, then its body, never both at once.
+    nonisolated(unsafe) var output: [UInt8] = []
     for bits in [128, 256] {
         let aes = bits == 128 ? \PrimitiveFixture.aes : \PrimitiveFixture.aes256
         Benchmark("AES-\(bits)-CTR 1 MB: Bytes") { benchmark in
@@ -336,7 +337,8 @@ func registerPrimitiveBenchmarks() {
     #endif
 
     // Made by setup, not in the measured closure.
-    var derived: [UInt8] = []
+    // Unsafe: shared by setups and bodies. Safe: package-benchmark runs a benchmark's setup, then its body, never both at once.
+    nonisolated(unsafe) var derived: [UInt8] = []
     Benchmark("PBKDF2-HMAC-SHA1 x1000, 34 bytes: Bytes") { benchmark in
         let f = fixture.value
         for _ in benchmark.scaledIterations {

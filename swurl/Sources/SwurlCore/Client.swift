@@ -123,6 +123,8 @@ public extension TransferObserver where Self: ~Copyable {
 public final class Client {
     /// Connections nothing is using, the last used at the end: at most curl's five.
     private var idle: [Connection] = []
+    /// What those had for their bytes: the next request's connection has it, whichever that is.
+    private var spares = SpareBuffers()
     /// Whether the connection being made is for a request that may go along with its handshake.
     var maySendEarly = false
     /// When the time to connect is up, for a request whose first connection came to nothing with the request along: the next has what that one left.
@@ -556,7 +558,7 @@ public final class Client {
             }
         } catch { failure = error }
         if framing.expectsContinue, failure == nil {
-            let patience = deadline.earlier(Deadline(after: options.request.expectTimeout, from: now()))
+            let patience = deadline.earlier(.limit(options.request.expectTimeout, from: now()))
             while !reader.continues, reader.finalStatus == 0, mayRead, connection.hasWholeRecord || waitUntilReady(connection.descriptor, for: Int16(POLLIN), patience) != 0 {
                 // (A readable socket isn't an answer yet, and whoever says things of no use all the time has no more patience than others.)
                 guard connection.hasArrived() else {
@@ -740,6 +742,10 @@ public final class Client {
     private func keep(_ connection: Connection) {
         if idle.count == Self.maximumIdleCount { idle.removeFirst() }
         connection.finishReceiving()
+        // The last one has its buffers until another is kept: the next request is most often for its server, and would only take them back.
+        idle.last?.giveMemory(to: &spares)
+        // (Or for the server of the one before.)
+        if idle.count > 1 { idle[idle.count - 2].releaseMemory() }
         idle.append(connection)
     }
 
@@ -749,6 +755,7 @@ public final class Client {
     ) throws(TransferError) -> (Connection, isReused: Bool) {
         while let index = idleIndex(for: url, options) {
             let connection = idle.remove(at: index)
+            connection.takeMemory(from: &spares)
             guard connection.isReadyForAnotherRequest else { continue }
             info.resolved = now()
             info.connected = info.resolved
@@ -771,7 +778,7 @@ public final class Client {
         let route = Self.route(to: url, options)
         info.usesProxy = options.proxy != nil || options.socks != nil
         info.connectionNumber = sessions.takeConnectionNumber()
-        let connectDeadline = deadline.earlier(Deadline(after: options.connection.connectTimeout, from: now())).earlier(retryDeadline)
+        let connectDeadline = deadline.earlier(.limit(options.connection.connectTimeout, from: now())).earlier(retryDeadline)
         // Whom a connection is made to: the server, or the first proxy on the way.
         let addresses: [SocketAddress], firstHost = route.socks?.host ?? route.host, firstPort = route.socks?.port ?? route.port
         let unixSocketPath = route.socks?.unixSocketPath ?? route.unixSocketPath
@@ -810,6 +817,8 @@ public final class Client {
                 case let .system(code): throw connectError(.system(code), url, route, options, deadline, info)
                 }
             }
+            // (If TCP was faster, TLS' handshake is still to come.)
+            guard abort?.begin(made.descriptor, of: made) ?? true else { throw TransferError(.timedOut, "Cancelled") }
         } else {
             made = try connect(to: addresses, url, route, options, deadline: connectDeadline, handler: &handler, info: &info)
         }
@@ -854,6 +863,11 @@ public final class Client {
         guard let service = options.connection.nameService else { return try Resolver.addresses(of: host, port: port, options: options.connection, deadline: deadline) }
         let names = names ?? SecureNameService()
         self.names = names
+        names.abort = abort
+        defer {
+            names.abort = nil
+            abort?.end()
+        }
         return try Resolver.addresses(of: host, port: port, options: options.connection, deadline: deadline) { () throws(Resolver.Failure) in
             try names.addresses(of: host, port: port, service, options, deadline: deadline)
         }
@@ -873,7 +887,7 @@ public final class Client {
         var connection = options.connection, mayTryOther = true
         while true {
             let made: Connection
-            do { made = try Connection.connect(to: addresses, for: route, options: options.connection, deadline: deadline) } catch {
+            do { made = try Connection.connect(to: addresses, for: route, options: options.connection, deadline: deadline, abort: abort) } catch {
                 throw connectError(error, url, route, options, deadline, info)
             }
             didConnect(made, options, handler: &handler, info: &info)
@@ -928,14 +942,14 @@ public final class Client {
             return TransferError(.timedOut, deadline.isNone || now() < deadline.time ? "Connection timeout after \(elapsed) ms"
                 : "Connection timed out after \(elapsed) milliseconds")
         case let .system(code):
-            let host = String(decoding: [UInt8](copying: url.host), as: UTF8.self)
+            let host = String(decoding: url.host, as: UTF8.self)
             if code == Connection.bindingError {
                 let target = String(decoding: options.proxy == nil && options.socks == nil ? [UInt8](copying: url.host) : route.host, as: UTF8.self)
                 return TransferError(.interfaceFailed, "Failed to connect to \(target):\(url.port) after \(elapsed) ms: Failed binding local connection end")
             }
             var way = ""
             if let proxy = options.socks ?? options.proxy {
-                let name = String(decoding: [UInt8](copying: proxy.url.host), as: UTF8.self)
+                let name = String(decoding: proxy.url.host, as: UTF8.self)
                 let target = String(decoding: route.tunnel.isEmpty ? Self.authority(route.host, route.port) : route.tunnel, as: UTF8.self)
                 return TransferError(code == ETIMEDOUT ? .timedOut : .couldNotConnect,
                                      "Failed to connect to \(target) over proxy \(name) after \(elapsed) ms: Could not connect to server", systemError: code)

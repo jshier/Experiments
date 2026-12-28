@@ -2122,3 +2122,8 @@ can drop, but a 970 MB footprint against 1.42 GB with positioned reads.)
 - Writing files in an order that spreads the file system's work: tried later the same day (`--spread-directories`),
   60% slower; see the section above.
 - Cold-cache runs (`purge` needs root).
+
+## 2026-12-28: limits that describe another Mac
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4. On this Mac a few allocation limits, set on the M3 Ultra, are missed: `SDK-aar-8P2E` 395 mallocs (limit 333), `SDK-tar-gz-8P2E` 369 (299), `StreamArchive-tar-1000files-8P2E` 181 (173), `StreamArchive-tar-4000files-8P2E` 196 (183). The committed code (`5d5003c`) misses the same ones here, so no change of these days is behind it. They
+count what the workers' timing makes of a run (how many decoders take a unit, which buffers are reused). The limits stay as they are: raising them would hide a regression on the other Mac.

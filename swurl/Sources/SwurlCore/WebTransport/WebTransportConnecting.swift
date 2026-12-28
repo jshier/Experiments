@@ -26,13 +26,15 @@ extension Client {
         transfer.proxies = nil
         transfer.webTransport = WebTransportConnectionOptions(options)
         info.started = now()
+        self.abort = abort
+        defer { self.abort = nil }
         let connection: Connection
         do { connection = try makeConnection(to: parsed, transfer, deadline: deadline, handler: &record, info: &info) } catch { throw .transfer(error) }
         guard let state = connection.http3 else { throw .cut }
         // (Whoever calls ends it, once the session is open.)
         guard abort?.begin(connection.descriptor, of: connection) ?? true else { throw .cancelled }
         do throws(SocketFailure) {
-            try state.waitForSettings(until: deadline.earlier(Deadline(after: transfer.connection.connectTimeout, from: now())))
+            try state.waitForSettings(until: deadline.earlier(Self.setupDeadline(.limit(transfer.connection.connectTimeout, from: now()))))
         } catch { throw WebTransportFailure(error) }
         let transport = WebTransportTransport(takesDatagrams: state.session.quic.maximumDatagramPayload != nil, hasReliableReset: state.session.quic.supportsReliableReset)
         guard let stream = state.session.quic.openStream() else { throw .cut }

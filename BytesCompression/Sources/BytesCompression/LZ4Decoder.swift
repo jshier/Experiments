@@ -1,4 +1,4 @@
-package import Bytes
+public import Bytes
 
 /// An LZ4 decoder for Apple's two LZ4 forms: raw blocks (Compression's `COMPRESSION_LZ4_RAW`, Apple Archive's
 /// `pbz4` blocks) and Compression's framed stream (`COMPRESSION_LZ4`).
@@ -18,9 +18,9 @@ package import Bytes
 /// while there's room past them in both buffers, and exactly near their ends. Malformed input throws; it never
 /// reads or writes outside the buffers.
 @safe
-package struct LZ4Decoder: Sendable {
+public struct LZ4Decoder: Sendable {
     /// Creates a decoder.
-    package init() {}
+    public init() {}
 
     /// Decodes one raw LZ4 block, all of `input`, into exactly `decodedSize` bytes of `output`'s free capacity.
     ///
@@ -35,7 +35,7 @@ package struct LZ4Decoder: Sendable {
     ///   the block decodes to more; ``BytesError/insufficientData`` if the input ends early (inside a sequence,
     ///   or before `decodedSize` bytes); ``BytesError/invalidValue`` for a match offset of 0 or one reaching
     ///   before the output's start, or a negative `decodedSize`.
-    package func decompressRaw(_ input: RawSpan, into output: inout OutputRawSpan, decodedSize: Int) throws(BytesError) {
+    public func decompressRaw(_ input: RawSpan, into output: inout OutputRawSpan, decodedSize: Int) throws(BytesError) {
         guard decodedSize >= 0 else { throw .invalidValue }
         guard decodedSize <= output.freeCapacity else { throw .insufficientCapacity }
         try unsafe LZBuffers.with(input, &output) { input, count, output, capacity throws(BytesError) -> ((), Int) in
@@ -62,7 +62,7 @@ package struct LZ4Decoder: Sendable {
     /// - Throws: ``BytesError/insufficientData`` if the input ends early; ``BytesError/insufficientCapacity`` if
     ///   the output doesn't fit; ``BytesError/invalidValue`` for an unknown block magic or a corrupt block,
     ///   including one that doesn't decode to its stated size.
-    package func decompressFramed(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> Int {
+    public func decompressFramed(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> Int {
         try unsafe LZBuffers.with(input, &output) { input, count, output, capacity throws(BytesError) -> (Int, Int) in
             try unsafe Self.decodeFramed(input, count: count, output: output, capacity: capacity)
         }

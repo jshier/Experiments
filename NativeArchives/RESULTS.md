@@ -6,8 +6,9 @@ generator in `~/Scratch/inspect-glob.noindex`, 112 bytes average). M3 Ultra (32 
 (Swift 6.4.4). Other agents were building throughout: instructions and mallocs are the firm figures, times a sanity check.
 
 ```sh
+cd Benchmarks                   # a package of their own since 2026-12-27
 swift package --disable-sandbox benchmark baseline update NAME --no-progress
-../Tools/slim-baselines . && ../Tools/bench-table . selection-before selection-after
+../../Tools/slim-baselines . && ../../Tools/bench-table . selection-before selection-after
 ```
 
 ## 2026-12-26: `test` of several archives side by side (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 7–8)
@@ -494,3 +495,8 @@ it refuses links leading out of the destination):
 | `aa extract` | 1.950 s | 179 ms | 519 ms |
 
 The narrowest lead was C as `.aar` (6%, within the spread): one large file is one writer.
+
+## 2026-12-28: limits that describe another Mac
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4. On this Mac a few allocation limits, set on the M3 Ultra, are missed: `Package-gzip` 173 mallocs (limit 163), `Package-latest-12` 170 (162). The committed code (`5d5003c`) misses the same ones here, so no change of these days is behind it. They
+count what the workers' timing makes of a run (how many decoders take a unit, which buffers are reused). The limits stay as they are: raising them would hide a regression on the other Mac.

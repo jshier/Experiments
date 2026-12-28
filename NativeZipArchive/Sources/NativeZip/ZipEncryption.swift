@@ -88,11 +88,6 @@ enum WinZipAES {
     static var verifierSize: Int { 2 }
     static var macSize: Int { 10 }
 
-    /// The size of the plaintext for a payload of `payloadSize` bytes.
-    static func plaintextSize(payloadSize: Int, bits: Int) -> Int {
-        max(0, payloadSize - saltSize(bits: bits) - verifierSize - macSize)
-    }
-
     /// The PBKDF2-HMAC-SHA1 output (1,000 iterations): the encryption key, the authentication key, then the
     /// 2-byte password verifier, at most 66 bytes (for 256-bit keys).
     static func deriveKeys(salt: RawSpan, bits: Int, password: RawSpan) -> InlineArray<66, UInt8> {

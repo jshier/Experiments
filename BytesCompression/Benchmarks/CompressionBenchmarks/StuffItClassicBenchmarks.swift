@@ -129,8 +129,8 @@ enum StuffItClassicInputs {
 /// others): at most 5 s.
 func registerStuffItClassicBenchmarks() {
     guard StuffItClassicInputs.available else { return }
-    let configuration = { (iterations: Int) in
-        Benchmark.Configuration(metrics: [.wallClock, .instructions, .throughput], maxDuration: .seconds(3), maxIterations: iterations)
+    let configuration = { @Sendable (iterations: Int) in
+        Benchmark.Configuration(metrics: [.wallClock, .instructions, .cycles, .throughput], maxDuration: .seconds(3), maxIterations: iterations)
     }
     let compress = Lazy { () -> StuffItClassicFixture<LZWDecoder> in
         let fixture = StuffItClassicInputs.compressFixture()!

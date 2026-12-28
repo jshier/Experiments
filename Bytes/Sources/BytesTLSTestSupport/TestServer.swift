@@ -3,7 +3,6 @@ package import BytesCrypto
 import BytesTestSupport
 package import BytesTLS
 import Foundation
-import Security
 
 // A TLS 1.3 server in memory, for the client's tests: from the same key schedule and record protection, its messages
 // made one at a time, so a test can change, drop, repeat, or reorder any of them.
@@ -21,14 +20,8 @@ package struct ServerIdentity: Sendable {
     let p521: P521.PrivateKey?
     let ed25519: Ed25519.PrivateKey?
 
-    /// An RSA-2048 key, once for all tests (never in a keychain).
-    nonisolated(unsafe) static let rsaKey: SecKey = {
-        let attributes = [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: 2048] as [CFString: Any]
-        return SecKeyCreateRandomKey(attributes as CFDictionary, nil)!
-    }()
-
     static let rsaPrivateKey: RSA.PrivateKey = {
-        let pkcs1 = [UInt8](SecKeyCopyExternalRepresentation(rsaKey, nil)! as Data)
+        let pkcs1 = RSAReference.privateKey
         return try! RSA.PrivateKey(derRepresentation: pkcs1.span.bytes)
     }()
 
@@ -52,11 +45,11 @@ package struct ServerIdentity: Sendable {
             ed25519 = try! Ed25519.PrivateKey(rawRepresentation: [UInt8](repeating: 0x19, count: 32).span.bytes)
             info = hex("302a300506032b6570032100") + ed25519!.publicKey.rawRepresentation // RFC 8410, 4.
         case .rsaSHA256, .rsaSHA384, .rsaSHA512:
-            let pkcs1 = [UInt8](SecKeyCopyExternalRepresentation(SecKeyCopyPublicKey(Self.rsaKey)!, nil)! as Data)
+            let pkcs1 = RSAReference.publicKey
             info = try! RSA.PublicKey(derRepresentation: pkcs1.span.bytes).derRepresentation
         case .rsaPSSKeySHA256:
             // The same key, named as one for PSS only: another algorithm, without parameters (RFC 4055, 1.2).
-            let pkcs1 = [UInt8](SecKeyCopyExternalRepresentation(SecKeyCopyPublicKey(Self.rsaKey)!, nil)! as Data)
+            let pkcs1 = RSAReference.publicKey
             let bits = [0x03, 0x82, UInt8((pkcs1.count + 1) >> 8), UInt8(truncatingIfNeeded: pkcs1.count + 1), 0] + pkcs1
             let contents = hex("300b06092a864886f70d01010a") + bits
             info = [0x30, 0x82, UInt8(contents.count >> 8), UInt8(truncatingIfNeeded: contents.count)] + contents
@@ -82,17 +75,14 @@ package struct ServerIdentity: Sendable {
     }
 
     package func signature(of message: [UInt8]) -> [UInt8] {
-        func rsa(_ algorithm: SecKeyAlgorithm) -> [UInt8] {
-            [UInt8](SecKeyCreateSignature(Self.rsaKey, algorithm, Data(message) as CFData, nil)! as Data)
-        }
-        return switch kind {
+        switch kind {
         case .p256: p256!.signature(for: message.span.bytes).derRepresentation
         case .p384: p384!.signature(for: message.span.bytes).derRepresentation
         case .p521: p521!.signature(for: message.span.bytes).derRepresentation
         case .ed25519: ed25519!.signature(for: message.span.bytes).bytes
-        case .rsaSHA256, .rsaPSSKeySHA256: rsa(.rsaSignatureMessagePSSSHA256)
-        case .rsaSHA384: rsa(.rsaSignatureMessagePSSSHA384)
-        case .rsaSHA512: rsa(.rsaSignatureMessagePSSSHA512)
+        case .rsaSHA256, .rsaPSSKeySHA256: RSAReference.signature(of: message, .pss, .sha256)
+        case .rsaSHA384: RSAReference.signature(of: message, .pss, .sha384)
+        case .rsaSHA512: RSAReference.signature(of: message, .pss, .sha512)
         }
     }
 
@@ -105,24 +95,21 @@ package struct ServerIdentity: Sendable {
 
     /// Whether `signature` is this key's, over `message`.
     package func verifies(_ signature: [UInt8], of message: [UInt8]) -> Bool {
-        func rsa(_ algorithm: SecKeyAlgorithm) -> Bool {
-            SecKeyVerifySignature(SecKeyCopyPublicKey(Self.rsaKey)!, algorithm, Data(message) as CFData, Data(signature) as CFData, nil)
-        }
-        return switch kind {
+        switch kind {
         case .p256: (try? P256.Signature(derRepresentation: signature.span.bytes)).map { p256!.publicKey.isValidSignature($0, for: message.span.bytes) } ?? false
         case .p384: (try? P384.Signature(derRepresentation: signature.span.bytes)).map { p384!.publicKey.isValidSignature($0, for: message.span.bytes) } ?? false
         case .ed25519: ed25519!.publicKey.isValidSignature(signature.span.bytes, for: message.span.bytes)
         case .p521: (try? P521.Signature(derRepresentation: signature.span.bytes)).map { p521!.publicKey.isValidSignature($0, for: message.span.bytes) } ?? false
-        case .rsaSHA256: rsa(.rsaSignatureMessagePSSSHA256)
-        case .rsaSHA384: rsa(.rsaSignatureMessagePSSSHA384)
-        case .rsaSHA512: rsa(.rsaSignatureMessagePSSSHA512)
+        case .rsaSHA256: RSAReference.verifies(signature, of: message, .pss, .sha256)
+        case .rsaSHA384: RSAReference.verifies(signature, of: message, .pss, .sha384)
+        case .rsaSHA512: RSAReference.verifies(signature, of: message, .pss, .sha512)
         case .rsaPSSKeySHA256: false
         }
     }
 
     /// PKCS #1 v1.5, which TLS 1.3 forbids here.
     package static func forbiddenSignature(of message: [UInt8]) -> [UInt8] {
-        [UInt8](SecKeyCreateSignature(rsaKey, .rsaSignatureMessagePKCS1v15SHA256, Data(message) as CFData, nil)! as Data)
+        RSAReference.signature(of: message, .pkcs1, .sha256)
     }
 
     /// The smallest X.509 certificate around a key: names empty, the signature a zero byte.

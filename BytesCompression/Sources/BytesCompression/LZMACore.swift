@@ -28,7 +28,6 @@ internal import Bytes
 
 /// The probability model's layout: offsets, in 16-bit probabilities, into the decoder's workspace.
 enum LZMAProbabilities {
-    static var stateCount: Int { 12 }
     /// `isMatch[state << 4 + posState]`: a literal (0) or a match (1).
     static var isMatch: Int { 0 }
     /// `isRep0Long[state << 4 + posState]`: a one-byte match at rep0 (0) or a longer one (1).

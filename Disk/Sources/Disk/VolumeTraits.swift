@@ -70,17 +70,6 @@ public struct VolumeTraits: Sendable {
         #endif
     }
 
-    /// Whether Disk stores extended attributes on the volume natively: Darwin's `VOL_CAP_INT_EXTENDED_ATTR` (exFAT and
-    /// FAT keep them in `._` files instead); always `false` on Linux, where Disk writes none
-    /// (``VolumeShortfalls/itemsWithoutExtendedAttributes``). `false` if it can't be asked.
-    public var storesExtendedAttributes: Bool {
-        #if canImport(Darwin)
-        capabilities.map { $0.interfaces & UInt32(VOL_CAP_INT_EXTENDED_ATTR) != 0 } ?? false
-        #else
-        false
-        #endif
-    }
-
     #if canImport(Darwin)
     /// The volume's capabilities, by path (`getattrlist`: no read permission needed).
     private var capabilities: (format: UInt32, interfaces: UInt32)? {

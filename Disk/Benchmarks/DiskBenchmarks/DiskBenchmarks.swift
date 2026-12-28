@@ -2,6 +2,7 @@ import Benchmark
 import BytesBenchmarking
 import BytesTestSupport
 import Disk
+import DiskTestSupport
 import Foundation
 
 // Disk's benchmarks. Every extraction goes into its own directory under `Output.root` (`.noindex`), removed in the
@@ -46,7 +47,7 @@ enum Trees {
 }
 
 let benchmarks: @Sendable () -> Void = {
-    let metrics: [BenchmarkMetric] = [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .syscalls, .contextSwitches, diskSyscalls, plannerWaits]
+    let metrics: [BenchmarkMetric] = [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .syscalls, .contextSwitches, diskSyscalls, plannerWaits]
     Benchmark.defaultConfiguration = .init(
         metrics: metrics, warmupIterations: 0, scalingFactor: .one, maxDuration: .seconds(3), maxIterations: 5,
         teardown: { Output.remove() }
@@ -87,8 +88,7 @@ let benchmarks: @Sendable () -> Void = {
     var descriptors = DestinationOptions()
     descriptors.directoryResolution = .descriptors
     register("Small files: 20,000 x 1-8 KB, directory descriptors", tree: Trees.small20k, iterations: 3, destinationOptions: descriptors)
-    var notBeneath = DestinationOptions()
-    notBeneath.resolvesBeneath = false
+    let notBeneath = DestinationOptions().withoutKernelContainment()
     register("Small files: 20,000 x 1-8 KB, without O_RESOLVE_BENEATH", tree: Trees.small20k, iterations: 3, destinationOptions: notBeneath)
     var exact = DestinationOptions()
     exact.permissions = .exact
@@ -178,7 +178,7 @@ let benchmarks: @Sendable () -> Void = {
     let gate = Lazy { (Tree.smallFiles(1_000), try! Destination(Output.paths(1, "gate")[0], options: { var options = DestinationOptions(); options.existingItems = .replace; return options }())) }
     Benchmark(
         "FileWriter-1000-small-files",
-        configuration: .init(metrics: [.wallClock, .instructions, .mallocCountTotal, diskSyscalls], warmupIterations: 1, maxIterations: 10, setup: { _ = gate.value }, teardown: teardown)
+        configuration: .init(metrics: [.wallClock, .instructions, .cycles, .mallocCountTotal, diskSyscalls], warmupIterations: 1, maxIterations: 10, setup: { _ = gate.value }, teardown: teardown)
     ) { benchmark in
         let (tree, destination) = gate.value
         var writer = FileWriter(destination)

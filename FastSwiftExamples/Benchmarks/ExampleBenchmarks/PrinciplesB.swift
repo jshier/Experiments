@@ -4,7 +4,7 @@ import Examples
 // Benchmarks for the principles slides' examples (principles 6 to 10). Names start "Principle N, ".
 // One iteration is one pass over the fixture; each row's setup checks the answer once.
 func registerPrinciplesB() {
-    let metrics: [BenchmarkMetric] = [.wallClock, .cpuTotal, .instructions, .mallocCountTotal, .throughput]
+    let metrics: [BenchmarkMetric] = [.wallClock, .cpuTotal, .instructions, .cycles, .mallocCountTotal, .throughput]
     func configuration(iterations: Int = 500) -> Benchmark.Configuration {
         .init(metrics: metrics, warmupIterations: 3, scalingFactor: .one, maxDuration: .seconds(1), maxIterations: iterations)
     }

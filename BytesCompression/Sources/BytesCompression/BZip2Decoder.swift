@@ -1,4 +1,4 @@
-package import Bytes
+public import Bytes
 
 /// A bzip2 decoder: the `.bz2` format of bzip2 0.9.5 and later (Julian Seward's), whole streams into a whole
 /// buffer, or into output of any size, as it's wanted.
@@ -42,13 +42,13 @@ package import Bytes
 /// The decoder's workspace (7.8 MB: links for the largest block, its runs, tables) is allocated once, at
 /// creation, and not zeroed (a small stream touches only the pages it uses); decoding allocates nothing. Malformed input throws; it never reads or writes outside the buffers.
 @safe
-package struct BZip2Decoder: ~Copyable {
+public struct BZip2Decoder: ~Copyable {
     var workspace = BZip2Workspace()
     /// Where ``decompress(_:into:)`` is in the current stream.
     var streaming = BZip2StreamingState()
 
     /// Creates a decoder, allocating its workspace.
-    package init() {}
+    public init() {}
 
     /// Decodes a bzip2 stream, and any streams that directly follow it, into `output`'s free capacity.
     ///
@@ -69,7 +69,7 @@ package struct BZip2Decoder: ~Copyable {
     ///   the stream decodes to a size other than `decodedSize`; ``BytesError/checksumMismatch`` for a CRC that
     ///   doesn't match; ``BytesError/invalidValue`` for a missing header, corrupt data, or a negative
     ///   `decodedSize`.
-    package mutating func decompressAll(
+    public mutating func decompressAll(
         _ input: RawSpan, into output: inout OutputRawSpan, decodedSize: Int? = nil
     ) throws(BytesError) -> Int {
         reset()

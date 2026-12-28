@@ -128,7 +128,10 @@ import Testing
         // Halfway, the early ones are shown.
         var half = ArchiveTree()
         half.append(CatalogBatch(catalog, range: 0..<2))
-        #expect(half.node(at: ArchivePath("__MACOSX/p/._q")) != nil && half.totalCount(of: ArchiveTree.root) == 2)
+        let early = try #require(half.node(at: ArchivePath("__MACOSX/p/._q")))
+        #expect(half.isShown(early) && half.totalCount(of: ArchiveTree.root) == 2)
+        half.append(CatalogBatch(catalog, range: 2..<4))
+        #expect(!half.isShown(early) && half.isShown(ArchiveTree.root))
     }
 
     // MARK: Selections

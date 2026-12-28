@@ -72,7 +72,7 @@ func registerStuffItBrimstoneBenchmarks() {
     }
     guard StuffItBrimstoneFixture.available else { return }
     let configuration = Benchmark.Configuration(
-        metrics: [.wallClock, .instructions, .throughput], maxDuration: .seconds(2), maxIterations: 2000
+        metrics: [.wallClock, .instructions, .cycles, .throughput], maxDuration: .seconds(2), maxIterations: 2000
     )
     register("StuffIt Brimstone decode (catalog, 12.8 KB)", configuration: configuration, fixture, check: { $1 == $0.decodedSize }) { f in
         f.decode()

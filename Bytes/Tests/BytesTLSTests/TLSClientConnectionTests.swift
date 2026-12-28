@@ -542,6 +542,45 @@ private func connect(_ peer: inout Peer, recordLimit: UInt64? = nil) throws -> T
         #expect(throws: TLSClientError.failed(.unexpectedMessage)) { _ = try client.take(spanning) }
     }
 
+    /// Memory given back wherever the program likes, also with a KeyUpdate or half a record waiting: the same bytes, and all of them.
+    @Test(arguments: [100, 7, 40_000]) func memoryReleased(room: Int) throws {
+        var client = TLSClientConnection(TLSClientHandshake(configuration()), recordLimit: 5), peer = Peer(server: TestServer())
+        client.releaseMemory()
+        _ = try client.take(peer.answer(client.written(room: room)))
+        client.releaseMemory()
+        let isPending = client.hasPendingOutput
+        #expect(isPending)
+        var last = try client.written(room: room)
+        try peer.finish(&last)
+        for round in 0..<12 {
+            let request = peer.writing!.seal([24, 0, 0, 1, 1], .handshake)
+            peer.writing!.protection.update()
+            #expect(try client.take(request).isEmpty)
+            client.releaseMemory()
+            // Its first bytes only, and then the rest.
+            var written: [UInt8] = [], message = SampleBytes.random(300 * round, seed: UInt64(round)), consumed = 0
+            for size in [10, 50] {
+                try written.append(writingUpTo: size) { output throws(TLSClientError) in
+                    consumed += try client.write(message.span.bytes.extracting(droppingFirst: consumed), into: &output).consumed
+                }
+                client.releaseMemory()
+            }
+            written += try client.written(Array(message[consumed...]), room: room)
+            client.releaseMemory()
+            var opened: [UInt8] = []
+            while !written.isEmpty {
+                let (type, content) = try peer.reading!.open(&written)
+                if type == .handshake { peer.reading!.protection.update() } else { opened += content }
+            }
+            #expect(opened == message)
+            message = []
+        }
+        client.close()
+        client.releaseMemory()
+        var closing = try client.written(room: room)
+        #expect(try peer.reading!.open(&closing).type == .alert)
+    }
+
     /// This side updates its own keys before their limit.
     @Test func ownKeyUpdates() throws {
         var peer = Peer(server: TestServer())

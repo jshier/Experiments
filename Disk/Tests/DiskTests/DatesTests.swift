@@ -168,16 +168,22 @@ import Glibc
     }
 
     static func macMismatches(in zoneName: String) throws -> (failures: [String], compared: Int) {
-        let calendar = calendar(TimeZone(identifier: zoneName)!)
+        let zone = TimeZone(identifier: zoneName)!, calendar = calendar(zone)
         guard var converter = LocalTimeConverter(timeZoneIdentifier: zoneName), let rules = TimeZoneRules(identifier: zoneName) else {
             return (["\(zoneName): no converter"], 0)
         }
         var random = SplitMix64(seed: 0x1904)
         let times = macTransitionTimes(rules).map(\.seconds) + [1, .max] + (0..<200).map { _ in UInt32(truncatingIfNeeded: random.next() | 1) }
+        /// Whether Foundation's own zone data has another offset then than the system's: `isComparable` looks from 1970 on, and before that they differ (Sao Paulo
+        /// in March 1965, Dublin in September 1925, where `date` on Linux and macOS agree with ours).
+        func differs(at instant: Int64?) -> Bool {
+            guard !foundationReadsSystemZones, let instant else { return false }
+            return rules.offset(atSecondsSince1970: instant) != zone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(instant)))
+        }
         var failures: [String] = []
         for seconds in times {
             let expected = try reference(mac: seconds, calendar), actual = converter.timestamp(macLocal: seconds)?.seconds
-            if expected != actual, failures.count < 20 {
+            if expected != actual, failures.count < 20, !differs(at: actual), !differs(at: expected) {
                 failures.append("\(zoneName) \(seconds): \(String(describing: actual)), expected \(String(describing: expected))")
             }
         }
@@ -186,7 +192,8 @@ import Glibc
 
     /// A Mac date reads as `Calendar` reads it, times a transition skips or repeats included: ZIP's rule.
     @Test(arguments: zones.filter(isComparable)) func macDatesMatchCalendar(zoneName: String) throws {
-        #expect(try Self.macMismatches(in: zoneName).failures == [])
+        let failures = try Self.macMismatches(in: zoneName).failures
+        #expect(failures == [])
     }
 
     @Test(.bulk) func everyZoneMacDatesMatchCalendar() throws {
