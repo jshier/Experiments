@@ -1,17 +1,22 @@
 #!/bin/bash
 # Usage: swurl/footprint [--no-build] [--count N] [KIND]…
+#        swurl/footprint [--no-build] --work
 #
 # What a connection costs in memory, in KB of the process's physical footprint, idle and after a large message, against the limits in footprint.tsv (kind, state,
-# KB): every kind in a process of its own, all at once (memory doesn't depend on what else runs). Exit 1 if one is over its limit or didn't run.
+# KB): every kind in a process of its own, three at a time (all at once the kernel ran out of memory for their sockets, `netstat -m`, and they stood still). Exit 1 if one is over its limit or didn't run.
 # The kinds with TLS need Firewalk (`brew install alamofire/alamofire/firewalk`), and are left out without it.
+#
+# With --work instead what a message costs: instructions there and back, the kernel's among them, with a server and its client in one loop and 64 messages on their
+# way, and a compressed one to 200 at once, for each, against the limits in work.tsv. Those are for the machine and macOS the file names; elsewhere the numbers are only shown.
 set -uo pipefail
 cd "$(dirname "$0")" || exit 2
-builds=1 count=300 chosen=()
+builds=1 count=300 works='' chosen=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-build) builds=''; shift ;;
         --count) count=$2; shift 2 ;;
-        -h | --help) sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        --work) works=1; shift ;;
+        -h | --help) sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 0 ;;
         *) chosen+=("$1"); shift ;;
     esac
 done
@@ -20,6 +25,21 @@ trap '[[ ${#servers[@]} -eq 0 ]] || kill "${servers[@]}" 2> /dev/null; rm -r "${
 if [[ -n "$builds" ]] && ! swift build --package-path Benchmarks -c release --product Footprint > "$work/build" 2>&1; then
     grep -E "error:" "$work/build" >&2
     exit 2
+fi
+if [[ -n "$works" ]]; then
+    here="$(sysctl -n machdep.cpu.brand_string), macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+    there=$(awk -F'\t' '$1 == "machine" { print $2 }' work.tsv)
+    gtimeout 50 "$program" work > "$work/result" 2>&1
+    failed=0
+    [[ $(grep -c "^work	" "$work/result") -eq 3 ]] || { echo "FAIL	$(tail -1 "$work/result")"; failed=1; }
+    while IFS=$'\t' read -r _ size instructions; do
+        limit=$(awk -F'\t' -v size="$size" '$1 == size { print $3 }' work.tsv)
+        word=ok
+        if [[ -z "$limit" || "$here" != "$there" ]]; then word=shown; elif [[ $instructions -gt $limit ]]; then word=FAIL failed=1; fi
+        printf '%s\t%s\t%s\t%s\n' "$word" "$size" "$instructions" "${limit:--}"
+    done < <(grep "^work	" "$work/result")
+    [[ "$here" == "$there" ]] || echo "The limits are for $there; this is $here." >&2
+    exit $failed
 fi
 wants() { [[ ${#chosen[@]} -eq 0 || " ${chosen[*]} " == *" $1 "* ]]; }
 # serve NAME MODE: a server of our own; its port in $work/NAME once it listens.
@@ -42,6 +62,7 @@ if command -v firewalk > /dev/null && { wants loop-tls || wants blocking-tls || 
 fi
 measuring=()
 for kind in "${kinds[@]}"; do
+    [[ ${#measuring[@]} -lt 3 ]] || { wait "${measuring[@]}"; measuring=(); }
     connections=$count
     [[ "$kind" != webtransport ]] || connections=$((count / 3))
     gtimeout 20 "$program" "$kind" "$connections" "$(cat "$work/$kind.port")" > "$work/$kind.result" 2>&1 &

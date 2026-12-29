@@ -33,6 +33,7 @@ struct Exchange: WebSocketHandler {
 
 func connect(_ port: Int, _ authority: String?) throws -> WebSocketClient {
     var options = WebSocketClientOptions()
+    options.context = ConnectionContext()
     options.socket.maximumMessageByteCount = 64 << 20
     if let authority {
         options.transfer.tls.rootFiles = [Array(authority.utf8)]
@@ -77,6 +78,7 @@ default:
 /// Has the fuzzing server put this client through all its cases, and write its report.
 func cases(_ url: String, agent: String, socket path: String?, first: Int, last: Int) throws {
     var options = WebSocketClientOptions()
+    options.context = ConnectionContext()
     if let path { options.transfer.connection.unixSocketPath = Array(path.utf8) }
     options.socket.maximumMessageByteCount = 64 << 20
     options.compression = PerMessageDeflate()

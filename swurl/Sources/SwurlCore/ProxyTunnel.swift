@@ -357,7 +357,7 @@ extension Client {
         if let authorization = options.authentication?.proxy.value, !authorization.isEmpty { append("Proxy-Authorization: ", authorization) }
         if !options.request.userAgent.isEmpty, proxy.header("User-Agent") == nil { append("User-Agent: ", options.request.userAgent) }
         for header in proxy.headers where header.kind != .removal { header.append(to: &text) }
-        do throws(ExchangeFailure) { _ = try StreamedRequestHead(text.span.bytes, fields: &fields) } catch { throw TransferError(.sendError, "Failed sending CONNECT to proxy") }
+        do throws(ExchangeFailure) { _ = try StreamedRequestHead(text.span.bytes, fields: &fields) } catch { throw TransferError.unsentTunnel }
         do {
             tunnel.stream = try tunnel.connection.openStream(method: ("CONNECT" as StaticString).bytes, scheme: RawSpan(), authority: route.tunnel.span.bytes, path: RawSpan(),
                                                              fields: fields, endStream: false)
@@ -365,7 +365,7 @@ extension Client {
         } catch {
             switch error {
             case .tooManyStreams, .connectionClosing: return false
-            case .invalidRequest, .invalidField, .headerListTooLarge, .extendedConnectUnsupported: throw TransferError(.sendError, "Failed sending CONNECT to proxy")
+            case .invalidRequest, .invalidField, .headerListTooLarge, .extendedConnectUnsupported: throw TransferError.unsentTunnel
             }
         }
     }
@@ -376,7 +376,7 @@ extension Client {
     private func receiveAnswer(
         _ tunnel: ProxyTunnel, _ proxy: SecureState, on connection: Connection, _ authentication: Authentication?, deadline: Deadline
     ) throws(TransferError) -> Int {
-        let isLate = TransferError(.timedOut, "Proxy CONNECT aborted due to timeout")
+        let isLate = TransferError.lateTunnel
         var status = 0
         while true {
             while !connection.pushTunnel(tunnel, proxy) {

@@ -33,6 +33,8 @@ pub trait Client: Send + Sync + 'static {
 
 pub struct Options { pub name: String, pub scenario: String, pub count: Option<u64>, pub size: Option<usize>, pub parallel: Option<usize>, pub url: String, pub hash: Option<Vec<u8>>, pub multi: bool }
 
+impl Options { pub fn resumes(&self) -> bool { self.scenario == "setup-resumed" } }
+
 pub fn options(library: &str) -> Options {
     let mut o = Options { name: String::new(), scenario: String::new(), count: None, size: None, parallel: None, url: String::new(), hash: None, multi: false };
     let mut arguments = std::env::args().skip(1);
@@ -75,7 +77,7 @@ async fn run<C: Client>(client: &C, o: Options) {
     let (name, scenario) = (o.name.as_str(), o.scenario.as_str());
     match scenario {
         "echo" => check(&session(client, "/echo").await, name).await,
-        "setup" => {
+        "setup" | "setup-resumed" => {
             let count = o.count.unwrap_or(200);
             for _ in 0..(count / 10).clamp(1, 20) { session(client, "/echo").await.close() }
             let mut trips = Vec::with_capacity(count as usize);
@@ -87,6 +89,7 @@ async fn run<C: Client>(client: &C, o: Options) {
                 s.close();
             }
             m.end(name, scenario, count, None, &mut trips, None);
+            eprintln!("full handshakes: {}", crate::FULL_HANDSHAKES.load(std::sync::atomic::Ordering::Relaxed));
         }
         "datagram-trip" => {
             let (count, size) = (o.count.unwrap_or(10_000), o.size.unwrap_or(32));

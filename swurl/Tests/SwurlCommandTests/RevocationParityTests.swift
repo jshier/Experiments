@@ -97,4 +97,13 @@ struct RevocationParityTests {
         #expect(swurl.exitCode == item.swurl, "\(item.reason)")
         #expect(curl.errors != swurl.errors, "no longer an exception: \(item.reason)")
     }
+
+    /// Both go on with a session on the second connection.
+    @Test func sessions() throws {
+        let line = "--cacert root.pem --http1.1 -H Connection:close --crlfile all.crl {good} {good}"
+        for program in [ParityPrograms.curl, ParityPrograms.swurl] {
+            let result = try RevocationParity.run(#require(program), line)
+            #expect(result.output == "good HTTP/1.1 . 1\ngood HTTP/1.1 r 1\n" && result.exitCode == 0)
+        }
+    }
 }

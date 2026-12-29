@@ -45,6 +45,11 @@ extension ProxyOptions {
     func header(_ name: StaticString) -> CustomHeader? { CustomHeader.first(name, in: headers) }
 }
 
+extension TransferOptions {
+    /// Takes the proxies `url` goes through, if they depend on it, for a connection that's made once.
+    mutating func chooseProxies(for url: borrowing HTTPURL) { if let proxies { (socks, proxy) = proxies.proxies(for: url) } }
+}
+
 /// Which proxy a URL goes through. Asked for every hop: a redirect can lead to a host that's reached directly, or from one.
 public struct ProxySettings: Sendable {
     /// For `http` URLs, and for `https` ones.

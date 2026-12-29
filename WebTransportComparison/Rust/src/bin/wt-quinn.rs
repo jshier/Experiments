@@ -38,7 +38,7 @@ impl Receiving for Reader {
 
 fn main() {
     scenarios::main("web-transport-quinn", |o| {
-        let tls = wt_rivals::tls(wt::crypto::default_provider(), o.hash.clone());
+        let tls = wt_rivals::tls(wt::crypto::default_provider(), o.hash.clone(), o.resumes());
         let mut config = quinn::ClientConfig::new(Arc::new(wt::crypto::QuicClientConfig::try_from(tls).unwrap()));
         config.transport_config(Arc::new(wt_rivals::transport()));
         let endpoint = quinn::Endpoint::new(wt::crypto::endpoint_config().unwrap(), None, wt_rivals::socket("0.0.0.0:0".parse().unwrap()), quinn::default_runtime().unwrap()).unwrap();

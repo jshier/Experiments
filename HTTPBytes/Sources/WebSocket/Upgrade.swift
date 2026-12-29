@@ -296,9 +296,18 @@ public struct WebSocketServerHandshake: Sendable {
 
     /// Writes the response to a request that was refused, after which the connection closes: 400, or 426 with the version there is (RFC 6455 §4.4).
     public static func writeRefusal(_ error: WebSocketUpgradeError, to writer: inout AlignedBytesWriter) throws(WebSocketUpgradeWriterError) {
+        try writeRefusal(error.status, to: &writer)
+    }
+
+    /// Writes the response to a request that the application doesn't want, whatever its reason: 403 for an origin or a user that may not, 404 for a target there isn't,
+    /// 503 for too many clients. The connection closes after it.
+    ///
+    /// - Parameter status: 300 or above. (426 comes with the version there is, as it has to.)
+    public static func writeRefusal(_ status: HTTPStatus, to writer: inout AlignedBytesWriter) throws(WebSocketUpgradeWriterError) {
+        precondition(status.code >= 300, "a refusal that isn't one")
         try WebSocketHead.write(to: &writer) { writer throws(HTTP1HeadWriterError) in
-            try HTTP1HeadWriter.writeStatusLine(error.status, to: &writer)
-            if error == .unsupportedVersion {
+            try HTTP1HeadWriter.writeStatusLine(status, to: &writer)
+            if status == .upgradeRequired {
                 try WebSocketHead.writeUpgrade(to: &writer, connection: "Upgrade, close")
                 try HTTP1HeadWriter.writeField(name: ("Sec-WebSocket-Version" as StaticString).bytes, value: ("13" as StaticString).bytes, to: &writer)
             } else {

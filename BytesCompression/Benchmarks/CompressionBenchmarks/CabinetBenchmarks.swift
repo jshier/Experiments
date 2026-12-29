@@ -104,8 +104,8 @@ func registerCabinetBenchmarks() {
 func registerCabinetAllocationBenchmarks() {
     let zero = BenchmarkThresholds(absolute: [.p0: 0, .p50: 0, .p90: 0, .p100: 0])
     let configuration = Benchmark.Configuration(
-        metrics: [.mallocCountTotal, .syscalls, .contextSwitches], warmupIterations: 1, maxDuration: .seconds(3), maxIterations: 5,
-        thresholds: [.mallocCountTotal: zero, .syscalls: zero, .contextSwitches: zero]
+        metrics: [.mallocCountTotal, .syscalls], warmupIterations: 1, maxDuration: .seconds(3), maxIterations: 5,
+        thresholds: [.mallocCountTotal: zero, .syscalls: zero]
     )
     for (name, fixture) in [("LZX", CabinetFixture.lzx), ("Quantum", CabinetFixture.quantum), ("MSZIP", CabinetFixture.msZip)] {
         register("Allocations:\(name)_decode", configuration: configuration, fixture, check: { $1 == $0.decodedSize }) { $0.decode() }

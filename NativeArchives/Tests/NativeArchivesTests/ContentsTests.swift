@@ -89,6 +89,7 @@ import Testing
 
     @Test(.systemTools("zip")) func catalogHoldsEntriesAndLinkTargets() async throws {
         let directory = try TemporaryDirectory(prefix: "ContentsTests")
+        defer { directory.remove() }
         let archive = try Archive.open(Self.archive(in: directory))
         defer { archive.close() }
         let catalog = try await archive.catalog()
@@ -102,6 +103,7 @@ import Testing
 
     @Test(.systemTools("zip")) func readsSkipsStopsAndReportsUnmatched() async throws {
         let directory = try TemporaryDirectory(prefix: "ContentsTests")
+        defer { directory.remove() }
         let archive = try Archive.open(Self.archive(in: directory))
         defer { archive.close() }
         var log = Log(skipping: ["d/b.txt"])
@@ -123,6 +125,7 @@ import Testing
 
     @Test(.systemTools("zip")) func rangesAreClampedAndCheckedOnlyWhenWhole() async throws {
         let directory = try TemporaryDirectory(prefix: "ContentsTests")
+        defer { directory.remove() }
         let archive = try Archive.open(Self.archive(in: directory))
         defer { archive.close() }
         let path = ArchivePath("d/a.txt")
@@ -140,6 +143,7 @@ import Testing
 
     @Test(.systemTools("zip")) func foreignItemsAndMissingEntriesAreRefused() async throws {
         let directory = try TemporaryDirectory(prefix: "ContentsTests")
+        defer { directory.remove() }
         let archive = try Archive.open(Self.archive(in: directory))
         let other = try Archive.open(Self.archive(in: directory, name: "O.zip", only: ["d/a.txt"]))
         defer {

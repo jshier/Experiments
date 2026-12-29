@@ -121,11 +121,12 @@ import WebSocketDeflate
 /// `wss`, against Firewalk's own WebSockets.
 @Suite(.enabled(if: Firewalk.isRunning && Firewalk.hasTLS, "Firewalk isn't running with TLS (mise run test starts it)")) struct SecureWebSocketTests {
     private static let port = ProcessInfo.processInfo.environment["SWURL_FIREWALK_TLS_PORT"] ?? ""
-    private static let options: WebSocketClientOptions = {
+    private static var options: WebSocketClientOptions {
         var options = WebSocketClientOptions()
+        options.context = ConnectionContext()
         options.transfer.tls.verifies = false
         return options
-    }()
+    }
 
     /// The largest is as large as a frame may be for Firewalk. All go out before any is received: more comes than there's room for, in TLS's records and out of them.
     private static let sizes = [0, 1, 1_000, 16_384] + [Int](repeating: 16_000, count: 200)

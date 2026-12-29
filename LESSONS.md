@@ -7,6 +7,11 @@ before working in it.
 
 Where to look:
 
+- Entries for two symbols, a shift's mask that a guard keeps, tests that must prove which path they took: "DEFLATE two symbols at a time (2026-12-28)"; what a socket costs, records that the kernel keeps, errors of five words, tests that find sockets by number: "A socket for the next connection (2026-12-28)".
+- Loops split so that their blocks overlap, state that has to stay in locals, writing before checking, errors after the end, a debugger for tests that die without a word: "JSON in passes (2026-12-28)".
+- Tests that hang now and then, runs side by side, yielding, stray datagrams, `SIGPIPE`: "When a test hangs now and then: ask what else runs (2026-12-28)".
+- Whether cycles repeat, and where they don't; rounding that hides a change: "Whether benchmarks' cycles can be relied on (2026-12-28)".
+- Resumed sessions and revocation, asking again with half a body, client and server taking turns, budgets for memory, windows, what URLSession resumes: "What a second review of the network code found (2026-12-28)".
 - Tables for a fixed base, plain values against Montgomery's form, how LLVM takes a masked select apart, a comparison that became a branch in one of two specializations, digits that a prime's shape saves: "A comb for every NIST curve (2026-12-28)".
 - TCA26 and cancelled tasks, nodes that aren't shown, who holds the last reference, tests on a Mac without a certificate: "What updating every package found (2026-12-27)".
 - Moving benchmarks into a package of their own, what clients resolve: "Dependencies nothing needs (2026-12-27)"; what glibc keeps, Foundation's time zones: "Every package's tests on Linux (2026-12-27)".
@@ -5038,3 +5043,128 @@ What the review found, after every test had passed:
 - **Halving the table can cost nothing.** P-256's comb went from 151 KB to 21 KB at the same time an operation: more doublings (three) against fewer entries scanned, and it fits the first-level cache.
 - **A count of products decides before any code does.** Ed25519's and X25519's combs were left alone: 12 fewer additions are worth about 85 products, and the entries to scan for them cost as much.
 - **Random tests don't reach the last rounds of divsteps.** 150,000 inputs needed 14 of 15 rounds, or 19 of 21. The proven bound sets the number, and a test pins it.
+
+## What a second review of the network code found (2026-12-28; `Writeups/Network-Survey-2026-12-28.md`, `Network-Improvements-Plan-2026-12-28.md`, `swurl/RESULTS.md`)
+
+- **A resumed TLS connection asks nothing about the certificate.** What was found out about it is only as good as when it was found out: a revocation list that has come to name it, or a chain that has ended since, has to
+  be asked about before a ticket is offered. A cache for a whole process makes such a gap larger, so look for it before sharing.
+- **Whoever asks again must ask whether the body is still whole**, in every place: resends and redirects did, a 417 didn't, and sent the rest of standard input as if it were all of it, exit code 0. One function for all of them.
+  The case that shows it needs input that isn't finished when the answer comes: a file, or little input, is out before.
+- **Times that differ by less than 30% need rows run in turn** (`swurl/turns`): a "loss" of 40% at 100 MB over loopback, twice in the records, was drift. Each client's rows had run together.
+- **Requests that leave all at once make client and server take turns.** 100 answers, then 100 requests: each side sleeps while the other works, at less CPU than a client that's faster by the clock. In groups of 25 both work at once.
+  A client with fewer cycles and more wall time is waiting: count what the *server* does meanwhile.
+- **Count what memory was ever filled, not what's announced nor what's unread.** Announced: anybody can use up a budget with a few bytes. Unread: a buffer lent to the next connection has its pages, and 14 bytes in it.
+- **A window that's renewed once half is used only guarantees half**: a connection's has to be twice what all its streams may hold, or paused ones stop the rest for good.
+- `onCancel` runs before the operation when the task is cancelled already: a cancel can come before what it cancels, so it's kept as state, not only sent as a message.
+- **What URLSession does with TLS sessions** (macOS 27.3.1, over TCP): 1.2 resumes within one `URLSession`, every second connection; 1.3 never did, with four servers that resume for others. No two `URLSession`s share.
+- `contextSwitches: 0` as a threshold measures what else the machine does.
+- **A copy by size and time isn't a copy**: `rsync -a` passed over a changed file of the same size written in the same second. Between clones, `rsync -c`.
+- **A test that replaces a port in an output replaces it anywhere**: "53182" stood in the middle of a hash, one run in many. Numbers are replaced as whole numbers.
+- **A flag at the end of a record can cost more than the work it saves**: one `Bool` after the last `Int` took HTTP/2's stream from 64 bytes to 72, and finding a stream from a shift to a multiplication: +1.6% on every exchange. Beside the other flags it took no room. The threshold saw it; whole suites and `-Z` within 0.5% didn't.
+- **A hang limit has to have room for the machine's worst day**: 18 connections in turn, each waiting for two round trips as they were measured, take 2 s alone and more than 10 beside two test suites.
+- **Look at a measuring script's first row before the rest**: `tail -n +2` for a heading that wasn't there took away the program compared against, in every row.
+
+## Whether benchmarks' cycles can be relied on (2026-12-28, Apple M1 Max, macOS 27.3.1, package-benchmark 1.47.0; `Tools/bench-spread`)
+
+Ten rows of Bytes in four processes each, lightly loaded and beside eight busy processes, and in two on the efficiency cores; five rows with tasks lightly loaded only. How far the processes' medians were apart:
+
+| Work | Instructions | Cycles | Time |
+|---|---|---|---|
+| One core, in the caches (CRC-32, Adler-32, SHA-256, ECDH, JSON, `Byte6`), lightly loaded | 0–1.3% | 0.1–1.5% | 0.8–4.6% |
+| The same beside eight busy processes | 0–0.1% | 0–1.1% | 0.1–2.3%, and up to 3.4% slower as a whole |
+| scrypt (32 MB at random) | 0–0.1% | 1.2–2.4%, 3% apart between the two loads | 2.3–4.7% |
+| A copy of 4 MB through a stage, lightly loaded | 0% | 30% | 30% |
+| Ten cores reading 512 MB | 0.1–0.4% | 11–50% | 16–45% |
+| Tasks that hand work to each other, lightly loaded | 1–510% | 1–230% | 1–240% |
+| Nothing else running (three processes): one core in the caches, scrypt | 0–0.1% | 0–1.5% | 0–4.0% |
+| The same: ten cores reading 512 MB | 0% | 0.1% | 0.3% |
+| The same: tasks | 0.6–50% | 0.9–70% | 0.8–54% |
+
+- **Worth having**: medians of cycles on one core were within 0.3% of each other between a quiet and a busy machine. They compare versions from separate runs, where times need runs in turn.
+- **They say what instructions don't**: SHA-256 of 1 MB is 1.66 M instructions and 1.36 M cycles, reading 4 MB by `Byte6` 2.10 M and 0.59 M: fewer instructions, more than twice the work.
+- **Not for work that waits for memory or for others, unless nothing else runs**: there they're as unsteady as the time. Alone on the machine the ten cores repeated within 0.1%; tasks never did. On an efficiency core the same instructions take 1.1 to 2.6 times the cycles.
+- **Not a gate**: they belong to one kind of core, and how far a rebuild alone moves them (code lands elsewhere) wasn't measured.
+- **What prints them hid them**: package-benchmark's table, and `bench-table` after it, rounded to whole K or M, so 16.4 M against 15.6 M was "16" twice. `bench-table` keeps exact values now. Tables made before with
+  two-digit values are that coarse. The JMH export leaves out rows without a throughput and says nothing.
+
+## When a test hangs now and then: ask what else runs (2026-12-28; `swurl`'s `AsyncClientHostileTests`, Bytes' `ScriptedQUICServer` and `LoopbackServer`)
+
+New tests of a new client hung in some runs. It looked like the client's, and was the tests' own machinery, four times over:
+
+- **Several `swift test` in one package wait for each other**: SwiftPM locks the build directory, `--skip-build` too, so six at once took 13 s each for a test of 1.2 s, and a time limit around them measured the queue. To have runs
+  side by side, start the bundle with `swiftpm-testing-helper` (as `Tools/check` does); `DYLD_…` variables are to be set at that call, since `/bin/bash` loses them.
+- **`Task.yield()` as a way to let time pass is a change of threads each** on an executor of many threads (`OwnThreads`): up to 2,048 of them before each cancel made 2.5 million in a run, 25 s of system time in 5 s, and everything beside
+  it crawled. A loop on the clock with one yield before it: 16,000, and 1.1 s instead of 4.8. `/usr/bin/time -l` shows it at once ("involuntary context switches").
+- **A test server without a `deinit` outlives its test**: some fifty scripted QUIC servers went on sending to clients that were gone, whose ports others had by then. And **a UDP server takes whoever writes for a client**: a stray datagram
+  that came first took the first connection's script, and the client waited for ever. A first datagram is a connection only if it can be an Initial packet (a long header, 1,200 bytes). Four runs of the suites side by side went from none ending
+  to all of them.
+- **`SO_NOSIGPIPE` after `accept` fails with `EINVAL` when the client has reset the connection already**, and the next write ends the process (exit code 141). Set on the listener, connections have it from the start.
+- **What a client leaves to detached helpers happens after it has gone**: a socket that a helper closes a moment later isn't a leak. Wait until it's closed, and let the time limit find the leak.
+- What found them: the samples of a run that hangs *while nothing overloads the machine* (two side by side), its threads grouped by what they wait in, and the list of tests that hadn't ended.
+- **The kernel ends sockets when its network memory runs out**, which the four runs side by side bring about, each with hundreds of bodies nobody reads. Such a socket gives `ENOTCONN` (57) for every call, UDP's too, `poll` says
+  for ever that it's readable, and `getsockopt(SOL_SOCKET, 0x1101)` (`SO_ISDEFUNCT`) isn't 0. In 60 runs `sysctl kern.ipc.sodefunct_calls` rose by 292 and `netstat -m`'s "requests for memory denied" by 15,000, and what failed in two of them
+  were dead sockets. A server that takes an error for "nothing there" spins; a datagram sent on one raises `SIGPIPE` without `SO_NOSIGPIPE`. It wasn't why the runs hung (leaving out the tests that fill the memory changed nothing).
+- **The port of a server that has stopped isn't one where nobody listens**: another test's server may have it a moment later. A socket that's bound and doesn't listen is no answer either: macOS drops what comes for it, without a refusal,
+  and the client waits. Port 1 refuses, and is nobody's.
+- **"Full" lasts only while the other end doesn't read**: a test that filled a connection and then expected its ping to time out failed once on a busy machine, as its server went on reading. It takes what it should now, and stops.
+- **A gate passed by one half says nothing of both**: bodies held back cost `-Z` 0–0.3%, within the 0.5% allowed; with the other half merged it was 0.6–1.1%, found at the very end. Measure after each merge, against the first state.
+
+## 70 GB of leftovers in the temporary folder (2026-12-28; `Tools/check`, `Tools/lib/common.sh`, BytesTestSupport's `TemporaryDirectory`)
+
+The user saw 50 to 80 GB gone. 68 GB were in `$TMPDIR`, in 144,000 entries, all of five days:
+
+- **xctrace leaves its raw recording behind, after every ordinary run** (`instruments??????.ktrace`: 9 MB for half a second of Time Profiler, 100 MB of CPU Counters, one of 17 GB): 252 files, 42.6 GB. It doesn't go by `TMPDIR`. The C library
+  does take `DIRHELPER_USER_DIR_SUFFIX`, which it appends to the user's temporary and cache directories: the Tools' `record_trace` gives xctrace the scratch directory that way, and it goes with it. The launched program would inherit it, and
+  gets `.` (xctrace refuses an empty value). Make the directory first: one that the C library makes itself is protected (`sunlnk`, `com.apple.rootless`), and only root can remove it.
+- **About 170 places in nine packages' tests never removed their directory**: 56,000 directories, 23 GB. "Must be removed explicitly" in a type's documentation isn't enough; nothing failed for it. Now `Tools/check` does: an empty `EXPERIMENTS_TEST_DIRECTORY` for each bundle, and
+  what's in it afterwards is an error.
+- **`removeTree` gave up on locked files** (`uchg`, `uappnd`, which extracted archives have), silently. It drops the flags now.
+- **`chmod -N` opens what it changes, and waits for ever at a named pipe**: a clean-up by `chmod -R -N` hung on a test's FIFO. `find … \( -type f -o -type d \) -exec chmod -N {} +`.
+- **A test that dies leaves its disk images attached**: 25 volumes were mounted inside those directories, and `rm -rf` goes on into a mounted volume. Detach what `mount` lists below a directory before removing it.
+- **`/private/tmp` hands its group, `wheel`, to what's made in it**, and nobody may set the setgid bit on a file of a group they aren't in: an extraction's test failed there and nowhere else. `chgrp` the directory to the user's own.
+- **Disk's tests want the machine to themselves**: alone they take 57 s and seven cores. Beside other suites and a build of eight jobs (load 50 on an M1 Max) dozens of them, and NativeAEA's, ran into their limits of 60 s, twice, and one that takes any
+  error for fatal ended the process. It looked like what had just been changed. Run them alone (`Tools/check --workers 1`) before looking for a cause.
+
+## JSON in passes (2026-12-28)
+
+Numbers: `Bytes/Benchmarks/RESULTS.md` and `JSONComparison/RESULTS.md`, 2026-12-28.
+
+- **A long chain in one loop is bound by latency even when nothing is mispredicted.** An M1 looks some 630 instructions ahead; at 450 a block, hardly two overlap. The same work in four short loops over 1 KB took 20 to 30% fewer
+  cycles with about as many instructions. Ask it of any loop with hundreds of instructions a step and one value carried from step to step. The masks between the loops belong on the stack (1,024 bytes a buffer).
+- **What pays for passes is what they leave out.** Texts where every block has something for every pass got 5% slower, and the check without nodes gained nothing on average, so it kept its one loop. Measure per kind of input, with
+  one made to be the worst.
+- **Keep all state in one function's locals.** Each step as a structure with `mutating` steps, or as a function of its own, cost 5 to 10%, or 250 cycles a text. A nested function in SIMD code was called, not inlined.
+- **Storing before checking needs a proof of the room, for wrong inputs above all.** Nodes are written before the grammar is known to hold, which let what followed the root link through brackets that had no partner: out of bounds, found by a
+  review, by no test. The test for it passed without the fix, too, until the text read before was one whose leftovers did harm. Break the fix to see the test fail.
+- **"Ignore what's after the end" ignores errors as well.** A lone half of a surrogate pair at a root's last string was reported a block later, and dropped with the rest there.
+- **A function that loses its second caller changes shape**: its closure was no longer inlined, and gates by its name looked at an empty shell. Name the function that has the loops.
+- **A test process that dies without a word**: run `swiftpm-testing-helper` in `lldb --batch` with `bt 900` and count the frames by name. Under Address Sanitizer that needs its runtime in `DYLD_INSERT_LIBRARIES`. Three such deaths were recursion
+  in tests' own readers or in code that wasn't new, at 150 to 560 levels.
+- Swift 6.4.4 crashes in release on an `async` test with a loop around an `await` and typed state (`emitSetAndGetSwiftErrorValueAround`): `@_optimize(none)` on the one function (`DueTimesTests.many`). Fast sets don't notice; `BULK_TESTS=1 swift test -c release` does.
+
+## DEFLATE two symbols at a time (2026-12-28)
+
+Numbers: `BytesCompression/RESULTS.md`, 2026-12-28.
+
+- **A table's entry that stands for two literals, or a literal and a length, needs no branches if its layout is right**: a length's base less 3 fits in 8 bits, and a count of literals in bits the shift ignores moves the output by one `ubfx` and one `add`. It costs 14% more
+  instructions on large inputs and saves a quarter of the cycles: what's gone is mispredictions.
+- **It pays from some 2 KB of input and 8 KB of output.** The size of the last block says enough about the next one's. Always making the large tables had JSON flushed every 1 KB take 1.7 times as long. The builder has a copy of its own for small blocks: sharing one cost small messages 5.6%.
+- **A guard between two uses of a masked shift amount keeps the `and`** in the bit buffer's chain. The next lookup before the guard: 4%.
+- **A test for a path that depends on size must prove that it's taken**: the first test with random codes never made a table with pairs, since a block of one byte came first.
+- **Random streams against the previous decoder** found a precedence bug (`a & b &<< c`) in their first 20 seconds, that no test had.
+
+## A socket for the next connection (2026-12-28)
+
+Numbers: `WebTransportComparison/RESULTS.md` and `swurl/RESULTS.md`, 2026-12-28.
+
+- **Making, connecting, and closing a UDP socket can cost a short QUIC connection more than its handshake**: 5 to 7 of its 7 ms. Trace the system calls (`Tools/syscalls`) before tuning a protocol, and try the change as a hack first: it took an hour to know that it was worth building.
+- **When everybody got slower, ask the system**: `sysctl net.inet.udp.pcbcount` said 69,800 where 50 sockets were open, and sockets that aren't connected took more than twice as long for a trip. Compare it with `netstat -an -p udp | wc -l` before comparing rates with those of another day.
+- **Have each client in a comparison prove what it did**: ours resumed TLS sessions, by a default of its own, where the README said that everybody shook hands in full. Its lead was reported as one over clients that had more to do. A count of full handshakes from every client shows it; run what's optional both ways.
+- **An error of more than four words is moved through memory by every function it may pass through**, whether it's thrown or not. `TransferError` got a fifth with a property of its own, and reading a response 1% more instructions. Order small members so that they share a word.
+- **A socket's port says nothing without its type**: TCP and UDP count apart. A test that looked for its UDP sockets by the other end's port took another test's connection for its own, now and then, and both hung (`OpenSockets.descriptors(_:peerPort:)`).
+- **A program that hangs up isn't gone yet**: a test that starts the next one on its port waits for its end first.
+- **A descriptor that outlives its owner stays registered** with a kqueue that relied on `close` to forget it.
+- **A fallback after some time needs that time told by the test**, or a busy machine sets it off; and the time should follow the round trip that's known, or whoever is far away always pays for it.
+- **A test of what happens after a failure must first reach that failure**: one passed with its safeguard taken out, until it waited for a datagram.
+- **Sockets that stand still at 1% CPU may be waiting for the kernel's memory**: `netstat -m`, "requests for memory denied". Some thousand connections with a megabyte each on their way are enough: fewer at a time.
+- **Turn the order round every other time**, too: with a fixed one a row of memory looked 7% worse when nothing had changed.

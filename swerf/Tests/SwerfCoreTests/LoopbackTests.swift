@@ -359,6 +359,25 @@ struct LoopbackTests {
         #expect(ports == Array(first..<(first + 4)))
     }
 
+    /// Programs started meanwhile don't get the sockets: the listener's, the control connection's, or the stream's, at either end.
+    @Test(arguments: [false, true]) func `sockets stay in the process`(isDatagrams: Bool) throws {
+        let server = try RunningServer(), client = Recorder(), type = isDatagrams ? SOCK_DGRAM : SOCK_STREAM, port = UInt16(server.port)
+        nonisolated(unsafe) var control: [Bool] = [], own: [Bool] = [], others: [Bool] = []
+        client.onEvent = { name, _ in
+            guard name == "started" else { return }
+            control = OpenSockets.closedOnExec(SOCK_STREAM, localPort: port) + OpenSockets.closedOnExec(SOCK_STREAM, peerPort: port)
+            (own, others) = (OpenSockets.closedOnExec(type, peerPort: port), OpenSockets.closedOnExec(type, localPort: port))
+        }
+        try runClient(server.port, Self.settings {
+            $0.isDatagrams = isDatagrams
+            $0.blockByteCount = 1000
+            $0.blockCount = 1
+        }, client)
+        server.finish()
+        #expect(control.count >= 3 && control.allSatisfy(\.self))
+        #expect(!own.isEmpty && own.allSatisfy(\.self) && !others.isEmpty && others.allSatisfy(\.self))
+    }
+
     /// By IPv6, and by a listener for both families.
     @Test func families() throws {
         for (host, listener) in [("::1", "::1"), ("127.0.0.1", nil), ("::1", nil), ("localhost", nil)] as [(String, String?)] {

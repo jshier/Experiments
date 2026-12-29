@@ -331,15 +331,20 @@ enum DeflateBlockType: UInt8 {
 /// A Huffman decoding table entry, packed into 32 bits, in the style of libdeflate's: everything the
 /// decode loop needs comes from one load.
 ///
-/// - bits 0–7: the bits a match of this code consumes, code plus extra bits (the code alone otherwise; 0 for a
+/// - bits 0–5: the bits a match of this code consumes, code plus extra bits (the code alone otherwise; 0 for a
 ///   subtable link, which the fast loop "consumes" before it knows what it is);
-/// - bits 8–11: the code's length, where its extra bits start (a subtable's index width, for links);
+/// - bits 6–7: how many literals the entry has (``literalCount``): 1 or 2 for a literal's, 1 for a length with a literal
+///   before it. Ignored where bits are consumed;
+/// - bits 8–11: the code's length, where its extra bits start (a subtable's index width, for links). For two literals
+///   the first's, which the careful loops take alone; for a literal and a length both codes' together;
 /// - bits 12–15: flags, libdeflate's: literal (15); exceptional (14), with subtable link (13) or end of block
-///   (12), or neither for an invalid code (or with bit 7, Deflate64's length symbol 285: see
+///   (12), or neither for an invalid code (or with bit 24, Deflate64's length symbol 285: see
 ///   ``longLength(codeLength:)``); none for a length or distance. So the fast loop tests one bit per
 ///   decision, and a length's or distance's bits 8–13 are just its code length: `extra(saved:)` shifts by
 ///   `raw >> 8` with no mask (a variable shift uses 6 bits);
-/// - bits 16–31: the value: a literal, a length or distance base, or a subtable's offset.
+/// - bits 16–31: the value: a distance's base or a subtable's offset; a literal in bits 16–23, and the second of two in
+///   24–31, so that one store of 16 bits writes both; a length less 3 (all fit in 8 bits so) in bits 16–23, and the
+///   literal before it in 24–31, zero without one.
 struct HuffmanEntry {
     var raw: UInt32
 
@@ -359,14 +364,16 @@ struct HuffmanEntry {
     static var exceptionalFlag: UInt32 { 0x4000 }
     static var subtableFlag: UInt32 { 0x2000 }
     static var endOfBlockFlag: UInt32 { 0x1000 }
-    /// Deflate64's length symbol 285 (with ``exceptionalFlag``): in bit 7, which consuming ignores (the shift uses
-    /// bits 0–5, and the bit count only its low 6 bits).
-    static var longLengthFlag: UInt32 { 0x80 }
+    /// One literal, in the count of an entry's.
+    static var literalStep: UInt32 { 0x40 }
+    /// Deflate64's length symbol 285 (with ``exceptionalFlag``): in the byte for a literal before a length, which this
+    /// one never has.
+    static var longLengthFlag: UInt32 { 0x100_0000 }
 
-    /// The entry for Deflate64's length symbol 285: base 3 and 16 extra bits (31 bits at most, within
+    /// The entry for Deflate64's length symbol 285: base 3 (0 in the entry) and 16 extra bits (31 bits at most, within
     /// `totalBits`' 6), marked exceptional and long, so the fast loop checks the room for it alone.
     static func longLength(codeLength: Int) -> Self {
-        var entry = Self(codeLength: codeLength, kind: .lengthOrDistance, value: 3, extraBits: 16)
+        var entry = Self(codeLength: codeLength, kind: .lengthOrDistance, value: 0, extraBits: 16)
         entry.raw |= exceptionalFlag | longLengthFlag
         return entry
     }
@@ -374,7 +381,7 @@ struct HuffmanEntry {
     @inline(__always)
     init(codeLength: Int, kind: Kind, value: Int, extraBits: Int = 0) {
         let flags: UInt32 = switch kind {
-        case .literal: Self.literalFlag
+        case .literal: Self.literalFlag | Self.literalStep
         case .lengthOrDistance: 0
         case .endOfBlock: Self.exceptionalFlag | Self.endOfBlockFlag
         case .subtable: Self.exceptionalFlag | Self.subtableFlag
@@ -395,12 +402,21 @@ struct HuffmanEntry {
     @inline(__always) var codeLength: Int { raw[Self.codeLengthField] }
     @inline(__always) var kind: Kind {
         if raw & Self.literalFlag != 0 { return .literal }
-        if raw & (Self.exceptionalFlag | Self.longLengthFlag) != Self.exceptionalFlag { return .lengthOrDistance }
+        if raw & Self.exceptionalFlag == 0 { return .lengthOrDistance }
         if raw & Self.subtableFlag != 0 { return .subtable }
-        return raw & Self.endOfBlockFlag != 0 ? .endOfBlock : .invalid
+        if raw & Self.endOfBlockFlag != 0 { return .endOfBlock }
+        return raw & Self.longLengthFlag != 0 ? .lengthOrDistance : .invalid
     }
 
     @inline(__always) var value: Int { raw[Self.valueField] }
+    /// A length's base.
+    @inline(__always) var lengthBase: Int { raw[Self.shortValueField] &+ Deflate.minimumMatch }
+    /// A literal, the first of two.
+    @inline(__always) var literal: UInt8 { UInt8(truncatingIfNeeded: raw &>> 16) }
+    /// The literal before a length, 0 if there's none.
+    @inline(__always) var literalBeforeLength: UInt8 { UInt8(truncatingIfNeeded: raw &>> 24) }
+    /// How many literals the entry has, 0 to 2: the bytes the output advances by before any match.
+    @inline(__always) var literalCount: Int { raw[Self.literalCountField] }
 
     @inline(__always) var isLiteral: Bool { raw & Self.literalFlag != 0 }
     /// A subtable link, the end of the block, an invalid code, or Deflate64's length symbol 285.
@@ -412,6 +428,8 @@ struct HuffmanEntry {
     static var totalBitsField: BitField<Int> { BitField(bits: 0...5) }
     static var codeLengthField: BitField<Int> { BitField(bits: 8...11) }
     static var valueField: BitField<Int> { BitField(bits: 16...31) }
+    static var shortValueField: BitField<Int> { BitField(bits: 16...23) }
+    static var literalCountField: BitField<Int> { BitField(bits: 6...7) }
 
     /// A length's or distance's extra bits, from the bits buffered before the entry was consumed, as
     /// libdeflate's `EXTRACT_VARBITS8(saved, entry) >> (u8)(entry >> 8)`: the low `totalBits` bits, shifted
@@ -467,7 +485,7 @@ enum DeflateAlphabet {
                 let index = symbol &- 257
                 return HuffmanEntry(
                     codeLength: codeLength, kind: .lengthOrDistance,
-                    value: Int(Deflate.lengthBases[index]), extraBits: Int(Deflate.lengthExtraBits[index])
+                    value: Int(Deflate.lengthBases[index]) &- Deflate.minimumMatch, extraBits: Int(Deflate.lengthExtraBits[index])
                 )
             default: return HuffmanEntry(codeLength: codeLength, kind: .invalid, value: 0) // 286, 287
             }

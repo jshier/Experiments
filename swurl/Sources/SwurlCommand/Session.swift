@@ -58,7 +58,7 @@ final class Session {
                 headerDescriptor = FileIO.open(bytes, O_WRONLY | O_CREAT | O_TRUNC)
                 guard headerDescriptor >= 0 else {
                     messages.error("Failed to open \(path)")
-                    throw TransferError(.writeError, "Failed writing received data to disk/application")
+                    throw .unwritable()
                 }
             }
         }
@@ -218,7 +218,7 @@ final class Session {
         request.acceptsTransferCompression = options.transferCompressed
         if let method = options.request { request.customMethod = [UInt8](method.utf8) }
         if let target = options.requestTarget { request.target = [UInt8](target.utf8) }
-        if let timeout = options.expectTimeout { request.expectTimeout = Swift.max(timeout.nanoseconds, 1) }
+        if let timeout = options.expectTimeout { request.expectTimeout = .nanoseconds(timeout.nanoseconds) }
         if let referer = options.referer {
             var bytes = [UInt8](referer.utf8)
             if referer.hasSuffix(";auto") {
@@ -285,7 +285,7 @@ final class Session {
             if unsafe FileIO.withPath(bytes, { unsafe stat($0, &information) }) == 0 {
                 time = information.st_mtimespec.tv_sec
             } else {
-                messages.warning("Failed to get filetime: \(errorText(errno))")
+                messages.warning("Failed to get filetime: \(String(systemError: errno))")
                 messages.warning("Illegal date format for -z, --time-cond (and not a filename). Disabling time condition. See curl_getdate(3) for valid date syntax.")
             }
         }
@@ -298,7 +298,7 @@ final class Session {
     /// `--etag-compare`: the file's text, without its line ends, or an empty ETag, which nothing has.
     private func prepareETag(_ path: String, _ request: inout RequestOptions) {
         let read = contents(of: [UInt8](path.utf8))
-        if read == nil { messages.warning("Failed to open \(path): \(errorText(errno))") }
+        if read == nil { messages.warning("Failed to open \(path): \(String(systemError: errno))") }
         let text = read ?? [], tag = text.isEmpty ? [0x22, 0x22] : text.filter { $0 != 0x0A && $0 != 0x0D && $0 != 0 }
         request.headers.append(CustomHeader([UInt8]("If-None-Match: ".utf8) + tag)!)
     }
@@ -441,12 +441,15 @@ final class Session {
         return TransferError(.failedInitialization, "")
     }
 
+    /// (0 is none.)
+    private static func limit(_ seconds: Seconds?) -> Duration? { seconds.flatMap { $0.nanoseconds == 0 ? nil : .nanoseconds($0.nanoseconds) } }
+
     private func prepareConnection() throws(TransferError) {
         var connection = ConnectionOptions()
         connection.family = options.ipv4 ? .v4 : options.ipv6 ? .v6 : .any
-        connection.connectTimeout = options.connectTimeout?.nanoseconds ?? 0
-        connection.transferTimeout = options.maxTime?.nanoseconds ?? 0
-        if let delay = options.happyEyeballs { connection.happyEyeballsDelay = UInt64(clamping: delay) &* 1_000_000 }
+        connection.connectTimeout = Self.limit(options.connectTimeout)
+        connection.transferTimeout = Self.limit(options.maxTime)
+        if let delay = options.happyEyeballs { connection.happyEyeballsDelay = .milliseconds(delay) }
         connection.keepaliveSeconds = options.noKeepalive ? 0 : Int32(clamping: options.keepaliveTime ?? 60)
         connection.keepaliveCount = Int32(clamping: options.keepaliveCount ?? 0)
         if let name = options.trafficClass {
@@ -970,7 +973,7 @@ final class Session {
             if error == .unsupportedScheme, let scheme = HTTPURL.scheme(of: text.span.bytes) {
                 throw TransferError(.unsupportedProtocol, "Protocol \"\(String(decoding: scheme, as: UTF8.self))\" not supported")
             }
-            throw TransferError(.malformedURL, "URL rejected: \(error.curlDescription)")
+            throw .rejectedURL(error)
         }
     }
 
@@ -980,7 +983,7 @@ final class Session {
         if let fragment = url.fragment { text.removeLast(fragment.byteCount + 1) }
         if let existing = url.query { if existing.byteCount > 0 { text.append(UInt8(ascii: "&")) } } else { text.append(UInt8(ascii: "?")) }
         text.append(contentsOf: query)
-        do { return try HTTPURL(parsing: text.span.bytes, options: manners.parsing) } catch { throw TransferError(.malformedURL, "URL rejected: \(error.curlDescription)") }
+        do { return try HTTPURL(parsing: text.span.bytes, options: manners.parsing) } catch { throw .rejectedURL(error) }
     }
 
     /// `-T`: the body, and the file's name at the end of a URL that names a folder.
@@ -994,14 +997,14 @@ final class Session {
             let name = path.lastIndex(of: UInt8(ascii: "/")).map { Array(path[($0 + 1)...]) } ?? path
             var encoded: [UInt8] = []
             HTTPPercentEncoding.append(name.span.bytes, to: &encoded)
-            do { url = try url.resolving(encoded.span.bytes) } catch { throw TransferError(.malformedURL, "URL rejected: \(error.curlDescription)") }
+            do { url = try url.resolving(encoded.span.bytes) } catch { throw .rejectedURL(error) }
         }
         let descriptor = FileIO.open(path, O_RDONLY)
         var information = stat()
         // Unsafe: `fstat` fills the structure. Safe: it's one of its own.
         guard descriptor >= 0, unsafe fstat(descriptor, &information) == 0 else {
             messages.error("cannot open '\(String(decoding: path, as: UTF8.self))'\nswurl: try 'swurl --help' for more information")
-            throw TransferError(.readError, "Failed to open/read local data from file/application")
+            throw .unreadable()
         }
         guard information.st_mode & S_IFMT == S_IFREG else {
             request.body = .stream(descriptor: descriptor)
@@ -1090,7 +1093,7 @@ final class Session {
                 return nil
             }
             guard limit == 0 || elapsed < limit else { return nil }
-            if let code { messages.error(code.rawValue, failure?.message ?? "The requested URL returned error: \(info.status)") }
+            if let code { messages.error(code.rawValue, (failure ?? .httpError(info.status)).message) }
             let seconds = wait / 1_000_000_000, milliseconds = wait / 1_000_000 % 1000
             let fraction = milliseconds == 0 ? "" : "." + String(1000 + milliseconds).dropFirst()
             messages.warning("Problem \(reason). Retrying in \(seconds)\(fraction) second\(wait == 1_000_000_000 ? "" : "s"). \(remaining) retr\(remaining > 1 ? "ies" : "y") left.")
@@ -1127,7 +1130,7 @@ final class Session {
             throw failure
         }
         try output.succeed()
-        if manners.failsWithBody, info.status >= 400 { throw TransferError(.httpError, "The requested URL returned error: \(info.status)") }
+        if manners.failsWithBody, info.status >= 400 { throw .httpError(info.status) }
     }
 
     /// Why a try may be worth repeating, in curl's words; `nil` if it isn't.

@@ -136,6 +136,14 @@ struct WebSocketUpgradeTests {
         #expect(refusal.contains("Sec-WebSocket-Version: 13\r\n") == (error == .unsupportedVersion))
     }
 
+    /// A status of the server's choice.
+    @Test func `requests that aren't wanted`() throws {
+        func refusal(_ code: Int) throws -> String { try Self.written { try WebSocketServerHandshake.writeRefusal(HTTPStatus(code: code)!, to: &$0) } }
+        #expect(try refusal(403) == "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        #expect(try refusal(503) == "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        #expect(try refusal(426) == Self.written { try WebSocketServerHandshake.writeRefusal(.unsupportedVersion, to: &$0) })
+    }
+
     @Test(arguments: [("Connection: Upgrade", "Connection: keep-alive, upgrade"), ("Upgrade: websocket", "Upgrade: WebSocket"), ("Upgrade: websocket", "Upgrade: h2c, websocket"),
                       ("Upgrade: websocket", "Upgrade: websocket, HTTP/2.0"), ("Upgrade: websocket", "Upgrade: HTTP/2.0\r\nUpgrade: websocket"),
                       ("Origin:", "Content-Length: 0\r\nOrigin:"), ("chat, superchat", "chat\r\nSec-WebSocket-Protocol: superchat")])

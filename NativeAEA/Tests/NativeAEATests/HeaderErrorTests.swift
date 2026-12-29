@@ -71,6 +71,7 @@ import Testing
 
     @Test func prologueErrors() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         func path(_ bytes: [UInt8]) throws -> FilePath {
             let url = directory.path("archive-\(UUID().uuidString).aea")
             try Data(bytes).write(to: url)
@@ -107,6 +108,7 @@ import Testing
 
     @Test func xarHeaderErrors() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         func open(_ bytes: [UInt8]) throws {
             let url = directory.path("archive-\(UUID().uuidString).xip")
             try Data(bytes).write(to: url)

@@ -26,6 +26,24 @@ import Testing
         }
     }
 
+    /// Every byte by both its halves, with tables of any kind.
+    @Test func classesAreWhatBothTablesHave() {
+        var generator = SplitMix64(seed: 11)
+        for trial in 0..<200 {
+            let low = (0..<16).map { _ in UInt8(truncatingIfNeeded: generator.next()) }, high = (0..<16).map { _ in UInt8(truncatingIfNeeded: generator.next()) }
+            for start in stride(from: 0, to: 256, by: 64) {
+                let bytes = trial % 2 == 0 ? (0..<64).map { UInt8(start + $0) } : (0..<64).map { _ in UInt8(truncatingIfNeeded: generator.next()) }
+                let classes = bytes.span.bytes.interleavedByteBlock(at: 0).classes(low: SIMD16(low), high: SIMD16(high))
+                let planes = [classes.bit0, classes.bit1, classes.bit2, classes.bit3, classes.bit4, classes.bit5, classes.bit6, classes.bit7]
+                for (index, byte) in bytes.enumerated() {
+                    let expected = low[Int(byte & 15)] & high[Int(byte >> 4)]
+                    let found = planes.indices.reduce(UInt8(0)) { $0 | UInt8(planes[$1] >> UInt64(index) & 1) << UInt8($1) }
+                    #expect(found == expected)
+                }
+            }
+        }
+    }
+
     /// Each single bit, in a block of non-matching bytes whose low bits vary.
     @Test func everyBitPosition() {
         for position in 0..<64 {

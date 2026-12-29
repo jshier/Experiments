@@ -109,6 +109,7 @@ let benchmarks: @Sendable () -> Void = {
         }
         // (These two keep their connections; ending the client to close one is more than a request's work.)
         if exchange.isFresh { continue }
+        register("swurl (tasks)", SwurlTasks.self, exchange, configuration)
         register("URLSession", Session.self, exchange, configuration)
         if exchange.transport != .http3 {
             register("AsyncHTTPClient", NIOClient.self, exchange, configuration)

@@ -54,4 +54,6 @@ BytesCompression	MessageCompressor\.writeSequences\(	-	bl,blr	Message encoder, a
 BytesCompression	MessageCompressor\.rebase\(	vector128,uqsub	-	Message encoder, moving the 16-bit positions down: eight and more at a time
 BytesCompression	MessageInflater\.decodeFast\(	vector128,ldr,str	-	Message decoder match copies: 16-byte moves
 BytesCompression	MessageInflater\.decodeFast\(	-	blr,sdiv,udiv	Message decoder symbol loop: no indirect calls, no division
-BytesCompression	MessageTables\.build\(	vector128,ldr,str	-	Message decoder tables: doubled by 16-byte copies
+BytesCompression	MessageTables\.build\(	vector128,ldr,str	-	DEFLATE tables: doubled by 16-byte and larger copies
+BytesCompression	MessageTables\.buildWithPairs\(	vector128,ldr,str	-	DEFLATE tables with entries for two symbols: doubled by 64-byte copies
+BytesCompression	MessageTables\.(build|buildWithPairs|addPairs)\(	-	blr,sdiv,udiv	DEFLATE tables: no indirect calls, no division

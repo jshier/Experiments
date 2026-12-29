@@ -27,6 +27,19 @@ import Testing
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path(percentEncoded: false))
         TemporaryDirectory.removeTree(at: tree)
         #expect(!FileManager.default.fileExists(atPath: tree.path(percentEncoded: false)))
+        #if canImport(Darwin)
+        // Locked files, one that can only be added to, and a pipe, at which `chmod -N` would wait for a writer.
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for (name, flag) in [("locked", UF_IMMUTABLE), ("growing", UF_APPEND)] {
+            let path = folder.appending(path: name).path(percentEncoded: false)
+            try Data("x".utf8).write(to: URL(filePath: path))
+            // Unsafe, here and below: a path as a C string, valid for the call.
+            #expect(unsafe chflags(path, UInt32(flag)) == 0)
+        }
+        #expect(unsafe mkfifo(folder.appending(path: "pipe").path(percentEncoded: false), 0o600) == 0)
+        TemporaryDirectory.removeTree(at: tree)
+        #expect(!FileManager.default.fileExists(atPath: tree.path(percentEncoded: false)))
+        #endif
         // Nothing there: nothing done.
         TemporaryDirectory.removeTree(at: tree)
         #expect(FileManager.default.fileExists(atPath: directory.url.path(percentEncoded: false)))

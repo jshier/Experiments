@@ -62,6 +62,10 @@ public final class LoopbackServer: Sendable {
                 bound = Self.bind(listener, &name)
             }
             guard bound == 0 else { throw Failure(call: "bind", code: errno) }
+            // (Connections have it from the listener. Asked of one that was reset already, it fails, and the next write ends the process.)
+            var on: Int32 = 1
+            // Unsafe: an option read from a number. Safe: it's of the size given.
+            unsafe setsockopt(listener, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
             guard listen(listener, 128) == 0 else { throw Failure(call: "listen", code: errno) }
             if case .unix = address { self.port = 0 } else {
                 // The port is in the same place for both families.
@@ -124,8 +128,7 @@ public final class LoopbackServer: Sendable {
                 count += 1
                 var on: Int32 = 1
                 let size = socklen_t(MemoryLayout<Int32>.size)
-                // Unsafe: options read from a number. Safe: it's of the size given.
-                unsafe setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &on, size)
+                // Unsafe: an option read from a number. Safe: it's of the size given.
                 unsafe setsockopt(connection, IPPROTO_TCP, TCP_NODELAY, &on, size)
                 // Accepted sockets inherit the listener's flags on Darwin.
                 _ = fcntl(connection, F_SETFL, 0)

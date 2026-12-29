@@ -21,6 +21,7 @@ struct ExtractionTests {
             ClassicWriter.file("big data", data: big), ClassicWriter.end, ClassicWriter.file("empty", data: []),
         ]
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let out = directory.url.appending(path: "out")
         try await withArchive(ClassicWriter.archive(items)) { archive in
             let summary = try await archive.extract(to: FilePath(out.path(percentEncoded: false)))
@@ -50,6 +51,7 @@ struct ExtractionTests {
             ClassicWriter.file("a/b", data: [4]), ClassicWriter.end, ClassicWriter.folder("C"), ClassicWriter.file("5", data: [5]),
         ]
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let out = directory.url.appending(path: "out")
         try await withArchive(ClassicWriter.archive(items)) { archive in
             let summary = try await archive.extract(to: FilePath(out.path(percentEncoded: false)))
@@ -67,6 +69,7 @@ struct ExtractionTests {
         var unknown = ClassicWriter.file("unknown", data: [1])
         unknown.dataMethod = 4
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let out = directory.url.appending(path: "out")
         try await withArchive(ClassicWriter.archive([wrong, ClassicWriter.file("fine", data: [4]), unknown])) { archive in
             var options = StuffItExtractionOptions()
@@ -97,6 +100,7 @@ struct CorpusExtractionTests {
         let archive = try StuffItArchive(path: StuffItSamples.path("archive.org-mg-icons/dilbert_icons.sit"))
         defer { archive.close() }
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let out = directory.url.appending(path: "out")
         let summary = try await archive.extract(to: FilePath(out.path(percentEncoded: false)))
         #expect(summary.failures.isEmpty)
@@ -125,6 +129,7 @@ struct CorpusExtractionTests {
     ) async throws -> Int {
         let original = try Data(contentsOf: URL(fileURLWithPath: StuffItSamples.path(name).string))
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         var damaged = 0
         for step in steps {
             var bytes = original

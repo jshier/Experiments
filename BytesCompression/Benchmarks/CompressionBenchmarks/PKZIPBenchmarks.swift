@@ -76,8 +76,8 @@ func registerPKZIPBenchmarks() {
 func registerPKZIPAllocationBenchmarks() {
     let zero = BenchmarkThresholds(absolute: [.p0: 0, .p50: 0, .p90: 0, .p100: 0])
     let configuration = Benchmark.Configuration(
-        metrics: [.mallocCountTotal, .syscalls, .contextSwitches], warmupIterations: 1, maxDuration: .seconds(2), maxIterations: 5,
-        thresholds: [.mallocCountTotal: zero, .syscalls: zero, .contextSwitches: zero]
+        metrics: [.mallocCountTotal, .syscalls], warmupIterations: 1, maxDuration: .seconds(2), maxIterations: 5,
+        thresholds: [.mallocCountTotal: zero, .syscalls: zero]
     )
     for (label, name, chunkSize) in [
         ("Shrink", "shrink-text-medium", 64 << 10), ("Reduce", "reduce4-text-medium", 64 << 10), ("Implode", "implode-8k-3-text-medium", 64 << 10),

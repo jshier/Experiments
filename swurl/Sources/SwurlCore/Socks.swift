@@ -196,7 +196,7 @@ extension Connection {
             do { more = try receive(until: deadline) } catch {
                 if case .timedOut = error { throw error }
                 guard case let .system(code) = error else { throw error }
-                throw Self.failure("Recv failure: \(systemMessage(code))")
+                throw Self.failure("Recv failure: \(String(systemError: code))")
             }
             guard more > 0 else { throw Self.failure("Failed to receive SOCKS response, proxy closed connection") }
         }

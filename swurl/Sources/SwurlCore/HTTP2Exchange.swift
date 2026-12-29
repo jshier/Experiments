@@ -6,16 +6,23 @@ internal import HTTPBytes
 
 /// HTTP/2's side of a connection: what streams share, and buffers kept from one to the next.
 final class HTTP2State {
-    /// curl's words for a connection that ends before an answer.
-    static let closedError = TransferError(.http2, "Error in the HTTP2 framing layer")
-
-    var connection = HTTP2ClientConnection(options: .asCurl)
+    var connection: HTTP2ClientConnection
+    /// Whether a stream's window opens with what's consumed of it.
+    let holdsWindows: Bool
     var fields = HTTPFieldStore()
     /// The request body's next bytes, which frames are sent from.
     var body = UploadWindow()
 
     /// The server wants no more of the current request's body (a reset without an error, after its response).
     var uploadIsUnwanted = false
+
+    /// - Parameter bodyWindow: ``ParallelLimits/bodyWindow``, or 0: windows open as data arrives.
+    init(bodyWindow: Int = 0) {
+        var options = HTTP2ClientOptions.asCurl
+        holdsWindows = bodyWindow > 0
+        if holdsWindows { (options.opensWindowsOnArrival, options.streamWindowSize) = (false, bodyWindow) }
+        connection = HTTP2ClientConnection(options: options)
+    }
 }
 
 extension HTTP2ClientOptions {
@@ -29,8 +36,10 @@ extension HTTP2ClientOptions {
 
 extension Connection {
     /// Starts HTTP/2 on it: its preface goes with the first request.
-    func startHTTP2() {
-        let state = HTTP2State()
+    ///
+    /// - Parameter bodyWindow: As ``HTTP2State/init(bodyWindow:)``'s, whose driver then says what's consumed.
+    func startHTTP2(bodyWindow: Int = 0) {
+        let state = HTTP2State(bodyWindow: bodyWindow)
         http2 = state
         received.reserveCapacity(Swift.max(state.connection.minimumReceiveCapacity &* 2, received.capacity))
     }
@@ -75,7 +84,7 @@ extension Client {
             connection.makeNonblocking()
             connection.prepareToUpload(of: body.byteCount)
         }
-        var upload = Upload(head: RawSpan(), body: body, isChunked: false, observer: options.sentBody)
+        var upload = Upload(head: RawSpan(), body: body, isChunked: false, supplied: supplied, observer: options.sentBody)
         defer {
             consumedStream = upload.consumedStream
             state.body.release()
@@ -139,8 +148,8 @@ extension Client {
             let room = connection.received.availableCapacity
             let count = try receiveBytes(connection, options, deadline, handler: &handler, info: info)
             guard count > 0 else {
-                if reader.hasBegun { throw .transfer(TransferError(.partialFile, "transfer closed with outstanding read data remaining")) }
-                throw .closed(HTTP2State.closedError)
+                if reader.hasBegun { throw .transfer(.unfinishedBody) }
+                throw .closed(.brokenHTTP2)
             }
             try Self.readEvents(state, connection, stream, &reader, handler: &handler, info: &info)
             // (A reset takes back the frames not begun.)
@@ -177,7 +186,7 @@ extension Client {
                                                    path: text.extracting(parts.path), fields: state.fields, endStream: endStream)
         } catch {
             switch error {
-            case .tooManyStreams, .connectionClosing: throw .unprocessed(TransferError(.http2, "Error in the HTTP2 framing layer"))
+            case .tooManyStreams, .connectionClosing: throw .unprocessed(.brokenHTTP2)
             case .invalidRequest, .invalidField, .headerListTooLarge, .extendedConnectUnsupported: throw .transfer(TransferError(.sendError, "A request HTTP/2 doesn't allow"))
             }
         }
@@ -216,35 +225,49 @@ extension Client {
         _ state: HTTP2State, _ connection: Connection, _ stream: HTTP2StreamID, _ reader: inout ResponseReader,
         handler: inout some ResponseHandler & ~Copyable, info: inout TransferInfo
     ) throws(ExchangeFailure) {
+        var isRefused = false
         do throws(TransferError) {
-            while true {
-                let (consumed, needsMore, isUnwanted) = try readEvent(&state.connection, connection.received, stream, &reader, handler: &handler, info: &info)
+            reading: while true {
+                let (consumed, outcome) = try readEvent(&state.connection, connection.received, stream, &reader, handler: &handler, info: &info)
                 connection.received.consume(consumed)
-                if isUnwanted { state.uploadIsUnwanted = true }
-                if needsMore { break }
+                switch outcome {
+                case .more: break
+                case .needsMore: break reading
+                case .unwantedUpload: state.uploadIsUnwanted = true
+                case .refused:
+                    isRefused = true
+                    break reading
+                }
             }
             try handler.flush()
         } catch {
             try? handler.flush()
             // What goes wrong after the whole response is the connection's affair (which isn't used again).
             if error.code == .http2, reader.isDone { return }
-            // Nothing was done with the request: it can be made again, whatever it is.
-            if error.code == .http2Stream, error.message.isEmpty {
-                throw .unprocessed(TransferError(.http2Stream, "HTTP/2 stream \(stream.rawValue) was not closed cleanly: REFUSED_STREAM (err 7)"))
-            }
             throw .transfer(error)
         }
+        // Nothing was done with the request: it can be made again, whatever it is.
+        if isRefused { throw .unprocessed(.refused(stream)) }
+    }
+
+    /// What an event comes to for the request at hand.
+    private enum EventOutcome {
+        case more, needsMore
+        /// The response is all there, and the rest of the request isn't wanted.
+        case unwantedUpload
+        /// The server says that it did nothing with the request.
+        case refused
     }
 
     /// One event.
     private static func readEvent(
         _ http2: inout HTTP2ClientConnection, _ received: borrowing ByteBuffer, _ stream: HTTP2StreamID, _ reader: inout ResponseReader,
         handler: inout some ResponseHandler & ~Copyable, info: inout TransferInfo
-    ) throws(TransferError) -> (consumed: Int, needsMore: Bool, isUnwanted: Bool) {
+    ) throws(TransferError) -> (consumed: Int, outcome: EventOutcome) {
         var consumed = 0
         let event: HTTP2ClientEvent
         do { event = try http2.next(in: received.unread, consumed: &consumed) } catch {
-            throw TransferError(.http2, "Error in the HTTP2 framing layer: \(error.code)")
+            throw .brokenHTTP2(error.code)
         }
         switch event {
         case let .head(id, status) where id == stream: reader.beginHead(status, version: .http2, info: &info)
@@ -255,13 +278,13 @@ extension Client {
         case let .end(id) where id == stream: try reader.endBody(handler: &handler)
         case let .reset(id, reset) where id == stream:
             try handler.flush()
-            if reset.isUnprocessed, !reader.hasBegun { throw TransferError(.http2Stream, "") }
+            if reset.isUnprocessed, !reader.hasBegun { return (consumed, .refused) }
             guard reader.isDone, reset.code == .noError else { throw reset.transferError(stream) }
-            return (consumed, false, true)
-        case .needsMore: return (consumed, true, false)
+            return (consumed, .unwantedUpload)
+        case .needsMore: return (consumed, .needsMore)
         default: break
         }
-        return (consumed, false, false)
+        return (consumed, .more)
     }
 }
 
@@ -270,7 +293,7 @@ extension HTTP2StreamReset {
         switch cause {
         case .peer, .goingAway: TransferError(.http2Stream, "HTTP/2 stream \(stream.rawValue) was not closed cleanly: \(code) (err \(code.rawValue))")
         case .contentLengthMismatch: TransferError(.http2Stream, "HTTP/2 stream \(stream.rawValue) ended with another length than announced")
-        case .headerListTooLarge: TransferError(.receiveError, "Too large response headers: more than \(ResponseReader.maximumHeadByteCount)")
+        case .headerListTooLarge: .headTooLarge
         default: TransferError(.http2Stream, "Invalid HTTP/2 response: \(cause)")
         }
     }

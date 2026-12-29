@@ -53,6 +53,7 @@ import Testing
     /// Files, read in pieces whose sizes have nothing to do with a record's or a batch's: from their start, and from the middle.
     @Test(arguments: Version.allCases.filter(has)) func ofFiles(_ version: Version) throws {
         let directory = try TemporaryDirectory(prefix: "swurl"), file = directory.url.appending(path: "body")
+        defer { directory.remove() }
         let bytes = Self.body(2_500_003)
         try Data(bytes).write(to: file)
         let handle = try FileHandle(forReadingFrom: file)

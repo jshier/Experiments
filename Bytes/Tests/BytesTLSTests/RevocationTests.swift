@@ -295,6 +295,7 @@ struct RevocationTests {
         var world = World()
         item.change(&world)
         let directory = try TemporaryDirectory(prefix: "revocation")
+        defer { directory.remove() }
         func write(_ name: String, _ documents: some Sequence<[UInt8]>, _ label: String) throws {
             try Data(documents.map { PEM.encode($0.span.bytes, label: label) }.joined().utf8).write(to: directory.url.appending(path: name))
         }
@@ -576,6 +577,7 @@ struct StapledResponseTests {
     /// The same as `openssl ocsp`, which verifies as curl does; what it says of times and statements is its own.
     @Test(.enabled(if: openssl != nil, "OpenSSL 4 isn't installed"), arguments: ResponseCase.all) func openSSLAgrees(_ item: ResponseCase) throws {
         let directory = try TemporaryDirectory(prefix: "status")
+        defer { directory.remove() }
         for (name, certificate) in zip(["server", "middle", "root"], Self.chain + [Self.root]) {
             try Data(PEM.encode(certificate.span.bytes, label: "CERTIFICATE").utf8).write(to: directory.url.appending(path: name))
         }

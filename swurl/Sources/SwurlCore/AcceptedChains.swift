@@ -18,7 +18,7 @@ package final class AcceptedChains: @unchecked Sendable {
     /// So long a chain is good without another check: five minutes.
     package static let lifetime: UInt64 = 300_000_000_000
     /// The most remembered, the oldest going first, and the most bytes one may have.
-    package static let capacity = 8, maximumByteCount = 64 << 10
+    package static let capacity = 64, maximumByteCount = 64 << 10
 
     /// The time ``lifetime`` is measured by, which goes on while the Mac sleeps.
     static var now: UInt64 { clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) }

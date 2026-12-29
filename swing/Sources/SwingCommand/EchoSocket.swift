@@ -1,10 +1,11 @@
+internal import Bytes
 internal import BytesSockets
 internal import Darwin
 internal import SwingCore
 
 /// The socket that packets go through: ICMP's own kind for everybody, or a raw one for root.
 package struct EchoSocket: ~Copyable {
-    let descriptor: Int32
+    package let descriptor: Int32
     private var destination = SocketAddress(v4: in_addr(), port: 0)
     private var isConnected = false
     /// The IP header, where it's ours to write.
@@ -15,8 +16,7 @@ package struct EchoSocket: ~Copyable {
     /// - Returns: `nil` with `errno`.
     package init?(isRoot: Bool) {
         // (Not in `descriptor` until it's one: `deinit` would close it, and `errno` would tell of that.)
-        let opened = Darwin.socket(AF_INET, isRoot ? SOCK_RAW : SOCK_DGRAM, IPPROTO_ICMP)
-        guard opened >= 0 else { return nil }
+        guard let opened = Descriptors.openSocket(AF_INET, isRoot ? SOCK_RAW : SOCK_DGRAM, IPPROTO_ICMP) else { return nil }
         descriptor = opened
     }
 
@@ -89,8 +89,8 @@ package struct EchoSocket: ~Copyable {
             if serviceType >= 0 { control += [16, UInt32(SOL_SOCKET), UInt32(SO_NET_SERVICE_TYPE), UInt32(serviceType)] }
             return
         }
-        if serviceType != -1, !set(SOL_SOCKET, SO_NET_SERVICE_TYPE, serviceType) { warn("setsockopt(SO_NET_SERVICE_TYPE: \(PingFailure.text(errno))") }
-        if trafficClass != -1, !set(SOL_SOCKET, DatagramReceiver.SystemOption.trafficClass, trafficClass) { warn("setsockopt(SO_TRAFFIC_CLASS: \(PingFailure.text(errno))") }
+        if serviceType != -1, !set(SOL_SOCKET, SO_NET_SERVICE_TYPE, serviceType) { warn("setsockopt(SO_NET_SERVICE_TYPE: \(String(systemError: errno))") }
+        if trafficClass != -1, !set(SOL_SOCKET, DatagramReceiver.SystemOption.trafficClass, trafficClass) { warn("setsockopt(SO_TRAFFIC_CLASS: \(String(systemError: errno))") }
     }
 
     private func makeHeader(_ options: Options, to destination: in_addr, from source: in_addr?) throws(PingFailure) -> [UInt8] {

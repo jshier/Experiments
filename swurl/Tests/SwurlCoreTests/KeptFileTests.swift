@@ -30,6 +30,7 @@ struct KeptFileTests {
 
     @Test func onlyWhenItWouldChange() throws {
         let folder = try Folder()
+        defer { folder.directory.remove() }
         var jar = CookieJar()
         // The first time in any case.
         #expect(folder.save(jar, now: Self.now) && folder.text?.hasPrefix("# Netscape") == true)
@@ -49,6 +50,7 @@ struct KeptFileTests {
     /// What expires goes, though nothing was received.
     @Test func expiry() throws {
         let folder = try Folder()
+        defer { folder.directory.remove() }
         var jar = CookieJar()
         Self.receive("a=b; Max-Age=100", into: &jar)
         Self.receive("c=d; Max-Age=200", into: &jar)
@@ -62,6 +64,7 @@ struct KeptFileTests {
     /// Someone else's changes don't stay, as they didn't when it was written each time.
     @Test func changedByOthers() throws {
         let folder = try Folder()
+        defer { folder.directory.remove() }
         var jar = CookieJar()
         Self.receive("a=b", into: &jar)
         #expect(folder.save(jar, now: Self.now))
@@ -75,6 +78,7 @@ struct KeptFileTests {
     /// A failure is made up for by the next time, whether anything changed or not.
     @Test func failures() throws {
         let directory = try TemporaryDirectory(), folder = directory.url.appending(path: "d").path
+        defer { directory.remove() }
         var file = KeptFile(path: Array((folder + "/f").utf8))
         let jar = CookieJar()
         func save() -> Bool { file.save(jar, now: Self.now) }
@@ -94,6 +98,7 @@ struct KeptFileTests {
 
     @Test func serversThatWantTLS() throws {
         let folder = try Folder()
+        defer { folder.directory.remove() }
         let hosts = StrictHosts()
         #expect(folder.save(hosts, now: Self.now) && !folder.save(hosts, now: Self.now))
         hosts.receive(Array("max-age=1000".utf8).span.bytes, host: Array("a.test".utf8).span.bytes, now: Self.now)

@@ -2,6 +2,26 @@
 
 `./compare`; what's measured, by whom, and what the system does to it: `README.md`. CPU, instructions, and cycles are the client's, for one unit of work: a session, a trip, a stream, a KB, a datagram.
 
+## 2026-12-28, 22:00: sessions with full handshakes and with resumed ones, and a socket kept for the next (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4 to 6)
+
+`./compare --rounds 3 setup setup-resumed`, 200 sessions in turn; of a library's two runtimes the faster. **Until today `setup` wasn't the same for all**: the clients in Rust and Go shook hands in full, and ours resumed, swurl's default, which the README said nobody did. So ours had less to do in every table below, before its socket was kept too.
+Now there's a scenario for each, and every client counts its full handshakes: 220 of 220 in the one, 1 of 220 in the other, for everybody.
+
+| Sessions/s (CPU, µs) | Rust's server, full | resumed | Go's server, full | resumed |
+|---|--:|--:|--:|--:|
+| ours (waits) | **124** (939) | **390** (269) | 131 (909) | 699 (189) |
+| ours (async) | 118 (1,437) | 334 (408) | 148 (1,023) | **828** (285) |
+| web-transport-quinn | 103 (2,150) | 101 (2,384) | 140 (2,771) | 139 (2,785) |
+| wtransport | 123 (2,305) | 124 (2,585) | 180 (1,711) | 175 (1,794) |
+| webtransport-go | – | – | **215** (1,247) | 245 (1,077) |
+
+- **With full handshakes ours is level with the clients on quinn at Rust's server, and behind webtransport-go at Go's** (0.7 times). It takes the least CPU of all.
+- **With resumed ones ours makes 3.1 times as many as the next, and 3.4 times with Go's server.** Between runs that moved a lot: 390 to 700 at Rust's server. Before a socket was kept it was at 119 to 122, and 125 to 156, resuming too: the gain is the socket's, not the resumption's, which gives nobody else more than a seventh.
+- **What's kept, and by whom:** the others have one socket for all of their connections, as QUIC allows; it isn't connected, which macOS sends from slowly ("What the system does to it" in `README.md`). Ours is connected, and was a new one each time. It goes to the next connection only where TLS sessions are resumed,
+  since either lets a server tell that two connections are one client's.
+- **All rates are low on this evening**: a trip between sockets that aren't connected took 230 µs (4,250 to 4,660 a second), 100 when the README was written. The kernel had 69,800 records of UDP sockets that nobody had open (`sysctl net.inet.udp.pcbcount`; `netstat` showed 50). That the one is from the other is likely, but wasn't shown,
+  nor who left them: not these clients, nor the tests of Bytes, swurl, and swerf. On the 27th web-transport-quinn made 368 and 440, webtransport-go 619. To be measured again after a restart.
+
 ## 2026-12-28: with Rust 1.101 and current packages (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4.6)
 
 `./compare` again, versions as below but for Rust 1.101.0 (1.100.1), tokio 1.55.1, and quic-go 0.67.0. **No place changes**: one of our two clients has the best rate in every row but sessions, and the least CPU in all. 263 of 357 figures (rates, CPU, instructions) are within 12%.

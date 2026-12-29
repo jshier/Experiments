@@ -2,6 +2,109 @@
 
 `mise run compare` makes the first tables, `mise run libraries` the second, and `mise run bench` checks the gates. How it's built: [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## 2026-12-28: A socket kept for the next connection (`Writeups/Three-Gaps-Plan-2026-12-28.md`, section 3)
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4. **On a quiet machine: 119 to 121 sessions a second before, 390 to 700 now with a server in Rust, 125 to 127 and 403 to 699 with Go's, with TLS sessions resumed, as is swurl's default.** Without (`keepsSessions`) no socket is kept, and it's 124 and 131. (`WebTransportComparison/RESULTS.md` has the other clients, both ways.)
+The table below is from before that, with other work beside it (load average 5 to 70): only what's in it may be compared, and ours resumed there while the others didn't.
+
+A WebTransport session on a connection of its own spent 1.6 ms in `socket`, 1.7 in `connect`, and 1.0 in `close` (System Trace, which slows them too). Now a QUIC connection that ended well leaves its socket to the next one to the same server
+(`SocketStore`; `ARCHITECTURE.md`): 220 sessions in turn make 3 sockets instead of 220.
+
+300 sessions in turn (`WebTransportComparison`'s `setup`), a server of its own for each run, everyone in turn, medians of the runs:
+
+| Server, runs each | Client | Sessions/s | CPU, µs | Instructions | p50, µs | p99, µs | Rate, against before |
+|---|---|--:|--:|--:|--:|--:|--:|
+| web-transport-quinn, 7 | before | 103 | 958 | 1.48 M | 7,248 | 19,671 | |
+| | **after** | **308** | **333** | 1.40 M | 3,641 | 6,648 | **2.8** (1.4 to 3.6 by the round) |
+| | web-transport-quinn, `current` | 91 | 2,455 | 8.09 M | 10,319 | 21,003 | 0.9 |
+| webtransport-go, 7 | before | 133 | 854 | 1.28 M | 6,573 | 10,705 | |
+| | **after** | **504** | **240** | 1.14 M | 1,280 | 4,038 | **3.9** (3.5 to 4.1) |
+| | webtransport-go | 169 | 1,518 | 8.17 M | 5,362 | 12,139 | 1.3 |
+
+- An earlier series of 9 rounds, without the other clients: 3.5 times (1.5 to 5.7) with the server in Rust, 3.6 (2.0 to 4.5) with Go's.
+- "Before" was built from a copy of the tree of 19:53, "after" from the live one, in which others were changing Bytes and BytesCompression. That it's the socket was shown by one program that could do both, before anything was built: 3.5 times with it, 0.96 without.
+- **Who closes first matters**: quinn's server closes the connection itself once a session is over, in 4 of 44 sessions before we did. Taken for a failure, that made a new socket each time; it counts as a good end now if we had said that we're done.
+- **Not for `-Z` and `AsyncClient`**: a socket that an `EventQueue` watched is closed as before. Early data always goes from a new socket.
+- **A kept socket that gets no answer** costs 150 ms, or twice the earlier connection's round trip if that's longer, then there's a second handshake beside the first.
+- **Gates**: `./footprint`: a WebTransport connection takes what it did, 89 KB idle against 89, and 167 against 166 a tenth of a second after 256 KB (means of 8 runs each, in turn, every kind at once). That second row goes over its limit of 180 now and then on a busy
+  machine, with (195) and without the change (183); by itself it's at 132 with both. All kinds at once, up to seven of nine ran into their 20 s, with the unchanged sources too: 3,600 connections with 1 MB each were more than the kernel had memory for (`netstat -m`: 14.9 million requests denied). It runs three at a time now: 20 of 20 rows pass, three times in turn, in 34 s, nothing denied (WebTransport 80 KB idle, 130 after 256 KB).
+  Thresholds: 5 of 5 rows pass. `Allocations:Response` had gone from 5,485 to 5,538 K instructions, over its limit of 1%, with the `AsyncClient` below: `TransferError` had got a fifth word (`underlying`), and four are what a function throws in registers. Its two small
+  members share a word now: 5,530 K. The limit stays.
+
+## 2026-12-28: `AsyncClient`, HTTP for tasks (group 4; `Writeups/Async-HTTP-Client-Plan-2026-12-28.md`)
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4; `./servers`' nginx on the loopback interface; one run of `LibraryBenchmarks`, medians, no builds or tests beside it (load average 6). "swurl" is the blocking client, "tasks" is `AsyncClient`, AHC is AsyncHTTPClient on its default transport (Network.framework) and on NIO's POSIX one. CPU ms / wall ms:
+
+| | swurl | **tasks** | AHC (POSIX) | AHC | URLSession |
+|---|--:|--:|--:|--:|--:|
+| HTTP/1.1, 1,000 × 13 B in turn | 12 / 51 | **27 / 70** | 66 / 103 | 111 / 128 | 242 / 285 |
+| HTTP/1.1, 1,600 × 13 B, 16 at a time | 24 / 44 | **39 / 29** | 190 / 34 | 296 / 50 | 371 / 181 |
+| HTTP/1.1, 100 MB down | 7.5 / 16 | **16 / 20** | 16 / 19 | 215 / 194 | 27 / 24 |
+| HTTP/1.1, 100 MB up | 18 / 19 | **18 / 20** | 18 / 18 | 21 / 21 | 21 / 18 |
+| TLS, 1,000 × 13 B in turn | 13 / 54 | **27 / 70** | 69 / 108 | 118 / 143 | 305 / 405 |
+| TLS, 100 MB down | 20 / 72 | **37 / 82** | 80 / 86 | 307 / 242 | 97 / 94 |
+| TLS, 100 MB up | 25 / 69 | **26 / 70** | 34 / 85 | 43 / 77 | 46 / 73 |
+| HTTP/2, 1,000 × 13 B in turn | 14 / 54 | **29 / 72** | 99 / 139 | 149 / 161 | 247 / 318 |
+| HTTP/2, 2,000 × 13 B, 100 at a time | 37 / 51 | **32 / 44** | 164 / 70 | 242 / 70 | 369 / 213 |
+| HTTP/2, 100 MB down | 20 / 66 | **31 / 70** | 81 / 75 | 399 / 334 | 103 / 86 |
+| HTTP/2, 20 MB up | 4.4 / 9.4 | **3.9 / 10** | 5.9 / 13 | 9.6 / 13 | 13 / 15 |
+| HTTP/3, 1,000 × 13 B in turn | 16 / 160 | **45 / 248** | – | – | 417 / 967 |
+| HTTP/3, 2,000 × 13 B, 100 at a time | 132 / 1,142 | **28 / 40** | – | – | 474 / 251 |
+| HTTP/3, 100 MB down | 28 / 91 | **36 / 95** | – | – | 93 / 134 |
+| HTTP/3, 20 MB up | 23 / 238 | **17 / 250** | – | – | 35 / 259 |
+
+- **Small requests take about 40% of the CPU of AsyncHTTPClient's faster transport, or less**: a fifth with many at once. Large bodies over plain HTTP/1.1 are a draw with it: there the kernel's copy is nearly all of the work.
+- **Against the blocking client a request from a task costs about 15 µs more CPU** in turn: the loop's thread is woken for it, and the task afterwards. With 100 at once it's as cheap or cheaper.
+- **What group 4 costs the command**, 10,000 small requests by `-Z`, instructions, medians of 15 in turn: HTTP/1.1 856.0 → 862.1 M (+0.7%), HTTP/2 1,089 → 1,095 M (+0.6%), HTTP/3 704.1 → 711.6 M (+1.1%); cycles −1.3%, −0.9%, +0.8%. **The plan allowed 0.5%**: with held-back bodies alone it was +0.3%, 0,
+  and +0.3%, and with bodies made on the way the sum is over it. Nothing is allocated for it; it's a larger `Upload` and `RequestBody` moved about, and a few releases of nothing a request. A boxed `BodySource` (an `indirect` case) was no better: +0.7% again over HTTP/1.1.
+- **Gates**: `Tools/check` for Bytes, HTTPBytes, swurl, swerf, swing: tests, 114 codegen gates, 209 threshold rows; `./footprint` and `./footprint --work` within their limits.
+
+## 2026-12-28: after the second review (groups 1 to 3 of `Writeups/Network-Improvements-Plan-2026-12-28.md`)
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4; `./servers`' nginx on the loopback interface.
+
+**Whole programs, before (`fed4308`) and after, in turn, on a quiet machine** (`Tools/compare-runs`; least of so many rounds). The work was on WebSockets, WebTransport, and correctness; for the command nothing was to change, and nothing did beyond the noise:
+
+| | Rounds | Wall, before → after | Instructions | Cycles |
+|---|---|---|---|---|
+| 13 B, HTTP/1.1 | 25 | 9 → 9 ms | 48.3 → 48.2 M | 16.7 → 16.8 M |
+| 13 B, TLS | 25 | 10 → 10 ms | 52.3 → 52.4 M | 18.8 → 19.0 M |
+| 100 × 13 B in turn, HTTP/2 | 15 | 21 → 21 ms | 63.2 → 63.4 M | 27.9 → 27.4 M |
+| 2,000 × 13 B, `-Z`, HTTP/2 | 10 | 50 → 50 ms | 242 → 242 M | 87.6 → 87.6 M |
+| 100 × 13 B in turn, HTTP/3 | 15 | 25 → 25 ms | 64.9 → 65.1 M | 29.8 → 28.8 M |
+| 2,000 × 13 B, `-Z`, HTTP/3 | 10 | 61 → 63 ms | 223 → 223 M | 74.0 → 75.4 M |
+| 1 GB, HTTP/1.1 | 5 | 157 → 159 ms | 404 → 402 M | 220 → 223 M |
+| 1 GB, TLS | 5 | 605 → 604 ms | 3.01 → 3.01 G | 599 → 598 M |
+| 1 GB, HTTP/2 | 5 | 640 → 631 ms | 3.09 → 3.09 G | 617 → 617 M |
+| 1 GB, HTTP/3 | 3 | 1,062 → 1,093 ms | 3.98 → 3.98 G | 893 → 895 M |
+
+**HTTP/3, 100 small requests at a time: groups of 25** (`ParallelClient.settle`). When 100 responses came together, all 100 were seen to before the next requests left: the server waited for us, then we for the server. Now requests leave after every 25. 2,000 requests on one connection, wall time in ms, quiet machine:
+
+| Group | Runs | Least | 10% | 25% | Median | 75% |
+|---|---|---|---|---|---|---|
+| all 100, as before | 300 | 33.6 | 35.4 | 37.2 | 44.9 | 50.0 |
+| 50 | 300 | 28.8 | 32.3 | 34.7 | 37.4 | 41.3 |
+| 25 | 300 | 28.6 | 30.9 | 32.7 | 34.2 | 36.7 |
+| 8 | 300 | 28.6 | 29.3 | 30.4 | 31.6 | 34.2 |
+| Second run: 25 | 450 | 28.5 | 31.0 | 33.2 | 36.6 | 42.6 |
+| 16 | 450 | 28.7 | 30.6 | 32.3 | 35.7 | 41.3 |
+| 12 | 450 | 27.9 | 30.0 | 31.8 | 35.9 | 41.5 |
+| 8 | 450 | 28.2 | 29.7 | 31.4 | 35.6 | 40.2 |
+| 4 | 450 | 27.7 | 30.0 | 31.8 | 36.3 | 42.6 |
+
+A quarter less at the median. From 25 down the difference is within what the two runs of 25 are apart, so 25 stays. `h3` (Rust) beside it with `./turns`: 149–152 M instructions to swurl's 102–103 M (31% fewer), CPU 9.7–26 ms to 8.3–10 ms. Two rounds' wall medians were 48 and 93 ms for swurl, 45 and 205 ms for `h3`: they say nothing.
+
+**What each change did:**
+
+| Change | Before | After |
+|---|---|---|
+| A message to all of a loop's WebSockets, compressed (`sendToAll`), instructions a peer | 61,840 | ~18,450 |
+| The hexadecimal column of `--trace`, 10 MB, instructions for the program | 26.9 G | 1.46 G |
+| A second `wss` connection to a server, instructions, against one without a shared session | 100% | 16–39%; 67% with `-k` |
+
+- **Sessions, roots, and checked chains are shared** between WebSockets and WebTransport sessions of a process (`ConnectionContext.shared`); a `Client` has its own, as a `URLSession` does. `context:` keeps them apart. With a revocation list nothing is resumed: a resumed connection is never asked about its certificate.
+- **Gates that are new**: `./footprint --work` (`work.tsv`): instructions for a WebSocket message there and back (16 B: 2,010–2,110, limit 2,210; 1 KB: 5,110–5,140, limit 5,620) and for a broadcast's peer (limit 20,300). In `footprint.tsv` the limits of a WebTransport session went from 130 to 105 KB idle, and from 215 to 180 KB after 256 KB.
+
 ## 2026-12-28: with Rust 1.101, libngtcp2 1.27.1, and curl 8.24.0
 
 **Apple M1 Max (8P+2E, 64 GB)**, macOS 27.3.1 (26C91), Swift 6.4.4, nothing else running: `mise run libraries lib-1228`, and `./compare h3-small h3-many h3-null h3-file h3-upload`. Rust's clients were built again with everything current (hyper, reqwest, ureq,
@@ -22,8 +125,8 @@ quinn, `h3`; tokio 1.55.1).
 | 100 MB over TLS | 0.56 | 0.38 | 100 KB, 16 at once | 0.62 | 0.61 | 500 KB, 16 at once | 0.44 | 0.31 |
 
 - **swurl needs the fewest instructions of everybody in all rows but one**: a POST of 100 MB over HTTP/1.1, where AsyncHTTPClient on POSIX sockets needs 3% fewer. No Rust client gained on it since yesterday; the new curl and libngtcp2 didn't either.
-- **Rust's clients are still faster by the clock** for 100 MB over plain HTTP/1.1 (ureq and both libcurls 14 ms, reqwest and hyper 15, swurl 20, in 4% to 14% fewer cycles than swurl's; why wasn't looked into), that POST (17 ms to 19), and `h3` for 13 B
-  100 at once (29%, in 23% more cycles).
+- **By the clock** this run had swurl behind for 100 MB over plain HTTP/1.1 (20 ms; ureq and both libcurls 14, reqwest and hyper 15), and that POST (19 ms to 17). **It isn't**: what these take on the loopback interface drifts by half within seconds, and in that run each client's rows ran together. Taken in turn
+  (`./turns`, a process each, medians of the same day): 100 MB down swurl 14 to 19 ms, ureq 15 to 21, brew's libcurl 14, swurl in about 25% fewer cycles than ureq; up, swurl 22, AsyncHTTPClient on POSIX sockets 22, ureq 21 to 29. `h3` *is* faster for 13 B 100 at once (29%, in 23% more cycles).
 - `h3`'s downloads at several streams at once took more instructions than yesterday (10 KB, 16 at once: 231 M → 368 M); their counts depend on how many datagrams come together, and vary most of all rows.
 
 **Whole programs over HTTP/3**, the least wall time of the runs, instructions, and cycles:
@@ -99,7 +202,7 @@ HTTP/3, millions of instructions for the whole row:
 
 A 100 MB download over HTTP/3 takes swurl 114 ms and `h3` 704.
 
-Where a Rust client is ahead: ureq's wall time for 100 MB over HTTP/1.1 (16 ms to 22; why wasn't looked into), and `h3`'s for 13 B 100 at once (47 ms to 50) and for POST 1 KB, 200 times (56 ms to 70). A POST of 100 MB over HTTP/1.1 takes swurl more instructions than
+Where a Rust client is ahead: ureq's wall time for 100 MB over HTTP/1.1 (16 ms to 22; in turn there is no such difference: 2026-12-28), and `h3`'s for 13 B 100 at once (47 ms to 50) and for POST 1 KB, 200 times (56 ms to 70). A POST of 100 MB over HTTP/1.1 takes swurl more instructions than
 the best Rust client and less CPU time (17 ms to 19) and wall time (17 ms to 21).
 
 ## 2026-12-26: many small responses at once, and certificates checked once

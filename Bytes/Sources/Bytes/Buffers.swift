@@ -469,7 +469,8 @@ public extension [UInt8] {
 /// `Sendable`: it owns its memory, and being `~Copyable`, only one owner can use it.
 @safe @frozen
 public struct ByteBuffer: ~Copyable, @unchecked Sendable {
-    @export(implementation) package var _storage: UnsafeMutableRawBufferPointer
+    /// The memory, of `_capacity` bytes; `nil` for none.
+    @export(implementation) var _base: UnsafeMutableRawPointer?
     @export(implementation) var _capacity: Int
     @export(implementation) var _compactionThreshold: Int
     /// The threshold is the default, half the capacity: growing keeps it half.
@@ -477,6 +478,15 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
     /// The unread bytes are `_start ..< _end`.
     @export(implementation) var _start = 0
     @export(implementation) package var _end = 0
+    /// The highest `_end` was before it last moved back: brought up to date there (``_noteEnd()``), so that filling costs nothing.
+    @export(implementation) var _highestEnd = 0
+
+    /// All of the memory. (Not stored: its end would be the capacity a second time, in every connection's buffers.)
+    @export(implementation) @inline(__always)
+    package var _storage: UnsafeMutableRawBufferPointer {
+        // Unsafe: a buffer pointer from an address and a size. Safe: `BufferMemory` made the memory with that size.
+        unsafe UnsafeMutableRawBufferPointer(start: _base, count: _capacity)
+    }
 
     /// Creates an empty buffer.
     ///
@@ -489,7 +499,7 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
     public init(capacity: Int, compactingBelow compactionThreshold: Int? = nil) {
         precondition(capacity >= 0, "A buffer of less than nothing")
         // (One that may never be used, or not before ``reserveCapacity(_:)``, costs no allocation.)
-        unsafe _storage = capacity > 0 ? BufferMemory.allocate(capacity) : UnsafeMutableRawBufferPointer(start: nil, count: 0)
+        unsafe _base = capacity > 0 ? BufferMemory.allocate(capacity).baseAddress : nil
         _capacity = capacity
         _compactionThreshold = compactionThreshold ?? capacity &>> 1
         _halfThreshold = compactionThreshold == nil
@@ -548,6 +558,21 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
     @inlinable
     public var availableCapacity: Int { capacity &- (_end &- _start) }
 
+    /// How much of the capacity was ever used: the most bytes, from the memory's start, that were filled since it was allocated.
+    ///
+    /// Memory that nothing was written to takes no space yet (a large buffer's pages come from the system one by one), but what was
+    /// written to stays taken, whatever became of the bytes: ``consume(_:)``, ``compact()``, and ``removeAll()`` don't lower this, and it
+    /// goes along when a buffer is swapped, or kept in ``SpareBuffers``. It starts again with new memory only: a buffer that
+    /// ``reserveCapacity(_:)`` moved has used what was copied. For budgets that count what buffers really hold.
+    ///
+    /// (What a fill's body wrote without reporting it isn't known here, so it isn't counted.)
+    @inlinable
+    public var usedCapacity: Int { Swift.max(_highestEnd, _end) }
+
+    /// Remembers how far the buffer is filled: before `_end` moves back.
+    @inlinable @inline(__always)
+    mutating func _noteEnd() { _highestEnd = Swift.max(_highestEnd, _end) }
+
     /// Grows the buffer to at least `minimumCapacity` bytes, keeping the unread bytes (moved to the front, of a new
     /// allocation unless a large one could be made longer where it is). Nothing happens if it's already that large.
     ///
@@ -560,7 +585,7 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
         defer { if _halfThreshold { _compactionThreshold = minimumCapacity &>> 1 } }
         // Unsafe: gives up the old extent for the new. Safe: it's the same memory and more, and this call holds `self` `inout`.
         if _capacity > BufferMemory.largestBlock, let longer = unsafe BufferMemory.extend(_storage, to: minimumCapacity) {
-            unsafe _storage = longer
+            unsafe _base = longer.baseAddress
             _capacity = minimumCapacity
             compact()
             return
@@ -571,12 +596,13 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
         // within the old allocation and initialized, `count` bytes fit in the new one (it's larger), and nothing
         // refers to the old one past this point (spans over it borrowed `self`, which this call holds `inout`).
         // (There's no old one if its capacity was 0.)
-        if let old = unsafe _storage.baseAddress { unsafe bigger.baseAddress!.copyMemory(from: old.advanced(by: _start), byteCount: count) }
+        if let old = unsafe _base { unsafe bigger.baseAddress!.copyMemory(from: old.advanced(by: _start), byteCount: count) }
         unsafe BufferMemory.deallocate(_storage)
-        unsafe _storage = bigger
+        unsafe _base = bigger.baseAddress
         _capacity = minimumCapacity
         _start = 0
         _end = count
+        _highestEnd = 0
     }
 
     /// Appends a copy of `bytes`, first moving the unread bytes to the front if they don't fit at the end.
@@ -593,7 +619,7 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
         // Unsafe: copies into the free space. Safe: `count` bytes fit after `_end` (checked, after compacting), and
         // the source is the span's own memory, valid inside its closure.
         bytes.withUnsafeBytes { source in
-            unsafe _storage.baseAddress!.advanced(by: _end).copyMemory(from: source.baseAddress!, byteCount: count)
+            unsafe _base!.advanced(by: _end).copyMemory(from: source.baseAddress!, byteCount: count)
         }
         _end &+= count
     }
@@ -620,6 +646,7 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
         precondition(byteCount >= 0 && byteCount <= _end &- _start, "Consuming more than a buffer's unread bytes")
         _start &+= byteCount
         if _start == _end {
+            _noteEnd()
             _start = 0
             _end = 0
         }
@@ -628,6 +655,7 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
     /// Drops every unread byte.
     @inlinable
     public mutating func removeAll() {
+        _noteEnd()
         _start = 0
         _end = 0
     }
@@ -639,10 +667,11 @@ public struct ByteBuffer: ~Copyable, @unchecked Sendable {
     @discardableResult
     public mutating func compact() -> Bool {
         guard _start > 0 else { return false }
+        _noteEnd()
         let count = _end &- _start
         // Unsafe: `memmove` within the allocation. Safe: both ranges are inside it, and `copyMemory` allows
         // them to overlap.
-        unsafe _storage.baseAddress!.copyMemory(from: _storage.baseAddress!.advanced(by: _start), byteCount: count)
+        unsafe _base!.copyMemory(from: _base!.advanced(by: _start), byteCount: count)
         _start = 0
         _end = count
         return true

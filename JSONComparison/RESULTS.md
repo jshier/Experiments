@@ -2,6 +2,41 @@
 
 BytesJSON against the fastest JSON parsers and writers of C, C++, Rust, and Swift at the same work. GB of text a second, the fastest of 15 rounds in which all of them take turns; one core unless it says otherwise.
 
+## 2026-12-28: values found in passes over 1 KB (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 6 to 9)
+
+`find` and `document` were behind simdjson and yyjson on texts of names and short strings. Old and new program in turn, 4 rounds each, all four parsers in both; GB/s, simdjson 5.6 and yyjson 0.13 as measured beside the new one. **On average BytesJSON is now ahead of both by 20% (`find`) and 24% (`document`)**; it was ahead by 5% and 8%.
+
+| `find` | Before | Now | simdjson | yyjson |
+|---|--:|--:|--:|--:|
+| twitter | 2.07 | 2.29 | 2.87 | **3.11** |
+| citm_catalog | 2.15 | 2.61 | **3.54** | 3.44 |
+| canada | 1.83 | **1.92** | 1.15 | 1.42 |
+| github_events | 2.53 | 3.50 | **3.76** | 3.30 |
+| apache_builds | 2.04 | 3.01 | **3.52** | 2.19 |
+| gsoc-2018 | 3.58 | 3.69 | **3.83** | 3.32 |
+| instruments | 2.08 | 2.54 | 2.55 | **2.65** |
+| marine_ik | 1.78 | **1.94** | 1.26 | 1.38 |
+| mesh | 2.01 | **2.32** | 1.18 | 1.22 |
+| mesh.pretty | 2.29 | **2.68** | 1.78 | 1.58 |
+| numbers | 2.11 | **2.49** | 1.43 | 1.37 |
+| random | 1.70 | **2.13** | 1.92 | 1.54 |
+| twitterescaped | 2.15 | 2.26 | 2.08 | **2.37** |
+| update-center | 1.92 | **2.63** | 2.08 | 2.03 |
+| semanticscholar-corpus | 2.35 | **2.85** | 2.45 | 2.28 |
+| demo (0.4 KB) | 1.75 | 1.94 | 2.40 | **2.53** |
+| message (0.3 KB) | 1.66 | 1.75 | 1.59 | **1.93** |
+| varied | **1.67** | 1.53 | 0.975 | 1.06 |
+| shuffled | **1.61** | 1.50 | 0.753 | 0.746 |
+| twitter-shuffled | 1.45 | **1.56** | 1.25 | 1.40 |
+| **geometric mean** | 2.00 | **2.29** | 1.91 | 1.89 |
+
+`document` moves with it: 1.94 to 2.23 on average (simdjson 1.74, yyjson 1.80). `lines` from pieces, measured with an earlier form of the same loops: 1.66 to 1.93 on one core (simdjson 2.07).
+
+- **Still behind:** simdjson or yyjson on 9 of the 20 texts (`find`), 12 before. The most on `citm_catalog` (1.36 times) and `twitter` (1.36), where the grammar and the brackets are what's left; both others check those while they read the values.
+- **`varied` and `shuffled` got slower**, 7 to 8% here, 4 to 5% in cycles: every block of theirs has strings, numbers, words, and brackets, so there's nothing for a pass to leave out. They're 1.4 to 2 times as fast as the others.
+- **`validate` keeps the one loop** (2.79 both). Passes gained up to a third on some texts there and lost up to a quarter on others, 0 to 2% on average.
+- Texts below 256 bytes are read as before.
+
 ## 2026-12-28: simdjson 5.6 for 5.5, Rust 1.101 for 1.100.1 (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 4.1)
 
 Old and new program in turn (old, new, new, old), 7 rounds each, the better of each one's two runs. Everything but simdjson moved by 2% or less on average, up in one table and down in another, as such runs do (JSONEncoder by 3.6%, over five texts).

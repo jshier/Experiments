@@ -13,6 +13,7 @@ let benchmarks: @Sendable () -> Void = {
     registerChecksumBenchmarks()
     registerInflateBenchmarks()
     registerGzipMemberBenchmarks()
+    registerDeflateBlockSizeBenchmarks()
     registerDeflateBenchmarks()
     registerBrotliDecodeBenchmarks()
     registerBrotliEncodeBenchmarks()

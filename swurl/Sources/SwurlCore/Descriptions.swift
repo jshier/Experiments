@@ -19,7 +19,6 @@ extension WebSocketFailure: CustomStringConvertible {
         case .cut: "The connection ended without the server closing the WebSocket"
         case .timedOut: "The WebSocket's time is over"
         case .closing: "The WebSocket is closed, or being closed"
-        case .inUse: "The WebSocket is giving a message to a closure, which has to return first"
         case .cancelled: "The task was cancelled"
         }
     }

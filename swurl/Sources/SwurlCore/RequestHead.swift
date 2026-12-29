@@ -47,6 +47,8 @@ public struct RequestHeadWriter {
     @Shared public internal(set) var options: RequestOptions
     public var kind: RequestKind
     public var body: RequestBody
+    /// Whose bytes a body from a ``BodySource`` has, for all of the transfer's requests.
+    var supplied: SuppliedBody?
     public var trust = HopTrust()
     public var proxy: ProxyOptions?
     /// The value of `Cookie`, or empty: the jar's and `-b`'s.
@@ -69,6 +71,17 @@ public struct RequestHeadWriter {
         _options = options
         self.kind = kind
         self.body = body
+    }
+
+    /// Whether the body can be sent once more: a source is told to start over.
+    func hasWholeBody(consumedStream: Bool) -> Bool {
+        if case .source = body { return supplied!.rewind() }
+        return !consumedStream || body.byteCount != nil
+    }
+
+    /// Before the request is made again: not with what's left of a body that came from a source that can't be read again, which would look like all of it.
+    func checkBodyIsWhole(consumedStream: Bool) throws(TransferError) {
+        if !hasWholeBody(consumedStream: consumedStream) { throw TransferError(.rewindFailed, "seek callback returned error 2") }
     }
 
     /// `-X`, or what the request is.
@@ -246,12 +259,14 @@ public struct RequestHeadWriter {
                 append("\r\n", to: &head)
             }
         }
+        // (A body that's made on the way may be small, and would wait a second for a server that says nothing.)
+        let unknownByteCount = supplied == nil ? Int.max : 0
         if let custom = options.header("Expect") {
             guard custom.kind == .field else { return }
             HTTPList.forEachElement(of: custom.line.span.bytes.extracting(droppingFirst: custom.nameByteCount &+ 1)) {
                 if $0.equalsIgnoringASCIICase("100-continue") { framing.expectsContinue = true }
             }
-        } else if !omitsExpect, isHTTP1_1, (byteCount ?? .max) > Self.expectThreshold {
+        } else if !omitsExpect, isHTTP1_1, (byteCount ?? unknownByteCount) > Self.expectThreshold {
             append("Expect: 100-continue\r\n", to: &head)
             framing.expectsContinue = true
         }

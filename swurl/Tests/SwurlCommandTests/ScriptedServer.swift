@@ -26,6 +26,12 @@ final class ScriptedServer: Sendable {
         case echoBody
         /// Reads HTTP/2 frames (after the preface's head) up to the end of a request's stream.
         case readStream(UInt32)
+        /// The same up to a WINDOW_UPDATE of a stream's.
+        case readWindowUpdate(UInt32)
+        /// The same up to some DATA of a stream's.
+        case readData(UInt32)
+        /// The same up to a stream's RST_STREAM.
+        case readReset(UInt32)
         /// Sends no more, and reads until the client goes.
         case close
         /// Ends the connection with a reset.
@@ -123,7 +129,11 @@ final class ScriptedServer: Sendable {
                         guard send(bytes[start..<min(start + size, bytes.count)]) else { break }
                     }
                 case .echoBody: readBody(echoing: true)
-                case let .readStream(stream): readStream(stream)
+                // (DATA or HEADERS, with END_STREAM.)
+                case let .readStream(stream): readFrames { $0 < 2 && $1 & 1 != 0 && $2 == stream }
+                case let .readWindowUpdate(stream): readFrames { type, _, number in type == 8 && number == stream }
+                case let .readData(stream): readFrames { type, _, number in type == 0 && number == stream }
+                case let .readReset(stream): readFrames { type, _, number in type == 3 && number == stream }
                 case .close:
                     shutdown(descriptor, SHUT_WR)
                     readToEnd()
@@ -168,7 +178,8 @@ final class ScriptedServer: Sendable {
             }
         }
 
-        private mutating func readStream(_ stream: UInt32) {
+        /// Reads frames up to the first whose type, flags, and stream are what's waited for.
+        private mutating func readFrames(until isLast: (UInt8, UInt8, UInt32) -> Bool) {
             let preface = [UInt8]("SM\r\n\r\n".utf8)
             while true {
                 while received.count - used < 9 { guard receive() else { return } }
@@ -177,8 +188,7 @@ final class ScriptedServer: Sendable {
                 let header = Array(received[used..<used + 9]), size = header[..<3].reduce(0) { $0 << 8 | Int($1) }
                 while received.count - used < 9 + size { guard receive() else { return } }
                 used += 9 + size
-                // (DATA or HEADERS, with END_STREAM.)
-                if header[3] < 2, header[4] & 1 != 0, header[5...].reduce(0, { $0 << 8 | UInt32($1) }) == stream { return }
+                if isLast(header[3], header[4], header[5...].reduce(0) { $0 << 8 | UInt32($1) }) { return }
             }
         }
 

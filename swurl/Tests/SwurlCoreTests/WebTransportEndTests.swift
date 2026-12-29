@@ -13,11 +13,12 @@ import WebTransport
     private typealias Tests = WebTransportTests
     private typealias Step = ScriptedQUICServer.Step
 
-    private static let options: WebTransportClientOptions = {
+    private static var options: WebTransportClientOptions {
         var options = WebTransportClientOptions()
+        options.context = ConnectionContext()
         options.transfer.tls.verifies = false
         return options
-    }()
+    }
 
     private static func connect(_ server: ScriptedQUICServer, _ options: WebTransportClientOptions = options) async throws -> AsyncWebTransport {
         try await AsyncWebTransport.connect(to: "https://127.0.0.1:\(server.port)/", options)
@@ -105,7 +106,7 @@ import WebTransport
             #expect(text.isEmpty && stream.id.rawValue == UInt64(7 + 4 * index))
         }
         // (The server has nothing left to send: it was never without room for good.)
-        try await session.receiveDatagram { _ in }
+        try await session.readDatagram { _ in }
         await session.close()
         _ = server.stop()
     }
@@ -166,8 +167,8 @@ import WebTransport
                 if index == 0 { _ = server.stop() }
             }
             do throws(WebTransportFailure) {
-                while let event = try session.next() {
-                    switch event {
+                while true {
+                    switch try session.next() {
                     case .datagrams: while session.readDatagram({ datagrams.append(String(copying: UTF8Span(validating: $0)!)) }) {}
                     case let .streamOpened(id), let .readable(id):
                         while session.read(from: id, { text += String(copying: UTF8Span(validating: $0)!); return $0.byteCount }) > 0 {}
@@ -188,7 +189,7 @@ import WebTransport
     @Test(.ownThreads(timeLimit: .seconds(30)), arguments: ["close", "stop", "vanish"]) func ownReason(answer: String) async throws {
         let step: Step = answer == "close" ? .close(code: 0) : answer == "stop" ? .stopSending(0, code: 0) : .vanish
         let server = try Tests.server([Tests.accepts, .waitForRequestEnd, step]), session = try await Self.connect(server)
-        async let end = session.waitUntilClosed(), closing: Void = session.close(code: 7, message: "enough")
+        async let end = session.waitUntilClosed(), closing: Void = session.close(code: 7, message: "enough", until: answer == "vanish" ? .in(.milliseconds(50)) : nil)
         do throws(WebTransportFailure) { while true { try await session.sendDatagram(("x" as StaticString).bytes, dropsOldest: true) } } catch {
             #expect({ if case .closed(7, "enough") = error { true } else { false } }(), "sending: \(error)")
         }
@@ -204,7 +205,7 @@ import WebTransport
         let server = try Tests.server([Tests.accepts, .waitForDatagrams(1), .datagram([])]), session = try await Self.connect(server)
         async let end = session.waitUntilClosed()
         try await session.sendDatagram(("go" as StaticString).bytes)
-        await #expect(throws: WebTransportFailure.self) { try await session.receiveDatagram { _ in } }
+        await #expect(throws: WebTransportFailure.self) { try await session.readDatagram { _ in } }
         let reason = await end
         #expect({ if case .violation = reason { true } else { false } }(), "\(reason)")
         _ = server.stop()
@@ -216,9 +217,11 @@ import WebTransport
         do {
             var session = try Self.connectBlocking(server), isTold = false
             if case .datagrams = try session.next() { isTold = true }
-            let event = try session.next(until: Deadline(time: now()))
-            let isNone = event == nil
-            #expect(isTold && isNone)
+            #expect(isTold)
+            do throws(WebTransportFailure) {
+                _ = try session.next(until: Deadline(time: now()))
+                Issue.record("something else")
+            } catch { if case .timedOut = error {} else { Issue.record("\(error)") } }
         }
         _ = server.stop()
     }

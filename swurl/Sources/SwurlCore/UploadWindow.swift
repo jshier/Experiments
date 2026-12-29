@@ -45,6 +45,13 @@ struct UploadWindow: ~Copyable {
         buffer.withFreeCapacity(fill)
     }
 
+    /// The same with what `fill` appends.
+    mutating func fill<E: Error>(_ fill: (inout OutputRawSpan) throws(E) -> Upload.Taken) throws(E) -> Upload.Taken {
+        precondition(isEmpty, "What's there comes first")
+        buffer.reserveCapacity(Self.bufferByteCount)
+        return try buffer.fill(fill)
+    }
+
     /// Forgets everything, and whose it was. The buffer stays for the next request.
     mutating func release() {
         (lent, lentRange) = ([], 0..<0)

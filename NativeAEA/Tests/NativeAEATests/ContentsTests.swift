@@ -102,6 +102,7 @@ private func makeTree(in directory: TemporaryDirectory) throws -> URL {
     @Test(arguments: ["tree-raw.aar", "tree-lzma-256k.aar", "tree-lzfse-1m.aar"])
     func appleArchiveMatchesExtraction(name: String) async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let destination = directory.path("out")
         let archive = try AppleArchiveFile(path: FilePath(Coverage.file(name).path))
         defer { archive.close() }
@@ -118,6 +119,7 @@ private func makeTree(in directory: TemporaryDirectory) throws -> URL {
     @Test(arguments: Coverage.encryptedArchives)
     func encryptedArchiveMatchesExtraction(name: String) async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let destination = directory.path("out")
         let archive = try Coverage.open(name)
         defer { archive.close() }
@@ -141,6 +143,7 @@ private func makeTree(in directory: TemporaryDirectory) throws -> URL {
     ])
     func streamArchiveMatchesExtraction(name: String, arguments: [String]) async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let source = try makeTree(in: directory)
         let file = directory.path(name)
         try ExternalTool.run(bsdtar, arguments + [file.path, "-C", source.path, "Tree"])
@@ -189,6 +192,7 @@ private func makeTree(in directory: TemporaryDirectory) throws -> URL {
 
     @Test func rangesAtEveryBoundaryOfASmallEntry() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let (url, small, large) = try Self.smallArchive(in: directory)
         let archive = try AppleArchiveFile(path: FilePath(url.path))
         defer { archive.close() }
@@ -217,6 +221,7 @@ private func makeTree(in directory: TemporaryDirectory) throws -> URL {
 
     @Test func bodiesSkipAndStop() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let (url, _, _) = try Self.smallArchive(in: directory)
         let archive = try AppleArchiveFile(path: FilePath(url.path))
         defer { archive.close() }
@@ -256,6 +261,7 @@ private func makeTree(in directory: TemporaryDirectory) throws -> URL {
 
     @Test func stopWalkStopsReading() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let source = try makeTree(in: directory)
         let file = directory.path("tree.tar")
         try ExternalTool.run(bsdtar, ["-c", "--format", "ustar", "-f", file.path, "-C", source.path, "Tree"])
@@ -293,6 +299,7 @@ private func makeTree(in directory: TemporaryDirectory) throws -> URL {
 
     @Test func aFlippedByteFailsAuthentication() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         var bytes = try Array(Data(contentsOf: Coverage.file("tree-p0-lzma-1m.aea")))
         bytes[bytes.count - 1000] ^= 0x40
         let url = directory.path("flipped.aea")
@@ -310,6 +317,7 @@ private func makeTree(in directory: TemporaryDirectory) throws -> URL {
 
     @Test func truncationsThrow() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let (url, _, _) = try Self.smallArchive(in: directory)
         let bytes = try Array(Data(contentsOf: url))
         for cut in stride(from: 1, to: bytes.count, by: 997) {
@@ -328,6 +336,7 @@ private func makeTree(in directory: TemporaryDirectory) throws -> URL {
 
     @Test(.systemTools("xar")) func xarMatchesContentsOf() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let source = try makeTree(in: directory)
         let file = directory.path("tree.xar")
         _ = try ExternalTool.run("/usr/bin/xar", ["-c", "-f", file.path, "Tree"], in: source)

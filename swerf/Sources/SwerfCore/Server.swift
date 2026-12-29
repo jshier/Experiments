@@ -132,12 +132,10 @@ package final class Server {
 
     /// - Returns: -1 when there's nobody after all.
     private func accept(_ code: TestFailure.Code) throws(TestFailure) -> Int32 {
-        let descriptor = Darwin.accept(listener, nil, nil)
-        if descriptor < 0 {
+        guard let descriptor = Descriptors.acceptSocket(from: listener) else {
             guard [EAGAIN, EINTR, ECONNABORTED].contains(errno) else { throw .system(code) }
             return -1
         }
-        SocketOptions.setCloseOnExec(descriptor)
         return descriptor
     }
 

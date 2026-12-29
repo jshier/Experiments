@@ -15,7 +15,7 @@ public struct Deadline: Sendable {
 
     /// So long from now: `.in(.seconds(5))`. No time, or less, has passed already.
     public static func `in`(_ duration: Duration) -> Self {
-        Self(after: UInt64(clamping: duration.attoseconds / 1_000_000_000), from: now())
+        Self(after: duration.wholeNanoseconds, from: now())
     }
 
     public var isNone: Bool { time == .max }
@@ -29,4 +29,9 @@ public struct Deadline: Sendable {
         guard current < time else { return 0 }
         return Int32(clamping: (time - current + 999_999) / 1_000_000)
     }
+}
+
+public extension Duration {
+    /// What clocks count, 0 for less than nothing.
+    var wholeNanoseconds: UInt64 { UInt64(clamping: attoseconds / 1_000_000_000) }
 }

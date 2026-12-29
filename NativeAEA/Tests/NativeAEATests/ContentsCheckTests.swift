@@ -64,6 +64,7 @@ import Testing
 
     @Test func xipChecksFollowTheBlocks() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let text = testBytes(200_000, seed: 1, compressible: true)
         let random = testBytes(200_000, seed: 2, compressible: false)
         let content = try Self.cpio([("a.txt", text), ("b.bin", random)], in: directory)
@@ -81,6 +82,7 @@ import Testing
 
     @Test(.enabled(if: hasXZ, "needs Homebrew's xz")) func xipBlocksWithoutAVerifiedCheckAreNotChecked() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let text = testBytes(150_000, seed: 3, compressible: true)
         let content = try Self.cpio([("a.txt", text)], in: directory)
         for (check, expected) in [("none", "noChecksum"), ("sha256", "noChecksum"), ("crc32", "checked"), ("crc64", "checked")] {
@@ -93,6 +95,7 @@ import Testing
 
     @Test func xipContentSHA1OnlyWhenAuthenticating() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let content = try Self.cpio([("a.txt", testBytes(100_000, seed: 4, compressible: true))], in: directory)
         let url = try makeXIP(pbzx(content, blockSize: 65_536), in: directory)
         var bytes = try Array(Data(contentsOf: url))
@@ -142,6 +145,7 @@ import Testing
 
     @Test(.systemTools("compression_tool")) func compressedFileChecksPerFormat() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let data = testBytes(3 << 20 | 77, seed: 5, compressible: true)
         var cases: [(String, URL, String)] = try [
             ("gzip", Self.compressed("g", data, tool: "/usr/bin/gzip", ["-k", "{}"], output: ".gz", in: directory), "checked"),
@@ -230,6 +234,7 @@ import Testing
 
     @Test(.systemTools("aa")) func locationsPointAtHeadersAndData() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let root = directory.path("tree")
         try FileManager.default.createDirectory(at: root.appendingPathComponent("T"), withIntermediateDirectories: true)
         for index in 0..<10 {
@@ -265,6 +270,7 @@ import Testing
 
     @Test(.systemTools("xattr")) func appleDoubleEntriesAreEntries() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let root = directory.path("tree")
         try FileManager.default.createDirectory(at: root.appendingPathComponent("T"), withIntermediateDirectories: true)
         let file = root.appendingPathComponent("T/file")
@@ -284,6 +290,7 @@ import Testing
 
     @Test func clusterNamesWithoutDataAreHardLinks() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let root = directory.path("tree")
         try FileManager.default.createDirectory(at: root.appendingPathComponent("T"), withIntermediateDirectories: true)
         try Data("linked\n".utf8).write(to: root.appendingPathComponent("T/o"))
@@ -307,6 +314,7 @@ import Testing
 
     @Test(.systemTools("xar")) func xarStoredMemberRangesStopAndSkip() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let root = directory.path("tree")
         try FileManager.default.createDirectory(at: root.appendingPathComponent("T"), withIntermediateDirectories: true)
         let data = testBytes(3 << 20 | 5, seed: 9, compressible: false)

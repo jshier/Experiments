@@ -15,7 +15,7 @@ extension Parity {
         // The command line.
         Exception(reason: "other words for a command line that can't be read, with the same exit code",
                   parts: .messages, names: ["-C with -r", "--proto-default, unknown", "--next with a combination that can't be",
-                                            "standard input through a 307", "--anyauth, -T -", "--socks5, GSSAPI", "standard input to a kept connection that dies"]),
+                                            "--socks5, GSSAPI"]),
         Exception(reason: "curl ignores a --connect-to it can't use; here it's a mistake (2)",
                   parts: [.requests, .connections, .output, .messages, .exitCode], names: ["a bad --connect-to"]),
         Exception(reason: "curl asks a proxy whose nonces are always stale until it has read 5,000 fields; swurl ten times",

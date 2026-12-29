@@ -109,7 +109,7 @@ enum LocatedArchive {
 /// it are decoded, MACs, ranges, stops, and locations that aren't this archive's.
 @Suite(.diskLifetimes) struct ContentsAtTests {
     /// Files of every size around 4 KiB and 64 KiB segments and blocks, compressible and not, the last ones small.
-    static let fixture = SharedFixtures.make { directory in
+    static let fixture = TemporaryDirectory.fixture { directory in
         let root = directory.path("tree")
         try FileManager.default.createDirectory(at: root.appendingPathComponent("d/e"), withIntermediateDirectories: true)
         let sizes = [0, 1, 100, 4_095, 4_096, 4_097, 10_000, 65_535, 65_536, 65_537, 150_000, 300_001, 777, 2_000, 1_000]
@@ -154,6 +154,7 @@ enum LocatedArchive {
     @Test(.systemTools("aa"), arguments: ["raw", "lzfse", "lzma"])
     func appleArchivesEqualTheWalk(_ compression: String) async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let archive = try LocatedArchive.aar(AppleArchiveFile(path: FilePath(Self.aar(compression, in: directory).path)))
         defer { archive.close() }
         try await expectSameAsWalk(archive)
@@ -162,6 +163,7 @@ enum LocatedArchive {
     @Test(.systemTools("aa"), arguments: [("none", "16k"), ("lzfse", "16k"), ("lzma", "64k")])
     func encryptedArchivesEqualTheWalk(_ compression: String, _ segment: String) async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let keys = try SharedFixtures.keys.get()
         let url = try makeAEA(Self.aar("raw", in: directory), keys: keys, in: directory, compression: compression, blockSize: segment)
         let archive = try LocatedArchive.aea(AEAArchive(url: url, signingKey: keys.signingKey))
@@ -172,6 +174,7 @@ enum LocatedArchive {
     /// A `pbz` stream in the segments: read by a walk again.
     @Test(.systemTools("aa")) func pbzInsideEncryptedArchivesEqualsTheWalk() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let keys = try SharedFixtures.keys.get()
         let url = try makeAEA(Self.aar("lzfse", in: directory), keys: keys, in: directory, compression: "none", blockSize: "100k")
         let opened = try AEAArchive(url: url, signingKey: keys.signingKey)
@@ -191,6 +194,7 @@ enum LocatedArchive {
                       ("z", "tree.tgz", []), ("J", "tree.txz", [])])
     func tarAndCpioEqualTheWalk(_ flags: String, _ name: String, _ format: [String]) async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let archive = try LocatedArchive.stream(StreamArchive(path: FilePath(Self.tar(flags, name: name, format: format, in: directory).path)))
         defer { archive.close() }
         try await expectSameAsWalk(archive)
@@ -198,6 +202,7 @@ enum LocatedArchive {
 
     @Test func xipEqualsTheWalk() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let files = (0..<12).map { ("f\($0)", testBytes([0, 1, 5_000, 65_536, 70_000, 200_000][$0 % 6], seed: UInt64($0), compressible: $0 % 3 != 0)) }
         let url = try makeXIP(pbzx(ContentsCheckTests.cpio(files, in: directory), blockSize: 65_536), in: directory)
         let opened = try XIPArchive(path: FilePath(url.path), signature: .none)
@@ -219,6 +224,7 @@ enum LocatedArchive {
     @Test(.enabled(if: ContentsCheckTests.hasXZ, "needs Homebrew's xz"))
     func xipBlockChecksFollowTheBlocksGiven() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let files = [("a", testBytes(150_000, seed: 3, compressible: true)), ("b", testBytes(10, seed: 4, compressible: true))]
         let url = try makeXIP(ContentsCheckTests.pbzxWithXZ(ContentsCheckTests.cpio(files, in: directory), blockSize: 65_536, check: "crc64", in: directory), in: directory)
         let archive = try LocatedArchive.xip(XIPArchive(path: FilePath(url.path), signature: .none))
@@ -242,6 +248,7 @@ enum LocatedArchive {
     @Test(.systemTools("aa"), arguments: ["none", "lzfse"])
     func lateEntriesDecodeOnlyTheirSegments(_ compression: String) async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let keys = try SharedFixtures.keys.get()
         let url = try makeAEA(Self.aar("raw", in: directory), keys: keys, in: directory, compression: compression, blockSize: "16k")
         let opened = try AEAArchive(url: url, signingKey: keys.signingKey)
@@ -279,6 +286,7 @@ enum LocatedArchive {
     /// and the consumer's): no decode starts after the stop, whatever was in flight finishes, and nothing more.
     @Test(.systemTools("aa")) func stoppedWalksDecodeAtMostTheirWindow() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let keys = try SharedFixtures.keys.get()
         let url = try makeAEA(Self.aar("raw", in: directory), keys: keys, in: directory, compression: "lzfse", blockSize: "16k")
         let opened = try AEAArchive(url: url, signingKey: keys.signingKey)
@@ -304,6 +312,7 @@ enum LocatedArchive {
 
     @Test(.systemTools("aa")) func pbzArchivesDecodeOnlyTheirBlocks() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let archive = try LocatedArchive.aar(AppleArchiveFile(path: FilePath(Self.aar("lzfse", block: "16k", in: directory).path)))
         defer { archive.close() }
         let walked = try await archive.walk()
@@ -321,6 +330,7 @@ enum LocatedArchive {
     /// check as the walk's with that range.
     @Test(.systemTools("aa")) func rangesAtEveryBoundary() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let keys = try SharedFixtures.keys.get()
         let url = try makeAEA(Self.aar("raw", in: directory), keys: keys, in: directory, compression: "lzfse", blockSize: "16k")
         let archive = try LocatedArchive.aea(AEAArchive(url: url, signingKey: keys.signingKey))
@@ -348,6 +358,7 @@ enum LocatedArchive {
     /// A flipped byte in a segment holding the entry throws the MAC's failure; one in another segment doesn't matter.
     @Test(.systemTools("aa")) func flippedBytesMatterOnlyInTheSegmentsRead() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let keys = try SharedFixtures.keys.get()
         let url = try makeAEA(Self.aar("raw", in: directory), keys: keys, in: directory, compression: "lzfse", blockSize: "16k")
         let original = try AEAArchive(url: url, signingKey: keys.signingKey)
@@ -378,6 +389,7 @@ enum LocatedArchive {
     @Test(.systemTools("aa"), arguments: ["aea", "aar", "tar", "tgz"])
     func stopsAndSkips(_ format: String) async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let keys = try SharedFixtures.keys.get()
         let archive: LocatedArchive = switch format {
         case "aea":
@@ -421,6 +433,7 @@ enum LocatedArchive {
     @Test(.systemTools("aa"), arguments: ["aea", "aar", "pbz", "tar", "tgz"])
     func locationsOutsideTheArchiveThrow(_ format: String) async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let keys = try SharedFixtures.keys.get()
         let archive: LocatedArchive = switch format {
         case "aea":
@@ -466,6 +479,7 @@ enum LocatedArchive {
     @Test(.systemTools("aa"), arguments: ["aea", "pbzaea", "aar", "pbz", "tar", "cpio", "tgz"])
     func archiveOrderEachOnce(_ format: String) async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let archive = try Self.opened(format, in: directory)
         defer { archive.close() }
         let walked = try await archive.walk()
@@ -489,6 +503,7 @@ enum LocatedArchive {
     @Test(.systemTools("aa"), arguments: ["aar", "pbz", "tar", "tgz"])
     func uncheckedRangesAgreeWithTheWalk(_ format: String) async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let archive = try Self.opened(format, in: directory)
         defer { archive.close() }
         let walked = try await archive.walk()
@@ -510,6 +525,7 @@ enum LocatedArchive {
     @Test(.systemTools("aa"), arguments: ["aea", "pbzaea", "aar", "pbz", "tar", "tgz"])
     func entriesWithoutDataEndNoContents(_ format: String) async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let archive = try Self.opened(format, in: directory)
         defer { archive.close() }
         let others = LocatedRecorder()
@@ -537,6 +553,7 @@ enum LocatedArchive {
     @Test(.systemTools("aa"), arguments: ["aea", "pbzaea", "aar", "pbz", "tar", "tgz"])
     func locationsNotTheHeadersThrow(_ format: String) async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let archive = try Self.opened(format, in: directory)
         defer { archive.close() }
         let walked = try await archive.walk()
@@ -559,6 +576,7 @@ enum LocatedArchive {
     /// A newc cpio hard link's name whose data its last name carries has no location of its own: refused, clearly.
     @Test func heldCpioNamesAreRefused() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let archive = try Self.opened("cpio", in: directory)
         defer { archive.close() }
         await #expect {
@@ -573,6 +591,7 @@ enum LocatedArchive {
     /// table, which is read only as far as it needs.
     @Test func hostilePBZTablesCostOnlyWhatsNeeded() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         var bytes = Array("pbz".utf8) + [0x66] + Array(repeating: 0, count: 7) + [0x01]
         for _ in 0..<1_000_000 {
             bytes.append(1, as: Byte8.self, .bigEndian)
@@ -598,6 +617,7 @@ enum LocatedArchive {
     /// XAR: an index that isn't a member's throws, never traps.
     @Test(.systemTools("xar")) func xarIndicesOutOfRangeThrow() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let file = directory.path("tree.xar")
         _ = try ExternalTool.run("/usr/bin/xar", ["-c", "-f", file.path, "tree"], in: Self.fixture.get().deletingLastPathComponent())
         let archive = try XARArchive(path: FilePath(file.path))

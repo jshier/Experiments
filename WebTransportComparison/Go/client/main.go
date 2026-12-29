@@ -48,6 +48,8 @@ func or[T comparable](value, otherwise T) T {
 // All sessions' connections on one socket, as quinn's endpoint has them.
 var transport webtransport.Transport
 
+var fullHandshakes atomic.Int64
+
 func connect(path string) *webtransport.Session {
 	_, s, err := transport.Dial(none, strings.TrimSuffix(*url, "/")+path, nil)
 	if err != nil {
@@ -70,11 +72,18 @@ func main() {
 	}
 	scenario := os.Args[1]
 	must(flag.CommandLine.Parse(os.Args[2:]))
+	// (Without a cache no session is resumed.)
+	var sessions tls.ClientSessionCache
+	if scenario == "setup-resumed" {
+		sessions = tls.NewLRUClientSessionCache(0)
+	}
 	quicTransport := &quic.Transport{Conn: measure.Socket("0.0.0.0:0")}
 	transport = webtransport.Transport{
 		QUICConfig: measure.Config(),
-		// (No session cache, so no resumption.)
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, VerifyConnection: func(state tls.ConnectionState) error {
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ClientSessionCache: sessions, VerifyConnection: func(state tls.ConnectionState) error {
+			if !state.DidResume {
+				fullHandshakes.Add(1)
+			}
 			if sum := sha256.Sum256(state.PeerCertificates[0].Raw); *hash != "" && hex.EncodeToString(sum[:]) != strings.ToLower(*hash) {
 				return errors.New("another certificate")
 			}
@@ -96,7 +105,7 @@ func run(scenario string) {
 	switch scenario {
 	case "echo":
 		check(connect("/echo"))
-	case "setup":
+	case "setup", "setup-resumed":
 		n := or(*count, 200)
 		for range max(1, min(n/10, 20)) {
 			connect("/echo").CloseWithError(0, "")
@@ -110,6 +119,7 @@ func run(scenario string) {
 			s.CloseWithError(0, "")
 		}
 		m.End(name, scenario, n, time.Time{}, trips, -1)
+		fmt.Fprintf(os.Stderr, "full handshakes: %d\n", fullHandshakes.Load())
 	case "datagram-trip":
 		n, b := or(*count, 10_000), or(*size, 32)
 		s := connect("/echo")

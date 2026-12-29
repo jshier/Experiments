@@ -89,8 +89,7 @@ struct AcceptedChainsTests {
     @Test(arguments: ["valid", "valid-any-order", "valid-extra", "leaf-trusted", "self-signed-trusted", "expired", "expired-root", "expired-intermediate", "self-signed", "untrusted-root"])
     func sameVerdict(_ name: String) throws {
         let chain = try Fixture.chain(name), options = try Fixture.options(name)
-        var roots = TrustedRoots()
-        let judge = try roots.judge(for: options)
+        let judge = try SharedTrust().judge(for: options)
         func verdict(_ chain: [[UInt8]], host: String = "www.example.com", at time: Int = Fixture.time) -> TransferErrorCode? {
             refusal { () throws(Connection.CertificateRefusal) in try TrustedRoots.verify(chain, status: nil, host: Array(host.utf8), options, by: judge, unixTime: time) }
         }
@@ -111,8 +110,7 @@ struct AcceptedChainsTests {
     /// A chain that's remembered isn't checked: one no check would let pass does, once it's put there.
     @Test func skipsTheCheck() throws {
         let chain = try Fixture.chain("self-signed"), options = try Fixture.options("self-signed")
-        var roots = TrustedRoots()
-        let judge = try roots.judge(for: options)
+        let judge = try SharedTrust().judge(for: options)
         func verdict() -> TransferErrorCode? {
             refusal { () throws(Connection.CertificateRefusal) in try TrustedRoots.verify(chain, status: nil, host: Fixture.host, options, by: judge, unixTime: Fixture.time) }
         }
@@ -145,9 +143,10 @@ struct AcceptedChainsTests {
     /// With revocation lists every chain is checked each time: a list has times of its own.
     @Test func revocationLists() throws {
         let directory = try TemporaryDirectory(prefix: "swurl"), file = directory.url.appending(path: "lists.pem")
+        defer { directory.remove() }
         try Data(Fixture.revocationList.utf8).write(to: file)
-        let chain = try Fixture.chain("self-signed-trusted")
-        var options = try Fixture.options("self-signed-trusted"), roots = TrustedRoots()
+        let chain = try Fixture.chain("self-signed-trusted"), roots = SharedTrust()
+        var options = try Fixture.options("self-signed-trusted")
         for isListed in [false, true] {
             options.revocationFile = isListed ? Array(file.path(percentEncoded: false).utf8) : nil
             let judge = try roots.judge(for: options)

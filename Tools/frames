@@ -76,7 +76,7 @@ if [[ -z "$trace" ]]; then
     [[ ! -d "$trace" ]] || rm -rf "$trace"
     note "recording $process's signposts for $seconds s…"
     rc=0
-    with_timeout $((seconds + timeout)) xctrace record --instrument os_signpost --output "$trace" \
+    record_trace $((seconds + timeout)) --instrument os_signpost --output "$trace" \
         --time-limit "${seconds}s" --launch -- "$program" "$@" > "$SCRATCH/record.log" 2>&1 < /dev/null || rc=$?
     [[ $rc != 124 ]] || die "xctrace didn't finish within $((seconds + timeout)) s and was stopped ($AUTH_HINT)"
     [[ -d "$trace" ]] || { tail -5 "$SCRATCH/record.log" >&2; die "xctrace record failed ($AUTH_HINT)"; }

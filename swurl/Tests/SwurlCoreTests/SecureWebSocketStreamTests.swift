@@ -61,11 +61,12 @@ private struct TLSServer {
     """
 
     let url: String, program: Program
-    private let directory: TemporaryDirectory
 
     init(_ mode: String, total: Int = 0) throws {
         let programs = try #require(Self.programs)
-        directory = try TemporaryDirectory()
+        // (Read once, before it says that it's ready.)
+        let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let path = directory.url.path(percentEncoded: false)
         _ = try ExternalTool.run(programs.openssl, ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", path + "/key.pem", "-out", path + "/cert.pem", "-days", "2", "-subj", "/CN=localhost"])
         program = try Program(programs.node, ["-e", Self.script, path, mode, String(total)])
@@ -79,12 +80,13 @@ private struct TLSServer {
 
 /// Servers with TLS that do what an honest one rarely does: a stream of HTTP/2 whose window stays shut for a while, and records that aren't any.
 @Suite(.enabled(if: TLSServer.programs != nil, "no node, or no openssl")) struct SecureWebSocketStreamTests {
-    private static let options: WebSocketClientOptions = {
+    private static var options: WebSocketClientOptions {
         var options = WebSocketClientOptions()
+        options.context = ConnectionContext()
         options.transfer.tls.verifies = false
         options.offersHTTP2 = true
         return options
-    }()
+    }
 
     private static let message = [UInt8](repeating: 1, count: 100_000)
 
@@ -130,6 +132,21 @@ private struct TLSServer {
         server.go()
         while notes.lines.count < 2 { loop.turn(&notes) }
         #expect(notes.lines.sorted() == ["all", "drained"])
+    }
+
+    /// Peers of HTTP/2 share what their frames pass through, and take it again when there's something.
+    @Test(.timeLimit(.minutes(1))) func `memory of a loop's peers`() throws {
+        let server = try TLSServer("h2", total: 1_000)
+        var loop = try WebSocketLoop(), notes = Notes(), ids: [WebSocketID] = []
+        for _ in 0..<4 { try ids.append(loop.adopt(WebSocketClient(server.url, Self.options))) }
+        #expect(loop.transitByteCount == 0)
+        for id in ids { loop.sockets.send(Self.message.span.bytes.extracting(first: 1_000), as: .binary, to: id) }
+        loop.turn(until: WebSocketScript.past, &notes)
+        server.go()
+        while notes.lines.count < 4 { loop.turn(&notes) }
+        #expect(notes.lines == ["all", "all", "all", "all"])
+        // One's: records and frames, each way.
+        #expect(loop.transitByteCount <= 4 * 68 << 10)
     }
 
     // MARK: - Records that can't be opened

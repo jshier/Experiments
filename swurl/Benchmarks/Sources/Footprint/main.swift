@@ -5,11 +5,14 @@ import Darwin
 import SwurlCore
 import WebSocketDeflate
 
-// What a connection costs in memory: `mise run footprint` runs every kind, each in a process of its own, and compares with `../footprint.tsv`.
+// What a connection costs in memory, and a message in instructions: `mise run footprint` runs every kind, each in a process of its own, and compares with
+// `../footprint.tsv` and `../work.tsv`.
 //
 //   Footprint KIND COUNT PORT      connections of a kind to an echo server on that port: a line `kind state KB` for each state
 //   Footprint serve                our loop's echo server: prints its port; "footprint N" as a text message has it answer with its KB for each of N
 //   Footprint serve-http3          a server for WebTransport that echoes, likewise
+//   Footprint work                 a server and its client in one loop, on one thread: a line `work SIZE INSTRUCTIONS` for a message there and back,
+//                                  and one for a compressed message to 200 at once, for each of them
 //
 // The number is the process's physical footprint, what the system charges it for, less that after one connection, by connections.
 
@@ -18,14 +21,16 @@ let arguments = CommandLine.arguments, kind = arguments.dropFirst().first ?? ""
 let count = arguments.count > 2 ? Int(arguments[2]) ?? 0 : 0, port = arguments.count > 3 ? arguments[3] : ""
 let small = [UInt8](repeating: 0x61, count: 100), large = [UInt8](repeating: 0x61, count: 1 << 20)
 
-func footprint() -> Int {
+func usage() -> rusage_info_v4 {
     var info = rusage_info_v4()
     withUnsafeMutablePointer(to: &info) {
         // Unsafe: the structure is passed as the versioned one the call takes. Safe: it's told which.
         _ = unsafe UnsafeMutableRawPointer($0).withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { unsafe proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0) }
     }
-    return Int(info.ri_phys_footprint)
+    return info
 }
+
+func footprint() -> Int { Int(usage().ri_phys_footprint) }
 
 // (One thread uses it.)
 nonisolated(unsafe) var baseline = footprint()
@@ -53,6 +58,7 @@ func check(_ isRight: Bool, _ what: String) {
 
 let webSocketOptions = {
     var options = WebSocketClientOptions()
+    options.context = ConnectionContext()
     options.transfer.tls.verifies = false
     // (Each message begins anew, as a server of many would have it.)
     if kind.hasSuffix("-deflate") { options.compression = .withoutHistory }
@@ -61,6 +67,7 @@ let webSocketOptions = {
 
 let webTransportOptions = {
     var options = WebTransportClientOptions()
+    options.context = ConnectionContext()
     options.transfer.tls.verifies = false
     return options
 }()
@@ -85,6 +92,55 @@ struct Echo: WebSocketHandler {
 struct Counter: WebSocketHandler {
     var count = 0
     mutating func didReceive(_: WebSocketMessage, from _: WebSocketID, _: inout WebSocketSet) { count += 1 }
+}
+
+/// The client's end sends one for each that comes back; the server's end is an ``Echo``.
+struct Trips: WebSocketHandler {
+    var client: WebSocketID?, unsent = 0, unreturned = 0
+
+    mutating func didReceive(_ message: WebSocketMessage, from id: WebSocketID, _ sockets: inout WebSocketSet) {
+        if id == client {
+            unreturned -= 1
+            guard unsent > 0 else { return }
+            unsent -= 1
+        }
+        sockets.send(message.bytes, as: message.kind, to: id)
+    }
+}
+
+/// What it costs a server to send all its peers a compressed message, for each: the peers' own work isn't counted.
+func broadcast(to peerCount: Int) throws {
+    var options = WebSocketLoopOptions(), clientOptions = WebSocketClientOptions()
+    (options.compression, clientOptions.compression) = (.withoutHistory, .withoutHistory)
+    var server = try WebSocketLoop(options), clients = try WebSocketLoop(), received = Counter()
+    let address = try "ws://127.0.0.1:\(server.listen(on: .loopback(v6: false, port: 0)))/", mailbox = server.mailbox, offer = clientOptions
+    for _ in 0..<peerCount {
+        let handover = Handover()
+        Task.detached {
+            handover.client = try? WebSocketClient(address, offer)
+            mailbox.stop()
+        }
+        server.run(&received)
+        check(handover.client != nil, "no connection")
+        _ = clients.adopt(handover.client.take()!)
+    }
+    // (As such messages are: 1 KB of JSON, a third of it once it's compressed.)
+    let message = "[" + (0..<16).map { "{\"symbol\":\"S\($0 * 7_919 % 1_000)\",\"price\":\($0 * 104_729 % 100_000),\"size\":\($0 * 31 % 97),\"time\":\(1_700_000_000 + $0)}" }.joined(separator: ",") + "]"
+    var rounds: [UInt64] = []
+    for _ in 0..<101 {
+        received.count = 0
+        let before = usage().ri_instructions
+        server.sockets.sendToAll(message)
+        server.turn(until: Deadline(time: 1), &received)
+        rounds.append((usage().ri_instructions - before) / UInt64(peerCount))
+        while received.count < peerCount { clients.turn(&received) }
+    }
+    print("work\tbroadcast\t\(rounds.sorted()[rounds.count / 2])")
+}
+
+/// A client made by one thread for another, which looks once it's told.
+final class Handover: @unchecked Sendable {
+    var client: WebSocketClient?
 }
 
 final class Blocking {
@@ -134,6 +190,32 @@ case "serve":
     var loop = try WebSocketLoop(options), echo = Echo()
     try print(loop.listen(on: .loopback(v6: false, port: 0)))
     loop.run(&echo)
+
+case "work":
+    var loop = try WebSocketLoop(), trips = Trips()
+    let address = try "ws://127.0.0.1:\(loop.listen(on: .loopback(v6: false, port: 0)))/", mailbox = loop.mailbox, handover = Handover()
+    Task.detached {
+        handover.client = try? WebSocketClient(address)
+        mailbox.stop()
+    }
+    loop.run(&trips)
+    check(handover.client != nil, "no connection")
+    trips.client = loop.adopt(handover.client.take()!)
+    for (name, size, tripCount) in [("16 B", 16, 400_000), ("1 KB", 1 << 10, 200_000)] {
+        let message = [UInt8](repeating: 0x61, count: size)
+        // The one in the middle of several: a few percent more or less are the kernel's, by how many messages it takes at once.
+        var rounds: [UInt64] = []
+        for _ in 0..<15 {
+            (trips.unsent, trips.unreturned) = (tripCount - 64, tripCount)
+            let before = usage().ri_instructions
+            for _ in 0..<64 { loop.sockets.send(message.span.bytes, as: .binary, to: trips.client!) }
+            while trips.unreturned > 0 { loop.turn(&trips) }
+            rounds.append((usage().ri_instructions - before) / UInt64(tripCount))
+            check(loop.sockets.count == 2, "a connection ended")
+        }
+        print("work\t\(name)\t\(rounds.sorted()[rounds.count / 2])")
+    }
+    try broadcast(to: 200)
 
 case "serve-http3":
     typealias Step = ScriptedQUICServer.Step

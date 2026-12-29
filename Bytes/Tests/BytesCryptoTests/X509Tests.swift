@@ -63,7 +63,8 @@ let xcodeArchiveChainPEM: String? = {
 /// Certificates OpenSSL makes in a temporary directory: an ECDSA chain (P-384 root, P-256 intermediate and leaf),
 /// an RSA leaf, and an RSA self-signed certificate, with the extensions the parser decodes.
 struct GeneratedCertificates {
-    let directory: URL
+    let folder: TemporaryDirectory
+    var directory: URL { folder.url }
     /// Name → PEM file.
     var files: [String: URL] = [:]
 
@@ -91,10 +92,11 @@ struct GeneratedCertificates {
     """
 
     init?() {
-        guard let openssl = opensslPath else { return nil }
-        directory = FileManager.default.temporaryDirectory.appendingPathComponent("bytes-x509-\(UUID().uuidString)")
-        guard (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil,
-              (try? Self.config.write(to: directory.appendingPathComponent("openssl.cnf"), atomically: true, encoding: .utf8)) != nil else { return nil }
+        guard let openssl = opensslPath, let folder = try? TemporaryDirectory(prefix: "bytes-x509") else { return nil }
+        self.folder = folder
+        var isMade = false
+        defer { if !isMade { folder.remove() } }
+        guard (try? Self.config.write(to: directory.appendingPathComponent("openssl.cnf"), atomically: true, encoding: .utf8)) != nil else { return nil }
         let steps: [[String]] = [
             ["ecparam", "-name", "secp384r1", "-genkey", "-noout", "-out", "root.key"],
             ["req", "-x509", "-new", "-key", "root.key", "-utf8", "-subj", "/C=US/O=Bytes Tests/CN=Bytes Tëst Root ✓", "-sha384",
@@ -130,6 +132,7 @@ struct GeneratedCertificates {
         for name in ["root", "intermediate", "leaf", "rsa-leaf", "rsa-root", "pss-leaf", "pss-root"] {
             files[name] = directory.appendingPathComponent("\(name).pem")
         }
+        isMade = true
     }
 
     func der(_ name: String) throws -> [UInt8] {
@@ -137,7 +140,7 @@ struct GeneratedCertificates {
         return try #require(try X509Certificate.decodePEM(text).first)
     }
 
-    func remove() { try? FileManager.default.removeItem(at: directory) }
+    func remove() { folder.remove() }
 }
 
 /// OpenSSL's view of a certificate, from its `x509` subcommand's output.

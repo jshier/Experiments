@@ -152,7 +152,7 @@ public final class SocketReadiness: Sendable {
                     return nil
                 }
                 if let outcome { return unsafe continuation.resume(returning: outcome) }
-                if !deadline.isNone { poller.look(at: deadline.time) }
+                if !deadline.isNone { poller.look(at: deadline.time, for: self) }
             }
         } onCancel: {
             // (Which of several tasks isn't known: the others are told that they may try, and wait again.)
@@ -205,7 +205,7 @@ public final class SocketReadiness: Sendable {
             state.callTime = time
             return true
         }
-        if isNew { poller.look(at: time) }
+        if isNew { poller.look(at: time, for: self) }
     }
 
     // MARK: - Events
@@ -260,18 +260,34 @@ package final class SocketPoller: Sendable {
     private struct State {
         /// Each descriptor's.
         var watched: [SocketReadiness?] = []
-        /// When deadlines are looked at next.
-        var nextLook = UInt64.max
+        /// When each one's deadlines are looked at next.
+        var due = DueTimes()
+
+        func isWatched(_ readiness: SocketReadiness) -> Bool { Int(readiness.descriptor) < watched.count && watched[Int(readiness.descriptor)] === readiness }
     }
 
     fileprivate let nextIdentifier = Atomic<UInt>(0)
     private let state = Mutex(State())
     /// -1 until somebody needs it, and as long as there's none to be had.
     private let queue = Atomic<Int32>(-1)
+    /// The thread that waits, once there is one.
+    private let thread = Atomic<UInt>(0)
     private let makeQueue: @Sendable () -> Int32
+    private let clock: @Sendable () -> UInt64
 
-    /// - Parameter makeQueue: What `kqueue` does, for a test of what happens when it can't.
-    package init(makingQueue makeQueue: @escaping @Sendable () -> Int32 = { kqueue() }) { self.makeQueue = makeQueue }
+    /// - Parameters:
+    ///   - makeQueue: What `kqueue` does, for a test of what happens when it can't.
+    ///   - clock: What the time is, for a test that sets it, and then calls ``lookAgain()``.
+    package init(makingQueue makeQueue: @escaping @Sendable () -> Int32 = { kqueue() }, clock: @escaping @Sendable () -> UInt64 = now) {
+        self.makeQueue = makeQueue
+        self.clock = clock
+    }
+
+    /// How many descriptors have a time to be looked at.
+    package var dueCount: Int { state.withLock { $0.due.count } }
+
+    /// Has the thread ask what time it is.
+    package func lookAgain() { _ = change(0, EVFILT_USER, 0, 0, UInt32(NOTE_TRIGGER)) }
 
     /// Makes the queue and its thread, if there aren't any.
     ///
@@ -299,6 +315,8 @@ package final class SocketPoller: Sendable {
         state.withLock { state in
             if index >= state.watched.count { state.watched.append(contentsOf: repeatElement(nil, count: max(index + 1 - state.watched.count, state.watched.count))) }
             state.watched[index] = readiness
+            // (Of a former owner that never said it was over.)
+            state.due.remove(readiness.descriptor)
         }
         // Once for each arrival (`EV_CLEAR`), so that nothing need be asked for again.
         if change(UInt(index), EVFILT_READ, EV_ADD | EV_CLEAR, readiness.identifier) { return true }
@@ -313,22 +331,23 @@ package final class SocketPoller: Sendable {
     fileprivate func remove(_ readiness: SocketReadiness) {
         let isWatched = state.withLock { state in
             let index = Int(readiness.descriptor)
-            guard index < state.watched.count, state.watched[index] === readiness else { return false }
+            guard state.isWatched(readiness) else { return false }
             state.watched[index] = nil
+            state.due.remove(readiness.descriptor)
             return true
         }
         if isWatched { _ = change(UInt(readiness.descriptor), EVFILT_READ, EV_DELETE) }
     }
 
-    /// Has the thread look at deadlines at `time` at the latest.
-    fileprivate func look(at time: UInt64) {
-        let isSooner = state.withLock { state in
-            guard time < state.nextLook else { return false }
-            state.nextLook = time
-            return true
-        }
-        if isSooner { _ = change(0, EVFILT_USER, 0, 0, UInt32(NOTE_TRIGGER)) }
+    /// Has the thread look at one's deadlines at `time` at the latest.
+    fileprivate func look(at time: UInt64, for readiness: SocketReadiness) {
+        // (One that's over has told everybody.)
+        let isSooner = state.withLock { state in state.isWatched(readiness) && state.due.look(at: time, for: readiness.descriptor) }
+        // (The thread itself looks before it waits.)
+        if isSooner, Self.currentThread != thread.load(ordering: .relaxed) { lookAgain() }
     }
+
+    private static var currentThread: UInt { unsafe UInt(bitPattern: pthread_self()) }
 
     private func change(_ identifier: UInt, _ filter: Int32, _ flags: Int32, _ data: UInt = 0, _ filterFlags: UInt32 = 0) -> Bool {
         Self.change(queue.load(ordering: .relaxed), identifier, filter, flags, data, filterFlags)
@@ -346,10 +365,11 @@ package final class SocketPoller: Sendable {
     }
 
     private func run(_ queue: Int32) {
-        var events = unsafe Array(repeating: Self.event(0, 0, 0, 0, 0), count: 256)
+        thread.store(Self.currentThread, ordering: .relaxed)
+        var events = unsafe Array(repeating: Self.event(0, 0, 0, 0, 0), count: 256), late: [SocketReadiness] = []
         while true {
-            let next = state.withLock { $0.nextLook }
-            let current = now(), left = next > current ? min(next - current, 86400 * 1_000_000_000) : 0
+            let next = state.withLock { $0.due.next }
+            let current = clock(), left = next > current ? min(next - current, 86400 * 1_000_000_000) : 0
             var time = timespec(tv_sec: Int(left / 1_000_000_000), tv_nsec: Int(left % 1_000_000_000))
             // Unsafe: `kevent` writes as many events as it's told there's room for, and reads the time. Safe: both stay for the call.
             let count = events.withUnsafeMutableBufferPointer { events in
@@ -363,19 +383,21 @@ package final class SocketPoller: Sendable {
                 guard let watched, unsafe watched.identifier == UInt(bitPattern: event.udata) else { continue }
                 if filter == EVFILT_READ { unsafe watched.readable(hasEnded: event.flags & UInt16(EV_EOF) != 0) } else { watched.writable() }
             }
-            if now() >= next { expire() }
+            expire(&late)
         }
     }
 
-    private func expire() {
-        // (Set first: a wait that begins from now on asks for its own.)
-        let watched = state.withLock { state in
-            state.nextLook = .max
-            return state.watched
+    /// Asks those whose time has come, and only those.
+    ///
+    /// - Parameter late: Room for them, empty before and after.
+    private func expire(_ late: inout [SocketReadiness]) {
+        guard state.withLock({ $0.due.next }) != .max else { return }
+        let time = clock()
+        // All are taken out first, and asked then: a time that one of them wants from now on, by itself or by its call, is a new one, and waits for the next turn.
+        state.withLock { state in
+            while let descriptor = state.due.takeFirst(at: time) { if let watched = state.watched[Int(descriptor)] { late.append(watched) } }
         }
-        var next = UInt64.max
-        let time = now()
-        for readiness in watched { if let readiness { next = min(next, readiness.expire(at: time)) } }
-        if next != .max { look(at: next) }
+        for readiness in late { look(at: readiness.expire(at: time), for: readiness) }
+        late.removeAll(keepingCapacity: true)
     }
 }

@@ -36,8 +36,3 @@ func contents(of path: [UInt8], maximumByteCount: Int = 64 << 20) -> [UInt8]? {
         return nil
     }
 }
-
-func errorText(_ code: Int32) -> String {
-    // Unsafe: C's text for the code. Safe: it always has one, copied before another call could change it.
-    unsafe String(cString: strerror(code))
-}

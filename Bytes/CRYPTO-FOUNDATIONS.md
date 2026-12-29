@@ -3335,8 +3335,10 @@ own, and also has a TLS 1.2 client. Three things it does have conditions worth k
 - **A client certificate** (`TLSClientIdentity`: a chain and its private key) is sent only if the server asks during the
   handshake. A request after the handshake is not offered.
 - **Resumption** (`TLSSessionTicket`) goes on from an earlier connection to the same server without a certificate, so
-  it is only as trustworthy as the check made on the first one. Use a ticket once. What it protects differs by version,
-  as below.
+  it is only as trustworthy as the check made on the first one. A certificate that has expired or been revoked since
+  goes unnoticed, so verify the ticket's `certificateChain` again before offering it, with the time, trust store, and
+  revocation lists of now. Where the server's stapled response decides, do not resume, because a resumed connection
+  brings none. Use a ticket once. What it protects differs by version, as below.
 - **Early data** (0-RTT) is TLS 1.3 only, and is sent only if you ask for it. It can be replayed by whoever records it,
   so it is for requests that are harmless to repeat, and whoever later learns the ticket's key can read it.
 <!-- src: BytesTLS/TLSClientIdentity.swift doc comment; TLSSessionTicket.swift doc comment; TLSEarlyData.swift header comment; TLSClientHandshake.swift requestsTickets, offersEarlyData; TLS12ClientConnection.swift -->

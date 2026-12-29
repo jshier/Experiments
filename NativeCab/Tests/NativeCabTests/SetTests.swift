@@ -27,6 +27,7 @@ import Testing
     @Test func fromEachMember() async throws {
         for folder in [TestCabinet.Folder.lzx(Self.data[0], windowBits: 17), .stored(Self.data[0]), .quantum(Self.data[0], windowBits: 12)] {
             let cabinet = Self.cabinet(folder), place = try Workplace()
+            defer { place.remove() }
             for (name, bytes) in zip(Self.names, cabinet.set(cuts: Self.cuts, names: Self.names)) {
                 try place.write(bytes, as: name)
             }
@@ -43,6 +44,7 @@ import Testing
         let data = Samples.data(40000, seed: 9)
         let cabinet = TestCabinet(.msZip(data), files: [("a", 100), ("b", 39900)])
         let place = try Workplace()
+        defer { place.remove() }
         for block in 0..<2 {
             let count = cabinet.folders[0].blocks[block].packed.count
             for byte in [0, 1, 2, 3, 4, 5, count / 2, count - 1] where block > 0 || byte > 0 {
@@ -72,6 +74,7 @@ import Testing
         ]
         for (replacement, problem) in replacements {
             let place = try Workplace()
+            defer { place.remove() }
             for (index, bytes) in set.enumerated() {
                 guard let bytes = index == 1 ? replacement : bytes else { continue }
                 try place.write(bytes, as: Self.names[index])
@@ -102,6 +105,7 @@ import Testing
             own.set(cuts: [.init(folder: 1, block: 0), .init(folder: 2, block: 0)], names: names)[1],
         ] {
             let place = try Workplace()
+            defer { place.remove() }
             for (name, bytes) in zip(names, [set[0], middle, set[2]]) {
                 try place.write(bytes, as: name)
             }
@@ -138,6 +142,7 @@ import Testing
             (cabinet.set(cuts: [.init(folder: 1, block: 0)], names: ["0.cab", "2.cab"])[1], .damagedCabinet("2.cab", "It doesn't name '1.cab' as its neighbour.", "")),
         ] as [([UInt8]?, CabinetError)] {
             let place = try Workplace()
+            defer { place.remove() }
             try place.write(set[0], as: "1.cab")
             if let second { try place.write(second, as: "2.cab") }
             let (tree, failures) = try await place.extract(place.path("1.cab"))
@@ -157,6 +162,7 @@ import Testing
             var cabinet = TestCabinet(.stored(data), files: [("a", 1000)])
             cabinet.files[0].folderField = field
             let place = try Workplace()
+            defer { place.remove() }
             let (_, failures) = try await place.extract(place.write(cabinet.bytes()))
             #expect(failures.map(\.error) == [.invalidHeader(error)])
         }
@@ -164,6 +170,7 @@ import Testing
         var cabinet = TestCabinet(.stored(data), files: [("a", 1000), ("b", 0)])
         cabinet.files[0].folderField = 0xFFFE
         let place = try Workplace()
+        defer { place.remove() }
         #expect(try await place.extract(place.write(cabinet.bytes())).failures.isEmpty)
         cabinet.files[0].size = 2000
         let (_, failures) = try await place.extract(place.write(cabinet.bytes()))
@@ -228,6 +235,7 @@ import Testing
             (String(decoding: file.name, as: UTF8.self), Array(data[file.folder][file.offset..<(file.offset + file.size)]))
         })
         let place = try Workplace()
+        defer { place.remove() }
         var reported = 0, harmless = 0, own = 0
         /// Whether anything is said of the set as it is, and the files that are wrong without its being said of them.
         func check(_ opened: String) async throws -> (reported: Bool, wrong: Set<String>) {
@@ -278,6 +286,7 @@ import Testing
         let cabinet = Self.cabinet(.stored(Self.data[0]))
         // Named in another case than the files are.
         let place = try Workplace()
+        defer { place.remove() }
         for (name, bytes) in zip(["SET1.CAB", "Set2.cab"], cabinet.set(cuts: [.init(block: 1)], names: ["set1.cab", "SET2.cab"])) {
             try place.write(bytes, as: name)
         }
@@ -322,6 +331,7 @@ import Testing
     @Test func programs() async throws {
         let cabinet = Self.cabinet(.msZip(Self.data[0])), bytes = cabinet.bytes()
         let place = try Workplace()
+        defer { place.remove() }
         for program in [
             Self.program(resource: bytes), Self.program(name: "cabinet", resource: bytes, overlay: [1, 2, 3], wide: true),
             Self.program(resource: nil, overlay: bytes), Self.program(name: "OTHER", resource: [1], overlay: bytes),

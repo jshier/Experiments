@@ -23,9 +23,9 @@
 # benchmark target of the package is shown as "TARGET: NAME", so the targets' rows stay apart.
 #
 # Read from the saved results.json files, without building the package: .benchmarkBaselines/TARGET/BASELINE/ of every
-# target that has the baseline, a target since removed from the package included. The values are the ones `baseline read
-# --format markdown` prints: 3 to 4 significant digits. For checks finer than that, read the histograms in the
-# baseline's results.json (before Tools/slim-baselines).
+# target that has the baseline, a target since removed from the package included. Four significant digits, the
+# change from the exact values (`baseline read` rounds to whole K or M: two digits of 16.4 M cycles). The histograms themselves
+# keep three digits: 0.1%.
 #
 # Save baselines with: swift package --disable-sandbox benchmark baseline update NAME [--filter …] --no-progress
 #
@@ -92,12 +92,12 @@ for baseline in "${baselines[@]}"; do
     index=$((index + 1))
 done
 
-METRIC="$metric" FILTER="$filter" PERCENTILE="$percentile" COUNT="${#baselines[@]}" NAMES="${baselines[*]}" PIVOT="$pivot" perl -MPOSIX=ceil -e '
+METRIC="$metric" FILTER="$filter" PERCENTILE="$percentile" COUNT="${#baselines[@]}" NAMES="${baselines[*]}" PIVOT="$pivot" perl -MPOSIX=ceil,floor -e '
     my %scale = (K => 1e3, M => 1e6, G => 1e9, T => 1e12, P => 1e15,
                  ns => 1e-3, "μs" => 1, us => 1, ms => 1e3, s => 1e6, ks => 1e9, Ms => 1e12);
     # What follows is package-benchmark (BenchmarkMetric.description and useScalingFactor, BenchmarkResult.scale and
     # normalize, Statistics.percentiles) and hdrhistogram-swift (valueAtPercentile), so that each value is the one that
-    # `baseline read` prints. A metric missing here was added since: its own name is shown.
+    # `baseline read` prints, but not rounded. A metric missing here was added since: its own name is shown.
     my %description = (
         cpuUser => "Time (user CPU)", cpuSystem => "Time (system CPU)", cpuTotal => "Time (total CPU)",
         wallClock => "Time (wall clock)", throughput => "Throughput (# / s)",
@@ -121,9 +121,6 @@ METRIC="$metric" FILTER="$filter" PERCENTILE="$percentile" COUNT="${#baselines[@
     my %power = (nanoseconds => 0, microseconds => 3, milliseconds => 6, seconds => 9, kiloseconds => 12, megaseconds => 15);
     my @timeUnit = ("ns", "μs", "ms", "s", "ks", "Ms");
     my @countUnit = ("#", "K", "M", "G", "T", "P");
-    # A product as a double, as Swift computes it (Perl would keep an exact integer), and rounding to nearest even.
-    my $double = sub { unpack "d", pack "d", $_[0] };
-    my $divided = sub { my ($v, $power) = @_; sprintf "%.0f", $double->($v * 1000) / 10 ** $power / 1000 };
     my $below = sub { unpack "d", pack "Q", unpack("Q", pack "d", $_[0]) - 1 };
     my $wanted = substr $ENV{PERCENTILE}, 1;
     # The value at a percentile of a histogram with 2^$half counts to a bucket, the first in steps of 2^$unit.
@@ -178,9 +175,9 @@ METRIC="$metric" FILTER="$filter" PERCENTILE="$percentile" COUNT="${#baselines[@
             while ($row =~ s/\s*\((K|M|G|T|P|ns|μs|us|ms|s|ks|Ms)\)$//) { $factor *= $scale{$1} }
             next unless $row =~ /$ENV{METRIC}/;
             my $v = length $saved ? $saved : $valueAt->($larger eq "true" ? 100 - $wanted : $wanted, @histogram);
-            $v = $divided->($v, $power);
-            $v = $divided->($v, $remaining) if $remaining > 0;
-            push @rows, [$target, $bench, $name, $row, $v * $factor];
+            # (Exact: what `baseline read` prints is rounded to whole K or M, and 16.4 M cycles against 15.6 M would be 16 and 16.)
+            $v = $v * $factor / 10 ** ($power + $remaining);
+            push @rows, [$target, $bench, $name, $row, $v];
         }
         for (sort { $a->[0] cmp $b->[0] || $a->[1] cmp $b->[1] || $a->[2] cmp $b->[2] } @rows) {
             my ($target, $bench, undef, $row, $v) = @$_;
@@ -192,7 +189,17 @@ METRIC="$metric" FILTER="$filter" PERCENTILE="$percentile" COUNT="${#baselines[@
     }
     # The benchmark as shown: its name, or "TARGET: NAME" when targets share the name.
     my %shown = map { my ($t, $bench, $name) = split /\t/; ($_ => (keys %{$targets{$bench}} > 1 ? "$t: $bench" : $bench) . "\t$name") } @order;
-    my $format = sub { my $v = shift; defined $v ? ($v == int($v) ? int($v) : sprintf("%.4g", $v)) : "-" };
+    # Four significant digits, written out.
+    my $format = sub {
+        my $v = shift;
+        return "-" unless defined $v;
+        return 0 if $v == 0;
+        my $digits = 3 - floor(log(abs $v) / log 10);
+        return sprintf("%.0f", sprintf("%.0f", $v * 10 ** $digits) / 10 ** $digits) if $digits <= 0;
+        my $shown = sprintf("%.*f", $digits, $v);
+        $shown =~ s{\.?0+$}{};
+        return $shown;
+    };
     if (length $ENV{PIVOT}) {
         # "ROW: IMPLEMENTATION" names: one line per row and metric, a column per implementation.
         my (%cell, @rows, %rowSeen, @implementations, %implementationSeen);
@@ -230,5 +237,5 @@ METRIC="$metric" FILTER="$filter" PERCENTILE="$percentile" COUNT="${#baselines[@
     for my $key (sort { $shown{$a} cmp $shown{$b} } @order) {
         my @v = map { $value{$key}[$_] } 0 .. $ENV{COUNT} - 1;
         my $change = (@v > 1 && defined $v[0] && defined $v[-1] && $v[0] != 0) ? sprintf("%+.1f%%", 100 * ($v[-1] / $v[0] - 1)) : "-";
-        print join("\t", $shown{$key}, (map { defined $_ ? ($_ == int($_) ? int($_) : sprintf("%.4g", $_)) : "-" } @v), $change), "\n";
+        print join("\t", $shown{$key}, (map { $format->($_) } @v), $change), "\n";
     }' "$SCRATCH"

@@ -368,6 +368,8 @@ extension Parity {
         Parity("Expect in HTTP/1.0", "-sS -0 -T f {0}/x", files: ["f": huge]),
         Parity("Expect refused with 417", "-sS --expect100-timeout 60 -T f {0}/x", [[.readHead, .send(http("417 No")), .readRequest, .send(http())], answer(http())], files: ["f": huge]),
         Parity("Expect refused with 417 and a close", "-sS --expect100-timeout 60 -T f {0}/x", [[.readHead, .send(http("417 No", "Connection: close")), .close], answer(http())], files: ["f": huge]),
+        Parity("Expect refused with 417 after all of standard input", "-sS --expect100-timeout 0.01 -T - {0}/x", [[.readHead, .readBody, .send(http("417 No"))], answer(http())], input: large, quirks: [.unreadBody]),
+        Parity("Expect refused with 417 after some of standard input", "-sS --expect100-timeout 0.01 -T - {0}/x", [[.readHead, .read(1000), .send(http("417 No")), .waitForClose], answer(http())], input: huge, quirks: [.unreadBody]),
         Parity("Expect refused with 413", "-sS --expect100-timeout 60 -w %{http_code} -T f {0}/x", [[.readHead, .send(http("413 Large"))]], files: ["f": huge]),
         Parity("Expect refused with 413, then another", "-sS --expect100-timeout 60 -T f {0}/x {0}/y", [[.readHead, .send(http("413 Large"))], answer(http())], files: ["f": huge]),
         Parity("Expect answered with 200 at once", "-sS -T f {0}/x", [[.readHead, .send(http()), .readBody]], files: ["f": huge], quirks: [.unreadBody]),

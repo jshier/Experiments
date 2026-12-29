@@ -4,6 +4,18 @@ import Testing
 
 /// Copies into spans and output spans, output spans over arrays, and `ByteBuffer`.
 @Suite struct BufferTests {
+    /// Memory that's malloc's counts whole. A large buffer's counts as far as it was used, by pages.
+    @Test func heldByteCount() {
+        var small = ByteBuffer(capacity: 256 << 10), large = ByteBuffer(capacity: 1 << 20)
+        #expect(ByteBuffer(capacity: 0).heldByteCount == 0 && small.heldByteCount == 256 << 10 && large.heldByteCount == 0)
+        small.append(copying: ([1] as [UInt8]).span.bytes)
+        large.append(copying: ([1] as [UInt8]).span.bytes)
+        #expect(small.heldByteCount == 256 << 10 && large.heldByteCount > 0 && large.heldByteCount <= 64 << 10)
+        large.append(copying: [UInt8](repeating: 2, count: 500_000).span.bytes)
+        large.removeAll()
+        #expect((500_001...500_000 + 64 << 10).contains(large.heldByteCount) && large.heldByteCount.isMultiple(of: 4 << 10))
+    }
+
     /// Every length the inline copies distinguish (0, 1–3, 4–7, 8–16, 17–32, 33–64) and the `memmove` path.
     static let lengths = [0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 200, 4_096]
 

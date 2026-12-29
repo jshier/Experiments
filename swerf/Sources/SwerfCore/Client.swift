@@ -1,3 +1,4 @@
+internal import Bytes
 internal import BytesSockets
 internal import Darwin
 
@@ -155,7 +156,7 @@ package final class Client {
         case .accessDenied: throw TestFailure(.accessDenied)
         case .serverError:
             let failure = try control.readFailure()
-            test.tell(.error("SERVER ERROR - \(failure.message)\(failure.systemError > 0 ? ", errno: \(TestFailure.describe(failure.systemError))" : "")"))
+            test.tell(.error("SERVER ERROR - \(failure.message)\(failure.systemError > 0 ? ", errno: \(String(systemError: failure.systemError))" : "")"))
             throw failure
         case .done, .end, .clientTerminates, .idle: break
         }

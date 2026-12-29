@@ -36,6 +36,16 @@ struct Fixture: Sendable {
 
 /// The texts, always the same: from seeds.
 enum Texts {
+    /// An object with names, short strings, numbers, and words, of about as many bytes.
+    static func records(byteCount: Int) -> [UInt8] {
+        var text = "{\"id\":12345,\"name\":\"Ada Lovelace\"", index = 0
+        while text.utf8.count < byteCount - 30 {
+            text += ",\"k\(index)\":[\"v\(index * 7919 % 1000)\",\(index * 31),true]"
+            index += 1
+        }
+        return Array((text + "}").utf8)
+    }
+
     /// What iperf3's server tells its client at the end of a test: about 300 bytes, the module's usual message.
     static let small = """
     {"cpu_util_total":12.034517,"cpu_util_user":0.918273,"cpu_util_system":11.116244,"sender_has_retransmits":1,"congestion_used":"cubic",\
@@ -211,6 +221,13 @@ func walk(_ view: borrowing JSONView) -> Double {
 /// (Functions, not the closures themselves: a view can't depend on a variable that's captured.)
 func walk(_ text: RawSpan, with reader: inout JSONReader) -> Double { walk(try! reader.read(text)) }
 
+func find(_ text: RawSpan, with reader: inout JSONReader) { blackHole(try! reader.read(text).kind) }
+
+/// Takes any value, checked, and keeps nothing.
+struct Nothing: JSONReadable {
+    static func read(from scanner: inout JSONScanner) -> Nothing? { scanner.skipValue() ? Nothing() : nil }
+}
+
 private let lineFeed: [UInt8] = [0x0A]
 
 func walk(lines count: Int, from stream: inout JSONStream) -> Double {
@@ -316,6 +333,23 @@ let benchmarks: @Sendable () -> Void = {
             pieces.value.write(to: &output)
             precondition(output == lazy.value.value.json(), "\(label): the pieces are another text")
         })
+    }
+    // Small texts, 256 KB of each: found by a reader that's kept, and gone past, as a type does with a member it doesn't have. (Texts of 256 bytes and more are read another way.)
+    for count in [80, 120, 250, 280, 600, 1000] {
+        let lazy = Lazy { Texts.records(byteCount: count) }
+        Benchmark("Find \(count) B: BytesJSON", configuration: timed, closure: { (benchmark: Benchmark) in
+            let text = lazy.value, repetitions = 262_144 / count
+            var reader = JSONReader()
+            for _ in benchmark.scaledIterations {
+                for _ in 0..<repetitions { find(text.span.bytes, with: &reader) }
+            }
+        }, setup: { _ = lazy.value })
+        Benchmark("Go past \(count) B: BytesJSON", configuration: timed, closure: { (benchmark: Benchmark) in
+            let text = lazy.value, repetitions = 262_144 / count
+            for _ in benchmark.scaledIterations {
+                for _ in 0..<repetitions { blackHole(try! Nothing(json: text.span.bytes)) }
+            }
+        }, setup: { _ = lazy.value })
     }
     // What a message costs in allocations: its arrays, each once at its size, the two stacks they are read on, and strings past 15 bytes. Growing arrays an
     // element at a time took more for each. (No spaces in the names: ordo-one/benchmark#373.)

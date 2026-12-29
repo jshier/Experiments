@@ -41,7 +41,7 @@ public import Bytes
 ///
 /// The decode loop is libdeflate's design: packed table entries holding a length's base and extra-bit count
 /// and flags tested one bit at a time, the next entry looked up before the current symbol is finished, up to
-/// three literals per refill, and matches copied 16 bytes at a time with an overrun. It runs while at least
+/// three entries of literals per refill, and matches copied 16 bytes at a time with an overrun. It runs while at least
 /// 32 bytes of input remain, and room for a match, so its bit buffer, stores, and copies need no checks;
 /// within 32 bytes of the end a careful loop (on ``BitBuffer``) decodes one symbol at a time, and stops at
 /// the start of a code that isn't all there.
@@ -50,9 +50,9 @@ public struct DeflateDecoder: ~Copyable {
     /// The stream's state and tables: separate from the window, so decoding can borrow both.
     private var stream: InflateStream
 
-    /// Room the fast loop needs before each symbol: three literals, a longest DEFLATE match, and the copy's
-    /// overrun. (Deflate64's longer matches check their own room.)
-    static var fastRoom: Int { 3 + Deflate.maximumMatch + AlignedBytesWriter.copyOverrun }
+    /// Room the fast loop needs before each iteration: two entries of one or two literals, a literal before a length, a
+    /// longest DEFLATE match, and the copy's overrun. (Deflate64's longer matches check their own room.)
+    static var fastRoom: Int { 5 + Deflate.maximumMatch + AlignedBytesWriter.copyOverrun }
 
     /// The window: the history, then 128 KB to decode into, until it slides. Uninitialized: it's read only where this
     /// stream (or gzip member) wrote it, from 0 after a reset; back-references reach no further back than the window's
@@ -185,7 +185,7 @@ public struct DeflateDecoder: ~Copyable {
     ///
     /// The call returns `.needsOutput` when the next symbol doesn't fit. Any room makes progress except before a
     /// match longer than it, so a call with `DeflateVariant.maximumMatchLength` bytes of room (258, or 65,538
-    /// for Deflate64) always makes progress. Give it far more: the fast loop runs only while 3 + 258 + 32 bytes
+    /// for Deflate64) always makes progress. Give it far more: the fast loop runs only while 5 + 258 + 32 bytes
     /// are free, and a long Deflate64 match is left for the next call when it doesn't fit. In 1 MB chunks (with
     /// the history moved before each) it ran within 0.5% of the instructions of one call for the whole stream.
     ///
@@ -335,33 +335,31 @@ struct InflateStream: ~Copyable {
 
     // MARK: Tables
 
-    /// Root table widths: codes up to this long take one lookup, longer ones a second in a subtable.
+    /// Root table widths: codes up to this long take one lookup, longer ones a second in a subtable. (A literal table with
+    /// entries for two symbols may have a wider one, and a code of short lengths a narrower one: ``literalRootBits`` of
+    /// the block.)
     static var literalRootBits: Int { 11 }
     static var distanceRootBits: Int { 8 }
 
-    // Tables, in one array: the fixed code's two (built once) and the current dynamic block's two. The sizes
-    // cover the largest tables any valid code can need (from zlib's `enough`: 2,342 entries for 11-bit
-    // literal/length roots, 402 for 8-bit distance roots). Read through spans, so every lookup is
-    // bounds-checked; see `decodeSymbols` for why that costs nothing on the root lookups.
-    static var tableSize: Int { 2560 }
+    /// Entries for the largest distance table any valid code can need (from zlib's `enough`: 402 with an 8-bit root).
     static var distanceTableSize: Int { 512 }
-    static var fixedLiterals: Int { 0 }
-    static var fixedDistances: Int { tableSize }
-    static var dynamicLiterals: Int { tableSize + distanceTableSize }
-    static var dynamicDistances: Int { 2 * tableSize + distanceTableSize }
-    /// The code-length code's table, which only headers use: a 7-bit root and no subtables (its codes are at most 7
-    /// bits), entries holding the code's length and the symbol (0 for bits that aren't a code). In this buffer rather than a
-    /// `HuffmanTable` of its own: one allocation fewer per decoder.
-    static var codeLengthCodes: Int { 2 * tableSize + 2 * distanceTableSize }
-    static var codeLengthRootBits: Int { 7 }
-    static var totalTableSize: Int { 2 * tableSize + 2 * distanceTableSize + (1 << codeLengthRootBits) }
 
-    /// Uninitialized: a decode reads only entries `buildTable` wrote (the fixed tables, copied at creation from ones it
-    /// built once, and a dynamic block's two from its header before its symbols), and `HuffmanTable.build` writes
-    /// every entry of a code's root and subtables (the incomplete codes it accepts, a root of invalid entries and the
-    /// one code's).
-    private var tables: UninitializedBuffer<UInt32>
-    /// Room the fast loop needs before each symbol: three literals, a longest match, and the copy's overrun.
+    /// The current dynamic block's tables and its header's. One allocation, of 20 KB.
+    private static var layout: InflateTableLayout { .large(literalRootBits: literalRootBits) }
+
+    /// Uninitialized: a decode reads only entries that `MessageTables.read` wrote, from a dynamic block's header before its
+    /// symbols: it writes every entry of a code's root and subtables (the incomplete codes it accepts, a root of invalid
+    /// entries and the one code's).
+    private var tables = UninitializedBuffer<UInt32>(count: MessageTables.pairTableCount &+ distanceTableSize &+ MessageTables.codeLengthCount)
+    /// The fixed code's tables, one copy for all decoders of a variant.
+    private let fixedTables: [UInt32]
+    private let prototypes: [UInt32]
+    /// The root's width in the current dynamic block's literal table.
+    private var literalRootBits = InflateStream.literalRootBits
+    /// The bytes the current block has made so far, and all that the last one did: how large the next may be.
+    private var blockByteCount = 0
+    private var lastBlockByteCount = Int.max
+    /// Room the fast loop needs before each iteration.
     static var fastRoom: Int { DeflateDecoder.fastRoom }
 
     // MARK: Stream state
@@ -404,41 +402,13 @@ struct InflateStream: ~Copyable {
     ///   - format: The container the streams come in.
     ///   - variant: The code they use; Deflate64 only raw.
     init(format: DeflateFormat, variant: DeflateVariant = .deflate) {
-        self.init(format: format, variant: variant, buildingFixedTables: false)
-        // The fixed code's tables, built once per variant and copied (building them was most of making a decoder:
-        // RESULTS.md, 2026-11-24).
-        let fixed = variant == .deflate64 ? Self.fixedTables64 : Self.fixedTables
-        var all = tables.mutableSpan
-        var raw = MutableRawSpan(mutating: &all)
-        raw.copyBytes(from: fixed.span.bytes, toByteOffset: 0)
-    }
-
-    /// A stream's state with its tables allocated, and with `buildingFixedTables`, zeroed and the fixed code's built.
-    private init(format: DeflateFormat, variant: DeflateVariant, buildingFixedTables: Bool) {
         precondition(variant == .deflate || format == .raw, "Deflate64 streams are raw")
         self.format = format
         self.variant = variant
-        tables = UninitializedBuffer(count: Self.totalTableSize)
+        fixedTables = variant == .deflate64 ? MessageTables.fixed64 : MessageTables.fixed
+        prototypes = variant == .deflate64 ? MessageTables.prototypes64 : MessageTables.prototypes
         stage = Self.initialStage(format)
         checksum = format.initialChecksum
-        guard buildingFixedTables else { return }
-        // Unsafe: zeroing the tables. Safe: the buffer holds `count` entries.
-        unsafe tables.base.initialize(repeating: 0, count: tables.count)
-        // The fixed code is valid, so building it can't throw.
-        try! buildTable(Deflate.fixedLiteralLengths.span, .literalLength, at: Self.fixedLiterals, rootBits: Self.literalRootBits)
-        try! buildTable(InlineArray<32, UInt8>(repeating: 5).span, .distance, at: Self.fixedDistances, rootBits: Self.distanceRootBits)
-    }
-
-    /// The fixed code's two tables, the first ``dynamicLiterals`` entries of ``tables``, for DEFLATE and for Deflate64
-    /// (whose length code 285 and distance codes 30 and 31 differ): built once, on first use.
-    private static let fixedTables = makeFixedTables(.deflate)
-    private static let fixedTables64 = makeFixedTables(.deflate64)
-
-    private static func makeFixedTables(_ variant: DeflateVariant) -> [UInt32] {
-        let stream = InflateStream(format: .raw, variant: variant, buildingFixedTables: true)
-        // Unsafe: a copy of the built tables. Safe: the first `dynamicLiterals` entries, within the buffer, all written
-        // (zeroed, then built).
-        return unsafe [UInt32](UnsafeBufferPointer(start: stream.tables.base, count: Self.dynamicLiterals))
     }
 
     private static func initialStage(_ format: DeflateFormat) -> Stage {
@@ -468,6 +438,7 @@ struct InflateStream: ~Copyable {
     mutating func startMember() {
         stage = Self.initialStage(format)
         isFinalBlock = false
+        lastBlockByteCount = .max
         bitOffset = 0
         gzipFlags = .zero
         headerCRC = CRC32()
@@ -603,7 +574,7 @@ struct InflateStream: ~Copyable {
                 if isFinalBlock {
                     stage = .trailer
                 } else {
-                    guard try readBlockHeader(input, at: &position) else { return (position, end, .needsInput) }
+                    guard try readBlockHeader(input, at: &position, room: output.byteCount &- end) else { return (position, end, .needsInput) }
                 }
             case let .stored(remaining):
                 let byteOffset = position &>> 3 // Stored data starts on a byte boundary.
@@ -620,33 +591,29 @@ struct InflateStream: ~Copyable {
                 }
                 stage = .blockHeader
             case let .huffman(fixed):
-                let literals = fixed ? Self.fixedLiterals : Self.dynamicLiterals
-                let distances = fixed ? Self.fixedDistances : Self.dynamicDistances
-                var result: (bitPosition: Int, end: Int, stop: SymbolStop)
-                do {
-                    let literalTable = tables.span.extracting(literals..<(literals &+ Self.tableSize))
-                    let distanceTable = tables.span.extracting(distances..<(distances &+ Self.distanceTableSize))
-                    result = if variant == .deflate64 {
-                        try Self.decodeSymbols64(
-                            input, from: position, literals: literalTable, distances: distanceTable, into: &output, at: end
-                        )
-                    } else {
-                        try Self.decodeSymbols(
-                            input, from: position, literals: literalTable, distances: distanceTable, into: &output, at: end
-                        )
-                    }
-                    if result.stop == .nearEnd {
-                        result = try Self.decodeSymbolsCarefully(
-                            input, from: result.bitPosition, literals: literalTable, distances: distanceTable,
-                            into: &output, at: result.end
-                        )
-                    }
+                let result: (bitPosition: Int, end: Int, stop: SymbolStop)
+                if fixed {
+                    let tables = fixedTables.span
+                    result = try Self.decodeBlock(
+                        input, from: position, variant: variant, literals: tables.extracting(MessageTables.fixedLiterals),
+                        rootBits: MessageTables.fixedLiteralRootBits, distances: tables.extracting(MessageTables.fixedDistances),
+                        into: &output, at: end
+                    )
+                } else {
+                    let tables = tables.span
+                    result = try Self.decodeBlock(
+                        input, from: position, variant: variant, literals: tables.extracting(Self.layout.literalRange),
+                        rootBits: literalRootBits, distances: tables.extracting(Self.layout.distanceRange), into: &output, at: end
+                    )
                 }
+                blockByteCount &+= result.end &- end
                 updateChecksum(output.bytes.extracting(end..<result.end))
                 position = result.bitPosition
                 end = result.end
                 switch result.stop {
-                case .endOfBlock: stage = .blockHeader
+                case .endOfBlock:
+                    stage = .blockHeader
+                    lastBlockByteCount = blockByteCount
                 case .outputFull: return (position, end, .outputFull)
                 case .needsInput, .nearEnd: return (position, end, .needsInput)
                 }
@@ -772,10 +739,11 @@ struct InflateStream: ~Copyable {
     /// - Parameters:
     ///   - input: The compressed bytes available.
     ///   - position: The bit position; advanced past the header.
+    ///   - room: The output room left, in bytes.
     /// - Returns: `false` if the header isn't all there (nothing is consumed).
     /// - Throws: ``BytesError/invalidValue`` for the reserved block type, invalid tables, or a stored block's bad
     ///   length complement.
-    private mutating func readBlockHeader(_ input: RawSpan, at position: inout Int) throws(BytesError) -> Bool {
+    private mutating func readBlockHeader(_ input: RawSpan, at position: inout Int, room: Int) throws(BytesError) -> Bool {
         var bits = try BitBuffer(input, atBitPosition: position, bitOrder: .leastSignificantFirst)
         let isFinal = bits.read(Bool.self)
         let type = try bits.read(DeflateBlockType.self, as: Crumb.self)
@@ -801,7 +769,12 @@ struct InflateStream: ~Copyable {
             next = .huffman(fixed: true)
         case .dynamicHuffman:
             do throws(BytesError) {
-                guard try readDynamicTables(&bits) else { return false }
+                var span = tables.mutableSpan
+                guard let rootBits = try MessageTables.read(
+                    &bits, into: &span, Self.layout, prototypes.span, variant: variant, distanceCodes: variant == .deflate64 ? 32 : 30,
+                    makesPairs: MessageTables.isWorthPairs(input: input.byteCount &- position &>> 3, room: room, last: lastBlockByteCount)
+                ) else { return false }
+                literalRootBits = rootBits
             } catch .insufficientData {
                 return false // A value read from past the end: more input decides it.
             }
@@ -810,145 +783,57 @@ struct InflateStream: ~Copyable {
         // A truncated header reads zeros from the buffer; caught here, before anything changes.
         guard !bits.isOverrun else { return false }
         isFinalBlock = isFinal
+        blockByteCount = 0
         stage = next
         position = bits.bitPosition
         return true
     }
 
-    /// Reads a dynamic block's header (RFC 1951, 3.2.7) and builds its two tables.
-    ///
-    /// - Parameter bits: The bit buffer, positioned after the block type.
-    /// - Returns: `false` if the header ran past the end of the input.
-    /// - Throws: ``BytesError/invalidValue`` for too many codes, an invalid or over-subscribed code, a bad
-    ///   repeat, or a missing end-of-block code; ``BytesError/insufficientData`` for a bad repeat read from past the
-    ///   end of the input (as `false`: more input decides it).
-    private mutating func readDynamicTables(_ bits: inout BitBuffer) throws(BytesError) -> Bool {
-        let literalCount = bits.read(Int.self, as: Bits<5>.self) &+ 257 // HLIT
-        // HDIST: 6 bits in StuffIt X's variant.
-        let distanceCount = variant == .stuffItX ? bits.read(Int.self, as: Bits<6>.self) &+ 1 : bits.read(Int.self, as: Bits<5>.self) &+ 1
-        let codeLengthCount = bits.read(Int.self, as: Nibble.self) &+ 4 // HCLEN
-        guard !bits.isOverrun else { return false }
-        guard literalCount <= 286, distanceCount <= (variant == .deflate64 ? 32 : 30) else { throw .invalidValue }
-
-        // The code-length code: 3 bits per length, in a fixed order.
-        var codeLengthLengths = InlineArray<19, UInt8>(repeating: 0)
-        for index in 0..<codeLengthCount {
-            codeLengthLengths[Int(Deflate.codeLengthOrder[index])] = bits.read(UInt8.self, as: Bits<3>.self)
-        }
-        guard !bits.isOverrun else { return false }
-        // zlib rejects incomplete code-length codes, unlike the others.
-        do {
-            var all = tables.mutableSpan
-            var table = all._mutatingExtracting(Self.codeLengthCodes..<(Self.codeLengthCodes &+ (1 &<< Self.codeLengthRootBits)))
-            _ = try HuffmanTable.build(
-                codeLengths: codeLengthLengths.span, bitOrder: .leastSignificantFirst, rootBits: Self.codeLengthRootBits,
-                maximumCodeLength: Self.codeLengthRootBits, allowingIncomplete: false, into: &table, invalid: UInt32(0),
-                symbol: { symbol, length in UInt32(truncatingIfNeeded: length | symbol &<< 8) },
-                subtable: { _, _ in UInt32(0) } // None: no code is longer than the root.
-            )
-        }
-
-        // The literal/length and distance code lengths, as one sequence with run-length codes 16 to 18.
-        var lengths = InlineArray<318, UInt8>(repeating: 0) // 286 + 32
-        let total = literalCount &+ distanceCount
-        var index = 0
-        while index < total {
-            bits.refill()
-            // Past the end, zeros decode as some code: harmless, since the overrun is checked before
-            // anything is used.
-            let entry = tables.span[Self.codeLengthCodes &+ Int(truncatingIfNeeded: bits.bits & ((1 &<< UInt64(Self.codeLengthRootBits)) &- 1))]
-            // A complete code (as built) fills every entry; checked anyway, as `HuffmanTable.decode` did.
-            guard entry & 0x1F != 0 else { throw .invalidValue }
-            bits.consume(bitCount: Int(entry & 0x1F))
-            let symbol = Int(entry &>> 8)
-            let repeated: UInt8
-            let count: Int
-            switch symbol {
-            case 0...15:
-                lengths[index] = UInt8(symbol)
-                index &+= 1
-                continue
-            case 16: // The previous length, 3 to 6 times.
-                // Zeros past the end of a truncated header can decode as code 16 here: that's more input needed
-                // (`valueError`'s `insufficientData`), not an invalid stream (a socket stream's reads ended 8 bytes
-                // into a header).
-                guard index > 0 else { throw bits.valueError }
-                repeated = lengths[index &- 1]
-                count = 3 &+ bits.read(Int.self, as: Crumb.self)
-            case 17: // Zero, 3 to 10 times.
-                repeated = 0
-                count = 3 &+ bits.read(Int.self, as: Bits<3>.self)
-            default: // 18: zero, 11 to 138 times.
-                repeated = 0
-                count = 11 &+ bits.read(Int.self, as: Bits<7>.self)
-            }
-            guard index &+ count <= total else { throw bits.valueError }
-            for offset in index..<(index &+ count) {
-                lengths[offset] = repeated
-            }
-            index &+= count
-        }
-        guard !bits.isOverrun else { return false }
-        guard lengths[256] != 0 else { throw .invalidValue } // A block needs its end code.
-
-        let span = lengths.span
-        try buildTable(span.extracting(0..<literalCount), .literalLength, at: Self.dynamicLiterals, rootBits: Self.literalRootBits)
-        try buildTable(span.extracting(literalCount..<total), .distance, at: Self.dynamicDistances, rootBits: Self.distanceRootBits)
-        return true
-    }
-
-    /// Builds the decoding table at `offset` in ``tables`` for the canonical Huffman code with code `lengths`
-    /// (0 for unused symbols), with `alphabet`'s packed entries.
-    ///
-    /// Accepts the incomplete codes zlib does: an empty one (a block without matches) and a single 1-bit
-    /// code (RFC 1951 allows it for distances, zlib for literals too).
-    ///
-    /// - Parameters:
-    ///   - lengths: The code length of each symbol.
-    ///   - alphabet: Which alphabet's entries to build.
-    ///   - offset: Where the table starts in ``tables``.
-    ///   - rootBits: The root table's index width.
-    /// - Throws: ``BytesError/invalidValue`` if the lengths aren't a valid code.
-    private mutating func buildTable(
-        _ lengths: Span<UInt8>, _ alphabet: DeflateAlphabet, at offset: Int, rootBits: Int
-    ) throws(BytesError) {
-        let size = alphabet == .literalLength ? Self.tableSize : Self.distanceTableSize
-        var all = tables.mutableSpan
-        var table = all._mutatingExtracting(offset..<(offset &+ size))
-        let deflate64 = variant == .deflate64
-        _ = try HuffmanTable.build(
-            codeLengths: lengths, bitOrder: .leastSignificantFirst, rootBits: rootBits, maximumCodeLength: 15,
-            into: &table, invalid: HuffmanEntry.invalid.raw,
-            symbol: { symbol, length in alphabet.entry(symbol, codeLength: length, deflate64: deflate64).raw },
-            subtable: { offset, bits in HuffmanEntry(codeLength: bits, kind: .subtable, value: offset).raw }
-        )
-    }
-
     // MARK: - Symbols
 
-    /// Why ``decodeSymbols(_:from:literals:distances:into:at:)`` stopped.
+    /// Why ``decodeSymbols(_:from:literals:rootBits:distances:into:at:)`` stopped.
     enum SymbolStop {
         case endOfBlock, outputFull, needsInput
         /// The fast loop stopped within 32 bytes of the input's end or near the output's: continue with
-        /// ``decodeSymbolsCarefully(_:from:literals:distances:into:at:)``.
+        /// ``decodeSymbolsCarefully(_:from:literals:rootBits:distances:into:at:)``.
         case nearEnd
     }
 
-    /// Input the fast loop needs, in bits: an iteration consumes at most 93 bits (three 15-bit literals,
-    /// or a match's 48), so with 32 bytes left it never reads past the end.
+    /// Decodes a block's symbols as far as input and output go: the fast loop, then the careful one.
+    ///
+    /// - Returns: As ``decodeSymbolsCarefully(_:from:literals:rootBits:distances:into:at:)``.
+    @inline(__always)
+    private static func decodeBlock(
+        _ input: RawSpan, from bitPosition: Int, variant: DeflateVariant,
+        literals: Span<UInt32>, rootBits: Int, distances: Span<UInt32>,
+        into output: inout MutableRawSpan, at end: Int
+    ) throws(BytesError) -> (bitPosition: Int, end: Int, stop: SymbolStop) {
+        let result = if variant == .deflate64 {
+            try decodeSymbols64(input, from: bitPosition, literals: literals, rootBits: rootBits, distances: distances, into: &output, at: end)
+        } else {
+            try decodeSymbols(input, from: bitPosition, literals: literals, rootBits: rootBits, distances: distances, into: &output, at: end)
+        }
+        guard result.stop == .nearEnd else { return result }
+        return try decodeSymbolsCarefully(
+            input, from: result.bitPosition, literals: literals, rootBits: rootBits, distances: distances, into: &output, at: result.end
+        )
+    }
+
+    /// Input the fast loop needs, in bits: an iteration consumes at most 72 bits (two entries of literals, 12 bits each at
+    /// most, and a match's 48; for Deflate64 85), so with 32 bytes left it never reads past the end.
     static var fastInputBits: Int { 32 &* 8 }
 
     /// Decodes Huffman-coded symbols from `bitPosition` into `output` from `end`, until the block ends,
     /// the output is full, or the next code isn't all there.
     ///
-    /// Table lookups are bounds-checked. Stating the tables' sizes once, here, makes those checks free for
-    /// root lookups: with the count a known constant, the optimizer sees that a masked root index is in
-    /// bounds. Only subtable lookups (codes longer than the root, rare) keep a check.
+    /// Subtable lookups (codes longer than the root, rare) are bounds-checked. Root lookups need no check: their index has
+    /// only the root's bits, and the tables are at least as large, which is checked once, here.
     ///
     /// - Parameters:
     ///   - input: The compressed bytes available.
     ///   - bitPosition: Where the block's symbols start or resume.
-    ///   - literals: The literal/length table, exactly ``tableSize`` entries.
+    ///   - literals: The literal/length table.
+    ///   - rootBits: Its root's width.
     ///   - distances: The distance table, exactly ``distanceTableSize`` entries.
     ///   - output: The buffer to decode into.
     ///   - end: Where in `output` to write next.
@@ -956,25 +841,25 @@ struct InflateStream: ~Copyable {
     ///   `outputFull`, the position is the start of the symbol it couldn't finish.
     /// - Throws: ``BytesError/invalidValue`` for an invalid code or a distance reaching before the output's
     ///   start.
-    /// - Precondition: The tables have exactly those sizes.
+    /// - Precondition: The literal table has at least its root's entries, the distances' that size.
     @inline(never)
     private static func decodeSymbols(
         _ input: RawSpan, from bitPosition: Int,
-        literals: Span<UInt32>, distances: Span<UInt32>,
+        literals: Span<UInt32>, rootBits: Int, distances: Span<UInt32>,
         into output: inout MutableRawSpan, at end: Int
     ) throws(BytesError) -> (bitPosition: Int, end: Int, stop: SymbolStop) {
-        try decodeSymbols(input, from: bitPosition, literals: literals, distances: distances, into: &output, at: end, deflate64: false)
+        try decodeSymbols(input, from: bitPosition, literals: literals, rootBits: rootBits, distances: distances, into: &output, at: end, deflate64: false)
     }
 
-    /// ``decodeSymbols(_:from:literals:distances:into:at:)`` for Deflate64: its own copy of the loop, so
+    /// ``decodeSymbols(_:from:literals:rootBits:distances:into:at:)`` for Deflate64: its own copy of the loop, so
     /// DEFLATE's doesn't carry the longer matches' extra refill and room check.
     @inline(never)
     private static func decodeSymbols64(
         _ input: RawSpan, from bitPosition: Int,
-        literals: Span<UInt32>, distances: Span<UInt32>,
+        literals: Span<UInt32>, rootBits: Int, distances: Span<UInt32>,
         into output: inout MutableRawSpan, at end: Int
     ) throws(BytesError) -> (bitPosition: Int, end: Int, stop: SymbolStop) {
-        try decodeSymbols(input, from: bitPosition, literals: literals, distances: distances, into: &output, at: end, deflate64: true)
+        try decodeSymbols(input, from: bitPosition, literals: literals, rootBits: rootBits, distances: distances, into: &output, at: end, deflate64: true)
     }
 
     /// The fast loop, specialized by the two wrappers above on a constant `deflate64`.
@@ -984,10 +869,11 @@ struct InflateStream: ~Copyable {
     @inline(__always)
     private static func decodeSymbols(
         _ input: RawSpan, from bitPosition: Int,
-        literals: Span<UInt32>, distances: Span<UInt32>,
+        literals: Span<UInt32>, rootBits: Int, distances: Span<UInt32>,
         into output: inout MutableRawSpan, at end: Int, deflate64: Bool
     ) throws(BytesError) -> (bitPosition: Int, end: Int, stop: SymbolStop) {
-        precondition(literals.count == tableSize && distances.count == distanceTableSize)
+        precondition(rootBits > 0 && rootBits <= MessageTables.pairRootBits && literals.count >= 1 &<< rootBits)
+        precondition(distances.count == distanceTableSize)
         precondition(bitPosition >= 0 && end >= 0 && end <= output.byteCount, "Position outside the buffers")
         let inputBits = input.byteCount &<< 3
         let roomLimit = output.byteCount &- fastRoom
@@ -995,24 +881,25 @@ struct InflateStream: ~Copyable {
         guard inputBits &- bitPosition >= fastInputBits, end <= roomLimit else { return (bitPosition, end, .nearEnd) }
 
         // It checks only the output against a limit, made in rounds: where the room ends, or sooner where the
-        // input could. Every iteration takes at most 16 bits per byte it writes (a literal 15 bits, a match of
-        // 3 or more at most 48), or for Deflate64 20 (a match's 60), so while the output is at most `out + (input
+        // input could. Every iteration takes at most 16 bits per byte it writes (a literal 15 bits, two at most 12, a match of
+        // 3 or more at most 48, with a literal before it 44), or for Deflate64 20 (a match's 60), so while the output is at most `out + (input
         // left - 32 bytes) / 16` (Deflate64: `* 3 / 64`, shifts rather than a division by 20, whose constant
         // took a register), at least 32 bytes of input are left when an iteration starts, and `fastRoom` bytes of
         // output. A round takes a few instructions, and a call has a few dozen to a few hundred.
         //
-        // That makes every access in an iteration safe unchecked: its refills load 8 bytes at most 20 bytes
-        // past its starting bit (93 bits consumed, then 63 buffered), and it writes at most three literals, or
-        // two and a match of up to 258 bytes and the copy's 32-byte overrun.
+        // That makes every access in an iteration safe unchecked: its refills load 8 bytes at most 19 bytes
+        // past its starting bit (85 bits consumed, then 63 buffered), and it writes at most three entries' literals, or
+        // two's, one before a match, the match of up to 258 bytes, and the copy's 32-byte overrun.
         var bits = FastBits(input, at: bitPosition)
         var out = end
         // The output as a local: through the `inout` parameter, its base address was loaded from memory before
         // every store (the stores might change it, as far as LLVM can tell).
         var buffer = output._mutatingExtracting(0..<output.byteCount)
+        let rootMask = 1 &<< UInt64(truncatingIfNeeded: rootBits) &- 1
         // The next symbol's entry is looked up ahead of time (as libdeflate does): at the top of each iteration
         // it's ready, so decoding doesn't wait for a refill, a mask, and a table load first. After a match, the
         // next lookup happens before the match is copied, overlapping the two.
-        var entry = rootEntry(literals, bits.buffer, rootBits: literalRootBits)
+        var entry = literalEntry(literals, bits.buffer, mask: rootMask)
         rounds: while true {
             let inputLeft = inputBits &- bits.position &- fastInputBits
             guard inputLeft >= 0 else { break rounds }
@@ -1023,30 +910,31 @@ struct InflateStream: ~Copyable {
                 var saved = bits.buffer
                 bits.consume(entry)
                 if entry.isLiteral {
-                    // Literals come in runs: up to three per refill, each a root code of 11 bits at most. After
-                    // two, 34 or more bits are left: enough for any literal/length code (a link, then 15 bits), or
-                    // a length (20) and the distance's root lookup (8).
+                    // Literals come in runs: up to three entries per refill, each of 12 bits at most. After two, 32 or more
+                    // bits are left: enough for any literal's code (a link, then 15 bits) and the next root lookup (12),
+                    // or a length (20) and the distance's root lookup (8). An entry has one literal or two, which
+                    // is no branch: both bytes are written, and the output advances by its count.
                     let first = entry
-                    entry = rootEntry(literals, bits.buffer, rootBits: literalRootBits)
+                    entry = literalEntry(literals, bits.buffer, mask: rootMask)
                     saved = bits.buffer
                     bits.consume(entry)
                     Self.store(first, &buffer, at: out)
-                    out &+= 1
+                    out &+= first.literalCount
                     if entry.isLiteral {
                         let second = entry
-                        entry = rootEntry(literals, bits.buffer, rootBits: literalRootBits)
+                        entry = literalEntry(literals, bits.buffer, mask: rootMask)
                         saved = bits.buffer
                         bits.consume(entry)
                         Self.store(second, &buffer, at: out)
-                        out &+= 1
+                        out &+= second.literalCount
                         if entry.isLiteral {
-                            // 23 or more bits are left: enough for the next root lookup, made before the refill
+                            // 20 or more bits are left: enough for the next root lookup, made before the refill
                             // so it doesn't wait for the refill's load.
                             let third = entry
-                            entry = rootEntry(literals, bits.buffer, rootBits: literalRootBits)
+                            entry = literalEntry(literals, bits.buffer, mask: rootMask)
                             bits.refill(input)
                             Self.store(third, &buffer, at: out)
-                            out &+= 1
+                            out &+= third.literalCount
                             continue fast
                         }
                     }
@@ -1055,12 +943,12 @@ struct InflateStream: ~Copyable {
                     if entry.isSubtable {
                         // A code longer than the root: its subtable's entry for the bits after the root's (the link
                         // consumed none). A literal, a length, or the end of the block.
-                        entry = subtableEntry(entry, literals, bits.buffer, rootBits: literalRootBits)
+                        entry = subtableEntry(entry, literals, bits.buffer, rootBits: rootBits)
                         saved = bits.buffer
                         bits.consume(entry)
                         if entry.isLiteral {
                             let literal = entry
-                            entry = rootEntry(literals, bits.buffer, rootBits: literalRootBits)
+                            entry = literalEntry(literals, bits.buffer, mask: rootMask)
                             bits.refill(input)
                             Self.store(literal, &buffer, at: out)
                             out &+= 1
@@ -1077,7 +965,7 @@ struct InflateStream: ~Copyable {
                         guard deflate64, entry.isLongLength else { throw .invalidValue }
                         // The extra bits by the fields, not `extra(saved:)`: its shift by `raw >> 8` sees the
                         // exceptional flag here, and the mask LLVM kept for it took a register in the whole loop.
-                        let length = entry.value &+ entry.extra(saved)
+                        let length = entry.lengthBase &+ entry.extra(saved)
                         if buffer.byteCount &- out < length &+ AlignedBytesWriter.copyOverrun {
                             return (bits.position &- entry.totalBits, out, .nearEnd)
                         }
@@ -1086,26 +974,31 @@ struct InflateStream: ~Copyable {
                     }
                 }
 
-                // A match. Its length's code and extra bits are consumed, and 14 or more bits are left: enough for
+                // A match, or a literal and a match: the literal's byte is written in any case (zero without one, where
+                // the match goes). The length's code and extra bits are consumed, and 12 or more bits are left: enough for
                 // the distance's root lookup (any length but Deflate64's symbol 285 takes 20 bits at most).
-                let length = entry.value &+ entry.extra(saved: saved)
+                Self.storeLiteral(before: entry, &buffer, at: out)
+                out &+= entry.literalCount
+                let length = entry.lengthBase &+ entry.extra(saved: saved)
                 entry = rootEntry(distances, bits.buffer, rootBits: distanceRootBits)
                 if entry.isExceptional {
-                    // A subtable link (or an invalid code): up to 15 + 14 bits, then the next root lookup's 11.
+                    // A subtable link (or an invalid code): up to 15 + 14 bits, then the next root lookup's 12.
                     bits.refill(input)
                     guard entry.isSubtable else { throw .invalidValue }
                     entry = subtableEntry(entry, distances, bits.buffer, rootBits: distanceRootBits)
                     guard !entry.isExceptional else { throw .invalidValue }
-                } else if bits.count < distanceRootBits &+ (deflate64 ? 14 : 13) &+ literalRootBits {
-                    // A root code's 8 bits and 13 extra (Deflate64: 14), then the next root lookup's 11.
+                } else if bits.count < distanceRootBits &+ (deflate64 ? 14 : 13) &+ MessageTables.pairRootBits {
+                    // A root code's 8 bits and 13 extra (Deflate64: 14), then the next root lookup's 12.
                     bits.refill(input)
                 }
                 saved = bits.buffer
                 bits.consume(entry)
                 let distance = entry.value &+ entry.extra(saved: saved)
-                guard distance <= out else { throw .invalidValue } // Before the output's start.
-                entry = rootEntry(literals, bits.buffer, rootBits: literalRootBits)
+                entry = literalEntry(literals, bits.buffer, mask: rootMask)
                 bits.refill(input)
+                // Before the output's start. (Checked only here: with the check above, LLVM shifts the bit buffer after it, by
+                // an amount it has masked before it, one cycle more a match in the chain that everything waits for.)
+                guard distance <= out else { throw .invalidValue }
                 try Self.copyMatch(&buffer, at: out, distance: distance, length: length)
                 out &+= length
             }
@@ -1164,13 +1057,33 @@ struct InflateStream: ~Copyable {
         }
     }
 
-    /// Writes a literal, unchecked.
+    /// Writes an entry's one or two literals, unchecked: two bytes in any case, the second zero after one literal.
     ///
-    /// - Precondition: `offset` is within `output` (the fast loop keeps `fastRoom` bytes past it).
+    /// - Precondition: `offset` and the byte after it are within `output` (the fast loop keeps `fastRoom` bytes past it).
     @inline(__always)
-    static func store(_ literal: HuffmanEntry, _ output: inout MutableRawSpan, at offset: Int) {
+    static func store(_ literals: HuffmanEntry, _ output: inout MutableRawSpan, at offset: Int) {
         // Unsafe: an unchecked store. Safe: the fast loop's output limit leaves room for an iteration's writes.
-        unsafe output.storeBytes(of: UInt8(truncatingIfNeeded: literal.raw &>> 16), toUncheckedByteOffset: offset, as: UInt8.self)
+        unsafe output.storeBytes(
+            of: UInt16(truncatingIfNeeded: literals.raw &>> 16).littleEndian, toUncheckedByteOffset: offset, as: UInt16.self
+        )
+    }
+
+    /// Writes the literal before a length, unchecked, or zero without one.
+    ///
+    /// - Precondition: `offset` is within `output`, as for ``store(_:_:at:)``.
+    @inline(__always)
+    static func storeLiteral(before length: HuffmanEntry, _ output: inout MutableRawSpan, at offset: Int) {
+        // Unsafe and safe as `store`'s.
+        unsafe output.storeBytes(of: length.literalBeforeLength, toUncheckedByteOffset: offset, as: UInt8.self)
+    }
+
+    /// The literal table's root entry for the start of `bits`, unchecked.
+    ///
+    /// - Precondition: `table` has more than `mask` entries (the fast loops check it once).
+    @inline(__always)
+    static func literalEntry(_ table: Span<UInt32>, _ bits: UInt64, mask: UInt64) -> HuffmanEntry {
+        // Unsafe: an unchecked element. Safe: the index is at most `mask`, and so within the table.
+        HuffmanEntry(raw: unsafe table[unchecked: Int(truncatingIfNeeded: bits & mask)])
     }
 
     /// Moves a `T` from `source` to `destination` within `output`, unchecked.
@@ -1254,14 +1167,14 @@ struct InflateStream: ~Copyable {
     /// Separate from the fast loop and never inlined: together they were too big for the inliner, which then
     /// left `BytesWriter` and span getters as calls in the fast loop (1,390 instructions against 644).
     ///
-    /// - Returns: As ``decodeSymbols(_:from:literals:distances:into:at:)``, never `nearEnd`.
+    /// - Returns: As ``decodeSymbols(_:from:literals:rootBits:distances:into:at:)``, never `nearEnd`.
     @inline(never)
     private static func decodeSymbolsCarefully(
         _ input: RawSpan, from bitPosition: Int,
-        literals: Span<UInt32>, distances: Span<UInt32>,
+        literals: Span<UInt32>, rootBits: Int, distances: Span<UInt32>,
         into output: inout MutableRawSpan, at end: Int
     ) throws(BytesError) -> (bitPosition: Int, end: Int, stop: SymbolStop) {
-        precondition(literals.count == tableSize && distances.count == distanceTableSize)
+        precondition(distances.count == distanceTableSize)
         var bits = try BitBuffer(input, atBitPosition: bitPosition, bitOrder: .leastSignificantFirst)
         var writer = try AlignedBytesWriter(&output, atByteOffset: end)
         let inputBits = input.byteCount &<< 3
@@ -1269,19 +1182,27 @@ struct InflateStream: ~Copyable {
             let start = bits.bitPosition
             let available = inputBits &- start
             bits.refill()
-            let entry = lookup(literals, bits.bits, rootBits: literalRootBits)
+            let entry = lookup(literals, bits.bits, rootBits: rootBits)
             switch entry.kind {
             case .literal:
-                guard entry.totalBits <= available else { return (start, writer.byteCount, .needsInput) }
+                // Of two literals the first alone: its code's length is the entry's.
+                guard entry.codeLength <= available else { return (start, writer.byteCount, .needsInput) }
                 guard writer.remainingByteCount >= 1 else { return (start, writer.byteCount, .outputFull) }
-                bits.consume(bitCount: entry.totalBits)
-                try writer.write(Byte(truncatingIfNeeded: entry.value))
+                bits.consume(bitCount: entry.codeLength)
+                try writer.write(entry.literal)
+            case .lengthOrDistance where entry.literalCount != 0:
+                // A literal and a length: the literal alone.
+                let codeLength = MessageTables.literalLength(entry.literalBeforeLength, literals)
+                guard codeLength <= available else { return (start, writer.byteCount, .needsInput) }
+                guard writer.remainingByteCount >= 1 else { return (start, writer.byteCount, .outputFull) }
+                bits.consume(bitCount: codeLength)
+                try writer.write(entry.literalBeforeLength)
             case .endOfBlock:
                 guard entry.totalBits <= available else { return (start, writer.byteCount, .needsInput) }
                 bits.consume(bitCount: entry.totalBits)
                 return (bits.bitPosition, writer.byteCount, .endOfBlock)
             case .lengthOrDistance:
-                let length = entry.value &+ entry.extra(bits.bits)
+                let length = entry.lengthBase &+ entry.extra(bits.bits)
                 bits.consume(bitCount: entry.totalBits)
                 bits.refill()
                 let distanceEntry = lookup(distances, bits.bits, rootBits: distanceRootBits)

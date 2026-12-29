@@ -5,21 +5,26 @@ import Darwin
 import SwurlCore
 
 enum Scenario: String, ExpressibleByArgument, CaseIterable {
-    case echo, setup, datagramTrip = "datagram-trip", streamTrip = "stream-trip", messageTrip = "message-trip", streams, download, upload
+    case echo, setup, setupResumed = "setup-resumed", datagramTrip = "datagram-trip", streamTrip = "stream-trip", messageTrip = "message-trip", streams, download, upload
     case datagramsIn = "datagrams-in", datagramsOut = "datagrams-out"
 }
 
 func time() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
 func after(milliseconds: UInt64) -> Deadline { Deadline(after: milliseconds * 1_000_000, from: time()) }
 
+func tell(fullHandshakes count: Int) { fputs("full handshakes: \(count)\n", stderr) }
+
 struct Failure: Error, CustomStringConvertible { var description: String }
 
 enum Runtime: String, ExpressibleByArgument, CaseIterable { case waits, async }
 
 /// What the clients in Rust and Go have too.
-var options: WebTransportClientOptions {
+///
+/// - Parameter resumes: Whether TLS sessions are kept for the next connection, swurl's default, and with them its socket. Else each shakes hands in full.
+func options(resumes: Bool) -> WebTransportClientOptions {
     var options = WebTransportClientOptions()
     options.transfer.tls.verifies = false
+    options.transfer.tls.keepsSessions = resumes
     options.streamReceiveWindow = 32 << 20
     options.connectionReceiveWindow = 64 << 20
     options.datagramReceiveBuffer = 16 << 20
@@ -45,14 +50,14 @@ func bytes(_ value: Int) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: va
     private static let payload = [UInt8](repeating: 0x61, count: 64 << 10)
 
     private func connect(_ path: String) throws -> WebTransportClient {
-        try WebTransportClient.connect(to: url + path, options, until: after(milliseconds: 10_000))
+        try WebTransportClient.connect(to: url + path, options(resumes: scenario == .setupResumed), until: after(milliseconds: 10_000))
     }
 
     func run() async throws {
         if runtime == .async {
             let isTransfer = scenario == .download || scenario == .upload, isSmall = [.datagramTrip, .streamTrip, .messageTrip].contains(scenario)
-            let count = count ?? (isTransfer ? 256 << 20 : scenario == .setup ? 200 : isSmall ? 10_000 : scenario == .streams ? 20_000 : 100_000)
-            try await Tasks(url: url).run(
+            let count = count ?? (isTransfer ? 256 << 20 : [.setup, .setupResumed].contains(scenario) ? 200 : isSmall ? 10_000 : scenario == .streams ? 20_000 : 100_000)
+            try await Tasks(url: url, resumes: scenario == .setupResumed).run(
                 scenario, count: count, size: size ?? (isSmall ? 32 : scenario == .streams ? 1_024 : 1_000), parallel: parallel ?? (scenario == .streams ? 100 : 1)
             )
         } else { try wait() }
@@ -70,17 +75,18 @@ func bytes(_ value: Int) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: va
             var back: [UInt8] = [], datagram: [UInt8]?
             while !session.isOver(stream) || datagram == nil {
                 switch try session.next(until: after(milliseconds: 1_000)) {
-                case nil: throw Failure(description: "nothing came")
                 case .datagrams: while session.readDatagram({ datagram = [UInt8](copying: $0) }) {}
                 case .readable: while session.read(from: stream, { back.append(copying: $0); return $0.byteCount }) > 0 {}
                 default: break
                 }
             }
             print("\(Self.name)\techo\tstream \(back == Array("hello".utf8) ? "ok" : "WRONG")\tdatagram \(datagram == Array("datagram".utf8) ? "ok" : "WRONG")")
-        case .setup:
+        case .setup, .setupResumed:
             let count = count ?? 200
+            var fullCount = 0
             for _ in 0..<min(max(count / 10, 1), 20) {
                 var session = try connect("/echo")
+                if !session.isResumed { fullCount += 1 }
                 session.close()
             }
             var trips: [UInt64] = []
@@ -90,9 +96,11 @@ func bytes(_ value: Int) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: va
                 let start = time()
                 var session = try connect("/echo")
                 trips.append(time() - start)
+                if !session.isResumed { fullCount += 1 }
                 session.close(until: Deadline(time: 0))
             }
             measure.end(Self.name, scenario.rawValue, count, trips: trips)
+            tell(fullHandshakes: fullCount)
         case .datagramTrip:
             let count = count ?? 10_000, size = size ?? 32
             var session = try connect("/echo")
@@ -190,7 +198,8 @@ func bytes(_ value: Int) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: va
                 session.sendDatagram(payload.span.bytes)
                 let limit = after(milliseconds: 100)
                 while !isBack {
-                    guard try session.next(until: limit) != nil else {
+                    do throws(WebTransportFailure) { _ = try session.next(until: limit) } catch {
+                        guard case .timedOut = error else { throw error }
                         lost += 1
                         break
                     }
@@ -283,13 +292,17 @@ func bytes(_ value: Int) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: va
         session.write(ask.span.bytes, to: stream, isLast: true)
         var got = 0, last = time()
         while got < count {
-            switch try session.next(until: after(milliseconds: 50)) {
-            case nil: if session.isOver(stream) { return (got, last) }
-            case .datagrams:
-                while session.readDatagram({ if $0.byteCount == size { got += 1 } }) {}
-                last = time()
-            case .readable: while session.read(from: stream, { $0.byteCount }) > 0 {}
-            default: break
+            do throws(WebTransportFailure) {
+                switch try session.next(until: after(milliseconds: 50)) {
+                case .datagrams:
+                    while session.readDatagram({ if $0.byteCount == size { got += 1 } }) {}
+                    last = time()
+                case .readable: while session.read(from: stream, { $0.byteCount }) > 0 {}
+                default: break
+                }
+            } catch {
+                guard case .timedOut = error else { throw error }
+                if session.isOver(stream) { return (got, last) }
             }
         }
         return (got, last)

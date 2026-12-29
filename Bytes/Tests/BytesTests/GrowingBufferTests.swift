@@ -192,6 +192,71 @@ import Testing
         await #expect(processExitsWith: .failure) { _ = ByteBuffer(capacity: 1 << 60) }
     }
 
+    // MARK: - usedCapacity
+
+    /// How far the memory was ever filled, whichever way the end moves back.
+    @Test func usedCapacityOutlivesTheBytes() {
+        var buffer = ByteBuffer(capacity: 16, compactingBelow: 0)
+        #expect(buffer.usedCapacity == 0)
+        buffer.append(copying: Self.pattern(10).span.bytes)
+        buffer.consume(4)
+        #expect(buffer.usedCapacity == 10)
+        // Moved to the front, and filled again to less than before, then to more.
+        buffer.compact()
+        #expect(buffer.unreadByteCount == 6 && buffer.usedCapacity == 10)
+        buffer.append(copying: Self.pattern(2).span.bytes)
+        #expect(buffer.usedCapacity == 10)
+        buffer.fill { $0.append(copying: Self.pattern(3).span.bytes) }
+        #expect(buffer.usedCapacity == 11)
+        // All consumed, and all dropped.
+        buffer.consume(11)
+        #expect(buffer.freeCapacity == 16 && buffer.usedCapacity == 11)
+        buffer.append(copying: Self.pattern(12).span.bytes)
+        buffer.removeAll()
+        #expect(buffer.usedCapacity == 12)
+        buffer.append(copying: Self.pattern(1).span.bytes)
+        buffer.removeAll()
+        #expect(buffer.usedCapacity == 12)
+    }
+
+    /// It belongs to the memory: it goes along in a swap and through spare buffers.
+    @Test func usedCapacityGoesWithTheMemory() {
+        var used = ByteBuffer(capacity: 1_000), new = ByteBuffer(capacity: 1_000)
+        used.append(copying: Self.pattern(900).span.bytes)
+        used.removeAll()
+        swap(&used, &new)
+        #expect(used.usedCapacity == 0 && new.usedCapacity == 900)
+        var spares = SpareBuffers()
+        spares.give(&new)
+        #expect(new.usedCapacity == 0)
+        let taken = spares.take(1_000)
+        #expect(taken.capacity == 1_000 && taken.usedCapacity == 900)
+    }
+
+    /// New memory has used what was copied into it.
+    @Test func usedCapacityStartsAgainWithNewMemory() {
+        var buffer = ByteBuffer(capacity: 100)
+        buffer.append(copying: Self.pattern(90).span.bytes)
+        buffer.consume(60)
+        buffer.reserveCapacity(100)
+        #expect(buffer.usedCapacity == 90)
+        buffer.reserveCapacity(200)
+        #expect(buffer.unreadByteCount == 30 && buffer.usedCapacity == 30)
+    }
+
+    /// A large one that grows where it is keeps its pages, so it keeps the mark; one that moved starts again. (The page it ends in always has a byte more.)
+    @Test func usedCapacityOfALargeOneThatGrows() {
+        let capacity = (256 << 10) + 1
+        var buffer = ByteBuffer(capacity: capacity)
+        buffer.append(copying: Self.pattern(capacity).span.bytes)
+        buffer.consume(capacity - 5)
+        buffer.reserveCapacity(capacity + 1)
+        #expect(buffer.unreadByteCount == 5 && buffer.freeCapacity == capacity - 4 && buffer.usedCapacity == capacity)
+    }
+
+    /// Seven words: a connection has several, and a server a connection for every client.
+    @Test func size() { #expect(MemoryLayout<ByteBuffer>.stride <= 56) }
+
     // MARK: - withFreeCapacity
 
     @Test func withFreeCapacityAddsWhatIsReported() {

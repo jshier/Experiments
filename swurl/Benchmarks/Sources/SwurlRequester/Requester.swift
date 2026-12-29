@@ -8,11 +8,7 @@ public struct Counter: ~Copyable, ResponseHandler, TransferObserver {
 
     public init() {}
 
-    public mutating func receiveField(_: HTTPFieldView) {}
-    public mutating func receiveHead(_: ResponseHead, bytes _: RawSpan) throws(TransferError) -> BodyDisposition { .deliver }
     public mutating func receiveBody(_ bytes: RawSpan) throws(TransferError) { byteCount &+= bytes.byteCount }
-    public mutating func receiveTrailer(_: HTTPFieldView) throws(TransferError) {}
-    public mutating func flush() throws(TransferError) {}
 }
 
 /// swurl's client and the request it repeats, on a connection it keeps. For one thread at a time.

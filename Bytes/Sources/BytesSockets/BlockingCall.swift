@@ -21,13 +21,11 @@ public final class BlockingCall<Result>: @unchecked Sendable {
     ///
     /// - Returns: `nil` when the process can't have another thread or pipe.
     public init?(_ work: @escaping () -> Result) {
-        var ends: (Int32, Int32) = (-1, -1)
-        // Unsafe: `pipe` writes two descriptors. Safe: a pair of `Int32` is that array.
-        _ = withUnsafeMutableBytes(of: &ends) { unsafe pipe($0.baseAddress!.assumingMemoryBound(to: Int32.self)) }
-        let writer = ends.1
-        descriptor = ends.0
+        // (A child that had the writing end would keep the reading one from ever ending.)
+        let ends = Descriptors.openPipe(), writer = ends?.writer ?? -1
+        descriptor = ends?.reader ?? -1
         self.work = work
-        guard writer >= 0 else { return nil }
+        guard ends != nil else { return nil }
         // (The thread keeps this value for as long as it runs.)
         guard startDetachedThread({ [self] in
             result = self.work()

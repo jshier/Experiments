@@ -10,7 +10,8 @@ internal import WebSocket
 /// message isn't whole as ``WebSocketEnd/overBudget``, with a Close that says to try again later. Peers that hold no more than 64 KB aren't counted, and never go. Of
 /// loops that share a budget only those see to it that hold more than their share of it, each among its own peers: one with little loses nobody for another's.
 ///
-/// Counted is what's allocated, not what's used of it. The state of connections, some kilobytes each, isn't.
+/// Counted is the memory that's taken (`ByteBuffer.heldByteCount`): of a large message as far as it has come, not as long as its peer says it will be; and of memory
+/// that a longer one had before, as far as that went. The state of connections, some kilobytes each, isn't.
 public final class WebSocketBudget: Sendable {
     /// For all loops of the process that aren't given another: a sixteenth of the machine's memory.
     public static let shared = WebSocketBudget(byteCount: sysconf(_SC_PHYS_PAGES) / 16 * sysconf(_SC_PAGESIZE))
@@ -45,15 +46,15 @@ public final class WebSocketBudget: Sendable {
 
 extension WebSocketPeer {
     /// The memory for what comes in parts, and for what waits to be taken.
-    private var receivingCapacity: Int { received.capacity + message.capacity }
-    private var sendingCapacity: Int { held.capacity + socket.outputCapacity }
+    private var receivingByteCount: Int { received.heldByteCount + message.heldByteCount }
+    private var sendingByteCount: Int { held.heldByteCount + socket.outputHeldByteCount }
 
     /// Whether what it holds is, for the most part, what it doesn't take.
-    var isSlow: Bool { sendingCapacity >= receivingCapacity }
+    var isSlow: Bool { sendingByteCount >= receivingByteCount }
 
     /// What a budget counts.
     var countableByteCount: Int {
-        let byteCount = receivingCapacity + sendingCapacity
+        let byteCount = receivingByteCount + sendingByteCount
         return byteCount > WebSocketSet.uncountedByteCount ? byteCount : 0
     }
 }

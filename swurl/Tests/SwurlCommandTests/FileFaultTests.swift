@@ -9,6 +9,7 @@ struct FileFaultTests {
     /// `--remove-on-error` leaves what isn't a regular file, as curl does.
     @Test(arguments: [ParityPrograms.curl, ParityPrograms.swurl].compactMap(\.self)) func removeOnErrorKeepsAPipe(_ program: String) throws {
         let folder = try TemporaryDirectory(prefix: "swurl")
+        defer { folder.remove() }
         let directory = folder.url.path(percentEncoded: false), pipe = "\(directory)/pipe"
         try #require(mkfifo(pipe, 0o600) == 0)
         // Someone who reads, so that opening it to write doesn't wait.
@@ -30,6 +31,7 @@ struct FileFaultTests {
     @Test(arguments: [["--skip-existing", "-o", "there", "http://127.0.0.1:1/[1-200]"], ["-o", "new", "nothing://127.0.0.1:1/[1-200]"]])
     func parallelETagFilesAreClosed(_ arguments: [String]) throws {
         let folder = try TemporaryDirectory(prefix: "swurl")
+        defer { folder.remove() }
         try Data("old".utf8).write(to: folder.url.appending(path: "there"))
         let result = try Program.run(
             "/bin/sh", ["-c", #"ulimit -n 40; exec "$0" "$@""#, #require(ParityPrograms.swurl), "-q", "-Z", "--no-progress-meter", "--etag-save", "etag", "-w", "x\n"] + arguments,
@@ -45,6 +47,7 @@ struct FileFaultTests {
     @Test(.enabled(if: SecureParity.isRunning, "The servers aren't running (mise run test starts them)"), arguments: ["--cacert", "--cert"])
     func endlessCertificates(_ option: String) throws {
         let folder = try TemporaryDirectory(prefix: "swurl")
+        defer { folder.remove() }
         let result = try Program.run(
             #require(ParityPrograms.swurl), ["-q", "-sS", option, "/dev/zero", "https://127.0.0.1:\(SecureParity.port)/"], isWholeEnvironment: true, directory: folder.url.path(percentEncoded: false), timeout: .seconds(20)
         )

@@ -49,11 +49,6 @@ import Testing
 
         init(_ gates: ScriptedServer.Gates) { self.gates = gates }
 
-        func receiveField(_: HTTPFieldView) {}
-        func receiveHead(_: ResponseHead, bytes _: RawSpan) throws(TransferError) -> BodyDisposition { .deliver }
-        func receiveTrailer(_: HTTPFieldView) throws(TransferError) {}
-        func flush() throws(TransferError) {}
-
         func receiveBody(_ bytes: RawSpan) throws(TransferError) {
             byteCount += bytes.byteCount
             while byteCount >= end, next < pieces.count - 1 {
@@ -67,11 +62,7 @@ import Testing
     /// The blocking client takes a handler by value.
     private struct Relay: ~Copyable, ResponseHandler, TransferObserver {
         let receiver: Receiver
-        mutating func receiveField(_: HTTPFieldView) {}
-        mutating func receiveHead(_: ResponseHead, bytes _: RawSpan) throws(TransferError) -> BodyDisposition { .deliver }
         mutating func receiveBody(_ bytes: RawSpan) throws(TransferError) { try receiver.receiveBody(bytes) }
-        mutating func receiveTrailer(_: HTTPFieldView) throws(TransferError) {}
-        mutating func flush() throws(TransferError) {}
     }
 
     private final class Supply: ParallelSupply {
@@ -89,9 +80,6 @@ import Testing
             self.failure = failure
             return .done
         }
-
-        func didAbandon(_: ParallelTransfer) {}
-        func tick(_: ParallelProgress) {}
     }
 
     @Test(.timeLimit(.minutes(1)), arguments: Framing.allCases, [false, true]) func everyPieceArrives(_ framing: Framing, inParallel: Bool) throws {

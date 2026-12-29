@@ -1,3 +1,5 @@
+internal import Bytes
+internal import BytesSockets
 internal import Darwin
 
 /// Why a test didn't go through: iperf3's error, by its number, which a server tells its client.
@@ -28,21 +30,10 @@ package struct TestFailure: Error, Equatable {
 
     /// What iperf3 says about it.
     package var message: String {
-        guard let (text, hasReason) = code.text else { return "int_errno=\(code.rawValue): \(systemError == 0 ? "" : Self.describe(systemError))" }
+        guard let (text, hasReason) = code.text else { return "int_errno=\(code.rawValue): \(systemError == 0 ? "" : String(systemError: systemError))" }
         guard hasReason else { return text }
-        if systemError != 0 { return "\(text): \(Self.describe(systemError))" }
-        return "\(text): \(lookupError == 0 ? "" : Self.describeLookup(lookupError))"
-    }
-
-    /// `strerror`.
-    package static func describe(_ error: Int32) -> String {
-        // Unsafe: C's text. Safe: it ends in a zero, and is copied before anything else can ask for one.
-        unsafe strerror(error).map { unsafe String(cString: $0) } ?? ""
-    }
-
-    private static func describeLookup(_ error: Int32) -> String {
-        // Unsafe: C's text. Safe: static, and ends in a zero.
-        unsafe gai_strerror(error).map { unsafe String(cString: $0) } ?? ""
+        if systemError != 0 { return "\(text): \(String(systemError: systemError))" }
+        return "\(text): \(lookupError == 0 ? "" : NameLookup.message(for: lookupError))"
     }
 }
 

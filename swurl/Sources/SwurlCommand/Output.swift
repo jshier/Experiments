@@ -178,9 +178,10 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
             if settings.stylesHeaders { try writeStyled(bytes) } else { try collect(bytes) }
         }
         guard head.status.kind != .informational else { return .deliver }
-        if settings.failsOnError, status >= 400, !head.isFollowed, !(settings.resumeOffset > 0 && status == 416) {
+        // (A refused `Expect` is a failure to curl, too, though it asks again without `-f`.)
+        if settings.failsOnError, status >= 400, !head.isFollowed || status == 417, !(settings.resumeOffset > 0 && status == 416) {
             try flush()
-            throw TransferError(.httpError, "The requested URL returned error: \(status)")
+            throw .httpError(status)
         }
         if settings.resumeOffset > 0, !head.isFollowed {
             // What comes is appended, so it must be what follows what's there: an error page isn't, nor another range.
@@ -209,7 +210,7 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
     /// `-D`.
     private func dump(_ head: @autoclosure () -> [UInt8]) throws(TransferError) {
         guard settings.headerDescriptor >= 0, !writeAll(settings.headerDescriptor, head()) else { return }
-        throw TransferError(.writeError, "Failed writing received data to disk/application", systemError: errno)
+        throw .unwritable(errno)
     }
 
     private var isDiscarding: Bool { if case .nothing = destination { settings.trace == nil && !settings.decodes } else { false } }
@@ -222,7 +223,7 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
         }
         if settings.guardsTerminal, writtenByteCount &+ vectorByteCount < 2000, bytes.containsByte(where: { $0.matching(0) }) {
             messages.warning("Binary output can mess up your terminal. Use \"--output -\" to tell swurl to output it to your terminal anyway, or consider \"--output <FILE>\" to save to a file.")
-            throw TransferError(.writeError, "client returned ERROR on write of \(bytes.byteCount) bytes")
+            throw .unwritable(ofByteCount: bytes.byteCount)
         }
         bodyByteCount &+= bytes.byteCount
         if case .nothing = destination { return }
@@ -329,8 +330,8 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
             return
         }
         if settings.createsDirectories, !createDirectories(of: path) {
-            messages.error("Failed to create directory for '\(String(decoding: path, as: UTF8.self))': \(errorText(errno))")
-            throw TransferError(.writeError, "client returned ERROR on write of \(vectorByteCount) bytes")
+            messages.error("Failed to create directory for '\(String(decoding: path, as: UTF8.self))': \(String(systemError: errno))")
+            throw .unwritable(ofByteCount: vectorByteCount)
         }
         // A server's choice of name never replaces a file, unless the user said so.
         if settings.resumeOffset > 0 {
@@ -348,8 +349,8 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
             descriptor = FileIO.open(path, O_WRONLY | O_CREAT | O_TRUNC)
         }
         guard descriptor >= 0 else {
-            messages.warning("Failed to open the file \(String(decoding: path, as: UTF8.self)): \(errorText(errno))")
-            throw TransferError(.writeError, "client returned ERROR on write of \(vectorByteCount) bytes")
+            messages.warning("Failed to open the file \(String(decoding: path, as: UTF8.self)): \(String(systemError: errno))")
+            throw .unwritable(ofByteCount: vectorByteCount)
         }
     }
 
@@ -365,7 +366,7 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
         for (name, value) in [("user.creator", [UInt8]("curl".utf8)), ("user.xdg.referrer.url", referer), ("user.mime_type", type), ("user.xdg.origin.url", origin)] where !value.isEmpty {
             // Unsafe: `fsetxattr` reads the name and the value. Safe: the name ends in a zero, and it's told the value's size.
             guard value.withUnsafeBytes({ unsafe fsetxattr(descriptor, name, $0.baseAddress, $0.count, 0, 0) }) == 0 else {
-                messages.warning("Error setting extended attributes on '\(String(decoding: path, as: UTF8.self))': \(errorText(errno))")
+                messages.warning("Error setting extended attributes on '\(String(decoding: path, as: UTF8.self))': \(String(systemError: errno))")
                 return
             }
         }
@@ -383,12 +384,12 @@ struct Output: ~Copyable, ResponseHandler, TransferObserver {
                 let descriptor = descriptor
                 // Unsafe: two times next to each other, as `futimes` takes them. Safe: a pair is that array.
                 let failed = withUnsafeBytes(of: &times) { unsafe futimes(descriptor, $0.baseAddress!.assumingMemoryBound(to: timeval.self)) } != 0
-                if failed { messages.warning("Failed to set filetime \(lastModified.secondsSince1970) on '\(String(decoding: path, as: UTF8.self))': \(errorText(errno))") }
+                if failed { messages.warning("Failed to set filetime \(lastModified.secondsSince1970) on '\(String(decoding: path, as: UTF8.self))': \(String(systemError: errno))") }
             }
             // What a network file system couldn't keep is told only now.
             let open = descriptor
             descriptor = -1
-            guard close(open) == 0 || errno == EINTR else { throw TransferError(.writeError, "Failed writing received data to disk/application", systemError: errno) }
+            guard close(open) == 0 || errno == EINTR else { throw .unwritable(errno) }
         }
     }
 

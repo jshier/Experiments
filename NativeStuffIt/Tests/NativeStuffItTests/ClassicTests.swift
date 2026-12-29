@@ -82,6 +82,7 @@ enum ClassicWriter {
 @discardableResult
 func withArchive<T>(_ bytes: [UInt8], named name: String = "test.sit", _ body: (StuffItArchive) async throws -> T) async throws -> T {
     let directory = try TemporaryDirectory()
+    defer { directory.remove() }
     let url = directory.url.appending(path: name)
     try Data(bytes).write(to: url)
     let archive = try StuffItArchive(path: FilePath(url.path(percentEncoded: false)))

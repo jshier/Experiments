@@ -47,17 +47,10 @@ public final class ParallelRequester: ParallelSupply {
         free.append(transfer)
         return .done
     }
-
-    public func didAbandon(_: ParallelTransfer) {}
-    public func tick(_: ParallelProgress) {}
 }
 
 private final class BodyCounter: ParallelHandler {
     var byteCount = 0
 
-    func receiveField(_: HTTPFieldView) {}
-    func receiveHead(_: ResponseHead, bytes _: RawSpan) throws(TransferError) -> BodyDisposition { .deliver }
     func receiveBody(_ bytes: RawSpan) throws(TransferError) { byteCount &+= bytes.byteCount }
-    func receiveTrailer(_: HTTPFieldView) throws(TransferError) {}
-    func flush() throws(TransferError) {}
 }

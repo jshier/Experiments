@@ -27,6 +27,7 @@ import Testing
         #expect(ArchiveFormat(magic: Array("MSCF\0\0\0\0".utf8).span.bytes, pathExtension: "bin") == .cabinet)
         #expect(ArchiveFormat(magic: Array("......".utf8).span.bytes, pathExtension: "CAB") == .cabinet)
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let path = FilePath(directory.url.appending(path: "setup.exe").path(percentEncoded: false))
         try Data(Array("MZ".utf8) + [UInt8](repeating: 0, count: 200)).write(to: URL(filePath: path.string))
         #expect(try ArchiveFormat(detecting: path) == nil)
@@ -34,6 +35,7 @@ import Testing
 
     @Test func operations() async throws {
         let directory = try TemporaryDirectory(resolvingSymbolicLinks: true)
+        defer { directory.remove() }
         let url = directory.url.appending(path: "files.cab"), path = FilePath(url.path(percentEncoded: false))
         try Data(TestCabinet(.lzx(Self.data, windowBits: 16), files: Self.files).bytes()).write(to: url)
         let archive = try Archive.open(path)
@@ -61,6 +63,7 @@ import Testing
     /// Damage, a missing part of a set, and a version nothing reads: each said as what it is.
     @Test func failures() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let url = directory.url.appending(path: "a.cab"), path = FilePath(url.path(percentEncoded: false))
         let cabinet = TestCabinet(.msZip(Self.data), files: Self.files)
         try Data(cabinet.set(cuts: [.init(block: 2)], names: ["a.cab", "b.cab"])[0]).write(to: url)

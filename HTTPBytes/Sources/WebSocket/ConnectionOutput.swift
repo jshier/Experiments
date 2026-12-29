@@ -116,8 +116,8 @@ public extension WebSocketConnection {
     /// How many bytes wait to be sent, the caller's among them.
     var outputByteCount: Int { output.unreadByteCount &+ splicedCallerByteCount }
 
-    /// The memory its queue has, in bytes: ``releaseMemory()`` gives it back when it's empty.
-    var outputCapacity: Int { output.capacity }
+    /// The memory its queue holds, in bytes (`ByteBuffer.heldByteCount`): ``releaseMemory()`` gives it back when it's empty.
+    var outputHeldByteCount: Int { output.heldByteCount }
 
     /// How many segments wait to be sent.
     var segmentCount: Int { spliceCount &+ (output.unreadByteCount > splicedOwnByteCount ? 1 : 0) }

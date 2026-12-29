@@ -47,6 +47,9 @@ public struct TLSOptions: Sendable, Equatable {
     /// Whether macOS is asked about a server the roots read don't vouch for: when told to, and when the system's are trusted. Not then
     /// with revocation lists, which macOS can't be given: it could trust what they revoke.
     package var consultsSystem: Bool { asksSystem || usesSystemRoots && revocationFile == nil }
+    /// Whether sessions are kept and gone on with. Not where each connection is to be told anew that the certificate is good (`--cert-status`, as curl has it). Otherwise the
+    /// certificates a session was given with are judged again before it's gone on with (``ConnectionContext``).
+    var resumesSessions: Bool { keepsSessions && !asksStatus }
 
     public init() {}
 }
@@ -58,54 +61,49 @@ public enum SecureVersion: Int, Sendable, Comparable {
     public static func <(a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
 }
 
-/// The roots, read when the first server must be checked and kept for the rest.
-package struct TrustedRoots {
+/// The roots, and lists of what's revoked, as they're read from files (``SharedTrust`` keeps them), and what servers' certificates are to them.
+package enum TrustedRoots {
     /// What checks certificates by one set of roots, and the chains it has found good: always handed out together, so that no chain counts for other roots.
     package struct Judge {
         let verifier: CertificateVerifier
         package let accepted = AcceptedChains()
     }
 
-    private var judge: Judge?
-
-    package init() {}
-
-    /// The files and folders it was made from.
-    private var rootFiles: [[UInt8]] = [], rootDirectories: [[UInt8]] = [], revocationFile: [UInt8]?
-
     /// More of a file of revocation lists isn't read: a list of a million certificates is 50 to 70 MB of text.
     private static let maximumRevocationByteCount = 1 << 30
     /// Nor of one of certificates or a key, which is parsed whole: the system's file of roots has 350 KB. (curl has no limit.)
     static let maximumCertificateByteCount = 1 << 26
 
-    private func unusable(_ message: String) -> Connection.CertificateRefusal {
+    private static func unusable(_ message: String) -> Connection.CertificateRefusal {
         Connection.CertificateRefusal(reason: TransferError(.caCertificateFile, message), alert: .internalError)
     }
 
-    /// What checks certificates by `options`' roots and lists, which are read when they aren't those of the last time.
-    package mutating func judge(for options: TLSOptions) throws(Connection.CertificateRefusal) -> Judge {
+    /// Reads `options`' roots and lists.
+    ///
+    /// - Parameter files: Reads them, and takes them down, and the folders looked through.
+    static func judge(for options: TLSOptions, reading files: inout SourceFiles) throws(Connection.CertificateRefusal) -> Judge {
         // (macOS can't be given lists.)
         if options.revocationFile != nil, options.asksSystem {
             throw Connection.CertificateRefusal(reason: TransferError(.notBuiltIn, "CRL file not supported with native CA store; "
                     + "the platform verifier has no CRL attachment API"), alert: .internalError)
         }
-        if let judge, rootFiles == options.rootFiles, rootDirectories == options.rootDirectories, revocationFile == options.revocationFile { return judge }
         var store = TrustStore(), lists: RevocationLists?
         if options.revocationFile != nil { lists = RevocationLists() }
         for directory in options.rootDirectories {
+            files.willList(directory)
             // (A folder that isn't there has no roots, as curl has it, and neither has a file that's something else.)
             for path in Self.rootFiles(in: directory) {
-                guard let contents = try? FileIO.contents(of: path, limit: Self.maximumCertificateByteCount) else { continue }
+                guard let contents = files.contents(of: path) else { continue }
                 try? store.add(pem: contents)
             }
             for path in lists == nil ? [] : Self.rootFiles(in: directory, areLists: true) {
                 // (As with roots: one that's no good isn't there. The lists before it in its file are.)
-                do { try Self.load(path, into: &lists!) } catch { continue }
+                do { try Self.load(files.contents(of: path, limit: Self.maximumRevocationByteCount), of: path, into: &lists!) } catch { continue }
             }
         }
         for path in options.usesSystemRoots ? [TLSOptions.systemRootFile] : options.rootFiles {
             let name = String(decoding: path, as: UTF8.self)
-            guard let contents = try? FileIO.contents(of: path, limit: Self.maximumCertificateByteCount) else {
+            guard let contents = files.contents(of: path) else {
                 throw unusable("error adding trust anchors from file: \(name)")
             }
             // (OpenSSL takes both from either file.)
@@ -115,15 +113,12 @@ package struct TrustedRoots {
             } catch { throw unusable("error adding trust anchors from file: \(name)") }
         }
         guard store.count > 0 || !options.rootDirectories.isEmpty || options.asksSystem else { throw unusable("error adding trust anchors: no certificate found") }
-        if let path = options.revocationFile { try Self.load(path, into: &lists!) }
+        if let path = options.revocationFile {
+            try Self.load(files.contents(of: path, limit: Self.maximumRevocationByteCount), of: path, into: &lists!)
+        }
         var verifier = CertificateVerifier(trustStore: store)
         verifier.revocationLists = lists
-        let made = Judge(verifier: verifier)
-        judge = made
-        rootFiles = options.rootFiles
-        rootDirectories = options.rootDirectories
-        revocationFile = options.revocationFile
-        return made
+        return Judge(verifier: verifier)
     }
 
     /// Judges a server's certificates by `judge`'s roots, and macOS's where `options` say so. Several threads may at once.
@@ -157,8 +152,7 @@ package struct TrustedRoots {
         }
     }
 
-    private static func load(_ path: [UInt8], into lists: inout RevocationLists) throws(Connection.CertificateRefusal) {
-        let contents = try? FileIO.contents(of: path, limit: maximumRevocationByteCount)
+    private static func load(_ contents: [UInt8]?, of path: [UInt8], into lists: inout RevocationLists) throws(Connection.CertificateRefusal) {
         do throws(CertificateError) {
             guard let contents, try lists.add(pem: contents.span.bytes) > 0 else { throw .malformedRevocationList }
         } catch {
@@ -296,13 +290,12 @@ extension Connection {
     }
 
     /// Asks for tickets, and offers one if there's any for where this connection leads.
-    func prepareToResume(_ configuration: inout TLSClientConfiguration, _ options: TLSOptions, _ sessions: @autoclosure () -> SessionStore) {
-        // (With `--cert-status` each connection is told anew, as curl has it.)
-        guard options.keepsSessions, !options.asksStatus else { return }
-        let store = sessions()
+    func prepareToResume(_ configuration: inout TLSClientConfiguration, _ options: TLSOptions, _ context: ConnectionContext) {
+        guard options.resumesSessions, var keeper = context.keeper(for: route) else { return }
+        keeper.identity = configuration.identity?.certificateChain ?? []
         configuration.requestsTickets = true
-        offeredSession = store.offer(for: route, in: &configuration)
-        sessionKeeper = SessionKeeper(store: store, route: route)
+        offeredSession = context.offer(for: route, in: &configuration)
+        sessionKeeper = keeper
     }
 
     /// Whether its session is an earlier connection's.
@@ -371,7 +364,7 @@ extension Connection {
                     throw failure.connectError()
                 case .timedOut: throw TransferError(.timedOut, "SSL connection timeout")
                 case let .system(code), let .source(code):
-                    throw TransferError(.tlsConnectError, "TLS connect error: \(code == 0 ? "unexpected eof while reading" : systemMessage(code))", systemError: code)
+                    throw TransferError(.tlsConnectError, "TLS connect error: \(code == 0 ? "unexpected eof while reading" : String(systemError: code))", systemError: code)
                 }
             }
         }

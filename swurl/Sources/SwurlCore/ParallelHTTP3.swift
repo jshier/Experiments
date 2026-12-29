@@ -19,7 +19,7 @@ extension ParallelClient {
         transfer.beginStream(sendsBody: hasBody)
         do throws(Client.ExchangeFailure) {
             try client.checkMethod(transfer.course.options)
-            guard let stream = state.session.quic.openStream() else { throw .unprocessed(TransferError(.http3, "The HTTP/3 connection is closing")) }
+            guard let stream = state.session.quic.openStream() else { throw .unprocessed(.closingHTTP3) }
             do throws(Client.ExchangeFailure) { try client.openStream(state, stream, transfer.course.current, endStream: !hasBody) } catch {
                 state.session.quic.cancel(stream, code: HTTP3ErrorCode.requestCancelled.rawValue)
                 throw error
@@ -94,11 +94,12 @@ extension ParallelClient {
         // (After a wait that nothing came in, whatever comes next.)
         if state.session.isBurst, connection.burstTime == .max || state.session.takenCount > 0 {
             var expected = 0
-            for transfer in running where transfer.connection === connection && transfer.outcome == nil && transfer.resumeTime == nil {
-                let info = transfer.info
-                if info.expectedDownload >= 0 {
-                    expected &+= Swift.max(info.expectedDownload &- info.downloaded, 0)
-                } else if info.downloaded > 0 {
+            for transfer in running where transfer.connection === connection && transfer.outcome == nil && transfer.resumeTime == nil && !isHeldBack(transfer) {
+                // (Not all of its information, whose arrays would be counted.)
+                let size = transfer.info.expectedDownload, received = transfer.info.downloaded
+                if size >= 0 {
+                    expected &+= Swift.max(size &- received, 0)
+                } else if received > 0 {
                     // (A body that doesn't say how long it is may be any.)
                     expected = 1 << 30
                 }
@@ -194,13 +195,13 @@ extension ParallelClient {
     }
 
     /// Before the connection goes: ends the transfers that need nothing more of it. The server may close it as soon as it has all of an upload, or we
-    /// have all of a response; one that's held to a speed gets the rest of it at once.
+    /// have all of a response; one that's held to a speed gets the rest of it at once, and one that's held back whatever there is: its failure comes after that.
     private func settleBeforeLoss(_ state: HTTP3State, _ connection: ParallelConnection) {
         for transfer in connection.undelivered { finishIfComplete(transfer, on: connection) }
-        for transfer in connection.transfers where transfer.isStreamFinished && transfer.resumeTime != nil && transfer.outcome == nil {
+        for transfer in connection.transfers where transfer.outcome == nil && (isHeldBack(transfer) || transfer.isStreamFinished && transfer.resumeTime != nil) {
             (transfer.resumeTime, transfer.pacing) = (nil, nil)
             // (An error of the connection's ends it in any case.)
-            if let stream = transfer.quicStream { try? read(stream, isFinished: true, state, connection) }
+            if let stream = transfer.quicStream { try? read(stream, isFinished: transfer.isStreamFinished, isLast: true, state, connection) }
         }
     }
 
@@ -234,22 +235,20 @@ extension ParallelClient {
             settleBeforeLoss(state, connection)
             state.session.quic.close(code: error.code.rawValue, now: now())
             lose(connection) { transfer in
-                .transfer(transfer.reader.isDone ? Self.interruptedUpload : TransferError(.http3, "HTTP/3 connection error: \(error.code)"))
+                .transfer(transfer.reader.isDone ? .unfinishedBody : .brokenHTTP3(error.code))
             }
         }
     }
 
     private func didClose(_ state: HTTP3State, _ connection: ParallelConnection) {
-        let reason = state.session.quic.error, error = reason?.transferError() ?? TransferError(.http3, "HTTP/3 connection closed")
+        let reason = state.session.quic.error, error = reason?.transferError() ?? .closedHTTP3
         settleBeforeLoss(state, connection)
         lose(connection) { transfer in
-            if transfer.reader.isDone { return .transfer(Self.interruptedUpload) }
+            // (The answer is there, and the server hasn't all of the request's body: as curl.)
+            if transfer.reader.isDone { return .transfer(.unfinishedBody) }
             return transfer.reader.hasBegun ? .transfer(error) : HTTP3State.failure(reason, error)
         }
     }
-
-    /// The answer is there, and the server hasn't all of the request's body.
-    private static let interruptedUpload = TransferError(.partialFile, "transfer closed with outstanding read data remaining")
 
     private func didReset(_ transfer: ParallelTransfer, _ reset: HTTP3StreamReset, _ id: QUICStreamID) {
         guard transfer.outcome == nil, !transfer.reader.isDone else { return }
@@ -283,11 +282,15 @@ extension ParallelClient {
 
     /// What a transfer that's held to a speed takes before its speed is looked at.
     private static let pacedByteCount = 16 << 10
+    /// What one that may be held back takes before it's asked whether it is.
+    private static let pieceByteCount = 256 << 10
 
     /// Reads all there is on a stream, and on those that waited for it.
-    private func read(_ id: QUICStreamID, isFinished: Bool = false, _ state: HTTP3State, _ connection: ParallelConnection) throws(HTTP3Error) {
-        let transfer = connection.transfer(on: id), limit = transfer?.pacing == nil ? Int.max : Self.pacedByteCount
-        while transfer?.resumeTime == nil {
+    ///
+    /// - Parameter isLast: Whether it's now or never, for one that's held back too.
+    private func read(_ id: QUICStreamID, isFinished: Bool = false, isLast: Bool = false, _ state: HTTP3State, _ connection: ParallelConnection) throws(HTTP3Error) {
+        let transfer = connection.transfer(on: id), limit = transfer?.pacing != nil ? Self.pacedByteCount : limits.bodyWindow > 0 ? Self.pieceByteCount : Int.max
+        while transfer?.resumeTime == nil, isLast || !isHeldBack(transfer) {
             // (The bytes are in a ring: the stream ends after the last of its two pieces.)
             var consumed = 0
             let next = try readRegion(&state.connection, state.session.quic, id, isFinished: isFinished, limit: limit, transfer, connection, consumed: &consumed)
@@ -296,6 +299,7 @@ extension ParallelClient {
                 if let transfer { do { try transfer.target.flush() } catch { fail(transfer, error) } }
                 state.session.quic.consume(consumed, from: id)
             }
+            if isHeldBack(transfer) { didHoldBack(on: connection) }
             if let transfer { pace(transfer, on: connection) }
             switch next {
             case let .stop(code): state.session.quic.stopReceiving(id, code: code.rawValue)

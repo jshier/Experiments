@@ -10,7 +10,8 @@ public import HTTPBytes
 /// called: ``ParallelSupply/tick(_:)`` is, for all of them.)
 public protocol ParallelHandler: AnyObject, ResponseHandler, TransferObserver {}
 
-/// Where a ``ParallelClient``'s transfers come from, and what becomes of them.
+/// Where a ``ParallelClient``'s transfers come from, and what becomes of them. ``didAbandon(_:)``, ``tick(_:)``, ``didWake()``, and ``willWait()`` do nothing unless
+/// implemented; one that's misspelt does nothing either, and the compiler says so only where the conformance is an extension with the methods in it.
 public protocol ParallelSupply: AnyObject {
     /// The next transfer, asked for once there's been room for the one before it.
     func nextTransfer() -> ParallelNext
@@ -22,12 +23,25 @@ public protocol ParallelSupply: AnyObject {
     func didAbandon(_ transfer: ParallelTransfer)
     /// Half a second passed, or the first thing happened (``ParallelLimits/ticks``).
     func tick(_ transfers: ParallelProgress)
+    /// Another thread woke the client: maybe there's a next transfer now, where there was only ``ParallelNext/wait``.
+    func didWake()
+    /// The client has done all there was to do, and waits for something to happen. (Only with a ``ParallelLimits/bodyWindow``: a command has no use for it.)
+    func willWait()
+}
+
+public extension ParallelSupply {
+    func didAbandon(_: ParallelTransfer) {}
+    func tick(_: ParallelProgress) {}
+    func didWake() {}
+    func willWait() {}
 }
 
 /// What a ``ParallelSupply`` has next.
 public enum ParallelNext {
     case transfer(ParallelTransfer)
     case none
+    /// None now, and maybe one later: it's asked again when another thread wakes the client. Until something else is said ``ParallelClient/run(_:)`` goes on.
+    case wait
     /// Something's wrong with what comes next: all that's under way is abandoned.
     case stop
 }
@@ -69,6 +83,26 @@ public struct ParallelLimits: Sendable {
     public var ticks = false
     /// How long a server that has ended a connection's last stream may take to allow another, beyond two round trips, in nanoseconds: then another connection is tried.
     package var streamAllowance = HTTP3State.streamAllowance
+
+    // For a client that lives as long as its program. A command's needs none of them.
+
+    /// How much of a body a server may send ahead of its reader, over HTTP/2 and HTTP/3; 0 for as much as curl allows, whether it's read or not. With it a transfer can be
+    /// held back (``ParallelTransfer/holdBack()``): what's kept of one then is that and a quarter of a megabyte at most.
+    package var bodyWindow = 0
+    /// Connections being made at once, over all hosts, each by a thread of its own; 0 for any number.
+    package var maximumConnecting = 0
+    /// Connections that nothing is on; `nil` for as many as there may be transfers.
+    package var maximumIdleCount: Int?
+    /// How long one is kept then, in nanoseconds; 0 for as long as there's room.
+    package var maximumIdleAge: UInt64 = 0
+    /// Of how many places it's remembered that a connection there isn't one to share.
+    package var maximumUnsharedRouteCount = 1000
+
+    /// Whether the making of a connection ends when nobody waits for it any more (``ParallelClient/cancel(_:)``).
+    package var endsUnwantedConnecting = false
+
+    /// Whether it matters since when a connection is idle.
+    var countsIdleTime: Bool { maximumIdleCount != nil || maximumIdleAge > 0 }
 
     public init() {}
 }
@@ -132,6 +166,14 @@ public final class ParallelTransfer {
     /// Whether its connection was read from before that.
     var wasReading = false
     var outcome: Outcome?
+    /// Nobody wants it any more: nothing follows its request.
+    var isCancelled = false
+    /// Its handler wants nothing more for now.
+    package internal(set) var isHeldBack = false
+    /// Since when, for its ``pacing``.
+    var heldSince: UInt64 = 0
+    /// Over HTTP/2: how much it was given that its server hasn't been told of (``HTTP2State/holdsWindows``).
+    var untoldByteCount = 0
 
     /// How a request over HTTP/1.1 goes out, when that takes more than one call.
     enum Sending {
@@ -167,7 +209,8 @@ public final class ParallelTransfer {
             let retries = info.retryCount
             info = TransferInfo()
             info.retryCount = retries
-            course = TransferCourse(url, options)
+            course = TransferCourse(url, options, supplied: course.writer.supplied)
+            try course.writer.checkBodyIsWhole(consumedStream: false)
         }
         isFresh = false
         try course.begin(&info)
@@ -191,6 +234,14 @@ public final class ParallelTransfer {
         if pacing != nil { pacing = Pacing(course.options.pacing, started: now()) }
     }
 
+    /// Has its server wait: its handler has enough. For the handler itself, of a head that isn't followed or of a body's bytes, or for anyone on the client's thread;
+    /// ``ParallelClient/goOn(with:)`` ends it, or the response's end. The request goes on, and so does its time limit. What's at hand still comes: the rest of a
+    /// receive over HTTP/1.1, and over HTTP/2 a window (``ParallelLimits/bodyWindow``, without which nothing stops there).
+    package func holdBack() {
+        if pacing != nil, !isHeldBack { heldSince = now() }
+        isHeldBack = true
+    }
+
     /// Whether its HTTP/2 stream has nothing left to do.
     var isStreamComplete: Bool { reader.isOver(isBodyWanted: body != nil && !isBodyUnwanted) }
 
@@ -204,6 +255,8 @@ public final class ParallelTransfer {
         guard let body else { return }
         consumedStream = body.upload.consumedStream
         body.transfer = nil
+        body.watch?.forget(body)
+        body.upload.supplied?.didStop(answeredWith: reader.finalStatus, course.options)
         self.body = nil
     }
 }
@@ -227,6 +280,28 @@ struct HandlerReference: ResponseHandler, TransferObserver {
     mutating func didFinish(_ info: TransferInfo, keepsConnection: Bool) { handler.didFinish(info, keepsConnection: keepsConnection) }
 }
 
+/// The bodies of a ``ParallelClient`` whose source is waited for: a descriptor, or -1 for a ``BodySource``, which wakes the client itself.
+final class WatchedBodies {
+    private var bodies: [(descriptor: Int32, body: OutgoingBody)] = []
+
+    func add(_ body: OutgoingBody, _ descriptor: Int32) {
+        body.watch = self
+        bodies.append((descriptor, body))
+    }
+
+    func forget(_ body: OutgoingBody) {
+        body.watch = nil
+        bodies.removeAll { $0.body === body }
+    }
+
+    /// Gives those that something has come for, and doesn't wait for them any more.
+    func take(where isReady: (Int32, OutgoingBody) -> Bool) -> [OutgoingBody] {
+        let ready = bodies.filter { isReady($0.descriptor, $0.body) }.map(\.body)
+        for body in ready { forget(body) }
+        return ready
+    }
+}
+
 /// A request's body on its way out.
 final class OutgoingBody {
     var upload: Upload
@@ -244,14 +319,16 @@ final class OutgoingBody {
     var isRead = false, isFramed = false
     /// Its source has something, or has ended.
     var isSourceReady = false
-    /// It's waited for.
-    var isSourceWatched = false
+    /// Among whose it's waited for, if it is.
+    var watch: WatchedBodies?
+    var isSourceWatched: Bool { watch != nil }
 
     /// Whether there's more of it to be read at once.
     var mayGoOn: Bool { window.isEmpty && !isRead && !isSourceWatched && transfer.map { $0.resumeTime == nil && $0.outcome == nil } ?? false }
 
     init(head: RawSpan, _ body: RequestBody, isChunked: Bool, _ transfer: ParallelTransfer, observer: any SentBodyObserver?) {
-        upload = Upload(head: head, body: body, isChunked: isChunked, isHeadSecret: transfer.course.writer.authentication != nil, observer: observer)
+        upload = Upload(head: head, body: body, isChunked: isChunked, isHeadSecret: transfer.course.writer.authentication != nil,
+                        supplied: transfer.course.writer.supplied, observer: observer)
         self.transfer = transfer
     }
 }
@@ -274,6 +351,8 @@ final class ParallelConnection {
     var isWaitingToSend = false
     /// Its transfer is held to a speed, and was too fast.
     var isPaused = false
+    /// When its last request was over, where that's asked for (``ParallelLimits/countsIdleTime``).
+    var idleSince: UInt64 = 0
     /// Receives in a row that brought nothing of use.
     var fruitlessCount = 0
 

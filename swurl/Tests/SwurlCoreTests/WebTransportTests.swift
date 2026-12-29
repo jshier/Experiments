@@ -3,6 +3,7 @@ import BytesQUICTestSupport
 import BytesSockets
 import BytesTesting
 import BytesTestSupport
+import Darwin
 import HTTP3
 import HTTPBytes
 import SwurlCore
@@ -38,6 +39,7 @@ import WebTransport
 
     private static func connect(_ server: ScriptedQUICServer, protocols: [String] = []) throws -> WebTransportClient {
         var options = WebTransportClientOptions()
+        options.context = ConnectionContext()
         options.transfer.tls.verifies = false
         options.session.protocols = protocols
         return try WebTransportClient.connect(to: "https://127.0.0.1:\(server.port)/chat?room=1", options, until: Deadline(after: 20_000_000_000, from: now()))
@@ -54,6 +56,17 @@ import WebTransport
     }
 
     // MARK: - Sessions
+
+    /// Programs started meanwhile don't get QUIC's socket.
+    @Test(.timeLimit(.minutes(1))) func socketStaysInTheProcess() throws {
+        let server = try Self.server([Self.accepts])
+        do {
+            let session = try Self.connect(server)
+            #expect(OpenSockets.closedOnExec(SOCK_DGRAM, peerPort: server.port) == [true])
+            _ = consume session
+        }
+        _ = server.stop()
+    }
 
     @Test(.timeLimit(.minutes(1))) func streamsAndDatagrams() throws {
         let server = try Self.server([Self.accepts, .echo(skipping: 3)])
@@ -109,7 +122,7 @@ import WebTransport
             var texts: [UInt64: String] = [:], datagrams: [String] = [], isDraining = false, resets: [WebTransportClientEvent] = [], end: (UInt32, String)?
             while end == nil {
                 do {
-                    guard let event = try session.next() else { continue }
+                    let event = try session.next()
                     switch event {
                     case .datagrams: while session.readDatagram({ datagrams.append(String(decoding: $0, as: UTF8.self)) }) {}
                     case let .streamOpened(id), let .readable(id):
@@ -151,7 +164,7 @@ import WebTransport
             expect(session.isOver(second) && session.write(("more" as StaticString).bytes, to: second) == 0)
             session.write(("one way" as StaticString).bytes, to: third, isLast: true)
             var events: Set<WebTransportClientEvent> = []
-            while events.count < 2 { if let event = try session.next() { events.insert(event) } }
+            while events.count < 2 { try events.insert(session.next()) }
             #expect(events == [.reset(first, code: 7), .stopped(first, code: 30)])
             expect(session.isOver(first) && session.write(("more" as StaticString).bytes, to: first) == 0)
             // (Over both ways, all three.)
@@ -227,10 +240,52 @@ import WebTransport
         let server = try Self.server([Self.accepts, .echo(skipping: 3)])
         do {
             var session = try Self.connect(server)
-            try expect(session.next(until: Deadline(after: 1, from: now())) == nil)
-            session.sendDatagram(("still here" as StaticString).bytes)
+            #expect({ do throws(WebTransportFailure) { _ = try session.next(until: Deadline(after: 1, from: now())) } catch { if case .timedOut = error { return true } }; return false }())
+            session.sendDatagram(Array("still here".utf8))
             try expect(session.next() == .datagrams)
+            // Nor does it wait any longer for the server's word when it's closed.
+            session.close(until: Deadline(time: 1))
         }
         _ = server.stop()
+    }
+
+    @Test(.timeLimit(.minutes(1))) func text() throws {
+        let server = try Self.server([Self.accepts, .echo(skipping: 3)])
+        do {
+            var session = try Self.connect(server), answer = ""
+            let stream = try #require(try session.openStream())
+            expect(session.write("half ", to: stream) == 5 && session.write("and half", to: stream, isLast: true) == 8)
+            while !session.isOver(stream) {
+                _ = try session.next()
+                while session.read(from: stream, { answer += String(decoding: $0, as: UTF8.self); return $0.byteCount }) > 0 {}
+            }
+            #expect(answer == "half and half")
+        }
+        _ = server.stop()
+    }
+
+    /// A proxy that a session's URL goes through isn't passed by: there's no session. Those that `no_proxy` names need none.
+    @Test(.timeLimit(.minutes(1))) func proxies() throws {
+        let server = try Self.server([Self.accepts])
+        var options = WebTransportClientOptions(), proxies = ProxySettings()
+        options.transfer.tls.verifies = false
+        func isRefused() -> Bool {
+            do throws(WebTransportFailure) { _ = try WebTransportClient.connect(to: "https://127.0.0.1:\(server.port)/", options, until: .in(.seconds(20))) } catch {
+                if case let .transfer(error) = error { return error.code == .couldNotConnect && error.message.contains("proxy") }
+            }
+            return false
+        }
+        // (Nobody is asked: there's nothing at these ports.)
+        let proxy = try ProxyOptions(url: HTTPURL(parsing: Array("http://127.0.0.1:1".utf8).span.bytes))
+        proxies.secure = proxy
+        options.transfer.proxies = proxies
+        #expect(isRefused())
+        (proxies.secure, proxies.first) = (nil, proxy)
+        options.transfer.proxies = proxies
+        #expect(isRefused())
+        proxies.bypassed = Array("127.0.0.1".utf8)
+        options.transfer.proxies = proxies
+        #expect(try !WebTransportClient.connect(to: "https://127.0.0.1:\(server.port)/", options, until: .in(.seconds(20))).isResumed)
+        #expect(server.stop().count == 1)
     }
 }

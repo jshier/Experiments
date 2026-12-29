@@ -27,7 +27,8 @@ Each warms up on the session that's then measured, with a tenth of the work (an 
 
 | Scenario | |
 |---|---|
-| `setup` | sessions one after another, each on a new connection, from the start to the answer to CONNECT; full handshakes, no resumption (Chrome does as it likes) |
+| `setup` | sessions one after another, each on a new connection, from the start to the answer to CONNECT; full handshakes, no resumption (Chrome does as it likes). The clients in Rust and Go have one socket for all; ours takes a new one for each unless it resumes |
+| `setup-resumed` | the same with TLS sessions kept and resumed, each library's own way of keeping them; no early data. Ours, which does this by default, then leaves its socket to the next connection too. `compare` tells how many handshakes were full after all |
 | `datagram-trip`, `stream-trip`, `message-trip` | 32 B to `/echo` and back, one after another: a datagram (sent again after 100 ms, and counted as lost), a new two-way stream each, one stream |
 | `streams` | 1 KB echoed on a new stream each, 100 at a time |
 | `download`, `upload` | `--count` bytes in all from `/source` or to `/sink`, over `--parallel` streams |

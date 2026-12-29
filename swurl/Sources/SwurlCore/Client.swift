@@ -72,6 +72,10 @@ public struct TransferOptions: Sendable {
     public var pacing = PacingOptions()
     /// How fast a server is taken to be at least, in bytes a millisecond (``ReceiveBatching``): for tests, whose unoptimized code never sees a fast one.
     package var assumedReceiveRate = 0
+    /// ``ParallelLimits/bodyWindow``, for a connection that's made for the transfer.
+    var bodyWindow = 0
+    /// Whether a compressed body is given as it's sent, though it was asked for: who gets it decodes it.
+    var keepsContentCoding = false
 
     public init() {}
 }
@@ -133,17 +137,18 @@ public final class Client {
     var abort: HandshakeAbort?
     var head: [UInt8] = []
     var reader = ResponseReader()
-    private var roots = TrustedRoots()
+    /// The sessions, roots, and certificates it has for its connections.
+    public let context: ConnectionContext
+    /// The client's own certificate, where ``context`` keeps none.
+    lazy var ownIdentities = IdentityTable()
+    /// How many connections it has made, or tried to.
+    var connectionCount = 0
     /// For `--doh-url`, once there's a name to look up.
     private var names: SecureNameService?
-    /// Those of a ``ParallelClient``, whose helpers check certificates side by side.
-    var sharedTrust: SharedTrust?
-    /// What servers gave for later connections; a ``ParallelClient``'s helpers have its client's.
-    lazy var sessions = SessionStore()
-    /// The client's own certificate, as last read.
-    private var identity: (from: ClientCertificate, loaded: TLSClientIdentity)?
     /// The last request's body came from a source that can't be read again, and some of it was.
     var consumedStream = false
+    /// The body of the transfer under way, if a ``BodySource`` has it.
+    var supplied: SuppliedBody?
     /// What holds the request to its speed, when there's something to.
     var pacing: Pacing?
     /// `-b FILE`, `-c`: the cookies servers set, `nil` when nobody asked for them.
@@ -159,7 +164,14 @@ public final class Client {
     /// The receive buffer once a body proves large. (128 KiB to 2 MiB took the same time and cycles for 1 GB.)
     static let largeBufferByteCount = 256 << 10
 
-    public init() {}
+    /// - Parameter context: What it has in common with others, who may be on other threads. Nothing, unless it's said.
+    public init(context: ConnectionContext = ConnectionContext()) { self.context = context }
+
+    /// Which of the client's connections a new one is, from 0.
+    func takeConnectionNumber() -> Int {
+        defer { connectionCount &+= 1 }
+        return connectionCount
+    }
 
     /// Closes the connections nothing is using: the next requests make new ones, with the sessions of the old.
     public func closeIdleConnections() {
@@ -177,7 +189,13 @@ public final class Client {
         _ url: HTTPURL, _ options: TransferOptions, handler: inout some ResponseHandler & TransferObserver & ~Copyable, info: inout TransferInfo
     ) throws(TransferError) {
         var course = TransferCourse(url, options)
+        supplied = course.writer.supplied
+        defer {
+            supplied?.end()
+            supplied = nil
+        }
         try course.begin(&info)
+        try supplied?.attach(to: nil)
         repeat {
             course.beginHop(&info)
             pacing = options.pacing.isActive ? Pacing(options.pacing, started: info.requestStarted) : nil
@@ -224,6 +242,7 @@ public final class Client {
                 }
             } catch {
                 retryDeadline = connection.setupDeadline
+                connection.socketKeeper = nil
                 // (Cookies that came before the failure are kept all the same.)
                 if reader.finalStatus > 0 { storeCookies(reader.cookies, from: url, options, writer.trust) }
                 try resend(after: error, options, writer, on: isReused ? .kept : .new, consumedStream: consumedStream, &resends, reader, info)
@@ -237,6 +256,7 @@ public final class Client {
                 if reader.isTooEarly {
                     // RFC 8470 §5.2: 425, the same again after the handshake.
                     if keeps { keep(connection) }
+                    try writer.checkBodyIsWhole(consumedStream: consumedStream)
                     continue
                 }
                 handler.didFinish(info, keepsConnection: keeps)
@@ -244,6 +264,7 @@ public final class Client {
                 return
             case .refusedExpectation:
                 // 417: the same again without `Expect`.
+                try writer.checkBodyIsWhole(consumedStream: consumedStream)
                 writer.omitsExpect = true
                 if reader.isPersistent, connection.received.isEmpty { keep(connection) }
             }
@@ -258,7 +279,7 @@ public final class Client {
         expectations.isHead = writer.kind == .head
         expectations.followsRedirects = options.redirects.follows
         if !options.keepsFraming {
-            if options.request.acceptsCompression { expectations.decodes.insert(.content) }
+            if options.request.acceptsCompression, !options.keepsContentCoding { expectations.decodes.insert(.content) }
             if options.request.acceptsTransferCompression { expectations.decodes.insert(.transfer) }
         }
         expectations.keepsFraming = options.keepsFraming
@@ -337,8 +358,7 @@ public final class Client {
         after error: ExchangeFailure, _ options: TransferOptions, _ writer: borrowing RequestHeadWriter, on use: ConnectionUse, consumedStream: Bool, _ resends: inout Int,
         _ reader: borrowing ResponseReader, _ info: TransferInfo
     ) throws(TransferError) {
-        let hasBody = !consumedStream || writer.body.byteCount != nil
-        if case .unprocessed = error, resends < Self.maximumResendCount, hasBody {
+        if case .unprocessed = error, resends < Self.maximumResendCount, writer.hasWholeBody(consumedStream: consumedStream) {
             resends &+= 1
             return
         }
@@ -349,8 +369,7 @@ public final class Client {
         case .transfer, .unprocessed: false
         }
         guard use != .new, isRepeated, !reader.hasBegun, resends < Self.maximumResendCount else { throw error.transferError(info, reader) }
-        // Not a body that's gone: another try would send an empty one in its place.
-        guard hasBody else { throw TransferError(.rewindFailed, "necessary data rewind was not possible") }
+        try writer.checkBodyIsWhole(consumedStream: consumedStream)
         resends &+= 1
     }
 
@@ -430,14 +449,14 @@ public final class Client {
                 case .unsupportedServerVersion: failure.connectError()
                 }
             case let .socket(.source(code)):
-                return TransferError(.readError, code == 0 ? "The file being sent got shorter" : "Failed to open/read local data from file/application: \(systemMessage(code))", systemError: code)
-            case .socket(.system(0)): return TransferError(.gotNothing, "Empty reply from server")
+                return TransferError(.readError, code == 0 ? "The file being sent got shorter" : "Failed to open/read local data from file/application: \(String(systemError: code))", systemError: code)
+            case .socket(.system(0)): return .emptyReply
             // (Only a tunnel's frames fail so.)
-            case .socket(.system(EPROTO)): return TransferError(.http2, "Error in the HTTP2 framing layer")
+            case .socket(.system(EPROTO)): return .brokenHTTP2
             case let .socket(.system(code)):
                 return code == EPIPE
-                    ? TransferError(.sendError, "Send failure: \(systemMessage(code))", systemError: code)
-                    : TransferError(.receiveError, "Recv failure: \(systemMessage(code))", systemError: code)
+                    ? TransferError(.sendError, "Send failure: \(String(systemError: code))", systemError: code)
+                    : TransferError(.receiveError, "Recv failure: \(String(systemError: code))", systemError: code)
             }
         }
     }
@@ -508,7 +527,7 @@ public final class Client {
         let count = try receiveBytes(connection, options, deadline, handler: &handler, info: info)
         do throws(TransferError) {
             guard count > 0 else {
-                if !reader.hasBegun { throw TransferError(.gotNothing, "Empty reply from server") }
+                if !reader.hasBegun { throw .emptyReply }
                 try reader.finish(handler: &handler, info: info)
                 return false
             }
@@ -546,7 +565,7 @@ public final class Client {
         connection.makeNonblocking()
         connection.prepareToUpload(of: body.byteCount)
         defer { connection.finishSealingUpload() }
-        var upload = Upload(head: head.span.bytes, body: body, isChunked: framing.isChunked, isHeadSecret: options.authentication != nil, observer: options.sentBody)
+        var upload = Upload(head: head.span.bytes, body: body, isChunked: framing.isChunked, isHeadSecret: options.authentication != nil, supplied: supplied, observer: options.sentBody)
         /// What sending failed with. The server may have said why before it stopped reading, so the response is read first.
         var failure: SocketFailure?
         var mayRead = true
@@ -572,7 +591,10 @@ public final class Client {
                 return true
             }
         }
-        defer { consumedStream = upload.consumedStream }
+        defer {
+            consumedStream = upload.consumedStream
+            supplied?.didStop(answeredWith: reader.finalStatus, options)
+        }
         sending: while failure == nil {
             // An answer that isn't a success, before the body is out: it isn't wanted.
             if reader.finalStatus >= 300 { break }
@@ -583,7 +605,9 @@ public final class Client {
             }
             info.uploaded = upload.bodyByteCount
             switch step {
-            case .done: return false
+            case .done:
+                reader.didSendBody()
+                return false
             case .progress:
                 if !deadline.isNone, now() >= deadline.time {
                     failure = .timedOut
@@ -777,7 +801,7 @@ public final class Client {
         }
         let route = Self.route(to: url, options)
         info.usesProxy = options.proxy != nil || options.socks != nil
-        info.connectionNumber = sessions.takeConnectionNumber()
+        info.connectionNumber = takeConnectionNumber()
         let connectDeadline = deadline.earlier(.limit(options.connection.connectTimeout, from: now())).earlier(retryDeadline)
         // Whom a connection is made to: the server, or the first proxy on the way.
         let addresses: [SocketAddress], firstHost = route.socks?.host ?? route.host, firstPort = route.socks?.port ?? route.port
@@ -818,7 +842,7 @@ public final class Client {
                 }
             }
             // (If TCP was faster, TLS' handshake is still to come.)
-            guard abort?.begin(made.descriptor, of: made) ?? true else { throw TransferError(.timedOut, "Cancelled") }
+            guard abort?.begin(made.descriptor, of: made) ?? true else { throw .cancelled }
         } else {
             made = try connect(to: addresses, url, route, options, deadline: connectDeadline, handler: &handler, info: &info)
         }
@@ -855,13 +879,13 @@ public final class Client {
                 handler.didSecure(made.tlsSummary)
             }
         }
-        if made.isHTTP2 || route.securedName == nil && options.assumesHTTP2 && (options.proxy == nil || !route.tunnel.isEmpty) { made.startHTTP2() }
+        if made.isHTTP2 || route.securedName == nil && options.assumesHTTP2 && (options.proxy == nil || !route.tunnel.isEmpty) { made.startHTTP2(bodyWindow: options.bodyWindow) }
         return made
     }
 
     private func resolve(_ host: [UInt8], _ port: UInt16, _ options: TransferOptions, deadline: Deadline) throws(Resolver.Failure) -> [SocketAddress] {
         guard let service = options.connection.nameService else { return try Resolver.addresses(of: host, port: port, options: options.connection, deadline: deadline) }
-        let names = names ?? SecureNameService()
+        let names = names ?? SecureNameService(context)
         self.names = names
         names.abort = abort
         defer {
@@ -888,11 +912,12 @@ public final class Client {
         while true {
             let made: Connection
             do { made = try Connection.connect(to: addresses, for: route, options: options.connection, deadline: deadline, abort: abort) } catch {
+                if case let .system(code) = error, context.makesRoom(after: code) { continue }
                 throw connectError(error, url, route, options, deadline, info)
             }
             didConnect(made, options, handler: &handler, info: &info)
             // (What comes now may take minutes: proxies' and TLS' handshakes.)
-            guard abort?.begin(made.descriptor, of: made) ?? true else { throw TransferError(.timedOut, "Cancelled") }
+            guard abort?.begin(made.descriptor, of: made) ?? true else { throw .cancelled }
             guard let socks = route.socks else {
                 try secureProxy(made, options, deadline: deadline)
                 return made
@@ -999,7 +1024,7 @@ public final class Client {
         configuration.identity = try identity(tls)
         configuration.requestsCertificateStatus = tls.asksStatus
         if resumes {
-            connection.prepareToResume(&configuration, tls, sessions)
+            connection.prepareToResume(&configuration, tls, context)
             // (Only with a protocol agreed on, as curl does it.)
             if maySendEarly, connection.proxyTLS == nil, connection.offeredSession?.applicationProtocol != nil {
                 configuration.offersEarlyData = true
@@ -1014,27 +1039,21 @@ public final class Client {
         }
     }
 
-    /// The client's certificate and key, read for the first connection and kept for the others.
+    /// The client's certificate and key, read for the first connection and kept for the others, until the files are replaced.
     func identity(_ options: TLSOptions) throws(TransferError) -> TLSClientIdentity? {
         guard let certificate = options.clientCertificate else { return nil }
-        if let sharedTrust { return try sharedTrust.identity(certificate) }
-        if let identity, identity.from == certificate { return identity.loaded }
-        let loaded = try certificate.load()
-        identity = (certificate, loaded)
-        return loaded
+        return try (context.identities ?? ownIdentities).value(for: certificate) { files throws(TransferError) in try certificate.load(reading: &files) }
     }
 
-    /// Judges a server's certificates, by roots read for the first and kept for the others.
+    /// Judges a server's certificates, by roots read for the first and kept for the others, until the files are replaced.
     package func verify(_ chain: [[UInt8]], status: [UInt8]?, host: [UInt8], _ options: TLSOptions) throws(Connection.CertificateRefusal) {
-        if options.verifies, let sharedTrust { try sharedTrust.verify(chain, status: status, host: host, options) } else if options.verifies {
-            try TrustedRoots.verify(chain, status: status, host: host, options, by: roots.judge(for: options))
+        if options.verifies {
+            try context.trust.verify(chain, status: status, host: host, options)
         } else if options.asksStatus {
             // (Nobody is trusted then, to vouch for the certificate either.)
             try TrustedRoots.verifyStatus(status, chain, CertificateVerifier(trustStore: TrustStore()))
         }
-        guard options.pinnedKey.isEmpty || PinnedKey(text: options.pinnedKey).matches(chain.first ?? []) else {
-            throw Connection.CertificateRefusal(reason: TransferError(.pinnedKeyMismatch, "SSL: public key does not match pinned public key"), alert: .badCertificate)
-        }
+        try options.checkPin(chain)
     }
 
     /// Asks the proxy for a way through to `route`'s server (RFC 9110 §9.3.6), again if it wants to know who's asking.
@@ -1096,7 +1115,7 @@ public final class Client {
             }
         } catch {
             throw switch error {
-            case .timedOut: TransferError(.timedOut, "Proxy CONNECT aborted due to timeout")
+            case .timedOut: TransferError.lateTunnel
             case let .transfer(reason): reason
             default: TransferError(.receiveError, "Proxy CONNECT aborted")
             }
@@ -1128,12 +1147,6 @@ extension SocketFailure {
     }
 }
 
-/// `strerror`'s text.
-func systemMessage(_ code: Int32) -> String {
-    // Unsafe: C's text for the code. Safe: it always has one, copied before another call could change it.
-    unsafe String(cString: strerror(code))
-}
-
 public extension HTTPURLError {
     /// curl's words for it (`curl_url_strerror`).
     var curlDescription: String {
@@ -1159,13 +1172,11 @@ public extension HTTPURLError {
 /// Keeps a proxy's answer to `CONNECT`.
 private struct TunnelHead: ~Copyable, ResponseHandler {
     var bytes: [UInt8] = []
-    mutating func receiveField(_: HTTPFieldView) {}
+
     mutating func receiveHead(_: ResponseHead, bytes: RawSpan) throws(TransferError) -> BodyDisposition {
         self.bytes.append(copying: bytes)
         return .discard
     }
 
     mutating func receiveBody(_: RawSpan) throws(TransferError) {}
-    mutating func receiveTrailer(_: HTTPFieldView) throws(TransferError) {}
-    mutating func flush() throws(TransferError) {}
 }

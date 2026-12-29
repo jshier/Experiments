@@ -9,12 +9,12 @@ public struct ConnectionOptions: Sendable {
     public enum Family: Sendable { case any, v4, v6 }
 
     public var family = Family.any
-    /// `--connect-timeout`, in nanoseconds; 0 for the system's limit on connecting, and 5 minutes for what follows until there's a server to ask.
-    public var connectTimeout: UInt64 = 0
-    /// `-m`, in nanoseconds; 0 for none.
-    public var transferTimeout: UInt64 = 0
-    /// `--happy-eyeballs-timeout-ms`, in nanoseconds: how long IPv6 is tried alone.
-    public var happyEyeballsDelay: UInt64 = 200_000_000
+    /// `--connect-timeout`; `nil` for the system's limit on connecting, and 5 minutes for what follows until there's a server to ask.
+    public var connectTimeout: Duration?
+    /// `-m`; `nil` for none.
+    public var transferTimeout: Duration?
+    /// `--happy-eyeballs-timeout-ms`: how long IPv6 is tried alone; `nil` for until it fails.
+    public var happyEyeballsDelay: Duration? = .milliseconds(200)
     /// `--resolve HOST:PORT:ADDRESS[,ADDRESS]…`: addresses used instead of asking. `*` is any host.
     public var overrides: [AddressOverride] = []
     /// `--connect-to HOST:PORT:HOST:PORT`: another server, asked for the same thing. Empty and 0 stand for any.

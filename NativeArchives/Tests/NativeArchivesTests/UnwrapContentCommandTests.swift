@@ -33,6 +33,7 @@ import Testing
     @Test(.enabled(if: UnwrapExecutable.path != nil, "needs the unwrap executable built beside the tests"), .timeLimit(.minutes(1)))
     func catPrintsWhatsSelected() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let tar = try Self.tree(in: directory.url)
         let one = try Self.run(#""$UNWRAP" cat "$T" -- d/a.txt"#, tar)
         #expect(one.status == 0 && one.output == "hello\n", "\(one)")
@@ -60,6 +61,7 @@ import Testing
     @Test(.enabled(if: UnwrapExecutable.path != nil, "needs the unwrap executable built beside the tests"), .timeLimit(.minutes(1)))
     func listsAsJSONLines() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let tar = try Self.tree(in: directory.url)
         let result = try Self.run(#""$UNWRAP" list -j "$T""#, tar)
         #expect(result.status == 0, "\(result)")
@@ -87,6 +89,7 @@ import Testing
     @Test(.enabled(if: UnwrapExecutable.path != nil && ExternalTool.systemTool("zip") != nil, "needs unwrap and zip"), .timeLimit(.minutes(1)))
     func damagedEntriesAreHeld() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let (good, bad) = try UnwrapExecutable.goodAndDamagedZips(in: directory.url)
         let held = try Self.run(#""$UNWRAP" cat "$T" -- b.txt"#, bad)
         #expect(held.status == 1 && held.output.isEmpty && held.errors.contains("nothing of it given"), "\(held.errors)")
@@ -106,6 +109,7 @@ import Testing
     @Test(.enabled(if: UnwrapExecutable.path != nil, "needs the unwrap executable built beside the tests"), .timeLimit(.minutes(1)))
     func execRunsOncePerEntry() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let tar = try Self.tree(in: directory.url)
         let each = try Self.run(#""$UNWRAP" cat "$T" --exec 'printf "%s %s %s %s\n" "$UNWRAP_PATH" "$UNWRAP_KIND" "$UNWRAP_SIZE" "$(wc -c | tr -d " ")"' -- 'd/?.txt'"#, tar)
         #expect(each.status == 0 && each.output == "d/a.txt file 6 6\nd/c.txt file 10 10\n", "\(each)")
@@ -128,6 +132,7 @@ import Testing
     @Test(.enabled(if: UnwrapExecutable.path != nil, "needs the unwrap executable built beside the tests"), .timeLimit(.minutes(1)))
     func commandsEndWithTheirEntry() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let big = SampleBytes.random(4 << 20, seed: 11)
         var whole = [UInt8](UnwrapExecutable.ustar([.bytes(name: Array("big".utf8), contents: big), .bytes(name: Array("z".utf8), contents: [1])]))
         // Cut inside `big`'s data: the read throws after part of it was given.
@@ -151,6 +156,7 @@ import Testing
     @Test(.enabled(if: UnwrapExecutable.path != nil, "needs the unwrap executable built beside the tests"), .timeLimit(.minutes(1)))
     func aStoppedReadMissesNothing() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let tar = directory.url.appending(path: "two.tar")
         try UnwrapExecutable.ustar([
             .bytes(name: Array("big".utf8), contents: SampleBytes.random(4 << 20, seed: 5)), .bytes(name: Array("small".utf8), contents: [1]),
@@ -165,6 +171,7 @@ import Testing
     @Test(.enabled(if: UnwrapExecutable.path != nil, "needs the unwrap executable built beside the tests"), .timeLimit(.minutes(1)))
     func verboseJSONStaysJSON() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let result = try Self.run(#""$UNWRAP" list -j -v "$T""#, Self.tree(in: directory.url))
         #expect(result.status == 0, "\(result)")
         for line in result.output.split(separator: "\n") {
@@ -176,6 +183,7 @@ import Testing
     @Test(.enabled(if: UnwrapExecutable.path != nil, "needs the unwrap executable built beside the tests"), .timeLimit(.minutes(1)))
     func checksALinksData() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let tar = directory.url.appending(path: "linked.tar")
         try UnwrapExecutable.ustar([
             .file("data", "x"),
@@ -190,6 +198,7 @@ import Testing
     @Test(.enabled(if: UnwrapExecutable.path != nil && ExternalTool.systemTool("zip") != nil, "needs unwrap and zip"), .timeLimit(.minutes(1)))
     func extractTakesOnlyTheSelection() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let source = directory.url.appending(path: "src")
         for (name, contents) in [("d/a.txt", "a"), ("d/sub/b.txt", "b"), ("e/c.txt", "c"), ("top.txt", "t")] {
             let file = source.appending(path: name)

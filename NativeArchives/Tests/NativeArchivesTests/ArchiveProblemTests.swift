@@ -65,6 +65,7 @@ import Testing
 
     @Test(arguments: cases) func expansionPublishesAndWarns(_ damaged: Damaged) async throws {
         let directory = try TemporaryDirectory(resolvingSymbolicLinks: true)
+        defer { directory.remove() }
         let url = directory.url.appending(path: damaged.name), path = FilePath(url.path(percentEncoded: false))
         try Data(damaged.bytes).write(to: url)
         let archive = try Archive.open(path)
@@ -102,6 +103,7 @@ import Testing
 
     @Test(arguments: cases) func aFailedEntryStillFailsTheExpansion(_ damaged: Damaged) async throws {
         let directory = try TemporaryDirectory(resolvingSymbolicLinks: true)
+        defer { directory.remove() }
         let url = directory.url.appending(path: damaged.name)
         try Data(damaged.withFailedEntry).write(to: url)
         do throws(ArchiveError) {
@@ -117,6 +119,7 @@ import Testing
     @Test(.enabled(if: UnwrapExecutable.path != nil, "`unwrap` isn't built beside the tests"), arguments: cases)
     func unwrapExpandExitsOne(_ damaged: Damaged) throws {
         let directory = try TemporaryDirectory(resolvingSymbolicLinks: true)
+        defer { directory.remove() }
         let url = directory.url.appending(path: damaged.name)
         try Data(damaged.bytes).write(to: url)
         let result = try UnwrapExecutable.run(["expand", url.path(percentEncoded: false)], closedOutput: false)
@@ -127,6 +130,7 @@ import Testing
 
     @Test func wholeRARHasNoProblems() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let url = directory.url.appending(path: "whole.rar")
         try Data(Self.rar5(endBlock: true)).write(to: url)
         let archive = try Archive.open(FilePath(url.path(percentEncoded: false)))
@@ -138,6 +142,7 @@ import Testing
     /// `tar` writing to its standard output pads a `.tar.gz` to its record size with zeros.
     @Test func paddedTarGzip() async throws {
         let directory = try TemporaryDirectory(resolvingSymbolicLinks: true)
+        defer { directory.remove() }
         try Data("one".utf8).write(to: directory.url.appending(path: "one.txt"))
         let url = directory.url.appending(path: "padded.tar.gz")
         let tar = Process()

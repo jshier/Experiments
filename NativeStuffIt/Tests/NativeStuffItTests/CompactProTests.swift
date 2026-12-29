@@ -75,6 +75,7 @@ struct CompactProTests {
 
     @Test func tree() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let out = directory.url.appending(path: "out")
         try await withArchive(Self.items) { archive in
             let summary = try await archive.extract(to: FilePath(out.path(percentEncoded: false)))
@@ -151,6 +152,7 @@ struct CompactProTests {
             await #expect(throws: StuffItError.self) { _ = try await archive.contents(of: archive.entries[0]) }
 
             let directory = try TemporaryDirectory()
+            defer { directory.remove() }
             let out = directory.url.appending(path: "out")
             var options = StuffItExtractionOptions()
             options.disk.stopsOnFirstFailure = false
@@ -186,6 +188,7 @@ struct CompactProTests {
         try await withArchive([.file(secret), .file(File("open", dataFork: Self.text))]) { archive in
             #expect(archive.hasEncryptedForks && archive.entries[0].isEncrypted && archive.passwordMatches("a") == nil)
             let directory = try TemporaryDirectory()
+            defer { directory.remove() }
             let out = directory.url.appending(path: "out")
             var options = StuffItExtractionOptions()
             options.disk.stopsOnFirstFailure = false
@@ -220,6 +223,7 @@ struct CompactProTests {
             #expect(throws: errors[0]) { _ = try ContentsRecorder.read(archive, [(1, .data)]) }
             await #expect(throws: errors[0]) { _ = try await archive.contents(of: archive.entries[1]) }
             let directory = try TemporaryDirectory()
+            defer { directory.remove() }
             let out = directory.url.appending(path: "out")
             var options = StuffItExtractionOptions()
             options.disk.stopsOnFirstFailure = false
@@ -289,6 +293,7 @@ struct CompactProTests {
     @Test func wrapped() async throws {
         let bytes = CompactProTestArchive(Self.items).encoded()
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let url = directory.url.appending(path: "wrapped.bin")
         try Data([UInt8](repeating: 7, count: 128) + bytes + [UInt8](repeating: 9, count: 100)).write(to: url)
         let path = FilePath(url.path(percentEncoded: false))
@@ -342,6 +347,7 @@ struct CompactProUnarTests {
             runs("a run of nothing", [0x81, 0x82, 0x04, 0x41], [0, 0, 0, 0x41]),
         ] as [CompactProTestArchive.Item]
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let ours = directory.url.appending(path: "ours"), theirs = directory.url.appending(path: "theirs")
         try await withArchive(items) { archive in
             let summary = try await archive.extract(to: FilePath(ours.path(percentEncoded: false)))
@@ -405,6 +411,7 @@ struct CompactProCorpusTests {
             let archive = try StuffItArchive(path: CompactProSamples.path(name))
             defer { archive.close() }
             let directory = try TemporaryDirectory()
+            defer { directory.remove() }
             let ours = directory.url.appending(path: "ours"), theirs = directory.url.appending(path: "theirs")
             #expect(try await archive.extract(to: FilePath(ours.path(percentEncoded: false))).failures.isEmpty)
             try ExternalTool.run(unar, ["-q", "-D", "-e", "macintosh", "-o", theirs.path(percentEncoded: false), archive.path.string])

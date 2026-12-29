@@ -6,7 +6,7 @@ use quinn::{TransportConfig, VarInt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 
 pub const STREAM_WINDOW: u32 = 32 << 20;
 pub const CONNECTION_WINDOW: u32 = 64 << 20;
@@ -37,8 +37,11 @@ pub fn socket(address: std::net::SocketAddr) -> std::net::UdpSocket {
     s.into()
 }
 
-/// TLS 1.3 for HTTP/3 with the library's own provider. No resumption: each session of `setup` shakes hands in full, as everybody's does here.
-pub fn tls(provider: Arc<CryptoProvider>, hash: Option<Vec<u8>>) -> rustls::ClientConfig {
+/// Handshakes in full: a session that's resumed has no certificate to verify.
+pub static FULL_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
+
+/// TLS 1.3 for HTTP/3 with the library's own provider. `resumes`: with the tickets of earlier sessions, kept as rustls does by default; else each shakes hands in full.
+pub fn tls(provider: Arc<CryptoProvider>, hash: Option<Vec<u8>>, resumes: bool) -> rustls::ClientConfig {
     let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -46,7 +49,7 @@ pub fn tls(provider: Arc<CryptoProvider>, hash: Option<Vec<u8>>) -> rustls::Clie
         .with_custom_certificate_verifier(Arc::new(Trust { provider, hash }))
         .with_no_client_auth();
     config.alpn_protocols = vec![b"h3".to_vec()];
-    config.resumption = rustls::client::Resumption::disabled();
+    if !resumes { config.resumption = rustls::client::Resumption::disabled() }
     config
 }
 
@@ -59,6 +62,7 @@ struct Trust {
 
 impl ServerCertVerifier for Trust {
     fn verify_server_cert(&self, end: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
+        FULL_HANDSHAKES.fetch_add(1, Ordering::Relaxed);
         match &self.hash {
             Some(hash) if sha256(&self.provider, end) != *hash => Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)),
             _ => Ok(ServerCertVerified::assertion()),

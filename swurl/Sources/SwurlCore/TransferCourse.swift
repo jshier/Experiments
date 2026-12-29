@@ -21,10 +21,12 @@ struct TransferCourse: ~Copyable {
     /// What the user chose, which an alternative service changes for a hop.
     private let usualHTTP3: HTTP3Use, usuallyOffersHTTP2: Bool, usualRouteCount: Int
 
-    init(_ url: HTTPURL, _ options: TransferOptions) {
+    /// - Parameter supplied: The body's source as an earlier try has it, which is the transfer's already.
+    init(_ url: HTTPURL, _ options: TransferOptions, supplied: SuppliedBody? = nil) {
         hasCustomAuthorization = options.request.header("Authorization") != nil
         writer = RequestHeadWriter(options: options.$request, kind: options.request.kind, body: options.request.body)
         writer.referer = options.request.referer
+        if case let .source(source, _) = options.request.body { writer.supplied = supplied ?? SuppliedBody(source, byteCount: options.request.body.byteCount) }
         self.options = options
         usualHTTP3 = options.http3
         usuallyOffersHTTP2 = options.tls.offersHTTP2
@@ -94,6 +96,9 @@ struct TransferCourse: ~Copyable {
         }
         return found
     }
+
+    /// Has connections made for it hold servers back (``ParallelLimits/bodyWindow``).
+    mutating func setBodyWindow(_ byteCount: Int) { options.bodyWindow = byteCount }
 
     /// Before the request to ``current``.
     mutating func beginHop(_ info: inout TransferInfo) {
@@ -227,7 +232,7 @@ struct TransferCourse: ~Copyable {
         info.redirectCount &+= 1
         handler.willFollow(next)
         changeRequest(after: info.status)
-        if consumedStream, writer.body.byteCount == nil { throw TransferError(.rewindFailed, "necessary data rewind was not possible") }
+        try writer.checkBodyIsWhole(consumedStream: consumedStream)
         // Secrets go to the origin they were given for, however the chain got there. Where none do, a URL's own are used:
         // a `Location`'s, or those of the URL before that a relative one goes on from.
         writer.trust.isFirstOrigin = next.hasSameOrigin(as: first)
@@ -250,7 +255,7 @@ struct TransferCourse: ~Copyable {
         }
         info.redirectCount &+= 1
         handler.willFollow(current)
-        if consumedStream, writer.body.byteCount == nil { throw TransferError(.rewindFailed, "necessary data rewind was not possible") }
+        try writer.checkBodyIsWhole(consumedStream: consumedStream)
         if options.request.refersAutomatically { writer.referer = Self.referer(current) }
         return true
     }
@@ -269,6 +274,7 @@ struct TransferCourse: ~Copyable {
         guard writer.kind != .head else { return }
         writer.kind = .get
         writer.body = .none
+        writer.supplied?.end()
     }
 
     /// `url` as a `Referer`: without credentials and fragment.

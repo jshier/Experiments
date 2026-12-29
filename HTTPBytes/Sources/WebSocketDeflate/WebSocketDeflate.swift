@@ -12,15 +12,30 @@ public struct WebSocketDeflate: ~Copyable {
     private var decoder: UniqueBox<DeflateMessageDecoder>?
     /// The most that a message may have once it's open.
     private let maximumMessageByteCount: Int
-    private let minimumByteCount: Int
-    private let level: Int
-    /// What's agreed for the messages sent, and for those that come.
-    private let sending: Direction, receiving: Direction
+    /// How this end compresses the messages it sends.
+    public let sending: Sending
+    /// What's agreed for those that come.
+    private let receiving: Direction
     /// Whether a message has come in part.
     private var isOpening = false
 
     private struct Direction {
         let windowBits: Int, keepsHistory: Bool
+    }
+
+    /// How messages are compressed: what was agreed on for this end's, and what is only its own business.
+    ///
+    /// Connections for which this is equal, without history, get the same bytes for the same message. So a message for all of them is compressed once: the first is
+    /// given it with ``WebSocketDeflate/send(_:as:on:scratch:)``, and the others what that says.
+    public struct Sending: Sendable, Hashable {
+        /// 1 (fastest) through 3.
+        public let level: Int
+        /// Messages smaller than this are sent as they are.
+        public let minimumByteCount: Int
+        /// How far back a message may refer, as a power of two, 8 through 15.
+        public let windowBits: Int
+        /// Whether a message may refer to earlier ones: then it's this connection's alone.
+        public let keepsHistory: Bool
     }
 
     /// - Parameters:
@@ -32,16 +47,16 @@ public struct WebSocketDeflate: ~Copyable {
         precondition(1...3 ~= agreed.level && maximumMessageByteCount >= 0, "A level is 1 to 3, and a size 0 or more")
         // (Room beyond it is asked for.)
         self.maximumMessageByteCount = min(maximumMessageByteCount, .max / 4)
-        minimumByteCount = agreed.minimumByteCount
-        level = agreed.level
         let client = Direction(windowBits: agreed.clientWindowBits, keepsHistory: agreed.clientKeepsHistory)
         let server = Direction(windowBits: agreed.serverWindowBits, keepsHistory: agreed.serverKeepsHistory)
-        (sending, receiving) = role == .client ? (client, server) : (server, client)
+        let own = role == .client ? client : server
+        sending = Sending(level: agreed.level, minimumByteCount: agreed.minimumByteCount, windowBits: own.windowBits, keepsHistory: own.keepsHistory)
+        receiving = role == .client ? server : client
     }
 
     /// Whether a message of this size is worth it.
     @inline(__always)
-    public func compresses(byteCount: Int) -> Bool { byteCount >= minimumByteCount }
+    public func compresses(byteCount: Int) -> Bool { byteCount >= sending.minimumByteCount }
 
     // MARK: - Sending
 
@@ -53,35 +68,46 @@ public struct WebSocketDeflate: ~Copyable {
     ///   - payload: The message: text must be UTF-8.
     ///   - socket: The connection it's the compression of.
     ///   - scratch: Room for the compressed message, replaced. One may serve many connections.
+    /// - Returns: Whether it was sent compressed. Then `scratch` has what was sent, which `WebSocketConnection`'s `send(_:as:isCompressed:)` can queue on any other
+    ///   connection whose compression has the same ``sending``, without history. If not, they get `payload` as it is.
     /// - Throws: ``WebSocketSendError``; then nothing was queued, and nothing remembered.
+    @discardableResult
     public mutating func send(
         _ payload: RawSpan, as kind: WebSocketMessageKind, on socket: inout WebSocketConnection, scratch: inout ByteBuffer
-    ) throws(WebSocketSendError) {
+    ) throws(WebSocketSendError) -> Bool {
         // (If it can't be sent, `send` says why, and the encoder hasn't seen it.)
-        guard compresses(byteCount: payload.byteCount), socket.canSendMessage else { return try socket.send(payload, as: kind) }
+        guard compresses(byteCount: payload.byteCount), socket.canSendMessage else {
+            try socket.send(payload, as: kind)
+            return false
+        }
         if encoder == nil { encoder = makeEncoder() }
-        try queue(payload, kind, compress(payload, into: &scratch), &socket, scratch)
+        return try queue(payload, kind, compress(payload, into: &scratch), &socket, scratch)
     }
 
     /// The same, with an encoder of `coders` for as long as this takes, if this end's messages don't refer to earlier ones.
+    @discardableResult
     public mutating func send(
         _ payload: RawSpan, as kind: WebSocketMessageKind, on socket: inout WebSocketConnection, scratch: inout ByteBuffer, lending coders: inout WebSocketDeflateCoders
-    ) throws(WebSocketSendError) {
-        guard compresses(byteCount: payload.byteCount), socket.canSendMessage else { return try socket.send(payload, as: kind) }
-        if encoder == nil { encoder = sending.keepsHistory ? makeEncoder() : coders.takeEncoder(level: level, windowBits: sending.windowBits) }
+    ) throws(WebSocketSendError) -> Bool {
+        guard compresses(byteCount: payload.byteCount), socket.canSendMessage else {
+            try socket.send(payload, as: kind)
+            return false
+        }
+        if encoder == nil { encoder = sending.keepsHistory ? makeEncoder() : coders.takeEncoder(level: sending.level, windowBits: sending.windowBits) }
         let isSmaller = compress(payload, into: &scratch)
         giveEncoder(to: &coders)
-        try queue(payload, kind, isSmaller, &socket, scratch)
+        return try queue(payload, kind, isSmaller, &socket, scratch)
     }
 
     private func makeEncoder() -> UniqueBox<DeflateMessageEncoder> {
-        UniqueBox(DeflateMessageEncoder(level: level, windowBits: sending.windowBits, keepsHistory: sending.keepsHistory))
+        UniqueBox(DeflateMessageEncoder(level: sending.level, windowBits: sending.windowBits, keepsHistory: sending.keepsHistory))
     }
 
     private func queue(
         _ payload: RawSpan, _ kind: WebSocketMessageKind, _ isSmaller: Bool, _ socket: inout WebSocketConnection, _ compressed: borrowing ByteBuffer
-    ) throws(WebSocketSendError) {
+    ) throws(WebSocketSendError) -> Bool {
         if isSmaller { try socket.send(compressed.unread, as: kind, isCompressed: true) } else { try socket.send(payload, as: kind) }
+        return isSmaller
     }
 
     /// Compresses a whole message, which then has to be sent.

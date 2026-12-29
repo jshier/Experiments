@@ -120,6 +120,7 @@ struct ProgressRowsTests {
     @Test(.enabled(if: UnwrapExecutable.path != nil && ExternalTool.systemTool("zip") != nil, "needs unwrap and zip"), .timeLimit(.minutes(1)))
     func archivesGivenTogetherExpandTogether() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let zip = try #require(ExternalTool.systemTool("zip"))
         let sources = directory.url.appending(path: "sources")
         for name in ["one", "two"] {

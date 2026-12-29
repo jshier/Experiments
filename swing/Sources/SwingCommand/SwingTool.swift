@@ -240,7 +240,7 @@ struct PingRun: ~Copyable {
                 return
             }
             flush()
-            warn("sendto: \(PingFailure.text(error))")
+            warn("sendto: \(String(systemError: error))")
         }
         session.didSend(at: time, wallTime, byteCount: byteCount, failed: byteCount < 0)
     }
@@ -250,7 +250,7 @@ struct PingRun: ~Copyable {
         guard error == 0 else {
             if error == EAGAIN { return }
             flush()
-            return warn("recvmsg: \(PingFailure.text(error))")
+            return warn("recvmsg: \(String(systemError: error))")
         }
         let time = now(), arrival = datagram.arrival == 0 ? time : ticks.nanoseconds(datagram.arrival), sender = UInt32(bigEndian: datagram.sender.s_addr)
         let isWhole = session.receive(datagram.bytes, from: sender, arrival: arrival, now: time, Self.wallTime(), trafficClass: datagram.trafficClass) { names.describe($0, signals) }
@@ -258,7 +258,7 @@ struct PingRun: ~Copyable {
         var address: [UInt8] = []
         address.append(address: sender)
         flush()
-        warn("packet too short (\(datagram.bytes.byteCount) bytes) from \(String(decoding: address, as: UTF8.self)): \(PingFailure.text(errno))")
+        warn("packet too short (\(datagram.bytes.byteCount) bytes) from \(String(decoding: address, as: UTF8.self)): \(String(systemError: errno))")
     }
 
     private mutating func takeSignals() {

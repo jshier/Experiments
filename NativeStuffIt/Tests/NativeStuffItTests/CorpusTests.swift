@@ -344,6 +344,7 @@ struct UnarComparisonTests {
         var compared = 0
         for name in try StuffItSamples.readable() {
             let directory = try TemporaryDirectory()
+            defer { directory.remove() }
             let ours = directory.url.appending(path: "ours"), theirs = directory.url.appending(path: "theirs")
             let opened: StuffItArchive
             do {

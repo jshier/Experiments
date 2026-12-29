@@ -47,6 +47,7 @@ struct ParallelExtractionTests {
     @Test(.enabled(if: ExternalTool.systemTool("zip") != nil, "needs zip"))
     func footprintsMeetWhereAPathIsShared() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let a = try await Self.footprint(Self.zip("a", ["docs/a.txt": "a", "x": "x"], in: directory.url))
         let b = try await Self.footprint(Self.zip("b", ["docs/b.txt": "b"], in: directory.url))
         #expect(!a.meets(b))
@@ -71,6 +72,7 @@ struct ParallelExtractionTests {
     @Test(.enabled(if: ExternalTool.systemTool("zip") != nil, "needs zip"))
     func footprintsUseThePathsExtractionWrites() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         // `zip` drops `../` itself: stored as `xx/f`, renamed in place (the name is in no checksum).
         let stored = try Self.zip("dotdot", ["xx/f": "A"], in: directory.url)
         let bytes = try Data(contentsOf: stored)
@@ -87,6 +89,7 @@ struct ParallelExtractionTests {
     @Test(.enabled(if: ExternalTool.systemTool("zip") != nil, "needs zip"))
     func folderEntriesMeetWhatsWrittenInside() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let inside = try await Self.footprint(Self.zip("inside", ["d/a": "a"], in: directory.url))
         let entry = try await Self.footprint(Self.zip("entry", ["d/": "", "d/b": "b"], in: directory.url))
         let deeper = try await Self.footprint(Self.zip("deeper", ["d/e/c": "c"], in: directory.url))
@@ -103,6 +106,7 @@ struct ParallelExtractionTests {
     /// everything. Without the option it's named by its `begin` line.
     @Test func archiveUtilityNamesFromTheInputMeetEverything() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let file = directory.url.appending(path: "u.uu")
         try Data("begin 644 foo\n!50``\n`\nend\n".utf8).write(to: file)
         let archive = try Archive.open(FilePath(file.path(percentEncoded: false)))
@@ -118,6 +122,7 @@ struct ParallelExtractionTests {
     @Test(.enabled(if: UnwrapExecutable.path != nil && ExternalTool.systemTool("zip") != nil, "needs unwrap and zip"), .timeLimit(.minutes(1)))
     func archivesThatMeetKeepTheCommandLinesOrder() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         // Many entries before the shared one, so the two would overlap in time if they weren't kept in turn.
         var first = ["shared.txt": "first"]
         var second = ["shared.txt": "second"]
@@ -151,6 +156,7 @@ extension ParallelExtractionTests {
     @Test(.enabled(if: UnwrapExecutable.path != nil && ExternalTool.systemTool("zip") != nil, "needs unwrap and zip"), .timeLimit(.minutes(1)))
     func archivesWithoutFootprintsKeepTheirTurn() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         var tarred = ["shared.txt": "tar"]
         for index in 0..<300 {
             tarred["t/\(index).txt"] = "\(index)"

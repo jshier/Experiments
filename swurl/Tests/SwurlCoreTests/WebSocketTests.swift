@@ -24,12 +24,15 @@ import WebSocketDeflate
         let log: Log
 
         mutating func answer(_ request: borrowing WebSocketUpgradeRequest) -> WebSocketAnswer {
-            if request.target == Array("/refuse".utf8) { return .refuse }
+            if request.target == Array("/refuse".utf8) { return .refuse() }
+            if request.target == Array("/refuse/403".utf8) { return .refuse(HTTPStatus(code: 403)!) }
+            if request.target == Array("/refuse/426".utf8) { return .refuse(.upgradeRequired) }
             return .accept(subprotocol: request.subprotocol(from: ["two", "one"]))
         }
 
-        mutating func didOpen(_ id: WebSocketID, _ sockets: inout WebSocketSet) {
+        mutating func didOpen(_ id: WebSocketID, _ request: borrowing WebSocketUpgradeRequest, _ sockets: inout WebSocketSet) {
             log.note("open")
+            if request.target != Array("/".utf8) { log.note(String(decoding: request.target, as: UTF8.self) + " " + request.subprotocols.joined(separator: ",")) }
             if sockets.count > 1 { sockets.send("welcome", to: id) }
         }
 
@@ -47,7 +50,10 @@ import WebSocketDeflate
             sockets.send(message.bytes, as: message.kind, to: id)
         }
 
-        mutating func didReceivePong(_ payload: RawSpan, from _: WebSocketID, _: inout WebSocketSet) { log.note("pong \(String(validUTF8PrefixOf: payload))") }
+        mutating func didReceivePong(_ payload: RawSpan, from id: WebSocketID, _ sockets: inout WebSocketSet) {
+            log.note("pong \(String(validUTF8PrefixOf: payload))" + (sockets.roundTrip(for: id).map { $0 > .zero } ?? false ? "" : ", untimed"))
+        }
+
         mutating func didClose(_: WebSocketID, _ end: WebSocketEnd, _: inout WebSocketSet) { log.note("\(end)") }
     }
 
@@ -104,6 +110,19 @@ import WebSocketDeflate
     }
 
     // MARK: - Client and server
+
+    /// Programs started meanwhile don't get the sockets: not the client's, the listener, or what it accepted.
+    @Test func socketsStayInTheProcess() throws {
+        _ = try withServer { port in
+            var socket = try connect(port)
+            try socket.send("one")
+            #expect(try socket.receive()?.text == "one")
+            #expect(OpenSockets.closedOnExec(SOCK_STREAM, peerPort: port) == [true])
+            #expect(OpenSockets.closedOnExec(SOCK_STREAM, localPort: port) == [true, true])
+            try socket.send("close")
+            #expect(try socket.receive() == nil)
+        }
+    }
 
     /// A client that answers what it's given, and sees how long the server takes to answer a ping.
     @Test func ownedMessagesAndRoundTrip() throws {
@@ -210,15 +229,20 @@ import WebSocketDeflate
     }
 
     @Test func subprotocolsAndRefusals() throws {
-        _ = try withServer { port in
+        let log = try withServer { port in
             var options = WebSocketClientOptions()
+            options.context = ConnectionContext()
             options.subprotocols = ["one", "two"]
             let socket = try connect(port, "/chat?x=1", options)
             #expect(socket.response.subprotocol == "one")
-            #expect { _ = try connect(port, "/refuse") } throws: { error in
-                if case let .refused(refusal) = error as? WebSocketFailure { refusal.status.code == 400 } else { false }
+            for (target, status) in [("/refuse", 400), ("/refuse/403", 403), ("/refuse/426", 426)] {
+                #expect { _ = try connect(port, target) } throws: { error in
+                    if case let .refused(refusal) = error as? WebSocketFailure { refusal.status.code == status } else { false }
+                }
             }
         }
+        // Only who was accepted opens, with what it asked for.
+        #expect(log.filter { $0 == "open" || $0.hasPrefix("/") } == ["open", "/chat?x=1 one,two"])
     }
 
     @Test func closing() throws {

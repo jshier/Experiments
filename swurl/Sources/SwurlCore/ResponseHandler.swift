@@ -25,6 +25,12 @@ public enum BodyDisposition: Sendable {
 ///
 /// Spans last for the call, except a body's: a handler may collect several and write them together until ``flush()``, which
 /// comes before their bytes are overwritten.
+///
+/// Only ``receiveBody(_:)`` must be there: a body nobody takes would be lost without a word. The others do nothing unless implemented, and every body is
+/// taken. One that's misspelt does nothing either, and the compiler says so only where the conformance is an extension with the methods in it
+/// (`extension Counter: ResponseHandler { … }`): that's the way to write one.
+///
+/// (``Client/response(to:_:atMost:)`` needs none.)
 public protocol ResponseHandler: ~Copyable {
     /// A field of a head being read, for handlers that look for some.
     mutating func receiveField(_ field: HTTPFieldView)
@@ -36,4 +42,11 @@ public protocol ResponseHandler: ~Copyable {
     mutating func receiveTrailer(_ field: HTTPFieldView) throws(TransferError)
     /// Everything given so far must be written, or copied: its memory is about to be used again.
     mutating func flush() throws(TransferError)
+}
+
+public extension ResponseHandler where Self: ~Copyable {
+    mutating func receiveField(_: HTTPFieldView) {}
+    mutating func receiveHead(_: ResponseHead, bytes _: RawSpan) throws(TransferError) -> BodyDisposition { .deliver }
+    mutating func receiveTrailer(_: HTTPFieldView) throws(TransferError) {}
+    mutating func flush() throws(TransferError) {}
 }

@@ -333,7 +333,7 @@ private func decode(_ data: [UInt8], variant: DeflateVariant) -> Outcome {
 
 /// `decompress(_:into:historyCount:)` into one buffer of history plus `room`, moving the last ``historySize`` bytes
 /// to its front after each call; input given `split` more bytes at a time (all of it when `nil`).
-private func decodeWithHistory(
+func decodeWithHistory(
     _ data: [UInt8], variant: DeflateVariant = .deflate, format: DeflateFormat = .raw, room: Int, split: Int? = nil
 ) -> Outcome {
     var decoder = variant == .deflate ? DeflateDecoder(format: format) : DeflateDecoder(variant: variant)
@@ -371,7 +371,7 @@ private func decodeWithHistory(
 
 /// `decompress(_:into:)` (the decoder's own window) with input in pieces of up to `chunk` bytes and an output buffer
 /// of `outputChunk` bytes emptied after each call.
-private func decodeInWindow(_ data: [UInt8], variant: DeflateVariant, chunk: Int, outputChunk: Int) -> Outcome {
+func decodeInWindow(_ data: [UInt8], variant: DeflateVariant, chunk: Int, outputChunk: Int) -> Outcome {
     var decoder = DeflateDecoder(variant: variant)
     var result: [UInt8] = []
     var pending: [UInt8] = []
@@ -411,7 +411,7 @@ enum Token: Equatable {
 }
 
 /// What `tokens` decode to.
-private func expand(_ tokens: [Token]) -> [UInt8] {
+func expand(_ tokens: [Token]) -> [UInt8] {
     var output: [UInt8] = []
     for token in tokens {
         switch token {
@@ -461,6 +461,8 @@ struct LSBWriter {
 /// source of streams that use what Deflate64 adds.
 struct TestDeflateEncoder {
     var deflate64: Bool
+    /// Headers with HDIST in 6 bits.
+    var stuffItX = false
 
     static let lengthBases = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227]
     static let lengthExtra = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5]
@@ -657,7 +659,7 @@ struct TestDeflateEncoder {
                 orderCount -= 1
             }
             writer.write(literalCount - 257, 5)
-            writer.write(distanceCount - 1, 5)
+            writer.write(distanceCount - 1, stuffItX ? 6 : 5)
             writer.write(orderCount - 4, 4)
             for index in 0..<orderCount {
                 writer.write(codeLengthLengths[Self.codeLengthOrder[index]], 3)

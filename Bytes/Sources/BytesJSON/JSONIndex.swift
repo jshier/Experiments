@@ -59,8 +59,14 @@ enum JSONIndexer {
     ///
     /// - Returns: How many nodes there are; `nil` if the text isn't an array or an object.
     /// - Precondition: Unsafe: `nodes` has room for ``capacity(forByteCount:maximumDepth:)``, and the text isn't longer than ``maximumByteCount``.
-    @unsafe @inline(never)
+    @unsafe @inline(__always)
     static func index(_ text: RawSpan, maximumDepth: Int, maximumNodeCount: Int, into nodes: UnsafeMutablePointer<JSONNode>) -> Int? {
+        if JSONPasses.isFaster(for: text) { return unsafe JSONPasses.index(text, maximumDepth: maximumDepth, maximumNodeCount: maximumNodeCount, into: nodes) }
+        return unsafe indexShort(text, maximumDepth: maximumDepth, maximumNodeCount: maximumNodeCount, into: nodes)
+    }
+
+    @unsafe @inline(never)
+    private static func indexShort(_ text: RawSpan, maximumDepth: Int, maximumNodeCount: Int, into nodes: UnsafeMutablePointer<JSONNode>) -> Int? {
         unsafe run(text, maximumDepth: maximumDepth, maximumNodeCount: maximumNodeCount, makesNodes: true, nodes: nodes)
     }
 
@@ -121,7 +127,7 @@ enum JSONIndexer {
                         escaped = codes ^ (backslashes | isEscaped)
                         isEscaped = (codes & backslashes) &>> 63
                         let units = escaped & bytes.u
-                        error |= escaped & ~(units | bytes.escapes)
+                        error |= escaped & ~(units | bytes.escapesCalled)
                         if units | hexadecimalNext | highSurrogates != 0 {
                             error |= (units &<< 1 | units &<< 2 | units &<< 3 | units &<< 4 | hexadecimalNext) & ~bytes.hexadecimalDigits
                             hexadecimalNext = units &>> 63 | units &>> 62 | units &>> 61 | units &>> 60
@@ -209,7 +215,7 @@ enum JSONIndexer {
                     if makesNodes {
                         // (An opening bracket's end isn't known yet, but has its place among the others'.)
                         let ends = closingQuotes | scalarEnds | openings
-                        unsafe write(starts, to: UnsafeMutableRawPointer(nodes + startCount), ends, to: UnsafeMutableRawPointer(nodes + endCount) + 4, at: offset)
+                        unsafe JSONNode.write(starts, to: UnsafeMutableRawPointer(nodes + startCount), ends, to: UnsafeMutableRawPointer(nodes + endCount) + 4, at: offset)
                         if backslashes | wasInString | isInString != 0 {
                             // Quotes that are reached from the opening one without a backslash on the way; the others' strings have escapes.
                             var others = closingQuotes & ~plainStrings.end(from: openingQuotes, over: strings & ~backslashes)
@@ -299,20 +305,24 @@ enum JSONIndexer {
             }
         }
     }
+}
 
+extension JSONNode {
     /// Writes the offsets of two masks' bits, one every 8 bytes; up to seven more places are written over. The masks have as many bits as each other or nearly, so one loop's end
     /// is guessed wrong and not two.
     @unsafe @inline(__always)
-    private static func write(_ starts: UInt64, to startPlaces: UnsafeMutableRawPointer, _ ends: UInt64, to endPlaces: UnsafeMutableRawPointer, at offset: Int) {
-        var starts = starts, ends = ends, startPlace = unsafe startPlaces, endPlace = unsafe endPlaces
-        let base = UInt32(truncatingIfNeeded: offset)
+    static func write(_ starts: UInt64, to startPlaces: UnsafeMutableRawPointer, _ ends: UInt64, to endPlaces: UnsafeMutableRawPointer, at offset: Int) {
+        // Reversed, so that the lowest bit is the highest: a leading one is found and cleared without reversing the mask for each.
+        var starts = starts.bitReversed, ends = ends.bitReversed, startPlace = unsafe startPlaces, endPlace = unsafe endPlaces
+        let base = UInt32(truncatingIfNeeded: offset), top: UInt64 = 1 &<< 63
         // Four at a time, whether there are as many or not.
         repeat {
             for index in 0..<4 {
-                unsafe startPlace.storeBytes(of: base &+ UInt32(truncatingIfNeeded: starts.trailingZeroBitCount), toByteOffset: index &* 8, as: UInt32.self)
-                unsafe endPlace.storeBytes(of: base &+ UInt32(truncatingIfNeeded: ends.trailingZeroBitCount), toByteOffset: index &* 8, as: UInt32.self)
-                starts &= starts &- 1
-                ends &= ends &- 1
+                let start = starts.leadingZeroBitCount, end = ends.leadingZeroBitCount
+                unsafe startPlace.storeBytes(of: base &+ UInt32(truncatingIfNeeded: start), toByteOffset: index &* 8, as: UInt32.self)
+                unsafe endPlace.storeBytes(of: base &+ UInt32(truncatingIfNeeded: end), toByteOffset: index &* 8, as: UInt32.self)
+                starts &= ~(top &>> UInt64(truncatingIfNeeded: start))
+                ends &= ~(top &>> UInt64(truncatingIfNeeded: end))
             }
             unsafe startPlace += 32
             unsafe endPlace += 32
@@ -323,7 +333,7 @@ enum JSONIndexer {
 // MARK: - What bytes are
 
 /// What each of 64 bytes is, from the bits of all of them: about 40 operations for what every block is asked.
-private struct JSONClasses {
+struct JSONClasses {
     private let bits: BitPlanes
     /// By their upper halves: below 0x20, 0x20 to 0x2F, 0x30 to 0x3F, and 0x50 to 0x5F or 0x70 to 0x7F.
     let controls: UInt64
@@ -398,10 +408,14 @@ private struct JSONClasses {
     var u: UInt64 { lateLetters & bits.bit5 & is4To7 & bits.bit0 & ~bits.bit1 }
 
     /// What may come after a backslash, but `u`: `"`, `/` 0x2F, `\`, `b` 0x62, `f` 0x66, `n` 0x6E, `r` 0x72, `t` 0x74.
+    @inline(__always)
     var escapes: UInt64 {
         let small = early & bits.bit5 & bits.bit1 & ~bits.bit0, isFEven = ~(bits.bit3 & ~bits.bit2)
         return quotes | backslashes | twos & bits.bit3 & bits.bit2 & bits.bit1 & bits.bit0 | small & isFEven | lateLetters & bits.bit5 & (low2 | is4To7 & ~(bits.bit0 | bits.bit1))
     }
+
+    /// The same, called: the loop that has everything in it hasn't the registers. (A getter of its own, or LLVM gives both callers the worse of two ways to pass its masks: 4% of a value gone past.)
+    var escapesCalled: UInt64 { escapes }
 
     /// `0` to `9`, `A` to `F`, `a` to `f`.
     var hexadecimalDigits: UInt64 { digits | early & ~bits.bit3 & (bits.bit2 | bits.bit1 | bits.bit0) & ~(bits.bit2 & bits.bit1 & bits.bit0) }
@@ -418,4 +432,4 @@ extension ByteLanes {
 }
 
 @inline(__always)
-private prefix func !(matches: ByteMatches) -> ByteMatches { ByteMatches(highBits: ~matches.highBits) }
+prefix func !(matches: ByteMatches) -> ByteMatches { ByteMatches(highBits: ~matches.highBits) }

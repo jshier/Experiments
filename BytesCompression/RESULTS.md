@@ -8,6 +8,63 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-28: DEFLATE tables whose entries stand for two symbols, for both decoders (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 14–39, other agents building: cycles, instructions and allocations are the firm numbers)
+
+An entry of the literal table can now be two literals, or a literal and the length after it (libdeflate 1.27's design): most of the mispredicted branches were on which
+of the two comes next. The table's root is up to 12 bits then (its longest code, if that's shorter), and the pairs are added while the table doubles. The general decoder
+(DEFLATE, Deflate64, StuffIt X's) and the message decoder read headers and build tables with the same code (`MessageTables`); the general one had its own, slower for small blocks.
+
+Old and new in one process (the old sources as a module of their own), raw DEFLATE from zlib at level 6, the least of nine rounds, cycles and instructions a byte of output:
+
+| Input (compressed to) | Message decoder, before | now | General decoder, before | now | libdeflate |
+|---|---:|---:|---:|---:|---:|
+| JSON messages, 1 MB (17%) | 1.624, 3.645 | 1.244 (−23%), 3.802 | 1.685, 3.495 | 1.253 (−26%), 3.554 | 1.152, 3.831 |
+| 16 KB (22%) | 1.708, 5.487 | 1.614 (−6%), 6.264 | 1.910, 5.706 | 1.599 (−16%), 6.042 | 1.550, 6.196 |
+| 1 KB (38%) | 6.279, 20.19 | 6.082 (−3%), 19.80 | 8.438, 26.47 | 5.987 (−29%), 20.40 | 5.575, 18.95 |
+| 250 B (67%) | 17.33, 59.05 | 16.25 (−6%), 54.84 | 25.61, 82.91 | 15.79 (−38%), 57.84 | 14.37, 51.46 |
+| twitter.json (8%) | 0.766, 1.786 | 0.736 (−4%), 1.914 | 0.793, 1.764 | 0.711 (−10%), 1.835 | 0.680, 1.805 |
+| citm_catalog.json (2%) | 0.219, 0.824 | 0.222 (+1%), 0.875 | 0.238, 0.805 | 0.224 (−6%), 0.843 | 0.199, 0.757 |
+| canada.json (26%) | 2.228, 5.772 | 1.639 (−26%), 6.089 | 2.388, 5.514 | 1.675 (−30%), 5.674 | 1.611, 6.265 |
+| gsoc-2018.json (31%) | 2.693, 6.231 | 2.249 (−16%), 6.689 | 2.810, 6.011 | 2.263 (−19%), 6.293 | 2.174, 6.810 |
+| dickens (37%) | 3.109, 7.837 | 2.514 (−19%), 8.409 | 3.286, 7.490 | 2.543 (−23%), 7.856 | 2.451, 8.601 |
+| mozilla (63%) | 4.309, 8.590 | 4.288 (0), 9.310 | 4.319, 8.902 | 4.279 (−1%), 9.227 | 4.214, 9.851 |
+| samba (31%) | 2.576, 5.581 | 2.375 (−8%), 6.027 | 2.632, 5.523 | 2.377 (−10%), 5.776 | 2.291, 6.188 |
+| xml (14%) | 1.364, 3.089 | 1.119 (−18%), 3.286 | 1.410, 2.962 | 1.129 (−20%), 3.081 | 1.015, 3.243 |
+| x-ray (67%) | 5.738, 13.55 | 4.994 (−13%), 13.55 | 5.964, 13.29 | 5.017 (−16%), 12.81 | 4.709, 13.49 |
+| JSON, flushed every 256 B | 1.953, 4.851 | 1.978 (+1%), 5.397 | 2.121, 5.120 | 2.078 (−2%), 5.475 | 1.788, 4.770 |
+| every 1 KB | 3.992, 12.35 | 3.697 (−7%), 11.37 | 6.766, 17.22 | 3.714 (−45%), 11.19 | 5.396, 18.97 |
+| every 4 KB | 2.270, 5.972 | 2.204 (−3%), 6.069 | 3.006, 7.159 | 2.207 (−27%), 5.836 | 2.204, 7.693 |
+| every 16 KB | 1.793, 4.234 | 1.509 (−16%), 4.844 | 2.006, 4.407 | 1.515 (−24%), 4.598 | 1.401, 4.732 |
+| dickens, flushed every 256 B | 5.244, 15.21 | 4.993 (−5%), 15.05 | 7.859, 18.92 | 5.105 (−35%), 14.81 | 8.091, 26.82 |
+| every 1 KB | 6.208, 18.52 | 5.971 (−4%), 18.00 | 9.369, 23.50 | 5.989 (−36%), 17.51 | 7.007, 24.71 |
+| every 4 KB | 3.969, 10.90 | 3.921 (−1%), 11.51 | 4.799, 11.98 | 3.943 (−18%), 10.97 | 3.587, 12.67 |
+| every 16 KB | 3.310, 8.559 | 2.801 (−15%), 9.546 | 3.617, 8.522 | 2.833 (−22%), 8.997 | 2.692, 9.461 |
+| Dynamic blocks of one byte each | 1,058, 5,290 | 729 (−31%), 4,014 | 3,162, 7,341 | 731 (−77%), 4,006 | 1,531, 6,363 |
+
+More instructions and fewer cycles: what went is mispredictions. (Between runs of this table cycles move by up to 1%, those of the smallest rows by 3%.)
+
+**When a block gets such a table.** It takes 2,500–3,000 cycles more to make (about 1 µs), and nobody knows a block's size before its end. All blocks with it: the 2 KB message
+4.11 → 5.33 cycles a byte, JSON flushed every 1 KB 3.99 → 6.66, dickens flushed every 1 KB 6.20 → 8.39. None: the 1 MB message stays at 1.625 and dickens at 3.117, so the
+gain is the pairs' alone. Even at about 2 KB of input and 8–12 KB of output. So (`MessageTables.isWorthPairs`): there's room for 8 KB, and the stream's last block had 8 KB (with 256 bytes of input
+left), or it's the first and there are 2 KB of input. A stream given in small pieces, or room under 8 KB, gets plain tables.
+
+**Memory.** The general decoder holds 20 KB of tables (25 KB before: its fixed ones are shared now). A message decoder has 9 KB as before, 20 KB from its first large block on, and
+gives them back in `releaseMemory()`: 52 KB at most with the history (41 before), and as little as before while idle. No allocation per message or block.
+
+**Checked.** 270,000 random streams of all three variants (complete codes of every shape, zlib's, flushed; valid, cut, and corrupted) in 4.7 million calls with random room and cuts, old against new: the same bytes, counts,
+statuses, and errors, but for one call: a message with an invalid code in its last 15 bits says `invalidValue` from the fast loop and `insufficientData` from the careful one, before too, and the fast loop
+now stops 295 bytes before the room's end, not 293 (with the old one at 295, that seed has no difference). The DEFLATE, gzip, MSZIP, message, and parallel suites are clean under AddressSanitizer.
+HTTPBytes' three deflate `Counts:` rows need 2.0–4.5% fewer instructions, its `Held:` rows are unchanged.
+
+What mattered in the loop: a length's base less 3 fits in the byte beside the literal, so both kinds of entry are read alike; the number of literals sits in the entry's ignored bits 6 and 7, so output moves by
+one `ubfx` and one `add`; and the check that a distance isn't before the output's start comes after the next lookup, since before it LLVM kept a masked shift amount from the earlier block (an `and` in the chain everything waits for: 4% on the general decoder).
+
+## 2026-12-28: no limit on context switches where nothing waits
+
+The 26 `Allocations:` rows that decode on one thread had `contextSwitches: 0` among their thresholds. That counts how often the scheduler took the core away for somebody else, not anything a decoder does: of
+eight checks three failed on 1 to 4 of them (2026-12-22, below), in other rows each time. The limit was wrong, not met by raising it: the metric is gone from those rows. Mallocs and system calls stay at 0, and a decoder that
+waited would need one of the latter. The parallel rows, where switches say something, report them as before (they never had a limit).
+
 ## 2026-12-27: decoders that stage their input, fed in pieces (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
 
 `Counts:Pieces_512_*` and `Counts:Pieces_65536_*` (BytesCompression): the stream's first megabyte, given 512 bytes or 64 KB a call. Million instructions; 0 mallocs in every

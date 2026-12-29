@@ -18,10 +18,7 @@ public final class TransferWorker: @unchecked Sendable {
     private let endReader: Int32, endWriter: Int32
 
     public init?(_ streams: [TransferStream], sends: Bool, _ plan: TransferPlan, _ control: TransferControl) {
-        guard let queue = EventQueue() else { return nil }
-        var ends: (Int32, Int32) = (-1, -1)
-        // Unsafe: `pipe` writes two descriptors. Safe: a pair of `Int32` is that array.
-        guard withUnsafeMutableBytes(of: &ends, { unsafe pipe($0.baseAddress!.assumingMemoryBound(to: Int32.self)) }) == 0 else { return nil }
+        guard let queue = EventQueue(), let ends = Descriptors.openPipe() else { return nil }
         (endReader, endWriter) = ends
         waker = queue.waker
         self.queue = queue

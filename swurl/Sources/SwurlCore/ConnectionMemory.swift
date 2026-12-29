@@ -18,14 +18,23 @@ extension ByteBuffer {
 }
 
 extension Connection {
-    /// Gives TLS's buffers to `spares`, the empty ones; `errno` stays. (``received`` is the caller's to lend: a loop has one for all.)
+    /// Gives TLS's buffers and an HTTP/2 tunnel's to `spares`, the empty ones; `errno` stays. (``received`` is the caller's to lend: a loop has one for all.)
     func giveMemory(to spares: inout SpareBuffers) {
+        if let tunnel {
+            spares.give(&tunnel.wire)
+            spares.give(&tunnel.frames)
+        }
         if let tls { Self.give(tls, to: &spares) }
         if let proxyTLS { Self.give(proxyTLS, to: &spares) }
     }
 
     /// Takes what it hasn't got of them, before it's used.
     func takeMemory(from spares: inout SpareBuffers) {
+        if let tunnel {
+            // (Without it each makes room of its own: opening records does so for the one, writing frames for the other.)
+            if tunnel.wire.capacity == 0 { tunnel.wire = spares.take(Self.encryptedCapacity) }
+            if tunnel.frames.capacity == 0 { tunnel.frames = spares.take(Self.outgoingCapacity) }
+        }
         if let tls { Self.take(tls, from: &spares) }
         if let proxyTLS { Self.take(proxyTLS, from: &spares) }
     }

@@ -8,6 +8,16 @@ struct EchoSocketTests {
         let isThere = EchoSocket(isRoot: true) != nil, error = errno
         #expect(!isThere && error == EPERM)
     }
+
+    /// Programs started meanwhile don't get it.
+    @Test func `one that is stays in the process`() {
+        guard let socket = EchoSocket(isRoot: false) else {
+            Issue.record("no socket: \(errno)")
+            return
+        }
+        let flags = fcntl(socket.descriptor, F_GETFD)
+        #expect(flags >= 0 && flags & FD_CLOEXEC != 0)
+    }
 }
 
 struct ArgumentsTests {

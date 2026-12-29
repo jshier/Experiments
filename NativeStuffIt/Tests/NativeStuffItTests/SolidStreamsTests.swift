@@ -194,6 +194,7 @@ struct SolidStreamsTests {
     @Test func interleavedExtraction() async throws {
         try await withArchive(Self.interleaved(streams: 8, padding: 1 << 16)) { archive in
             let directory = try TemporaryDirectory()
+            defer { directory.remove() }
             let out = directory.url.appending(path: "out")
             var options = StuffItExtractionOptions()
             options.disk.writers = 4

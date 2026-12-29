@@ -74,6 +74,8 @@ package final class Connection {
     var http3Tunnel: HTTP3Tunnel?
     /// The session its server was asked to go on with, and where the tickets it gives go.
     var offeredSession: ResumedSession?, sessionKeeper: SessionKeeper?
+    /// Where its socket goes if it ends well, a QUIC connection's: `nil` closes it. Whoever gives the connection up, or has an event queue watch its socket, which only a close ends, clears it.
+    var socketKeeper: SocketKeeper?
     /// Whether its TLS handshake waits for the first request, to take it along.
     var isDeferred = false
     /// By when that must be done, besides the transfer.
@@ -102,7 +104,10 @@ package final class Connection {
     }
 
     deinit {
-        http3?.session.finish()
+        if let session = http3?.session {
+            session.finish()
+            if session.leavesSocket, let socketKeeper { return socketKeeper.keep(KeptSocket(descriptor: descriptor, roundTrip: session.roundTrip)) }
+        }
         close(descriptor)
     }
 
@@ -294,8 +299,7 @@ extension Connection {
     }
 
     static func open(_ address: SocketAddress, _ options: ConnectionOptions) throws(ConnectFailure) -> Int32 {
-        let descriptor = socket(address.family, SOCK_STREAM, 0)
-        guard descriptor >= 0 else { throw .system(errno) }
+        guard let descriptor = Descriptors.openSocket(address.family, SOCK_STREAM) else { throw .system(errno) }
         // Keepalive probes, as curl sends them: a server that vanished ends the transfer. Not to this machine, whose
         // kernel says so itself.
         if options.keepaliveSeconds > 0, address.family != AF_UNIX, !address.isLoopback {

@@ -100,9 +100,10 @@ BytesCrypto	RSA\.PrivateKey\.keep\(	vector128,and.16b,orr.16b	bl,csel	RSA's PKCS
 BytesCrypto	RSA\.PrivateKey\.keep\(	-	csel	The same, in the loops for what's left
 Bytes	RawSpan\.equalsIgnoringASCIICase\(	none	swift_|memcmp|byte	Text compared ignoring case: 8 bytes at a time, nothing called
 # JSON (2026-12-24)
-BytesJSON	JSONIndexer\.(index|isValid)\(	-	blr,umov.b,mov.b,ins.b,ld1.b	JSON's index and its check, every loop: 64 bytes as bit planes and masks, so no lane by itself, and nothing called by pointer
-BytesJSON	JSONIndexer\.index\(	scalar,clz,str	bl,blr	JSON's index, a mask as nodes: eight a pass, unrolled
-BytesJSON	JSONIndexer\.(index|isValid)\(	none	^(?!___stack_chk_fail|_memmove|JSONClasses\.escapes\.getter)	JSON's index: nothing else called but the copy of the last block and the check of escapes, where there are any
+BytesJSON	JSON(Indexer\.(indexShort|isValid)|Passes\.index)\(	-	blr,umov.b,mov.b,ins.b,ld1.b	JSON's index and its check, every loop: 64 bytes as bit planes and masks, so no lane by itself, and nothing called by pointer
+BytesJSON	(JSONIndexer\.indexShort|closure .* in static JSONPasses\.index)\(	scalar,clz,str	bl,blr	JSON's index, a mask as nodes: eight a pass, unrolled
+BytesJSON	closure .* in static JSONPasses\.index\(	vector128,ld4.16b,tbl.16b,stp	blr	A long text's index: bytes classified by two lookups, in a loop that stores their masks
+BytesJSON	JSON(Indexer\.(indexShort|isValid)|Passes\.index)\(	none	^(?!___stack_chk_fail|_memmove|closure #1 in .* static JSONPasses\.index\(|JSONClasses\.escapesCalled\.getter|JSONEscapeStep\.next)	JSON's index: nothing else called but the copy of the last block and the check of escapes, where there are any
 BytesJSON	(?<!for )JSON(NodeReader|ValueBuilder|Digits|Number\.(?!integer<A>))	none	etadata|swift_once|_swift_retain|swift_getGeneric	JSON's values: no arrays allocated through generic code, no lazy tables
 BytesJSON	JSONIndexer\.containerEnd\(	-	blr,umov.b,mov.b,ins.b,ld1.b	A value gone past, every loop: as the check of a whole text
 BytesJSON	JSONScanner\.longEnd\(	vector128,cmeq,cmhi	bl,blr	A long string's end: 64 bytes a step, nothing called

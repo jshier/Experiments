@@ -124,7 +124,8 @@ struct ParallelHTTP3Script: Sendable, CustomTestStringConvertible {
         // (Three URLs, not a glob: `%{urlnum}` tells them apart.)
         let parity = Parity(script.testDescription, "-sZk --http3-only -w ' %{urlnum}:%{exitcode}:%{http_code}\\n' \(script.arguments) \(urls)", [[]],
                             files: ["large": [UInt8](repeating: 0x61, count: 700_000)])
-        let outcome = try parity.run(#require(ParityPrograms.swurl), timeout: 10000)
+        // (Only for one that hangs: eighteen connections in turn, each with two round trips as long as a busy machine makes them.)
+        let outcome = try parity.run(#require(ParityPrograms.swurl), timeout: 60000)
         let seen = server.stop()
         #expect(outcome.exitCode == script.exitCode)
         // (Connections of their own end in any order.)
@@ -135,11 +136,7 @@ struct ParallelHTTP3Script: Sendable, CustomTestStringConvertible {
 
     private final class Receiver: ParallelHandler {
         var body: [UInt8] = []
-        func receiveField(_: HTTPFieldView) {}
-        func receiveHead(_: ResponseHead, bytes _: RawSpan) throws(TransferError) -> BodyDisposition { .deliver }
         func receiveBody(_ bytes: RawSpan) throws(TransferError) { body += [UInt8](copying: bytes) }
-        func receiveTrailer(_: HTTPFieldView) throws(TransferError) {}
-        func flush() throws(TransferError) {}
     }
 
     private final class Supply: ParallelSupply {
@@ -158,9 +155,6 @@ struct ParallelHTTP3Script: Sendable, CustomTestStringConvertible {
             if let failure { failures.append(failure) }
             return .done
         }
-
-        func didAbandon(_: ParallelTransfer) {}
-        func tick(_: ParallelProgress) {}
     }
 
     @Test(.timeLimit(.minutes(1)), arguments: ParallelHTTP3Script.waiting) func anotherStreamInTime(_ script: ParallelHTTP3Script) throws {

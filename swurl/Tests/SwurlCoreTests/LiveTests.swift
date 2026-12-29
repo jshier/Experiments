@@ -26,11 +26,7 @@ enum Firewalk {
 
     private struct Collector: ~Copyable, ResponseHandler, TransferObserver {
         var body: [UInt8] = []
-        mutating func receiveField(_: HTTPFieldView) {}
-        mutating func receiveHead(_: ResponseHead, bytes _: RawSpan) throws(TransferError) -> BodyDisposition { .deliver }
         mutating func receiveBody(_ bytes: RawSpan) throws(TransferError) { body.append(copying: bytes) }
-        mutating func receiveTrailer(_: HTTPFieldView) throws(TransferError) {}
-        mutating func flush() throws(TransferError) {}
     }
 
     static func fetch(_ path: String, _ configure: (inout TransferOptions) -> Void = { _ in }) throws -> Response {
@@ -38,15 +34,17 @@ enum Firewalk {
         return try fetch(path, using: &client, configure)
     }
 
-    /// - Parameter securePort: Another port, with TLS.
+    /// - Parameters:
+    ///   - securePort: Another port, with TLS.
+    ///   - host: The server's name there.
     static func fetch(
-        _ path: String, at securePort: UInt16? = nil, using client: inout Client, _ configure: (inout TransferOptions) -> Void = { _ in }
+        _ path: String, at securePort: UInt16? = nil, on host: String = "127.0.0.1", using client: inout Client, _ configure: (inout TransferOptions) -> Void = { _ in }
     ) throws -> Response {
         var options = TransferOptions(), collector = Collector(), info = TransferInfo()
         options.wantsDetails = true
-        options.connection.transferTimeout = 10_000_000_000
+        options.connection.transferTimeout = .seconds(10)
         configure(&options)
-        let base = securePort.map { "https://127.0.0.1:\($0)" } ?? "http://127.0.0.1:\(port)"
+        let base = securePort.map { "https://\(host):\($0)" } ?? "http://127.0.0.1:\(port)"
         let url = try HTTPURL(parsing: Array((base + path).utf8).span.bytes)
         try client.perform(url, options, handler: &collector, info: &info)
         return Response(status: info.status, body: collector.body, info: info)

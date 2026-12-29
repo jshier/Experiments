@@ -164,6 +164,17 @@ import WebTransport
         #expect(harness.log.map(\.utf8.count) == [11, 20_009, 20_009, 20_009])
     }
 
+    /// The memory of early datagrams goes with the last one read. (The harness reads all of them when the session opens.)
+    @Test func earlyDatagramsMemory() throws {
+        var harness = try Harness.open()
+        #expect(harness.session.heldDatagramCapacity == 0)
+        for _ in 0..<32 { harness.receiveDatagram([0] + [UInt8](repeating: 65, count: 1_200)) }
+        #expect(harness.session.heldDatagramCapacity >= 32 * 1_202)
+        harness.receive(Server.head())
+        #expect(harness.log.count == 33 && harness.session.hasHeldDatagrams == false)
+        #expect(harness.session.heldDatagramCapacity == 0)
+    }
+
     @Test func peerStreams() throws {
         var harness = try Self.established()
         for cut in 1...4 { harness.openPeerStream(1 + 4 * UInt64(cut), cut: cut) }
@@ -323,6 +334,24 @@ import WebTransport
         try harness.session.didReceiveReset(&harness.streams[4]!, finalSize: 10)
         harness.flush()
         #expect(harness.takeSent() == ["max data 20"])
+    }
+
+    /// A limit is said again only once it's higher: one of nothing never is, whatever is read of it.
+    @Test func readingWhereNothingIsAllowed() throws {
+        var harness = try Self.established(Self.limited(0), settings: Server.limits(0, 0, 1))
+        harness.openPeerStream(1)
+        try harness.session.didRead(0, on: &harness.streams[1]!)
+        harness.flush()
+        #expect(harness.takeSent() == [])
+        // Of one byte each is.
+        harness = try Self.established(Self.limited(1), settings: Server.limits(0, 0, 1))
+        harness.openPeerStream(1)
+        try harness.session.didRead(0, on: &harness.streams[1]!)
+        harness.flush()
+        #expect(harness.takeSent() == [])
+        try harness.session.didRead(1, on: &harness.streams[1]!)
+        harness.flush()
+        #expect(harness.takeSent() == ["max data 2"])
     }
 
     @Test func peerStreamsWithinLimits() throws {

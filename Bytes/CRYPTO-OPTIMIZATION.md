@@ -5818,6 +5818,7 @@ call is written to a stack frame, and the frame stays after the function returns
 | TLS 1.3 connection, AES-256-GCM | 955 | 0 |
 | TLS 1.3 connection, ChaCha20-Poly1305 | 214 | 0 |
 | TLS 1.2 connection | 775 | 0 |
+| TLS 1.3 session ticket, taken, offered, and dropped | not scanned | 0 |
 | QUIC connection | 553 | 0 |
 | AES-GCM, one message | 235 | 0 |
 | AES-CBC decryption | 105 | 0 |
@@ -6776,10 +6777,13 @@ The latest run (8.2, 8.5, and 8.7) was made on a loaded machine: compare its rat
 Four rules, each with an example from this module:
 
 1. **Compare times only within one interleaved run.** Times drift 5–10% between runs, and parallel rows more: the 16 MB
-   8-lane rows swing up to 2×.
+   8-lane rows swing up to 2×. Cycles are steadier for work that stays on one core and in its caches: in separate
+   processes the medians for CRC-32, SHA-256, and ECDH were within 1.5% of each other, beside eight busy processes too
+   (M1 Max). For work that waits, on memory or on other threads, they are no better than times unless nothing else runs: ten cores reading 512 MB
+   differed by 11–50%, and by 0.1% with the machine to themselves.
 2. **Instructions are not cycles.** SHA-256 over 1 MB once ran 100 instructions a block against BoringSSL's 116 and took
    92.8 cycles a block against the libraries' ~82–83 (M1 Max): the limit was `sha256h`'s latency and a register
-   assignment, not instruction count.
+   assignment, not instruction count. In the other direction, stitching Poly1305 into ChaCha20's loop barely changes the
    instructions for 1 MB (8.77 → 8.64 M) and cuts the time by 40% (M3 Ultra): counted alone, it would look like a
    failure.
 3. **A microbenchmark of a part doesn't predict the whole.** Rows built from LLVM's wide integers cut a standalone P-384
@@ -6788,7 +6792,7 @@ Four rules, each with an example from this module:
 4. **Old results are controls.** A change to access levels once cost P-256 ECDH 2.4× in instructions, and only the
    history showed it: the new numbers alone looked like a gap to BoringSSL. Compare instruction counts with earlier
    builds after any sweeping change.
-<!-- src: AGENTS.md "Benchmarks"; CryptoComparison/RESULTS.md "phase 5, the hashes" (M1 Max); Bytes/Benchmarks/RESULTS.md "ChaCha20-Poly1305, stitched" (M3 Ultra); Bytes/Benchmarks/RESULTS-ecc.md (M3 Ultra); LESSONS.md "Ask the old baselines first" -->
+<!-- src: AGENTS.md "Benchmarks"; CryptoComparison/RESULTS.md "phase 5, the hashes" (M1 Max); Bytes/Benchmarks/RESULTS.md "ChaCha20-Poly1305, stitched" (M3 Ultra); Bytes/Benchmarks/RESULTS-ecc.md (M3 Ultra); LESSONS.md "Ask the old baselines first", "Whether benchmarks' cycles can be relied on" (M1 Max) -->
 
 ### 8.5 AEADs and CTR at short sizes (M1 Max)
 

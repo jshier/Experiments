@@ -3,8 +3,9 @@ import Synchronization
 
 /// A fresh temporary directory, for one test's files.
 ///
-/// Remove it with ``remove()``, explicitly (`defer { directory.remove() }`), not in `deinit`: Swift may end an
-/// object's life after its last use, before the files in it are used.
+/// Remove it with ``remove()``, explicitly (`defer { directory.remove() }` on the line after), not in its owner's `deinit`: Swift
+/// may end an object's life after its last use, before the files in it are used. (A suite that's a class can: the suite lives as
+/// long as its test runs.) One that several tests read is a ``fixture(prefix:_:)``. `Tools/check` fails for what a test leaves.
 public final class TemporaryDirectory: Sendable {
     /// The directory.
     public let url: URL
@@ -49,9 +50,9 @@ public final class TemporaryDirectory: Sendable {
     /// - Returns: Its URL.
     public func path(_ name: String) -> URL { url.appending(path: name) }
 
-    /// Removes the directory and everything in it, including read-only files and directories and ones whose ACLs
-    /// deny deleting (extracted archives have both): if removing fails, drops the ACLs and makes everything
-    /// writable, then tries again.
+    /// Removes the directory and everything in it, including locked files (`uchg`), read-only files and directories, and
+    /// ones whose ACLs deny deleting (extracted archives have all of them): if removing fails, drops the flags and the ACLs
+    /// and makes everything writable, then tries again.
     ///
     /// Under `BytesTesting`'s `LifetimeChecks` trait, anything this process still has open in the directory is
     /// reported first: a descriptor that outlived its use.
@@ -63,10 +64,42 @@ public final class TemporaryDirectory: Sendable {
         Self.removeTree(at: url)
     }
 
+    /// The directories ``fixture(prefix:_:)`` made, removed when the process exits.
+    private static let fixtures = Mutex<[TemporaryDirectory]>([])
+
+    /// Makes something that several tests read and none changes (keys, a source tree, the archives made of it), in a directory of
+    /// its own that's removed when the process exits. It initializes a `static let`, so it's made once:
+    ///
+    /// ```swift
+    /// static let keys = TemporaryDirectory.fixture { try SigningKeys(in: $0) }
+    /// ```
+    ///
+    /// The directory belongs to no test's lifetime record (`LifetimeChecks`): the test that happens to make it first would be held to
+    /// account for the files other tests, running in parallel, have open in it.
+    ///
+    /// - Parameter prefix: The start of the directory's name.
+    /// - Parameter body: Makes it, in the directory given.
+    /// - Returns: What `body` returned or threw, or why there's no directory.
+    public static func fixture<T>(prefix: String = "BytesTests", _ body: (TemporaryDirectory) throws -> T) -> Result<T, any Error> {
+        $lifetimeRecord.withValue(nil) {
+            Result {
+                let directory = try TemporaryDirectory(prefix: prefix)
+                let isFirst = fixtures.withLock { list in
+                    list.append(directory)
+                    return list.count == 1
+                }
+                if isFirst {
+                    atexit { TemporaryDirectory.fixtures.withLock { list in list.forEach { $0.remove() } } }
+                }
+                return try body(directory)
+            }
+        }
+    }
+
     /// Removes `url` and everything in it, as ``remove()`` does, for a directory that outlives one owner (a benchmark
     /// executable's output, removed before each row and at its end). Does nothing if there's no such directory.
     ///
-    /// The ACLs and permissions change only after removing failed: walking a large tree for them takes seconds, and
+    /// The flags, ACLs, and permissions change only after removing failed: walking a large tree for them takes seconds, and
     /// few trees need it.
     ///
     /// - Parameter url: The directory.
@@ -74,7 +107,9 @@ public final class TemporaryDirectory: Sendable {
         if (try? FileManager.default.removeItem(at: url)) != nil { return }
         let path = url.path(percentEncoded: false)
         guard FileManager.default.fileExists(atPath: path) else { return }
-        _ = try? ExternalTool.run("/bin/chmod", ["-R", "-N", path])
+        _ = try? ExternalTool.run("/usr/bin/chflags", ["-R", "nouchg,nouappnd", path])
+        // (Not `chmod -R -N`: it opens what it changes, and waits for ever at a named pipe.)
+        _ = try? ExternalTool.run("/usr/bin/find", [path, "(", "-type", "f", "-o", "-type", "d", ")", "-exec", "/bin/chmod", "-N", "{}", "+"])
         _ = try? ExternalTool.run("/bin/chmod", ["-R", "u+w", path])
         try? FileManager.default.removeItem(at: url)
     }

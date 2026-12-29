@@ -40,11 +40,7 @@ import Testing
 
     private final class Receiver: ParallelHandler {
         var byteCount = 0
-        func receiveField(_: HTTPFieldView) {}
-        func receiveHead(_: ResponseHead, bytes _: RawSpan) throws(TransferError) -> BodyDisposition { .deliver }
         func receiveBody(_ bytes: RawSpan) throws(TransferError) { byteCount += bytes.byteCount }
-        func receiveTrailer(_: HTTPFieldView) throws(TransferError) {}
-        func flush() throws(TransferError) {}
     }
 
     /// Lets the server go on with each response that's over.
@@ -66,9 +62,6 @@ import Testing
             endedCount += 1
             return .done
         }
-
-        func didAbandon(_: ParallelTransfer) {}
-        func tick(_: ParallelProgress) {}
     }
 
     @Test(.timeLimit(.minutes(1)), arguments: Ending.allCases) func everyResponseArrives(_ ending: Ending) throws {

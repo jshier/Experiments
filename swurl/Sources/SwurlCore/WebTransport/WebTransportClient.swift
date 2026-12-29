@@ -15,7 +15,8 @@ public struct WebTransportClientOptions: Sendable {
     public var session = WebTransportOptions()
     /// Fields of the request besides its own: `Origin`, `Authorization`.
     public var fields = HTTPFieldStore()
-    /// Addresses, timeouts, and TLS. (What it says of requests, proxies, and versions of HTTP isn't looked at.)
+    /// Addresses, timeouts, and TLS. (What it says of requests and versions of HTTP isn't looked at.) Nothing takes a session through a proxy yet: there's none for a URL
+    /// that one applies to, and `no_proxy` (``ProxySettings/bypassed``) says for which ones it doesn't.
     public var transfer = TransferOptions()
     /// How many streams the server may have open at once.
     public var serverBidirectionalStreams = 128
@@ -26,8 +27,10 @@ public struct WebTransportClientOptions: Sendable {
     /// How much may wait to be read or sent of datagrams: when it's full, the oldest go.
     public var datagramReceiveBuffer = 1 << 20
     public var datagramSendBuffer = 1 << 20
-    /// How long a datagram may wait to be sent before it's dropped, in nanoseconds; 0 for as long as it takes.
-    public var maximumDatagramAge: UInt64 = 0
+    /// How long a datagram may wait to be sent before it's dropped; `nil` for as long as it takes.
+    public var maximumDatagramAge: Duration?
+    /// The TLS sessions, roots, and certificates it has in common with others. (A ``ConnectionContext`` of one's own keeps it apart: servers can tell those who share one.)
+    public var context = ConnectionContext.shared
 
     public init() {}
 }
@@ -46,7 +49,8 @@ struct WebTransportConnectionOptions: Sendable {
         quic.maximumDatagramFrameByteCount = 65_535
         quic.datagramReceiveBuffer = options.datagramReceiveBuffer
         quic.datagramSendBuffer = options.datagramSendBuffer
-        quic.maximumDatagramAge = options.maximumDatagramAge
+        // (0 is for ever there.)
+        quic.maximumDatagramAge = options.maximumDatagramAge.map { Swift.max($0.wholeNanoseconds, 1) } ?? 0
         quic.reliableResets = [.current, .draft07]
         options.session.prepare(&http3)
     }
@@ -54,7 +58,7 @@ struct WebTransportConnectionOptions: Sendable {
 
 /// Why there's no session, or not any more.
 public enum WebTransportFailure: Error, Sendable {
-    /// There's no connection to the server: its name, its address, TLS, QUIC.
+    /// There's no connection to the server: its name, its address, TLS, QUIC. (Not for want of time: ``timedOut``.)
     case transfer(TransferError)
     /// The server has no WebTransport, or none that this end knows; or the options can't be made a request of.
     case unavailable(WebTransportOpenError)
@@ -66,18 +70,21 @@ public enum WebTransportFailure: Error, Sendable {
     case closed(code: UInt32, message: String)
     /// The connection ended without the server closing the session.
     case cut
-    /// The time given is over. The session can still be used.
+    /// The time given is over, whatever was waited for. A session that was being made is gone, and there's nothing to use; one that's open can still be used, and the call made again.
     case timedOut
-    /// The task was cancelled. The session can still be used, by another.
+    /// The task was cancelled. A session that's open can still be used, by another.
     case cancelled
 
     init(_ failure: SocketFailure) {
         switch failure {
         case .timedOut: self = .timedOut
         case .system, .source, .tls: self = .cut
-        case let .transfer(error): self = .transfer(error)
+        case let .transfer(error): self.init(error)
         }
     }
+
+    /// (Time that's over is that, whatever was waited for: an address, a proxy, TLS.)
+    init(_ error: TransferError) { self = error.code == .timedOut ? .timedOut : .transfer(error) }
 }
 
 /// What happened in a session.
@@ -121,8 +128,8 @@ public enum WebTransportDatagramResult: Sendable {
 /// session.sendDatagram(position)
 /// let stream = try session.openStream()!
 /// session.write(request, to: stream, isLast: true)
-/// while let event = try session.next() {          // sends what's written, and waits
-///     switch event {
+/// while true {
+///     switch try session.next() {                  // sends what's written, and waits; throws once the session is over
 ///     case .datagrams: while session.readDatagram({ use($0) }) {}
 ///     case let .readable(id): while session.read(from: id, { use($0); return $0.byteCount }) > 0 {}
 ///     default: break
@@ -148,6 +155,8 @@ public struct WebTransportClient: ~Copyable {
     private var hasHeld = false
     /// When HTTP/3 was last told the time.
     private var lastPass: UInt64 = 0
+    /// Whether nothing has come or gone since memory was given back.
+    private var isResting = false
     /// Events that came with another.
     private var pending: [WebTransportClientEvent] = []
     /// Those of the server's streams that came before it accepted (at most 16), and what became of them until then.
@@ -172,7 +181,7 @@ public struct WebTransportClient: ~Copyable {
     public static func connect(
         to url: String, _ options: WebTransportClientOptions = WebTransportClientOptions(), until deadline: Deadline = .none
     ) throws(WebTransportFailure) -> WebTransportClient {
-        try connect(to: url, options, by: Client(), until: deadline)
+        try connect(to: url, options, by: Client(context: options.context), until: deadline)
     }
 
     // (Not an initializer: Swift 6.4 has none of a noncopyable type throw once all is initialized.)
@@ -181,8 +190,16 @@ public struct WebTransportClient: ~Copyable {
     ) throws(WebTransportFailure) -> WebTransportClient {
         defer { abort?.end() }
         var made = try WebTransportClient(client.openWebTransport(url, options, until: deadline, abort: abort))
-        try made.waitUntilOpen(until: deadline.earlier(Client.setupDeadline(.limit(options.transfer.connection.connectTimeout, from: now()))))
+        do throws(WebTransportFailure) {
+            try made.waitUntilOpen(until: deadline.earlier(Client.setupDeadline(.limit(options.transfer.connection.connectTimeout, from: now()))))
+        } catch {
+            made.transport.socketKeeper = nil
+            throw error
+        }
         made.selectedProtocol = made.session.protocolIndex.map { options.session.protocols[$0] }
+        // (What the server's settings and its answer took. Nothing is ever received into the connection's own buffer.)
+        made.transport.received = ByteBuffer(capacity: 0)
+        made.state.connection.releaseMemory()
         return made
     }
 
@@ -235,6 +252,12 @@ public struct WebTransportClient: ~Copyable {
         case .tooLarge: return .tooLarge
         case .unavailable: return .over
         }
+    }
+
+    /// Sends a datagram of bytes in an array.
+    @discardableResult
+    public mutating func sendDatagram(_ payload: [UInt8], dropsOldest: Bool = false) -> WebTransportDatagramResult {
+        sendDatagram(payload.span.bytes, dropsOldest: dropsOldest)
     }
 
     /// Reads the oldest datagram that came, where it lies. Those from before the session's end can still be read after it.
@@ -298,6 +321,10 @@ public struct WebTransportClient: ~Copyable {
         } else if isLast { finish(at: place) }
         return count
     }
+
+    /// Writes text to a stream: as many bytes of its UTF-8 as there's room for.
+    @discardableResult
+    public mutating func write(_ text: String, to id: WebTransportStreamID, isLast: Bool = false) -> Int { write(text.utf8Span.span.bytes, to: id, isLast: isLast) }
 
     /// Ends this end's half of a stream: the server sees the end after what was written.
     public mutating func finish(_ id: WebTransportStreamID) {
@@ -380,21 +407,20 @@ public struct WebTransportClient: ~Copyable {
 
     /// Sends what's written, and waits for the next thing to happen.
     ///
-    /// - Returns: `nil` when the time is over.
-    /// - Throws: ``WebTransportFailure`` when the session is over: ``WebTransportFailure/closed(code:message:)`` if the server closed it. What came of streams before can still
-    ///   be read.
-    public mutating func next(until deadline: Deadline = .none) throws(WebTransportFailure) -> WebTransportClientEvent? {
+    /// - Throws: ``WebTransportFailure/timedOut`` when the time is over: the session goes on. Any other when that's over: ``WebTransportFailure/closed(code:message:)`` if the
+    ///   server closed it. What came of streams before can still be read.
+    public mutating func next(until deadline: Deadline = .none) throws(WebTransportFailure) -> WebTransportClientEvent {
         while true {
             if let event = nextEvent() { return event }
             if let failure { throw failure }
             frameOutput()
             do throws(SocketFailure) { _ = try state.session.step(until: deadline) } catch { throw fail(error) }
+            rest()
             let time = now()
             passTime(to: time)
             if !deadline.isNone, time >= deadline.time {
                 if let event = nextEvent() { return event }
-                if let failure { throw failure }
-                return nil
+                throw failure ?? .timedOut
             }
         }
     }
@@ -416,14 +442,29 @@ public struct WebTransportClient: ~Copyable {
             _ = fail(error)
             return false
         }
+        rest()
         passTime(to: now())
         return !state.session.isDrained
     }
 
     /// When to look again though nothing came.
     var wakeTime: UInt64 { state.session.nextTime(keepsAlive: true) }
-    /// Frees what datagrams passed through, until the next one.
-    func releaseMemory() { state.session.releaseMemory() }
+    /// Frees what datagrams passed through, and what HTTP/3 made of them, until the next one.
+    func releaseMemory() { transport.releaseMemory() }
+
+    /// QUIC gives its own back once nothing has come for a while: then HTTP/3 does so too.
+    @inline(__always)
+    private mutating func rest() {
+        guard state.session.isAtRest != isResting else { return }
+        isResting.toggle()
+        if isResting { releaseMemory() }
+    }
+
+    /// Whether its TLS session is an earlier connection's.
+    public var isResumed: Bool { transport.isResumed }
+
+    /// The room there is in the connection's own buffer, which nothing uses: for tests.
+    package var receivedCapacity: Int { transport.received.capacity }
     /// For tests: a turn of a connection that has been silent for as long as it takes to rest.
     ///
     /// - Returns: Whether it needs no other for its memory's sake.
@@ -707,13 +748,15 @@ public struct WebTransportClient: ~Copyable {
     ///
     /// - Parameters:
     ///   - message: At most 1,024 bytes of UTF-8; the rest is cut off.
-    ///   - deadline: By when the server must have got it. (A second at most.)
-    public mutating func close(code: UInt32 = 0, message: String = "", until deadline: Deadline = .none) {
+    ///   - deadline: By when the server must have got it. In five seconds, unless it's given.
+    public mutating func close(code: UInt32 = 0, message: String = "", until deadline: Deadline? = nil) {
         guard beginClosing(code: code, message: message) else { return }
-        let limit = deadline.earlier(Deadline(after: 1_000_000_000, from: now()))
+        let limit = Deadline.closing(deadline)
         while !isCloseDelivered, now() < limit.time {
             do throws(SocketFailure) { _ = try state.session.step(until: limit) } catch { break }
             while state.session.quic.nextEvent() != nil {}
+            // (A server that says nothing for so long may be gone.)
+            if !isCloseDelivered, now() >= limit.time { transport.socketKeeper = nil }
         }
         end(.closed(code: code, message: message))
     }
@@ -725,6 +768,7 @@ public struct WebTransportClient: ~Copyable {
         guard failure == nil, session.state == .open else { return false }
         session.close(code: code, message: message.utf8Span)
         closingReason = .closed(code: code, message: message)
+        state.session.isLeaving = true
         frameOutput()
         return true
     }
@@ -751,6 +795,7 @@ public struct WebTransportClient: ~Copyable {
     }
 
     private mutating func fail(_ error: SocketFailure) -> WebTransportFailure {
+        transport.socketKeeper = nil
         let reason = state.session.quic.error.map { WebTransportFailure.transfer($0.transferError()) } ?? WebTransportFailure(error)
         end(reason)
         return failure ?? reason

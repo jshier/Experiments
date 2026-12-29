@@ -45,7 +45,7 @@ struct Variables {
         } else if rest.first == UInt8(ascii: "@") {
             let path = Array(rest.dropFirst())
             guard let read = contents(of: path, maximumByteCount: 1 << 30) else {
-                messages.problem("Failed to open \(String(decoding: path, as: UTF8.self)): \(errorText(errno))")
+                messages.problem("Failed to open \(String(decoding: path, as: UTF8.self)): \(String(systemError: errno))")
                 return "error encountered when reading a file"
             }
             content = read

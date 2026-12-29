@@ -19,6 +19,36 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2026-12-28: JSON's index in passes over 1 KB (`BytesJSON`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, other agents building: cycles and instructions, old and new in turn)
+
+`JSONReader`'s index of a text (`find`), 256 bytes and more: a loop each for strings and what bytes are, numbers and words, nodes and brackets, and the grammar, over 16 blocks at a time, where it was one loop with everything. Cycles for 64 bytes:
+
+| | One loop | Passes | |
+|---|--:|--:|--:|
+| twitter | 91 | 78 | −14% |
+| citm_catalog | 93 | 74 | −20% |
+| github_events | 76 | 56 | −26% |
+| apache_builds | 94 | 64 | −32% |
+| gsoc-2018 | 52 | 51 | −2% |
+| instruments | 91 | 73 | −20% |
+| update-center | 93 | 66 | −29% |
+| semanticscholar-corpus | 83 | 68 | −18% |
+| twitterescaped | 86 | 78 | −9% |
+| random | 113 | 88 | −22% |
+| canada, marine_ik, numbers | 109, 107, 92 | 103, 100, 78 | −6%, −7%, −15% |
+| varied, shuffled | 118, 122 | 124, 127 | +5%, +4% |
+
+Small texts, cycles each: 34 B 164 -> 166 to 169, 75 B 302 -> 299, 119 B 381 -> 372, 188 B 548 -> 534, 281 B 819 -> 791, 568 B 1,505 -> 1,418, 1 KB 2,603 -> 2,389, 4 KB 10,024 -> 8,953. What's skipped without nodes (`containerEnd`) is level.
+
+What helped, and what didn't:
+
+- **The time was latency.** A block took 450 instructions in one chain, a core looks some 630 ahead: hardly two blocks overlapped. Short loops let theirs overlap, and each needs few enough registers.
+- **Bytes classified by two lookups** (`InterleavedByteBlock.classes(low:high:)`, new and public) instead of a comparison for every kind.
+- **Leaving out blocks**: inside of a string, without a number or a word, and gaps in a chunk without blanks.
+- Slower, and dropped: the first pass kept in vector registers; brackets and grammar in one pass; each step's state in a structure of its own, or steps in functions of their own (5 to 10%, or 250 cycles a text).
+
+Checked against the byte-by-byte reader on every short sequence of tokens and random texts (`BULK_TESTS=1`, 18 tests), and in both portable builds, which keep the one loop: they have no lookups. Under Address Sanitizer too, but for three deeply nested tests, whose recursive readers and writers run out of stack there: its frames are larger. Comparison with other parsers: `JSONComparison/RESULTS.md`.
+
 ## 2026-12-27: memory of connections, packed records, and what a handshake needs (`Bytes`, `BytesTLS`, `BytesQUIC`, `BytesSockets`, `BytesJSON`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, others building)
 
 (Others were building: instructions, allocations, and footprint count, times only say about how much.)
@@ -342,6 +372,7 @@ clear (before, the scanner didn't tell it from the rest of the stack):
 | TLS 1.3, AES-128 / AES-256 / ChaCha20 | 784 / 955 / 214 | 0 |
 | TLS 1.3, certificate refused | 334 | 0 |
 | TLS 1.2 | 775 | 0 |
+| TLS 1.3 session ticket, taken, then offered and dropped (`tls-ticket`, 2026-12-28) | not scanned | 0 |
 | TLS 1.2, handshake failed, connection still there | not scanned | 0 or 1 |
 | AES-GCM / CTR / CBC | 235 / 90 / 105 | 0, caller 68 / 30 / 0 |
 | ChaCha20-Poly1305 | 9 | 0, caller 1 |

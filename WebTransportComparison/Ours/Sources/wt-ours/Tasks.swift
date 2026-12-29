@@ -14,9 +14,14 @@ struct Tasks {
     private static let name = "ours (async)"
     private static let payload = [UInt8](repeating: 0x61, count: 64 << 10)
 
-    let url: String
+    let url: String, resumes: Bool
+    private let fullCount = Tally()
 
-    private func connect(_ path: String) async throws -> AsyncWebTransport { try await AsyncWebTransport.connect(to: url + path, options, until: after(milliseconds: 10_000)) }
+    private func connect(_ path: String) async throws -> AsyncWebTransport { try await AsyncWebTransport.connect(to: url + path, options(resumes: resumes), until: after(milliseconds: 10_000)) }
+
+    private func setUp() async throws {
+        if try await !connect("/echo").isResumed { fullCount.got.add(1, ordering: .relaxed) }
+    }
 
     func run(_ scenario: Scenario, count: Int, size: Int, parallel: Int) async throws {
         switch scenario {
@@ -24,12 +29,13 @@ struct Tasks {
             let session = try await connect("/echo"), stream = try await session.openStream()
             try await stream.write(("hello" as StaticString).bytes, isLast: true)
             try await session.sendDatagram(("datagram" as StaticString).bytes)
-            let back = try await stream.readToEnd(), datagram = try await session.receiveDatagram { [UInt8](copying: $0) }
+            let back = try await stream.readToEnd(), datagram = try await session.readDatagram { [UInt8](copying: $0) }
             print("\(Self.name)\techo\tstream \(back == Array("hello".utf8) ? "ok" : "WRONG")\tdatagram \(datagram == Array("datagram".utf8) ? "ok" : "WRONG")")
-        case .setup:
-            for _ in 0..<min(max(count / 10, 1), 20) { _ = try await connect("/echo") }
-            let measure = Measure(), trips = try await trips(count) { _ in _ = try await connect("/echo") }
+        case .setup, .setupResumed:
+            for _ in 0..<min(max(count / 10, 1), 20) { try await setUp() }
+            let measure = Measure(), trips = try await trips(count) { _ in try await setUp() }
             measure.end(Self.name, scenario.rawValue, count, trips: trips)
+            tell(fullHandshakes: fullCount.got.load(ordering: .relaxed))
         case .datagramTrip:
             let session = try await connect("/echo")
             // Sent again when the trip hasn't ended after 100 ms.
@@ -42,7 +48,7 @@ struct Tasks {
             func trip(_ index: Int) async throws {
                 current.store(index, ordering: .relaxed)
                 try await session.sendDatagram(payload(index).span.bytes)
-                while try await session.receiveDatagram({ $0.unsafeLoadUnaligned(as: UInt64.self).bigEndian }) != UInt64(index) {}
+                while try await session.readDatagram({ $0.unsafeLoadUnaligned(as: UInt64.self).bigEndian }) != UInt64(index) {}
             }
             let watch = Task {
                 var last = -1
@@ -107,7 +113,7 @@ struct Tasks {
                 let tally = Tally()
                 let receiving = Task {
                     while tally.got.load(ordering: .relaxed) < count {
-                        guard try await session.receiveDatagram({ $0.byteCount == size }) else { continue }
+                        guard try await session.readDatagram({ $0.byteCount == size }) else { continue }
                         tally.last.store(time(), ordering: .relaxed)
                         tally.got.add(1, ordering: .relaxed)
                     }

@@ -1,6 +1,7 @@
 import Bytes
 import BytesTestSupport
 import Foundation
+import Synchronization
 import Testing
 
 /// Arrays compared: a macro can't take a span.
@@ -129,6 +130,37 @@ private func areEqual(_ a: [UInt8], _ b: [UInt8]) -> Bool { a.span.bytes.equalsI
         upper.append(asciiHexadecimalOf: bytes.span.bytes, uppercase: true)
         #expect(String(decoding: lower, as: UTF8.self) == String(hexadecimal: bytes.span.bytes))
         #expect(String(decoding: upper, as: UTF8.self) == String(hexadecimal: bytes.span.bytes, uppercase: true))
+    }
+
+    /// As C's `%0*lx` has it.
+    @Test func hexadecimalNumbers() {
+        for number in [0, 1, 9, 10, 15, 16, 0x40, 0xFFFF, 0x10000, 0xABCDEF, 1 << 63, UInt.max] {
+            for width in [-1, 0, 1, 2, 4, 8, 16] {
+                var lower: [UInt8] = [7], upper: [UInt8] = []
+                lower.append(asciiHexadecimal: number, minimumWidth: width)
+                upper.append(asciiHexadecimal: number, minimumWidth: width, uppercase: true)
+                // Unsafe: C's formats. Safe: each asks for the one `long` that it's given.
+                let expected = unsafe (String(format: "%0\(max(width, 1))lx", number), String(format: "%0\(max(width, 1))lX", number))
+                #expect(String(decoding: lower.dropFirst(), as: UTF8.self) == expected.0 && String(decoding: upper, as: UTF8.self) == expected.1)
+            }
+        }
+    }
+
+    /// `strerror`'s texts, also for numbers it doesn't know, and from many threads at once.
+    @Test func systemErrors() {
+        // Unsafe: C's text. Safe: it ends in a zero, and is copied before the next is asked for.
+        func reference(_ code: Int32) -> String { unsafe String(cString: strerror(code)) }
+        let texts = (Int32(-2)...300).map(reference)
+        #expect((Int32(-2)...300).map { String(systemError: $0) } == texts)
+        #expect(String(systemError: ENOENT) == "No such file or directory" && String(systemError: .max) == reference(.max))
+        let wrong = Atomic(0)
+        DispatchQueue.concurrentPerform(iterations: 8) { offset in
+            for index in 0..<2000 {
+                let place = (index + offset * 37) % texts.count
+                if String(systemError: Int32(place) - 2) != texts[place] { wrong.add(1, ordering: .relaxed) }
+            }
+        }
+        #expect(wrong.load(ordering: .relaxed) == 0)
     }
 
     @Test func sections() {

@@ -10,6 +10,10 @@ public struct HTTP2ClientOptions: Sendable, Hashable {
     /// The window of a stream another protocol has (``HTTP2ClientConnection/openTunnel(protocol:scheme:authority:path:fields:)``): what its reader may have to
     /// hold, since the server's window opens only as that says. A megabyte.
     public var tunnelWindowSize = 1 << 20
+    /// Whether a response's window opens again as its data arrives, which is for a reader that keeps nothing. If not, it opens as ``HTTP2ClientConnection/didConsume(_:on:)``
+    /// says, as a tunnel's always does: then ``streamWindowSize``, more than 0, is what a response may have to be held of, and whatever arrives of one must be
+    /// counted there in the end, wanted or not, or the server stops. The connection's window opens as data arrives in any case: one that isn't read stops no other.
+    public var opensWindowsOnArrival = true
     /// The connection's window, over all its streams: raised from RFC 9113's 65,535 by a WINDOW_UPDATE sent with SETTINGS.
     public var connectionWindowSize = 64 << 20
     /// SETTINGS_MAX_FRAME_SIZE, 16,384 through 2²⁴ − 1. The receive buffer must hold a frame that isn't DATA whole:

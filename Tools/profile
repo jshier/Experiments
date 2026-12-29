@@ -152,7 +152,7 @@ if [[ -z "$trace" ]]; then
         "$SCRATCH/template.json" > "$SCRATCH/options.json"
     note "recording $(basename "$program") with Time Profiler…"
     status=0
-    with_timeout $((backstop + 60)) xctrace record --template 'Time Profiler' --recording-options "$SCRATCH/options.json" \
+    record_trace $((backstop + 60)) --template 'Time Profiler' --recording-options "$SCRATCH/options.json" \
         --output "$trace" --time-limit "$recording_limit" --launch -- "$program" "$@" \
         > "$SCRATCH/record.log" 2>&1 < /dev/null || status=$?
     [[ $status != 124 ]] || fail "xctrace didn't finish within $((backstop + 60)) s and was stopped ($AUTH_HINT)"

@@ -122,7 +122,7 @@ same layout in both languages, so there's nothing to convert. What can cost some
 | A closure for a buffer's address, allocated or called through a pointer | Closures that don't escape, so they live on the stack. The generic functions that take them can be compiled into the module that calls them |
 | A class with a reference count around each descriptor | `~Copyable` structs: one owner, and a `deinit` that closes the descriptor |
 | An array of `iovec` or `msghdr` made for each call | Made once and kept with the buffers, or a tuple or `InlineArray` in place |
-| An error thrown for "nothing there yet" | The call's own count comes back, and `errno` is looked at only when it's negative. What does throw has a typed error, which needs no box |
+| An error thrown for "nothing there yet" | The call's own count comes back, and `errno` is looked at only when it's negative. What does throw has a typed error, which needs no box, and at most four words, which fit in registers. A fifth word had made every function on the way move the error through memory, thrown or not: 1% more instructions to read a response |
 | Copying bytes to hand them on | Spans: an address and a length that the compiler won't let outlive the buffer |
 | Looking for the time | `now()` reads the clock without a system call |
 
@@ -155,7 +155,7 @@ keeps their addresses. `FIONBIO` is a C macro that Swift doesn't import. Its val
 where `fcntl` needs two calls, one to read the flags and one to write them.
 
 How little is left can be counted. A packet that swing sends and gets back takes 86.5 thousand instructions, and all of swing's own code is 4 thousand of them.
-<!-- src: Bytes/Sources/BytesSockets/*.swift; swurl/Sources/SwurlCore/Connection.swift (receive(from:into:_:), sendPlainly); SocketOptions.setNonblocking; DatagramBatch.systemCall and init; Bytes/Sources/Bytes/Buffers.swift; swing/RESULTS.md (86,500 and 4,000) -->
+<!-- src: Bytes/Sources/BytesSockets/*.swift; swurl/Sources/SwurlCore/Connection.swift (receive(from:into:_:), sendPlainly); SocketOptions.setNonblocking; DatagramBatch.systemCall and init; Bytes/Sources/Bytes/Buffers.swift; swing/RESULTS.md (86,500 and 4,000); swurl TransferError.swift, LESSONS.md "A socket for the next connection" -->
 
 ### 2.2 What a system call is, seen from Swift
 
@@ -195,9 +195,9 @@ Each is explained once here. The later sections use the names alone.
 | Call | What it does | How Swift makes it |
 |---|---|---|
 | `getaddrinfo` | Finds a name's addresses. A library function, not a system call: it asks the system's resolver and blocks until that answers | On a thread that can be left behind. When it's done, the thread closes its end of a pipe, which wakes whoever waits. The C list is copied into `SocketAddress` values and freed (§11) |
-| `socket` | Makes a socket and returns its descriptor: `SOCK_STREAM` for TCP, `SOCK_DGRAM` for UDP | Directly. The descriptor goes into the value that will close it |
+| `socket` | Makes a socket and returns its descriptor: `SOCK_STREAM` for TCP, `SOCK_DGRAM` for UDP | Through `Descriptors.openSocket`, which also marks it to be closed in programs that this one starts (`FD_CLOEXEC`). The descriptor goes into the value that will close it |
 | `setsockopt`, `getsockopt` | Set and read one option of a socket: a level, a name, and a value by address and size | Through `SocketOptions`, which takes an `Int32` for the options that are a C `int`, and the value's own size for all others (§13) |
-| `ioctl`, `fcntl` | Change how a descriptor behaves. Here, whether its calls block | One `ioctl` with `FIONBIO` (§2.1) |
+| `ioctl`, `fcntl` | Change how a descriptor behaves. Here, whether its calls block, and whether a started program gets it | One `ioctl` with `FIONBIO` (§2.1). One `fcntl` with `F_SETFD` for each new socket, accepted socket, or pipe's end, since macOS has no flag for it in `socket` or `accept`. A child process that had the socket too would keep the connection open after it's closed here |
 | `connect` | TCP: starts the handshake and blocks until it's over. On a non-blocking socket it returns `EINPROGRESS`, and the socket becomes writable when it's over. UDP: sends nothing, and only fixes the other end, so that sends need no address and only its datagrams arrive | `SocketAddress` holds a `sockaddr_storage`, which has room for any kind of address, and lends it as the `sockaddr` that C wants. How a non-blocking one ended is asked with the option `SO_ERROR` |
 | `bind`, `listen`, `accept` | A server's side: take a port, let connections queue up there, and take the next one as a new descriptor | swerf's server. The listening socket is watched like any other |
 | `shutdown` | Says that nothing more will be sent, while receiving goes on | swerf, at the end of a stream |
@@ -553,7 +553,7 @@ No test had been silent for five seconds, and none has to be: with the time set 
 
 **Empty buffers don't mean that nothing is owed.** A message has ten minutes to become whole, and the loop looked for peers with bytes waiting. A message whose first frame is empty leaves none, so it was never timed, though it could hold a decoder that was lent to it. Now the parser is asked whether a message is under way.
 
-**All connections together have a budget.** Limits for each connection don't bound a thousand of them. The WebSocket loops of a process share a budget, a sixteenth of the machine's memory unless the program says otherwise. Peers that hold more than 64 KB are counted. Over the budget, those that hold the most are closed first. With several loops, only one that holds more than
+**All connections together have a budget.** Limits for each connection don't bound a thousand of them. The WebSocket loops of a process share a budget, a sixteenth of the machine's memory unless the program says otherwise. Peers that hold more than 64 KB are counted. What counts for a large buffer is the pages that were ever filled, not its capacity, which follows the length that a frame announces. Otherwise a few bytes could claim megabytes and get honest peers closed. Nor is it the bytes unread now: a buffer lent on to the next peer still has the pages its last user filled. Over the budget, those that hold the most are closed first. With several loops, only one that holds more than
 its share does so, among its own peers. An earlier rule let whichever loop noticed first do it, and a loop with little lost its peers for another's.
 
 **What it comes to.** KB for each of 300 connections (100 for WebTransport), before and after all of this. Idle ones have echoed one message of 100 bytes. Then each echoes 1 MB.
@@ -605,6 +605,10 @@ and goes on with other connections. The request travels with the next wait, and 
 
 **`SIGPIPE` is turned off in the call.** Writing to a connection that the other end has closed would end the program. `send` and `sendmsg` have a flag against it (`MSG_NOSIGNAL`), which saves the
 system call that would set the option. Only `sendfile` needs the option, and so only uploads set it.
+
+A server that uses the option (`SO_NOSIGPIPE`) should set it on the listener, whose connections then have it from the start, as swerf's do. Set after `accept`, it fails with `EINVAL` if the client has reset the
+connection by then, and the next write ends the program.
+<!-- src: LESSONS.md "When a test hangs now and then" (2026-12-28); swerf/Sources/SwerfCore/Sockets.swift listen -->
 
 ### 6.3 With TLS: batches of records
 
@@ -862,6 +866,18 @@ server that doesn't look at what it sends back took 6.7. With 64 on their way at
 None of these programs uses tasks for its transfers. A transfer alone waits for one thing at a time, which is what a blocking call does, and a
 suspension would add a hop to another thread and back.
 
+A program that is written with tasks still wants to make requests. For that swurl's library has `AsyncClient`, which is the loop of §10.2 on a thread of its own. Between the tasks and the thread there's a mailbox: an array of commands behind a lock. Three things make it cheap and safe:
+
+- **One wake-up for many commands.** Only a command that finds the mailbox empty wakes the thread, with one `kevent` that triggers its `EVFILT_USER` event. The thread takes all commands at once by exchanging the array for its own empty one.
+- **The wake-up is sent while the lock is held.** The thread's queue is a descriptor, a number that the system gives out again once it's closed. The thread closes the mailbox under the same lock before its queue goes, so nobody can wake a stranger's file.
+- **Tasks are resumed last, and together.** Whoever has an answer is noted, and resumed when the thread has nothing left to do and is about to wait.
+
+A body is passed on without a copy between the two sides: the thread fills a buffer, and the reader exchanges its empty one for it. If the reader is slow, the thread stops reading that socket, or doesn't open that stream's window, once 256 KB lie unread (a quarter of the limit, which can be set).
+
+The two wake-ups, of the thread and then of the task, are what a request from a task costs beside one by blocking calls: about 15 µs of processor time over HTTP/1.1 and HTTP/2 on an M1 Max, for requests one after another. With 100 at once over HTTP/2 the client for tasks is cheaper than 100 blocking ones with a connection each, 32 ms for 2,000 requests against 37.
+[HTTPBytes](../HTTPBytes/WRITEUP.md#requests-from-tasks) describes the client itself, and compares it with others.
+<!-- src: swurl/RESULTS.md "2026-12-28: AsyncClient, HTTP for tasks"; swurl AsyncClient.swift (AsyncClientLoop), AsyncClientMailbox.swift; swurl/ARCHITECTURE.md "AsyncClient is that loop on a thread of its own"; BytesSockets EventQueue.swift Waker -->
+
 SocketStream looks at the other side, with a toolchain from a pull request that lets an executor own its thread and its kqueue. A suspended read then
 resumes on the thread it left, with no hop, and async code comes close to the socket's own limit: on an M1 Max one connection carries 9.0 GB/s of
 packets of 16 KB, parsed and checked, where writing and reading raw buffers gives 11.6.
@@ -875,6 +891,11 @@ while it waits, and the work is done by whoever is there already.
 
 **One thread waits for all sockets.** `SocketReadiness`, in BytesSockets, has one kqueue and one thread for the whole process. Each socket is added once, with `EV_CLEAR`, so an arrival is told once and nothing has to be asked for again. A task that finds nothing to read leaves its
 continuation in a list, and the thread resumes it when something comes. Deadlines and QUIC's timers are the timeout of the same `kevent`.
+
+**Only the sockets whose time has come are looked at.** The thread used to look at every socket whenever one timer ran out. QUIC sets timers all the time, so many sessions paid for each other. Now `DueTimes` keeps the times in a heap, the earliest first. Each socket has at most one entry, and an array indexed by
+descriptor says where it is, so a time is brought forward or removed in place and nothing stale is left behind. Everything that's due is taken out before any of it is acted on, so a time set meanwhile waits for the next turn. In a trial of a heap on an M1 Max, 1,000 WebTransport sessions in use took 60% fewer instructions
+and 18% fewer cycles, and 400 took 41% and 12% fewer. With 100 there was no difference.
+<!-- src: BytesSockets DueTimes.swift, SocketReadiness.swift (look, expire); Writeups/Network-Survey-2026-12-28.md P2 (a probe's heap, before the final form) -->
 
 **Whoever sends, sends.** A task takes the connection's lock, writes its frame or packet, makes the system call, and returns. There's no hop to another thread. In WebTransport, sends within 25 µs of each other are gathered: the first leaves at once, and the next go together in the shared thread's turn.
 
@@ -917,13 +938,19 @@ These figures are WebTransport's, on an M1 Max. Each before and after belong tog
 - **QUIC and TCP race too**, since some networks drop UDP. QUIC starts first and TCP a moment later. TCP is used if it connects before any server has answered over QUIC.
 - **After the race the socket blocks again**, unless there's a deadline, so that a response costs no `poll`: `recv` itself sleeps until something comes. While they race, the sockets don't block, and one `poll` waits for all of them to become writable.
 - **For tasks, a WebSocket or WebTransport connection is made on a thread of its own, and cancelling ends it.** The thread uses the same calls as the blocking client, and they wait, which a task's thread shouldn't. A cancelled task goes on at once. The thread has to be told, because it may be asleep in the kernel. While addresses are tried, its `poll` also watches a pipe,
-  and closing the pipe's other end wakes it. The thread makes that pipe only when it first polls. If the task was cancelled just before, the pipe is made already closed, or the news would be lost and the thread would wait for ever. Once a connection is chosen, `shutdown` on its socket ends whatever call waits for it. Only a name being looked up can't be cut short.
+  and closing the pipe's other end wakes it. The thread makes that pipe only when it first polls. If the task was cancelled just before, the pipe is made already closed, or the news would be lost and the thread would wait for ever. Once a connection is chosen, `shutdown` on its socket ends whatever call waits for it. Only a name being looked up can't be cut short. A connection that `AsyncClient` makes for a request (§10.3) is given up in the same way, once no other request waits for it.
 - **A kept connection is looked at before it's used again**: one `recv` with `MSG_PEEK`, which should find nothing. A byte there would be taken for the next
   answer.
-- **Sessions are resumed.** A TLS ticket from an earlier connection saves the certificate and its check, and with early data also a round trip.
+- **A QUIC connection that ended well leaves its UDP socket to the next one.** Making, connecting, and closing a socket takes most of a short connection's time. swurl keeps up to four for five seconds, each for the same server, address, and TLS settings, and only
+  where sessions are resumed anyway: by the port, a server can tell that two connections come from the same client. The old connection must have finished its handshake, had no error, and sent its goodbye. One `recv` with `MSG_DONTWAIT` must then find the socket empty, since a datagram there may mean that the server hasn't noticed the end. swurl's connection ID is empty, so only the two addresses and ports say which
+  connection a datagram belongs to. A late one from the old connection does no harm, because it doesn't open with the new keys.
+  Over loopback, WebTransport sessions one after another went from about 120 to 700 a second with a server in Rust, and the client's CPU time for one from about 980 to 224 µs (blocking client, M1 Max). New sockets were unusually slow on that Mac (§13), so elsewhere the gain should be smaller.
+- **A kept socket gets 150 ms to be answered**, or twice the earlier connection's round trip if that's longer. The server, or something on the way, may still take its port for the old connection. Without an answer by then, or after an error, the same address is tried on a new socket beside the kept one, and TCP's turn comes only after that. Early data always goes from a new socket.
+  A socket that an `EventQueue` has watched isn't kept: only closing it ends the queue's interest, and its events would wake the loop for the next owner.
+- **Sessions are resumed.** A TLS ticket from an earlier connection saves the certificate and its check, and with early data also a round trip. The server shows no certificate then, so swurl checks the first connection's chain again before it offers the ticket, by the time, roots, and revocation lists as they are now. A `Client` keeps its own tickets. WebSockets and WebTransport sessions share the process's, so the second connection to a server is a resumed one there too: over `wss` it takes 16 to 39% of the instructions (M1 Max).
 - **A chain of certificates is checked once.** Where a server gives no tickets, swurl remembers for five minutes that a chain was good: for the same host, with every byte the same. 500 connections one after another took 798 million instructions, not 1,070 (M1 Max).
   That the server has the certificate's private key is checked every time.
-<!-- src: swurl/Sources/SwurlCore/ConnectionRace.swift; BytesSockets/NameLookup.swift; swurl/Sources/SwurlCore/WebSockets/ThreadedHandshake.swift; swurl/ARCHITECTURE.md; HTTPBytes/WRITEUP.md "Racing QUIC and TCP", "Resumed TLS sessions and early data" -->
+<!-- src: swurl/RESULTS.md "2026-12-28: A socket kept for the next connection"; WebTransportComparison/RESULTS.md "2026-12-28, 21:10"; swurl/Sources/SwurlCore/ConnectionRace.swift; KeptSockets.swift, ProtocolRace.swift (keptSocketPatience), QUICSession.swift (leavesSocket); BytesSockets/NameLookup.swift; swurl/Sources/SwurlCore/WebSockets/ThreadedHandshake.swift; swurl/ARCHITECTURE.md; HTTPBytes/WRITEUP.md "Racing QUIC and TCP", "Resumed TLS sessions and early data" -->
 
 ## 12. What the programs measure
 
@@ -992,10 +1019,15 @@ Each of these cost us a bug or a wrong measurement.
 - A program's output may not block, because another program that shares it set it so. Then a `write` to a full pipe fails instead of waiting, and the output has to be waited for: of 1,500 replies, swing printed 1,110 before it did that.
 - `setsockopt` with a Swift `Int` passes 8 bytes, and the option wants 4. `SocketOptions` takes an `Int32` and nothing else.
 - If a connection was reset before the server took it, `accept` returns a socket that refuses every option. That isn't an error of the server's.
+- A TCP port that's bound but not listened on doesn't refuse a connection. macOS drops what comes for it, without a word, and the client waits. Whoever wants to test a refusal needs a port that nobody has.
 - `sendfile`, `writev`, and `sendmsg` may stop anywhere, also after a signal. Each caller goes on from the count, not from the call.
 - A UDP socket that isn't connected gets its datagrams far more slowly on loopback: about 25,000 of 1,452 bytes a second on an M1 Max, and 309,000 if it's connected to the sender. `connect` itself takes 32 µs when calls follow each other, and 345 when they're far apart.
-  So a client gains from a connected socket of its own for each session, once data moves. In our WebTransport comparison swurl, which does that, also opened fewer sessions a second than a client with one socket for all. Whether the sockets are the reason isn't traced.
+  So a client gains from a connected socket of its own for each session, once data moves. The price is making, connecting, and closing it: 1.6, 1.7, and 1.0 ms for a session in a trace, which slows the calls down too. swurl therefore hands the socket to the next connection to the same server (§11).
+- UDP sockets can get slow for every program at once. On one M1 Max `sysctl net.inet.udp.pcbcount` said that the kernel had 69,800 of them, and `netstat` showed 50. Connecting a new one, sending, and closing it took 1.7 to 2.8 ms, and all WebTransport clients that had been measured the day before opened far fewer sessions. That the one caused the other is likely but not proven, and what left the records there
+  wasn't found. It's a number to look at before comparing sockets' speeds with another day's.
 - A UDP socket that was shut down gives no error to who reads it: `recvmsg_x` returns 0 datagrams, at once and for ever, and `poll` says that it's readable. So 0 without an error is the end. Before swurl took it for that, a cancelled connection used a whole core for 30 seconds.
+- When the kernel's memory for networking runs out, it ends sockets of its own accord. We saw it with test suites running side by side, each with hundreds of bodies that nobody read. Every call on such a socket fails with `ENOTCONN`, on a UDP socket too, and `poll` says for ever that it's readable.
+  A loop that takes any error for "nothing there" then never rests. swurl goes on waiting only after the few errors that pass, such as `EAGAIN`, and any other ends the connection.
 - "Nothing left to send" has to be asked of every layer that can hold bytes. The last TLS record of a batch hadn't fitted and stayed with the code that seals records. The connection looked only at its own queue, found it empty, and the record waited until something else was sent.
 - A send that fails doesn't end the receiving. What has come already can still be read, and the reason why the server closed is often in it. The end is told once nothing is left to read.
 - What a process is charged isn't what the machine did. On loopback a thread in the kernel moves the packets, and neither program's time includes it.
@@ -1009,7 +1041,7 @@ Each of these cost us a bug or a wrong measurement.
 - A server that acknowledges packets it never received makes a client send too fast. BytesQUIC leaves a packet number out now and then, and an acknowledgement of it ends the connection.
 - Limits are counted in work, not bytes: records without data, header frames without an end, retries, nonces called stale.
 - Sizes, nesting, and counts are limited before anything is allocated. [Vectorized JSON in Swift](JSON.md) shows that for messages.
-<!-- src: LESSONS.md 2026-12-24, 2026-12-25, and 2026-12-27 ("One session for many tasks", its last three); swurl/ARCHITECTURE.md "WebSockets and WebTransport" (lookLater, giveUpSending); WebTransportComparison/RESULTS.md (the UDP ceiling, "What we lose, and why"); swerf/ARCHITECTURE.md "What the other end says is untrusted"; swurl/ARCHITECTURE.md -->
+<!-- src: LESSONS.md 2026-12-24, 2026-12-25, 2026-12-27 ("One session for many tasks", its last three), and 2026-12-28 ("When a test hangs now and then": SO_ISDEFUNCT); QUICSession.swift receiveDatagrams, ParallelExchange.swift isFull; swurl/ARCHITECTURE.md "WebSockets and WebTransport" (lookLater, giveUpSending); WebTransportComparison/RESULTS.md (the UDP ceiling, "What we lose, and why"); swerf/ARCHITECTURE.md "What the other end says is untrusted"; swurl/ARCHITECTURE.md -->
 
 ## 14. How it is tested
 

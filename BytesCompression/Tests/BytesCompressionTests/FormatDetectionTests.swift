@@ -192,6 +192,7 @@ import Testing
     /// The system's `gzip` stores the file's name and time (`-N`, its default): both read back.
     @Test(.systemTools("gzip")) func systemGzipsName() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let file = directory.path("field notes.txt")
         try Data(Self.text).write(to: file)
         let time = Date(timeIntervalSince1970: 1_700_000_123)

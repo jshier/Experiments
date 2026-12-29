@@ -10,7 +10,7 @@ internal import HTTPBytes
 extension Client {
     /// Whether doing it twice does no harm (RFC 9110 §9.2.1), and there's nothing to send but its head.
     static func isSafe(_ request: RequestOptions, _ kind: RequestKind) -> Bool {
-        guard kind == .get || kind == .head else { return false }
+        guard kind == .get || kind == .head, case .none = request.body else { return false }
         guard let method = request.customMethod else { return true }
         let names: [StaticString] = ["GET", "HEAD", "OPTIONS", "TRACE"]
         return names.contains { method.span.bytes.bytesEqual($0.bytes) }

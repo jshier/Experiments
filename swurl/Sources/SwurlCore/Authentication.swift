@@ -326,9 +326,7 @@ struct DigestChallenge {
         useCount += 1
         let colon = [UInt8(ascii: ":")], target = [UInt8](copying: target), hasProtection = !protection.isEmpty
         var count: [UInt8] = []
-        let digits = String(useCount, radix: 16).utf8
-        count.append(contentsOf: repeatElement(UInt8(ascii: "0"), count: Swift.max(8 - digits.count, 0)))
-        count.append(contentsOf: digits)
+        count.append(asciiHexadecimal: UInt(useCount), minimumWidth: 8)
 
         // (What the password is in, and what's as good as the password: each in room made for all of it, and cleared.)
         var secret: [UInt8] = []

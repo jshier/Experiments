@@ -77,6 +77,8 @@ public struct WebSocketClient: ~Copyable {
     package var clockOffset = Duration.zero
     /// What the server agreed to.
     public let response: WebSocketUpgradeResponse
+    /// Whether its TLS session is an earlier connection's, for tests.
+    package var isResumed: Bool { transport.isResumed || transport.tls == nil && transport.proxyTLS?.session.isResumed ?? false }
     /// Why the server closed, if it did and said so.
     public private(set) var closeCode: WebSocketCloseCode?
     public private(set) var closeReason = ""
@@ -87,10 +89,10 @@ public struct WebSocketClient: ~Copyable {
     ///   - url: A `ws:` or `wss:` URL.
     ///   - deadline: By when it must be done.
     public init(_ url: String, _ options: WebSocketClientOptions = WebSocketClientOptions(), until deadline: Deadline = .none) throws(WebSocketFailure) {
-        try self.init(url, options, by: Client(), until: deadline)
+        try self.init(url, options, by: Client(context: options.context), until: deadline)
     }
 
-    /// The same, by a client whose names, roots, and TLS sessions are used.
+    /// The same, by a client whose names, roots, and TLS sessions are used, whatever ``WebSocketClientOptions/context`` is.
     package init(_ url: String, _ options: WebSocketClientOptions, by client: Client, until deadline: Deadline, abort: HandshakeAbort? = nil) throws(WebSocketFailure) {
         let opened = try client.openWebSocket(url, options, until: deadline, abort: abort)
         let agreed: PerMessageDeflate?
@@ -140,20 +142,12 @@ public struct WebSocketClient: ~Copyable {
 
     mutating func queuePing(_ payload: RawSpan) throws(WebSocketFailure) {
         do throws(WebSocketSendError) { try socket.sendPing(payload) } catch { throw .closing }
-        lastPing = ([UInt8](copying: payload), now())
-        roundTrip = nil
+        pings.didSend(payload, at: now())
     }
 
     /// How long the server took to answer the last ping, as far as this end has looked; `nil` until it has. A server that's gone never does.
-    public private(set) var roundTrip: Duration?
-    private var lastPing: (payload: [UInt8], time: UInt64)?
-
-    /// (A pong nobody asked for, or for an earlier ping, says nothing of the last one.)
-    private static func roundTrip(of ping: inout (payload: [UInt8], time: UInt64)?, _ pong: RawSpan) -> Duration? {
-        guard let last = ping, pong.byteCount == last.payload.count, [UInt8](copying: pong) == last.payload else { return nil }
-        ping = nil
-        return .nanoseconds(now() &- last.time)
-    }
+    public var roundTrip: Duration? { pings.roundTrip }
+    private var pings = PingClock()
 
     /// Sends what's queued. What comes meanwhile is received, so that a server that waits for its own messages to be read isn't waited for.
     public mutating func flush(until deadline: Deadline = .none) throws(WebSocketFailure) {
@@ -285,7 +279,7 @@ public struct WebSocketClient: ~Copyable {
                 }
             case .ping: Self.passTime(of: &socket, clockOffset)
             case .pong:
-                if lastPing != nil, let time = Self.roundTrip(of: &lastPing, socket.controlPayload) { roundTrip = time }
+                pings.didReceive(socket.controlPayload, at: now())
                 Self.passTime(of: &socket, clockOffset)
             case let .close(code):
                 closeCode = code
@@ -437,10 +431,29 @@ public struct WebSocketClient: ~Copyable {
     ///
     /// - Parameter deadline: By when the answer must have come. In five seconds, unless it's given.
     public consuming func close(_ code: WebSocketCloseCode = .normal, reason: String = "", until deadline: Deadline? = nil) {
-        let deadline = deadline ?? Deadline(after: 5_000_000_000, from: now())
+        let deadline = Deadline.closing(deadline)
         socket.close(code, reason: reason.utf8Span.span.bytes)
         // (By then, whatever the server still has to say.)
         while (try? receive(until: deadline, { _ in })) == true, now() < deadline.time {}
+    }
+}
+
+/// How long a peer takes to answer a ping.
+struct PingClock {
+    private var last: (payload: [UInt8], time: UInt64)?
+    /// For the last ping; `nil` until its pong has come.
+    private(set) var roundTrip: Duration?
+
+    mutating func didSend(_ payload: RawSpan, at time: UInt64) {
+        last = ([UInt8](copying: payload), time)
+        roundTrip = nil
+    }
+
+    /// (A pong nobody asked for, or for an earlier ping, says nothing of the last one.)
+    mutating func didReceive(_ pong: RawSpan, at time: UInt64) {
+        guard let last, pong.byteCount == last.payload.count, [UInt8](copying: pong) == last.payload else { return }
+        self.last = nil
+        roundTrip = .nanoseconds(time &- last.time)
     }
 }
 

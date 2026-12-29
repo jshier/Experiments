@@ -22,12 +22,13 @@ import WebSocketDeflate
     private static let refuses = Step.send(WebTransportTests.frame(1, [0, 0, 0xFF, 5]), on: 0, isFinal: true)
     private static func data(_ bytes: [UInt8], isFinal: Bool = false) -> Step { .send(WebTransportTests.frame(0, bytes), on: 0, isFinal: isFinal) }
 
-    private static let options: WebSocketClientOptions = {
+    private static var options: WebSocketClientOptions {
         var options = WebSocketClientOptions()
+        options.context = ConnectionContext()
         options.transfer.tls.verifies = false
         options.offersHTTP3 = true
         return options
-    }()
+    }
 
     private static var soon: Deadline { Deadline(after: 20_000_000_000, from: now()) }
 
@@ -263,12 +264,13 @@ private let http3WebSocketPort = ProcessInfo.processInfo.environment["SWURL_HTTP
 @Suite(.enabled(if: http3WebSocketPort != nil, "no server of WebSockets over HTTP/3 (SWURL_HTTP3_WEBSOCKET_PORT)")) struct HTTP3WebSocketPeerTests {
     private static let port = http3WebSocketPort
     private static let sizes = [0, 1, 125, 126, 1_000, 65_535, 65_536, 3_000_000] + [Int](repeating: 16_000, count: 200)
-    private static let options: WebSocketClientOptions = {
+    private static var options: WebSocketClientOptions {
         var options = WebSocketClientOptions()
+        options.context = ConnectionContext()
         options.transfer.tls.verifies = false
         options.offersHTTP3 = true
         return options
-    }()
+    }
 
     @Test(.timeLimit(.minutes(1))) func blocking() throws {
         var socket = try WebSocketClient("wss://127.0.0.1:\(#require(Self.port))/echo", Self.options)

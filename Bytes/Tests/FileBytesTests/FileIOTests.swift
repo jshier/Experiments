@@ -3,10 +3,13 @@ import FileBytes
 import Foundation
 import Testing
 
-struct FileIOTests {
+/// (A class: its folder goes with it, when a test ends.)
+final class FileIOTests {
     let folder: TemporaryDirectory
 
     init() throws { folder = try TemporaryDirectory(prefix: "FileBytesTests") }
+
+    deinit { folder.remove() }
 
     private func path(_ name: String) -> [UInt8] { Array((folder.url.path + "/" + name).utf8) }
 
@@ -58,9 +61,68 @@ struct FileIOTests {
         try FileIO.replace(file, with: bytes.span.bytes)
         let first = FileIO.identity(file)
         #expect(first?.byteCount == 12345 && first == FileIO.identity(file))
+        let opened = try FileDescriptorOwner(opening: file, O_RDONLY), same = FileIO.identity(opened.descriptor), version = FileIO.version(opened.descriptor, openedAt: file)
+        #expect(same == first && version != nil && version == FileIO.version(file))
         let nothing: [UInt8] = []
         try FileIO.replace(file, with: nothing.span.bytes)
         #expect(FileIO.identity(file)?.byteCount == 0 && FileIO.identity(file) != first)
+    }
+
+    @Test func `A folder is another when a name comes or goes`() throws {
+        let inner = path("folder"), file = inner + Array("/file".utf8)
+        #expect(FileIO.version(inner) == nil)
+        try FileManager.default.createDirectory(atPath: String(decoding: inner, as: UTF8.self), withIntermediateDirectories: false)
+        let empty = FileIO.version(inner)
+        #expect(empty != nil && FileIO.identity(inner) == nil)
+        try FileIO.replace(file, with: RawSpan())
+        let full = FileIO.version(inner)
+        #expect(full != empty)
+        try FileManager.default.removeItem(atPath: String(decoding: file, as: UTF8.self))
+        #expect(FileIO.version(inner) != full)
+    }
+
+    @Test func `A file is another when it's written over in place and its time put back, or can't be read any more`() throws {
+        let file = path("file")
+        try FileIO.replace(file, with: [1, 2].span.bytes)
+        let first = FileIO.version(file), identity = FileIO.identity(file)
+        #expect(first == FileIO.version(file))
+        var status = stat()
+        #expect(unsafe FileIO.withPath(file) { unsafe stat($0, &status) } == 0)
+        let descriptor = try FileDescriptorOwner(opening: file, O_WRONLY)
+        #expect(FileIO.writeAll(descriptor.descriptor, [3, 4].span.bytes) == 0)
+        #if canImport(Darwin)
+        let times = [status.st_atimespec, status.st_mtimespec]
+        #else
+        let times = [status.st_atim, status.st_mtim]
+        #endif
+        #expect(unsafe futimens(descriptor.descriptor, times) == 0)
+        let second = FileIO.version(file)
+        #expect(FileIO.identity(file) == identity && second != first)
+        #expect(fchmod(descriptor.descriptor, 0) == 0)
+        #expect(FileIO.version(file) != second)
+    }
+
+    @Test func `A pipe is the same until another has its name`() throws {
+        let named = path("pipe")
+        func make() { #expect(unsafe FileIO.withPath(named) { unsafe mkfifo($0, 0o600) } == 0) }
+        make()
+        // (Open for both, so that nobody waits.)
+        let first = try FileDescriptorOwner(opening: named, O_RDWR), version = FileIO.version(first.descriptor, openedAt: named)
+        #expect(FileIO.writeAll(first.descriptor, [1].span.bytes) == 0)
+        #expect(version != nil && version == FileIO.version(named))
+        try FileManager.default.removeItem(atPath: String(decoding: named, as: UTF8.self))
+        #expect(FileIO.version(named) == nil)
+        make()
+        #expect(FileIO.version(named) != nil && FileIO.version(named) != version)
+
+        // One without a name of its own.
+        var ends: [Int32] = [0, 0]
+        #expect(unsafe pipe(&ends) == 0)
+        let reader = FileDescriptorOwner(owning: ends[0]), writer = FileDescriptorOwner(owning: ends[1]), name = Array("/dev/fd/\(ends[0])".utf8)
+        let opened = try FileDescriptorOwner(opening: name, O_RDONLY), unnamed = FileIO.version(opened.descriptor, openedAt: name)
+        #expect(FileIO.writeAll(writer.descriptor, [1].span.bytes) == 0)
+        #expect(unnamed != nil && unnamed == FileIO.version(name))
+        _ = reader.descriptor
     }
 
     @Test func `Failures say why`() {

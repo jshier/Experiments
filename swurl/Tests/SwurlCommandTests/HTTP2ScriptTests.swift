@@ -107,15 +107,12 @@ struct HTTP2Script: Sendable, CustomTestStringConvertible {
 
     private struct Heads: ~Copyable, ResponseHandler, TransferObserver {
         var text = ""
-        mutating func receiveField(_: HTTPFieldView) {}
         mutating func receiveHead(_: ResponseHead, bytes: RawSpan) throws(TransferError) -> BodyDisposition {
             text += String(decoding: bytes, as: UTF8.self) + "|"
             return .deliver
         }
 
         mutating func receiveBody(_: RawSpan) throws(TransferError) {}
-        mutating func receiveTrailer(_: HTTPFieldView) throws(TransferError) {}
-        mutating func flush() throws(TransferError) {}
     }
 
     /// A head's text is written out only for who wants it (or its lines, for `-w`); its size is the same without.

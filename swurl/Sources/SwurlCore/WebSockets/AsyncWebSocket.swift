@@ -59,9 +59,9 @@ public final class AsyncWebSocket: @unchecked Sendable {
     ///   - deadline: By when it must be done.
     /// - Throws: ``WebSocketFailure``; ``WebSocketFailure/cancelled`` as soon as the task is.
     public static func connect(to url: String, _ options: WebSocketClientOptions = WebSocketClientOptions(), until deadline: Deadline = .none) async throws(WebSocketFailure) -> AsyncWebSocket {
-        let noThread = WebSocketFailure.transfer(TransferError(.failedInitialization, "No thread", systemError: EAGAIN))
+        let noThread = WebSocketFailure.transfer(.noThread)
         return try await connectOnThread(cancelled: .cancelled, noThread: noThread) { abort throws(WebSocketFailure) in
-            try AsyncWebSocket(WebSocketClient(url, options, by: Client(), until: deadline, abort: abort))
+            try AsyncWebSocket(WebSocketClient(url, options, by: Client(context: options.context), until: deadline, abort: abort))
         }
     }
 
@@ -75,7 +75,7 @@ public final class AsyncWebSocket: @unchecked Sendable {
         client.transport.makeNonblocking()
         let holder = WeakHolder()
         guard let readiness = SocketReadiness(descriptor, onCall: { holder.socket?.act(on: $0) }) else {
-            throw .transfer(TransferError(.failedInitialization, "Can't wait for a socket: \(systemMessage(errno))", systemError: errno))
+            throw .transfer(.unwatchable(errno))
         }
         self.readiness = readiness
         state = State(client: client)
@@ -122,13 +122,17 @@ public final class AsyncWebSocket: @unchecked Sendable {
     /// - Parameter payload: The message: text must be UTF-8.
     /// - Throws: ``WebSocketFailure``. After ``WebSocketFailure/timedOut`` and ``WebSocketFailure/cancelled`` the message is still going.
     public func send(_ payload: RawSpan, as kind: WebSocketMessageKind, until deadline: Deadline = .none) async throws(WebSocketFailure) {
-        guard !isGivingHere else { throw .inUse }
-        var turn = try withState { state throws(WebSocketFailure) in
+        try await waitUntilTaken(since: withState { state throws(WebSocketFailure) in
             if let failure = state.failure { throw failure }
             try state.client.queue(payload, as: kind)
             try push(&state)
             return Self.turnToWait(&state, readiness)
-        }
+        }, until: deadline)
+    }
+
+    /// Waits until there isn't too much queued.
+    private func waitUntilTaken(since turn: UInt?, until deadline: Deadline) async throws(WebSocketFailure) {
+        var turn = turn
         while let since = turn {
             try await check(readiness.waitForSending(since: since, until: deadline))
             turn = try withState { state throws(WebSocketFailure) in
@@ -157,14 +161,14 @@ public final class AsyncWebSocket: @unchecked Sendable {
     /// How long the server took to answer the last ping; `nil` until its answer was seen, which it is while somebody receives. A server that's gone never answers.
     public var roundTrip: Duration? { isGivingHere ? nil : withState { $0.client.roundTrip } }
 
-    /// Sends a ping of at most 125 bytes. The server's pong is seen while somebody receives, and shows in ``roundTrip``.
-    public func sendPing(_ payload: RawSpan = RawSpan()) throws(WebSocketFailure) {
-        guard !isGivingHere else { throw .inUse }
-        try withState { state throws(WebSocketFailure) in
+    /// Sends a ping of at most 125 bytes, as a message is sent. The server's pong is seen while somebody receives, and shows in ``roundTrip``.
+    public func sendPing(_ payload: RawSpan = RawSpan(), until deadline: Deadline = .none) async throws(WebSocketFailure) {
+        try await waitUntilTaken(since: withState { state throws(WebSocketFailure) in
             if let failure = state.failure { throw failure }
             try state.client.queuePing(payload)
             try push(&state)
-        }
+            return Self.turnToWait(&state, readiness)
+        }, until: deadline)
     }
 
     private func check(_ outcome: SocketReadiness.Outcome) throws(WebSocketFailure) {
@@ -410,7 +414,7 @@ public final class AsyncWebSocket: @unchecked Sendable {
     ///
     /// - Parameter deadline: By when the answer must have come. In five seconds, unless it's given.
     public func close(_ code: WebSocketCloseCode = .normal, reason: String = "", until deadline: Deadline? = nil) async {
-        let deadline = deadline ?? Deadline(after: 5_000_000_000, from: now())
+        let deadline = Deadline.closing(deadline)
         withState { state in
             state.client.socket.close(code, reason: reason.utf8Span.span.bytes)
             if state.failure == nil { try? push(&state) }
@@ -422,6 +426,7 @@ public final class AsyncWebSocket: @unchecked Sendable {
             fail(&state, .closing)
             // (Whoever keeps this keeps its descriptor; the server needn't wait for that.)
             state.client.transport.http3?.session.finish()
+            state.client.transport.socketKeeper = nil
             shutdown(state.client.transport.descriptor, SHUT_RDWR)
         }
     }

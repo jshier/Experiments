@@ -213,7 +213,7 @@ public struct MultipartForm: Sendable {
         }
 
         mutating func write(group: Int, boundary: [UInt8], disposition: StaticString, depth: Int) throws(TransferError) {
-            guard depth <= MultipartForm.maximumDepth else { throw TransferError(.tooLarge, "A value or data field grew larger than allowed") }
+            guard depth <= MultipartForm.maximumDepth else { throw TransferError.valueTooLarge }
             for (offset, child) in form.parts[group].children.enumerated() {
                 body.bytes.append(ascii: offset == 0 ? "--" : "\r\n--")
                 body.bytes.append(contentsOf: boundary)
@@ -231,7 +231,7 @@ public struct MultipartForm: Sendable {
                 encoder = try Self.encoder(part.encoder)
             } catch {
                 // A missing file comes first, as in curl.
-                if case let .file(path, _) = part.content, path != [UInt8(ascii: "-")], !FileIO.exists(path) { throw Self.unreadable(errno) }
+                if case let .file(path, _) = part.content, path != [UInt8(ascii: "-")], !FileIO.exists(path) { throw TransferError.unreadable(errno) }
                 throw error
             }
             var filename = part.filename
@@ -327,24 +327,20 @@ public struct MultipartForm: Sendable {
                     let count = max(Int(status.st_size) - Int(offset), 0)
                     if count > 0 { append(.standardInput(offset: Int(offset), count: count), count: count) }
                 } else {
-                    do { try FileIO.readAll(STDIN_FILENO, into: &body.bytes) } catch { throw Self.unreadable(error.errorNumber) }
+                    do { try FileIO.readAll(STDIN_FILENO, into: &body.bytes) } catch { throw TransferError.unreadable(error.errorNumber) }
                 }
                 return
             }
             // Safe: `path` is NUL-terminated, and both are valid for the call.
             let result = unsafe FileIO.withPath(path) { path in unsafe stat(path, &status) }
-            guard result == 0 else { throw Self.unreadable(errno) }
-            guard status.st_mode & S_IFMT != S_IFDIR else { throw Self.unreadable(EISDIR) }
+            guard result == 0 else { throw TransferError.unreadable(errno) }
+            guard status.st_mode & S_IFMT != S_IFDIR else { throw TransferError.unreadable(EISDIR) }
             if status.st_mode & S_IFMT == S_IFREG {
                 let count = Int(status.st_size)
                 if count > 0 { append(.file(path: path, count: count), count: count) }
             } else {
                 append(.stream(path: path), count: nil)
             }
-        }
-
-        static func unreadable(_ error: Int32) -> TransferError {
-            TransferError(.readError, "Failed to open/read local data from file/application", systemError: error)
         }
 
         static var badArgument: TransferError { TransferError(.badArgument, "A libcurl function was given a bad argument") }
@@ -532,9 +528,7 @@ private struct FieldParser {
     private func readHeaders(_ path: [UInt8], into field: inout Field) throws(TransferError) {
         let file: FileDescriptorOwner
         do { file = try FileDescriptorOwner(opening: path, O_RDONLY) } catch {
-            // Safe: `strerror`'s text is NUL-terminated and copied at once.
-            let reason = unsafe String(cString: strerror(error.errorNumber))
-            field.warnings.append(Array("Cannot read from ".utf8) + path + Array(": \(reason)".utf8))
+            field.warnings.append(Array("Cannot read from ".utf8) + path + Array(": \(String(systemError: error.errorNumber))".utf8))
             return
         }
         var contents: [UInt8] = []

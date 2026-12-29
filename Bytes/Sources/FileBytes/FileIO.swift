@@ -62,20 +62,63 @@ public enum FileIO {
 
         /// The file's size.
         public var byteCount: Int64 { size }
+
+        init(_ status: stat) {
+            #if canImport(Darwin)
+            let modified = status.st_mtimespec
+            #else
+            let modified = status.st_mtim
+            #endif
+            device = Int64(truncatingIfNeeded: status.st_dev)
+            inode = UInt64(status.st_ino)
+            size = Int64(status.st_size)
+            seconds = modified.tv_sec
+            nanoseconds = modified.tv_nsec
+        }
     }
 
     /// The regular file at `path`, or `nil` if there's none.
-    public static func identity(_ path: [UInt8]) -> Identity? {
-        guard let status = status(path), isRegular(status) else { return nil }
-        #if canImport(Darwin)
-        let modified = status.st_mtimespec
-        #else
-        let modified = status.st_mtim
-        #endif
-        return Identity(
-            device: Int64(truncatingIfNeeded: status.st_dev), inode: UInt64(status.st_ino), size: Int64(status.st_size),
-            seconds: modified.tv_sec, nanoseconds: modified.tv_nsec
-        )
+    public static func identity(_ path: [UInt8]) -> Identity? { status(path).flatMap { isRegular($0) ? Identity($0) : nil } }
+
+    /// The regular file `descriptor` leads to, or `nil` if it's something else.
+    public static func identity(_ descriptor: Int32) -> Identity? { status(descriptor).flatMap { isRegular($0) ? Identity($0) : nil } }
+
+    /// What was at a path when something was read from it, for whoever keeps that and has to know whether it would be read the same again.
+    ///
+    /// A file is another once it was written to, even if its size and time were put back, and once who may read it was changed. (So it is by a new name or another link: then
+    /// it's read once more for nothing.) A folder is another once an entry has come, gone, or got another name, not once one was written to. What's neither, such as a pipe,
+    /// is told only from others.
+    public struct Version: Equatable, Sendable {
+        private let kind: mode_t, device: Int64, inode: UInt64
+        /// `nil` for what's neither a file nor a folder: its times change as it's read.
+        private let contents: Contents?
+
+        private struct Contents: Equatable, Sendable {
+            let identity: Identity, seconds: Int, nanoseconds: Int
+        }
+
+        init(_ status: stat) {
+            kind = status.st_mode & S_IFMT
+            device = Int64(truncatingIfNeeded: status.st_dev)
+            inode = UInt64(status.st_ino)
+            #if canImport(Darwin)
+            let changed = status.st_ctimespec
+            #else
+            let changed = status.st_ctim
+            #endif
+            contents = kind == S_IFREG || kind == S_IFDIR ? Contents(identity: Identity(status), seconds: changed.tv_sec, nanoseconds: changed.tv_nsec) : nil
+        }
+    }
+
+    /// What's at `path`, whatever it is, or `nil` if there's nothing.
+    public static func version(_ path: [UInt8]) -> Version? { status(path).map(Version.init) }
+
+    /// What `descriptor`, opened at `path`, leads to: for a tenth of what asking by the path costs, if it's a file.
+    ///
+    /// (A pipe is asked for by the path: `/dev/fd/3` says something else of it than the pipe itself. Another put there since it was opened would be taken for it.)
+    public static func version(_ descriptor: Int32, openedAt path: [UInt8]) -> Version? {
+        guard let status = status(descriptor), isRegular(status) else { return version(path) }
+        return Version(status)
     }
 
     /// Whether `descriptor` is a regular file: not a pipe, a device, a socket, or a folder.

@@ -41,7 +41,7 @@ import FoundationXML
 
     /// A tree with a file of many blocks, files crossing blocks, and small files: blocks of 256 KiB (`pbz`, and AEA
     /// segments of 64 KiB or 100 KiB), so a few buffers' budget is "large blocks" for them.
-    private static let tree = SharedFixtures.make { directory in
+    private static let tree = TemporaryDirectory.fixture { directory in
         let source = directory.path("source")
         try FileManager.default.createDirectory(at: source.appending(path: "d"), withIntermediateDirectories: true)
         try Data(testBytes(3_000_000, seed: 1, compressible: true)).write(to: source.appending(path: "large"))

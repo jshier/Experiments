@@ -28,6 +28,15 @@ final class QUICSession {
     private var lastSign: UInt64
     /// When the server was first known to be there.
     private(set) var firstHeard: UInt64?
+    /// Whether the socket had an error, or was shut down.
+    private var hasFailed = false
+    /// Whether it ended because this end was done with it, or the server, after a whole handshake.
+    private var hasEndedWell = false
+    /// Whether this end has said that it's done, by the protocol above: then the server may be the one to close the connection, with whatever code.
+    var isLeaving = false
+    /// Whether the socket is as good as a new one: it did nothing wrong, and the server was told of the end.
+    var leavesSocket: Bool { hasEndedWell && !hasFailed && refusal == nil && !isUnsent }
+    var roundTrip: UInt64 { quic.roundTrip }
     /// Where the server's tickets and tokens go.
     let sessionKeeper: SessionKeeper?
     /// Whether the last step found nothing to do. If it did, there may be an answer to send, or an error the socket tells only once: no `poll`
@@ -52,6 +61,9 @@ final class QUICSession {
     /// What the kernel holds for a reader that's busy: a round trip's worth of a fast transfer.
     private static let socketBufferByteCount: Int32 = 4 << 20
 
+    /// H3_NO_ERROR.
+    private static let noError: UInt64 = 0x100
+
     /// - Parameter descriptor: A socket ``open(_:)`` made, which stays the caller's to close.
     /// - Parameter isLoopback: Whether it leads to this machine, whose datagrams needn't fit Ethernet's.
     init(descriptor: Int32, isLoopback: Bool, _ configuration: TLSClientConfiguration, _ quicConfiguration: QUICConfiguration = QUICConfiguration(),
@@ -59,7 +71,7 @@ final class QUICSession {
         self.descriptor = descriptor
         self.sessionKeeper = sessionKeeper
         var settings = quicConfiguration
-        if let sessionKeeper { settings.addressToken = sessionKeeper.store.takeToken(for: sessionKeeper.route) }
+        if let sessionKeeper { settings.addressToken = sessionKeeper.takeAddressToken() }
         // (QUIC finds out what the path carries, up to this. The server is told what there's room for here.)
         if isLoopback {
             settings.maximumDatagramByteCount = Self.loopbackDatagramByteCount
@@ -73,8 +85,7 @@ final class QUICSession {
 
     /// A socket to `address`, or `nil` with `errno`.
     static func open(_ address: SocketAddress, from localEnd: LocalEnd?, _ options: ConnectionOptions) -> Int32? {
-        let descriptor = socket(address.family, SOCK_DGRAM, 0)
-        guard descriptor >= 0 else { return nil }
+        guard let descriptor = Descriptors.openSocket(address.family, SOCK_DGRAM) else { return nil }
         // Less is what a refusal leaves.
         SocketOptions.set(descriptor, SOL_SOCKET, SO_RCVBUF, socketBufferByteCount)
         // Whoever cancels a connection shuts its socket down, and a batch sent on it then would end the program.
@@ -116,6 +127,7 @@ final class QUICSession {
                 case ENOBUFS, EMSGSIZE: outgoing.removeFirst()
                 default:
                     outgoing.removeAll()
+                    hasFailed = true
                     throw .system(error)
                 }
             }
@@ -262,7 +274,14 @@ final class QUICSession {
     /// Says goodbye, as far as one call can: nobody waits for an answer.
     func finish() {
         // (One that's over by this side's doing still has to say so.)
-        if quic.error == nil { quic.close(code: 0x100, now: now()) } // H3_NO_ERROR
+        switch quic.error {
+        case nil:
+            hasEndedWell = quic.isEstablished
+            quic.close(code: Self.noError, now: now())
+        // (Only said after the handshake.)
+        case let .peerApplicationClosed(code, _) where isLeaving || code == Self.noError: hasEndedWell = true
+        default: break
+        }
         try? sendDatagrams()
     }
 
@@ -275,6 +294,7 @@ final class QUICSession {
                 // (None at all, and no error: the socket was shut down, by whoever cancelled this. It says so at once each time it's asked.)
                 let error = count == 0 ? ECONNABORTED : errno
                 if error == EAGAIN { break }
+                hasFailed = true
                 // A server that ends right after its last word refuses what's sent to it from then on: the word comes first.
                 guard taken > 0 else { throw .system(error) }
                 refusal = .system(error)
@@ -290,8 +310,8 @@ final class QUICSession {
         } while !incoming.isDrained && taken < Self.batchCount
         lastTaken = taken
         if let sessionKeeper {
-            if quic.hasTickets { sessionKeeper.store.keep(sessionKeeper.route, from: sessionKeeper.origin) { quic.takeTickets(at: $0) } }
-            if quic.hasAddressToken { sessionKeeper.store.keep(quic.takeAddressToken(), for: sessionKeeper.route) }
+            if quic.hasTickets { sessionKeeper.keepTickets(&quic) }
+            if quic.hasAddressToken { sessionKeeper.keepAddressToken(&quic) }
         }
         return taken
     }

@@ -2,6 +2,7 @@ import Bytes
 import BytesSockets
 import BytesTesting
 import BytesTestSupport
+import Dispatch
 import SwurlCore
 import Testing
 import WebSocket
@@ -51,11 +52,15 @@ import WebSocket
 
     /// Whoever waits for less to be queued goes on when there is, or in time.
     @Test(.ownThreads(timeLimit: .seconds(30))) func `sending more than the server takes`() async throws {
+        let isOver = DispatchSemaphore(value: 0)
+        // (It takes the four messages and no more: one that went on reading would make room for the ping now and then.)
         let server = try WebSocketScript.serve { descriptor in
-            guard WebSocketScript.hear(7, from: descriptor) != nil else { return }
+            guard WebSocketScript.hear(4 * 16 << 20, from: descriptor) != nil else { return }
+            isOver.wait()
             WebSocketScript.hearAll(from: descriptor)
         }
         do {
+            defer { isOver.signal() }
             let (stream, continuation) = AsyncStream<Void>.makeStream()
             let socket = try await AsyncWebSocket.connect(to: "ws://127.0.0.1:\(server.port)/"), message = [UInt8](repeating: 1, count: 16 << 20)
             // The first may go in part; it isn't taken any sooner for being asked by several.
@@ -68,22 +73,21 @@ import WebSocket
             for await _ in stream.prefix(4) {}
             for sender in senders { try await sender.value }
             await #expect(throws: WebSocketFailure.self) { while true { try await socket.send(message.span.bytes, as: .binary, until: WebSocketScript.past) } }
+            // A ping waits as a message does, and no longer.
+            await #expect { try await socket.sendPing(until: WebSocketScript.past) } throws: { if case .timedOut = $0 as? WebSocketFailure { true } else { false } }
         }
         server.stop()
     }
 
-    /// What's given a message can't use what gives it: it's told so, rather than waiting for itself.
+    /// What's given a message can't use what gives it: nothing is known there of its pings, rather than it waiting for itself.
     @Test(.ownThreads(timeLimit: .seconds(30))) func `used from its own closure`() async throws {
         let server = try WebSocketScript.serve(following: Self.words) { WebSocketScript.hearAll(from: $0) }
         do {
             let socket = try await AsyncWebSocket.connect(to: "ws://127.0.0.1:\(server.port)/")
-            let isRefused = try await socket.receive { _ in
-                do throws(WebSocketFailure) { try socket.sendPing() } catch { if case .inUse = error { return true } }
-                return false
-            }
-            #expect(isRefused == true)
+            let isUnknown = try await socket.receive { _ in socket.roundTrip == nil }
+            #expect(isUnknown == true)
             // Afterwards it can.
-            try socket.sendPing()
+            try await socket.sendPing()
             #expect(try await socket.receive()?.text == "two")
         }
         server.stop()

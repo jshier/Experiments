@@ -54,9 +54,9 @@ import Testing
     }
 
     /// Each layout's archive, made once (in its own directory) and only read by the tests.
-    private static let segmentsArchive = SharedFixtures.make { try makeArchive(.segments, in: $0) }
-    private static let pbzInAEAArchive = SharedFixtures.make { try makeArchive(.pbzInAEA, in: $0) }
-    private static let pbzFileArchive = SharedFixtures.make { try makeArchive(.pbzFile, in: $0) }
+    private static let segmentsArchive = TemporaryDirectory.fixture { try makeArchive(.segments, in: $0) }
+    private static let pbzInAEAArchive = TemporaryDirectory.fixture { try makeArchive(.pbzInAEA, in: $0) }
+    private static let pbzFileArchive = TemporaryDirectory.fixture { try makeArchive(.pbzFile, in: $0) }
 
     private func makeArchive(_ layout: Layout, in _: TemporaryDirectory) throws -> (url: URL, keys: SigningKeys, files: Int) {
         switch layout {
@@ -225,7 +225,7 @@ import Testing
 
     /// An Apple Archive stream followed by bytes that aren't one, in `pbz` blocks of 2 MiB stored as they are, in AEA
     /// segments of 64 KiB (`big.aea`'s shape: each block spans 32 segments, more than are decoded at once).
-    private static let largeBlocksArchive = SharedFixtures.make { directory -> (url: URL, keys: SigningKeys) in
+    private static let largeBlocksArchive = TemporaryDirectory.fixture { directory -> (url: URL, keys: SigningKeys) in
         let keys = try SharedFixtures.keys.get()
         let source = directory.path("source")
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)

@@ -93,6 +93,7 @@ struct RAR4HeaderTests {
 
     @Test func storedFilesAndDirectories() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeRar4")
+        defer { directory.remove() }
         let hello = Array("hello".utf8)
         let bytes = RAR4Builder.archive(
             RAR4Builder.main(),
@@ -121,6 +122,7 @@ struct RAR4HeaderTests {
     /// A file header whose CRC16 doesn't match: a warning on the entry; the file still verifies by its own checksum.
     @Test func damagedFileHeader() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeRar4")
+        defer { directory.remove() }
         let data = Array("data".utf8)
         let archive = try Self.open(RAR4Builder.archive(RAR4Builder.main(), RAR4Builder.file(Array("f".utf8), data: data, damaged: true), RAR4Builder.end), in: directory)
         defer { archive.close() }
@@ -138,6 +140,7 @@ struct RAR4HeaderTests {
     /// version's damaged data is damage.
     @Test func compressedVersions() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeRar4")
+        defer { directory.remove() }
         let unknown = try Self.open(
             RAR4Builder.archive(RAR4Builder.main(), RAR4Builder.file(Array("f".utf8), data: [1, 2, 3], version: 21, method: 0x33, unpackedSize: 10), RAR4Builder.end),
             in: directory
@@ -161,6 +164,7 @@ struct RAR4HeaderTests {
     /// `LHD_UNICODE` names: decoded; without a zero byte, UTF-8; others UTF-8 if valid, else code page 437.
     @Test func names() throws {
         let directory = try TemporaryDirectory(prefix: "NativeRar4")
+        defer { directory.remove() }
         // "é.txt": a 16-bit unit, then 4 bytes copied from the narrow name.
         let unicode = Array("e.txt".utf8) + [0, 0x00, 0xB0, 0xE9, 0x00, 0x02]
         let bytes = RAR4Builder.archive(
@@ -178,6 +182,7 @@ struct RAR4HeaderTests {
     /// Encoded names that run past their field, or decode to anything at all: bounded, valid text.
     @Test func hostileUnicodeNames() throws {
         let directory = try TemporaryDirectory(prefix: "NativeRar4")
+        defer { directory.remove() }
         var random = SplitMix64(seed: 7)
         var cases: [[UInt8]] = [
             // A copy longer than the narrow name; a correction run; a unit cut in half; flags with nothing after them.
@@ -210,6 +215,7 @@ struct RAR4HeaderTests {
     /// Sizes: unknown (0xFFFFFFFF without `LHD_LARGE`), data past the volume, `LHD_LARGE`'s high halves, a block too small.
     @Test func hostileSizes() throws {
         let directory = try TemporaryDirectory(prefix: "NativeRar4")
+        defer { directory.remove() }
         let unknown = try Self.open(RAR4Builder.archive(RAR4Builder.main(), RAR4Builder.file(Array("f".utf8), data: [1], unpackedSize: .max), RAR4Builder.end), in: directory)
         #expect(unknown.entries.first?.size == nil)
         unknown.close()
@@ -238,6 +244,7 @@ struct RAR4HeaderTests {
     /// Encrypted headers need the password (decryption comes later); encrypted data still lists.
     @Test func encryption() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeRar4")
+        defer { directory.remove() }
         #expect(throws: RarError.passwordRequired("headers")) {
             _ = try Self.open(RAR4Builder.archive(RAR4Builder.main(flags: 0x80), [1, 2, 3, 4, 5, 6, 7, 8]), in: directory)
         }
@@ -250,6 +257,7 @@ struct RAR4HeaderTests {
     /// A RAR 4.x Unix symbolic link: its target is its data.
     @Test func symbolicLink() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeRar4")
+        defer { directory.remove() }
         let target = Array("dir/target".utf8)
         let archive = try Self.open(RAR4Builder.archive(RAR4Builder.main(), RAR4Builder.file(Array("link".utf8), data: target, attributes: 0o120777), RAR4Builder.end), in: directory)
         defer { archive.close() }
@@ -287,6 +295,7 @@ struct RAR4HeaderTests {
     /// The archive's old-style comment, the Unix owner subblock, and the solid flag of RAR 1.5's files.
     @Test func commentOwnerAndSolid() throws {
         let directory = try TemporaryDirectory(prefix: "NativeRar4")
+        defer { directory.remove() }
         let owner = RAR4Builder.block(type: 0x77, flags: 0x8000, fields: RAR4Builder.le32(0) + RAR4Builder.le16(0x101) + [0] + RAR4Builder.le16(4) + RAR4Builder.le16(5) + Array("userstaff".utf8))
         let bytes = RAR4Builder.archive(
             RAR4Builder.main(flags: 0x08, comment: Array("a comment".utf8)),
@@ -315,6 +324,7 @@ struct RAR4HeaderTests {
     /// RAR 1.4: no header CRC, its own 16-bit checksum.
     @Test func rar14() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeRar4")
+        defer { directory.remove() }
         let data = Array("RAR 1.4 data".utf8)
         let archive = try Self.open(RAR4Builder.rar14([("A.TXT", data, nil), ("DIR\\B.TXT", data, 1)]), in: directory)
         defer { archive.close() }
@@ -383,6 +393,7 @@ struct RAR4VolumeTests {
     /// extracts (unrar's `MergeArchive` reports it and reads on).
     @Test func wrongPartChecksum() async throws {
         let directory = try TemporaryDirectory(prefix: "NativeRar4Volumes")
+        defer { directory.remove() }
         let data = (0..<300).map { UInt8(truncatingIfNeeded: $0 &* 7) }
         let path = try Self.set(data, cut: 100, partCRC: 0x1234_5678, in: directory)
         let archive = try RarArchive(path: path)
@@ -415,6 +426,7 @@ struct RAR4OwnerTests {
 
     @Test func handMade() throws {
         let directory = try TemporaryDirectory(prefix: "NativeRar4Owner")
+        defer { directory.remove() }
         let bytes = RAR4Builder.archive(
             RAR4Builder.main(),
             RAR4Builder.file(Array("a".utf8), data: []), Self.uow(Array("user\0staff".utf8)),

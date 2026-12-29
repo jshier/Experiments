@@ -35,7 +35,7 @@ clients=(
 )
 # Scenario, count (bytes for the transfers), at a time, title, unit.
 scenarios=(
-    "setup|200|1|A session, each on a connection of its own|sessions" "datagram-trip|5000|1|A datagram of 32 B there and back|trips" "stream-trip|5000|1|32 B there and back on a stream of its own|trips"
+    "setup|200|1|A session, each on a connection of its own, with a full handshake|sessions" "setup-resumed|200|1|A session, each on a connection of its own, that resumes the TLS session before it|sessions" "datagram-trip|5000|1|A datagram of 32 B there and back|trips" "stream-trip|5000|1|32 B there and back on a stream of its own|trips"
     "message-trip|5000|1|32 B there and back on one stream|trips" "streams|20000|100|1 KB echoed on a stream of its own, 100 at a time|streams"
     "download|67108864|1|Download on one stream|KB" "download|67108864|100|Download on 100 streams|KB" "upload|67108864|1|Upload on one stream|KB" "upload|67108864|100|Upload on 100 streams|KB"
     "datagrams-in|50000|1|Datagrams of 1,000 B received|datagrams" "datagrams-out|50000|1|Datagrams of 1,000 B sent, as the server got them|datagrams"
@@ -105,18 +105,23 @@ for entry in "${servers[@]}"; do
         if [[ ${#chosen[@]} -gt 0 && " ${chosen[*]} " != *" $job "* ]]; then continue; fi
         lines=$work/$short-$job-$parallel.tsv
         : > "$lines"
+        : > "$lines.full"
         for ((round = 0; round < rounds; round++)); do
             for client in "${clients[@]}"; do
                 name=${client%%|*} run=${client#*|}
                 if [[ $name == ours && ! -x $ours ]] || ! [[ $name =~ $who ]]; then continue; fi
                 # It asks for reset_stream_at, which quinn hasn't got (PEERS.md).
                 if [[ $name == webtransport-go && $short == rust ]]; then continue; fi
+                # Chrome does as it likes, and Node's package has no such setting.
+                if [[ $job == setup-resumed && $run == node* ]]; then continue; fi
                 # A server for each, so that nobody finds another's leavings.
                 start "$program" "$port"
                 before=$(spent) since=$(now)
                 # shellcheck disable=SC2086
                 if line=$(gtimeout 60 $run "$job" --url "https://127.0.0.1:$port" --certificate-hash "$(head -1 "$work/certificate")" --count $((count / share)) --parallel "$parallel" 2> "$work/errors"); then
                     printf '%s\t%s\n' "$(echo "$before $(spent) $since $(now)" | awk '{ print ($2 - $1) / ($4 - $3) }')" "$line" >> "$lines"
+                    # Of every connection it made, its warm-up's too.
+                    [[ $job != setup* ]] || printf '%s\t%s\n' "${line%%$'\t'*}" "$(sed -n 's/^full handshakes: //p' "$work/errors")" >> "$lines.full"
                 else
                     echo "$name, $job against $short: $(head -1 "$work/errors")" >&2
                 fi
@@ -125,5 +130,6 @@ for entry in "${servers[@]}"; do
         done
         printf '\n### %s\n\n' "$heading"
         table "$unit" "$lines"
+        [[ ! -s $lines.full ]] || awk -F'\t' -v all=$((count / share + count / share / 10)) '$2 != "" { if (!($1 in n)) order[++c] = $1; if ($2 > n[$1]) n[$1] = $2 } END { printf "\nFull handshakes among %d:", all; for (i = 1; i <= c; i++) printf "%s %s %d", (i > 1 ? "," : ""), order[i], n[order[i]]; print "." }' "$lines.full"
     done
 done

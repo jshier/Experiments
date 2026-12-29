@@ -21,8 +21,9 @@ public import Bytes
 /// ## Memory
 ///
 /// The history, 2^`windowBits` bytes, is allocated when it's first needed: with ``keepsHistory``, or for a message that
-/// takes more than one call. A block with codes of its own needs 9 KB of tables, allocated with the first such block. In
-/// all that's 41 KB at most. ``releaseMemory()`` gives back what a quiet connection doesn't need.
+/// takes more than one call. A block with codes of its own needs tables: 9 KB, allocated with the first such
+/// block, or 20 KB from the first large one on. In all that's 52 KB at most. ``releaseMemory()`` gives back what a quiet
+/// connection doesn't need.
 ///
 /// After an error the decoder refuses everything until ``reset()``: RFC 7692 has the connection fail then.
 @safe

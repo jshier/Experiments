@@ -18,28 +18,36 @@ extension Client {
     /// Connects to an `https:` URL's server by HTTP/3, and asks it for a session.
     func openWebTransport(_ url: String, _ options: WebTransportClientOptions, until deadline: Deadline, abort: HandshakeAbort? = nil) throws(WebTransportFailure) -> WebTransportOpened {
         let bytes = Array(url.utf8), parsed: HTTPURL
-        do { parsed = try HTTPURL(parsing: bytes.span.bytes, defaultScheme: nil) } catch { throw .transfer(TransferError(.malformedURL, "URL rejected: \(error.curlDescription)")) }
+        do { parsed = try HTTPURL(parsing: bytes.span.bytes, defaultScheme: nil) } catch { throw .transfer(.rejectedURL(error)) }
         guard parsed.scheme == .https else { throw .transfer(TransferError(.unsupportedProtocol, "WebTransport needs an https URL")) }
         var transfer = options.transfer, info = TransferInfo(), record = ConnectionRecord()
         transfer.http3 = .only
         transfer.sendsEarlyData = false
-        transfer.proxies = nil
+        // (Nothing takes QUIC through one yet: then there's no connection, rather than one that goes around it.)
+        transfer.chooseProxies(for: parsed)
         transfer.webTransport = WebTransportConnectionOptions(options)
         info.started = now()
         self.abort = abort
         defer { self.abort = nil }
         let connection: Connection
-        do { connection = try makeConnection(to: parsed, transfer, deadline: deadline, handler: &record, info: &info) } catch { throw .transfer(error) }
+        do { connection = try makeConnection(to: parsed, transfer, deadline: deadline, handler: &record, info: &info) } catch {
+            // (Which may look like time that's over.)
+            if abort?.isAborted ?? false { throw .cancelled }
+            throw WebTransportFailure(error)
+        }
         guard let state = connection.http3 else { throw .cut }
         // (Whoever calls ends it, once the session is open.)
         guard abort?.begin(connection.descriptor, of: connection) ?? true else { throw .cancelled }
         do throws(SocketFailure) {
             try state.waitForSettings(until: deadline.earlier(Self.setupDeadline(.limit(transfer.connection.connectTimeout, from: now()))))
-        } catch { throw WebTransportFailure(error) }
+        } catch {
+            connection.socketKeeper = nil
+            throw WebTransportFailure(error)
+        }
         let transport = WebTransportTransport(takesDatagrams: state.session.quic.maximumDatagramPayload != nil, hasReliableReset: state.session.quic.supportsReliableReset)
         guard let stream = state.session.quic.openStream() else { throw .cut }
         let authority = Self.authority(of: parsed), target = Self.target(of: parsed)
-        guard let target else { throw .transfer(TransferError(.malformedURL, "URL rejected")) }
+        guard let target else { throw .transfer(.rejectedURL()) }
         do throws(WebTransportOpenError) {
             let session = try WebTransportSession(opening: HTTP3StreamID(stream.rawValue), on: &state.connection, transport: transport, authority: authority.span.bytes,
                                                   path: target.span.bytes, fields: options.fields, options: options.session)

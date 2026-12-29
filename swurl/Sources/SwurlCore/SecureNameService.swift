@@ -17,7 +17,7 @@ public struct NameServiceOptions: Sendable {
 
 /// A command's: it keeps the connection to the server, and what it said for a minute (as curl does).
 final class SecureNameService {
-    private let client = Client()
+    private let client: Client
     /// What ends a question from another thread, while one is asked.
     var abort: HandshakeAbort? {
         get { client.abort }
@@ -27,6 +27,8 @@ final class SecureNameService {
     private var known: [(host: [UInt8], family: Int32, addresses: [[UInt8]], until: UInt64)] = []
     private static let lifetime: UInt64 = 60_000_000_000
     private static let maximumKnownCount = 1000
+
+    init(_ context: ConnectionContext) { client = Client(context: context) }
 
     /// - Parameter options: The transfer's.
     func addresses(of host: [UInt8], port: UInt16, _ service: NameServiceOptions, _ options: TransferOptions, deadline: Deadline) throws(Resolver.Failure) -> [SocketAddress] {
@@ -66,7 +68,7 @@ final class SecureNameService {
         request.connection.announcement = nil
         request.connection.routes = []
         request.connection.unixSocketPath = []
-        if !deadline.isNone { request.connection.transferTimeout = Swift.max(deadline.time &- Swift.min(now(), deadline.time), 1) }
+        if !deadline.isNone { request.connection.transferTimeout = .nanoseconds(deadline.time &- Swift.min(now(), deadline.time)) }
         request.tls.offersHTTP2 = true
         request.tls.verifies = service.verifies
         request.tls.asksStatus = service.asksStatus
@@ -74,27 +76,12 @@ final class SecureNameService {
         request.tls.rootDirectories = options.tls.rootDirectories
         request.tls.asksSystem = options.tls.asksSystem
         request.tls.revocationFile = options.tls.revocationFile
-        request.maximumBodyByteCount = DNSMessage.maximumByteCount
-        var answer = Answer(), info = TransferInfo()
-        do { try client.perform(service.url, request, handler: &answer, info: &info) } catch {
+        let answer: Response
+        do { answer = try client.response(to: service.url, request, atMost: DNSMessage.maximumByteCount) } catch {
             if !deadline.isNone, now() >= deadline.time { throw .timedOut }
             return []
         }
-        return info.status == 200 ? DNSMessage.addresses(type, in: answer.bytes) : []
-    }
-
-    private struct Answer: ~Copyable, ResponseHandler, TransferObserver {
-        var bytes: [UInt8] = []
-        mutating func receiveField(_: HTTPFieldView) {}
-        mutating func receiveHead(_: ResponseHead, bytes _: RawSpan) throws(TransferError) -> BodyDisposition { .deliver }
-        mutating func receiveBody(_ body: RawSpan) throws(TransferError) {
-            // (A coded body's announced size says little of what it becomes.)
-            guard bytes.count + body.byteCount <= DNSMessage.maximumByteCount else { throw TransferError(.writeError, "A DNS message of more than 64 KB") }
-            bytes.append(copying: body)
-        }
-
-        mutating func receiveTrailer(_: HTTPFieldView) throws(TransferError) {}
-        mutating func flush() throws(TransferError) {}
+        return answer.status == .ok ? DNSMessage.addresses(type, in: answer.body) : []
     }
 }
 

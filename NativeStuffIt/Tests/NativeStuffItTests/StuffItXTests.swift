@@ -192,6 +192,7 @@ struct StuffItXWriter {
     @Test func extract() async throws {
         let bytes = StuffItXWriter.archive(Self.objects, forks: Self.forks, stream: Self.stream)
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         try await withArchive(bytes) { archive in
             let output = FilePath(directory.url.appending(path: "out").path(percentEncoded: false))
             let summary = try await archive.extract(to: output)
@@ -288,6 +289,7 @@ struct StuffItXWriter {
         let forks = [StuffItXWriter.Fork(object: 1, index: 0, length: 5), StuffItXWriter.Fork(object: 2, index: 1, length: 6)]
         let bytes = StuffItXWriter.archive(objects, forks: forks, stream: Array("hellotarget".utf8))
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         try await withArchive(bytes) { archive in
             #expect(archive.entries.map(\.kind) == [.file, .symbolicLink])
             let output = FilePath(directory.url.appending(path: "out").path(percentEncoded: false))

@@ -168,7 +168,7 @@ if [[ -n "$live_only" ]]; then
 fi
 note "recording $(basename "$program") with Allocations${live_only:+ (live allocations only)}…"
 status=0
-with_timeout $((timeout + 60)) xctrace record --template "$template" ${options[@]+"${options[@]}"} --output "$trace" \
+record_trace $((timeout + 60)) --template "$template" ${options[@]+"${options[@]}"} --output "$trace" \
     --time-limit "${timeout}s" --launch -- "$program" "$@" > "$SCRATCH/record.log" 2>&1 < /dev/null || status=$?
 if [[ $status == 124 ]]; then
     fail "xctrace didn't finish within $((timeout + 60)) s and was stopped: it may be waiting on a prompt: $AUTH_HINT"

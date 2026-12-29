@@ -111,7 +111,7 @@ if [[ -z "$trace" ]]; then
     [[ ! -d "$trace" ]] || rm -rf "$trace"
     note "recording $(basename "$program") with Swift Concurrency…"
     status=0
-    with_timeout $((backstop + 60)) xctrace record --template 'Swift Concurrency' --output "$trace" \
+    record_trace $((backstop + 60)) --template 'Swift Concurrency' --output "$trace" \
         --time-limit "$recording_limit" --launch -- "$program" "$@" > "$SCRATCH/record.log" 2>&1 < /dev/null || status=$?
     [[ $status != 124 ]] || fail "xctrace didn't finish within $((backstop + 60)) s and was stopped ($AUTH_HINT)"
     kperf_busy "$SCRATCH/record.log"

@@ -154,7 +154,7 @@ else
         note "recording $(basename "$program") with System Trace…"
     fi
     status=0
-    with_timeout $((backstop + 60)) xctrace record --template 'System Trace' --output "$trace" \
+    record_trace $((backstop + 60)) --template 'System Trace' --output "$trace" \
         --time-limit "$recording" "${target[@]}" > "$SCRATCH/record.log" 2>&1 < /dev/null || status=$?
     [[ $status != 124 ]] || fail "xctrace didn't finish within $((backstop + 60)) s and was stopped ($AUTH_HINT)"
     kperf_busy "$SCRATCH/record.log"

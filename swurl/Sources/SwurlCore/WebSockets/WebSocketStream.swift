@@ -30,7 +30,7 @@ extension Client {
         let streamFields: HTTPFieldStore
         do throws(WebSocketUpgradeWriterError) { streamFields = try handshake.streamFields(adding: fields) } catch { throw .invalidRequest(error) }
         let authority = Self.authority(of: url), target = Self.target(of: url)
-        guard let target else { throw .transfer(TransferError(.malformedURL, "URL rejected")) }
+        guard let target else { throw .transfer(.rejectedURL()) }
         do throws(HTTP2OpenStreamError) {
             tunnel.stream = try tunnel.connection.openTunnel(protocol: ("websocket" as StaticString).bytes, scheme: ("https" as StaticString).bytes,
                                                              authority: authority.span.bytes, path: target.span.bytes, fields: streamFields)

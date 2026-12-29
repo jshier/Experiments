@@ -29,7 +29,7 @@ import Testing
     }
 
     /// The source tree and `aa`'s raw stream of it, shared (read only) by every case.
-    private static let tree: Result<(source: URL, stream: URL), any Error> = SharedFixtures.make { directory in
+    private static let tree: Result<(source: URL, stream: URL), any Error> = TemporaryDirectory.fixture { directory in
         let source = directory.path("source")
         try makeSourceTree(at: source)
         let stream = directory.path("tree.aar")
@@ -137,7 +137,7 @@ import Testing
 
     /// The Xcode-style stream and its files, made once.
     private static let xcodeStyle: Result<(directory: TemporaryDirectory, stream: URL, files: [String: [UInt8]]), any Error> =
-        SharedFixtures.make { directory in
+        TemporaryDirectory.fixture { directory in
             let (stream, files) = try xcodeStyleStream(in: directory)
             return (directory, stream, files)
         }
@@ -234,7 +234,7 @@ import Testing
     /// stream: files across segments whose start compresses and whose whole doesn't, and the other way around.
     /// The stream of files whose storage is decided on the whole file, and `aa extract`'s extraction of it, made once.
     private static let decisions: Result<(stream: URL, reference: URL, files: [(String, [UInt8])]), any Error> =
-        SharedFixtures.make { directory in
+        TemporaryDirectory.fixture { directory in
             var writer = ArchiveStreamWriter()
             writer.directory("")
             let files: [(String, [UInt8])] = [

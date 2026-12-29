@@ -17,13 +17,15 @@ public struct ClientCertificate: Sendable, Equatable {
     public init(file: [UInt8]) { self.file = file }
 
     /// The certificate and the key, for the handshake.
-    func load() throws(TransferError) -> TLSClientIdentity {
+    ///
+    /// - Parameter files: Reads them, and takes them down.
+    func load(reading files: inout SourceFiles) throws(TransferError) -> TLSClientIdentity {
         let name = String(decoding: file, as: UTF8.self)
-        guard type.uppercased() != "P12" else { return try loadPKCS12(name) }
+        guard type.uppercased() != "P12" else { return try loadPKCS12(name, reading: &files) }
         guard type.uppercased() == "PEM" || type.uppercased() == "DER" else { throw TransferError(.badArgument, "not supported file type '\(type)' for certificate") }
         let kind = type.uppercased() == "PEM" ? "PEM" : "ASN1"
         var chain: [[UInt8]] = []
-        var contents = Self.contents(of: file)
+        var contents = files.contents(of: file)
         // (The key may be in it, in the clear; in DER it can't be.)
         defer { if kind == "PEM", contents != nil { secureZero(&contents!) } }
         if let contents, kind == "PEM" { chain = (try? X509Certificate.decodePEM(contents.span.bytes)) ?? [] } else if let contents { chain = [contents] }
@@ -31,16 +33,16 @@ public struct ClientCertificate: Sendable, Equatable {
             let reason = contents == nil ? "\(name) can't be read" : "no certificate"
             throw TransferError(.certificateProblem, "could not load \(kind) client certificate from \(name), \(reason), (no key found, wrong passphrase, or wrong file format?)")
         }
-        return try identity(chain)
+        return try identity(chain, reading: &files)
     }
 
     /// The identity of a certificate and those after it, with the key from its own file.
-    private func identity(_ chain: [[UInt8]]) throws(TransferError) -> TLSClientIdentity {
+    private func identity(_ chain: [[UInt8]], reading files: inout SourceFiles) throws(TransferError) -> TLSClientIdentity {
         // (Without a file of its own, the key is in the certificate's, and of its type.)
         let keyPath = keyFile.isEmpty ? file : keyFile, keyType = keyFile.isEmpty ? type : keyType
         guard keyType.uppercased() != "P12" else { throw TransferError(.certificateProblem, "file type P12 for private key not supported") }
         guard keyType.uppercased() == "PEM" || keyType.uppercased() == "DER" else { throw TransferError(.badArgument, "not supported file type for private key") }
-        var bytes = Self.contents(of: keyPath) ?? []
+        var bytes = files.contents(of: keyPath) ?? []
         defer { secureZero(&bytes) }
         let unusableKey = TransferError(.badArgument, "unable to set private key file: '\(String(decoding: keyPath, as: UTF8.self))' type \(self.keyType)")
         let key: TLSClientIdentity.PrivateKey
@@ -61,8 +63,8 @@ public struct ClientCertificate: Sendable, Equatable {
     }
 
     /// A PKCS #12 file's identity: the certificate that's the first key's, then the others.
-    private func loadPKCS12(_ name: String) throws(TransferError) -> TLSClientIdentity {
-        guard var contents = Self.contents(of: file) else { throw TransferError(.certificateProblem, "could not open PKCS12 file '\(name)'") }
+    private func loadPKCS12(_ name: String, reading files: inout SourceFiles) throws(TransferError) -> TLSClientIdentity {
+        guard var contents = files.contents(of: file) else { throw TransferError(.certificateProblem, "could not open PKCS12 file '\(name)'") }
         // (The key may be in it in the clear.)
         defer { secureZero(&contents) }
         var bundle: PKCS12
@@ -89,12 +91,8 @@ public struct ClientCertificate: Sendable, Equatable {
             guard let own = try? TLSClientIdentity(certificateChain: chain, key: key) else { break }
             // (`--key` as well: that one is used.)
             guard !keyFile.isEmpty, keyType.uppercased() != "P12" else { return own }
-            return try identity(chain)
+            return try identity(chain, reading: &files)
         }
         throw noCertificate
-    }
-
-    private static func contents(of path: [UInt8]) -> [UInt8]? {
-        try? FileIO.contents(of: path, limit: TrustedRoots.maximumCertificateByteCount)
     }
 }

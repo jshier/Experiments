@@ -543,8 +543,36 @@ kperf_busy() {
     fi
 }
 
-# A scratch directory that's removed on exit.
+# record_trace SECONDS ARGS...: `with_timeout SECONDS xctrace record ARGS...`, without the raw recording xctrace leaves behind
+# (`instruments??????.ktrace`, 10 MB to 17 GB, in the user's temporary directory whatever TMPDIR says, never removed: 42 GB in
+# five days). The C library appends DIRHELPER_USER_DIR_SUFFIX to that directory, so xctrace gets one named as $SCRATCH (call
+# scratch_dir first), which goes with it; a launched program gets its usual one back (`.`: xctrace takes no empty value).
+record_trace() {
+    local seconds="$1" suffix argument arguments=() is_launch=''
+    shift
+    suffix="$(basename "${SCRATCH:?call scratch_dir before record_trace}")"
+    XCTRACE_DIRS=("$(getconf DARWIN_USER_TEMP_DIR)$suffix" "$(getconf DARWIN_USER_CACHE_DIR)$suffix")
+    # (Made here: one the C library makes itself is protected, and nobody but root can remove it.)
+    mkdir -p "${XCTRACE_DIRS[@]}"
+    for argument in "$@"; do
+        if [[ -z "$is_launch" && "$argument" == --launch ]]; then
+            is_launch=1
+            arguments+=(--env DIRHELPER_USER_DIR_SUFFIX=.)
+        fi
+        arguments+=("$argument")
+    done
+    with_timeout "$seconds" env DIRHELPER_USER_DIR_SUFFIX="$suffix" xctrace record "${arguments[@]}"
+}
+
+# A scratch directory that's removed on exit, and what record_trace made beside it.
+XCTRACE_DIRS=()
 scratch_dir() {
     SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/experiments-tool.XXXXXX")"
-    trap 'rm -rf "$SCRATCH"' EXIT
+    trap remove_scratch EXIT
+}
+remove_scratch() {
+    local directory
+    for directory in "$SCRATCH" ${XCTRACE_DIRS[@]+"${XCTRACE_DIRS[@]}"}; do
+        [[ "$directory" != */experiments-tool.* ]] || rm -rf "$directory"
+    done
 }

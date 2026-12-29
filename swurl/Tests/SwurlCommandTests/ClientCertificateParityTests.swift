@@ -12,10 +12,10 @@ enum ClientCertificateParity {
     static let isRunning = port != nil && ParityPrograms.curl != nil && openSSL != nil
 
     /// Keys and certificates, made once: `KIND.pem` has both, `KIND.crt` and `KIND.key` one each.
-    static let folder = Result { try makeFiles() }
+    static let folder = TemporaryDirectory.fixture(prefix: "swurl") { try makeFiles(in: $0) }
 
-    private static func makeFiles() throws -> TemporaryDirectory {
-        let directory = try TemporaryDirectory(prefix: "swurl"), path = directory.url.path(percentEncoded: false)
+    private static func makeFiles(in directory: TemporaryDirectory) throws -> TemporaryDirectory {
+        let path = directory.url.path(percentEncoded: false)
         func openssl(_ line: String) throws {
             let result = try Program.run(#require(openSSL), line.split(separator: " ").map(String.init), isWholeEnvironment: true, directory: path, timeout: .seconds(20))
             try #require(result.exitCode == 0, "\(line): \(result.errors)")

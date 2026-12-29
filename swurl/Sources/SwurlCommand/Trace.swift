@@ -102,31 +102,36 @@ final class Trace: SentBodyObserver, @unchecked Sendable {
         _ = unsafe gettimeofday(&now, nil)
         var parts = unsafe tm(), text: [UInt8] = []
         _ = unsafe localtime_r(&now.tv_sec, &parts)
-        for (part, end) in unsafe [(parts.tm_hour, ":"), (parts.tm_min, ":"), (parts.tm_sec, ".")] { text.append(contentsOf: Self.padded(Int(part), 2, base: 10) + end.utf8) }
-        return text + Self.padded(Int(now.tv_usec), 6, base: 10) + [UInt8(ascii: " ")]
-    }
-
-    private static func padded(_ number: Int, _ count: Int, base: Int) -> [UInt8] {
-        let digits = [UInt8](String(number, radix: base).utf8)
-        return [UInt8](repeating: UInt8(ascii: "0"), count: max(count - digits.count, 0)) + digits
+        for (part, end) in unsafe [(parts.tm_hour, ":"), (parts.tm_min, ":"), (parts.tm_sec, ".")] as [(Int32, StaticString)] {
+            text.append(asciiDecimal: Int(part), minimumWidth: 2)
+            text.append(ascii: end)
+        }
+        text.append(asciiDecimal: Int(now.tv_usec), minimumWidth: 6)
+        text.append(ascii: " ")
+        return text
     }
 
     /// A stretch of bytes under its title: 16 a line with their numbers, or 64, and a new line where the bytes have one.
     private func dump(_ title: String, _ bytes: RawSpan, _ time: [UInt8], _ text: inout [UInt8]) {
+        let width = style == .ascii ? 64 : 16
+        // (73 bytes a line, of either kind. Lines that end early, in text, may take more: then it grows.)
+        if text.isEmpty { text.reserveCapacity(100 + (bytes.byteCount / width + 1) * 73) }
         text.append(contentsOf: time)
         text.append(contentsOf: "\(title), \(bytes.byteCount) bytes (0x\(String(bytes.byteCount, radix: 16)))\n".utf8)
-        let width = style == .ascii ? 64 : 16
         func isLineEnd(_ offset: Int) -> Bool {
             offset + 1 < bytes.byteCount && bytes.byte(at: offset) == 0x0D && bytes.byte(at: offset + 1) == 0x0A
         }
         var start = 0
         while start < bytes.byteCount {
-            text.append(contentsOf: Self.padded(start, 4, base: 16))
+            text.append(asciiHexadecimal: UInt(start), minimumWidth: 4)
             text.append(ascii: ": ")
             let end = min(start + width, bytes.byteCount)
             var next = end
             if style == .hexadecimal {
-                for offset in start..<end { text.append(contentsOf: Self.padded(Int(bytes.byte(at: offset)), 2, base: 16) + [UInt8(ascii: " ")]) }
+                for offset in start..<end {
+                    text.append(asciiHexadecimalOf: bytes.extracting(offset..<(offset + 1)))
+                    text.append(UInt8(ascii: " "))
+                }
                 for _ in end..<(start + width) { text.append(ascii: "   ") }
             }
             for offset in start..<end {

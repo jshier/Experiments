@@ -4,6 +4,7 @@ import NIOCore
 import NIOPosix
 import NIOSSL
 import Security
+import SwurlRequester
 
 /// A client whose calls suspend, for any number of tasks.
 protocol AsyncClient: AnyObject, Sendable {
@@ -132,4 +133,20 @@ class NIOClient: AsyncClient, @unchecked Sendable {
 /// AsyncHTTPClient as on Linux: NIO's own sockets, and BoringSSL.
 final class NIOPosixClient: NIOClient, @unchecked Sendable {
     override class var group: any EventLoopGroup { MultiThreadedEventLoopGroup.singleton }
+}
+
+/// swurl's, for tasks: one thread that moves everything, as `-Z`'s.
+final class SwurlTasks: AsyncClient {
+    private let requester: TaskRequester
+
+    init(_ exchange: Exchange) {
+        requester = TaskRequester(exchange.url, width: exchange.width, isLarge: exchange.isLarge) { Swurl.configure(&$0, for: exchange) }
+    }
+
+    func run() async -> Int { await requester.run() }
+
+    func isAsked(_ exchange: Exchange) async -> Bool {
+        guard let answer = await requester.ask() else { return false }
+        return answer.status == 200 && answer.version == (exchange.transport == .http2 ? .http2 : exchange.transport == .http3 ? .http3 : .http1_1)
+    }
 }

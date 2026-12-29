@@ -38,6 +38,7 @@ import Testing
     /// A 7z archive after each kind of program, an installer's text between them, and programs that only hold a signature.
     @Test(.enabled(if: (try? TestData.file(set: "native7z-formats", name: "lzma2.7z")) != nil, "Tools/test-data fetch native7z-formats")) func sevenZip() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let bytes = try Array(Data(contentsOf: TestData.file(set: "native7z-formats", name: "lzma2.7z")))
         let plain = try Archive.open(FilePath(TestData.file(set: "native7z-formats", name: "lzma2.7z").path(percentEncoded: false)))
         defer { plain.close() }
@@ -69,6 +70,7 @@ import Testing
 
     @Test func rarAndZip() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let url = directory.url.appending(path: "setup.exe"), path = FilePath(url.path(percentEncoded: false))
         let archives: [(ArchiveFormat, [UInt8])] = try [(.rar, ArchiveProblemTests.rar5(endBlock: true)), (.zip, Self.zip(in: directory.url))]
         for (format, bytes) in archives {

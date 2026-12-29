@@ -5,37 +5,6 @@ internal import BytesTLS
 internal import Darwin
 internal import HTTPBytes
 
-/// What several threads make TLS connections with: the roots they check certificates by, and the client's own certificate.
-package final class SharedTrust: @unchecked Sendable {
-    // (`@unchecked`: what changes is only used with the lock.)
-    private var roots = TrustedRoots()
-    private var identity: (from: ClientCertificate, loaded: TLSClientIdentity)?
-    private let lock = ThreadLock()
-
-    package init() {}
-
-    /// (Only reading the roots has the others wait. A check takes a millisecond, and may be macOS's, which asks another process.)
-    package func verify(_ chain: [[UInt8]], status: [UInt8]?, host: [UInt8], _ options: TLSOptions) throws(Connection.CertificateRefusal) {
-        try TrustedRoots.verify(chain, status: status, host: host, options, by: judge(for: options))
-    }
-
-    private func judge(for options: TLSOptions) throws(Connection.CertificateRefusal) -> TrustedRoots.Judge {
-        lock.lock()
-        defer { lock.unlock() }
-        return try roots.judge(for: options)
-    }
-
-    /// (Read once: a key's password can take a tenth of a second to try.)
-    func identity(_ certificate: ClientCertificate) throws(TransferError) -> TLSClientIdentity {
-        lock.lock()
-        defer { lock.unlock() }
-        if let identity, identity.from == certificate { return identity.loaded }
-        let loaded = try certificate.load()
-        identity = (certificate, loaded)
-        return loaded
-    }
-}
-
 /// A lock threads share: libSystem's smallest, which the program imports anyway (each function more to bind costs every launch some 39,000 instructions,
 /// a `pthread` mutex and condition eight of them, and `Synchronization` a library).
 @safe
@@ -69,12 +38,17 @@ final class ConnectionMaker: @unchecked Sendable {
         /// Whether the owner's request may go along with the handshake (ParallelEarlyData.swift); and, once it's to, the connection it's on, its head over
         /// HTTP/1.1, and what became of it.
         let maySendEarly: Bool, retryDeadline: Deadline
+        /// Which of the client's connections it is.
+        let connectionNumber: Int
         var securing: ParallelConnection?, head: [UInt8] = []
+        /// What ends its making, where that's to be possible; and whether nobody waits for it any more.
+        var abort: HandshakeAbort?, isUnwanted = false
         var isEarlyDataAccepted = false, earlyFailure: Client.ExchangeFailure?
         /// Transfers that wait for it, hoping to share it.
         var waiting: [ParallelTransfer] = []
 
-        init(_ owner: ParallelTransfer, _ route: Route) {
+        init(_ owner: ParallelTransfer, _ route: Route, connectionNumber: Int = 0) {
+            self.connectionNumber = connectionNumber
             self.owner = owner
             self.route = route
             url = owner.course.current
@@ -93,11 +67,14 @@ final class ConnectionMaker: @unchecked Sendable {
     private var threadCount = 0
     private var isClosed = false
     private let waker: EventQueue.Waker
-    private let trust = SharedTrust(), sessions: SessionStore
+    private let context: ConnectionContext
+    /// The client's own certificate, for all helpers, where `context` keeps none.
+    private let identities: IdentityTable?
 
-    init(waking waker: EventQueue.Waker, _ sessions: SessionStore) {
+    init(waking waker: EventQueue.Waker, _ context: ConnectionContext) {
         self.waker = waker
-        self.sessions = sessions
+        self.context = context
+        identities = context.keepsSecrets ? nil : IdentityTable()
     }
 
     func make(_ job: Job) {
@@ -112,7 +89,7 @@ final class ConnectionMaker: @unchecked Sendable {
         let isAlone = threadCount == 0
         if isAlone { queue.removeAll { $0 === job } }
         lock.unlock()
-        if isAlone { finish(job, Client()) }
+        if isAlone { finish(job, makeClient()) }
     }
 
     /// The jobs done since the last time.
@@ -137,7 +114,7 @@ final class ConnectionMaker: @unchecked Sendable {
 
     /// A helper thread's life: the jobs there are.
     private func work() {
-        let client = Client()
+        let client = makeClient()
         while true {
             lock.lock()
             guard !queue.isEmpty else {
@@ -151,12 +128,22 @@ final class ConnectionMaker: @unchecked Sendable {
         }
     }
 
+    private func makeClient() -> Client {
+        let client = Client(context: context)
+        if let identities { client.ownIdentities = identities }
+        return client
+    }
+
     private func finish(_ job: Job, _ client: Client) {
-        client.sharedTrust = trust
-        client.sessions = sessions
         if let securing = job.securing { client.secureEarly(job, securing.connection) } else {
             client.maySendEarly = job.maySendEarly
             client.retryDeadline = job.retryDeadline
+            client.connectionCount = job.connectionNumber
+            client.abort = job.abort
+            defer {
+                client.abort = nil
+                job.abort?.end()
+            }
             do throws(TransferError) {
                 let connection = try client.makeConnection(to: job.url, job.options, deadline: job.deadline, handler: &job.record, info: &job.info)
                 connection.makeNonblocking()
@@ -206,9 +193,6 @@ struct ConnectionRecord: ResponseHandler, TransferObserver {
     mutating func didSecure(_ summary: String) { events.append(.didSecure(summary)) }
 
     // No response comes while a connection is made.
-    mutating func receiveField(_: HTTPFieldView) {}
     mutating func receiveHead(_: ResponseHead, bytes _: RawSpan) throws(TransferError) -> BodyDisposition { .discard }
     mutating func receiveBody(_: RawSpan) throws(TransferError) {}
-    mutating func receiveTrailer(_: HTTPFieldView) throws(TransferError) {}
-    mutating func flush() throws(TransferError) {}
 }

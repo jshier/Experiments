@@ -239,15 +239,19 @@ struct InteropTests {
             #expect(try connect("rossi").exitCode == 1)
             return
         }
+        // iperf3's server hangs up, and is gone a moment later: its port is only free then.
+        func listenAgain() throws {
+            _ = listening.finish()
+            listening = try listen()
+        }
         for (password, user) in [("wrong", "mario"), ("rossi", "nobody")] {
             let result = try connect(password, user)
             #expect(result.exitCode == 1)
-            // (iperf3's server hangs up, and is gone.)
-            if pair == .swerfToIperf3 { listening = try listen() } else { #expect(result.errors.contains("test authorization failed")) }
+            if pair == .swerfToIperf3 { try listenAgain() } else { #expect(result.errors.contains("test authorization failed")) }
         }
         // Somebody without a name.
         #expect(try Program.run(client, ["-c", "127.0.0.1", "-p", "\(port)", "-n", "1"]).exitCode == 1)
-        if pair == .swerfToIperf3 { listening = try listen() }
+        if pair == .swerfToIperf3 { try listenAgain() }
         #expect(try connect("rossi").exitCode == 0)
         #expect(listening.finish().exitCode == 0)
     }

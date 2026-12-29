@@ -583,8 +583,11 @@ public struct WebTransportSession: ~Copyable {
         guard byteCount <= readLimit &- readByteCount else { throw fail(.webTransportFlowControlError) }
         readByteCount &+= byteCount
         // Said when half of it is used up.
-        guard state == .open, readLimit &- readByteCount <= readWindow / 2, readLimit < Self.maximumInteger else { return }
-        readLimit = min(readByteCount &+ readWindow, Self.maximumInteger)
+        guard state == .open, readLimit &- readByteCount <= readWindow / 2 else { return }
+        // (Only a higher one: the same again, as where nothing is allowed, is a violation for the server.)
+        let limit = min(readByteCount &+ readWindow, Self.maximumInteger)
+        guard limit > readLimit else { return }
+        readLimit = limit
         pending.insert(.maxData)
     }
 
@@ -705,8 +708,13 @@ public struct WebTransportSession: ~Copyable {
         heldDatagramCount &-= 1
         let (result, byteCount) = Self.readFirst(heldDatagrams, body)
         heldDatagrams.consume(byteCount)
+        // None comes any more.
+        if heldDatagramCount == 0 { heldDatagrams = ByteBuffer(capacity: 0) }
         return result
     }
+
+    /// The memory for datagrams that came before the server accepted, for tests.
+    package var heldDatagramCapacity: Int { heldDatagrams.capacity }
 
     private static func readFirst<Result>(_ held: borrowing ByteBuffer, _ body: (RawSpan) -> Result) -> (Result, byteCount: Int) {
         let bytes = held.unread, end = 2 + (Int(bytes.byte(at: 0)) << 8 | Int(bytes.byte(at: 1)))

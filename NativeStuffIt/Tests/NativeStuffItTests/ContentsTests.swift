@@ -326,6 +326,7 @@ struct ContentsTests {
         for coded in codings {
             let bytes = StuffItXWriter.archive(StuffItXTests.objects, forks: StuffItXTests.forks, stream: StuffItXTests.stream, coded: coded, blockSize: blockSize)
             let directory = try TemporaryDirectory()
+            defer { directory.remove() }
             let out = directory.url.appending(path: "out")
             try await withArchive(bytes) { archive in
                 let read = try ContentsRecorder.read(archive, everyFork(of: archive))

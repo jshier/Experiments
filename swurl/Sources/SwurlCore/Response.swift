@@ -1,0 +1,99 @@
+internal import Bytes
+public import HTTPBytes
+
+/// A response in one piece, its body in memory: what ``Client/response(to:_:atMost:)`` gives.
+public struct Response: Sendable {
+    public var status: HTTPStatus
+    public var version: HTTPVersion
+    /// The head's fields in order, their names as they came. (Those after a chunked body aren't among them.)
+    public var fields: HTTPFieldStore
+    public var body: [UInt8]
+}
+
+public extension Client {
+    /// Requests `url`, and whatever it redirects to if `options` say so, and gives the last response whole.
+    ///
+    /// ```swift
+    /// let answer = try client.response(to: url, atMost: 1 << 20)
+    ///
+    /// var options = TransferOptions()
+    /// options.request.kind = .post
+    /// options.request.body = .bytes(json)
+    /// options.request.headers = [CustomHeader("Content-Type", "application/json")!]
+    /// let created = try client.response(to: url, options, atMost: 1 << 20)
+    /// ```
+    ///
+    /// Any response with a head is one, whatever its status: 404 isn't an error here. One without (HTTP/0.9) always is.
+    ///
+    /// - Parameter maximumBodyByteCount: The largest body that's taken, as it's sent and as it's decoded; ``TransferOptions/maximumBodyByteCount`` holds too if
+    ///   it's less.
+    /// - Throws: ``TransferError``, ``TransferErrorCode/fileSizeExceeded`` for a larger body: never a part of one.
+    func response(to url: HTTPURL, _ options: TransferOptions = TransferOptions(), atMost maximumBodyByteCount: Int) throws(TransferError) -> Response {
+        precondition(maximumBodyByteCount >= 0, "A body can't have fewer than 0 bytes")
+        var gatherer = ResponseGatherer(), info = TransferInfo()
+        try perform(url, options.gathering(atMost: maximumBodyByteCount), handler: &gatherer, info: &info)
+        guard let response = gatherer.takeResponse() else { throw .emptyReply }
+        return response
+    }
+}
+
+extension TransferOptions {
+    /// For a response in one piece.
+    func gathering(atMost maximumBodyByteCount: Int) -> Self {
+        var options = self
+        // (Going past it throws: the reader's rule for `--max-filesize`.)
+        options.maximumBodyByteCount = min(maximumBodyByteCount, self.maximumBodyByteCount)
+        options.wantsHeadText = false
+        options.acceptsHeadless = false
+        return options
+    }
+}
+
+/// Keeps the last response.
+struct ResponseGatherer: ~Copyable {
+    private var head: ResponseHead?
+    private var fields = HTTPFieldStore(), body: [UInt8] = []
+    private var hasInvalidField = false
+    /// What a body's announced size is believed for: the rest of the room is made as it comes.
+    private static let maximumReservedByteCount = 1 << 20
+
+    /// The response, once it's over; `nil` if there was none.
+    mutating func takeResponse() -> Response? {
+        guard let head else { return nil }
+        defer { startOver() }
+        return Response(status: head.status, version: head.version, fields: fields, body: body)
+    }
+
+    private mutating func startOver() {
+        head = nil
+        fields.removeAll()
+        body.removeAll(keepingCapacity: true)
+        hasInvalidField = false
+    }
+}
+
+// (In extensions with their methods: so the compiler warns of one that's misspelt, which a default would hide.)
+extension ResponseGatherer: ResponseHandler {
+    mutating func receiveField(_ field: HTTPFieldView) {
+        do { try fields.append(field) } catch { hasInvalidField = true }
+    }
+
+    mutating func receiveHead(_ head: ResponseHead, bytes _: RawSpan) throws(TransferError) -> BodyDisposition {
+        guard !hasInvalidField else { throw TransferError(.weirdServerReply, "A header field HTTP doesn't allow") }
+        let isInterim = head.status.kind == .informational && head.status != .switchingProtocols
+        guard !isInterim, !head.isFollowed else {
+            startOver()
+            return .discard
+        }
+        self.head = head
+        body.reserveCapacity(min(head.contentLength ?? 0, Self.maximumReservedByteCount))
+        return .deliver
+    }
+
+    mutating func receiveBody(_ bytes: RawSpan) throws(TransferError) { body.append(copying: bytes) }
+}
+
+extension ResponseGatherer: TransferObserver {
+    /// Another request, maybe the same again: what came before was no answer to it.
+    mutating func willSend(_: RawSpan) { startOver() }
+}

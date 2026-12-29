@@ -64,6 +64,15 @@ enum SystemTrust {
     }
 }
 
+extension TLSOptions {
+    /// Whether the server's key is the one pinned, if one is, by what the pin's file says now: a server that sent no certificate has none.
+    func checkPin(_ chain: [[UInt8]]) throws(Connection.CertificateRefusal) {
+        guard pinnedKey.isEmpty || chain.first.map(PinnedKey(text: pinnedKey).matches) ?? false else {
+            throw Connection.CertificateRefusal(reason: TransferError(.pinnedKeyMismatch, "SSL: public key does not match pinned public key"), alert: .badCertificate)
+        }
+    }
+}
+
 /// `--pinnedpubkey`: the server's key must be one of these, whatever is thought of its certificate.
 struct PinnedKey {
     /// `sha256//BASE64[;sha256//BASE64]…`, or the path of a file with the key, PEM or DER.

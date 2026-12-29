@@ -6,7 +6,15 @@ import Testing
 
 /// Expected bodies are curl 8.24.0's, recorded from runs against a scripted server; boundaries are written `#1`, `#2`, in
 /// the order they first come.
-@Suite struct MultipartFormTests {
+///
+/// (A class: its files go with it, when a test ends.)
+@Suite final class MultipartFormTests {
+    private let files: Files
+
+    init() throws { files = try Files() }
+
+    deinit { files.directory.remove() }
+
     /// The files the recorded runs sent, in a folder of their own.
     struct Files {
         let directory: TemporaryDirectory
@@ -59,7 +67,7 @@ import Testing
     }
 
     @Test func fields() throws {
-        let form = try Files().form(["a=1", "b= two ;type=text/plain", "=noname", "e="])
+        let form = try files.form(["a=1", "b= two ;type=text/plain", "=noname", "e="])
         #expect(try Self.text(form.body()) == Self.expected(
             Self.part("Content-Disposition: form-data; name=\"a\"", "", "1"),
             Self.part("Content-Disposition: form-data; name=\"b\"", "Content-Type: text/plain", "", "two"),
@@ -72,8 +80,7 @@ import Testing
         #expect(form.warnings.isEmpty)
     }
 
-    @Test func files() throws {
-        let files = try Files()
+    @Test func filesAreSent() throws {
         let form = try files.form(["f=@DIR/f.txt", "g=@DIR/pic.PNG", "h=@DIR/odd\"na\\me.bin", "z=@DIR/zero.dat", "d=<DIR/f.txt", "i=<DIR/p.html"])
         let body = try form.body()
         #expect(body.byteCount == 888)
@@ -89,7 +96,6 @@ import Testing
     }
 
     @Test func severalFilesAreAGroup() throws {
-        let files = try Files()
         #expect(try Self.text(files.form(["m=@DIR/f.txt , DIR/pic.PNG;type=image/x-p;filename=q.png"]).body()) == """
         multipart/form-data; boundary=#1
 
@@ -115,7 +121,6 @@ import Testing
     }
 
     @Test func groupsHoldParts() throws {
-        let files = try Files()
         #expect(try Self.text(files.form(["a=(;type=multipart/alternative", "x=1", "y=@DIR/f.txt", "=)", "z=2"]).body()) == """
         multipart/form-data; boundary=#1
 
@@ -144,7 +149,6 @@ import Testing
     }
 
     @Test func quotesAndEscapes() throws {
-        let files = try Files()
         #expect(try Self.text(files.form([
             "q=@\"DIR/f.txt\";filename=\"a\\\"b\\\\c;d\"", "n\"a\nme=v;filename=x.gif",
             "s=\"quo;ted\" ;type=text/html; charset=utf-8 ;filename=y",
@@ -163,7 +167,6 @@ import Testing
     }
 
     @Test func headers() throws {
-        let files = try Files()
         #expect(try Self.text(files.form([
             "x=1;headers=\"X-A: b; c\";headers=@DIR/hdrs;encoder=8bit", "y=2;headers=Content-Type: foo/bar",
             "w=3;headers=Content-Disposition: custom",
@@ -175,7 +178,6 @@ import Testing
     }
 
     @Test func typesAndTheirEnds() throws {
-        let files = try Files()
         #expect(try Self.text(files.form([
             "a=@DIR/f.txt;filename=", "b=x;type=", "d=@DIR/p.html;type=text/plain;filename=k;type=a/b;x=y", "e=<DIR/f.txt;type=text/plain",
             "g=1;filename=n.txt", "h=1;foo=bar;type=a/b c",
@@ -190,7 +192,7 @@ import Testing
     }
 
     @Test func literalFieldsAreTakenWhole() throws {
-        let form = try Files().form(["a=@f.txt;type=x/y", "=)", "b=\"q\"; "], isLiteral: true)
+        let form = try files.form(["a=@f.txt;type=x/y", "=)", "b=\"q\"; "], isLiteral: true)
         #expect(try Self.text(form.body()) == Self.expected(
             Self.part("Content-Disposition: form-data; name=\"a\"", "", "@f.txt;type=x/y"),
             Self.part("Content-Disposition: form-data", "", ")"),
@@ -199,7 +201,7 @@ import Testing
     }
 
     @Test func theUsersTypeDecidesTheDisposition() throws {
-        let form = try Files().form(["a=1"])
+        let form = try files.form(["a=1"])
         #expect(try Self.text(form.body(contentType: Array("multipart/related".utf8)))
             == "multipart/related; boundary=#1\n\n--#1\nContent-Disposition: attachment; name=\"a\"\n\n1\n--#1--\n")
         #expect(try Self.text(form.body(contentType: Array("Multipart/Form-Data; x=y".utf8)))
@@ -207,7 +209,7 @@ import Testing
     }
 
     @Test func warningsAreCurls() throws {
-        let form = try Files().form(["a=1;foo=bar;type=a/b c", "b=\"q\"junk", "c=<DIR/f.txt;filename=no", "d=(;encoder=8bit"])
+        let form = try files.form(["a=1;foo=bar;type=a/b c", "b=\"q\"junk", "c=<DIR/f.txt;filename=no", "d=(;encoder=8bit"])
         #expect(form.warnings.map { String(decoding: $0, as: UTF8.self) } == [
             "skip unknown form field: foo=bar", "garbage at end of field specification:  c", "Trailing data after quoted form parameter",
             "Field filename not allowed here: no", "Field encoder not allowed here: 8bit",
@@ -215,7 +217,6 @@ import Testing
     }
 
     @Test func failuresHaveCurlsExitCodes() throws {
-        let files = try Files()
         for argument in ["noequals", "", "=)"] {
             let error = #expect(throws: TransferError.self) { _ = try files.form([argument]) }
             #expect(error?.code == .failedInitialization)
@@ -234,20 +235,19 @@ import Testing
     }
 
     @Test func aStreamHasNoSize() throws {
-        let body = try Files().form(["a=@/dev/null;filename=x"]).body()
+        let body = try files.form(["a=@/dev/null;filename=x"]).body()
         #expect(body.byteCount == nil)
         #expect(body.segments.contains(.stream(path: Array("/dev/null".utf8))))
     }
 
     @Test func boundariesDiffer() throws {
-        let form = try Files().form(["a=1"])
+        let form = try files.form(["a=1"])
         let types = try Set((0..<100).map { _ in try form.body().contentType })
         #expect(types.count == 100)
         #expect(types.allSatisfy { $0.count == "multipart/form-data; boundary=".utf8.count + 46 })
     }
 
     @Test func everyCutAndByteStaysInItsPart() throws {
-        let files = try Files()
         let argument = Array("n=\"v\\\"\";type=a/b; c=d;filename=\"x\\\\y\";headers=\"X: 1\";encoder=binary;other".utf8)
         for count in 2...argument.count {
             var form = MultipartForm()

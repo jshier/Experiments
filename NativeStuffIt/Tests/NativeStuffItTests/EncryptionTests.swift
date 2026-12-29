@@ -112,6 +112,7 @@ struct EncryptionSampleTests {
         let resourceStart = 128 + (u32(83) + 127) / 128 * 128
         let resource = [UInt8](copying: bytes.extracting(resourceStart..<(resourceStart + u32(87))))
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let copy = directory.url.appending(path: "copy.sit")
         try FileManager.default.copyItem(at: StuffItSamples.directory.appending(path: "ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.password.sit"), to: copy)
         try ExtendedAttributes.set("com.apple.ResourceFork", to: resource, onItemAt: copy.path(percentEncoded: false))
@@ -124,6 +125,7 @@ struct EncryptionSampleTests {
     /// Extraction with the password writes the same tree as the unencrypted archive made from the same files.
     @Test func extractsLikeTheUnencrypted() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         for (name, password) in [
             ("/ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.password.sit.bin", "password"),
             ("/ssokolow-stuffit-test-files/testfile.stuffit45_dlx.mac9.sit.bin", nil),
@@ -222,6 +224,7 @@ enum ClassicEncryptor {
         item.dataPacked = try ClassicEncryptor.packedFork(plain, padding: padding, password: password, masterKey: masterKey)
         item.dataPadding = UInt8(padding)
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let url = directory.url.appending(path: "encrypted.sit")
         try Data(ClassicWriter.archive([item])).write(to: url)
         let path = FilePath(url.path(percentEncoded: false))

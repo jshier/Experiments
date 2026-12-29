@@ -51,7 +51,7 @@ serves TCP and QUIC.
 - **An `https://` proxy is TLS in TLS** (`SecureProxy`): the proxy's session is kept beside the connection's own, and the origin's records go through it. Its options are
   its own (`Route.proxyTLS`): `-k`, `-E`, and `--cacert` say nothing about the proxy, whose own are `--proxy-insecure` and so on. Whoever waits for the
   socket asks first whether the outer session still holds bytes, which `poll` can't see.
-- **Revocation lists are read with the roots and kept with them** (BytesTLS' `RevocationLists`); a list's entries are read in place for each question, without an index: one pass over a million of them is cheaper
+- **Revocation lists are read with the roots and kept with them** (BytesTLS' `RevocationLists`), until the file is another or has changed; a list's entries are read in place for each question, without an index: one pass over a million of them is cheaper
   than checking the list's signature, which has to come first. `TLSOptions.revocationFile` and `asksStatus` are part of the route, so connections and sessions aren't shared across them. A certificate is
   asked about in curl's order: path, lists, dates, host, status (`--cert-status`), pin.
 - **`--proxy-http2` is a third layer between those two** (`ProxyTunnel`): the server's bytes are DATA on one stream of the proxy's HTTP/2, one tunnel to a connection, as in curl. It stands in for `recv` and
@@ -89,6 +89,21 @@ serves TCP and QUIC.
   `HTTP2State` as the blocking client's. Only making a connection blocks (names, handshakes, certificates), so helper threads do that (`ConnectionMaker`) and wake the loop by `EVFILT_USER`,
   registered when the queue is made: added later, a wake-up before it was lost. Transfers to one HTTP/2 server share a connection up to its limit of streams. curl waits for the first
   transfer to learn whether a server has HTTP/2 even without TLS; swurl doesn't, and remembers which servers have only HTTP/1.1.
+- **Who waits for a full host is looked at when that host has a place** (`ParallelClient.didFreePlace`), one of each group alike, not every turn: 10,000 that wait cost nothing. For a client that
+  lives long `ParallelLimits` also bounds the connections being made, the idle ones and their age, and the routes remembered as unshared; `-Z` sets none of them.
+- **Holding a server back** (`ParallelTransfer.holdBack`, `ParallelClient.goOn(with:)`; `ParallelLimits.bodyWindow`): over HTTP/1.1 the socket isn't read; an HTTP/2 stream's window opens with
+  what's consumed (`HTTP2ClientOptions.opensWindowsOnArrival` false), the connection's with what arrives; QUIC keeps the bytes in its ring, and its connection has room for twice 101 streams' windows, because
+  credit is given again only once half of it is consumed: 99 that stand still and one that's read must not reach that. What's kept is a window and one receive (256 KB at most).
+- **`AsyncClient` is that loop on a thread of its own** (`AsyncClientLoop`, a `ParallelSupply`), for tasks. They leave commands in a mailbox (`AsyncClientMailbox`), whose first wakes the queue
+  with the lock held, so the queue is still there; the loop says `ParallelNext.wait` when it has none, and is asked again when it's woken (`didWake`). What a task and the loop share is one
+  `AsyncRequest`, the commands' argument and the transfer's handler: it's in no table, so nothing can be named after it's gone. Tasks are woken together once the loop has nothing left to do (`willWait`).
+  The thread has the loop, not the client: the client's `deinit` leaves *stop*.
+- **A cancelled request ends where it is** (`ParallelClient.cancel`): it's taken from whatever list it waits in, its stream is reset, or its connection closed; a response that's all there stands,
+  but nothing follows it. A connection being made that nobody else waits for is aborted (`HandshakeAbort`), and doesn't count for its host any more, though its thread does until it's done: `getaddrinfo` can't be ended.
+- **A streamed body is kept as it was sent, and decoded by its reader** (`ResponseBody`): a receive of zstd can be gigabytes. The loop adds what comes to the request's buffer; once a quarter of
+  `bodyBufferSize` is there unread it holds the server back, and the reader, who exchanges his buffer for that one, says when to go on. So neither allocates for a piece. Transfers held back count
+  neither for `maximumCount` nor, over HTTP/1.1, for their host's connections, and nobody waits for a stream on a QUIC connection where all are (`ParallelClient.didHoldBack`): what they'd keep from
+  starting may be what their readers wait for. `maximumPausedCount` bounds them instead, asked when a head comes: a body that's held back later than that isn't refused.
 - **`-Z` over HTTP/3** (`ParallelHTTP3`) has up to 100 streams on a QUIC connection. A turn of the loop reads datagrams, hands out events, settles what ended, starts new
   requests, and only then sends once: acknowledgements leave with the requests. Each connection has a time it wants to be woken at (`wakeTime`: losses, pacing, idling) besides its
   socket, and while bodies stream the socket wakes the loop only once a batch is there (`NOTE_LOWAT`). Requests past the server's MAX_STREAMS wait for the connection, or for
@@ -98,8 +113,25 @@ serves TCP and QUIC.
   only change what differs. The command reads its own options, slow wrappers of the parser's, once for all transfers (`Session.Manners`).
 - **Large `~Copyable` structures say `StaysInPlace`** (Bytes): Swift 6.4 calls a nonmutating method on a structure it could load with a copy of all of it, 7 KB for a QUIC connection, for
   every packet. A stored existential makes it address-only. (LESSONS.md, 2026-12-24.)
+- **What connections leave for others is a `ConnectionContext`'s**: sessions and address tokens (`SessionStore`), roots and lists with the chains they vouched for (`SharedTrust`), client certificates with
+  their keys. A `Client` has one of its own; WebSockets and WebTransport have the process's (`.shared`) unless their options name another. Connections themselves, and their numbers, are each client's. The process's
+  keeps nothing that proves who the client is: no key, and no session of a route with a client certificate or a proxy's credentials (`Route.hasSecrets`), as a session is as good as those. It does make connections to
+  one server linkable by it. What's made from files is made once, outside the common lock, for up to 8 sets each (`FileTable`), and again once one of its files is another, by its change time too (`FileIO.Version`), or a pipe is gone or replaced: a `stat` a file and connection (some 26,000
+  instructions; twice that for `/etc/ssl/cert.pem`, behind a link), so a `--capath` of 140 roots costs a resumed connection 3.6 M, against 25 M for reading them again.
+- **A QUIC connection's socket is the next one's** (`SocketStore`, a `ConnectionContext`'s): making, connecting, and closing one takes most of a short connection's time (`RESULTS.md`, "A socket kept for the next connection"). One that ended well hands its own
+  over in `Connection.deinit`, the last that has it, and `QUICAttempt` asks for it: after a whole handshake, ended by this side (or by the server without an error, or once it was told that the session is over, as quinn's does), with no error of the socket's and the goodbye sent (`QUICSession.leavesSocket`). Whoever gives a connection up for another
+  reason (no answer in time, cancelled, a failed exchange) clears `Connection.socketKeeper`, and it's closed. At most 4, for the same route, address, and traffic class, for 5 s by the context's clock: nothing runs by itself, so an old one is closed when
+  the context next makes a secure connection. A port links connections as sessions do, for those on the way too, so whoever keeps no sessions (`TLSOptions.keepsSessions`) has a socket for each, and names have one in common only if they have sessions in common.
+  - Our connection ID is empty, so the port pair is all that says whose a datagram is. What the old server still says doesn't open with the new keys. A socket with anything in it, or an error, isn't used: the server may not know that the old connection is over.
+  - Somebody on the way, or a server that goes by addresses, may take the new connection for the old one: without an answer for 150 ms (`ProtocolRace.keptSocketPatience`; twice the earlier connection's round trip, if that's longer), or on an error before one, the address is tried on a new socket beside the
+    kept one, with the next session or none, since each is used once. TCP's wait begins only then, or it would win against a server that's there. Early data always goes from a new socket: whether it got there couldn't be told.
+  - **A socket that an `EventQueue` has watched isn't kept** (`-Z`, `AsyncClient`): `forget` leaves the kernel's registration to the close, and would wake the loop for the socket's next owner. `SocketReadiness.end()` takes its own back.
 - **TLS sessions are resumed by `Route`** (`SessionStore`): all that makes a connection usable for another request makes a ticket usable for another connection, so one from a
-  connection made with `-k` is no use to one without. A ticket is offered once. The store is the client's, in memory, and shared by `-Z`'s threads; QUIC's address tokens are kept beside.
+  connection made with `-k` is no use to one without. A ticket is offered once. The store is in memory, and shared by `-Z`'s threads; QUIC's address tokens are kept beside.
+  Nobody asks about a certificate again on a resumed connection, so the chain a ticket was given with is judged before it's offered, or early data goes with it, by the roots, lists, and pinned key of now (`ConnectionContext.isTrusted`; a pin may be a file, and counts with `-k` too):
+  if it fails, or can't be judged, there's a whole handshake, which says why. With a client certificate the ticket goes only with the very one it was got with, not another in the same file.
+  A chain that's refused takes the route's other tickets with it that have the same one, and a connection judges no second one: neither that nor macOS's answer can be interrupted, so the caller's deadline is
+  looked at after it, in the handshake. Tickets with more than 64 KB of certificates aren't kept. An address token goes by the same rules as tickets do (once, seven days, the same client certificate).
 - **Early data waits for its request** (`EarlyData`, `Connection.isDeferred`): a handshake that may take some isn't begun until there's a head to send with it. The server refusing it means the
   same bytes again on the same connection; a 425, again on this or another. It's sent on another connection only when the server shows it couldn't read it (an older
   version, an alert): one that only hangs up may have acted on it.
@@ -126,7 +158,7 @@ serves TCP and QUIC.
 - **Files kept for the user are written when they'd change** (`KeptFile`; `-c`, `--hsts`, `--alt-svc`): after each transfer, as curl does, so that a command cut short has kept what it learned, but only if the store changed, a cookie in the file expired, or someone else touched the
   file. What isn't a regular file is written each time.
 - **A head over HTTP/2 or HTTP/3 is written out as text only for who shows it** (`TransferOptions.wantsHeadText`). Its size is counted without.
-- **Certificates are checked side by side** (`SharedTrust`): the lock covers reading the roots; each check has a copy of the verifier, whose arrays are shared.
+- **Certificates are checked side by side** (`SharedTrust`): only those who need the same roots wait while they're read; each check has a copy of the verifier, whose arrays are shared.
 - **A chain found good isn't checked again for five minutes** (`AcceptedChains`), for the same host, if each byte of it is the same and the time is still within every certificate's of the path. The verifier and what it accepted are one thing (`TrustedRoots.Judge`), handed out together,
   so other roots never see it. Not remembered: refusals, what macOS vouched for (`SystemTrust`), anything with revocation lists, which have times of their own. Looked at every time: that the server has the key (CertificateVerify), a pinned key, `--cert-status`. It's for connections
   without a ticket: after the first, those are resumed and have no certificates at all.
@@ -152,6 +184,15 @@ and no time that shows, so there's no module of their own.
 - **Over HTTP/3 a server is answered whether or not anybody receives** (`lookLater`): 10 ms after a message was taken, or something came that nobody waits for, the shared thread looks, a hundred times a second at most and never while nothing comes. The blocking client answers only
   while it's called.
 - **Tasks do the work themselves** (`AsyncWebSocket`): whoever sends frames and sends under a lock, and returns; whoever receives reads and parses. One thread for the process (`SocketReadiness`, BytesSockets) waits for all sockets.
+- **A body that's made on the way** (`BodySource`; `AsyncBody` for tasks) is one transfer's, over all its requests: its `SuppliedBody` attaches the source before the first request, checks what it
+  promises, starts it over (`rewind`) only if something was read, and says `didEnd` once, whatever became of the transfer, one that was never made of an `AsyncClient`'s request included (`AsyncRequest.refuse`): as soon as an answer comes that asks for nothing again, so that whoever
+  writes doesn't wait for one that nobody has read. The last bytes of a known size are held back until the source has said that they are: with them the server has a whole request. Too few, too many,
+  or a failure end the connection (HTTP/1.1) or the stream, never a body that looks whole; the source's own error is `TransferError.underlying`. A source with nothing for now wakes the thread
+  that sends (`BodyWaker`): `ParallelClient`'s through its queue (`BodyWakes`, closed before that goes), `Client`'s through a queue of the body's own, which it can wait for along with the socket.
+  Without a size it's sent without `Expect`: small ones would wait a second for nothing.
+- **Siblings say things alike**, blocking and for tasks, WebSockets and WebTransport: time that's over is thrown (`.timedOut`), and leaves a connection usable; `close(until:)` gives the peer five seconds unless told otherwise
+  (`Deadline.closing`); a ping's time is `roundTrip`, in the loop `roundTrip(for:)`; calls take a `Deadline`, their options a `Duration`, where `nil` is never.
+- **WebTransport has no way through a proxy**, so there's no session with a URL that `TransferOptions.proxies` leads through one: it isn't passed by unasked.
 - **In `AsyncWebTransport` a turn belongs to who's there**: the shared thread takes it if the lock is free, or else leaves word (`isTurnDue`) for who has the lock, who takes it on letting go; when much comes the session's own task goes on (`isDriving`). That saves the hop to a
   task for each arrival: 22 → 17 µs of CPU for a trip.
 - **Waits are for "something has happened since"** (`turnCount`), not for a condition: events come once, and another task may use up what one was told of. Whoever finds nothing notes the count, with the lock, and only sleeps if it's still that.
@@ -162,11 +203,13 @@ and no time that shows, so there's no module of their own.
 - **Sends made within 25 µs of each other go together** (`flushSoon`): the first leaves at once, the next with the shared thread's turn.
 - **Memory is there while bytes are**: a connection's buffers (TLS' two, the message's, the datagrams') may have none at any time they're empty, and whatever fills one makes room first (`ConnectionMemory.swift`), since receiving into no room reads as the end.
   A loop lends one set to whoever's turn it is (`SpareBuffers`, Bytes), and so does `Client` between connections it keeps; a connection alone gives a handshake's buffers up at once, so that the next handshake has them, and the rest after five seconds (`rest(at:)`,
-  `QUICSession.restingTime`). Looking whether there's something to send must not take memory again: a connection at rest would never be at rest (it was woken without a pause, a whole core for each). `./footprint` measures each kind against `footprint.tsv`.
+  `QUICSession.restingTime`). Looking whether there's something to send must not take memory again: a connection at rest would never be at rest (it was woken without a pause, a whole core for each). `./footprint` measures each kind against `footprint.tsv`, and with `--work` what a
+  message costs in instructions against `work.tsv`, which holds for the machine and macOS it names.
 - **A loop lends DEFLATE's coders too** (`WebSocketDeflateCoders`), to peers that agreed to begin each message anew: an encoder for one call, a decoder from a message's first frame to its last, given back before the handler has the message. With history a peer keeps
-  its own two, 66 KB: a server for many should offer `.withoutHistory`.
+  its own two, 66 KB: a server for many should offer `.withoutHistory`. A broadcast (`sendToAll`) is compressed once for all that agreed on the same without history (`WebSocketDeflate.Sending` is the key), and kept apart from where each message is made: any
+  peer with history writes there in the middle of it. That it didn't get smaller is remembered too.
 - **A loop's peers have a budget together** (`WebSocketBudget`, a sixteenth of the machine's memory for all loops of a process): over it, those that hold the most go, and of several loops only one that holds more than its share of the budget looks for them, among
-  its own. Only peers with more than 64 KB are counted. A message that isn't whole has ten minutes (`messageTimeout`), and the connection says
+  its own. Only peers with more than 64 KB are counted, by the memory they really take (`ByteBuffer.heldByteCount`): a frame that's only announced has room, whose pages come with its bytes. A message that isn't whole has ten minutes (`messageTimeout`), and the connection says
   whether there's one, as its first frame may leave nothing in any buffer; one that has been given owes nothing, whatever memory it leaves. Peers are in chunks that never move (`WebSocketPeers`).
 - **A handshake runs on a thread of its own for tasks** (`connectOnThread`), since it's the blocking client's; cancelling shuts its socket down (`HandshakeAbort`), and wakes a connect that polls, TCP's or QUIC's, through the pipe it makes when first polled. Only looking up a name can't be cut short: `getaddrinfo` can't be.
 
@@ -204,6 +247,8 @@ and no time that shows, so there's no module of their own.
 - `SecureParityTests` also runs its lines through an `https://` proxy, and asks for names over HTTPS (`Tests/Servers/secure-proxy`, brew's nginx).
 - `SecureParityTests`, `HTTP3FallbackTests`, `LiveTests`, `UploadTests`: against a running Firewalk, and over HTTP/3 a Caddy in front of it (`mise run test` starts both).
 - `ProtocolRaceTests`: who wins between QUIC and TCP, and when, by an invented clock.
+- `KeptSocketTests`: which sockets are kept and which aren't. Connections from one port go through `QUICFront`, which tells them apart by their IDs, as servers do: `ScriptedQUICServer` goes by the port. So do other tests that make connections one after
+  another in one context.
 - WebSockets: `WebSocketPeersTests` (scripted peers), `AsyncWebSocketTests` (Firewalk's; over HTTP/2 through the Caddy, with `GODEBUG=http2xconnect=1`), `HTTP3WebSocketTests` (scripted, and hyperium's `h3`: `../WebSocketComparison/HTTP3`, its port in
   `SWURL_HTTP3_WEBSOCKET_PORT`; `mise run test` doesn't start that one). Autobahn's suite is `../WebSocketComparison/conformance`.
 - WebTransport: `WebTransportTests` and `AsyncWebTransportTests`, on `ScriptedQUICServer`; real servers are in `../WebTransportComparison`.

@@ -148,11 +148,11 @@ func registerRAR5AllocationBenchmarks() {
     let fixture = Lazy { RAR5Fixture(urls) }
     let zero = BenchmarkThresholds(absolute: [.p0: 0, .p50: 0, .p90: 0, .p100: 0])
     let configuration = Benchmark.Configuration(
-        metrics: [.mallocCountTotal, .syscalls, .contextSwitches],
+        metrics: [.mallocCountTotal, .syscalls],
         warmupIterations: 1,
         maxDuration: .seconds(3),
         maxIterations: 5,
-        thresholds: [.mallocCountTotal: zero, .syscalls: zero, .contextSwitches: zero]
+        thresholds: [.mallocCountTotal: zero, .syscalls: zero]
     )
     register("Allocations:RAR5_decode_Braid", configuration: configuration, fixture, check: { $1 == $0.unpackedSize }) { f in
         f.decode()

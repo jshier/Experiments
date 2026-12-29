@@ -43,6 +43,8 @@ struct Workplace {
         directory = try TemporaryDirectory()
     }
 
+    func remove() { directory.remove() }
+
     func path(_ name: String) -> FilePath {
         FilePath(directory.url.appending(path: name).path(percentEncoded: false))
     }

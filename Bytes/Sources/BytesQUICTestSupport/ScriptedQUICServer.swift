@@ -67,6 +67,9 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         /// How many streams that go one way the client may open.
         public var unidirectionalStreamCount: UInt64?
 
+        /// The bytes of a certificate after its own; `nil` for a small one.
+        public var otherCertificateByteCount: Int?
+
         public enum EarlyData: Sendable { case taken, refused, forgotten }
 
         public init() {}
@@ -79,6 +82,8 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         public var isRequestComplete = false
         /// The code of its CONNECTION_CLOSE.
         public var closeCode: UInt64?
+        /// The token of each Initial packet.
+        public var initialTokens: [[UInt8]] = []
         /// How many 0-RTT packets came.
         public var earlyPacketCount = 0
         /// All it sent, by stream, and its datagrams.
@@ -96,14 +101,38 @@ public final class ScriptedQUICServer: @unchecked Sendable {
 
     public struct Failure: Error { public var call: String, code: Int32 }
 
-    public let port: UInt16
+    public var port: UInt16 { loop.port }
+    private let loop: Loop
+    private var isStopped = false
+
+    /// Starts answering. The codes in ``Step`` are HTTP/3's, less the 0x100 they all start from.
+    public init(_ scripts: [[Step]], options: Options = Options()) throws { loop = try Loop(scripts, options: options) }
+
+    /// (One that nobody stops ends with its test, too: it would go on sending to clients that are gone, whose ports may be others' by then.)
+    deinit { if !isStopped { _ = loop.stop() } }
+
+    /// Ends the server, and gives what each connection was asked. The clients must be gone.
+    public func stop() -> [Connection] {
+        isStopped = true
+        return loop.stop()
+    }
+}
+
+/// What a server's thread has.
+private final class Loop: @unchecked Sendable {
+    typealias Connection = ScriptedQUICServer.Connection
+    typealias Failure = ScriptedQUICServer.Failure
+    typealias Options = ScriptedQUICServer.Options
+    typealias Step = ScriptedQUICServer.Step
+
+    let port: UInt16
     private let descriptor: Int32
     private let wake: (read: Int32, write: Int32)
     private let options: Options
     private let scripts: [[Step]]
     private var thread: pthread_t?
     /// The thread's, and after it has ended ``stop()``'s.
-    private var peers: [Peer] = []
+    private var peers: [Peer] = [], isDead = false
 
     private final class Peer {
         let server: QUICTestServer
@@ -153,6 +182,8 @@ public final class ScriptedQUICServer: @unchecked Sendable {
                 case .giveTicket:
                     var ticket = TestServer.Ticket()
                     ticket.earlyData = .max
+                    // (Each client's has a name of its own: it's known again by that.)
+                    ticket.ticket += [UInt8(truncatingIfNeeded: address.sin_port >> 8), UInt8(truncatingIfNeeded: address.sin_port)]
                     session = server.give(ticket)
                 }
                 steps.removeFirst()
@@ -172,8 +203,7 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         }
     }
 
-    /// Starts answering. The codes in ``Step`` are HTTP/3's, less the 0x100 they all start from.
-    public init(_ scripts: [[Step]], options: Options = Options()) throws {
+    init(_ scripts: [[Step]], options: Options) throws {
         self.scripts = scripts
         self.options = options
         let descriptor = socket(AF_INET, SOCK_DGRAM, 0)
@@ -181,6 +211,8 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         guard descriptor >= 0 else { throw Failure(call: "socket", code: errno) }
         var size: Int32 = 4 << 20
         setsockopt(descriptor, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+        var on: Int32 = 1
+        setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         var name = sockaddr_in()
         var length = socklen_t(MemoryLayout<sockaddr_in>.size)
         name.sin_len = UInt8(length)
@@ -195,14 +227,13 @@ public final class ScriptedQUICServer: @unchecked Sendable {
         guard pipe(&ends) == 0 else { throw Failure(call: "pipe", code: errno) }
         wake = (ends[0], ends[1])
         let code = pthread_create(&thread, nil, { context in
-            Unmanaged<ScriptedQUICServer>.fromOpaque(context).takeRetainedValue().run()
+            Unmanaged<Loop>.fromOpaque(context).takeRetainedValue().run()
             return nil
         }, Unmanaged.passRetained(self).toOpaque())
         guard code == 0 else { throw Failure(call: "pthread_create", code: code) }
     }
 
-    /// Ends the server, and gives what each connection was asked. The clients must be gone.
-    public func stop() -> [Connection] {
+    func stop() -> [Connection] {
         sendLast()
         Darwin.close(wake.write)
         pthread_join(thread!, nil)
@@ -214,6 +245,7 @@ public final class ScriptedQUICServer: @unchecked Sendable {
             connection.streams = peer.server.streams.mapValues {
                 Connection.Stream(received: $0.received, isComplete: $0.isComplete, resetCode: $0.resetCode, reliableSize: $0.reliableSize, stopCode: $0.stopCode)
             }
+            connection.initialTokens = peer.server.initialTokens
             connection.datagrams = peer.server.receivedDatagrams
             connection.violations = peer.server.violations
             return connection
@@ -247,9 +279,10 @@ public final class ScriptedQUICServer: @unchecked Sendable {
             var isLast = receive()
             if entries[1].revents != 0 {
                 // What the clients said last may still be on its way (``sendLast()``; a second is for one that was lost).
-                while !isLast, poll(&entries, 1, 1000) > 0 { isLast = receive() }
+                while !isLast, !isDead, poll(&entries, 1, 1000) > 0 { isLast = receive() }
                 return
             }
+            if isDead { return }
             for peer in peers where !peer.hasVanished {
                 peer.advance()
                 if let timeout = peer.server.nextTimeout, timeout <= Self.now() { peer.server.timeout(now: Self.now()) }
@@ -269,10 +302,16 @@ public final class ScriptedQUICServer: @unchecked Sendable {
             let count = withUnsafeMutablePointer(to: &from) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(descriptor, &buffer, buffer.count, MSG_DONTWAIT, $0, &length) }
             }
-            guard count > 0 else { return false }
+            guard count > 0 else {
+                // (Short of memory for the network, the kernel gives up sockets: `poll` says for ever that there's news, and there's only an error.)
+                isDead = count < 0 && errno != EAGAIN && errno != EINTR
+                return false
+            }
             // (No packet is that short.)
             if count == 1 { return true }
             let known = peers.first { $0.address.sin_port == from.sin_port }
+            // (A connection starts with a whole Initial packet. Anything else is for whoever had this port before.)
+            guard known != nil || count >= 1200 && buffer[0] & 0xC0 == 0xC0 else { continue }
             let peer = known ?? Peer(from, serverOptions(), peers.count < scripts.count ? scripts[peers.count] : [])
             if known == nil { peers.append(peer) }
             guard !peer.hasVanished else { continue }
@@ -286,6 +325,7 @@ public final class ScriptedQUICServer: @unchecked Sendable {
     private func serverOptions() -> QUICTestServer.Options {
         var result = QUICTestServer.Options()
         result.tls.applicationProtocol = options.applicationProtocol
+        if let count = options.otherCertificateByteCount { result.tls.otherCertificates = [[UInt8](repeating: 0x30, count: count)] }
         if options.earlyData != .forgotten { result.tls.sessions = peers.compactMap(\.session) }
         result.acceptsEarlyData = options.earlyData == .taken
         let options = options, window = peers.isEmpty ? options.streamWindow : options.laterStreamWindow ?? options.streamWindow

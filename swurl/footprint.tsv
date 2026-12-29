@@ -10,8 +10,8 @@ blocking	after 1 MB	2150
 tasks	idle	22
 tasks	held at rest	5
 tasks	held after 1 MB	5
-webtransport	idle	130
-webtransport	a tenth after 256 KB	215
+webtransport	idle	105
+webtransport	a tenth after 256 KB	180
 loop-tls	idle	12
 loop-tls	after 1 MB	100
 blocking-tls	idle	66

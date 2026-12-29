@@ -37,6 +37,24 @@ public struct CustomHeader: Sendable {
         hasBlankBeforeColon = nameByteCount < separator
     }
 
+    /// A header of a name and a value, sent instead of swurl's own field of that name; without a value too, if it's empty.
+    ///
+    /// ```swift
+    /// options.request.headers = [CustomHeader("Accept", "application/json")!]
+    /// ```
+    ///
+    /// `nil` for a name that isn't a token, and for a value with control characters but tabs, or with blanks at an end: nothing that could be another
+    /// header, or another request.
+    public init?(_ name: String, _ value: String) {
+        let name = [UInt8](name.utf8), value = [UInt8](value.utf8)
+        guard !name.isEmpty, !name.span.bytes.containsByte(where: HTTPCharacters.nonToken),
+              HTTPFieldSectionValidator.isValidValue(value.span.bytes), !value.span.bytes.containsByte(where: HTTPCharacters.fieldValueStop) else { return nil }
+        // (As `-H` says it: `Name:` alone would remove swurl's own.)
+        kind = value.isEmpty ? .empty : .field
+        line = value.isEmpty ? name + ";".utf8 : name + ": ".utf8 + value
+        nameByteCount = name.count
+    }
+
     /// Writes the line as it's sent, with its end.
     func append(to head: inout [UInt8]) {
         if kind == .empty {
@@ -72,6 +90,9 @@ public enum RequestBody: Sendable {
     case stream(descriptor: Int32)
     /// A form (`-F`): text and files.
     case multipart(MultipartBody)
+    /// Bytes that are made on the way, by the caller's own code (``AsyncBody`` for those that tasks write). Of a size that's known the server is told, and any
+    /// other is an error; without one the body is chunked.
+    case source(any BodySource, byteCount: Int?)
 
     /// Its size, or `nil` when unknown.
     public var byteCount: Int? {
@@ -81,6 +102,7 @@ public enum RequestBody: Sendable {
         case let .file(_, _, count): count
         case .stream: nil
         case let .multipart(form): form.byteCount
+        case let .source(_, byteCount): byteCount.map { Swift.max($0, 0) }
         }
     }
 }
@@ -127,8 +149,8 @@ public struct RequestOptions: Sendable {
     public var condition: [UInt8] = []
     /// `--request-target`: sent instead of the URL's path and query.
     public var target: [UInt8]?
-    /// `--expect100-timeout`, in nanoseconds.
-    public var expectTimeout: UInt64 = 1_000_000_000
+    /// `--expect100-timeout`: how long the server is waited for before the body goes out all the same; `nil` for as long as it takes.
+    public var expectTimeout: Duration? = .seconds(1)
 
     public init() {}
 

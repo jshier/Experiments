@@ -108,6 +108,39 @@ import Testing
         #expect(harness.connection.hasOutput == false)
     }
 
+    /// So does an ordinary response's, if it's asked to, by a window of its own.
+    @Test func responsesWindowFollowsTheReader() throws {
+        var options = HTTP2ClientOptions()
+        (options.opensWindowsOnArrival, options.streamWindowSize, options.tunnelWindowSize) = (false, 2_000, 1_000)
+        var harness = ClientHarness(options: options)
+        harness.receive(Self.allowed)
+        let first = try harness.request(), second = try harness.request(), tunnel = try Self.open(&harness), third = try harness.request()
+        harness.receive(Server.headers(1, [":status": "200"]) + Server.headers(3, [":status": "200", "content-length": "1500"]) + Server.headers(5, [":status": "200"])
+            + Server.headers(7, [":status": "200", "content-length": "3000"]))
+        harness.flush()
+        harness.sent.removeAll()
+        harness.receive(Server.data(1, String(repeating: "a", count: 2_000)) + Server.data(3, String(repeating: "b", count: 1_100))
+            + Server.data(5, String(repeating: "c", count: 1_000)) + Server.data(7, String(repeating: "d", count: 2_000)))
+        #expect(harness.sent.isEmpty)
+        harness.connection.didConsume(999, on: first)
+        harness.connection.didConsume(499, on: tunnel)
+        harness.connection.didConsume(999, on: third)
+        // (What's left of its window covers the rest of it.)
+        harness.connection.didConsume(1_100, on: second)
+        harness.flush()
+        #expect(harness.sent.isEmpty)
+        harness.connection.didConsume(1, on: first)
+        harness.connection.didConsume(1, on: tunnel)
+        harness.connection.didConsume(1, on: third)
+        harness.flush()
+        #expect(try ClientHarness.frames(harness.sent) == ["WINDOW_UPDATE 1 1000", "WINDOW_UPDATE 5 500", "WINDOW_UPDATE 7 1000"])
+        // More than there's room for ends the stream that got it, and no other.
+        harness.receive(Server.data(1, String(repeating: "a", count: 1_001)) + Server.data(3, end: true, String(repeating: "b", count: 400))
+            + Server.data(7, end: true, String(repeating: "d", count: 1_000)))
+        harness.endData()
+        #expect(harness.log.contains("1 reset frame FLOW_CONTROL_ERROR") && harness.log.contains("3 end") && harness.log.last == "7 end")
+    }
+
     /// What's read of an ordinary response isn't the caller's to count.
     @Test func otherStreamsOpenAsBefore() throws {
         var harness = ClientHarness()

@@ -8,7 +8,7 @@ import BytesTLSTestSupport
 import Foundation
 
 enum Operation: String, CaseIterable {
-    case tls13, tls13AES256 = "tls13-aes256", tls13ChaCha = "tls13-chacha", tls13Unread = "tls13-refused", tls12, tls12Failed = "tls12-failed", quic, quicClosed = "quic-closed"
+    case tls13, tls13AES256 = "tls13-aes256", tls13ChaCha = "tls13-chacha", tls13Unread = "tls13-refused", tls12, tls12Failed = "tls12-failed", ticket = "tls-ticket", quic, quicClosed = "quic-closed"
     case hmac, hkdf, pbkdf2, scrypt, blake2s, blake2sp
     case gcm, chacha, ctr, cbc, quicMask = "quic-mask"
     case p256Sign = "p256-sign", p256ECDH = "p256-ecdh", p384Sign = "p384-sign", p384ECDH = "p384-ecdh", p521Sign = "p521-sign", p521ECDH = "p521-ecdh"
@@ -74,6 +74,7 @@ struct Preparation {
         case .tls13ChaCha: try prepareTLS13(.chaCha20Poly1305SHA256)
         case .tls12: try prepareTLS12()
         case .tls12Failed: try prepareTLS12(isFinishedBad: true)
+        case .ticket: try prepareTicket()
         case .quic, .quicClosed: prepareQUIC()
         case .rsaSign: prepareRSA()
         case .rsaDecrypt: prepareRSADecryption()
@@ -113,6 +114,29 @@ struct Preparation {
         add("client application", server.clientApplication!, isHeld: true)
         add("server application", server.serverApplication!, isHeld: true)
         add("master", server.schedule.current)
+    }
+
+    /// A session for a later connection, which is kept while the one it came on is gone.
+    private mutating func prepareTicket() throws {
+        var options = TestServer.Options()
+        options.applicationProtocol = "http/1.1"
+        var server = TestServer(options), handshake = Operation.handshake { $0.requestsTickets = true }
+        let hello = try server.serverHello(for: handshake.takeOutput(at: .initial)), flight = server.flight()
+        try handshake.receive(hello.span.bytes, at: .initial)
+        for message in flight {
+            try handshake.receive(message.span.bytes, at: .handshake)
+            if handshake.status == .certificateDecision { try handshake.acceptCertificate() }
+        }
+        server.finish(with: handshake.takeOutput(at: .handshake))
+        var sealing = TestRecords(server.serverHandshake!), writing = TestRecords(server.serverApplication!)
+        input(TestRecords.plain(.handshake, hello) + TestRecords.plain(.changeCipherSpec, [1]) + sealing.seal(Array(flight.joined()), .handshake))
+        let ticket = TestServer.Ticket(), key = server.session(ticket).key
+        input(writing.seal(ticket.message, .handshake))
+        add("key", key, isHeld: true)
+        add("resumption master", server.resumptionSecret!.bytes.copied)
+        let schedule = TLSKeySchedule(suite: options.suite, preSharedKey: key.span.bytes)
+        add("early stage", schedule.current)
+        add("binder key", schedule.secret("res binder", transcriptHash: TLSTranscript(suite: options.suite).hash.bytes).bytes.copied)
     }
 
     private mutating func prepareTLS12(isFinishedBad: Bool = false) throws {
@@ -281,8 +305,10 @@ extension Operation {
     /// What `encapsulate` encapsulates: half the secret.
     static func message(_ secret: RawSpan) -> SIMD4<UInt64> { SIMD4((0..<4).map { secret.unsafeLoadUnaligned(fromByteOffset: 8 * $0, as: UInt64.self) }) }
 
-    static func handshake() -> TLSClientHandshake {
-        let configuration = TLSClientConfiguration(serverName: "example.com", applicationProtocols: [Array("http/1.1".utf8)], offersPostQuantumKeyExchange: false)
+    /// - Parameter configure: For what isn't in every connection.
+    static func handshake(_ configure: (inout TLSClientConfiguration) -> Void = { _ in }) -> TLSClientHandshake {
+        var configuration = TLSClientConfiguration(serverName: "example.com", applicationProtocols: [Array("http/1.1".utf8)], offersPostQuantumKeyExchange: false)
+        configure(&configuration)
         var generator = SplitMix64(seed: 0x7154)
         return TLSClientHandshake(configuration, using: &generator)
     }
@@ -296,6 +322,7 @@ extension Operation {
         case .tls13Unread: Self.tls13Refused(inputs)
         case .tls12: Self.tls12(inputs, reach)
         case .tls12Failed: Self.tls12Failed(inputs, reach)
+        case .ticket: Self.ticket(inputs, reach)
         case .quic: Self.quic(inputs, isClosed: false, reach)
         case .quicClosed: Self.quic(inputs, isClosed: true, reach)
         default:
@@ -319,6 +346,37 @@ extension Operation {
             precondition(connection.status == .connected)
         }
         reach("connected")
+    }
+
+    /// Once a ticket is taken only its key is left, and that's gone with the connection that was made with it.
+    @inline(never) private static func ticket(_ inputs: [[UInt8]], _ reach: (String) -> Void) {
+        var tickets = giveTickets(inputs)
+        precondition(tickets.count == 1)
+        reach("connected")
+        resume(tickets.removeLast())
+    }
+
+    @inline(never) private static func giveTickets(_ inputs: [[UInt8]]) -> [TLSSessionTicket] {
+        var connection = TLSClientConnection(handshake { $0.requestsTickets = true })
+        var output = [UInt8](repeating: 0, count: 1 << 16)
+        let input0 = inputs[0], input1 = inputs[1]
+        output.withOutputRawSpan { span in
+            try! connection.write(into: &span)
+            _ = try! connection.receive(input0.span.bytes, into: &span)
+            try! connection.acceptCertificate()
+            try! connection.write(into: &span)
+            _ = try! connection.receive(input1.span.bytes, into: &span)
+        }
+        return connection.takeTickets(at: 0)
+    }
+
+    @inline(never) private static func resume(_ ticket: consuming TLSSessionTicket) {
+        var connection = TLSClientConnection(handshake { configuration in
+            let isOffered = configuration.resume(ticket, now: 1)
+            precondition(isOffered)
+        })
+        var output = [UInt8](repeating: 0, count: 1 << 16)
+        output.withOutputRawSpan { span in _ = try! connection.write(into: &span) }
     }
 
     @inline(never) private static func tls13Refused(_ inputs: [[UInt8]]) {
@@ -558,7 +616,7 @@ extension Operation {
                 sink ^= cache.keys(for: id) { InlineArray { secret.byte(at: $0) } }[0]
             }
         case .secretBytes: sink ^= SecretBytes(copying: secret).withBytes { $0.byte(at: 0) }
-        case .tls13, .tls13AES256, .tls13ChaCha, .tls13Unread, .tls12, .tls12Failed, .quic, .quicClosed: break
+        case .tls13, .tls13AES256, .tls13ChaCha, .tls13Unread, .tls12, .tls12Failed, .ticket, .quic, .quicClosed: break
         }
         blackHole(sink ^ key[0])
     }

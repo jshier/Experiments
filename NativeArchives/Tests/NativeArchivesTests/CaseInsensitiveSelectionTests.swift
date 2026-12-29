@@ -152,6 +152,7 @@ import Testing
     /// case-exact: `Foo` and `foo` are two entries. A stream walk and an index alike.
     @Test(arguments: [false, true]) func catGivesTheFirstMatchUnlessAll(zip: Bool) async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let archive = try Self.archive(in: directory, zip: zip)
         defer { archive.close() }
         func given(_ selectors: [String], _ occurrence: ContentRequest.Occurrence) async throws -> [String] {
@@ -172,6 +173,7 @@ import Testing
     /// a stream walk alike.
     @Test func extractTakesEveryClaimantMatching() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let archive = try Self.archive(in: directory)
         defer { archive.close() }
         let catalog = try await archive.catalog()

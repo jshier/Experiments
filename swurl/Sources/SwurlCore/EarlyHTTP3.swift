@@ -44,10 +44,10 @@ extension HTTP3State {
 extension Client {
     /// A connection whose handshake waits for the request, if there's a ticket that allows it from one of `addresses`.
     func connectEarlyHTTP3(to addresses: [SocketAddress], for route: Route, _ options: TransferOptions, deadline: Deadline) throws(TransferError) -> Connection? {
-        guard options.tls.keepsSessions, let origin = sessions.earlyOrigin(for: route), addresses.contains(where: { $0.isSame(as: origin.address) }) else { return nil }
+        guard options.tls.resumesSessions, let origin = context.earlyOrigin(for: route), addresses.contains(where: { $0.isSame(as: origin.address) }) else { return nil }
         var configuration = try quicConfiguration(for: route, options)
         configuration.offersEarlyData = true
-        guard let attempt = QUICAttempt(origin.address, route, configuration, options, sessions), attempt.session.quic.takesEarlyData,
+        guard let attempt = QUICAttempt(origin.address, route, configuration, options, context), attempt.session.quic.takesEarlyData,
               let connection = try? attempt.win() else { return nil }
         let known = origin.knowledge
         if let settings = known.settings { connection.http3!.connection.rememberSettings(settings) }
@@ -55,7 +55,7 @@ extension Client {
         connection.setupDeadline = deadline
         // Where there are other ways to try, a server that doesn't answer in good time isn't waited for as long as one that's all there is.
         if options.http3 != .only || addresses.count > 1 {
-            connection.earlyPatience = now() &+ options.connection.happyEyeballsDelay &+ 2 &* known.roundTrip
+            connection.earlyPatience = Deadline(after: 2 &* known.roundTrip, from: Deadline.limit(options.connection.happyEyeballsDelay, from: now()).time).time
         }
         return connection
     }
@@ -93,7 +93,7 @@ extension Client {
             switch error {
             case .timedOut: throw .socket(.timedOut)
             // Nobody there, or not any more: the usual way finds out what to say.
-            case let .system(code): throw .unprocessed(TransferError(.couldNotConnect, "QUIC: \(systemMessage(code))", systemError: code))
+            case let .system(code): throw .unprocessed(TransferError(.couldNotConnect, "QUIC: \(String(systemError: code))", systemError: code))
             case let .untrusted(reason): throw .transfer(reason)
             // As over TCP: a server that says that it can't go on hasn't answered, and may do without early data.
             case let .transfer(reason):

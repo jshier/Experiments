@@ -101,6 +101,28 @@ public extension [UInt8] {
         }
     }
 
+    /// Appends `number` in hexadecimal, after zeros if it has fewer than `minimumWidth` digits.
+    ///
+    /// ```swift
+    /// line.append(asciiHexadecimal: offset, minimumWidth: 4) // 0040, C's %04lx
+    /// ```
+    ///
+    /// - Parameters:
+    ///   - number: The number to append.
+    ///   - minimumWidth: The fewest digits to append, 16 at most; a longer number isn't cut.
+    ///   - uppercase: Whether the letters are `A` to `F`, not `a` to `f`.
+    /// - Precondition: `minimumWidth` is 16 at most.
+    @inlinable
+    mutating func append(asciiHexadecimal number: UInt, minimumWidth: Int = 1, uppercase: Bool = false) {
+        precondition(minimumWidth <= 16, "A number has at most 16 hexadecimal digits")
+        let letters: UInt8 = uppercase ? 0x37 : 0x57
+        let digitCount = Swift.max((UInt.bitWidth &- number.leadingZeroBitCount &+ 3) &>> 2, minimumWidth, 1)
+        for place in (0..<digitCount).reversed() {
+            let digit = UInt8(truncatingIfNeeded: number &>> UInt(4 &* place)) & 15
+            append(digit < 10 ? 0x30 | digit : letters &+ digit)
+        }
+    }
+
     /// Appends a literal's bytes.
     ///
     /// ```swift

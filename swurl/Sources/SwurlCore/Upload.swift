@@ -15,13 +15,15 @@ struct Upload: ~Copyable {
         case progress
         /// The socket is full.
         case blocked
-        /// Nothing to send until ``sourceDescriptor`` has more: then ``readSource()``.
+        /// Nothing to send until ``sourceDescriptor`` has more: then ``readSource()``. (Or until ``supplied`` was woken.)
         case needsSource
         case done
     }
 
     private let body: RequestBody
     private let isChunked: Bool
+    /// Who gives the body, if a ``BodySource`` does.
+    let supplied: SuppliedBody?
     /// The next part of the body: parts are a form's segments; anything else is one.
     private var part = 0
     /// The next byte of the part.
@@ -50,10 +52,11 @@ struct Upload: ~Copyable {
     /// How much of a body in memory `observer` has seen.
     private var shownCount = 0
 
-    init(head: RawSpan, body: RequestBody, isChunked: Bool, isHeadSecret: Bool = false, observer: any SentBodyObserver? = nil) {
+    init(head: RawSpan, body: RequestBody, isChunked: Bool, isHeadSecret: Bool = false, supplied: SuppliedBody? = nil, observer: any SentBodyObserver? = nil) {
         self.isHeadSecret = isHeadSecret
         self.observer = observer
         self.body = body
+        self.supplied = supplied
         self.isChunked = isChunked
         staged = ByteBuffer(capacity: head.byteCount)
         staged.append(copying: head)
@@ -69,6 +72,8 @@ struct Upload: ~Copyable {
         case file(Int32, offset: Int, count: Int)
         /// Whatever a descriptor gives.
         case stream(Int32)
+        /// Whatever this gives.
+        case supplied(SuppliedBody)
         case end
     }
 
@@ -80,6 +85,7 @@ struct Upload: ~Copyable {
         case let .file(descriptor, offset, count):
             return position < count ? .file(descriptor, offset: offset &+ position, count: count &- position) : .end
         case let .stream(descriptor): return isStreamEnded ? .end : .stream(descriptor)
+        case .source: return supplied!.isAtEnd ? .end : .supplied(supplied!)
         case let .multipart(form):
             while part < form.segments.count {
                 switch form.segments[part] {
@@ -132,6 +138,12 @@ struct Upload: ~Copyable {
                 case let .bytes(bytes, range):
                     stageChunk(bytes.span.bytes.extracting(range.lowerBound..<Swift.min(range.upperBound, range.lowerBound &+ Self.chunkByteCount)))
                 case .file, .stream: return .needsSource
+                case let .supplied(supplied):
+                    switch try stage(supplied) {
+                    case .bytes: break
+                    case .waits: return try Self.waiting(on: connection)
+                    case .end: stageEnd()
+                    }
                 case .end:
                     guard !hasStagedEnd else { return try Self.finished(on: connection) }
                     stageEnd()
@@ -164,6 +176,13 @@ struct Upload: ~Copyable {
             advance(sent)
             return .progress
         case .stream: return staged.isEmpty ? .needsSource : try sendStaged(on: connection)
+        case let .supplied(supplied):
+            guard staged.isEmpty else { return try sendStaged(on: connection) }
+            return switch try stage(supplied) {
+            case .bytes: try sendStaged(on: connection)
+            case .waits: try Self.waiting(on: connection)
+            case .end: try Self.finished(on: connection)
+            }
         case .end: return staged.isEmpty ? try Self.finished(on: connection) : try sendStaged(on: connection)
         }
     }
@@ -190,6 +209,11 @@ struct Upload: ~Copyable {
         connection.pushSealed() ? .done : try failed()
     }
 
+    /// Nothing more for now: what TLS sealed goes out first, since who makes the body may be waiting for the answer to it.
+    private static func waiting(on connection: Connection) throws(SocketFailure) -> Step {
+        connection.pushSealed() ? .needsSource : try failed()
+    }
+
     private static func failed() throws(SocketFailure) -> Step {
         guard errno == EAGAIN || errno == EINTR || errno == ENOBUFS else { throw .system(errno) }
         return .blocked
@@ -202,6 +226,7 @@ struct Upload: ~Copyable {
         switch body {
         case let .stream(descriptor), let .file(descriptor, _, _): descriptor
         case .multipart: partDescriptor >= 0 ? partDescriptor : STDIN_FILENO
+        case .source: supplied!.descriptor
         default: -1
         }
     }
@@ -212,7 +237,8 @@ struct Upload: ~Copyable {
         switch try source() {
         case let .file(file, offset, count): (descriptor, limit, fileOffset) = (file, Swift.min(count, Self.readByteCount), offset)
         case let .stream(stream): (descriptor, limit, fileOffset) = (stream, Self.readByteCount, -1)
-        case .bytes, .end: return
+        // (Read when it's sent.)
+        case .bytes, .supplied, .end: return
         }
         // A chunk's size comes before it: those bytes are read apart. The rest go where they're sent from.
         var chunk = ByteBuffer(capacity: isChunked ? Self.chunkByteCount : 1)
@@ -245,6 +271,21 @@ struct Upload: ~Copyable {
         } else {
             advance(count)
         }
+    }
+
+    /// Stages what the body's source has, as a chunk if the body is chunked.
+    private mutating func stage(_ supplied: SuppliedBody) throws(SocketFailure) -> Taken {
+        if isChunked {
+            var chunk = ByteBuffer(capacity: Self.chunkByteCount)
+            let taken = try chunk.fill { room throws(SocketFailure) in try supplied.read(into: &room) }
+            if !chunk.isEmpty { stageChunk(chunk.unread) }
+            return taken
+        }
+        staged.reserveCapacity(Self.readByteCount)
+        let taken = try staged.fill { room throws(SocketFailure) in try supplied.read(into: &room) }
+        if !staged.isEmpty { observer?.willSendBody(staged.unread) }
+        advance(staged.unreadByteCount)
+        return taken
     }
 
     /// One read of at most `limit` bytes into `room`, from `offset` or, if that's negative, from where the descriptor is; -1 with
@@ -336,6 +377,11 @@ extension Upload {
         case let .stream(stream):
             guard isReady else { return .waits }
             (descriptor, limit, fileOffset) = (stream, .max, -1)
+        case let .supplied(supplied):
+            let taken = try window.fill { room throws(SocketFailure) in try supplied.read(into: &room) }
+            if !window.isEmpty { observer?.willSendBody(window.unread) }
+            advance(window.unreadByteCount)
+            return taken
         case .end: return .end
         }
         var count = 0

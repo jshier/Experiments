@@ -25,13 +25,15 @@ public struct WebSocketClientOptions: Sendable {
     public var compression: PerMessageDeflate?
     /// What's accepted of the server.
     public var socket = WebSocketOptions()
+    /// The TLS sessions, roots, and certificates it has in common with others. (A ``ConnectionContext`` of one's own keeps it apart: servers can tell those who share one.)
+    public var context = ConnectionContext.shared
 
     public init() {}
 }
 
 /// Why a WebSocket can't be made, or used any more.
 public enum WebSocketFailure: Error, Sendable {
-    /// There's no connection to the server: its name, its address, a proxy, TLS.
+    /// There's no connection to the server: its name, its address, a proxy, TLS. (Not for want of time: ``timedOut``.)
     case transfer(TransferError)
     /// The options can't be made a request of.
     case invalidRequest(WebSocketUpgradeWriterError)
@@ -43,13 +45,11 @@ public enum WebSocketFailure: Error, Sendable {
     case violation(WebSocketError)
     /// The connection ended without the peer's Close: messages may be missing.
     case cut
-    /// The time given is over. The WebSocket can still be used.
+    /// The time given is over, whatever was waited for. A WebSocket that was being made is gone, and there's nothing to use; one that's open can still be used, and the call made again.
     case timedOut
     /// It's closed, or being closed: nothing more can be sent.
     case closing
-    /// It was called from the closure that's given a message: that has to return first.
-    case inUse
-    /// The task was cancelled. The WebSocket can still be used, by another.
+    /// The task was cancelled. A WebSocket that's open can still be used, by another.
     case cancelled
 }
 
@@ -58,9 +58,12 @@ extension WebSocketFailure {
         switch failure {
         case .timedOut: self = .timedOut
         case .system, .source, .tls: self = .cut
-        case let .transfer(error): self = .transfer(error)
+        case let .transfer(error): self.init(error)
         }
     }
+
+    /// (Time that's over is that, whatever was waited for: an address, a proxy, TLS.)
+    init(_ error: TransferError) { self = error.code == .timedOut ? .timedOut : .transfer(error) }
 }
 
 /// A WebSocket's connection after the handshake.
@@ -95,7 +98,7 @@ extension Client {
         transfer.assumesHTTP2 = false
         transfer.tls.offersHTTP2 = offersHTTP2
         info.started = now()
-        if let proxies = transfer.proxies { (transfer.socks, transfer.proxy) = proxies.proxies(for: url) }
+        transfer.chooseProxies(for: url)
         // (Whatever the scheme: a proxy that isn't a tunnel would answer the handshake itself.)
         transfer.proxy?.tunnels = true
         self.abort = abort
@@ -104,7 +107,11 @@ extension Client {
             abort?.end()
         }
         let connection: Connection
-        do { connection = try makeConnection(to: url, transfer, deadline: deadline, handler: &record, info: &info) } catch { throw .transfer(error) }
+        do { connection = try makeConnection(to: url, transfer, deadline: deadline, handler: &record, info: &info) } catch {
+            // (Which may look like time that's over.)
+            if abort?.isAborted ?? false { throw .cancelled }
+            throw WebSocketFailure(error)
+        }
         guard abort?.begin(connection.descriptor, of: connection) ?? true else { throw .cancelled }
         // (Without a time given it's curl's, as for the connection.)
         let deadline = deadline.earlier(Self.setupDeadline(.limit(transfer.connection.connectTimeout, from: now())))
@@ -147,7 +154,7 @@ extension Client {
         }
         let url = Array(scheme.utf8) + bytes[end...]
         do { return try HTTPURL(parsing: url.span.bytes, defaultScheme: nil) } catch {
-            throw .transfer(TransferError(.malformedURL, "URL rejected: \(error.curlDescription)"))
+            throw .transfer(.rejectedURL(error))
         }
     }
 
@@ -174,7 +181,7 @@ extension Client {
 
     private static func head(of handshake: borrowing WebSocketClientHandshake, to url: borrowing HTTPURL, _ fields: borrowing HTTPFieldStore) throws(WebSocketFailure) -> [UInt8] {
         let host = authority(of: url), target = target(of: url)
-        guard let target else { throw .transfer(TransferError(.malformedURL, "URL rejected")) }
+        guard let target else { throw .transfer(.rejectedURL()) }
         let offered = handshake.subprotocols.reduce(0) { $0 + $1.utf8.count + 2 }
         // The handshake's own fields are some 200 bytes.
         let room = 512 + target.count + host.count + offered + fields.byteCount + 4 * fields.count

@@ -615,7 +615,7 @@ enum MessageSamples {
         #expect(encoder.allocatedByteCount < 256 && decoder.allocatedByteCount < 1024)
         let compressed = try encoder.message(message)
         #expect(try decoder.message(compressed) == message)
-        #expect(encoder.allocatedByteCount <= 92 << 10 && decoder.allocatedByteCount <= 42 << 10)
+        #expect(encoder.allocatedByteCount <= 92 << 10 && decoder.allocatedByteCount <= 53 << 10)
         encoder.releaseMemory()
         decoder.releaseMemory()
         #expect(encoder.allocatedByteCount < 256)

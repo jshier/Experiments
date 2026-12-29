@@ -784,8 +784,14 @@ size, 16,393 bytes. swurl makes it at least twice that.
 **Window updates are counted, not sent for each frame.** The connection takes off what arrives, and when half the window is used it opens it fully again with one 13-byte frame. A gibibyte is 65,536 DATA frames of
 the usual size, and takes about 32 updates for the connection's window of 64 MiB and at most 64 for the stream's of 32 MiB. For a stream whose length is known, none is sent when what's left of the window covers the rest.
 
+**A reader that keeps data opens the window itself.** Opening it on arrival suits a reader that is done with the data at once. A program that may stop in the middle of a body sets `opensWindowsOnArrival` to false: then a stream's window opens only as the program says that it has consumed something, so the server stops sending that one body. The
+connection's window still opens on arrival, or one body that isn't read would stop all the others. QUIC keeps unread bytes itself and counts them against its connection's window, so there swurl makes that window twice what all streams together may hold. It has to be twice, because room is given again only once half of it has been consumed:
+with less, the bodies that stand still could use up the rest, and the one that is being read would stop as well.
+<!-- src: HTTPBytes ClientTypes.swift opensWindowsOnArrival; swurl HTTP2Exchange.swift, HTTP3Exchange.swift (connectionReceiveWindow), ParallelLimits.bodyWindow; swurl/ARCHITECTURE.md -->
+
 **What a server can make it do is limited.** Answers waiting to be sent may take 16 KB: a server that sends PINGs and reads nothing loses the connection, with the error ENHANCE_YOUR_CALM. The same goes for 10,000 frames that carry nothing, unless data comes between them. A stream that was cancelled is
 remembered for a while, the last 16 of them, so that what was already on its way is skipped and still counted.
+
 **The usual frames have a short way.** More of a body, or a response's HEADERS in one frame, is recognized by its header, read at once, and is dealt with before any other question is asked. A frame of 16 KB takes 28 cycles to receive that way, and took 61
 before ("Do the usual thing first, whole").
 <!-- src: Sources/HTTP2/ClientConnection.swift (next, minimumReceiveCapacity), ClientConnectionFrames.swift (advance, receiveData, openWindow, receiveFrame, reply, abandon), ClientTypes.swift (defaults), FieldBlockBuffer.swift; swurl HTTP2Exchange.swift (startHTTP2). 2^30/2^14 = 65,536; 2^30/2^25 = 32; 2^30/2^24 = 64 -->
@@ -971,7 +977,10 @@ An idle WebTransport session went from 280 KB to 104 (100 connections). The conn
 `WebSocketDeflate` compresses messages with DEFLATE (permessage-deflate, RFC 7692), if both ends agree on it in the handshake. Each side may keep what it has seen before, so that a message can refer to
 earlier ones: smaller messages, for up to 92 KB to send and 41 KB to receive for each connection. A server with many clients can do without (`withoutHistory`). Then a connection needs a coder only while it handles a message, and all of them can share a few (`WebSocketDeflateCoders`): 100 such connections hold 124 KB, where they held 6.6 MB with coders of their own. An exchange costs 1.1% more instructions that way. Messages under 64 bytes go as they are.
 
-It's off unless it's asked for. If an attacker can choose part of a message that also has a secret in it, the compressed size tells something about the secret, encrypted or not. Its speed hasn't been measured yet.
+**A message for everyone is compressed once.** Without history, connections that agreed on the same settings get the same bytes for the same message. So swurl's `sendToAll` compresses for the first of them and sends the result to the others, and it also remembers when compressing didn't make the message smaller. With 200 connections on an M1 Max that took a message from 61,840 instructions for each to about 18,450. With history that can't work, because each connection's bytes depend on what it was sent before.
+<!-- src: swurl WebSocketLoop.swift sendToAll, sendShared; WebSocketDeflate.swift Sending; swurl/ARCHITECTURE.md ; swurl/RESULTS.md "2026-12-28: after the second review"; swurl/work.tsv (200 peers) -->
+
+Compression is off unless it's asked for. If an attacker can choose part of a message that also has a secret in it, the compressed size tells something about the secret, encrypted or not. Its speed hasn't been measured yet.
 
 ### Conformance
 
@@ -984,7 +993,7 @@ wait for ever.
 A message may have 16 MB unless the program says otherwise, checked when its header has come, and again as a compressed one is opened. Pings, pongs, and empty fragments cost the sender nothing and the receiver work, so 1,000 of them are
 allowed. 64 bytes of real data earn one back, and so does a tenth of a second, if the program tells the connection the time. Every ping is answered, but only 2 KB of answers may wait to be sent. After that only the latest is kept, so a peer that sends pings and never reads costs no more memory.
 
-Those are limits for one peer. In swurl all loops of a process also share a budget for messages on their way, a sixteenth of the machine's memory. Over it, the peers that hold the most are closed first. A message has ten minutes to become whole.
+Those are limits for one peer. In swurl all loops of a process also share a budget for messages on their way, a sixteenth of the machine's memory. Over it, the peers that hold the most are closed first. What counts is memory that has been filled, not the length a frame announces. A message has ten minutes to become whole.
 
 ### WebSocket over HTTP/2, and WebTransport
 
@@ -1047,7 +1056,8 @@ With a server in Go, webtransport-go, the blocking client is the cheapest in eve
 
 **Where others are ahead:**
 
-- **Sessions opened in a second:** 213, and web-transport-quinn opens 368. With the server in Go it's 285 to webtransport-go's 619. swurl uses less CPU time for one, but waits longer, and for what isn't traced yet. One difference is that swurl makes, connects, and closes a UDP socket for each session, where web-transport-quinn has one for all.
+- **Sessions opened in a second:** 213 in this run, and web-transport-quinn opened 368. With the server in Go it was 285 to webtransport-go's 619. swurl used less CPU time for one but waited longer: it made, connected, and closed a UDP socket for each session, where web-transport-quinn has one for all. Both of
+  swurl's clients now hand their socket to the next session, and open the most sessions of all ("Racing QUIC and TCP").
 - **A session for tasks** takes 1,022 µs of CPU time to web-transport-quinn's 935, since the handshake gets a thread of its own.
 - **100 streams at once with tasks** take 36 µs a stream to 29 for the Rust clients, though with 40% fewer instructions. The tasks wait for one lock.
 - **Uploads on 100 streams** take 23 to 29 MB of memory, and the Rust clients' 9 to 10. Why isn't traced yet.
@@ -1231,6 +1241,17 @@ two programs that both only write wait for each other for ever.
 
 With HTTP/2, an upload can also be stopped by a shut flow-control window. Then the thing to wait for is something to *receive*, a WINDOW_UPDATE, and
 not room in the socket.
+
+**A body that can't be read twice is sent once.** A redirect, a lost connection, or a refused `Expect` (417) can mean making the request again. A file is read again from its start, but standard input can't be. One check decides that for
+all of these cases: if some of such a body has gone out, the transfer fails (exit code 65, as curl's does). Before, a 417 lacked the check, and the rest of the input was sent as if it were all of it, with exit code 0.
+<!-- src: swurl RequestHead.swift checkBodyIsWhole and its callers in Client.swift, ParallelClient.swift, TransferCourse.swift; LESSONS.md "What a second review of the network code found" -->
+
+**A body can be made while it's sent.** A program that uses swurl's library can give a request a `BodySource`, which is asked for the next bytes and writes them into the buffer they're sent from. It must not wait, since the thread that asks may serve other transfers too. If it has nothing yet it says so, and wakes the request later.
+For tasks there's `AsyncBody`: a task writes to it, and waits while its buffer (64 KB unless told otherwise) is full.
+
+**The server must never take a broken body for a whole one.** If the source fails, or gives fewer or more bytes than it promised, the connection is closed (HTTP/1.1) or the stream reset. With a promised size there's a trap: once the last byte is out, the server has a complete request, whatever the source says afterwards. So the last bytes
+are held back until the source has said that they are the last. A request that has to be made again asks the source to start over, and fails if it can't. And a source learns that nobody wants more of it as soon as an answer comes that settles the matter, such as a refusal, not only once that answer has been read.
+<!-- src: swurl BodySource.swift (SuppliedBody.read, didStop, rewind), AsyncBody.swift; swurl/ARCHITECTURE.md "A body that's made on the way" -->
 
 ### Whose memory it is
 
@@ -1473,7 +1494,7 @@ This table has swurl's instructions and cycles divided by those of the best Rust
 | GET 13 B, TLS | 0.68 | 0.61 | 10 KB, 16 at a time | 0.68 | 0.62 | 10 KB, 16 at a time | 0.41 | 0.29 |
 | GET 100 MB, TLS | 0.56 | 0.38 | 100 KB, 16 at a time | 0.62 | 0.61 | 500 KB, 16 at a time | 0.44 | 0.31 |
 
-swurl needs fewer instructions than the best Rust client in every row. Cycles say what those instructions cost, and there it's behind in two rows: 100 MB over plain HTTP/1.1, down and up.
+swurl needs fewer instructions than the best Rust client in every row. Cycles say what those instructions cost, and there this run has it behind in two rows: 100 MB over plain HTTP/1.1, down and up. Those two depend on when each client ran, as explained below.
 
 An earlier run has more rows over HTTP/3, in millions of instructions for all of a row's requests. `h3`'s counts depend on how many datagrams arrive together, so they vary from run to run more than any others:
 
@@ -1490,8 +1511,10 @@ An earlier run has more rows over HTTP/3, in millions of instructions for all of
 
 In that run 100 MB over HTTP/3 arrived in 114 ms, where `h3` took 704.
 
-**Where a Rust client is ahead** by the clock, in the latest run: ureq gets 100 MB over plain HTTP/1.1 in 14 ms, reqwest and hyper in 15, and swurl in 20; nobody has looked into why. The 100 MB upload takes 17 ms to swurl's 19. `h3` finishes 13-byte requests, 100 at a time, 29% sooner, though it needs 23% more cycles for them.
-<!-- src: ../swurl/RESULTS.md, "2026-12-28: with Rust 1.101, libngtcp2 1.27.1, and curl 8.24.0" (first table, the clock); "2026-12-27: against Rust's clients in one process" (HTTP/3 in millions, 114 ms) -->
+**Where a Rust client is ahead** by the clock: `h3` finishes 13-byte requests, 100 at a time, 29% sooner, though it needs 23% more cycles for them. That run is from before swurl sent such requests in groups, which takes about a quarter off the median time ([Many transfers at once](#many-transfers-at-once)). Compared again since, swurl needed 31% fewer instructions, and both clients' times varied too much from run to run to say which is ahead.
+
+The run also had swurl behind for 100 MB over plain HTTP/1.1: 20 ms, to 14 for ureq and 15 for reqwest and hyper, and 19 ms to 17 for the upload. That came from the order of the measurements. The time a large transfer takes over the loopback interface drifts by half within seconds, and each client's rows ran together, so the clients were measured under different conditions. Measured again in turn, each time in a process of its own, swurl's medians for the download are 14 to 19 ms and ureq's 15 to 21, with swurl taking about 25% fewer cycles; brew's libcurl takes 14 ms. For the upload swurl takes 22 ms and ureq 21 to 29. reqwest and hyper weren't measured this way.
+<!-- src: ../swurl/RESULTS.md, "2026-12-28: with Rust 1.101, libngtcp2 1.27.1, and curl 8.24.0" (first table, the clock, `./turns`); "2026-12-27: against Rust's clients in one process" (HTTP/3 in millions, 114 ms) -->
 
 ### Making uploads and downloads cheaper
 
@@ -1649,8 +1672,24 @@ Over HTTP/3 a QUIC connection takes up to 100 streams. A turn of the loop reads 
 ended, starts new requests, and then sends once, so acknowledgements leave with the requests. Requests past the server's
 MAX_STREAMS wait for the connection, or go to another if it's lost.
 
+If 50 or more requests end in one turn, those that follow them leave in groups of 25, with a send after each. Sent all together, 100 requests make the client and the server take turns: the server sleeps until they come, and
+then the client sleeps until the answers do. In groups, both work at the same time. The sign to look for was a client that used
+fewer cycles than another and still took longer.
+
+2,000 requests on one connection, 100 at a time, 300 runs each on a quiet M1 Max, over the loopback interface. Wall time in ms:
+
+| Requests in a group | Least | Median | 75% of runs within |
+|---|--:|--:|--:|
+| All 100, as before | 33.6 | 44.9 | 50.0 |
+| 50 | 28.8 | 37.4 | 41.3 |
+| 25 | 28.6 | **34.2** | 36.7 |
+| 8 | 28.6 | 31.6 | 34.2 |
+
+Groups smaller than 25 gain nothing certain: in a second run, sizes from 4 to 25 had medians between 35.6 and 36.6 ms, and 25 itself differed by more than that between the two runs.
+<!-- src: swurl/RESULTS.md "2026-12-28: after the second review", groups of 25; swurl ParallelClient.swift settle, groupCount; LESSONS.md "What a second review of the network code found" -->
+
 **Certificates are checked side by side.** The helper threads used to check them one at a time, under the lock that covers
-the roots. The lock now covers only reading the roots, and each check has its own copy of the verifier, whose arrays are
+the roots. Now only those that need the same roots wait while they're read, and each check has its own copy of the verifier, whose arrays are
 shared. With `-Z`, 600 new connections took a median of 0.25 s, not 0.44, on one local server, and 0.54, not 0.67, on
 another, with a wide spread (0.10 to 0.89 s). To 16 hosts on the internet a handshake took 41 ms before and after: there the
 network decides.
@@ -1694,6 +1733,62 @@ Whole programs against brew's curl with `-Z`, in millions of instructions, on th
 
 **Rejected:** `@exclusivity(unchecked)` on the transfers' state. The checks were about 8% of samples, but under strict
 memory safety every access would become `unsafe`.
+
+### Requests from tasks
+
+swurl's library also has a client for Swift's tasks, `AsyncClient`. It is the same loop, on a thread of its own, so proxies, redirects, HTTP/3, and resumed sessions all came with it. The command doesn't use it.
+
+```swift
+let client = AsyncClient()
+let answer = try await client.response(to: url)      // whole, at most 16 MB unless told otherwise
+
+let response = try await client.open(url)            // once its head is there
+for try await piece in response.body { hash.update(piece) }
+```
+
+**Tasks never touch a socket.** They leave a command in a mailbox (start, go on, cancel, stop) and suspend. The mailbox is an array behind a lock. Only the first command in an empty one wakes the thread, so a hundred tasks that start at once needn't cost a hundred system calls. The thread takes the array whole and leaves its own empty one in exchange, so
+neither side allocates once the arrays have grown. On the way back the same is done: tasks whose answers have come are noted, and resumed together when the thread has nothing left to do and is about to wait.
+
+**The wake-up is sent while the lock is held.** It goes to the thread's kqueue, which is only a number. If the thread closed its queue between the look and the call, that number could belong to another file by then. The thread takes the same lock before it closes the queue, so whoever holds it knows that the queue is there.
+
+**A body is held back at its server, not in memory.** The thread puts what arrives into the request's buffer. Once a quarter of the limit (1 MB unless told otherwise) lies there unread, it stops that one body: over HTTP/1.1 it no longer reads the socket, and over HTTP/2 and HTTP/3 the stream's window isn't opened again. The reader takes everything there is by exchanging its own empty buffer for the full one,
+and that lets the server go on. With `read(into:)` the same two buffers go back and forth, and no piece needs an allocation. The `for` loop above is more convenient, and makes an array for each piece.
+
+**The reader decompresses.** Zstandard can describe 128 KB in 4 bytes, so what one receive brings could decode to gigabytes. On the shared thread that would keep every other request waiting, and it would all have to be kept somewhere. So the thread passes on the bytes as they were sent, and the limit counts those. The reader's task decodes them, 256 KB at a time, as it asks for them.
+
+**Limits must not wait for themselves.** Suppose a program opens as many responses as are allowed at once, and then wants one more before it reads any of them. If responses that stand still counted, it would wait for ever. So they don't count as running, and over HTTP/1.1 their connections don't count for their host. If all streams on a QUIC connection stand still, the next request doesn't wait for one of them to end, but goes to another connection.
+Responses that stand still have a limit of their own, 256. Beyond it `open` fails at once and says why, since waiting would be for something that nobody can see. One case remains: an HTTP/2 or HTTP/3 connection counts for its host even if every body on it stands still.
+
+**Cancelling a task ends its request where it is.** If it waits in a list, it's taken out. Under way, its stream is reset, or over HTTP/1.1 its connection closed. A connection that's being made only for it is given up, and its host has a free place at once. Only a name being looked up can't be cut short: its thread stays until `getaddrinfo` returns.
+A response that was complete already stays valid, but no redirect is followed any more.
+
+**Against other clients for tasks**, and swurl's own blocking client. One run on an M1 Max, against nginx over the loopback interface; medians, CPU time / wall time in ms. AsyncHTTPClient is there with both of its transports, NIO's own sockets and Network.framework, which it uses on macOS unless told otherwise. It has no HTTP/3.
+
+| | swurl, blocking | `AsyncClient` | AsyncHTTPClient, NIO's sockets | AsyncHTTPClient, Network.framework | URLSession |
+|---|--:|--:|--:|--:|--:|
+| HTTP/1.1, 1,000 × 13 bytes in turn | 12 / 51 | **27 / 70** | 66 / 103 | 111 / 128 | 242 / 285 |
+| HTTP/1.1, 1,600 × 13 bytes, 16 at once | 24 / 44 | **39 / 29** | 190 / 34 | 296 / 50 | 371 / 181 |
+| HTTP/1.1, 100 MB down | 7.5 / 16 | **16 / 20** | 16 / 19 | 215 / 194 | 27 / 24 |
+| HTTP/1.1, 100 MB up | 18 / 19 | **18 / 20** | 18 / 18 | 21 / 21 | 21 / 18 |
+| TLS, 1,000 × 13 bytes in turn | 13 / 54 | **27 / 70** | 69 / 108 | 118 / 143 | 305 / 405 |
+| TLS, 100 MB down | 20 / 72 | **37 / 82** | 80 / 86 | 307 / 242 | 97 / 94 |
+| TLS, 100 MB up | 25 / 69 | **26 / 70** | 34 / 85 | 43 / 77 | 46 / 73 |
+| HTTP/2, 1,000 × 13 bytes in turn | 14 / 54 | **29 / 72** | 99 / 139 | 149 / 161 | 247 / 318 |
+| HTTP/2, 2,000 × 13 bytes, 100 at once | 37 / 51 | **32 / 44** | 164 / 70 | 242 / 70 | 369 / 213 |
+| HTTP/2, 100 MB down | 20 / 66 | **31 / 70** | 81 / 75 | 399 / 334 | 103 / 86 |
+| HTTP/2, 20 MB up | 4.4 / 9.4 | **3.9 / 10** | 5.9 / 13 | 9.6 / 13 | 13 / 15 |
+| HTTP/3, 1,000 × 13 bytes in turn | 16 / 160 | **45 / 248** | – | – | 417 / 967 |
+| HTTP/3, 2,000 × 13 bytes, 100 at once | 132 / 1,142 | **28 / 40** | – | – | 474 / 251 |
+| HTTP/3, 100 MB down | 28 / 91 | **36 / 95** | – | – | 93 / 134 |
+| HTTP/3, 20 MB up | 23 / 238 | **17 / 250** | – | – | 35 / 259 |
+
+- **Small requests take 20 to 41% of the CPU time** of AsyncHTTPClient on NIO's sockets, the least when many run at once.
+- **Large bodies over plain HTTP/1.1 are a draw** with it. There the kernel's copying is nearly all of the work. Over TLS and HTTP/2, 100 MB down takes less than half of its CPU time.
+- **A task costs something.** With one request after another, each takes about 15 µs more CPU time than from the blocking client, and about 29 over HTTP/3: the loop's thread is woken for it, and then the task.
+  With 100 at once `AsyncClient` is the cheaper of the two, because its requests share a connection, and blocking clients have one each.
+- **The command pays a little for what it doesn't use.** 10,000 small requests with `-Z` take 0.6 to 1.1% more instructions than before the client and bodies made on the way were added. The aim was at most 0.5%.
+<!-- src: swurl/RESULTS.md "2026-12-28: AsyncClient, HTTP for tasks" -->
+<!-- src: swurl/ARCHITECTURE.md "AsyncClient is that loop on a thread of its own" and the two after it; swurl AsyncClient.swift, AsyncClientMailbox.swift, ResponseBody.swift, ParallelClient.swift (cancel, abortUnwantedJobs, didHoldBack, goOnWithReleased); Writeups/Async-HTTP-Client-Plan-2026-12-28.md (zstd's 128 KB of 4 bytes) -->
 
 ### Many small responses, gathered
 
@@ -1853,12 +1948,54 @@ Time to connect with `--http3`, M1 Max, over the internet, three runs each:
 The price: a host that refuses TCP and drops UDP now takes 3 s to fail, not 0.3, because QUIC gets the time for its first
 packet to be repeated.
 
+**A socket from the last connection.** A QUIC connection that ended well leaves its UDP socket to the next one to the same
+server, for up to five seconds. That adds a case to the race, because the server, or something on the way, may still take
+the port for the old connection's and not answer. After 150 ms without an answer, or at once after an error, the same
+address is tried on a new socket beside the kept one. (A server that's further away gets longer: twice the earlier
+connection's round trip.) TCP waits until then, or it would win against a server that's there.
+Early data always goes from a new socket, because nobody could tell whether it had arrived. Connections of `-Z` and
+`AsyncClient` don't leave their sockets, since an event queue has watched them.
+
+The gain is large where connections are short: WebTransport sessions, one after another, each on a connection of its
+own. M1 Max over loopback with nothing else running, two runs of three rounds each, and both runs' figures:
+
+| Client | Sessions a second, server in Rust | CPU, µs | Sessions a second, server in Go | CPU, µs |
+|---|--:|--:|--:|--:|
+| swurl, blocking, a new socket each | 119, 121 | 1,017, 936 | 125, 127 | 1,079, 1,033 |
+| swurl, tasks, a new socket each | 122, 116 | 1,261, 1,435 | 156, 151 | 934, 956 |
+| **swurl, blocking** | **695, 700** | **222, 225** | 530, 403 | **213, 215** |
+| **swurl, tasks** | 545, 592 | 380, 333 | **632, 807** | 341, 282 |
+| web-transport-quinn | 107, 103 | 3,329, 2,676 | 137, 141 | 2,718, 1,631 |
+| wtransport | 119, 114 | 2,607, 2,686 | 171, 162 | 1,670, 2,351 |
+| webtransport-go | – | – | 233, 226 | 1,626, 1,376 |
+
+**On a Mac that was just started the lead would be smaller.** New UDP sockets were slow on this one for every client. A day
+earlier web-transport-quinn had opened 368 sessions a second and webtransport-go 619. The kernel
+now held 69,800 records of UDP sockets that no program had open any more, which is the likely reason, though not a proven one.
+Against those older figures swurl would open 1.9 times as many as web-transport-quinn, and about as many as webtransport-go.
+
+The time was in three system calls, `socket`, `connect`, and `close`: the instructions for a session hardly changed, 1.48
+to 1.40 million in another run. For 220 sessions, swurl now makes 3 sockets.
+
+**Who closes first matters.** quinn's server sometimes closes the connection itself once a session is over. swurl first took
+that for a failure and gave up the socket. Now it counts as a good end if swurl had said that it was done.
+<!-- src: WebTransportComparison/RESULTS.md "2026-12-28, 21:10"; swurl/RESULTS.md "2026-12-28: A socket kept for the next connection"; swurl/ARCHITECTURE.md; SwurlCore KeptSockets.swift, ProtocolRace.swift, HTTP3Exchange.swift (QUICAttempt, connectHTTP3), QUICSession.swift (isLeaving) -->
+
 ### Resumed TLS sessions and early data
 
 A session ticket is filed under everything that makes a connection usable for another request, so one from a connection
-made with `-k` is no use to one without. It's offered once. The store is in memory, for as long as the client. TLS 1.3
+made with `-k` is no use to one without. It's offered once. The store is in memory. TLS 1.3
 sessions are resumed, and so are TLS 1.2 ones, by ticket or session ID, if they used the extended master secret.
 `--tls-earlydata` sends the request along with a resumed TLS 1.3 handshake, over TCP or in QUIC's 0-RTT packets.
+
+**A ticket is judged before it's used.** On a resumed connection the server shows no certificates, so one that has expired or been revoked since would go unnoticed. swurl keeps the chain that a ticket was given with, and checks it again before offering the ticket: by the time, the roots, the revocation lists, and the pinned key as they are now.
+If it fails, there's a full handshake, which says why.
+
+**Who shares sessions.** What connections leave for later ones is in a `ConnectionContext`: tickets, QUIC's address tokens, the roots and lists that were read, and the chains found good. Each `Client` has its own, as each `URLSession` does. WebSockets and WebTransport sessions have no such object, so they share one for the whole process unless they're given
+another. A second `wss` connection to a server then takes 16 to 39% of the instructions it took without. The shared one never keeps what proves who the client is: no private key, and no ticket from a connection made with a client certificate or a proxy's password, since a ticket is as good as those. What sharing does give away is that a server can tell that two connections came from the same process.
+
+Roots, lists, and client certificates are read once and used until their files change, which one `stat` for each file finds out on every new connection.
+<!-- src: swurl ConnectionContext.swift (shared, offer, isTrusted, hasSecrets, SourceFiles, FileTable), SessionStore.swift; swurl/ARCHITECTURE.md -->
 
 **What may be sent early, and again.** Whoever records early data can send it to the server again, so only a `GET` or
 `HEAD` request without a body goes that way (a custom method only if it's `GET`, `HEAD`, `OPTIONS`, or `TRACE`). If the
@@ -1918,6 +2055,8 @@ HTTP/1.1 with `-Z`. Early data also costs instructions: over HTTP/3, 1.41 M agai
 About one request in three isn't early, for curl too: nginx gives two tickets for a full handshake, and each is used
 once. curl resumed nothing with that TLS 1.2 server's tickets.
 
+**URLSession** (macOS 27.3.1, over TCP) resumes TLS 1.2 sessions within one `URLSession`, on every second connection, and never shares them with another. TLS 1.3 sessions it never resumed, with four servers that resume them for other clients.
+
 ### A chain of certificates, checked once
 
 A server that gives no tickets sends its certificates with every new connection, and checking their signatures is a good part of what the handshake costs. swurl
@@ -1965,7 +2104,7 @@ Transfers without such a proxy cost what they did, within 0.6% in instructions (
 
 `--crlfile` takes a file of revocation lists, and every certificate but the root's must have one. `--cert-status` checks
 the OCSP response the server sends with its certificate. Lists are read with the roots and kept as they are, decoded
-from PEM. Nothing is indexed: each question passes over a list's entries where they are, once, after the list's
+from PEM, and read again when the file has been replaced or changed. Nothing is indexed: each question passes over a list's entries where they are, once, after the list's
 signature has been checked, since checking the signature costs more than one pass over a million entries.
 
 M1 Max, macOS 27.3.1, Swift 6.4.4, load up to 48, so judge by the instructions and memory. One request with `--crlfile`,
@@ -1979,8 +2118,8 @@ the large lists holding a million revoked certificates:
 | `--cert-status` | 119.9 M instructions | 60.5 M |
 
 Of the 47 MB list's time, decoding PEM is 16.8 ms, the signature 15.0 ms, and a look-up 9.7 ms. The signature is checked
-again for each new connection that's shown a certificate (a resumed session shows none). With `--cert-status`, sessions
-aren't resumed, so every connection asks anew. Without either option nothing changed (an HTTPS request, 59.1 to 59.0 M
+again for each new connection, a resumed one too: the chain its ticket was given with is looked up in the lists as they are now. Until a review found it, a resumed connection wasn't checked, and a list that had come to name its certificate went unnoticed.
+With `--cert-status` sessions aren't resumed, so every connection asks anew. Without either option nothing changed (an HTTPS request, 59.1 to 59.0 M
 instructions).
 
 ### Files of thousands of URLs

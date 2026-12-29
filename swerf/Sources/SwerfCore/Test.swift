@@ -1,3 +1,4 @@
+internal import Bytes
 package import BytesJSON
 internal import BytesSockets
 internal import Darwin
@@ -302,7 +303,7 @@ package final class Test {
     /// Says which streams have broken. (The others go on, and the test takes the time it was given.)
     func tellFailures() {
         for stream in streams where stream.counters.failure != 0 && toldFailures.insert(stream.id).inserted {
-            tell(.warning("stream \(stream.descriptor) failed: \(TestFailure.describe(stream.counters.failure))"))
+            tell(.warning("stream \(stream.descriptor) failed: \(String(systemError: stream.counters.failure))"))
         }
     }
 

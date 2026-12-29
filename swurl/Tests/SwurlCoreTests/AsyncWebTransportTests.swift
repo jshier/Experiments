@@ -15,6 +15,7 @@ import WebTransport
 
     private static func connect(_ server: ScriptedQUICServer) async throws -> AsyncWebTransport {
         var options = WebTransportClientOptions()
+        options.context = ConnectionContext()
         options.transfer.tls.verifies = false
         return try await AsyncWebTransport.connect(to: "https://127.0.0.1:\(server.port)/", options)
     }
@@ -35,7 +36,7 @@ import WebTransport
                 for index in 0..<50 { try await session.sendDatagram([UInt8](repeating: UInt8(index), count: 100).span.bytes) }
                 var received: Set<UInt8> = []
                 // (On loopback, from one thread to another, none is lost.)
-                while received.count < 50 { try await received.insert(session.receiveDatagram { $0.unsafeLoad(as: UInt8.self) }) }
+                while received.count < 50 { try await received.insert(session.readDatagram { $0.unsafeLoad(as: UInt8.self) }) }
             }
             try await group.waitForAll()
         }
@@ -146,7 +147,7 @@ import WebTransport
         #expect(try await stream.read() == Array("x".utf8))
         await withTaskGroup(of: Void.self) { group in
             group.addTask { await #expect { try await stream.read() } throws: { if case .session(.cancelled) = $0 as? AsyncWebTransport.StreamFailure { true } else { false } } }
-            group.addTask { await #expect { try await session.receiveDatagram { _ in } } throws: { if case .cancelled = $0 as? WebTransportFailure { true } else { false } } }
+            group.addTask { await #expect { try await session.readDatagram { _ in } } throws: { if case .cancelled = $0 as? WebTransportFailure { true } else { false } } }
             group.addTask { await #expect { try await session.acceptStream() } throws: { if case .cancelled = $0 as? WebTransportFailure { true } else { false } } }
             group.addTask { await #expect { try await session.waitUntilDraining() } throws: { if case .cancelled = $0 as? WebTransportFailure { true } else { false } } }
             group.cancelAll()
@@ -170,11 +171,11 @@ import WebTransport
             }
         }
         // One that waits without end, beside those that don't.
-        async let datagram = session.receiveDatagram()
+        async let datagram = session.readDatagram()
         for deadline in [Deadline(time: now()), .in(.milliseconds(1))] {
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { await #expect { try await stream.read(until: deadline) } throws: { isOver($0) } }
-                group.addTask { await #expect { try await session.receiveDatagram(until: deadline) } throws: { isOver($0) } }
+                group.addTask { await #expect { try await session.readDatagram(until: deadline) } throws: { isOver($0) } }
                 group.addTask { await #expect { try await session.acceptStream(until: deadline) } throws: { isOver($0) } }
                 group.addTask { await #expect { try await session.waitUntilDraining(until: deadline) } throws: { isOver($0) } }
             }

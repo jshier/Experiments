@@ -13,6 +13,13 @@ internal import Musl
 private func remap(_ address: UnsafeMutableRawPointer, _ size: Int, _ newSize: Int, _ flags: Int32) -> UnsafeMutableRawPointer?
 #endif
 
+public extension ByteBuffer {
+    /// The memory it really takes, in bytes: its ``capacity``, or, of a large buffer, whose pages come from the system one by one, those that were ever used
+    /// (``usedCapacity``). For budgets.
+    @inlinable
+    var heldByteCount: Int { capacity > BufferMemory.largestBlock ? BufferMemory.pages(of: usedCapacity) : capacity }
+}
+
 /// Where a ``ByteBuffer``'s memory comes from and goes back to: malloc, or for a large one the system itself (where there's no `mmap`, malloc for all).
 ///
 /// macOS' malloc keeps freed blocks for later ones, whatever their size: 256 blocks of 1 MB freed left the whole 256 MB in the process's footprint,
@@ -29,6 +36,17 @@ enum BufferMemory {
     @unsafe @inlinable
     static func allocate(_ byteCount: Int) -> UnsafeMutableRawBufferPointer {
         byteCount > largestBlock ? unsafe map(byteCount) : .allocate(byteCount: byteCount, alignment: 64)
+    }
+
+    /// How much of a large buffer's memory the system has given it, in bytes, when so much from its start was ever used: whole pages.
+    @usableFromInline @inline(never)
+    static func pages(of byteCount: Int) -> Int {
+        #if canImport(Darwin) || canImport(Glibc) || canImport(Musl)
+        let page = Int(getpagesize())
+        return (byteCount &+ page &- 1) & ~(page &- 1)
+        #else
+        return byteCount
+        #endif
     }
 
     /// Gives back what ``allocate(_:)`` returned, or a buffer pointer to nothing.

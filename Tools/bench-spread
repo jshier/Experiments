@@ -1,0 +1,60 @@
+#!/bin/bash
+# bench-spread — how far a benchmark's metrics move when nothing changed: the same rows run again and again, each time in a process of its own.
+#
+# usage: Tools/bench-spread [--rounds N] [--background] [--raw FILE] PACKAGE TARGET FILTER
+#
+#   PACKAGE        a package with a Benchmarks package in it (`Bytes`)
+#   TARGET FILTER  the suite, and a regular expression for whole names
+#   --rounds N     how often (default 5)
+#   --background   on the efficiency cores (`taskpolicy -b`)
+#   --raw FILE     every round's medians too: round, row, metric, value
+#
+# Output, tab-separated: row, metric, the least and the median of the rounds' medians, and how far they're apart, largest over smallest, in percent. A difference
+# between two versions that's smaller than that says nothing. Exit 1 when no row ran.
+#
+# examples:
+#   Tools/bench-spread Bytes BytesBenchmarks 'CRC.*'
+#   Tools/bench-spread --rounds 8 --background BytesCompression CompressionBenchmarks 'LHA lh5.*'
+source "$(dirname "$0")/lib/common.sh" || exit 2
+rounds=5 raw='' before=()
+while [[ "${1:-}" == -* ]]; do
+    case "$1" in
+        --rounds) need_value "$@"; need_number "$1" "$2"; rounds="$2"; shift 2 ;;
+        --background) before=(taskpolicy -b); shift ;;
+        --raw) need_value "$@"; raw="$2"; shift 2 ;;
+        -h|--help) usage ;;
+        *) die "unknown option $1" ;;
+    esac
+done
+[[ $# -eq 3 ]] || usage 2
+directory="$EXPERIMENTS_DIR/$1/Benchmarks"
+[[ -f "$directory/Package.swift" ]] || die "no benchmarks in $directory"
+[[ -z "$raw" || "$raw" == /* ]] || raw="$PWD/$raw"
+cd "$directory" || exit 2
+scratch_dir
+all="$SCRATCH/all.tsv"
+: > "$all"
+# (Built at full speed, whatever the rows run on.)
+swift package --disable-sandbox benchmark list --target "$2" > /dev/null 2>&1 || die "$2 doesn't build"
+for ((round = 1; round <= rounds; round++)); do
+    # (Exact values: the printed table rounds 16.4 M cycles to 16.)
+    mkdir "$SCRATCH/$round"
+    ${before[@]+"${before[@]}"} swift package --disable-sandbox --allow-writing-to-directory "$SCRATCH" benchmark --no-progress --target "$2" --filter "$3" \
+        --format influx --path "$SCRATCH/$round" > "$SCRATCH/out" 2>&1 || { tail -5 "$SCRATCH/out" >&2; exit 2; }
+    # (A column of names with commas in quotes. The units beside the values are only those of the printed table: they are plain counts, and nanoseconds.)
+    for file in "$SCRATCH/$round"/*.csv; do
+        [[ -f "$file" ]] || continue
+        ROUND="$round" perl -ne '
+            next unless /^[^#,][^,]*(?:,[^,]*){5},([^,]*),([^,]*),(?:"((?:[^"]|"")*)"|([^,]*)),50\.0,([^,]*),/;
+            my ($metric, $row, $value) = ($1, $3 // $4, $5);
+            $metric .= ", ns" if $metric =~ /^Time/;
+            print join("\t", $ENV{ROUND}, $row, $metric, $value), "\n"' "$file" >> "$all"
+    done
+done
+[[ -s "$all" ]] || { note "no row matches '$3'"; exit 1; }
+[[ -z "$raw" ]] || cp "$all" "$raw"
+printf 'row\tmetric\tleast\tmedian\tapart\n'
+perl -F'\t' -lane '
+    push @order, "$F[1]\t$F[2]" unless $of{"$F[1]\t$F[2]"}; push @{$of{"$F[1]\t$F[2]"}}, $F[3];
+    sub short { my $v = shift; for (["G", 1e9], ["M", 1e6], ["K", 1e3], ["", 1], ["m", 1e-3]) { return sprintf "%.4g%s", $v / $_->[1], $_->[0] if $v >= $_->[1] } sprintf "%.4g", $v }
+    END { for (@order) { my @v = sort { $a <=> $b } @{$of{$_}}; printf "%s\t%s\t%s\t%s\n", $_, short($v[0]), short($v[@v / 2]), $v[0] > 0 ? sprintf("%.1f%%", 100 * ($v[-1] / $v[0] - 1)) : "-" } }' "$all"

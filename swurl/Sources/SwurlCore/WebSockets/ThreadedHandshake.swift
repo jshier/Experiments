@@ -59,14 +59,7 @@ package final class HandshakeAbort: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if readingEnd < 0 {
-            var ends: (reading: Int32, writing: Int32) = (-1, -1)
-            // Unsafe: `pipe` writes two descriptors. Safe: the tuple is two of them, next to each other.
-            let result = withUnsafeMutableBytes(of: &ends) { unsafe pipe($0.baseAddress!.assumingMemoryBound(to: Int32.self)) }
-            if result == 0 {
-                (readingEnd, writingEnd) = ends
-                SocketOptions.setCloseOnExec(ends.reading)
-                SocketOptions.setCloseOnExec(ends.writing)
-            }
+            if let ends = Descriptors.openPipe() { (readingEnd, writingEnd) = ends }
             // (Aborted since the caller last asked: that's news too.)
             if hasAborted { tell() }
         }

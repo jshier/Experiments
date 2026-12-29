@@ -8,8 +8,8 @@ struct ProtocolRaceTests {
         var race: ProtocolRace
         private(set) var wake: UInt64 = .max
 
-        init(addresses: Int = 1, hasTCP: Bool = true, delay: UInt64 = 200, deadline: UInt64? = nil) {
-            race = ProtocolRace(addressCount: addresses, hasTCP: hasTCP, happyEyeballsDelay: delay * 1_000_000, at: 0, deadline: deadline.map { $0 * 1_000_000 } ?? .max)
+        init(addresses: Int = 1, hasTCP: Bool = true, delay: UInt64? = 200, deadline: UInt64? = nil) {
+            race = ProtocolRace(addressCount: addresses, hasTCP: hasTCP, happyEyeballsDelay: delay.map { $0 * 1_000_000 } ?? .max, at: 0, deadline: deadline.map { $0 * 1_000_000 } ?? .max)
         }
 
         /// All it wants done at a time, up to its waiting.
@@ -63,6 +63,17 @@ struct ProtocolRaceTests {
         run.hear(5)
         #expect(run.steps(5000) == [])
         #expect(run.steps(10_005) == [.startTCP])
+    }
+
+    /// Without a delay, an address has all the time there is until it fails.
+    @Test func noDelayButAFailure() {
+        var run = Run(addresses: 2, delay: nil)
+        #expect(run.steps(0) == [.startQUIC])
+        #expect(run.steps(1_000_000) == [])
+        run.fail(1_000_001)
+        #expect(run.steps(1_000_001) == [.startQUIC])
+        run.fail(1_000_002)
+        #expect(run.steps(1_000_002) == [.startTCP])
     }
 
     /// Half of what's left is TCP's.
@@ -168,5 +179,81 @@ struct ProtocolRaceTests {
         #expect(run.steps(100_001) == [])
         run.fail(100_002)
         #expect(run.steps(100_002) == [.giveUp])
+    }
+
+    // MARK: - Kept sockets
+
+    private static func keptRun(addresses: Int = 1, hasTCP: Bool = true, deadline: UInt64? = nil) -> Run {
+        var run = Run(addresses: addresses, hasTCP: hasTCP, deadline: deadline)
+        #expect(run.steps(0) == [.startQUIC])
+        run.race.didTakeKeptSocket(at: 0)
+        return run
+    }
+
+    /// A server far away has the time it needs; one that's near no less than any.
+    @Test(arguments: [(20, 150), (75, 150), (300, 600)] as [(UInt64, UInt64)]) func keptSocketLeadsFarAway(roundTrip: UInt64, wake: UInt64) {
+        var run = Run(addresses: 1, hasTCP: true, deadline: nil)
+        #expect(run.steps(0) == [.startQUIC])
+        run.race.didTakeKeptSocket(at: 0, roundTrip: roundTrip * 1_000_000)
+        #expect(run.steps(wake - 1) == [] && run.steps(wake) == [.startQUICAnew])
+    }
+
+    /// No answer on it: the same address on a new one, beside it, which TCP gives as much time as any.
+    @Test func keptSocketIsSilent() {
+        var run = Self.keptRun()
+        #expect(run.steps(1) == [] && run.wake == 150)
+        #expect(run.steps(149) == [] && run.steps(150) == [.startQUICAnew] && run.wake == 250)
+        // (Its error is no news any more, and the other goes on.)
+        run.race.didFailKeptSocket(at: 160 * 1_000_000)
+        #expect(run.steps(160) == [] && run.wake == 250)
+        #expect(run.steps(250) == [.startTCP])
+        run.race.didFailTCP()
+        #expect(run.steps(251) == [] && run.wake == 3150 && run.steps(3150) == [.giveUp])
+    }
+
+    /// An error says that at once.
+    @Test func keptSocketFails() {
+        var run = Self.keptRun()
+        run.race.didFailKeptSocket(at: 5 * 1_000_000)
+        #expect(run.steps(5) == [.startQUICAnew] && run.wake == 105)
+        run.fail(6)
+        #expect(run.steps(6) == [.startTCP])
+        run.race.didFailTCP()
+        #expect(run.steps(7) == [.giveUp])
+        // Without TCP.
+        run = Self.keptRun(hasTCP: false)
+        run.race.didFailKeptSocket(at: 5 * 1_000_000)
+        #expect(run.steps(5) == [.startQUICAnew] && run.wake == .max)
+        run.fail(6)
+        #expect(run.steps(6) == [.giveUp])
+    }
+
+    /// An answer, and it's as any other.
+    @Test func keptSocketAnswers() {
+        var run = Self.keptRun()
+        run.hear(140)
+        run.race.didHearKeptSocket()
+        #expect(run.steps(150) == [] && run.wake == 1140)
+        run.fail(200)
+        #expect(run.steps(200) == [.startTCP])
+    }
+
+    /// Another address has its turn meanwhile; while that one's server answers, nothing is started.
+    @Test func keptSocketOfOneAddress() {
+        var run = Self.keptRun(addresses: 2)
+        #expect(run.steps(100) == [.startQUIC] && run.wake == 150)
+        var other = run
+        #expect(other.steps(150) == [.startQUICAnew] && other.wake == 250)
+        run.hear(149)
+        #expect(run.steps(150) == [] && run.wake == 1149)
+        run.fail(300)
+        #expect(run.steps(300) == [.startQUICAnew])
+    }
+
+    /// Half of what's left, if that's less.
+    @Test func keptSocketAndDeadline() {
+        var run = Self.keptRun(deadline: 80)
+        #expect(run.steps(1) == [] && run.wake == 40 && run.steps(40) == [.startQUICAnew])
+        #expect(run.wake == 80)
     }
 }

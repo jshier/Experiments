@@ -255,7 +255,7 @@ extension Parity {
         func normal(_ text: String) -> String {
             var text = text
             for (name, value) in names where !value.isEmpty && !name.hasPrefix("{p") { text = text.replacing(value, with: name) }
-            for (name, value) in names where !value.isEmpty { text = text.replacing(value, with: name) }
+            for (name, value) in names where !value.isEmpty { text = Self.replacingNumber(value, with: name, in: text) }
             // (The connection's own port, in HAProxy's line.)
             text = text.replacing(#/(PROXY TCP.*) \d+ \{/#) { "\($0.1) PORT {" }
             return Self.withoutProduct(text)
@@ -279,6 +279,19 @@ extension Parity {
     }
 
     // MARK: What isn't compared
+
+    /// Replaces a port where it stands by itself: its digits may be in a longer number too, such as a body's hash.
+    private static func replacingNumber(_ number: String, with name: String, in text: String) -> String {
+        let digits: ClosedRange<Character> = "0"..."9"
+        var replaced = "", rest = text.startIndex
+        for range in text.ranges(of: number) {
+            if range.lowerBound > text.startIndex, digits.contains(text[text.index(before: range.lowerBound)]) { continue }
+            if range.upperBound < text.endIndex, digits.contains(text[range.upperBound]) { continue }
+            replaced += text[rest..<range.lowerBound] + name
+            rest = range.upperBound
+        }
+        return replaced + text[rest...]
+    }
 
     /// The requests of one connection: chunks joined, multipart boundaries and the product replaced.
     private static func requests(in received: [UInt8], headsOnly: Bool) -> String {

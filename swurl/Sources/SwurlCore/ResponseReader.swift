@@ -151,6 +151,9 @@ public struct ResponseReader: ~Copyable {
     /// - Parameter isBodyWanted: Whether some of the request's body isn't out, or not delivered, and the server hasn't said that it can do without.
     func isOver(isBodyWanted: Bool) -> Bool { isDone && (finalStatus >= 300 || !isBodyWanted) }
 
+    /// The request's body is all out: a 417 from now on is an answer like any other, which nothing is asked again after.
+    mutating func didSendBody() { expectations.dropsRefusedExpectation = false }
+
     /// Starts the next response.
     public mutating func reset(_ expectations: Expectations) {
         self.expectations = expectations
@@ -211,9 +214,9 @@ public struct ResponseReader: ~Copyable {
         while true {
             switch phase {
             case .head where !isHTTP && (expectations.isReused || expectations.acceptsHeadless):
-                guard !expectations.isReused else { throw TransferError(.weirdServerReply, "Invalid status line") }
+                guard !expectations.isReused else { throw .invalidStatusLine }
                 // (Only a head could have answered that.)
-                guard !expectations.isHead else { throw TransferError(.gotNothing, "Empty reply from server") }
+                guard !expectations.isHead else { throw .emptyReply }
                 info.expectedDownload = -1
                 phase = .untilClose
             case .head:
@@ -269,7 +272,7 @@ public struct ResponseReader: ~Copyable {
         if headsByteCount > 0, !hasStatusLine {
             let prefix = ("HTTP/" as StaticString).bytes, count = Swift.min(bytes.byteCount, prefix.byteCount)
             guard bytes.extracting(first: count).bytesEqual(prefix.extracting(first: count)) else {
-                throw TransferError(.weirdServerReply, "Invalid status line")
+                throw .invalidStatusLine
             }
         }
         while true {
@@ -379,7 +382,7 @@ public struct ResponseReader: ~Copyable {
 
     private mutating func observe(_ field: HTTPFieldView, info: inout TransferInfo) throws(TransferError) {
         // curl's limit on a line.
-        guard field.name.byteCount &+ field.value.byteCount < 100 << 10 else { throw TransferError(.tooLarge, "A value or data field grew larger than allowed") }
+        guard field.name.byteCount &+ field.value.byteCount < 100 << 10 else { throw .valueTooLarge }
         guard let name = field.knownName else { return }
         switch name {
         case .contentLength where expectations.ignoresLength: break
@@ -460,8 +463,8 @@ public struct ResponseReader: ~Copyable {
         let isEarly = isTooEarly, isRefused = isEarly || status.code == 417 && expectations.dropsRefusedExpectation
         head.isFollowed = expectations.followsRedirects && status.kind == .redirection && !location.isEmpty
         if expectations.authenticates, let authentication, authentication.judge(status: status.code, hasBody: expectations.sendsBody, isTunnel: expectations.isTunnel) { head.isFollowed = true }
-        // (Asked for again after the handshake, whatever the handler makes of a 425.)
-        if isEarly { head.isFollowed = true }
+        // (The same is asked for again, after the handshake or without `Expect`, whatever the handler makes of it.)
+        if isRefused { head.isFollowed = true }
         let body: HTTP1BodyLength
         do {
             // 101 to a request that asked for nothing of the kind: whatever follows, until the end.
@@ -470,7 +473,7 @@ public struct ResponseReader: ~Copyable {
         // (A stream's end leaves the connection to the others.)
         allowsReuse = isStreamed || framing.isPersistent(version: version, body: body)
         disposition = try handler.receiveHead(head, bytes: bytes)
-        if head.isFollowed || isRefused { disposition = .discard }
+        if head.isFollowed { disposition = .discard }
         if case .stop = disposition {
             // The rest isn't wanted, nor the connection it would come on.
             info.expectedDownload = 0
@@ -485,13 +488,13 @@ public struct ResponseReader: ~Copyable {
         case let .length(count):
             info.expectedDownload = count
             if count > expectations.maximumBodyByteCount, case .deliver = disposition {
-                throw TransferError(.fileSizeExceeded, "Maximum file size exceeded")
+                throw .tooLarge
             }
             phase = .length(count)
         case .untilClose where isStreamed:
             info.expectedDownload = framing.contentLength ?? -1
             if let count = framing.contentLength, count > expectations.maximumBodyByteCount, case .deliver = disposition {
-                throw TransferError(.fileSizeExceeded, "Maximum file size exceeded")
+                throw .tooLarge
             }
             phase = .streamed
         case .untilClose:
@@ -548,14 +551,14 @@ public struct ResponseReader: ~Copyable {
         case .invalidVersion:
             // Not HTTP/1 at all: what HTTP/0.9 would look like.
             bytes.byteCount > 5 && bytes.byte(at: 5) == UInt8(ascii: "2")
-                ? TransferError(.weirdServerReply, "Version mismatch (from HTTP/1 to HTTP/2)")
+                ? .mismatchedVersion
                 : bytes.byteCount >= 5 && bytes.extracting(0..<5).bytesEqual(("HTTP/" as StaticString).bytes)
-                ? TransferError(.unsupportedProtocol, "Unsupported HTTP version in response")
-                : TransferError(.unsupportedProtocol, "Received HTTP/0.9 when not allowed")
+                ? .unsupportedVersion
+                : .headless
         case .unsupportedVersion:
             bytes.byteCount > 5 && bytes.byte(at: 5) == UInt8(ascii: "2")
-                ? TransferError(.weirdServerReply, "Version mismatch (from HTTP/1 to HTTP/2)")
-                : TransferError(.unsupportedProtocol, "Unsupported HTTP version in response")
+                ? .mismatchedVersion
+                : .unsupportedVersion
         // Fewer than three digits.
         case .invalidStatus where bytes.byteCount > 12 && bytes.byte(at: 9) == 0x30: TransferError(.unsupportedProtocol, "Unsupported response code in HTTP response")
         case .invalidStatus: TransferError(.unsupportedProtocol, "Unsupported HTTP/1 subversion in response")
@@ -616,7 +619,7 @@ public struct ResponseReader: ~Copyable {
             info.downloaded &-= excess
             let allowed = bytes.extracting(first: Swift.max(bytes.byteCount &- excess, 0))
             if isDecoding { try decode(allowed, handler: &handler) } else { try handler.receiveBody(allowed) }
-            throw TransferError(.fileSizeExceeded, "Exceeded the maximum allowed file size (\(expectations.maximumBodyByteCount)) with \(info.downloaded) bytes")
+            throw .tooLarge(expectations.maximumBodyByteCount, after: info.downloaded)
         }
         if isDecoding { try decode(bytes, handler: &handler) } else { try handler.receiveBody(bytes) }
     }
@@ -629,7 +632,7 @@ public struct ResponseReader: ~Copyable {
                 try decoder!.decoder.reset(contentEncoding: contentEncoding.span.bytes)
             }
         } catch {
-            throw TransferError(.badContentEncoding, "Unrecognized content encoding type")
+            throw Self.unknownCoding
         }
         decoded.reserveCapacity(256 << 10)
         isDecoding = true
@@ -639,7 +642,7 @@ public struct ResponseReader: ~Copyable {
         var position = 0
         while true {
             let progress: TransformProgress
-            do { progress = try Self.decode(bytes.extracting(droppingFirst: position), &decoder!.decoder, into: &decoded) } catch { throw Self.contentError(error) }
+            do { progress = try Self.decode(bytes.extracting(droppingFirst: position), &decoder!.decoder, into: &decoded) } catch { throw Self.invalidCoding }
             position &+= progress.consumed
             if !decoded.isEmpty {
                 // The limit is on what's written: a few bytes can decode to any number.
@@ -650,7 +653,7 @@ public struct ResponseReader: ~Copyable {
                 try handler.flush()
                 let isOver = count < decoded.unreadByteCount
                 decoded.removeAll()
-                if isOver { throw TransferError(.fileSizeExceeded, "Exceeded the maximum allowed file size (\(expectations.maximumBodyByteCount)) with \(deliveredByteCount) bytes") }
+                if isOver { throw .tooLarge(expectations.maximumBodyByteCount, after: deliveredByteCount) }
             }
             // The output filled up: there may be more, from no more input.
             if progress.status == .needsOutput { continue }
@@ -658,12 +661,12 @@ public struct ResponseReader: ~Copyable {
         }
     }
 
-    private static func decode(_ bytes: RawSpan, _ decoder: inout HTTPContentDecoder, into buffer: inout ByteBuffer) throws(HTTPPayloadError) -> TransformProgress {
+    static func decode(_ bytes: RawSpan, _ decoder: inout HTTPContentDecoder, into buffer: inout ByteBuffer) throws(HTTPPayloadError) -> TransformProgress {
         try buffer.fill { output throws(HTTPPayloadError) in try decoder.decode(bytes, into: &output) }
     }
 
     /// What curl calls the coding undone first, for its messages.
-    private var codingName: String {
+    private static func codingName(_ contentEncoding: [UInt8]) -> String {
         let last = contentEncoding.lastIndex(of: UInt8(ascii: ",")).map { contentEncoding[($0 + 1)...] } ?? contentEncoding[...]
         return switch last.first(where: { $0 != 0x20 && $0 != 0x09 }).map({ $0 | 0x20 }) {
         case UInt8(ascii: "b"): "Brotli"
@@ -673,15 +676,18 @@ public struct ResponseReader: ~Copyable {
         }
     }
 
-    private static func contentError(_: HTTPPayloadError) -> TransferError {
-        TransferError(.badContentEncoding, "Error while processing content unencoding: invalid data")
+    // (What the reader of a streamed body says, too.)
+    static var unknownCoding: TransferError { TransferError(.badContentEncoding, "Unrecognized content encoding type") }
+    static var invalidCoding: TransferError { TransferError(.badContentEncoding, "Error while processing content unencoding: invalid data") }
+    static func unfinishedCoding(_ contentEncoding: [UInt8]) -> TransferError {
+        TransferError(.badContentEncoding, "\(codingName(contentEncoding)) stream ended before completion")
     }
 
     /// The body's last byte has come: a coded one must have ended too.
     mutating func finishBody(handler _: inout some ResponseHandler & ~Copyable) throws(TransferError) {
         guard isDecoding else { return }
         isDecoding = false
-        do { try decoder!.decoder.finish() } catch { throw TransferError(.badContentEncoding, "\(codingName) stream ended before completion") }
+        do { try decoder!.decoder.finish() } catch { throw Self.unfinishedCoding(contentEncoding) }
     }
 
     /// The request wasn't sent whole: whatever the response says, the connection can't take another.
@@ -695,15 +701,13 @@ public struct ResponseReader: ~Copyable {
             phase = .done
             try finishBody(handler: &handler)
         case .head:
-            guard isHTTP else { throw TransferError(.unsupportedProtocol, "Received HTTP/0.9 when not allowed") }
+            guard isHTTP else { throw .headless }
             // (An interim response, or a piece of a line, is no answer.)
             throw hasStatusLine ? TransferError(.receiveError, "Connection closed before the response's headers ended")
-                : TransferError(.gotNothing, "Empty reply from server")
+                : .emptyReply
         case let .length(remaining):
             throw TransferError(.partialFile, "end of response with \(remaining) bytes missing")
-        case .streamed: throw TransferError(.partialFile, "transfer closed with outstanding read data remaining")
-        case .chunked:
-            throw TransferError(.partialFile, "transfer closed with outstanding read data remaining")
+        case .streamed, .chunked: throw .unfinishedBody
         }
     }
 }

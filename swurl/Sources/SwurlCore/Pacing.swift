@@ -67,6 +67,12 @@ package struct Pacing: Sendable {
         return now &- slowSince >= UInt64(options.slowSeconds) &* 1_000_000_000
     }
 
+    /// Has so many nanoseconds, which have just passed, count for no speed: nothing was wanted.
+    package mutating func leaveOut(_ duration: UInt64) {
+        for index in 0..<Swift.min(sampleCount, 6) { samples[index].time &+= duration }
+        if slowSince > 0 { slowSince &+= duration }
+    }
+
     var slownessError: TransferError {
         TransferError(.timedOut, "Operation too slow. Less than \(options.minimumRate) bytes/sec transferred the last \(options.slowSeconds) seconds")
     }

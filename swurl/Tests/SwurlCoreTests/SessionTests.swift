@@ -66,7 +66,7 @@ struct SessionTests {
     /// A connection made with other rules has other sessions: above all one that checks the certificate never goes on with one made without checking.
     @Test func rulesDiffer() throws {
         let changes: [(inout TransferOptions) -> Void] = [
-            { $0.tls.offersProtocols = false }, { $0.tls.minimumVersion = .tls1_3 }, { $0.tls.asksSystem = true }, { $0.tls.revocationFile = Array("other".utf8) }, { $0.tls.rootFiles = [Array("other".utf8)] },
+            { $0.tls.offersProtocols = false }, { $0.tls.minimumVersion = .tls1_3 }, { $0.tls.asksSystem = true }, { $0.tls.rootFiles = [Array("other".utf8)] },
             { $0.tls.rootDirectories = [Array("other".utf8)] },
         ]
         for change in changes {
@@ -86,5 +86,8 @@ struct SessionTests {
         #expect(try !resumes(&client, at: Self.port!) { $0.tls.keepsSessions = false })
         #expect(try !resumes(&client, at: Self.port!) { $0.tls.keepsSessions = false })
         #expect(try resumes(&client, at: Self.port!) { _ in })
+        // Lists are asked about a session's certificates (SessionJudgementTests), unless nobody is.
+        #expect(try !resumes(&client, at: Self.port!) { $0.tls.revocationFile = Array("other".utf8) })
+        #expect(try resumes(&client, at: Self.port!) { $0.tls.revocationFile = Array("other".utf8) })
     }
 }

@@ -11,8 +11,6 @@ private struct Recorder: ~Copyable, ResponseHandler {
     var trailers: [String] = []
     private var pending: [(UnsafeRawPointer, Int)] = []
 
-    mutating func receiveField(_: HTTPFieldView) {}
-
     mutating func receiveHead(_: ResponseHead, bytes: RawSpan) throws(TransferError) -> BodyDisposition {
         heads.append(String(decoding: bytes, as: UTF8.self))
         return .deliver

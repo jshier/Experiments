@@ -3,19 +3,25 @@ internal import Bytes
 // The message decoder's engine. `InflateStream`'s design with three differences: output goes into the caller's room, so a
 // match that begins before it copies from a ring of the last window (`history`); the fast loop also runs over a message's
 // last bytes, which come with zeros after them (`padding`), and whether it ran past the end is checked once, after it; and
-// the literal table's root is 10 bits, not 11: half the entries to write for each dynamic block, of which a small message
-// has one.
+// without entries for two symbols the literal table's root is at most 10 bits, not 11: half the entries to write for each
+// dynamic block, of which a small message has one, and tables half the size for a connection that only has those.
 
 /// Where a connection's messages are decoded: the block being read, its tables, and the history.
 @safe
 struct MessageInflater: ~Copyable {
     let windowBits: Int
 
-    /// The fixed codes' tables, laid out as ``tables``: one copy for all decoders with the largest window.
+    /// The fixed codes' tables: one copy for all decoders with the largest window.
     private let fixedTables: [UInt32]
     private let prototypes = MessageTables.prototypes
-    /// The current dynamic block's tables: literals and lengths, distances, and the header's own code.
+    /// The current dynamic block's tables: literals and lengths, distances, and the header's own code. Laid out as
+    /// ``smallLayout`` until a block is worth entries for two symbols, and as ``largeLayout`` from then on.
     private var tables = UninitializedBuffer<UInt32>(count: 1)
+    /// The root's width in the current dynamic block's literal table.
+    private var literalRootBits = 0
+    /// The bytes the current block has made so far, and all that the message's last one did: how large the next may be.
+    private var blockByteCount = 0
+    private var lastBlockByteCount = Int.max
 
     /// The last output, a ring of a window's size.
     private var history = StagingBuffer(count: 1)
@@ -34,15 +40,17 @@ struct MessageInflater: ~Copyable {
     private var matchRemaining = 0
     private var matchDistance = 0
 
-    static var literalRootBits: Int { 10 }
-    static var distanceRootBits: Int { 8 }
+    static var distanceRootBits: Int { InflateStream.distanceRootBits }
     /// Room for any code's tables: 1,334 entries for literals and lengths with a 10-bit root (zlib's `enough 286 10 15`),
-    /// 402 for distances with 8.
-    static var layout: InflateTableLayout {
-        InflateTableLayout(literals: 0, literalCount: 1536, literalRootBits: literalRootBits, distances: 1536, codeLengths: 2048)
+    /// 402 for distances with 8. 9 KB.
+    static var smallLayout: InflateTableLayout {
+        InflateTableLayout(literals: 0, literalCount: 1536, literalRootBits: 10, distances: 1536, codeLengths: 2048)
     }
 
-    static var tableCount: Int { 2048 + 128 }
+    /// Room for entries for two symbols too: 20 KB.
+    static var largeLayout: InflateTableLayout { .large(literalRootBits: 10) }
+
+    private var layout: InflateTableLayout { tables.count == Self.largeLayout.count ? Self.largeLayout : Self.smallLayout }
 
     /// The zeros a message's end needs after it: the bit buffer starts up to 8 bytes past it, and an iteration of
     /// the fast loop needs ``fastInput`` from there.
@@ -53,16 +61,8 @@ struct MessageInflater: ~Copyable {
 
     init(windowBits: Int) {
         self.windowBits = windowBits
-        fixedTables = windowBits == 15 ? Self.sharedFixedTables : Self.makeFixedTables(windowBits: windowBits)
-    }
-
-    private static let sharedFixedTables = makeFixedTables(windowBits: 15)
-
-    private static func makeFixedTables(windowBits: Int) -> [UInt32] {
-        var tables = [UInt32](repeating: 0, count: 2048)
-        var span = tables.mutableSpan
-        MessageTables.buildFixed(into: &span, layout, distanceCodes: 2 &* windowBits)
-        return tables
+        fixedTables = windowBits == 15
+            ? MessageTables.fixed : MessageTables.makeFixed(MessageTables.prototypes, distanceCodes: 2 &* windowBits)
     }
 
     var allocatedByteCount: Int { tables.count &* 4 &+ history.count }
@@ -75,6 +75,7 @@ struct MessageInflater: ~Copyable {
         isFinalBlock = false
         storedRemaining = 0
         matchRemaining = 0
+        lastBlockByteCount = .max
     }
 
     mutating func forgetHistory() {
@@ -124,7 +125,7 @@ struct MessageInflater: ~Copyable {
             case .blockHeader:
                 // The four bytes that weren't sent, where a block's header should be: a message without its last empty block.
                 if isEnd && position == limit || isEnd && position == limit &- 32 { return .finished }
-                guard try readBlockHeader(input, at: &position, limit: limit) else {
+                guard try readBlockHeader(input, at: &position, limit: limit, room: room.byteCount &- produced) else {
                     if isEnd { throw .insufficientData }
                     return .needsInput
                 }
@@ -142,25 +143,42 @@ struct MessageInflater: ~Copyable {
                 }
                 stage = .blockHeader
             case .fixed, .dynamic:
+                let start = produced
                 if matchRemaining > 0 {
                     let count = min(matchRemaining, room.byteCount &- produced)
                     // The distance was checked when the match began.
                     copyMatch(&room, at: produced, distance: matchDistance, length: count)
                     produced &+= count
                     matchRemaining &-= count
-                    guard matchRemaining == 0 else { return .outputFull }
+                    guard matchRemaining == 0 else {
+                        blockByteCount &+= count
+                        return .outputFull
+                    }
                 }
                 let history = MessageHistory(ring: history.span.bytes, end: historyEnd, count: historyCount)
-                let result = stage == .fixed
-                    ? Self.decodeSymbols(input, from: position, to: limit, isEnd: isEnd, tables: fixedTables.span, into: &room, at: produced, history)
-                    : Self.decodeSymbols(input, from: position, to: limit, isEnd: isEnd, tables: tables.span, into: &room, at: produced, history)
+                let result: (position: Int, end: Int, stop: SymbolStop)
+                if stage == .fixed {
+                    result = Self.decodeSymbols(
+                        input, from: position, to: limit, isEnd: isEnd, literals: fixedTables.span.extracting(MessageTables.fixedLiterals),
+                        rootBits: MessageTables.fixedLiteralRootBits, distances: fixedTables.span.extracting(MessageTables.fixedDistances),
+                        into: &room, at: produced, history
+                    )
+                } else {
+                    let layout = layout
+                    result = Self.decodeSymbols(
+                        input, from: position, to: limit, isEnd: isEnd, literals: tables.span.extracting(layout.literalRange),
+                        rootBits: literalRootBits, distances: tables.span.extracting(layout.distanceRange), into: &room, at: produced, history
+                    )
+                }
                 position = result.position
                 produced = result.end
+                blockByteCount &+= produced &- start
                 switch result.stop {
                 case .endOfBlock:
                     guard position <= limit else { throw .insufficientData }
                     if isFinalBlock { position = (position &+ 7) & ~7 }
                     stage = .blockHeader
+                    lastBlockByteCount = blockByteCount
                 case .outputFull:
                     return .outputFull
                 case let .partOfMatch(distance, remaining):
@@ -180,7 +198,7 @@ struct MessageInflater: ~Copyable {
     /// Reads a block's header and prepares for its data.
     ///
     /// - Returns: `false` if it isn't all there: nothing has changed then but the dynamic tables.
-    private mutating func readBlockHeader(_ input: RawSpan, at position: inout Int, limit: Int) throws(BytesError) -> Bool {
+    private mutating func readBlockHeader(_ input: RawSpan, at position: inout Int, limit: Int, room: Int) throws(BytesError) -> Bool {
         guard limit &- position >= 3 else { return false }
         let header = UInt32(WordReads.byte(input, position &>> 3)) | (position & 7 > 5 ? UInt32(WordReads.byte(input, position &>> 3 &+ 1)) &<< 8 : 0)
         let bits = header &>> UInt32(position & 7) & 7
@@ -197,13 +215,20 @@ struct MessageInflater: ~Copyable {
             position &+= 3
             stage = .fixed
         case 2:
-            if tables.count == 1 { tables = UninitializedBuffer(count: Self.tableCount) }
+            let makesPairs = MessageTables.isWorthPairs(input: (limit &- position) &>> 3, room: room, last: lastBlockByteCount)
+            if makesPairs {
+                if tables.count != Self.largeLayout.count { tables = UninitializedBuffer(count: Self.largeLayout.count) }
+            } else if tables.count == 1 {
+                tables = UninitializedBuffer(count: Self.smallLayout.count)
+            }
+            let layout = layout
             var reader = try BitBuffer(input.extracting(0..<(limit &>> 3)), atBitPosition: position &+ 3, bitOrder: .leastSignificantFirst)
             var span = tables.mutableSpan
             do throws(BytesError) {
-                guard try MessageTables.read(
-                    &reader, into: &span, Self.layout, prototypes.span, distanceCodes: 2 &* windowBits
+                guard let rootBits = try MessageTables.read(
+                    &reader, into: &span, layout, prototypes.span, variant: .deflate, distanceCodes: 2 &* windowBits, makesPairs: makesPairs
                 ) else { return false }
+                literalRootBits = rootBits
             } catch .insufficientData {
                 return false
             }
@@ -213,6 +238,7 @@ struct MessageInflater: ~Copyable {
             throw .invalidValue
         }
         isFinalBlock = bits & 1 != 0
+        blockByteCount = 0
         return true
     }
 
@@ -227,22 +253,21 @@ struct MessageInflater: ~Copyable {
     /// The fast loop, then the careful one.
     @inline(__always)
     private static func decodeSymbols(
-        _ input: RawSpan, from position: Int, to limit: Int, isEnd: Bool, tables: Span<UInt32>, into room: inout MutableRawSpan,
-        at end: Int, _ history: MessageHistory
+        _ input: RawSpan, from position: Int, to limit: Int, isEnd: Bool, literals: Span<UInt32>, rootBits: Int, distances: Span<UInt32>,
+        into room: inout MutableRawSpan, at end: Int, _ history: MessageHistory
     ) -> (position: Int, end: Int, stop: SymbolStop) {
-        let literals = tables.extracting(0..<1536)
-        let distances = tables.extracting(1536..<2048)
         // At a message's end, the zeros after it let the loop run to its last symbol, which the bit buffer is 8 bytes ahead of.
         let lastByte = isEnd ? limit &>> 3 &+ 8 : limit &>> 3 &- fastInput
         var result = (position: position, end: end, stop: SymbolStop.nearEnd)
         if position &>> 3 <= lastByte && end <= room.byteCount &- fastRoom {
             result = decodeFast(
-                input, from: position, lastByte: lastByte, literals: literals, distances: distances, into: &room, at: end, history
+                input, from: position, lastByte: lastByte, literals: literals, rootBits: rootBits, distances: distances, into: &room, at: end, history
             )
         }
         if case .nearEnd = result.stop {
             result = decodeCarefully(
-                input, from: result.position, to: limit, literals: literals, distances: distances, into: &room, at: result.end, history
+                input, from: result.position, to: limit, literals: literals, rootBits: rootBits, distances: distances, into: &room, at: result.end,
+                history
             )
         }
         return result
@@ -250,59 +275,61 @@ struct MessageInflater: ~Copyable {
 
     /// Decodes symbols while the bit buffer's next byte is at most `lastByte` and the room has ``fastRoom`` left.
     ///
-    /// `InflateStream.decodeSymbols`'s loop: see there for its order of work. An iteration consumes at most 93 bits and loads
-    /// 8 bytes from at most 22 bytes past the one it started at.
+    /// `InflateStream.decodeSymbols`'s loop: see there for its order of work. An iteration consumes at most 72 bits and loads
+    /// 8 bytes from at most 17 bytes past the one it started at.
     ///
-    /// - Precondition: 32 bytes of `input` from `lastByte` on.
+    /// - Precondition: 32 bytes of `input` from `lastByte` on, and the literal table's root.
     /// - Returns: `nearEnd`, `endOfBlock`, or `invalid`, and where.
     @inline(never)
     private static func decodeFast(
-        _ input: RawSpan, from bitPosition: Int, lastByte: Int, literals: Span<UInt32>, distances: Span<UInt32>,
+        _ input: RawSpan, from bitPosition: Int, lastByte: Int, literals: Span<UInt32>, rootBits: Int, distances: Span<UInt32>,
         into room: inout MutableRawSpan, at end: Int, _ history: MessageHistory
     ) -> (position: Int, end: Int, stop: SymbolStop) {
-        precondition(literals.count == 1536 && distances.count == 512)
+        precondition(rootBits > 0 && rootBits <= MessageTables.pairRootBits && literals.count >= 1 &<< rootBits)
+        precondition(distances.count == InflateStream.distanceTableSize)
         precondition(bitPosition >= 0 && lastByte &+ fastInput <= input.byteCount && bitPosition &>> 3 <= lastByte)
         let roomLimit = room.byteCount &- fastRoom
         precondition(end >= 0 && end <= roomLimit)
         var bits = InflateStream.FastBits(input, at: bitPosition)
         var out = end
         var buffer = room._mutatingExtracting(0..<room.byteCount)
-        var entry = InflateStream.rootEntry(literals, bits.buffer, rootBits: literalRootBits)
+        let rootMask = 1 &<< UInt64(truncatingIfNeeded: rootBits) &- 1
+        var entry = InflateStream.literalEntry(literals, bits.buffer, mask: rootMask)
         while bits.next <= lastByte && out <= roomLimit {
             var saved = bits.buffer
             bits.consume(entry)
             if entry.isLiteral {
                 let first = entry
-                entry = InflateStream.rootEntry(literals, bits.buffer, rootBits: literalRootBits)
+                entry = InflateStream.literalEntry(literals, bits.buffer, mask: rootMask)
                 saved = bits.buffer
                 bits.consume(entry)
                 InflateStream.store(first, &buffer, at: out)
-                out &+= 1
+                out &+= first.literalCount
                 if entry.isLiteral {
                     let second = entry
-                    entry = InflateStream.rootEntry(literals, bits.buffer, rootBits: literalRootBits)
+                    entry = InflateStream.literalEntry(literals, bits.buffer, mask: rootMask)
                     saved = bits.buffer
                     bits.consume(entry)
                     InflateStream.store(second, &buffer, at: out)
-                    out &+= 1
+                    out &+= second.literalCount
                     if entry.isLiteral {
                         let third = entry
-                        entry = InflateStream.rootEntry(literals, bits.buffer, rootBits: literalRootBits)
+                        entry = InflateStream.literalEntry(literals, bits.buffer, mask: rootMask)
                         bits.refill(input)
                         InflateStream.store(third, &buffer, at: out)
-                        out &+= 1
+                        out &+= third.literalCount
                         continue
                     }
                 }
             }
             if entry.isExceptional {
                 if entry.isSubtable {
-                    entry = InflateStream.subtableEntry(entry, literals, bits.buffer, rootBits: literalRootBits)
+                    entry = InflateStream.subtableEntry(entry, literals, bits.buffer, rootBits: rootBits)
                     saved = bits.buffer
                     bits.consume(entry)
                     if entry.isLiteral {
                         let literal = entry
-                        entry = InflateStream.rootEntry(literals, bits.buffer, rootBits: literalRootBits)
+                        entry = InflateStream.literalEntry(literals, bits.buffer, mask: rootMask)
                         bits.refill(input)
                         InflateStream.store(literal, &buffer, at: out)
                         out &+= 1
@@ -313,20 +340,23 @@ struct MessageInflater: ~Copyable {
                     return (bits.position, out, entry.isEndOfBlock ? .endOfBlock : .invalid)
                 }
             }
-            let length = entry.value &+ entry.extra(saved: saved)
+            // The literal before the length, or a zero where the match goes.
+            InflateStream.storeLiteral(before: entry, &buffer, at: out)
+            out &+= entry.literalCount
+            let length = entry.lengthBase &+ entry.extra(saved: saved)
             entry = InflateStream.rootEntry(distances, bits.buffer, rootBits: distanceRootBits)
             if entry.isExceptional {
                 bits.refill(input)
                 guard entry.isSubtable else { return (bits.position, out, .invalid) }
                 entry = InflateStream.subtableEntry(entry, distances, bits.buffer, rootBits: distanceRootBits)
                 guard !entry.isExceptional else { return (bits.position, out, .invalid) }
-            } else if bits.count < distanceRootBits &+ 13 &+ literalRootBits {
+            } else if bits.count < distanceRootBits &+ 13 &+ MessageTables.pairRootBits {
                 bits.refill(input)
             }
             saved = bits.buffer
             bits.consume(entry)
             let distance = entry.value &+ entry.extra(saved: saved)
-            entry = InflateStream.rootEntry(literals, bits.buffer, rootBits: literalRootBits)
+            entry = InflateStream.literalEntry(literals, bits.buffer, mask: rootMask)
             bits.refill(input)
             if distance <= out {
                 if out >= 16 {
@@ -358,10 +388,10 @@ struct MessageInflater: ~Copyable {
     /// - Returns: The start of the symbol it couldn't finish, unless it's a match that the room ended within.
     @inline(never)
     private static func decodeCarefully(
-        _ input: RawSpan, from bitPosition: Int, to limit: Int, literals: Span<UInt32>, distances: Span<UInt32>,
+        _ input: RawSpan, from bitPosition: Int, to limit: Int, literals: Span<UInt32>, rootBits: Int, distances: Span<UInt32>,
         into room: inout MutableRawSpan, at end: Int, _ history: MessageHistory
     ) -> (position: Int, end: Int, stop: SymbolStop) {
-        precondition(literals.count == 1536 && distances.count == 512)
+        precondition(distances.count == InflateStream.distanceTableSize)
         precondition(bitPosition >= 0 && end >= 0 && end <= room.byteCount && limit <= input.byteCount &<< 3)
         var position = bitPosition
         var out = end
@@ -372,22 +402,25 @@ struct MessageInflater: ~Copyable {
             guard position &>> 3 <= lastLoad else { return (position, out, .needsInput) }
             // 57 bits or more: a length's 20 and a distance's 28.
             let word = WordReads.load64(input, position &>> 3) &>> UInt64(truncatingIfNeeded: position & 7)
-            let entry = InflateStream.lookup(literals, word, rootBits: literalRootBits)
-            let afterCode = position &+ entry.totalBits
-            if entry.isLiteral {
-                guard afterCode <= limit else { return (position, out, .needsInput) }
+            let entry = InflateStream.lookup(literals, word, rootBits: rootBits)
+            if entry.literalCount != 0 {
+                // Of an entry for two symbols the literal alone.
+                let literal = entry.isLiteral ? entry.literal : entry.literalBeforeLength
+                let after = position &+ (entry.isLiteral ? entry.codeLength : MessageTables.literalLength(literal, literals))
+                guard after <= limit else { return (position, out, .needsInput) }
                 guard out < buffer.byteCount else { return (position, out, .outputFull) }
-                InflateStream.store(entry, &buffer, at: out)
+                buffer.storeBytes(of: literal, toByteOffset: out, as: UInt8.self)
                 out &+= 1
-                position = afterCode
+                position = after
                 continue
             }
+            let afterCode = position &+ entry.totalBits
             if entry.isExceptional {
                 // Bits past the limit can look like a code that isn't one.
                 guard entry.isEndOfBlock ? afterCode <= limit : position &+ 15 <= limit else { return (position, out, .needsInput) }
                 return (afterCode, out, entry.isEndOfBlock ? .endOfBlock : .invalid)
             }
-            let length = entry.value &+ entry.extra(word)
+            let length = entry.lengthBase &+ entry.extra(word)
             let rest = word &>> UInt64(truncatingIfNeeded: entry.totalBits)
             let distanceEntry = InflateStream.lookup(distances, rest, rootBits: distanceRootBits)
             guard !distanceEntry.isExceptional else {

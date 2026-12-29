@@ -27,6 +27,7 @@ import Testing
             }
         }
         let place = try Workplace()
+        defer { place.remove() }
         let path = try place.write(TestCabinet(folders: folders, files: files).bytes())
         for (writers, buffers) in [(1, 2), (4, 3), (8, 100)] {
             try await place.check(path, files: files, data: data, options: Workplace.options(writers: writers, buffers: buffers))
@@ -49,6 +50,7 @@ import Testing
             [(0, 60000), (20000, 60000), (40000, 60000)], [(0, 400_000), (0, 400_000), (100_000, 300_000), (399_999, 1), (0, 1), (10, 0)],
         ]
         let place = try Workplace()
+        defer { place.remove() }
         for (number, ranges) in cases.enumerated() {
             for folder in [TestCabinet.Folder.stored(data), .lzx(data, windowBits: 15)] {
                 let files = ranges.enumerated().map { TestCabinet.File("\($0)", offset: $1.offset, size: $1.size) }
@@ -74,6 +76,7 @@ import Testing
         ]
         let files = names.map { TestCabinet.File(bytes: $0.0, size: 0, attributes: $0.1) }
         let place = try Workplace()
+        defer { place.remove() }
         // A folder that isn't there: the cabinet's directory is wrong, not one file.
         var elsewhere = files
         elsewhere[1].folderField = 1
@@ -95,6 +98,7 @@ import Testing
         var files = [0x20, 0x01, 0x40, 0x41, 0x06].map { TestCabinet.File("\($0)", size: 1, attributes: $0) }
         files.append(.init("32", offset: 1, size: 1))
         let place = try Workplace()
+        defer { place.remove() }
         let path = try place.write(TestCabinet(folders: [.stored([7, 8])], files: files).bytes())
         let (tree, failures) = try await place.extract(path)
         #expect(failures.isEmpty)
@@ -121,6 +125,7 @@ import Testing
     @Test func reservedAreas() async throws {
         let data = Samples.data(70001)
         let place = try Workplace()
+        defer { place.remove() }
         for reserve in [0, 1, 3, 4, 5, 200] {
             for checksums in [TestCabinet.Checksums.standard, .withoutReserved, .none, .wrong] {
                 var cabinet = TestCabinet(.msZip(data), files: [("a", 100), ("b", data.count - 100)])
@@ -144,6 +149,7 @@ import Testing
     @Test func partialDamage() async throws {
         let data = Samples.data(100_000)
         let place = try Workplace()
+        defer { place.remove() }
         func check(_ cabinet: TestCabinet, cut: Int = 0, _ expected: [Int: CabinetError]) async throws {
             let path = try place.write(cabinet.bytes().dropLast(cut))
             let (tree, failures) = try await place.extract(path)
@@ -190,6 +196,7 @@ import Testing
     @Test func shortBlocks() async throws {
         let sizes = [32768, 17232, 1, 32768, 9999], data = Samples.data(sizes.reduce(0, +) + 40000)
         let place = try Workplace()
+        defer { place.remove() }
         func pieces(_ folder: ([UInt8]) -> TestCabinet.Folder) -> [TestCabinet.Block] {
             var at = 0
             return (sizes + [32768, 7232]).flatMap { size in
@@ -223,6 +230,7 @@ import Testing
             [(0, 50000, 0), (1, 10, 40000), (0, 0, 200_000)], [(1, 40000, 40000), (0, 0, 70000), (1, 0, 30000)], [(0, 0, 10), (0, 10, 10)],
         ]
         let place = try Workplace()
+        defer { place.remove() }
         for (layout, other) in layouts.flatMap({ [($0, "same"), ($0, ".\\Same")] }) {
             var files = layout.enumerated().map { index, place in
                 TestCabinet.File(index % 2 == 0 ? "same" : other, folder: place.folder, offset: place.offset, size: place.size)
@@ -252,6 +260,7 @@ import Testing
         let data = Samples.data(400_000)
         let files = (0..<8).map { TestCabinet.File("\($0)", offset: $0 * 50000, size: 50000) }
         let place = try Workplace()
+        defer { place.remove() }
         let archive = try CabinetArchive(path: place.write(TestCabinet(folders: [.lzx(data, windowBits: 15)], files: files).bytes()))
         var options = Workplace.options(writers: 4, buffers: 2)
         let (writers, started) = AsyncStream.makeStream(of: Int.self)
@@ -278,6 +287,7 @@ import Testing
         folders[1].blocks[3].packed[0] = 0
         let files = (0..<50).map { TestCabinet.File("\($0)", folder: $0 / 10, offset: $0 % 10 * 30000, size: 30000) }
         let place = try Workplace()
+        defer { place.remove() }
         let path = try place.write(TestCabinet(folders: folders, files: files).bytes())
         for (writers, buffers) in [(1, 2), (8, 4)] {
             var options = Workplace.options(writers: writers, buffers: buffers)
@@ -299,6 +309,7 @@ import Testing
         cabinet.dataReserve = 2
         let bytes = cabinet.bytes()
         let place = try Workplace()
+        defer { place.remove() }
         for cut in 0..<150 {
             let path = try place.write(Array(bytes[..<cut]))
             #expect(throws: CabinetError.self) {
@@ -326,6 +337,7 @@ import Testing
         let data = Samples.data(3_000_000)
         let cabinet = TestCabinet(.msZip(data), files: [("a", 100_000), ("b", 2_500_000), ("c", 400_000)])
         let place = try Workplace()
+        defer { place.remove() }
         let archive = try CabinetArchive(path: place.write(cabinet.bytes()))
         for range in [0..<10, 32760..<32780, 1_048_570..<1_048_580, 2_499_990..<9_999_999, 5_000_000..<6_000_000] {
             let expected = Array(data[100_000..<2_600_000])[min(range.lowerBound, 2_500_000)..<min(range.upperBound, 2_500_000)]
@@ -351,6 +363,7 @@ import Testing
             folders: Array(repeating: .stored(data), count: 6), files: (0..<6).map { .init("\($0)", folder: $0, size: data.count) }
         )
         let place = try Workplace()
+        defer { place.remove() }
         let path = try place.write(cabinet.bytes())
         let archive = try CabinetArchive(path: path)
         var options = CabinetExtractionOptions()

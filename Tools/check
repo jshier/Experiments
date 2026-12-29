@@ -13,9 +13,11 @@
 #
 # The packages are built one after the other; then every bundle of every package runs in one pool, beside the gates. A package whose
 # mise.toml has a `test` task (swurl: its tests need servers) is tested by it. A package with XCTest cases is tested by `swift test`.
+# Each has an empty directory for its tests' files (EXPERIMENTS_TEST_DIRECTORY, where BytesTestSupport's TemporaryDirectory makes them): what
+# is still there afterwards is a failure, and is shown and removed.
 #
 # Output, tab-separated, a line for each part as it ends: ok|FAIL, package, part, seconds, details. What a failed part said goes to
-# stderr, and everything to files in the directory named at the end. A threshold file no benchmark ran for is a failure (a stale one).
+# stderr, and everything to files in a directory, named at the end if anything failed, else removed. A threshold file no benchmark ran for is a failure (a stale one).
 # Exit: 0 when everything passed, 1 when anything failed, 2 for bad usage.
 #
 # examples:
@@ -68,23 +70,51 @@ report() {
         echo "  (all of it: $6)" >&2
     fi
 }
+# files_directory: makes an empty directory for one bundle's tests, and prints it. In /private/tmp for its short path (a Unix socket's has
+# room for 103 characters), but of the user's own group as TMPDIR is, not /private/tmp's `wheel`: what's made inside takes its group, and
+# nobody may set the setgid bit on a file of a group they aren't in.
+files_directory() {
+    local directory
+    directory="$(mktemp -d /private/tmp/check.XXXXXX)" && chgrp "$(id -g)" "$directory" && echo "$directory"
+}
+# leftovers DIRECTORY LOG: removes a tests' directory, and fails if they left anything in it, which goes to the log and its count to stdout.
+leftovers() {
+    local count volume
+    count="$(find "$1" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
+    if [[ "$count" != 0 ]]; then
+        { echo "error: $count left behind in the tests' directory:"; (cd "$1" && find . -mindepth 1 -maxdepth 2 | head -60); } >> "$2"
+        echo "$count left behind"
+    fi
+    # Volumes first: a disk image's tests that died left it attached, and `rm` would go on into it.
+    while IFS= read -r volume; do
+        hdiutil detach -quiet -force "$volume" 2> /dev/null
+    done < <(mount | LC_ALL=C grep -F " on $1/" | sed 's/ on .*//')
+    # (Extracted trees have locked files, ACLs, and directories nobody may write. `chmod -N` opens what it changes: at a named pipe it would wait for ever.)
+    chflags -R nouchg,nouappnd "$1" 2> /dev/null
+    find "$1" \( -type f -o -type d \) -exec chmod -N {} + 2> /dev/null
+    chmod -R u+rwX "$1" 2> /dev/null
+    rm -rf "${1:?}"
+    [[ "$count" == 0 ]]
+}
 # run_bundle ROOT|PACKAGE|BUNDLE: one test bundle, as `swift test` starts it, from the package's directory.
 run_bundle() {
-    local root package bundle name log rc start=$SECONDS details
+    local root package bundle name log rc start=$SECONDS details files left
     IFS='|' read -r root package bundle <<< "$1"
     name="$(basename "$bundle" .xctest)"
     log="$CHECK_OUTPUT/$package-$name.txt"
     cd "$root/$package" || return
-    DYLD_FRAMEWORK_PATH="$CHECK_PLATFORM/Library/Frameworks" DYLD_LIBRARY_PATH="$CHECK_PLATFORM/usr/lib" "$CHECK_HELPER" \
+    files="$(files_directory)" || return
+    EXPERIMENTS_TEST_DIRECTORY="$files" DYLD_FRAMEWORK_PATH="$CHECK_PLATFORM/Library/Frameworks" DYLD_LIBRARY_PATH="$CHECK_PLATFORM/usr/lib" "$CHECK_HELPER" \
         --test-bundle-path "$bundle/Contents/MacOS/$name" "$bundle/Contents/MacOS/$name" --testing-library swift-testing > "$log" 2>&1 < /dev/null
     rc=$?
     details="$(LC_ALL=C grep -aoE 'Test run with .*' "$log" | tail -1)"
     # (69: the bundle has no test that runs.)
     [[ $rc != 69 ]] || { rc=0; details="no tests"; }
     [[ $rc != 0 || -n "$details" ]] || { rc=1; details="ended without a result"; }
+    left="$(leftovers "$files" "$log")" || { rc=1; details="$left; $details"; }
     report "$rc" "$package" "$name" $((SECONDS - start)) "$details" "$log"
 }
-export -f report run_bundle
+export -f report files_directory leftovers run_bundle
 
 read -r -a prebuilt <<< "$("$TOOLS_DIR/swift-syntax-prebuilt" flags 2> /dev/null)"
 bundles=() others=()
@@ -134,9 +164,12 @@ if [[ ${#bundles[@]} -gt 0 ]]; then
 fi
 for other in ${others[@]+"${others[@]}"}; do
     package="${other%%|*}" command="${other#*|}" log="$output/${other%%|*}-tests.txt" start=$SECONDS
+    files="$(files_directory)" || exit 2
     # shellcheck disable=SC2086 # The command's words.
-    (cd "$root/$package" && $command) > "$log" 2>&1 < /dev/null
-    report $? "$package" tests $((SECONDS - start)) "$(LC_ALL=C grep -aoE 'Test run with .*' "$log" | paste -s -d ';' -)" "$log"
+    (cd "$root/$package" && EXPERIMENTS_TEST_DIRECTORY="$files" $command) > "$log" 2>&1 < /dev/null
+    rc=$? details="$(LC_ALL=C grep -aoE 'Test run with .*' "$log" | paste -s -d ';' -)"
+    left="$(leftovers "$files" "$log")" || { rc=1; details="$left; $details"; }
+    report "$rc" "$package" tests $((SECONDS - start)) "$details" "$log"
 done
 wait
 
@@ -158,5 +191,8 @@ if wants thresholds; then
         report "$rc" "$package" thresholds $((SECONDS - start)) "$ran of $expected rows ran" "$log"
     done
 fi
-note "Output: $output"
-[[ ! -f "$output/failed" ]]
+if [[ -f "$output/failed" ]]; then
+    note "Output: $output"
+    exit 1
+fi
+rm -rf "${output:?}"

@@ -129,6 +129,7 @@ extension ParallelClient {
                     try body.upload.readSource()
                 case .done:
                     watchWriting(connection, false)
+                    transfer.reader.didSendBody()
                     transfer.dropBody()
                     setSending(transfer, .done)
                     connection.connection.finishSealingUpload()
@@ -219,6 +220,11 @@ extension ParallelClient {
         if transfer.reader.isDone {
             // (A success before the body is all out: the rest goes on, and nothing more is read.)
             if transfer.body == nil { endResponse(transfer) } else { watchReading(connection, connection.awaitsWindow) }
+            return false
+        }
+        if isHeldBack(transfer) {
+            watchReading(connection, connection.awaitsWindow)
+            didHoldBack(on: connection)
             return false
         }
         pace(transfer, on: connection)
@@ -381,8 +387,8 @@ extension ParallelClient {
         guard let count else { return false }
         guard count > 0 else {
             lose(connection) { transfer in
-                if transfer.reader.hasBegun { return .transfer(TransferError(.partialFile, "transfer closed with outstanding read data remaining")) }
-                return .closed(HTTP2State.closedError)
+                if transfer.reader.hasBegun { return .transfer(.unfinishedBody) }
+                return .closed(.brokenHTTP2)
             }
             return false
         }
@@ -398,10 +404,11 @@ extension ParallelClient {
         for transfer in touched {
             transfer.isTouched = false
             do { try transfer.target.flush() } catch { end(transfer, .failed(.transfer(error))) }
+            if state.holdsWindows, !transfer.isHeldBack { tellConsumed(transfer, state) }
         }
         touched.removeAll(keepingCapacity: true)
         if let failure {
-            lose(connection) { _ in .transfer(TransferError(.http2, "Error in the HTTP2 framing layer: \(failure.code)")) }
+            lose(connection) { _ in .transfer(.brokenHTTP2(failure.code)) }
             return false
         }
         if connection.isIdle, state.connection.isClosingOrFailed {
@@ -412,6 +419,13 @@ extension ParallelClient {
         if state.connection.hasOutput || !connection.bodies.isEmpty { sendSoon(connection) }
         if count == room, socket.received.capacity < Client.largeBufferByteCount { socket.received.reserveCapacity(Client.largeBufferByteCount) }
         return true
+    }
+
+    /// Has the server know that a transfer is done with what it was given. (Of what nobody's given, a followed redirect's body, that's all of it at once.)
+    func tellConsumed(_ transfer: ParallelTransfer, _ state: HTTP2State) {
+        guard state.holdsWindows, transfer.untoldByteCount > 0 else { return }
+        state.connection.didConsume(transfer.untoldByteCount, on: transfer.stream)
+        transfer.untoldByteCount = 0
     }
 
     /// One event. What goes wrong with a transfer ends that one only.
@@ -437,6 +451,7 @@ extension ParallelClient {
             } catch { end(transfer, .failed(.transfer(error))) }
         case let .data(id, bytes):
             guard let transfer = touch(id, connection) else { break }
+            if limits.bodyWindow > 0 { transfer.untoldByteCount &+= bytes.byteCount }
             do { try transfer.reader.addBody(bytes, handler: &transfer.target, info: &transfer.info) } catch { end(transfer, .failed(.transfer(error))) }
         case let .trailers(id): touch(id, connection)?.reader.isReadingTrailers = true
         case let .end(id):
@@ -449,7 +464,7 @@ extension ParallelClient {
             guard let transfer = touch(id, connection) else { break }
             if reset.isUnprocessed, !transfer.reader.hasBegun {
                 // Nothing was done with the request: it can be made again, whatever it is.
-                end(transfer, .failed(.unprocessed(TransferError(.http2Stream, "HTTP/2 stream \(id.rawValue) was not closed cleanly: REFUSED_STREAM (err 7)"))))
+                end(transfer, .failed(.unprocessed(.refused(id))))
             } else if transfer.reader.isDone, reset.code == .noError {
                 transfer.isBodyUnwanted = true
                 end(transfer, .complete)

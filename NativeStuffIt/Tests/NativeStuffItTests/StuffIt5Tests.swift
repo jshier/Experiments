@@ -192,6 +192,7 @@ enum StuffIt5Writer {
         let archive = StuffIt5Writer.archive([StuffIt5Writer.folder("F", [StuffIt5Writer.file("x", data: Array("embedded".utf8))])])
         let bytes = [UInt8](repeating: 0xEE, count: 128) + archive + [UInt8](repeating: 0xEE, count: 50)
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let url = directory.url.appending(path: "wrapped.bin")
         try Data(bytes).write(to: url)
         let path = FilePath(url.path(percentEncoded: false))

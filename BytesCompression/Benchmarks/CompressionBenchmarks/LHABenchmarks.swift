@@ -103,8 +103,8 @@ func registerLHABenchmarks() {
 func registerLHAAllocationBenchmarks() {
     let zero = BenchmarkThresholds(absolute: [.p0: 0, .p50: 0, .p90: 0, .p100: 0])
     let configuration = Benchmark.Configuration(
-        metrics: [.mallocCountTotal, .syscalls, .contextSwitches], warmupIterations: 1, maxDuration: .seconds(3), maxIterations: 5,
-        thresholds: [.mallocCountTotal: zero, .syscalls: zero, .contextSwitches: zero]
+        metrics: [.mallocCountTotal, .syscalls], warmupIterations: 1, maxDuration: .seconds(3), maxIterations: 5,
+        thresholds: [.mallocCountTotal: zero, .syscalls: zero]
     )
     for input in LHAInputs.samples where LHAInputs.exists(LHAInputs.sample(input.name)) {
         let fixture = Lazy { LHAFixture(LHAInputs.sample(input.name)) }

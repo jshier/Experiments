@@ -28,6 +28,7 @@ import Testing
             folders.append(("quantum\(windowBits)", .quantum(data, windowBits: windowBits)))
         }
         let place = try Workplace()
+        defer { place.remove() }
         for (name, folder) in folders {
             let path = try place.write(TestCabinet(folder, files: Self.sizes).bytes(), as: "\(name).cab").string
             #expect(try ExternalTool.output(ExternalTool.locate("7zz")!, ["x", "-so", path]) == data, "7zz, \(name)")
@@ -40,6 +41,7 @@ import Testing
     /// A set, from its first and last cabinets.
     @Test(.tools("7zz")) func writtenSet() throws {
         let place = try Workplace()
+        defer { place.remove() }
         let cabinet = SetTests.cabinet(.lzx(SetTests.data[0], windowBits: 17))
         for (name, bytes) in zip(SetTests.names, cabinet.set(cuts: SetTests.cuts, names: SetTests.names)) {
             try place.write(bytes, as: name)
@@ -52,6 +54,7 @@ import Testing
     /// gcab's cabinets: MSZIP and stored, names with folders and characters past ASCII.
     @Test(.tools("gcab")) func fromGcab() async throws {
         let place = try Workplace()
+        defer { place.remove() }
         let files = ["one.txt": Samples.data(100_000), "dossier/été.bin": Samples.data(33000, seed: 2), "empty": []]
         for (name, data) in files {
             try place.write(data, as: name)
@@ -96,6 +99,7 @@ import Testing
         }
         #expect(expected.count == 154)
         let place = try Workplace()
+        defer { place.remove() }
         for (name, items) in expected {
             let path = FilePath(Self.samples.appending(path: name).path(percentEncoded: false))
             let (tree, failures) = try await place.extract(path, options: CabinetExtractionOptions())
@@ -110,6 +114,7 @@ import Testing
     /// The program the samples are from: an IExpress package, read as the cabinet in it.
     @Test(.enabled(if: isAvailable, "no cabinets: Tools/test-data fetch cabinet-packages cabinet-samples")) func program() async throws {
         let place = try Workplace()
+        defer { place.remove() }
         let (tree, failures) = try await place.extract(FilePath(Self.package.path(percentEncoded: false)), options: CabinetExtractionOptions())
         #expect(failures.isEmpty && tree.count > 154)
         for (name, item) in tree where name.hasSuffix(".cab") {

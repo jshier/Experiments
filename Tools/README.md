@@ -112,7 +112,8 @@ Tools/codegen-gates BytesCompression --filter 'RAR5'  # rows whose target, patte
 change: name the changed one and its clients. It builds each package's tests (a warning of its own fails it), runs every test bundle of all of them in one pool,
 as `swift test` starts them but side by side, beside their codegen gates, and then, with nothing else running, the thresholds of the rows that have a file.
 swurl's tests, which need servers, run by its mise task. A line for each part as it ends: `ok` or `FAIL`, package, part, seconds, details. A threshold file
-that no benchmark ran for fails. `--root` names another clone, for agents. Exit 0, 1 when anything failed, 2 for bad usage.
+that no benchmark ran for fails. Each bundle gets an empty directory for its tests' files (`EXPERIMENTS_TEST_DIRECTORY`), and fails for anything
+still in it at the end, which is listed and removed, its disk images detached first. `--root` names another clone, for agents. Exit 0, 1 when anything failed, 2 for bad usage.
 
 ```sh
 Tools/check HTTPBytes swurl                     # everything
@@ -415,6 +416,9 @@ templates that include Time Profiler (System Trace, Swift Concurrency) each lock
 meanwhile, by any agent, records nothing ("could not lock kperf. Likely another session just started"; xctrace still
 saves the empty recording). `profile`, `counters`, `tasks`, and `syscalls` say so and exit 2: retry when the other ends.
 (Allocations' template has no Time Profiler.)
+
+**`Tools/bench-spread [--rounds N] [--background] PKG TARGET FILTER`** — how far each metric of the matching rows moves when nothing changed: every round is a process of its own, and the
+largest median is compared with the smallest. A difference between two versions that's smaller says nothing. Values are exact (influx export); `--background` runs on the efficiency cores.
 
 **`Tools/bench-table PKG [--metric R] [--filter R] [--percentile p50] BASELINE...`** — baselines side by side
 with change, units normalized (counts unscaled from K–P, times in µs from ns–Ms). A benchmark name used in two
@@ -879,6 +883,8 @@ There are two different LLVMs on this machine; don't mix up what they tell you.
 
 - `xctrace list templates`; `xctrace record --template T --show-recording-options` prints a template's
   options as JSON; change them with jq and pass `--recording-options FILE`.
+- Every recording leaves its raw data in the user's temporary directory (`instruments??????.ktrace`, up to gigabytes; `TMPDIR` doesn't move it). The Tools record through
+  `record_trace` (`lib/common.sh`), which keeps it in their scratch directory; by hand, remove it afterwards.
 - CPU Counters modes are defined in `$(xcode-select -p)/../SharedFrameworks/RecountDT.framework/Versions/A/
   Resources/Analysis/{bottleneck,characteristics,metrics}.json`; select one with
   `.["CPU Counters"].selectedCountingMode = {analysisMode, countingMode}`. Bottleneck modes put weights in
@@ -1043,8 +1049,10 @@ Script gotchas met on this machine:
   PKG` find them there). In it, run: `swift package --disable-sandbox benchmark [--filter REGEX]`; save: `… baseline update NAME`;
   compare: `… baseline compare A B` or `Tools/bench-table PKG A B`. Thresholds: `… thresholds update`.
 - Rows that time something also have `Cycles` (package-benchmark's `.cycles`, since 1.47): the CPU's cycles for the work, whatever the clock's speed was. They tell what instructions
-  don't in loops that wait (range coders, parsers, chains of multiplications) and vary less than times between runs, though they move with the caches and with what else runs:
-  thresholds stay on instructions and allocations. `bench-table` prints them; baselines saved before 2026-12-27 have none.
+  don't, and on one core they're as good as steady (measured 2026-12-28, M1 Max, four processes a row): medians within 0.1–1.5% of each other, and the same within 0.3% with eight busy
+  processes beside them, where times moved up to 3.4%. So work on one core that stays in the caches can be compared by cycles from separate runs on a machine in use. Not steady: work that goes
+  to memory (scrypt 1–3%, a copy of 4 MB 30%, ten cores reading 512 MB 50%), tasks that hand work to each other (1–230%, as their times), and rows on efficiency cores (1.1 to 2.6 times
+  the cycles). Look with `Tools/bench-spread` how far a row moves by itself first. Thresholds stay on instructions and allocations. `bench-table` prints them; baselines saved before 2026-12-27 have none.
 - **Slim every baseline before committing it: `Tools/slim-baselines PKG`.** package-benchmark saves each metric as an
   HDR histogram of about 21,500 slots, almost all zero, so a full suite's baseline was 60–400 MB (GitHub refuses
   files over 100 MB). Slimmed, `baseline read`, `compare`, and `bench-table` print the same numbers (checked: every

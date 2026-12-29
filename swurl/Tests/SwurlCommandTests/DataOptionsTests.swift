@@ -9,6 +9,7 @@ private func text(_ bytes: [UInt8]) -> String { String(decoding: bytes, as: UTF8
     @Test func curlsBody() throws {
         // What curl 8.24.0 sent for `-d @f --data-urlencode n@f --data-urlencode '=x y*~.-_é!'`.
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let path = directory.url.path + "/f"
         try Data("a b\r\nc\0d&=\n".utf8).write(to: URL(filePath: path))
         var body = PostData()

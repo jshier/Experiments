@@ -266,7 +266,7 @@ struct WebSocketSendingTests {
             #expect(server.segmentCount == 1 && server.didSend(7) == 5 && !server.hasOutput)
             if isReleased {
                 server.releaseMemory()
-                #expect(server.outputCapacity == 0)
+                #expect(server.outputHeldByteCount == 0)
             }
         }
     }

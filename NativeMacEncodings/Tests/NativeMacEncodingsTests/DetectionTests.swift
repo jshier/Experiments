@@ -43,6 +43,7 @@ import Testing
         littered.replaceSubrange(99..<128, with: (0..<29).map { UInt8($0 + 1) })
         let unpadded = Array(padded[..<(128 + 300)]) + file.resource
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         func detect(_ bytes: [UInt8], holdsArchive: Bool = true) -> MacEncodingFormat? {
             MacEncodingFormat(detecting: bytes.span.bytes, fileSize: bytes.count, pathExtension: nil) { head, size in
                 #expect(size == 300 && head.byteCount == min(300, bytes.count - 128) && head.byte(at: 0) == 0x41)

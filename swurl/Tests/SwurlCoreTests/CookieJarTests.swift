@@ -440,6 +440,7 @@ import Testing
 
     @Test func filesAreSavedWholeAndLoadedBack() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let path = directory.url.appending(path: "jar").path
         var jar = CookieJar()
         #expect(jar.load(path: Array(path.utf8), now: Self.now) == .failed(ENOENT))

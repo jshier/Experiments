@@ -1,0 +1,47 @@
+#!/bin/bash
+# turns — one row of the library benchmarks, client after client and round after round: for times that differ by less than 30%.
+#
+# usage: ./turns [--rounds N] ROW CLIENT...     (default 3 rounds)
+#
+#   ROW     a row's name up to the colon, as `swift package benchmark list` has it: 'HTTP1 GET 100 MB', 'HTTP3 GET 13 B, 100 at a time ×2000'
+#   CLIENT  as the row has it: swurl, 'swurl (parallel)', ureq, h3, 'libcurl (brew)'
+#
+# In `mise run libraries` a client's row runs whole, then the next one's, and what a large transfer over the loopback interface takes drifts by half within
+# seconds: 100 MB is 14 to 24 ms for everybody. Here each round measures every client once, in a process of its own (RESULTS.md, 2026-12-28).
+#
+# Output, tab-separated: round, client, then the medians of wall ms, CPU ms, M cycles, M instructions; at the end each client's least and median wall time.
+# Exit 2 if there is no such row.
+# shellcheck source-path=SCRIPTDIR source=../Tools/lib/common.sh
+source "$(dirname "$0")/../Tools/lib/common.sh" || exit 2
+cd "$(dirname "$0")" || exit 2
+rounds=3
+while [[ "${1:-}" == -* ]]; do
+    case "$1" in
+        --rounds) need_value "$@"; need_number "$1" "$2"; rounds="$2"; shift 2 ;;
+        -h|--help) usage ;;
+        *) die "unknown option $1" ;;
+    esac
+done
+[[ $# -ge 2 ]] || usage 2
+row="$1"; shift
+
+started="$(./servers start)" || exit 1
+results="$(mktemp "${TMPDIR:-/tmp}/turns.XXXXXX")" || exit 2
+trap '[[ -z "$started" ]] || ./servers stop; rm -f "$results"' EXIT
+quoted() { perl -e 'print quotemeta shift' "$1" | perl -pe 's/\\([^][(){}.*+?|^\$\\])/$1/g'; }
+
+for ((round = 1; round <= rounds; round++)); do
+    for client in "$@"; do
+        line="$(cd Benchmarks && swift package --disable-sandbox benchmark --no-progress --target LibraryBenchmarks \
+            --filter "$(quoted "$row: $client")" 2> /dev/null | perl -ne '
+                next unless /^│ (Time \((total CPU|wall clock)\)|Cycles|Instructions)([^│]*)│([^│]*│){2}\s*([\d.]+)/;
+                my ($name, $unit, $value) = ($2 // $1, $3, $5);
+                $value *= $unit =~ /\(G\)/ ? 1000 : $unit =~ /\(K\)/ ? 1e-3 : $unit =~ /\((μs|us)\)/ ? 1e-3 : $unit =~ /\(ns\)/ ? 1e-6 : $unit =~ /\(s\)/ ? 1000 : 1;
+                $of{$name} = $value;
+                END { print join "\t", map { sprintf "%.4g", $_ } @of{"wall clock", "total CPU", "Cycles", "Instructions"} if %of }')"
+        [[ -n "$line" ]] || die "no row '$row: $client'"
+        printf '%s\t%s\t%s\n' "$round" "$client" "$line" | tee -a "$results"
+    done
+done
+perl -F'\t' -ane 'push @order, $F[1] unless $of{$F[1]}; push @{$of{$F[1]}}, $F[2];
+    END { for (@order) { my @t = sort { $a <=> $b } @{$of{$_}}; printf "wall ms\t%s\tleast %.4g\tmedian %.4g\n", $_, $t[0], $t[@t / 2] } }' "$results"

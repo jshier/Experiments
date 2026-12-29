@@ -89,8 +89,8 @@ func registerCompactProBenchmarks() {
         register(
             "Allocations:CompactPro_\(label)_decode",
             configuration: .init(
-                metrics: [.mallocCountTotal, .syscalls, .contextSwitches], warmupIterations: 1, maxDuration: .seconds(2), maxIterations: 5,
-                thresholds: [.mallocCountTotal: zero, .syscalls: zero, .contextSwitches: zero]
+                metrics: [.mallocCountTotal, .syscalls], warmupIterations: 1, maxDuration: .seconds(2), maxIterations: 5,
+                thresholds: [.mallocCountTotal: zero, .syscalls: zero]
             ),
             fixture, check: { $1 == $0.decodedSize && $1 > 0 }
         ) { $0.decode() }

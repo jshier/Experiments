@@ -290,6 +290,93 @@ private struct Pieces {
     }
 
     /// Escapes far apart and close together, before and after the 64 bytes that are looked at at once, in a text that goes on and one that ends.
+    /// The indexer goes on in the block that the root ends in, and in the blocks it took with it: nothing there has been checked for brackets that pair.
+    @Test(arguments: ["[]", "{}", "[[],{\"a\":[1]}]", "{\"a\":\"b\"}"]) func `what comes after a whole root`(_ root: String) {
+        // Used again, so that a node that's read without having been written is one of these: strings with escapes, whose ends are far outside of any memory if they're taken for places.
+        var reader = JSONReader()
+        let full = Array(("[" + String(repeating: "\"\\n\",", count: 300) + "0]").utf8)
+        let tails = [",[" + String(repeating: "]", count: 20), "]", "[", "}", ",", ":", "1", "\"", "\"\"", "\\", "n", "null", "[]", ",[]", "]]", "][", "{}", ",[]]", ",{\"a\":[]}}", "\u{1}"]
+            + ["\"", "[", "{", "]", "}", ",[]", ",[],[]]"].map { $0 + String(repeating: "a", count: 200) }
+        for before in [0, 1, 40, 60, 61, 62, 63, 64, 900, 1020, 1022, 1023, 1024] {
+            for gap in [0, 1, 2, 58, 63, 64, 65, 130, 1000] {
+                let whole = Array((String(repeating: " ", count: before) + root + String(repeating: " ", count: gap)).utf8)
+                #expect(throws: Never.self) { _ = try reader.read(whole.span.bytes).isNull }
+                for tail in tails {
+                    let text = whole + Array(tail.utf8)
+                    #expect((try? reader.read(full.span.bytes).isNull) == false)
+                    #expect((try? reader.read(text.span.bytes).isNull) == nil, "\(before) \(gap) \(tail)")
+                }
+            }
+        }
+    }
+
+    /// Tokens in no order: the indexer has written a chunk's nodes before it knows that they're wrong. (Under Address Sanitizer this is what would find one out of its place.)
+    @Test(arguments: 0..<4 as Range<UInt64>) func `tokens in any order`(_ seed: UInt64) {
+        var random = SplitMix64(seed: seed), comparison = Comparison()
+        let escaped = Array(("[" + String(repeating: "\"\\n\",", count: 1000) + "0]").utf8)
+        let sets = [["1", "\"\""], ["1", "[", "]"], ["[", "]", "{", "}"], ["1", "\"a\"", "[", "{", "]", "}", ",", ":", " "], ["\"\\n\"", "1", "[", "]"], ["[", "1,", "],", "\"\\\\\","]]
+        for (index, tokens) in (0..<100).map({ ($0, sets[$0 % sets.count]) }) {
+            var text = Array((index % 2 == 0 ? "[" : "[[0,{\"a\":").utf8)
+            let count = 200 + Int(random.next() % 3000)
+            while text.count < count { text += tokens[Int(random.next() % UInt64(tokens.count))].utf8 }
+            // (Nodes of strings with escapes are left in the reader's memory: far outside of any if they're taken for places.)
+            comparison.check(escaped)
+            comparison.check(text)
+        }
+        #expect(comparison.problems.isEmpty)
+    }
+
+    /// As many nodes as there can be, and more than there can be in a text that's right.
+    @Test func `the most nodes`() {
+        for unit in ["1\"\"", "\"\"", "\"\"1", "[", "1[", "0,", "[],", "{},", "\"\","] {
+            // (The grammar above goes as deep as the text does, and has a test's stack for it.)
+            for count in [250, 256, 300] + (unit == "[" ? [] : [1024, 1025, 4000]) {
+                for (before, after) in [("", ""), ("[", ""), ("[", "0]")] {
+                    let text = Array((before + String(repeating: unit, count: count / unit.utf8.count + 1) + after).utf8)
+                    // A reader of its own, which has had no other text's memory.
+                    var comparison = Comparison()
+                    comparison.check(text)
+                    #expect(comparison.problems.isEmpty)
+                }
+            }
+        }
+    }
+
+    /// Two values in three bytes are more than there's room for, unless many levels are allowed: without its limit the index asserts here.
+    @Test func `more nodes than a shallow reader has room for`() {
+        for unit in ["1\"\"", "\"\"1", "\"\"\"\"", "[]\"\"1"] {
+            for count in [250, 256, 300, 1000, 1024, 1100, 2100, 10000] {
+                let text = Array(("[" + String(repeating: unit, count: count / unit.utf8.count + 1) + "]").utf8)
+                for depth in [1, 2, 60] {
+                    var reader = JSONReader(maximumDepth: depth)
+                    #expect((try? reader.read(text.span.bytes)) == nil)
+                }
+            }
+        }
+    }
+
+    /// What blanks are between is still known after 1 KB, the most that's looked at in one go, and when nothing after it is blank.
+    @Test(arguments: [1024, 2048]) func `blanks up to the next kilobyte`(_ edge: Int) {
+        var comparison = Comparison()
+        let tokens = ["1", "\"a\"", "true", "[]", "{}", ",", ":", "[", "]", "{", "}"]
+        for start in ["[", "{\"b\":"] {
+            for before in tokens {
+                for after in tokens {
+                    for blanks in [1, 2, 64, 65, 200] {
+                        for end in ["", ",\"c\":2", ",3"] {
+                            // Up to the edge as short values, a string for the rest.
+                            let tail = start == "[" ? "]" : "}", room = edge - blanks - before.utf8.count - start.utf8.count
+                            let head = start == "[" ? "\"" + String(repeating: "x", count: room - 3) + "\"," : "\"" + String(repeating: "x", count: room - 7) + "\",\"d\":"
+                            let filler = start == "[" ? String(repeating: ",7", count: 700) : (0..<200).map { ",\"\($0)\":7" }.joined()
+                            comparison.check(Array((start + head + before + String(repeating: " ", count: blanks) + after + end + filler + tail).utf8))
+                        }
+                    }
+                }
+            }
+        }
+        #expect(comparison.problems.isEmpty)
+    }
+
     @Test func `escapes at every place`() throws {
         var reader = JSONReader()
         for (escape, character) in [("\\n", "\n"), ("\\\\", "\\"), ("\\u00e9", "é"), ("\\ud83d\\ude00", "😀")] {

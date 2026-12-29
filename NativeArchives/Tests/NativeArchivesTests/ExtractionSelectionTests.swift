@@ -10,6 +10,7 @@ import Testing
 
     static func choice(_ members: [Member], _ selectors: [String]) async throws -> (choice: ExtractionChoice, names: [Int: String]) {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let path = directory.url.appending(path: "a.tar")
         try Data(TarBuilder.tar(members)).write(to: path)
         let archive = try Archive.open(FilePath(path.path(percentEncoded: false)))
@@ -48,6 +49,7 @@ import Testing
     /// gets its data, and an entry beneath an earlier (unselected) link isn't made through it.
     @Test func streamWalksExtractTheChoice() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let path = directory.url.appending(path: "a.tar")
         try Data(TarBuilder.tar([
             .file("data", "d"), .hardLink("again", "data"), .link("l", "real"), .file("l/f", "shadowed"), .file("real/f", "r"),
@@ -103,6 +105,7 @@ import Testing
         #expect(implied.storedPath == ArchivePath("implied/h") && implied.link == ArchivePath("i") && !implied.isFolder)
 
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let path = directory.url.appending(path: "linked.tar")
         try Data(TarBuilder.tar(Self.linkedMembers)).write(to: path)
         let archive = try Archive.open(FilePath(path.path(percentEncoded: false)))

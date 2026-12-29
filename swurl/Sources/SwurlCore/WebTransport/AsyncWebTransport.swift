@@ -34,9 +34,9 @@ public final class AsyncWebTransport: Sendable {
         to url: String, _ options: WebTransportClientOptions = WebTransportClientOptions(), until deadline: Deadline = .none
     ) async throws(WebTransportFailure) -> AsyncWebTransport {
         // (Names, addresses, and TLS are asked for by calls that wait: on a thread that's there for that.)
-        let noThread = WebTransportFailure.transfer(TransferError(.failedInitialization, "No thread", systemError: EAGAIN))
+        let noThread = WebTransportFailure.transfer(.noThread)
         return try await connectOnThread(cancelled: .cancelled, noThread: noThread) { abort throws(WebTransportFailure) in
-            try AsyncWebTransport(WebTransportClient.connect(to: url, options, by: Client(), until: deadline, abort: abort))
+            try AsyncWebTransport(WebTransportClient.connect(to: url, options, by: Client(context: options.context), until: deadline, abort: abort))
         }
     }
 
@@ -54,6 +54,8 @@ public final class AsyncWebTransport: Sendable {
     // MARK: - Datagrams
 
     /// The most bytes a datagram may have now: it follows what the path carries.
+    /// Whether its TLS session is an earlier connection's.
+    public var isResumed: Bool { core.withLock { $0.client.isResumed } }
     public var maximumDatagramByteCount: Int { core.withLock { $0.client.maximumDatagramByteCount } }
 
     /// Sends a datagram, which arrives whole or not at all. When the network takes no more for now, it waits until there's room.
@@ -79,10 +81,10 @@ public final class AsyncWebTransport: Sendable {
         }
     }
 
-    /// Receives a datagram, the oldest there is, or waits for one. Each goes to one task.
+    /// Reads a datagram, the oldest there is, or waits for one. Each goes to one task.
     ///
     /// - Parameter body: Gets it where it lies, and mustn't use the session: it has the session's lock.
-    public func receiveDatagram<Value>(until deadline: Deadline = .none, _ body: (RawSpan) -> Value) async throws(WebTransportFailure) -> Value {
+    public func readDatagram<Value>(until deadline: Deadline = .none, _ body: (RawSpan) -> Value) async throws(WebTransportFailure) -> Value {
         while true {
             var value: Value?
             let (failure, turn) = core.withLock { core in
@@ -96,8 +98,8 @@ public final class AsyncWebTransport: Sendable {
     }
 
     /// The next datagram, as bytes of one's own.
-    public func receiveDatagram(until deadline: Deadline = .none) async throws(WebTransportFailure) -> [UInt8] {
-        try await receiveDatagram(until: deadline) { [UInt8](copying: $0) }
+    public func readDatagram(until deadline: Deadline = .none) async throws(WebTransportFailure) -> [UInt8] {
+        try await readDatagram(until: deadline) { [UInt8](copying: $0) }
     }
 
     /// The datagrams that come, until the session is over.
@@ -175,10 +177,13 @@ public final class AsyncWebTransport: Sendable {
 
     /// Ends the session, telling the server's application why. What's on its way on streams is lost: wait for the server's answers first, if they matter.
     ///
-    /// It returns when the server has got it, or at the deadline, after a second at most.
-    /// - Parameter message: At most 1,024 bytes of UTF-8; the rest is cut off.
-    public func close(code: UInt32 = 0, message: String = "", until deadline: Deadline = .none) async {
-        core.close(code: code, message: message, until: deadline)
+    /// It returns when the server has got it, or at the deadline.
+    ///
+    /// - Parameters:
+    ///   - message: At most 1,024 bytes of UTF-8; the rest is cut off.
+    ///   - deadline: By when the server must have got it. In five seconds, unless it's given.
+    public func close(code: UInt32 = 0, message: String = "", until deadline: Deadline? = nil) async {
+        core.close(code: code, message: message, until: .closing(deadline))
         _ = await waitUntilClosed()
     }
 }
@@ -191,7 +196,7 @@ public extension AsyncWebTransport {
         public func makeAsyncIterator() -> Self { self }
         public mutating func next() async throws(WebTransportFailure) -> [UInt8]? { try await next(isolation: nil) }
         public mutating func next(isolation _: isolated any Actor?) async throws(WebTransportFailure) -> [UInt8]? {
-            do throws(WebTransportFailure) { return try await session.receiveDatagram() } catch {
+            do throws(WebTransportFailure) { return try await session.readDatagram() } catch {
                 if case .closed = error { return nil }
                 throw error
             }
@@ -494,7 +499,7 @@ private final class Core: @unchecked Sendable {
     init(_ client: consuming WebTransportClient) throws(WebTransportFailure) {
         let holder = CoreHolder()
         guard let readiness = SocketReadiness(client.transport.descriptor, onCall: { _ in holder.core?.turnIfFree() }) else {
-            throw .transfer(TransferError(.failedInitialization, "Can't wait for a socket: \(systemMessage(errno))", systemError: errno))
+            throw .transfer(.unwatchable(errno))
         }
         self.readiness = readiness
         isDraining = client.isDraining
@@ -841,7 +846,7 @@ private final class Core: @unchecked Sendable {
     func close(code: UInt32, message: String, until deadline: Deadline) {
         send { core in
             guard core.closeDeadline == nil, core.client.beginClosing(code: code, message: message) else { return }
-            core.closeDeadline = Swift.min(now() &+ 1_000_000_000, deadline.time)
+            core.closeDeadline = deadline.time
             // (There's a new time to look at.)
             core.isTurnDue.store(true, ordering: .relaxed)
         }

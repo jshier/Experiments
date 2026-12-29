@@ -45,8 +45,7 @@ package enum Sockets {
 
     /// - Parameter settings: The test's, for streams: a window must be there before a connection comes. `nil` for a listener for any.
     static func listen(_ address: SocketAddress, _ end: LocalEnd, isDatagrams: Bool, _ settings: TestSettings?, _ code: TestFailure.Code) throws(TestFailure) -> Int32 {
-        let descriptor = socket(address.family, isDatagrams ? SOCK_DGRAM : SOCK_STREAM, 0)
-        guard descriptor >= 0 else { throw .system(code) }
+        guard let descriptor = Descriptors.openSocket(address.family, isDatagrams ? SOCK_DGRAM : SOCK_STREAM) else { throw .system(code) }
         do throws(TestFailure) {
             if let device = end.device { try bind(descriptor, address.family, to: device, .bindingToDevice) }
             guard SocketOptions.set(descriptor, SOL_SOCKET, SO_REUSEADDR, true) else { throw .system(.reuseAddress) }
@@ -59,7 +58,6 @@ package enum Sockets {
             guard address.bind(descriptor) else { throw .system(code) }
             if !isDatagrams, Darwin.listen(descriptor, Int32.max) != 0 { throw .system(code) }
             SocketOptions.setNonblocking(descriptor, true)
-            SocketOptions.setCloseOnExec(descriptor)
             return descriptor
         } catch {
             close(descriptor)
@@ -88,11 +86,9 @@ package enum Sockets {
         let own = try end.host.map { host throws(TestFailure) in try lookUp(host, port: localPort, family: end.family, signals, code) }
         var failure = TestFailure(code)
         for address in addresses {
-            let descriptor = socket(address.family, isDatagrams ? SOCK_DGRAM : SOCK_STREAM, 0)
-            guard descriptor >= 0 else { throw .system(code) }
+            guard let descriptor = Descriptors.openSocket(address.family, isDatagrams ? SOCK_DGRAM : SOCK_STREAM) else { throw .system(code) }
             do throws(TestFailure) {
                 SocketOptions.setNonblocking(descriptor, true)
-                SocketOptions.setCloseOnExec(descriptor)
                 if let device = end.device { try bind(descriptor, address.family, to: device, code) }
                 if let own {
                     // (An address of the other family is no use for this one; the system says so.)

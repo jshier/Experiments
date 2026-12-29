@@ -169,6 +169,34 @@ import WebSocketDeflate
         for text in [second, first, second] { #expect(try client.receive(server.send(text)) == [text]) }
     }
 
+    /// What an end's own messages are compressed with: its role's half of the agreement.
+    @Test func sending() {
+        var agreed = PerMessageDeflate()
+        (agreed.level, agreed.minimumByteCount, agreed.clientWindowBits, agreed.serverWindowBits, agreed.clientKeepsHistory) = (2, 100, 9, 10, false)
+        let client = WebSocketDeflate(agreed, role: .client, maximumMessageByteCount: 1_000).sending, server = WebSocketDeflate(agreed, role: .server, maximumMessageByteCount: 1_000).sending
+        #expect(client.level == 2 && client.minimumByteCount == 100 && client.windowBits == 9 && !client.keepsHistory)
+        #expect(server.level == 2 && server.minimumByteCount == 100 && server.windowBits == 10 && server.keepsHistory)
+        // The other end's half, and how large a message may be, make no difference.
+        agreed.clientWindowBits = 15
+        #expect(WebSocketDeflate(agreed, role: .server, maximumMessageByteCount: 2_000).sending == server && client != server)
+    }
+
+    /// A message for all, compressed for the first of those that compress alike: each gets what it would have got by itself.
+    @Test func compressedOnce() throws {
+        var first = End(.server, .withoutHistory), second = End(.server, .withoutHistory), alone = End(.server, .withoutHistory)
+        #expect(first.deflate.sending == second.deflate.sending)
+        var random = SplitMix64(seed: 7)
+        let messages = [String(repeating: "one, two, three. ", count: 20), "short", String((0..<80).map { _ in Character(UnicodeScalar(UInt8(33 + random.next() % 94))) })]
+        for (message, isCompressed) in zip(messages, [true, false, false]) {
+            let payload = Array(message.utf8)
+            let wasCompressed = try first.deflate.send(payload.span.bytes, as: .text, on: &first.socket, scratch: &first.scratch)
+            #expect(wasCompressed == isCompressed)
+            if wasCompressed { try second.socket.send(first.scratch.unread, as: .text, isCompressed: true) } else { try second.socket.send(payload.span.bytes, as: .text) }
+            let expected = try alone.send(message)
+            #expect(first.output() == expected && second.output() == expected)
+        }
+    }
+
     /// RFC 7692 §7.2.3: "Hello" as one frame, in two, in a stored block, with a final block, and again from history.
     @Test func examples() throws {
         var client = End(.client, PerMessageDeflate())

@@ -82,6 +82,30 @@ public struct InterleavedByteBlock: Sendable {
         #endif
     }
 
+    /// Eight classes of bytes, as the bits of ``BitPlanes``: a byte is in class i if bit i is set in both tables, in `low` at its lower half and in `high` at its upper half.
+    ///
+    /// What a tokenizer asks of every byte, for two lookups each 16 bytes and one ``bitPlanes``, whatever the classes are. (Langdale and Lemire, "Parsing Gigabytes of JSON per Second", 2019.)
+    ///
+    /// ```swift
+    /// // Bit 0: a comma 0x2C. Bit 1: a digit 0x30 to 0x39.
+    /// let low = SIMD16<UInt8>(2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 1, 0, 0, 0), high = SIMD16<UInt8>(0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    /// let classes = block.classes(low: low, high: high) // classes.bit0: the commas
+    /// ```
+    ///
+    /// Two halves that are each in a class of the same bit are in it together as well: classes with several halves on both sides need care, or a bit each.
+    ///
+    /// - Note: Where lookups aren't single instructions (``ByteLanes/isLookupVectorized``), masks from ``bitPlanes`` are faster.
+    @inlinable @inline(__always)
+    public func classes(low: SIMD16<UInt8>, high: SIMD16<UInt8>) -> BitPlanes {
+        // (Written out: as a nested function for each vector it was called and not inlined.)
+        let half = SIMD16<UInt8>(repeating: 0x0F), four = SIMD16<UInt8>(repeating: 4)
+        let a = ByteLanes(lanes0.vector & half).lookup(in: low) & ByteLanes(lanes0.vector &>> four).lookup(in: high)
+        let b = ByteLanes(lanes1.vector & half).lookup(in: low) & ByteLanes(lanes1.vector &>> four).lookup(in: high)
+        let c = ByteLanes(lanes2.vector & half).lookup(in: low) & ByteLanes(lanes2.vector &>> four).lookup(in: high)
+        let d = ByteLanes(lanes3.vector & half).lookup(in: low) & ByteLanes(lanes3.vector &>> four).lookup(in: high)
+        return InterleavedByteBlock(ByteLanes(a), ByteLanes(b), ByteLanes(c), ByteLanes(d)).bitPlanes
+    }
+
     /// Bit `index` of every byte.
     @inlinable @inline(__always)
     public func bit(_ index: Int) -> UInt64 {

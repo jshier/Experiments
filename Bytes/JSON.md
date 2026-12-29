@@ -102,7 +102,7 @@ GB of JSON a second, geometric means over 20 texts (types: 5 texts, lines: 3), e
 | Job | BytesJSON | Fastest other |
 |---|--:|---|
 | Validate: UTF-8 and the whole grammar, nothing kept | **2.91** | 1.46, glaze |
-| Find: every value found, in memory used again | **2.11** | 2.02, yyjson |
+| Find: every value found, in memory used again | **2.29** | 1.91, simdjson |
 | Visit: every name, string, and number read once | **1.99** | 1.65, yyjson |
 | A tree that owns its memory (`JSONValue`) | **0.749** | 0.567, glaze |
 | Types read, by `@JSONRecord` | **1.39** | 1.33, glaze; 1.23 when it checks for UTF-8, as BytesJSON always does |
@@ -113,8 +113,8 @@ GB of JSON a second, geometric means over 20 texts (types: 5 texts, lines: 3), e
 <!-- /viz -->
 <!-- src: JSONComparison/RESULTS.md "2026-12-26", first table, "Swift types", "Lines and cores" -->
 
-These are means. On single texts others win: simdjson or yyjson find values faster in 12 of the 20 texts, and glaze reads some types and
-writes one text of coordinates faster (§11). simdjson is version 5.5 here; 5.6 reads numbers faster, and BytesJSON stays ahead on those texts (§11.1). All ten cores together read 50 MB of JSON Lines at 18.2 GB/s, 7.0 times as fast as one.
+These are means. On single texts others win: simdjson or yyjson find values faster in 9 of the 20 texts, and glaze reads some types and
+writes one text of coordinates faster (§11). The row for finding is from a later run than the others, on a busier machine and with simdjson 5.6 instead of 5.5, so compare within a row. All ten cores together read 50 MB of JSON Lines at 18.2 GB/s, 7.0 times as fast as one.
 
 ### 1.3 Why a byte at a time is slow
 
@@ -175,6 +175,9 @@ This step goes over the text once, 64 bytes at a time, and answers two questions
 **mask** here is a 64-bit integer with a bit for each byte of the block, bit 0 for the first byte. Nearly everything below is
 logic and addition on such words, the same for every block whatever it says.
 
+The formulas are the same for every text. How the work is arranged differs: to validate, one loop does all of it for a block and then takes the next. The index of a text of 256 bytes or more is made
+in several short loops, each over 1 KB (§3.10).
+
 A few things do branch: a block without backslashes skips the work on escapes, a block that is all inside one string
 skips everything else, a block without exponents skips those, and brackets and the words `true`, `false`, and `null` are gone
 through one by one.
@@ -203,7 +206,19 @@ what few blocks need, such as hexadecimal digits, is worked out only there.
 The idea is Robert Cameron's, whose Parabix parsers call the words parallel bit streams. In Bytes it is
 `InterleavedByteBlock.bitPlanes`. The bytes are loaded with `ld4`, which deals them out to four vectors in turn, because that order
 is the one the transposition starts from.
-<!-- src: Bytes/Sources/Bytes/InterleavedByteBlock.swift; Sources/BytesJSON/JSONIndex.swift, JSONClasses ("about 40 operations") -->
+
+**With two table lookups first.** The index of a longer text puts something in front of the transposition. JSON's structure has eight kinds of byte that matter: a quote, a backslash, an opening and a closing bracket, a colon, a comma, a space, and the other blanks. Each
+gets a bit. One table says which kinds are possible for a byte's lower half, another for its upper half, and the AND of the two answers is the byte's kind. A table of 16 entries is one instruction (`tbl`) for 16 bytes. The results are transposed instead of the
+text, and then the eight words *are* the eight masks:
+
+```swift
+let kinds = block.classes(low: lowKinds, high: highKinds)
+let backslashes = kinds.bit1, commas = kinds.bit5 & outside
+```
+
+This is simdjson's classification, with the transposition in place of a comparison for each kind. A quote is 0x22: entry 2 of the lower table has bit 0 set, and so does entry 2 of the upper one. No other entry of the lower table has that bit, and in the upper one only entry 2 does, so
+only a quote gets it. Numbers, words, and escapes ask finer questions, and still get their masks from the planes or a comparison, only in blocks that have any.
+<!-- src: Bytes/Sources/Bytes/InterleavedByteBlock.swift (classes(low:high:)); Sources/BytesJSON/JSONIndex.swift, JSONClasses ("about 40 operations"); JSONPasses.swift, lowKinds, highKinds -->
 
 ### 3.2 Which quotes are real, and which escapes are right
 
@@ -391,13 +406,50 @@ bytes for each value and each name, in the text's order:
 Commas, colons, and closing brackets have none, so they cost nothing afterwards. A string's length is a subtraction. And an array's
 `end` lets a reader pass over it in one step, whatever is inside.
 
-Offsets come from a mask by finding the lowest set bit (`rbit` and `clz`), storing its position, and clearing it. A loop that
+Offsets come from a mask by finding the lowest set bit, storing its position, and clearing it. ARM counts zeros only from the top (`clz`), so the mask is reversed once, before the loop, and not again for each bit. A loop that
 stops after the last bit would end on a hard-to-predict branch once a block, so four starts and four ends are written each time,
 whether or not there are four. What is written past the last is overwritten by the next block or never read.
 
 A `JSONReader` keeps the list's memory for the next text, so reading one text after
 another allocates nothing.
 <!-- src: JSONIndex.swift, JSONNode, write(_:to:…); JSONReader.swift; Thresholds "JSON read in place" 0 -->
+
+### 3.10 One loop, or several short ones
+
+At first one loop did everything in this section for a block, nodes included. On texts of names and short strings, simdjson and yyjson found values faster. The time went into waiting. A block takes some 450 instructions, and most of them form one chain: the
+quotes need the escapes, the strings need the quotes, the nodes need the strings. A CPU hides such waiting by starting on the next block meanwhile, as far as it can look ahead. An M1 looks ahead about 630 instructions, so hardly two blocks overlapped.
+
+Now four loops go over 1 KB, 16 blocks, one after the other. Each leaves its masks for the next:
+
+| Loop | Does | Leaves out |
+|---|---|---|
+| Strings and structure | classes, escapes, quotes, the marks outside strings | |
+| Numbers and words | §3.5 | blocks without any |
+| Nodes and brackets | §3.7, §3.9 | |
+| What follows what | §3.6 | the additions over blanks, if the 1 KB has no blanks |
+
+The first loop also drops blocks that are all inside one string: the later loops never see them.
+
+That helps in three ways. A short loop's blocks overlap, since many of them fit into what the CPU looks ahead. Its state fits into the registers, where the one loop had to keep part of it in memory. And a loop can skip a block that has nothing for it. The masks between the loops are two buffers of 1,024 bytes on the stack.
+
+Cycles for 64 bytes of text on an M1 Max, old and new measured in turn:
+
+| Text | One loop | Four | Change |
+|---|--:|--:|--:|
+| `twitter` | 91 | 78 | −14% |
+| `citm_catalog` | 93 | 74 | −20% |
+| `github_events` | 76 | 56 | −26% |
+| `apache_builds` | 94 | 64 | −32% |
+| `gsoc-2018` | 52 | 51 | −2% |
+| `canada` | 109 | 103 | −6% |
+| `varied` | 118 | 124 | +5% |
+| `shuffled` | 122 | 127 | +4% |
+<!-- src: Bytes/Benchmarks/RESULTS.md "2026-12-28: JSON's index in passes over 1 KB" (a selection of its rows) -->
+
+The last two got slower. Every block there has strings, numbers, words, and brackets, so nothing can be left out. Validating keeps its one loop for a similar reason: without nodes there's less to hold in registers, and four loops gained up to a third on some texts and lost up to a quarter on others. Below 256 bytes there's too little to overlap, so short texts keep the one loop too.
+
+**Splitting has a price in care.** Nodes are now written before the last loop has said whether the grammar holds. So there has to be room for the nodes of any text, a wrong one too, and the reader may not follow a link that a wrong text has made. An early version did follow one, through brackets after the text's end that had no partner. §10 has that story.
+<!-- src: Bytes/Sources/BytesJSON/JSONPasses.swift; LESSONS.md "JSON in passes (2026-12-28)"; JSONComparison/RESULTS.md "2026-12-28: values found in passes over 1 KB" (validate) -->
 
 ## 4. From the index: some of a text
 
@@ -485,7 +537,7 @@ It has a second job. It is simple enough to be believed, so the tests compare th
 
 ### 5.1 Why a second reader
 
-Going through the index and reading every name, string, and number runs at 1.22 GB/s, where finding them runs at 2.11. The rest is the second pass: each
+Going through the index and reading every name, string, and number ran at 1.22 GB/s, where finding them ran at 2.11 (both before the index had the loops of §3.10). The rest is the second pass: each
 value's bytes are loaded again, looked at again for what they are, and a number's digits counted again. yyjson and simdjson convert while they parse, and are faster at
 this job for that reason.
 
@@ -792,12 +844,13 @@ link the whole reader, which cost it 0.3 million instructions at every launch.
 ## 8. What Bytes supplies
 
 BytesJSON has no C and no intrinsics of its own. What it needs from the machine comes from the general parts of Bytes, which the
-[HTTP parser](../HTTPBytes/WRITEUP.md), checksums, and archive readers share. The first six rows were added for JSON, in Bytes and not
+[HTTP parser](../HTTPBytes/WRITEUP.md), checksums, and archive readers share. The first seven rows were added for JSON, in Bytes and not
 in BytesJSON, because other parsers can use them:
 
 | From Bytes | What it does here |
 |---|---|
 | `InterleavedByteBlock.bitPlanes` | 64 bytes as 8 words, from which every class of byte is plain logic (§3.1) |
+| `InterleavedByteBlock.classes(low:high:)` | eight kinds of byte as eight masks, by two table lookups (§3.1) |
 | `RunScan`, `MarkShift` | marks moved over a run, or to the next byte, across blocks (§3.4) |
 | `UncheckedRawSpan` | loads that are one instruction in a function of any size, each marked `unsafe` and checked by its caller (§9) |
 | `firstLane` of a comparison | the first of 16 bytes that matches, in three instructions (§5.3) |
@@ -837,15 +890,16 @@ each:
   looks up metadata and asks `malloc` for the real size of the block, every time. For small arrays that costs more than the
   allocation. `Array(exactCount:element:)` allocates the way an array literal does.
 - **State in locals.** All that carries from block to block, some thirty words, lives in local variables of one function. As stored
-  properties they would go through memory in each block. A scanner whose address is given to a function that isn't inlined stays in memory too, so a copy is given away instead.
-- **One function, three uses.** Validating, indexing, and going past a value are the same source, inlined each time with constants that say what is wanted.
+  properties they would go through memory in each block. The four loops of §3.10 are one function for the same reason: with a structure or a function for each step they took 5 to 10% longer, or 250 cycles more for each text. A scanner whose address is given to a function that isn't inlined stays in memory too, so a copy is given away instead.
+- **One function, three uses.** Validating, indexing a short text, and going past a value are the same source, inlined each time with constants that say what is wanted.
+- **A function that loses a caller changes shape.** Once longer texts had their own loops, the old function's body was no longer inlined where the checks below looked for it, and they were looking at an empty shell. They name the function that has the loops now.
 - **A large tuple is expensive to compile.** The macro kept a type's members in one. The compiler asks whether a tuple is `Sendable` at every use, and each time asks all of its elements: 300 members took 248 s. In a structure of their own they take 37 s. Up to 48 members the tuple stays, as it makes better
   code: the structure cost 7% of the reading speed.
 - **A benchmark can hide the speed.** Handing types to a test harness as `any P.Type` kept generated code from being specialized, and it ran at a half
   to a third of its speed. Types are named where they are decoded now, as a program would.
 
 None of this shows in the source as a mistake, and all of it can come back with the next compiler or the next edit. So the
-compiled code is checked: a list of patterns says that the index has no lane moved by itself and calls nothing but the copy of the
+compiled code is checked: a list of patterns says that a longer text's index classifies its bytes with vector lookups, and that the index calls nothing but the copy of the
 last block and the check of escapes; that a long string is read and written by vector loops that call nothing; that making values involves no metadata lookup, no lazy global, and no generic
 code; and that writing never allocates or counts a reference.
 <!-- src: Bytes/codegen-gates.tsv, the JSON rows; UncheckedLoads.swift; LESSONS "The fastest JSON" (Speed), "Typed JSON and writing it" (What the compiler does; large tuple 248 s → 37 s, 7%) -->
@@ -884,7 +938,13 @@ accepts; it reads `0e5` as a `Double`, which JSONDecoder refuses; and it doesn't
 - **The writer wrote past its memory.** Room for the next comma is made with each value, and a closing bracket takes the comma's place. When 128 arrays closed together, one after the other used the same room, and the last byte was outside. All tests had passed. Now every value leaves room for 8 bytes after it, and the tests
   close brackets together at every capacity.
 
-The last was found by a review that wrote its own checker. After the fixes it found no difference in 1.5 million more texts, with Address Sanitizer watching every access.
+This one was found by a review that wrote its own checker. After the fixes it found no difference in 1.5 million more texts, with Address Sanitizer watching every access.
+
+**The index in several loops (§3.10) brought two more**, both about what comes after the end of a text that is whole:
+
+- **A link followed out of bounds.** Take a whole array with `,[]]]]` after it, which makes the text wrong. The loop for brackets went on through it, and closing brackets without a partner led it through links that nobody had written. A review found it. Our first test for it passed without the fix too, because the
+  memory happened to hold harmless values. Now the reader first reads a text whose leftovers do harm.
+- **An error that came too late.** Half of a surrogate pair in the root's last string is only known to be wrong one block later, and errors after the root were dropped.
 
 **Time, too, has a worst case.** Two reviews found seven places where the time or memory grew with the square of the
 text's length. No test and no benchmark had shown them. Some, before and after:
@@ -903,7 +963,7 @@ strangers' bytes needs that, since a text that takes a square of its length is a
 
 ## 11. Measurements
 
-One core of an M1 Max, GB of text a second, the fastest of 15 rounds in which all parsers take turns: simdjson 5.5 (§11.1 ends with 5.6), yyjson 0.13, glaze 9.1, sonic-rs
+One core of an M1 Max, GB of text a second, the fastest of 15 rounds in which all parsers take turns: simdjson 5.5 (5.6 where §11.1 says so), yyjson 0.13, glaze 9.1, sonic-rs
 0.5.12, and serde_json 1.0.157, each with its best options for this CPU. All results are compared between parsers, so none is fast by leaving something out unnoticed.
 <!-- src: JSONComparison/RESULTS.md, header -->
 
@@ -912,31 +972,31 @@ all parsers that guess (§5.2): nearly every one reads the shuffled forms more s
 
 ### 11.1 Text by text
 
-For each job, BytesJSON and the fastest of the others:
+For validating, visiting, and trees, BytesJSON and the fastest of the others:
 
-| Text | KB | Validate | Fastest other | Find | Fastest other |
-|---|--:|--:|---|--:|---|
-| `twitter` | 631.5 | **2.74** | 1.87 glaze | 2.20 | **3.41** yyjson |
-| `citm_catalog` | 1,727.2 | **2.82** | 2.37 sonic-rs | 2.22 | **3.94** simdjson |
-| `canada` | 2,251.1 | **2.48** | 1.73 glaze | **1.90** | 1.52 yyjson |
-| `github_events` | 65.1 | **3.63** | 2.06 glaze | 2.69 | **4.01** simdjson |
-| `apache_builds` | 127.3 | **3.13** | 1.53 glaze | 2.18 | **3.75** simdjson |
-| `gsoc-2018` | 3,327.8 | **4.50** | 3.61 sonic-rs | 3.87 | **4.11** simdjson |
-| `instruments` | 220.3 | **3.16** | 1.63 glaze | 2.26 | **2.84** yyjson |
-| `marine_ik` | 2,983.5 | **2.87** | 1.31 glaze | **1.90** | 1.47 yyjson |
-| `mesh` | 723.6 | **3.57** | 1.40 glaze | **2.13** | 1.30 yyjson |
-| `mesh.pretty` | 1,577.4 | **3.50** | 1.86 glaze | **2.43** | 1.87 simdjson |
-| `numbers` | 150.1 | **3.59** | 1.65 glaze | **2.24** | 1.46 yyjson |
-| `random` | 510.5 | **2.48** | 1.13 glaze | 1.81 | **2.08** simdjson |
-| `twitterescaped` | 562.4 | **2.87** | 1.42 serde_json | 2.34 | **2.58** yyjson |
-| `update-center` | 533.2 | **2.79** | 1.50 sonic-rs | 2.07 | **2.37** simdjson |
-| `semanticscholar-corpus` | 8,593.4 | **3.14** | 2.18 sonic-rs | 2.42 | **2.57** simdjson |
-| `demo` | 0.4 | **2.41** | 1.70 glaze | 1.80 | **2.68** yyjson |
-| `message` | 0.3 | **2.54** | 1.21 glaze | 1.71 | **2.06** yyjson |
-| `varied` | 1,086.1 | **2.60** | 0.871 sonic-rs | **1.72** | 1.13 yyjson |
-| `shuffled` | 951.3 | **2.53** | 0.708 sonic-rs | **1.66** | 0.790 yyjson |
-| `twitter-shuffled` | 3,732.9 | **1.87** | 1.24 sonic-rs | **1.50** | 1.49 yyjson |
-| Geometric mean |  | **2.91** | 1.46 glaze | **2.11** | 2.02 yyjson |
+| Text | KB | Validate | Fastest other |
+|---|--:|--:|---|
+| `twitter` | 631.5 | **2.74** | 1.87 glaze |
+| `citm_catalog` | 1,727.2 | **2.82** | 2.37 sonic-rs |
+| `canada` | 2,251.1 | **2.48** | 1.73 glaze |
+| `github_events` | 65.1 | **3.63** | 2.06 glaze |
+| `apache_builds` | 127.3 | **3.13** | 1.53 glaze |
+| `gsoc-2018` | 3,327.8 | **4.50** | 3.61 sonic-rs |
+| `instruments` | 220.3 | **3.16** | 1.63 glaze |
+| `marine_ik` | 2,983.5 | **2.87** | 1.31 glaze |
+| `mesh` | 723.6 | **3.57** | 1.40 glaze |
+| `mesh.pretty` | 1,577.4 | **3.50** | 1.86 glaze |
+| `numbers` | 150.1 | **3.59** | 1.65 glaze |
+| `random` | 510.5 | **2.48** | 1.13 glaze |
+| `twitterescaped` | 562.4 | **2.87** | 1.42 serde_json |
+| `update-center` | 533.2 | **2.79** | 1.50 sonic-rs |
+| `semanticscholar-corpus` | 8,593.4 | **3.14** | 2.18 sonic-rs |
+| `demo` | 0.4 | **2.41** | 1.70 glaze |
+| `message` | 0.3 | **2.54** | 1.21 glaze |
+| `varied` | 1,086.1 | **2.60** | 0.871 sonic-rs |
+| `shuffled` | 951.3 | **2.53** | 0.708 sonic-rs |
+| `twitter-shuffled` | 3,732.9 | **1.87** | 1.24 sonic-rs |
+| Geometric mean |  | **2.91** | 1.46 glaze |
 
 | Text | KB | Visit | Fastest other | `JSONValue` | Fastest other |
 |---|--:|--:|---|--:|---|
@@ -961,32 +1021,59 @@ For each job, BytesJSON and the fastest of the others:
 | `shuffled` | 951.3 | **0.685** | 0.627 yyjson | **0.353** | 0.246 glaze |
 | `twitter-shuffled` | 3,732.9 | 1.21 | **1.23** yyjson | **0.574** | 0.353 glaze |
 | Geometric mean |  | **1.99** | 1.65 yyjson | **0.749** | 0.567 glaze |
-<!-- src: JSONComparison/RESULTS.md, tables validate, find, walk (column visitor), value; simdjson's first stage alone left out -->
+<!-- src: JSONComparison/RESULTS.md "2026-12-26", tables validate, walk (column visitor), value; simdjson's first stage alone left out -->
+
+Finding was measured again when the index got its short loops (§3.10). The old and the new program ran in turn, four rounds each, with simdjson 5.6. The machine was busier than for the tables above, so these figures compare with each other only:
+
+| Text | Find, one loop | Now | simdjson 5.6 | yyjson |
+|---|--:|--:|--:|--:|
+| `twitter` | 2.07 | 2.29 | 2.87 | **3.11** |
+| `citm_catalog` | 2.15 | 2.61 | **3.54** | 3.44 |
+| `canada` | 1.83 | **1.92** | 1.15 | 1.42 |
+| `github_events` | 2.53 | 3.50 | **3.76** | 3.30 |
+| `apache_builds` | 2.04 | 3.01 | **3.52** | 2.19 |
+| `gsoc-2018` | 3.58 | 3.69 | **3.83** | 3.32 |
+| `instruments` | 2.08 | 2.54 | 2.55 | **2.65** |
+| `marine_ik` | 1.78 | **1.94** | 1.26 | 1.38 |
+| `mesh` | 2.01 | **2.32** | 1.18 | 1.22 |
+| `mesh.pretty` | 2.29 | **2.68** | 1.78 | 1.58 |
+| `numbers` | 2.11 | **2.49** | 1.43 | 1.37 |
+| `random` | 1.70 | **2.13** | 1.92 | 1.54 |
+| `twitterescaped` | 2.15 | 2.26 | 2.08 | **2.37** |
+| `update-center` | 1.92 | **2.63** | 2.08 | 2.03 |
+| `semanticscholar-corpus` | 2.35 | **2.85** | 2.45 | 2.28 |
+| `demo` | 1.75 | 1.94 | 2.40 | **2.53** |
+| `message` | 1.66 | 1.75 | 1.59 | **1.93** |
+| `varied` | **1.67** | 1.53 | 0.975 | 1.06 |
+| `shuffled` | **1.61** | 1.50 | 0.753 | 0.746 |
+| `twitter-shuffled` | 1.45 | **1.56** | 1.25 | 1.40 |
+| Geometric mean | 2.00 | **2.29** | 1.91 | 1.89 |
+<!-- src: JSONComparison/RESULTS.md, "2026-12-28: values found in passes over 1 KB" -->
 
 - **Validate** checks UTF-8 and the whole grammar. simdjson has no such job; its first stage alone, which finds tokens and doesn't check
   what they say, runs at 5.15. sonic-rs and serde_json validate by reading a value and ignoring it, which isn't the whole grammar: of 1,430 damaged texts they judge 47 and 18 otherwise than the grammar does.
 - **Find** checks everything and keeps where each value is, in memory used again. simdjson and yyjson convert numbers and strings
-  while they do it, BytesJSON doesn't. So it leads on texts full of numbers (`canada`, `mesh`) and on varied records, and is behind on the 12 that are mostly
-  strings and short tokens, by up to 1.8 times on `citm_catalog`.
+  while they do it, BytesJSON doesn't. So it leads on texts full of numbers (`canada`, `mesh`) and on varied records. On nine texts, mostly strings and short tokens, one of the two is still ahead, by up to 1.36 times on
+  `twitter` and `citm_catalog`. It was twelve with one loop. What's left there is the grammar and the brackets, which the others check while they read the values.
 - **Visit** is every name, string, and number, once. "On-Demand" is simdjson's lazy interface, which checks only what it goes past. yyjson is ahead on `twitterescaped`, the two smallest texts, and barely `twitter-shuffled`.
 - **`JSONValue`** is compared with the trees of glaze, serde_json (0.392), and Foundation's JSONSerialization (0.136).
 
-With new memory for each text instead of a reader that keeps its own, BytesJSON finds values at 2.04 GB/s, yyjson at 1.90, simdjson at 1.81, and sonic-rs at 1.53.
-<!-- src: the same, "document", "What's compared" -->
+With new memory for each text instead of a reader that keeps its own, BytesJSON finds values at 2.23 GB/s, yyjson at 1.80, and simdjson at 1.74 (the same later run).
+<!-- src: the same, "document moves with it" -->
 
-**simdjson 5.6** isn't in the tables above, which were made with 5.5. It reads numbers 5 to 15% faster, and texts of strings and names as fast as before. Both versions were timed in turn on the same M1 Max, in a run of their own, so these figures
-compare with each other and not with the tables above. These are the texts that moved; "Find" is in new memory for each text:
+**simdjson 5.6** is in the table for finding only, the others were made with 5.5. It reads numbers 5 to 15% faster, and texts of strings and names as fast as before. Both versions were timed in turn on the same M1 Max, in a run of their own, so these figures
+compare with each other and not with the tables above. For visiting, these are the texts that moved:
 
-| Text | Find, simdjson 5.5 | 5.6 | BytesJSON | Visit, On-Demand 5.5 | 5.6 | BytesJSON |
-|---|--:|--:|--:|--:|--:|--:|
-| `numbers` | 1.29 | 1.48 | **2.21** | 1.13 | 1.27 | **1.29** |
-| `varied` | 0.900 | 1.01 | **1.66** | 0.750 | 0.862 | **1.05** |
-| `marine_ik` | 1.22 | 1.31 | **1.84** | 0.976 | 1.03 | **1.33** |
-| `mesh` | 1.16 | 1.23 | **2.08** | 0.938 | 1.00 | **1.15** |
-| `shuffled` | 0.729 | 0.767 | **1.61** | 0.607 | 0.636 | **0.669** |
+| Text | On-Demand 5.5 | 5.6 | BytesJSON |
+|---|--:|--:|--:|
+| `numbers` | 1.13 | 1.27 | **1.29** |
+| `varied` | 0.750 | 0.862 | **1.05** |
+| `marine_ik` | 0.976 | 1.03 | **1.33** |
+| `mesh` | 0.938 | 1.00 | **1.15** |
+| `shuffled` | 0.607 | 0.636 | **0.669** |
 
-BytesJSON is still ahead of simdjson on all five. It finds values 1.4 to 2.1 times as fast, but visiting is closer: on `numbers` its lead over On-Demand went from 14% to 2%. JSON Lines wasn't measured again, since most of simdjson's time there is its first stage, which didn't change.
-<!-- src: JSONComparison/RESULTS.md, "2026-12-28: simdjson 5.6 for 5.5", columns document and walk (JSONVisitor) -->
+BytesJSON is still ahead of simdjson on all five, but it's closer: on `numbers` its lead over On-Demand went from 14% to 2%. JSON Lines wasn't measured again, since most of simdjson's time there is its first stage, which didn't change.
+<!-- src: JSONComparison/RESULTS.md, "2026-12-28: simdjson 5.6 for 5.5", column walk (JSONVisitor) -->
 
 ### 11.2 Types
 
@@ -1063,13 +1150,16 @@ glaze writes `canada` faster, which is all coordinates of 15 to 17 digits. No br
 | 50 MB | 2.59 | 1.96 | 2.56 | **18.19** |
 <!-- src: JSONComparison/RESULTS.md, "Lines and cores" -->
 
+These were measured with the index in one loop. An early form of the short loops (§3.10) took lines from pieces from 1.66 to 1.93 GB/s on one core, in a run of its own.
+
 simdjson uses a second thread in all three. On all cores the first two texts gain less, probably because they are too short to give every core enough to do. As `@JSONRecord` types, 50 MB of statuses are read at 1.74 GB/s from lines and 1.99 from one array, and by all cores at 8.15 and 7.62. That is 4.7 and 3.8 times as fast, less than for lines that are only checked. We haven't looked into why; every record then allocates its strings and arrays, which is the likely reason.
 <!-- src: the same, "typed, 50 MB". The reason given for the smaller gain is an inference -->
 
 ## 12. Limits and open ends
 
 - **One pass lives by guessing.** On records whose lengths and order can't be guessed its lead over the index is gone (§5.2), though the other parsers lose as much or more.
-- **Short tokens.** Finding values in texts like `citm_catalog` is slower than simdjson's and yyjson's way, by up to 1.8 times.
+- **Short tokens.** Finding values in texts like `citm_catalog` is slower than simdjson's and yyjson's way, by up to 1.36 times.
+- **The short loops (§3.10) need table lookups** in one instruction. The portable builds keep the one loop.
 - **Large types take long to compile.** A `@JSONRecord` of 80 members takes 8 s, one of 300 takes 37.
 - **Texts below 2 GiB**, for the index: offsets are 31 bits. `validate` takes any size, and a stream any length of values below that.
 - **The index reserves room for the worst text**, a value every other byte: 4 bytes for each byte of text. What isn't written is never touched, but

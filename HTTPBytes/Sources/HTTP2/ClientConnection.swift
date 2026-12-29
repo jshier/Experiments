@@ -61,6 +61,8 @@ public struct HTTP2ClientConnection: ~Copyable {
         var remainingContent = -1
         var interimCount = 0
         let isHead: Bool
+        /// Whether another protocol has it: its window is ``HTTP2ClientOptions/tunnelWindowSize``. (Beside the others, where it takes no room: 64 bytes a stream, or finding one costs more.)
+        let isTunnel: Bool
         /// Whether the request is a CONNECT; from the final head on, whether the server accepted it: nothing but DATA comes on it then (RFC 9113 §8.5).
         var isConnect: Bool
         var hasSentEnd: Bool
@@ -68,7 +70,7 @@ public struct HTTP2ClientConnection: ~Copyable {
         var hasReceivedEnd = false
         /// What was consumed since the window was last opened, of a stream that holds it.
         var consumed = 0
-        /// At this much of its window or less, DATA may have to open it; -1 for a tunnel's.
+        /// At this much of its window or less, DATA may have to open it; -1 where DATA never does.
         var lowWindow: Int
 
         /// Whether its window opens with what ``HTTP2ClientConnection/didConsume(_:on:)`` counts, not with what arrives.
@@ -185,6 +187,7 @@ public struct HTTP2ClientConnection: ~Copyable {
     /// sending, and the first request goes along with them.
     public init(options: HTTP2ClientOptions = HTTP2ClientOptions()) {
         precondition(options.streamWindowSize >= 0 && options.streamWindowSize <= Self.maximumWindow, "a window is 0 through 2³¹ − 1")
+        precondition(options.opensWindowsOnArrival || options.streamWindowSize > 0, "a window that opens with what's consumed needs something to consume")
         precondition(options.tunnelWindowSize > 0 && options.tunnelWindowSize <= Self.maximumWindow, "a tunnel's window is 1 through 2³¹ − 1")
         precondition(options.connectionWindowSize >= 65_535 && options.connectionWindowSize <= Self.maximumWindow,
                      "a connection's window is 65,535 through 2³¹ − 1: it starts there, and only grows")
@@ -326,8 +329,8 @@ public struct HTTP2ClientConnection: ~Copyable {
         }
         let isTunnel = protocolName.byteCount > 0, window = isTunnel ? options.tunnelWindowSize : options.streamWindowSize
         streams.append(Stream(id: id, sendWindow: Int(peerSettings.initialWindowSize), receiveWindow: window,
-                              isHead: method.bytesEqual(("HEAD" as StaticString).bytes), isConnect: isConnect, hasSentEnd: endStream,
-                              lowWindow: isTunnel ? -1 : window &>> 1))
+                              isHead: method.bytesEqual(("HEAD" as StaticString).bytes), isTunnel: isTunnel, isConnect: isConnect, hasSentEnd: endStream,
+                              lowWindow: isTunnel || !options.opensWindowsOnArrival ? -1 : window &>> 1))
         lastSlot = streams.count &- 1
         nextStreamID &+= 2
         if window > initialWindowSize { appendWindowUpdate(window &- initialWindowSize, stream: id) }
@@ -436,14 +439,17 @@ public struct HTTP2ClientConnection: ~Copyable {
         replyByteCount = Swift.min(replyByteCount, output.unreadByteCount)
     }
 
-    /// Says that `byteCount` more bytes of a tunnel's data are done with (``openTunnel(protocol:scheme:authority:path:fields:)``): once that's half a window,
-    /// the server gets room for as many again. For any other stream, and one that's over, nothing.
+    /// Says that `byteCount` more bytes of a stream's data are done with: a tunnel's (``openTunnel(protocol:scheme:authority:path:fields:)``), or, without
+    /// ``HTTP2ClientOptions/opensWindowsOnArrival``, any one's. Once that's half a window, the server gets room for as many again, unless what it has left covers
+    /// the rest of the response. For any other stream, and one that's over, nothing.
     public mutating func didConsume(_ byteCount: Int, on stream: HTTP2StreamID) {
         precondition(byteCount >= 0, "consumed a negative number of bytes")
         guard failure == nil, let slot = slot(of: stream.rawValue), streams[slot].holdsWindow, !streams[slot].hasReceivedEnd else { return }
+        let window = streams[slot].isTunnel ? options.tunnelWindowSize : options.streamWindowSize, remaining = streams[slot].remainingContent
         let consumed = streams[slot].consumed &+ byteCount
-        precondition(consumed <= options.tunnelWindowSize &- streams[slot].receiveWindow, "consumed more than arrived")
-        guard consumed >= options.tunnelWindowSize &- options.tunnelWindowSize &>> 1 else {
+        precondition(consumed <= window &- streams[slot].receiveWindow, "consumed more than arrived")
+        // (With room for a frame of padding, as where data opens it.)
+        guard consumed >= window &- window &>> 1, remaining < 0 || streams[slot].receiveWindow &- 256 < remaining else {
             streams[slot].consumed = consumed
             return
         }

@@ -58,6 +58,7 @@ import Testing
                 _ = try await AsyncWebTransport.connect(to: "https://127.0.0.1:\(port)/")
             } else {
                 var options = WebSocketClientOptions()
+                options.context = ConnectionContext()
                 options.offersHTTP3 = true
                 _ = try await AsyncWebSocket.connect(to: "wss://127.0.0.1:\(port)/", options)
             }
@@ -68,6 +69,35 @@ import Testing
         while !Self.isFree(peer) {
             try Task.checkCancellation()
             await Task.yield()
+        }
+    }
+
+    /// Whoever's time is up is told so, whatever the connection waited for then: TCP, a proxy, TLS, or the server's answer. (Its time may be up earlier in a run than in
+    /// another, and says the same.)
+    @Test(.ownThreads(timeLimit: .seconds(20)), arguments: ["ws", "wss"], [false, true]) func `out of time`(scheme: String, hasProxy: Bool) throws {
+        let server = try LoopbackServer(), url = "\(scheme)://127.0.0.1:\(server.port)/"
+        server.start { descriptor, _ in WebSocketScript.hearAll(from: descriptor) }
+        var options = WebSocketClientOptions()
+        options.context = ConnectionContext()
+        if hasProxy {
+            var proxies = ProxySettings()
+            proxies.plain = try ProxyOptions(url: HTTPURL(parsing: Array("http://127.0.0.1:\(server.port)".utf8).span.bytes))
+            proxies.secure = proxies.plain
+            options.transfer.proxies = proxies
+        }
+        for deadline in [WebSocketScript.past, .in(.milliseconds(20))] {
+            #expect { _ = try WebSocketClient(url, options, until: deadline) } throws: { if case .timedOut = $0 as? WebSocketFailure { true } else { false } }
+        }
+        // The options' own time for it.
+        options.transfer.connection.connectTimeout = .milliseconds(20)
+        #expect { _ = try WebSocketClient(url, options) } throws: { if case .timedOut = $0 as? WebSocketFailure { true } else { false } }
+        server.stop()
+    }
+
+    @Test(.ownThreads(timeLimit: .seconds(20))) func `out of time, over QUIC`() throws {
+        let server = try SilentServer(), url = "https://127.0.0.1:\(server.port)/"
+        for deadline in [WebSocketScript.past, .in(.milliseconds(20))] {
+            #expect { _ = try WebTransportClient.connect(to: url, until: deadline) } throws: { if case .timedOut = $0 as? WebTransportFailure { true } else { false } }
         }
     }
 
@@ -91,10 +121,13 @@ import Testing
             do throws(WebSocketFailure) {
                 _ = try WebSocketClient("ws://127.0.0.1:\(port)/", WebSocketClientOptions(), by: Client(), until: .none, abort: abort)
                 end.yield(false)
-            } catch { end.yield(true) }
+            } catch {
+                let wasCancelled = if case .cancelled = error { true } else { false }
+                end.yield(wasCancelled)
+            }
         }
         abort.abort()
-        for await hasFailed in ends.prefix(1) { #expect(hasFailed) }
+        for await wasCancelled in ends.prefix(1) { #expect(wasCancelled) }
         server.stop()
     }
 
@@ -104,6 +137,7 @@ import Testing
         let server = try ScriptedQUICServer([[.call { request.yield() }]])
         let port = server.port
         var options = WebTransportClientOptions()
+        options.context = ConnectionContext()
         options.transfer.tls.verifies = false
         let connecting = Task(executorPreference: OwnThreads.executor) { [options] in _ = try await AsyncWebTransport.connect(to: "https://127.0.0.1:\(port)/", options) }
         for await _ in requests.prefix(1) {}
@@ -123,6 +157,7 @@ import Testing
             end.yield()
         }
         var options = WebSocketClientOptions()
+        options.context = ConnectionContext()
         options.transfer.tls.verifies = false
         options.offersHTTP3 = !asksForName
         if asksForName {
@@ -142,13 +177,14 @@ import Testing
     @Test(.ownThreads(timeLimit: .seconds(10))) func `at rest`() throws {
         let server = try WebTransportTests.server([WebTransportTests.accepts, .waitForDelivery])
         var options = WebTransportClientOptions()
+        options.context = ConnectionContext()
         options.transfer.tls.verifies = false
         do {
             var session = try WebTransportClient.connect(to: "https://127.0.0.1:\(server.port)/", options, until: .in(.seconds(9)))
             var isAtRest = false
             // (An acknowledgement may still have to go.)
             for _ in 0..<3 where !isAtRest { isAtRest = session.restsAfterTurn() }
-            #expect(isAtRest)
+            #expect(isAtRest && session.receivedCapacity == 0)
         }
         _ = server.stop()
     }
@@ -158,12 +194,13 @@ import Testing
         let (deliveries, delivery) = AsyncStream.makeStream(of: Void.self)
         let server = try WebTransportTests.server([WebTransportTests.accepts, .send([0x40, 0x54, 0] + [UInt8](repeating: 7, count: 40_000), on: 7, isFinal: true), .waitForDelivery, .call { delivery.yield() }])
         var options = WebTransportClientOptions()
+        options.context = ConnectionContext()
         options.transfer.tls.verifies = false
         var session = try WebTransportClient.connect(to: "https://127.0.0.1:\(server.port)/", options, until: .in(.seconds(9)))
         session.acknowledgesEveryEnd = true
         var count = 0, stream: WebTransportStreamID?
         while stream.map({ !session.isOver($0) }) ?? true {
-            guard let event = try session.next(until: .in(.seconds(9))) else { break }
+            let event = try session.next(until: .in(.seconds(9)))
             if case let .readable(id) = event {
                 stream = id
                 while case let taken = session.read(from: id, { $0.byteCount }), taken > 0 { count += taken }

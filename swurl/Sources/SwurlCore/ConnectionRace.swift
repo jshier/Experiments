@@ -63,7 +63,7 @@ struct ConnectionRace: ~Copyable {
                 win(descriptor)
             } else if errno == EINPROGRESS || errno == EINTR {
                 attempts.append(descriptor)
-                nextStart = Deadline(after: options.happyEyeballsDelay, from: time).time
+                nextStart = Deadline.limit(options.happyEyeballsDelay, from: time).time
             } else {
                 lastError = errno
                 close(descriptor)

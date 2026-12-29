@@ -304,6 +304,7 @@ struct UnwrapCommandLineTests {
     @Test(.enabled(if: UnwrapExecutable.path != nil, "needs the unwrap executable built beside the tests"), .timeLimit(.minutes(1)))
     func listingIntoAClosedPipeEndsQuietly() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let archive = directory.url.appending(path: "many.tar")
         try UnwrapExecutable.manyEntryTar(count: 50_000).write(to: archive)
 
@@ -344,6 +345,7 @@ struct UnwrapCommandLineTests {
     @Test(.enabled(if: UnwrapExecutable.path != nil && ExternalTool.systemTool("zip") != nil, "needs unwrap and zip"), .timeLimit(.minutes(1)))
     func notesLostToAClosedPipeDontHideFailures() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let (good, bad) = try UnwrapExecutable.goodAndDamagedZips(in: directory.url)
         // The reader is gone before unwrap writes anything: every write to standard output fails with `EPIPE`.
         let test = try UnwrapExecutable.run(["test", "-v", good, bad], closedOutput: true)
@@ -363,6 +365,7 @@ struct UnwrapCommandLineTests {
     @Test(.enabled(if: UnwrapExecutable.path != nil && ExternalTool.systemTool("aea") != nil, "needs unwrap and aea"), .timeLimit(.minutes(2)))
     func decryptingToStandardOutputKeepsWhatWasThere() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let fixture = try UnwrapExecutable.encryptedFixture(in: directory.url)
         let out = directory.url.appending(path: "out.bin").path(percentEncoded: false)
         let environment = try ["UNWRAP": #require(UnwrapExecutable.path), "A": fixture.good, "BAD": fixture.damaged, "KEY": fixture.key, "OUT": out]
@@ -396,6 +399,7 @@ struct UnwrapCommandLineTests {
     @Test(.enabled(if: UnwrapExecutable.path != nil && ExternalTool.systemTool("aea") != nil, "needs unwrap and aea"), .timeLimit(.minutes(1)))
     func aSecretFromStandardInputServesEveryArchive() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let fixture = try UnwrapExecutable.encryptedFixture(in: directory.url)
         let keyFile = directory.url.appending(path: "key.bin")
         try Data(fixture.keyBytes).write(to: keyFile)

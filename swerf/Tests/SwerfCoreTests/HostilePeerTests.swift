@@ -299,7 +299,7 @@ struct HostilePeerTests {
         try runClient(server.port, Self.small, Recorder())
         server.finish()
         #expect(server.results.last == .success(.finished))
-        #expect(server.recorders[0].warnings.allSatisfy { $0.hasSuffix("failed: \(TestFailure.describe(ECONNREFUSED))") })
+        #expect(server.recorders[0].warnings.allSatisfy { $0.hasSuffix("failed: \(String(systemError: ECONNREFUSED))") })
     }
 
     // MARK: One direction over long before the other

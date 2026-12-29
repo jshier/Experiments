@@ -22,6 +22,7 @@ import Testing
     /// One share, and another for every 16 MiB; all of them for a large archive and for one of a set's files.
     @Test func sharesGoByTheSizeOnDisk() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let admission = ReadingAdmission(options: Self.options(cores: 8))
         #expect(admission.shares == 8)
         func share(_ name: String, _ size: Int) throws -> Int {
@@ -58,6 +59,7 @@ import Testing
     /// A large archive waits for the small ones before it, and those after it wait for it.
     @Test(.ownThreads(timeLimit: .minutes(1))) func aLargeArchiveIsReadAlone() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let large = directory.url.appending(path: "large.zip").path(percentEncoded: false)
         try Data().write(to: URL(filePath: large))
         #expect(truncate(large, 1 << 30) == 0)
@@ -92,6 +94,7 @@ import Testing
     /// A machine of 1 GiB takes two ZIPs at once, whatever its cores: 256 MiB each, within half of it.
     @Test(.ownThreads(timeLimit: .minutes(1))) func memoryLimitsHowManyAreRead() async throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let url = directory.url.appending(path: "a.tar")
         try UnwrapExecutable.manyEntryTar(count: 1).write(to: url)
         let archive = try Archive.open(FilePath(url.path(percentEncoded: false)))
@@ -192,6 +195,7 @@ import Testing
     @Test(.enabled(if: UnwrapExecutable.path != nil && ExternalTool.systemTool("zip") != nil, "needs unwrap and zip"), .timeLimit(.minutes(2)))
     func printsAsInTurn() throws {
         let directory = try TemporaryDirectory()
+        defer { directory.remove() }
         let (good, bad) = try UnwrapExecutable.goodAndDamagedZips(in: directory.url)
         try Data(count: 48 << 20).write(to: directory.url.appending(path: "zeros"))
         _ = try ExternalTool.run(#require(ExternalTool.systemTool("zip")), ["-q", "-X", "slow.zip", "zeros"], in: directory.url)
@@ -228,6 +232,7 @@ import Testing
         @Test(.enabled(if: UnwrapExecutable.path != nil && ExternalTool.systemTool("bzip2") != nil && ExternalTool.systemTool("zip") != nil, "needs unwrap, bzip2, and zip"), .timeLimit(.minutes(1)))
         func anInterruptPrintsWhatWasFound() throws {
             let directory = try TemporaryDirectory()
+            defer { directory.remove() }
             let bad = try UnwrapExecutable.goodAndDamagedZips(in: directory.url).bad
             // 900 KB of zeros in 45 bytes, over and over: 90 GB in a few MB.
             try Data(count: 900_000).write(to: directory.url.appending(path: "zeros"))
@@ -253,6 +258,7 @@ import Testing
         @Test(.enabled(if: UnwrapExecutable.path != nil && ExternalTool.systemTool("zip") != nil && access("/usr/bin/script", X_OK) == 0, "needs unwrap, zip, and script"), .timeLimit(.minutes(1)))
         func passwordsAreAskedForInOrder() throws {
             let directory = try TemporaryDirectory(), zip = try #require(ExternalTool.systemTool("zip"))
+            defer { directory.remove() }
             let bad = try UnwrapExecutable.goodAndDamagedZips(in: directory.url).bad
             for name in ["first", "second"] {
                 _ = try ExternalTool.run(zip, ["-q", "-X", "-P", name, "\(name).zip", "a.txt"], in: directory.url)

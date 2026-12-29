@@ -140,6 +140,8 @@ package struct TestServer {
         package var suite = TLSCipherSuite.aes128GCMSHA256
         package var group = TLSNamedGroup.x25519
         package var identity = ServerIdentity.Kind.p256
+        /// What follows its certificate.
+        package var otherCertificates: [[UInt8]] = [[0x30, 0x00]]
         /// The protocol EncryptedExtensions names.
         package var applicationProtocol: String?
         package var requestsCertificate = false
@@ -179,7 +181,7 @@ package struct TestServer {
     /// The session the client resumed.
     package var resumed: TestSession?
     /// What tickets are made from, once the client's last flight is known.
-    var resumptionSecret: TLSSecret?
+    package var resumptionSecret: TLSSecret?
 
     package init(_ options: Options = Options()) {
         self.options = options
@@ -360,12 +362,12 @@ package struct TestServer {
     }
 
     package mutating func certificate() -> [UInt8] {
-        let certificate = ServerIdentity.all[options.identity]!.certificate
+        let certificates = [ServerIdentity.all[options.identity]!.certificate] + options.otherCertificates
         return message(.certificate) { body in
             body.append(0)
             body.append(sectionPrefixedBy: Byte3.self, .bigEndian) { list in
                 // The leaf, and something after it: the chain is the caller's to judge.
-                for entry in [certificate, [0x30, 0x00]] {
+                for entry in certificates {
                     list.append(sectionPrefixedBy: Byte3.self, .bigEndian) { $0 += entry }
                     list.append(sectionPrefixedBy: Byte2.self, .bigEndian) { _ in }
                 }

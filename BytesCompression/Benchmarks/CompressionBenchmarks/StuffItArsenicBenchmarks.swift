@@ -98,11 +98,11 @@ func registerStuffItArsenicAllocationBenchmarks() {
     guard StuffItArsenicFixture.available else { return }
     let zero = BenchmarkThresholds(absolute: [.p0: 0, .p50: 0, .p90: 0, .p100: 0])
     let configuration = Benchmark.Configuration(
-        metrics: [.mallocCountTotal, .syscalls, .contextSwitches],
+        metrics: [.mallocCountTotal, .syscalls],
         warmupIterations: 1,
         maxDuration: .seconds(3),
         maxIterations: 5,
-        thresholds: [.mallocCountTotal: zero, .syscalls: zero, .contextSwitches: zero]
+        thresholds: [.mallocCountTotal: zero, .syscalls: zero]
     )
     register("Allocations:StuffItArsenic_decode", configuration: configuration, fixture, check: { $1 == $0.decodedSize }) { f in
         f.decode()

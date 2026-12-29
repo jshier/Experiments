@@ -21,7 +21,7 @@ import Testing
     }
 
     /// The source tree, made once and only read.
-    private static let source = SharedFixtures.make { directory in
+    private static let source = TemporaryDirectory.fixture { directory in
         let source = directory.path("source")
         try makeSourceTree(at: source)
         return source

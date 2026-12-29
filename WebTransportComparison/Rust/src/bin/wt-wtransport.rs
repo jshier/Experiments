@@ -55,7 +55,7 @@ fn main() {
     // ring is its default provider (rustls calls it deprecated: no post-quantum key exchange).
     #[allow(deprecated)]
     scenarios::main("wtransport", |o| {
-        let tls = wt_rivals::tls(Arc::new(rustls::crypto::ring::default_provider()), o.hash.clone());
+        let tls = wt_rivals::tls(Arc::new(rustls::crypto::ring::default_provider()), o.hash.clone(), o.resumes());
         let config = ClientConfig::builder().with_bind_socket(wt_rivals::socket("0.0.0.0:0".parse().unwrap())).with_custom_tls_and_transport(tls, wt_rivals::transport()).build();
         Wtransport { endpoint: Endpoint::client(config).unwrap(), url: o.url.clone() }
     })

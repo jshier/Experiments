@@ -1,7 +1,7 @@
 #!/bin/bash
 # Tools/bench-table on baselines made here (baseline-fixture.pl), read from their files: no `swift` is run. A bad --percentile
 # stops it, rows of two targets with the same benchmark name stay apart, every unit scales (K…P, ns…Ms), and values are
-# rounded as package-benchmark prints them (the numbers wanted here are its own, but for T, P, ks, and Ms, which it can't show).
+# those package-benchmark has, to four digits, not rounded to whole K or M as it prints them: a change is seen that rounding hides.
 here="$(cd "$(dirname "$0")" && pwd)"
 table="$here/../bench-table"
 work="$(mktemp -d "${TMPDIR:-/tmp}/check-bench-table.XXXXXX")"
@@ -30,6 +30,12 @@ SecondBenchmarks|Encode|instructions|1|kiloseconds|0|smaller|3000000000000x10
 SecondBenchmarks|Encode|wallClock|1|kiloseconds|0|smaller|4000000000000x10
 SecondBenchmarks|Only here|instructions|1|megaseconds|0|smaller|2000000000000000x10
 SecondBenchmarks|Only here|wallClock|1|megaseconds|0|smaller|3000000000000000x10
+EOF2
+baseline cycles-old <<EOF2
+Benchmarks|Sum|cycles|1|microseconds|0|smaller|16400x10
+EOF2
+baseline cycles-new <<EOF2
+Benchmarks|Sum|cycles|1|microseconds|0|smaller|15600x10
 EOF2
 baseline spread <<EOF2
 Benchmarks|Spread|mallocCountTotal|1|nanoseconds|0|smaller|$hundred
@@ -62,12 +68,15 @@ check "nothing is built" "$(test -e "$work/swift-was-run" && echo built)" ""
 # pick BENCHMARK METRIC: that row, |-separated.
 pick() { perl -F'\t' -ane 'BEGIN { $b = shift @ARGV; $m = shift @ARGV } chomp $F[-1]; print join("|", @F) if $F[0] eq $b && $F[1] eq $m' "$1" "$2" "$work/out"; }
 check "first target's row" "$(pick 'FirstBenchmarks: Encode' Instructions)" "FirstBenchmarks: Encode|Instructions|9667000|4833000|-50.0%"
-check "a time, rounded to its unit" "$(pick 'FirstBenchmarks: Encode' 'Time (wall clock)')" "FirstBenchmarks: Encode|Time (wall clock)|496|248|-50.0%"
+check "a time, not rounded to its unit" "$(pick 'FirstBenchmarks: Encode' 'Time (wall clock)')" "FirstBenchmarks: Encode|Time (wall clock)|496.4|248|-50.0%"
 check "second target's row (T)" "$(pick 'SecondBenchmarks: Encode' Instructions)" "SecondBenchmarks: Encode|Instructions|3000000000000|3000000000000|+0.0%"
 check "times in μs (ks)" "$(pick 'SecondBenchmarks: Encode' 'Time (wall clock)')" "SecondBenchmarks: Encode|Time (wall clock)|4000000000|4000000000|+0.0%"
 check "a name in one target keeps its name (P)" "$(pick 'Only here' Instructions)" "Only here|Instructions|2000000000000000|2000000000000000|+0.0%"
 check "times in μs (Ms)" "$(pick 'Only here' 'Time (wall clock)')" "Only here|Time (wall clock)|3000000000000|3000000000000|+0.0%"
 check "rows" "$(grep -c . "$work/out")" 7
+
+"$table" "$work/package" cycles-old cycles-new > "$work/out"
+check "a change that rounding hides" "$(pick Sum Cycles)" "Sum|Cycles|16400|15600|-4.9%"
 
 # value PERCENTILE BENCHMARK METRIC
 value() { "$table" "$work/package" --percentile "$1" spread > "$work/out" && pick "$2" "$3" | cut -d'|' -f3; }
@@ -79,13 +88,13 @@ check "p100" "$(value p100 Spread 'Malloc (total)')" 100
 check "where larger is better, p0 is the largest" "$(value p0 Spread 'Throughput (# / s) (#)')" 100
 check "  and p90 the tenth" "$(value p90 Spread 'Throughput (# / s) (#)')" 10
 check "only zeros" "$(value p50 Spread 'Context switches')" 0
-check "a wide slot's highest value" "$(value p50 Spread Instructions)" 20015
+check "a wide slot's highest value, four digits of it" "$(value p50 Spread Instructions)" 20020
 check "  but no more than the largest" "$(value p100 Spread Instructions)" 30000
 check "scaled: ns for each of 1000" "$(value p50 Scaled 'Time (wall clock)')" 2.5
 check "scaled, in units of the benchmark's choice" "$(value p50 Scaled 'Time (total CPU)')" 5
 check "a throughput counts its scaling factor" "$(value p50 Scaled 'Throughput (# / s)')" 7000000
-check "a custom metric keeps its name" "$(value p50 Scaled 'Bandwidth (MB/s)')" 2000
-check "  and halves round to even" "$(value p50 Scaled Requests)" 4000
+check "a custom metric keeps its name" "$(value p50 Scaled 'Bandwidth (MB/s)')" 2500
+check "  and isn't rounded to whole K" "$(value p50 Scaled Requests)" 3500
 check "a scaled custom metric" "$(value p50 Scaled Packets)" 2500
 
 "$table" "$work/package" --pivot Ours pivot > "$work/out"
