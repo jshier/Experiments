@@ -1035,7 +1035,7 @@ swurl's two clients against web-transport-quinn and wtransport, both in Rust on 
 
 | CPU time, µs | swurl, blocking | swurl, tasks | web-transport-quinn | wtransport | Node | Chrome |
 |---|--:|--:|--:|--:|--:|--:|
-| A session, on a new connection | **771** | 1,022 | 935 | 1,571 | 1,663 | 4,652 |
+| A session, on a new connection (see below) | 771 | 1,022 | 935 | 1,571 | 1,663 | 4,652 |
 | 32 B there and back: a datagram | **9.7** | 18.2 | 26.8 | 32.9 | 52.7 | 76.8 |
 | … on a new stream each | **11.5** | 19.1 | 26.8 | 26.6 | 143 | 206 |
 | … on one stream | **9.0** | 17.0 | 28.1 | 22.3 | 47.1 | 67.9 |
@@ -1047,7 +1047,9 @@ swurl's two clients against web-transport-quinn and wtransport, both in Rust on 
 | A datagram of 1,000 B received | **1.8** | 2.6 | 15.1 | 17.5 | 24.7 | 15.8 |
 | A datagram of 1,000 B sent | **3.0** | 3.4 | 12.7 | 11.7 | 38.8 | 44.5 |
 
-With a server in Go, webtransport-go, the blocking client is the cheapest in every row again. Go's own client takes 1.5 times its CPU time for a session, and 2.7 to 13 times for the rest.
+**The first row isn't the same work for all.** swurl resumed its TLS sessions, which is its default, and the clients in Rust and Go made full handshakes. "Racing QUIC and TCP" has a later run with both kinds for everyone.
+
+With a server in Go, webtransport-go, the blocking client is the cheapest in every row again. Go's own client takes 2.7 to 13 times its CPU time in the rows that compare the same work.
 
 - **Compare the CPU time, not the clock.** By the clock swurl downloads at 319 MB/s, Chrome at 215, and the others at 14 to 16. Most of that is macOS: over loopback it's slow to deliver to a UDP socket that isn't connected to its sender. swurl and Chrome connect theirs. The servers don't, and so
   nobody uploads faster than 35 MB/s.
@@ -1056,8 +1058,8 @@ With a server in Go, webtransport-go, the blocking client is the cheapest in eve
 
 **Where others are ahead:**
 
-- **Sessions opened in a second:** 213 in this run, and web-transport-quinn opened 368. With the server in Go it was 285 to webtransport-go's 619. swurl used less CPU time for one but waited longer: it made, connected, and closed a UDP socket for each session, where web-transport-quinn has one for all. Both of
-  swurl's clients now hand their socket to the next session, and open the most sessions of all ("Racing QUIC and TCP").
+- **Sessions opened in a second:** 213 in this run, and web-transport-quinn opened 368, though swurl resumed its sessions and had less to do. With the server in Go it was 285 to webtransport-go's 619. swurl made, connected, and closed a UDP socket for each session, where web-transport-quinn has one for all. Since then a resumed
+  connection takes over the socket of the one before it, and there swurl's two clients open the most. With full handshakes webtransport-go is still ahead ("Racing QUIC and TCP").
 - **A session for tasks** takes 1,022 µs of CPU time to web-transport-quinn's 935, since the handshake gets a thread of its own.
 - **100 streams at once with tasks** take 36 µs a stream to 29 for the Rust clients, though with 40% fewer instructions. The tasks wait for one lock.
 - **Uploads on 100 streams** take 23 to 29 MB of memory, and the Rust clients' 9 to 10. Why isn't traced yet.
@@ -1954,32 +1956,37 @@ the port for the old connection's and not answer. After 150 ms without an answer
 address is tried on a new socket beside the kept one. (A server that's further away gets longer: twice the earlier
 connection's round trip.) TCP waits until then, or it would win against a server that's there.
 Early data always goes from a new socket, because nobody could tell whether it had arrived. Connections of `-Z` and
-`AsyncClient` don't leave their sockets, since an event queue has watched them.
+`AsyncClient` don't leave their sockets, since an event queue has watched them. And a socket is only kept where TLS sessions
+are resumed, which is swurl's default: either one lets a server tell that two connections are the same client's.
 
 The gain is large where connections are short: WebTransport sessions, one after another, each on a connection of its
-own. M1 Max over loopback with nothing else running, two runs of three rounds each, and both runs' figures:
+own. M1 Max over loopback, three rounds of 200 sessions. Sessions a second, and the client's CPU time for one in µs:
 
-| Client | Sessions a second, server in Rust | CPU, µs | Sessions a second, server in Go | CPU, µs |
+| Client | Server in Rust, full handshakes | resumed | Server in Go, full handshakes | resumed |
 |---|--:|--:|--:|--:|
-| swurl, blocking, a new socket each | 119, 121 | 1,017, 936 | 125, 127 | 1,079, 1,033 |
-| swurl, tasks, a new socket each | 122, 116 | 1,261, 1,435 | 156, 151 | 934, 956 |
-| **swurl, blocking** | **695, 700** | **222, 225** | 530, 403 | **213, 215** |
-| **swurl, tasks** | 545, 592 | 380, 333 | **632, 807** | 341, 282 |
-| web-transport-quinn | 107, 103 | 3,329, 2,676 | 137, 141 | 2,718, 1,631 |
-| wtransport | 119, 114 | 2,607, 2,686 | 171, 162 | 1,670, 2,351 |
-| webtransport-go | – | – | 233, 226 | 1,626, 1,376 |
+| swurl, blocking | **124** (939) | **390** (269) | 131 (909) | 699 (189) |
+| swurl, tasks | 118 (1,437) | 334 (408) | 148 (1,023) | **828** (285) |
+| web-transport-quinn | 103 (2,150) | 101 (2,384) | 140 (2,771) | 139 (2,785) |
+| wtransport | 123 (2,305) | 124 (2,585) | 180 (1,711) | 175 (1,794) |
+| webtransport-go | – | – | **215** (1,247) | 245 (1,077) |
 
-**On a Mac that was just started the lead would be smaller.** New UDP sockets were slow on this one for every client. A day
-earlier web-transport-quinn had opened 368 sessions a second and webtransport-go 619. The kernel
-now held 69,800 records of UDP sockets that no program had open any more, which is the likely reason, though not a proven one.
-Against those older figures swurl would open 1.9 times as many as web-transport-quinn, and about as many as webtransport-go.
+- **With full handshakes swurl has no lead.** It's level with the clients on quinn, and opens 0.7 times as many sessions as webtransport-go, though its blocking client takes the least CPU time.
+- **With resumed sessions it opens about three times as many as the next.** The gain is the socket's, not the resumption's: before sockets were kept, the blocking client opened 119 to 127, resuming too, and
+  resuming gives no other client more than a seventh. This figure moves a lot between runs: 390 to 700 with the server in Rust.
+- **The others have one socket for all their connections**, as QUIC allows. It isn't connected, which makes it slower to send from on macOS.
+- **All of these rates are low.** New UDP sockets, and trips over unconnected ones, were slow on this Mac for every client. A day earlier web-transport-quinn had opened 368 sessions a second and webtransport-go 619. The kernel now held 69,800 records of UDP sockets that no program had open any more, which is the likely reason, though not a
+  proven one. On a Mac that was just started swurl's lead would probably be smaller.
 
+An earlier form of this comparison had swurl resume its sessions and the others not. Now every client counts its full handshakes, and the count is
+part of the result.
+
+The time was in three system calls,
 The time was in three system calls, `socket`, `connect`, and `close`: the instructions for a session hardly changed, 1.48
 to 1.40 million in another run. For 220 sessions, swurl now makes 3 sockets.
 
 **Who closes first matters.** quinn's server sometimes closes the connection itself once a session is over. swurl first took
 that for a failure and gave up the socket. Now it counts as a good end if swurl had said that it was done.
-<!-- src: WebTransportComparison/RESULTS.md "2026-12-28, 21:10"; swurl/RESULTS.md "2026-12-28: A socket kept for the next connection"; swurl/ARCHITECTURE.md; SwurlCore KeptSockets.swift, ProtocolRace.swift, HTTP3Exchange.swift (QUICAttempt, connectHTTP3), QUICSession.swift (isLeaving) -->
+<!-- src: WebTransportComparison/RESULTS.md "2026-12-28, 22:00"; swurl/RESULTS.md "2026-12-28: A socket kept for the next connection"; swurl/ARCHITECTURE.md; SwurlCore KeptSockets.swift, ProtocolRace.swift, HTTP3Exchange.swift (QUICAttempt, connectHTTP3), QUICSession.swift (isLeaving) -->
 
 ### Resumed TLS sessions and early data
 

@@ -370,8 +370,7 @@ extension Client {
         private let webTransport: WebTransportConnectionOptions?
         /// Until the attempt wins.
         private var connection: Connection?
-        /// Whether its socket was another connection's.
-        /// The round trip on its socket, if that's a kept one.
+        /// The round trip on its socket, if that was another connection's.
         let keptRoundTrip: UInt64?
 
         /// - Parameter takesKeptSocket: Whether one that's kept will do: then the server may not answer, though it would on a new one.

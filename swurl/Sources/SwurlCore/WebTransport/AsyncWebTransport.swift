@@ -53,9 +53,10 @@ public final class AsyncWebTransport: Sendable {
 
     // MARK: - Datagrams
 
-    /// The most bytes a datagram may have now: it follows what the path carries.
     /// Whether its TLS session is an earlier connection's.
     public var isResumed: Bool { core.withLock { $0.client.isResumed } }
+
+    /// The most bytes a datagram may have now: it follows what the path carries.
     public var maximumDatagramByteCount: Int { core.withLock { $0.client.maximumDatagramByteCount } }
 
     /// Sends a datagram, which arrives whole or not at all. When the network takes no more for now, it waits until there's room.
