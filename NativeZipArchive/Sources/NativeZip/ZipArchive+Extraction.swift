@@ -135,6 +135,8 @@ public struct ZipExtractionOptions: Sendable {
     /// diaeresis), as Archive Utility does, instead of the archive's own bytes (the default, as Info-ZIP's `unzip`).
     /// APFS finds a file by either form but keeps the bytes it was made with, which is what a listing returns.
     public var decomposesNames = false
+    /// What the models of PPMd entries decoded at once may take (for tests: `nil` is ``resources``' `dictionaryMemory`, once for all of an extraction's archives).
+    package var modelBudget: AsyncByteBudget?
     /// Called by a writer before it writes one of this archive's files, with the entry's index in the selection (for
     /// tests: delaying one entry forces an order on writers that would otherwise race).
     package var beforeWrite: (@Sendable (_ entry: Int) async -> Void)?
@@ -432,9 +434,17 @@ public struct ZipExtractor: ~Copyable {
         let selected = entries ?? archive.entries
         let prefix = subdirectory.lexicallyNormalized().string
         let prefixCount = try rethrowing(as: { ZipError($0) }) { () throws(DiskError) in try setPrefix(prefix) }
+        // What there is to decode, and whether any of it takes the memory of a PPMd model.
+        var hasModels = false
+        let work = selected.reduce(UInt64(0)) { work, entry in
+            if entry.method == ZipArchive.Method.ppmd { hasModels = true }
+            return work &+ entry.decodingWork
+        }
+        let modelBudget = hasModels ? options.modelBudget ?? record.jobs.lazy.compactMap(\.modelBudget).first ?? AsyncByteBudget(capacity: options.resources.dictionaryMemory) : nil
         let job = ArchiveJob(
             archive: archive, entries: selected, password: options.password,
-            prefix: prefixCount > 0 ? prefix + "/" : "", resources: options.resources, decoders: options.decoders, beforeWrite: options.beforeWrite, onSplit: options.onSplit
+            prefix: prefixCount > 0 ? prefix + "/" : "", resources: options.resources, decoders: options.decoders, modelBudget: modelBudget,
+            beforeWrite: options.beforeWrite, onSplit: options.onSplit
         )
         let jobIndex = record.jobs.count
         record.jobs.append(job)
@@ -442,8 +452,8 @@ public struct ZipExtractor: ~Copyable {
         // A tag per entry planned: reserved once, not grown (11–14 reallocations for 2,000 entries).
         record.tags.reserveCapacity(record.tags.count + selected.count)
 
-        // What there is to decode, before a writer asks for its share.
-        source.shares.add(selected.reduce(0) { $0 &+ $1.decodingWork })
+        // Before a writer asks for its share.
+        source.shares.add(work)
         // The totals from the central directory, before anything of this archive is queued.
         progress?.addExpected(Self.expectedWork(selected, options: options))
         // Taken off the totals again at the end (`addExpected` with negative counts).

@@ -75,6 +75,26 @@ struct RobustnessTests {
         }
     }
 
+    /// A stored file is read whatever its algorithm, as unrar reads it: there's nothing to decompress. Verifying and reading say so too, not only
+    /// extracting.
+    @Test(arguments: [2, 34] as [UInt64]) func storedOfAnyAlgorithm(_ algorithm: UInt64) async throws {
+        let directory = try TemporaryDirectory(prefix: "NativeRarRobust")
+        defer { directory.remove() }
+        let contents = Array("stored".utf8)
+        let archive = try Self.open(Build.archive([
+            Build.fileHeader("empty", size: 0, crc: 0, data: [], algorithm: algorithm),
+            Build.fileHeader("stored", size: UInt64(contents.count), crc: Self.crc(contents), data: contents, algorithm: algorithm),
+        ]), in: directory)
+        defer { archive.close() }
+        #expect(try archive.contents(of: archive.entries[0]).isEmpty)
+        #expect(try archive.contents(of: archive.entries[1]) == contents)
+        #expect(try await archive.verify().isEmpty)
+        let out = Self.output(directory)
+        let summary = try await archive.extract(to: out, options: RarExtractionOptions())
+        #expect(summary.failures.isEmpty, "\(summary.failures)")
+        #expect(try Array(Data(contentsOf: URL(filePath: out.appending("stored").string))) == contents)
+    }
+
     /// Modes as unrar sets them, the umask taken by Disk: a Unix archive's mode less the umask, the special bits only
     /// with `keepsSpecialBits`; a Windows archive's files 0666 and directories 0777 less the umask.
     @Test(arguments: [false, true]) func modes(_ keepsSpecialBits: Bool) async throws {

@@ -34,7 +34,7 @@ form). Times are means; at the loads these run under, compare rows within one ru
 
 - The same Xcode as `.aea` takes 31% less time than as `.xip` (1.5.0: 26%).
 - The `.aea`s take less time but 2% more cycles and 3% more CPU time: more of the work overlaps, it isn't cheaper. Which change did it wasn't measured apart.
-- **An `.aea` needs 2.65 GB at its peak**, 5.6 times what `aa` does, and as before. This Mac has 64 GB; the budget follows the machine's memory.
+- **The peak above is the resident size, which counts the mapped archive.** Memory of our own (the footprint, 2026-12-30): extracting the `.aea` takes 599 MB, `aa` 497 MB; checking it 526 MB (694 before). The table has a `footprint` column from now on.
 - Not comparable with the sections below: those are an M3 Ultra's (24P+8E), where the RC's `.xip` took 10.99 s and its `.aea` 8.55 s.
 
 ## 2026-12-22, night: 1.5.0, against 1.4.0 and every other tool

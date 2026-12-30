@@ -8,12 +8,12 @@ import Synchronization
 /// Reusable decompression state: a decoder for every supported method plus output buffers.
 ///
 /// Create one per worker and pass it to ``ZipArchive/contents(of:using:password:_:)-77zt7``. Every method decodes with
-/// `BytesCompression`, in Swift: PKZIP 1's methods, DEFLATE and Deflate64, bzip2, LZMA, xz, and Zstandard, a chunk at a time
+/// `BytesCompression`, in Swift: PKZIP 1's methods, DEFLATE and Deflate64, bzip2, LZMA, PPMd, xz, and Zstandard, a chunk at a time
 /// by its `ChunkedDecompressor` (one `Decompressor` and two output buffers). Its buffers and each method's state are allocated
 /// once (a method's on the first entry that needs it), so steady-state decoding performs no allocations. Encrypted
 /// entries are decrypted in pieces into the chunked decompressor's staged input as it takes them: no entry is held
 /// whole in memory. What's ZIP's stays here: the methods (``ZipArchive/Method``, mapped to BytesCompression's formats,
-/// LZMA's 9-byte header included), decryption, the LZMA end marker's size limit, and the errors. It's `~Copyable`
+/// LZMA's 9-byte header and PPMd's 2-byte one included), decryption, the LZMA end marker's size limit, and the errors. It's `~Copyable`
 /// because it uniquely owns its buffers.
 @safe
 public struct ZipDecoder: ~Copyable {
@@ -34,6 +34,9 @@ public struct ZipDecoder: ~Copyable {
     /// byte past it with `mismatch`, which is reported as ``ZipError/sizeMismatch(_:expected:actual:)``). `nil`
     /// otherwise.
     private var lzmaMarkerSize: UInt64?
+    /// The memory of the current entry's PPMd model if it's more than a decoder should keep: what decoding it takes from the extraction's budget
+    /// where decoders run beside each other, and ``releaseModel()`` frees. 0 for every other entry.
+    private(set) var modelMemory = 0
     /// Whether the entry is one of PKZIP 1's methods, whose chunks are looked at first (``checked(_:finished:into:name:)``), and
     /// what's needed to decode it again if it may have PKZIP 1.01's lengths.
     private var isPKZIP = false
@@ -482,11 +485,14 @@ public struct ZipDecoder: ~Copyable {
         _ input: UnsafeRawBufferPointer, method: UInt16, size: UInt64?, flags: UInt16, name: ZipEntry.Name
     ) throws(ZipError) {
         lzmaMarkerSize = nil
+        modelMemory = 0
         isPKZIP = false
         if decryptor != nil || cut != nil { chunks.stageInput() } else { unsafe chunks.borrowInput(input) }
         let format: DecompressionFormat
         if method == ZipArchive.Method.lzma {
             format = try lzmaFormat(size: size, endMarker: flags[ZipFlags.lzmaEndMarker], name: name)
+        } else if method == ZipArchive.Method.ppmd {
+            format = try ppmdFormat(size: size, name: name)
         } else {
             // Zip method 95 stores a whole `.xz` stream; the recorded size keeps a small entry's window small.
             guard let mapped = DecompressionFormat(zipMethod: method, uncompressedSize: size.flatMap { Int(exactly: $0) }, flags: flags) else {
@@ -524,6 +530,34 @@ public struct ZipDecoder: ~Copyable {
         guard let size, let count = Int(exactly: size) else { throw .decoding(.invalidValue, name.string) }
         if endMarker { lzmaMarkerSize = size }
         return .zipLZMA(properties, uncompressedSize: count, hasEndMarker: endMarker)
+    }
+
+    /// The largest PPMd model a decoder keeps for its next entry: 7-Zip's for a file of up to 256 KB.
+    private static var keptModelMemory: Int { 4 << 20 }
+
+    /// Reads a PPMd entry's header (BytesCompression's `PPMdZipParameters(zipHeader:)`) and returns the format of the stream after it.
+    ///
+    /// The stream ends at `size`; the end marker after it isn't read.
+    ///
+    /// - Throws: ``ZipError/unsupportedData(_:)`` for a model that's frozen when it's full; ``ZipError/truncated(_:)`` for a payload too short to hold the header;
+    ///   ``ZipError/decoding(_:_:)`` (`invalidValue`) for a header no program writes, or an entry of no size, or one larger than memory can hold.
+    private mutating func ppmdFormat(size: UInt64?, name: ZipEntry.Name) throws(ZipError) -> DecompressionFormat {
+        let headerSize = PPMdZipParameters.zipHeaderSize
+        while unsafe chunks.pendingInput.count < headerSize, try refillInput(name: name) > 0 {}
+        // Unsafe: the pending input, read before it's consumed or refilled (see `ChunkedDecompressor.pendingInput`).
+        let header = unsafe RawSpan(_unsafeBytes: chunks.pendingInput)
+        guard header.byteCount >= headerSize else { throw .truncated("PPMd header for '\(name.string)'") }
+        let parameters = try rethrowing(as: { ZipError(decoding: $0, name.string) }) { () throws(BytesError) in try PPMdZipParameters(zipHeader: header) }
+        chunks.consumeInput(headerSize)
+        guard let size, let count = Int(exactly: size) else { throw .decoding(.invalidValue, name.string) }
+        if parameters.memorySize > Self.keptModelMemory { modelMemory = parameters.memorySize }
+        return .ppmdZip(parameters, decodedSize: count)
+    }
+
+    /// Frees the entry's model, with every other method's state: the next entry makes its own again. (The chunk buffers stay.)
+    mutating func releaseModel() {
+        modelMemory = 0
+        chunks.releaseMemory()
     }
 
     /// Decodes the next chunk into buffer `index` (0 or 1), decrypting more input whenever the decoder runs out.

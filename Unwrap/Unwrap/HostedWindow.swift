@@ -1,4 +1,5 @@
 import AppKit
+import ComposableArchitecture
 import Observation
 import SwiftUI
 
@@ -12,11 +13,12 @@ final class HostedWindow: NSObject, NSWindowDelegate {
     private let becameVisible: (() -> Void)?
     private var representing: Task<Void, Never>?
 
+    /// - Parameter previews: The inspector whose files the Quick Look panel shows over this window.
     /// - Parameter becameVisible: Called when the window comes into view: shown on its own, or its tab selected (each
     ///   time; a tab behind others isn't in view).
     init(
         title: String, content: some View, size: CGSize, minimumSize: CGSize? = nil, autosaveName: String? = nil,
-        tabbingIdentifier: String? = nil, hasSidebar: Bool = false, becameVisible: (() -> Void)? = nil,
+        tabbingIdentifier: String? = nil, hasSidebar: Bool = false, previews: StoreOf<Inspector>? = nil, becameVisible: (() -> Void)? = nil,
         closeRequested: @escaping () -> Void
     ) {
         self.becameVisible = becameVisible
@@ -24,7 +26,14 @@ final class HostedWindow: NSObject, NSWindowDelegate {
         if minimumSize != nil { style.insert(.resizable) }
         // A sidebar (a `NavigationSplitView`'s) runs the window's full height, under the toolbar, as the system's do.
         if hasSidebar { style.insert(.fullSizeContentView) }
-        window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: style, backing: .buffered, defer: true)
+        let frame = CGRect(origin: .zero, size: size)
+        if let previews {
+            let window = PreviewingWindow(contentRect: frame, styleMask: style, backing: .buffered, defer: true)
+            window.previews = PreviewPanelController(store: previews, window: window)
+            self.window = window
+        } else {
+            window = NSWindow(contentRect: frame, styleMask: style, backing: .buffered, defer: true)
+        }
         self.closeRequested = closeRequested
         super.init()
         window.title = title
@@ -62,6 +71,7 @@ final class HostedWindow: NSObject, NSWindowDelegate {
 
     func close() {
         representing?.cancel()
+        (window as? PreviewingWindow)?.previews?.stop()
         window.delegate = nil
         window.close()
     }

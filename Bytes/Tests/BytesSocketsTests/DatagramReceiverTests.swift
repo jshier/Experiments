@@ -1,3 +1,4 @@
+import Bytes
 import BytesSockets
 import BytesTesting
 import Darwin
@@ -27,7 +28,8 @@ struct DatagramReceiverTests {
         #expect(waitUntilReady(receiver, for: Int16(POLLIN), .none) != 0)
         #expect(datagram.receive(from: receiver) == 0)
         #expect(datagram.bytes.byteCount == 5 && datagram.arrival == 0 && datagram.trafficClass == nil)
-        #expect(datagram.sender.s_addr == UInt32(0x7F00_0001).bigEndian)
+        #expect(datagram.sender == SocketAddress(of: sender))
+        #expect(datagram.sender.internetAddress == IPAddress(ipv4: 0x7F00_0001) && datagram.sender.scope == 0)
 
         var isOn: Int32 = 1
         #expect(DatagramBatch.enableArrivalTimes(receiver))
@@ -42,6 +44,40 @@ struct DatagramReceiverTests {
         #expect(datagram.bytes.byteCount == 8 && datagram.bytes.unsafeLoad(fromByteOffset: 7, as: UInt8.self) == UInt8(ascii: "7"))
         #expect(datagram.receive(from: receiver) == EAGAIN)
         #expect(datagram.bytes.byteCount == 0 && datagram.arrival == 0)
+        // (Nobody has sent what isn't there.)
+        #expect(datagram.sender.internetAddress == nil)
+    }
+
+    /// Its sender's interface, and what only its header said.
+    @Test(arguments: ["::1", "fe80::1%lo0"]) func `a datagram over IPv6`(_ host: String) throws {
+        let receiver = socket(AF_INET6, SOCK_DGRAM, 0), sender = socket(AF_INET6, SOCK_DGRAM, 0)
+        defer {
+            close(receiver)
+            close(sender)
+        }
+        let address = try #require(SocketAddress(numeric: Array(host.utf8), port: 0))
+        #expect(address.bind(receiver))
+        let bound = try #require(SocketAddress(of: receiver))
+        #expect(bound.connect(sender))
+        #expect(SocketAddress(of: sender, peer: true) == bound && SocketAddress(of: receiver, peer: true) == nil)
+
+        var datagram = DatagramReceiver(byteCount: 100)
+        #expect(send(sender, "first", 5, 0) == 5)
+        #expect(waitUntilReady(receiver, for: Int16(POLLIN), .none) != 0)
+        #expect(datagram.receive(from: receiver) == 0)
+        #expect(datagram.bytes.byteCount == 5 && datagram.hopLimit == nil && datagram.headerTrafficClass == nil)
+        #expect(datagram.sender == SocketAddress(of: sender) && datagram.sender.internetAddress == address.internetAddress)
+        #expect(datagram.sender.scope == address.scope && NetworkInterfaces.name(of: datagram.sender.scope) == (host == "::1" ? nil : "lo0"))
+
+        #expect(DatagramBatch.enableArrivalTimes(receiver))
+        #expect(SocketOptions.set(receiver, IPPROTO_IPV6, DatagramReceiver.SystemOption.receivesHopLimit, true) && SocketOptions.set(receiver, IPPROTO_IPV6, IPV6_RECVTCLASS, true))
+        #expect(SocketOptions.set(sender, IPPROTO_IPV6, IPV6_UNICAST_HOPS, 7) && SocketOptions.setTrafficClass(sender, AF_INET6, 184))
+        #expect(send(sender, "second", 6, 0) == 6)
+        #expect(waitUntilReady(receiver, for: Int16(POLLIN), .none) != 0)
+        #expect(datagram.receive(from: receiver) == 0)
+        #expect(datagram.bytes.byteCount == 6 && datagram.hopLimit == 7 && datagram.headerTrafficClass == 184 && datagram.arrival > 0)
+        #expect(datagram.receive(from: receiver) == EAGAIN)
+        #expect(datagram.hopLimit == nil && datagram.headerTrafficClass == nil)
     }
 
     @Test func `a call that takes its time`() throws {

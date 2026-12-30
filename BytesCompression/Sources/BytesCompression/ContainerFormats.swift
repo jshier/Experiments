@@ -59,9 +59,9 @@ public extension DecompressionFormat {
 
     /// The format of a ZIP entry's payload compressed with `method` (APPNOTE 4.4.5): 1 through 6 PKZIP 1's Shrink,
     /// Reduce, and Implode, 8 DEFLATE, 9 Deflate64, 12 bzip2, 93 Zstandard, 95 xz. `nil` for any other: stored (0),
-    /// methods without a decoder here, and LZMA (14), whose
-    /// properties are in the payload's first bytes (``LZMAProperties/init(zipHeader:)``, then
-    /// ``zipLZMA(_:uncompressedSize:hasEndMarker:)``).
+    /// methods without a decoder here, and the two whose parameters are in the payload's first bytes: LZMA (14:
+    /// ``LZMAProperties/init(zipHeader:)``, then ``zipLZMA(_:uncompressedSize:hasEndMarker:)``) and PPMd (98:
+    /// ``PPMdZipParameters/init(zipHeader:)``, then ``ppmdZip(_:decodedSize:)``).
     ///
     /// - Parameters:
     ///   - uncompressedSize: The entry's recorded size, if it fits an `Int`: an xz entry's window is no larger, and methods 1

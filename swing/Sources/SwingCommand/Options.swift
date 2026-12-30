@@ -68,6 +68,10 @@ struct Options: ParsableCommand {
     @Option(name: .customLong("multicast-interface"), parsing: .unconditional, transform: ValueFailures.recording { text throws(PingFailure) in try Values.multicastInterface(text) })
     var multicastInterface: in_addr?
 
+    /// IPv6's, by its number.
+    @Option(name: .customLong("multicast-interface-name"), parsing: .unconditional, transform: ValueFailures.recording { text throws(PingFailure) in try Values.multicastInterfaceIndex(text) })
+    var multicastInterfaceIndex: UInt32?
+
     @Option(name: .customLong("multicast-ttl"), parsing: .unconditional, transform: ValueFailures.recording { text throws(PingFailure) in try Values.hops(text, "multicast TTL") })
     var multicastTTL: Int32?
 

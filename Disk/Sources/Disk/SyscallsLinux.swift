@@ -392,6 +392,9 @@ enum Sys {
         return unsafe Glibc.fstat(descriptor, &info)
     }
 
+    /// Darwin's `getattrlistat` for an item's listed name: not asked here, where a name is one spelling.
+    static func listedName(of name: [UInt8], in directory: Int32) -> String? { nil }
+
     /// `renameatx_np` from `renameat2`: `RENAME_EXCL` is `RENAME_NOREPLACE` (whose `EINVAL` on NFS and FUSE becomes
     /// `ENOTSUP`, so callers fall back as they do on Darwin's volumes without it); `RENAME_NOFOLLOW_ANY` and
     /// `RENAME_RESOLVE_BENEATH` resolve both parents that way.

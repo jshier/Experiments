@@ -247,10 +247,15 @@ every streaming decoder but RAR5's already had `decompress(_:into:) -> Transform
   parameters (`Decompressor`, `RAR5Decoder`; `ChunkedDecompressor` until `start`). RAR5: a solid reset after it throws;
   a fresh decoder's first file may be solid-flagged and starts afresh. It replaced NativeRar's three decoder
   recreations.
-- **Decoders that stage their input share how** (2026-12-27): `InputStaging.stage` moves what's unread and copies the input in (RAR, 7z's PPMd,
+- **Decoders that stage their input share how** (2026-12-27): `InputStaging.stage` moves what's unread and copies the input in (RAR, 7z's and ZIP's PPMd,
   StuffIt 13, Arsenic, Brimstone, and `StuffItXStaging`'s three), and the caller takes `moved` from its own positions. `StagedDecoder` is the shell around
   `decodeStaged(_:inputEnded:into:)`: what's produced counted, a stream cut short, and `.invalidValue` from every call after one that threw, until a
-  reset (RAR5, StuffIt 13, and Brimstone could give bytes then). 7z's PPMd keeps its own: it throws its first error again, as documented.
+  reset (RAR5, StuffIt 13, and Brimstone could give bytes then). The PPMd decoders keep their own, `PPMdStream`: they throw their first error again, as documented.
+- **PPMd: two models, one of everything else** (2026-12-29): `PPMdH` (7z, RAR) and `PPMdI` (ZIP's method 98) differ in their contexts, their memory's bookkeeping, and
+  what they do when it's full, and share the block's accessors (`PPMdMemory`), the masked symbol search (`PPMdMaskVectors`), the range decoders, and `PPMdStream`, which stages input and
+  decodes a symbol only with the most that one can read there. A symbol can't be left in the middle, so a stream's last ones wait for `.finish`
+  (`DecompressionFormat.waitsForFinish`): `ChunkedDecompressor` passes it once its input has ended. What a hostile stream makes of a model is what some data would have, so
+  the blocks' invariants hold for it; what the stream itself decides (the range decoder's values) is clipped where it's read. A frozen model (restoration 2), which 7-Zip refuses, is `.unsupported`.
 - **Bounded calls** for cancellation: `RAR5Decoder` stages at most 256 KiB a call; NativeRar feeds 4 MiB slices.
 - New decoders owning memory are `~Copyable` and `@unchecked Sendable`; `BytesError` cases as their docs define them,
   `- Throws:` on every public call, public decoders in the DocC catalog. Containers reach decoders through

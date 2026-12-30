@@ -5,7 +5,11 @@ enum Help {
         Usage: \(program) [options] host
                \(program) [--help] [--version]
 
-        Sends ICMP echo requests to a host (IPv4) until interrupted, and shows what comes back. The options are ping's (man ping).
+        Sends ICMP echo requests to a host until interrupted, and shows what comes back. The options are ping's (man ping), for IPv6 too.
+
+        Which addresses (IPv4's, unless the host is an IPv6 address or has no other):
+          -4                       only IPv4
+          -6                       only IPv6; -D, -M, -P, -R, and -r aren't for it
 
         What's sent:
           -c count                 stop after this many packets (of each size, in a sweep)
@@ -23,8 +27,8 @@ enum Help {
           -l preload               send this many packets at once, then go on as usual (root)
           -f                       flood: as fast as answers come, or a hundred a second (root)
         How:
-          -m ttl                   how many routers a packet may pass
-          -z tos                   the type of service, a number or a name
+          -m ttl                   how many routers a packet may pass (IPv6's hop limit)
+          -z tos                   the type of service (IPv6's traffic class), a number or a name
           -D                       set the Don't Fragment bit
           -r                       only to hosts on a network of this machine's
           -S src_addr              send from this address
@@ -36,7 +40,7 @@ enum Help {
           -d                       set SO_DEBUG on the socket
           -P policy, -R            taken, and without effect, as in ping
         To a multicast group:
-          -I iface                 send from the interface with this address
+          -I iface                 send from the interface with this address; for IPv6, with this name
           -T ttl                   how many routers a packet may pass
           -L                       don't send to this machine as well
         What's shown:

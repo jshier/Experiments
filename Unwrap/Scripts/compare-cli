@@ -39,7 +39,8 @@
 # cache whenever a tool starts: `unwrap`'s clone is read once first (until 2026-12-22 it wasn't, so `unwrap` alone read from
 # the disk, up to 70 ms for 30 MB). --cold instead gives every tool a fresh clone that isn't (not sg2's volumes). hyperfine 2
 # also counts each run's instructions, cycles, and peak memory (minimums; a single program runs without a shell, so they are its own; a
-# pipeline, `zstd -dc | bsdtar`, has only its peak memory). Trees are deleted between sections.
+# pipeline, `zstd -dc | bsdtar`, has only its peak memory). That peak has the pages of a mapped archive that were read (all of it, for
+# `unwrap`), which the system can take back at any time; the footprint, from the first run under `time -l`, is what the program itself needs. Trees are deleted between sections.
 #
 # Writes to DIR (default ~/Scratch/unwrap-compare.noindex/YYYY-MM-DD-HHMM): info.txt (machine, macOS, load, the two
 # unwraps with their versions and SHA-256, every reference tool's version), results.tsv (section, name, runs, then
@@ -88,10 +89,10 @@ summary() {
             push @order, $f[0] unless exists $rows{$f[0]};
             $rows{$f[0]} //= [];
             if ($f[1] eq "!failed") { $failed{$f[0]} = 1; next; }
-            push @{$rows{$f[0]}}, { name => $f[1], runs => $f[2], mean => $f[3], sd => $f[4], median => $f[5], min => $f[6], max => $f[7], cpu => $f[8], instr => $f[9] // "", cycles => $f[10] // "", mem => $f[11] // "" };
+            push @{$rows{$f[0]}}, { name => $f[1], runs => $f[2], mean => $f[3], sd => $f[4], median => $f[5], min => $f[6], max => $f[7], cpu => $f[8], instr => $f[9] // "", cycles => $f[10] // "", mem => ($f[12] // "") ne "" ? $f[12] : "" };
         }
         print "# unwrap comparisons\n\nFrom results.tsv. Times: hyperfine mean ± σ in seconds (min in results.tsv). Marked (!): new is more than $wall% and slower by more than the old σ, or ran more than $instr% more instructions than old.\n\n";
-        print "## Old against new\n\n| Section | old s | new s | Time | old instructions | new | Instructions | CPU s old → new | Peak memory old → new |\n|---|---:|---:|---:|---:|---:|---:|---|---|\n";
+        print "## Old against new\n\n| Section | old s | new s | Time | old instructions | new | Instructions | CPU s old → new | Footprint old → new |\n|---|---:|---:|---:|---:|---:|---:|---|---|\n";
         my @flags;
         for my $s (@order) {
             if ($failed{$s}) { print "| $s | failed (log.txt) | | | | | | | |\n"; next; }
@@ -107,13 +108,13 @@ summary() {
             printf "| %s%s | %s | %s | %s | %s | %s | %s | %.2f → %.2f | %s → %s |\n", $s, $flag, t($o), t($n), $dt, $o->{instr}, $n->{instr}, $di, $o->{cpu}, $n->{cpu}, $o->{mem}, $n->{mem};
         }
         print "\nFlagged: ", (@flags ? join(", ", @flags) : "none"), "\n\n";
-        print "## New against the other tools\n\nMean seconds (mean user+system CPU seconds).\n\n| Section | new | Others |\n|---|---:|---|\n";
+        print "## New against the other tools\n\nMean seconds (mean user+system CPU seconds), and the memory each needed for itself.\n\n| Section | new | Others |\n|---|---:|---|\n";
         for my $s (@order) {
             next if $failed{$s};
             my @r = @{$rows{$s}}; my ($n) = grep { $_->{name} eq "new" } @r; next unless $n;
-            my @others = map { sprintf("`%s` %.3f (%.2f), %.1fx", $_->{name}, $_->{mean}, $_->{cpu}, $_->{mean} / $n->{mean}) } grep { $_->{name} ne "old" && $_->{name} ne "new" } @r;
+            my @others = map { sprintf("`%s` %.3f (%.2f), %.1fx%s", $_->{name}, $_->{mean}, $_->{cpu}, $_->{mean} / $n->{mean}, $_->{mem} ? ", $_->{mem}" : "") } grep { $_->{name} ne "old" && $_->{name} ne "new" } @r;
             next unless @others;
-            printf "| %s | %.3f (%.2f) | %s |\n", $s, $n->{mean}, $n->{cpu}, join(", ", @others);
+            printf "| %s | %.3f (%.2f), %s | %s |\n", $s, $n->{mean}, $n->{cpu}, $n->{mem}, join(", ", @others);
         }
     ' "$dir/results.tsv" "$wall" > "$dir/summary.md"
     echo "summary: $dir/summary.md" >&2
@@ -172,7 +173,7 @@ TREES="$out/trees"
 CACHE=$(dirname "$out")/data
 log="$out/log.txt"
 results="$out/results.tsv"
-printf 'section\tname\truns\tmean s\tsd s\tmedian s\tmin s\tmax s\tcpu mean s\tinstructions min\tcycles min\tpeak memory max\n' > "$results"
+printf 'section\tname\truns\tmean s\tsd s\tmedian s\tmin s\tmax s\tcpu mean s\tinstructions min\tcycles min\tpeak memory max\tfootprint\n' > "$results"
 
 # ---------------------------------------------------------------------------------------------------------- info
 # version_of UNWRAP: the version of the app an unwrap sits in (Contents/Helpers/unwrap), else "?"
@@ -272,7 +273,7 @@ fail() {
 # regression check) to RUNS, twice RUNS under 0.1 s. WARMUP 0: that first run counts, there are RUNS in all, and one
 # of another tool.
 section() {
-    local title=$1 n=$2 warmup=$3 json names=() prepares=() hc=() counts=() spec name files cmd dir slug i=0 seconds least most pass order w
+    local title=$1 n=$2 warmup=$3 json names=() prepares=() hc=() counts=() footprints=() footprint spec name files cmd dir slug i=0 seconds least most pass order w
     [ -z "$filter" ] || [[ "$title" =~ $filter ]] || return 0
     shift 3
     echo "== $title (load: $(uptime | sed 's/.*load averages: //'))" | tee -a "$log"
@@ -292,17 +293,31 @@ section() {
         local command=${hc[$1]} shell=(--shell bash) prepare=${prepares[$1]}
         if [[ $command == "exec "* && $command != *[\|\;]* && $command != *"&&"* ]]; then
             command=${command#exec } shell=(-N) prepare="bash -c '$prepare'"
+            # The first run, under `time`, which alone tells the memory that's the program's own.
+            [ -z "${4:-}" ] || command="/usr/bin/time -l -o \"$4\" $command"
         fi
         hyperfine --style basic "${shell[@]}" --warmup 0 --runs "$2" --export-json "$3" --command-name "${names[$1]}" --prepare "$prepare" "$command" >> "$log" 2>&1
     }
     clean
     for i in $(seq 0 $((${#names[@]} - 1))); do
-        if ! timed "$i" 1 "$json.first.$i"; then
+        rm -f "$json.time.$i"
+        if ! timed "$i" 1 "$json.first.$i" "$json.time.$i"; then
             clean
             fail "$title" "hyperfine failed: ${names[$i]}"
             return
         fi
         seconds=$(jq '.results[0].measurements[0].time_wall_clock.value' "$json.first.$i")
+        footprint=
+        if [ -s "$json.time.$i" ]; then
+            footprint=$(awk '/peak memory footprint/ { printf "%.0f MiB", $1 / 1048576 }' "$json.time.$i")
+            # What hyperfine counted of that run is `time`'s own.
+            jq --argjson i "$(awk '/instructions retired/ { print $1 }' "$json.time.$i")" --argjson c "$(awk '/cycles elapsed/ { print $1 }' "$json.time.$i")" \
+                --argjson m "$(awk '/maximum resident/ { print $1 }' "$json.time.$i")" \
+                '.results[0].measurements[0] |= (.instructions.value = $i | .cpu_cycles.value = $c | .memory_peak_resident.value = $m)' "$json.first.$i" > "$json.patched" &&
+                mv "$json.patched" "$json.first.$i"
+        fi
+        footprints+=("$footprint")
+        rm -f "$json.time.$i"
         case "${names[$i]}" in old | new) least=4 ;; *) least=2 ;; esac
         most=$n
         # (Another tool once, where a run takes minutes.)
@@ -332,18 +347,18 @@ section() {
     jq -s '{results: ([.[].results[]] | group_by(.name) | map({name: .[0].name, measurements: [.[].measurements[]]}))}' "${parts[@]}" > "$json" &&
         rm -f "$json".first.* "$json".1.* "$json".2.*
     # hyperfine 2's measurements of each run: wall clock, CPU, instructions, cycles, peak memory
-    jq -r --arg title "$title" --argjson order "$(printf '%s\n' "${names[@]}" | jq -R . | jq -s -c .)" '
+    jq -r --arg title "$title" --argjson order "$(printf '%s\n' "${names[@]}" | jq -R . | jq -s -c .)" --argjson footprints "$(printf '%s\n' "${footprints[@]}" | jq -R . | jq -s -c .)" '
         def mean: add / length;
         def sd: mean as $m | if length > 1 then (map((. - $m) * (. - $m)) | add / (length - 1) | sqrt) else 0 end;
         def median: sort | if length % 2 == 1 then .[length / 2 | floor] else (.[length / 2 - 1] + .[length / 2]) / 2 end;
         def round3: if . >= 100 then round elif . >= 10 then (. * 10 | round / 10) else (. * 100 | round / 100) end;
         def count: if type != "number" then "" elif . >= 1e9 then "\(. / 1e9 | round3) G" else "\(. / 1e6 | round3) M" end;
         [.results[] | {key: .name, value: .}] | from_entries as $by
-        | $order[] | $by[.] | select(. != null) | .name as $name
+        | $order | to_entries[] | .key as $index | $by[.value] | select(. != null) | .name as $name
         | [.measurements[].time_wall_clock.value] as $t | [.measurements[].time_cpu.value] as $u
         | [$title, $name, ($t | length), ($t | mean), ($t | sd), ($t | median), ($t | min), ($t | max), ($u | mean)]
           + [([.measurements[].instructions.value] | min | count), ([.measurements[].cpu_cycles.value] | min | count),
-             "\([.measurements[].memory_peak_resident.value] | max / 1048576 | round3) MiB"]
+             "\([.measurements[].memory_peak_resident.value] | max / 1048576 | round3) MiB", $footprints[$index]]
         | map(if type == "number" then (. * 10000 | round / 10000 | tostring) else tostring end) | @tsv' "$json" \
         | tee -a "$log" >> "$results"
 }
@@ -362,7 +377,7 @@ need() { local f; for f in "$@"; do [ -e "$f" ] || { echo "!! missing $f (Tools/
 S="$T/sdk-shaped" C="$T/sdk-compressed"
 run_sdk() {
     local a
-    need "$S/sdk-ditto.zip" "$S/sdk-zip-ry.zip" "$S/sdk.7z" "$S/sdk.aar" "$S/sdk.cpgz" "$S/sdk.tar.gz" "$C/sdk.tar" || return
+    need "$S/sdk-ditto.zip" "$S/sdk-zip-ry.zip" "$S/sdk.7z" "$S/sdk.aar" "$S/sdk.cpgz" "$S/sdk.tar.gz" || return
     sdk_row "SDK zip (ditto -c -k)" "$S/sdk-ditto.zip"
     a="$S/sdk-zip-ry.zip"
     sdk_row "SDK zip (zip -ry)" "$a" "$(tool ditto "exec ditto -x -k \"$a\" \"@D\"")" "$(tool unzip "exec unzip -q \"$a\" -d \"@D\"")"

@@ -45,6 +45,8 @@ let package = Package(
         .library(name: "CabinetTestArchives", targets: ["CabinetTestArchives"]),
         // Test support: an encoder of PKZIP 1's streams (NativeZip's tests use it too).
         .library(name: "PKZIPTestArchives", targets: ["PKZIPTestArchives"]),
+        // For fuzzing (Fuzzing/Package.swift): the parallel inflater with pieces small enough for small inputs.
+        .library(name: "InflaterFixtures", targets: ["InflaterFixtures"]),
         // For this package's own benchmarks only (Benchmarks/Package.swift): a RAR header walk, and the reference libraries.
         .library(name: "RAR5TestArchives", targets: ["RAR5TestArchives"]),
         .library(name: "CLibDeflate", targets: ["CLibDeflate"]),
@@ -147,6 +149,12 @@ let package = Package(
             name: "StuffItTestArchives",
             dependencies: ["LHATestArchives", .product(name: "Bytes", package: "Bytes")],
             path: "Tests/StuffItTestArchives",
+            swiftSettings: commonSettings
+        ),
+        .target(
+            name: "InflaterFixtures",
+            dependencies: ["BytesCompression", .product(name: "Bytes", package: "Bytes")],
+            path: "Tests/InflaterFixtures",
             swiftSettings: commonSettings
         ),
         // LHA archives' files and an encoder of streams no LHA program writes, for its codecs' tests and benchmarks and

@@ -14,9 +14,9 @@ package struct EchoSocket: ~Copyable {
     private var control: [UInt32] = []
 
     /// - Returns: `nil` with `errno`.
-    package init?(isRoot: Bool) {
+    package init?(isIPv6: Bool = false, isRoot: Bool) {
         // (Not in `descriptor` until it's one: `deinit` would close it, and `errno` would tell of that.)
-        guard let opened = Descriptors.openSocket(AF_INET, isRoot ? SOCK_RAW : SOCK_DGRAM, IPPROTO_ICMP) else { return nil }
+        guard let opened = Descriptors.openSocket(isIPv6 ? AF_INET6 : AF_INET, isRoot ? SOCK_RAW : SOCK_DGRAM, isIPv6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP) else { return nil }
         descriptor = opened
     }
 
@@ -32,15 +32,68 @@ package struct EchoSocket: ~Copyable {
     /// An option of IP's that isn't an `int`.
     private func setIP(_ option: Int32, bytesOf value: some BitwiseCopyable) -> Bool { SocketOptions.setValue(descriptor, IPPROTO_IP, option, bytesOf: value) }
 
-    func bind(_ source: in_addr) throws(PingFailure) {
-        guard SocketAddress(v4: source, port: 0).bind(descriptor) else { throw .system("bind", 1) }
+    func bind(_ source: SocketAddress) throws(PingFailure) {
+        guard source.bind(descriptor) else { throw .system("bind", 1) }
     }
 
-    /// Sets the socket up as the options say, in ping's order.
+    /// Sets an IPv6 socket up as the options say. (`Arguments.checkForIPv6` has refused those that it has nothing for.)
     ///
     /// - Parameter warn: Told of what couldn't be done, but doesn't matter.
-    mutating func configure(_ options: Options, _ services: [Service], interfaceIndex: UInt32, to destination: in_addr, from source: in_addr?, isRoot: Bool, warn: (String) -> Void) throws(PingFailure) {
-        self.destination = SocketAddress(v4: destination, port: 0)
+    mutating func configureIPv6(_ options: Options, _ services: [Service], interfaceIndex: UInt32, to destination: SocketAddress, isRoot: Bool, warn: (String) -> Void) throws(PingFailure) {
+        self.destination = destination
+        let isOn: Int32 = 1
+        set(SOL_SOCKET, DatagramReceiver.SystemOption.receivesFromAnyInterface, isOn)
+        try Self.setWay(descriptor, options, interfaceIndex: interfaceIndex)
+        if options.debug { set(SOL_SOCKET, SO_DEBUG, isOn) }
+        try setServices(services, warn)
+        // Every such socket is given all that comes to this machine, others' answers and on loopback the requests too: only what's wanted, by its type's bit.
+        var types = InlineArray<8, UInt32>(repeating: options.verbose && isRoot ? .max : 0)
+        types[129 >> 5] |= 1 << (129 & 31)
+        if !options.hideErrors { for type in 1...4 { types[0] |= 1 << UInt32(type) } }
+        try require(SocketOptions.setValue(descriptor, IPPROTO_ICMPV6, ICMP6_FILTER, bytesOf: types), "(ICMP6_FILTER)")
+        try require(set(IPPROTO_IPV6, DatagramReceiver.SystemOption.receivesHopLimit, isOn), "(IPV6_RECVHOPLIMIT)")
+        if let trafficClass = options.typeOfService {
+            try require(set(IPPROTO_IPV6, IPV6_RECVTCLASS, isOn), "(IPV6_RECVTCLASS)")
+            try require(SocketOptions.setTrafficClass(descriptor, AF_INET6, Int32(trafficClass)), "(IPV6_TCLASS)")
+        }
+        if let ttl = options.ttl { try require(set(IPPROTO_IPV6, IPV6_UNICAST_HOPS, ttl), "(IPV6_UNICAST_HOPS)") }
+        if options.noLoop { try require(set(IPPROTO_IPV6, IPV6_MULTICAST_LOOP, 0), "(IPV6_MULTICAST_LOOP)") }
+        if let ttl = options.multicastTTL { try require(set(IPPROTO_IPV6, IPV6_MULTICAST_HOPS, ttl), "(IPV6_MULTICAST_HOPS)") }
+        guard DatagramBatch.enableArrivalTimes(descriptor) else { throw .system("setsockopt SO_TIMESTAMP") }
+        if options.connect { try connect() }
+    }
+
+    /// Which way an IPv6 socket's packets go, and so which of this machine's addresses they have.
+    private static func setWay(_ descriptor: Int32, _ options: Options, interfaceIndex: UInt32) throws(PingFailure) {
+        func require(_ isDone: Bool, _ name: String) throws(PingFailure) { guard isDone else { throw .system("setsockopt(\(name))") } }
+        if interfaceIndex != 0 { try require(SocketOptions.bind(descriptor, AF_INET6, toInterface: interfaceIndex), "IPV6_BOUND_IF") }
+        if options.noCellular { try require(SocketOptions.set(descriptor, IPPROTO_IPV6, DatagramReceiver.SystemOption.excludesCellular, 1), "IPV6_NO_IFT_CELLULAR") }
+        if let index = options.multicastInterfaceIndex { try require(SocketOptions.setValue(descriptor, IPPROTO_IPV6, IPV6_MULTICAST_IF, bytesOf: index), "IPV6_MULTICAST_IF") }
+    }
+
+    /// The address of this machine's that packets to another have: what the system gives a UDP socket, which sends nothing for that.
+    static func source(for destination: SocketAddress, _ options: Options, interfaceIndex: UInt32) throws(PingFailure) -> SocketAddress {
+        guard let descriptor = Descriptors.openSocket(AF_INET6, SOCK_DGRAM, 0) else { throw .system("UDP socket", 1) }
+        defer { close(descriptor) }
+        try setWay(descriptor, options, interfaceIndex: interfaceIndex)
+        var destination = destination
+        // (Any but 0; ping6 has this one.)
+        destination.setPort(10101)
+        guard destination.connect(descriptor) else { throw .system("UDP connect", 1) }
+        guard let source = SocketAddress(of: descriptor) else { throw .system("getsockname", 1) }
+        return source
+    }
+
+    private mutating func connect() throws(PingFailure) {
+        guard destination.connect(descriptor) else { throw .system("connect") }
+        isConnected = true
+    }
+
+    /// Sets an IPv4 socket up as the options say, in ping's order.
+    ///
+    /// - Parameter warn: Told of what couldn't be done, but doesn't matter.
+    mutating func configure(_ options: Options, _ services: [Service], interfaceIndex: UInt32, to destination: SocketAddress, from source: SocketAddress?, isRoot: Bool, warn: (String) -> Void) throws(PingFailure) {
+        self.destination = destination
         let isOn: Int32 = 1
         set(SOL_SOCKET, DatagramReceiver.SystemOption.receivesFromAnyInterface, isOn)
         if interfaceIndex != 0 { try require(SocketOptions.bind(descriptor, AF_INET, toInterface: interfaceIndex), "(IP_BOUND_IF)") }
@@ -59,10 +112,7 @@ package struct EchoSocket: ~Copyable {
         if let interface = options.multicastInterface { try require(setIP(IP_MULTICAST_IF, bytesOf: interface), " IP_MULTICAST_IF") }
         // (By the clock that nobody sets, unlike ping's `SO_TIMESTAMP`.)
         guard DatagramBatch.enableArrivalTimes(descriptor) else { throw .system("setsockopt SO_TIMESTAMP") }
-        if options.connect {
-            guard self.destination.connect(descriptor) else { throw .system("connect") }
-            isConnected = true
-        }
+        if options.connect { try connect() }
     }
 
     /// The largest packet, and what the system keeps with it.
@@ -93,7 +143,7 @@ package struct EchoSocket: ~Copyable {
         if trafficClass != -1, !set(SOL_SOCKET, DatagramReceiver.SystemOption.trafficClass, trafficClass) { warn("setsockopt(SO_TRAFFIC_CLASS: \(String(systemError: errno))") }
     }
 
-    private func makeHeader(_ options: Options, to destination: in_addr, from source: in_addr?) throws(PingFailure) -> [UInt8] {
+    private func makeHeader(_ options: Options, to destination: SocketAddress, from source: SocketAddress?) throws(PingFailure) -> [UInt8] {
         // (`-T` is there only with a multicast address.)
         let chosen = options.ttl ?? options.multicastTTL
         var ttl = chosen ?? 0
@@ -102,10 +152,9 @@ package struct EchoSocket: ~Copyable {
             // Unsafe: `sysctlbyname` writes a number. Safe: it's told its size.
             guard unsafe sysctlbyname("net.inet.ip.ttl", &ttl, &size, nil, 0) == 0 else { throw .system("sysctl(net.inet.ip.ttl)", 1) }
         }
-        func bytes(_ address: in_addr) -> [UInt8] { withUnsafeBytes(of: address.s_addr) { unsafe [UInt8]($0) } }
         // (Length and offset in this machine's order, as the system wants them; it fills in the number and the checksum.)
         return [0x45, options.typeOfService ?? 0, 0, 0, 0, 0, 0, options.dontFragment ? 0x40 : 0, UInt8(truncatingIfNeeded: ttl), UInt8(IPPROTO_ICMP), 0, 0]
-            + bytes(source ?? in_addr()) + bytes(destination)
+            + (source?.bytes ?? [0, 0, 0, 0]) + destination.bytes
     }
 
     /// Sends a message.

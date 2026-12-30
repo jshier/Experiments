@@ -144,7 +144,7 @@ ancestor, and its listing resumes after the entries it kept. `d_name` is read in
 
 `publishUnwrapped(as:)` is Archive Utility's rule on top of that (measured against it, RESULTS.md 2026-11-21): a
 staging directory holding exactly one item has that item renamed out beside it under its own name (`hello.txt`, then
-`hello 2.txt`; a read-only directory is lent its owner's write bit for the rename, since its `..` changes) and is then
+`hello 2.txt`; what keeps its owner from renaming it is lifted for the rename and put back) and is then
 removed; anything else is published as the folder. Given the extraction's `TopLevelNames` (`publishUnwrapped(as:topLevel:)`,
 from `ExtractionReport.topLevelNames`), the archive's names decide first, as Archive Utility counts them: several
 top-level names publish the folder even when one item came out (a dropped duplicate, a failed entry); one name still
@@ -153,6 +153,15 @@ folders have, unless the plan had an entry for the root (`planner.directory` wit
 wasn't made with that entry's mode, so the directory pass sets it, with its times); it's quarantined when the
 options say (`quarantinesDestination`, applied when the staging directory is made). `Destination.isCaseSensitive` is the volume's answer (`fpathconf`), for clients
 that must know two names are one item (NativeZip's duplicate entries).
+
+`publishItem(at:as:)` moves one item out to exactly the name a caller gives beside the staging directory (the promises of
+a drag from Unwrap's inspector), the rest staying for the next call or `discard`. All three rename through `ItemMove.swift`:
+`renameatx_np` with `RENAME_EXCL`, so a name taken at any moment is an error and never replaced (`FileManager.moveItem`
+looks first and renames after), and `LiftedLocks`, which takes off what an archive gave an item that stops its owner (`uchg`
+and `uappnd`, a directory's mode without writing, an ACL that denies deleting: macOS puts one on `~/Pictures` and its
+like, and `aa` and `pkgbuild` keep it) and puts it back through the item's descriptor, wherever it is then. `TreeRemoval`
+clears ACLs as it clears flags. An item asked for by a name that the volume lists in another case is missing
+(`Sys.listedName`): it's the entry that won the name, not the one asked for.
 
 **Outside a destination** (`Files.swift`), two types for the files a client names itself, where the rules above
 don't apply (the path is the caller's, links in it followed as `open` follows them):

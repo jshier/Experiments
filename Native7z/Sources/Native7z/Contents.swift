@@ -152,7 +152,7 @@ private struct ContentReader {
             if FolderDecoder.memory(of: folder, in: storage).model > FolderDecoder.keptMemory { decoder.releaseMemory() }
         }
         // The entry being read, or the next one (bytes dropped before it): what errors are named after.
-        var name = entries[selected[selected.startIndex]].path
+        var current = entries[selected[selected.startIndex]]
         do throws(SevenZipError) {
             let stream = try decoder.start(folderIndex)
             folderStarted(folderIndex)
@@ -162,7 +162,7 @@ private struct ContentReader {
             for index in selected where index != previous {
                 previous = index
                 let entry = entries[index]
-                name = entry.path
+                current = entry
                 if Task.isCancelled { throw .cancelled }
                 // Substreams are back to back: one starting before where decoding is overlaps the last.
                 guard entry.folderOffset >= position else { throw .invalidHeader("folder's substreams (\(entry.path) overlaps another entry)") }
@@ -219,7 +219,7 @@ private struct ContentReader {
             return false
         } catch {
             if error == .cancelled { throw error }
-            throw error.named(name, encrypted: storage.blamesPassword(folder.isEncrypted))
+            throw error.named(current.path, encrypted: storage.blamesPassword(folder.isEncrypted))
         }
     }
 }

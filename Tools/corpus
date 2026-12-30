@@ -155,7 +155,11 @@ fetch_silesia() {
         return 1
     fi
     note "Downloading $SILESIA_URL"
-    curl -fSL --retry 3 -o "$tmp/silesia.zip" "$SILESIA_URL" || { note "error: download of $SILESIA_URL failed"; return 1; }
+    # (macOS 27.3's curl, 8.14.1, exits 0 after a failure with --retry.)
+    if ! curl -fSL --retry 3 -o "$tmp/silesia.zip" "$SILESIA_URL" || [[ ! -s "$tmp/silesia.zip" ]]; then
+        note "error: download of $SILESIA_URL failed"
+        return 1
+    fi
     [[ "$(sha256 "$tmp/silesia.zip")" == "$SILESIA_ZIP_SHA256" ]] ||
         { note "error: silesia.zip's SHA-256 is $(sha256 "$tmp/silesia.zip"), not $SILESIA_ZIP_SHA256"; return 1; }
     if ! mkdir "$tmp/files" || ! unzip -q "$tmp/silesia.zip" -d "$tmp/files"; then note "error: unzip failed"; return 1; fi

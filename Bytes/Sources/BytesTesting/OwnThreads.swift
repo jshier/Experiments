@@ -19,6 +19,8 @@ public import Testing
 // - `Task.sleep` wakes through a job on the global pool (Swift 6.4 has no scheduling task executor), so a sleeping
 //   test waits for the backlog again: sleep with ``OwnThreads/sleep(for:)``, which a Dispatch timer on a serial queue of
 //   its own resumes. The time limit sleeps that way too.
+// - The test runs at `.userInitiated`: threads of its own don't help what waits for Dispatch's global queues, which get no threads beside a full pool of
+//   the same quality of service (found by sampling a run in which 113 test cases waited and no file system lane ran, 2026-12-30).
 // - The timer runs on the threads it watches: a test that blocks all of them at once isn't stopped by its limit. Give a
 //   test more threads than it blocks.
 
@@ -68,6 +70,10 @@ public struct OwnThreads: TestTrait, SuiteTrait, TestScoping {
         try await withTaskExecutorPreference(threads) {
             try await withThrowingTaskGroup(of: Bool.self) { group in
                 group.addTask {
+                    // Above the other tests' priority: what this one has Dispatch's global queues do (Disk's file system lanes, at their task's quality of
+                    // service) gets threads, which the system doesn't add at a quality whose threads keep every core busy, as the pool's do.
+                    // Unsafe: the current task's handle, used only inside the closure. Safe: that task runs this code.
+                    unsafe withUnsafeCurrentTask { task in unsafe task?.escalatePriority(to: .userInitiated) }
                     try await function()
                     return true
                 }

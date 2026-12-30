@@ -3,16 +3,25 @@
 # then its benchmarks' thresholds: only the rows that have one, with nothing else running.
 #
 # usage: Tools/check [--quick] [--only tests,gates,thresholds] [--workers N] [--jobs N] [--root DIR] PACKAGE...
+#        Tools/check --changed | --since REV [--no-clients] [--list] [the same options]
 #
-#   PACKAGE      a package's directory in the repository (`HTTPBytes`): name the changed ones and their clients
+#   PACKAGE      a package's directory in the repository (`HTTPBytes`): name the changed ones and their clients, or have them found:
+#   --changed    the packages with changes that aren't committed (new files too; Markdown alone changes nothing), and every package that
+#                uses one of those, directly or not, by their manifests; and the Tools' own checks of changed tools
+#   --since REV  the same, with what was committed since REV
+#   --no-clients leaves out the packages that only use a changed one
+#   --list       says what would be checked and why (package, tests or thresholds, reason), and checks nothing
 #   --quick      leaves the thresholds out (they need a quiet machine and an optimized build)
 #   --only       only these parts, separated by commas
 #   --workers N  test bundles at once (default: half the performance cores; each bundle runs its own tests in parallel)
 #   --jobs N     `swift build -j N` (default: SwiftPM's)
 #   --root DIR   the packages are in DIR: another clone of the repository (default: this one)
 #
-# The packages are built one after the other; then every bundle of every package runs in one pool, beside the gates. A package whose
-# mise.toml has a `test` task (swurl: its tests need servers) is tested by it. A package with XCTest cases is tested by `swift test`.
+# The packages are built one after the other; then every bundle of every package runs in one pool, beside the gates: as many at once as
+# keep the performance cores busy, by what each took the last time (in the tools' cache). A test fails by its time limit alone when the machine is overloaded,
+# or when a wakeup was lost, which only shows on a busy machine: such a bundle runs again on its own, for you to know which, and stays failed.
+# A package whose mise.toml has a `test` task (swurl: its tests need servers; Unwrap, an Xcode project) is tested by it, one with a .swift-toolchain by
+# `Tools/toolchain PACKAGE test`. A package with XCTest cases is tested by `swift test`.
 # Each has an empty directory for its tests' files (EXPERIMENTS_TEST_DIRECTORY, where BytesTestSupport's TemporaryDirectory makes them): what
 # is still there afterwards is a failure, and is shown and removed.
 #
@@ -21,15 +30,20 @@
 # Exit: 0 when everything passed, 1 when anything failed, 2 for bad usage.
 #
 # examples:
+#   Tools/check --changed --quick
 #   Tools/check --quick HTTPBytes swurl
 #   Tools/check --only thresholds Bytes HTTPBytes
 source "$(dirname "$0")/lib/common.sh" || exit 2
 set +e
 
-root="$EXPERIMENTS_DIR" parts="tests,gates,thresholds" workers='' jobs=() packages=()
+root="$EXPERIMENTS_DIR" parts="tests,gates,thresholds" workers='' jobs=() packages=() since='' clients=yes list='' measured=' '
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --quick) parts="tests,gates"; shift ;;
+        --changed) since=HEAD; shift ;;
+        --since) need_value "$@"; since="$2"; shift 2 ;;
+        --no-clients) clients=no; shift ;;
+        --list) list=yes; shift ;;
         --only) need_value "$@"; parts="$2"; shift 2 ;;
         --workers) need_value "$@"; need_number --workers "$2"; workers="$2"; shift 2 ;;
         --jobs) need_value "$@"; need_number --jobs "$2"; jobs=(-j "$2"); shift 2 ;;
@@ -39,21 +53,51 @@ while [[ $# -gt 0 ]]; do
         *) packages+=("${1%/}"); shift ;;
     esac
 done
-[[ ${#packages[@]} -gt 0 ]] || usage 2
+[[ ${#packages[@]} -gt 0 || -n "$since" ]] || usage 2
+[[ ${#packages[@]} -eq 0 || -z "$since" ]] || die "--changed and --since find the packages: name none"
+[[ -n "$since" || ( -z "$list" && $clients == yes ) ]] || die "--list and --no-clients go with --changed or --since"
 [[ "$parts" =~ ^(tests|gates|thresholds)(,(tests|gates|thresholds))*$ ]] || die "--only takes tests, gates, thresholds, not '$parts'"
 root="$(cd "$root" 2> /dev/null && pwd)" || die "no directory for --root"
-for package in "${packages[@]}"; do
-    [[ -f "$root/$package/Package.swift" ]] || die "no package $root/$package"
-done
-if [[ -z "$workers" ]]; then
-    workers=$(( $(sysctl -n hw.perflevel0.logicalcpu 2> /dev/null || sysctl -n hw.ncpu) / 2 ))
+# has_task PACKAGE: whether its mise.toml has a `test` task.
+has_task() { grep -q '^\[tasks\.test\]' "$root/$1/mise.toml" 2> /dev/null; }
+if [[ -n "$since" ]]; then
+    git -C "$root" rev-parse --verify -q "$since^{commit}" > /dev/null || die "no commit '$since' in $root"
+    mkdir -p "$TOOLS_CACHE/manifests"
+    files="$(git -C "$root" -c core.quotePath=off diff --name-only --no-renames "$since" && git -C "$root" -c core.quotePath=off ls-files -o --exclude-standard)" || die "git can't say what changed"
+    found="$(perl "$TOOLS_DIR/lib/clients.pl" "$root" "$TOOLS_CACHE/manifests" "$( [[ $clients == yes ]] || echo yes )" <<< "$files")" || exit 2
+    # The tools' own checks: a changed tool's, a changed check, all of them for what they share.
+    tools="$(perl -ne 'if (m{^Tools/lib/}) { print "*\n" } elsif (m{^Tools/tests/(.+)\.sh$} || m{^Tools/([^/.]+)$}) { print "$1\n" }' <<< "$files" | sort -u)"
+    if grep -qx '\*' <<< "$tools"; then tools='*'; fi
+    [[ -z "$tools" ]] || found="${found:+$found$'\n'}Tools"$'\t'"tests"$'\t'"${tools//$'\n'/, }"
+    [[ -n "$found" ]] || { note "Nothing changed since $since."; exit 0; }
+    if [[ -n "$list" ]]; then echo "$found"; exit 0; fi
+    toolchecks=()
+    while IFS=$'\t' read -r package what why; do
+        if [[ "$package" == Tools ]]; then
+            for name in ${tools//\*/}; do [[ -f "$root/Tools/tests/$name.sh" ]] && toolchecks+=("$name"); done
+            [[ "$tools" == '*' || ${#toolchecks[@]} -gt 0 ]] || { note "Tools: no checks for $why"; tools=''; }
+        elif [[ ! -f "$root/$package/Package.swift" ]] && ! has_task "$package"; then
+            note "$package ($why): neither a package nor a \`test\` task: not checked"
+        elif [[ $what == thresholds ]]; then
+            [[ -d "$root/$package/Benchmarks/Thresholds" || -d "$root/$package/Thresholds" ]] && measured+="$package " && packages+=("$package")
+        else
+            packages+=("$package")
+        fi
+    done <<< "$found"
+    [[ ${#packages[@]} -gt 0 || -n "$tools" ]] || exit 0
 fi
+for package in ${packages[@]+"${packages[@]}"}; do
+    [[ -f "$root/$package/Package.swift" ]] || has_task "$package" || die "no package $root/$package"
+done
+cores=$(sysctl -n hw.perflevel0.logicalcpu 2> /dev/null || sysctl -n hw.ncpu)
+[[ -n "$workers" ]] || workers=$(( cores / 2 ))
 [[ "$workers" -gt 0 ]] || workers=1
 wants() { [[ ",$parts," == *",$1,"* ]]; }
 
 output="$(mktemp -d "${TMPDIR:-/tmp}/check.XXXXXX")" || exit 2
 trap 'kill $(jobs -p) 2> /dev/null; exit 130' INT TERM HUP
 developer="$(xcode-select -p)"
+weights="$TOOLS_CACHE/check-weights.tsv" # Package, bundle, cores, seconds: the last run's.
 export CHECK_OUTPUT="$output" CHECK_PLATFORM="$developer/Platforms/MacOSX.platform/Developer"
 CHECK_HELPER="$(dirname "$(xcrun --find swift)")/../libexec/swift/pm/swiftpm-testing-helper"
 export CHECK_HELPER
@@ -98,28 +142,57 @@ leftovers() {
 }
 # run_bundle ROOT|PACKAGE|BUNDLE: one test bundle, as `swift test` starts it, from the package's directory.
 run_bundle() {
-    local root package bundle name log rc start=$SECONDS details files left
-    IFS='|' read -r root package bundle <<< "$1"
+    local root package bundle again name log rc start=$SECONDS details files left TIMEFORMAT='%R %U %S'
+    IFS='|' read -r root package bundle again <<< "$1"
     name="$(basename "$bundle" .xctest)"
-    log="$CHECK_OUTPUT/$package-$name.txt"
+    log="$CHECK_OUTPUT/$package-$name$again.txt"
     cd "$root/$package" || return
     files="$(files_directory)" || return
-    EXPERIMENTS_TEST_DIRECTORY="$files" DYLD_FRAMEWORK_PATH="$CHECK_PLATFORM/Library/Frameworks" DYLD_LIBRARY_PATH="$CHECK_PLATFORM/usr/lib" "$CHECK_HELPER" \
-        --test-bundle-path "$bundle/Contents/MacOS/$name" "$bundle/Contents/MacOS/$name" --testing-library swift-testing > "$log" 2>&1 < /dev/null
+    # (`time` writes to the shell's own stderr: the group's.)
+    { time EXPERIMENTS_TEST_DIRECTORY="$files" DYLD_FRAMEWORK_PATH="$CHECK_PLATFORM/Library/Frameworks" DYLD_LIBRARY_PATH="$CHECK_PLATFORM/usr/lib" "$CHECK_HELPER" \
+        --test-bundle-path "$bundle/Contents/MacOS/$name" "$bundle/Contents/MacOS/$name" --testing-library swift-testing > "$log" 2>&1 < /dev/null; } 2> "$log.time"
     rc=$?
+    perl -lane 'printf "%s\t%s\t%.1f\t%.1f\n", @ARGV_, ($F[1] + $F[2]) / ($F[0] || 0.1), $F[0] if @F == 3; BEGIN { @ARGV_ = splice @ARGV, 0, 2 }' "$package" "$name" "$log.time" > "$log.weight"
     details="$(LC_ALL=C grep -aoE 'Test run with .*' "$log" | tail -1)"
     # (69: the bundle has no test that runs.)
     [[ $rc != 69 ]] || { rc=0; details="no tests"; }
     [[ $rc != 0 || -n "$details" ]] || { rc=1; details="ended without a result"; }
     left="$(leftovers "$files" "$log")" || { rc=1; details="$left; $details"; }
-    report "$rc" "$package" "$name" $((SECONDS - start)) "$details" "$log"
+    # Failed by time limits, and nothing else? (Swift Testing's says so in the issue's line, BytesTesting's in the one after it.)
+    if [[ $rc != 0 && -z "$left" && -z "$again" ]] && perl -ne '
+        if ($open) { $limits += /Time limit was exceeded/; $issues++; $open = 0 }
+        if (/recorded an issue/) { if (/Time limit was exceeded/) { $limits++; $issues++ } else { $open = 1 } }
+        END { exit !($issues && !$open && $limits == $issues) }' "$log"; then
+        echo "$1|-alone" > "$log.alone"
+    fi
+    report "$rc" "$package" "$name$again" $((SECONDS - start)) "$details" "$log"
 }
 export -f report files_directory leftovers run_bundle
 
 read -r -a prebuilt <<< "$("$TOOLS_DIR/swift-syntax-prebuilt" flags 2> /dev/null)"
 bundles=() others=()
+if [[ -n "${tools:-}" ]] && wants tests; then
+    log="$output/Tools-tests.txt" start=$SECONDS
+    "$root/Tools/tests/run" ${toolchecks[@]+"${toolchecks[@]}"} > "$log" 2>&1 < /dev/null
+    report $? Tools tests $((SECONDS - start)) "$(grep -c '^ok' "$log") checks" "$log"
+fi
 if wants tests; then
-    for package in "${packages[@]}"; do
+    for package in ${packages[@]+"${packages[@]}"}; do
+        [[ "$measured" != *" $package "* ]] || continue
+        if [[ ! -f "$root/$package/Package.swift" ]]; then
+            others+=("$package|mise run test")
+            continue
+        fi
+        if [[ -f "$root/$package/.swift-toolchain" ]]; then
+            if [[ ! -d "$root/$package/Tests" ]]; then
+                note "$package has no tests"
+            elif "$TOOLS_DIR/toolchain" "$root/$package" env > /dev/null 2>&1; then
+                others+=("$package|$TOOLS_DIR/toolchain $root/$package test")
+            else
+                note "$package: its toolchain ($(cat "$root/$package/.swift-toolchain")) isn't installed: not checked"
+            fi
+            continue
+        fi
         [[ -d "$root/$package/Tests" ]] || { note "$package has no tests"; continue; }
         log="$output/$package-build.txt" start=$SECONDS
         (cd "$root/$package" && swift build --build-tests ${jobs[@]+"${jobs[@]}"} ${prebuilt[@]+"${prebuilt[@]}"}) > "$log" 2>&1 < /dev/null
@@ -131,7 +204,7 @@ if wants tests; then
         fi
         report "$rc" "$package" build $((SECONDS - start)) "$details" "$log"
         [[ $rc == 0 || "$details" == warnings ]] || continue
-        if grep -q '^\[tasks\.test\]' "$root/$package/mise.toml" 2> /dev/null; then
+        if has_task "$package"; then
             others+=("$package|mise run test")
         elif grep -rql '^import XCTest' "$root/$package/Tests"; then
             others+=("$package|swift test --skip-build")
@@ -146,7 +219,8 @@ if wants tests; then
 fi
 
 if wants gates; then
-    for package in "${packages[@]}"; do
+    for package in ${packages[@]+"${packages[@]}"}; do
+        [[ "$measured" != *" $package "* ]] || continue
         # (A package's benchmarks, a package of their own, can have gates too.)
         for gated in "$package" "$package/Benchmarks"; do
             [[ -f "$root/$gated/codegen-gates.tsv" ]] || continue
@@ -159,8 +233,16 @@ if wants gates; then
     done
 fi
 if [[ ${#bundles[@]} -gt 0 ]]; then
-    # shellcheck disable=SC2016 # `$1` is the inner bash's.
-    printf '%s\0' "${bundles[@]}" | xargs -0 -n 1 -P "$workers" bash -c 'run_bundle "$1"' _
+    printf '%s\n' "${bundles[@]}" | perl "$TOOLS_DIR/lib/pool.pl" "$cores" "$workers" "$weights"
+    for alone in "$output"/*.alone; do
+        [[ -f "$alone" ]] || continue
+        note "$(basename "$alone" .txt.alone) failed by time limits alone; again, on its own:"
+        run_bundle "$(cat "$alone")"
+    done
+    # The bundles that ran, and the others' lines as they were. (Another check may write it too: whole, then renamed.)
+    mkdir -p "$TOOLS_CACHE"
+    [[ -f "$weights" ]] || : > "$weights"
+    cat "$output"/*.weight "$weights" 2> /dev/null | perl -F'\t' -lane 'print unless $seen{"$F[0]\t$F[1]"}++' > "$weights.$$" && mv -f "$weights.$$" "$weights"
 fi
 for other in ${others[@]+"${others[@]}"}; do
     package="${other%%|*}" command="${other#*|}" log="$output/${other%%|*}-tests.txt" start=$SECONDS
@@ -174,7 +256,7 @@ done
 wait
 
 if wants thresholds; then
-    for package in "${packages[@]}"; do
+    for package in ${packages[@]+"${packages[@]}"}; do
         directory="$root/$package"
         [[ ! -f "$directory/Benchmarks/Package.swift" ]] || directory="$directory/Benchmarks"
         [[ -d "$directory/Thresholds" ]] || continue

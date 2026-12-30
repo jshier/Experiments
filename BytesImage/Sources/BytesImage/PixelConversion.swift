@@ -19,11 +19,26 @@ struct PixelConversion {
         case lookUp
         /// Bytes moved by ``index``, then ``opaque`` added.
         case move
+        /// As `move`, to red, green, blue, and alpha in bytes or words, and then to other colors.
+        case convertColors
+        /// Pixels of 8 bytes looked up.
+        case lookUpWide
     }
 
     /// Which of its rows ``convert(_:to:width:table:indexes:pixels:)`` needs.
     static func needsIndexes(_ info: PNGInfo, _ format: PixelFormat) -> Bool { info.bitDepth < 8 && format != .native }
-    static func needsPixels(_ format: PixelFormat) -> Bool { format == .rgb8 || format == .gray8 || format == .rgba16 }
+    /// Bytes for each of a row's pixels, between the steps.
+    static func pixelByteCount(_ format: PixelFormat, hasColors: Bool) -> Int {
+        if hasColors { return 8 }
+        return switch format {
+        case .rgb8, .gray8, .rgba16: 4
+        case .rgba16Float: 8
+        case .native, .rgba8, .bgra8, .premultipliedRGBA8, .premultipliedBGRA8: 0
+        }
+    }
+
+    /// Bytes of the table of pixels: with one of 8 bytes a pixel after that of 4, if there may be any.
+    static func tableByteCount(_ format: PixelFormat, hasColors: Bool) -> Int { hasColors || format == .rgba16Float ? 1024 &+ 2048 : 1024 }
 
     /// The pixels' order in 4 bytes.
     enum Order { case rgba, bgra }
@@ -46,40 +61,70 @@ struct PixelConversion {
     private(set) var keyPixels: SIMD16<UInt8>?
     let isPremultiplied: Bool
     /// The last step, from 4 bytes a pixel: to three, to the first only, or to 16 bits each.
-    enum Reduction { case none, dropAlpha, firstOnly, widen }
+    enum Reduction { case none, dropAlpha, firstOnly, widen, halves }
     let reduction: Reduction
     /// Bytes of an output pixel (0 for native ones below 8 bits).
     let pixelByteCount: Int
+    /// The loops that convert colors, if any are: where they are, for as long as their conversion is kept.
+    private(set) var colors: ColorKernels.Place?
 
     /// - Parameters:
-    ///   - table: Room for 256 pixels, filled if the conversion needs it.
+    ///   - table: Room for ``tableByteCount(_:hasColors:)``, filled if the conversion needs it.
+    ///   - colors: Loops that convert colors, if any have to be, and whether they take words.
     /// - Throws: ``BytesError/unsupported`` for gray of an image with color.
-    init(_ info: PNGInfo, _ file: RawSpan, to format: PixelFormat, table: UnsafeMutablePointer<UInt32>) throws(BytesError) {
+    init(
+        _ info: PNGInfo, _ file: RawSpan, to format: PixelFormat, table: UnsafeMutablePointer<UInt32>, colors: (kernels: ColorKernels.Place, needsWords: Bool)? = nil
+    ) throws(BytesError) {
         bitsPerPixel = info.bitsPerPixel
         pixelByteCount = format.bytesPerPixel ?? bitsPerPixel &>> 3
         isPremultiplied = info.hasTransparency && (format == .premultipliedRGBA8 || format == .premultipliedBGRA8)
         let isGray = info.colorType == .gray || info.colorType == .grayAlpha
         guard format != .gray8 || isGray else { throw .unsupported }
-        let isSame = switch format {
+        self.colors = colors?.kernels
+        let isPlain = switch format {
         case .native: true
         case .rgba8: info.colorType == .rgba && info.bitDepth == 8
         case .rgb8: info.colorType == .rgb && info.bitDepth == 8
         case .gray8: info.colorType == .gray && info.bitDepth == 8
-        case .bgra8, .premultipliedRGBA8, .premultipliedBGRA8, .rgba16: false
+        case .bgra8, .premultipliedRGBA8, .premultipliedBGRA8, .rgba16, .rgba16Float: false
         }
-        guard !isSame else {
+        guard !isPlain || colors != nil else {
             first = .copy
             firstPixelByteCount = pixelByteCount
             reduction = .none
             return
         }
         let order: Order = format == .bgra8 || format == .premultipliedBGRA8 ? .bgra : .rgba
-        let isLookUp = info.colorType == .palette || info.colorType == .gray && info.bitDepth < 8
+        // (Grays of 8 bits are 256 colors: converted once.)
+        let isLookUp = info.colorType == .palette || info.colorType == .gray && (info.bitDepth < 8 || info.bitDepth == 8 && colors != nil)
         reduction = switch format {
         case .rgb8: .dropAlpha
         case .gray8: .firstOnly
-        case .rgba16: isLookUp ? .widen : .none
+        case .rgba16: isLookUp && colors == nil ? .widen : .none
+        case .rgba16Float: isLookUp || colors != nil ? .none : .halves
         default: .none
+        }
+        if isLookUp, colors != nil || format == .rgba16Float {
+            firstPixelByteCount = format.bytesPerPixel == 8 ? 8 : 4
+            first = firstPixelByteCount == 8 ? .lookUpWide : .lookUp
+            // Unsafe: addresses. Safe: there's room for 256 entries of 4 bytes and then as many of 8 (the parameter's rule).
+            try unsafe Self.fill(table, info, file, .rgba)
+            let wide = unsafe UnsafeMutableRawPointer(table + 256)
+            if let colors, !colors.needsWords {
+                unsafe colors.kernels.convertBytes(table, to: first == .lookUp ? UnsafeMutableRawPointer(table) : wide, count: 256)
+            } else {
+                for index in 0..<256 {
+                    // Each byte twice: times 257.
+                    let bytes = unsafe SIMD4<UInt16>(truncatingIfNeeded: UnsafeRawPointer(table + index).loadUnaligned(as: SIMD4<UInt8>.self))
+                    unsafe wide.storeBytes(of: bytes &* SIMD4(repeating: 257), toByteOffset: index &* 8, as: SIMD4<UInt16>.self)
+                }
+                if let colors {
+                    unsafe colors.kernels.convertWords(wide, to: first == .lookUp ? UnsafeMutableRawPointer(table) : wide, count: 256)
+                } else {
+                    unsafe ColorKernels.wordsToHalves(wide, to: wide, count: 256)
+                }
+            }
+            return
         }
         guard !isLookUp else {
             first = .lookUp
@@ -88,14 +133,16 @@ struct PixelConversion {
             try unsafe Self.fill(table, info, file, order)
             return
         }
-        first = .move
-        let isWide = format == .rgba16
+        first = colors == nil ? .move : .convertColors
+        // (Colors are converted before anything is cut to 8 bits, from red first.)
+        let isWide = colors.map(\.needsWords) ?? (format == .rgba16 || format == .rgba16Float)
+        let isBlueFirst = order == .bgra && colors == nil
         firstPixelByteCount = isWide ? 8 : 4
         let sampleByteCount = info.bitDepth &>> 3
         let channels = info.colorType.channelCount
         for pixel in 0..<(16 / firstPixelByteCount) {
             for place in 0..<4 {
-                let color = order == .bgra && place < 3 ? 2 &- place : place
+                let color = isBlueFirst && place < 3 ? 2 &- place : place
                 // Gray is red, green, and blue; alpha is the last channel, if there is one.
                 let channel = place == 3 ? (channels == 2 ? 1 : channels == 4 ? 3 : -1) : channels < 3 ? 0 : color
                 let place16 = firstPixelByteCount == 4 && sourcePixelByteCount > 4 ? pixel & 1 : pixel
@@ -182,7 +229,8 @@ struct PixelConversion {
     /// - Parameters:
     ///   - target: Room for `width` pixels.
     ///   - indexes: Room for `width` bytes.
-    ///   - pixels: Room for `width` times 4.
+    ///   - pixels: Room for `width` times ``pixelByteCount(_:hasColors:)``.
+    @inline(__always)
     func convert(
         _ source: UnsafeRawPointer, to target: UnsafeMutableRawPointer, width: Int, table: UnsafePointer<UInt32>,
         indexes: UnsafeMutableRawPointer, pixels: UnsafeMutableRawPointer
@@ -191,6 +239,18 @@ struct PixelConversion {
         guard first != .copy else {
             return unsafe target.copyMemory(from: source, byteCount: PNGInfo.packedByteCount(width, bitsPerPixel))
         }
+        // (Together, so that all others are asked once.)
+        if first == .convertColors || first == .lookUpWide { return unsafe convertColors(source, to: target, width: width, table: table, indexes: indexes, pixels: pixels) }
+        unsafe convertSamples(source, to: target, width: width, table: table, indexes: indexes, pixels: pixels)
+    }
+
+    /// What isn't a copy and keeps its colors.
+    @inline(never)
+    private func convertSamples(
+        _ source: UnsafeRawPointer, to target: UnsafeMutableRawPointer, width: Int, table: UnsafePointer<UInt32>,
+        indexes: UnsafeMutableRawPointer, pixels: UnsafeMutableRawPointer
+    ) {
+        // Unsafe and safe as `convert` says.
         let made = unsafe reduction == .none ? target : pixels
         if first == .lookUp {
             var bytes = unsafe source
@@ -201,19 +261,59 @@ struct PixelConversion {
             unsafe Self.lookUp(bytes, table, to: made, count: width)
         } else {
             unsafe Self.move(source, sourcePixelByteCount, index, opaque, to: made, firstPixelByteCount, count: width)
-            if let keyPixels {
-                if firstPixelByteCount == 4 {
-                    unsafe Self.clearAlpha(made, SIMD4<UInt32>.self, where: keyPixels, opaque, count: width)
-                } else {
-                    unsafe Self.clearAlpha(made, SIMD2<UInt64>.self, where: keyPixels, opaque, count: width)
-                }
-            } else if hasKey {
-                unsafe clearAlpha(source, made, count: width)
-            }
+            if hasKey { unsafe clearKey(source, made, count: width) }
         }
         if isPremultiplied { unsafe Self.premultiply(made, count: width) }
+        unsafe reduce(made, to: target, count: width)
+    }
+
+    /// Alpha 0 for the pixels of the transparent color, after the first step.
+    @inline(__always)
+    private func clearKey(_ source: UnsafeRawPointer, _ made: UnsafeMutableRawPointer, count: Int) {
+        // Unsafe and safe as `convert` says.
+        guard let keyPixels else { return unsafe clearAlpha(source, made, count: count) }
+        if firstPixelByteCount == 4 {
+            unsafe Self.clearAlpha(made, SIMD4<UInt32>.self, where: keyPixels, opaque, count: count)
+        } else {
+            unsafe Self.clearAlpha(made, SIMD2<UInt64>.self, where: keyPixels, opaque, count: count)
+        }
+    }
+
+    /// The same with other colors, or looked up in 8 bytes a pixel: transparent ones are told by the file's, and alpha is multiplied after.
+    @inline(never)
+    private func convertColors(
+        _ source: UnsafeRawPointer, to target: UnsafeMutableRawPointer, width: Int, table: UnsafePointer<UInt32>, indexes: UnsafeMutableRawPointer, pixels: UnsafeMutableRawPointer
+    ) {
+        if first == .lookUpWide {
+            // Unsafe and safe as `convert` says: the table of 8 bytes a pixel is after that of 4.
+            guard bitsPerPixel < 8 else { return unsafe Self.lookUpWide(source, table + 256, to: target, count: width) }
+            unsafe Self.unpack(source, bitsPerPixel, to: indexes, count: width)
+            return unsafe Self.lookUpWide(indexes, table + 256, to: target, count: width)
+        }
+        guard let colors else { return }
+        // Unsafe and safe as `convert` says: `pixels` has room for 8 bytes a pixel here.
+        let isWide = firstPixelByteCount == 8
+        // In place where pixels stay as large as they are.
+        let made = unsafe reduction == .none && colors.output == .bytes && !isWide ? target : pixels
+        unsafe Self.move(source, sourcePixelByteCount, index, opaque, to: made, firstPixelByteCount, count: width)
+        if hasKey { unsafe clearKey(source, made, count: width) }
+        let converted = unsafe reduction == .none ? target : pixels
+        if isWide {
+            unsafe colors.convertWords(made, to: converted, count: width)
+        } else {
+            unsafe colors.convertBytes(made, to: converted, count: width)
+        }
+        if isPremultiplied { unsafe Self.premultiply(converted, count: width) }
+        unsafe reduce(converted, to: target, count: width)
+    }
+
+    /// The last step.
+    @inline(__always)
+    private func reduce(_ made: UnsafeMutableRawPointer, to target: UnsafeMutableRawPointer, count width: Int) {
+        // Unsafe and safe as `convert` says.
         switch reduction {
         case .none: break
+        case .halves: unsafe ColorKernels.wordsToHalves(made, to: target, count: width)
         case .dropAlpha: unsafe Self.dropAlpha(made, to: target, count: width)
         case .firstOnly:
             for pixel in 0..<width {
@@ -265,6 +365,17 @@ struct PixelConversion {
             let index = unsafe Int(source.load(fromByteOffset: pixel, as: UInt8.self))
             unsafe target.storeBytes(of: table[index], toByteOffset: pixel &* 4, as: UInt32.self)
             pixel &+= 1
+        }
+    }
+
+    /// Unsafe: `table` has 256 entries of 8 bytes, at a multiple of 4.
+    @inline(never)
+    private static func lookUpWide(_ source: UnsafeRawPointer, _ table: UnsafePointer<UInt32>, to target: UnsafeMutableRawPointer, count: Int) {
+        let table = unsafe UnsafeRawPointer(table)
+        for pixel in 0..<count {
+            // Unsafe and safe as `convert` says: an index is a byte.
+            let index = unsafe Int(source.load(fromByteOffset: pixel, as: UInt8.self))
+            unsafe target.storeBytes(of: table.loadUnaligned(fromByteOffset: index &* 8, as: UInt64.self), toByteOffset: pixel &* 8, as: UInt64.self)
         }
     }
 

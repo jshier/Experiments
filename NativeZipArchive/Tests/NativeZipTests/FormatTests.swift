@@ -22,6 +22,20 @@ private func contents(_ url: URL) throws -> String {
     try String(contentsOf: url, encoding: .utf8)
 }
 
+/// An archive with an entry of a method that isn't read, WavPack (97): ppmd.zip, whose payload is no stream of either, with its method changed.
+private func wavPack(in directory: URL) throws -> ZipArchive {
+    var bytes = try [UInt8](Data(contentsOf: TestData.file(set: "nativezip-formats", name: "ppmd.zip")))
+    // The method, 8 bytes into the local header and 10 into the central directory's.
+    for (signature, offset) in [([0x50, 0x4B, 3, 4], 8), ([0x50, 0x4B, 1, 2], 10)] as [([UInt8], Int)] {
+        let header = try #require(bytes.indices.dropLast(3).first { bytes[$0..<($0 + 4)].elementsEqual(signature) })
+        #expect(bytes[header + offset] == 98)
+        bytes[header + offset] = 97
+    }
+    let url = directory.appending(path: "wavpack.zip")
+    try Data(bytes).write(to: url)
+    return try ZipArchive(url: url)
+}
+
 /// Runs /usr/bin/zip in `directory` with `arguments`.
 private func zip(_ arguments: [String], in directory: URL) throws {
     try ExternalTool.run(ExternalTool.systemTool("zip")!, ["-q"] + arguments, in: directory)
@@ -87,9 +101,11 @@ private let largeFixtures = [
     }
 
     @Test func rejectsUnsupportedMethods() async throws {
-        let failures = try await fixture("ppmd.zip").verify()
-        guard case .unsupportedMethod(98, _)? = failures.first?.error else {
-            Issue.record("expected unsupportedMethod(98): \(failures)")
+        let temporary = try TemporaryDirectory(prefix: "NativeZipTests")
+        defer { temporary.remove() }
+        let failures = try await wavPack(in: temporary.url).verify()
+        guard case .unsupportedMethod(97, _)? = failures.first?.error else {
+            Issue.record("expected unsupportedMethod(97): \(failures)")
             return
         }
     }
@@ -277,18 +293,18 @@ private let largeFixtures = [
         let temporary = try TemporaryDirectory(prefix: "NativeZipTests")
         defer { temporary.remove() }
         let directory = temporary.url
-        let (ppmd, crypto, bzip2) = try (fixture("ppmd.zip"), fixture("zipcrypto.zip"), fixture("bzip2.zip"))
+        let (unread, crypto, bzip2) = try (wavPack(in: directory), fixture("zipcrypto.zip"), fixture("bzip2.zip"))
         let failures = try await ZipExtractor.extract(into: FilePath(directory.path)) { extractor async throws(ZipError) in
-            try await extractor.add(ppmd, into: "ppmd")
+            try await extractor.add(unread, into: "wavpack")
             try await extractor.add(crypto, into: "crypto")
             try await extractor.add(bzip2, into: "bzip2")
         }.failures
         #expect(failures.count == 2)
         #expect(failures.map(\.error) == [
-            .unsupportedMethod(98, ppmd.entries[0].path), .passwordRequired(crypto.entries[0].path),
+            .unsupportedMethod(97, unread.entries[0].path), .passwordRequired(crypto.entries[0].path),
         ])
         #expect(FileManager.default.fileExists(atPath: directory.appending(path: "bzip2/sample.txt").path))
-        #expect(!FileManager.default.fileExists(atPath: directory.appending(path: "ppmd/sample.txt").path))
+        #expect(!FileManager.default.fileExists(atPath: directory.appending(path: "wavpack/sample.txt").path))
     }
 
     /// Small entries (written whole, in one write) whose recorded CRC-32 is wrong: the check after the last write fails

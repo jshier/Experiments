@@ -178,7 +178,7 @@ enum ExtraField: UInt16 {
 
 /// A zip archive, memory-mapped and indexed by its central directory.
 ///
-/// Reads stored, shrunk, reduced, imploded, deflated, Deflate64, bzip2, LZMA, and xz entries, ZIP64, traditional and WinZip AES
+/// Reads stored, shrunk, reduced, imploded, deflated, Deflate64, bzip2, LZMA, PPMd, and xz entries, ZIP64, traditional and WinZip AES
 /// encryption, and archives with data before them (self-extracting archives). It's `Sendable`: the mapping is
 /// immutable, so entries can be read from several tasks at once.
 ///
@@ -208,14 +208,16 @@ public struct ZipArchive: Sendable {
         public static let zstd: UInt16 = 93
         /// Method 95: an xz stream.
         public static let xz: UInt16 = 95
+        /// Method 98: PPMd (variant I, revision 1), with its parameters in 2 bytes before the stream.
+        public static let ppmd: UInt16 = 98
         /// Method 99: WinZip AES. The real method is in the entry's AES extra field (``ZipEntry/method``
         /// reports that one).
         public static let aes: UInt16 = 99
 
-        /// Whether entries with `method` can be decompressed: stored, LZMA (its format is read from the payload), and
+        /// Whether entries with `method` can be decompressed: stored, LZMA and PPMd (their formats are read from the payload), and
         /// every method BytesCompression maps to a format (`DecompressionFormat(zipMethod:uncompressedSize:flags:)`).
         public static func isSupported(_ method: UInt16) -> Bool {
-            method == stored || method == lzma || DecompressionFormat(zipMethod: method, uncompressedSize: nil) != nil
+            method == stored || method == lzma || method == ppmd || DecompressionFormat(zipMethod: method, uncompressedSize: nil) != nil
         }
 
         /// A short name for `method`, as listings show it.
@@ -231,7 +233,7 @@ public struct ZipArchive: Sendable {
             case lzma: "LZMA"
             case zstd: "Zstd"
             case xz: "XZ"
-            case 98: "PPMd"
+            case ppmd: "PPMd"
             default: "Unk:\(method)"
             }
         }

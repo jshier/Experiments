@@ -39,6 +39,22 @@ struct PNGDecoderAsyncTests {
         }
     }
 
+    /// In a space and turned, as without a queue.
+    @Test(.ownThreads(timeLimit: .minutes(1)), arguments: [1, 4]) func inASpaceAndTurned(lanes: Int) async throws {
+        var decoder = PNGDecoder(lanes: lanes)
+        var (expected, pixels) = ([UInt8](repeating: 0, count: 200 * 120 * 4), [UInt8](repeating: 1, count: 200 * 120 * 4))
+        do {
+            var span = expected.mutableSpan
+            var bytes = span.mutableBytes
+            try decoder.decode(Self.file.span.bytes, as: .bgra8, in: .displayP3, orientation: .left, into: &bytes)
+            var other = pixels.mutableSpan
+            var output = other.mutableBytes
+            try await decoder.decode(Self.file.span.bytes, as: .bgra8, in: .displayP3, orientation: .left, into: &output, on: .global())
+        }
+        #expect(pixels == expected)
+        #expect(pixels != Self.image.rgba8)
+    }
+
     @Test(.ownThreads(timeLimit: .minutes(1))) func saysWhatIsWrong() async {
         var decoder = PNGDecoder()
         do throws(CancellableError<BytesError>) {

@@ -10,13 +10,17 @@ import Foundation
 final class Fixture {
     let file: [UInt8]
     let format: PixelFormat
+    let space: ColorSpace?
+    let orientation: Orientation
     var decoder: PNGDecoder
     var pixels: [UInt8]
 
-    init(_ file: [UInt8], as format: PixelFormat, lanes: Int = 1) {
+    init(_ file: [UInt8], as format: PixelFormat, in space: ColorSpace? = nil, orientation: Orientation = .up, lanes: Int = 1) {
         self.file = file
         decoder = PNGDecoder(lanes: lanes)
         self.format = format
+        self.space = space
+        self.orientation = orientation
         do {
             pixels = try [UInt8](repeating: 0, count: PNGInfo(file.span.bytes).byteCount(as: format))
         } catch {
@@ -25,13 +29,15 @@ final class Fixture {
     }
 
     /// Decodes the image; its rows.
-    func decode() -> Int { Self.decode(file, as: format, with: &decoder, into: &pixels) }
+    func decode() -> Int { Self.decode(file, as: format, in: space, orientation: orientation, with: &decoder, into: &pixels) }
 
-    private static func decode(_ file: [UInt8], as format: PixelFormat, with decoder: inout PNGDecoder, into pixels: inout [UInt8]) -> Int {
+    private static func decode(
+        _ file: [UInt8], as format: PixelFormat, in space: ColorSpace?, orientation: Orientation, with decoder: inout PNGDecoder, into pixels: inout [UInt8]
+    ) -> Int {
         var span = pixels.mutableSpan
         var bytes = span.mutableBytes
         do {
-            return try decoder.decode(file.span.bytes, as: format, into: &bytes).height
+            return try decoder.decode(file.span.bytes, as: format, in: space, orientation: orientation, into: &bytes).height
         } catch {
             preconditionFailure("\(error)")
         }
@@ -71,6 +77,19 @@ private func noise(_ colorType: Int, _ depth: Int, isInterlaced: Bool = false, h
     return image.file(isInterlaced: isInterlaced, level: 0, filter: filter)
 }
 
+/// The same with colors of a space: a chunk after the header.
+private func colored(_ colorType: Int, _ depth: Int, _ chunk: (type: String, contents: [UInt8])) -> [UInt8] {
+    let file = noise(colorType, depth) { _ in 0 }
+    return Array(file.prefix(33)) + TestImage.chunk(chunk.type, chunk.contents) + file.dropFirst(33)
+}
+
+/// A profile whose colors are in a table, as printers' and scanners' are.
+private let tableProfile: [UInt8] = {
+    var profile = TestProfile()
+    profile.tags = [("A2B0", TestProfile.table(isWide: true, points: 17, input: (0..<256).map { Double($0 * $0) / 65025 }, output: [0, 1]) { [$0 * 0.45, $1 * 0.45, $2 * 0.4] })]
+    return profile.bytes
+}()
+
 /// The images ImageComparison's suite has (`Tools/test-data fetch image-suite`), one of each kind: rows are missing without them.
 private let suite = [
     ("icon_512", "actions-edit-cut"), ("icon_64", "apps-system-users"), ("photo_kodak", "kodim08"), ("photo_tecnick", "RGB_OR_1200x1200_044"),
@@ -105,6 +124,27 @@ let benchmarks: @Sendable () -> Void = {
     register("Convert:RGB_with_key_to_RGBA", Lazy { Fixture(noise(2, 8, hasKey: true, filter: { _ in 0 }), as: .rgba8) })
     register("Convert:interlaced_RGBA", Lazy { Fixture(noise(6, 8, isInterlaced: true, filter: { _ in 0 }), as: .rgba8) })
 
+    // Colors into another space, and the same space, which costs nothing.
+    let displayP3: @Sendable () -> (String, [UInt8]) = { ("cICP", [12, 13, 0, 1]) }
+    let colors: [(String, Int, Int, @Sendable () -> (String, [UInt8]), PixelFormat, ColorSpace)] = [
+        ("RGB_to_RGBA", 2, 8, displayP3, .rgba8, .sRGB), ("RGBA_to_premultiplied_BGRA", 6, 8, displayP3, .premultipliedBGRA8, .sRGB), ("RGB_to_RGB", 2, 8, displayP3, .rgb8, .sRGB),
+        ("RGBA_same_space", 6, 8, displayP3, .rgba8, .displayP3), ("Palette8_to_RGBA", 3, 8, displayP3, .rgba8, .sRGB), ("RGBA_to_RGBA16", 6, 8, displayP3, .rgba16, .sRGB),
+        ("RGBA_to_floats", 6, 8, displayP3, .rgba16Float, .sRGB), ("RGBA16_to_RGBA", 6, 16, displayP3, .rgba8, .sRGB), ("RGBA16_to_RGBA16", 6, 16, displayP3, .rgba16, .sRGB),
+        ("RGBA16_to_floats", 6, 16, displayP3, .rgba16Float, .sRGB), ("PQ16_to_floats", 2, 16, { ("cICP", [9, 16, 0, 1]) }, .rgba16Float, .displayP3),
+        ("HLG16_to_floats", 2, 16, { ("cICP", [9, 18, 0, 1]) }, .rgba16Float, .displayP3), ("profile_to_RGBA", 2, 8, { ("iCCP", TestImage.profileChunk(tableProfile)) }, .rgba8, .sRGB),
+    ]
+    for (name, colorType, depth, chunk, format, space) in colors {
+        register("Color:\(name)", Lazy { Fixture(colored(colorType, depth, chunk()), as: format, in: space) })
+    }
+
+    // Turned on the way: mirrored rows, and columns for rows.
+    for (name, orientation) in [("mirrored", .upMirrored), ("half", .down), ("quarter", .right)] as [(String, Orientation)] {
+        register("Turn:\(name)", Lazy { Fixture(noise(6, 8, filter: { _ in 0 }), as: .rgba8, orientation: orientation) })
+    }
+    register("Turn:quarter,8_bytes", Lazy { Fixture(noise(6, 16, filter: { _ in 0 }), as: .rgba16, orientation: .right) })
+    register("Turn:quarter,interlaced", Lazy { Fixture(noise(6, 8, isInterlaced: true, filter: { _ in 0 }), as: .rgba8, orientation: .right) })
+    register("Turn:quarter,Color", Lazy { Fixture(colored(6, 8, displayP3()), as: .premultipliedBGRA8, in: .sRGB, orientation: .right) })
+
     // Whole images, one of each kind of ImageComparison's.
     let root = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../../../TestData/image-suite").standardizedFileURL
     for (kind, name) in suite {
@@ -120,6 +160,12 @@ let benchmarks: @Sendable () -> Void = {
         for lanes in [2, 4, 8] {
             register("Threads:\(kind),\(lanes)", Lazy { Fixture(FileManager.default.contents(atPath: path).map { [UInt8]($0) } ?? [], as: .rgba8, lanes: lanes) })
         }
+    }
+
+    registerEncoding { kind in
+        guard let name = suite.first(where: { $0.0 == kind })?.1 else { return nil }
+        let path = root.appending(path: "\(kind)/\(name).png").path
+        return FileManager.default.fileExists(atPath: path) ? path : nil
     }
     BenchmarkLimit.enforce()
 }

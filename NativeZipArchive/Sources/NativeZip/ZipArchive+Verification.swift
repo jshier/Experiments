@@ -32,18 +32,24 @@ public extension ZipArchive {
         try await verify(entries, maxConcurrency: maxConcurrency, password: password, resources: resources, onSplit: nil)
     }
 
-    /// The same, calling `onSplit` when several tasks begin to decode an entry, with its size (for tests: nothing else shows it).
+    /// The same, calling `onSplit` when several tasks begin to decode an entry, with its size, and with a budget for PPMd models in place of `resources`' (for tests: nothing else shows them).
     @concurrent
     package func verify(
-        _ entries: [ZipEntry]? = nil, maxConcurrency: Int, password: String? = nil, resources: SystemResources, onSplit: (@Sendable (_ size: UInt64) -> Void)?
+        _ entries: [ZipEntry]? = nil, maxConcurrency: Int, password: String? = nil, resources: SystemResources, modelBudget: AsyncByteBudget? = nil,
+        onSplit: (@Sendable (_ size: UInt64) -> Void)?
     ) async throws(ZipError) -> [ZipExtractionFailure] {
         // Directories have nothing to check. (`checkEach` sizes the workers and orders the entries by their sizes.)
         let selected = entries ?? self.entries
+        var hasModels = false
+        let work = selected.reduce(UInt64(0)) { work, entry in
+            if entry.method == Method.ppmd { hasModels = true }
+            return work &+ entry.decodingWork
+        }
         let checks = EntryChecks(
             archive: self, entries: selected, password: password.map(SecretBytes.init(utf8Of:)), readsWhole: selected.count >= self.entries.count,
-            resources: resources, decoders: maxConcurrency, onSplit: onSplit
+            resources: resources, decoders: maxConcurrency, modelBudget: hasModels ? modelBudget ?? AsyncByteBudget(capacity: resources.dictionaryMemory) : nil, onSplit: onSplit
         )
-        checks.shares.add(selected.reduce(0) { $0 &+ $1.decodingWork })
+        checks.shares.add(work)
         guard let failures = await checkEach(checks, workers: maxConcurrency) else {
             throw .cancelled
         }
@@ -64,6 +70,43 @@ public extension ZipArchive {
     @inline(never)
     fileprivate func check(_ entries: [ZipEntry], at index: Int, with decoder: inout ZipDecoder, _ part: inout DecodingShares.Part) throws(ZipError) {
         try contents(of: entries[index], using: &decoder) { part.add($0.byteCount) }
+    }
+
+    /// Decodes an entry compressed with PPMd and checks it, its model's memory taken from `budget` while it does.
+    fileprivate nonisolated(nonsending) func check(
+        _ entry: ZipEntry, with decoder: inout ZipDecoder, within budget: AsyncByteBudget, _ part: inout DecodingShares.Part?
+    ) async throws(ZipError) {
+        let place = try locatePayload(of: entry)
+        if place.isCut {
+            try decoder.beginEntry(CutPayload(volumes!.parts, place.range), entry: entry, password: nil)
+        } else {
+            try decoder.beginEntry(of: place.file, place.range, entry: entry, password: nil)
+        }
+        defer { decoder.endEntry() }
+        // (Its model is made, but the system gives it memory only as it's used.)
+        let modelMemory = decoder.modelMemory
+        if modelMemory > 0, await !budget.acquire(bytes: modelMemory) { throw .cancelled }
+        defer {
+            if modelMemory > 0 {
+                decoder.releaseModel()
+                budget.release(modelMemory)
+            }
+        }
+        var crc: UInt = 0
+        var written: UInt64 = 0
+        while true {
+            // (Waiting for memory doesn't end when the task is cancelled; and others may wait for this entry's.)
+            if Task.isCancelled { throw .cancelled }
+            // Unsafe: a chunk is a pointer into the decoder's buffer. Safe: read before the next call.
+            let (chunk, finished) = try unsafe decoder.nextChunk(into: 0)
+            let bytes = unsafe RawSpan(_unsafeBytes: chunk.bytes)
+            written += UInt64(bytes.byteCount)
+            part?.add(bytes.byteCount)
+            guard written <= entry.uncompressedSize else { throw .sizeMismatch(entry.path, expected: entry.uncompressedSize, actual: written) }
+            crc = ZipDecoder.crc32(crc, bytes)
+            if finished { break }
+        }
+        try Self.check(entry, written: written, crc: crc)
     }
 
     /// Decodes an entry with several tasks and checks it.
@@ -136,6 +179,8 @@ private struct EntryChecks: ItemChecker {
     let readsWhole: Bool
     let resources: SystemResources
     let decoders: Int
+    /// What the models of the PPMd entries checked at once may take; `nil` without such entries.
+    let modelBudget: AsyncByteBudget?
     let onSplit: (@Sendable (UInt64) -> Void)?
     let shares = DecodingShares()
 
@@ -153,6 +198,17 @@ private struct EntryChecks: ItemChecker {
     nonisolated(nonsending) func check(_ item: Int, with decoder: inout ZipDecoder) async -> ItemCheck<ZipError> {
         do throws(ZipError) {
             let work = entries[item].decodingWork
+            if entries[item].method == ZipArchive.Method.ppmd, let modelBudget {
+                // (Nothing to split.)
+                var part: DecodingShares.Part?
+                if work >= DecodingShares.leastByteCount {
+                    part = shares.begin(work, on: resources, atMost: 1)
+                } else {
+                    shares.begin(work, batched: &decoder.begunWork)
+                }
+                try await archive.check(entries[item], with: &decoder, within: modelBudget, &part)
+                return .intact
+            }
             if work >= DecodingShares.leastByteCount {
                 var part = shares.begin(work, on: resources, atMost: decoders)
                 if part.lanes > 1, try await archive.checkInLanes(entries[item], &part, on: resources, readsWhole: readsWhole, onSplit: onSplit) { return .intact }

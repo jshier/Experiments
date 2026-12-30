@@ -1178,6 +1178,17 @@ final class ScriptedExpander: ArchiveExpander {
         /// Whether cancelled expansions wait for ``releaseCancelled(_:)`` before they end.
         var holdsCancelled = false
         var released: [UUID: ExpansionOutcome] = [:]
+        var destinations: [UUID: ExpansionDestination] = [:]
+        var discarded: [UUID] = []
+        var moveFailure: PromiseFailure?
+        var moves: [Move] = []
+    }
+
+    /// An item moved out of what an expansion staged.
+    struct Move: Equatable {
+        var path: String?
+        var id: UUID
+        var destination: URL
     }
 
     private let script = Watched(Script())
@@ -1204,9 +1215,46 @@ final class ScriptedExpander: ArchiveExpander {
         script.update { $0.released[id] = outcome }
     }
 
-    func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection?) async -> ExpansionOutcome {
+    /// Where each expansion was to go.
+    var destinations: [UUID: ExpansionDestination] { script.read { $0.destinations } }
+
+    /// The expansions whose staged files were given up, in order.
+    var discarded: [UUID] { script.read { $0.discarded } }
+
+    var moves: [Move] { script.read { $0.moves } }
+
+    func failMoves(with failure: PromiseFailure) {
+        script.update { $0.moveFailure = failure }
+    }
+
+    func move(_ path: String?, stagedBy id: UUID, to destination: URL) async throws(PromiseFailure) {
+        let failure = script.update {
+            $0.moves.append(Move(path: path, id: id, destination: destination))
+            return $0.moveFailure
+        }
+        if let failure { throw failure }
+    }
+
+    func discard(_ id: UUID) async {
+        script.update { $0.discarded.append(id) }
+    }
+
+    func waitForMoves(_ count: Int) async -> Bool {
+        await script.until { $0.moves.count >= count }
+        return true
+    }
+
+    func waitForDiscard(of id: UUID) async -> Bool {
+        await script.until { $0.discarded.contains(id) }
+        return true
+    }
+
+    func expand(
+        _ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection?, to destination: ExpansionDestination
+    ) async -> ExpansionOutcome {
         let (outcomes, continuation) = AsyncStream<ExpansionOutcome>.makeStream()
         script.update {
+            $0.destinations[id] = destination
             $0.selections[archive, default: []].append(selection)
             $0.credentials[archive, default: []].append(credentials)
             $0.started[archive, default: 0] += 1

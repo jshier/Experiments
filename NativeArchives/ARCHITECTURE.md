@@ -210,8 +210,8 @@ snake-case code an earlier version, and its tests are among the others'.)
   every client, so those two read their options with BytesCommandLine. package-benchmark asks for the default too: measure launches with the tools' own builds.
 - **A SwiftPM mirror sends every request for apple/swift-argument-parser to the fork**, package-benchmark's included. Two
   locations for one package are a warning SwiftPM says will be an error, by path or by URL; a mirror leaves one. `Package.swift`
-  asks for the branch `combined`, so without the mirror nothing resolves (upstream has no such branch). On a new clone, here, in swurl, swing,
-  and swerf, and in all four's `Benchmarks`:
+  asks for the branch `combined`, so without the mirror nothing resolves (upstream has no such branch). On a new clone, in every package that
+  `Tools/doctor` names (`packages` rows: here, swurl, swing, swerf, Fuzzing, some `Benchmarks` and comparisons; `Writeups/Moving-Macs-2026-12-30.md` does all in one loop):
   `swift package config set-mirror --original URL --mirror ~/Code/swift-argument-parser`, once for
   `https://github.com/apple/swift-argument-parser` and once for the same with `.git` (`.swiftpm/` isn't checked in). The app's is
   `Unwrap.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/configuration/mirrors.json`.

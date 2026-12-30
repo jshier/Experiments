@@ -130,7 +130,7 @@ private struct ReferenceCarrylessDecoder {
     static let smallPPMdSize = 929
 
     /// Decodes up to `limit` symbols of `stream` with a fresh model; nil when the range decoder can't start.
-    /// The status is the run status's name: each coder's model has its own `RunStatus` type. The model's entry
+    /// The status is the run status's name: one function drives each coder's model. The model's entry
     /// points are concrete per coder (no generic `package` ones), hence a branch each.
     static func decode(
         _ stream: [UInt8], carryless: Bool, order: Int, memory: UInt32, limit: Int
@@ -349,6 +349,13 @@ private struct ReferenceCarrylessDecoder {
             _ = try room.withOutputRawSpan { span throws(BytesError) in try decoder.decompress(stream.span.bytes, into: &span) }
         }
         decoder.reset()
+        #expect(throws: BytesError.invalidValue) {
+            _ = try room.withOutputRawSpan { span throws(BytesError) in try decoder.decompress(stream.span.bytes, into: &span) }
+        }
+        // After a stream that failed too: the failure goes with the memory.
+        try decoder.reset(Self.parameters, decodedSize: data.count)
+        #expect(Self.decode(stream[..<200], with: &decoder) == .failure(.insufficientData))
+        decoder.releaseMemory()
         #expect(throws: BytesError.invalidValue) {
             _ = try room.withOutputRawSpan { span throws(BytesError) in try decoder.decompress(stream.span.bytes, into: &span) }
         }

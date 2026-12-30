@@ -7,6 +7,20 @@ and `aea-2` (both decoders, the synthetic archive and Xcode's: `NATIVEAEA_ARCHIV
 synthetic archive is `Tools/test-data fetch nativeaea-synthetic`. The 2026-11-19 section compares these numbers with an
 M1 Max's (baseline `m1max`).
 
+## 2026-12-30: fewer segments waiting (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, quiet)
+
+`unwrap test` of Xcode 27.3 beta 2, medians of two series of 5 or 7 runs in turn (both where there are two numbers), by the segments that may be decoded ahead of the one the reader waits for. The largest of the next ones are claimed first since 2026-12-29. Memory is the footprint: the mapped archive doesn't count.
+
+| Segments ahead | `.aea` | `.xip` |
+|---:|---:|---:|
+| 10 (1 a decoder) | 7.12, 7.09 s, 358 MB | 6.13, 6.05 s, 362 MB |
+| 16 (15 for the `.xip`) | 7.06 s, 459 MB | 5.93 s, 446 MB |
+| **20 (2 a decoder, the default now)** | 6.96, 6.94 s, 526 MB | 5.98, 5.91 s, 530 MB |
+| 30 (3 a decoder, the default until now) | 6.93, 6.95 s, 694 MB | 5.95 s, 698 MB |
+| 30, claimed in order (before 2026-12-29) | 7.10 s, 694 MB | 5.97 s, 770 MB |
+
+Runs of one setting differ by up to 3%. So: 2 a decoder, a quarter less memory in the same time. On 32 cores only a simulation says so (64 in the new order as good as 96 in the old one): to be measured on the M3 Ultra. Extracting the `.aea`: 23.2 s and 599 MB; `aa extract` 47.4 s and 497 MB.
+
 ## 2026-12-29: a large XAR member, a gzip, and packages' payloads on several cores (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5 to 20)
 
 `.gz`, `.tar.gz`, `.cpgz`, `.deb` and packages' payloads get it through `ParallelStreamSource.make`: `unwrap test` of 212 MB as `.tar.gz` 0.237 → 0.108 s, `.deb` 0.230 → 0.087 s. A XAR member of 4 MB and more goes through `XARLanes`: `test` 0.338 → 0.139 s, `extract` 0.384 → 0.184 s, with the

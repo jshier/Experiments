@@ -28,7 +28,7 @@ public struct AEAReadOptions: Sendable {
     public var decodeThreads: Int?
     /// The decoded segments a reader that writes nothing holds beyond one per decoder, for each decoder, when
     /// ``extraBuffers`` is `nil` (``resolvedExtraBuffers(held:decoders:)``).
-    public var extraBuffersPerDecoder = 3
+    public var extraBuffersPerDecoder = 2
 
     /// ``decodeThreads``, or as many as keep busy decoding `format` (`nil`: stored) into `output` on ``resources``: all
     /// the cores with nothing written; as many as the writes take in otherwise (LZFSE 11 and LZMA every one of an M3
@@ -52,18 +52,16 @@ public struct AEAReadOptions: Sendable {
     public var extraBuffers: Int?
 
     /// ``extraBuffers``, or one chosen by the reader when it's `nil`: 8 for an extraction (writers holding `held`
-    /// buffers), three times the `decoders` for a reader that writes nothing (verifying, listing, decrypting to a file),
+    /// buffers), twice the `decoders` for a reader that writes nothing (verifying, listing, decrypting to a file),
     /// within its budget (``resolvedBufferBudget(held:)``). Segments are consumed in order, and one several times slower
     /// than the rest (LZMA's time per byte varies 4x with content) keeps every buffer decoded after it: a short window
-    /// stops each decoder that finishes ahead. Twice the decoders took verifying Xcode 27.3 beta 2's `.aea` from 2.60 to
-    /// 2.04 s and Xcode 27.2's `.xip` from 2.03 to 1.64 s on 32 cores, for 0.85 GB more; four times left no decoder
-    /// waiting for a buffer behind the first, slowest segments (NativeAEA/RESULTS.md, 2026-12-05). Three times matched
-    /// four for 0.5 GiB less: listing and verifying Xcode 27.3 RC's `.aea` (1.89 and 1.87 s against 1.89 and 1.86),
-    /// verifying Xcode 27.2's and 27.3 RC's `.xip` (1.57 and 1.59 s against 1.59 and 1.59), on 32 cores; twice was 2–3%
-    /// slower (2026-12-19). An extraction is bound by the file system: there the deeper window changed nothing but the
+    /// stops each decoder that finishes ahead. Since the largest of the next segments are claimed first (2026-12-29), twice the
+    /// decoders are as many as help: verifying Xcode 27.3 beta 2's `.aea` on 10 cores took 6.94 s with 20 and 6.95 with 30 (526 and
+    /// 694 MB), 7.06 with 16, and its `.xip` 5.98 and 5.95 s. (In order it took three times, and four before that: NativeAEA/RESULTS.md,
+    /// 2026-12-05, 2026-12-19.) An extraction is bound by the file system: there the deeper window changed nothing but the
     /// memory.
     package func resolvedExtraBuffers(held: Int, decoders: Int) -> Int {
-        // Clamped: `decodeThreads` is the caller's, and three times `Int.max` traps (a window past 12,288 segments is no
+        // Clamped: `decodeThreads` is the caller's, and twice `Int.max` traps (a window past 8,192 segments is no
         // deeper in practice: the budget bounds it).
         extraBuffers ?? (held > 0 ? 8 : extraBuffersPerDecoder * min(max(1, decoders), 1 << 12))
     }

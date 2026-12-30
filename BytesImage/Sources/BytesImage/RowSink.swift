@@ -20,6 +20,12 @@ extension PNGDecoder {
         private let format: PixelFormat
         private let output: UnsafeMutableRawPointer
         private let outputStride: Int
+        /// Where the file's pixels go, and whether a row of them stays a row in its order.
+        private let placement: Placement
+        private let isInOrder: Bool
+        /// Whether rows become columns, and how many of them wait for that in the band.
+        private let isTurned: Bool
+        private var bandCount = 0
         private let pixelByteCount: Int
         private let passes: InlineArray<7, Pass>
         private var index = -1
@@ -38,7 +44,7 @@ extension PNGDecoder {
         @unsafe
         init(
             _ info: PNGInfo, _ layout: Layout, _ rows: RawStorage, _ conversion: PixelConversion, _ table: UnsafeMutablePointer<UInt32>, _ format: PixelFormat,
-            to output: UnsafeMutableRawPointer, stride outputStride: Int
+            to output: UnsafeMutableRawPointer, stride outputStride: Int, orientation: Orientation
         ) {
             self.info = info
             self.layout = layout
@@ -49,6 +55,9 @@ extension PNGDecoder {
             unsafe self.output = output
             self.outputStride = outputStride
             pixelByteCount = max(info.bitsPerPixel &>> 3, 1)
+            placement = Placement(info, orientation, pixelByteCount: conversion.pixelByteCount, stride: outputStride)
+            isInOrder = orientation == .up || orientation == .downMirrored
+            isTurned = orientation.isQuarterTurn
             passes = Pass.all(of: info)
             if info.isInterlaced, format == .native, info.bitsPerPixel < 8 {
                 // The passes fill in pixels; what's left of a row's last byte is zeros.
@@ -85,7 +94,7 @@ extension PNGDecoder {
             guard index < 7 else { return }
             pass = passes[index]
             rowByteCount = PNGInfo.packedByteCount(pass.width, info.bitsPerPixel)
-            isWholePass = pass.dx == 1 && (!info.isInterlaced || format != .native || info.bitsPerPixel >= 8)
+            isWholePass = isInOrder && pass.dx == 1 && (!info.isInterlaced || format != .native || info.bitsPerPixel >= 8)
             y = 0
             // Above the first row there are zeros.
             // Unsafe: an address in the storage. Safe: a row of the layout's, with its lead and slack.
@@ -104,12 +113,12 @@ extension PNGDecoder {
         mutating func take(_ filtered: UnsafeRawPointer, _ count: Int) throws(BytesError) {
             let first = try unsafe unfilter(filtered, count)
             // (All in locals: `self` is in memory, and read again for each row.)
-            let width = pass.width
+            let (width, conversion) = (pass.width, conversion)
             let (indexes, pixels, table) = unsafe (rows.pointer(layout.indexes), rows.pointer(layout.pixels), table)
-            let rowStride = pass.dy &* outputStride
+            let rowStride = pass.dy &* placement.row
             // Unsafe: addresses in the storage and the output. Safe: the rows are there with their slack, `indexes`, `pixels`, and `line` have room for a row
             // and a register's overrun; the output has room for row `y` (the initializer's rule), of which exactly the pixels are written.
-            var start = unsafe output + pass.y &* outputStride + y &* rowStride
+            var start = unsafe output + placement.origin + pass.y &* placement.row + y &* rowStride
             var from = unsafe first.address
             if isWholePass {
                 for _ in 0..<count {
@@ -117,6 +126,8 @@ extension PNGDecoder {
                     unsafe from += first.stride
                     unsafe start += rowStride
                 }
+            } else if !isInOrder {
+                unsafe takeTurned(from, stride: first.stride, count, table: table, indexes: indexes, pixels: pixels)
             } else {
                 let line = unsafe rows.pointer(layout.line)
                 let bitsPerPixel = format == .native ? info.bitsPerPixel : conversion.pixelByteCount &* 8
@@ -129,6 +140,47 @@ extension PNGDecoder {
             }
             y &+= count
             if y == pass.height { beginPass() }
+        }
+
+        /// Converts rows whose pixels go elsewhere than one after the other: to `line` and from there to their places; or, those that become columns, to a band of rows, which is turned when it's full.
+        ///
+        /// Unsafe as ``take(_:_:)``: `source` has `count` rows, `stride` bytes apart.
+        @inline(never)
+        private mutating func takeTurned(
+            _ source: UnsafeRawPointer, stride: Int, _ count: Int, table: UnsafePointer<UInt32>, indexes: UnsafeMutableRawPointer, pixels: UnsafeMutableRawPointer
+        ) {
+            // Unsafe: addresses in the storage and the output. Safe: `line` has room for a row and a register's overrun, and the band for `bandRowCount` of them; the placement has each pixel at
+            // a place of its own in the output, which has room for all.
+            let size = conversion.pixelByteCount
+            for row in 0..<count {
+                let from = unsafe source + row &* stride
+                let place = placement.origin &+ (pass.y &+ (y &+ row) &* pass.dy) &* placement.row &+ pass.x &* placement.column
+                if isTurned, !info.isInterlaced {
+                    unsafe conversion.convert(from, to: rows.pointer(layout.band &+ bandCount &* layout.bandStride), width: pass.width, table: table, indexes: indexes, pixels: pixels)
+                    bandCount &+= 1
+                    if bandCount == Layout.bandRowCount || y &+ row &+ 1 == pass.height { turnBand(end: y &+ row &+ 1) }
+                } else {
+                    let line = unsafe rows.pointer(layout.line)
+                    unsafe conversion.convert(from, to: line, width: pass.width, table: table, indexes: indexes, pixels: pixels)
+                    unsafe Placement.scatter(line, to: output + place, count: pass.width, size: size, step: pass.dx &* placement.column)
+                }
+            }
+        }
+
+        /// Writes the band's rows, the last of which is the one before `end`, as columns.
+        private mutating func turnBand(end: Int) {
+            guard bandCount > 0 else { return }
+            // Unsafe and safe as `takeTurned` says.
+            unsafe placement.transpose(
+                rows.pointer(layout.band), stride: layout.bandStride, to: output + placement.origin + (end &- bandCount) &* placement.row, width: info.width, rows: bandCount,
+                size: conversion.pixelByteCount
+            )
+            bandCount = 0
+        }
+
+        /// Writes what waits, if the image ends before its last row.
+        mutating func finish() {
+            if bandCount > 0 { turnBand(end: y) }
         }
 
         /// Unfilters the next `count` rows, at most a group.

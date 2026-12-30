@@ -90,3 +90,98 @@ One photo of 1200 × 1200 to a file of its pixels, ten rounds, the least of each
 | sips (a BMP) | 37 ms | 300 M | 103 M | 9.1 MB |
 | ffmpeg | 64 ms | 613 M | 191 M | 18.3 MB |
 | vips | 91 ms | 961 M | 279 M | 13.4 MB |
+
+## Colors of another space (2026-12-29)
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4; other work ran beside it, so cycles say more than times. `./compare color`: RGBA from one of macOS' ICC profiles to another, relative to white, to 8 bits, one thread. BytesImage's is a decoding into the target's space
+less one without. skcms is of 2026 (revision 72cb7cc), lcms2 brew's 2.20.
+
+- **BytesImage is the fastest in all fifteen rows, and never more than a step off** the exact colors (lcms2 in doubles without its shortcuts): on photos 1.2 times vImage, 6 times skcms, 8 times lcms2, 26 times ColorSync; of 16 bits 4.8 times vImage and 3.6 times skcms.
+- Where pixels repeat, as on web pages, they aren't converted again: 2,600 million a second.
+- **ColorSync's own colors aren't a yardstick**: up to 63% of its samples are a step off (never more in these rows). With the BT.709 and BT.2020 profiles that come with macOS both it and vImage are 26 to 94 steps from what the profiles' curves say, with DCI P3's 12 to 20; skcms, lcms2, and BytesImage agree there.
+- **Profiles whose colors are in a table** (scanners', printers'; made ones, on noise): BytesImage 23 to 37 million pixels a second, lcms2 37 to 38, skcms 25 to 31, ColorSync 11 to 14, **vImage 140 to 220**. That's the one kind where others are faster. vImage and ColorSync are 2 to 25 steps off
+  there (1 for BytesImage, 1 to 2 for lcms2, 1 to 68 for skcms).
+
+Millions of pixels a second, cycles a pixel, the largest difference in steps of 8 bits, and the share of samples that differ:
+
+| | BytesImage | skcms | lcms2 | ColorSync | vImage |
+|---|---:|---:|---:|---:|---:|
+| Display P3 to sRGB, photo.rgba | 676, 4.7, 1, 0.6% | 104, 29.3, 1, 9.1% | 87, 34.8, 1, 1.5% | 25, 123.3, 1, 44.9% | 551, 5.7, 1, 5.9% |
+| Display P3 to sRGB, drawing.rgba | 922, 3.4, 1, 0.4% | 107, 29.3, 1, 4.2% | 88, 35.2, 1, 0.9% | 35, 87.5, 1, 23.4% | 546, 5.7, 1, 3.7% |
+| Display P3 to sRGB, page.rgba | 2621, 1.2, 1, 0.0% | 104, 29.3, 1, 0.3% | 87, 35.1, 1, 0.1% | 83, 37.0, 1, 18.7% | 536, 5.7, 1, 0.1% |
+| Display P3 to sRGB, random.rgba | 635, 4.8, 1, 1.1% | 104, 29.3, 1, 4.9% | 88, 35.2, 1, 0.9% | 24, 124.9, 1, 39.7% | 537, 5.7, 1, 3.8% |
+| Display P3 to sRGB, photo.rgba16 | 384, 8.2, 1, 1.1% | 106, 29.6, 1, 10.6% | 43, 72.3, 12, 4.7% | 25, 119.4, 1, 46.2% | 78, 39.5, 1, 1.2% |
+| AdobeRGB1998 to Display P3, photo.rgba | 663, 4.7, 1, 0.3% | 119, 26.4, 1, 0.4% | 88, 35.0, 1, 1.6% | 25, 122.3, 1, 49.9% | 538, 5.7, 1, 6.6% |
+| AdobeRGB1998 to Display P3, drawing.rgba | 918, 3.4, 1, 0.2% | 117, 26.3, 1, 0.2% | 87, 35.3, 1, 1.3% | 34, 88.5, 1, 29.8% | 554, 5.7, 1, 5.6% |
+| AdobeRGB1998 to Display P3, page.rgba | 2668, 1.2, 1, 0.0% | 116, 26.3, 1, 0.1% | 87, 35.3, 1, 58.1% | 83, 36.8, 1, 62.8% | 539, 5.7, 1, 0.3% |
+| AdobeRGB1998 to Display P3, random.rgba | 639, 4.8, 1, 0.2% | 116, 26.6, 1, 0.5% | 87, 35.4, 1, 1.0% | 26, 120.5, 1, 47.5% | 542, 5.7, 1, 4.5% |
+| AdobeRGB1998 to Display P3, photo.rgba16 | 380, 8.2, 1, 0.4% | 117, 26.8, 1, 0.5% | 43, 73.2, 10, 3.1% | 26, 117.9, 1, 52.9% | 80, 39.6, 1, 2.2% |
+| sRGB to Display P3, photo.rgba | 665, 4.8, 1, 0.7% | 108, 28.6, 1, 0.7% | 88, 35.0, 1, 1.2% | 25, 124.0, 1, 50.1% | 552, 5.8, 1, 4.8% |
+| sRGB to Display P3, drawing.rgba | 926, 3.5, 1, 0.5% | 110, 28.8, 1, 0.4% | 90, 35.3, 1, 1.0% | 35, 88.8, 1, 27.7% | 542, 5.7, 1, 4.3% |
+| sRGB to Display P3, page.rgba | 2657, 1.2, 1, 0.0% | 110, 28.4, 1, 0.1% | 89, 34.9, 1, 0.1% | 84, 36.8, 1, 28.0% | 552, 5.7, 1, 0.3% |
+| sRGB to Display P3, random.rgba | 654, 4.8, 1, 1.1% | 109, 28.7, 1, 0.9% | 88, 35.6, 1, 0.9% | 25, 123.8, 1, 50.3% | 554, 5.7, 1, 4.0% |
+| sRGB to Display P3, photo.rgba16 | 375, 8.2, 1, 1.0% | 106, 28.6, 1, 0.8% | 42, 72.3, 1, 1.3% | 26, 119.1, 1, 50.2% | 77, 39.9, 1, 1.0% |
+
+## The fastest PNG encoder (2026-12-30)
+
+Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4. `./compare encode`: two images of each of the suite's 13 kinds as 8-bit RGB or RGBA, 190 MB of pixels, each file decoded again and compared. Measured on a quiet machine.
+
+- **Nobody makes files as small any faster**, on one thread or eight: for each other encoder there's a setting here with files at most as large in less time and fewer cycles. That takes reductions for lodepng's drawings (it makes palettes too); `png`'s Balanced (14.83%, 69 MB/s) is met by level 8 (14.70%, 79 MB/s).
+- `.fastest` makes 17.1% at 2.3 GB/s on one thread, 1.4 times `png`'s fdeflate at its fastest (19.8%) and 2.3 times fpng (19.5%). On drawings `png` is faster still (4.4 GB/s against 3.9), with files a quarter larger.
+- Level 1 is 3.6 times libpng's with files 6% smaller; level 6 is 4 times libpng's, 1.1 times zune-png's (whose files are 0.2% larger).
+- Eight threads: 14.4 GB/s for `.fastest`, 6.2 times one thread's; level 6 has 6.0 times one thread's and 4.0 times mtpng's.
+- fpng's fast paths are x86's; here its portable code runs. zenpng is AGPL: its encoder isn't measured. ImageIO chooses its own filters and level, and makes an image object first.
+
+One thread:
+
+| | size, % of the pixels' bytes | MB/s | cycles a byte | instructions a byte | photos: size, MB/s | screenshots: size, MB/s | drawings: size, MB/s | textures: size, MB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **BytesImage 6, reduced** | 14.44 | 196 | 16.41 | 57.62 | 59.6, 61 | 7.4, 316 | 2.3, 560 | 24.0, 98 |
+| BytesImage 8 | 14.70 | 79 | 40.53 | 124.96 | 59.4, 37 | 7.7, 102 | 2.9, 225 | 24.0, 33 |
+| BytesImage 9 | 14.70 | 57 | 55.44 | 176.52 | 59.4, 34 | 7.7, 66 | 2.9, 168 | 24.0, 25 |
+| zune-png, high | 14.72 | 51 | 62.65 | 230.14 | 59.4, 28 | 7.7, 62 | 2.9, 159 | 24.0, 21 |
+| png, high | 14.77 | 28 | 114.06 | 271.99 | 59.4, 14 | 7.7, 34 | 2.9, 130 | 24.3, 13 |
+| png, balanced | 14.83 | 69 | 46.54 | 123.26 | 59.7, 22 | 7.7, 109 | 2.9, 272 | 24.6, 30 |
+| BytesImage 7 | 14.84 | 133 | 24.16 | 80.50 | 59.5, 51 | 7.8, 188 | 2.9, 334 | 24.3, 62 |
+| lodepng | 15.04 | 63 | 50.89 | 225.46 | 61.1, 26 | 7.8, 86 | 2.5, 91 | 25.5, 34 |
+| BytesImage 6 | 15.11 | 171 | 18.82 | 68.56 | 59.6, 61 | 8.1, 248 | 3.0, 371 | 24.6, 93 |
+| zune-png, balanced | 15.14 | 150 | 21.51 | 76.47 | 59.6, 50 | 8.2, 229 | 2.9, 372 | 24.6, 76 |
+| mtpng | 15.19 | 50 | 64.69 | 134.13 | 60.1, 13 | 8.1, 95 | 3.0, 170 | 24.9, 22 |
+| libpng 6 | 15.21 | 42 | 76.47 | 194.43 | 60.2, 13 | 8.2, 70 | 3.0, 102 | 24.9, 21 |
+| libspng 6 | 15.21 | 28 | 115.64 | 376.09 | 60.2, 11 | 8.2, 37 | 3.0, 46 | 24.9, 17 |
+| **BytesImage 4** | 15.57 | 234 | 13.76 | 56.21 | 60.5, 84 | 8.6, 330 | 3.1, 480 | 25.4, 151 |
+| **BytesImage 2** | 15.76 | 257 | 12.50 | 54.29 | 60.7, 95 | 8.7, 350 | 3.1, 495 | 25.8, 188 |
+| **BytesImage 1** | 15.84 | 424 | 7.59 | 28.89 | 61.3, 169 | 8.7, 557 | 3.1, 750 | 26.1, 312 |
+| **BytesImage fast, reduced** | 16.18 | 1809 | 1.78 | 8.42 | 64.1, 1279 | 8.7, 1999 | 2.6, 1671 | 27.7, 1510 |
+| BytesImage fast | 16.80 | 1744 | 1.85 | 8.25 | 64.1, 1276 | 9.3, 1814 | 3.4, 2534 | 28.7, 1508 |
+| mtpng, fast | 16.81 | 206 | 15.86 | 49.69 | 61.8, 71 | 9.8, 292 | 3.7, 434 | 27.7, 142 |
+| ImageIO | 16.83 | 188 | 17.15 | 65.79 | 61.8, 50 | 9.8, 326 | 3.7, 504 | 27.7, 158 |
+| libpng 1 | 16.84 | 118 | 27.36 | 109.87 | 61.9, 58 | 9.8, 142 | 3.7, 159 | 27.8, 91 |
+| libspng 1 | 16.84 | 48 | 66.49 | 291.54 | 61.9, 35 | 9.8, 51 | 3.7, 55 | 27.8, 44 |
+| **BytesImage fastest** | 17.13 | 2329 | 1.39 | 6.01 | 65.5, 1546 | 9.5, 2464 | 3.6, 3888 | 28.8, 1950 |
+| zune-png, fast | 17.15 | 446 | 7.23 | 25.14 | 62.6, 166 | 10.1, 609 | 3.9, 1251 | 26.8, 259 |
+| zune-png, fastest | 17.34 | 554 | 5.81 | 18.15 | 63.7, 214 | 10.1, 745 | 4.0, 1882 | 27.8, 289 |
+| png, fast | 17.89 | 993 | 3.20 | 12.77 | 69.0, 575 | 9.9, 1111 | 3.6, 1521 | 29.6, 773 |
+| fpng, slower | 18.33 | 872 | 3.70 | 14.04 | 68.1, 418 | 10.5, 1054 | 3.8, 1578 | 31.0, 570 |
+| fpng | 19.53 | 1006 | 3.21 | 12.20 | 72.1, 465 | 11.2, 1227 | 4.1, 1722 | 33.5, 729 |
+| png, fastest | 19.83 | 1709 | 1.86 | 5.76 | 72.6, 795 | 11.5, 2040 | 4.5, 4364 | 33.1, 1150 |
+
+Eight threads:
+
+| | size, % of the pixels' bytes | MB/s | cycles a byte | instructions a byte | photos: size, MB/s | screenshots: size, MB/s | drawings: size, MB/s | textures: size, MB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **BytesImage 6, reduced, 8 threads** | 14.44 | 1081 | 16.50 | 57.63 | 59.6, 344 | 7.4, 2018 | 2.3, 1393 | 24.0, 399 |
+| BytesImage 8, 8 threads | 14.70 | 462 | 40.70 | 124.97 | 59.4, 199 | 7.7, 734 | 2.9, 887 | 24.0, 120 |
+| BytesImage 9, 8 threads | 14.70 | 342 | 55.61 | 176.53 | 59.4, 178 | 7.7, 493 | 2.9, 670 | 24.0, 87 |
+| BytesImage 7, 8 threads | 14.84 | 785 | 24.27 | 80.51 | 59.5, 280 | 7.8, 1358 | 2.9, 1375 | 24.3, 237 |
+| BytesImage 6, 8 threads | 15.11 | 1025 | 18.94 | 68.57 | 59.6, 343 | 8.1, 1791 | 3.0, 1597 | 24.6, 366 |
+| mtpng, 8 threads | 15.19 | 259 | 65.40 | 134.39 | 60.1, 67 | 8.1, 603 | 3.0, 543 | 24.9, 89 |
+| **BytesImage 4, 8 threads** | 15.57 | 1409 | 13.88 | 56.22 | 60.5, 459 | 8.6, 2353 | 3.1, 2143 | 25.4, 641 |
+| **BytesImage 2, 8 threads** | 15.76 | 1570 | 12.64 | 54.31 | 60.7, 529 | 8.7, 2529 | 3.1, 2273 | 25.8, 754 |
+| **BytesImage 1, 8 threads** | 15.84 | 2596 | 7.71 | 28.90 | 61.3, 935 | 8.7, 3966 | 3.1, 3499 | 26.1, 1312 |
+| **BytesImage fast, reduced, 8 threads** | 16.18 | 6977 | 1.81 | 8.42 | 64.1, 6905 | 8.7, 8484 | 2.6, 3139 | 27.7, 4622 |
+| **BytesImage fast, 8 threads** | 16.80 | 10870 | 1.88 | 8.25 | 64.1, 6740 | 9.3, 13078 | 3.4, 12092 | 28.7, 5223 |
+| mtpng, fast, 8 threads | 16.81 | 843 | 16.51 | 49.98 | 61.8, 263 | 9.8, 1390 | 3.7, 1601 | 27.7, 432 |
+| **BytesImage fastest, 8 threads** | 17.13 | 14424 | 1.42 | 6.02 | 65.5, 8125 | 9.5, 17789 | 3.6, 16908 | 28.8, 7056 |
+
+Bold: nobody makes files as small any faster.

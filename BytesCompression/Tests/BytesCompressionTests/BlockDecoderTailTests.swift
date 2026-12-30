@@ -7,11 +7,12 @@ import BytesTestSupport
 import Synchronization
 import Testing
 
-// An indexed stream's last blocks are claimed largest stored first (2026-12-05: in index order, the slowest of
-// Xcode's `.aea` segments finished alone, 4.5 s of 32 decoders' time). The hazards: the slots, by index, must hold
-// blocks published out of order; a decoder past a failing block must go on claiming in the tail, where a later claim
+// An indexed stream's blocks are claimed largest stored first near the front (its last ones since 2026-12-05: in index
+// order, the slowest of Xcode's `.aea` segments finished alone, 4.5 s of 32 decoders' time; all since 2026-12-29: fewer
+// buffers for the same speed). The hazards: the slots, by index, must hold
+// blocks published out of order; the block the consumer waits for must find a buffer; a decoder past a failing block must go on claiming, since a later claim
 // can be a lower block (or the consumer waits forever for it, and the lowest failing block isn't the one reported);
-// and a stop mid-tail must still release every buffer.
+// and a stop must still release every buffer.
 
 @Suite struct BlockDecoderTailTests {
     /// 30 blocks of 10,000 bytes, each text then random bytes in its own proportion (so their stored sizes rise and fall
@@ -24,23 +25,54 @@ import Testing
 
     static let stream = Result { try BlockDecoderTests.indexedStream(blockSize: 10_000, of: data) }
 
-    /// The order the engine claims `blocks` in when its tail is `tail` long: in order, then the last `tail` compressed
-    /// blocks largest stored first, then the stored ones, by index among equals.
+    /// The order the engine claims `blocks` in when decoding holds `tail` of them: each time the largest stored (the first
+    /// among equals, stored ones last) of those near the first unclaimed one, unless enough later ones went before that one: half of
+    /// what decoding holds, all but one of it for the last `tail` claims.
     static func claimOrder(_ blocks: [BlockJob], tail: Int) -> [Int] {
-        let count = min(tail, blocks.count)
-        guard count > 1 else { return Array(blocks.indices) }
-        let start = blocks.count - count
-        let last = blocks[start...].sorted { first, second in
-            let (a, b) = (first.isStored ? 0 : first.storedSize, second.isStored ? 0 : second.storedSize)
-            return a != b ? a > b : first.index < second.index
+        guard tail > 1 else { return Array(blocks.indices) }
+        var left = Array(blocks.indices)
+        var order: [Int] = []
+        while let first = left.first {
+            let isTail = left.count <= tail
+            let overtaken = order.count(where: { $0 > first })
+            let near = left.filter { $0 <= first + (isTail ? tail - 1 : tail / 2) }
+            let next = overtaken >= (isTail ? tail - 1 : tail / 2) ? first : near.max { first, second in
+                let (a, b) = (blocks[first].isStored ? 0 : blocks[first].storedSize, blocks[second].isStored ? 0 : blocks[second].storedSize)
+                return a != b ? a < b : first > second
+            }!
+            order.append(next)
+            left.removeAll { $0 == next }
         }
-        return Array(0..<start) + last.map(\.index)
+        return order
     }
 
-    /// One decoder claims, decodes, and verifies each block in turn, so the stage sees the claim order: the last
-    /// `1 + extraBuffers` blocks (all decoding holds) largest first. The data still comes out in order.
+    /// Whatever the blocks' sizes and however many decoding holds: every block is claimed once, and before any block fewer later ones than decoding holds, or
+    /// the consumer could wait for one that finds no buffer.
+    @Test func noBlockIsOvertakenByMoreThanDecodingHolds() {
+        var generator = SplitMix64(seed: 29)
+        for round in 0..<300 {
+            let count = Int.random(in: 1...120, using: &generator), reach = Int.random(in: 2...(round % 3 == 0 ? 140 : 12), using: &generator)
+            let blocks = (0..<count).map { index in
+                // Few sizes, so that many are equal; some rising to the end, the worst case for the lowest ones.
+                let size = round % 5 == 0 ? index + 1 : Int.random(in: 1...6, using: &generator)
+                return BlockJob(index: index, rawOffset: 0, rawSize: size == 6 ? 6 : 1_000, storedSize: size, fileOffset: 0)
+            }
+            let stage = MemoryStage(bytes: [], blocks: blocks)
+            let order = ParallelBlockDecoder<MemoryStage>.largestFirst(0..<count, reach: reach, stage: stage) { stage, index in stage.block(index) }
+            #expect(order == Self.claimOrder(blocks, tail: reach))
+            #expect(order.sorted() == Array(0..<count))
+            var claimed = Set<Int>()
+            for block in order {
+                #expect(claimed.count(where: { $0 > block }) < reach)
+                #expect(block < (0..<count).first { !claimed.contains($0) }! + reach)
+                claimed.insert(block)
+            }
+        }
+    }
+
+    /// One decoder claims, decodes, and verifies each block in turn, so the stage sees the claim order. The data still comes out in order.
     @Test(arguments: [1, 3, 6])
-    func tailIsClaimedLargestFirst(extraBuffers: Int) async throws {
+    func largestAreClaimedFirst(extraBuffers: Int) async throws {
         let (plain, raw) = try Self.stream.get()
         var stage = plain
         let order = BlockOrder()
@@ -52,14 +84,14 @@ import Testing
         #expect(try await drain(source) == raw)
         #expect(source.pool.buffersInUse == 0)
         let expected = Self.claimOrder(stage.blocks, tail: 1 + extraBuffers)
-        #expect(expected != Array(stage.blocks.indices), "the tail's order is the index order: the test proves nothing")
+        #expect(expected != Array(stage.blocks.indices), "the order is the index order: the test proves nothing")
         #expect(order.blocks.withLock { $0 } == expected)
     }
 
-    /// A `pbz` file's blocks are described from their headers up front, so its tail is claimed largest first too (one
+    /// A `pbz` file's blocks are described from their headers up front, so they are claimed largest first too (one
     /// decoder: the stage sees the claim order); past ``ParallelBlockDecoder/describedBlockLimit`` blocks, a producer
     /// reads the headers as decoders go, in order.
-    @Test func pbzTailIsClaimedLargestFirst() async throws {
+    @Test func largestPBZBlocksAreClaimedFirst() async throws {
         let stream = try pbzStream(Self.data, blockSize: 10_000)
         var stage = MemoryStage(bytes: stream, blocks: [])
         let order = BlockOrder()
@@ -99,7 +131,6 @@ import Testing
             stage: stage, blocks: 0..<stage.blocks.count, format: .deflate(.zlib), blockCapacity: blockSize, decoders: decoders,
             extraBuffers: extraBuffers, scratchCapacity: blockSize + 64
         )
-        let tailStart = stage.blocks.count - min(stage.blocks.count, min(decoders, stage.blocks.count) + extraBuffers)
         let pool = source.pool
         let published = PublishedBlocks()
         source.observer = { if case let .published(block) = $0 { published.record(block) } }
@@ -112,11 +143,9 @@ import Testing
                     joined.append(copying: pool.bytes(block.buffer.index, at: 0, count: block.rawSize))
                     let index = block.index
                     _ = consume block
-                    // Before and in the tail, a lagging consumer: every buffer fills before it takes the next block, so
+                    // A lagging consumer: every buffer fills before it takes the next block, so
                     // the blocks published span as far as they can (a slot per buffer alone is overwritten).
-                    if index >= tailStart - decoders - extraBuffers - 4 {
-                        await published.wait(above: index, count: min(pool.count, blockCount - index - 1))
-                    }
+                    await published.wait(above: index, count: min(pool.count, blockCount - index - 1))
                 }
             } catch {
                 return .failure(error)

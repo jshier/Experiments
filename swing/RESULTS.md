@@ -39,9 +39,31 @@ Libraries loaded by swing: 12, not 17. 50 command lines (help, versions, wrong o
 
 **An output that doesn't block** (another program may have set a shared one so) now waits when it's full: 1,500 replies and the statistics arrive where 1,110 replies did, and do with `/sbin/ping`.
 
+## 2026-12-29: IPv6
+
+**Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 48.80** (other builds were running: counts, not times). `Tools/compare-runs`, interleaved, the fewest of 9 rounds (one packet) and of 5 (1,001), 56 bytes of data, built with `mise run build`'s flags but not stripped:
+
+| M instructions | swing before, IPv4 | swing, IPv4 | swing, `::1` | `ping6 -s 56`, `::1` |
+|---|--:|--:|--:|--:|
+| Launch, one packet, end | 40.5 | 40.7 | 40.4 | **21.0** |
+| `-i 0.002 -c 1001` | 146 | 146 | 142 | **127** |
+| Each packet more, of these | 0.105 | 0.105 | **0.102** | 0.106 |
+
+In memory (`Benchmarks`, 1,000 packets, old and new built the same day), K instructions, no mallocs in any row:
+
+| | IPv4 before | IPv4 | IPv6 |
+|---|--:|--:|--:|
+| 56 bytes | 4,000 | 4,092 | 4,088 |
+| 1,400 bytes | 4,829 | 4,923 | 4,911 |
+| Flood | 1,581 | 1,613 | |
+
+- **An IPv4 packet costs about 90 instructions more of swing's own** (2%, within the gates' 5%, which stay as they were), of the 105,000 with the kernel's: its sender is now an address of either family. (It was 180 until the reading of an answer was inlined into its only caller.)
+- The program grows by 44 KB.
+- **Not run**: anything beyond this machine (`SWING_NETWORK=1` has tests for it: a router's "Time to live exceeded", everybody on the network, a name that has only IPv6 addresses), and anything as root.
+
 ## Gates
 
-`Benchmarks/Thresholds`, for 1,000 packets, each sent and answered in memory: 0 mallocs; 4.0 M instructions for 56 bytes, 4.8 M for 1,400, 1.6 M for a flood.
+`Benchmarks/Thresholds`, for 1,000 packets, each sent and answered in memory: 0 mallocs; 4.0 M instructions for 56 bytes, 4.8 M for 1,400, 1.6 M for a flood; for IPv6 4.1 M and 4.9 M.
 
 ## Checked by hand, 2026-12-25
 

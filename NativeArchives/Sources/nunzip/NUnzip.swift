@@ -26,7 +26,7 @@ struct NUnzip: AsyncParsableCommand {
         processed, and their files are extracted together by one pool of workers. If <archive> doesn't exist, \
         <archive>.zip and <archive>.ZIP are tried.
 
-        Reads stored, deflated, Deflate64, bzip2, LZMA, and xz entries; ZIP64; traditional (ZipCrypto) and \
+        Reads stored, deflated, Deflate64, bzip2, LZMA, PPMd, and xz entries; ZIP64; traditional (ZipCrypto) and \
         WinZip AES encryption; and archives with data before them, such as self-extractors.
 
         Patterns use shell-style wildcards (*, ?, [...]); quote them so your shell doesn't expand them. As in \
@@ -544,6 +544,7 @@ struct NUnzip: AsyncParsableCommand {
             case ZipArchive.Method.deflate64: "Def64"
             case ZipArchive.Method.bzip2: "BZip2"
             case ZipArchive.Method.lzma: "LZMA"
+            case ZipArchive.Method.ppmd: "PPMd"
             case ZipArchive.Method.xz: "XZ"
             default: "Unk:\(entry.method)"
             }

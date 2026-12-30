@@ -21,9 +21,11 @@ final class ArchiveJob: Sendable {
     /// ``ZipExtractionOptions/resources`` and ``ZipExtractionOptions/decoders``.
     let resources: SystemResources
     let decoders: Int?
+    /// What the models of the PPMd entries decoded at once may take, all of the extraction's archives together; `nil` without such entries.
+    let modelBudget: AsyncByteBudget?
 
     init(
-        archive: ZipArchive, entries: [ZipEntry], password: String?, prefix: String, resources: SystemResources, decoders: Int?,
+        archive: ZipArchive, entries: [ZipEntry], password: String?, prefix: String, resources: SystemResources, decoders: Int?, modelBudget: AsyncByteBudget? = nil,
         beforeWrite: (@Sendable (Int) async -> Void)? = nil, onSplit: (@Sendable (UInt64) -> Void)? = nil
     ) {
         self.archive = archive
@@ -34,6 +36,7 @@ final class ArchiveJob: Sendable {
         self.onSplit = onSplit
         self.resources = resources
         self.decoders = decoders
+        self.modelBudget = modelBudget
         readsWhole = entries.count >= archive.entries.count
     }
 }
@@ -145,6 +148,17 @@ struct ZipContentSource: ContentSource {
             }
         }
         defer { decoder.value.endEntry() }
+        // (Its model is made, but the system gives it memory only as it's used.)
+        let modelMemory = decoder.value.modelMemory
+        if modelMemory > 0, let budget = job.modelBudget, await !budget.acquire(bytes: modelMemory) { throw .source(.cancelled) }
+        defer {
+            if modelMemory > 0 {
+                decoder.value.releaseModel()
+                job.modelBudget?.release(modelMemory)
+            }
+        }
+        // (Waiting for memory doesn't end when the task is cancelled.)
+        if modelMemory > 0, Task.isCancelled { throw .source(.cancelled) }
         if entry.method != ZipArchive.Method.stored, entry.uncompressedSize >= overlapThreshold {
             try await writeOverlapped(entry, decoder: decoder, size: size, &part, to: &output)
         } else {

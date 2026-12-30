@@ -4,12 +4,13 @@ BytesImage's decoders against others', on the same images, in one harness. PNG s
 
 ```sh
 ../Tools/test-data fetch image-suite image-decoders    # once: 1.1 GB of images, and the C decoders' sources
-./compare                                              # both forms and whole programs: about a minute and a half once it's built
+./compare                                              # both forms, whole programs, and colors: about two minutes once it's built
 ./compare --no-build rgba                              # one form
+./compare --no-build color                             # colors of one space made another's
 ./compare --time 0 --all native rgba                   # every image of the suite once, for the checksums
 ```
 
-`compare` needs `cargo`, and Homebrew's `libpng`, `libspng`, `imagemagick`, `vips`, and `ffmpeg` (all in the Brewfile).
+`compare` needs `cargo`, and Homebrew's `libpng`, `libspng`, `little-cms2`, `imagemagick`, `vips`, and `ffmpeg` (all in the Brewfile).
 
 ## Who
 
@@ -20,6 +21,7 @@ BytesImage's decoders against others', on the same images, in one harness. PNG s
 | libpng, libspng | brew's, C | on macOS' own zlib; libpng also is what every image's pixels are compared with |
 | Wuffs, lodepng, stb_image | one-file C decoders, compiled here with `-O3 -mcpu=native` | lodepng and stb_image make new memory; stb_image checks no checksums |
 | `png`, `zune-png`, `zenpng` | Rust's, compiled with `target-cpu=native`; `png` as released and as of its main branch | zenpng is AGPL: measured only, on one thread and on several |
+| skcms, lcms2, ColorSync, vImage | `color` only: Chrome's converter (fetched once, by its revision), brew's, and Apple's two | told in steps of 8 bits from lcms2 in doubles |
 | `vips`, `ffmpeg`, `magick`, `sips` | whole programs | decoding one photo to a file |
 
 ## What's measured

@@ -33,8 +33,13 @@ public struct PingSession {
     private let settings: PingSettings
     var isFlooding: Bool { settings.isFlood }
     private let host: [UInt8]
-    private let destination: UInt32
+    private let destination: Endpoint
+    /// Its family is the run's: an IPv6 run sends ICMPv6 echo requests, and is told of messages without their IP header.
+    private let isIPv4: Bool
+    private let replyType: UInt8
     private let identifier: UInt16
+    /// The identifier as it's in a packet, its first byte the lower: ping stores it in this machine's order, ping6 in the network's.
+    private let sentIdentifier: UInt16
     private let hidesDuplicates: Bool
     /// Seconds east of Greenwich.
     private let zoneOffset: Int
@@ -58,15 +63,21 @@ public struct PingSession {
     /// - Parameters:
     ///   - host: The destination as it's shown.
     ///   - hidesDuplicates: Whether many may answer: a group's address, or a network's.
-    public init(_ settings: PingSettings, host: [UInt8], destination: UInt32, identifier: UInt16, hidesDuplicates: Bool = false, zoneOffset: Int = 0) {
+    /// - Precondition: An IPv6 destination is asked for an echo: there's no other request.
+    public init(_ settings: PingSettings, host: [UInt8], destination: Endpoint, identifier: UInt16, hidesDuplicates: Bool = false, zoneOffset: Int = 0) {
+        isIPv4 = destination.address.isIPv4
+        precondition(isIPv4 || settings.request == .echo, "Not a request of ICMPv6")
         self.settings = settings
         self.host = host
         self.destination = destination
         self.identifier = identifier
+        sentIdentifier = isIPv4 ? identifier : identifier.byteSwapped
+        replyType = isIPv4 ? settings.request.reply : ControlMessage6.reply
         self.hidesDuplicates = hidesDuplicates
         self.zoneOffset = zoneOffset
         byteCount = settings.sweep?.smallest ?? settings.byteCount
-        packet = EchoPacket(settings.request, identifier: identifier, pattern: settings.pattern, byteCount: byteCount, capacity: max(settings.byteCount, settings.sweep?.largest ?? 0))
+        let capacity = max(settings.byteCount, settings.sweep?.largest ?? 0)
+        packet = EchoPacket(settings.request, isIPv4: isIPv4, identifier: sentIdentifier, pattern: settings.pattern, byteCount: byteCount, capacity: capacity)
         interval = settings.isFlood ? 10_000_000 : UInt64(max(settings.intervalMilliseconds, 0)) * 1_000_000
         output.reserveCapacity(512)
     }
@@ -80,12 +91,33 @@ public struct PingSession {
 
     // MARK: Sending
 
-    /// `PING host (address)…`
+    /// ping6's: `PING6(56=40+8+8 bytes) source --> destination`.
+    package mutating func appendGreeting(from source: Endpoint) {
+        output.append(ascii: "PING6(")
+        if let sweep = settings.sweep {
+            output.append(ascii: "40+8+[")
+            output.append(asciiDecimal: sweep.smallest)
+            output.append(ascii: "...")
+            output.append(asciiDecimal: sweep.largest)
+            output.append(ascii: "]")
+        } else {
+            output.append(asciiDecimal: ControlMessage6.packetHeaderByteCount + EchoPacket.headerByteCount + settings.byteCount)
+            output.append(ascii: "=40+8+")
+            output.append(asciiDecimal: settings.byteCount)
+        }
+        output.append(ascii: " bytes) ")
+        output.append(source)
+        output.append(ascii: " --> ")
+        output.append(destination)
+        output.append(ascii: "\n")
+    }
+
+    /// ping's: `PING host (address)…`.
     package mutating func appendGreeting(source: [UInt8]?) {
         output.append(ascii: "PING ")
         output += host
         output.append(ascii: " (")
-        output.append(address: destination)
+        output.append(destination)
         output.append(ascii: ")")
         if let source {
             output.append(ascii: " from ")
@@ -123,8 +155,8 @@ public struct PingSession {
             if settings.showsTime { append(timeOfDay: wallTime) }
             output.append(asciiDecimal: byteCount)
             output.append(ascii: " bytes to ")
-            output.append(address: destination)
-            output.append(ascii: ": icmp_seq=")
+            output.append(destination)
+            output.append(ascii: isIPv4 ? ": icmp_seq=" : ", icmp_seq=")
             output.append(asciiDecimal: transmitted & 0xFFFF)
             if settings.showsIdentifier {
                 output.append(ascii: " icmp_id=")
@@ -172,56 +204,58 @@ public struct PingSession {
 
     // MARK: Receiving
 
-    /// Takes a packet, IP header and all.
+    /// Takes what a socket has received: an IPv4 packet, its header and all, or an ICMPv6 message.
     ///
     /// - Parameters:
-    ///   - arrival: When it came, by the clock of ``didSend(at:_:byteCount:failed:)``.
-    ///   - time: Now, by that clock.
+    ///   - time: Now, by the clock of ``didSend(at:_:byteCount:failed:)``.
     ///   - wallTime: And by the other.
     ///   - describe: An address with its name.
     /// - Returns: `false` if it's too short to be anything.
-    public mutating func receive(
-        _ bytes: borrowing RawSpan, from sender: UInt32, arrival: UInt64, now time: UInt64, _ wallTime: WallTime, trafficClass: Int32?, describe: (UInt32) -> [UInt8]
-    ) -> Bool {
-        guard bytes.byteCount >= 20 else { return false }
-        let headerByteCount = Int(bytes.byte(at: 0) & 0xF) * 4
+    public mutating func receive(_ bytes: borrowing RawSpan, _ envelope: Envelope, now time: UInt64, _ wallTime: WallTime, describe: (Endpoint) -> [UInt8]) -> Bool {
+        guard bytes.byteCount >= (isIPv4 ? 20 : 0) else { return false }
+        let headerByteCount = isIPv4 ? Int(bytes.byte(at: 0) & 0xF) * 4 : 0
         guard bytes.byteCount >= headerByteCount + EchoPacket.headerByteCount else { return false }
         let message = bytes.extracting(headerByteCount...)
-        if message.byte(at: 0) == settings.request.reply {
+        if message.byte(at: 0) == replyType {
             // Somebody else's.
-            guard message.integer(at: 4, byteCount: 2, .littleEndian) == UInt64(identifier), receiveReply(message, bytes, from: sender, arrival: arrival, now: time, wallTime, trafficClass, describe) else { return true }
+            guard message.integer(at: 4, byteCount: 2, .littleEndian) == UInt64(sentIdentifier), receiveReply(message, bytes, envelope, now: time, wallTime, describe) else { return true }
         } else {
             guard settings.showsEverything || !settings.hidesErrors && isAboutOurs(message) else { return true }
             if settings.showsTime { append(timeOfDay: wallTime) }
             output.append(asciiDecimal: message.byteCount)
             output.append(ascii: " bytes from ")
-            output += describe(sender)
+            output += describe(envelope.sender)
             output.append(ascii: ": ")
-            output.append(controlMessage: message)
+            if isIPv4 { output.append(controlMessage: message) } else { output.append(controlMessage6: message) }
         }
-        appendOptions(bytes.extracting(..<max(headerByteCount, 20)), describe)
+        if isIPv4 { appendOptions(bytes.extracting(..<max(headerByteCount, 20)), describe) }
         if !settings.isFlood { output.append(ascii: "\n") }
         return true
     }
 
     /// Whether an error has the beginning of a packet that this run sent.
     private func isAboutOurs(_ message: borrowing RawSpan) -> Bool {
+        guard isIPv4 else { return ControlMessage6.isError(message, aboutRequestTo: destination.address, identifier: sentIdentifier) }
         // The error's header, ours of IP, and ours of ICMP. (What's in front of that isn't said to have options.)
         guard message.byteCount >= 8 + 20 + 8 else { return false }
-        return message.integer(at: 8 + 16, byteCount: 4, .bigEndian) == UInt64(destination) && message.byte(at: 8 + 9) == 1 && message.byte(at: 8 + 20) == PingSettings.Request.echo.rawValue
-            && message.integer(at: 8 + 20 + 4, byteCount: 2, .littleEndian) == UInt64(identifier)
+        return message.integer(at: 8 + 16, byteCount: 4, .bigEndian) == UInt64(destination.address.value) && message.byte(at: 8 + 9) == 1
+            && message.byte(at: 8 + 20) == PingSettings.Request.echo.rawValue && message.integer(at: 8 + 20 + 4, byteCount: 2, .littleEndian) == UInt64(sentIdentifier)
     }
 
+    /// (Inlined, so that the envelope isn't copied for it.)
+    ///
     /// - Returns: Whether it's shown.
+    @inline(__always)
     private mutating func receiveReply(
-        _ message: borrowing RawSpan, _ bytes: borrowing RawSpan, from sender: UInt32, arrival: UInt64, now time: UInt64, _ wallTime: WallTime, _ trafficClass: Int32?,
-        _ describe: (UInt32) -> [UInt8]
+        _ message: borrowing RawSpan, _ bytes: borrowing RawSpan, _ envelope: Envelope, now time: UInt64, _ wallTime: WallTime, _ describe: (Endpoint) -> [UInt8]
     ) -> Bool {
+        let arrival = envelope.arrival
         let number = Int(message.integer(at: 6, byteCount: 2, .bigEndian)), index = number % Self.departureCount, departure = departures[index]
         let dataOffset = packet.dataOffset, dataByteCount = max(message.byteCount - dataOffset, 0), isKnown = departure.number >= 0 && departure.number & 0xFFFF == number
         var milliseconds = 0.0
         if isTiming {
-            if dataByteCount >= 16 {
+            // (ping wants eight bytes more than there have to be; ping6 doesn't.)
+            if dataByteCount >= (isIPv4 ? 16 : EchoPacket.stampByteCount) {
                 let stamp = message.integer(at: dataOffset, byteCount: 8, .bigEndian)
                 if isKnown, stamp == departure.stamp, arrival >= departure.time {
                     milliseconds = Double(arrival - departure.time) / 1_000_000
@@ -255,22 +289,31 @@ public struct PingSession {
         if settings.showsTime { append(timeOfDay: wallTime) }
         output.append(asciiDecimal: message.byteCount)
         output.append(ascii: " bytes from ")
-        output.append(address: sender)
-        output.append(ascii: ": icmp_seq=")
+        output.append(envelope.sender)
+        output.append(ascii: isIPv4 ? ": icmp_seq=" : ", icmp_seq=")
         output.append(asciiDecimal: number)
         if settings.showsIdentifier {
             output.append(ascii: " icmp_id=")
             output.append(asciiDecimal: Int(identifier))
         }
-        output.append(ascii: " ttl=")
-        output.append(asciiDecimal: Int(bytes.byte(at: 8)))
+        if isIPv4 {
+            output.append(ascii: " ttl=")
+            output.append(asciiDecimal: Int(bytes.byte(at: 8)))
+        } else if let hopLimit = envelope.hopLimit {
+            output.append(ascii: " hlim=")
+            output.append(asciiDecimal: Int(hopLimit))
+        }
         if isTiming {
             output.append(ascii: " time=")
             output.append(asciiDecimal: milliseconds, fractionDigits: 3)
             output.append(ascii: " ms")
         }
-        if let trafficClass {
-            output.append(ascii: " tc=")
+        if let headerTrafficClass = envelope.headerTrafficClass {
+            output.append(ascii: " tclass=")
+            output.append(asciiDecimal: Int(headerTrafficClass))
+        }
+        if let trafficClass = envelope.trafficClass {
+            output.append(ascii: isIPv4 ? " tc=" : " sotc=")
             output.append(asciiDecimal: Int(trafficClass))
         }
         if departure.isAnswered, !hidesDuplicates { output.append(ascii: " (DUP!)") }
@@ -279,10 +322,12 @@ public struct PingSession {
 
         var sentByteCount = byteCount
         if let sweep = settings.sweep { sentByteCount = sweep.smallest + (isKnown ? departure.number : number) / max(settings.count, 1) * sweep.step }
-        let expected = 20 + dataOffset + sentByteCount
-        if bytes.byteCount != expected {
+        // (An IPv6 header is always as long, and it isn't here.)
+        let expected = (isIPv4 ? 20 : ControlMessage6.packetHeaderByteCount) + dataOffset + sentByteCount
+        let totalByteCount = isIPv4 ? bytes.byteCount : ControlMessage6.packetHeaderByteCount + message.byteCount
+        if totalByteCount != expected {
             output.append(ascii: "\nwrong total length ")
-            output.append(asciiDecimal: bytes.byteCount)
+            output.append(asciiDecimal: totalByteCount)
             output.append(ascii: " instead of ")
             output.append(asciiDecimal: expected)
         }
@@ -291,13 +336,13 @@ public struct PingSession {
     }
 
     /// The mask, or the times, that were asked for.
-    private mutating func appendFields(_ message: borrowing RawSpan, _ describe: (UInt32) -> [UInt8]) {
+    private mutating func appendFields(_ message: borrowing RawSpan, _ describe: (Endpoint) -> [UInt8]) {
         func word(_ index: Int, _ message: borrowing RawSpan) -> UInt32 { UInt32(message.integer(at: 8 + 4 * index, byteCount: 4, .bigEndian)) }
         switch settings.request {
         case .echo: break
         case .mask:
             output.append(ascii: " mask=")
-            output += describe(word(0, message))
+            output += describe(Endpoint(IPAddress(ipv4: word(0, message))))
         case .timestamp:
             output.append(ascii: " tso=")
             output.append(networkTime: word(0, message))

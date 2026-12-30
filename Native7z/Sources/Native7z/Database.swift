@@ -1,5 +1,4 @@
-public import Bytes
-internal import Disk
+internal import Bytes
 
 /// One coder of a folder: its method, properties, and packed-side inputs (7-Zip calls them the coder's streams; every
 /// coder 7-Zip reads has one output).
@@ -124,58 +123,4 @@ extension Folder {
     func unpackSize(in database: Database) -> Int {
         database.unpackSizes[unpackSizes.lowerBound + mainCoder]
     }
-}
-
-/// A file, directory, or symbolic link in a 7z archive.
-public struct SevenZipEntry: Sendable, Hashable {
-    /// What an entry is.
-    public enum Kind: Sendable, Hashable {
-        case file
-        case directory
-        /// A symbolic link (7-Zip's Unix extension: `7zz a -snl`); its data is the target.
-        case symbolicLink
-    }
-
-    /// The entry's position in the archive's list.
-    public let index: Int
-    /// The name as stored: components separated by `/` (a `\` is part of a name, as 7-Zip on macOS reads it), no
-    /// trailing `/`.
-    public let path: String
-    public let kind: Kind
-    /// The data's size: a file's contents, a link's target. 0 for directories.
-    public let size: UInt64
-    /// The CRC-32 of the data, if recorded.
-    public let crc: UInt32?
-    public let modificationTime: Timestamp?
-    public let creationTime: Timestamp?
-    public let accessTime: Timestamp?
-    /// The attribute word as stored: Windows' attributes in the low 16 bits, and with bit 15 (7-Zip's Unix extension)
-    /// the `st_mode` in the high 16.
-    public let attributes: UInt32?
-    /// Whether the entry's data is encrypted (its folder has a 7zAES coder).
-    public let isEncrypted: Bool
-    /// An "anti" item (a deletion marker in an update archive): never extracted.
-    public let isAnti: Bool
-
-    /// The entry's folder, or -1 (no data).
-    let folder: Int
-    /// Where its data starts in the folder's.
-    let folderOffset: Int
-    /// Its substream (index in ``Database/substreamSizes``), or -1.
-    let substream: Int
-
-    /// The Unix permissions (`st_mode`'s low 12 bits) when the attributes carry 7-Zip's Unix extension.
-    public var mode: UInt16? {
-        guard let attributes, attributes & 0x8000 != 0 else { return nil }
-        return UnixMode.permissionBits(attributes >> 16)
-    }
-
-    /// The file type and permissions (`st_mode`) when the attributes carry 7-Zip's Unix extension.
-    public var unixMode: UInt32? {
-        guard let attributes, attributes & 0x8000 != 0 else { return nil }
-        return attributes >> 16
-    }
-
-    /// Whether the entry has data to decode (a file with contents, or a link).
-    var hasData: Bool { folder >= 0 }
 }

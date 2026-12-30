@@ -30,12 +30,12 @@ how they're made, are in `COMPARISONS.md` from 2026-12-17 on; the README's table
 
 Left open by the inspector and "archives together" work (2026-12-19; designs in `DESIGN.md`).
 
-**Inspector, not built**: the Stream and Layers views (`Designs/Inspector/DESIGNS.md`); Quick Look on Space (it needs
-the item extracted to a temporary place first); drag-out with file promises; "Extract to…" a chosen folder (needs a
-public destination in NativeArchives); window restoration; listing an encrypted ZIP without its password (a later
+**Inspector, not built**: the Stream and Layers views (`Designs/Inspector/DESIGNS.md`); "Extract to…" a chosen folder
+(`ArchiveExpansion.stage` could serve it now); dragging the map's tiles out; window restoration; listing an encrypted ZIP without its password (a later
 library option).
 
-**Inspector, unconfirmed**: 120 Hz. Every frame recording ran with the screen locked (60 Hz); confirm on an awake,
+**Inspector, unconfirmed**: Quick Look's panel and a real drag to the Finder (2026-12-30: tested up to AppKit's edge;
+`DESIGN.md`, "Quick Look and dragging out"). 120 Hz. Every frame recording ran with the screen locked (60 Hz); confirm on an awake,
 unlocked XDR display (`Tools/frames`, whose `target_ms` should read about 8.1), and HDR's look there too. While
 zooming the base canvas's Draw runs p50 3.14 ms, max 5.99 ms, against the zoom design's 1.5 ms target (under a 120 Hz
 frame's 8.3 ms, but over a third of it: "Continuous zoom" below).

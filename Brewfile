@@ -24,6 +24,7 @@ brew "xh"          # Rust's reqwest
 # Image decoders and programs that ImageComparison compares BytesImage with.
 brew "libpng"
 brew "libspng"
+brew "little-cms2" # color management: ./compare color
 brew "imagemagick"
 brew "vips"
 brew "ffmpeg"

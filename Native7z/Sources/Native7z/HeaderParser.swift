@@ -605,7 +605,7 @@ package struct HeaderParser: ~Copyable, ~Escapable {
 
 extension HeaderParser {
     /// The rest of a header after its `kHeader` ID: archive properties, the main streams info, and the files.
-    mutating func header() throws(SevenZipError) -> (Database, [SevenZipEntry]) {
+    mutating func header() throws(SevenZipError) -> (Database, Catalog) {
         var database = Database()
         var type = try number()
         if type == PropertyID.archiveProperties {
@@ -621,9 +621,9 @@ extension HeaderParser {
             _ = try streamsInfo(into: &database)
             type = try number()
         }
-        var entries: [SevenZipEntry] = []
+        var catalog: Catalog?
         if type == PropertyID.filesInfo {
-            entries = try files(database)
+            catalog = try files(database)
             type = try number()
         } else if !database.substreamSizes.isEmpty {
             // Streams with no files to name them.
@@ -632,24 +632,24 @@ extension HeaderParser {
         // 7-Zip only warns about what follows the files (`UnsupportedFeatureWarning`): so does this reader, by ignoring
         // it, once `kEnd` came.
         guard type == PropertyID.end else { throw malformed }
-        return (database, entries)
+        return (database, catalog ?? Catalog())
     }
 
     /// Files info: the entries, matched to the substreams in order.
-    mutating func files(_ database: Database) throws(SevenZipError) -> [SevenZipEntry] {
+    mutating func files(_ database: Database) throws(SevenZipError) -> Catalog {
         let fileCount = try count()
         let streams = database.substreamSizes.count
         // Files past the streams are empty-stream ones, each a bit of the empty-stream vector.
-        guard fileCount <= streams || (fileCount - streams) / 8 <= remaining else { throw malformed }
+        guard fileCount <= streams || (fileCount - streams) / 8 <= remaining, fileCount <= Int(Int32.max) else { throw malformed }
         var emptyStream: [Bool] = []
         var emptyFile: [Bool] = []
         var anti: [Bool] = []
         var emptyCount = 0
         // The names' UTF-16, borrowed from the header.
         var names = RawSpan()
-        var creationTimes: [UInt64?] = []
-        var accessTimes: [UInt64?] = []
-        var modificationTimes: [UInt64?] = []
+        var creationTimes = Catalog.Times()
+        var accessTimes = Catalog.Times()
+        var modificationTimes = Catalog.Times()
         var attributes: [UInt32?] = []
         while true {
             let type = try number()
@@ -672,14 +672,15 @@ extension HeaderParser {
             case PropertyID.creationTime, PropertyID.accessTime, PropertyID.modificationTime:
                 let defined = try property.definedBits(fileCount)
                 try property.notExternal()
-                var values = [UInt64?](repeating: nil, count: fileCount)
+                var values = [UInt64](repeating: 0, count: fileCount)
                 for index in 0..<fileCount where defined[index] {
                     values[index] = try property.uint64()
                 }
+                let times = Catalog.Times(values: values, isDefined: defined.allSatisfy(\.self) ? [] : defined)
                 switch type {
-                case PropertyID.creationTime: creationTimes = values
-                case PropertyID.accessTime: accessTimes = values
-                default: modificationTimes = values
+                case PropertyID.creationTime: creationTimes = times
+                case PropertyID.accessTime: accessTimes = times
+                default: modificationTimes = times
                 }
             case PropertyID.attributes:
                 let defined = try property.definedBits(fileCount)
@@ -707,63 +708,57 @@ extension HeaderParser {
             }
         }
 
-        var entries: [SevenZipEntry] = []
-        entries.reserveCapacity(fileCount)
-        var nameReader = AlignedBytesReader(names)
+        // The names: UTF-16LE up to a NUL each (every name ends with one, as 7-Zip requires), converted at once, NULs and all; without names, every path is empty.
+        var paths: [UInt8] = []
+        UTF16Text.appendUTF8(of: names, .littleEndian, to: &paths)
+        var nameStart = 0
+        var records: [Catalog.Record] = []
+        records.reserveCapacity(fileCount)
         var substream = 0
         var emptyIndex = 0
         for index in 0..<fileCount {
-            // The name: UTF-16LE up to a NUL (every name ends with one, as 7-Zip requires); without names, every path is
-            // empty.
-            var path = ""
+            let start = nameStart
+            var end = start
             if !names.isEmpty {
-                do throws(BytesError) {
-                    path = try nameReader.read(utf16TerminatedBy: 0, .littleEndian)
-                } catch {
-                    throw Self.malformed(at: rootOffset + nameReader.located(error, in: root).byteOffset, isDecoded: isDecoded)
+                guard let terminator = paths.span.bytes.firstByteOffset(where: { $0.matching(0) }, from: start) else {
+                    throw Self.malformed(at: rootOffset + Self.offset(ofName: index, in: names, root), isDecoded: isDecoded)
                 }
-            }
-            while path.hasSuffix("/") {
-                path.removeLast()
+                nameStart = terminator + 1
+                end = terminator
+                while end > start, paths[end - 1] == 0x2F { end -= 1 }
+                // (A name of 4 GB.)
+                guard end - start <= Int(UInt32.max) else { throw malformed }
             }
             let isEmptyStream = index < emptyStream.count && emptyStream[index]
             let attribute = index < attributes.count ? attributes[index] : nil
-            let kind: SevenZipEntry.Kind
-            let size: Int
-            let crc: UInt32?
-            var folder = -1
+            var flags: Catalog.Record.Flags = attribute == nil ? [] : .hasAttributes
+            var folder: Int32 = -1
             var folderOffset = 0
             var stream = -1
-            var isAnti = false
             if isEmptyStream {
-                let isFile = emptyIndex < emptyFile.count && emptyFile[emptyIndex]
-                isAnti = emptyIndex < anti.count && anti[emptyIndex]
+                if !(emptyIndex < emptyFile.count && emptyFile[emptyIndex]) { flags.insert(.isDirectory) }
+                if emptyIndex < anti.count, anti[emptyIndex] { flags.insert(.isAnti) }
                 emptyIndex += 1
-                kind = isFile ? .file : .directory
-                size = 0
-                crc = nil
             } else {
                 stream = substream
                 substream += 1
-                folder = Int(substreamFolder[stream])
+                folder = substreamFolder[stream]
                 folderOffset = substreamOffset[stream]
-                size = database.substreamSizes[stream]
-                crc = database.substreamCRCs[stream]
-                if let attribute, attribute & 0x8000 != 0, UnixMode.type(attribute >> 16) == UnixMode.symbolicLink {
-                    kind = .symbolicLink
-                } else {
-                    kind = .file
-                }
+                if folder >= 0, database.folders[Int(folder)].isEncrypted { flags.insert(.isEncrypted) }
+                if let attribute, attribute & 0x8000 != 0, UnixMode.type(attribute >> 16) == UnixMode.symbolicLink { flags.insert(.isLink) }
             }
-            let modification = index < modificationTimes.count ? modificationTimes[index].map { Timestamp(windowsFileTime: $0) } : nil
-            let creation = index < creationTimes.count ? creationTimes[index].map { Timestamp(windowsFileTime: $0) } : nil
-            let access = index < accessTimes.count ? accessTimes[index].map { Timestamp(windowsFileTime: $0) } : nil
-            entries.append(SevenZipEntry(
-                index: index, path: path, kind: kind, size: UInt64(size), crc: crc, modificationTime: modification, creationTime: creation,
-                accessTime: access, attributes: attribute, isEncrypted: folder >= 0 && database.folders[folder].isEncrypted, isAnti: isAnti,
-                folder: folder, folderOffset: folderOffset, substream: stream
-            ))
+            records.append(Catalog.Record(name: start..<end, flags: flags, attributes: attribute ?? 0, folder: folder, folderOffset: folderOffset, substream: Int32(stream)))
         }
-        return entries
+        return Catalog(records: records, names: paths, database, modificationTimes: modificationTimes, creationTimes: creationTimes, accessTimes: accessTimes)
+    }
+
+    /// Where name `index` starts in the header, for the error that it has no end.
+    private static func offset(ofName index: Int, in names: RawSpan, _ root: RawSpan) -> Int {
+        var start = 0
+        for _ in 0..<index {
+            guard let end = UTF16Text.firstIndex(of: 0, in: names.extracting(start...), .littleEndian) else { break }
+            start += 2 * (end + 1)
+        }
+        return (root.byteOffsets(of: names)?.lowerBound ?? 0) + start
     }
 }

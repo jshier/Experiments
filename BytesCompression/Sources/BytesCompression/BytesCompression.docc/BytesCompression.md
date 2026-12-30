@@ -33,6 +33,8 @@ when made and not again.
 - ``DeflateMessageEncoder``
 - ``DeflateMessageDecoder``
 - ``ParallelDeflateEncoder``
+- ``DeflatePieceEncoder``
+- ``DeflateBlockCode``
 - ``ParallelDeflateDecoder``
 - ``ParallelInflater``
 - ``GzipHeader``
@@ -63,6 +65,8 @@ when made and not again.
 
 - ``PPMd7zDecoder``
 - ``PPMd7zParameters``
+- ``PPMdZipDecoder``
+- ``PPMdZipParameters``
 
 ### LHA
 

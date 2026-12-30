@@ -124,3 +124,50 @@ pub struct Area {
     area_id: i64,
     block_ids: Vec<i64>,
 }
+
+// MARK: Enums (Typed/Sources/json-typed/Enums.swift)
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct Commit {
+    id: i64,
+    branch: String,
+    author: String,
+    additions: i64,
+    deletions: i64,
+    is_signed: bool,
+    seconds: f64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+#[allow(dead_code)]
+pub enum FeedEvent {
+    Commit(Commit),
+    Comment { id: i64, author: String, lines: i64 },
+    Deleted { id: i64 },
+    Ping,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "camelCase")]
+#[allow(dead_code)]
+pub enum FeedMessage {
+    Commit(Commit),
+    Comment { id: i64, author: String, lines: i64 },
+    Deleted { id: i64 },
+    Ping,
+}
+
+/// (`Ping {}`: as Swift's `Codable` has it, `{"ping":{}}`.)
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub enum FeedItem {
+    #[serde(rename_all = "camelCase")]
+    Commit { id: i64, branch: String, author: String, additions: i64, deletions: i64, is_signed: bool, seconds: f64 },
+    Comment { id: i64, author: String, lines: i64 },
+    Deleted { id: i64 },
+    Ping {},
+}

@@ -14,6 +14,14 @@ public enum NetworkInterfaces {
         public let broadcastAddress: SocketAddress?
     }
 
+    /// An interface's name by its number, as ``SocketAddress/scope`` has it; `nil` for one that's gone.
+    public static func name(of index: UInt32) -> String? {
+        withUnsafeTemporaryAllocation(of: CChar.self, capacity: Int(IF_NAMESIZE)) { name in
+            // Unsafe: the call writes a name and its zero, no longer than the room it's documented to need. Safe: there's as much.
+            unsafe if_indextoname(index, name.baseAddress!).map { unsafe String(cString: $0) }
+        }
+    }
+
     /// The first entry for which `isWanted` is `true`, asked for each in the system's order, those without an address too: so `isWanted` can note
     /// that there's an interface of some name, whatever addresses it has.
     ///

@@ -8,6 +8,36 @@ its experimental ones, and extraction through Disk. M1 Max, macOS 27.2, Xcode 27
 cores), so walls moved 2x between identical runs. Instructions, CPU time, mallocs, and the comparisons with 7-Zip's
 output are what this record stands on; the times are to be taken again on an idle machine.
 
+## 2026-12-30: memory for decoded chunks (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, quiet)
+
+Extracting the 291,000 items of 776 MB, by `SystemResources.decodedChunkMemory`, three runs in turn:
+
+| MiB | Median | Footprint |
+|---:|---:|---:|
+| 32 | 19.87 s | 460 MB |
+| 64 | 19.71 s | 493 MB |
+| 128 | 15.82 s | 540 MB |
+| **256 (the default here: 32 a performance core, at least 256)** | 15.44 s | 686 MB |
+| 512 | 15.49 s | 944 MB |
+
+It stays: half as much costs 2.5%, and more buys nothing.
+
+## 2026-12-29: a compact catalog (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 14)
+
+Each entry was a struct of 230 bytes and a `String` of its own: 122 MB for the 291,000 items of a platform's SDK and toolchain (776 MB of 7z). The catalog has 32 bytes an entry, the names in one buffer, converted from UTF-16 at once, and times only of the kinds there are (`Entries.swift`); a `SevenZipEntry` is a place in it, as RAR's, ZIP's, and the cabinets' are,
+and `pathUTF8` gives planning and listing the name without a string. An encoded header is decoded into memory reserved for all of it: growing left the last copy beside the next (and 116 MB of the peak below).
+
+| `unwrap`, that archive, footprint | before | after |
+|---|--:|--:|
+| `list` | 333 MB | 205 MB |
+| `test` | 377 MB | 253 MB |
+
+| Benchmark | before | after |
+|---|--:|--:|
+| `Open-4000files`, instructions | 11.67 M | 9.72 M (−17%) |
+| `Open-4000files`, cycles | 3.57 M | 3.26 M (−9%) |
+| `Extract-solid-on-4000files-serial`, instructions | 4.895 G | 4.920 G (+0.5%) |
+
 ## 2026-12-29: a folder of DEFLATE or bzip2 on several cores (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5)
 
 Neither can be cut into runs up front, so one folder was one core's work. A large one's compressor goes through BytesCompressionAsync's engine now (`Lanes.swift`), with as many tasks as the other folders leave idle (`DecodingShares`); filters behind it stay in the folder's worker. `unwrap`, 212 MB in one

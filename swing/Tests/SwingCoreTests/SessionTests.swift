@@ -4,21 +4,21 @@ import Testing
 
 /// A run with invented times and packets.
 struct SessionTests {
-    fileprivate static let host: UInt32 = 0x0A00_0001, identifier: UInt16 = 0x1234
-    fileprivate static let millisecond: UInt64 = 1_000_000
+    static let host: UInt32 = 0x0A00_0001, identifier: UInt16 = 0x1234
+    static let millisecond: UInt64 = 1_000_000
 
     private static func checksum(_ message: [UInt8]) -> UInt16 { InternetChecksum.checksum(message.span.bytes) }
 
     /// A session, a clock, and the other end.
-    private struct Run {
+    struct Run {
         var session: PingSession
         var time: UInt64 = 5_000_000_000
         var wallTime = WallTime(seconds: 1_700_000_000, microseconds: 250_000)
 
-        init(_ change: (inout PingSettings) -> Void = { _ in }, hidesDuplicates: Bool = false, zoneOffset: Int = 0) {
+        init(_ change: (inout PingSettings) -> Void = { _ in }, to destination: Endpoint = Endpoint(IPAddress(ipv4: SessionTests.host)), hidesDuplicates: Bool = false, zoneOffset: Int = 0) {
             var settings = PingSettings()
             change(&settings)
-            session = PingSession(settings, host: Array("host".utf8), destination: SessionTests.host, identifier: SessionTests.identifier, hidesDuplicates: hidesDuplicates, zoneOffset: zoneOffset)
+            session = PingSession(settings, host: Array("host".utf8), destination: destination, identifier: SessionTests.identifier, hidesDuplicates: hidesDuplicates, zoneOffset: zoneOffset)
         }
 
         mutating func pass(_ milliseconds: UInt64) {
@@ -53,7 +53,7 @@ struct SessionTests {
             packet[0] = 0x40 | UInt8(5 + options.count / 4)
             packet[8] = ttl
             let (time, wallTime) = (time, wallTime)
-            let isWhole = session.receive(packet.span.bytes, from: sender, arrival: time - clockDelay, now: time, wallTime, trafficClass: trafficClass) { "<\($0 >> 24)>".utf8.map(\.self) }
+            let isWhole = session.receive(packet.span.bytes, Envelope(from: Endpoint(IPAddress(ipv4: sender)), arrival: time - clockDelay, trafficClass: trafficClass), now: time, wallTime) { "<\($0.address.value >> 24)>".utf8.map(\.self) }
             #expect(isWhole)
         }
 
@@ -121,7 +121,7 @@ struct SessionTests {
         // Too short to be anything.
         for count in 0..<28 {
             let bytes = [UInt8](repeating: 0x45, count: count)
-            let isWhole = run.session.receive(bytes.span.bytes, from: 1, arrival: 1, now: 1, run.wallTime, trafficClass: nil) { _ in [] }
+            let isWhole = run.session.receive(bytes.span.bytes, Envelope(from: Endpoint(IPAddress(ipv4: 1)), arrival: 1), now: 1, run.wallTime) { _ in [] }
             #expect(!isWhole)
         }
         #expect(run.statistics()[1] == "1 packets transmitted, 0 packets received, 100.0% packet loss")
@@ -409,7 +409,7 @@ struct SessionTests {
                 let start = Int(bytes[0] & 15) * 4
                 if start >= 20, start + 8 <= bytes.count { for index in 0..<min(8, request.count) { bytes[start + index] = index == 0 ? 0 : request[index] } }
             }
-            _ = run.session.receive(bytes.span.bytes, from: 1, arrival: 1, now: 2, run.wallTime, trafficClass: nil) { _ in [] }
+            _ = run.session.receive(bytes.span.bytes, Envelope(from: Endpoint(IPAddress(ipv4: 1)), arrival: 1), now: 2, run.wallTime) { _ in [] }
             run.session.output = []
         }
     }

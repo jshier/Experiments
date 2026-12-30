@@ -32,7 +32,8 @@ public enum ZipError: DiskFailing, Sendable, CustomStringConvertible {
     /// The named entry uses a compression method that can't be read (see ``ZipArchive/Method``).
     case unsupportedMethod(UInt16, String)
     /// The named entry's compressed data uses a feature of its method that can't be read: a Zstandard dictionary, an
-    /// xz filter other than LZMA2 (a BCJ filter), a flag its format reserves for later versions.
+    /// xz filter other than LZMA2 (a BCJ filter), a PPMd model that's frozen when it's full (7-Zip refuses it too), a flag its
+    /// format reserves for later versions.
     case unsupportedData(String)
     /// The named entry's decompressed data doesn't match its recorded CRC-32.
     case crcMismatch(String, expected: UInt32, actual: UInt32)

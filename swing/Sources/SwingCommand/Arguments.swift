@@ -34,10 +34,17 @@ package struct Arguments: Equatable {
     package var operands: [String] = []
     package var end = End.complete
     var services: [Service] = []
+    /// `-4` or `-6`, the last of them; `nil` without either.
+    package var isIPv6: Bool?
+    /// The first option that means nothing for IPv6, by its letter.
+    package var onlyIPv4: Character?
 
-    /// ping's letters, and the parser's names for them. (Two are one option: the last of them counts.)
+    /// Whether it's IPv6 before anybody has been asked for an address: a name can still turn out to have only those.
+    package var isPlainlyIPv6: Bool { isIPv6 ?? operands.first.map(Values.isIPv6Address) ?? false }
+
+    /// ping's letters, and the parser's names for them; and swing's own two, which ping doesn't know. (Two are one option: the last of them counts.)
     private static let names: [(letter: Character, name: String, hasValue: Bool)] = [
-        ("A", "bell-losses", false), ("a", "bell-replies", false), ("B", "interface", true), ("b", "interface", true), ("C", "no-cellular", false), ("c", "count", true),
+        ("4", "ipv4", false), ("6", "ipv6", false), ("A", "bell-losses", false), ("a", "bell-replies", false), ("B", "interface", true), ("b", "interface", true), ("C", "no-cellular", false), ("c", "count", true),
         ("D", "dont-fragment", false), ("d", "debug", false), ("f", "flood", false), ("G", "sweep-largest", true), ("g", "sweep-smallest", true), ("h", "sweep-step", true),
         ("I", "multicast-interface", true), ("i", "interval", true), ("k", "traffic-class", true), ("K", "service-type", true), ("L", "no-loop", false), ("l", "preload", true),
         ("M", "message", true), ("m", "ttl", true), ("n", "numeric", false), ("o", "once", false), ("P", "policy", true), ("p", "pattern", true), ("Q", "hide-errors", false),
@@ -56,9 +63,11 @@ package struct Arguments: Equatable {
             case let .unreadable(message): end = .unreadable(message)
             case let .option(option, value):
                 let name = option.name ?? Self.names.first { $0.letter == option.letter }!.name
+                if ["message", "record-route", "dont-route", "dont-fragment", "policy"].contains(name), onlyIPv4 == nil { onlyIPv4 = option.letter }
                 switch name {
                 case "help": end = .help
                 case "version": end = .version
+                case "ipv4", "ipv6": isIPv6 = name == "ipv6"
                 // Taken, and nothing else.
                 case "policy", "record-route": break
                 case "flood" where !isRoot: end = .failure(.notPermitted("-f flag"))
@@ -72,6 +81,15 @@ package struct Arguments: Equatable {
                 }
             }
         }
+        // IPv4 names an interface by its address, IPv6 by its name.
+        let interface = "--multicast-interface="
+        if isPlainlyIPv6 { options = options.map { $0.hasPrefix(interface) ? "--multicast-interface-name=\($0.dropFirst(interface.count))" : $0 } }
+    }
+
+    /// - Throws: That there's an option which IPv6 has nothing for.
+    func checkForIPv6() throws(PingFailure) {
+        guard let letter = onlyIPv4 else { return }
+        throw PingFailure("-\(letter): not an option for IPv6")
     }
 
     /// `-M`: the first letter counts. (Where there's none, ping's line ends there: it writes C's zero for it.)

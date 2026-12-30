@@ -34,7 +34,7 @@ public extension PNGDecoder {
         )
     }
 
-    /// Decodes a file's image as `decode(_:as:into:rowByteCount:)` does, on `queue`: the calling task is suspended until it's done, and its thread is free
+    /// Decodes a file's image as `decode(_:as:in:orientation:into:rowByteCount:)` does, on `queue`: the calling task is suspended until it's done, and its thread is free
     /// meanwhile.
     ///
     /// ```swift
@@ -47,15 +47,18 @@ public extension PNGDecoder {
     /// - Parameters:
     ///   - file: The whole file.
     ///   - format: How to write pixels.
+    ///   - space: The color space to write them in; `nil` for the file's own.
+    ///   - orientation: How to turn and mirror them, as `PNGInfo.orientation(of:)` says.
     ///   - output: Where to: the first row at its start.
     ///   - rowByteCount: From a row to the next, if they're padded.
     ///   - queue: Where to run.
     /// - Returns: What the file says of its image.
-    /// - Throws: `.failed` as `decode(_:as:into:rowByteCount:)` throws; `.cancelled` if the task is cancelled before the image is complete, within a few rows,
+    /// - Throws: `.failed` as `decode(_:as:in:orientation:into:rowByteCount:)` throws; `.cancelled` if the task is cancelled before the image is complete, within a few rows,
     ///   or a few pieces with several lanes. `decodedRowCount` says how many rows there are then: none that are sure with several lanes.
     @discardableResult
     nonisolated(nonsending) mutating func decode(
-        _ file: RawSpan, as format: PixelFormat = .rgba8, into output: inout MutableRawSpan, rowByteCount: Int? = nil, on queue: DispatchQueue
+        _ file: RawSpan, as format: PixelFormat = .rgba8, in space: ColorSpace? = nil, orientation: Orientation = .up, into output: inout MutableRawSpan,
+        rowByteCount: Int? = nil, on queue: DispatchQueue
     ) async throws(CancellableError<BytesError>) -> PNGInfo {
         // Unsafe: pointers that outlive their closures. Safe: decoder and output are `inout` for all of this call, so they stay where they are, and nobody else
         // uses them; the closure that does is awaited.
@@ -69,7 +72,9 @@ public extension PNGDecoder {
                     // Unsafe: what's lent. Safe: this closure's alone until it returns.
                     var pixels = unsafe MutableRawSpan(_unsafeBytes: target.buffer)
                     do throws(BytesError) {
-                        return try unsafe .success(decoder.pointer.pointee.decode(source.span, as: format, into: &pixels, rowByteCount: rowByteCount, stopping: signal))
+                        return try unsafe .success(decoder.pointer.pointee.decode(
+                            source.span, as: format, in: space, orientation: orientation, into: &pixels, rowByteCount: rowByteCount, stopping: signal
+                        ))
                     } catch {
                         return .failure(signal.isStopped ? .cancelled : .failed(error))
                     }

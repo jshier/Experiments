@@ -70,6 +70,8 @@ public struct PNGInfo: Hashable, Sendable {
     public private(set) var sRGBIntent: UInt8?
     /// The image's gamma times 100,000 (`gAMA`).
     public private(set) var gamma: UInt32?
+    /// White, red, green, and blue as chromaticities x and y, times 100,000 (`cHRM`).
+    public private(set) var chromaticities: SIMD8<UInt32>?
     /// `cICP`: color primaries, transfer function, matrix, and full range, numbered as in H.273.
     public private(set) var codingIndependentCodePoints: SIMD4<UInt8>?
     /// `pHYs`: pixels per unit across and down.
@@ -94,6 +96,12 @@ public struct PNGInfo: Hashable, Sendable {
         guard let bytes = format.bytesPerPixel else { return Self.packedByteCount(width, bitsPerPixel) }
         // A width has 31 bits: no overflow.
         return width &* bytes
+    }
+
+    /// Bytes of a row without padding when the image is upright: a quarter turn makes rows of the file's columns.
+    public func rowByteCount(as format: PixelFormat, orientation: Orientation) -> Int {
+        guard orientation.isQuarterTurn else { return rowByteCount(as: format) }
+        return format.bytesPerPixel.map { height &* $0 } ?? Self.packedByteCount(height, bitsPerPixel)
     }
 
     /// Bytes of the image without padding between its rows.
@@ -204,6 +212,11 @@ public struct PNGInfo: Hashable, Sendable {
         case .gamma:
             guard count == 4, gamma == nil, try PNGChunk.word(file, at: at) > 0 else { return false }
             gamma = try PNGChunk.word(file, at: at)
+        case .chromaticities:
+            guard count == 32, chromaticities == nil else { return false }
+            var values = SIMD8<UInt32>.zero
+            for index in 0..<8 { values[index] = try PNGChunk.word(file, at: at &+ index &* 4) }
+            chromaticities = values
         case .codePoints:
             guard count == 4, codingIndependentCodePoints == nil else { return false }
             codingIndependentCodePoints = try SIMD4(
@@ -243,6 +256,7 @@ struct PNGChunk {
         static let exif = Self(rawValue: 0x6558_4966) // eXIf
         static let sRGB = Self(rawValue: 0x7352_4742) // sRGB
         static let gamma = Self(rawValue: 0x6741_4D41) // gAMA
+        static let chromaticities = Self(rawValue: 0x6348_524D) // cHRM
         static let codePoints = Self(rawValue: 0x6349_4350) // cICP
         static let density = Self(rawValue: 0x7048_5973) // pHYs
         static let animation = Self(rawValue: 0x6163_544C) // acTL

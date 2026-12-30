@@ -1,6 +1,6 @@
 # ``BytesImage``
 
-Image decoders in Swift, on Bytes and BytesCompression. PNG first.
+Image decoders and encoders in Swift, on Bytes and BytesCompression. PNG first.
 
 ## Overview
 
@@ -18,7 +18,20 @@ try decoder.decode(file, as: .rgba8, into: &bytes)
 
 `PNGDecoder(lanes: 4)` decodes images of more than about 200 KB on up to four threads. `BytesImageAsync` has the call for tasks.
 
-Colors aren't converted: ``PNGInfo`` has the profile, gamma, and code points for whoever shows them.
+Colors stay the file's own, unless you name a ``ColorSpace``, and pixels stay where they are stored, unless you name an ``Orientation``:
+
+```swift
+let orientation = info.orientation(of: file)
+try decoder.decode(file, as: .premultipliedBGRA8, in: .displayP3, orientation: orientation, into: &bytes)
+```
+
+``PNGEncoder`` goes the other way, from pixels in a ``PixelLayout`` to a file, from fast (``PNGEncoder/Compression/fastest``) to small (``PNGEncoder/Compression/level(_:)``), on one thread or several:
+
+```swift
+var encoder = PNGEncoder(.fast)
+var file = ByteBuffer(capacity: 1 << 20)
+try encoder.encode(pixels, width: 640, height: 480, as: .premultipliedBGRA8, in: .displayP3, appendingTo: &file)
+```
 
 ## Topics
 
@@ -27,7 +40,24 @@ Colors aren't converted: ``PNGInfo`` has the profile, gamma, and code points for
 - ``PNGDecoder``
 - ``PixelFormat``
 
+### Encoding
+
+- ``PNGEncoder``
+- ``PixelLayout``
+
 ### What a file says
 
 - ``PNGInfo``
 - ``PNGInfo/Warnings``
+- ``PNGInfo/colorSpace(of:)``
+- ``PNGInfo/orientation(of:)``
+
+### Colors
+
+- ``ColorSpace``
+- ``ICCProfile``
+- ``PNGColorChunk``
+
+### Turning
+
+- ``Orientation``

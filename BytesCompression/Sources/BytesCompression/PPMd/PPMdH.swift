@@ -24,10 +24,10 @@ package struct PPMdH<Coder: PPMdRangeDecoder>: ~Copyable {
     static var binScale: Int { 1 << (intBits + periodBits) }
 
     /// The block: `alignOffset + size` bytes (and a unit more, so a stray read at the end stays inside).
-    /// The block's memory (`GrowableWorkspace`: mapped from 9 MiB, so freeing it gives it back to the system), and its
-    /// start, kept for the loops.
+    /// The block's memory (`GrowableWorkspace`: mapped from 9 MiB, so freeing it gives it back to the system), and
+    /// how the loops reach it.
     private var block = GrowableWorkspace()
-    private var memory: UnsafeMutableRawPointer
+    private var memory: PPMdMemory
     private(set) var allocated: Int
     package private(set) var size: UInt32
     private var alignOffset: UInt32
@@ -77,7 +77,7 @@ package struct PPMdH<Coder: PPMdRangeDecoder>: ~Copyable {
         allocated = Int(alignOffset) + Int(memorySize) + Self.unitSize
         block.reserve(allocated, zeroed: false)
         // Unsafe: the block's start. Safe: `reserve` allocated it (a nonzero size), and it lives with `block`.
-        unsafe memory = block.base!
+        memory = unsafe PPMdMemory(block.base!, byteCount: allocated)
         // Unsafe (the table pointers): views of one zeroed allocation, owned by this decoder and freed once in
         // `deinit`, at the offsets `Layout` gives (each table within it, aligned for its elements).
         unsafe tables = UnsafeMutableRawPointer.allocate(byteCount: Layout.size, alignment: 16)
@@ -144,7 +144,7 @@ package struct PPMdH<Coder: PPMdRangeDecoder>: ~Copyable {
         if needed > allocated {
             block.reserve(needed, zeroed: false)
             // Unsafe: the new block's start. Safe: as `init`'s.
-            unsafe memory = block.base!
+            memory = unsafe PPMdMemory(block.base!, byteCount: needed)
             allocated = needed
         }
         size = memorySize
@@ -160,127 +160,34 @@ package struct PPMdH<Coder: PPMdRangeDecoder>: ~Copyable {
 
     // MARK: The block's accesses
 
-    @inline(__always)
-    private func check(_ offset: UInt32, _ width: Int) {
-        assert(Int(offset) + width <= allocated, "PPMd access outside its block")
-    }
-
-    @inline(__always)
-    private func u8(_ offset: UInt32) -> UInt32 {
-        check(offset, 1)
-        // Unsafe: a load from the block. Safe: `offset` is one the model made, inside the block (its invariants; checked
-        // in debug builds).
-        return UInt32(unsafe memory.load(fromByteOffset: Int(offset), as: UInt8.self))
-    }
-
-    @inline(__always)
-    private func setU8(_ offset: UInt32, _ value: UInt32) {
-        check(offset, 1)
-        // Unsafe and safe as `u8`: a store inside the block.
-        unsafe memory.storeBytes(of: UInt8(truncatingIfNeeded: value), toByteOffset: Int(offset), as: UInt8.self)
-    }
-
-    @inline(__always)
-    private func u16(_ offset: UInt32) -> UInt32 {
-        check(offset, 2)
-        // Unsafe and safe as `u8` (unaligned: states are 6 bytes).
-        return UInt32(unsafe memory.loadUnaligned(fromByteOffset: Int(offset), as: UInt16.self))
-    }
-
-    @inline(__always)
-    private func setU16(_ offset: UInt32, _ value: UInt32) {
-        check(offset, 2)
-        // Unsafe and safe as `u8`.
-        unsafe memory.storeBytes(of: UInt16(truncatingIfNeeded: value), toByteOffset: Int(offset), as: UInt16.self)
-    }
-
-    @inline(__always)
-    private func u32(_ offset: UInt32) -> UInt32 {
-        check(offset, 4)
-        // Unsafe and safe as `u8` (unaligned: a state's successor is at its third byte).
-        return unsafe memory.loadUnaligned(fromByteOffset: Int(offset), as: UInt32.self)
-    }
-
-    @inline(__always)
-    private func setU32(_ offset: UInt32, _ value: UInt32) {
-        check(offset, 4)
-        // Unsafe and safe as `u8`.
-        unsafe memory.storeBytes(of: value, toByteOffset: Int(offset), as: UInt32.self)
-    }
-
-    /// Copies `units` 12-byte units.
-    /// The states of a vector of `count` at `states`, as a pointer for the hot loops to walk (post-indexed loads, no
-    /// offset arithmetic per access).
-    @inline(__always)
-    private func statePointer(_ states: UInt32, count: UInt32) -> UnsafeRawPointer {
-        check(states, Int(count) * 6)
-        // Unsafe: pointer arithmetic within the block. Safe: a vector the model allocated (checked in debug builds);
-        // the walks below stay within its `count` states by the model's invariants, as `u8`'s accesses do.
-        return unsafe UnsafeRawPointer(memory + Int(states))
-    }
-
-    /// The state for `symbol` in `context`, a context of several states that has it (the model's invariant).
-    @inline(__always)
-    private func findState(_ symbol: UInt32, in context: UInt32) -> UInt32 {
-        var p = unsafe statePointer(stats(context), count: numStats(context))
-        let target = UInt8(truncatingIfNeeded: symbol)
-        // Unsafe: loads from the context's states, which hold the symbol.
-        while unsafe p.load(as: UInt8.self) != target {
-            unsafe p += 6
-        }
-        return unsafe stateOffset(p)
-    }
-
-    /// The offset of a state `statePointer` walked to.
-    @inline(__always)
-    private func stateOffset(_ pointer: UnsafeRawPointer) -> UInt32 {
-        // Unsafe: the distance between two pointers into the block (`pointer` from `statePointer`).
-        UInt32(truncatingIfNeeded: unsafe pointer - UnsafeRawPointer(memory))
-    }
-
-    private func copyUnits(to destination: UInt32, from source: UInt32, units: UInt32) {
-        let count = Int(units) * Self.unitSize
-        check(destination, count)
-        check(source, count)
-        // Unsafe: a copy within the block (`memmove`). Safe: both ranges are units the model allocated (checked in
-        // debug builds).
-        unsafe (memory + Int(destination)).copyMemory(from: memory + Int(source), byteCount: count)
-    }
-
-    // A context (12 bytes): NumStats (2), SummFreq (2) or a one-state context's symbol and frequency, Stats (4) or its
-    // successor, Suffix (4). Its one state is the 6 bytes at offset 2.
-    @inline(__always) private func numStats(_ context: UInt32) -> UInt32 { u16(context) }
-    @inline(__always) private func setNumStats(_ context: UInt32, _ value: UInt32) { setU16(context, value) }
-    @inline(__always) private func summFreq(_ context: UInt32) -> UInt32 { u16(context &+ 2) }
-    @inline(__always) private func setSummFreq(_ context: UInt32, _ value: UInt32) { setU16(context &+ 2, value) }
-    @inline(__always) private func stats(_ context: UInt32) -> UInt32 { u32(context &+ 4) }
-    @inline(__always) private func setStats(_ context: UInt32, _ value: UInt32) { setU32(context &+ 4, value) }
-    @inline(__always) private func suffix(_ context: UInt32) -> UInt32 { u32(context &+ 8) }
-    @inline(__always) private func setSuffix(_ context: UInt32, _ value: UInt32) { setU32(context &+ 8, value) }
-    @inline(__always) private func oneState(_ context: UInt32) -> UInt32 { context &+ 2 }
-
-    // A state (6 bytes): Symbol, Freq, Successor (4, as two 16-bit halves, low first).
-    @inline(__always) private func symbol(_ state: UInt32) -> UInt32 { u8(state) }
-    @inline(__always) private func setSymbol(_ state: UInt32, _ value: UInt32) { setU8(state, value) }
-    @inline(__always) private func freq(_ state: UInt32) -> UInt32 { u8(state &+ 1) }
-    @inline(__always) private func setFreq(_ state: UInt32, _ value: UInt32) { setU8(state &+ 1, value) }
-    @inline(__always) private func successor(_ state: UInt32) -> UInt32 { u32(state &+ 2) }
-    @inline(__always) private func setSuccessor(_ state: UInt32, _ value: UInt32) { setU32(state &+ 2, value) }
-
-    /// Swaps two adjacent states.
-    private func swapStates(_ a: UInt32, _ b: UInt32) {
-        let first = (u32(a), u16(a &+ 4))
-        setU32(a, u32(b))
-        setU16(a &+ 4, u16(b &+ 4))
-        setU32(b, first.0)
-        setU16(b &+ 4, first.1)
-    }
-
-    /// Copies a state.
-    private func copyState(to destination: UInt32, from source: UInt32) {
-        setU32(destination, u32(source))
-        setU16(destination &+ 4, u16(source &+ 4))
-    }
+    // `PPMdMemory`'s, by the names 7-Zip's C has for them.
+    @inline(__always) private func u8(_ offset: UInt32) -> UInt32 { memory.u8(offset) }
+    @inline(__always) private func setU8(_ offset: UInt32, _ value: UInt32) { memory.setU8(offset, value) }
+    @inline(__always) private func u16(_ offset: UInt32) -> UInt32 { memory.u16(offset) }
+    @inline(__always) private func setU16(_ offset: UInt32, _ value: UInt32) { memory.setU16(offset, value) }
+    @inline(__always) private func u32(_ offset: UInt32) -> UInt32 { memory.u32(offset) }
+    @inline(__always) private func setU32(_ offset: UInt32, _ value: UInt32) { memory.setU32(offset, value) }
+    @inline(__always) private func numStats(_ context: UInt32) -> UInt32 { memory.u16(context) }
+    @inline(__always) private func setNumStats(_ context: UInt32, _ value: UInt32) { memory.setU16(context, value) }
+    @inline(__always) private func summFreq(_ context: UInt32) -> UInt32 { memory.summFreq(context) }
+    @inline(__always) private func setSummFreq(_ context: UInt32, _ value: UInt32) { memory.setSummFreq(context, value) }
+    @inline(__always) private func stats(_ context: UInt32) -> UInt32 { memory.stats(context) }
+    @inline(__always) private func setStats(_ context: UInt32, _ value: UInt32) { memory.setStats(context, value) }
+    @inline(__always) private func suffix(_ context: UInt32) -> UInt32 { memory.suffix(context) }
+    @inline(__always) private func setSuffix(_ context: UInt32, _ value: UInt32) { memory.setSuffix(context, value) }
+    @inline(__always) private func oneState(_ context: UInt32) -> UInt32 { memory.oneState(context) }
+    @inline(__always) private func symbol(_ state: UInt32) -> UInt32 { memory.symbol(state) }
+    @inline(__always) private func setSymbol(_ state: UInt32, _ value: UInt32) { memory.setSymbol(state, value) }
+    @inline(__always) private func freq(_ state: UInt32) -> UInt32 { memory.freq(state) }
+    @inline(__always) private func setFreq(_ state: UInt32, _ value: UInt32) { memory.setFreq(state, value) }
+    @inline(__always) private func successor(_ state: UInt32) -> UInt32 { memory.successor(state) }
+    @inline(__always) private func setSuccessor(_ state: UInt32, _ value: UInt32) { memory.setSuccessor(state, value) }
+    @inline(__always) private func statePointer(_ states: UInt32, count: UInt32) -> UnsafeRawPointer { unsafe memory.statePointer(states, count: count) }
+    @inline(__always) private func stateOffset(_ pointer: UnsafeRawPointer) -> UInt32 { unsafe memory.stateOffset(pointer) }
+    @inline(__always) private func findState(_ symbol: UInt32, in context: UInt32) -> UInt32 { memory.findState(symbol, in: stats(context), count: numStats(context)) }
+    private func copyUnits(to destination: UInt32, from source: UInt32, units: UInt32) { memory.copyUnits(to: destination, from: source, units: units) }
+    private func swapStates(_ a: UInt32, _ b: UInt32) { memory.swapStates(a, b) }
+    private func copyState(to destination: UInt32, from source: UInt32) { memory.copyState(to: destination, from: source) }
 
     @inline(__always) private func u2b(_ units: UInt32) -> UInt32 { units &* UInt32(Self.unitSize) }
     @inline(__always) private func u2i(_ units: UInt32) -> UInt32 { UInt32(unitsToIndex[Int(units) - 1]) }
@@ -955,58 +862,17 @@ package struct PPMdH<Coder: PPMdRangeDecoder>: ~Copyable {
             let statesCount = numStats(mc)
             let first = unsafe statePointer(stats(mc), count: statesCount)
             let mask = charMask
-            var hiCount: UInt32 = 0
             minContext = mc
-            // Unsafe (the loads through `p`): the context's states, `statesCount` of them from `first`
-            // (`statePointer`): whole groups of 16, then the rest one at a time, cover them exactly.
-            do {
-                var p = unsafe first
-                var groups = ByteLanes.isLookupVectorized ? statesCount >> 4 : 0
-                if groups != 0 {
-                    let vectors = unsafe PPMdMaskVectors(UnsafeRawPointer(tables + Layout.charMask))
-                    // 16-bit lanes: at most 510 a group, 16 groups for a 256-state context (a damaged model's
-                    // larger count only wraps the sum, which the coder's checks then meet).
-                    var total = SIMD8<UInt16>()
-                    repeat {
-                        total &+= unsafe PPMdMaskVectors.pairSums(vectors.maskedFrequencies(p))
-                        unsafe p += 96
-                        groups &-= 1
-                    } while groups != 0
-                    hiCount = UInt32(total.wrappedSum())
-                }
-                var rest = ByteLanes.isLookupVectorized ? statesCount & 15 : statesCount
-                while rest != 0 {
-                    hiCount &+= unsafe UInt32(p.load(fromByteOffset: 1, as: UInt8.self)) & UInt32(mask[Int(p.load(as: UInt8.self))])
-                    unsafe p += 6
-                    rest &-= 1
-                }
-            }
+            // Unsafe: the context's states, `statesCount` of them from `first` (`statePointer`), and the mask's 256 bytes.
+            var hiCount = unsafe PPMdMaskVectors.total(first, count: statesCount, mask: UnsafeRawPointer(tables + Layout.charMask))
             let (see, escape) = makeEscapeFrequency(masked)
             let frequencySum = escape &+ hiCount
             guard coder.isDivisible(frequencySum) else { return -2 }
             var count = coder.threshold(frequencySum)
             if count < hiCount {
                 hiCount = count
-                // Unsafe (the loads through `p`): the context's states from `first`; the count is below the masked
-                // total, so the walk ends on one of them. Whole groups of 16 whose masked total the count passes
-                // are skipped (the count stays below what's left), then the walk goes a state at a time.
-                var p = unsafe first
-                var groups = ByteLanes.isLookupVectorized ? statesCount >> 4 : 0
-                if groups != 0 {
-                    let vectors = unsafe PPMdMaskVectors(UnsafeRawPointer(tables + Layout.charMask))
-                    repeat {
-                        let sum = unsafe PPMdMaskVectors.sum(vectors.maskedFrequencies(p))
-                        if count < sum { break }
-                        count &-= sum
-                        unsafe p += 96
-                        groups &-= 1
-                    } while groups != 0
-                }
-                repeat {
-                    count &-= unsafe UInt32(p.load(fromByteOffset: 1, as: UInt8.self)) & UInt32(mask[Int(p.load(as: UInt8.self))])
-                    unsafe p += 6
-                } while Int32(bitPattern: count) >= 0
-                let s = unsafe stateOffset(p - 6)
+                // Unsafe: as the total's, which the count is below.
+                let s = unsafe stateOffset(PPMdMaskVectors.find(&count, in: first, count: statesCount, mask: UnsafeRawPointer(tables + Layout.charMask)))
                 // The state ending the walk is unmasked (a masked one subtracts 0), so its frequency is what it took.
                 let f = freq(s)
                 coder.decode((hiCount &- count) &- f, f)
@@ -1030,26 +896,7 @@ package struct PPMdH<Coder: PPMdRangeDecoder>: ~Copyable {
         }
     }
 
-    /// Why `decodeRun(into:count:stoppingAt:)` returned.
-    package enum RunStatus {
-        /// `count` symbols were decoded.
-        case done
-        /// The input position reached the limit given: refill, keeping the bytes from ``Run/position``.
-        case refill
-        /// A read went past the input's end.
-        case overrun
-        /// The stream's end marker came before its size.
-        case endMarker
-        /// The data is invalid.
-        case invalid
-    }
-
-    package struct Run {
-        package var produced: Int
-        package var status: RunStatus
-        /// The input position at return.
-        package var position: Int
-    }
+    package typealias Run = PPMdRun
 
     /// Decodes up to `count` symbols into `output`, stopping early once the input position reaches `limit` (a refill
     /// is due) or on an error.
@@ -1084,6 +931,27 @@ package struct PPMdH<Coder: PPMdRangeDecoder>: ~Copyable {
         }
         return Run(produced: produced, status: .done, position: coder.position)
     }
+}
+
+/// What a model's run of symbols made, and why it returned.
+package struct PPMdRun {
+    package enum Status {
+        /// As many symbols were decoded as were asked for.
+        case done
+        /// The input position reached the limit given: refill, keeping the bytes from ``PPMdRun/position``.
+        case refill
+        /// A read went past the input's end.
+        case overrun
+        /// The stream's end marker came before its size.
+        case endMarker
+        /// The data is invalid.
+        case invalid
+    }
+
+    package var produced: Int
+    package var status: Status
+    /// The input position at return.
+    package var position: Int
 }
 
 // The entry points other files and the tests reach, one set per coder: concrete, so only the specialized model is
@@ -1131,7 +999,7 @@ package extension PPMdH where Coder == CarrylessRangeDecoder<RARRangeBottom> {
 /// states: the most probable come first); `rescale`'s halving and sorting and `createSuccessors`' and
 /// `updateModel`'s searches (a sorted insertion and searches that end at the symbol, usually early).
 @safe
-private struct PPMdMaskVectors {
+struct PPMdMaskVectors {
     typealias Table = (SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>, SIMD16<UInt8>)
     /// `charMask`'s 256 bytes as four 64-byte tables.
     let low: Table
@@ -1187,6 +1055,67 @@ private struct PPMdMaskVectors {
         // Unsafe: a reinterpretation. Safe: both are 16 bytes of plain integers, every bit pattern valid.
         let wide = unsafe unsafeBitCast(frequencies, to: SIMD8<UInt16>.self)
         return (wide & SIMD8(repeating: 0xFF)) &+ (wide &>> SIMD8(repeating: 8))
+    }
+
+    /// The unmasked frequencies of `count` states, added up: whole groups of 16, then the rest one at a time.
+    ///
+    /// - Safety: `count` states (6 bytes each) at `states`, 256 bytes at `mask`.
+    @unsafe @inline(__always)
+    static func total(_ states: UnsafeRawPointer, count: UInt32, mask: UnsafeRawPointer) -> UInt32 {
+        var sum: UInt32 = 0
+        var p = unsafe states
+        var groups = ByteLanes.isLookupVectorized ? count >> 4 : 0
+        if groups != 0 {
+            let vectors = unsafe PPMdMaskVectors(mask)
+            // 16-bit lanes: at most 510 a group, 16 groups for a 256-state context (a damaged model's
+            // larger count only wraps the sum, which the coder's checks then meet).
+            var total = SIMD8<UInt16>()
+            repeat {
+                total &+= unsafe pairSums(vectors.maskedFrequencies(p))
+                unsafe p += 96
+                groups &-= 1
+            } while groups != 0
+            sum = UInt32(total.wrappedSum())
+        }
+        var rest = ByteLanes.isLookupVectorized ? count & 15 : count
+        while rest != 0 {
+            sum &+= unsafe maskedFrequency(p, mask)
+            unsafe p += 6
+            rest &-= 1
+        }
+        return sum
+    }
+
+    /// The unmasked state that `position`, below ``total(_:count:mask:)``, falls in: whole groups of 16 that it's past are skipped, then the walk goes a state at a time.
+    ///
+    /// - Parameter position: Leaves as the walk does, less than 0: what it was, less the frequencies up to that state's and its own.
+    /// - Safety: As ``total(_:count:mask:)``.
+    @unsafe @inline(__always)
+    static func find(_ position: inout UInt32, in states: UnsafeRawPointer, count: UInt32, mask: UnsafeRawPointer) -> UnsafeRawPointer {
+        var p = unsafe states
+        var groups = ByteLanes.isLookupVectorized ? count >> 4 : 0
+        if groups != 0 {
+            let vectors = unsafe PPMdMaskVectors(mask)
+            repeat {
+                let sum = unsafe sum(vectors.maskedFrequencies(p))
+                if position < sum { break }
+                position &-= sum
+                unsafe p += 96
+                groups &-= 1
+            } while groups != 0
+        }
+        repeat {
+            position &-= unsafe maskedFrequency(p, mask)
+            unsafe p += 6
+        } while Int32(bitPattern: position) >= 0
+        return unsafe p - 6
+    }
+
+    /// A state's frequency, 0 for a masked symbol.
+    @unsafe @inline(__always)
+    private static func maskedFrequency(_ state: UnsafeRawPointer, _ mask: UnsafeRawPointer) -> UInt32 {
+        // Unsafe: a state's two bytes, and the mask's at a symbol. Safe by the callers' contract.
+        unsafe UInt32(state.load(fromByteOffset: 1, as: UInt8.self)) & UInt32(mask.load(fromByteOffset: Int(state.load(as: UInt8.self)), as: UInt8.self))
     }
 
     /// The sum of 16 masked frequencies (at most 16 × 255).

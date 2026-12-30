@@ -203,6 +203,14 @@ BYTES_INLINE bytes_u8x16 bytes_zip2_words(bytes_u8x16 a, bytes_u8x16 b) { return
 BYTES_INLINE bytes_u8x16 bytes_zip1_doublewords(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vzip1q_u64((uint64x2_t)a, (uint64x2_t)b); }
 BYTES_INLINE bytes_u8x16 bytes_zip2_doublewords(bytes_u8x16 a, bytes_u8x16 b) { return (bytes_u8x16)vzip2q_u64((uint64x2_t)a, (uint64x2_t)b); }
 
+// Shifts by a count for each lane, signed: to the left, or to the right if it's negative (`ushl`). Of wider lanes the lowest byte is the count.
+BYTES_INLINE bytes_u8x16 bytes_ushl(bytes_u8x16 a, bytes_u8x16 counts) { return (bytes_u8x16)vshlq_u8((uint8x16_t)a, (int8x16_t)counts); }
+BYTES_INLINE bytes_u8x16 bytes_ushl_words(bytes_u8x16 a, bytes_u8x16 counts) { return (bytes_u8x16)vshlq_u32((uint32x4_t)a, (int32x4_t)counts); }
+BYTES_INLINE bytes_u8x16 bytes_ushl_doublewords(bytes_u8x16 a, bytes_u8x16 counts) { return (bytes_u8x16)vshlq_u64((uint64x2_t)a, (int64x2_t)counts); }
+BYTES_INLINE bytes_u8x16 bytes_rbit(bytes_u8x16 a) { return (bytes_u8x16)vrbitq_u8((uint8x16_t)a); }
+/// Eight sums of 16 bits, and two neighbouring lanes of `a` added to each (`uadalp`).
+BYTES_INLINE bytes_u8x16 bytes_uadalp(bytes_u8x16 sums, bytes_u8x16 a) { return (bytes_u8x16)vpadalq_u8((uint16x8_t)sums, (uint8x16_t)a); }
+
 #endif // BYTES_NEON
 
 #endif

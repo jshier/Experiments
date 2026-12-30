@@ -28,10 +28,11 @@ struct PBZStream: Sendable {
     /// headers and names.
     func source(file: InputFile, range: Range<Int>, options: AEAReadOptions, heldBeyondDecoding held: Int) -> FileBlocks {
         let decoders = options.decoders(for: DecompressionFormat(pbzBlock: compression), into: held > 0 ? .files : .memory)
+        let stage = ArchiveFileStage(file: file, blocks: options)
         return FileBlocks(
-            stage: ArchiveFileStage(file: file), pbz: compression, blockSize: blockSize, file: range, decoders: decoders,
+            stage: stage, pbz: compression, blockSize: blockSize, file: range, decoders: decoders,
             extraBuffers: options.resolvedExtraBuffers(held: held, decoders: decoders), heldBuffers: held,
-            consumerBuffers: ExtractionSink.walkBuffers(held: held, blockCapacity: blockSize),
+            consumerBuffers: ExtractionSink.walkBuffers(held: held, blockCapacity: blockSize), readsInPlace: stage.readsInPlace,
             carryCapacity: AppleArchive.headerCarryCapacity, budget: options.resolvedBufferBudget(held: held)
         )
     }

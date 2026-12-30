@@ -15,6 +15,7 @@ BytesCompression	RARFilters\.deltaRows\(	vector128,tbl,add	-	delta: rows of chan
 BytesCompression	RARFilters\.audio\(	vector128,abs,add	-	2.9 audio: the predictor errors as 4-lane sums
 BytesCompression	RARFilters\.greenRows\(	vector128,add	bl	RGB: the green pass on 48-byte runs
 BytesCompression	PPMdH\.decodeSymbol\(\)	tbl,tbx,ldp	bl	PPMd: symbol searches by table lookups, no calls
+BytesCompression	PPMdI\.decodeSymbols\(	tbl,tbx,ldp	bl	ZIP PPMd: symbol searches by table lookups, no calls in them
 BytesCompression	InflateStream\.decodeSymbols(64)?\(	-	sdiv,udiv	Inflate fast loop: short-match stride and start from a table (copyShortMatch), no division
 BytesCompression	BrotliStream\.decodeCommands(Fast)?\(	-	sdiv,udiv	Brotli command loops: short-match stride and start from a table (copyShortMatch), no division
 BytesCompression	BrotliStream\.decodeCommandsFast\(	-	blr	Brotli fast command loop: no indirect calls

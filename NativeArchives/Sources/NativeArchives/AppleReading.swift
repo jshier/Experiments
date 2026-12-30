@@ -224,7 +224,7 @@ extension AppleReading {
         catalog.adopt(options)
         do throws(AEAError) {
             _ = try await archive.readContents(
-                options: options.aeaReadOptions(listing: true), selecting: { header, names in
+                options: options.aeaReadOptions(), selecting: { header, names in
                     Self.record(header, names: names, in: &catalog)
                     return .skip
                 }, range: nil, verifies: options.verifies,
@@ -286,7 +286,7 @@ extension AppleReading {
         let progress = options.progress?.slot(0)
         do throws(AEAError) {
             result.stoppedEarly = try await archive.readContents(
-                options: options.aeaReadOptions(listing: false), selecting: { header, names in
+                options: options.aeaReadOptions(), selecting: { header, names in
                     guard let selection else {
                         if header.index > last {
                             pastLast = true
@@ -419,7 +419,7 @@ extension CompressedFileReading {
         let progress = options.progress?.slot(0)
         do throws(AEAError) {
             result.stoppedEarly = try await file.readContents(
-                options: options.aeaReadOptions(listing: false), selecting: { _, _ in .read }, range: request.range, verifies: options.verifies,
+                options: options.aeaReadOptions(), selecting: { _, _ in .read }, range: request.range, verifies: options.verifies,
                 begin: { _ in sink.begin(item) },
                 piece: { bytes in
                     progress?.add(entries: 0, bytes: bytes.byteCount)
@@ -459,7 +459,7 @@ extension AppleReading {
         var result = ContentReadResult()
         do throws(AEAError) {
             result.stoppedEarly = try await archive.readContents(
-                at: locations, options: options.aeaReadOptions(listing: false), range: request.range, verifies: options.verifies,
+                at: locations, options: options.aeaReadOptions(), range: request.range, verifies: options.verifies,
                 begin: { location in
                     // A location given back is one of `locations`.
                     sink.begin(catalog[byHeader[location.headerOffset]!])
@@ -479,13 +479,10 @@ extension AppleReading {
 }
 
 extension ContentOptions {
-    /// NativeAEA's settings for this read: ``decoders`` and ``memoryBudget`` where given; a read of contents (`cat`)
-    /// holds twice the decoders' worth of segments ahead of the walk, a listing NativeAEA's own default (three times:
-    /// throughput, nothing written).
-    func aeaReadOptions(listing: Bool) -> AEAReadOptions {
+    /// NativeAEA's settings for this read: ``decoders`` and ``memoryBudget`` where given.
+    func aeaReadOptions() -> AEAReadOptions {
         var read = AEAReadOptions(resources: resources)
         if let decoders { read.decodeThreads = max(1, decoders) }
-        if !listing { read.extraBuffersPerDecoder = 2 }
         read.bufferBudget = memoryBudget
         return read
     }

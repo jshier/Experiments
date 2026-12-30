@@ -39,9 +39,16 @@ public import Bytes
         @usableFromInline var remainingDepth = 0
         /// Below how many more it's deep already: arrays then don't put elements on the stack.
         @usableFromInline var deepAt = 0
-        @usableFromInline var isASCII = false
+        /// In the lowest bit whether the text is ASCII. Above it the tag of the enum whose value is read here: ten bits for how many more arrays and objects may be inside its object, and then its place
+        /// in the text; 0 if there's none. (One word for both, so that each text has as few to set as without tags.)
+        @usableFromInline var marks = 0
 
         @inlinable init() {}
+
+        @inlinable var isASCII: Bool {
+            @inline(always) get { marks & 1 != 0 }
+            @inline(always) set { marks = marks & ~1 | (newValue ? 1 : 0) }
+        }
     }
 
     /// - Precondition: Unsafe: `text` is UTF-8 and ends with a closing bracket, and `state` stays as long as the scanner and its copies.
@@ -63,6 +70,12 @@ public import Bytes
     /// Whether this is inside more than 32 arrays and objects.
     @export(implementation)
     var isDeep: Bool { @inline(always) get { unsafe state.pointee.remainingDepth < state.pointee.deepAt } }
+
+    @export(implementation)
+    var marks: Int {
+        @inline(always) get { unsafe state.pointee.marks }
+        @inline(always) nonmutating set { unsafe state.pointee.marks = newValue }
+    }
 
     @export(implementation)
     var isASCII: Bool { @inline(always) get { unsafe state.pointee.isASCII } }

@@ -104,6 +104,13 @@ public enum DecompressionFormat: Hashable, Sendable {
     ///   - decodedSize: The coder's unpack size: the stream decodes to exactly that many bytes (an end marker before
     ///     them throws ``BytesError/invalidValue``). With `nil`, its end marker ends it.
     case ppmd7z(PPMd7zParameters, decodedSize: Int? = nil)
+    /// The stream of a ZIP entry compressed with PPMd (method 98: ``PPMdZipDecoder``), after its 2-byte header. Streams.
+    ///
+    /// - Parameters:
+    ///   - parameters: The header's order, memory, and restoration (``PPMdZipParameters/init(zipHeader:)``). A model larger than
+    ///     ``Decompressor/maximumDictionarySize`` throws ``BytesError/limitExceeded`` before it's allocated.
+    ///   - decodedSize: The entry's size, as ``ppmd7z(_:decodedSize:)``'s.
+    case ppmdZip(PPMdZipParameters, decodedSize: Int? = nil)
 
     /// Zstandard for HTTP's `zstd` content coding (RFC 9659 §3): frames needing a window over 8 MiB are refused
     /// (``BytesError/limitExceeded``) before anything is allocated. ``CompressionFormat/zstdForHTTP(level:)`` encodes
@@ -114,8 +121,18 @@ public enum DecompressionFormat: Hashable, Sendable {
     /// LZBITMAP, and LZRAVEN, which decode only whole buffers (``Decompressor/decompressAll(_:into:decodedSize:)``).
     public var isStreamable: Bool {
         switch self {
-        case .deflate, .deflate64, .brotli, .zstd, .bzip2, .lzma, .xz, .lzma2, .lzfse, .lz4(framed: true), .lz4Frame, .lzw, .lzip, .stuffIt, .lha, .pkzip, .ppmd7z: true
+        case .deflate, .deflate64, .brotli, .zstd, .bzip2, .lzma, .xz, .lzma2, .lzfse, .lz4(framed: true), .lz4Frame, .lzw, .lzip, .stuffIt, .lha, .pkzip, .ppmd7z, .ppmdZip: true
         case .lzvn, .lz4(framed: false), .lzbitmap, .lzraven: false
+        }
+    }
+
+    /// Whether a stream's last bytes are decoded only once the decoder is told that its input has ended (``Decompressor/transform(_:into:flush:)``'s `.finish`):
+    /// 7z's and ZIP's PPMd, whose symbols can't be left in the middle, so one is decoded only with the most that one can read there. Every other format's decoder ends
+    /// by itself.
+    package var waitsForFinish: Bool {
+        switch self {
+        case .ppmd7z, .ppmdZip: true
+        default: false
         }
     }
 
@@ -210,6 +227,7 @@ public enum DecompressionFormat: Hashable, Sendable {
         case let .lha(coding, _): coding.maximumUnitByteCount
         case .pkzip: PKZIPDecoder.maximumUnitByteCount
         case .ppmd7z: PPMd7zDecoder.maximumUnitByteCount
+        case .ppmdZip: PPMdZipDecoder.maximumUnitByteCount
         case .lzvn, .lz4(framed: false), .lzbitmap, .lzraven: nil
         }
     }
@@ -250,7 +268,7 @@ public struct Decompressor: ~Copyable {
 
     /// Which decoder the current format uses.
     private enum Codec {
-        case none, deflate, deflate64, brotli, zstd, bzip2, lzma, xz, lzfse, lzvn, lz4Raw, lz4Framed, lzbitmap, lzraven, lz4Frame, lzw, lzip, stuffIt, lha, pkzip, ppmd7z
+        case none, deflate, deflate64, brotli, zstd, bzip2, lzma, xz, lzfse, lzvn, lz4Raw, lz4Framed, lzbitmap, lzraven, lz4Frame, lzw, lzip, stuffIt, lha, pkzip, ppmd7z, ppmdZip
     }
 
     private var codec: Codec
@@ -286,6 +304,7 @@ public struct Decompressor: ~Copyable {
     private var lha: LHADecoders?
     private var pkzip: PKZIPDecoder?
     private var ppmd7z: PPMd7zDecoder?
+    private var ppmdZip: PPMdZipDecoder?
 
     /// The default ``maximumDictionarySize``: 4 GiB, more than any raw LZMA or xz header can state (their dictionary
     /// sizes are 32 bits), so by default no stream is refused for its dictionary: 7-Zip writes LZMA dictionaries up to
@@ -423,6 +442,10 @@ public struct Decompressor: ~Copyable {
             codec = .ppmd7z
             if ppmd7z == nil { ppmd7z = PPMd7zDecoder(maximumMemorySize: maximumDictionarySize) }
             try ppmd7z!.reset(parameters, decodedSize: decodedSize)
+        case let .ppmdZip(parameters, decodedSize):
+            codec = .ppmdZip
+            if ppmdZip == nil { ppmdZip = PPMdZipDecoder(maximumMemorySize: maximumDictionarySize) }
+            try ppmdZip!.reset(parameters, decodedSize: decodedSize)
         }
     }
 
@@ -465,6 +488,7 @@ public struct Decompressor: ~Copyable {
         lha = nil
         pkzip = nil
         ppmd7z = nil
+        ppmdZip = nil
     }
 
     /// Makes or resets the streaming decoder of a raw LZMA, xz, LZFSE, or framed LZ4 stream for the current format, on
@@ -558,6 +582,7 @@ public struct Decompressor: ~Copyable {
         case .lha: switch lha { case let .some(d): d.isFinished; case .none: false }
         case .pkzip: switch pkzip { case let .some(d): d.isFinished; case .none: false }
         case .ppmd7z: switch ppmd7z { case let .some(d): d.isFinished; case .none: false }
+        case .ppmdZip: switch ppmdZip { case let .some(d): d.isFinished; case .none: false }
         case .none, .lzvn, .lz4Raw, .lzbitmap, .lzraven: false
         }
     }
@@ -594,6 +619,7 @@ public struct Decompressor: ~Copyable {
         case .lha: try lha!.decompress(input, into: &output)
         case .pkzip: try pkzip!.decompress(input, into: &output)
         case .ppmd7z: try ppmd7z!.decompress(input, into: &output)
+        case .ppmdZip: try ppmdZip!.decompress(input, into: &output)
         case .lzvn, .lz4Raw, .lzbitmap, .lzraven: throw .unsupported
         case .none: throw .invalidValue
         }
@@ -738,8 +764,14 @@ public struct Decompressor: ~Copyable {
             consumed = try pkzip!.decompressAll(input, into: &output)
         case .ppmd7z:
             guard case let .ppmd7z(parameters, statedSize)? = format else { preconditionFailure("7z PPMd's format") }
-            try ppmd7z!.reset(parameters, decodedSize: statedSize)
+            try ppmd7z!.reset(parameters, decodedSize: statedSize ?? decodedSize)
             let progress = try ppmd7z!.transform(input, into: &output, flush: .finish)
+            guard progress.status == .finished else { throw progress.status == .needsOutput ? .insufficientCapacity : .insufficientData }
+            consumed = progress.consumed
+        case .ppmdZip:
+            guard case let .ppmdZip(parameters, statedSize)? = format else { preconditionFailure("ZIP PPMd's format") }
+            try ppmdZip!.reset(parameters, decodedSize: statedSize ?? decodedSize)
+            let progress = try ppmdZip!.transform(input, into: &output, flush: .finish)
             guard progress.status == .finished else { throw progress.status == .needsOutput ? .insufficientCapacity : .insufficientData }
             consumed = progress.consumed
         }
@@ -858,7 +890,7 @@ public struct Decompressor: ~Copyable {
             return XZ.lastStreamSize(input)
         case let .lzma(_, uncompressedSize, _):
             return uncompressedSize
-        case let .ppmd7z(_, decodedSize), let .lha(_, decodedSize), let .pkzip(_, decodedSize):
+        case let .ppmd7z(_, decodedSize), let .ppmdZip(_, decodedSize), let .lha(_, decodedSize), let .pkzip(_, decodedSize):
             return decodedSize
         case .lz4(framed: true):
             return LZ4Decoder.framedSize(input)
@@ -939,6 +971,7 @@ extension Decompressor: ResettableByteTransform {
         case .lha: try lha!.transform(input, into: &output, flush: flush)
         case .pkzip: try pkzip!.transform(input, into: &output, flush: flush)
         case .ppmd7z: try ppmd7z!.transform(input, into: &output, flush: flush)
+        case .ppmdZip: try ppmdZip!.transform(input, into: &output, flush: flush)
         case .lzvn, .lz4Raw, .lzbitmap, .lzraven: throw .unsupported
         case .none: throw .invalidValue
         }

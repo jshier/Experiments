@@ -1,0 +1,86 @@
+#!/bin/bash
+# fuzz — feeds our own decoders and parsers changed inputs, in process and guided by coverage, and keeps what makes one crash, hang, read
+# out of bounds, use too much time or memory, or give another answer than a second way of asking does.
+#
+# usage: Tools/fuzz [--time S | --runs N] [--workers N] [--sanitize address|thread|none] [--seed N] [--reduce S] [--crashes N] TARGET…|--all [--parallel]
+#        Tools/fuzz --list
+#        Tools/fuzz [--sanitize …] --replay FILE [TARGET]
+#
+#   TARGET      a target's name, or NAME* for all that begin so; several run one after the other
+#   --all       every target; with --parallel only those with several threads (what --sanitize thread is for)
+#   --list      the targets, `parallel` after those with several threads
+#   --time S    seconds for each target (default: 60); starting, and making findings smaller, come on top
+#   --runs N    runs for each worker instead: with one worker, and a target on one thread, the same --seed repeats a run exactly
+#   --workers N processes at a time (default: a third of the performance cores, at least 2)
+#   --sanitize  what the build checks (default: address). `none` is UndefinedBehaviorSanitizer, which finds nothing in Swift and costs
+#               little: coverage needs a sanitizer
+#   --seed N    where the changes start (default: 1)
+#   --crashes N crashes after which a target is given up (default: 200; a hang counts as ten)
+#   --reduce S  seconds for making each finding's input smaller (default: 20; 0: as it was found)
+#   --replay F  runs one input again, and prints what's wrong with it, and the stack; its folder's name is its target, if none is given
+#
+# Builds the package Fuzzing in release mode, in a build folder for each sanitizer (the first build takes minutes). Output, tab-separated: target,
+# runs, runs a second, edges, inputs kept, crashes, findings; under it a line for each finding: its kind, where, and its input's file.
+# Findings are kept in ~/Scratch/fuzz.noindex/TARGET (or $FUZZ_FOLDER/TARGET), each with a .txt beside it: a later one of the same kind and place
+# replaces it. Workers run in a sandbox: they write only in their run's folder, and have no network.
+# Exit status: 0 nothing found, 1 something was, 2 bad usage or a build that failed.
+#
+# examples:
+#   Tools/fuzz brotli zstd
+#   Tools/fuzz --time 600 --workers 6 --all
+#   Tools/fuzz --sanitize thread --all --parallel
+#   Tools/fuzz --replay ~/Scratch/fuzz.noindex/zip/trap-1a2b3c4d.input
+source "$(dirname "$0")/lib/common.sh" || exit 2
+
+package="$EXPERIMENTS_DIR/Fuzzing"
+folder="${FUZZ_FOLDER:-$HOME/Scratch/fuzz.noindex}"
+sanitizer=address workers="" list=0 chosen=0
+arguments=() targets=()
+[[ $# -gt 0 ]] || usage 2
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --time|--reduce) need_value "$@"; need_decimal "$1" "$2"; arguments+=("$1" "$2"); shift 2 ;;
+        --runs|--seed|--crashes) need_value "$@"; need_number "$1" "$2"; arguments+=("$1" "$2"); shift 2 ;;
+        --workers) need_value "$@"; need_number "$1" "$2"; [[ "$2" -gt 0 ]] || die "--workers needs at least 1"; workers="$2"; shift 2 ;;
+        --hang) need_value "$@"; need_decimal "$1" "$2"; arguments+=("$1" "$2"); shift 2 ;; # for the tool's own test
+        --sanitize) need_value "$@"; sanitizer="$2"; shift 2 ;;
+        --all) chosen=1; arguments+=("$1"); shift ;;
+        --parallel) arguments+=("$1"); shift ;;
+        --list) chosen=1; list=1; shift ;;
+        --replay) need_value "$@"; [[ -f "$2" ]] || die "no file $2"; chosen=1; arguments+=("$1" "$2"); shift 2 ;;
+        -h|--help) usage ;;
+        -*) die "unknown option '$1'" ;;
+        *) chosen=1; targets+=("$1"); shift ;;
+    esac
+done
+[[ "$chosen" == 1 ]] || die "name targets, or --all, or --list"
+case "$sanitizer" in
+    address|thread) options=(--sanitize "$sanitizer") ;;
+    # (SwiftPM's own --sanitize undefined doesn't reach swiftc.)
+    none) options=(-Xswiftc -sanitize=undefined) ;;
+    *) die "--sanitize takes address, thread, or none, not '$sanitizer'" ;;
+esac
+cores="$(sysctl -n hw.perflevel0.physicalcpu 2> /dev/null || sysctl -n hw.physicalcpu)"
+[[ -n "$workers" ]] || workers=$((cores / 3 > 2 ? cores / 3 : 2))
+
+# swift-syntax's prebuilt, if there's one for this compiler.
+prebuilt="$("$TOOLS_DIR/swift-syntax-prebuilt" flags 2> /dev/null)" || prebuilt=""
+read -ra flags <<< "$prebuilt"
+jobs=$((cores / 3 > 4 ? cores / 3 : 4))
+build=(swift build --package-path "$package" --scratch-path "$package/.build-$sanitizer" ${flags[@]+"${flags[@]}"} -c release -j "$jobs" "${options[@]}"
+    -Xswiftc '-sanitize-coverage=edge,trace-pc-guard' --product fuzz)
+note "building Fuzzing ($sanitizer)…"
+log="$(mktemp "${TMPDIR:-/tmp}/fuzz-build.XXXXXX")"
+trap 'rm -f "$log"' EXIT
+if ! (cd "$package" && "${build[@]}") > "$log" 2>&1; then
+    perl -ne 's/\e\[[0-9;]*m//g; print if /error:/ && ++$n <= 20' "$log" >&2
+    die "the build failed"
+fi
+program="$(cd "$package" && "${build[@]}" --show-bin-path 2> /dev/null)/fuzz"
+[[ -x "$program" ]] || die "no program $program"
+rm -f "$log"
+trap - EXIT
+
+if [[ "$list" == 1 ]]; then exec "$program" --folder "$folder" --list; fi
+mkdir -p "$folder"
+exec "$program" --folder "$folder" --workers "$workers" ${arguments[@]+"${arguments[@]}"} ${targets[@]+"${targets[@]}"}

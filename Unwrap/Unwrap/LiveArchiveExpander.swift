@@ -24,6 +24,21 @@ public final class LiveArchiveExpander: ArchiveExpander {
 
     private let running = Mutex<[UUID: Running]>([:])
 
+    /// What expansions for previews and drags left staged, by their ids, until it's discarded. Discarding happens under
+    /// the lock: whoever finds nothing here knows the removals are already kept (``waitForRemovals()``).
+    private let staged = Mutex<[UUID: Staged]>([:])
+
+    private struct Staged {
+        let directory: Destination
+        /// Items being moved out of it: it isn't closed under them.
+        var moves = 0
+        /// Not wanted any more: discarded as the last of those ends.
+        var isDiscarded = false
+    }
+
+    /// The folder previews are staged in, made when the first one is.
+    private let previewFolder: URL
+
     /// The bundle's identifier as the subsystem: `com.jonshier.Unwrap`, or `com.jonshier.Unwrap.debug` for a
     /// Debug build.
     private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.jonshier.Unwrap", category: "expansion")
@@ -52,9 +67,11 @@ public final class LiveArchiveExpander: ArchiveExpander {
 
     public init(
         journal: SweepJournal?, admission: ExpansionAdmission? = nil, resources: SystemResources = .current,
+        previewFolder: URL = .temporaryDirectory.appending(path: "\(SweepJournal.appName) Previews"),
         settings: @escaping @Sendable () -> ExpansionSettings = { ExpansionSettings() }
     ) {
         self.journal = journal
+        self.previewFolder = previewFolder
         self.admission = admission
         self.resources = resources
         self.settings = settings
@@ -70,18 +87,25 @@ public final class LiveArchiveExpander: ArchiveExpander {
     /// (approachable concurrency). Its bookkeeping (the journal's write, the activity, the log) then waited on a main
     /// thread busy launching the app: ~46 ms after each archive was published, every expansion of a launch at once.
     @concurrent
-    public func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection?) async -> ExpansionOutcome {
+    public func expand(
+        _ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection?, to destination: ExpansionDestination
+    ) async -> ExpansionOutcome {
         let progress = ExtractionProgress()
         let started = ContinuousClock.now
         let path = FilePath(archive.path(percentEncoded: false))
-        let folder = path.removingLastComponent()
+        let folder = switch destination {
+        case .besideArchive: path.removingLastComponent()
+        case .preview: FilePath(previewFolder.path(percentEncoded: false))
+        case let .promises(folder): FilePath(folder.path(percentEncoded: false))
+        }
         running.withLock { $0[id] = Running(name: archive.lastPathComponent, progress: progress, started: started) }
         beginActivity()
         journal?.begin(folder)
         defer {
             running.withLock { $0[id] = nil }
             endActivity()
-            journal?.end(folder)
+            // What's staged keeps its folder in the journal until it's discarded.
+            if staged.withLock({ $0[id] == nil }) { journal?.end(folder) }
         }
         // The work runs at user-initiated priority at least, whatever the caller's: a GUI app in the background (no
         // window yet, not frontmost) otherwise ran its writers at background QoS, every thread at priority 4 on the
@@ -97,25 +121,47 @@ public final class LiveArchiveExpander: ArchiveExpander {
                     options.selection = selection.entries
                     options.disk.strippedComponents = selection.strippedComponents
                 }
-                let result = try await ArchiveExpansion.expand(
-                    path, credentials: credentials, progress: progress, options: options, copiesQuarantine: !settings.ignoresQuarantine,
-                    // Archives opened together start as the machine and their volumes take them: ones of few entries at once,
-                    // Xcode-sized ones on one volume in turn, the next starting as the last finishes (together they took as
-                    // long or longer: Unwrap/DESIGN.md, "Archives together").
-                    admission: admission
-                )
+                let expanded: FilePath
+                let summary: ArchiveSummary
+                switch destination {
+                case .besideArchive:
+                    let result = try await ArchiveExpansion.expand(
+                        path, credentials: credentials, progress: progress, options: options, copiesQuarantine: !settings.ignoresQuarantine,
+                        // Archives opened together start as the machine and their volumes take them: ones of few entries at once,
+                        // Xcode-sized ones on one volume in turn, the next starting as the last finishes (together they took as
+                        // long or longer: Unwrap/DESIGN.md, "Archives together").
+                        admission: admission
+                    )
+                    (expanded, summary) = (result.path, result.summary)
+                case .preview, .promises:
+                    if case .preview = destination {
+                        try? FileManager.default.createDirectory(at: previewFolder, withIntermediateDirectories: true)
+                    }
+                    let result = try await ArchiveExpansion.stage(
+                        path, in: folder, credentials: credentials, progress: progress, options: options,
+                        copiesQuarantine: !settings.ignoresQuarantine, admission: admission
+                    )
+                    staged.withLock { $0[id] = Staged(directory: result.directory) }
+                    (expanded, summary) = (result.directory.path, result.summary)
+                }
                 // Every shortfall in the log (hard links copied and flags dropped too); the user is told only of
                 // what they should act on.
-                let shortfalls = result.summary.shortfalls
+                let shortfalls = summary.shortfalls
                 for note in shortfalls.notes {
                     Self.log.notice("\(archive.lastPathComponent, privacy: .public): \(note, privacy: .public)")
                 }
                 // Entries the archive repeated, the first kept as Archive Utility keeps it: logged, not shown.
-                let dropped = result.summary.duplicatesDropped
+                let dropped = summary.duplicatesDropped
                 if dropped > 0 {
                     Self.log.notice("\(archive.lastPathComponent, privacy: .public): \(dropped) entries not expanded: an earlier entry had the same name")
                 }
-                return .expanded(URL(filePath: result.path.string), warning: ArchiveExpansion.warning(for: result.summary))
+                let warning = ArchiveExpansion.warning(for: summary)
+                guard case .preview = destination else { return .expanded(URL(filePath: expanded.string), warning: warning) }
+                guard let file = staged.withLock({ try? $0[id]?.directory.onlyItem() }) else {
+                    discardStaged(id, keepsFolder: true)
+                    return .failed(String(localized: .stagedItemMissing))
+                }
+                return .expanded(URL(filePath: expanded.appending(String(decoding: file, as: UTF8.self)).string), warning: warning)
             } catch {
                 if case let .credential(request) = error { return .needsCredential(request) }
                 if Task.isCancelled || error.isCancellation { return .cancelled }
@@ -133,6 +179,64 @@ public final class LiveArchiveExpander: ArchiveExpander {
             "\(archive.lastPathComponent, privacy: .public): \(Self.summary(outcome), privacy: .public) in \(seconds, format: .fixed(precision: 3), privacy: .public) s, \(progress.entries, privacy: .public) entries, \(progress.bytes, privacy: .public) bytes, \(progress.storedBytes, privacy: .public) stored"
         )
         return outcome
+    }
+
+    // MARK: What's staged
+
+    @concurrent
+    public func move(_ path: String?, stagedBy id: UUID, to destination: URL) async throws(PromiseFailure) {
+        let directory = staged.withLock { staged -> Destination? in
+            guard let items = staged[id], !items.isDiscarded else { return nil }
+            staged[id]?.moves += 1
+            return items.directory
+        }
+        guard let directory else { throw .cancelled }
+        defer { endMove(of: id) }
+        do throws(DiskError) {
+            // The path is the archive's word: one with `..` is refused, and a link on its way isn't followed.
+            let item = if let path { Array(path.utf8) } else { try directory.onlyItem() }
+            guard let item else { throw .system("rename", path: directory.path.string, .noSuchFileOrDirectory) }
+            try directory.publishItem(at: EntryPath(validating: item.span.bytes), as: FilePath(destination.path(percentEncoded: false)))
+        } catch {
+            Self.log.error("\(path ?? "the item", privacy: .public): not moved to \(destination.path, privacy: .public): \(error.description, privacy: .public)")
+            if case .system(_, _, .noSuchFileOrDirectory) = error { throw .failed(String(localized: .stagedItemMissing)) }
+            throw .failed(ArchiveError.disk(error).message)
+        }
+    }
+
+    @concurrent
+    public func discard(_ id: UUID) async {
+        discardStaged(id)
+    }
+
+    /// Discards whatever is still staged: the app is quitting.
+    @concurrent
+    public func discardEverything() async {
+        for id in staged.withLock({ Array($0.keys) }) { discardStaged(id) }
+    }
+
+    /// - Parameter keepsFolder: The expansion itself hasn't ended: it takes its folder out of the journal as it does.
+    private func discardStaged(_ id: UUID, keepsFolder: Bool = false) {
+        let folder = staged.withLock { staged -> FilePath? in
+            guard let items = staged[id] else { return nil }
+            guard items.moves == 0 else {
+                staged[id]?.isDiscarded = true
+                return nil
+            }
+            staged[id] = nil
+            if let removal = items.directory.discard() { ArchiveExpansion.keep(removal) }
+            return items.directory.path.removingLastComponent()
+        }
+        if let folder, !keepsFolder { journal?.end(folder) }
+    }
+
+    private func endMove(of id: UUID) {
+        let isLast = staged.withLock { staged in
+            guard let items = staged[id] else { return false }
+            staged[id]?.moves = items.moves - 1
+            return items.moves == 1 && items.isDiscarded
+        }
+        if isLast { discardStaged(id) }
     }
 
     /// An outcome for the log.

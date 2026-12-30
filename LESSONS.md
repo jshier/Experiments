@@ -7,6 +7,9 @@ before working in it.
 
 Where to look:
 
+- What libzstd, unrar, and Apple's decoders let pass that ours don't, planted bugs that the compiler removes, sandboxes and `/var`, telling findings apart: "Fuzzing our own decoders (2026-12-30)".
+- Compression that never happened, constants hidden from LLVM, a chain through a comparison, floats without conversions: "A PNG encoder (2026-12-30)".
+- ACLs that deny a rename, names that differ in case, moves that never replace: "Handing extracted items to another program (2026-12-30)"; references that are wrong, scales that round trips can't show: "Colors in images (2026-12-30)".
 - A fall-back that hides a fast path that never runs, sharing cores by what's left, files that shrink after they're opened: "Archives' large streams on several cores (2026-12-29)"; windows, round trips, lossy paths and seeds: "Receive windows that follow the path (2026-12-29)".
 - Dead connections against slow servers, a relay that acknowledges what it swallows, a race's loser as a witness, a setting that turns on another's cost, work that nobody owns: "A client for one backend (2026-12-29)".
 - A stream without marks cut anyway, copying again instead of a second decoder, a search that nobody waits for any more, waking one, a copy of `self` at each call, tests that a serial engine passes, Dispatch without threads in a full test run: "One DEFLATE stream on several cores (2026-12-29)".
@@ -5295,3 +5298,93 @@ Numbers: `swurl/RESULTS.md`, "windows that follow the path". The rule: `Bytes/So
 - **A `private` type as a `HeapBlock`'s value in another module's type doesn't link in release builds**: `@usableFromInline`.
 - **One seed says little on a path that loses packets**: the same choice's runs differ by 3 times. Eight, and the median of their medians, repeat within 5 to 10%.
 - `wait PID` of a killed program returns 143, which ends a script (and its subshells, silently) under `set -e`.
+
+## Memory of archives, and what's buffered (2026-12-29)
+
+Numbers: `Native7z/RESULTS.md` ("a compact catalog"), `NativeAEA/RESULTS.md`. The plan: `Writeups/Next-Work-Plan-2026-12-29.md`.
+
+- **Measure the footprint, not the resident size.** An archive that's mapped counts as resident for as long as its pages stay: the 2.65 GB that an `.aea` "needed" were 694 MB of its own (`/usr/bin/time -l`'s "peak memory footprint").
+- **The peak is often one moment.** A smaller catalog didn't lower 7z's peak at all, because the header was still decoded into a buffer that grew by copying. Its size is stated: reserve it once.
+- **An array of structs with a `String` each costs 100 bytes and more an entry**, and a retain for whoever touches one. Records of 32 bytes and one buffer of names took a third off listing 291,000 entries, and a sixth off the instructions to open an archive.
+- **Buffers between a decoder and an order**: what's decoded early waits for what's late, and what's late is the largest item. Claiming the largest first, near the front, needs fewer buffers than allowing more of them: Xcode's `.aea` and `.xip` are checked as fast with 2 segments waiting for each decoder as with 3, in a quarter less memory.
+- **Measure before lowering, too.** 7z's decoded chunks may take 256 MiB on 10 cores: with 128 extracting 290,000 files took 2.5% longer, with 64 a quarter, and with 512 no less.
+- **`swift test` takes a lock on the package**: six copies started at once ran one after the other and proved nothing about a busy machine. Start the bundle itself (`swiftpm-testing-helper --test-bundle-path …`), as `Tools/check` does.
+- **`--skip-build` after a build that failed tests the old code**, and passes.
+- **Threads of its own don't free a test from the pool.** Tests under `.ownThreads` failed their limits in full runs, always the same ones: Disk's file system lanes are Dispatch's, on a global queue, and the system adds no thread at a quality of service whose threads (a pool full of synchronous tests) keep every core busy. A `sample` in the middle of such a run showed 113 cases waiting and no lane. They run at `.userInitiated` now (`OwnThreads`): NativeAEA's suite passes at a load of 100, in 136 s where it failed after 170. The same tests failing every time "because of the load" is a reason to sample, not to run them again.
+
+## Colors in images (2026-12-30)
+
+Numbers: `BytesImage/RESULTS.md`, `ImageComparison/RESULTS.md` (`./compare color`).
+
+- **A reference can be the one that's wrong.** ColorSync departs from macOS' own BT.709, BT.2020 and Generic RGB profiles by up to 94 steps of 255. Compare with the profile's formulas in `Double` first, and with two other implementations where one disagrees.
+- **Tables by a float's own bits** (exponent and first bits choose a line, the rest a place on it) make a power as precise as 16 bits need without a `pow`; half floats as an index were faster, and up to 9 steps off.
+- **`SIMD3<Double>` array literals allocate**: three times an image, until written as values.
+- **A struct of 400 bytes held by value cost 18 instructions a row** in a loop that only reads two of its fields: an address of the one copy costs none.
+- **Tests of conversions there and back can't see a scale that both ways have**: `rgba16Float` in HLG's space was light divided by 4.9, and every test passed. Test each output against a number from outside (white is 1).
+- **Tables that begin at 2^-32 aren't right for 0**: black came out 2 to 24 of 65,535 where a curve starts steeply. The first line is black's.
+- **A gray profile over Lab holds L\*, not Y**: up to 70 steps of 255 apart. The connection space matters for one-channel profiles too.
+- **Bound decompression by the size that's wanted, not by the memory that's there**: a buffer kept from a larger input read on into damage after the profile, so the same file gave other pixels in a decoder used before.
+- Swift 6.4.4 crashes on `try ICCProfile(info.profileContents(of: file).span.bytes)` as one expression; with a `let` between it doesn't (`~/Scratch/next-work.noindex/color-scratch.noindex/PNGInfo+Color-crashes-6.4.4.swift.txt`).
+
+## A PNG encoder (2026-12-30)
+
+Numbers: `BytesImage/RESULTS.md` ("Encoding"), `ImageComparison/RESULTS.md`.
+
+- **Round trips don't show that a compressor compresses.** `~mask.nibbleMask` has ones in the three bits between lanes, so no run was ever found, LLVM removed the code for them, and every test passed. A test of sizes for input that has to compress finds it. Complement the lanes, not the mask.
+- **LLVM takes apart what it can see through**: `and` with a constant mask before an opaque shift, or a lookup with constant places, became 19 `mov.b` in a hot loop. The same constants in a struct that comes from a function that isn't inlined stay one instruction each.
+- **A position that waits for a comparison** (load, compare, narrow, to a general register, count, add) is a chain of 15 cycles. A branch for "all equal" that adds a constant breaks it: runs went from 2.1 to 0.7 cycles a byte with the same instructions.
+- **Fewer, larger writes can lose**: joining eight codes where they fit needs a branch that photos mispredict, 15% slower than always four.
+- **`SIMD4<Int32>(floats, rounding:)` and conversions from `SIMD4<UInt8>` compile to scalar code** (600 instructions a pixel). Integers below 2^23 as the low bits of a `Float` from 2^23 on, there and back, are `orr` and `fsub`, `fadd` and `and`. A tie-breaking half goes up if a small bias that nothing else crosses is added first.
+- **`withoutActuallyEscaping` allocates**, once a call. One lane doesn't need it.
+- **A rule that `init` keeps, a public `var` can break.** "No alpha, so not premultiplied" was settled when a `PixelLayout` was made; `layout.channels = .rgb` afterwards left the encoder reading a fourth byte of the last pixel, past the image. Unsafe code that relies on a relation between two properties needs it kept by `didSet`, or checked where it's used. (The review found it; no test changed a layout.)
+- **Fewer bits aren't always fewer bytes.** Black and white packed into 1 bit is half as large again as in 8 with a coder that looks for runs of pixels (79 KB against 50), and a third smaller with DEFLATE's levels (19 against 31). What a reduction is worth depends on what compresses after it.
+- **A cancelled image** finished the band it was in: checks between units of work are as far apart as the largest unit.
+
+## Fuzzing our own decoders (2026-12-30)
+
+`Tools/fuzz` and the package `Fuzzing`: 58 targets (61 now, with PNG colors, ICC profiles, and the encoder), each a minute with AddressSanitizer, and the 19 parallel ones a minute with ThreadSanitizer. No crash, no read out of bounds, nothing slow
+or large, no race of ours. One bug: verifying and `contents(of:)` refused a stored RAR5 file of an unknown algorithm, which extracting and unrar read (`Catalog.dictionary`).
+The other differences are rules that one side has and the other hasn't, worth knowing before anyone reads them as bugs again:
+
+- **libzstd reads damaged frames that ours refuses**: its fast loop for four streams of literals doesn't check that each stream is used up; ours does,
+  as RFC 8878 asks.
+- **Apple's LZBITMAP takes a period under 8 for one that leads to the output's start**, but for a chunk's last groups (Benchmarks/RESULTS-lzbitmap.md).
+- **RAR5 in steps**: a damaged last block's last symbol reads on into what follows the block, which is there or not by how the input was cut up. Cut the
+  input at the last block's end before comparing. A RAR file that ends before its stated size is whole if its checksum is right, in unrar and in ours.
+- **`verify` and `extract` differ on purpose**: a copy whose source isn't in the RAR archive passes a check (`unrar t` too), an RPM's digests are only looked
+  at by a check (`rpm -K`), and so is a RAR 4 link's checksum (`unrar x` makes the link and says OK, `unrar t` counts an error), and ZIP's extraction passes over an entry whose name is nothing once it's made safe, with only an event to say so.
+- **A one-shot call with exactly the stream's size as room** needs the size in the format (`.ppmd7z`, `.lha`, `.stuffIt`): `decodedSize:` alone gives `insufficientCapacity`,
+  since the decoder looks for the end only with room for another byte.
+
+What building it taught:
+
+- **ThreadSanitizer reports races that Swift's own library has**, since that isn't built with it (each reproduced or proven without our code): a continuation's result,
+  written by `resume(returning:)` before the task waits; the count of the empty array that all empty arrays share, which `append(addingCapacity:initializingWith:)`
+  writes for no elements; and every `inout` access to a class's property, marked at the object's address, where each use of the object reads its type. The last stopped nearly every run of 7z
+  and ZIP until `__tsan_external_write` was replaced by nothing (`coverage.c`). Look at a target's number of runs, not only at its findings. A planted race through such a property is still found.
+- **Ask unrar about each case, not the first one**: it reads a stored file of any algorithm, but refuses one with a dictionary over its limit.
+- **The compiler removes a planted bug**: `malloc`, `memset`, `free` with nothing read in between is no code at all. Read a byte that depends on something at run time.
+- **`sandbox-exec` compares real paths**: a profile for `/var/folders/…` denies everything there; it's `/private/var`, and Foundation's `resolvingSymlinksInPath()` takes `/private` off. Use `realpath`.
+- **A `dirent` is as long as its name**: `withUnsafeBytes(of: entry.pointee.d_name)` copies all 1,024 bytes, past the end of `readdir`'s buffer, and AddressSanitizer stops it. Point at the name.
+- **Coverage needs room for every edge**: a program with NativeArchives, HTTPBytes, and BytesCrypto has 1.3 million; those past a table's end are never seen, silently.
+- **Findings by their text** become hundreds when a message has an entry's name in it: tell them apart by the first line without digits, and put names after it.
+- **What an archive leaves can't always be removed**: clear flags, access control lists, and modes first, or the next run finds the folder there.
+
+## Handing extracted items to another program (2026-12-30)
+
+`Disk/ARCHITECTURE.md` (`publishItem`), `Unwrap/DESIGN.md` ("Dragging rows"). What an outside review of the app's
+drags and previews found after every test had passed:
+
+- **`FileManager.moveItem` doesn't promise not to replace**: it looks, then renames, so something made in between is
+  lost. `renameatx_np` with `RENAME_EXCL` is one call. An extraction that already has that in one place (publishing) should lend it,
+  not have it written again beside it: the second copy lacked half of what the first had learned (read-only folders, FAT's spellings).
+- **An ACL can deny deleting, and a rename is a delete.** macOS puts `group:everyone deny delete` on a home folder's own
+  folders, and archives made with `aa`, `ditto`, or `pkgbuild` keep it, so an extracted `Pictures` could be neither
+  published nor removed. Tests that make their own fixtures never have one.
+- **Asking for a file by name on a Mac may give another's contents**: of `Same.txt` and `same.txt` the volume keeps one, and `open`
+  of either succeeds. What the directory lists (`getattrlistat`, `ATTR_CMN_NAME`) says which it is; compare case but not
+  normalization, since volumes list names composed or decomposed as they please.
+- **An archive may never mention a folder** that its files are in, so "everything is selected" and "nothing has to be
+  stripped" are two questions.
+- **A wait that checks "nothing changed since" must be started again by whatever changes it**, or the last change is
+  the one nobody waits for.

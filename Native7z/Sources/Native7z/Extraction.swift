@@ -216,7 +216,7 @@ public extension SevenZipArchive {
         let bytes = AESProperties.passwordBytes(password)
         if bytes == storage.password { return storage }
         return ArchiveStorage(
-            parts: storage.parts, end: storage.end, database: storage.database, entries: storage.entries, password: bytes, keys: storage.keys,
+            parts: storage.parts, end: storage.end, database: storage.database, catalog: storage.catalog, password: bytes, keys: storage.keys,
             headerEncrypted: storage.headerEncrypted
         )
     }
@@ -764,9 +764,10 @@ struct SevenZipExtractor: ~Copyable {
         }
         // The name, cleaned (a leading `/`, `.` and `..` components removed, as 7-Zip removes them). A file or link with
         // none is named after the archive, as `7zz x` names it.
-        let isUnnamed = entry.path.isEmpty && entry.kind != .directory
-        let name = isUnnamed ? unnamed : entry.path
-        let nameBytes = name.utf8.span.bytes
+        var name = entry.pathUTF8
+        let isUnnamed = name.isEmpty && entry.kind != .directory
+        if isUnnamed { name = ArraySlice(unnamed.utf8) }
+        let nameBytes = name.span.bytes
         if path.count < nameBytes.byteCount { path = [UInt8](repeating: 0, count: nameBytes.byteCount * 2) }
         let sanitized = try rethrowing(as: { SevenZipError($0) }) { () throws(DiskError) in
             try path.withOutputRawSpan(overwritingFrom: 0) { output throws(DiskError) in

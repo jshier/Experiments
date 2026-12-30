@@ -1,3 +1,4 @@
+internal import Bytes
 internal import BytesCommandLine
 internal import BytesSockets
 internal import Darwin
@@ -66,9 +67,23 @@ enum Values {
         return unsafe inet_aton(text, &address) != 0 ? address : nil
     }
 
+    /// Whether it's an IPv6 address, one with an interface (`fe80::1%en0`) too, whether or not that's there.
+    static func isIPv6Address(_ text: String) -> Bool {
+        let address = Array(text.utf8.prefix { $0 != UInt8(ascii: "%") })
+        return IPAddress(ipv6: address.span.bytes) != nil
+    }
+
     static func multicastInterface(_ text: String) throws(PingFailure) -> in_addr {
         guard let address = address(text) else { throw PingFailure("invalid multicast interface: `\(text)'") }
         return address
+    }
+
+    /// IPv6's `-I`: an interface's name.
+    static func multicastInterfaceIndex(_ text: String) throws(PingFailure) -> UInt32 {
+        // Unsafe: C reads the text. Safe: a string comes with the zero after it.
+        let index = unsafe if_nametoindex(text)
+        guard index != 0 else { throw PingFailure("invalid multicast interface: `\(text)'") }
+        return index
     }
 
     /// Up to sixteen bytes of hexadecimal digits; a last one alone is a byte.

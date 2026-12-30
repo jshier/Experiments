@@ -1635,6 +1635,54 @@
         }
       }
     },
+    "previewAlertButton" : {
+      "comment" : "Button of the question before a large file is previewed: goes ahead.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preview"
+          }
+        }
+      }
+    },
+    "previewAlertMessage" : {
+      "comment" : "Question before a preview that takes decoding a lot. The argument is an amount of data.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%(size)@ of the archive must be read to show this file."
+          }
+        }
+      }
+    },
+    "previewAlertTitle" : {
+      "comment" : "Question before a preview that takes decoding a lot. The argument is a file name.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Preview “%(name)@”?"
+          }
+        }
+      }
+    },
+    "quickLook" : {
+      "comment" : "Inspector context menu: previews the chosen files in the Quick Look panel.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quick Look"
+          }
+        }
+      }
+    },
     "scrollKeyCommand" : {
       "comment" : "Settings, General: the Command key, a choice of the key that switches what scrolling over the map does.",
       "extractionState" : "manual",
@@ -1967,6 +2015,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%1$(amount)@ saved (%2$(percent)@, %3$(codecs)@)"
+          }
+        }
+      }
+    },
+    "stagedItemMissing" : {
+      "comment" : "Failure of a preview or a drag: the archive has the item, but extracting it wrote no such file.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The item couldn’t be extracted from the archive."
           }
         }
       }

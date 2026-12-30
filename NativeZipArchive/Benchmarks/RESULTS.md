@@ -5,6 +5,12 @@ Each step is saved as a named baseline in `.benchmarkBaselines/` and can be re-c
 `../Tools/bench-table . --metric 'Time \(wall clock\)|Instructions|Malloc' <a> <b>`.
 The 2026-11-19 section below compares this machine's numbers with an M1 Max's (baseline `m1max`).
 
+## 2026-12-29: PPMd entries, method 98 (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4)
+
+Read in every way the others are, by BytesCompression's `PPMdZipDecoder` (its speed: `../../BytesCompression/RESULTS.md`). An entry's model takes 1 to 256 MB. One of up to 4 MB stays with its worker's decoder; a larger one takes its size
+from a budget before it's decoded and is freed after it: `SystemResources.dictionaryMemory` for a verification, or for an extraction and all of its archives. Tested with eight entries of 256 MB: with 600 MB at most 512 MB were held at once, with
+100 MB one at a time. Not measured: what freeing and making large models costs an archive of many entries, or the peak memory of a whole program.
+
 ## 2026-12-29: a large entry on several cores (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 13 to 19)
 
 One entry of 212 MB, `unwrap`: DEFLATE `test` 0.230 → 0.110 s, `extract` 0.257 → 0.140 s; bzip2 0.955 → 0.157 and 0.974 → 0.195. Entries are decoded beside each other as before, which costs no extra CPU; one that would leave cores idle when it's begun gets their share (BytesAsync's `DecodingShares`: its part of the bytes that nobody

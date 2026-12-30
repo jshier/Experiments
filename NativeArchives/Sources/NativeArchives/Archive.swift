@@ -532,7 +532,7 @@ public struct Archive: Sendable {
     /// - Throws: A cancellation (``ArchiveError/isCancellation``) if the task is cancelled before everything was
     ///   checked, whatever the format: the entries left unchecked are never reported as intact.
     @concurrent
-    package func verify(options: ArchiveOptions = .init()) async throws(ArchiveError) -> [ArchiveFailure] {
+    public func verify(options: ArchiveOptions = .init()) async throws(ArchiveError) -> [ArchiveFailure] {
         try await reading.verify(options: options)
     }
 }

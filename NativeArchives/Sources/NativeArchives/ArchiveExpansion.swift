@@ -71,20 +71,72 @@ public enum ArchiveExpansion {
         _ opened: Archive, at archive: FilePath, progress: ExtractionProgress, options: ArchiveOptions, copiesQuarantine: Bool, waited: Duration
     ) async throws(ArchiveError) -> Result {
         let folder = archive.removingLastComponent().appending(folderName(for: archive))
+        let (staging, summary) = try await extractStaged(opened, for: folder, progress: progress, options: options, copiesQuarantine: copiesQuarantine)
+        do throws(DiskError) {
+            progress.setStage(.publishing)
+            // One item or a folder from the archive's names, as Archive Utility counts them.
+            let published = try staging.publishUnwrapped(as: folder, topLevel: summary.topLevelNames)
+            progress.setStage(.done)
+            return Result(path: published, summary: summary, waited: waited)
+        } catch {
+            let error = ArchiveError.disk(error)
+            await discard(staging, after: error, progress: progress)
+            throw error
+        }
+    }
+
+    /// What ``stage(_:in:credentials:progress:options:copiesQuarantine:admission:)`` extracted.
+    public struct Staged: Sendable {
+        /// The staging directory (hidden, in the folder asked for), its items as the options placed them. The caller moves
+        /// them out and discards it (`Destination.discard()`, its removal kept with ``ArchiveExpansion/keep(_:)``); if the
+        /// process ends first, `Destination.sweepAbandoned` finds it there.
+        public var directory: Destination
+        public var summary: ArchiveSummary
+    }
+
+    /// Extracts `archive` as ``expand(_:credentials:progress:options:copiesQuarantine:admission:)`` does, but into a staging
+    /// directory in `folder` that is left there: for items to be moved from it to where someone else says (a drag's
+    /// promises, on `folder`'s volume), or shown and thrown away. On failure or cancellation nothing is left.
+    @concurrent
+    public static func stage(
+        _ archive: FilePath, in folder: FilePath, credentials: ArchiveCredentials = .init(), progress: ExtractionProgress = ExtractionProgress(),
+        options: ArchiveOptions = .init(), copiesQuarantine: Bool = true, admission: ExpansionAdmission? = nil
+    ) async throws(ArchiveError) -> Staged {
+        progress.setStage(.preparing)
+        let opened = try Archive.open(archive.absolute, credentials: credentials)
+        defer { opened.close() }
+        let final = folder.absolute.appending(folderName(for: opened.path.absolute))
+        func extract() async throws(ArchiveError) -> Staged {
+            let (staging, summary) = try await extractStaged(opened, for: final, progress: progress, options: options, copiesQuarantine: copiesQuarantine)
+            progress.setStage(.done)
+            return Staged(directory: staging, summary: summary)
+        }
+        guard let admission else { return try await extract() }
+        return try await admission.whileAdmitted(opened, into: folder.absolute, options: options, progress: progress) { _ async throws(ArchiveError) in
+            try await extract()
+        }
+    }
+
+    /// Extracts `opened` into a staging directory beside `final`, sweeping first what ended processes left there; closes the
+    /// archive. A failure discards the directory.
+    private static func extractStaged(
+        _ opened: Archive, for final: FilePath, progress: ExtractionProgress, options: ArchiveOptions, copiesQuarantine: Bool
+    ) async throws(ArchiveError) -> (staging: Destination, summary: ArchiveSummary) {
+        let parent = final.removingLastComponent()
         var destinationOptions = DestinationOptions()
         destinationOptions.quarantine = opened.format == .xip || !copiesQuarantine ? nil : Quarantine(strictestOf: opened.volumePaths)
         destinationOptions.quarantinesDestination = true
-        for removal in Destination.sweepAbandoned(in: archive.removingLastComponent()) {
+        for removal in Destination.sweepAbandoned(in: parent) {
             keep(removal)
         }
         let staging: Destination
         do throws(DiskError) {
-            staging = try Destination.staging(for: folder, options: destinationOptions)
+            staging = try Destination.staging(for: final, options: destinationOptions)
         } catch {
-            // Nothing could be made beside the archive: said about the folder, not the staging directory's name.
+            // Nothing could be made there: said about the folder, not the staging directory's name.
             let failure = ArchiveError.disk(error)
             if let code = failure.systemCode, code == .readOnlyFileSystem || code == .permissionDenied || code == .notPermitted {
-                throw .notWritable(folder: archive.removingLastComponent(), readOnlyVolume: code == .readOnlyFileSystem)
+                throw .notWritable(folder: parent, readOnlyVolume: code == .readOnlyFileSystem)
             }
             throw failure
         }
@@ -106,28 +158,23 @@ public enum ArchiveExpansion {
             // Nothing came out of a damaged archive: nothing to publish.
             if summary.entries == 0, let problem = summary.problems.first { throw problem.error }
             if Task.isCancelled { throw .cancelled }
-            progress.setStage(.publishing)
-            let published: FilePath
-            do throws(DiskError) {
-                // One item or a folder from the archive's names, as Archive Utility counts them.
-                published = try staging.publishUnwrapped(as: folder, topLevel: summary.topLevelNames)
-            } catch {
-                throw .disk(error)
-            }
-            progress.setStage(.done)
-            return Result(path: published, summary: summary, waited: waited)
+            return (staging, summary)
         } catch {
-            progress.setStage(.discarding)
             opened.close()
-            // Discarded at once (renamed aside, removed in the background), so the caller can report now; but a full
-            // volume waits for its room back, or trying again fails the same way.
-            if let removal = staging.discard() {
-                keep(removal)
-                if error.isVolumeFull { await removal.wait() }
-            }
-            progress.setStage(.done)
+            await discard(staging, after: error, progress: progress)
             throw error
         }
+    }
+
+    /// Discarded at once (renamed aside, removed in the background), so the caller can report now; but a full volume waits
+    /// for its room back, or trying again fails the same way.
+    private static func discard(_ staging: Destination, after error: ArchiveError, progress: ExtractionProgress) async {
+        progress.setStage(.discarding)
+        if let removal = staging.discard() {
+            keep(removal)
+            if error.isVolumeFull { await removal.wait() }
+        }
+        progress.setStage(.done)
     }
 
     /// The archive's name without its extension, as Archive Utility names the folder: `Archive.zip` → `Archive`,

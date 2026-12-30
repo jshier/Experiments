@@ -51,6 +51,12 @@ public struct PPMd7zParameters: Hashable, Sendable {
     }
 }
 
+extension PPMd7zParameters: PPMdStreamParameters {}
+
+extension PPMdH: PPMdStreamModel where Coder == SevenZipPPMdRangeDecoder {
+    mutating func start(_ parameters: PPMd7zParameters) { startModel(order: parameters.order) }
+}
+
 /// PPMd variant H as 7z codes it (method 030401): the model with 7-Zip's range decoder (`Ppmd7.c`, `Ppmd7Dec.c`), for
 /// one stream at a time.
 ///
@@ -75,29 +81,13 @@ public struct PPMd7zDecoder: ~Copyable {
     /// The largest model allowed by default: 7-Zip's largest, 4 GiB − 36 bytes.
     public static var defaultMaximumMemorySize: Int { PPMd7zParameters.memorySizes.upperBound }
 
-    static var stagingCapacity: Int { 1 << 16 }
-
     /// The largest model a stream may ask for.
     public let maximumMemorySize: Int
 
-    /// The model (and its range decoder), made by the first reset; `nil` after ``releaseMemory()``.
-    var model: PPMdH<SevenZipPPMdRangeDecoder>?
-    /// The staged input: `stagingData` bytes, read up to `position`.
-    let staging: CodecWorkspace
-    var stagingData = 0
-    var position = 0
-
-    /// The current stream's parameters and size, kept for ``reset()``.
-    var parameters: PPMd7zParameters?
-    var decodedSize: Int?
-    var produced = 0
-    /// The range decoder and the model are started (after the stream's first five bytes).
-    var started = false
-    /// What the stream threw: thrown again by every call until the next reset.
-    var failure: BytesError?
+    private var stream = PPMdStream<PPMdH<SevenZipPPMdRangeDecoder>>()
 
     /// Whether the stream has ended and all its output has been delivered.
-    public private(set) var isFinished = false
+    public var isFinished: Bool { stream.isFinished }
 
     /// A decoder with no stream: ``reset(_:decodedSize:)`` starts one. Allocates the 64 KiB staging area.
     ///
@@ -106,7 +96,6 @@ public struct PPMd7zDecoder: ~Copyable {
     public init(maximumMemorySize: Int = PPMd7zDecoder.defaultMaximumMemorySize) {
         precondition(maximumMemorySize >= 0, "A negative PPMd memory limit")
         self.maximumMemorySize = maximumMemorySize
-        staging = CodecWorkspace(byteCount: Self.stagingCapacity, zeroed: false)
     }
 
     /// The most input one symbol of a model of `order` reads: two bytes per range decoder step, a step per context it
@@ -133,48 +122,19 @@ public struct PPMd7zDecoder: ~Copyable {
         guard (decodedSize ?? 0) >= 0 else { throw .invalidValue }
         guard parameters.isSupported else { throw .unsupported }
         guard parameters.memorySize <= maximumMemorySize else { throw .limitExceeded }
-        let memorySize = UInt32(parameters.memorySize)
-        if model == nil {
-            model = PPMdH(memorySize: memorySize)
-        } else {
-            model!.resize(memorySize: memorySize)
-        }
-        self.parameters = parameters
-        self.decodedSize = decodedSize
-        restart()
+        stream.reset(parameters, decodedSize: decodedSize)
     }
 
     /// Starts a new stream with the last stream's parameters and size, allocating nothing. Before any
     /// ``reset(_:decodedSize:)``, or after ``releaseMemory()``, it does nothing: decoding throws until one.
     public mutating func reset() {
-        guard parameters != nil, model != nil else { return }
-        restart()
+        stream.reset()
     }
 
     /// Gives back the model's block and tables, keeping the staging area. Decoding then throws
     /// ``BytesError/invalidValue`` until ``reset(_:decodedSize:)`` starts a stream.
     public mutating func releaseMemory() {
-        model = nil
-        started = false
-        isFinished = false
-        stagingData = 0
-        position = 0
-    }
-
-    /// Empties the staging area and points the range decoder at it, for the stream to start again.
-    mutating func restart() {
-        produced = 0
-        started = false
-        isFinished = false
-        failure = nil
-        stagingData = 0
-        position = 0
-        // Unsafe: the staging area as the range decoder's input. Safe: it lives as long as the decoder, which owns the
-        // model; reads stop at the staged count it's given before each use.
-        unsafe model!.coder.input.base = UnsafeRawPointer(staging.base)
-        model!.coder.input.count = 0
-        model!.coder.input.position = 0
-        model!.coder.input.overrun = false
+        stream.releaseMemory()
     }
 
     // MARK: Decoding
@@ -194,9 +154,7 @@ public struct PPMd7zDecoder: ~Copyable {
     ///   decoder, an end marker before the stated size, or no stream (before ``reset(_:decodedSize:)``, or after
     ///   ``releaseMemory()``). After an error, every call throws it until the next reset.
     public mutating func decompress(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
-        let before = output.byteCount
-        let (consumed, status) = try decode(input, inputEnded: false, into: &output)
-        return TransformProgress(consumed: consumed, produced: output.byteCount &- before, status: status)
+        try stream.decode(input, inputEnded: false, into: &output)
     }
 
     /// ``decompress(_:into:)`` with `input` ending the stream: ``transform(_:into:flush:)``'s `.finish`.
@@ -204,92 +162,7 @@ public struct PPMd7zDecoder: ~Copyable {
     /// - Throws: As ``decompress(_:into:)``; ``BytesError/insufficientData`` for a stream cut short.
     @usableFromInline
     mutating func finish(_ input: RawSpan, into output: inout OutputRawSpan) throws(BytesError) -> TransformProgress {
-        let before = output.byteCount
-        let (consumed, status) = try decode(input, inputEnded: true, into: &output)
-        guard status != .needsInput else { throw .insufficientData }
-        return TransformProgress(consumed: consumed, produced: output.byteCount &- before, status: status)
-    }
-
-    /// Decodes until the input or the output runs out or the stream ends, keeping the first error.
-    mutating func decode(_ input: RawSpan, inputEnded: Bool, into output: inout OutputRawSpan) throws(BytesError) -> (Int, TransformStatus) {
-        if let failure { throw failure }
-        guard model != nil, let parameters else { throw .invalidValue }
-        do throws(BytesError) {
-            return try decodeStream(input, inputEnded: inputEnded, order: parameters.order, into: &output)
-        } catch {
-            failure = error
-            throw error
-        }
-    }
-
-    /// ``decode(_:inputEnded:into:)``'s loop: stage, start, then runs of symbols, each only while the staged bytes
-    /// hold the most a symbol reads (or the input has ended).
-    mutating func decodeStream(_ input: RawSpan, inputEnded: Bool, order: Int, into output: inout OutputRawSpan) throws(BytesError) -> (Int, TransformStatus) {
-        let symbolInput = Self.symbolInput(order: order)
-        var consumed = 0
-        while true {
-            if isFinished { return (consumed, .finished) }
-            if let decodedSize, produced >= decodedSize {
-                isFinished = true
-                return (consumed, .finished)
-            }
-            consumed &+= stage(input.extracting(droppingFirst: consumed))
-            let allStaged = inputEnded && consumed == input.byteCount
-            let available = stagingData &- position
-            model!.coder.input.count = stagingData
-            model!.coder.input.position = position
-            if !started {
-                // The range decoder's five bytes: a zero, then the code.
-                if !allStaged && available < 5 {
-                    if consumed < input.byteCount { continue }
-                    return (consumed, .needsInput)
-                }
-                let valid = model!.coder.start()
-                position = model!.coder.position
-                if model!.coder.overrun { throw .insufficientData }
-                guard valid else { throw .invalidValue }
-                model!.start(order: order)
-                started = true
-                continue
-            }
-            if output.freeCapacity == 0 { return (consumed, .needsOutput) }
-            if !allStaged && available < symbolInput {
-                if consumed < input.byteCount { continue }
-                return (consumed, .needsInput)
-            }
-            // A symbol starts only while `symbolInput` bytes are staged past the position (the run stops at `limit`).
-            let limit = allStaged ? Int.max : stagingData &- symbolInput &+ 1
-            var count = output.freeCapacity
-            if let decodedSize { count = min(count, decodedSize &- produced) }
-            let run = model!.decode(into: &output, count: count, stoppingAt: limit)
-            produced &+= run.produced
-            position = run.position
-            switch run.status {
-            case .done, .refill:
-                continue
-            case .overrun:
-                throw .insufficientData
-            case .endMarker:
-                // Short of a stated size: corrupt, as LZMA's early end marker.
-                guard decodedSize == nil else { throw .invalidValue }
-                isFinished = true
-                return (consumed, .finished)
-            case .invalid:
-                throw .invalidValue
-            }
-        }
-    }
-
-    /// Stages `input` (``InputStaging``).
-    ///
-    /// - Returns: The bytes of `input` staged.
-    mutating func stage(_ input: RawSpan) -> Int {
-        // Unsafe: the staging area. Safe: it has `stagingCapacity` bytes, and `stagingData` of them are staged. (No slack: the reader stops at the count it's given.)
-        let (taken, moved) = unsafe InputStaging.stage(
-            input, position: position, in: staging.base, count: &stagingData, capacity: Self.stagingCapacity, slack: 0
-        )
-        position &-= moved
-        return taken
+        try stream.decode(input, inputEnded: true, into: &output)
     }
 }
 

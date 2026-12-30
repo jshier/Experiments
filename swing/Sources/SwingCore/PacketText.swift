@@ -156,7 +156,7 @@ extension PingSession {
     /// The options of a packet's IP header, as ping goes through them: a byte at a time, but for the routes.
     ///
     /// - Parameter header: All of the header.
-    mutating func appendOptions(_ header: borrowing RawSpan, _ describe: (UInt32) -> [UInt8]) {
+    mutating func appendOptions(_ header: borrowing RawSpan, _ describe: (Endpoint) -> [UInt8]) {
         func byte(_ offset: Int, _ header: borrowing RawSpan) -> Int { offset < header.byteCount ? Int(header.byte(at: offset)) : 0 }
         var offset = 20
         while offset < header.byteCount {
@@ -199,13 +199,13 @@ extension PingSession {
     }
 
     /// - Returns: Where it ends; `nil` if it isn't one.
-    private mutating func appendRoute(_ header: borrowing RawSpan, at start: Int, byteCount: Int, _ describe: (UInt32) -> [UInt8]) -> Int? {
+    private mutating func appendRoute(_ header: borrowing RawSpan, at start: Int, byteCount: Int, _ describe: (Endpoint) -> [UInt8]) -> Int? {
         guard byteCount >= 4, start + byteCount <= header.byteCount else { return nil }
         var offset = start, left = byteCount
         while true {
             let address = UInt32(header.integer(at: offset, byteCount: 4, .bigEndian))
             output.append(ascii: "\t")
-            if address == 0 { output.append(ascii: "0.0.0.0") } else { output += describe(address) }
+            if address == 0 { output.append(ascii: "0.0.0.0") } else { output += describe(Endpoint(IPAddress(ipv4: address))) }
             offset += 4
             left -= 4
             if left < 4 { return offset }

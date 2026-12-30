@@ -15,15 +15,19 @@ public struct EchoPacket {
     private(set) var byteCount: Int
     /// The checksum of what stays the same.
     private var payloadChecksum = InternetChecksum.initialValue
+    /// Whether there's a checksum to make: ICMPv6's is the system's to make, because it counts the addresses too.
+    private let hasChecksum: Bool
 
     /// - Parameters:
-    ///   - identifier: Stored as ping stores it, in this machine's order.
+    ///   - isIPv4: Whether it's ICMP's, or an ICMPv6 echo request.
+    ///   - identifier: As it's in the packet, its first byte the lower.
     ///   - capacity: The most data there will be.
-    init(_ request: PingSettings.Request, identifier: UInt16, pattern: [UInt8]?, byteCount: Int, capacity: Int) {
+    init(_ request: PingSettings.Request, isIPv4: Bool, identifier: UInt16, pattern: [UInt8]?, byteCount: Int, capacity: Int) {
         dataOffset = Self.headerByteCount + request.fieldByteCount
         bytes = [UInt8](repeating: 0, count: dataOffset + max(capacity, 0) + Self.stampByteCount)
         self.byteCount = 0
-        bytes[0] = request.rawValue
+        hasChecksum = isIPv4
+        bytes[0] = isIPv4 ? request.rawValue : ControlMessage6.request
         (bytes[4], bytes[5]) = (UInt8(truncatingIfNeeded: identifier), UInt8(truncatingIfNeeded: identifier >> 8))
         for index in Self.stampByteCount..<max(capacity, Self.stampByteCount) {
             bytes[dataOffset + index] = pattern.map { $0[(index - Self.stampByteCount) % $0.count] } ?? UInt8(truncatingIfNeeded: index)
@@ -34,7 +38,7 @@ public struct EchoPacket {
     /// Sets how much data is sent.
     mutating func setByteCount(_ count: Int) {
         byteCount = dataOffset + count
-        guard byteCount > changingByteCount else { return }
+        guard hasChecksum, byteCount > changingByteCount else { return }
         payloadChecksum = InternetChecksum.checksum(bytes.span.bytes.extracting(changingByteCount..<byteCount))
     }
 
@@ -56,11 +60,14 @@ public struct EchoPacket {
             set(UInt32(truncatingIfNeeded: time.microseconds), at: dataOffset + 4)
         }
         guard byteCount >= Self.headerByteCount else { return 0 }
-        let checksum = InternetChecksum.checksum(bytes.span.bytes.extracting(..<min(byteCount, changingByteCount)), continuing: hasStamp ? payloadChecksum : InternetChecksum.initialValue)
-        (bytes[2], bytes[3]) = (UInt8(truncatingIfNeeded: checksum >> 8), UInt8(truncatingIfNeeded: checksum))
+        if hasChecksum {
+            let checksum = InternetChecksum.checksum(bytes.span.bytes.extracting(..<min(byteCount, changingByteCount)), continuing: hasStamp ? payloadChecksum : InternetChecksum.initialValue)
+            (bytes[2], bytes[3]) = (UInt8(truncatingIfNeeded: checksum >> 8), UInt8(truncatingIfNeeded: checksum))
+        }
         return hasStamp ? message.integer(at: dataOffset, byteCount: 8, .bigEndian) : 0
     }
 
+    @inline(__always)
     private mutating func set(_ value: UInt32, at offset: Int) {
         for index in 0..<4 { bytes[offset + index] = UInt8(truncatingIfNeeded: value >> (24 - 8 * index)) }
     }

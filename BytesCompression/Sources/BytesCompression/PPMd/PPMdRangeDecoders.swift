@@ -20,6 +20,8 @@ package protocol PPMdRangeDecoder {
     /// A read went past the staged input.
     var overrun: Bool { get }
 
+    /// How many bytes ``start()`` reads.
+    static var startByteCount: Int { get }
     /// The most bytes one normalization reads.
     static var bytesPerNormalization: Int { get }
     /// Whether the model applies unrar 7.3.2's extra checks of its own state before each symbol (RAR's coder: its
@@ -96,6 +98,7 @@ package struct SevenZipPPMdRangeDecoder: PPMdRangeDecoder {
     package var code: UInt32 = 0
     package var input: PPMdInput
 
+    package static var startByteCount: Int { 5 }
     package static var bytesPerNormalization: Int { 2 }
     package static var checksModel: Bool { false }
 
@@ -198,6 +201,7 @@ package struct CarrylessRangeDecoder<Bottom: CarrylessRangeBottom>: PPMdRangeDec
     /// after the first, and never 0 unless the stream is dead).
     package static var bytesPerNormalization: Int { 4 }
     package static var checksModel: Bool { true }
+    package static var startByteCount: Int { 4 }
 
     package init(input base: UnsafeRawPointer) {
         unsafe input = PPMdInput(base: base)

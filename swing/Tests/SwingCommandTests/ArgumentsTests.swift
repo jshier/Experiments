@@ -32,6 +32,17 @@ struct ArgumentsTests {
         #expect(Self.read("host -q", stopsAtOperand: true).operands == ["host", "-q"])
     }
 
+    /// IPv6 by its option or its address, before anybody is asked for a name's; its interfaces have names.
+    @Test func families() {
+        for (line, isIPv6, isPlainly) in [("h", nil, false), ("-6 h", true, true), ("-6 -4 h", false, false), ("::1", nil, true), ("-4 ::1", false, false), ("fe80::1%en0", nil, true), ("a:b", nil, false), ("1.2.3.4", nil, false)] as [(String, Bool?, Bool)] {
+            let arguments = Self.read(line)
+            #expect(arguments.isIPv6 == isIPv6 && arguments.isPlainlyIPv6 == isPlainly && arguments.options.isEmpty && arguments.end == .complete, "\(line)")
+        }
+        #expect(Self.read("-I en0 ff02::1").options == ["--multicast-interface-name=en0"])
+        #expect(Self.read("-I 1.2.3.4 224.0.0.1").options == ["--multicast-interface=1.2.3.4"])
+        #expect(Self.read("-c1 -Mt -r ::1").onlyIPv4 == "M" && Self.read("-c1 -Pin ::1").onlyIPv4 == "P" && Self.read("-c1 -v ::1").onlyIPv4 == nil)
+    }
+
     @Test func `what only root may`() {
         #expect(Self.read("-c4 -f -Z").end != .complete && Self.read("-c4 -f -Z").options == ["--count=4"])
         #expect(Self.read("-c4 -f", isRoot: true).options == ["--count=4", "--flood"])

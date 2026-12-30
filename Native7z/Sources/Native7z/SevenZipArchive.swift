@@ -138,7 +138,7 @@ public struct SevenZipArchive: Sendable {
     }
 
     /// Every entry, in the archive's order.
-    public var entries: [SevenZipEntry] { storage.entries }
+    public var entries: SevenZipEntries { storage.entries }
 
     /// Whether the header was encrypted (it was decrypted with the password given to open it).
     public var hasEncryptedHeader: Bool { storage.headerEncrypted }
@@ -324,7 +324,8 @@ final class ArchiveStorage: Sendable {
     /// Where the archive ends: its header does.
     let end: Int
     let database: Database
-    let entries: [SevenZipEntry]
+    let catalog: Catalog
+    var entries: SevenZipEntries { SevenZipEntries(catalog: catalog) }
     /// The password as 7zAES hashes it (UTF-16LE), cleared when the archive's last copy goes.
     let password: SecretBytes?
     let keys: KeyCache
@@ -333,13 +334,13 @@ final class ArchiveStorage: Sendable {
     private let passwordVerified: Atomic<Bool>
 
     init(
-        parts: MappedParts, end: Int, database: Database, entries: [SevenZipEntry], password: SecretBytes?, keys: KeyCache, headerEncrypted: Bool,
+        parts: MappedParts, end: Int, database: Database, catalog: Catalog, password: SecretBytes?, keys: KeyCache, headerEncrypted: Bool,
         passwordVerified: Bool = false
     ) {
         self.parts = parts
         self.end = end
         self.database = database
-        self.entries = entries
+        self.catalog = catalog
         self.password = password
         self.keys = keys
         self.headerEncrypted = headerEncrypted
@@ -388,7 +389,7 @@ final class ArchiveStorage: Sendable {
         if signature.nextHeaderSize == 0 {
             guard signature.nextHeaderOffset == 0, signature.nextHeaderCRC == 0 else { throw .invalidHeader("start header") }
             return ArchiveStorage(
-                parts: parts, end: SignatureHeader.size, database: Database(), entries: [], password: password, keys: keys, headerEncrypted: false
+                parts: parts, end: SignatureHeader.size, database: Database(), catalog: Catalog(), password: password, keys: keys, headerEncrypted: false
             )
         }
         guard signature.nextHeaderOffset < 1 << 62, signature.nextHeaderSize <= 1 << 48 else { throw .invalidHeader("start header") }
@@ -405,23 +406,23 @@ final class ArchiveStorage: Sendable {
         )
         let type = try parser.number()
         if type == PropertyID.header {
-            let (database, entries) = try parser.header()
-            return ArchiveStorage(parts: parts, end: end, database: database, entries: entries, password: password, keys: keys, headerEncrypted: false)
+            let (database, catalog) = try parser.header()
+            return ArchiveStorage(parts: parts, end: end, database: database, catalog: catalog, password: password, keys: keys, headerEncrypted: false)
         }
         guard type == PropertyID.encodedHeader else { throw parser.malformed }
         var encoded = Database()
         let ranges = try parser.streamsInfo(into: &encoded)
         guard ranges.folders.count <= 1 else { throw parser.malformed }
         guard let folder = encoded.folders.first else {
-            return ArchiveStorage(parts: parts, end: end, database: Database(), entries: [], password: password, keys: keys, headerEncrypted: false)
+            return ArchiveStorage(parts: parts, end: end, database: Database(), catalog: Catalog(), password: password, keys: keys, headerEncrypted: false)
         }
         let decoded = try decodeHeader(folder, encoded: encoded, parts: parts, password: password, keys: keys)
         var inner = HeaderParser(decoded.span.bytes, in: decoded.span.bytes, isDecoded: true, dataStart: SignatureHeader.size, dataEnd: start)
         guard try inner.number() == PropertyID.header else { throw inner.malformed }
-        let (database, entries) = try inner.header()
+        let (database, catalog) = try inner.header()
         // An encrypted header that decoded and matched its CRC proves the password (7-Zip uses one for everything).
         return ArchiveStorage(
-            parts: parts, end: end, database: database, entries: entries, password: password, keys: keys, headerEncrypted: folder.isEncrypted,
+            parts: parts, end: end, database: database, catalog: catalog, password: password, keys: keys, headerEncrypted: folder.isEncrypted,
             passwordVerified: folder.isEncrypted
         )
     }
@@ -440,10 +441,11 @@ final class ArchiveStorage: Sendable {
         guard size <= maximumHeaderSize, size <= max(1 << 20, packed.multipliedReportingOverflow(by: 8192).partialValue) else {
             throw .invalidHeader("encoded header (its size)")
         }
-        let storage = ArchiveStorage(parts: parts, end: parts.count, database: encoded, entries: [], password: password, keys: keys, headerEncrypted: false)
+        let storage = ArchiveStorage(parts: parts, end: parts.count, database: encoded, catalog: Catalog(), password: password, keys: keys, headerEncrypted: false)
         let decoder = FolderDecoder(archive: storage)
         var bytes: [UInt8] = []
-        bytes.reserveCapacity(min(size, 4 << 20))
+        // All of it at once: memory that isn't written to costs nothing, and growing kept the last copy beside the next.
+        bytes.reserveCapacity(size)
         do throws(SevenZipError) {
             let stream = try decoder.start(0)
             while bytes.count < size {

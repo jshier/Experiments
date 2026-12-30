@@ -118,6 +118,10 @@
 #   nativezip-split       Split archives from Info-ZIP zip (`-s`: .z01 … .zip, one with ZIP64 records, one with more than 99
 #                         disks) and 7-Zip (`-v`: .zip.001 …), stored, deflated, and encrypted, with the tree's manifest,
 #                         for NativeZip's SplitTests (NativeZipArchive/Tests/NativeZipTests/Fixtures/split).
+#   nativezip-ppmd        PPMd entries (method 98) from 7-Zip: orders 2 to 16, models of 1 to 256 MB, restarted and cut off
+#                         when full, encrypted, from a pipe, split, and one asking for a frozen model, with the SHA-256 of what
+#                         7-Zip extracts, for NativeZip's PPMdTests and BytesCompression's PPMdITests and benchmarks
+#                         (NativeZipArchive/Tests/NativeZipTests/Fixtures/ppmd; needs Homebrew's sevenzip).
 #   nativezip-lzma        LZMA payloads from liblzma for NativeZip's LZMADecoderTests
 #                         (NativeZipArchive/Tests/NativeZipTests/Fixtures/lzma; needs Homebrew's xz).
 #   nativeaea-synthetic   An Apple Archive laid out like Xcode's (sizes, fields, APFS compression), in a signed `aea`
@@ -477,6 +481,7 @@ GENERATED="
 swift-help-lz4 BinaryParsingComparison/TestDataGenerators/make-swift-help-lz4.sh - lz4
 nativezip-formats NativeZipArchive/Tests/NativeZipTests/Fixtures/formats/make-fixtures.sh - python3,xz,zstd,macos
 nativezip-split NativeZipArchive/Tests/NativeZipTests/Fixtures/split/make-fixtures.sh - 7zz,macos
+nativezip-ppmd NativeZipArchive/Tests/NativeZipTests/Fixtures/ppmd/make-fixtures.sh - 7zz,perl,macos
 nativezip-lzma NativeZipArchive/Tests/NativeZipTests/Fixtures/lzma/make-lzma-vectors.sh - python3,xz
 nativeaea-synthetic NativeAEA/Benchmarks/Fixtures/make-archive.sh - python3,openssl,macos
 http-corpus HTTPBytes/Fixtures/corpus/make-corpus.sh qifs -

@@ -204,16 +204,20 @@ public struct TestImage: Sendable {
     }
 
     /// How many bytes a zlib stream that may be cut off has: what a decoder can get out of it.
-    public static func inflatedCount(_ stream: some Collection<UInt8>, atMost most: Int) -> Int {
+    public static func inflatedCount(_ stream: some Collection<UInt8>, atMost most: Int) -> Int { inflated(stream, byteCount: most).count }
+
+    /// What a stream decompresses to, or its first bytes.
+    public static func inflated(_ stream: some Collection<UInt8>, byteCount most: Int) -> [UInt8] {
         var decoder = DeflateDecoder(format: .zlib)
         let input = Array(stream)
         var output = [UInt8](repeating: 0, count: most)
-        return output.withUnsafeMutableBytes { bytes in
+        let count = output.withUnsafeMutableBytes { bytes in
             var room = OutputRawSpan(buffer: bytes, initializedCount: 0)
             let progress = try? decoder.decompress(input.span.bytes, into: &room)
             _ = room.finalize(for: bytes)
             return progress?.produced ?? 0
         }
+        return Array(output.prefix(count))
     }
 
     /// A chunk with its length and checksum.

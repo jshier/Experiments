@@ -31,8 +31,11 @@ enum Ours {
     static func main() throws {
         let arguments = CommandLine.arguments
         if arguments.count == 4, arguments[1] == "write" { return try write(arguments[2], to: arguments[3]) }
+        if arguments.count == 4, arguments[1] == "pixels" { return try pixels(of: arguments[2], into: arguments[3]) }
+        if arguments.count >= 4, arguments[1] == "encode", let budget = UInt64(arguments[2]) { return try encode(budget, arguments[3], arguments[4...]) }
+        if arguments.count > 5, arguments[1] == "colors", let budget = UInt64(arguments[2]) { return try colors(budget, arguments[3], arguments[4], arguments[5...]) }
         guard arguments.count >= 4, let budget = UInt64(arguments[2]), let list = contents(arguments[3]) else {
-            print("usage: ours rgba|native MILLISECONDS LIST [DECODER…]\n       ours write IMAGE OUTPUT")
+            print("usage: ours rgba|native MILLISECONDS LIST [DECODER…]\n       ours write IMAGE OUTPUT\n       ours pixels LIST FOLDER\n       ours encode MILLISECONDS LIST [ENCODER…]\n       ours colors MILLISECONDS SOURCE.icc TARGET.icc FILE…")
             exit(2)
         }
         let decoders = [

@@ -12,6 +12,10 @@ import SwiftUI
 struct InspectorView: View {
     @Bindable var store: StoreOf<Inspector>
     let document: InspectorDocument
+    /// The inspector's (the store's own `id` is the store's).
+    let id: UUID
+    /// The Finder asks for a dragged row's item: for the app, which outlives this window.
+    let promised: @MainActor @Sendable (ItemPromise) -> Void
 
     var body: some View {
         Group {
@@ -27,7 +31,7 @@ struct InspectorView: View {
             } else {
                 // The outline is the window's sidebar: it slides in and out, and the person sizes it.
                 NavigationSplitView(columnVisibility: $columnVisibility) {
-                    InspectorOutline(store: store, document: document)
+                    InspectorOutline(store: store, document: document, id: id, promised: promised)
                         .navigationSplitViewColumnWidth(min: 200, ideal: 300, max: 520)
                         // The toolbar's Outline toggle (⌘L, showing whether it's open) is the sidebar's: the split
                         // view's own would be a second. Removed from the sidebar's view, where the split view reads it
@@ -113,6 +117,12 @@ struct InspectorView: View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
+        .alert(previewAlertTitle, isPresented: $store.isAskingToPreview) {
+            Button(.previewAlertButton) { store.send(.previewAllowed) }
+            Button(.credentialCancel, role: .cancel) { store.send(.previewClosed) }
+        } message: {
+            Text(.previewAlertMessage(size: Int64(store.preview?.item.bytesToDecode ?? 0).formatted(.byteCount(style: .file))))
+        }
         .overlay(alignment: .bottomTrailing) {
             if FrameProbe.isEnabled { FrameProbe() }
         }
@@ -142,6 +152,10 @@ struct InspectorView: View {
     /// animate and change itself).
     @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
     @Environment(\.accessibilityReduceMotion) private var reducesMotion
+
+    private var previewAlertTitle: Text {
+        Text(.previewAlertTitle(name: store.preview?.item.name ?? ""))
+    }
 
     private var extractTitle: LocalizedStringResource {
         switch store.selection.count {
@@ -326,7 +340,11 @@ private struct InspectorLegend: View {
 private struct InspectorOutline: View {
     @Bindable var store: StoreOf<Inspector>
     let document: InspectorDocument
+    let id: UUID
+    let promised: @MainActor @Sendable (ItemPromise) -> Void
 
+    /// Where the rows are, for dragging them.
+    @State private var anchors = OutlineRowAnchors()
     /// The row last scrolled to: a target is revealed once, not again whenever the rows are rebuilt.
     @State private var revealed: Int32?
 
@@ -343,6 +361,13 @@ private struct InspectorOutline: View {
                 } showOnMap: { folder in
                     store.send(.showOnMapTapped(folder))
                 }
+                .background { OutlineRowAnchor(node: row.id, anchors: anchors) }
+            }
+            .background {
+                OutlineDragReader(
+                    anchors: anchors, canDrag: store.canExtract, inspector: id, rows: rows, selection: store.selection,
+                    select: { $store.selection.wrappedValue = [$0] }, promised: promised
+                )
             }
             .contextMenu(forSelectionType: Int32.self) { nodes in
                 menu(for: nodes.filter { $0 >= 0 }, rows: rows)
@@ -351,6 +376,7 @@ private struct InspectorOutline: View {
                 store.send(.itemDoubleClicked(node, isFolder: row.isFolder))
             }
             .accessibilityIdentifier(AccessibilityID.Inspector.outline)
+            .onKeyPress(.space) { spaceKeyPressed() }
             .onKeyPress(.rightArrow) { open(true, rows: rows, root: root) }
             .onKeyPress(.leftArrow) { open(false, rows: rows, root: root) }
             // The item selected elsewhere (Show in Outline, the arrows on the map), or the folder zoomed to, once its
@@ -385,12 +411,24 @@ private struct InspectorOutline: View {
                 store.send(.extractItemsTapped(Array(nodes)))
             }
             .disabled(!store.canExtract)
+            Button(.quickLook) {
+                store.send(.quickLookTapped(Array(nodes)))
+            }
+            // A folder has no contents to show.
+            .disabled(!store.canExtract || !rows.contains { nodes.contains($0.id) && !$0.isFolder })
             if nodes.count == 1, let node = nodes.first, rows.first(where: { $0.id == node })?.isFolder == true {
                 Button(.outlineShowOnMap) {
                     store.send(.showOnMapTapped(node))
                 }
             }
         }
+    }
+
+    /// Space: the selected files previewed, as in the Finder.
+    private func spaceKeyPressed() -> KeyPress.Result {
+        guard !store.selection.isEmpty else { return .ignored }
+        store.send(.spaceKeyPressed)
+        return .handled
     }
 
     /// →/←: opens or closes the one selected folder.
@@ -403,7 +441,11 @@ private struct InspectorOutline: View {
     }
 }
 
-private struct OutlineRowView: View {
+struct OutlineRowView: View {
+    static let chevronWidth: CGFloat = 12
+    /// A level's.
+    static let indentation: CGFloat = 14
+
     let row: OutlineRow
     let isSearching: Bool
     /// Called with whether the folder was open.
@@ -437,7 +479,7 @@ private struct OutlineRowView: View {
                 Spacer()
             }
         }
-        .padding(.leading, CGFloat(row.depth) * 14)
+        .padding(.leading, CGFloat(row.depth) * Self.indentation)
         .selectionDisabled(row.id < 0)
         // One element per row, its text said explicitly: combined, the chevron button left the row with no label or
         // value at all (VoiceOver read nothing; found by the UI tests). The chevron and the "more" link are actions.
@@ -485,7 +527,7 @@ private struct OutlineRowView: View {
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 12)
+                    .frame(width: Self.chevronWidth)
                     .contentShape(.rect)
             }
             .buttonStyle(.plain)
@@ -493,7 +535,7 @@ private struct OutlineRowView: View {
             .disabled(isSearching)
             .accessibilityLabel(Text(isExpanded ? .outlineCollapse : .outlineExpand))
         } else {
-            Color.clear.frame(width: 12, height: 1)
+            Color.clear.frame(width: Self.chevronWidth, height: 1)
         }
     }
 }

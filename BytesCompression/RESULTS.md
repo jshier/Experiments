@@ -8,6 +8,31 @@ Until 2026-11-23 this was the `BytesCompression` module of the Bytes package: it
 `RESULTS-lzraven.md`, `LZRAVEN-FORMAT.md`). The `CompressionBenchmarks` baselines saved in Bytes before the move are
 here too (`.benchmarkBaselines/CompressionBenchmarks/`), under their old names.
 
+## 2026-12-29: PPMd variant I, ZIP's method 98 (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 10 to 60, other agents building: instructions are the firm numbers)
+
+`PPMdZipDecoder` against 7-Zip 26.00 (`7zz t -mmt1`), whole programs on one core, order 6 and 16 MB, billions of instructions and of cycles, **one run each** (ours three rounds in one process, divided by three;
+not repeated on a quiet machine). x5 restarts a full model, x9 cuts it off.
+
+| Input | Ours | 7zz | Instructions | Cycles |
+|---|--:|--:|--:|--:|
+| dickens, x5 | 1.87, 1.88 | 2.24, 1.75 | −17% | **+7%** |
+| dickens, x9 | 1.94, 1.94 | 2.25, 2.06 | −14% | −6% |
+| samba, x5 | 5.61, 2.94 | 8.48, 3.50 | −34% | −16% |
+| samba, x9 | 6.22, 4.44 | 8.83, 5.37 | −30% | −17% |
+| variant H (7z), dickens | 2.31, 2.61 | 2.14, 2.75 | +8% | −5% |
+| variant H (7z), samba | 6.66, 3.55 | 8.33, 3.77 | −20% | −6% |
+
+`Counts:Pieces_512_PPMdZip` and `Counts:Pieces_65536_PPMdZip` (new): 656.3 and 655.9 M instructions for the first megabyte of `speed-o6-x5.zip`, 0 mallocs. In eight processes seven were within 0.1% and one 0.4% over; the check
+against their thresholds failed once on a busy machine (0.56%, limit 0.5%), with the same code.
+
+Variant H after its accessors, masked search, and stream driver became shared with I: 7z's rows 2.261 G (2.259 on 2026-12-27; a row moves 0.1–0.2% by itself), RAR 2.9's 202.7 M (202.6). Its thresholds and codegen gates hold as they were.
+
+**`ChunkedDecompressor` never said that its input had ended.** No format it was used with needed to know; PPMd's last symbols wait for `.finish`, so every ZIP entry that was encrypted, cut by a split set, or larger than one
+chunk (1 MiB) ended in `insufficientData`. It passes `.finish` now, to the formats that wait for it (`DecompressionFormat.waitsForFinish`); the others' calls are what they were.
+
+Checked against what 7-Zip extracts (`nativezip-ppmd`): orders 2 to 16, 1, 4, 32, and 256 MB, x5 and x9; every cut of a prefix, a byte at a time, cut short, short streams after long ones; 5,000 random and damaged streams of 64 K symbols in blocks
+of 4 KiB to 1 MiB (in release; a smaller set in debug, with the model's checks of its memory on). The 256 MB models probably never fill (x5 and x9 give the same size), so filling one that large isn't covered.
+
 ## 2026-12-29: large DEFLATE and bzip2 streams on several cores, in every format (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 5 to 20)
 
 One stream without marks (gzip, zlib, or raw DEFLATE), or bzip2's blocks, decoded by several tasks for archives: `ParallelInflateSource` over `InflateWork`, `ParallelInflater`'s engine, chosen by `ParallelStreamSource.make` and, for a member of a

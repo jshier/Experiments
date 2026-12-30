@@ -353,9 +353,9 @@ the pool's default is none, since 2026-11-24, fix plan D8): decryption to a file
   decoder, one writer, and no extra buffers (or a budget that cuts to them) waited forever (2026-11-24). For Xcode
   that's 32 + 8 + 24 + 1 = **65 buffers of 16 MiB**, about 1.1 GB, most of the peak memory footprint: 1.21 GB
   extracting the xip, 1.37 GB the `.aea` (whose decoders' read buffers can hold 32 large stored segments at once, §4).
-- **`extraBuffers` by reader:** unless the options set it, 8 when writers hold buffers and three times the decoders
-  when nothing does (`AEAReadOptions.resolvedExtraBuffers(held:decoders:)`; four until 2026-12-19, when three matched it on
-  Xcode's `.aea` and `.xip` for 0.5 GiB less; `cat` asks for twice). Segments are consumed in order and vary about 4x in
+- **`extraBuffers` by reader:** unless the options set it, 8 when writers hold buffers and twice the decoders
+  when nothing does (`AEAReadOptions.resolvedExtraBuffers(held:decoders:)`; four times until 2026-12-19, three until 2026-12-30, when
+  claiming the largest of the next segments first had made twice as good on Xcode's `.aea` and `.xip`). Segments are consumed in order and vary about 4x in
   decoding time, so a slow one keeps every buffer decoded after it; listing or verifying, where nothing else limits
   decoding, a window of 8 left 11 of 32 cores idle. With 64: verifying took 2.04 s instead of 2.60 (`.aea`), 1.64
   instead of 2.03 (`.xip`), at 1.93 and 1.67 GB (from 1.06 and 0.82). Extracting, the file system is the limit, and
@@ -732,8 +732,8 @@ rest of the process's ~2,800 are argument parsing, the runtime's metadata caches
 ## 10. Listing and decrypting
 
 Readers that hold no buffers (everything in this section) decode with a deeper window than an extraction:
-three extra buffers a decoder within a budget of `min(memory / 8, 100 MiB a core)`
-(`AEAReadOptions.resolvedExtraBuffers(held:decoders:)`, `readerBufferBudget`), about 3 GB at the peak here. The last
+two extra buffers a decoder within a budget of `min(memory / 8, 100 MiB a core)`
+(`AEAReadOptions.resolvedExtraBuffers(held:decoders:)`, `readerBufferBudget`). The last
 `decoders + extraBuffers` blocks of any stream are claimed largest-stored-first (`ParallelBlockDecoder`'s tail order),
 so the run doesn't end on one long block with the other cores idle.
 

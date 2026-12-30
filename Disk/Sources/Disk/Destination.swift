@@ -441,9 +441,8 @@ public final class Destination: Sendable {
         try checkSibling(final)
         let whole = final.lastComponent?.string ?? "Extracted"
         let (base, ext) = Self.uniquingParts(whole)
-        /// The folder's locking flags (an archive's entry for its root gave them), lifted for the rename.
-        var lifted: UInt32?
-        defer { if let lifted { _ = Sys.fchflags(root, lifted) } }
+        /// The folder's locks (an archive's entry for its root gave them), lifted for the rename.
+        var lifted: LiftedLocks?
         for attempt in 1...10_000 {
             let name = attempt == 1 ? whole : "\(base) \(attempt)\(ext)"
             // Unsafe (both lines): two C strings to `renameExclusively`. Safe: `from` is `CString.with`'s NUL-terminated
@@ -451,20 +450,20 @@ public final class Destination: Sendable {
             var moved = unsafe CString.with(staging.name.span.bytes) { from in
                 name.withCString { unsafe Self.renameExclusively(staging.parent, from, staging.parent, $0) }
             }
-            if moved != 0, errno == EPERM, lifted == nil, let flags = Self.liftLocks(root) {
-                // A locked folder (`uchg`, `uappnd`) isn't renamed: its flags lifted through its descriptor for the
-                // rename and put back after (the `defer`), as `setAside` does for an item.
-                lifted = flags
-                // Unsafe: as above.
-                moved = unsafe CString.with(staging.name.span.bytes) { from in
-                    name.withCString { unsafe Self.renameExclusively(staging.parent, from, staging.parent, $0) }
+            if moved != 0, errno == EPERM || errno == EACCES, lifted == nil {
+                let code = errno
+                lifted = LiftedLocks(root)
+                errno = code
+                if lifted != nil {
+                    // Unsafe: as above.
+                    moved = unsafe CString.with(staging.name.span.bytes) { from in
+                        name.withCString { unsafe Self.renameExclusively(staging.parent, from, staging.parent, $0) }
+                    }
                 }
             }
             if moved == 0 {
-                if let restored = lifted {
-                    _ = Sys.fchflags(root, restored)
-                    lifted = nil
-                }
+                // Put back before its descriptor goes.
+                lifted = nil
                 close()
                 return final.removingLastComponent().appending(name)
             }
@@ -472,19 +471,6 @@ public final class Destination: Sendable {
             guard code == EEXIST, uniquing else { throw .system("rename", path: final.string, code: code) }
         }
         throw .exists(final.string)
-    }
-
-    /// The locking flags that stop a rename (`EPERM`): `UF_IMMUTABLE`, `UF_APPEND`, and `SF_IMMUTABLE`, `SF_APPEND` (only
-    /// root lifts those).
-    private static var renameLocks: UInt32 { UInt32(UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND) }
-
-    /// Lifts an open item's locking flags: the flags to put back after, or `nil` if it has none (or they can't be lifted).
-    private static func liftLocks(_ descriptor: Int32) -> UInt32? {
-        var info = stat()
-        guard Sys.fstat(descriptor, &info) == 0, info.st_flags & renameLocks != 0,
-              Sys.fchflags(descriptor, info.st_flags & ~renameLocks) == 0
-        else { return nil }
-        return info.st_flags
     }
 
     /// Refuses a `final` whose parent is another directory than the staging directory's: publishing renames within that
@@ -530,91 +516,63 @@ public final class Destination: Sendable {
         let text = String(decoding: name, as: UTF8.self)
         let (base, ext) = Self.uniquingParts(text)
         let parentPath = final.removingLastComponent()
-        var lentWrite: mode_t?
-        /// The item, open while its locking flags are lifted for the rename (`EPERM`), and the flags to put back.
-        var locked: (descriptor: Int32, flags: UInt32)?
-        defer {
-            if let locked {
-                _ = Sys.fchflags(locked.descriptor, locked.flags)
-                Sys.close(locked.descriptor)
-            }
-        }
-        /// The spelling the item is renamed through: the listing's, unless the volume finds it only through another.
-        var source = name
-        var triedSpellings = false
-        for attempt in 1...10_000 {
-            let candidate = attempt == 1 ? text : "\(base) \(attempt)\(ext)"
-            // Unsafe (both lines): two C strings to `renameExclusively`. Safe: `from` is `CString.with`'s NUL-terminated
-            // copy of the item's name and `$0` is `withCString`'s; each is valid inside its closure; the call is in both.
-            var moved = unsafe CString.with(source.span.bytes) { from in
-                candidate.withCString { unsafe Self.renameExclusively(root, from, staging.parent, $0) }
-            }
-            var code = errno
-            if moved != 0, code == ENOENT, !triedSpellings {
-                // FAT lists an item made under a composed name decomposed, but renames it only through the spelling
-                // that made it (`stat` finds either): the other normalizations, whichever attempt first gets here (a
-                // taken name fails before the source is looked up: `EEXIST` first, `ENOENT` at `NAME 2`). The one that
-                // works is kept for the attempts after.
-                triedSpellings = true
-                for spelling in Self.otherSpellings(of: name) {
-                    // Unsafe: as above, with the other spelling.
-                    moved = unsafe CString.with(spelling.span.bytes) { from in
-                        candidate.withCString { unsafe Self.renameExclusively(root, from, staging.parent, $0) }
-                    }
-                    code = errno
-                    if moved == 0 || code != ENOENT {
-                        source = spelling
-                        break
-                    }
-                }
-            }
-            if moved != 0, code == EPERM, locked == nil {
-                // A locked item (`uchg`, `uappnd`) isn't renamed: its flags lifted through a descriptor for the rename
-                // and put back after (the `defer`), as `setAside` does.
-                // Unsafe: the item's name to `openat` (the item itself, a link not followed). Safe: `CString.with`'s
-                // NUL-terminated copy, valid inside the body.
-                let item = unsafe CString.with(source.span.bytes) { unsafe Sys.openat(root, $0, O_RDONLY | O_SYMLINK | O_CLOEXEC) }
-                if item >= 0, let flags = Self.liftLocks(item) {
-                    locked = (item, flags)
-                    // Unsafe: as for the first rename.
-                    moved = unsafe CString.with(source.span.bytes) { from in
-                        candidate.withCString { unsafe Self.renameExclusively(root, from, staging.parent, $0) }
-                    }
-                    code = errno
-                } else if item >= 0 {
-                    Sys.close(item)
-                }
-            }
-            if moved != 0, code == EACCES, lentWrite == nil {
-                // A directory moved to another parent needs write permission on itself (its `..` changes): lend a
-                // read-only one the owner's write bit for the rename.
-                var info = stat()
-                // Unsafe (the next two): the item's name to `fstatat` (which fills `info`) and to `fchmodat`. Safe:
-                // `CString.with`'s NUL-terminated copy, valid inside each body; `info` is a local `stat`.
-                let found = unsafe CString.with(source.span.bytes) { unsafe Sys.fstatat(root, $0, &info, AT_SYMLINK_NOFOLLOW) }
-                guard found == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_mode & S_IWUSR == 0,
-                      unsafe CString.with(source.span.bytes, { unsafe Sys.fchmodat(root, $0, (info.st_mode & 0o7777) | S_IWUSR, AT_SYMLINK_NOFOLLOW) }) == 0
-                else { throw .system("rename", path: path.appending(text).string, code: EACCES) }
-                lentWrite = info.st_mode & 0o7777
-                // Unsafe: as for the first rename.
-                moved = unsafe CString.with(source.span.bytes) { from in
-                    candidate.withCString { unsafe Self.renameExclusively(root, from, staging.parent, $0) }
-                }
-                code = errno
-            }
-            if moved == 0 {
-                // Unsafe: the new name to `fchmodat`. Safe: `withCString`'s, valid inside the closure.
-                if let lentWrite { _ = candidate.withCString { unsafe Sys.fchmodat(staging.parent, $0, lentWrite, AT_SYMLINK_NOFOLLOW) } }
+        do {
+            var item = ItemMove(name, in: root, to: staging.parent)
+            for attempt in 1...10_000 {
+                let candidate = attempt == 1 ? text : "\(base) \(attempt)\(ext)"
+                let code = item.rename(to: candidate)
+                if code == EEXIST { continue }
+                guard code == 0 else { throw .system("rename", path: path.appending(text).string, code: code) }
+                _ = consume item
                 discardEmptied()
                 return parentPath.appending(candidate)
             }
-            guard code == EEXIST else {
-                // Unsafe: the item's name to `fchmodat`. Safe: `CString.with`'s NUL-terminated copy, valid in the body.
-                if let lentWrite { _ = unsafe CString.with(source.span.bytes) { unsafe Sys.fchmodat(root, $0, lentWrite, AT_SYMLINK_NOFOLLOW) } }
-                throw .system("rename", path: path.appending(text).string, code: code)
-            }
         }
         throw .exists(parentPath.appending(text).string)
+    }
+
+    /// Moves one item out of a staging destination to exactly `final`, beside the staging directory, for a caller that says
+    /// where each goes (a drag's promises to the Finder). The rest stays staged, to be moved too or discarded. Nothing is
+    /// replaced, and the item keeps everything its entries gave it, as with ``publishUnwrapped(as:topLevel:)``.
+    ///
+    /// The item is the one of that name: where the volume takes names that differ only in case for one, it isn't another item
+    /// that was extracted first. Links on the way to it aren't followed.
+    ///
+    /// - Parameter item: Its path in the staging directory; ``onlyItem()`` says it for one that holds a single item.
+    /// - Throws: ``DiskError/exists(_:)`` if there's something at `final`; ``DiskError/refused(_:)`` if that isn't beside the
+    ///   staging directory; ``DiskError/system(_:path:code:)`` with `ENOENT` if there's no such item.
+    public func publishItem(at item: EntryPath, as final: FilePath) throws(DiskError) {
+        guard let staging, !item.isRoot, let candidate = final.lastComponent?.string else { throw .refused("publish: not an item of a staging destination") }
+        try checkSibling(final)
+        let bytes = item.bytes
+        var start = bytes.byteCount
+        while start > 0, bytes.byte(at: start - 1) != 0x2F {
+            start -= 1
+        }
+        let name = bytes.extracting(start..<bytes.byteCount).withUnsafeBytes { unsafe [UInt8]($0) }
+        let from = path.appending(item.description).string
+        // Its own folder, opened without following links.
+        var folder = root
+        defer { if folder != root { Sys.close(folder) } }
+        if start > 1 {
+            // Unsafe: the folder's path to `openat`. Safe: `CString.with`'s NUL-terminated copy, valid inside the body.
+            folder = unsafe CString.with(bytes.extracting(0..<(start - 1))) {
+                unsafe Sys.openat(root, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC | openBeneath)
+            }
+            guard folder >= 0 else {
+                let code = errno
+                folder = root
+                throw .system("open", path: from, code: code)
+            }
+        }
+        if let listed = Sys.listedName(of: name, in: folder) {
+            let asked = String(decoding: name, as: UTF8.self)
+            // (Strings are equal in any normalization.)
+            guard listed == asked || listed.lowercased() != asked.lowercased() else { throw .system("rename", path: from, code: ENOENT) }
+        }
+        var moving = ItemMove(name, in: folder, to: staging.parent)
+        let code = moving.rename(to: candidate)
+        guard code == 0 else { throw code == EEXIST ? .exists(final.string) : .system("rename", path: from, code: code) }
     }
 
     /// `unlinkat` of `name` (a name, or a path from `directory`) for `.replace`; where the volume finds the item through
@@ -786,7 +744,7 @@ public final class Destination: Sendable {
     /// The name of the destination's only item, or `nil` if it holds none or several. On a volume without native
     /// extended attributes, `._NAME` beside `NAME` is `NAME`'s attributes (AppleDouble: every item has one there, the
     /// kernel's provenance attribute alone makes it), not an item: a rename of `NAME` takes it along.
-    func onlyItem() throws(DiskError) -> [UInt8]? {
+    public func onlyItem() throws(DiskError) -> [UInt8]? {
         // `fdopendir` takes the descriptor it's given (and `closedir` closes it): a second one, so `root` stays open.
         // Unsafe: a literal's C string to `openat`. Safe: NUL-terminated, read only during the call.
         let directory = unsafe Sys.openat(root, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)

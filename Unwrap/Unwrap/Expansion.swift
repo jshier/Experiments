@@ -25,6 +25,8 @@ import NativeArchives
         public var credentialText = ""
         /// What's been entered so far, given to every attempt.
         public var credentials = ArchiveCredentials()
+        /// Beside the archive, or staged for a preview or a drag.
+        public var destination = ExpansionDestination.besideArchive
         public var isCancelling = false
         public var progress = ExpansionProgress()
         /// Only part of the archive, chosen in the inspector; `nil` expands all of it.
@@ -34,6 +36,16 @@ import NativeArchives
         @StoreTaskID public var expansion
 
         public var name: String { archive.lastPathComponent }
+
+        /// For a Quick Look panel, not to keep.
+        public var isPreview: Bool {
+            if case .preview = destination { true } else { false }
+        }
+
+        /// Whether it's a file for the Quick Look panel of `inspector`.
+        func isPreview(of inspector: UUID) -> Bool {
+            if case .preview(_, inspector) = destination { true } else { false }
+        }
 
         /// Bytes written to disk per second over the last ticks, once two readings exist.
         public var bytesPerSecond: Double? {
@@ -109,12 +121,13 @@ import NativeArchives
     private func expand(_ state: State) {
         let archive = state.archive
         let credentials = state.credentials
+        let destination = state.destination
         let id = state.id
         let selection = state.selection
         // Explicitly user-initiated: the user opened it and is waiting. Inherited priority isn't enough (the live
         // expander also raises its own work and holds an activity against App Nap).
         store.addTask(id: state.expansion, priority: .userInitiated) {
-            let outcome = await archiveExpander.expand(archive, id: id, credentials: credentials, selection: selection)
+            let outcome = await archiveExpander.expand(archive, id: id, credentials: credentials, selection: selection, to: destination)
             let action: Action = switch outcome {
             // (Cancelled as it asked: nobody wants the prompt.)
             case let .needsCredential(request): Task.isCancelled ? .expansionFinished(.cancelled) : .credentialRequested(request)
@@ -130,16 +143,16 @@ import NativeArchives
 public extension Expansion.State {
     /// A row for `archive` (or `selection` of it), before anything has happened. (In an extension, so the memberwise
     /// initializer stays.)
-    init(id: UUID, archive: URL, selection: ExpansionSelection? = nil) {
-        self.init(id: id, archive: archive, byteSamples: [], selection: selection)
+    init(id: UUID, archive: URL, selection: ExpansionSelection? = nil, destination: ExpansionDestination = .besideArchive) {
+        self.init(id: id, archive: archive, byteSamples: [], destination: destination, selection: selection)
     }
 }
 
 public extension Expansion.State.DebugSnapshot {
     /// A new row's snapshot, for tests' expectations. (The snapshot macro gives the struct only its memberwise
     /// initializer, which is internal.)
-    init(id: UUID, archive: URL, selection: ExpansionSelection? = nil) {
-        self.init(id: id, archive: archive, byteSamples: [], selection: selection)
+    init(id: UUID, archive: URL, selection: ExpansionSelection? = nil, destination: ExpansionDestination = .besideArchive) {
+        self.init(id: id, archive: archive, byteSamples: [], destination: destination, selection: selection)
     }
 }
 

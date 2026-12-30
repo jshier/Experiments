@@ -145,7 +145,7 @@ struct ParallelTests {
             var span = pixels.mutableSpan
             var bytes = span.mutableBytes
             #expect(throws: BytesError.insufficientData, "after \(count) checks") {
-                _ = try decoder.decode(Self.whole.span.bytes, as: .rgba8, into: &bytes, rowByteCount: nil, stopping: StopSignal(afterChecks: count))
+                _ = try decoder.decode(Self.whole.span.bytes, as: .rgba8, in: nil, orientation: .up, into: &bytes, rowByteCount: nil, stopping: StopSignal(afterChecks: count))
             }
             #expect(decoder.decodedRowCount == 0)
             #expect(Self.outcome(Self.whole, as: .rgba8, with: &decoder) == expected)

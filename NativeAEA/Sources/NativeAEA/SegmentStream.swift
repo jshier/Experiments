@@ -177,19 +177,35 @@ public struct ArchiveFileStage: BlockReadingStage {
     public typealias Failure = AEAError
 
     let file: InputFile
-    /// The same file, for a stream that has to be in memory as a whole to be decoded by several tasks.
+    /// The same file, for blocks decoded where they are, and for a stream that has to be in memory as a whole to be decoded by several tasks.
     private let mapping: MappedFile?
+    /// Whether what's asked for is `pbz` blocks, each read as a whole by its decoder.
+    private let hasBlocks: Bool
 
     init(file: InputFile) {
         self.file = file
         mapping = nil
+        hasBlocks = false
     }
+
+    /// The stage for a `pbz` stream's blocks: decoded from a mapping of the file where `options` have an archive read so
+    /// (``AEAReadOptions/resolvedInput(encrypted:mappingCanFault:)``), and then with no read buffers.
+    init(file: InputFile, blocks options: AEAReadOptions) {
+        self.file = file
+        let isMapped = !file.isSplit && options.resolvedInput(encrypted: false, mappingCanFault: file.mappingCanFault) == .mapped
+        mapping = isMapped ? try? file.map(access: .sequential) : nil
+        hasBlocks = true
+    }
+
+    /// Whether blocks are decoded from the mapping.
+    var readsInPlace: Bool { hasBlocks && mapping != nil }
 
     /// The stage for a compressed stream of `count` bytes: one whose format is decoded by several tasks only where it's mapped (DEFLATE) maps the file, unless that
     /// could fault (an external disk that's unplugged ends a program that reads a mapping of it).
     init(file: InputFile, for format: DecompressionFormat, count: Int, decoders: Int) {
         self.file = file
         mapping = if case .deflate = format, decoders >= 3, count >= 512 << 10, !file.mappingCanFault { try? MappedFile(readingAheadIn: file) } else { nil }
+        hasBlocks = false
     }
 
     @unsafe
@@ -200,6 +216,8 @@ public struct ArchiveFileStage: BlockReadingStage {
     @unsafe
     public func storedBytes(of job: BlockJob) -> UnsafeRawBufferPointer? {
         guard let mapping, job.fileOffset >= 0, job.storedSize >= 0, job.fileOffset <= mapping.count - job.storedSize else { return nil }
+        // Asked for as a whole, as an AEA segment is (``AEASegmentStage``).
+        if hasBlocks { mapping.willNeed(job.fileOffset..<(job.fileOffset + job.storedSize)) }
         // Unsafe: an address in the mapping. Safe: within it, and the engine keeps this stage, which keeps the mapping, while it reads.
         return unsafe mapping.buffer(job.fileOffset..<(job.fileOffset + job.storedSize))
     }

@@ -392,5 +392,6 @@ let benchmarks: @Sendable () -> Void = {
         }
     }, setup: { output.reserveCapacity(text.count * 2) })
     registerTypes(timed: timed, gates: gates)
+    registerEnums(timed: timed, gates: gates)
     BenchmarkLimit.enforce()
 }

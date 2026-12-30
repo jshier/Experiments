@@ -133,6 +133,15 @@ func registerStagedPiecesBenchmarks() {
             return StagedPiecesFixture(PPMd7zDecoder(), [.init(bytes) { try! $0.reset(PPMd7zParameters(order: 6, memorySize: 1 << 24), decodedSize: nil) }])
         }
     }
+    if let url = sample("nativezip-ppmd", "speed-o6-x5.zip") {
+        registerPieces("PPMdZip") {
+            // One entry, behind its local header: order 6, 16 MB.
+            let bytes = try! Data(contentsOf: url, options: .alwaysMapped)
+            let start = 30 + Int(bytes[26]) + Int(bytes[27]) << 8 + Int(bytes[28]) + Int(bytes[29]) << 8
+            let parameters = try! PPMdZipParameters(zipHeader: [UInt8](bytes[start..<(start + PPMdZipParameters.zipHeaderSize)]).span.bytes)
+            return StagedPiecesFixture(PPMdZipDecoder(), [.init(bytes.dropFirst(start + PPMdZipParameters.zipHeaderSize)) { try! $0.reset(parameters, decodedSize: nil) }])
+        }
+    }
     if StuffIt13Fixture.available {
         registerPieces("StuffIt13") {
             StagedPiecesFixture(StuffIt13Decoder(), StuffIt13Fixture(StuffIt13Fixture.largest)!.forks.map { fork in .init(fork.packed) { $0.reset(decodedSize: fork.size) } })

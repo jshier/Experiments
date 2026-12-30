@@ -102,7 +102,7 @@ extension SevenZipReading {
             case .symbolicLink: .symbolicLink
             }
             catalog.append(
-                name: entry.path.utf8, kind: kind, size: Int(clamping: entry.size), storedSize: nil,
+                name: entry.pathUTF8, kind: kind, size: Int(clamping: entry.size), storedSize: nil,
                 modificationTime: entry.modificationTime, mode: entry.mode, linkTarget: nil as [UInt8]?, isEncrypted: entry.isEncrypted,
                 location: ArchiveItem.Location(primary: entry.index)
             )

@@ -1,12 +1,16 @@
 #!/bin/bash
 # compare — BytesImage against other PNG decoders, in memory, on one thread unless a name says otherwise.
 #
-# usage: ./compare [--no-build] [--time MS] [--per-kind N | --all] [native] [rgba] [programs]
+# usage: ./compare [--no-build] [--time MS] [--per-kind N | --all] [native] [rgba] [programs] [color] [encode]
 #
 #   native       pixels as the file has them (depth and channels; palettes' indexes)
 #   rgba         8-bit RGBA, not premultiplied
 #   programs     whole programs, each decoding one image to a file of raw pixels: Tools/compare-runs
-#                (without a name: all three)
+#   color        colors of one space made those of another (ICC profiles of macOS): against skcms, lcms2, ColorSync, and vImage,
+#                compared with lcms2 in doubles: exit 1 if BytesImage is more than one step of 8 bits off
+#   encode       BytesImage's encoder against others: 8 bits, RGB or RGBA; size against speed, one thread and eight. Two images of each kind unless --per-kind says
+#                otherwise. Every file is decoded again: exit 1 if one has other pixels
+#                (without a name: all five)
 #   --time MS    how long each decoder decodes each image, over and over (default 8); the best time counts
 #   --per-kind N images of each kind (default 8, spread over its files); --all: all 2,848, for the checksums: --time 0 --all
 #   --no-build   don't build the programs first
@@ -15,11 +19,12 @@
 # colors). Tables: millions of pixels a second by kind of image (all its pixels by all the time, and the geometric mean of the kinds),
 # then cycles and instructions a pixel. The raw lines stay in .build/results/.
 #
-# Needs: Tools/test-data fetch image-suite image-decoders; Homebrew's libpng, libspng, imagemagick, vips, ffmpeg; cargo.
+# Needs: Tools/test-data fetch image-suite image-decoders; Homebrew's libpng, libspng, little-cms2, imagemagick, vips, ffmpeg; cargo.
+# Fetches skcms and fpng once, by their revisions, to .build/skcms and .build/fpng.
 source "$(dirname "$0")/../Tools/lib/common.sh" || exit 2
 cd "$(dirname "$0")" || exit 2
 
-builds=yes time=8 perKind=8 forms=() programs=no
+builds=yes time=8 perKind='' forms=() programs=no colors=no encoding=no
 while [[ $# -gt 0 ]]; do
     case "$1" in
     --no-build) builds=no ;;
@@ -28,25 +33,59 @@ while [[ $# -gt 0 ]]; do
     --all) perKind=1000000 ;;
     native | rgba) forms+=("$1") ;;
     programs) programs=yes ;;
-    -h | --help) sed -n '2,19p' compare | sed 's/^# \{0,1\}//'; exit 0 ;;
+    color) colors=yes ;;
+    encode) encoding=yes ;;
+    -h | --help) sed -n '2,23p' compare | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument $1 (--help lists them)" ;;
     esac
     shift
 done
-if [[ ${#forms[@]} -eq 0 && $programs == no ]]; then forms=(native rgba) programs=yes; fi
+if [[ ${#forms[@]} -eq 0 && $programs == no && $colors == no && $encoding == no ]]; then forms=(native rgba) programs=yes colors=yes encoding=yes; fi
 
 suite=../TestData/image-suite decoders=../TestData/image-decoders
 [[ -d $suite && -d $decoders ]] || die "no images or decoders: Tools/test-data fetch image-suite image-decoders"
 mkdir -p .build/bin .build/results
 if [[ $builds == yes ]]; then
     note "building"
-    flags="$(pkg-config --cflags --libs libpng spng)" || die "Homebrew's libpng and libspng aren't there"
-    frameworks="-framework ImageIO -framework CoreGraphics -framework CoreFoundation -framework Accelerate"
-    clang -O3 -mcpu=native -w -x c -c "$decoders/lodepng.cpp" -o .build/lodepng.o || exit 1
-    # shellcheck disable=SC2086 # Lists of flags.
-    clang -O3 -mcpu=native -w "-I$decoders" $flags C/peers.c .build/lodepng.o -lz $frameworks -o .build/bin/peers || exit 1
-    RUSTFLAGS="-C target-cpu=native" cargo build --quiet --release --target-dir .build/rust --manifest-path Rust/Cargo.toml || exit 1
+    if [[ ${#forms[@]} -gt 0 || $encoding == yes ]]; then
+        flags="$(pkg-config --cflags --libs libpng spng)" || die "Homebrew's libpng and libspng aren't there"
+        frameworks="-framework ImageIO -framework CoreGraphics -framework CoreFoundation -framework Accelerate"
+        clang -O3 -mcpu=native -w -x c -c "$decoders/lodepng.cpp" -o .build/lodepng.o || exit 1
+        # shellcheck disable=SC2086 # Lists of flags.
+        clang -O3 -mcpu=native -w "-I$decoders" $flags C/peers.c .build/lodepng.o -lz $frameworks -o .build/bin/peers || exit 1
+        if [[ $encoding == yes ]]; then
+            if [[ ! -d .build/fpng ]]; then
+                note "fetching fpng"
+                fetched="$(mktemp -d .build/fpng.XXXXXX)" || exit 1
+                # (The revision is a hash of all of it.)
+                git -C "$fetched" init --quiet && git -C "$fetched" fetch --quiet --depth 1 https://github.com/richgel999/fpng 925796543b9d26b8edfcdcecd94c1dac280f29fc &&
+                    git -C "$fetched" checkout --quiet FETCH_HEAD && mv "$fetched" .build/fpng || exit 1
+            fi
+            clang++ -std=c++17 -O3 -mcpu=native -w -c .build/fpng/src/fpng.cpp -o .build/fpng.o || exit 1
+            clang++ -std=c++17 -O3 -mcpu=native -w -I.build/fpng/src -c C/fpng.cpp -o .build/fpng-peer.o || exit 1
+            # shellcheck disable=SC2086 # Lists of flags.
+            clang -O3 -mcpu=native -w "-I$decoders" $flags C/encode.c .build/lodepng.o .build/fpng.o .build/fpng-peer.o -lz -lc++ $frameworks -o .build/bin/encode || exit 1
+        fi
+        RUSTFLAGS="-C target-cpu=native" cargo build --quiet --release --target-dir .build/rust --manifest-path Rust/Cargo.toml || exit 1
+    fi
     swift build -c release --quiet --package-path Ours || exit 1
+fi
+
+skcms=72cb7cc4ae59b50ce1e0819011d7970c48a21246
+if [[ $builds == yes && $colors == yes ]]; then
+    if [[ ! -d .build/skcms ]]; then
+        note "fetching skcms"
+        fetched="$(mktemp -d .build/skcms.XXXXXX)" || exit 1
+        # (The revision is a hash of all of it.)
+        git -C "$fetched" init --quiet && git -C "$fetched" fetch --quiet --depth 1 https://skia.googlesource.com/skcms "$skcms" &&
+            git -C "$fetched" checkout --quiet FETCH_HEAD && mv "$fetched" .build/skcms || exit 1
+    fi
+    flags="$(pkg-config --cflags --libs lcms2)" || die "Homebrew's little-cms2 isn't there"
+    clang++ -std=c++17 -O3 -mcpu=native -w -I.build/skcms -c .build/skcms/skcms.cc -o .build/skcms.o || exit 1
+    clang++ -std=c++17 -O3 -mcpu=native -w -I.build/skcms -c .build/skcms/src/skcms_TransformBaseline.cc -o .build/skcms-baseline.o || exit 1
+    # shellcheck disable=SC2086 # Lists of flags.
+    clang -O3 -mcpu=native -w -I.build/skcms C/colors.c .build/skcms.o .build/skcms-baseline.o $flags -framework ApplicationServices -framework Accelerate -lc++ \
+        -o .build/bin/colors || exit 1
 fi
 
 # What the suite doesn't have: 16 bits, interlacing, grays with and without alpha. Made of three photos, once.
@@ -72,7 +111,7 @@ find "$suite" .build/made -name '*.png' | LC_ALL=C sort | perl -e '
     use strict; use warnings; my $most = shift; my (%of, @kinds);
     while (<>) { my ($kind) = m{([^/]+)/[^/]+$}; push @kinds, $kind unless $of{$kind}; push @{$of{$kind}}, $_ }
     for my $kind (@kinds) { my @all = @{$of{$kind}}; my $n = @all < $most ? @all : $most; print $all[int($_ * @all / $n)] for 0 .. $n - 1 }
-' "$perKind" > .build/images.txt
+' "${perKind:-8}" > .build/images.txt
 rm -f .build/images-part-*
 split -l 30 .build/images.txt .build/images-part-
 
@@ -90,6 +129,53 @@ for form in ${forms[@]+"${forms[@]}"}; do
     printf '\n## %s\n\n' "$form"
     perl table.pl "$lines" || result=1
 done
+
+if [[ $encoding == yes ]]; then
+    # Pixels of the suite's images, once for each choice of them.
+    pixels=".build/encode-${perKind:-2}"
+    if [[ ! -d $pixels ]]; then
+        made="$(mktemp -d .build/encode.XXXXXX)" || exit 1
+        find "$suite" -name '*.png' | LC_ALL=C sort | perl -e '
+            use strict; use warnings; my $most = shift; my (%of, @kinds);
+            while (<>) { my ($kind) = m{([^/]+)/[^/]+$}; push @kinds, $kind unless $of{$kind}; push @{$of{$kind}}, $_ }
+            for my $kind (@kinds) { my @all = @{$of{$kind}}; my $n = @all < $most ? @all : $most; print $all[int(($_ + 0.5) * @all / $n)] for 0 .. $n - 1 }
+        ' "${perKind:-2}" > "$made/images.txt"
+        Ours/.build/release/ours pixels "$made/images.txt" "$made" || exit 1
+        mv "$made" "$pixels" || exit 1
+    fi
+    find "$pixels" -name '*.raw' | LC_ALL=C sort > .build/raws.txt
+    note "encode: $(wc -l < .build/raws.txt | tr -d ' ') images"
+    lines=.build/results/encode.tsv
+    { Ours/.build/release/ours encode "$time" .build/raws.txt && .build/bin/encode "$time" .build/raws.txt && .build/rust/release/encode "$time" .build/raws.txt; } > "$lines" || exit 1
+    printf '\n## encode\n\n'
+    perl encode.pl "$lines" || result=1
+fi
+
+if [[ $colors == yes ]]; then
+    # A photo, a drawing with an alpha channel, a web page, colors at random, and a photo in 16 bits, as bare pixels.
+    if [[ ! -d .build/pixels ]]; then
+        made="$(mktemp -d .build/pixels.XXXXXX)" || exit 1
+        magick "$suite/photo_tecnick/RGB_OR_1200x1200_044.png" -depth 8 "rgba:$made/photo.rgba" || exit 1
+        magick "$suite/pngimg/christmas_wreath_PNG57.png" -depth 8 "rgba:$made/drawing.rgba" || exit 1
+        magick "$suite/screenshot_web/duckduckgo.com.png" -depth 8 "rgba:$made/page.rgba" || exit 1
+        magick .build/made/made_rgb16/kodim15.png -depth 16 -endian LSB "rgba:$made/photo.rgba16" || exit 1
+        perl -e 'srand 1; binmode STDOUT; print pack "C4", rand 256, rand 256, rand 256, rand 256 for 1 .. 1 << 20' > "$made/random.rgba" || exit 1
+        mv "$made" .build/pixels || exit 1
+    fi
+    profiles=/System/Library/ColorSync/Profiles lines=.build/results/color.tsv
+    : > "$lines"
+    for pair in "Display P3:sRGB Profile" "AdobeRGB1998:Display P3" "sRGB Profile:Display P3"; do
+        label="${pair%%:*} to ${pair##*:}"
+        source="$profiles/${pair%%:*}.icc" target="$profiles/${pair##*:}.icc"
+        for file in photo.rgba drawing.rgba page.rgba random.rgba photo.rgba16; do
+            { Ours/.build/release/ours colors $((time * 10)) "$source" "$target" ".build/pixels/$file" &&
+                .build/bin/colors $((time * 10)) "$source" "$target" ".build/pixels/$file"; } | sed "s/^/${label// Profile/}$(printf '\t')/" >> "$lines"
+            [[ ${PIPESTATUS[0]} -eq 0 ]] || exit 1
+        done
+    done
+    printf '\n## color\n\n'
+    perl colors.pl "$lines" || result=1
+fi
 
 if [[ $programs == yes ]]; then
     image="$PWD/$suite/photo_tecnick/RGB_OR_1200x1200_044.png"

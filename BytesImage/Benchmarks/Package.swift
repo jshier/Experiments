@@ -18,10 +18,12 @@ let package = Package(
             name: "ImageBenchmarks",
             dependencies: [
                 .product(name: "BytesImage", package: "BytesImage"),
+                .product(name: "BytesImageAsync", package: "BytesImage"),
                 .product(name: "BytesImageTestSupport", package: "BytesImage"),
                 .product(name: "Bytes", package: "Bytes"),
                 .product(name: "BytesTestSupport", package: "Bytes"),
                 .product(name: "BytesBenchmarking", package: "BytesBenchmarking"),
+                .product(name: "BytesBenchmarkCores", package: "BytesBenchmarking"),
                 .product(name: "Benchmark", package: "benchmark"),
             ],
             path: "ImageBenchmarks",

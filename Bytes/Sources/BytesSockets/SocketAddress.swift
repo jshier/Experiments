@@ -63,12 +63,13 @@ public struct SocketAddress: Sendable {
         return dotCount == 3
     }
 
-    public init(_ address: IPAddress, port: UInt16) {
+    /// - Parameter scope: The number of the interface that an IPv6 address counts on, if it does: `fe80::1%en0`.
+    public init(_ address: IPAddress, port: UInt16, scope: UInt32 = 0) {
         if address.isIPv4 {
             self.init(v4: in_addr(s_addr: UInt32(truncatingIfNeeded: address.value).bigEndian), port: port)
         } else {
             func word(_ index: Int) -> UInt32 { UInt32(truncatingIfNeeded: address.value >> (96 - 32 * index)).bigEndian }
-            self.init(v6: in6_addr(__u6_addr: .init(__u6_addr32: (word(0), word(1), word(2), word(3)))), port: port)
+            self.init(v6: in6_addr(__u6_addr: .init(__u6_addr32: (word(0), word(1), word(2), word(3)))), port: port, scope: scope)
         }
     }
 
@@ -105,12 +106,13 @@ public struct SocketAddress: Sendable {
         store(value, byteCount: MemoryLayout<sockaddr_in>.size)
     }
 
-    public init(v6 address: in6_addr, port: UInt16) {
+    public init(v6 address: in6_addr, port: UInt16, scope: UInt32 = 0) {
         var value = sockaddr_in6()
         value.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
         value.sin6_family = sa_family_t(AF_INET6)
         value.sin6_port = port.bigEndian
         value.sin6_addr = address
+        value.sin6_scope_id = scope
         store(value, byteCount: MemoryLayout<sockaddr_in6>.size)
     }
 
@@ -122,7 +124,8 @@ public struct SocketAddress: Sendable {
         self.byteCount = socklen_t(byteCount)
     }
 
-    private init() {}
+    /// Room for an address that a system call is yet to write (``fill(_:)``).
+    init() {}
 
     /// The port; meaningful for an IP address only.
     public var port: UInt16 {
@@ -188,11 +191,36 @@ public struct SocketAddress: Sendable {
         }
     }
 
-    /// The number of the interface that an IPv6 address counts on, or 0.
-    private var scope: UInt32 {
+    /// The number of the interface that an IPv6 address counts on (``NetworkInterfaces/name(of:)`` has its name), or 0.
+    public var scope: UInt32 {
         guard family == AF_INET6 else { return 0 }
         // Unsafe: the scope's place in `sockaddr_in6`. Safe: the storage is as large as any structure, and initialized.
         return withUnsafeBytes(of: storage) { unsafe $0.load(fromByteOffset: 24, as: UInt32.self) }
+    }
+
+    /// The address alone, without port and ``scope``; `nil` for one that isn't IPv4's or IPv6's.
+    public var internetAddress: IPAddress? {
+        switch family {
+        case AF_INET: IPAddress(ipv4: UInt32(bigEndian: UInt32(truncatingIfNeeded: value)))
+        case AF_INET6: IPAddress(ipv6: UInt128(bigEndian: value))
+        default: nil
+        }
+    }
+
+    /// Has a system call write an address over this one.
+    ///
+    /// - Parameter body: Is given the room and its size, which it changes to the address's: 0 for none.
+    mutating func fill<Result>(_ body: (UnsafeMutablePointer<sockaddr>, inout socklen_t) -> Result) -> Result {
+        let room = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        var count = room
+        let result = withUnsafeMutablePointer(to: &storage) { storage in
+            // Unsafe: the storage seen as the `sockaddr` system calls take. Safe: that's what `sockaddr_storage` is for, and its size goes with it.
+            unsafe body(UnsafeMutableRawPointer(storage).assumingMemoryBound(to: sockaddr.self), &count)
+        }
+        // (What was there before isn't it.)
+        if count == 0 { storage.ss_family = 0 }
+        byteCount = Swift.min(count, room)
+        return result
     }
 
     /// The address alone, as it goes over a network: 4 bytes or 16; empty for a socket's path.
@@ -209,14 +237,16 @@ public struct SocketAddress: Sendable {
 
     /// The address as text, and its port, as `getsockname` and `getpeername` give them.
     public static func described(_ descriptor: Int32, peer: Bool) -> (address: String, port: Int) {
-        var own = Self()
-        own.byteCount = socklen_t(MemoryLayout<sockaddr_storage>.size)
-        // Unsafe: the calls fill the storage they're given the size of. Safe: that's its size.
-        let result = withUnsafeMutablePointer(to: &own.storage) { pointer in
-            let address = unsafe UnsafeMutableRawPointer(pointer).assumingMemoryBound(to: sockaddr.self)
-            return unsafe peer ? getpeername(descriptor, address, &own.byteCount) : getsockname(descriptor, address, &own.byteCount)
-        }
-        return result == 0 ? own.described : ("", 0)
+        Self(of: descriptor, peer: peer)?.described ?? ("", 0)
+    }
+
+    /// The address that a socket has, or its other end's: `getsockname`, `getpeername`.
+    ///
+    /// - Returns: `nil` with `errno`.
+    public init?(of descriptor: Int32, peer: Bool = false) {
+        self.init()
+        // Unsafe: the calls write an address. Safe: they're told how much room there is.
+        guard unsafe fill({ unsafe peer ? getpeername(descriptor, $0, &$1) : getsockname(descriptor, $0, &$1) }) == 0 else { return nil }
     }
 
     /// The address as text, and its port; nothing for one that isn't IPv4's or IPv6's.
@@ -263,11 +293,7 @@ extension SocketAddress: CustomStringConvertible {
         guard let address = IPAddress(bytes: bytes.span.bytes) else { return String(decoding: path, as: UTF8.self) }
         guard !address.isIPv4 else { return "\(address):\(port)" }
         guard scope != 0 else { return "[\(address)]:\(port)" }
-        let zone = withUnsafeTemporaryAllocation(of: CChar.self, capacity: Int(IF_NAMESIZE)) { name in
-            // Unsafe: the call writes a name and its zero, no longer than the room it's documented to need. Safe: there's as much. (No name for an interface that's
-            // gone: then its number.)
-            unsafe if_indextoname(scope, name.baseAddress!).map { unsafe String(cString: $0) } ?? "\(scope)"
-        }
-        return "[\(address)%\(zone)]:\(port)"
+        // (No name for an interface that's gone: then its number.)
+        return "[\(address)%\(NetworkInterfaces.name(of: scope) ?? "\(scope)")]:\(port)"
     }
 }

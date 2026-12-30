@@ -108,15 +108,19 @@ Tools/codegen-gates BytesCompression                  # every gate
 Tools/codegen-gates BytesCompression --filter 'RAR5'  # rows whose target, pattern, or reason match
 ```
 
-**`Tools/check [--quick] [--only tests,gates,thresholds] [--workers N] [--jobs N] [--root DIR] PACKAGE...`** — whether packages are right after a
-change: name the changed one and its clients. It builds each package's tests (a warning of its own fails it), runs every test bundle of all of them in one pool,
+**`Tools/check [--quick] [--only tests,gates,thresholds] [--workers N] [--jobs N] [--root DIR] PACKAGE...|--changed|--since REV [--no-clients] [--list]`** — whether packages are right after a
+change: name the changed one and its clients, or have `--changed` find them: every package with an uncommitted change (`--since REV`: or a committed one; Markdown alone is none),
+every one that uses it, directly or not, by the manifests as SwiftPM reads them (kept in the tools' cache by content; Unwrap's by its Xcode project), the thresholds of those that only
+measure with it (`PKG/Benchmarks`), and the changed tools' own checks. `--list` says which and why. It builds each package's tests (a warning of its own fails it), runs every test bundle of all of them in one pool,
 as `swift test` starts them but side by side, beside their codegen gates, and then, with nothing else running, the thresholds of the rows that have a file.
-swurl's tests, which need servers, run by its mise task. A line for each part as it ends: `ok` or `FAIL`, package, part, seconds, details. A threshold file
+The pool keeps the performance cores busy and no more, by what each bundle took the last time (five of the largest at once put the load at 130, and failed by time limits only). A bundle that failed by time limits
+alone runs again on its own (`NAME-alone`), and the check fails all the same: a lost wakeup shows only on a busy machine. swurl's tests, which need servers, run by its mise task, as Unwrap's do; SocketStream's by `Tools/toolchain`. A line for each part as it ends: `ok` or `FAIL`, package, part, seconds, details. A threshold file
 that no benchmark ran for fails. Each bundle gets an empty directory for its tests' files (`EXPERIMENTS_TEST_DIRECTORY`), and fails for anything
 still in it at the end, which is listed and removed, its disk images detached first. `--root` names another clone, for agents. Exit 0, 1 when anything failed, 2 for bad usage.
 
 ```sh
 Tools/check HTTPBytes swurl                     # everything
+Tools/check --changed --quick                   # what changed and all that uses it, without thresholds
 Tools/check --quick --root ~/Scratch/work.noindex/bytes Bytes   # no thresholds, in a clone
 ```
 
@@ -1024,6 +1028,15 @@ Script gotchas met on this machine:
   `NativeArchives/.build-bulk`: 5 minutes the first time beside other work, 1.5 after a change, then about a minute for 175 archives and 25 GB with 8 workers. `--filter`, `--workers`, `--no-build`, `--all`
   (`--help`). A generator adds its archives by appending `Tools/tree-manifest --label ARCHIVE DIR` to its set's `tree.tsv`; the older sets' large archives
   are in the set `bulk-trees`. It refuses a debug build, exits 2 when no set has trees, and a new format needs no test code.
+- **Hostile input: `Tools/fuzz`** (2026-12-30). The package `Fuzzing` changes inputs at random and keeps those that reach new code (the compiler marks
+  the edges between all code that's built with it), a few hundred to a hundred thousand runs a second and process. A target is one decoder or parser and what
+  must hold: whole and in steps, on one lane and on several, by us and by the reference codec, listed and extracted, written and read again are the same;
+  and nothing traps, reads past the input (`address`), races (`thread`), hangs, or uses more time and memory than the input and output explain. Archives are
+  extracted into a folder of the run, beside which nothing may appear. Half of the runs repair the checksums after changing something, so that what's behind them is reached.
+  `--list` names the targets, `--time 600 --all` is a good night's start, `--sanitize thread --all --parallel` looks for races (those of Swift's own runtime are passed over, with a note), `--replay FILE` runs a
+  finding again and prints its stack. Findings stay in `~/Scratch/fuzz.noindex/TARGET`; a fixed one's input becomes a test that makes it, never a file of the fuzzer's.
+  A seed repeats a run exactly with one worker and a target on one thread. A new format gets a target: `Fuzzing/Sources/FuzzTargets`, with seeds under 48 KB from `TestData` or made there.
+  Workers run under `sandbox-exec`: no network, and writes only in the run's folder. A new clone needs `Fuzzing/.swiftpm/configuration/mirrors.json`, as NativeArchives has it.
 - **Where a new expensive test goes:** large inputs, corpora, every capacity/size/vector, thousands of mutations go in a
   `@Suite(.bulk) struct XxxBulkTests` (the trait is Bytes' `BytesTesting` product, which every package uses) sharing
   a static helper with the fast test.

@@ -34,7 +34,7 @@ public final class QuitSequence {
     /// Stops what's running, and calls `reply` when nothing is left to wait for.
     public func begin(reply: @escaping @MainActor () -> Void) {
         isUnderWay = true
-        if !isDone || !store.inspectors.isEmpty { store.send(.quitRequested) }
+        if !isDone || !store.inspectors.isEmpty || !store.drags.isEmpty { store.send(.quitRequested) }
         Task {
             repeat {
                 await settle()
@@ -60,6 +60,7 @@ public final class QuitSequence {
         givingUp.cancel()
     }
 
-    private var isDone: Bool { store.openRequests.isEmpty && store.expansions.isEmpty }
+    /// A promise being kept counts: the Finder hears how it ended before the app goes.
+    private var isDone: Bool { store.openRequests.isEmpty && store.expansions.isEmpty && store.drags.allSatisfy(\.waiting.isEmpty) }
     private var isOnlyAsking: Bool { !store.openRequests.isEmpty && store.expansions.isEmpty }
 }

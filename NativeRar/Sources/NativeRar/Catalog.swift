@@ -427,8 +427,9 @@ struct Catalog: Sendable {
             let decoded = method == 0 || Self.decodesRAR4(version: version)
             return (size, false, decoded ? nil : RarCompression(information: compression, unpackVersion: version))
         }
-        if compression & 0x3F > 1 { return (0, false, RarCompression(information: compression)) }
         guard !record.flags.contains(.directory) else { return (0, false, nil) }
+        // A stored file is read whatever its algorithm, as unrar reads it: there's nothing to decompress. (Its dictionary is still checked, as unrar's.)
+        if compression & 0x3F > 1 { return (0, false, (compression >> 7) & 7 == 0 ? nil : RarCompression(information: compression)) }
         do throws(BytesError) {
             // RAR7's header over RAR5's algorithm (appended to a RAR5 solid stream) has 64 distance codes.
             let parameters = try RAR5Parameters(compressionInfo: compression)

@@ -169,8 +169,13 @@ extension JSONScanner {
     @usableFromInline @inline(never)
     func noteMissing(_ name: StaticString, at offset: Int) { note(.missing(name: "\(name)"), at: offset) }
 
+    /// - Returns: `false` if it's allowed after all: the tag of an enum, which the type is a value of.
     @usableFromInline @inline(never)
-    func noteUnknown(_ name: JSONToken) { note(.unknown(name: string(name)), at: name.start) }
+    func noteUnknown(_ name: JSONToken) -> Bool {
+        if !hasFailed, isTag(name) { return false }
+        note(.unknown(name: string(name)), at: name.start)
+        return true
+    }
 
     @usableFromInline @inline(never)
     func noteCase(_ token: JSONToken, of type: StaticString) {
@@ -555,11 +560,10 @@ public extension JSONScanner {
         position = -1
     }
 
-    /// For generated code: notes a member that isn't allowed.
+    /// For generated code: notes a member that isn't allowed, unless it's the tag of the enum that the type is a value of; that one is to be gone past.
     @export(implementation) @inline(always)
     mutating func _failUnknown(_ name: JSONToken) {
-        noteUnknown(name)
-        position = -1
+        if noteUnknown(name) { position = -1 }
     }
 
     /// For generated code: where the scanner is.

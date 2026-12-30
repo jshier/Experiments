@@ -388,7 +388,12 @@ public struct ChunkedDecompressor: ~Copyable {
             guard !finished, span.freeCapacity > 0 else { return false }
             // Unsafe: the pending input, used before it's consumed or refilled (see `pendingInput`).
             let source = unsafe RawSpan(_unsafeBytes: pendingInput)
-            let progress = try decompressor.decompress(source, into: &span)
+            // All of the input there is: a decoder that waits for its end to decode the last bytes is told.
+            let progress = if inputEnded, format?.waitsForFinish ?? false {
+                try decompressor.transform(source, into: &span, flush: .finish)
+            } else {
+                try decompressor.decompress(source, into: &span)
+            }
             consumeInput(progress.consumed)
             if progress.status == .needsOutput { return false }
             if progress.status == .finished {

@@ -5,8 +5,8 @@ import Glibc
 #endif
 
 /// Removes a directory tree through descriptors, never following a link: each directory opened with `O_NOFOLLOW`
-/// relative to its parent, its entries unlinked relative to it. Read-only directories and locking flags (what
-/// extracted trees have) are cleared on the way.
+/// relative to its parent, its entries unlinked relative to it. Read-only directories, locking flags, and ACLs
+/// (what extracted trees have) are cleared on the way.
 ///
 /// Iterative, with its levels on the heap: a path can be 512 directories deep (``EntryPath`` allows 1,023 bytes), and
 /// removals run on a dispatch queue's threads (512 KB stacks), where recursing per level overflowed the stack. At most
@@ -60,12 +60,13 @@ public enum TreeRemoval {
         return unsafe Sys.unlinkat(parent, name, AT_REMOVEDIR) == 0
     }
 
-    /// Clears the flags of `name` in `parent` (the item itself, a link not followed).
+    /// Clears the flags of `name` in `parent`, and its ACL, which may deny deleting it (the item itself, a link not followed).
     private static func clearFlags(_ parent: Int32, _ name: UnsafePointer<CChar>) {
         // Unsafe: `name` to `openat`. Safe: the caller's NUL-terminated string, valid for this call, read during it.
         let descriptor = unsafe Sys.openat(parent, name, O_RDONLY | O_SYMLINK | O_CLOEXEC)
         guard descriptor >= 0 else { return }
         _ = Sys.fchflags(descriptor, 0)
+        AccessControlList.remove(from: descriptor)
         Sys.close(descriptor)
     }
 
@@ -270,6 +271,7 @@ public enum TreeRemoval {
     /// it already kept in this pass skipped. `false` if it can't be listed (still open: the caller closes it).
     private static func listing(_ level: inout Level) -> Bool {
         _ = Sys.fchflags(level.descriptor, 0)
+        AccessControlList.remove(from: level.descriptor)
         _ = fchmod(level.descriptor, 0o700)
         Sys.countOther()
         // `fdopendir` takes the descriptor; `closedir` closes it.

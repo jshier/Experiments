@@ -95,6 +95,99 @@ public extension ByteLanes {
         #endif
     }
 
+    /// Lane by lane, `self` shifted by as many bits as the lane of `counts` says as a signed number: to the left, or to the right if it's negative. Shifts of
+    /// 8 and more either way leave 0 (`ushl`).
+    @inlinable @inline(__always)
+    func shifted(by counts: Self) -> Self {
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
+        Self(bytes_ushl(vector, counts.vector))
+        #else
+        Self.map(self, counts) { $0 << Int(Int8(bitPattern: $1)) }
+        #endif
+    }
+
+    /// As ``shifted(by:)`` with four words of 32 bits, each by what the lowest byte of the word of `counts` says.
+    @inlinable @inline(__always)
+    func shiftedWords(by counts: Self) -> Self {
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
+        Self(bytes_ushl_words(vector, counts.vector))
+        #else
+        var words = Self.words(self)
+        for lane in 0..<4 { words[lane] = words[lane] << Int(Int8(bitPattern: counts.vector[lane &* 4])) }
+        return Self(Self.bytes(words))
+        #endif
+    }
+
+    /// As ``shifted(by:)`` with two words of 64 bits, each by what the lowest byte of the word of `counts` says.
+    @inlinable @inline(__always)
+    func shiftedDoubleWords(by counts: Self) -> Self {
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
+        Self(bytes_ushl_doublewords(vector, counts.vector))
+        #else
+        // Unsafe: the bits of one vector as another's, there and back. Safe: both are 16 bytes, of which every pattern is valid.
+        var words = unsafe unsafeBitCast(vector, to: SIMD2<UInt64>.self)
+        for lane in 0..<2 { words[lane] = words[lane] << Int(Int8(bitPattern: counts.vector[lane &* 8])) }
+        return unsafe Self(unsafeBitCast(words, to: SIMD16<UInt8>.self))
+        #endif
+    }
+
+    /// Lane by lane, the bits in the opposite order (`rbit`).
+    @inlinable @inline(__always)
+    var bitsReversed: Self {
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
+        Self(bytes_rbit(vector))
+        #else
+        Self.map(self, self) { lane, _ in
+            let pairs = (lane &>> 1 & 0x55) | (lane & 0x55) &<< 1
+            let fours = (pairs &>> 2 & 0x33) | (pairs & 0x33) &<< 2
+            return fours &>> 4 | fours &<< 4
+        }
+        #endif
+    }
+
+    /// The bytes of two vectors in turn, `self`'s first: of their first halves, and of their second halves (`zip1`, `zip2`).
+    @inlinable @inline(__always)
+    func interleaved(with other: Self) -> (Self, Self) {
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
+        (Self(bytes_zip1(vector, other.vector)), Self(bytes_zip2(vector, other.vector)))
+        #else
+        var (first, second) = (SIMD16<UInt8>(), SIMD16<UInt8>())
+        for lane in 0..<8 {
+            (first[lane &* 2], first[lane &* 2 &+ 1]) = (vector[lane], other.vector[lane])
+            (second[lane &* 2], second[lane &* 2 &+ 1]) = (vector[lane &+ 8], other.vector[lane &+ 8])
+        }
+        return (Self(first), Self(second))
+        #endif
+    }
+
+    /// The sums of neighbouring lanes, without a carry: `self`'s eight, then `other`'s (`addp`).
+    @inlinable @inline(__always)
+    func pairSums(with other: Self) -> Self {
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
+        Self(bytes_addp(vector, other.vector))
+        #else
+        var result = SIMD16<UInt8>()
+        for lane in 0..<8 {
+            result[lane] = vector[lane &* 2] &+ vector[lane &* 2 &+ 1]
+            result[lane &+ 8] = other.vector[lane &* 2] &+ other.vector[lane &* 2 &+ 1]
+        }
+        return Self(result)
+        #endif
+    }
+
+    /// Eight sums of 16 bits with two neighbouring lanes added to each, wrapping (`uadalp`): 128 steps of any bytes fit.
+    @inlinable @inline(__always)
+    func pairSums(addedTo sums: SIMD8<UInt16>) -> SIMD8<UInt16> {
+        #if NEONShuffle && (arch(arm64) || arch(arm64_32)) && !Portable
+        // Unsafe: the bits of one vector as another's, there and back. Safe: both are 16 bytes, of which every pattern is valid.
+        return unsafe unsafeBitCast(bytes_uadalp(unsafeBitCast(sums, to: SIMD16<UInt8>.self), vector), to: SIMD8<UInt16>.self)
+        #else
+        // Unsafe and safe as above.
+        let pairs = unsafe unsafeBitCast(vector, to: SIMD8<UInt16>.self)
+        return sums &+ (pairs & SIMD8(repeating: 255)) &+ (pairs &>> SIMD8(repeating: 8))
+        #endif
+    }
+
     /// Four vectors of four words each, their rows and columns exchanged: word `i` of result `k` is word `k` of argument `i`.
     @inlinable @inline(__always)
     static func transposingWords(_ a: Self, _ b: Self, _ c: Self, _ d: Self) -> (Self, Self, Self, Self) {

@@ -15,6 +15,10 @@ uint64_t serde_reference_value(const uint8_t *text, size_t count);
 uint64_t sonic_reference_typed(const uint8_t *text, size_t count, int32_t kind);
 uint64_t serde_reference_typed(const uint8_t *text, size_t count, int32_t kind);
 
+/// A feed as an array of an enum: `shape` is 0 for a tag among the members, 1 for a tag and a content, and 2 for neither. How many there are; 0 if it's refused.
+uint64_t sonic_reference_enums(const uint8_t *text, size_t count, int32_t shape);
+uint64_t serde_reference_enums(const uint8_t *text, size_t count, int32_t shape);
+
 /// A text read, to be written: `kind` as above, -1 for serde_json's value, and -2 for sonic-rs' document. (Never freed.)
 void *rust_reference_open(const uint8_t *text, size_t count, int32_t kind);
 /// Writes it into memory that's kept; how many bytes.

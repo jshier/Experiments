@@ -174,6 +174,11 @@ struct MapPane: View {
                 store.send(.itemDoubleClicked(node, isFolder: snapshot.folders[index]))
                 return .handled
             }
+            .onKeyPress(.space) {
+                guard !store.selection.isEmpty else { return .ignored }
+                store.send(.spaceKeyPressed)
+                return .handled
+            }
             .onKeyPress(.escape) {
                 guard !store.selection.isEmpty else { return .ignored }
                 store.send(.escapeKeyPressed)
@@ -614,6 +619,11 @@ struct MapPane: View {
                 Button(.mapZoomIn) {
                     store.send(.zoomInTapped(node))
                 }
+            } else {
+                Button(.quickLook) {
+                    store.send(.quickLookTapped([node]))
+                }
+                .disabled(!store.canExtract)
             }
             let folder = snapshot.parents[hovered]
             Button(.mapShowInOutline) {

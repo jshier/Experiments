@@ -11,6 +11,8 @@ zune-png = "0.5.4"
 zune-core = "0.5"
 zenpng = "0.2.1"
 enough = "0.4.5"
+mtpng = "0.4.1"
+rayon = "1"
 crc32fast = "1"
 libc = "0.2"
 

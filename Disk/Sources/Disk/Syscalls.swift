@@ -421,6 +421,25 @@ enum Sys {
         return unsafe acl_set_fd_np(descriptor, acl, ACL_TYPE_EXTENDED)
     }
 
+    /// The name a directory lists for the item found through `name`: another where the volume takes names in several
+    /// spellings for one. `nil` if that can't be read.
+    static func listedName(of name: [UInt8], in directory: Int32) -> String? {
+        if enterSyscall(.other) { return nil }
+        var list = attrlist(bitmapcount: UInt16(ATTR_BIT_MAP_COUNT), reserved: 0, commonattr: attrgroup_t(ATTR_CMN_NAME), volattr: 0, dirattr: 0, fileattr: 0, forkattr: 0)
+        // The whole's length, the name's place from its own field on, and up to 255 characters of UTF-8 with a NUL.
+        return withUnsafeTemporaryAllocation(byteCount: 1024, alignment: 4) { room in
+            // Unsafe: the name's C string, `list`, and the room to `getattrlistat`, which fills no more than its size. Safe:
+            // `CString.with`'s NUL-terminated copy, a local, and the closure's memory, each valid for the call.
+            let result = unsafe CString.with(name.span.bytes) { unsafe getattrlistat(directory, $0, &list, room.baseAddress!, room.count, UInt(FSOPT_NOFOLLOW)) }
+            guard result == 0 else { return nil }
+            // Unsafe: reads the fields. Safe: the first 12 bytes are there; the name's bytes are checked to be in the room.
+            let (whole, offset, count) = unsafe (room.load(as: UInt32.self), room.load(fromByteOffset: 4, as: Int32.self), room.load(fromByteOffset: 8, as: UInt32.self))
+            let start = 4 + Int(offset)
+            guard whole >= 12, offset >= 8, count > 0, start + Int(count) <= min(Int(whole), room.count) else { return nil }
+            return unsafe String(decoding: room[start..<(start + Int(count) - 1)], as: UTF8.self)
+        }
+    }
+
     @inline(__always)
     static func renameatx(_ fromDirectory: Int32, _ from: UnsafePointer<CChar>, _ toDirectory: Int32, _ to: UnsafePointer<CChar>, _ flags: UInt32) -> Int32 {
         if enterSyscall(.renameat) { return -1 }

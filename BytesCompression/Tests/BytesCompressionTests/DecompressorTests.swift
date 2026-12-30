@@ -49,21 +49,21 @@ import Testing
         ] + apple + [
             (.stuffIt(.method13), StuffIt13DecoderTests.sample.stream, StuffIt13DecoderTests.sample.data),
             (.stuffIt(.method13, decodedSize: StuffIt13DecoderTests.sample.data.count), StuffIt13DecoderTests.sample.stream, StuffIt13DecoderTests.sample.data),
-        ] + ppmd7z
+        ] + ppmd
     }()
 
-    /// Whether a format's stream ends only with `.finish` (its last bytes wait for the input's end, as the shared shape
-    /// allows): 7z's PPMd, whose symbols can't be suspended mid-read, so it decodes one only with the most one reads
-    /// staged. The others end by themselves.
-    static func waitsForFinish(_ format: DecompressionFormat) -> Bool {
-        if case .ppmd7z = format { true } else { false }
-    }
-
     /// 7z's PPMd: `small-ppmd.7z`'s stream (TestData/native7z-formats, when it's there), with its size, against the
-    /// model's direct decoding.
-    static var ppmd7z: [(format: DecompressionFormat, stream: [UInt8], data: [UInt8])] {
-        guard let (stream, data) = PPMdHTests.smallPPMdReference else { return [] }
-        return [(.ppmd7z(PPMd7zDecoderTests.parameters, decodedSize: data.count), stream, data)]
+    /// model's direct decoding; and ZIP's, 7-Zip's too (TestData/nativezip-ppmd), whose end marker ends it.
+    static var ppmd: [(format: DecompressionFormat, stream: [UInt8], data: [UInt8])] {
+        var formats: [(format: DecompressionFormat, stream: [UInt8], data: [UInt8])] = []
+        if let (stream, data) = PPMdHTests.smallPPMdReference { formats.append((.ppmd7z(PPMd7zDecoderTests.parameters, decodedSize: data.count), stream, data)) }
+        if let entry = PPMdZipEntries.sample {
+            var decoder = PPMdZipDecoder()
+            guard (try? decoder.reset(entry.parameters, decodedSize: 5000)) != nil,
+                  let data = try? PPMdZipDecoderTests.decode(entry.stream, with: &decoder).get() else { return formats }
+            formats.append((.ppmdZip(entry.parameters, decodedSize: data.count), Array(entry.stream.prefix(3000)), data))
+        }
+        return formats
     }
 
     /// Decodes `stream` whole with `decompressor`, into exactly `capacity` bytes of room.
@@ -202,13 +202,51 @@ import Testing
                     continue
                 }
                 let concatenated = if case .xz = format { true } else { format == .zstd() }
-                let finishes = Self.waitsForFinish(format)
+                let finishes = format.waitsForFinish
                 let result = streamTransform(stream, outputChunk: 4096, split: split, concatenated: concatenated) { input, output, flush throws(BytesError) in
                     finishes ? try decompressor.transform(input, into: &output, flush: flush) : try decompressor.decompress(input, into: &output)
                 }
                 #expect((try? result.get())?.output == data, "\(format), split \(String(describing: split))")
                 let finished = decompressor.isFinished // `#expect` doesn't take a `~Copyable` value's property.
                 #expect(finished, "\(format)")
+            }
+        }
+    }
+
+    /// Streams whose last bytes wait for the input's end, a chunk at a time: from borrowed input, and from staged input however it's filled; cut short, they fail.
+    @Test func chunkedDecompressorEndsWhatWaitsForFinish() throws {
+        for (format, stream, data) in Self.ppmd {
+            var chunks = ChunkedDecompressor(chunkSize: 1 << 10)
+            /// The stream's chunks: from staged input `fill` bytes at a time, or borrowed.
+            func decode(_ stream: [UInt8], fill: Int?) throws -> [UInt8] {
+                try stream.withUnsafeBytes { bytes in
+                    var position = 0
+                    if fill == nil { unsafe chunks.borrowInput(bytes) } else { chunks.stageInput() }
+                    try chunks.start(format, decodedSize: data.count)
+                    var output: [UInt8] = []
+                    while true {
+                        switch try unsafe chunks.nextChunk(into: 0) {
+                        case let .chunk(chunk, finished):
+                            unsafe output.append(contentsOf: chunk)
+                            if finished { return output }
+                        case .needsInput:
+                            guard let fill, position < bytes.count else {
+                                chunks.endInput()
+                                continue
+                            }
+                            position += try chunks.fillInput { room in
+                                let count = min(fill, room.byteCount, bytes.count - position)
+                                // Unsafe: a span over `stream`, in its closure.
+                                unsafe room.copyBytes(from: RawSpan(_unsafeBytes: UnsafeRawBufferPointer(rebasing: bytes[position..<(position + count)])), toByteOffset: 0)
+                                return count
+                            }
+                        }
+                    }
+                }
+            }
+            for fill in [nil, 1, 1000, 1 << 20] {
+                #expect(try decode(stream, fill: fill) == data, "\(format), \(String(describing: fill))")
+                #expect(throws: BytesError.insufficientData) { _ = try decode(Array(stream.prefix(stream.count / 2)), fill: fill) }
             }
         }
     }
@@ -498,7 +536,7 @@ import Testing
                 decompressor.reset()
                 let concatenated = if case .xz = format { true } else { format == .zstd() }
                 let split = if case .xz = format { [70_000, 3] } else { [7, 19, 1000] } // xz: at least a unit's worth
-                let finishes = Self.waitsForFinish(format)
+                let finishes = format.waitsForFinish
                 let streamed = streamTransform(stream, outputChunk: 4096, split: split, concatenated: concatenated) { input, output, flush throws(BytesError) in
                     finishes ? try decompressor.transform(input, into: &output, flush: flush) : try decompressor.decompress(input, into: &output)
                 }

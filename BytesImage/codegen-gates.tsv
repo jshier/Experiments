@@ -10,4 +10,16 @@ BytesImage	PixelConversion\.moveFromTwo\(	vector128,tbl	-	16-bit colors to 8: a 
 BytesImage	PixelConversion\.unpack\(	vector128,tbl,ushl	-	1, 2, and 4 bits to bytes, 16 at a time
 BytesImage	PixelConversion\.premultiply\(	vector128,mla,tbl	umov,smov	Alpha multiplied in 16-bit lanes, none of them through general registers
 BytesImage	PixelConversion\.dropAlpha\(	vector128,tbl	-	Four pixels at a time to three bytes each
-BytesImage	PixelConversion\.convert\(	vector128,cmeq,and,orn	-	Transparent colors: four pixels compared at once
+BytesImage	PixelConversion\.convertSamples\(	vector128,cmeq,and,orn	-	Transparent colors: four pixels compared at once
+BytesImage	ColorKernels\.bytesToBytes\(	vector128,add,cmgt,shrn	-	Colors in 8 bits: two pixels' contributions added and cut to the range in registers
+BytesImage	ColorKernels\.bytesToBytes\(	none	swift_|bl$	Colors in 8 bits: tables only, nothing called
+BytesImage	ColorKernels\.(wordsToAny|bytesToMore)	-	blr	Colors in more bits: inputs and outputs are specialized, not looked up in witness tables
+BytesImage	(ColorKernels|LookupKernel|Placement)\.	none	swift_allocObject|swift_retain|swift_release|swift_beginAccess	Colors and turning allocate nothing and count no references
+BytesImage	Placement\.transpose\(	vector128,zip1,zip2	-	Quarter turns: four rows of four pixels at once
+BytesImage	RowFilters\.(sub|up|average|paeth)\(	vector128	ldrb,strb	Filtering: 16 bytes at a time, whatever a pixel is
+BytesImage	RowFilters\.best\(	vector128,uadalp,umin,uhadd	ldrb,bl	Choosing a filter: five sums in one pass
+BytesImage	RowReader\.move\(	vector128,tbl	-	Rows to the file's bytes: 16 at a time
+BytesImage	RowReader\.divideBytes\(	vector128,fdiv,fmul,umin	udiv	Alpha undone: one division for four pixels
+BytesImage	RunCoder\.write\(	-	bl,blr,umov.b,mov.b	The fast coder: codes joined in lanes, not byte by byte (LLVM takes the masks apart if it sees them)
+BytesImage	(RowFilters|RunCoder|RowReader\.(read|move|divide|lookUp|pack)|Reduction\.find)	none	swift_beginAccess|swift_allocObject|swift_retain	The encoder's loops keep their state in registers and allocate nothing
+BytesImage	Reduction\.find\(	vector128,tbl,eor	-	What an image does not use: found in one pass, 16 bytes at a time

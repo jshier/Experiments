@@ -14,19 +14,39 @@ import NativeArchives
 /// ``ExpansionOutcome/needsCredential(_:)`` (nothing staged), for the feature to ask and call again.
 /// ``progress(of:)`` is polled by the app feature a few times a second while the progress window is up; it reads the
 /// extraction's counters and nothing is ever pushed to the UI.
+///
+/// What's expanded for a preview or a drag stays staged (``ExpansionDestination``) until ``discard(_:)``, whatever has
+/// been moved out of it by ``move(_:stagedBy:to:)``.
 public protocol ArchiveExpander: Sendable {
-    /// Expands `archive` next to itself, or only `selection` of it (the inspector's), re-rooted as the selection says.
-    /// `id` names it for ``progress(of:)`` while it runs.
-    func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection?) async -> ExpansionOutcome
+    /// Expands `archive`, or only `selection` of it (the inspector's), re-rooted as the selection says, to `destination`.
+    /// `id` names it for ``progress(of:)`` while it runs, and what it staged after.
+    func expand(
+        _ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection?, to destination: ExpansionDestination
+    ) async -> ExpansionOutcome
     /// Where the expansion `id` has got, or `nil` if it isn't running (not started yet, or finished).
     func progress(of id: UUID) -> ExpansionProgress?
+    /// Moves the item at `path` of what the expansion `id` staged to exactly `destination` (on the same volume), where
+    /// nothing may be; the only item there is, when `path` is `nil`.
+    func move(_ path: String?, stagedBy id: UUID, to destination: URL) async throws(PromiseFailure)
+    /// Removes what's left of what the expansion `id` staged, in the background. Nothing, if it staged nothing.
+    func discard(_ id: UUID) async
 }
 
 public extension ArchiveExpander {
-    /// Expands all of `archive`.
-    func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials) async -> ExpansionOutcome {
-        await expand(archive, id: id, credentials: credentials, selection: nil)
+    /// Expands `archive`, or only `selection` of it, next to itself.
+    func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection? = nil) async -> ExpansionOutcome {
+        await expand(archive, id: id, credentials: credentials, selection: selection, to: .besideArchive)
     }
+}
+
+/// Where an expansion goes, and whom it's for.
+public enum ExpansionDestination: Equatable, Sendable {
+    /// Published beside the archive, and revealed.
+    case besideArchive
+    /// One file, for the Quick Look panel of `inspector` to show: staged in a temporary folder of the app's.
+    case preview(node: Int32, inspector: UUID)
+    /// The items of a drag (its id is the expansion's): staged, hidden, in the folder they were dropped on.
+    case promises(in: URL)
 }
 
 /// Part of an archive to expand, chosen in the inspector: the entries, and how many leading folders to drop from their
@@ -54,7 +74,7 @@ public enum ExpansionOutcome: Equatable, Sendable {
     /// Published at this URL (the single top-level item, or the folder holding several), with a warning for the user
     /// if the volume couldn't hold everything they should know about: items it couldn't quarantine (Gatekeeper won't
     /// check them) or couldn't make, or the archive itself is damaged beside what it lists (``ArchiveExpansion``'s
-    /// `warning(for:)`).
+    /// `warning(for:)`). For a preview, the URL is the file's where it's staged; for a drag, the staging folder's.
     case expanded(URL, warning: String? = nil)
     /// Failed with this message; nothing was left behind.
     case failed(String)
@@ -101,7 +121,9 @@ public extension FeatureEnvironmentValues {
 // MARK: Test and preview values
 
 struct UnimplementedArchiveExpander: ArchiveExpander {
-    func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection?) async -> ExpansionOutcome {
+    func expand(
+        _ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection?, to destination: ExpansionDestination
+    ) async -> ExpansionOutcome {
         reportIssue("UnimplementedArchiveExpander.\(#function)")
         return .failed("unimplemented")
     }
@@ -110,14 +132,27 @@ struct UnimplementedArchiveExpander: ArchiveExpander {
         reportIssue("UnimplementedArchiveExpander.\(#function)")
         return nil
     }
+
+    func move(_ path: String?, stagedBy id: UUID, to destination: URL) async throws(PromiseFailure) {
+        reportIssue("UnimplementedArchiveExpander.\(#function)")
+    }
+
+    func discard(_ id: UUID) async {
+        reportIssue("UnimplementedArchiveExpander.\(#function)")
+    }
 }
 
 /// Never finishes, always half done: for SwiftUI previews.
 struct PreviewArchiveExpander: ArchiveExpander {
-    func expand(_ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection?) async -> ExpansionOutcome {
+    func expand(
+        _ archive: URL, id: UUID, credentials: ArchiveCredentials, selection: ExpansionSelection?, to destination: ExpansionDestination
+    ) async -> ExpansionOutcome {
         try? await Task.sleep(for: .seconds(1_000_000))
         return .cancelled
     }
+
+    func move(_ path: String?, stagedBy id: UUID, to destination: URL) async throws(PromiseFailure) {}
+    func discard(_ id: UUID) async {}
 
     func progress(of id: UUID) -> ExpansionProgress? {
         ExpansionProgress(entries: 1_234, bytes: 1_234_000_000, fraction: 0.5)

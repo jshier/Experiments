@@ -168,6 +168,9 @@ if CommandLine.arguments.contains("lines") || CommandLine.arguments.contains("ar
     let once = statuses.map { String(decoding: $0.json(), as: UTF8.self) }.joined(separator: isLines ? "\n" : ","), count = 50_000_000 / once.utf8.count
     let all = [String](repeating: once, count: count).joined(separator: isLines ? "\n" : ",")
     try compare(many, usual: ["50 MB"], others: ["50 MB": isLines ? all : "[" + all + "]"])
+} else if CommandLine.arguments.contains("enums") {
+    // Enums whose cases have values, by themselves.
+    try compare(Feed.contestants, usual: ["tag", "tag-last", "tag-content", "content-tag", "untagged"], others: Feed.texts())
 } else {
     try compare(contestants, usual: ["twitter", "citm_catalog", "canada", "twitter-shuffled", "citm_catalog-shuffled"])
 }

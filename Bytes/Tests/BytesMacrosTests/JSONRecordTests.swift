@@ -469,17 +469,6 @@ struct JSONRecordExpansionTests {
                              ╰─ 🛑 @JSONRecord enums have raw values
             """
         }
-        assertMacro {
-            """
-            @JSONRecord enum Kind { case user(Int) }
-            """
-        } diagnostics: {
-            """
-            @JSONRecord enum Kind { case user(Int) }
-                                    ┬─────────────
-                                    ╰─ 🛑 'user': @JSONRecord can't read a case with associated values
-            """
-        }
     }
 
     @Test func `properties it can't read`() {

@@ -135,6 +135,9 @@ final class InspectorDocument: Sendable {
         /// Each node's type family (files only; computed once, when the node arrives).
         var families: [UInt8] = [MapFill.folder]
         var expectedBytes: Int?
+        var decodingGroups = DecodingGroups.alone
+        /// ``InspectorDocument/decodedByteCounts(_:)``, of the tree as it was at that version.
+        var decodedByteCounts: (treeVersion: Int, counts: [Int])?
         var isComplete = false
         /// The read ended, whether or not every entry was read: the outline's last rows are built.
         var isFinished = false
@@ -391,33 +394,99 @@ final class InspectorDocument: Sendable {
     /// What expanding `nodes` takes: their entries (`nil` for everything), re-rooted at their common parent, so one
     /// item comes out as itself and several in a folder named for the archive (Finder-like).
     func extraction(of nodes: [Int32]) -> ExpansionSelection? {
+        content.withLock { Self.extraction(of: nodes, in: $0.tree) }
+    }
+
+    private static func extraction(of nodes: [Int32], in tree: ArchiveTree) -> ExpansionSelection? {
+        guard !nodes.isEmpty, nodes.allSatisfy({ $0 > 0 && Int($0) < tree.nodeCount }) else { return nil }
+        let common = commonFolder(of: nodes, in: tree)
+        // (All the entries there are, but in a folder that none of them describes: that's still stripped.)
+        guard let entries = tree.selection(for: nodes, namesAll: common != ArchiveTree.root) else { return nil }
+        return ExpansionSelection(entries: entries, strippedComponents: components(of: common, in: tree).count, itemCount: nodes.count)
+    }
+
+    /// The deepest folder holding every node: its path's components are what's stripped.
+    private static func commonFolder(of nodes: [Int32], in tree: ArchiveTree) -> Int32 {
+        var common = tree.parent(of: nodes[0]) ?? ArchiveTree.root
+        for node in nodes.dropFirst() {
+            while common != ArchiveTree.root, !isAncestor(common, of: node, in: tree) {
+                common = tree.parent(of: common) ?? ArchiveTree.root
+            }
+        }
+        return common
+    }
+
+    /// What dragging `nodes` out takes: their extraction, and each one's path in what it makes. (With everything at the top
+    /// chosen, the extraction is the whole archive's, and nothing is stripped either.)
+    func staging(of nodes: [Int32]) -> StagedSelection? {
         content.withLock { content in
             let tree = content.tree
-            guard !nodes.isEmpty, nodes.allSatisfy({ $0 > 0 && Int($0) < tree.nodeCount }),
-                  let entries = tree.selection(for: nodes) else { return nil }
-            // The deepest folder holding every node: its path's components are what's stripped.
-            var common = tree.parent(of: nodes[0]) ?? ArchiveTree.root
-            for node in nodes.dropFirst() {
-                while common != ArchiveTree.root, !Self.isAncestor(common, of: node, in: tree) {
-                    common = tree.parent(of: common) ?? ArchiveTree.root
-                }
+            guard !nodes.isEmpty, nodes.allSatisfy({ $0 > 0 && Int($0) < tree.nodeCount }) else { return nil }
+            let selection = Self.extraction(of: nodes, in: tree)
+            let stripped = selection?.strippedComponents ?? 0
+            let paths = nodes.map { ($0, Self.components(of: $0, in: tree).dropFirst(stripped).joined(separator: "/")) }
+            return StagedSelection(selection: selection, paths: Dictionary(paths) { first, _ in first })
+        }
+    }
+
+    /// The most files a preview steps through: they're in the feature's state.
+    private static let maximumPreviewItems = 1_000
+
+    /// The files among `nodes` (folders and links have no contents to preview), in archive order, with what decoding each
+    /// takes.
+    func previewItems(of nodes: [Int32]) -> [PreviewItem] {
+        content.withLock { content in
+            let tree = content.tree
+            let files = nodes.sorted().filter { node in
+                guard node > 0, Int(node) < tree.nodeCount, !tree.isFolder(node) else { return false }
+                return tree.kind(of: node) == .file || tree.kind(of: node) == .hardLink
+            }.prefix(Self.maximumPreviewItems)
+            guard !files.isEmpty else { return [] }
+            let decoded = Self.decodedByteCounts(&content)
+            return files.map { node in
+                let entry = tree.entry(of: node)
+                let bytes = entry.flatMap { decoded.indices.contains($0) ? decoded[$0] : nil } ?? tree.size(of: node)
+                return PreviewItem(node: node, name: tree.name(of: node).description, bytesToDecode: bytes)
             }
-            return ExpansionSelection(entries: entries, strippedComponents: Self.componentCount(of: common, in: tree), itemCount: nodes.count)
+        }
+    }
+
+    /// What's decoded to have each entry, where that's more than itself: counted once for a tree, as every step of an open
+    /// Quick Look panel asks.
+    private static func decodedByteCounts(_ content: inout Content) -> [Int] {
+        guard content.decodingGroups != .alone else { return [] }
+        if let known = content.decodedByteCounts, known.treeVersion == content.treeVersion { return known.counts }
+        let tree = content.tree
+        // The entries' sizes in archive order. (Entries the tree leaves out count as nothing.)
+        var sizes = [Int](repeating: 0, count: tree.entryCount)
+        for node in 0..<Int32(tree.nodeCount) {
+            if let entry = tree.entry(of: node), sizes.indices.contains(entry) { sizes[entry] = tree.size(of: node) }
+        }
+        let counts = content.decodingGroups.decodedByteCounts(sizes: sizes)
+        content.decodedByteCounts = (content.treeVersion, counts)
+        return counts
+    }
+
+    /// What decoding one entry takes besides itself, once the archive is open.
+    func setDecodingGroups(_ groups: DecodingGroups) {
+        content.withLock { content in
+            content.decodingGroups = groups
+            content.decodedByteCounts = nil
         }
     }
 
     /// The components of `folder`'s path that extraction writes: a stored name's empty and `.` components (`a//b`,
     /// `a/./b`) name no folder on disk (Disk's `EntryPath` drops them), so stripping counts only the others.
-    private static func componentCount(of folder: Int32, in tree: ArchiveTree) -> Int {
-        var count = 0
+    private static func components(of folder: Int32, in tree: ArchiveTree) -> [String] {
+        var components: [String] = []
         var node: Int32? = folder
         while let current = node, current != ArchiveTree.root {
             // A few ancestors, once per extraction: their text is cheap enough.
             let name = tree.name(of: current).description
-            if !name.isEmpty, name != "." { count += 1 }
+            if !name.isEmpty, name != "." { components.append(name) }
             node = tree.parent(of: current)
         }
-        return count
+        return components.reversed()
     }
 
     /// `run`'s nodes: the folder's children between its ends, in archive order.

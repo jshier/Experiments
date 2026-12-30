@@ -34,7 +34,7 @@ check "jq" "$(status "$out" brew jq)" ok
 
 # A toolchain that no package needs keeps its fields apart. The packages that name the parser's fork by branch, and those
 # that reach one by path, need a mirror to a repository with the branch: a.. has it, b.. none, c.. one of the two, d.. leads
-# nowhere, e.. to a repository without the branch; f asks for a release, g only mentions the fork.
+# nowhere, e.. to a repository without the branch; b/Ours, in a folder of its own, has none either; f asks for a release, g only mentions the fork.
 printf '{ "toolchains": { "spare": { "install": { "swiftly": "main-snapshot-1" } }, "used": { "install": { "swiftly": "6.0" } } } }\n' > "$repo/Tools/toolchains.json"
 mkdir "$repo/a" && echo used > "$repo/a/.swift-toolchain"
 url=https://github.com/apple/swift-argument-parser
@@ -47,7 +47,7 @@ mirrors() { # mirrors PACKAGE PLAIN WITH-GIT: its settings, as `swift package co
     jq -n --arg url "$url" --arg plain "$2" --arg git "$3" '{version: 1, object: [{original: $url, mirror: $plain}, {original: "\($url).git", mirror: $git}]
         | map(select(.mirror != ""))}' > "$repo/$1/.swiftpm/configuration/mirrors.json"
 }
-for package in a b c d e; do
+for package in a b b/Ours c d e; do
     mkdir -p "$repo/$package"
     printf 'dependencies: [\n    .package(\n        url: "%s",\n        branch: "combined"\n    ),\n]\n' "$url" > "$repo/$package/Package.swift"
 done
@@ -64,7 +64,7 @@ detail() { perl -F'\t' -sane 'print $F[3] if $F[0] eq $area && $F[1] eq $item' -
 check "a toolchain no package needs" "$(detail "$out" swift "toolchain spare")" "no package needs it: Tools/toolchain install spare (main-snapshot-1)"
 check "a toolchain one needs" "$(detail "$out" swift "toolchain used")" "needed by a: Tools/toolchain install used (6.0)"
 check "the packages without a mirror" "$(perl -F'\t' -lane 'print "$F[1] $F[2]" if $F[0] eq "packages"' <<< "$out" | tr '\n' ',')" \
-    "a/Benchmarks error,b error,c error,d error,e error,argument-parser mirrors ok,"
+    "a/Benchmarks error,b error,b/Ours error,c error,d error,e error,argument-parser mirrors ok,"
 check "  no mirror" "$(detail "$out" packages b | cut -d: -f1-2)" "no mirror for $url"
 check "  only one of the two" "$(detail "$out" packages c | cut -d: -f1-2)" "no mirror for $url.git"
 check "  one that leads nowhere" "$(detail "$out" packages d | grep -c "$work/nowhere, isn't a repository with a branch combined")" 1

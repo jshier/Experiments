@@ -284,6 +284,35 @@ Decided 2026-12-19 after an adversarial review of the inspector's plan; open ite
   "size unknown"; empty and link-only archives get an empty state; encrypted ZIPs (and 7z with encrypted headers) ask
   for the password at open.
 
+### Quick Look and dragging out
+
+Both are rows in `Archiver.expansions` with an `ExpansionDestination` other than beside the archive, so progress,
+cancelling, passwords, failures, and quitting are what they are for any expansion. What they extract stays staged
+(`ArchiveExpansion.stage`) until the expander is told to discard it.
+
+- **Quick Look** (Space in the outline or on the map, or the context menus): the selection's files, at most 1,000;
+  folders and links have no contents to show and are skipped (only folders: nothing opens). The panel is AppKit's
+  `QLPreviewPanel` (`PreviewPanelController`), because SwiftUI's `quickLookPreview(_:in:)` takes files that exist: here
+  each file is extracted when the panel comes to it, and a file asked for later cancels the one before. What was
+  extracted stays until the panel closes. The panel follows the selection behind it.
+- **It asks first** when more than 500 MB have to be decoded for the file (`Inspector.Preview.unaskedByteCount`): its
+  own size, and in a solid archive everything before it (NativeArchives' `Archive.decodingGroups`; a 7z archive with
+  fewer folders than files counts as one stream, which can ask too soon, never too late).
+- **Previews are staged in `$TMPDIR/Unwrap Previews`**, in the sweep journal while they're there, so the launch after a
+  crash removes them as it does an expansion's leftovers.
+- **Dragging rows** (not the map's tiles, whose drag pans) promises files: `NSFilePromiseProvider`s from an
+  `NSDraggingSource` behind the list, which watches a press until it's a click (given back to the list) or a drag.
+  SwiftUI's `dragContainer` with `FileRepresentation` was left: nothing in its interface says that the Finder takes
+  several files or folders from it.
+- **One extraction for one drag** (`ItemDrag`): the first promise the Finder asks for starts it, for every dragged
+  item, staged in the folder of the drop (so on its volume, and quarantined as an expansion); each item is then renamed
+  to where the Finder says, never over anything. Items not asked for within 60 s of the last are given up. A failure is
+  one alert, and an error to the Finder for each item; a cancelled one is `userCancelled`.
+- **A path from the archive never leaves the staging folder**: `..` and links on the way are refused by Disk's
+  `publishItem(at:as:)`, which moves each item (atomically, with its locks and ACL as they were). Of two dragged items whose
+  names differ only in case, a Mac's volume keeps the first; the other's promise fails, rather than giving the first's contents.
+- **A drag given up while items move** closes its staging folder after the last of those moves, not under them.
+
 ## Archives together (1.3)
 
 Opening several archives runs them together where that can beat running them in turn, judged for the whole process
@@ -352,8 +381,8 @@ archives at once" and after).
   the companion list is the complete accessible form.
 - Keyboard: everything selectable is reachable with arrows (the map: ←/→ siblings in archive order, ↑ the folder,
   ↓ its first item, the map panning to show it); Return opens (zooms to a folder, extracts a file), ⌘↑ goes back to
-  where the map opened, Edit › Select All (⌘A) selects the focus folder's items, Escape clears. Space for Quick Look is designed but not built (it needs the item
-  extracted to a temporary place first).
+  where the map opened, Edit › Select All (⌘A) selects the focus folder's items, Escape clears, Space opens and
+  closes Quick Look on the selection.
 - Reduce Motion through `Motion`; Increase Contrast through the gaps between fills and system colors.
 
 ## Performance rules for UI

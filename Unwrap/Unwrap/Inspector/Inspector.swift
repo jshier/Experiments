@@ -39,6 +39,10 @@ import NativeArchives
         /// together only the tab in front reads at first, and each other one when it's first shown.
         public var isShown = false
         public var phase = Phase.reading
+        /// What the Quick Look panel shows, while it's open (or asks first).
+        public var preview: Preview?
+        @StoreTaskID var previewLookup
+        @StoreTaskID var previewRequest
         /// Changes with every ⌘F: the search field takes the keyboard (focus is the view's to give).
         public var searchFocusRequest = 0
         /// The search field's text.
@@ -65,6 +69,57 @@ import NativeArchives
 
         /// What's searched for: the field's text without surrounding spaces.
         public var query: String { searchText.trimmingCharacters(in: .whitespaces) }
+
+        /// The preview's question is up. Its buttons answer it with actions: closing it alone changes nothing.
+        var isAskingToPreview: Bool {
+            get { preview?.isAsking ?? false }
+            set {}
+        }
+
+        /// The expansions whose files the panel keeps.
+        var previewExpansions: [UUID] { preview?.expansions ?? [] }
+    }
+
+    /// The files in the Quick Look panel: each is extracted when it's first shown, one at a time, and stays until the panel
+    /// closes.
+    public struct Preview: Equatable, Sendable {
+        /// Decoding more than this for a file asks first: a few seconds of a slow format's (LZMA's, bzip2's).
+        public static let unaskedByteCount = 500_000_000
+
+        /// Large files (or ones deep in a solid archive) the person said to go ahead with.
+        public var allowed: Set<Int32> = []
+        /// The one in front, in ``items``.
+        public var current = 0
+        /// The expansion the panel waits for.
+        public var expansion: UUID?
+        /// Those extracted so far, by node; ones shown before the selection moved on among them.
+        public var files: [Int32: PreviewFile] = [:]
+        public var items: [PreviewItem]
+
+        public init(items: [PreviewItem]) {
+            self.items = items
+        }
+
+        /// The file in front.
+        public var item: PreviewItem { items[current] }
+
+        /// The one in front takes a lot of decoding, and nobody has said to go ahead.
+        public var isAsking: Bool {
+            files[item.node] == nil && item.bytesToDecode > Self.unaskedByteCount && !allowed.contains(item.node)
+        }
+
+        var expansions: [UUID] { files.sorted { $0.key < $1.key }.map(\.value.expansion) }
+    }
+
+    /// A file extracted for the panel, and the expansion it came from (which removes it).
+    public struct PreviewFile: Equatable, Sendable {
+        public var expansion: UUID
+        public var url: URL
+
+        public init(expansion: UUID, url: URL) {
+            self.expansion = expansion
+            self.url = url
+        }
     }
 
     public struct SearchZoom: Equatable, Sendable {
@@ -123,6 +178,17 @@ import NativeArchives
         case mapBackgroundClicked(ClickModifiers)
         /// A drag's rectangle on the map: the items it touches, alone or (⌘ or ⇧) added to the selection.
         case marqueeDragged([Int32], ClickModifiers)
+        /// The question's Preview button: the file in front is extracted, however much that decodes.
+        case previewAllowed
+        /// The Quick Look panel closed, or the question was answered with Cancel.
+        case previewClosed
+        /// The panel moved to another of its files (its arrows).
+        case previewIndexChanged(Int)
+        /// The files among what's to be previewed (none: only folders). `isFollowing`: the selection changed under the
+        /// open panel.
+        case previewItemsFound([PreviewItem], isFollowing: Bool)
+        /// A context menu's Quick Look: these items, whatever's selected.
+        case quickLookTapped([Int32])
         case readingFinished(InspectionOutcome)
         /// The search field emptied: back to where the search started.
         case searchCleared
@@ -140,6 +206,8 @@ import NativeArchives
         case showOnMapTapped(Int32)
         /// A “N smaller items” rectangle: its run selected.
         case smallItemsClicked(SiblingRun)
+        /// Space in the outline or on the map: the selection's files previewed, or the panel closed.
+        case spaceKeyPressed
         /// The window came into view (its tab selected, or shown on its own): reading starts, the first time.
         case windowBecameVisible
         /// The map's Zoom In (its context menu, or a folder's VoiceOver action): the folder shown on its own.
@@ -241,6 +309,36 @@ import NativeArchives
             case let .marqueeDragged(nodes, modifiers):
                 state.selection = modifiers.isEmpty ? Set(nodes) : state.selection.union(nodes)
 
+            case .previewAllowed:
+                guard let item = state.preview?.item else { return }
+                state.preview?.allowed.insert(item.node)
+                showPreview(in: state)
+
+            case .previewClosed:
+                closePreview(in: &state)
+
+            case let .previewIndexChanged(index):
+                guard let preview = state.preview, preview.items.indices.contains(index), index != preview.current else { return }
+                state.preview?.current = index
+                showPreview(in: state)
+
+            case let .previewItemsFound(items, isFollowing):
+                // Only folders (or, following the selection, the panel closed meanwhile): what's shown stays.
+                guard !items.isEmpty, state.preview != nil || !isFollowing else { return }
+                let shown = state.preview
+                state.preview = Preview(items: items)
+                state.preview?.allowed = shown?.allowed ?? []
+                state.preview?.files = shown?.files ?? [:]
+                // The same file in front, still being extracted: it goes on.
+                if let shown, shown.expansion != nil, shown.item.node == items[0].node {
+                    state.preview?.expansion = shown.expansion
+                } else {
+                    showPreview(in: state)
+                }
+
+            case let .quickLookTapped(nodes):
+                preview(nodes, isFollowing: false, in: state)
+
             case let .readingFinished(outcome):
                 switch outcome {
                 case .read:
@@ -303,6 +401,13 @@ import NativeArchives
             case let .smallItemsClicked(run):
                 select(run, adding: false, in: state)
 
+            case .spaceKeyPressed:
+                if state.preview != nil {
+                    closePreview(in: &state)
+                } else {
+                    preview(Array(state.selection), isFollowing: false, in: state)
+                }
+
             case .windowBecameVisible:
                 // Once read, or reading, it stays so: switching away from the tab doesn't stop it.
                 if !state.isShown { state.isShown = true }
@@ -315,6 +420,11 @@ import NativeArchives
         // document lists the outline only while it's shown.
         .onChange(of: store.isOutlineVisible) { _, isVisible, state in
             archiveInspector.setWantsOutline(of: state.id, isVisible)
+        }
+        // The open panel follows the selection, as the Finder's does.
+        .onChange(of: store.selection) { _, selection, state in
+            guard state.preview != nil else { return }
+            preview(Array(selection), isFollowing: true, in: state)
         }
         // User-initiated: the person opened it and is watching it fill (inherited priority would leave a walk of
         // Xcode's archive on the efficiency cores). Not before the window is seen: a tab behind others waits.
@@ -388,6 +498,41 @@ import NativeArchives
         }
     }
 
+    // MARK: Previews
+
+    /// Finds the files among `nodes`, and what each takes to decode; a newer request replaces this one.
+    private func preview(_ nodes: [Int32], isFollowing: Bool, in state: State) {
+        // (As extracting: a selection's entries aren't all known before.)
+        guard state.canExtract, !nodes.isEmpty else { return }
+        let id = state.id
+        store.addTask(id: state.previewLookup) {
+            let items = await archiveInspector.previewItems(of: id, nodes: nodes)
+            try store.send(.previewItemsFound(items, isFollowing: isFollowing))
+        }
+    }
+
+    /// Asks the app for the file in front, unless it's here or takes a decision first: either way, for no other any more.
+    private func showPreview(in state: State) {
+        guard let preview = state.preview else { return }
+        let id = state.id
+        let node = preview.item.node
+        let isNeeded = preview.files[node] == nil && !preview.isAsking
+        store.addTask(id: state.previewRequest) {
+            let request = isNeeded ? await PreviewRequest(node: node, selection: archiveInspector.extraction(of: id, nodes: [node])) : nil
+            try store.post(key: PreviewChanged.self, value: PreviewChange(inspector: id, request: request))
+        }
+    }
+
+    /// The panel is gone: what was extracted for it goes, and what's being extracted is stopped.
+    private func closePreview(in state: inout State) {
+        guard let preview = state.preview else { return }
+        state.preview = nil
+        let id = state.id
+        store.addTask {
+            try store.post(key: PreviewChanged.self, value: PreviewChange(inspector: id, discarded: preview.expansions))
+        }
+    }
+
     /// Selects `run`'s items (some may be too small to draw), as the document resolves them from the tree.
     private func select(_ run: SiblingRun, adding: Bool, in state: State) {
         let id = state.id
@@ -421,7 +566,7 @@ public extension Inspector.State.DebugSnapshot {
     /// A new inspector's snapshot, for tests' expectations. (The snapshot macro gives the struct only its memberwise
     /// initializer, which is internal.)
     init(id: UUID, archive: URL, isShown: Bool = false) {
-        self.init(id: id, archive: archive, attempt: 0, colorBy: .type, credentialRequest: nil, credentialText: "", credentials: ArchiveCredentials(), fitGeneration: 0, isMapMagnified: false, isolatedFill: nil, isOutlineVisible: false, isShown: isShown, phase: .reading, searchFocusRequest: 0, searchText: "", searchZoom: nil, selection: [], zoom: nil)
+        self.init(id: id, archive: archive, attempt: 0, colorBy: .type, credentialRequest: nil, credentialText: "", credentials: ArchiveCredentials(), fitGeneration: 0, isMapMagnified: false, isolatedFill: nil, isOutlineVisible: false, isShown: isShown, phase: .reading, preview: nil, searchFocusRequest: 0, searchText: "", searchZoom: nil, selection: [], zoom: nil)
     }
 }
 
@@ -441,6 +586,53 @@ public struct ExtractionRequest: Equatable, Sendable {
 /// The inspector's window was closed.
 public enum InspectorClosed: FeatureEventKey {
     public typealias Value = UUID
+}
+
+/// The Quick Look panel's file changed, or it closed: the app extracts the file asked for and no other.
+public enum PreviewChanged: FeatureEventKey {
+    public typealias Value = PreviewChange
+}
+
+public struct PreviewChange: Equatable, Sendable {
+    public var inspector: UUID
+    /// The file to extract; `nil` when none is needed (it's here already, or the panel closed).
+    public var request: PreviewRequest?
+    /// Expansions whose files nobody shows any more.
+    public var discarded: [UUID] = []
+}
+
+public struct PreviewRequest: Equatable, Sendable {
+    public var node: Int32
+    /// `nil`: the archive is that file.
+    public var selection: ExpansionSelection?
+}
+
+/// A file that can be previewed.
+public struct PreviewItem: Equatable, Sendable {
+    public var node: Int32
+    /// Its stored name, the panel's title.
+    public var name: String
+    /// What has to be decoded for it: its own size, and in a solid archive everything before it.
+    public var bytesToDecode: Int
+
+    public init(node: Int32, name: String, bytesToDecode: Int) {
+        self.node = node
+        self.name = name
+        self.bytesToDecode = bytesToDecode
+    }
+}
+
+/// What a drag's extraction takes, and where each dragged item is in what it makes.
+public struct StagedSelection: Equatable, Sendable {
+    /// `nil`: all of the archive.
+    public var selection: ExpansionSelection?
+    /// Each node's path from the staging folder.
+    public var paths: [Int32: String]
+
+    public init(selection: ExpansionSelection?, paths: [Int32: String]) {
+        self.selection = selection
+        self.paths = paths
+    }
 }
 
 // MARK: - The reader
@@ -467,6 +659,10 @@ public protocol ArchiveInspector: Sendable {
     func setExpanded(of id: UUID, folder: Int32, isExpanded: Bool, root: Int32)
     /// What expanding `nodes` of document `id` takes (`nil`: everything).
     func extraction(of id: UUID, nodes: [Int32]) async -> ExpansionSelection?
+    /// The files among `nodes` of document `id` that can be previewed, in archive order (at most 1,000).
+    func previewItems(of id: UUID, nodes: [Int32]) async -> [PreviewItem]
+    /// What dragging `nodes` out of document `id` takes; `nil` when there's no such document.
+    func staging(of id: UUID, nodes: [Int32]) async -> StagedSelection?
     /// The nodes of `run` in document `id` (none when its ends aren't children of its folder).
     func nodes(of id: UUID, in run: SiblingRun) async -> [Int32]
     /// Searches document `id` for nodes whose names contain `query`, replacing any search before (an empty query: no
@@ -505,6 +701,16 @@ struct UnimplementedArchiveInspector: ArchiveInspector {
     }
 
     func extraction(of id: UUID, nodes: [Int32]) async -> ExpansionSelection? {
+        reportIssue("UnimplementedArchiveInspector.\(#function)")
+        return nil
+    }
+
+    func previewItems(of id: UUID, nodes: [Int32]) async -> [PreviewItem] {
+        reportIssue("UnimplementedArchiveInspector.\(#function)")
+        return []
+    }
+
+    func staging(of id: UUID, nodes: [Int32]) async -> StagedSelection? {
         reportIssue("UnimplementedArchiveInspector.\(#function)")
         return nil
     }

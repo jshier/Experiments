@@ -45,7 +45,7 @@ package enum SwingTool {
                 complain(Arguments.usage(program))
                 exit(EX_USAGE)
             }
-            var run = try PingRun(options, arguments.services, host: arguments.operands[0], interfaceIndex: interfaceIndex, until: end, isRoot: Values.isRoot, program: program)
+            var run = try PingRun(options, arguments, host: arguments.operands[0], interfaceIndex: interfaceIndex, until: end, isRoot: Values.isRoot, program: program)
             exit(run.go())
         } catch {
             complain("\(program): \(error.message)\n")
@@ -95,6 +95,47 @@ package enum SwingTool {
     }
 }
 
+/// Both ends of a run, as names and addresses, and its socket.
+private struct Ends: ~Copyable {
+    private let socket: EchoSocket?
+    let socketError: Int32
+    let source: Names.Host?, destination: Names.Host
+
+    /// With IPv4, unless something says IPv6: the options, the host's address, or that its name has only such addresses.
+    static func find(_ host: String, _ options: Options, _ arguments: Arguments, isRoot: Bool) throws(PingFailure) -> Self {
+        var isUnknown = false
+        do throws(PingFailure) {
+            return try Self(host, options, isIPv6: arguments.isPlainlyIPv6, isRoot: isRoot, isUnknown: &isUnknown)
+        } catch {
+            // (If it has others too, it's something else that's wrong.)
+            guard arguments.isIPv6 == nil, !arguments.isPlainlyIPv6, isUnknown || (try? Names.find(host, isIPv6: false)) == nil, let destination = try? Names.find(host, isIPv6: true) else { throw error }
+            try arguments.checkForIPv6()
+            return try Self(host, known: destination, options, isIPv6: true, isRoot: isRoot, isUnknown: &isUnknown)
+        }
+    }
+
+    /// - Parameters:
+    ///   - known: The host's address, if it has been asked for.
+    ///   - isUnknown: Set if it's the host that can't be found.
+    private init(_ host: String, known: Names.Host? = nil, _ options: Options, isIPv6: Bool, isRoot: Bool, isUnknown: inout Bool) throws(PingFailure) {
+        // (That there's none is told of only after the names.)
+        let opened = EchoSocket(isIPv6: isIPv6, isRoot: isRoot), error = opened == nil ? errno : 0
+        var source: Names.Host?
+        if let text = options.source {
+            let found = try Names.find(text, isIPv6: isIPv6)
+            try opened?.bind(found.address)
+            source = found
+        }
+        isUnknown = true
+        let destination = if let known { known } else { try Names.find(host, isIPv6: isIPv6) }
+        isUnknown = false
+        (self.source, self.destination, socketError) = (source, destination, error)
+        socket = opened
+    }
+
+    consuming func takeSocket() -> EchoSocket? { socket }
+}
+
 /// A run: the socket, the clock, and the signals of a ``PingSession``.
 struct PingRun: ~Copyable {
     private var session: PingSession
@@ -113,15 +154,17 @@ struct PingRun: ~Copyable {
     private let ticks = MachTicks()
 
     /// Checks everything, and asks for the host: in ping's order, so that what it says first is what this says.
-    init(_ options: Options, _ services: [Service], host: String, interfaceIndex: UInt32, until end: Deadline, isRoot: Bool, program: String) throws(PingFailure) {
+    init(_ options: Options, _ arguments: Arguments, host: String, interfaceIndex: UInt32, until end: Deadline, isRoot: Bool, program: String) throws(PingFailure) {
         var settings = options.settings(isRoot: isRoot)
         self.options = options
         self.end = end
         self.isRoot = isRoot
         self.program = program
+        if arguments.isPlainlyIPv6 { try arguments.checkForIPv6() }
         if options.mask, options.timestamp { throw PingFailure("ICMP_TSTAMP and ICMP_MASKREQ are exclusive.") }
         if settings.request != .echo, !settings.isQuiet { SwingTool.put(settings.request == .mask ? "ICMP_MASKREQ\n" : "ICMP_TSTAMP\n", STDOUT_FILENO) }
-        let largest = 65535 - 20 - 8 - settings.request.fieldByteCount
+        // (IPv6 doesn't count its header.)
+        let largest = 65535 - (arguments.isPlainlyIPv6 ? 0 : 20) - 8 - settings.request.fieldByteCount
         guard settings.byteCount <= largest else { throw PingFailure("packet size too large: \(settings.byteCount) > \(largest)") }
         guard settings.sweep?.largest ?? 0 <= largest else { throw PingFailure("sweep max size too large") }
         if let text = options.pattern {
@@ -130,16 +173,19 @@ struct PingRun: ~Copyable {
             if !settings.isQuiet { SwingTool.put("PATTERN: 0x\(String(hexadecimal: pattern.span.bytes))\n", STDOUT_FILENO) }
         }
 
-        let opened = EchoSocket(isRoot: isRoot), socketError = opened == nil ? errno : 0
-        let source = try options.source.map { text throws(PingFailure) in try Names.find(text) }
-        if let source { try opened?.bind(source.address) }
-        let destination = try Names.find(host), address = UInt32(bigEndian: destination.address.s_addr), isMulticast = address >> 28 == 0xE
+        let ends = try Ends.find(host, options, arguments, isRoot: isRoot)
+        let isIPv6 = ends.destination.address.family == AF_INET6, source = ends.source, destination = ends.destination, socketError = ends.socketError, isMulticast = Self.isMulticast(destination.address)
         if options.flood, options.interval != nil { throw PingFailure("-f and -i: incompatible options") }
         if options.flood, isMulticast { throw PingFailure("-f flag cannot be used with multicast destination") }
-        if options.multicastInterface != nil || options.noLoop || options.multicastTTL != nil, !isMulticast { throw PingFailure("-I, -L, -T flags cannot be used with unicast destination") }
-        guard var socket = opened else { throw PingFailure("socket", EX_OSERR, systemError: socketError) }
+        if options.multicastInterface != nil || options.multicastInterfaceIndex != nil || options.noLoop || options.multicastTTL != nil, !isMulticast { throw PingFailure("-I, -L, -T flags cannot be used with unicast destination") }
+        guard var socket = ends.takeSocket() else { throw PingFailure("socket", EX_OSERR, systemError: socketError) }
         guard let signals = EventQueue(), let queue = EventQueue() else { throw .system("kqueue") }
-        try socket.configure(options, services, interfaceIndex: interfaceIndex, to: destination.address, from: source?.address, isRoot: isRoot) { SwingTool.put("\(program): \($0)\n", STDERR_FILENO) }
+        func warn(_ message: String) { SwingTool.put("\(program): \(message)\n", STDERR_FILENO) }
+        if isIPv6 {
+            try socket.configureIPv6(options, arguments.services, interfaceIndex: interfaceIndex, to: destination.address, isRoot: isRoot, warn: warn)
+        } else {
+            try socket.configure(options, arguments.services, interfaceIndex: interfaceIndex, to: destination.address, from: source?.address, isRoot: isRoot, warn: warn)
+        }
         if let sweep = settings.sweep {
             guard sweep.smallest < sweep.largest else { throw PingFailure("Maximum packet size must be greater than the minimum packet size") }
             guard settings.byteCount == 56 else { throw PingFailure("Packet size and ping sweep are mutually exclusive") }
@@ -147,23 +193,32 @@ struct PingRun: ~Copyable {
             throw PingFailure("Maximum sweep size must be specified")
         }
         socket.setBuffers(isRoot: isRoot)
+        // (ping6 says where its packets come from; ping only where that was asked for.)
+        let address = if let source { source.address } else if isIPv6 { try EchoSocket.source(for: destination.address, options, interfaceIndex: interfaceIndex) } else { nil as SocketAddress? }
+        var names = Names(isNumeric: options.numeric)
+        let origin = address.map { names.endpoint($0) }, target = names.endpoint(destination.address)
 
         self.socket = socket
         self.signals = signals
         self.queue = queue
-        names = Names(isNumeric: options.numeric)
+        self.names = names
         session = PingSession(
-            settings, host: destination.name, destination: address, identifier: UInt16(truncatingIfNeeded: getpid()), hidesDuplicates: isMulticast || Self.isBroadcast(destination.address),
-            zoneOffset: settings.showsTime ? Self.zoneOffset() : 0
+            settings, host: destination.name, destination: target, identifier: UInt16(truncatingIfNeeded: getpid()),
+            hidesDuplicates: isMulticast || Self.isBroadcast(destination.address), zoneOffset: settings.showsTime ? Self.zoneOffset() : 0
         )
-        session.appendGreeting(source: source?.name)
+        if isIPv6, let origin { session.appendGreeting(from: origin) } else { session.appendGreeting(source: source?.name) }
     }
 
-    /// Whether it's everybody's address, here or on a network of this machine's.
-    private static func isBroadcast(_ address: in_addr) -> Bool {
-        if address.s_addr == INADDR_BROADCAST { return true }
-        let wanted = SocketAddress(v4: address, port: 0)
-        return NetworkInterfaces.first { $0.address?.family == AF_INET && $0.broadcastAddress?.isSame(as: wanted) == true } != nil
+    private static func isMulticast(_ address: SocketAddress) -> Bool {
+        guard let address = address.internetAddress else { return false }
+        return address.isInBlock(address.isIPv4 ? IPAddress(ipv4: 0xE000_0000) : IPAddress(ipv6: 0xFF << 120), prefixLength: address.isIPv4 ? 4 : 8)
+    }
+
+    /// Whether it's everybody's address, here or on a network of this machine's. (IPv6 has groups for that.)
+    private static func isBroadcast(_ address: SocketAddress) -> Bool {
+        guard address.family == AF_INET else { return false }
+        if address.internetAddress == IPAddress(ipv4: INADDR_BROADCAST) { return true }
+        return NetworkInterfaces.first { $0.address?.family == AF_INET && $0.broadcastAddress?.isSame(as: address) == true } != nil
     }
 
     private static func zoneOffset() -> Int {
@@ -252,11 +307,12 @@ struct PingRun: ~Copyable {
             flush()
             return warn("recvmsg: \(String(systemError: error))")
         }
-        let time = now(), arrival = datagram.arrival == 0 ? time : ticks.nanoseconds(datagram.arrival), sender = UInt32(bigEndian: datagram.sender.s_addr)
-        let isWhole = session.receive(datagram.bytes, from: sender, arrival: arrival, now: time, Self.wallTime(), trafficClass: datagram.trafficClass) { names.describe($0, signals) }
+        let time = now(), arrival = datagram.arrival == 0 ? time : ticks.nanoseconds(datagram.arrival), sender = names.endpoint(datagram.sender)
+        let envelope = Envelope(from: sender, arrival: arrival, trafficClass: datagram.trafficClass, hopLimit: datagram.hopLimit, headerTrafficClass: datagram.headerTrafficClass)
+        let isWhole = session.receive(datagram.bytes, envelope, now: time, Self.wallTime()) { names.describe($0, signals) }
         guard !isWhole, options.verbose else { return }
         var address: [UInt8] = []
-        address.append(address: sender)
+        address.append(sender)
         flush()
         warn("packet too short (\(datagram.bytes.byteCount) bytes) from \(String(decoding: address, as: UTF8.self)): \(String(systemError: errno))")
     }

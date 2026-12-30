@@ -45,3 +45,38 @@ check "which are named" "$(grep -c '^\./litter$' "$work/errors")" 1
 "$tool" --root "$work" missing 2> /dev/null; check "no such package" $? 2
 "$tool" --only speed --root "$work" good 2> /dev/null; check "no such part" $? 2
 "$tool" 2> /dev/null > /dev/null; check "nothing to check" $? 2
+
+# Failed by a time limit alone: again on its own, and still a failure.
+package slow 'public let two = 2' 'two == 2'
+echo '@Test func waits() { Issue.record("Time limit was exceeded: 60.000 seconds") }' >> "$work/slow/Tests/LibTests/Tests.swift"
+check "a time limit" "$(lines slow | grep -oE 'FAIL slow LibTests[^ ]*' | paste -s -d ' ' -)" "FAIL slow LibTests FAIL slow LibTests-alone"
+
+# What changed, and who uses it.
+export EXPERIMENTS_TOOLS_CACHE="$work/cache"
+repository="$work/repository"
+# uses FOLDER [PATH...]: a manifest with dependencies on paths.
+uses() {
+    local folder="$repository/$1" path; shift
+    mkdir -p "$folder"
+    { echo '// swift-tools-version: 6.2'; echo 'import PackageDescription'; echo 'let package = Package(name: "P", dependencies: ['
+      for path in "$@"; do echo "    .package(path: \"$path\"),"; done; echo '])'; } > "$folder/Package.swift"
+}
+uses Base; uses Middle ../Base; uses Top ../Middle; uses Other; uses Compared; uses Compared/Benchmarks .. ../../Middle; uses Top/Benchmarks .. ../../Base
+mkdir -p "$repository/App/App.xcodeproj" "$repository/Notes" "$repository/Other/Sources"
+printf '{ "packages": [{ "path": "../Top" }] }' > "$repository/App/App.xcodeproj/project.xcproj"
+echo .build > "$repository/.gitignore"
+git -C "$repository" init -q && git -C "$repository" add -A && git -C "$repository" -c user.name=check -c user.email=check@localhost commit -qm one
+changed() { "$tool" --root "$repository" --list "$@" 2>&1 | tr '\t\n' ' ;'; }
+check "nothing changed" "$(changed --changed)" "Nothing changed since HEAD.;"
+echo '// changed' >> "$repository/Base/Package.swift"; echo new > "$repository/Notes/new.md"; echo new > "$repository/Other/README.md"
+check "the changed, their clients, and who measures with them" "$(changed --changed)" \
+    "App tests uses Top;Base tests 1 file;Middle tests uses Base;Top tests uses Middle;Compared thresholds measured with Middle;"
+check "without clients" "$(changed --changed --no-clients)" "Base tests 1 file;"
+echo 'let new = 1' > "$repository/Other/Sources/New.swift"
+check "a new file" "$(changed --changed --no-clients)" "Base tests 1 file;Other tests 1 file;"
+git -C "$repository" add -A && git -C "$repository" -c user.name=check -c user.email=check@localhost commit -qm two
+check "since a commit" "$(changed --since HEAD~1 --no-clients)" "Base tests 1 file;Other tests 1 file;"
+mkdir -p "$repository/Other/Sources/Other.docc"; echo new > "$repository/Other/Sources/Other.docc/Other.md"
+check "a page of documentation" "$(changed --changed --no-clients)" "Other tests 1 file;"
+"$tool" --root "$repository" --changed Base 2> /dev/null; check "found or named, not both" $? 2
+"$tool" --root "$repository" --since nowhere 2> /dev/null; check "no such commit" $? 2

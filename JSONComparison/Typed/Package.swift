@@ -3,7 +3,7 @@
 import PackageDescription
 
 // Texts decoded into Swift types: BytesJSON's `JSONTextDecoder` against Foundation's `JSONDecoder`, swift-serialization, and, for what other languages do with the same types,
-// glaze (C++), sonic-rs, and serde_json (Rust). Apart from JSONComparison, since the macros need swift-syntax. `./compare` runs it.
+// glaze (C++), sonic-rs, and serde_json (Rust). `--job enums`: enums whose cases have values, in serde's three representations. Apart from JSONComparison, since the macros need swift-syntax. `./compare` runs it.
 //
 // swift-serialization is the fork beside this repository. DIRECT_JSON=PATH adds kemchenj/direct-json from a clone (it has no licence, so nothing of it is here).
 

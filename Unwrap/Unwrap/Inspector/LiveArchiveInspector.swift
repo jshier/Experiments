@@ -92,6 +92,8 @@ public final class LiveArchiveInspector: ArchiveInspector {
             return .failed(error.message)
         }
         defer { opened.close() }
+        // For previews, once every entry is known (some formats list them only as they're read).
+        defer { document.setDecodingGroups(opened.decodingGroups) }
         // Said beside the entries: a set's missing volume, a header that hides what follows it.
         let problem = opened.problems.first?.error.message
         await MainActor.run {
@@ -138,6 +140,16 @@ public final class LiveArchiveInspector: ArchiveInspector {
     @concurrent
     public func extraction(of id: UUID, nodes: [Int32]) async -> ExpansionSelection? {
         existingDocument(id)?.extraction(of: nodes)
+    }
+
+    @concurrent
+    public func previewItems(of id: UUID, nodes: [Int32]) async -> [PreviewItem] {
+        existingDocument(id)?.previewItems(of: nodes) ?? []
+    }
+
+    @concurrent
+    public func staging(of id: UUID, nodes: [Int32]) async -> StagedSelection? {
+        existingDocument(id)?.staging(of: nodes)
     }
 
     @concurrent

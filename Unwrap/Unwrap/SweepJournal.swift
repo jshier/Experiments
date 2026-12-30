@@ -25,7 +25,7 @@ public final class SweepJournal: Sendable {
     )
 
     /// The bundle's name (`CFBundleName`, the build's product name).
-    static var appName: String {
+    public static var appName: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Unwrap"
     }
 

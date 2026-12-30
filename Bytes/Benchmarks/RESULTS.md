@@ -19,6 +19,34 @@ Base64 was its own package until 2026-11-19; it's now the `BytesBase64` module h
 [RESULTS-base64.md](RESULTS-base64.md); its baselines (`.benchmarkBaselines/Base64Benchmarks/`) and allocation
 thresholds (`Thresholds/Base64Benchmarks.*`) kept their names. BytesCrypto's PEM now decodes and encodes with it.
 
+## 2026-12-29: `@JSONRecord` enums whose cases have values (`BytesJSON`, `BytesJSONMacros`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 13.9, others building: instructions and allocations are the firm numbers)
+
+A feed of 1,000 commits of seven members, 130 bytes each, as an array of an enum, against the struct that reads the same bytes; `json-enums-new`, instructions and cycles for each:
+
+| Read | Enum | Struct | |
+|---|---:|---:|---:|
+| `{"type":"commit",…}`, the value a struct | 1,971; 396 | 1,802; 381 | +9.4%; +4.0% |
+| the same, against a struct that has `type` as a member | | 1,839; 371 | +7.2%; +6.8% |
+| the same, the enum's case with seven labeled values | 1,758; 343 | 1,802; 381 | −2.4%; −10.1% |
+| `{"type":"commit","data":{…}}` | 2,542; 511 | 2,310; 451 | +10.0%; +13.4% |
+| `{"commit":{"_0":{…}}}`, as `Codable` | 2,826; 589 | 2,599; 505 | +8.7%; +16.6% |
+| the tag after the members | 4,071; 754 | 1,802; 369 | 2.26 times; 2.04 times |
+
+| Write | Enum | Struct |
+|---|---:|---:|
+| the tag among the members | 669; 156 | 587; 136 |
+| a tag and a content | 678; 164 | |
+| as `Codable` | 689; 166 | |
+
+- **The gate**, a tagged enum with its tag first within 10% of the struct's instructions on the same text, holds with 9.4%. A struct as the value reads the tag's member once more, as one it doesn't know: that's in both columns. Labeled values go on after it.
+- `Parse a feed, mixed: enum` (four kinds in no order) takes 1,320 and 283 in three runs of its own; its 458 cycles in `json-enums-new` are an outlier, with the same instructions.
+- With its tag last an object is gone past and then read again: twice the struct's cycles, not more, as no memory is taken in between.
+- **Nothing is allocated** to find a case, in any shape and with the tag first or last, or to write one (`Allocations:JSON_read_enums`, `Allocations:JSON_write_enums`, both 0).
+- The rows there were cost what they did: `Parse 300 B` and `Parse posts` by `@JSONRecord` are within 0.1% of `json-enums-old` when built without the new rows, and 0.3% above it with those in the same module (7 instructions a text for the first). Writing is within 0.1%. (The `pieces` rows of short texts, which use nothing that changed, move by up to 7%, between two runs of the same program too.) JSON's codegen gates and thresholds pass.
+- A mark for the tag in the scanner's shared state is in the word that `isASCII` had, so a text has as few to set as before.
+
+Against serde's three representations: `../../JSONComparison/RESULTS.md`.
+
 ## 2026-12-29: UTF-16 to UTF-8, and windows that follow the path (`Bytes`, `BytesQUIC`; Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, others building: instructions are the firm numbers)
 
 `UTF16Text`, by `read(utf16TerminatedBy:)`'s instructions a unit, before and after: ASCII 48.5 → 32.3, accented 195 → 30.6, CJK 330 → 67.7, emoji 337 → 83.1; of 1,000 units, ASCII 23.3 → 5.1, CJK 128 → 8.6. Names of five units cost more (69.5 → 78.6; 12.4 → 13.7 cycles). The three-byte vectors (`tbl`) are

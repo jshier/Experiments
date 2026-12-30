@@ -48,6 +48,11 @@ func decoded(
     return (pixels, result)
 }
 
+extension Array {
+    /// Its parts of `count` bytes.
+    func chunked(_ count: Int) -> [[Element]] { stride(from: 0, to: self.count, by: count).map { Array(self[$0..<Swift.min($0 + count, self.count)]) } }
+}
+
 /// What each format makes of an image, from its 8-bit and 16-bit colors.
 func expected(_ image: TestImage, as format: PixelFormat) -> [UInt8] {
     func pixels(_ convert: ([UInt8]) -> [UInt8]) -> [UInt8] {
@@ -67,6 +72,11 @@ func expected(_ image: TestImage, as format: PixelFormat) -> [UInt8] {
     case .premultipliedBGRA8: pixels { let color = premultiplied($0); return [color[2], color[1], color[0], color[3]] }
     case .rgb8: pixels { Array($0.prefix(3)) }
     case .gray8: pixels { [$0[0]] }
+    case .rgba16Float:
+        image.rgba16.chunked(2).flatMap { bytes in
+            let half = Float16(Float(UInt16(bytes[0]) | UInt16(bytes[1]) << 8) / 65535).bitPattern
+            return [UInt8(half & 255), UInt8(half >> 8)]
+        }
     }
 }
 

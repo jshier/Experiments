@@ -57,6 +57,28 @@ pub unsafe extern "C" fn serde_reference_typed(text: *const u8, count: usize, ki
     }
 }
 
+/// A feed as an array of an enum (`shape`: 0 with its tag among the members, 1 with a tag and a content, 2 without a tag); how many there are, 0 if it's refused.
+#[no_mangle]
+pub unsafe extern "C" fn sonic_reference_enums(text: *const u8, count: usize, shape: i32) -> u64 {
+    let text = slice(text, count);
+    match shape {
+        0 => sonic_rs::from_slice::<Vec<typed::FeedEvent>>(text).map_or(0, |value| value.len() as u64),
+        1 => sonic_rs::from_slice::<Vec<typed::FeedMessage>>(text).map_or(0, |value| value.len() as u64),
+        _ => sonic_rs::from_slice::<Vec<typed::FeedItem>>(text).map_or(0, |value| value.len() as u64),
+    }
+}
+
+/// The same.
+#[no_mangle]
+pub unsafe extern "C" fn serde_reference_enums(text: *const u8, count: usize, shape: i32) -> u64 {
+    let text = slice(text, count);
+    match shape {
+        0 => serde_json::from_slice::<Vec<typed::FeedEvent>>(text).map_or(0, |value| value.len() as u64),
+        1 => serde_json::from_slice::<Vec<typed::FeedMessage>>(text).map_or(0, |value| value.len() as u64),
+        _ => serde_json::from_slice::<Vec<typed::FeedItem>>(text).map_or(0, |value| value.len() as u64),
+    }
+}
+
 // MARK: Writing
 
 /// A text read as a value or as a type, to be written.

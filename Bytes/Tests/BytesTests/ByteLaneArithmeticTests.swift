@@ -73,4 +73,29 @@ struct ByteLaneArithmeticTests {
             }
         }
     }
+
+    /// Shifts by every count, and what else is done to bits, against the same with integers.
+    @Test func shiftsAndSums() {
+        let lanes = ByteLanes(SIMD16<UInt8>(1, 0x80, 0xC3, 0x5A, 0xFF, 7, 0x10, 0x3C, 2, 0x81, 0x99, 0x66, 0xFE, 0, 0x7F, 0xE1))
+        func value(_ from: Int, _ count: Int) -> UInt64 { (0..<count).reduce(0) { $0 | UInt64(lanes.vector[from + $1]) << UInt64(8 * $1) } }
+        func bytes(_ value: UInt64, _ count: Int) -> [UInt8] { (0..<count).map { UInt8(truncatingIfNeeded: value >> UInt64(8 * $0)) } }
+        for count in -70...70 {
+            let counts = ByteLanes(SIMD16(repeating: UInt8(bitPattern: Int8(count))))
+            #expect(lanes.shifted(by: counts).vector.indices.map { lanes.shifted(by: counts).vector[$0] } == (0..<16).flatMap { bytes(UInt64(UInt8(truncatingIfNeeded: value($0, 1) << count)), 1) })
+            let words = lanes.shiftedWords(by: counts).vector
+            #expect(words.indices.map { words[$0] } == (0..<4).flatMap { bytes(UInt64(UInt32(truncatingIfNeeded: value($0 * 4, 4) << count)), 4) })
+            let doubleWords = lanes.shiftedDoubleWords(by: counts).vector
+            #expect(doubleWords.indices.map { doubleWords[$0] } == (0..<2).flatMap { bytes(value($0 * 8, 8) << count, 8) })
+        }
+        let (low, high) = numbered(from: 0).interleaved(with: numbered(from: 16))
+        let sums = lanes.pairSums(with: numbered(from: 100)).vector, wide = lanes.pairSums(addedTo: SIMD8(repeating: 1000))
+        for lane in 0..<16 {
+            #expect(lanes.bitsReversed.vector[lane] == UInt8((0..<8).reduce(0) { $0 | (Int(lanes.vector[lane]) >> $1 & 1) << (7 - $1) }))
+            #expect(low.vector[lane] == UInt8(lane / 2 + lane % 2 * 16) && high.vector[lane] == UInt8(8 + lane / 2 + lane % 2 * 16))
+        }
+        for pair in 0..<8 {
+            #expect(sums[pair] == lanes.vector[pair * 2] &+ lanes.vector[pair * 2 + 1] && sums[pair + 8] == UInt8(201 + pair * 4))
+            #expect(wide[pair] == 1000 + UInt16(lanes.vector[pair * 2]) + UInt16(lanes.vector[pair * 2 + 1]))
+        }
+    }
 }

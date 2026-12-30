@@ -39,6 +39,35 @@ struct QuitSequenceTests {
         #expect(events.value == ["cleaned up, 1 cancelled", "replied"])
     }
 
+    /// A drag dropped in the Finder and still being extracted: the Finder has its answer before the app goes.
+    @Test func `quitting answers what the Finder was promised`() async {
+        let inspector = ScriptedInspector()
+        inspector.setStaging(StagedSelection(selection: nil, paths: [1: "one.txt", 2: "two.txt"]))
+        var opened = Inspector.State(id: UUID(1), archive: Self.zip)
+        opened.phase = .read
+        var state = Archiver.State()
+        state.inspectors = [opened]
+        let store = Store(initialState: state) { [expander] in
+            Archiver()
+                .environment(\.archiveExpander, expander)
+                .environment(\.archiveInspector, inspector)
+                .environment(\.continuousClock, ControlledClock())
+                .environment(\.uuid, .incrementing)
+                .environment(\.workspace, MockWorkspace(revealsExpandedItems: false))
+        }
+        let events = Watched<[String]>([])
+        // One of two asked for: the other, never asked for, holds up nothing.
+        store.send(.itemPromised(ItemPromise(
+            drag: UUID(2), inspector: UUID(1), nodes: [1, 2], node: 1, destination: URL(filePath: "/dropped/one.txt"),
+            reply: PromiseReply { failure in events.update { $0.append(failure == .cancelled ? "answered" : "kept") } }
+        )))
+        #expect(await expander.waitForStart(of: Self.zip))
+        let quitting = QuitSequence(store: store) { events.update { $0.append("cleaned up") } }
+        quitting.begin { events.update { $0.append("replied") } }
+        await events.until { $0.last == "replied" }
+        #expect(events.value == ["answered", "cleaned up", "replied"])
+    }
+
     /// AppKit delivers archives while it waits for the reply: one opened as the journal is pruned is expanded first.
     @Test func `an archive opened while quitting is expanded before the app goes`() async {
         let store = store()

@@ -2,6 +2,23 @@
 
 BytesJSON against the fastest JSON parsers and writers of C, C++, Rust, and Swift at the same work. GB of text a second, the fastest of 15 rounds in which all of them take turns; one core unless it says otherwise.
 
+## 2026-12-29: enums whose cases have values (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 31.7: others building)
+
+`Typed/compare --job enums`: 5,000 events (half of them commits of seven members, a quarter comments of three, the rest a number or nothing), in no order, read as an array of an enum. serde's three representations are `@JSONRecord`'s three shapes, and both read the same bytes: `tag` internally tagged (`#[serde(tag = "type")]`), `tag-content` adjacently (`tag`, `content`), `untagged` externally, which is Swift's `Codable`'s own. In `tag-last` the tag comes after the other members, and in `content-tag` the content before the tag. GB/s, the fastest of 40 rounds; a second run was within 1%.
+
+| | BytesJSON | sonic-rs | serde_json | JSONDecoder |
+|---|--:|--:|--:|--:|
+| tag | **0.949** | 0.344 | 0.288 | - |
+| tag-last | **0.520** | 0.364 | 0.305 | - |
+| tag-content | **0.745** | 0.525 | 0.401 | - |
+| content-tag | **0.577** | 0.358 | 0.288 | - |
+| untagged | **0.660** | 0.558 | 0.471 | 0.030 |
+| geometric mean | **0.675** | 0.420 | 0.344 | - |
+
+- **2.8 times sonic-rs where the tag is among the members**: serde's derived code keeps all members in a tree of its own (`Content`) until it knows the tag, even if that comes first, and reads the value from there. Here the text itself is what's read again: the tag's member alone if it's the first, and otherwise all of the object.
+- Without that, in the other two shapes, it's 1.2 to 1.4 times. The machine was busy: ratios between rows of one run hold better than the speeds.
+- Two differences in the types: serde's `untagged` commit has its values in the variant, as ours has here; and `Ping {}` stands for Swift's `{"ping":{}}`, which serde would write as `"ping"`.
+
 ## 2026-12-28: values found in passes over 1 KB (Apple M1 Max (8P+2E, 64 GB), macOS 27.3.1 (26C91), Swift 6.4.4, load 6 to 9)
 
 `find` and `document` were behind simdjson and yyjson on texts of names and short strings. Old and new program in turn, 4 rounds each, all four parsers in both; GB/s, simdjson 5.6 and yyjson 0.13 as measured beside the new one. **On average BytesJSON is now ahead of both by 20% (`find`) and 24% (`document`)**; it was ahead by 5% and 8%.

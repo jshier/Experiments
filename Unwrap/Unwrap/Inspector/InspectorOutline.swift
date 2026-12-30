@@ -23,6 +23,17 @@ public struct OutlineRow: Equatable, Sendable, Identifiable {
     public let isMatch: Bool
     public let kind: Kind
 
+    public init(id: Int32, depth: Int, name: String, bytes: Int, count: Int, fill: UInt8, isMatch: Bool, kind: Kind) {
+        self.id = id
+        self.depth = depth
+        self.name = name
+        self.bytes = bytes
+        self.count = count
+        self.fill = fill
+        self.isMatch = isMatch
+        self.kind = kind
+    }
+
     public var isFolder: Bool {
         if case let .item(isFolder, _, _) = kind { return isFolder }
         return false

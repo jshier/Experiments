@@ -199,7 +199,7 @@ if have jq; then
     done < <(perl -MCwd=realpath -e '
         chdir shift or exit;
         my (%branch, %paths);
-        for my $manifest (glob "*/Package.swift */Benchmarks/Package.swift") {
+        for my $manifest (glob "*/Package.swift */*/Package.swift") {
             open my $file, "<", $manifest or next;
             my $text = join "", grep { !m{^\s*//} } <$file>;
             (my $package = $manifest) =~ s{/Package\.swift$}{};

@@ -78,7 +78,7 @@ import Unwrap
         }
     }
 
-    /// A stored name's `.` component is no folder on disk, so it isn't counted in what's stripped.
+    /// A stored name's `.` component is no folder: the reader drops it, so it isn't in the tree, nor counted in what's stripped.
     @Test func `dot components aren't stripped folders`() async throws {
         try await withTemporaryDirectory { directory in
             let source = directory.appending(path: "source")
@@ -94,11 +94,13 @@ import Unwrap
             let id = UUID()
             defer { inspector.close(id) }
             #expect(await inspector.read(archive, id: id, credentials: ArchiveCredentials()) == .read)
-            let node = try #require(inspector.node(in: id, at: "a/./b/x.txt"))
+            let node = try #require(inspector.node(in: id, at: "a/b/x.txt"))
             let selection = try #require(await inspector.extraction(of: id, nodes: [node]))
-            // As Disk's `EntryPath.sanitize` counts them. (Expanding this tar fails either way today: its reader
-            // refuses a stored `.` component as an unsafe path.)
             #expect(selection.strippedComponents == 2)
+            let file = directory.appending(path: "x.txt")
+            let expander = LiveArchiveExpander(journal: nil)
+            #expect(await expander.expand(archive, id: UUID(), credentials: ArchiveCredentials(), selection: selection) == .expanded(file))
+            #expect(try String(contentsOf: file, encoding: .utf8) == "dotted\n")
         }
     }
 

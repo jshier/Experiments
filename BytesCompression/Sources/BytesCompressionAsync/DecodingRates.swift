@@ -16,7 +16,7 @@ public extension DecompressionFormat {
         case .bzip2, .lzma, .lzma2, .xz, .lzip: 0.15e9
         // Not measured, and taken for slow, which starts more decoders.
         case .deflate64, .brotli, .lzraven, .lzw: 0.3e9
-        case .stuffIt, .ppmd7z: 0.05e9
+        case .stuffIt, .ppmd7z, .ppmdZip: 0.05e9
         case .lha(.lh1, _): 0.2e9
         case .lha: 0.8e9
         case .pkzip: 0.5e9

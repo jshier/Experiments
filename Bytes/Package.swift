@@ -58,6 +58,7 @@ let macroTargets: [Target] = [
             "BytesJSONMacros",
             "BytesMacros",
             "BytesMacrosPlugin",
+            "BytesTestSupport",
             .product(name: "MacroTesting", package: "swift-macro-testing"),
             // (`MacroSpec`: expansions that are only made where the conformance is missing.)
             .product(name: "SwiftSyntaxBuilder", package: "swift-syntax"),

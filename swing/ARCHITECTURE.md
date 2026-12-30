@@ -1,7 +1,7 @@
 # swing's design
 
 Decisions and their reasons. The plan they came from, and its review: `../Writeups/Swing-Plan-2026-12-25.md`. Numbers: `RESULTS.md`. The reference is the `/sbin/ping` of macOS 27.3.1; where Apple's published source says something
-else, the program is right (it has no IPsec: `-P` is taken, and nothing else).
+else, the program is right (it has no IPsec: `-P` is taken, and nothing else). For IPv6 it's `/sbin/ping6`.
 
 ## Where things are
 
@@ -10,7 +10,7 @@ else, the program is right (it has no IPsec: `-P` is taken, and nothing else).
 | Waiting (`EventQueue`: packets, timers, signals), one datagram with what the system says about it (`DatagramReceiver`), a call left behind when a signal comes first (`BlockingCall`), options and addresses of sockets (`SocketOptions`, `SocketAddress`), names of classes of service (`DifferentiatedServices`), broadcast addresses (`NetworkInterfaces`) | Bytes: BytesSockets |
 | `getopt_long`'s reading of a command line (`CommandLineReader`), the first wrong value (`ValueFailures`), numbers as `strtoul`, `strtol`, and `strtod` read them (`CNumber`); swerf uses them too | Bytes: BytesCommandLine |
 | The checksum (`InternetChecksum`), numbers with C's rounding | Bytes |
-| Packets, what's counted, what's said, and when: `PingSession`, which is given the time and the packets and does no I/O | `SwingCore` |
+| Packets, what's counted, what's said, and when, for IPv4 and IPv6: `PingSession`, which is given the time and the packets and does no I/O | `SwingCore` |
 | Options, the socket, names, the loop, exit codes | `SwingCommand` |
 
 `PingSession` without a socket is what makes lost, late, forged, and doubled packets, clock steps, and floods testable without waiting and without root.
@@ -31,6 +31,38 @@ options' types. So the first mistake in the line is the one told of, as in ping.
 Then everything is checked in ping's order, part of it after the host has been looked up: with two mistakes it's the same one that's told of.
 
 What the system doesn't give is told of as the call that failed: `socket` as in ping, `kqueue` for the waiting, where ping has nothing to say because it uses `select`.
+
+## IPv6
+
+`/sbin/ping` has none; macOS has `ping6`, whose letters mean other things (`-h` is its hop limit, `-m` its MTU, `-r` a bell). So swing keeps ping's letters, shows ping6's lines, and has no second name.
+
+- **Which it is**: `-6` or `-4`, the last of them; else IPv6 for a host that is an IPv6 address (`fe80::1%en0` too), and for a name that has no IPv4 address but an IPv6 one. That's asked only after IPv4's lookup has failed, so every run that worked before is what it was. An IPv6
+  `-S` alone doesn't decide it.
+- **One `PingSession` for both.** The destination's family decides what a packet is (type 128, no checksum of ours: the system makes it, over the addresses too), what a socket hands over (a message without its IP header), and how lines are worded. An `Endpoint` is an address and its interface's name, and
+  an `Envelope` what the system says of a packet; for IPv6 the hop limit and the traffic class come only in that. `ControlMessage6` has ICMPv6's messages.
+- **The socket** is `SOCK_DGRAM` for everybody. Each such socket gets every answer that comes to this machine, and on loopback the requests: `ICMP6_FILTER` lets answers and the four errors through (all with root's `-v`), and the identifier is compared. Errors that routers send do reach such a socket
+  (seen with "port unreachable" on loopback); only those with the beginning of one of our requests are shown, extension headers in front of it passed over.
+- **The source** in the first line is what a UDP socket gets by `connect`, which sends nothing. With the same `-b`, `-C`, and `-I`.
+- **Refused**, by name and with the usage error's code: `-M` and `-R` (nothing like them), `-r` (XNU's IPv6 doesn't look at `SO_DONTROUTE`), `-D` (`IPV6_DONTFRAG` is root's, and no router divides IPv6 packets), `-P` (nothing in ping either, which takes it).
+- **`-I` is an interface's name**, for that's what IPv6 goes by; `-T` and `-m` are hop limits, `-z` the traffic class.
+- **A name's address on a link** (`fe80::…`): `gethostbyname2` has the interface's number inside the address, from where it's taken. `getaddrinfo` has a field for it, but took five seconds for each `.local` name that has only IPv6 addresses. IPv4's own lookup of such a name takes as long before it says no: `-6` avoids that.
+
+| | ping6 | swing |
+|---|---|---|
+| Data | 8 bytes | 56, as for IPv4; `-s 0` is allowed |
+| Statistics | `--- ::1 ping6 statistics ---`, `std-dev`, often `nan` for one packet | ping's: `--- ::1 ping statistics ---`, `stddev`, `0.000` |
+| No answer | nothing | `Request timeout for icmp_seq 0` |
+| ICMPv6 errors | only with `-v`, which is root's | those about this run's packets, unless `-Q`; as ping does |
+| Names of the hosts that errors come from | with `-H` | unless `-n`, as ping does |
+| `(DUP!)` | right after `ms`, without a space | with one, at the line's end |
+| Wrong data | the first byte that differs | that, and both packets, as ping; and a wrong length (with the 40 bytes of the header) |
+| Packets that don't fit | divided for 1,280 bytes, whatever the way takes | as the system does it |
+| Hop limit to a group | 64 | 1, as for IPv4; `-T` |
+| Packets that can't be sent | `sendmsg: …` and `ping6: wrote …` | `sendto: …` |
+| `-p` with `-q` | the pattern is shown | it isn't, as in ping |
+| A sweep with `-c` | never ends | ends after so many of each size |
+| An interface that isn't there (`fe80::1%nope`) | tries without one | "no such interface" |
+| Node information (`-a`, `-N`, `-t`, `-w`), gateways, routing headers, `-m` | there | not there |
 
 ## Signals
 

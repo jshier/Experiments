@@ -125,7 +125,7 @@ import FoundationXML
         #expect(ExtractionSink.walkBuffers(held: writers, blockCapacity: 9_362) == 1) // Stored plain: no chunks.
     }
 
-    /// The window by reader when none is asked for: 8 for an extraction (writers hold buffers), three times the decoders
+    /// The window by reader when none is asked for: 8 for an extraction (writers hold buffers), twice the decoders
     /// for a reader that writes nothing; what was asked for, whenever it was.
     @Test func extraBuffersByReader() {
         var options = AEAReadOptions()
@@ -134,7 +134,7 @@ import FoundationXML
             options.resolvedExtraBuffers(held: held, decoders: options.decoders(for: .lzfse, into: held > 0 ? .files : .memory))
         }
         #expect(extra(held: 4) == 8)
-        #expect(extra(held: 0) == 18)
+        #expect(extra(held: 0) == 12)
         options.extraBuffers = 3
         #expect(extra(held: 4) == 3)
         #expect(extra(held: 0) == 3)
@@ -142,17 +142,17 @@ import FoundationXML
         #expect(extra(held: 0) == 0)
         options.extraBuffers = nil
         options.decodeThreads = 0
-        #expect(extra(held: 0) == 3)
+        #expect(extra(held: 0) == 2)
         // A caller's extreme count is clamped, not multiplied into a trap.
         options.decodeThreads = .max
-        #expect(extra(held: 0) == 3 << 12)
+        #expect(extra(held: 0) == 2 << 12)
         options.decodeThreads = .min
-        #expect(extra(held: 0) == 3)
-        // Chosen: three times what the machine's choice comes to.
+        #expect(extra(held: 0) == 2)
+        // Chosen: twice what the machine's choice comes to.
         options = AEAReadOptions(resources: Self.m3Ultra)
-        #expect(extra(held: 0) == 96)
-        options.extraBuffersPerDecoder = 2
         #expect(extra(held: 0) == 64)
+        options.extraBuffersPerDecoder = 3
+        #expect(extra(held: 0) == 96)
     }
 
     static let m3Ultra = SystemResources(coreLevels: [.init(.performance, count: 24, clusterCores: 6), .init(.efficiency, count: 8)], memory: 256 << 30)

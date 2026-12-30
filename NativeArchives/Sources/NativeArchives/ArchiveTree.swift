@@ -462,7 +462,10 @@ public struct ArchiveTree: @unchecked Sendable {
     /// in archive order of the nodes; `nil` when they cover every entry (the root, or every top-level node).
     ///
     /// Extraction brings what the entries need: their AppleDouble files and forks, and hard links' data.
-    public func selection(for nodes: some Sequence<Node>) -> EntrySelection? {
+    ///
+    /// - Parameter namesAll: Say every entry's name instead of `nil` when they're all covered: for an extraction that strips
+    ///   folders no entry describes (`a/one.txt` alone in an archive).
+    public func selection(for nodes: some Sequence<Node>, namesAll: Bool = false) -> EntrySelection? {
         let chosen = Set(nodes)
         if chosen.contains(Self.root) { return nil }
         var names: [ArchivePath] = []
@@ -488,7 +491,7 @@ public struct ArchiveTree: @unchecked Sendable {
                 stack[start...].reverse()
             }
         }
-        if names.count == totalCount(of: Self.root) { return nil }
+        if !namesAll, names.count == totalCount(of: Self.root) { return nil }
         return EntrySelection(paths: [], literalPaths: names, scope: .entries)
     }
 }

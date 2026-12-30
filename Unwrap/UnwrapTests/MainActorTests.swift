@@ -20,7 +20,7 @@ struct MainActorTests {
         let files = try await Files.make()
         let calls = await Self.fileCallsOnMainThread {
             let inspector = LiveArchiveInspector()
-            let expander = LiveArchiveExpander(journal: SweepJournal(file: files.journal))
+            let expander = LiveArchiveExpander(journal: SweepJournal(file: files.journal), previewFolder: files.previews)
             let store = Store(initialState: Archiver.State()) {
                 Archiver()
                     .environment(\.archiveExpander, expander)
@@ -50,11 +50,24 @@ struct MainActorTests {
             await Self.wait { !store.expansions.isEmpty }
             await Self.wait { store.expansions.isEmpty }
             #expect(store.alerts.map(\.message) == [])
+
+            // Its file previewed, then dragged out.
+            let first = store.inspectors[0].id
+            store.send(.inspectors(first, .quickLookTapped([1])))
+            await Self.wait { store.inspectors[0].preview?.files.isEmpty == false }
+            store.send(.inspectors(first, .previewClosed))
+            let answer = Watched<[PromiseFailure?]>([])
+            store.send(.itemPromised(ItemPromise(
+                drag: UUID(), inspector: first, nodes: [1], node: 1, destination: files.directory.url.appending(path: "Dragged"),
+                reply: PromiseReply { failure in answer.update { $0.append(failure) } }
+            )))
+            await answer.until { !$0.isEmpty }
+            #expect(answer.value == [nil])
             store.send(.quitRequested)
             await Self.wait { store.isIdle }
         }
         #expect(calls == [])
-        #expect(await files.names().filter { !$0.contains(".") } == ["First", "First 2", "Second"])
+        #expect(await files.names().filter { !$0.contains(".") } == ["Dragged", "First", "First 2", "Previews", "Second"])
         await files.remove()
     }
 
@@ -115,13 +128,15 @@ private struct Files: Sendable {
     let second: URL
     let journal: URL
     let leftJournal: URL
+    let previews: URL
 
     @concurrent
     static func make() async throws -> Files {
         let directory = try TemporaryDirectory(prefix: "UnwrapTests", resolvingSymbolicLinks: true)
         let files = Files(
             directory: directory, first: directory.url.appending(path: "First.uu"), second: directory.url.appending(path: "Second.uu"),
-            journal: directory.url.appending(path: "Sweep Folders.json"), leftJournal: directory.url.appending(path: "Left Folders.json")
+            journal: directory.url.appending(path: "Sweep Folders.json"), leftJournal: directory.url.appending(path: "Left Folders.json"),
+            previews: directory.url.appending(path: "Previews")
         )
         for (file, name) in [(files.first, "first.txt"), (files.second, "second.txt")] {
             try Data("begin 644 \(name)\n%:&5L;&\\`\n`\nend\n".utf8).write(to: file)

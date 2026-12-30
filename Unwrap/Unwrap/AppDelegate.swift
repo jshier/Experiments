@@ -163,6 +163,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Quitting's last step, off the main actor.
     private static func cleanUp() async {
+        // A preview's file still shown, a drag's items not all asked for.
+        await LiveArchiveExpander.shared.discardEverything()
         await LiveArchiveExpander.waitForRemovals()
         await SweepJournal.shared.prune()
     }
@@ -205,11 +207,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for (id, child) in zip(ids, store.scope(\.inspectors)) where inspectorWindows[id] == nil {
             // No document: its window was closed before this update (the feature is on its way out).
             guard let document = LiveArchiveInspector.shared.document(for: id) else { continue }
-            let content = InspectorView(store: child, document: document)
+            let content = InspectorView(store: child, document: document, id: id) { [store] in store.send(.itemPromised($0)) }
             let window = HostedWindow(
                 title: child.name, content: content, size: CGSize(width: 1_100, height: 720),
                 minimumSize: CGSize(width: 720, height: 460), autosaveName: lastTab == nil ? "Inspector" : nil,
-                tabbingIdentifier: Self.inspectorTabbing, hasSidebar: true,
+                tabbingIdentifier: Self.inspectorTabbing, hasSidebar: true, previews: child,
                 // Reading waits for this: of archives opened together, the tab in front reads first, the rest when shown.
                 becameVisible: { [child] in child.send(.windowBecameVisible) }
             ) { [child] in child.send(.closeButtonTapped) }

@@ -581,6 +581,8 @@ final class ScriptedInspector: ArchiveInspector {
         var outcomes: [URL: AsyncStream<InspectionOutcome>.Continuation] = [:]
         var views: [View] = []
         var extraction: ExpansionSelection?
+        var previewItems: [Int32: PreviewItem] = [:]
+        var staging: StagedSelection?
         var extractions: [[Int32]] = []
         var closed: [UUID] = []
         var runs: [SiblingRun: [Int32]] = [:]
@@ -676,6 +678,23 @@ final class ScriptedInspector: ArchiveInspector {
             $0.extractions.append(nodes)
             return $0.extraction
         }
+    }
+
+    func previewItems(of id: UUID, nodes: [Int32]) async -> [PreviewItem] {
+        script.read { script in nodes.sorted().compactMap { script.previewItems[$0] } }
+    }
+
+    func staging(of id: UUID, nodes: [Int32]) async -> StagedSelection? {
+        script.read { $0.staging }
+    }
+
+    /// The files there are to preview; any other node is a folder.
+    func setPreviewItems(_ items: [PreviewItem]) {
+        script.update { $0.previewItems = Dictionary(uniqueKeysWithValues: items.map { ($0.node, $0) }) }
+    }
+
+    func setStaging(_ staging: StagedSelection?) {
+        script.update { $0.staging = staging }
     }
 
     func close(_ id: UUID) {
